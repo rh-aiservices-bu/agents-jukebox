@@ -4,7 +4,9 @@ OpenShift-native web console for launching AI coding harnesses (the ccbox
 images) as OpenShell sandboxes, replacing the workstation-only ccbox flow with
 a browser UI. Read `docs/architecture.md` before designing anything — it
 records every decision and rejected alternative from the founding brainstorm
-(2026-10-09).
+(2026-10-09). Read `CONTRIBUTING.md` before any repo work — `main` is the
+release branch, `dev` is the default integration branch, all development
+happens on milestone branches cut from `dev` and lands via PR into `dev`.
 
 ## What this project does
 
