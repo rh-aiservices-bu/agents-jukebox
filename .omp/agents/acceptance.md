@@ -14,7 +14,7 @@ The prompt gives you the id (`<id>`: the issue number `#<N>`, or the task id the
 
 ## Gate 1 — Was the right thing built?
 
-Start from `git show --stat <sha>` against the Blueprint's file list and non-goals (the cheapest complete checklist), then the spec's acceptance criteria and the completeness layers (root `CLAUDE.md`, *Implementation Completeness*). Read targeted excerpts, not whole files, and go deep only where something smells off. Hunt the two failure modes reviews miss:
+Start from `git show --stat <sha>` against the Blueprint's file list and non-goals (the cheapest complete checklist), then the spec's acceptance criteria and the completeness layers the profile's *Verification* section names. Read targeted excerpts, not whole files, and go deep only where something smells off. Hunt the two failure modes reviews miss:
 
 - something a report claims that is absent from the diff;
 - something in the diff that neither the Blueprint nor a flagged deviation accounts for.

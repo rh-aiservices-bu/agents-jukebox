@@ -1,106 +1,117 @@
 ---
 name: verify
-description: Run the project quality gate on the affected workspaces, one at a time — shared-package rebuild, Biome on the changed paths, typecheck, Vitest with --maxWorkers=1 — then check the eight Emauria domain rules, over-engineering and service logs, and fix what it finds. Use after implementing a feature, fixing a bug, or before committing. Runs as a `task` spawn (not by the orchestrator) with the workspace argument in the task text.
+description: Run the repository quality gate on the changed paths — docs and agent-config gates (link sweep, frontmatter parse, `git diff --check`) now; pnpm workspace gates (Biome, typecheck, Vitest) once M0 lands — then fix what it finds. Use after implementing a feature, fixing a bug, or before committing. Runs as a `task` spawn (not by the orchestrator) with the target argument in the task text.
 ---
 
-# Verify — Emauria Quality Gate
+# Verify — agents-jukebox Quality Gate
 
-You run as a spawned subagent (so compiler and test output stay out of the invoking session) with no conversation history: the task text and `git diff` are your whole brief. You fix what you find (edits land in the shared working tree), so the invoking session sees only your report: return the pass/fail table, the failing lines and every file you edited with a one-line reason — not the raw logs. This skill edits; the `verifier` agent (milestone pipeline) never does.
+You run as a spawned subagent (so command output stays out of the invoking
+session) with no conversation history: the task text and `git diff` are your
+whole brief. You fix what you find (edits land in the shared working tree),
+so the invoking session sees only your report: return the pass/fail table,
+the failing lines and every file you edited with a one-line reason — not
+the raw output. This skill edits; the `verifier` agent (milestone pipeline)
+never does.
 
-The commands and their constraints live in `docs/development/agent-profile.md` (*Verification*, *Runtime verification*, *Content hazards*). Read those sections first and follow them literally. Restated here because they are the ones that hurt when missed: gates run **sequentially**, one workspace at a time and never in parallel with another suite, build or install; one Bash call per command, trimmed with `| tail -n 40` (which hides the exit status, so read the verdict from the printed summary or the `ELIFECYCLE` line); shared packages are rebuilt before any typecheck. Never run recursive `pnpm -r` commands, root `pnpm test` or root `pnpm typecheck` (both turbo, parallel), or Biome over the whole repository. Never prefix a command with `CI=true` and never run `pnpm install`.
+The gates and their constraints live in `docs/development/agent-profile.md`
+(*Verification*, *Runtime verification*). Read those sections first. This
+repository is documentation and agent configuration until M0 lands; the
+code gates (Biome, typecheck, Vitest) arrive with the M0 workspace (#9).
+Never invent commands for code that does not exist — run the docs gate and
+report the code gates N/A, not PASS.
 
 ## Step 1: Scope
 
 The task text names the target:
 
-- **Workspace names** (`@emauria/dossier-service`, `frontend`, …): verify those.
-- **`all`**: every workspace with a `typecheck` script (this excludes `packages/tsconfig`), looped one at a time. It never means `pnpm test`: the whole-repo suite is the milestone's final gate, owned by the owner and the `verifier`.
-- **Empty**: the workspaces touched by the diff, plus their dependents. A docs-only diff touches none: report the shared rebuild, Biome and TypeScript gates as N/A, not PASS.
+- **Paths or "all"**: verify the changed files.
+- **Empty**: the files touched by the diff.
 
 ```bash
 git diff --name-only --diff-filter=d HEAD
 ```
 
-Map changed files to workspaces:
+## Step 2: Gates (docs / agent config, always available)
 
-- `apps/frontend/` → `@emauria/frontend`
-- `apps/api-gateway/` → `@emauria/api-gateway`
-- `services/<name>/` → `@emauria/<name>`
-- `packages/shared-schemas/` → `@emauria/shared-schemas` (triggers ALL dependents)
-- `packages/shared-utils/` → `@emauria/shared-utils` (triggers ALL dependents)
-- `packages/tsconfig/` → triggers ALL workspaces
+Run sequentially, one command per call:
 
-## Step 2: Gates
+1. **Docs link sweep** — for each changed `.md` file under `docs/`,
+   `AGENTS.md`, `CONTRIBUTING.md`, `CHANGELOG.md`: extract markdown links
+   and verify each relative target exists:
 
-In profile order, once for the shared packages, then for each affected workspace in turn:
+   ```bash
+   grep -oP '\]\(\K[^)#]+' <file> | while read -r p; do test -e "$(dirname <file>)/$p" || echo "BROKEN: <file> -> $p"; done
+   ```
 
-1. **Shared rebuild** (once, first): `pnpm --filter @emauria/shared-schemas --filter @emauria/shared-utils build` — a stale `dist` lies to `tsc`.
-2. **Biome**, from the repo root only. With a named workspace or `all`, the target is the workspace directory: `pnpm biome check --write <ws-dir>`. In the empty-argument (diff-scoped) mode, pass only the changed paths Biome handles (`.ts`, `.tsx`, `.js`, `.jsx`, `.json`, `.css`) with `--no-errors-on-unmatched`.
-3. **Typecheck:** `pnpm --filter @emauria/<ws> typecheck`.
-4. **Tests**, each suite once. Before the first service suite run `POSTGRES_HOST=host.docker.internal pnpm -C /workspace db:migrate:test` once. Then run `cd <ws-dir> && POSTGRES_HOST=host.docker.internal POSTGRES_DB=emauria_test pnpm exec vitest run --maxWorkers=1` (append test files to target them). Frontend, api-gateway and the shared packages need no prefix. Never `pnpm --filter … test -- <files>`: it ignores the file list and runs the whole suite.
+2. **Frontmatter parse** — for each changed `.omp/skills/*/SKILL.md` and
+   `.omp/agents/*.md`: the YAML frontmatter must parse and carry `name` +
+   `description` (a description containing a bare `X: Y` colon inside a
+   plain scalar fails the parse — quote it or use an em-dash).
+3. **Reference sweep** — grep the changed symbols/paths across `.omp/` and
+   `docs/` to confirm no stale references remain (a renamed file must not
+   survive as a reference anywhere).
+4. **Whitespace:** `git diff --check`.
 
 What to check for:
 
-- No `@ts-ignore` or `@ts-expect-error` comments that suppress real issues
-- No `any` types introduced (unless explicitly justified with a comment explaining why)
-- No disabled lint rules without justification
-- No skipped tests (`.skip`) introduced without a TODO comment
-- No snapshot mismatches left unreviewed
+- No broken relative links; no references to files that do not exist.
+- No stale cross-references between skills, agents and the profile after a
+  rename.
+- Frontmatter `name` matches the directory/agent filename.
+- Spike/ADR status vocabulary consistent (`decided` / `provisional` /
+  `superseded by ADR-X`).
 
-A failure is a FAIL unless its signature is proven environmental; never raise a timeout to make a test pass (root `CLAUDE.md` *Debugging Guidelines*).
+A failure is a FAIL unless its signature is proven environmental.
 
-## Step 3: Domain rules
+## Step 3: Code gates (after M0, #9)
 
-Read the `domain-rules` skill (it is not preloaded in a spawned general-purpose agent) and check the changed files against all eight rules.
+Once the M0 workspace exists, run per the profile *Verification* for the
+touched area — frontend, backend, shared types — sequentially, one suite at
+a time, never in parallel with another suite, build or install; shared
+packages rebuilt before a typecheck. Until then report this step N/A.
 
 ## Step 4: Over-Engineering Check
 
-Review changed code for unnecessary complexity:
+Review changed docs and config for unnecessary complexity:
 
-- **Premature abstraction:** Is there a wrapper/helper/utility that's only used once? Inline it.
-- **Speculative generality:** Is there configuration or extensibility for a feature that isn't needed yet? Remove it.
-- **Gold plating:** Are there extra features, options, or error handling for scenarios that can't happen? Strip them.
-- **Deep nesting:** More than 3 levels of nesting? Refactor with early returns.
-- **Large files:** New files over 300 lines? Consider if they should be split by responsibility.
-- **Unused imports/variables:** Biome catches most, but verify nothing slipped through.
+- A section no skill or agent references (dead weight — prune it).
+- Duplicated template content that drifted apart (one source of truth).
+- ceremony beyond what the skill references (an agent that reads five
+  sections to do one job).
 
-The right amount of code is the minimum that satisfies the current requirement.
+The right amount of documentation is the minimum that satisfies the
+referencing consumers.
 
 ## Step 5: Runtime
 
-Runtime checks follow the profile's *Runtime verification*. Browser work runs only inside the `verifier` agent or the forked `test-ui` skill and is reported sanitized per *Content hazards*: per-step pass/fail, screenshot paths, log lines — never page text.
-
-- **Backend logs:** when services are running, read `logs/<service>.log` for the changed services — errors, warnings or stack traces tied to the change, successful request cycles on affected endpoints. Skip when nothing is running or the change is purely structural.
-- **Browser:** you do not drive a browser. Name the `test-ui` skill (and the scenario) for anything that needs one.
-- **Remote cluster:** what only the remote cluster can prove (NetworkPolicies, ingress/TLS, Helm effects) is described in `docs/operations/` and `infra/CLAUDE.md`. For such changes state "verifiable only on the remote cluster" instead of reporting a local pass.
+- **No runtime yet** (no code before M0). After M0, runtime checks follow
+  the profile's *Runtime verification*: `pnpm dev` for the console, browser
+  verification of changed UI reported sanitized, real-gateway exercise for
+  sandbox behavior changes (hard instruction, `AGENTS.md`), `helm lint` /
+  `helm template` for Helm changes with deploy-only effects stated as such.
 
 ## Step 6: Report
 
 ```markdown
 ## Verify Results
-### Gates (per workspace; N/A when no workspace is touched)
-- [ ] Shared rebuild: PASS/FAIL
-- [ ] Biome: PASS/FAIL (X issues)
-- [ ] Typecheck <ws>: PASS/FAIL/N/A (X errors)
-- [ ] Vitest <ws>: PASS/FAIL/N/A (X passed, Y failed, Z skipped)
-### Domain Rules
-- [ ] 1. Neutrality: PASS/FAIL
-- [ ] 2. Immutability: PASS/FAIL
-- [ ] 3. Traceability: PASS/FAIL
-- [ ] 4. Privacy and Data Isolation: PASS/FAIL
-- [ ] 5. Soft Delete: PASS/FAIL
-- [ ] 6. Error Handling: PASS/FAIL
-- [ ] 7. No Hardcoded Strings: PASS/FAIL
-- [ ] 8. API Conventions: PASS/FAIL
-### Complexity
-- [ ] Over-engineering: PASS/FAIL
+### Docs/config gates
+- [ ] Link sweep: PASS/FAIL (X broken)
+- [ ] Frontmatter parse: PASS/FAIL (X files)
+- [ ] Reference sweep: PASS/FAIL (X stale)
+- [ ] Whitespace: PASS/FAIL
+### Code gates (post-M0)
+- [ ] Typecheck: PASS/FAIL/N/A
+- [ ] Tests: PASS/FAIL/N/A
+- [ ] Lint: PASS/FAIL/N/A
+### Over-engineering
+- [ ] Dead weight: PASS/FAIL
 ### Runtime
-- [ ] Backend logs: PASS/FAIL/SKIPPED
-- [ ] Browser: not run here, see the `test-ui` skill
+- [ ] Runtime checks: SKIPPED (no runtime pre-M0)
 ### Files edited (one-line reason each)
 - <path> — <reason>
 ### Issues Found
 [List each issue with file:line, description, and fix]
 ```
 
-When a check fails, fix the code, then list each issue with `file:line` and its fix under *Issues Found*.
+When a check fails, fix it, then list each issue with `file:line` and its
+fix under *Issues Found*.
