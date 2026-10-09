@@ -8,6 +8,10 @@ read what the task needs, don't guess.
 
 | Read | When |
 |---|---|
+| [`.omp/RULES.md`](.omp/RULES.md) | Hard behavior rules: commit freely, but ALWAYS ask before pushing or creating PRs |
+
+| Read | When |
+|---|---|
 | [`docs/architecture/overview.md`](docs/architecture/overview.md) | How the system works: topology, diagram, PVC layout, deployment |
 | [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way — decisions with rationale; do not weaken them without a written counter-argument |
 | [`docs/project/overall-plan.md`](docs/project/overall-plan.md) | What we build, in what order (phases, milestones) |
