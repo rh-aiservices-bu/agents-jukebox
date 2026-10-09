@@ -1,0 +1,4 @@
+---
+name: plan-milestone
+description: Turn a backlog of issues into an executable milestone — group open issues into manageable milestones, write the detailed plan for the next one, have it attacked by an adversarial reviewer, then bring every work item to the self-sufficient standard (what/why/where/constraints/design with path:line exemplar/dependencies/validation/references) as a spec comment — issue bodies are never edited — and tag it with the execution pipeline it has earned; idempotent — re-running on an existing, already-populated milestone audits it and adjusts only what is missing, stale or contradicted. Use whenever the user asks to plan, re-plan, review, groom, organize, scope, triage, audit or prepare a milestone, to group or regroup issues into milestones, to write or refine work items, or before running implement-milestone on a milestone that has no plan file yet.
+---
