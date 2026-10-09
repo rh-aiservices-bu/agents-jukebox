@@ -17,6 +17,11 @@ Phase 0 — **M0 (Skeleton + reality checks)** — not started.
 - GitHub repo (`rh-aiservices-bu/agents-jukebox`, private), `dev` default
   branch, branch protection on `main`/`dev`, workflow formalized in
   `CONTRIBUTING.md`.
+- `.omp/RULES.md`: commit freely; ask before push/PR (user decision).
+- M0 fully tracked: issues #1–#8 (spikes, dependency-ordered: S5 → S4 →
+  S2 → S3/S6/S1; S7/S8 with their features) and #9 (skeleton: pnpm
+  workspace, Biome, Vitest, CI, Helm chart, per-area AGENTS.md) — all in
+  the "M0 - Skeleton + reality checks" milestone.
 
 ## In progress
 
@@ -24,8 +29,9 @@ Phase 0 — **M0 (Skeleton + reality checks)** — not started.
 
 ## Next
 
-- M0: quality-gate skeleton (workspace, lint, typecheck, tests, CI, Helm
-  path) + spikes S4/S5 on the cluster.
+- Cut `milestone/m0-foundations` from `dev`; run plan-milestone over
+  #1–#9. Suggested order: #9 first (quality gate + CI), then #1 (S5,
+  cluster), then #2/#3 (S4/S2).
 
 ## Known limitations / open questions
 
