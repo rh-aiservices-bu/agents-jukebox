@@ -2,7 +2,7 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-09
+Updated: 2026-10-09 (adaptation sweep: skills/agents synced to this repo)
 
 ## Current phase / milestone
 
@@ -42,6 +42,12 @@ Phase 0 — **M0 (Skeleton + reality checks)** — not started.
 
 ## Recent notable changes
 
+- 2026-10-09: adaptation sweep — skills and agents adapted from the
+  emauria project rewritten for this repo (plan-milestone body restored;
+  verify/domain-rules/test-ui/boundary-reviewer rewritten; emauria-only
+  skills removed; agent profile created at
+  `docs/development/agent-profile.md`); CONTRIBUTING link and AGENTS.md
+  index fixed; `.gitignore` added.
 - 2026-10-09: documentation restructure into
   `docs/architecture/{overview,adrs/}` + `docs/project/{overall-plan,status,spikes/}`
   (progressive disclosure; `AGENTS.md` reduced to index + invariants +

@@ -1,0 +1,210 @@
+# Agent project profile — agents-jukebox
+
+Factual, repo-specific input for the `plan-milestone`, `implement-milestone`
+and `implement` skills and their role agents. Sections match the names those
+skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
+
+---
+
+## Identity
+
+- **Project:** agents-jukebox — OpenShift-native web console for launching
+  AI coding harnesses (ccbox images) as OpenShell sandboxes. Repository:
+  `rh-aiservices-bu/agents-jukebox` on GitHub (private).
+- **Ownership:** the user owns pushes, PRs, issue closing. The agent commits
+  locally on the correct branch but never pushes or opens PRs without
+  explicit per-conversation permission (`.omp/RULES.md`).
+
+## Models
+
+- **Orchestrator (session):** `tmm/publishers/prelude-maas/models/glm-53-flash`.
+  If the session is not on it, say so before starting a run.
+- **Role agents** (`.omp/agents/`, spawned via the task item's `agent`):
+
+  | Role | Agent definition | Model |
+  |---|---|---|
+  | Builder (Light) | `blueprint-implementer` | `tmm/publishers/prelude-maas/models/glm-53-flash` |
+  | Implementer / fixer | `implementer` | `tmm/publishers/prelude-maas/models/qwen38-27b` (fallback `litemaas/Qwen3.8-27B`) |
+  | Reviewer | `reviewer` | `tmm/publishers/prelude-maas/models/glm-53-flash` |
+  | Boundary reviewer | `boundary-reviewer` | `tmm/publishers/prelude-maas/models/glm-53-flash` |
+  | Verifier | `verifier` | `tmm/publishers/prelude-maas/models/glm-53-flash` |
+  | Acceptance | `acceptance` | `litemaas/Qwen3.8-27B` (different provider from the reviewers) |
+
+  These match the frontmatter in `.omp/agents/*.md`; keep both in sync.
+- **Bare-model roles** (planner, plan reviewer, grouper, item author,
+  Full blueprint, spike, sync, drift check): pass the task item's `model` as
+  `tmm/publishers/prelude-maas/models/qwen38-27b`.
+- **Acceptance:** always a subagent, on `litemaas/Qwen3.8-27B` — a different
+  provider than every reviewer seat.
+- **Report channel:** reports go to `.omp/reports/` (gitignored), one file
+  per report, e.g. `.omp/reports/review-<id>-<dimension>-r<R>.md`. Delivery:
+  the agent writes the full report with `write`, then sends its ≤10-line
+  summary as its final result (peer messaging `agent://all` is unavailable in
+  this setup). The orchestrator waits on report files in `.omp/reports/`,
+  capped at 10 minutes per phase.
+- **Known fallback behavior:** model-role probes can fail with a 404 when the
+  catalog row is stale — `omp models refresh` once, then re-probe. No
+  silent mid-run model switching is known in this runtime.
+- Rationale for the tiering: different provider for acceptance
+  (`litemaas/Qwen3.8-27B`) so the acceptance gate is not the reviewing model
+  judging itself.
+
+## Tracker
+
+- GitHub (`gh` CLI). Commands:
+  - List milestones: `gh api repos/:owner/:repo/milestones --jq '.[] | "\(.number)\t\(.title)"'`
+  - Milestone issues: `gh issue list --milestone "<title>" --state open --json number,title,labels,body`
+  - Unplanned backlog: `gh issue list --state open --json number,title,labels` (subtract milestone issues)
+  - Read one issue + comments: `gh issue view <N> --json title,body,comments,milestone,state`
+  - Comment: `gh issue comment <N> --body-file <file>`
+  - Labels: `gh issue edit <N> --add-label <label>`; create: `gh label create <name> --description "..." --color <hex>`
+  - Create milestone: `gh api repos/:owner/:repo/milestones -f title="..." -f description="..."`
+  - Assign issue: `gh issue edit <N> --milestone "<title>"`
+- **Decision comments:** `**Decision (YYYY-MM-DD): …**` — authoritative; a
+  decision comment resolves open questions and overrides the body and the
+  spec comment.
+- **Spec comments:** first line `**Spec (YYYY-MM-DD)**`, then the headings
+  of the work-item template verbatim (`.omp/skills/implement/references/work-item-template.md`).
+- **Tracking/index issue convention:** none.
+- **Labels:** `bug`, `documentation`, `enhancement`, `question`, `spike`
+  (reality-check spike: throwaway experiment, findings recorded in
+  `docs/project/spikes/`); pipeline labels `pipeline/direct`,
+  `pipeline/light`, `pipeline/full` and `security` exist (created
+  2026-10-09).
+- **Milestone naming:** `M<N> — <title>` (e.g. `M0 - Skeleton + reality
+  checks`). `$ARGUMENTS` matches by milestone title or `M<N>` token, both
+  case-insensitive, hyphen/underscore-tolerant.
+
+## Branching
+
+- **Base branch:** `dev` (default and integration branch). `main` is the
+  release branch.
+- **Milestone branch:** `milestone/<name>` cut from `dev`
+  (e.g. `milestone/m0-foundations`).
+- **Issue branch:** `<type>/<milestone>-<N>-<kebab-title>` off the milestone
+  branch, where `<type>` is `feat|fix|chore|spike` (e.g.
+  `feat/m0-3-terminal-stream`).
+- **Commit format:** imperative, conventional-commit type prefix, one
+  logical change: `<type>(<scope>): <summary>`. Milestone-issue commits add
+  ` (#<N>)`.
+- **Integrate sequence** (from the main checkout on the milestone branch):
+
+  ```bash
+  git merge --squash <issue-branch>
+  git commit -m "<type>(<scope>): <summary> (#<N>)"
+  git worktree remove <worktree>
+  git branch -f <issue-branch> HEAD~0   # safety hook blocks -d on unmerged branch
+  git branch -d <issue-branch>
+  ```
+
+## Layout
+
+- **Not a monorepo — no code yet.** Repository is documentation + agent
+  configuration only; M0 (#9) introduces the pnpm workspace with
+  `apps/frontend`, `apps/backend`, and per-area `AGENTS.md` files.
+- **Worktree location:** `/workspace/.omp/worktrees/issue-<N>` (not
+  `.claude/`; this project uses omp).
+- **Dependency install step:** none until M0 lands; after M0,
+  `pnpm install` in a fresh worktree.
+- **Where things live (after M0):** UI in `apps/frontend/`
+  (React + PatternFly), backend in `apps/backend/` (Node/TypeScript +
+  `@nvidia/openshell-sdk`), Helm chart in `infra/helm/` (M0), docs in
+  `docs/`, agent config in `.omp/`.
+
+## Verification
+
+- **Cheap gate (Direct):** `git diff --check` for docs/config changes;
+  after M0, `pnpm biome check <changed-paths>`.
+- **Scoped gate (Light):** after M0, per area:
+  - frontend: `pnpm -C apps/frontend typecheck && pnpm -C apps/frontend test`
+  - backend: `pnpm -C apps/backend typecheck && pnpm -C apps/backend test`
+  Until M0 lands there is no code gate: verification for docs/config-only
+  work is the link/reference sweep below.
+- **Full gate (Full):** after M0, `pnpm -r typecheck && pnpm -r test` from
+  the root, sequentially, plus lint on changed paths.
+- **Infra completeness (Helm changes):** `helm lint infra/helm/agents-jukebox`,
+  `helm template` renders, values documented in `docs/architecture/`.
+- **Completeness layers:** for a docs/config change — every referencing file
+  updated (grep the changed symbol), no stale links. After M0 — shared
+  types, backend, frontend, i18n, tests.
+- **Docs gate (always available):** internal links resolve
+  (`grep -oP '\]\([^)]+\)'` over changed `.md` files, each target exists);
+  YAML frontmatter of edited `.omp` skills/agents parses.
+
+## Runtime verification
+
+- **No runtime yet** (no code before M0). After M0: `pnpm dev` (console on
+  localhost), logs to `logs/`. Sandbox behavior changes are exercised against
+  a real OpenShell gateway, not mocks only (hard instruction, `AGENTS.md`).
+- **Frontend:** after M0, browser verification of changed UI in the dev
+  server; sanitized reporting per *Content hazards*.
+- **Infra changes:** `helm lint`/`helm template` locally; NetworkPolicy and
+  OIDC effects are deploy-only — state "verifiable only on the cluster".
+
+## Hard triggers
+
+Map to the generic list in `implement-milestone`:
+
+| Generic trigger | In this repo |
+|---|---|
+| Schema or migrations | none yet; after M0, anything under `apps/backend/src/db/` |
+| Shared packages | none yet; after M0, any package consumed by both apps |
+| Auth/session/scoping | OIDC source (S1), gateway auth config, session handling |
+| Secrets, credentials, env | OpenShell provider attachment, env injection, provider profiles (S8) — invariant 3/6 |
+| Infrastructure and CI | `infra/helm/**`, GitHub workflow files, M0 tooling config |
+| Security label | issue carries `security` |
+| External input parsing | SDK create-request composition (S6), filesystem policy inputs (S2) |
+| Cross-service | console ↔ gateway contract (`@nvidia/openshell-sdk` usage) |
+
+## Project references
+
+- **Named rule sets:** `.omp/RULES.md` (git permissions, 5 rules);
+  `AGENTS.md` invariants (7, numbered); `docs/README.md` documentation
+  rules. ADRs `docs/architecture/adrs/` (6, admission-gated).
+- **Boundary-review instructions:** none yet — `boundary-reviewer` agent's
+  dimensions apply as written (console/gateway contract, NetworkPolicy
+  pairs once `infra/helm/` exists).
+- **Project skills implementation may invoke:** none — the emauria-specific
+  skills were removed in the adaptation sweep; skills remaining are
+  workflow skills (`plan-milestone`, `implement-milestone`, `implement`,
+  `verify`, `test-ui`) that the orchestrator dispatches.
+- **Exemplar directories:** `docs/` (spike records, ADR format), `.omp/`
+  (agent definitions, report template).
+
+## Wrap-up artifacts
+
+- **Plan file** (written by `plan-milestone`): `.omp/plans/<milestone>-plan.md`.
+- **Notes file** (per milestone): `.omp/plans/<milestone>-notes.md`.
+- **Status document:** `docs/project/status.md`.
+- **Roadmap:** `docs/project/overall-plan.md`.
+- **Decision records:** `docs/architecture/adrs/ADR-00N-<slug>.md`, status
+  vocabulary `decided` / `provisional` / `superseded by ADR-X`.
+- **Changelog:** `CHANGELOG.md`, one `### Added/Changed/Fixed` block per
+  milestone under `[Unreleased]`, moved to the version on release.
+- **PR draft:** `.omp/plans/<milestone>-pr.md`.
+
+## Content hazards
+
+- None known. This project's content is infrastructure and workflow text;
+  no medical/security/legal page content in this repo. If a spike later
+  renders harness terminal output in the browser, revisit this section.
+
+## Instrumentation
+
+- Model fallbacks: `omp models refresh` before a run; if a role probe 404s,
+  re-check with the role's exact selector. After a run, spot-check one
+  subagent transcript if output contradicts its model's profile.
+- Orchestration cost: not defined; skip.
+
+## Sizing heuristics (used by plan-milestone)
+
+- **Manageable milestone:** 3–8 issues, an autonomous run of a few hours,
+  explicit spike-gated dependencies called out in the plan.
+- **Modest diff (Light):** order of 150 changed lines, not 500.
+
+## Lessons
+
+- 2026-10-09: skills and agents were adapted from the emauria project and
+  still referenced its profile, workspaces and e2e accounts; the adaptation
+  sweep rewrote them for this repo and created this profile
+  (`chore/adaptation-sweep`).
