@@ -22,6 +22,8 @@ working, plus the cluster reality checks that gate everything else:
 - S3 (terminal streaming from the SDK), S6 (create composition), S1
   (OIDC source) after.
 - S7, S8 with the features they gate (clone flow, LLM launch).
+- S9 (Kata runtime class under OpenShell — optional hardening,
+  per-create opt-in) extends the S4/S5 cluster work.
 
 Deliverable: quality gate green, spikes recorded in
 [`spikes/`](spikes/), ADRs updated with findings, and a skeleton deployable

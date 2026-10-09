@@ -13,7 +13,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - Founding documentation: architecture overview, ADR-001…ADR-006, overall
   plan (Phases 0–2), spike records S1–S8, project status, CONTRIBUTING
   workflow (dev/main branch model, milestone branches, release tagging),
-  agent project profile (`docs/development/agent-profile.md`).
+  agent project profile (`docs/development/agent-profile.md`), spike S9
+  (Kata runtime class under OpenShell, optional per-create hardening;
+  ADR-001 addendum).
 - GitHub repo `rh-aiservices-bu/agents-jukebox` (private); `dev` default
   integration branch; branch protection on `main`/`dev`.
 - `.gitignore` for agent reports/plans/worktrees, logs and node artifacts.

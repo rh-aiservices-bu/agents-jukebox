@@ -46,3 +46,11 @@ B (topology B).
 - ccbox k8s mode stays the manual CLI fallback; this console is the
   productized layer.
 - The workstation ccbox flow keeps working unchanged.
+- The sandbox runtime class is orthogonal to this decision: OpenShell's
+  policy stack (Landlock, nested seccomp, per-sandbox NetworkPolicy)
+  lives in-process and is unchanged by the pod runtime. Kata Containers
+  is the hardware-virtualization hardening path beneath it (defense in
+  depth), opt-in per create via `pod.runtime_class_name` driver config
+  depending on cluster availability — gated on spike S9
+  ([`../../project/spikes/`](../../project/spikes/)), not a requirement
+  of this ADR.

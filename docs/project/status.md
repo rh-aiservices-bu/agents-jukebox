@@ -18,10 +18,11 @@ Phase 0 — **M0 (Skeleton + reality checks)** — not started.
   branch, branch protection on `main`/`dev`, workflow formalized in
   `CONTRIBUTING.md`.
 - `.omp/RULES.md`: commit freely; ask before push/PR (user decision).
-- M0 fully tracked: issues #1–#8 (spikes, dependency-ordered: S5 → S4 →
+- M0 fully tracked: issues #1–#9 (spikes, dependency-ordered: S5 → S4 →
   S2 → S3/S6/S1; S7/S8 with their features) and #9 (skeleton: pnpm
   workspace, Biome, Vitest, CI, Helm chart, per-area AGENTS.md) — all in
-  the "M0 - Skeleton + reality checks" milestone.
+  the "M0 - Skeleton + reality checks" milestone. #11 adds spike S9
+  (Kata runtime class, optional hardening, extends S4/S5 cluster access).
 
 ## In progress
 
