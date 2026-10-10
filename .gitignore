@@ -21,3 +21,6 @@ dist/
 
 # Cluster credentials (user-supplied, never committed)
 .kubeconfig
+
+# direnv environment (user-specific paths)
+.envrc
