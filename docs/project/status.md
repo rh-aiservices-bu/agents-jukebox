@@ -2,17 +2,19 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-10 (#1/S5 + #2/S4 + #4/S3 + #6/S1 + #3/S2 spikes landed — gateway deployed, admission + OVN enforced, caller PVC mounts verified, SDK terminal path go with conditions, OIDC source = Keycloak with gateway auth state reverted to unauthenticated, repo isolation verified go: per-sandbox filesystem policy pins the working repo, `hard_requirement` fail-closed, prover `within_boundary`)
+Updated: 2026-10-10 (#1/S5 + #2/S4 + #4/S3 + #6/S1 + #3/S2 + #7/S7 spikes landed — gateway deployed, admission + OVN enforced, caller PVC mounts verified, SDK terminal path go with conditions, OIDC source = Keycloak with gateway auth state reverted to unauthenticated, repo isolation verified go: per-sandbox filesystem policy pins the working repo, `hard_requirement` fail-closed, prover `within_boundary`, central AGENTS.md wiring verified go: clone-time symlink bootstrap from `/sandbox/repos/.config/`, AGENTS.md canonical)
 
 ## Current phase / milestone
 
 Phase 0 — **M0 (Skeleton + reality checks)** — skeleton **done**; spikes
-**#1 (S5) done**, **#2 (S4) done**, **#4 (S3) done**, **#6 (S1) done**, **#3 (S2) done**;
-spikes **#5, #7, #8 open**
+**#1 (S5) done**, **#2 (S4) done**, **#4 (S3) done**, **#6 (S1) done**, **#3 (S2) done**, **#7 (S7) done**;
+spikes **#5, #8 open**
 (#11/S9 done — Kata no-go on this cluster, optional per-create hardening).
-S2 finding: per-sandbox filesystem policy pins the working repo read-write
-and denies everything outside it — ADR-003's shared-PVC + policy model
-stands, verified live on OpenShell 0.1.3/k8s.
+S7 finding: central per-harness instruction files wire to every repo by
+clone-time symlink bootstrap from `/sandbox/repos/.config/` — AGENTS.md
+is the single canonical name (all five harnesses read it natively),
+never-clobber guard verified byte-identical, default policy already
+reaches `.config/` (ADR-006 channel 3 settled).
 
 ## Done
 
@@ -33,6 +35,23 @@ stands, verified live on OpenShell 0.1.3/k8s.
   Helm chart at `infra/helm/agents-jukebox`, per-area `AGENTS.md`.
 
 ### Recently
+- #7 (S7, central AGENTS.md wiring): **go** — clone-time symlink
+  bootstrap from `/sandbox/repos/.config/` is the wiring mechanism for
+  all five harnesses: `AGENTS.md` is the single canonical name (Claude
+  Code reads it natively since v2.1.277; Qwen too; OpenCode/Codex/omp
+  as primary), per-harness files (`CLAUDE.md`/`QWEN.md`) optional for
+  harness-specific content; never-clobber guard (`-e || -L`)
+  verified byte-identical on pre-existing per-repo files; symlinks
+  resolve across sandboxes (PVC path stable at `/sandbox/repos`);
+  default policy (`include_workdir: true`) reaches `.config/` with no
+  custom policy, while the pinned-repo S2 worker shape needs one extra
+  `read_only: [/sandbox/repos/.config]` entry (prover-unverifiable).
+  `@`-imports documented as the no-symlink fallback; the Claude Code
+  external-import approval dialog is the one interop hazard to avoid.
+  Harness-load leg unobserved (no harness images on the cluster, net
+  denied) — recorded as doc-derived. Recorded in
+  `docs/project/spikes/S7-central-agentsmd-wiring.md`; ADR-006
+  updated.
 - #3 (S2, filesystem policy): **go** — per-sandbox policy pins
   `/sandbox/repos/repo-a` read-write, denies every read/write outside it
   (sibling repo, PVC root, `/.openshell`), keeps `/tmp` (tmux socket dir)
@@ -91,17 +110,14 @@ stands, verified live on OpenShell 0.1.3/k8s.
 
 ## Next
 
-- #7 (S7, per-harness AGENTS.md wiring) next — gated on the S2 findings,
-  which it reads now. Note the S2 `.config` read constraint: central
-  AGENTS.md files at `/sandbox/repos/.config/` are **unreadable** under
-  the settled worker policy (unlisted path) — S7 needs an extra
-  `read_only` entry (prover-unverifiable) or image-baked config.
-- #5 (S6) → #8 (S8) with the features they gate; #11 (S9,
-  optional per-create hardening) — runtime_class_name plumbing verified
-  go, Kata runtime a no-go on this cluster (see ADR-001 addendum). S6
-  consumes the settled S2 policy shape and its per-create attachment
-  path (`--policy` + `--driver-config-json` at create; policy changes
-  require sandbox recreate). Residual from S4: the `sub_path` mount
+- #5 (S6, create composition) next — consumes the settled S2 policy
+  shape and S7's wiring (central `.config/` on the PVC); #8 (S8, provider
+  profiles) follows with the features they gate; #11 (S9, optional
+  per-create hardening) — runtime_class_name plumbing verified
+  go, Kata runtime a no-go on this cluster (see ADR-001 addendum). The
+  per-create attachment path (`--policy` + `--driver-config-json` at
+  create; policy changes require sandbox recreate) is settled. Residual
+  from S4: the `sub_path` mount
   variant needs one dedicated run (ADR-003's fallback depends on it).
   #13 (Keycloak configuration guide)
   consumes the S1 decision — realm/clients/group-mapping path recorded in
@@ -114,8 +130,9 @@ stands, verified live on OpenShell 0.1.3/k8s.
   S3 (SDK terminal path go with three conditions), S2 (repo isolation
   verified go — pin + `hard_requirement` + prover `within_boundary`), S1
   (OIDC source = Keycloak/RHBK; flow verified; gateway auth reverted to
-  unauthenticated), S9 (Kata no-go on this
-  cluster, plumbing go). Open: S6, S7, S8.
+  unauthenticated), S7 (central AGENTS.md wiring verified go —
+  clone-time symlink bootstrap, AGENTS.md canonical), S9 (Kata no-go on
+  this cluster, plumbing go). Open: S6, S8.
   S5 — finding (chart UID defaults vs the OpenShift SCC namespace range)
   recorded in `docs/project/spikes/S5-openshift-admission.md`.
   S4 — caller PVCs resolve in the sandbox namespace (release namespace
@@ -134,6 +151,12 @@ stands, verified live on OpenShell 0.1.3/k8s.
   the k8s path (driver HOME `/sandbox`) and must be listed in
   `read_write`; `/.config` read constraint recorded for S7; prover model
   limit recorded for the console boundary check.
+  S7 — harness-load leg unobserved (no harness-bearing image on the
+  cluster, outbound net denied): the end-to-end "harness reads the
+  wired file in a real session" check is doc-derived and re-runnable
+  the first time a harness image exists; the wiring leg itself is
+  verified. Claude Edit/Write refuse symlink writes — central files
+  stay console-owned.
   Chart image references are placeholders until an image build lands in a
   later milestone.
 - `pnpm-lock.yaml` is generated by the user's host-side `pnpm install`
@@ -141,6 +164,12 @@ stands, verified live on OpenShell 0.1.3/k8s.
   handoff.
 
 ## Recent notable changes
+- 2026-10-10: #7 (S7, central AGENTS.md wiring) landed — findings-only
+  docs commit; throwaway wiring/probe scripts (worktree `probe/` left
+  untracked), test sandboxes `s7-wiring`/`s7-harness`/`s7-cleanup`
+  deleted; test repos `s7-test`/`s7-test2` removed from the PVC;
+  `spike-s4-repos` left in the S4 fixture state with the
+  `.config/central-agents.md` layout fixture kept.
 - 2026-10-10: #3 (S2, filesystem policy) landed — findings-only docs
   commit; probe scripts, candidate/boundary policies and the prover
   binary were throwaway, never committed (worktree `probe/` left

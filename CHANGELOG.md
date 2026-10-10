@@ -20,6 +20,37 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   integration branch; branch protection on `main`/`dev`.
 - `.gitignore` for agent reports/plans/worktrees, logs and node artifacts.
 - M0 skeleton: pnpm workspace (Node 22, pnpm 9 via `pnpm/action-setup` in CI, Corepack on host shells), `apps/frontend` (React 19 + PatternFly 6 + Vite) and `apps/backend` (Fastify) stubs, `packages/tsconfig`, Biome lint gate, Vitest, `.github/workflows/ci.yml` (quality + test), Helm chart at `infra/helm/agents-jukebox`, per-area `AGENTS.md`.
+- Spike S7 (issue #7) findings: central AGENTS.md wiring verified
+  **go** on the same OpenShift 4.21.35 cluster (OpenShell 0.1.3 k8s
+  driver, S4's `spike-s4-repos` PVC) — the mechanism is **clone-time
+  symlink bootstrap** from `/sandbox/repos/.config/`: `AGENTS.md` is
+  the single canonical name because all five harnesses read a repo-root
+  `AGENTS.md` natively (Claude Code since v2.1.277, Qwen reads an
+  existing one, OpenCode/Codex/omp as primary), per-harness files
+  (`CLAUDE.md`/`QWEN.md`) optional for harness-specific content. The
+  never-clobber guard (`-e || -L`, repo file always wins) verified
+  byte-identical (sha256 before/after) on pre-existing per-repo files;
+  fresh clones pick up the central file; absolute symlink targets are
+  portable because every sandbox mounts the PVC at the identical path
+  `/sandbox/repos` (verified across two sandboxes). Live facts recorded
+  for the console: the default worker policy (no `--policy`) already
+  reaches `.config/` via `include_workdir: true`, so clone/wiring
+  sandboxes need no custom policy, while the pinned-repo S2 worker
+  shape needs one extra `read_only: [/sandbox/repos/.config]` entry
+  (prover-unverifiable, `unresolved_filesystem_path`); harness
+  `@`-imports are the documented no-symlink fallback for Windows
+  checkouts, and the Claude Code external-import approval dialog on
+  out-of-repo absolute imports is the one interop hazard the
+  `AGENTS.md` symlink wiring avoids. Unobserved on this cluster (no
+  harness binaries in any reachable image, outbound net denied): the
+  end-to-end harness-load check — recorded as doc-derived. Console
+  gotchas: never commit the wiring symlinks (Windows `core.symlinks`),
+  Claude Edit/Write refuse symlink writes (central files stay
+  console-owned), and a stray `--` token in `sandbox create` becomes
+  the canonical main process → silent 300 s `ProvisioningTimedOut`
+  with the policy revision stuck `Pending`.
+  `docs/project/spikes/S7-central-agentsmd-wiring.md` filled,
+  ADR-006 channel 3 settled, status page updated.
 - Spike S2 (issue #3) findings: filesystem policy viability verified
   **go** on the same OpenShift 4.21.35 cluster (OpenShell 0.1.3 k8s
   driver) — a per-sandbox policy pins `/sandbox/repos/repo-a` read-write,

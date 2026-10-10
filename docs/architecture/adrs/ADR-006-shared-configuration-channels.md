@@ -28,7 +28,20 @@ Option 2, via three supported channels:
    visible to the agent or the backend.
 3. **Central per-harness instruction files on the repos PVC** at
    `/sandbox/repos/.config/` (AGENTS.md/CLAUDE.md/...), maintained once,
-   wired into each repo — mechanism settled by spike S7. Mirrors the ccbox
+   wired into each repo by **clone-time symlink bootstrap (spike S7,
+   verdict go)**: the clone sandbox links `.config/<file>` into every
+   repo it clones behind a never-clobber guard (`-e || -L` — a
+   pre-existing file or symlink always wins, verified byte-identical).
+   `AGENTS.md` is the single canonical name — all five harnesses read a
+   repo-root `AGENTS.md` natively (Claude Code since v2.1.277, Qwen,
+   OpenCode, Codex, omp); per-harness files exist only for
+   harness-specific additions. Absolute symlink targets are portable
+   because every sandbox mounts the PVC at the identical path
+   `/sandbox/repos`. Harness `@`-imports are the documented fallback
+   for symlink-free (Windows) checkouts; the default worker policy
+   (`include_workdir: true`) already reaches `.config/`, while the
+   pinned-repo S2 worker shape needs one extra
+   `read_only: [/sandbox/repos/.config]` entry. Mirrors the ccbox
    host-home pattern: config lives outside the projects, applied to all
    projects without redefinition.
 
@@ -51,4 +64,9 @@ Option 2, via three supported channels:
   running sandboxes keep their env — same lifecycle as ccbox.
 - The console config screen manages both: the env-var list (ConfigMap
   owned by the console) and the central instruction files (PVC).
-- Central instruction files must not clobber per-repo ones (spike S7).
+- Central instruction files must not clobber per-repo ones — enforced by
+  the S7 wiring guard (skip-if-present, `-e || -L`), verified
+  byte-identical on pre-existing files (spike S7). The wiring symlinks
+  themselves are sandbox-runtime artifacts and are never committed
+  (Windows `core.symlinks` checkout hazard); central files stay
+  console-owned (Claude Edit/Write refuse symlink writes).
