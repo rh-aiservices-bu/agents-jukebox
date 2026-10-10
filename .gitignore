@@ -33,3 +33,6 @@ dist/
 # TypeScript incremental build info
 tsconfig.tsbuildinfo
 *.tsbuildinfo
+
+# kube CLI cache (user-specific, may contain credentials)
+.kube/
