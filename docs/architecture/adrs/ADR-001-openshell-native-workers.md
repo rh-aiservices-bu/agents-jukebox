@@ -65,3 +65,6 @@ B (topology B).
   the only node) — surface the per-create opt-in only when the cluster
   exposes a Kata RuntimeClass; see
   [`../../project/spikes/S9-kata-runtime-class.md`](../../project/spikes/S9-kata-runtime-class.md).
+  Admission-gated rule (S9): **admission labels are required on
+  RuntimeClass references**, and the per-create runtime-class opt-in
+  must only surface when the cluster exposes a Kata RuntimeClass.

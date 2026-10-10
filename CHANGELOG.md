@@ -16,6 +16,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   agent project profile (`docs/development/agent-profile.md`), spike S9
   (Kata runtime class under OpenShell, optional per-create hardening;
   ADR-001 addendum).
+- ADR-007: OIDC source = Keycloak (platform-side RHBK) — OpenShift OAuth
+  cannot serve the gateway's OIDC mode (opaque tokens, no JWKS discovery);
+  console client = public PKCE + audience mapper, gateway client =
+  `client_credentials`; ratified as part of the M0 wrap-up.
 - GitHub repo `rh-aiservices-bu/agents-jukebox` (private); `dev` default
   integration branch; branch protection on `main`/`dev`.
 - `.gitignore` for agent reports/plans/worktrees, logs and node artifacts.

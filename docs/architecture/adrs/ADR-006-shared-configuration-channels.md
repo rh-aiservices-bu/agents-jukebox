@@ -1,7 +1,8 @@
 # ADR-006 — Shared configuration: backend-injected env and PVC-hosted central AGENTS.md, not ConfigMap mounts
 
-Status: decided (2026-10-09) · create-request composition settled (spike
-S6, 2026-10-10, verified live)
+Status: decided (2026-10-09) · create-request composition settled + verified
+live (spike S6, 2026-10-10) · channel-3 wiring mechanism spike-verified
+(spike S7, 2026-10-10)
 
 ## Context
 
@@ -98,3 +99,9 @@ fallback.
   themselves are sandbox-runtime artifacts and are never committed
   (Windows `core.symlinks` checkout hazard); central files stay
   console-owned (Claude Edit/Write refuse symlink writes).
+  `AGENTS.md` is the single canonical wiring name — all five harnesses
+  (Claude Code v2.1.277+, Qwen, OpenCode, Codex CLI, omp) read a
+  repo-root AGENTS.md natively, which is why clone-time symlink wiring
+  beats `@`-import wrappers for the console flow: an absolute `@import`
+  resolving outside the repo triggers Claude Code's one-time
+  external-import approval dialog (spike S7 §1).

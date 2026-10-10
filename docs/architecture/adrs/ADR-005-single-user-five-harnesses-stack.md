@@ -1,6 +1,8 @@
 # ADR-005 — Single-user v1, all five harnesses, PatternFly TypeScript stack
 
-Status: decided (2026-10-09)
+Status: decided (2026-10-09) · IdP decision spike-verified (spike S1
+**go**, 2026-10-10; record: ADR-007) · S8 consequence spike-verified
+(spike S8 **go**, 2026-10-10)
 
 ## Context
 

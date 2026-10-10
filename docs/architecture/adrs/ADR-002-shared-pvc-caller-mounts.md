@@ -1,6 +1,7 @@
 # ADR-002 — The n:m model: shared PVC via caller mounts, one template per harness
 
-Status: decided (2026-10-09) · verified **go** (spike S4, 2026-10-10)
+Status: decided (2026-10-09) · verified **go** (spike S4, 2026-10-10) ·
+create composition settled (spike S6, 2026-10-10, verified live)
 
 ## Context
 
