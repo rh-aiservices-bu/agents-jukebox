@@ -41,9 +41,22 @@ harness image.
 
 ## Consequences
 
-- `--template` cannot combine with inline `--driver-config-json`, so the
-  console backend composes the full create request itself (ADR-006 covers
-  composition details; spike S6).
+- `--template` cannot combine with inline `--driver-config-json` (CLI
+  arg conflict; the server also hard-rejects the mix with
+  `invalid_argument` when a template is set — spike S6). Settled
+  composition (spike S6, 2026-10-10, verified live): the console backend
+  composes **template-reference + per-create attachments** — one named
+  `SandboxWorkloadTemplate` per harness image owning image + resources +
+  driver_config (the repos PVC mounts), and the single
+  `CreateSandboxRequest` carries the per-create governance overlay
+  (`policy`, `providers` by name, labels, command) on top via
+  `createFromTemplate`. Template and inline workload fields are mutually
+  exclusive by design; the inline path (image + `--driver-config-json`)
+  is the verified equivalent fallback (template-created vs inline sandbox
+  produced identical pod spec, resources, PVC mount, effective policy and
+  enforcement — only the provenance annotation differs). ADR-006 covers
+  composition details; `docs/project/spikes/S6-template-composition.md`
+  records the evidence.
 - Requires `allow_driver_config = true` on the gateway and admission-labeled
   PVCs. Spike S4 verified both on OpenShift 0.1.3: `allow_driver_config=true`
   with `resource_admission.enabled=true` rejects unlabeled PVCs

@@ -1,6 +1,7 @@
 # ADR-006 — Shared configuration: backend-injected env and PVC-hosted central AGENTS.md, not ConfigMap mounts
 
-Status: decided (2026-10-09)
+Status: decided (2026-10-09) · create-request composition settled (spike
+S6, 2026-10-10, verified live)
 
 ## Context
 
@@ -25,7 +26,10 @@ Option 2, via three supported channels:
 2. **Secrets via OpenShell providers only.** Secret env (API keys, tokens)
    never goes through `--env` or file mounts; it attaches per create via
    providers (inference, git), injected only for approved endpoints, never
-   visible to the agent or the backend.
+   visible to the agent or the backend. Verified end-to-end by spike S6:
+   provider attachment is by name/reference in the create request — the
+   pod spec carries only placeholder env, and the raw credential value is
+   absent from the create request, pod spec, and sandbox env.
 3. **Central per-harness instruction files on the repos PVC** at
    `/sandbox/repos/.config/` (AGENTS.md/CLAUDE.md/...), maintained once,
    wired into each repo by **clone-time symlink bootstrap (spike S7,
@@ -45,6 +49,23 @@ Option 2, via three supported channels:
    host-home pattern: config lives outside the projects, applied to all
    projects without redefinition.
 
+**Backend-owned create composition (spike S6):** the console backend
+composes create requests as **template-reference + per-create
+attachments** in one `CreateSandboxRequest` via `createFromTemplate` —
+one named `SandboxWorkloadTemplate` per harness image (invariant #5)
+owns image + resources + driver_config (the repos PVC mounts per
+ADR-002), while the request's governance overlay carries the per-create
+fields: policy, provider names only (channel 2), command, `tty`,
+`restart_policy` — and nothing else inline. On the template path the
+template owns `environment`: shared non-secret env (channel 1) is
+baked into the template at create time, and the server hard-rejects
+`spec.environment` when a template is set. Template and inline workload
+fields are mutually exclusive by design (CLI arg conflict + server
+`invalid_argument`); the inline path is the verified equivalent
+fallback.
+`rawSpec` is the escape hatch for proto-only fields (e.g.
+`template.runtime_class_name`, Kata S9).
+
 ## Why
 
 - Verified against the gateway configuration reference (v0.1.3): **the
@@ -61,7 +82,14 @@ Option 2, via three supported channels:
 ## Consequences
 
 - Shared env changes take effect on *new* sandboxes (create-time env);
-  running sandboxes keep their env — same lifecycle as ccbox.
+  running sandboxes keep their env — same lifecycle as ccbox. Verified
+  by spike S6: on the template path the governance overlay replaces only
+  `policy`, `providers`, `command`, `tty`, `restart_policy`; the template
+  owns `environment`, and the server hard-rejects `spec.environment` when
+  a template is set.
+- Template changes (image bump) = delete + re-create template — the
+  service has no Update RPC (exactly four template RPCs: Create/Get/
+  List/Delete, spike S6).
 - The console config screen manages both: the env-var list (ConfigMap
   owned by the console) and the central instruction files (PVC).
 - Central instruction files must not clobber per-repo ones — enforced by

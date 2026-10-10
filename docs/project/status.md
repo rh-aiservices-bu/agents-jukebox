@@ -2,14 +2,30 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-10 (#1/S5 + #2/S4 + #4/S3 + #6/S1 + #3/S2 + #7/S7 spikes landed — gateway deployed, admission + OVN enforced, caller PVC mounts verified, SDK terminal path go with conditions, OIDC source = Keycloak with gateway auth state reverted to unauthenticated, repo isolation verified go: per-sandbox filesystem policy pins the working repo, `hard_requirement` fail-closed, prover `within_boundary`, central AGENTS.md wiring verified go: clone-time symlink bootstrap from `/sandbox/repos/.config/`, AGENTS.md canonical)
+Updated: 2026-10-10 (#5/S6 + #1/S5 + #2/S4 + #4/S3 + #6/S1 + #3/S2 +
+#7/S7 spikes landed — gateway deployed, admission + OVN enforced, caller
+PVC mounts verified, create composition settled: template-reference +
+per-create attachments in one request with inline as the equivalent
+fallback, SDK terminal path go with conditions, OIDC source = Keycloak
+with gateway auth state reverted to unauthenticated, repo isolation
+verified go: per-sandbox filesystem policy pins the working repo,
+`hard_requirement` fail-closed, prover `within_boundary`, central
+AGENTS.md wiring verified go: clone-time symlink bootstrap from
+`/sandbox/repos/.config/`, AGENTS.md canonical)
 
 ## Current phase / milestone
 
 Phase 0 — **M0 (Skeleton + reality checks)** — skeleton **done**; spikes
-**#1 (S5) done**, **#2 (S4) done**, **#4 (S3) done**, **#6 (S1) done**, **#3 (S2) done**, **#7 (S7) done**;
-spikes **#5, #8 open**
+**#1 (S5) done**, **#2 (S4) done**, **#4 (S3) done**, **#6 (S1) done**,
+**#3 (S2) done**, **#7 (S7) done**, **#5 (S6) done**;
+spike **#8 open**
 (#11/S9 done — Kata no-go on this cluster, optional per-create hardening).
+S6 finding: the create request composes as template-reference +
+per-create attachments — one `SandboxWorkloadTemplate` per harness image
+owns image/resources/driver config (repos PVC mounts), the single
+`CreateSandboxRequest` carries policy + provider names + labels on top,
+template+inline mutually exclusive by design (server `invalid_argument`),
+inline verified as the equivalent fallback (ADR-002/ADR-006 settled).
 S7 finding: central per-harness instruction files wire to every repo by
 clone-time symlink bootstrap from `/sandbox/repos/.config/` — AGENTS.md
 is the single canonical name (all five harnesses read it natively),
@@ -35,6 +51,25 @@ reaches `.config/` (ADR-006 channel 3 settled).
   Helm chart at `infra/helm/agents-jukebox`, per-area `AGENTS.md`.
 
 ### Recently
+- #5 (S6, create composition): **settled** — the console backend
+  composes **template-reference + per-create attachments** in ONE
+  `CreateSandboxRequest` via `createFromTemplate`: one named
+  `SandboxWorkloadTemplate` per harness image owns image + resources +
+  driver_config (the S4 repos PVC mounts), the request's governance
+  overlay carries policy + provider names + labels + command. Verified
+  live on gateway 0.1.3: template-created vs inline sandbox (same image,
+  cpu/mem, S4 PVC driver config, S2 policy) → identical pod spec,
+  resources, PVC mount, effective policy, live enforcement — only the
+  provenance annotation differs; template+inline composition impossible
+  by design (CLI arg conflict + server `invalid_argument`,
+  `sandbox.rs:787-812`); no template Update RPC (delete + re-create to
+  change); `rawSpec` escape hatch for proto-only fields (Kata S9);
+  `request_id` available for durable admission from M2. Provider
+  attachment verified by-reference end-to-end with credential audit
+  (pod env placeholder-only; raw value absent from create request, pod
+  spec, sandbox env). Recorded in
+  `docs/project/spikes/S6-template-composition.md`; ADR-002/ADR-006
+  updated.
 - #7 (S7, central AGENTS.md wiring): **go** — clone-time symlink
   bootstrap from `/sandbox/repos/.config/` is the wiring mechanism for
   all five harnesses: `AGENTS.md` is the single canonical name (Claude
@@ -110,17 +145,16 @@ reaches `.config/` (ADR-006 channel 3 settled).
 
 ## Next
 
-- #5 (S6, create composition) next — consumes the settled S2 policy
-  shape and S7's wiring (central `.config/` on the PVC); #8 (S8, provider
-  profiles) follows with the features they gate; #11 (S9, optional
-  per-create hardening) — runtime_class_name plumbing verified
-  go, Kata runtime a no-go on this cluster (see ADR-001 addendum). The
-  per-create attachment path (`--policy` + `--driver-config-json` at
-  create; policy changes require sandbox recreate) is settled. Residual
-  from S4: the `sub_path` mount
-  variant needs one dedicated run (ADR-003's fallback depends on it).
-  #13 (Keycloak configuration guide)
-  consumes the S1 decision — realm/clients/group-mapping path recorded in
+- #8 (S8, provider profiles) next — consumes the settled S6 create
+  composition (`createFromTemplate` + per-create provider names) and the
+  S1 OIDC decision; #11 (S9, optional per-create hardening) —
+  runtime_class_name plumbing verified go, Kata runtime a no-go on this
+  cluster (see ADR-001 addendum). The per-create attachment path
+  (`--policy` + `--driver-config-json` at create; policy changes require
+  sandbox recreate) is settled (S6). Residual from S4: the `sub_path`
+  mount variant needs one dedicated run (ADR-003's fallback depends on
+  it). #13 (Keycloak configuration guide) consumes the S1 decision —
+  realm/clients/group-mapping path recorded in
   `docs/project/spikes/S1-oidc-source.md`; M5 consumes the recorded
   enable/revert commands and the auth-only `--set-string` gotcha.
 
@@ -131,8 +165,14 @@ reaches `.config/` (ADR-006 channel 3 settled).
   verified go — pin + `hard_requirement` + prover `within_boundary`), S1
   (OIDC source = Keycloak/RHBK; flow verified; gateway auth reverted to
   unauthenticated), S7 (central AGENTS.md wiring verified go —
-  clone-time symlink bootstrap, AGENTS.md canonical), S9 (Kata no-go on
-  this cluster, plumbing go). Open: S6, S8.
+  clone-time symlink bootstrap, AGENTS.md canonical), S6 (create
+  composition settled — template-reference + per-create attachments,
+  inline equivalent fallback), S9 (Kata no-go on this cluster, plumbing
+  go). Open: S8.
+  S6 — no template Update RPC (template changes = delete + re-create);
+  `rawSpec` is the escape hatch for proto-only fields; `request_id`
+  available for durable admission from M2; recorded in
+  `docs/project/spikes/S6-template-composition.md`.
   S5 — finding (chart UID defaults vs the OpenShift SCC namespace range)
   recorded in `docs/project/spikes/S5-openshift-admission.md`.
   S4 — caller PVCs resolve in the sandbox namespace (release namespace
@@ -164,6 +204,12 @@ reaches `.config/` (ADR-006 channel 3 settled).
   handoff.
 
 ## Recent notable changes
+- 2026-10-10: #5 (S6, create composition) landed — findings-only docs
+  commit; worktree `probe/` left untracked (throwaway `s6-policy.yaml`);
+  test sandboxes `s6-tpl-sandbox`/`s6-inline`/`s6-prov`, templates
+  `s6-tpl`/`s6-tpl-bare`, provider `s6-test-provider` and profile
+  `claude-code` deleted; PVC `spike-s4-repos` untouched in the S4
+  fixture state.
 - 2026-10-10: #7 (S7, central AGENTS.md wiring) landed — findings-only
   docs commit; throwaway wiring/probe scripts (worktree `probe/` left
   untracked), test sandboxes `s7-wiring`/`s7-harness`/`s7-cleanup`

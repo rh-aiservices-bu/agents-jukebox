@@ -20,6 +20,37 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   integration branch; branch protection on `main`/`dev`.
 - `.gitignore` for agent reports/plans/worktrees, logs and node artifacts.
 - M0 skeleton: pnpm workspace (Node 22, pnpm 9 via `pnpm/action-setup` in CI, Corepack on host shells), `apps/frontend` (React 19 + PatternFly 6 + Vite) and `apps/backend` (Fastify) stubs, `packages/tsconfig`, Biome lint gate, Vitest, `.github/workflows/ci.yml` (quality + test), Helm chart at `infra/helm/agents-jukebox`, per-area `AGENTS.md`.
+- Spike S6 (issue #5) findings: template-vs-inline create composition
+  **settled** on the same OpenShift 4.21.35 cluster (OpenShell 0.1.3 k8s
+  driver, S4's `spike-s4-repos` PVC, S2 policy) — the SDK surface answers
+  the spec question **yes**: one `CreateSandboxRequest` carries template
+  reference + policy + provider attachments together (`SandboxFromTemplateSpec`,
+  `createFromTemplate` builds a single createSandbox RPC); but no
+  driver-config field exists on either curated interface — the driver
+  config lives on `SandboxWorkloadTemplateSpec.driver_config` (template
+  path) or via the `rawSpec` shallow override (inline path, escape hatch
+  for proto-only fields e.g. Kata S9 runtime class). Equivalence verified
+  live: template-created vs inline sandbox (same image, cpu/mem, S4 PVC
+  driver config, S2 policy) → identical pod spec, resources, PVC mount,
+  effective policy, live enforcement — only the provenance annotation
+  (`created_from_workload_template`) differs; template+inline composition
+  is impossible by design (CLI `--template` arg conflicts + server
+  `invalid_argument` governance validation, `sandbox.rs:787-812`). No
+  template Update RPC (exactly Create/Get/List/Delete) — template changes
+  are delete + re-create. Per-create attachments verified on both paths:
+  `--policy` composes with `--template` and with `--driver-config-json`
+  (S2 create-time-only rule stands); provider attachment by reference
+  verified end-to-end with credential audit (pod env carries only
+  placeholder; the raw credential value is absent from the create
+  request, pod spec, and sandbox env — invariant #3 holds);
+  `request_id` (at-most-once UUID) available for durable admission from
+  M2. Settled composition: backend composes `createFromTemplate` — one
+  `SandboxWorkloadTemplate` per harness image (invariant #5) owning
+  image/resources/driverConfig, per-create policy (invariant #2),
+  provider names only (invariant #3), non-secret env only (invariant
+  #6).
+  `docs/project/spikes/S6-template-composition.md` filled,
+  ADR-002/ADR-006 composition consequences settled, status page updated.
 - Spike S7 (issue #7) findings: central AGENTS.md wiring verified
   **go** on the same OpenShift 4.21.35 cluster (OpenShell 0.1.3 k8s
   driver, S4's `spike-s4-repos` PVC) — the mechanism is **clone-time
