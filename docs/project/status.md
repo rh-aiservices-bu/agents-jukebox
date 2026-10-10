@@ -3,34 +3,42 @@
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
 Updated: 2026-10-10 (#5/S6 + #1/S5 + #2/S4 + #4/S3 + #6/S1 + #3/S2 +
-#7/S7 spikes landed — gateway deployed, admission + OVN enforced, caller
-PVC mounts verified, create composition settled: template-reference +
-per-create attachments in one request with inline as the equivalent
-fallback, SDK terminal path go with conditions, OIDC source = Keycloak
-with gateway auth state reverted to unauthenticated, repo isolation
-verified go: per-sandbox filesystem policy pins the working repo,
-`hard_requirement` fail-closed, prover `within_boundary`, central
-AGENTS.md wiring verified go: clone-time symlink bootstrap from
-`/sandbox/repos/.config/`, AGENTS.md canonical)
+#7/S7 + #8/S8 spikes landed — gateway deployed, admission + OVN
+enforced, caller PVC mounts verified, create composition settled:
+template-reference + per-create attachments in one request with inline
+as the equivalent fallback, SDK terminal path go with conditions, OIDC
+source = Keycloak with gateway auth state reverted to unauthenticated,
+repo isolation verified go: per-sandbox filesystem policy pins the
+working repo, `hard_requirement` fail-closed, prover `within_boundary`,
+central AGENTS.md wiring verified go: clone-time symlink bootstrap from
+`/sandbox/repos/.config/`, AGENTS.md canonical, provider profiles
+verified go: placeholder-only env in the sandbox, real credential
+substituted only at the profile-authorized endpoint, deny-closed
+elsewhere)
 
 ## Current phase / milestone
 
-Phase 0 — **M0 (Skeleton + reality checks)** — skeleton **done**; spikes
-**#1 (S5) done**, **#2 (S4) done**, **#4 (S3) done**, **#6 (S1) done**,
-**#3 (S2) done**, **#7 (S7) done**, **#5 (S6) done**;
-spike **#8 open**
-(#11/S9 done — Kata no-go on this cluster, optional per-create hardening).
-S6 finding: the create request composes as template-reference +
-per-create attachments — one `SandboxWorkloadTemplate` per harness image
-owns image/resources/driver config (repos PVC mounts), the single
-`CreateSandboxRequest` carries policy + provider names + labels on top,
-template+inline mutually exclusive by design (server `invalid_argument`),
-inline verified as the equivalent fallback (ADR-002/ADR-006 settled).
-S7 finding: central per-harness instruction files wire to every repo by
-clone-time symlink bootstrap from `/sandbox/repos/.config/` — AGENTS.md
-is the single canonical name (all five harnesses read it natively),
-never-clobber guard verified byte-identical, default policy already
-reaches `.config/` (ADR-006 channel 3 settled).
+Phase 0 — **M0 (Skeleton + reality checks)** — skeleton **done**; all
+spikes done: **#1 (S5)**, **#2 (S4)**, **#4 (S3)**, **#6 (S1)**,
+**#3 (S2)**, **#7 (S7)**, **#5 (S6)**, **#8 (S8)**, **#11 (S9)** — M0's
+spikes are complete. S6 finding: the create
+request composes as template-reference + per-create attachments — one
+`SandboxWorkloadTemplate` per harness image owns image/resources/driver
+config (repos PVC mounts), the single `CreateSandboxRequest` carries
+policy + provider names + labels on top, template+inline mutually
+exclusive by design (server `invalid_argument`), inline verified as the
+equivalent fallback (ADR-002/ADR-006 settled). S7 finding: central
+per-harness instruction files wire to every repo by clone-time symlink
+bootstrap from `/sandbox/repos/.config/` — AGENTS.md is the single
+canonical name (all five harnesses read it natively), never-clobber
+guard verified byte-identical, default policy already reaches
+`.config/` (ADR-006 channel 3 settled). S8 finding: per-harness
+OpenShell provider profiles verified go end-to-end — profile `binaries`
+name the real CLI paths inside each ccbox image (discovered read-only
+via the quay.io registry API) and `endpoints` name the real API hosts;
+placeholder-only env inside the sandbox, the real credential substituted
+only at the profile-authorized endpoint, deny-closed on wrong
+host/path/binary/placeholder (ADR-005 consequence updated).
 
 ## Done
 
@@ -51,6 +59,29 @@ reaches `.config/` (ADR-006 channel 3 settled).
   Helm chart at `infra/helm/agents-jukebox`, per-area `AGENTS.md`.
 
 ### Recently
+- #8 (S8, provider profiles): **go** — per-harness OpenShell provider
+  profiles verified end-to-end on the same OpenShift 4.21.35 cluster
+  (OpenShell 0.1.3 k8s driver): one complete profile
+  (`m8-ccbox-claude-maas`, binaries curl + claude paths; endpoint MaaS
+  host:443 `/v1/**`) linted, imported, provider created on the gateway
+  from the real credential file (value never printed), sandbox from
+  `quay.io/guimou/ccbox:latest` with `--provider`; effective policy
+  `_provider_m8_claude_maas` verified. In-sandbox `GET /v1/models` with
+  placeholder-only env → upstream-authenticated HTTP 200 ×3 (the proxy
+  substituted the real key server-side exactly at the profile-authorized
+  endpoint); negative tests deny closed (non-authorized host →
+  connection denied; wrong path → 403 `policy_denied`; non-authorized
+  binary (node) → denied; junk placeholder → 401 upstream); key never in
+  env/files inside the sandbox; `provider list` exposes names only.
+  Per-harness discovery: real CLI paths + API hosts per ccbox image read
+  read-only via the quay.io registry API; adaptation table for the
+  remaining four harnesses recorded. Gotchas: ccbox claude binary not
+  exec-readable by the sandbox uid (0700 coder vs the SCC range, no
+  sudo) → curl carried the attribution proof; upstream MaaS catalog
+  empty (chat 404 — auth fine, no deployments published); `--credential
+  KEY` bare form expands through the shell (use exported env); `profile
+  import` is create-only. Recorded in
+  `docs/project/spikes/S8-provider-profiles.md`; ADR-005 updated.
 - #5 (S6, create composition): **settled** — the console backend
   composes **template-reference + per-create attachments** in ONE
   `CreateSandboxRequest` via `createFromTemplate`: one named
@@ -145,18 +176,16 @@ reaches `.config/` (ADR-006 channel 3 settled).
 
 ## Next
 
-- #8 (S8, provider profiles) next — consumes the settled S6 create
-  composition (`createFromTemplate` + per-create provider names) and the
-  S1 OIDC decision; #11 (S9, optional per-create hardening) —
-  runtime_class_name plumbing verified go, Kata runtime a no-go on this
-  cluster (see ADR-001 addendum). The per-create attachment path
-  (`--policy` + `--driver-config-json` at create; policy changes require
-  sandbox recreate) is settled (S6). Residual from S4: the `sub_path`
-  mount variant needs one dedicated run (ADR-003's fallback depends on
-  it). #13 (Keycloak configuration guide) consumes the S1 decision —
-  realm/clients/group-mapping path recorded in
+- M0's spikes are complete (S1–S9 all landed). Residual from S4: the
+  `sub_path` mount variant needs one dedicated run (ADR-003's fallback
+  depends on it). #13 (Keycloak configuration guide) consumes the S1
+  decision — realm/clients/group-mapping path recorded in
   `docs/project/spikes/S1-oidc-source.md`; M5 consumes the recorded
-  enable/revert commands and the auth-only `--set-string` gotcha.
+  enable/revert commands and the auth-only `--set-string` gotcha. The
+  next milestone phase (M1 clone flow) consumes the settled spikes:
+  S6 create composition, S7 AGENTS.md wiring, S8 provider profiles
+  (`--provider <per-harness-profile>` per create), S2 filesystem
+  policy, S3 terminal streaming.
 
 ## Known limitations / open questions
 
@@ -167,8 +196,10 @@ reaches `.config/` (ADR-006 channel 3 settled).
   unauthenticated), S7 (central AGENTS.md wiring verified go —
   clone-time symlink bootstrap, AGENTS.md canonical), S6 (create
   composition settled — template-reference + per-create attachments,
-  inline equivalent fallback), S9 (Kata no-go on this cluster, plumbing
-  go). Open: S8.
+  inline equivalent fallback), S8 (provider profiles verified go —
+  placeholder-only env in the sandbox, real credential substituted only
+  at the profile-authorized endpoint, deny-closed), S9 (Kata no-go on
+  this cluster, plumbing go).
   S6 — no template Update RPC (template changes = delete + re-create);
   `rawSpec` is the escape hatch for proto-only fields; `request_id`
   available for durable admission from M2; recorded in
@@ -197,13 +228,26 @@ reaches `.config/` (ADR-006 channel 3 settled).
   the first time a harness image exists; the wiring leg itself is
   verified. Claude Edit/Write refuse symlink writes — central files
   stay console-owned.
-  Chart image references are placeholders until an image build lands in a
-  later milestone.
+  Chart image references are placeholders until an image build lands in
+  a later milestone.
+  S8 — ccbox claude binary not exec-readable by the sandbox exec uid
+  (image `0700 coder:1000`, no sudo) — the harness works only when
+  launched as the image user or with a fixed fsGroup/uid mapping
+  (ccbox-image/openshell-runtime integration item); upstream MaaS
+  catalog empty (chat 404 for every variant — auth fine, no deployments
+  published); `--credential KEY` bare form expands the env var through
+  the shell (use the exported env); `profile import` is create-only.
+  Recorded in `docs/project/spikes/S8-provider-profiles.md`.
 - `pnpm-lock.yaml` is generated by the user's host-side `pnpm install`
   (the dev container does not install packages) — committed after that
   handoff.
 
 ## Recent notable changes
+- 2026-10-10: #8 (S8, provider profiles) landed — findings-only docs
+  commit; worktree `probe/` left untracked (adapted profile file
+  `m8-ccbox-claude-maas.yaml`, manifest/config JSONs); sandbox `m8-s8`,
+  provider `m8-claude-maas`, profile `m8-ccbox-claude-maas` deleted;
+  PVC `spike-s4-repos` untouched in the S4 fixture state.
 - 2026-10-10: #5 (S6, create composition) landed — findings-only docs
   commit; worktree `probe/` left untracked (throwaway `s6-policy.yaml`);
   test sandboxes `s6-tpl-sandbox`/`s6-inline`/`s6-prov`, templates

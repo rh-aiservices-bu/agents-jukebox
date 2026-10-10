@@ -26,9 +26,18 @@ The console needs a scope for v1: users, harness coverage, UI stack.
 
 - Multi-user is a later milestone; no RBAC design in v1, but the OIDC
   source must be chosen so group mapping can arrive without rework (S1).
-- Five templates means 5× the provider-profile adaptation work
-  (spike S8); profiles are adapted per harness and cannot be shared
-  blindly.
+- Five templates means 5× the provider-profile adaptation work (spike
+  S8, verified go 2026-10-10): profiles are adapted per harness and
+  cannot be shared blindly — each names the real CLI binary paths inside
+  its image (discovered read-only via the quay.io registry API: ccbox
+  claude under `/home/coder/.local`, opencode/qwen/codex npm-globally,
+  omp native) and the real API endpoint hosts. One complete profile
+  (`m8-ccbox-claude-maas`, MaaS gateway host:443 `/v1/**`) verified
+  end-to-end: placeholder-only env in the sandbox, the real credential
+  substituted only at the profile-authorized endpoint, deny-closed on
+  wrong host/path/binary/placeholder; the per-harness adaptation table
+  for the remaining four is recorded in
+  `docs/project/spikes/S8-provider-profiles.md`.
 - v1 scope: launch + live terminal, clone-via-sandbox flow, sandbox
   lifecycle panel (status/logs/stop/delete), editor deep-link
   (`--editor vscode|cursor`).

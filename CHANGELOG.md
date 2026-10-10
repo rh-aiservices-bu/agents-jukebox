@@ -20,6 +20,36 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   integration branch; branch protection on `main`/`dev`.
 - `.gitignore` for agent reports/plans/worktrees, logs and node artifacts.
 - M0 skeleton: pnpm workspace (Node 22, pnpm 9 via `pnpm/action-setup` in CI, Corepack on host shells), `apps/frontend` (React 19 + PatternFly 6 + Vite) and `apps/backend` (Fastify) stubs, `packages/tsconfig`, Biome lint gate, Vitest, `.github/workflows/ci.yml` (quality + test), Helm chart at `infra/helm/agents-jukebox`, per-area `AGENTS.md`.
+- Spike S8 (issue #8) findings: per-harness OpenShell provider profiles
+  verified **go** end-to-end on the same OpenShift 4.21.35 cluster
+  (OpenShell 0.1.3 k8s driver, gateway `k8s-s5`) — the placeholder/
+  substitution model confirmed live: the sandbox env holds an opaque
+  placeholder (`openshell:resolve:env:v15…`), the proxy substitutes the
+  real credential only at profile-authorized endpoints, `provider list`
+  exposes key names only. Per-harness discovery: the real CLI binaries
+  and API hosts per ccbox image were read read-only via the quay.io
+  registry API (no container engine on the host; ccbox=claude under
+  `/home/coder/.local`, ocbox=opencode, qcbox=qwen, cxbox=codex,
+  ompbox=omp; per-image hosts from each image's `firewall-domains-*.txt`
+  layers). One complete profile `m8-ccbox-claude-maas` (binaries curl +
+  claude paths; endpoint MaaS host:443 `/v1/**` — RHOAI MaaS
+  OpenAI-compatible gateway) linted, imported, provider created on the
+  gateway from the real credential file (value never printed), sandbox
+  from `quay.io/guimou/ccbox:latest` with `--provider`; effective policy
+  `_provider_m8_claude_maas` verified. E2E: in-sandbox `GET /v1/models`
+  with placeholder-only env → upstream-authenticated HTTP 200 ×3;
+  negative tests deny closed (non-authorized host → connection denied;
+  wrong path → 403 `policy_denied`; non-authorized binary (node) →
+  denied; junk placeholder → 401 upstream); key never in env/files
+  inside the sandbox. Adaptation table for the remaining four harnesses
+  recorded (one profile per harness — never shared blindly). Gotchas:
+  ccbox claude binary not exec-readable by the sandbox uid (0700 coder
+  vs the SCC range, no sudo) → curl carried the attribution proof;
+  upstream MaaS catalog empty (chat 404 — auth fine, no deployments
+  published); `--credential KEY` bare form expands through the shell
+  (use exported env); `profile import` is create-only.
+  `docs/project/spikes/S8-provider-profiles.md` filled, ADR-005 S8
+  consequence updated, status page updated.
 - Spike S6 (issue #5) findings: template-vs-inline create composition
   **settled** on the same OpenShift 4.21.35 cluster (OpenShell 0.1.3 k8s
   driver, S4's `spike-s4-repos` PVC, S2 policy) — the SDK surface answers
@@ -195,3 +225,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - `CONTRIBUTING.md` spike list link fixed to `docs/project/spikes/`;
   `AGENTS.md` index table merged.
 - `CONTRIBUTING.md` gained a § Quality gate; root `AGENTS.md` points to it; `docs/architecture/overview.md` documents the M0 chart.
+- Spike S8 landing: `docs/project/spikes/S8-provider-profiles.md`
+  Findings filled (mechanism confirmation, per-harness discovery table,
+  the complete adapted profile, the four-harness adaptation path,
+  negative-test results, gotchas), ADR-005's S8 consequence updated with
+  the verified per-harness profile path and the go decision, status page
+  S8 row closed (M0 spikes complete).
