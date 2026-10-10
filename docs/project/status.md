@@ -2,14 +2,17 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-10 (#1/S5 + #2/S4 + #4/S3 + #6/S1 spikes landed — gateway deployed, admission + OVN enforced, caller PVC mounts verified, SDK terminal path go with conditions, OIDC source = Keycloak with gateway auth state reverted to unauthenticated)
+Updated: 2026-10-10 (#1/S5 + #2/S4 + #4/S3 + #6/S1 + #3/S2 spikes landed — gateway deployed, admission + OVN enforced, caller PVC mounts verified, SDK terminal path go with conditions, OIDC source = Keycloak with gateway auth state reverted to unauthenticated, repo isolation verified go: per-sandbox filesystem policy pins the working repo, `hard_requirement` fail-closed, prover `within_boundary`)
 
 ## Current phase / milestone
 
 Phase 0 — **M0 (Skeleton + reality checks)** — skeleton **done**; spikes
-**#1 (S5) done**, **#2 (S4) done**, **#4 (S3) done**, **#6 (S1) done**; spikes
-**#3, #5, #7, #8 open**
+**#1 (S5) done**, **#2 (S4) done**, **#4 (S3) done**, **#6 (S1) done**, **#3 (S2) done**;
+spikes **#5, #7, #8 open**
 (#11/S9 done — Kata no-go on this cluster, optional per-create hardening).
+S2 finding: per-sandbox filesystem policy pins the working repo read-write
+and denies everything outside it — ADR-003's shared-PVC + policy model
+stands, verified live on OpenShell 0.1.3/k8s.
 
 ## Done
 
@@ -30,6 +33,18 @@ Phase 0 — **M0 (Skeleton + reality checks)** — skeleton **done**; spikes
   Helm chart at `infra/helm/agents-jukebox`, per-area `AGENTS.md`.
 
 ### Recently
+- #3 (S2, filesystem policy): **go** — per-sandbox policy pins
+  `/sandbox/repos/repo-a` read-write, denies every read/write outside it
+  (sibling repo, PVC root, `/.openshell`), keeps `/tmp` (tmux socket dir)
+  writable, enforces under `hard_requirement` (fail-closed verified;
+  `best_effort` control showed identical enforcement on a healthy kernel,
+  no silent drop), passes the prover as `within_boundary`. Constraints for
+  #5/#7: filesystem-policy changes require sandbox recreate (never live);
+  prover 0.1.3 cannot verify boundary-vs-candidate filesystem additions
+  (byte-identical boundaries or treat extra-path candidates as unproven).
+  Recorded in
+  `docs/project/spikes/S2-filesystem-policy-viability.md`; ADR-003
+  updated.
 - #11 (S9, Kata runtime class): `pod.runtime_class_name` acceptance +
   admission-label composition + full policy stack on the runtime-class
   path **verified go** (probe RuntimeClass → `runc`, per-create
@@ -76,14 +91,19 @@ Phase 0 — **M0 (Skeleton + reality checks)** — skeleton **done**; spikes
 
 ## Next
 
-- #3 (S2, filesystem policy) → #5 (S6) → #7 (S7) /
-  #8 (S8) with the features they gate; #11 (S9, optional per-create
-  hardening) — runtime_class_name plumbing verified go, Kata runtime a
-  no-go on this cluster (see ADR-001 addendum). S2 consumes the labeled
-  `spike-s4-repos` PVC (seeded repo-a/repo-b) left in the sandbox
-  namespace by #2 — the PVC-touching chain #2 → #3 → #7 stays sequential.
-  Residual from S4: the `sub_path` mount variant needs one dedicated run
-  (ADR-003's fallback depends on it). #13 (Keycloak configuration guide)
+- #7 (S7, per-harness AGENTS.md wiring) next — gated on the S2 findings,
+  which it reads now. Note the S2 `.config` read constraint: central
+  AGENTS.md files at `/sandbox/repos/.config/` are **unreadable** under
+  the settled worker policy (unlisted path) — S7 needs an extra
+  `read_only` entry (prover-unverifiable) or image-baked config.
+- #5 (S6) → #8 (S8) with the features they gate; #11 (S9,
+  optional per-create hardening) — runtime_class_name plumbing verified
+  go, Kata runtime a no-go on this cluster (see ADR-001 addendum). S6
+  consumes the settled S2 policy shape and its per-create attachment
+  path (`--policy` + `--driver-config-json` at create; policy changes
+  require sandbox recreate). Residual from S4: the `sub_path` mount
+  variant needs one dedicated run (ADR-003's fallback depends on it).
+  #13 (Keycloak configuration guide)
   consumes the S1 decision — realm/clients/group-mapping path recorded in
   `docs/project/spikes/S1-oidc-source.md`; M5 consumes the recorded
   enable/revert commands and the auth-only `--set-string` gotcha.
@@ -91,10 +111,11 @@ Phase 0 — **M0 (Skeleton + reality checks)** — skeleton **done**; spikes
 ## Known limitations / open questions
 
 - Spikes done: S5 (admission + OVN enforced), S4 (caller PVC mounts go),
-  S3 (SDK terminal path go with three conditions), S9 (Kata no-go on this
-  cluster, plumbing go), S1 (OIDC source = Keycloak/RHBK; flow verified;
-  gateway auth reverted to unauthenticated). Open: S2 (load-bearing for
-  repo isolation), S6, S7, S8.
+  S3 (SDK terminal path go with three conditions), S2 (repo isolation
+  verified go — pin + `hard_requirement` + prover `within_boundary`), S1
+  (OIDC source = Keycloak/RHBK; flow verified; gateway auth reverted to
+  unauthenticated), S9 (Kata no-go on this
+  cluster, plumbing go). Open: S6, S7, S8.
   S5 — finding (chart UID defaults vs the OpenShift SCC namespace range)
   recorded in `docs/project/spikes/S5-openshift-admission.md`.
   S4 — caller PVCs resolve in the sandbox namespace (release namespace
@@ -109,6 +130,10 @@ Phase 0 — **M0 (Skeleton + reality checks)** — skeleton **done**; spikes
   latency/reconnect sampling and the resize/Ctrl-b scenario checks are
   M2 re-run residuals, recorded in
   `docs/project/spikes/S3-terminal-streaming.md`.
+  S2 — harness state dirs (`.claude`, `.omp/agent`) do not pre-exist on
+  the k8s path (driver HOME `/sandbox`) and must be listed in
+  `read_write`; `/.config` read constraint recorded for S7; prover model
+  limit recorded for the console boundary check.
   Chart image references are placeholders until an image build lands in a
   later milestone.
 - `pnpm-lock.yaml` is generated by the user's host-side `pnpm install`
@@ -116,10 +141,17 @@ Phase 0 — **M0 (Skeleton + reality checks)** — skeleton **done**; spikes
   handoff.
 
 ## Recent notable changes
+- 2026-10-10: #3 (S2, filesystem policy) landed — findings-only docs
+  commit; probe scripts, candidate/boundary policies and the prover
+  binary were throwaway, never committed (worktree `probe/` left
+  untracked); test sandboxes `s2-policy`/`s2-besteffort` deleted; PVC
+  `spike-s4-repos` left in S4's fixture state.
 - 2026-10-10: #6 (S1, OIDC source) landed — findings-only docs commit;
   throwaway OAuthClients, Keycloak realm `aj-probe`, CLI registration and
   tokens deleted; gateway helm release back at #1's values (rev 10 =
   rev 2 content, OIDC disabled).
+- 2026-10-10: #11 (S9, Kata runtime class) landed — findings-only docs
+  commit; probe RuntimeClass and sample provider were throwaway, deleted.
 
 - 2026-10-10: #2 (S4, caller PVC mounts + admission labels) landed —
   findings-only docs commit; labeled `spike-s4-repos` PVC (seeded

@@ -20,6 +20,27 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   integration branch; branch protection on `main`/`dev`.
 - `.gitignore` for agent reports/plans/worktrees, logs and node artifacts.
 - M0 skeleton: pnpm workspace (Node 22, pnpm 9 via `pnpm/action-setup` in CI, Corepack on host shells), `apps/frontend` (React 19 + PatternFly 6 + Vite) and `apps/backend` (Fastify) stubs, `packages/tsconfig`, Biome lint gate, Vitest, `.github/workflows/ci.yml` (quality + test), Helm chart at `infra/helm/agents-jukebox`, per-area `AGENTS.md`.
+- Spike S2 (issue #3) findings: filesystem policy viability verified
+  **go** on the same OpenShift 4.21.35 cluster (OpenShell 0.1.3 k8s
+  driver) — a per-sandbox policy pins `/sandbox/repos/repo-a` read-write,
+  denies every read/write outside it (sibling repo, PVC root,
+  `/.openshell`), keeps `/tmp` (tmux socket dir) writable, and enforces
+  under `landlock.compatibility: hard_requirement` (fail-closed verified;
+  `best_effort` control showed identical enforcement on a healthy kernel
+  with no silent drop, so `hard_requirement` stays settled per invariant
+  #2); passes the prover as `within_boundary`. Live facts recorded for
+  the console: `--policy` composes with `--driver-config-json` per
+  create, filesystem policy can never change live (`policy set`
+  additions save but do not take effect; removals/Landlock rejected) so
+  any pin change requires sandbox recreate, driver HOME is `/sandbox`
+  with harness state dirs not pre-existing (list them or first-run
+  fails), and prover 0.1.3 returns `unsupported`
+  (`unresolved_filesystem_path`) on any non-identical boundary-vs-
+  candidate path pair — never `exceeds_boundary` for filesystem
+  additions. `/sandbox/repos/.config/` (central AGENTS.md, S7) is
+  unreadable under the settled shape.
+  `docs/project/spikes/S2-filesystem-policy-viability.md` filled,
+  ADR-003 spike-verified go, status page updated.
 - Spike S5 (issue #1) findings: Agent Sandbox controller v1.0.6 + OpenShell
   0.1.3 Kubernetes-driver admission verified go on the target OpenShift
   4.21.35 cluster — sandbox pod pairs pass `restricted-v2` with zero
