@@ -1,6 +1,6 @@
 # ADR-002 — The n:m model: shared PVC via caller mounts, one template per harness
 
-Status: decided (2026-10-09)
+Status: decided (2026-10-09) · verified **go** (spike S4, 2026-10-10)
 
 ## Context
 
@@ -27,7 +27,11 @@ harness image.
   `--driver-config-json` — `volumes[]` (`claim_name`, `read_only`) +
   `volume_mounts[]` (`mount_path`, `sub_path`). Any mount under `/sandbox`
   replaces the default workspace PVC for that sandbox. Verified against the
-  OpenShell runtimes doc (v0.1.3).
+  OpenShell runtimes doc (v0.1.3) **and on the cluster (spike S4,
+  2026-10-10 — go)**: a labeled CephFS RWX PVC mounted at `/sandbox/repos`
+  replaced the per-sandbox workspace PVC, persisted across stop/start, and
+  served two concurrent workers with no cross-writes and correct
+  SCC-range ownership.
 - Sandbox templates store image + resources per harness
   (`quay.io/guimou/<box>:<tag>`); upgrades are template updates,
   independent per harness. No bundling, ever (hard invariant).
@@ -41,6 +45,13 @@ harness image.
   console backend composes the full create request itself (ADR-006 covers
   composition details; spike S6).
 - Requires `allow_driver_config = true` on the gateway and admission-labeled
-  PVCs (spike S4).
+  PVCs. Spike S4 verified both on OpenShift 0.1.3: `allow_driver_config=true`
+  with `resource_admission.enabled=true` rejects unlabeled PVCs
+  (`external resource not admitted by required labels`) while admitting the
+  labeled repos PVC. Fall-back (if a future driver/build drops caller
+  mounts): per-sandbox private workspace PVCs with git-provider-based
+  repo sync — weaker isolation story, one workspace PVC per sandbox.
+  Residual: the `sub_path` variant (ADR-003's per-repo fallback) has not
+  been exercised on the cluster yet.
 - Per-repo isolation is NOT provided by mounts — it is provided by policy
   (ADR-003).

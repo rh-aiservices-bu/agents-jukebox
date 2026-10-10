@@ -30,6 +30,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   namespace UID range `1000790000/10000`) documented for #2/#11;
   `docs/project/spikes/S5-openshift-admission.md` filled, ADR-001 spike
   outcome recorded, status page updated.
+- Spike S4 (issue #2) findings: caller PVC mounts + admission labels
+  verified go on the same OpenShift 4.21.35 cluster — labeled CephFS RWX
+  repos PVC (`spike-s4-repos`, 10Gi, `openshell.ai/sandbox-attachable`
+  labels) mounts at `/sandbox/repos` via
+  `--driver-config-json` `volumes[]`/`volume_mounts[]`, replacing the
+  per-sandbox workspace PVC; RW persistence across sandbox stop/start;
+  two concurrent workers on the one PVC with no cross-writes and correct
+  ownership (namespace SCC UID range 1000790000, no `sandbox_uid`
+  override; CephFS honors `fsGroup`); unlabeled PVCs rejected by
+  required-label admission with `resource_admission` left ON (read-only
+  mounts also require approval); caller PVCs resolve in the sandbox
+  namespace (release namespace when unset); `sub_path` variant untested.
+  `docs/project/spikes/S4-pvc-mounts-admission.md` filled, ADR-002 spike
+  outcome recorded, status page updated.
 
 ### Fixed
 
