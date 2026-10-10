@@ -29,6 +29,15 @@ Phase 0 — **M0 (Skeleton + reality checks)** — skeleton **done**; spikes
   Helm chart at `infra/helm/agents-jukebox`, per-area `AGENTS.md`.
 
 ### Recently
+- #11 (S9, Kata runtime class): `pod.runtime_class_name` acceptance +
+  admission-label composition + full policy stack on the runtime-class
+  path **verified go** (probe RuntimeClass → `runc`, per-create
+  `--driver-config-json`); Kata itself **no-go on this cluster** — node is
+  a KubeVirt VM, OSC operator is bare-metal-only, install would reboot the
+  only node (R13). Guest-kernel Landlock/seccomp verdict deferred to a
+  Kata-capable cluster (fail-closed). Recorded in
+  `docs/project/spikes/S9-kata-runtime-class.md`; ADR-001 addendum
+  updated.
 - #1 (S5, OpenShift admission): Agent Sandbox controller v1.0.6 + OpenShell
   gateway 0.1.3 deployed on the target OpenShift 4.21.35 cluster
   (`openshell` namespace, `compute_driver="kubernetes"`,
@@ -83,6 +92,8 @@ Phase 0 — **M0 (Skeleton + reality checks)** — skeleton **done**; spikes
   handoff.
 
 ## Recent notable changes
+- 2026-10-10: #11 (S9, Kata runtime class) landed — findings-only docs
+  commit; probe RuntimeClass and sample provider were throwaway, deleted.
 
 - 2026-10-10: #2 (S4, caller PVC mounts + admission labels) landed —
   findings-only docs commit; labeled `spike-s4-repos` PVC (seeded

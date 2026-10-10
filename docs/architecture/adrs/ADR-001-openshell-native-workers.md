@@ -1,6 +1,6 @@
 # ADR-001 — OpenShell-native workers, not Apptainer-in-a-pod
 
-Status: decided (2026-10-09; spike S5 verified go, 2026-10-10)
+Status: decided (2026-10-09; spike S5 verified go, 2026-10-10; S9 runtime-class addendum 2026-10-10)
 
 ## Context
 
@@ -56,7 +56,12 @@ B (topology B).
   policy stack (Landlock, nested seccomp, per-sandbox NetworkPolicy)
   lives in-process and is unchanged by the pod runtime. Kata Containers
   is the hardware-virtualization hardening path beneath it (defense in
-  depth), opt-in per create via `pod.runtime_class_name` driver config
-  depending on cluster availability — gated on spike S9
-  ([`../../project/spikes/`](../../project/spikes/)), not a requirement
-  of this ADR.
+  depth), opt-in per create via `pod.runtime_class_name` driver config —
+  verified go as a mechanism by spike S9 (2026-10-10): the field is
+  accepted, validated fail-closed against existing RuntimeClasses, and the
+  full policy stack runs unchanged on the runtime-class path (probe
+  RuntimeClass → `runc`). Kata itself is **no-go on the current cluster**
+  (KubeVirt-VM node, bare-metal-only OSC operator, install would reboot
+  the only node) — surface the per-create opt-in only when the cluster
+  exposes a Kata RuntimeClass; see
+  [`../../project/spikes/S9-kata-runtime-class.md`](../../project/spikes/S9-kata-runtime-class.md).

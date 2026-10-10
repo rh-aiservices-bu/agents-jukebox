@@ -61,6 +61,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   only, gateway reached solely by the bridge process.
   `docs/project/spikes/S3-terminal-streaming.md` filled, ADR-004
   updated, status page updated.
+- Spike S9 (issue #11) findings: `pod.runtime_class_name` acceptance,
+  fail-closed RuntimeClass validation, admission-label composition, and
+  the full OpenShell policy stack on the runtime-class path verified go
+  with a probe RuntimeClass (`runc` handler) under per-create
+  `--driver-config-json`; Kata runtime **no-go on the target cluster** —
+  node is a KubeVirt VM and the sandboxed-containers operator is
+  bare-metal-only (install would reboot the only node, R13); guest-kernel
+  Landlock/seccomp verdict deferred to a Kata-capable cluster (OpenShell
+  fails closed, never silently weakened); provider-profile import +
+  placeholder-injection fact base recorded; M2 UX fact base added;
+  `docs/project/spikes/S9-kata-runtime-class.md` filled, ADR-001
+  runtime-class addendum updated, status page updated.
 
 ### Fixed
 
