@@ -24,3 +24,6 @@ dist/
 
 # direnv environment (user-specific paths)
 .envrc
+
+# Turborepo cache
+.turbo/
