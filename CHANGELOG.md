@@ -44,6 +44,23 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   namespace (release namespace when unset); `sub_path` variant untested.
   `docs/project/spikes/S4-pvc-mounts-admission.md` filled, ADR-002 spike
   outcome recorded, status page updated.
+- Spike S3 (issue #4) findings: the SDK terminal path verified go with
+  three conditions — `ExecSandboxInteractive` (PTY, binary
+  streams) works end-to-end behind a Node websocket bridge to xterm.js
+  against the deployed OpenShell 0.1.3 gateway (sandbox `s3-term`, ccbox
+  image, `tmux 3.7c`); interactive echo loop + tmux bootstrap/attach
+  exercised, resize/Ctrl-b scenarios wired but not observed to
+  completion (M2 re-run residual, flagged not claimed); conditions: grant `read:packages` and
+  install/verify the actual `@nvidia/openshell-sdk` package (the spike
+  validated the confirmed surface from the v0.1.3 source — the GitHub
+  Packages token lacked `read:packages`); the console backend proxies
+  gRPC (gateway 0.1.3 exposes no Connect-protocol/WebSocket RPC
+  endpoints); ADR-004's bootstrap consequence amended to durable setsid
+  daemonization of the tmux server (an exec-channel child server dies
+  with the channel). Pre-auth boundary held: bridge bound to `127.0.0.1`
+  only, gateway reached solely by the bridge process.
+  `docs/project/spikes/S3-terminal-streaming.md` filled, ADR-004
+  updated, status page updated.
 
 ### Fixed
 
