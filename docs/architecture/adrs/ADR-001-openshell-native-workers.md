@@ -1,6 +1,6 @@
 # ADR-001 — OpenShell-native workers, not Apptainer-in-a-pod
 
-Status: decided (2026-10-09)
+Status: decided (2026-10-09; spike S5 verified go, 2026-10-10)
 
 ## Context
 
@@ -41,8 +41,14 @@ B (topology B).
 ## Consequences
 
 - Two pods per sandbox (supervisor + workload) — higher pod count, accepted.
-- Depends on OpenShell 0.1.x Kubernetes-driver maturity (see spike S4/S5 in
-  [`../../project/spikes/`](../../project/spikes/)).
+- Depends on OpenShell 0.1.x Kubernetes-driver maturity — **verified go** by
+  spike S5 (2026-10-10): controller v1.0.6 + gateway 0.1.3 admit sandbox pod
+  pairs under OpenShift `restricted-v2` with zero privileged settings, and
+  OVN-Kubernetes enforces the per-sandbox `NetworkPolicy` (verified denial +
+  control); see
+  [`../../project/spikes/S5-openshift-admission.md`](../../project/spikes/S5-openshift-admission.md).
+  Spike S4 (caller PVC mounts) runs against this same verified install.
+  ([`../../project/spikes/`](../../project/spikes/))
 - ccbox k8s mode stays the manual CLI fallback; this console is the
   productized layer.
 - The workstation ccbox flow keeps working unchanged.

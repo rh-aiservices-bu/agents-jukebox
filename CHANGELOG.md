@@ -20,6 +20,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   integration branch; branch protection on `main`/`dev`.
 - `.gitignore` for agent reports/plans/worktrees, logs and node artifacts.
 - M0 skeleton: pnpm workspace (Node 22, pnpm 9 via `pnpm/action-setup` in CI, Corepack on host shells), `apps/frontend` (React 19 + PatternFly 6 + Vite) and `apps/backend` (Fastify) stubs, `packages/tsconfig`, Biome lint gate, Vitest, `.github/workflows/ci.yml` (quality + test), Helm chart at `infra/helm/agents-jukebox`, per-area `AGENTS.md`.
+- Spike S5 (issue #1) findings: Agent Sandbox controller v1.0.6 + OpenShell
+  0.1.3 Kubernetes-driver admission verified go on the target OpenShift
+  4.21.35 cluster — sandbox pod pairs pass `restricted-v2` with zero
+  privileged settings and OVN-Kubernetes enforces the per-sandbox
+  `NetworkPolicy` (verified denial + control); gateway values snapshot with
+  `allowDriverConfig=true` recorded; OpenShift SCC gotcha (chart's default
+  `fsGroup`/`runAsUser` 1000 rejected by `restricted-v2` against the
+  namespace UID range `1000790000/10000`) documented for #2/#11;
+  `docs/project/spikes/S5-openshift-admission.md` filled, ADR-001 spike
+  outcome recorded, status page updated.
 
 ### Fixed
 
