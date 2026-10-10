@@ -36,3 +36,6 @@ tsconfig.tsbuildinfo
 
 # kube CLI cache (user-specific, may contain credentials)
 .kube/
+
+# user-supplied LLM credential source (S8/Q13) — never commit
+/logs/credentials
