@@ -41,6 +41,22 @@
    an early release) into `main`. Cherry-picking directly into `main` is not
    allowed.
 
+## Quality gate
+
+The gate is the contract for every change. Run it locally before pushing and it runs in CI on every PR.
+
+- Toolchain: Node 22 (version in `.nvmrc`); pnpm 9.15.9 pinned by the `packageManager` field (CI installs it via `pnpm/action-setup`; host shells get it through Corepack). On a fresh clone run `pnpm install` (host side — the dev container does not install packages).
+- Full gate (CI `quality` job runs `lint → typecheck → build → dedupe`; tests run in the separate CI `test` job):
+  - `pnpm lint` (Biome, `--error-on-warnings` — raw: `biome check --error-on-warnings .`)
+  - `pnpm typecheck`
+  - `pnpm build`
+  - `pnpm test`
+  - `pnpm dedupe --check`
+- Docs: `pnpm exec markdownlint-cli2 '**/*.md'` and keep all doc links resolving.
+- Scoped (iterate fast): `pnpm -C apps/frontend typecheck && pnpm -C apps/frontend test` (same for `apps/backend`); recursive: `pnpm -r typecheck && pnpm -r test`.
+- Helm: `helm lint infra/helm/agents-jukebox` and `helm template agents-jukebox infra/helm/agents-jukebox` (must render 2 Deployments + 2 Services + NOTES.txt).
+- Dev servers: `pnpm dev` (turbo, persistent) — frontend on 5173, backend on 3000, both bound `0.0.0.0` (reachable from the host at `host.containers.internal`). Output is teed to `logs/frontend.log` and `logs/backend.log` (gitignored) — tail them for live logs.
+
 ## Versioning
 
 Semantic versioning (`X.Y.Z`) on the release tag. `0.x` while pre-1.0.

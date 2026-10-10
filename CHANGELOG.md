@@ -19,6 +19,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - GitHub repo `rh-aiservices-bu/agents-jukebox` (private); `dev` default
   integration branch; branch protection on `main`/`dev`.
 - `.gitignore` for agent reports/plans/worktrees, logs and node artifacts.
+- M0 skeleton: pnpm workspace (Node 22, pnpm 9 via `pnpm/action-setup` in CI, Corepack on host shells), `apps/frontend` (React 19 + PatternFly 6 + Vite) and `apps/backend` (Fastify) stubs, `packages/tsconfig`, Biome lint gate, Vitest, `.github/workflows/ci.yml` (quality + test), Helm chart at `infra/helm/agents-jukebox`, per-area `AGENTS.md`.
+
+### Fixed
+
+- M0 skeleton review round 1 (issue #9): CI installs pnpm via `pnpm/action-setup` before `setup-node` caches it (setup-node's `cache: pnpm` requires pnpm on PATH); frontend `index.html` moved to `apps/frontend/index.html` (Vite default entry); Helm chart uses the `fullname` helper for resource names (honors `--release-name`) and `PORT` from `values.yaml`; dead root `@types/node` dep, dead turbo `lint`/`format` tasks and inert root vitest `include`/`exclude` removed; `CONTRIBUTING.md` quality-gate wording names the actual CI job order and the raw Biome command.
 
 ### Changed
 
@@ -34,3 +39,4 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `scaffold-endpoint`, `build-adapter`, `translate-files`).
 - `CONTRIBUTING.md` spike list link fixed to `docs/project/spikes/`;
   `AGENTS.md` index table merged.
+- `CONTRIBUTING.md` gained a § Quality gate; root `AGENTS.md` points to it; `docs/architecture/overview.md` documents the M0 chart.

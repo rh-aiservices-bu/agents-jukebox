@@ -1,0 +1,40 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agents-jukebox.fullname" . }}-backend
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "backend") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "backend") | nindent 8 }}
+    spec:
+      containers:
+        - name: backend
+          image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PORT
+              value: {{ .Values.backend.port | quote }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.backend.port }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.backend.resources | nindent 12 }}

@@ -76,6 +76,7 @@ flowchart LR
   (`openshell.ai/sandbox-attachable=true` + workspace label).
 - Five sandbox templates, one per ccbox image.
 - Console (UI + backend) deployed in-cluster with OIDC client config.
+- **M0 Helm chart**: `infra/helm/agents-jukebox` — one Deployment+Service per app (frontend 8080, backend 3000 with `PORT` env and `/health` probes), placeholder images until builds land; no secret or credential wiring (invariant 6).
 
 Setup order and spike-gated steps: [`../project/overall-plan.md`](../project/overall-plan.md).
 

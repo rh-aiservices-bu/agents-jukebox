@@ -41,6 +41,7 @@ read what the task needs, don't guess.
 - Verification: lint + typecheck + tests before completing work; UI
   changes verified in the browser; sandbox behavior changes exercised
   against a real gateway, not mocked only.
+  (gate commands: `CONTRIBUTING.md` § Quality gate).
 - Documentation is the project's memory: update
   `docs/architecture/`, `docs/project/status.md`, and ADRs whenever
   behavior or design changes; remove obsolete docs.
