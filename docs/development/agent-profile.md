@@ -99,27 +99,30 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
 
 ## Layout
 
-- **Not a monorepo — no code yet.** Repository is documentation + agent
-  configuration only; M0 (#9) introduces the pnpm workspace with
-  `apps/frontend`, `apps/backend`, and per-area `AGENTS.md` files.
+- **pnpm workspace, not a monorepo.** M0 (#9) landed the workspace:
+  `apps/frontend`, `apps/backend`, `packages/tsconfig`, per-area
+  `AGENTS.md` files; the repository is still docs + agent config +
+  empty-application scaffold (no product code until M1).
 - **Worktree location:** `/workspace/.omp/worktrees/issue-<N>` (not
   `.claude/`; this project uses omp).
-- **Dependency install step:** none until M0 lands; after M0,
-  `pnpm install` in a fresh worktree.
-- **Where things live (after M0):** UI in `apps/frontend/`
-  (React + PatternFly), backend in `apps/backend/` (Node/TypeScript +
-  `@nvidia/openshell-sdk`), Helm chart in `infra/helm/` (M0), docs in
-  `docs/`, agent config in `.omp/`.
+- **Dependency install step (user host-side):** the dev container does
+  NOT install packages; the user runs `pnpm install` on the host (shared
+  /workspace mount). Never run pnpm/turbo in-container (binding runtime
+  contract, long-term memory).
+- **Where things live:** UI in `apps/frontend/`
+  (React 19 + PatternFly 6 + Vite), backend in `apps/backend/` (Fastify),
+  shared tsconfig in `packages/tsconfig`, Helm chart in `infra/helm/agents-jukebox`,
+  docs in `docs/`, agent config in `.omp/`.
 
 ## Verification
 
 - **Cheap gate (Direct):** `git diff --check` for docs/config changes;
   after M0, `pnpm biome check <changed-paths>`.
-- **Scoped gate (Light):** after M0, per area:
+- **Scoped gate (Light):** per area (user host-side; static in-container
+  verification is grep/frontmatter only):
   - frontend: `pnpm -C apps/frontend typecheck && pnpm -C apps/frontend test`
   - backend: `pnpm -C apps/backend typecheck && pnpm -C apps/backend test`
-  Until M0 lands there is no code gate: verification for docs/config-only
-  work is the link/reference sweep below.
+  For docs/config-only work the gate is the link/reference sweep below.
 - **Full gate (Full):** after M0, `pnpm -r typecheck && pnpm -r test` from
   the root, sequentially, plus lint on changed paths.
 - **Infra completeness (Helm changes):** `helm lint infra/helm/agents-jukebox`,
@@ -133,8 +136,9 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
 
 ## Runtime verification
 
-- **No runtime yet** (no code before M0). After M0: `pnpm dev` (console on
-  localhost), logs to `logs/`. Sandbox behavior changes are exercised against
+- **Dev runtime is user host-side:** the user runs `pnpm dev` (auto-reload,
+  host.containers.internal); the agent reads logs from `logs/` and verifies
+  via user reports. Sandbox behavior changes are exercised against
   a real OpenShell gateway, not mocks only (hard instruction, `AGENTS.md`).
 - **Frontend:** after M0, browser verification of changed UI in the dev
   server; sanitized reporting per *Content hazards*.

@@ -15,8 +15,9 @@
 ## Workflow
 
 1. **Issues.** Every unit of work is a GitHub issue — features, fixes, spikes.
-   Spikes (the S1–S8 list in `docs/project/spikes/`) get their own issue when
-   they are picked up; the issue records the findings and the decision.
+   Spikes (the S1–S9 list in `docs/project/spikes/`, nine records) get their
+   own issue when they are picked up; the issue records the findings and the
+   decision.
 2. **Milestones.** Issues are grouped into GitHub milestones. One milestone =
    one shippable increment with a goal stated in the milestone description.
 3. **Milestone branch.** When a milestone starts, create
@@ -45,7 +46,7 @@
 
 The gate is the contract for every change. Run it locally before pushing and it runs in CI on every PR.
 
-- Toolchain: Node 22 (version in `.nvmrc`); pnpm 9.15.9 pinned by the `packageManager` field (CI installs it via `pnpm/action-setup`; host shells get it through Corepack). On a fresh clone run `pnpm install` (host side — the dev container does not install packages).
+- Toolchain: Node 22 (version in `.nvmrc`); pnpm 9.15.9 pinned by the `packageManager` field (CI installs it via `pnpm/action-setup`; host shells install pnpm 9 directly — no Corepack). On a fresh clone run `pnpm install` (host side — the dev container does not install packages).
 - Full gate (CI `quality` job runs `lint → typecheck → build → dedupe`; tests run in the separate CI `test` job):
   - `pnpm lint` (Biome, `--error-on-warnings` — raw: `biome check --error-on-warnings .`)
   - `pnpm typecheck`
