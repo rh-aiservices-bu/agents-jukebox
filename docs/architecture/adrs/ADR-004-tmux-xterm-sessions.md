@@ -1,6 +1,6 @@
 # ADR-004 — Sessions: tmux inside the sandbox, xterm.js in the browser
 
-Status: decided (2026-10-09)
+Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 
 ## Context
 
@@ -16,10 +16,15 @@ render them, with sessions surviving disconnects and sandbox restarts.
 
 ## Decision
 
-Option 1. Worker sandboxes run a tmux server; the harness runs inside
-tmux. The console backend proxies
-`openshell sandbox exec --tty -- tmux attach` (interactive exec stream) to
+Option 1 — verified **go** by spike S3 (2026-10-10), with three
+conditions. Worker sandboxes run a tmux server (bootstrap: durable
+setsid daemonization — see Consequences); the harness runs inside tmux.
+The console backend proxies the SDK's interactive exec stream
+(`ExecSandboxInteractive` from `@nvidia/openshell-sdk` over gRPC) to
 browser websockets (xterm.js), forwarding resize events.
+`openshell sandbox exec --tty -- tmux attach` stays the manual CLI
+fallback. See
+[`../../project/spikes/S3-terminal-streaming.md`](../../project/spikes/S3-terminal-streaming.md).
 
 ## Why
 
@@ -32,9 +37,39 @@ browser websockets (xterm.js), forwarding resize events.
 
 ## Consequences
 
-- Depends on `ExecSandboxInteractive` (PTY, resize, binary streams) being
-  usable from `@nvidia/openshell-sdk` behind a Node websocket bridge
-  (spike S3).
-- A tmux server bootstrap is needed inside the sandbox before first attach
-  (ccbox images already carry tmux support; exact bootstrap under an
-  OpenShell sandbox untested).
+- **Verified go (spike S3, 2026-10-10):** `ExecSandboxInteractive` (PTY,
+  binary stdin/stdout streams) works end-to-end behind a Node websocket
+  bridge to xterm.js against the deployed OpenShell 0.1.3 gateway — the
+  interactive echo loop and the tmux bootstrap/attach path were
+  exercised; **resize propagation and `Ctrl-b` passthrough are wired but
+  were not observed to completion** (the force-stop cut the scenario
+  pass short) — flagged as an M2 re-run residual in the spike record,
+  not claimed as verified. Three conditions ride the GO:
+  1. grant `read:packages` and install/verify the actual
+     `@nvidia/openshell-sdk` package — the spike validated the confirmed
+     surface from the v0.1.3 source against the same protobufs; the
+     GitHub Packages token available to it lacked `read:packages`;
+  2. the console backend (M2/M5) proxies **gRPC** — gateway 0.1.3
+     exposes no Connect-protocol/WebSocket RPC endpoints
+     (`enable_websocket_tunnel` serves CLI clients behind an
+     authenticating edge, not browser-facing RPC); the browser-facing
+     side stays ordinary websockets to xterm.js;
+  3. the tmux server bootstrap daemonizes durably (below).
+- A tmux server bootstrap is needed inside the sandbox before first
+  attach (ccbox images already carry tmux support — verified `tmux
+  3.7c`). Spike S3 gotcha: a tmux server started as a child of the exec
+  channel dies with it (`[tmux: server] <defunct>` on channel teardown;
+  `tmux ls` from a later exec finds no server). Working recipe: durable
+  setsid daemonization — start the server detached from the exec session
+  (e.g. `setsid tmux -L <socket> -f /dev/null new-session -d -s
+  <session>`); the server re-parents to PID 1 in its own session and
+  survives exec-channel teardown and later exec sessions (the spike's
+  detached server persisted across many later exec sessions and served
+  sessions from them). The backend bootstraps through the SDK exec path
+  (`execStream`) with this recipe.
+- An idle bridged session is subject to the supervisor's SSH relay
+  bounds (keepalive probes after 15 s without inbound traffic; close
+  after 60 s without peer bytes; 4 MiB pending stdin per exec channel) —
+  the M2 bridge must handle idle keepalive traffic and
+  reconnect-on-demand; session state itself rides the tmux server (pane
+  history replays on attach), not the exec channel.

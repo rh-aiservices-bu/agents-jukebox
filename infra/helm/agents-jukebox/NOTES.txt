@@ -1,0 +1,11 @@
+agents-jukebox (M0 skeleton) deployed.
+
+Services:
+  {{ include "agents-jukebox.fullname" . }}-frontend  (ClusterIP, port 8080)
+  {{ include "agents-jukebox.fullname" . }}-backend   (ClusterIP, port 3000)
+
+Try it:
+  kubectl port-forward svc/{{ include "agents-jukebox.fullname" . }}-frontend 8080:8080
+  kubectl port-forward svc/{{ include "agents-jukebox.fullname" . }}-backend 3000:3000
+
+Note: the image references in values.yaml are placeholders — real image builds land in a later milestone.

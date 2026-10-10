@@ -1,0 +1,23 @@
+{
+  "name": "@agents-jukebox/backend",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "mkdir -p ../../logs && tsx watch src/index.ts 2>&1 | tee ../../logs/backend.log",
+    "build": "tsc --build",
+    "test": "vitest run",
+    "typecheck": "tsc --build",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "fastify": "^5.12.5"
+  },
+  "devDependencies": {
+    "@agents-jukebox/tsconfig": "workspace:*",
+    "@types/node": "^22.20.5",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
+  }
+}

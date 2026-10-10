@@ -1,6 +1,6 @@
 # ADR-001 — OpenShell-native workers, not Apptainer-in-a-pod
 
-Status: decided (2026-10-09)
+Status: decided (2026-10-09; spike S5 verified go, 2026-10-10; S9 runtime-class addendum 2026-10-10)
 
 ## Context
 
@@ -41,8 +41,14 @@ B (topology B).
 ## Consequences
 
 - Two pods per sandbox (supervisor + workload) — higher pod count, accepted.
-- Depends on OpenShell 0.1.x Kubernetes-driver maturity (see spike S4/S5 in
-  [`../../project/spikes/`](../../project/spikes/)).
+- Depends on OpenShell 0.1.x Kubernetes-driver maturity — **verified go** by
+  spike S5 (2026-10-10): controller v1.0.6 + gateway 0.1.3 admit sandbox pod
+  pairs under OpenShift `restricted-v2` with zero privileged settings, and
+  OVN-Kubernetes enforces the per-sandbox `NetworkPolicy` (verified denial +
+  control); see
+  [`../../project/spikes/S5-openshift-admission.md`](../../project/spikes/S5-openshift-admission.md).
+  Spike S4 (caller PVC mounts) runs against this same verified install.
+  ([`../../project/spikes/`](../../project/spikes/))
 - ccbox k8s mode stays the manual CLI fallback; this console is the
   productized layer.
 - The workstation ccbox flow keeps working unchanged.
@@ -50,7 +56,15 @@ B (topology B).
   policy stack (Landlock, nested seccomp, per-sandbox NetworkPolicy)
   lives in-process and is unchanged by the pod runtime. Kata Containers
   is the hardware-virtualization hardening path beneath it (defense in
-  depth), opt-in per create via `pod.runtime_class_name` driver config
-  depending on cluster availability — gated on spike S9
-  ([`../../project/spikes/`](../../project/spikes/)), not a requirement
-  of this ADR.
+  depth), opt-in per create via `pod.runtime_class_name` driver config —
+  verified go as a mechanism by spike S9 (2026-10-10): the field is
+  accepted, validated fail-closed against existing RuntimeClasses, and the
+  full policy stack runs unchanged on the runtime-class path (probe
+  RuntimeClass → `runc`). Kata itself is **no-go on the current cluster**
+  (KubeVirt-VM node, bare-metal-only OSC operator, install would reboot
+  the only node) — surface the per-create opt-in only when the cluster
+  exposes a Kata RuntimeClass; see
+  [`../../project/spikes/S9-kata-runtime-class.md`](../../project/spikes/S9-kata-runtime-class.md).
+  Admission-gated rule (S9): **admission labels are required on
+  RuntimeClass references**, and the per-create runtime-class opt-in
+  must only surface when the cluster exposes a Kata RuntimeClass.

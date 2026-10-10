@@ -2,54 +2,138 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-09 (adaptation sweep: skills/agents synced to this repo)
+Updated: 2026-10-10 — M0 wrap-up sync. M0 is complete; next milestone is
+M1.
 
 ## Current phase / milestone
 
-Phase 0 — **M0 (Skeleton + reality checks)** — not started.
+Phase 0 — **M0 (Skeleton + reality checks) — COMPLETE.** The skeleton
+landed (#9: pnpm/Turborepo workspace, React 19 + PatternFly 6 frontend
+stub, Fastify backend stub, Biome + Vitest + CI, Helm chart at
+`infra/helm/agents-jukebox`; lockfile committed after the host-side
+install; host-side dynamic gate green). All nine cluster spikes landed
+with verdicts: **S5, S4, S2, S3, S6, S1, S7, S8 = go; S9 = Kata no-go on
+this cluster, runtime-class plumbing go**. ADR-001…ADR-006 updated with
+verified findings; every spike record filled under
+[`spikes/`](spikes/). Branch `milestone/m0-foundations` holds the full
+milestone diff; the PR into `dev` is the user's call.
+
+**Next: M1 — Repos + clone flow** (Phase 1). What M1 inherits from the
+spikes — one handoff bullet each:
+
+- **S5 (admission):** stack pins — Agent Sandbox controller v1.0.6,
+  OpenShell 0.1.3, OpenShift 4.21.35 (single node, OVN-Kubernetes
+  enforced, ODF CephFS RWX). OpenShift SCC gotcha: chart-default
+  `fsGroup`/`runAsUser` 1000 fails `restricted-v2` against the namespace
+  UID range — use namespace-base UID overrides.
+- **S4 (PVC mounts):** repos PVC mounts go through
+  `--driver-config-json` `volumes[]`/`volume_mounts[]`; PVCs must carry
+  the admission labels (`openshell.ai/sandbox-attachable` + workspace
+  label) — read-only mounts too; PVC references resolve in the sandbox
+  namespace; `sub_path` variant untested.
+- **S2 (filesystem policy):** per-sandbox policy pins the working repo
+  read-write, denies siblings/PVC root/`/.openshell`, keeps `/tmp`,
+  under `hard_requirement` (fail-closed); policy changes require sandbox
+  recreate (never live); the prover needs byte-identical boundary/
+  candidate path sets; driver HOME is `/sandbox` — harness state dirs
+  must be listed in `read_write`; the pinned-repo shape needs one extra
+  `read_only: [/sandbox/repos/.config]` entry.
+- **S3 (terminal):** `ExecSandboxInteractive` behind a Node websocket
+  bridge to xterm.js works end-to-end; the backend proxies **gRPC** (no
+  Connect/WebSocket RPC endpoints on gateway 0.1.3); tmux bootstrap =
+  durable setsid daemonization; installing the real
+  `@nvidia/openshell-sdk` needs a `read:packages` token; resize/Ctrl-b
+  passthrough and numeric latency/reconnect sampling are M2 re-run
+  residuals.
+- **S6 (create composition):** the backend composes `createFromTemplate`
+  — one `SandboxWorkloadTemplate` per harness image owns
+  image/resources/driver_config (the repos PVC mounts); the per-create
+  overlay carries policy + provider names + labels +
+  command/tty/restart_policy; no template Update RPC (delete +
+  re-create); `rawSpec` is the proto-only escape hatch (Kata);
+  `request_id` gives at-most-once admission from M2.
+- **S1 (OIDC):** Keycloak (the platform-side RHBK instance) is the OIDC
+  source; console client = public PKCE (+ device grant for headless)
+  and needs an audience mapper; gateway client = `client_credentials`;
+  auth-only chart mode needs `--set-string` with explicit empties (the
+  chart omits empty `--set` values); the configuration guide is #13;
+  the enable/revert commands are M5 input.
+- **S7 (AGENTS.md wiring):** clone-time symlink bootstrap from
+  `/sandbox/repos/.config/`; `AGENTS.md` is the single canonical name;
+  never-clobber guard (`-e || -L`); the default worker policy already
+  reaches `.config/` via `include_workdir`; never commit the wiring
+  symlinks; central files stay console-owned (Claude Edit/Write refuse
+  symlink writes).
+- **S8 (provider profiles):** one profile per harness (real CLI binary
+  paths + real endpoint hosts, discovered via the quay registry API);
+  attachment by reference at create; placeholder-only env inside the
+  sandbox; `--credential KEY` bare form shell-expands (use exported
+  env); `profile import` is create-only.
+- **S9 (Kata):** `pod.runtime_class_name` plumbing verified go (composes
+  per-create, validated fail-closed); admission labels are required on
+  RuntimeClass references; surface the per-create opt-in only when the
+  cluster exposes a Kata RuntimeClass.
 
 ## Done
 
-- Founding brainstorm complete; all architecture decisions made (ADR-001
-  through ADR-006).
-- OpenShell v0.1.3 docs verified for: caller PVC mounts, templates,
-  provider credential injection, ConfigMap-mount prohibition.
-- GitHub repo (`rh-aiservices-bu/agents-jukebox`, private), `dev` default
-  branch, branch protection on `main`/`dev`, workflow formalized in
-  `CONTRIBUTING.md`.
-- `.omp/RULES.md`: commit freely; ask before push/PR (user decision).
-- M0 fully tracked: issues #1–#9 (spikes, dependency-ordered: S5 → S4 →
-  S2 → S3/S6/S1; S7/S8 with their features) and #9 (skeleton: pnpm
-  workspace, Biome, Vitest, CI, Helm chart, per-area AGENTS.md) — all in
-  the "M0 - Skeleton + reality checks" milestone. #11 adds spike S9
-  (Kata runtime class, optional hardening, extends S4/S5 cluster access).
+### M0 (2026-10-10)
 
-## In progress
+- #9 skeleton: workspace, both app stubs, lint/typecheck/test/CI gates,
+  Helm chart, per-area `AGENTS.md`; review round 1 (2 HIGH fixed:
+  CI pnpm/action-setup order, Vite entry path) → r2 PASS → accepted;
+  host-side dynamic gate green (`lint`/`typecheck`/`build`/`test`/
+  `dedupe`); `pnpm-lock.yaml` committed.
+- #1 (S5), #2 (S4), #3 (S2), #4 (S3), #5 (S6), #6 (S1), #7 (S7), #8
+  (S8), #11 (S9): all spiked, reviewed, verified, integrated; status
+  comments on every issue; worktrees and issue branches removed.
+- ADR-001…ADR-006 updated with spike-verified findings; ADR-001 gained
+  the S9 runtime-class addendum.
 
-- Nothing.
+### Earlier
 
-## Next
+- Founding brainstorm; ADR-001…ADR-006; docs restructure
+  (`docs/architecture/` + `docs/project/`); adaptation sweep of the
+  `.omp/` skills/agents; GitHub repo + branch protection;
+  `.omp/RULES.md` (commit freely, ask before push/PR).
 
-- Cut `milestone/m0-foundations` from `dev`; run plan-milestone over
-  #1–#9. Suggested order: #9 first (quality gate + CI), then #1 (S5,
-  cluster), then #2/#3 (S4/S2).
+## Known limitations / debt
 
-## Known limitations / open questions
+- The dev-cluster gateway runs **unauthenticated (mTLS registration)** —
+  spike-fixture state, never merges; OIDC wiring lands in M5/#13
+  (invariant 4 unchanged as the target).
+- `sub_path` mount variant untested (ADR-003's per-repo fallback depends
+  on it).
+- S3 residuals: numeric latency/reconnect sampling, resize-propagation
+  and Ctrl-b checks wired but not observed to completion.
+- S7 harness-load leg unobserved (no harness-bearing image reachable) —
+  the end-to-end "harness reads the wired file" check is doc-derived and
+  re-runnable when a harness image exists.
+- Upstream MaaS catalog empty (chat 404; auth fine) — LLM-launch e2e is
+  blocked on the MaaS side, not on this repo.
+- ccbox `claude` binary not exec-readable by the sandbox uid (0700
+  coder, no sudo) — ccbox-image/OpenShell-runtime integration item.
+- Chart image references are placeholders until an image build lands in
+  a later milestone.
+- No template Update RPC (template changes = delete + re-create); the
+  prover 0.1.3 needs byte-identical path sets for filesystem additions.
+- Throwaway spike fixtures remain on the cluster (gateway install
+  `openshell`, PVC `spike-s4-repos` with repo-a/repo-b) — fixtures only,
+  never merge.
 
-- All spikes open (S1–S8); S2 is load-bearing for repo isolation.
-- No code yet — repository contains documentation only.
-- Per-area context files (`frontend/AGENTS.md`, `backend/AGENTS.md`) arrive
-  with the M0 code structure.
+## Notable changes
 
-## Recent notable changes
-
-- 2026-10-09: adaptation sweep — skills and agents adapted from the
-  emauria project rewritten for this repo (plan-milestone body restored;
-  verify/domain-rules/test-ui/boundary-reviewer rewritten; emauria-only
-  skills removed; agent profile created at
-  `docs/development/agent-profile.md`); CONTRIBUTING link and AGENTS.md
-  index fixed; `.gitignore` added.
-- 2026-10-09: documentation restructure into
-  `docs/architecture/{overview,adrs/}` + `docs/project/{overall-plan,status,spikes/}`
-  (progressive disclosure; `AGENTS.md` reduced to index + invariants +
-  instructions).
+- 2026-10-10: M0 wrap-up sync — this status rewrite; Phase 0 closed in
+  `overall-plan.md` (M1 next); verified environment pins + auth-mode
+  current-state note added to `architecture/overview.md`; agent profile
+  M0-conditional wording collapsed.
+- 2026-10-10: pnpm lockfile committed after the user's host-side
+  install; dynamic gate green host-side.
+- 2026-10-10: gitignore chores through the run: `.kubeconfig`, `.envrc`,
+  `.turbo`, `.pnpm-store`, `tsconfig.tsbuildinfo`, `.kube`, logs
+  credentials.
+- 2026-10-10: new docs issues filed — #13 (Keycloak configuration
+  guide) and #14 (cluster prerequisites: operators, versions, install
+  order).
+- 2026-10-10: all nine spikes landed (findings-only doc commits) with
+  ADR updates; see the per-spike records under `spikes/` and the
+  milestone notes for the execution trail.

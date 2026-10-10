@@ -15,8 +15,9 @@
 ## Workflow
 
 1. **Issues.** Every unit of work is a GitHub issue — features, fixes, spikes.
-   Spikes (the S1–S8 list in `docs/project/spikes/`) get their own issue when
-   they are picked up; the issue records the findings and the decision.
+   Spikes (the S1–S9 list in `docs/project/spikes/`, nine records) get their
+   own issue when they are picked up; the issue records the findings and the
+   decision.
 2. **Milestones.** Issues are grouped into GitHub milestones. One milestone =
    one shippable increment with a goal stated in the milestone description.
 3. **Milestone branch.** When a milestone starts, create
@@ -40,6 +41,22 @@
    ship immediately, it lands in `dev` first, then rides the release PR (or
    an early release) into `main`. Cherry-picking directly into `main` is not
    allowed.
+
+## Quality gate
+
+The gate is the contract for every change. Run it locally before pushing and it runs in CI on every PR.
+
+- Toolchain: Node 22 (version in `.nvmrc`); pnpm 9.15.9 pinned by the `packageManager` field (CI installs it via `pnpm/action-setup`; host shells install pnpm 9 directly — no Corepack). On a fresh clone run `pnpm install` (host side — the dev container does not install packages).
+- Full gate (CI `quality` job runs `lint → typecheck → build → dedupe`; tests run in the separate CI `test` job):
+  - `pnpm lint` (Biome, `--error-on-warnings` — raw: `biome check --error-on-warnings .`)
+  - `pnpm typecheck`
+  - `pnpm build`
+  - `pnpm test`
+  - `pnpm dedupe --check`
+- Docs: `pnpm exec markdownlint-cli2 '**/*.md'` and keep all doc links resolving.
+- Scoped (iterate fast): `pnpm -C apps/frontend typecheck && pnpm -C apps/frontend test` (same for `apps/backend`); recursive: `pnpm -r typecheck && pnpm -r test`.
+- Helm: `helm lint infra/helm/agents-jukebox` and `helm template agents-jukebox infra/helm/agents-jukebox` (must render 2 Deployments + 2 Services + NOTES.txt).
+- Dev servers: `pnpm dev` (turbo, persistent) — frontend on 5173, backend on 3000, both bound `0.0.0.0` (reachable from the host at `host.containers.internal`). Output is teed to `logs/frontend.log` and `logs/backend.log` (gitignored) — tail them for live logs.
 
 ## Versioning
 

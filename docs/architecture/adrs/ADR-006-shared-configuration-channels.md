@@ -1,6 +1,8 @@
 # ADR-006 — Shared configuration: backend-injected env and PVC-hosted central AGENTS.md, not ConfigMap mounts
 
-Status: decided (2026-10-09)
+Status: decided (2026-10-09) · create-request composition settled + verified
+live (spike S6, 2026-10-10) · channel-3 wiring mechanism spike-verified
+(spike S7, 2026-10-10)
 
 ## Context
 
@@ -25,12 +27,45 @@ Option 2, via three supported channels:
 2. **Secrets via OpenShell providers only.** Secret env (API keys, tokens)
    never goes through `--env` or file mounts; it attaches per create via
    providers (inference, git), injected only for approved endpoints, never
-   visible to the agent or the backend.
+   visible to the agent or the backend. Verified end-to-end by spike S6:
+   provider attachment is by name/reference in the create request — the
+   pod spec carries only placeholder env, and the raw credential value is
+   absent from the create request, pod spec, and sandbox env.
 3. **Central per-harness instruction files on the repos PVC** at
    `/sandbox/repos/.config/` (AGENTS.md/CLAUDE.md/...), maintained once,
-   wired into each repo — mechanism settled by spike S7. Mirrors the ccbox
+   wired into each repo by **clone-time symlink bootstrap (spike S7,
+   verdict go)**: the clone sandbox links `.config/<file>` into every
+   repo it clones behind a never-clobber guard (`-e || -L` — a
+   pre-existing file or symlink always wins, verified byte-identical).
+   `AGENTS.md` is the single canonical name — all five harnesses read a
+   repo-root `AGENTS.md` natively (Claude Code since v2.1.277, Qwen,
+   OpenCode, Codex, omp); per-harness files exist only for
+   harness-specific additions. Absolute symlink targets are portable
+   because every sandbox mounts the PVC at the identical path
+   `/sandbox/repos`. Harness `@`-imports are the documented fallback
+   for symlink-free (Windows) checkouts; the default worker policy
+   (`include_workdir: true`) already reaches `.config/`, while the
+   pinned-repo S2 worker shape needs one extra
+   `read_only: [/sandbox/repos/.config]` entry. Mirrors the ccbox
    host-home pattern: config lives outside the projects, applied to all
    projects without redefinition.
+
+**Backend-owned create composition (spike S6):** the console backend
+composes create requests as **template-reference + per-create
+attachments** in one `CreateSandboxRequest` via `createFromTemplate` —
+one named `SandboxWorkloadTemplate` per harness image (invariant #5)
+owns image + resources + driver_config (the repos PVC mounts per
+ADR-002), while the request's governance overlay carries the per-create
+fields: policy, provider names only (channel 2), command, `tty`,
+`restart_policy` — and nothing else inline. On the template path the
+template owns `environment`: shared non-secret env (channel 1) is
+baked into the template at create time, and the server hard-rejects
+`spec.environment` when a template is set. Template and inline workload
+fields are mutually exclusive by design (CLI arg conflict + server
+`invalid_argument`); the inline path is the verified equivalent
+fallback.
+`rawSpec` is the escape hatch for proto-only fields (e.g.
+`template.runtime_class_name`, Kata S9).
 
 ## Why
 
@@ -48,7 +83,25 @@ Option 2, via three supported channels:
 ## Consequences
 
 - Shared env changes take effect on *new* sandboxes (create-time env);
-  running sandboxes keep their env — same lifecycle as ccbox.
+  running sandboxes keep their env — same lifecycle as ccbox. Verified
+  by spike S6: on the template path the governance overlay replaces only
+  `policy`, `providers`, `command`, `tty`, `restart_policy`; the template
+  owns `environment`, and the server hard-rejects `spec.environment` when
+  a template is set.
+- Template changes (image bump) = delete + re-create template — the
+  service has no Update RPC (exactly four template RPCs: Create/Get/
+  List/Delete, spike S6).
 - The console config screen manages both: the env-var list (ConfigMap
   owned by the console) and the central instruction files (PVC).
-- Central instruction files must not clobber per-repo ones (spike S7).
+- Central instruction files must not clobber per-repo ones — enforced by
+  the S7 wiring guard (skip-if-present, `-e || -L`), verified
+  byte-identical on pre-existing files (spike S7). The wiring symlinks
+  themselves are sandbox-runtime artifacts and are never committed
+  (Windows `core.symlinks` checkout hazard); central files stay
+  console-owned (Claude Edit/Write refuse symlink writes).
+  `AGENTS.md` is the single canonical wiring name — all five harnesses
+  (Claude Code v2.1.277+, Qwen, OpenCode, Codex CLI, omp) read a
+  repo-root AGENTS.md natively, which is why clone-time symlink wiring
+  beats `@`-import wrappers for the console flow: an absolute `@import`
+  resolving outside the repo triggers Claude Code's one-time
+  external-import approval dialog (spike S7 §1).

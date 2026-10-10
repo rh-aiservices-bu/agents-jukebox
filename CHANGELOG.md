@@ -16,9 +16,210 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   agent project profile (`docs/development/agent-profile.md`), spike S9
   (Kata runtime class under OpenShell, optional per-create hardening;
   ADR-001 addendum).
+- ADR-007: OIDC source = Keycloak (platform-side RHBK) — OpenShift OAuth
+  cannot serve the gateway's OIDC mode (opaque tokens, no JWKS discovery);
+  console client = public PKCE + audience mapper, gateway client =
+  `client_credentials`; ratified as part of the M0 wrap-up.
 - GitHub repo `rh-aiservices-bu/agents-jukebox` (private); `dev` default
   integration branch; branch protection on `main`/`dev`.
 - `.gitignore` for agent reports/plans/worktrees, logs and node artifacts.
+- M0 wrap-up sync: status page rewritten (M0 complete; per-spike M1
+  handoff bullets), Phase 0 closed in `overall-plan.md` (M1 next),
+  `architecture/overview.md` pinned to the verified environment
+  (Agent Sandbox v1.0.6, OpenShell 0.1.3, OpenShift 4.21.35, ODF
+  CephFS RWX) with the dev-gateway auth state noted, pnpm lockfile
+  committed after the host-side install.
+- M0 skeleton: pnpm workspace (Node 22, pnpm 9 via `pnpm/action-setup` in CI, Corepack on host shells), `apps/frontend` (React 19 + PatternFly 6 + Vite) and `apps/backend` (Fastify) stubs, `packages/tsconfig`, Biome lint gate, Vitest, `.github/workflows/ci.yml` (quality + test), Helm chart at `infra/helm/agents-jukebox`, per-area `AGENTS.md`.
+- Spike S8 (issue #8) findings: per-harness OpenShell provider profiles
+  verified **go** end-to-end on the same OpenShift 4.21.35 cluster
+  (OpenShell 0.1.3 k8s driver, gateway `k8s-s5`) — the placeholder/
+  substitution model confirmed live: the sandbox env holds an opaque
+  placeholder (`openshell:resolve:env:v15…`), the proxy substitutes the
+  real credential only at profile-authorized endpoints, `provider list`
+  exposes key names only. Per-harness discovery: the real CLI binaries
+  and API hosts per ccbox image were read read-only via the quay.io
+  registry API (no container engine on the host; ccbox=claude under
+  `/home/coder/.local`, ocbox=opencode, qcbox=qwen, cxbox=codex,
+  ompbox=omp; per-image hosts from each image's `firewall-domains-*.txt`
+  layers). One complete profile `m8-ccbox-claude-maas` (binaries curl +
+  claude paths; endpoint MaaS host:443 `/v1/**` — RHOAI MaaS
+  OpenAI-compatible gateway) linted, imported, provider created on the
+  gateway from the real credential file (value never printed), sandbox
+  from `quay.io/guimou/ccbox:latest` with `--provider`; effective policy
+  `_provider_m8_claude_maas` verified. E2E: in-sandbox `GET /v1/models`
+  with placeholder-only env → upstream-authenticated HTTP 200 ×3;
+  negative tests deny closed (non-authorized host → connection denied;
+  wrong path → 403 `policy_denied`; non-authorized binary (node) →
+  denied; junk placeholder → 401 upstream); key never in env/files
+  inside the sandbox. Adaptation table for the remaining four harnesses
+  recorded (one profile per harness — never shared blindly). Gotchas:
+  ccbox claude binary not exec-readable by the sandbox uid (0700 coder
+  vs the SCC range, no sudo) → curl carried the attribution proof;
+  upstream MaaS catalog empty (chat 404 — auth fine, no deployments
+  published); `--credential KEY` bare form expands through the shell
+  (use exported env); `profile import` is create-only.
+  `docs/project/spikes/S8-provider-profiles.md` filled, ADR-005 S8
+  consequence updated, status page updated.
+- Spike S6 (issue #5) findings: template-vs-inline create composition
+  **settled** on the same OpenShift 4.21.35 cluster (OpenShell 0.1.3 k8s
+  driver, S4's `spike-s4-repos` PVC, S2 policy) — the SDK surface answers
+  the spec question **yes**: one `CreateSandboxRequest` carries template
+  reference + policy + provider attachments together (`SandboxFromTemplateSpec`,
+  `createFromTemplate` builds a single createSandbox RPC); but no
+  driver-config field exists on either curated interface — the driver
+  config lives on `SandboxWorkloadTemplateSpec.driver_config` (template
+  path) or via the `rawSpec` shallow override (inline path, escape hatch
+  for proto-only fields e.g. Kata S9 runtime class). Equivalence verified
+  live: template-created vs inline sandbox (same image, cpu/mem, S4 PVC
+  driver config, S2 policy) → identical pod spec, resources, PVC mount,
+  effective policy, live enforcement — only the provenance annotation
+  (`created_from_workload_template`) differs; template+inline composition
+  is impossible by design (CLI `--template` arg conflicts + server
+  `invalid_argument` governance validation, `sandbox.rs:787-812`). No
+  template Update RPC (exactly Create/Get/List/Delete) — template changes
+  are delete + re-create. Per-create attachments verified on both paths:
+  `--policy` composes with `--template` and with `--driver-config-json`
+  (S2 create-time-only rule stands); provider attachment by reference
+  verified end-to-end with credential audit (pod env carries only
+  placeholder; the raw credential value is absent from the create
+  request, pod spec, and sandbox env — invariant #3 holds);
+  `request_id` (at-most-once UUID) available for durable admission from
+  M2. Settled composition: backend composes `createFromTemplate` — one
+  `SandboxWorkloadTemplate` per harness image (invariant #5) owning
+  image/resources/driverConfig, per-create policy (invariant #2),
+  provider names only (invariant #3), non-secret env only (invariant
+  #6).
+  `docs/project/spikes/S6-template-composition.md` filled,
+  ADR-002/ADR-006 composition consequences settled, status page updated.
+- Spike S7 (issue #7) findings: central AGENTS.md wiring verified
+  **go** on the same OpenShift 4.21.35 cluster (OpenShell 0.1.3 k8s
+  driver, S4's `spike-s4-repos` PVC) — the mechanism is **clone-time
+  symlink bootstrap** from `/sandbox/repos/.config/`: `AGENTS.md` is
+  the single canonical name because all five harnesses read a repo-root
+  `AGENTS.md` natively (Claude Code since v2.1.277, Qwen reads an
+  existing one, OpenCode/Codex/omp as primary), per-harness files
+  (`CLAUDE.md`/`QWEN.md`) optional for harness-specific content. The
+  never-clobber guard (`-e || -L`, repo file always wins) verified
+  byte-identical (sha256 before/after) on pre-existing per-repo files;
+  fresh clones pick up the central file; absolute symlink targets are
+  portable because every sandbox mounts the PVC at the identical path
+  `/sandbox/repos` (verified across two sandboxes). Live facts recorded
+  for the console: the default worker policy (no `--policy`) already
+  reaches `.config/` via `include_workdir: true`, so clone/wiring
+  sandboxes need no custom policy, while the pinned-repo S2 worker
+  shape needs one extra `read_only: [/sandbox/repos/.config]` entry
+  (prover-unverifiable, `unresolved_filesystem_path`); harness
+  `@`-imports are the documented no-symlink fallback for Windows
+  checkouts, and the Claude Code external-import approval dialog on
+  out-of-repo absolute imports is the one interop hazard the
+  `AGENTS.md` symlink wiring avoids. Unobserved on this cluster (no
+  harness binaries in any reachable image, outbound net denied): the
+  end-to-end harness-load check — recorded as doc-derived. Console
+  gotchas: never commit the wiring symlinks (Windows `core.symlinks`),
+  Claude Edit/Write refuse symlink writes (central files stay
+  console-owned), and a stray `--` token in `sandbox create` becomes
+  the canonical main process → silent 300 s `ProvisioningTimedOut`
+  with the policy revision stuck `Pending`.
+  `docs/project/spikes/S7-central-agentsmd-wiring.md` filled,
+  ADR-006 channel 3 settled, status page updated.
+- Spike S2 (issue #3) findings: filesystem policy viability verified
+  **go** on the same OpenShift 4.21.35 cluster (OpenShell 0.1.3 k8s
+  driver) — a per-sandbox policy pins `/sandbox/repos/repo-a` read-write,
+  denies every read/write outside it (sibling repo, PVC root,
+  `/.openshell`), keeps `/tmp` (tmux socket dir) writable, and enforces
+  under `landlock.compatibility: hard_requirement` (fail-closed verified;
+  `best_effort` control showed identical enforcement on a healthy kernel
+  with no silent drop, so `hard_requirement` stays settled per invariant
+  #2); passes the prover as `within_boundary`. Live facts recorded for
+  the console: `--policy` composes with `--driver-config-json` per
+  create, filesystem policy can never change live (`policy set`
+  additions save but do not take effect; removals/Landlock rejected) so
+  any pin change requires sandbox recreate, driver HOME is `/sandbox`
+  with harness state dirs not pre-existing (list them or first-run
+  fails), and prover 0.1.3 returns `unsupported`
+  (`unresolved_filesystem_path`) on any non-identical boundary-vs-
+  candidate path pair — never `exceeds_boundary` for filesystem
+  additions. `/sandbox/repos/.config/` (central AGENTS.md, S7) is
+  unreadable under the settled shape.
+  `docs/project/spikes/S2-filesystem-policy-viability.md` filled,
+  ADR-003 spike-verified go, status page updated.
+- Spike S5 (issue #1) findings: Agent Sandbox controller v1.0.6 + OpenShell
+  0.1.3 Kubernetes-driver admission verified go on the target OpenShift
+  4.21.35 cluster — sandbox pod pairs pass `restricted-v2` with zero
+  privileged settings and OVN-Kubernetes enforces the per-sandbox
+  `NetworkPolicy` (verified denial + control); gateway values snapshot with
+  `allowDriverConfig=true` recorded; OpenShift SCC gotcha (chart's default
+  `fsGroup`/`runAsUser` 1000 rejected by `restricted-v2` against the
+  namespace UID range `1000790000/10000`) documented for #2/#11;
+  `docs/project/spikes/S5-openshift-admission.md` filled, ADR-001 spike
+  outcome recorded, status page updated.
+- Spike S4 (issue #2) findings: caller PVC mounts + admission labels
+  verified go on the same OpenShift 4.21.35 cluster — labeled CephFS RWX
+  repos PVC (`spike-s4-repos`, 10Gi, `openshell.ai/sandbox-attachable`
+  labels) mounts at `/sandbox/repos` via
+  `--driver-config-json` `volumes[]`/`volume_mounts[]`, replacing the
+  per-sandbox workspace PVC; RW persistence across sandbox stop/start;
+  two concurrent workers on the one PVC with no cross-writes and correct
+  ownership (namespace SCC UID range 1000790000, no `sandbox_uid`
+  override; CephFS honors `fsGroup`); unlabeled PVCs rejected by
+  required-label admission with `resource_admission` left ON (read-only
+  mounts also require approval); caller PVCs resolve in the sandbox
+  namespace (release namespace when unset); `sub_path` variant untested.
+  `docs/project/spikes/S4-pvc-mounts-admission.md` filled, ADR-002 spike
+  outcome recorded, status page updated.
+- Spike S3 (issue #4) findings: the SDK terminal path verified go with
+  three conditions — `ExecSandboxInteractive` (PTY, binary
+  streams) works end-to-end behind a Node websocket bridge to xterm.js
+  against the deployed OpenShell 0.1.3 gateway (sandbox `s3-term`, ccbox
+  image, `tmux 3.7c`); interactive echo loop + tmux bootstrap/attach
+  exercised, resize/Ctrl-b scenarios wired but not observed to
+  completion (M2 re-run residual, flagged not claimed); conditions: grant `read:packages` and
+  install/verify the actual `@nvidia/openshell-sdk` package (the spike
+  validated the confirmed surface from the v0.1.3 source — the GitHub
+  Packages token lacked `read:packages`); the console backend proxies
+  gRPC (gateway 0.1.3 exposes no Connect-protocol/WebSocket RPC
+  endpoints); ADR-004's bootstrap consequence amended to durable setsid
+  daemonization of the tmux server (an exec-channel child server dies
+  with the channel). Pre-auth boundary held: bridge bound to `127.0.0.1`
+  only, gateway reached solely by the bridge process.
+  `docs/project/spikes/S3-terminal-streaming.md` filled, ADR-004
+  updated, status page updated.
+- Spike S9 (issue #11) findings: `pod.runtime_class_name` acceptance,
+  fail-closed RuntimeClass validation, admission-label composition, and
+  the full OpenShell policy stack on the runtime-class path verified go
+  with a probe RuntimeClass (`runc` handler) under per-create
+  `--driver-config-json`; Kata runtime **no-go on the target cluster** —
+  node is a KubeVirt VM and the sandboxed-containers operator is
+  bare-metal-only (install would reboot the only node, R13); guest-kernel
+  Landlock/seccomp verdict deferred to a Kata-capable cluster (OpenShell
+  fails closed, never silently weakened); provider-profile import +
+  placeholder-injection fact base recorded; M2 UX fact base added;
+  `docs/project/spikes/S9-kata-runtime-class.md` filled, ADR-001
+  runtime-class addendum updated, status page updated.
+- Spike S1 (issue #6) findings: **Keycloak (the platform-side RHBK
+  instance) chosen as the OIDC source** for the console session and the
+  gateway's OIDC auth mode — OpenShift OAuth fails the gateway's OIDC mode
+  (opaque `sha256~…` tokens, no `jwks_uri` in the
+  `oauth-authorization-server` metadata, route 404s the well-known paths;
+  the body's fallback trigger fired); full authenticated flow verified go
+  against a throwaway realm on the existing RHBK operator install
+  (`v26.4.16-opr.1`) — browser → console PKCE (S256) redirect → token
+  (900 s lifetime, `groups` claim present) → gateway API accepted, CLI
+  device-flow login + `sandbox list` go, unauthenticated requests rejected
+  (`missing authorization header`) while OIDC was on; gateway auth-only
+  mode requires `--set-string` with explicit empty roles (the chart omits
+  empty `--set` values from the rendered TOML, so compiled RBAC defaults
+  applied instead); **gateway reverted to #1's unauthenticated state and
+  verified** (mTLS registration works, zero OIDC lines in the rendered
+  config, throwaway OAuthClients + realm + CLI registration deleted);
+  configuration documentation tracked in #13.
+  `docs/project/spikes/S1-oidc-source.md` filled, ADR-005 IdP decision
+  recorded, status page updated.
+
+### Fixed
+
+- M0 skeleton review round 1 (issue #9): CI installs pnpm via `pnpm/action-setup` before `setup-node` caches it (setup-node's `cache: pnpm` requires pnpm on PATH); frontend `index.html` moved to `apps/frontend/index.html` (Vite default entry); Helm chart uses the `fullname` helper for resource names (honors `--release-name`) and `PORT` from `values.yaml`; dead root `@types/node` dep, dead turbo `lint`/`format` tasks and inert root vitest `include`/`exclude` removed; `CONTRIBUTING.md` quality-gate wording names the actual CI job order and the raw Biome command.
+- M0 drift findings: `docs/development/agent-profile.md` layout/verification/runtime sections updated to reflect landed M0 (pnpm workspace live, dependency install user host-side, scoped gate wording, dev-runtime host-side with log-based verification); `CONTRIBUTING.md` spike list corrected to S1–S9 (nine records) and the toolchain claim corrected (host shells install pnpm 9 directly, no Corepack).
 
 ### Changed
 
@@ -34,3 +235,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `scaffold-endpoint`, `build-adapter`, `translate-files`).
 - `CONTRIBUTING.md` spike list link fixed to `docs/project/spikes/`;
   `AGENTS.md` index table merged.
+- `CONTRIBUTING.md` gained a § Quality gate; root `AGENTS.md` points to it; `docs/architecture/overview.md` documents the M0 chart.
+- Spike S8 landing: `docs/project/spikes/S8-provider-profiles.md`
+  Findings filled (mechanism confirmation, per-harness discovery table,
+  the complete adapted profile, the four-harness adaptation path,
+  negative-test results, gotchas), ADR-005's S8 consequence updated with
+  the verified per-harness profile path and the go decision, status page
+  S8 row closed (M0 spikes complete).

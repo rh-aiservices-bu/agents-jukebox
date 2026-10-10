@@ -1,6 +1,8 @@
 # ADR-003 — Repo isolation: whole PVC + per-sandbox filesystem policy
 
-Status: decided, load-bearing assumption gated by spike S2 (2026-10-09)
+Status: decided + spike-verified (spike S2 **go**, 2026-10-10 — per-sandbox
+filesystem policy pins the working repo, enforced under `hard_requirement`,
+prover `within_boundary`)
 
 ## Context
 
@@ -34,9 +36,23 @@ working repository.
 
 ## Consequences
 
-- This is the load-bearing assumption of the project. If the policy shape
-  proves impractical (spike S2), fall back to option 2 plus
-  clone-via-UI-only.
+- This is the load-bearing assumption of the project. Spike S2 verified it
+  go (2026-10-10): a per-sandbox policy pinned `/sandbox/repos/repo-a`
+  read-write on OpenShell 0.1.3/k8s, denied every read/write outside it
+  (sibling repo, PVC root, `/.openshell`), kept `/tmp` writable, and
+  enforced under `hard_requirement` (fail-closed verified; `best_effort`
+  showed identical enforcement on a healthy kernel, with no silent drop).
+  If a future environment invalidates the shape, fall back to option 2
+  plus clone-via-UI-only. Three verified constraints shape the launch
+  paths: filesystem-policy changes require sandbox recreate (never live
+  — `policy set` additions save but do not take effect, removals and
+  Landlock changes are rejected); the prover 0.1.3 cannot verify a
+  boundary-vs-candidate filesystem addition (any non-identical path pair
+  returns `unsupported`/`unresolved_filesystem_path`), so consoles must
+  generate byte-identical boundaries or treat extra-path candidates as
+  unproven; and driver HOME on the k8s path is `/sandbox`, so harness
+  state dirs (`.claude`, `.omp/agent`) do not pre-exist and must be
+  listed in `read_write` (or grant `/sandbox`).
 - Clones and pushes run through a dedicated one-shot "clone sandbox" with
   git provider credentials attached per endpoint — credentials never touch
   the console backend and never appear in worker sandboxes.
