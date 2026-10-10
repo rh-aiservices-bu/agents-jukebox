@@ -8,38 +8,39 @@ Read with: [`status.md`](status.md) (where we are), [`../architecture/overview.m
 (how it works), [`../architecture/adrs/`](../architecture/adrs/) (why),
 [`spikes/`](spikes/) (what is unverified).
 
-## Phase 0 — Foundations (current)
+## Phase 0 — Foundations (complete)
 
-**M0 — Skeleton + reality checks.** An empty application with the quality
-gate working (pnpm/npm workspace, lint, typecheck, test runner, CI on PRs
-into `dev`), one deployment path (Helm chart for the console) already
-working, plus the cluster reality checks that gate everything else:
+**M0 — Skeleton + reality checks. DONE (2026-10-10).** The quality gate
+works (pnpm/Turborepo workspace, lint, typecheck, test runner, CI on PRs
+into `dev`), the Helm chart deployment path renders (2 Deployments + 2
+Services), and all nine cluster reality checks landed with verdicts —
+S4/S5/S2/S3/S6/S1/S7/S8 **go**, S9 **Kata no-go on the current cluster**
+(runtime-class plumbing go). The stack is pinned from the run: Agent
+Sandbox controller v1.0.6, OpenShell 0.1.3, target cluster OpenShift
+4.21.35 (single node, OVN-Kubernetes, ODF CephFS RWX). Findings in
+[`spikes/`](spikes/), ADRs updated with the verified consequences,
+current state in [`status.md`](status.md).
 
-- S4 + S5 first (cluster-level: OpenShell gateway + Agent Sandbox on
-  OpenShift; labeled-PVC create with two concurrent workers on one PVC).
-- S2 next (filesystem policy pinning one repo — the load-bearing
-  assumption).
-- S3 (terminal streaming from the SDK), S6 (create composition), S1
-  (OIDC source) after.
-- S7, S8 with the features they gate (clone flow, LLM launch).
-- S9 (Kata runtime class under OpenShell — optional hardening,
-  per-create opt-in) extends the S4/S5 cluster work.
+Delivered: quality gate green (host-side dynamic gate + CI), spikes
+recorded in [`spikes/`](spikes/), ADRs updated with findings, and a
+skeleton deployable to the cluster.
 
-Deliverable: quality gate green, spikes recorded in
-[`spikes/`](spikes/), ADRs updated with findings, and a skeleton deployable
-to the cluster.
+## Phase 1 — Core console (next)
 
-## Phase 1 — Core console
-
-**M1 — Repos + clone flow.** Repos PVC wiring, repo list from the PVC,
-clone-via-sandbox flow with the git provider (S7 wiring lands here).
+**M1 — Repos + clone flow (next).** Repos PVC wiring, repo list from
+the PVC, clone-via-sandbox flow with the git provider. Consumes the
+settled S7 wiring (clone-time symlink bootstrap) and S6 create
+composition.
 
 **M2 — Launch + terminal.** Sandbox launch from (repo × harness), five
-sandbox templates, per-sandbox filesystem policy (S2 shape), tmux + xterm
-terminal bridge (S3), lifecycle panel (status/logs/stop/delete).
+sandbox templates, per-sandbox filesystem policy (S2 shape: pin +
+`hard_requirement` + recreate-on-change), tmux + xterm terminal bridge
+(S3: gRPC proxy + setsid bootstrap), lifecycle panel
+(status/logs/stop/delete).
 
 **M3 — Credentials + editor links.** Provider attachments per create
-(S8), editor deep-links (`--editor vscode|cursor`), shared env ConfigMap
+(S8: one profile per harness, by reference — the settled S6 shape),
+editor deep-links (`--editor vscode|cursor`), shared env ConfigMap
 (ADR-006 channel 1).
 
 ## Phase 2 — Productization
@@ -47,12 +48,14 @@ terminal bridge (S3), lifecycle panel (status/logs/stop/delete).
 **M4 — Multi-worker guardrails.** Second-worker warning per repo
 (ADR-003), worktree guidance in the UI, sandbox naming conventions.
 
-**M5 — Release readiness.** Helm polish, OpenShift route + OIDC (S1),
-CHANGELOG discipline, version tags, first tagged release from `dev` to
-`main`.
+**M5 — Release readiness.** Helm polish, OpenShift Route + OIDC (S1:
+Keycloak wiring, the `--set-string` auth-only gotcha, enable/revert
+commands recorded in the S1 spike), CHANGELOG discipline, version
+tags, first tagged release from `dev` to `main`.
 
 ## Later (coarse, will change)
 
-- Team mode: namespace per user, RBAC mapping (builds on S1).
+- Team mode: namespace per user, RBAC mapping via the gateway's OIDC
+  `roles_claim=groups` mode (builds on S1's group-mapping finding).
 - Sandbox metrics surfaced in the lifecycle panel.
 - Harness config screens (central `.config/` management UI).

@@ -26,16 +26,24 @@ the user via OIDC and drives an OpenShell gateway through
 the gateway's Kubernetes driver: the Agent Sandbox controller creates a
 supervisor pod + workload pod pair per sandbox, the workload image comes
 from a per-harness sandbox template (`quay.io/guimou/<box>:<tag>`), and the
-console composes each create request — template image/resources, caller PVC
-mounts, per-sandbox filesystem policy, per-create provider attachments.
+console composes each create request — template reference (one
+`SandboxWorkloadTemplate` per harness owns image/resources/driver
+config) plus the per-create overlay (PVC mounts live in the template,
+policy, provider names, labels, command — spike S6 settled; ADR-002/
+ADR-006).
 
-All worker sandboxes mount one RWX repos PVC at `/sandbox/repos` (any mount
-under `/sandbox` replaces OpenShell's default workspace PVC). A per-sandbox
-filesystem policy pins the one repository that session works in. Harness
-terminals run inside tmux in the sandbox; the backend bridges the
-interactive exec stream to browser websockets (xterm.js) with resize
-forwarding. Repository clones run as one-shot sandboxes with git provider
-credentials attached per endpoint.
+All worker sandboxes mount one RWX repos PVC at `/sandbox/repos` (any
+mount under `/sandbox` replaces OpenShell's default workspace PVC —
+spike S4 verified go; ADR-002). A per-sandbox filesystem policy pins
+the one repository that session works in (spike S2 verified go:
+`hard_requirement`, recreate-on-change; ADR-003). Harness terminals
+run inside tmux in the sandbox; the backend bridges the interactive
+exec stream (gRPC `ExecSandboxInteractive`) to browser websockets
+(xterm.js) with resize forwarding (spike S3 verified go with
+conditions; ADR-004). Repository clones run as one-shot sandboxes with
+git provider credentials attached per endpoint, and wire the central
+per-harness instruction files in by clone-time symlink bootstrap from
+`/sandbox/repos/.config/` (spike S7 verified go; ADR-006).
 
 Credential injection: sandbox env holds opaque placeholders (e.g.
 `ANTHROPIC_API_KEY=dummy`); the OpenShell supervisor substitutes the real
@@ -67,18 +75,31 @@ flowchart LR
 
 ## Deployment topology
 
-- OpenShell gateway via Helm: `compute_driver = "kubernetes"`,
-  `allow_driver_config = true`, OIDC auth mode.
-- [Agent Sandbox](https://agent-sandbox.sigs.k8s.io) controller installed
-  once per cluster; OVN-Kubernetes enforces `NetworkPolicy` (a hard
-  OpenShell requirement).
+- OpenShell gateway via Helm (0.1.3): `compute_driver = "kubernetes"`,
+  `allow_driver_config = true`, OIDC auth mode. **M0 spike state: the
+  dev-cluster gateway runs unauthenticated (mTLS registration); the
+  OIDC wiring (Keycloak) is decided but lands in M5/#13.**
+- [Agent Sandbox](https://agent-sandbox.sigs.k8s.io) controller
+  (v1.0.6) installed once per cluster; OVN-Kubernetes enforces
+  `NetworkPolicy` (a hard OpenShell requirement — verified by spike S5
+  on OpenShift 4.21.35).
 - Repos PVC labeled for external resource admission
-  (`openshell.ai/sandbox-attachable=true` + workspace label).
-- Five sandbox templates, one per ccbox image.
+  (`openshell.ai/sandbox-attachable=true` + workspace label) and
+  mounted via caller PVC mounts (spike S4 verified go; ODF CephFS RWX).
+- Five sandbox templates, one per ccbox image — composed as
+  template-reference + per-create attachments (spike S6 settled; see
+  ADR-002/ADR-006).
 - Console (UI + backend) deployed in-cluster with OIDC client config.
 - **M0 Helm chart**: `infra/helm/agents-jukebox` — one Deployment+Service per app (frontend 8080, backend 3000 with `PORT` env and `/health` probes), placeholder images until builds land; no secret or credential wiring (invariant 6).
 
+Pinned versions from the M0 run: Agent Sandbox controller v1.0.6,
+OpenShell gateway/supervisor/sandbox-runtime 0.1.3, `openshell` CLI
+0.1.3, target cluster OpenShift 4.21.35 (single node, OVN-Kubernetes,
+ODF CephFS RWX storage) — see
+[`../project/spikes/S5-openshift-admission.md`](../project/spikes/S5-openshift-admission.md).
+
 Setup order and spike-gated steps: [`../project/overall-plan.md`](../project/overall-plan.md).
+Cluster prerequisites (operators, versions, install order): issue #14.
 
 ## Relation to ccbox
 

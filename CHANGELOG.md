@@ -19,6 +19,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - GitHub repo `rh-aiservices-bu/agents-jukebox` (private); `dev` default
   integration branch; branch protection on `main`/`dev`.
 - `.gitignore` for agent reports/plans/worktrees, logs and node artifacts.
+- M0 wrap-up sync: status page rewritten (M0 complete; per-spike M1
+  handoff bullets), Phase 0 closed in `overall-plan.md` (M1 next),
+  `architecture/overview.md` pinned to the verified environment
+  (Agent Sandbox v1.0.6, OpenShell 0.1.3, OpenShift 4.21.35, ODF
+  CephFS RWX) with the dev-gateway auth state noted, pnpm lockfile
+  committed after the host-side install.
 - M0 skeleton: pnpm workspace (Node 22, pnpm 9 via `pnpm/action-setup` in CI, Corepack on host shells), `apps/frontend` (React 19 + PatternFly 6 + Vite) and `apps/backend` (Fastify) stubs, `packages/tsconfig`, Biome lint gate, Vitest, `.github/workflows/ci.yml` (quality + test), Helm chart at `infra/helm/agents-jukebox`, per-area `AGENTS.md`.
 - Spike S8 (issue #8) findings: per-harness OpenShell provider profiles
   verified **go** end-to-end on the same OpenShift 4.21.35 cluster
