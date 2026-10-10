@@ -73,6 +73,25 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   placeholder-injection fact base recorded; M2 UX fact base added;
   `docs/project/spikes/S9-kata-runtime-class.md` filled, ADR-001
   runtime-class addendum updated, status page updated.
+- Spike S1 (issue #6) findings: **Keycloak (the platform-side RHBK
+  instance) chosen as the OIDC source** for the console session and the
+  gateway's OIDC auth mode — OpenShift OAuth fails the gateway's OIDC mode
+  (opaque `sha256~…` tokens, no `jwks_uri` in the
+  `oauth-authorization-server` metadata, route 404s the well-known paths;
+  the body's fallback trigger fired); full authenticated flow verified go
+  against a throwaway realm on the existing RHBK operator install
+  (`v26.4.16-opr.1`) — browser → console PKCE (S256) redirect → token
+  (900 s lifetime, `groups` claim present) → gateway API accepted, CLI
+  device-flow login + `sandbox list` go, unauthenticated requests rejected
+  (`missing authorization header`) while OIDC was on; gateway auth-only
+  mode requires `--set-string` with explicit empty roles (the chart omits
+  empty `--set` values from the rendered TOML, so compiled RBAC defaults
+  applied instead); **gateway reverted to #1's unauthenticated state and
+  verified** (mTLS registration works, zero OIDC lines in the rendered
+  config, throwaway OAuthClients + realm + CLI registration deleted);
+  configuration documentation tracked in #13.
+  `docs/project/spikes/S1-oidc-source.md` filled, ADR-005 IdP decision
+  recorded, status page updated.
 
 ### Fixed
 

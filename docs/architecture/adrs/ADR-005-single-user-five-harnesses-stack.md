@@ -15,8 +15,7 @@ The console needs a scope for v1: users, harness coverage, UI stack.
 
 ## Decision
 
-- Personal, single-user v1: OIDC via the user's IdP (OpenShift OAuth or
-  Keycloak — spike S1), one namespace, no RBAC mapping. Leaves room to grow.
+- Personal, single-user v1: OIDC via **Keycloak** (spike S1: the platform-side RHBK instance — OpenShift OAuth issues only opaque tokens with no JWKS, unusable by the gateway's OIDC mode; config documented in #13), one namespace, no RBAC mapping. Leaves room to grow.
 - All five harnesses at launch, via five sandbox templates (one per ccbox
   image — hard invariant, ADR-002).
 - Frontend: React + **PatternFly** (not shadcn/ui), xterm.js for terminals.

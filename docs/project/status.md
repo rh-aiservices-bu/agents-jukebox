@@ -2,12 +2,13 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-10 (#1/S5 + #2/S4 + #4/S3 spikes landed — gateway deployed, admission + OVN enforced, caller PVC mounts verified, SDK terminal path go with conditions)
+Updated: 2026-10-10 (#1/S5 + #2/S4 + #4/S3 + #6/S1 spikes landed — gateway deployed, admission + OVN enforced, caller PVC mounts verified, SDK terminal path go with conditions, OIDC source = Keycloak with gateway auth state reverted to unauthenticated)
 
 ## Current phase / milestone
 
 Phase 0 — **M0 (Skeleton + reality checks)** — skeleton **done**; spikes
-**#1 (S5) done**, **#2 (S4) done**, **#4 (S3) done**; spikes **#3, #5–#8 open**
+**#1 (S5) done**, **#2 (S4) done**, **#4 (S3) done**, **#6 (S1) done**; spikes
+**#3, #5, #7, #8 open**
 (#11/S9 done — Kata no-go on this cluster, optional per-create hardening).
 
 ## Done
@@ -58,28 +59,51 @@ Phase 0 — **M0 (Skeleton + reality checks)** — skeleton **done**; spikes
   0.1.3), and durable setsid daemonization of the tmux server bootstrap.
   Pre-auth boundary held (bridge on `127.0.0.1` only). Recorded in
   `docs/project/spikes/S3-terminal-streaming.md`; ADR-004 updated.
+- #6 (S1, OIDC source): **Keycloak (the platform-side RHBK instance) chosen**
+  as the OIDC source for both consumers — OpenShift OAuth fails the gateway's
+  OIDC mode (opaque `sha256~…` tokens, no JWKS discovery; the fallback
+  trigger fired). Full authenticated flow verified go against a throwaway
+  realm: browser → console PKCE redirect → token (900 s lifetime, `groups`
+  claim) → gateway API accepted; CLI device-flow login + `sandbox list` go;
+  unauthenticated requests rejected with `Authentication: Failed (missing
+  authorization header)` while OIDC was on. **Gateway auth
+  state reverted to #1's unauthenticated mode and verified** (mTLS
+  registration works, zero OIDC lines in the rendered config, throwaway
+  OAuthClients + realm deleted). Chart gotcha recorded: empty `--set` values
+  are omitted from the rendered TOML, so auth-only mode needs
+  `--set-string` with explicit empties. Configuration documentation is #13.
+  Recorded in `docs/project/spikes/S1-oidc-source.md`; ADR-005 updated.
 
 ## Next
 
-- #3 (S2, filesystem policy) → #5 (S6) / #6 (S1) → #7 (S7) /
+- #3 (S2, filesystem policy) → #5 (S6) → #7 (S7) /
   #8 (S8) with the features they gate; #11 (S9, optional per-create
   hardening) — runtime_class_name plumbing verified go, Kata runtime a
   no-go on this cluster (see ADR-001 addendum). S2 consumes the labeled
   `spike-s4-repos` PVC (seeded repo-a/repo-b) left in the sandbox
   namespace by #2 — the PVC-touching chain #2 → #3 → #7 stays sequential.
   Residual from S4: the `sub_path` mount variant needs one dedicated run
-  (ADR-003's fallback depends on it).
+  (ADR-003's fallback depends on it). #13 (Keycloak configuration guide)
+  consumes the S1 decision — realm/clients/group-mapping path recorded in
+  `docs/project/spikes/S1-oidc-source.md`; M5 consumes the recorded
+  enable/revert commands and the auth-only `--set-string` gotcha.
 
 ## Known limitations / open questions
 
 - Spikes done: S5 (admission + OVN enforced), S4 (caller PVC mounts go),
   S3 (SDK terminal path go with three conditions), S9 (Kata no-go on this
-  cluster, plumbing go). Open: S2 (load-bearing for repo isolation),
-  S6, S1, S7, S8.
+  cluster, plumbing go), S1 (OIDC source = Keycloak/RHBK; flow verified;
+  gateway auth reverted to unauthenticated). Open: S2 (load-bearing for
+  repo isolation), S6, S7, S8.
   S5 — finding (chart UID defaults vs the OpenShift SCC namespace range)
   recorded in `docs/project/spikes/S5-openshift-admission.md`.
   S4 — caller PVCs resolve in the sandbox namespace (release namespace
   when `server.sandboxNamespace` is unset); `sub_path` untested.
+  S1 — decision recorded (Keycloak/RHBK platform-side); auth-only gotcha
+  (chart omits empty `--set` values → compiled RBAC defaults apply; use
+  `--set-string` with explicit empties) and the bad-issuer CrashLoopBackOff
+  recovery (`oc delete pod --force` before `helm rollback`) recorded in
+  `docs/project/spikes/S1-oidc-source.md`.
   S3 — conditions: `read:packages` token + npm package verification,
   backend gRPC proxying, durable setsid tmux bootstrap; numeric
   latency/reconnect sampling and the resize/Ctrl-b scenario checks are
@@ -92,8 +116,10 @@ Phase 0 — **M0 (Skeleton + reality checks)** — skeleton **done**; spikes
   handoff.
 
 ## Recent notable changes
-- 2026-10-10: #11 (S9, Kata runtime class) landed — findings-only docs
-  commit; probe RuntimeClass and sample provider were throwaway, deleted.
+- 2026-10-10: #6 (S1, OIDC source) landed — findings-only docs commit;
+  throwaway OAuthClients, Keycloak realm `aj-probe`, CLI registration and
+  tokens deleted; gateway helm release back at #1's values (rev 10 =
+  rev 2 content, OIDC disabled).
 
 - 2026-10-10: #2 (S4, caller PVC mounts + admission labels) landed —
   findings-only docs commit; labeled `spike-s4-repos` PVC (seeded
