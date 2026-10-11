@@ -10,6 +10,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Shared repos PVC wiring (issue #21): Helm PVC template + `reposPvc` values
+  (admission-labeled, ODF CephFS RWX 10Gi, applied into the gateway's sandbox
+  namespace), backend `composeReposMount` driver-config helper
+  (`REPOS_MOUNT_PATH`, S4-verified mount shape), and the central
+  `.config/AGENTS.md` seed source (`infra/repos/.config/`).
 - Founding documentation: architecture overview, ADR-001…ADR-006, overall
   plan (Phases 0–2), spike records S1–S8, project status, CONTRIBUTING
   workflow (dev/main branch model, milestone branches, release tagging),

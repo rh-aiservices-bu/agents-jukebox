@@ -74,7 +74,7 @@ The gate is the contract for every change. Run it locally before pushing and it 
   - `pnpm dedupe --check`
 - Docs: `pnpm exec markdownlint-cli2 '**/*.md'` and keep all doc links resolving.
 - Scoped (iterate fast): `pnpm -C apps/frontend typecheck && pnpm -C apps/frontend test` (same for `apps/backend`); recursive: `pnpm -r typecheck && pnpm -r test`.
-- Helm: `helm lint infra/helm/agents-jukebox` and `helm template agents-jukebox infra/helm/agents-jukebox` (must render 2 Deployments + 2 Services + NOTES.txt).
+- Helm: `helm lint infra/helm/agents-jukebox` and `helm template agents-jukebox infra/helm/agents-jukebox` (must render 2 Deployments + 2 Services + NOTES.txt and the `reposPvc.name` PersistentVolumeClaim).
 - Dev servers: `pnpm dev` (turbo, persistent) — frontend on 5173, backend on 3000, both bound `0.0.0.0` (reachable from the host at `host.containers.internal`). Output is teed to `logs/frontend.log` and `logs/backend.log` (gitignored) — tail them for live logs.
 
 ## Versioning

@@ -8,4 +8,9 @@ Try it:
   kubectl port-forward svc/{{ include "agents-jukebox.fullname" . }}-frontend 8080:8080
   kubectl port-forward svc/{{ include "agents-jukebox.fullname" . }}-backend 3000:3000
 
+Repos PVC:
+  helm template agents-jukebox <this chart dir> --namespace openshell -s templates/repos-pvc.yaml | kubectl apply -f -
+  The PVC must be applied into the gateway's sandbox namespace (spike S4) —
+  this console chart itself is not deployed in M1.
+
 Note: the image references in values.yaml are placeholders — real image builds land in a later milestone.
