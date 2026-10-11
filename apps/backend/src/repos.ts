@@ -1,5 +1,5 @@
-import { readFile, readdir, stat } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
+import { readFile, readdir, stat } from 'node:fs/promises';
 
 import { REPOS_MOUNT_PATH, type RepoSummary } from '@agents-jukebox/shared';
 
