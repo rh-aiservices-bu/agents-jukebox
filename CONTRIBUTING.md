@@ -5,7 +5,7 @@
 | Branch | Role |
 |---|---|
 | `main` | **Release branch.** Always shippable. Only release PRs from `dev` land here; every merge is followed by a release version tag. |
-| `dev` | **Default branch and integration branch.** All development flows through it. CI runs the full quality gate on every PR into `dev`. |
+| `dev` | **Default branch and integration branch.** All development flows through it. CI runs the quality gate on every PR into `dev`; a merge push whose content is byte-identical to the validated PR head skips the duplicated re-run (the CI `gate` job). |
 | `milestone/<name>` | One branch per milestone, cut from `dev`. All milestone work lands here; merged back to `dev` via PR. |
 | `fix/<name>`, `spike/<name>` | Ad-hoc branches from `dev` for bug fixes and spikes; same PR path into `dev`. |
 
@@ -32,6 +32,15 @@
    the issues it closes. Review before merge; the quality gate (lint,
    typecheck, tests; browser verification for UI; real-gateway exercise for
    sandbox behavior — see `AGENTS.md` § Verification) must pass.
+
+   **Merge method — standard merge by default:** keep history — merge
+   commits (GitHub's *Create a merge commit*) are the default for every PR
+   into `dev` and `main`, so the branch structure and the PR remain visible
+   in history. Squash-merge is the exception, for trivial small edits where
+   the branch history would be noise (a single-commit chore branch). Note
+   the CI merge-skip gate relies on merge commits: a squash-merge has a
+   single parent, so `HEAD^2` never exists and its push always re-runs the
+   full gates (safe, just not optimized).
 6. **Release.** When `dev` has accumulated releasable work, open a PR from
    `dev` into `main`, merge it, then tag the release
    (`git tag -a vX.Y.Z -m "..." && git push origin vX.Y.Z`). Release notes
