@@ -90,7 +90,7 @@ flowchart LR
   template-reference + per-create attachments (spike S6 settled; see
   ADR-002/ADR-006).
 - Console (UI + backend) deployed in-cluster with OIDC client config.
-- **M0 Helm chart**: `infra/helm/agents-jukebox` — one Deployment+Service per app (frontend 8080, backend 3000 with `PORT` env and `/health` probes), placeholder images until builds land; no secret or credential wiring (invariant 6).
+- **M0 Helm chart**: `infra/helm/agents-jukebox` — one Deployment+Service per app (frontend 8080, backend 3000 with `PORT` env and `/health` probes), plus the admission-labeled repos PVC template (`reposPvc` values; applied into the gateway's sandbox namespace, not released with the console — spike S4), placeholder images until builds land; no secret or credential wiring (invariant 6).
 
 Pinned versions from the M0 run: Agent Sandbox controller v1.0.6,
 OpenShell gateway/supervisor/sandbox-runtime 0.1.3, `openshell` CLI
