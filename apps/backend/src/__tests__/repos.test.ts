@@ -64,7 +64,7 @@ describe('GET /api/repos', () => {
     ]);
   });
 
-  it('lists bare repos, omits defaultBranch for detached HEAD, returns [] for an empty root', async () => {
+  it('lists bare repos, omits defaultBranch for detached HEAD', async () => {
     const root = await makeRoot();
     process.env.REPOS_ROOT = root;
     await bareDir(root, 'bare', 'trunk');
