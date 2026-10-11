@@ -142,6 +142,8 @@ jobs:
     outputs:
       code_affected: ${{ steps.classify.outputs.code_affected }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Classify PR diff against the gate-coverage path set
         id: classify
         env:
