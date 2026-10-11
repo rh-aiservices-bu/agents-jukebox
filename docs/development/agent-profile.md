@@ -86,16 +86,18 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
   `feat/m0-3-terminal-stream`).
 - **Commit format:** imperative, conventional-commit type prefix, one
   logical change: `<type>(<scope>): <summary>`. Milestone-issue commits add
-  ` (#<N>)`.
+  `(#<N>)` to the merge-commit message.
 - **Integrate sequence** (from the main checkout on the milestone branch):
 
   ```bash
-  git merge --squash <issue-branch>
-  git commit -m "<type>(<scope>): <summary> (#<N>)"
+  git merge --no-ff <issue-branch> -m "Merge <issue-branch>: <summary> (#<N>)"
   git worktree remove <worktree>
   git branch -f <issue-branch> HEAD~0   # safety hook blocks -d on unmerged branch
   git branch -d <issue-branch>
   ```
+
+  Merge commits are the default (history preserved); squash only for
+  trivial single-commit chores.
 
 ## Layout
 
