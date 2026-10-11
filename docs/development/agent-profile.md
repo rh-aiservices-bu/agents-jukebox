@@ -65,6 +65,16 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
   spec comment.
 - **Spec comments:** first line `**Spec (YYYY-MM-DD)**`, then the headings
   of the work-item template verbatim (`.omp/skills/implement/references/work-item-template.md`).
+- **Issues during execution:** defects detected while implementing and
+  follow-ups discovered along the way become GitHub issues **immediately**
+  — created with `gh issue create`, fully documented at creation (summary,
+  why, constraints, validation), attached to the current milestone when
+  milestone-scoped, backlog otherwise; labeled by area (`bug` for defects,
+  `enhancement` for follow-ups). Do not batch them into the plan, do not
+  park them in notes or chat: the tracker is where work lives. Trivial
+  in-flight fixes the current issue's diff already covers stay in that
+  issue's PR; anything beyond it is an issue. Never close issues without
+  the user (profile *Identity*).
 - **Tracking/index issue convention:** none.
 - **Labels:** `bug`, `documentation`, `enhancement`, `question`, `spike`
   (reality-check spike: throwaway experiment, findings recorded in

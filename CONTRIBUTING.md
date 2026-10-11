@@ -46,7 +46,15 @@
    (`git tag -a vX.Y.Z -m "..." && git push origin vX.Y.Z`). Release notes
    summarize the milestones included. `main` is only ever advanced by release
    PRs, and each release PR is followed immediately by its version tag.
-7. **Bug fixes.** `fix/<name>` from `dev`, PR back into `dev`. If a fix must
+7. **Issues during execution.** Defects detected while implementing and
+   follow-ups discovered along the way become GitHub issues **immediately**
+   — fully documented at creation (summary, why, constraints, validation),
+   not notes in a plan or chat. Milestone-scoped defects/follow-ups attach
+   to the current milestone; everything else goes to the backlog. The plan
+   is the revision artifact, not the tracker — the tracker is where work
+   lives. Trivial in-flight fixes that the current issue's diff already
+   covers stay in that issue's PR; anything beyond it is an issue.
+8. **Bug fixes.** `fix/<name>` from `dev`, PR back into `dev`. If a fix must
    ship immediately, it lands in `dev` first, then rides the release PR (or
    an early release) into `main`. Cherry-picking directly into `main` is not
    allowed.
