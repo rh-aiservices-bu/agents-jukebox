@@ -63,6 +63,8 @@
 
 The gate is the contract for every change. Run it locally before pushing and it runs in CI on every PR.
 
+**Markdown lint hook (one-time per clone):** `git config core.hooksPath .githooks` — every commit then lints its staged `.md` files (`.githooks/pre-commit`, `markdownlint-cli2`). Failures block the commit; `--no-verify` skips it, the CI docs gate remains the backstop. `core.hooksPath` is not versioned — set it once per clone.
+
 - Toolchain: Node 22 (version in `.nvmrc`); pnpm 9.15.9 pinned by the `packageManager` field (CI installs it via `pnpm/action-setup`; host shells install pnpm 9 directly — no Corepack). On a fresh clone run `pnpm install` (host side — the dev container does not install packages).
 - Full gate (CI `quality` job runs `lint → typecheck → build → dedupe`; tests run in the separate CI `test` job):
   - `pnpm lint` (Biome, `--error-on-warnings` — raw: `biome check --error-on-warnings .`)
