@@ -30,8 +30,6 @@ jobs:
         run: echo "//npm.pkg.github.com/:_authToken=${{ secrets.GH_PACKAGES_TOKEN }}" > ~/.npmrc
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-        env:
-          NPM_CONFIG_USERCONFIG: ${{ github.workspace }}/.npmrc.ci
       - name: Lint
         run: pnpm lint
       - name: Typecheck
@@ -56,7 +54,5 @@ jobs:
         run: echo "//npm.pkg.github.com/:_authToken=${{ secrets.GH_PACKAGES_TOKEN }}" > ~/.npmrc
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-        env:
-          NPM_CONFIG_USERCONFIG: ${{ github.workspace }}/.npmrc.ci
       - name: Run tests
         run: CI=true pnpm test

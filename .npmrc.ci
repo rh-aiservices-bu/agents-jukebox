@@ -1,4 +1,0 @@
-# CI-only npmrc: GitHub Packages routing. Auth comes from the workflow step
-# that writes //npm.pkg.github.com/:_authToken into the user-level ~/.npmrc
-# (repo-controlled files must not carry auth: GHSA-3qhv-2rgh-x77r).
-@nvidia:registry=https://npm.pkg.github.com
