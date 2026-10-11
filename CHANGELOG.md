@@ -10,6 +10,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Repo list API (issue #22): new `@agents-jukebox/shared` workspace package
+  (`REPOS_MOUNT_PATH`, `RepoSummary`), backend `listRepos` scan helper
+  (directory + `.git` dir/file worktree + bare detection, `defaultBranch`
+  via the `HEAD` file only, metadata-only) and `GET /api/repos` (bare array
+  sorted by name, `REPOS_ROOT` env default `/sandbox/repos`, 503 on a
+  missing root, no cache — the scan is the source at request time).
 - Shared repos PVC wiring (issue #21): Helm PVC template + `reposPvc` values
   (admission-labeled, ODF CephFS RWX 10Gi, applied into the gateway's sandbox
   namespace), backend `composeReposMount` driver-config helper
