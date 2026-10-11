@@ -1,8 +1,10 @@
 # Overall plan — agents-jukebox
 
 Phases and milestones with goals and rough scope. Cross-cutting work (CI,
-deployment, docs) is explicit. Only the next milestone is planned in
-detail; the rest is coarse and will be reshaped by what we learn.
+deployment, docs) is explicit. Only the next phase is planned in detail
+(`docs/project/plans/phase-<N>.md` — created after the previous phase
+finishes, revised with the user before execution); the rest is coarse and
+will be reshaped by what we learn.
 
 Read with: [`status.md`](status.md) (where we are), [`../architecture/overview.md`](../architecture/overview.md)
 (how it works), [`../architecture/adrs/`](../architecture/adrs/) (why),
