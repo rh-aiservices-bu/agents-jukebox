@@ -12,13 +12,160 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Only cancel superseded runs on non-dev refs (PRs). Dev runs queue instead
+  # of cancelling: a queued dev run starts after the previous one finishes,
+  # and cancel-in-progress on dev could strand a merge's summary mid-flight.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/dev' }}
 
 jobs:
+  # =========================================================================
+  # Gate-skip on merge: a push to dev is almost always a merge whose content
+  # is byte-identical to a PR head that went green minutes earlier (solo-dev
+  # repo, dev rarely moves between PR-green and merge). Re-running the
+  # quality gates on identical content proves nothing and bills ~13 min of
+  # duplicated Quality+Test.
+  #
+  # skip_gates=true requires BOTH:
+  #   1. `git diff --quiet HEAD^2 HEAD` — the merge result is byte-identical
+  #      to the PR head (fails for non-merge pushes and for merges where dev
+  #      had moved, i.e. content that never ran through PR CI).
+  #   2. The PR head SHA has completed+success check runs for every gate
+  #      name listed in REQUIRED_CHECKS (checks:read API).
+  # Everything else — direct pushes, workflow_dispatch, API errors, script
+  # errors — fails closed to running the full gates.
+  gate:
+    name: Gate (reuse PR validation)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    # A gate failure must fail OPEN (gates run) without poisoning downstream
+    # failure() checks — an unexpected gate crash would otherwise block the
+    # gates even after they would have run green.
+    continue-on-error: true
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      skip_gates: ${{ steps.decide.outputs.skip_gates }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # HEAD plus both parents of a merge commit.
+          fetch-depth: 2
+
+      # TRUST NOTE: check-run names on the PR head come from the PR's own
+      # workflow definition. In a solo repo that's fine; the day untrusted
+      # fork PRs are merged, a PR could ship trivially-green jobs with these
+      # names and its merge would skip the real gates — revisit then.
+      - name: Decide whether PR CI already validated this content
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          # Keep in sync with the gated job names below — enforced by the
+          # Quality job's "gate list drift" step: every job that skips via
+          # skip_gates must be listed here.
+          REQUIRED_CHECKS: |-
+            Quality
+            Test
+        run: |
+          set -euo pipefail
+          skip=false
+          finish() { echo "skip_gates=${skip}" >> "$GITHUB_OUTPUT"; }
+          trap finish EXIT
+          trap 'echo "::warning::gate check errored; running full gates"; exit 0' ERR
+
+          if ! pr_head=$(git rev-parse HEAD^2 2>/dev/null); then
+            echo "Not a merge commit — running full gates."
+            exit 0
+          fi
+
+          if ! git diff --quiet HEAD^2 HEAD; then
+            echo "Merge result differs from PR head (dev moved) — running full gates."
+            exit 0
+          fi
+
+          runs=$(gh api "repos/${REPO}/commits/${pr_head}/check-runs" \
+            --paginate --jq '.check_runs[] | "\(.name)\t\(.status)\t\(.conclusion)"')
+
+          all_green=true
+          while IFS= read -r required; do
+            [ -z "$required" ] && continue
+            # A head SHA can carry several same-named runs (PRs to dev AND
+            # main, re-runs): require EVERY one of them green, since the
+            # API's ordering between check suites is unspecified.
+            matches=$(printf '%s\n' "$runs" | awk -F'\t' -v n="$required" '$1 == n')
+            if [ -z "$matches" ]; then
+              echo "No check run named '$required' on ${pr_head} — running full gates."
+              all_green=false
+              break
+            fi
+            # `skipped` is accepted alongside `success`: a gate-skip-worthy
+            # run (docs-only) legitimately skips Quality/Test on the PR, and
+            # re-running them on the byte-identical push would prove nothing.
+            # Cancelled/failure/timed_out still fall through to full gates.
+            bad=$(printf '%s\n' "$matches" \
+              | awk -F'\t' '!($2 == "completed" && ($3 == "success" || $3 == "skipped"))')
+            if [ -n "$bad" ]; then
+              echo "Non-green run(s) named '$required' on ${pr_head} — running full gates:"
+              printf '%s\n' "$bad"
+              all_green=false
+              break
+            fi
+          done <<< "$REQUIRED_CHECKS"
+
+          if [ "$all_green" = "true" ]; then
+            echo "Merge content identical to PR head ${pr_head} with green gates — skipping quality gates."
+            skip=true
+          fi
+
+  # =========================================================================
+  # Path-aware gating on PRs: this cheap job classifies the PR diff
+  # (gh api pulls/files) and Quality/Test carry a job-level `if:` on its
+  # output — a skipped job still reports a `skipped` conclusion, which the
+  # merge-skip gate accepts as satisfied. Only the conservative
+  # no-coverage set (docs/**, **/*.md, .github/**, infra/helm/** — MINUS
+  # .github/workflows/ci.yml, which is the gate itself and must re-run) may
+  # skip; every abnormal path in the script fails closed to
+  # code_affected=true. On non-PR events this job is skipped and its empty
+  # output means "run" downstream.
+  classify:
+    name: Classify changed paths
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    # A classifier crash must fail OPEN (gates run) without poisoning
+    # downstream !cancelled() conditions — same pattern as the gate job.
+    continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code_affected: ${{ steps.classify.outputs.code_affected }}
+    steps:
+      - name: Classify PR diff against the gate-coverage path set
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: bash .github/scripts/classify-pr-paths.sh
+
   quality:
     name: Quality
+    needs: [gate, classify]
+    # !cancelled(): on push events the gate job is skipped entirely, and on
+    # a gate-job failure we fail OPEN into running the gates — both must not
+    # skip this job, so the default success() dependency check is overridden.
+    # code_affected != 'false': skip ONLY on an explicit no-coverage verdict
+    # from the classify job — empty/missing output (push events, a crashed
+    # classifier) runs the gates.
+    if: ${{ !cancelled() && needs.gate.outputs.skip_gates != 'true' && needs.classify.outputs.code_affected != 'false' }}
     timeout-minutes: 20
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
@@ -39,10 +186,27 @@ jobs:
       - name: Dedupe check
         run: pnpm dedupe --check
 
+      # REQUIRED_CHECKS drift fails OPEN in one direction: adding a new
+      # quality-gate job without listing it in the gate job's REQUIRED_CHECKS
+      # would let every merge silently skip it forever. The bijection is
+      # enforced here on every PR run of this job.
+      - name: Verify gate-skip check list matches gated jobs
+        # PyYAML ships with ubuntu-latest in practice (yamllint depends on
+        # it) but is not a documented guarantee — install if missing rather
+        # than failing every PR on a runner-image change.
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || pip install --quiet pyyaml
+          python3 .github/scripts/check-gate-list.py
+
   test:
     name: Test
+    needs: [gate, classify]
+    # Same gating as Quality — see the comment there.
+    if: ${{ !cancelled() && needs.gate.outputs.skip_gates != 'true' && needs.classify.outputs.code_affected != 'false' }}
     timeout-minutes: 20
     runs-on: ubuntu-latest
+    env:
+      CI: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
