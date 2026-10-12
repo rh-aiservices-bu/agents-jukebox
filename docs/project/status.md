@@ -2,9 +2,8 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-12 — M1 MERGED into `dev` (PR #34, `073d7bd6`); real-gateway
-clone legs PASSED (4a/4b + bad-URL; #21/#23/#24 comments); 4e/4f/4g
-remaining (need the PVC-backed root check); M2 next.
+Updated: 2026-10-12 — M1 MERGED + validated (PR #34, `073d7bd6`); clone
+legs PASSED; 4e/4f/4g deferred to M2 (backend-in-cluster); M2 next.
 
 ## Current phase / milestone
 
@@ -28,8 +27,9 @@ error-body shape — the clone API's `{ error: { code, message } }` vs the
 repo list's bare `{ error: string }`).
 
 **Next:** M2 (launch + terminal, #25–#28) — plan-milestone M2 next; the
-remaining M1 validation legs (4e/4f/4g) need the PVC-backed root check
-(see below).
+remaining M1 validation legs (4e/4f/4g) are **deferred to M2** (dated
+decisions on #22/#23/#24, 2026-10-12): the backend-in-cluster
+deployment mounts the repos PVC, closing the list/tree check.
 
 **Real-gateway legs (2026-10-12, first run):** git provider `github-clone`
 created (profile `github-https` imported platform-scoped — no built-in
@@ -40,11 +40,11 @@ enforced live). Clone legs: 4a PASS (real clone → `completed` exitCode
 0, ~2 min), 4b PASS (sandbox deleted after terminal, next poll
 `deleted`), bad-URL PASS (terminal `error` exitCode 1, no partial tree;
 sandbox orphaned — pull-driven cleanup never fired without a poll,
-cleaned manually, exactly the #31 residual). **Remaining (4e/4f/4g):**
-target-exists 409, #24 symlink inspection on the PVC, list-vs-tree
-re-check — all need the list/tree check to see the PVC-backed root,
-which the host-side backend cannot mount at `/sandbox/repos` (points
-`REPOS_ROOT` at a local mirror, or validates in-cluster at M2+).
+cleaned manually, exactly the #31 residual). **4e/4f/4g DEFERRED TO M2**
+(dated decisions on #22/#23/#24): target-exists 409, #24 symlink
+inspection on the PVC, list-vs-tree re-check — the backend-in-cluster
+deployment mounts the repos PVC at `/sandbox/repos`, closing the
+list/tree check the host-side backend cannot run.
 
 What M1 inherits from the spikes — one handoff bullet each:
 
