@@ -10,6 +10,43 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- AGENTS.md bootstrap (issue #24): the clone command is composed as a
+  `sh -c` script — `git clone` into the repos tree, then the S7-verified
+  never-clobber `wire()` loop symlinks `AGENTS.md` (plus optional
+  `CLAUDE.md`/`QWEN.md`) to the central `/sandbox/repos/.config/` seed
+  (`|| true`: an absent optional file is a no-op, not a failure). The URL
+  and destination ride as quoted positional parameters — never interpolated
+  into the script text — and the command carries no `--` token (S7 gotcha
+  #1).
+- Clone flow API (issue #23): `POST /api/repos/clone` and
+  `GET /api/repos/clone/:name/status` launch one-shot clone sandboxes on
+  the `repos-clone` template with a deterministic UUIDv5 `requestId`
+  (at-most-once admission). New structural gateway client in
+  `src/gateway/client.ts` — the single runtime `@nvidia/openshell-sdk`
+  import point (raw `createSandbox` for the `requestId`; curated
+  get/delete/waitDeleted). The git provider is referenced by NAME only
+  (`GIT_PROVIDER_NAME` — ADR-006, invariant 3). The `repos-clone`
+  template is a one-time cluster fixture (procedure in
+  `docs/project/status.md`); `apps/backend/AGENTS.md` SDK rule updated.
+- Repo list API (issue #22): new `@agents-jukebox/shared` workspace package
+  (`REPOS_MOUNT_PATH`, `RepoSummary`), backend `listRepos` scan helper
+  (directory + `.git` dir/file worktree + bare detection, `defaultBranch`
+  via the `HEAD` file only, metadata-only) and `GET /api/repos` (bare array
+  sorted by name, `REPOS_ROOT` env default `/sandbox/repos`, 503 on a
+  missing root, no cache — the scan is the source at request time).
+- Shared repos PVC wiring (issue #21): Helm PVC template + `reposPvc` values
+  (admission-labeled, ODF CephFS RWX 10Gi, applied into the gateway's sandbox
+  namespace), backend `composeReposMount` driver-config helper
+  (`REPOS_MOUNT_PATH`, S4-verified mount shape), and the central
+  `.config/AGENTS.md` seed source (`infra/repos/.config/`).
+- M1 integration housekeeping (issue #23 follow-ups): `pnpm-lock.yaml`
+  restored with the `packages/shared` workspace links, and the
+  repos-tree env unified on `REPOS_ROOT` — the clone flow's
+  `REPOS_TREE_DIR` folded into #22's `REPOS_ROOT` (same
+  `/sandbox/repos` default), `apps/backend/AGENTS.md` SDK import rule
+  made precise (runtime imports in `src/gateway/` only; tests may
+  import the SDK error classes). `driver-config.ts` re-exports the
+  shared `REPOS_MOUNT_PATH` constant (single definition source).
 - Founding documentation: architecture overview, ADR-001…ADR-006, overall
   plan (Phases 0–2), spike records S1–S8, project status, CONTRIBUTING
   workflow (dev/main branch model, milestone branches, release tagging),
