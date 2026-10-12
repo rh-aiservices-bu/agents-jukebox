@@ -1,6 +1,15 @@
 import { createApp } from './app.js';
+import { loadConfig } from './config.js';
+import { createGatewayClient } from './gateway/client.js';
 
-createApp().listen({
-  port: process.env.PORT ? Number(process.env.PORT) : 3000,
-  host: '0.0.0.0',
+async function run(): Promise<void> {
+  const config = loadConfig(process.env);
+  const gateway = await createGatewayClient(config);
+  const app = createApp({ clone: { gateway, config } });
+  await app.listen({ port: config.port, host: '0.0.0.0' });
+}
+
+run().catch((err: unknown) => {
+  console.error(`ERR: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
 });

@@ -1,9 +1,15 @@
-import Fastify, { type FastifyInstance } from 'fastify';
-
 import { REPOS_MOUNT_PATH } from '@agents-jukebox/shared';
+import Fastify, { type FastifyInstance } from 'fastify';
+import type { BackendConfig } from './config.js';
+import type { GatewayClient } from './gateway/client.js';
+import { registerCloneRoutes } from './repos/clone.js';
 import { listRepos } from './repos.js';
 
-export function createApp(): FastifyInstance {
+export interface CreateAppOptions {
+  clone?: { gateway: GatewayClient; config: BackendConfig };
+}
+
+export function createApp(options?: CreateAppOptions): FastifyInstance {
   const app = Fastify();
   const reposRoot = process.env.REPOS_ROOT ?? REPOS_MOUNT_PATH;
 
@@ -21,6 +27,10 @@ export function createApp(): FastifyInstance {
       throw err;
     }
   });
+
+  if (options?.clone) {
+    registerCloneRoutes(app, options.clone);
+  }
 
   return app;
 }

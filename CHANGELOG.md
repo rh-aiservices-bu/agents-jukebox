@@ -10,6 +10,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Clone flow API (issue #23): `POST /api/repos/clone` and
+  `GET /api/repos/clone/:name/status` launch one-shot clone sandboxes on
+  the `repos-clone` template with a deterministic UUIDv5 `requestId`
+  (at-most-once admission). New structural gateway client in
+  `src/gateway/client.ts` — the single runtime `@nvidia/openshell-sdk`
+  import point (raw `createSandbox` for the `requestId`; curated
+  get/delete/waitDeleted). The git provider is referenced by NAME only
+  (`GIT_PROVIDER_NAME` — ADR-006, invariant 3). The `repos-clone`
+  template is a one-time cluster fixture (procedure in
+  `docs/project/status.md`); `apps/backend/AGENTS.md` SDK rule updated.
 - Repo list API (issue #22): new `@agents-jukebox/shared` workspace package
   (`REPOS_MOUNT_PATH`, `RepoSummary`), backend `listRepos` scan helper
   (directory + `.git` dir/file worktree + bare detection, `defaultBranch`
