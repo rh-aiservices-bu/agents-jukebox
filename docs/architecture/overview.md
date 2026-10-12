@@ -43,7 +43,9 @@ exec stream (gRPC `ExecSandboxInteractive`) to browser websockets
 conditions; ADR-004). Repository clones run as one-shot sandboxes with
 git provider credentials attached per endpoint, and wire the central
 per-harness instruction files in by clone-time symlink bootstrap from
-`/sandbox/repos/.config/` (spike S7 verified go; ADR-006).
+`/sandbox/repos/.config/` (spike S7 verified go; ADR-006). The
+console⇄gateway clone contract (one-shot lifecycle, deterministic
+requestId, error facade) is ADR-008.
 
 Credential injection: sandbox env holds opaque placeholders (e.g.
 `ANTHROPIC_API_KEY=dummy`); the OpenShell supervisor substitutes the real
