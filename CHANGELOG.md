@@ -22,6 +22,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `client_credentials`; ratified as part of the M0 wrap-up.
 - GitHub repo `rh-aiservices-bu/agents-jukebox` (private); `dev` default
   integration branch; branch protection on `main`/`dev`.
+- Spike S10 (desk spike, 2026-10-12): Omnigent gap analysis —
+  meta-harness vs orchestration-console comparison against the Omnigent
+  product docs and host-image Dockerfile; build-vs-adopt verdict
+  (**pursue** — the large-company target buys certified pinned
+  per-harness images, compute-surface-never-sees-keys credentials,
+  structural isolation, central instruction governance, and turnkey
+  OpenShift); do-not-build list closed by ADR (action-level policies,
+  message transcripts, backend credentials); Phase 2 parity scoping
+  (desktop/phone app, durable lifecycle records, read-only spectating,
+  REST docs, sequenced after M2); future spike briefs S11
+  (Omnigent-on-OpenShift reality check, gated on M1/M2 surfaces) and
+  S12 (spawn latency / warm pools on the gateway, independent).
 - `.gitignore` for agent reports/plans/worktrees, logs and node artifacts.
 - M0 wrap-up sync: status page rewritten (M0 complete; per-spike M1
   handoff bullets), Phase 0 closed in `overall-plan.md` (M1 next),

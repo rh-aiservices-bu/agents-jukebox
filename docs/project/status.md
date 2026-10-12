@@ -3,7 +3,7 @@
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
 Updated: 2026-10-10 — M0 wrap-up sync. M0 is complete; next milestone is
-M1.
+M1. S10 (Omnigent gap analysis, desk spike) added 2026-10-12.
 
 ## Current phase / milestone
 
@@ -73,6 +73,21 @@ spikes — one handoff bullet each:
   per-create, validated fail-closed); admission labels are required on
   RuntimeClass references; surface the per-create opt-in only when the
   cluster exposes a Kata RuntimeClass.
+- **S10 (Omnigent gap analysis, desk spike, 2026-10-12):** Omnigent is a
+  meta-harness (runner wraps the harness; in-session action policies,
+  server-side history, multi-user sharing) vs our orchestration console
+  (unmodified harnesses, sandbox-boundary enforcement). Verdict: **pursue,
+  don't adopt** — the ratified large-company target buys differentiators
+  Omnigent's thesis can't offer (certified pinned per-harness images,
+  compute-surface-never-sees-keys credentials, structural isolation,
+  central instruction governance, turnkey OpenShift). Phase 2 gap-closure
+  work is parity, sequenced after M2 (desktop/phone app, durable lifecycle
+  records, read-only spectating, REST docs); action-level policies and
+  message transcripts are do-not-build by ADR. Follow-up: hands-on
+  **S11 — Omnigent-on-OpenShift reality check** once M1/M2 surfaces run,
+  and **S12 — spawn latency / warm pools on the gateway** (independent,
+  possibly no-go). Record:
+  [`spikes/S10-omnigent-gap-analysis.md`](spikes/S10-omnigent-gap-analysis.md).
 
 ## Done
 
@@ -122,6 +137,9 @@ spikes — one handoff bullet each:
 
 ## Notable changes
 
+- 2026-10-12: S10 desk spike recorded (Omnigent gap analysis,
+  build-vs-adopt verdict + Phase 2 parity scoping + S11/S12 spike
+  briefs); CONTRIBUTING spike count updated to S1–S10.
 - 2026-10-10: M0 wrap-up sync — this status rewrite; Phase 0 closed in
   `overall-plan.md` (M1 next); verified environment pins + auth-mode
   current-state note added to `architecture/overview.md`; agent profile

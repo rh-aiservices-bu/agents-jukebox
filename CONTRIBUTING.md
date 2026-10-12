@@ -15,7 +15,7 @@
 ## Workflow
 
 1. **Issues.** Every unit of work is a GitHub issue — features, fixes, spikes.
-   Spikes (the S1–S9 list in `docs/project/spikes/`, nine records) get their
+   Spikes (the S1–S10 list in `docs/project/spikes/`, ten records) get their
    own issue when they are picked up; the issue records the findings and the
    decision.
 2. **Milestones.** Issues are grouped into GitHub milestones. One milestone =
