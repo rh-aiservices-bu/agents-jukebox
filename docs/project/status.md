@@ -2,8 +2,8 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-12 — M1 in progress: #21, #22, #23, #24 done; #24's
-real-gateway leg pending (user side); milestone PR decision next.
+Updated: 2026-10-12 — M1 in progress: #21, #22, #23, #24 done + accepted;
+real-gateway legs pending (user side); milestone PR decision next.
 
 ## Current phase / milestone
 
@@ -16,7 +16,7 @@ Phase 1 — **M1 (Repos + clone flow) — IN PROGRESS.** Milestone branch
 | #21 | Shared repos PVC wiring — Helm `reposPvc` template + values, `composeReposMount` driver-config helper, central `.config/AGENTS.md` seed source | done + accepted (78ddeaaf; cluster leg verified: repos-pvc Bound, probe sandbox mounted, fail-loud negative) |
 | #22 | Repo list API — `@agents-jukebox/shared` package, `listRepos` scan, `GET /api/repos` (503 fail-loud) | done + accepted (431946bc + fix rounds; @ 306eae67) |
 | #23 | Clone flow — `POST /api/repos/clone` + status route, one-shot clone sandboxes, deterministic UUIDv5 `requestId`, structural gateway client (single runtime-SDK import point) | done + accepted (c175e505 + 14b1c36b + 90e6bbaa; post-acceptance integration follow-ups at 49ac6286) |
-| #24 | AGENTS.md bootstrap — clone command composed as a `sh -c` script (git clone + S7 `wire()` never-clobber loop for `AGENTS.md`/`CLAUDE.md`/`QWEN.md` → central `/sandbox/repos/.config/`; URL rides as a quoted positional, no `--` token) | done (build) — real-gateway leg pending: symlink resolves, never-clobber sha256, idempotence, optional-file absence |
+| #24 | AGENTS.md bootstrap — clone command composed as a `sh -c` script (git clone + S7 `wire()` never-clobber loop for `AGENTS.md`/`CLAUDE.md`/`QWEN.md` → central `/sandbox/repos/.config/`; URL rides as a quoted positional, no `--` token) | done + accepted (9f1b0688, merged 025db6c1; review PASS, 3 low; acceptance live-smoked wire/never-clobber/idempotence locally; real-gateway leg pending: symlink resolves, never-clobber sha256, idempotence, optional-file absence) |
 
 New in-flight issues filed during the run (both attached to M1, neither
 blocks the milestone PR): **#31** (clone-registry shrink + orphan-sandbox
@@ -201,12 +201,15 @@ await client.sandboxTemplates.create({
 
 ## Notable changes
 
-- 2026-10-12: M1 wrap-up sync — this status rewrite; #21/#22/#23 done +
-  accepted on `milestone/m1-repos-clone-flow` (13 commits over `dev` @
+- 2026-10-12: M1 wrap-up sync — this status rewrite; #21/#22/#23/#24 done +
+  accepted on `milestone/m1-repos-clone-flow` (18 commits over `dev` @
   3a8bb98c, including the `REPOS_ROOT` unification and the
   `packages/shared` lockfile links); #31/#32 filed as in-flight issues;
   PR draft at `.omp/plans/m1-pr.md` (local, not pushed); ADR candidates
   listed in `.omp/reports/sync-m1.md` (not written).
+- 2026-10-12: #24 (AGENTS.md bootstrap) implemented after the wrap-up —
+  review PASS (3 low), acceptance ACCEPTED (live-smoked wire/never-clobber/
+  idempotence locally), merged 025db6c1.
 - 2026-10-10: M0 wrap-up sync — status rewrite; Phase 0 closed in
   `overall-plan.md` (M1 next); verified environment pins + auth-mode
   current-state note added to `architecture/overview.md`; agent profile
