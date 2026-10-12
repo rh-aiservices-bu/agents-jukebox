@@ -23,6 +23,9 @@ importers:
 
   apps/backend:
     dependencies:
+      '@agents-jukebox/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
       '@nvidia/openshell-sdk':
         specifier: ^0.1.3
         version: 0.1.3
@@ -94,6 +97,15 @@ importers:
       vitest:
         specifier: ^3.2.4
         version: 3.2.7(@types/debug@4.1.13)(@types/node@22.20.5)(happy-dom@20.14.6)(tsx@4.23.15)
+
+  packages/shared:
+    devDependencies:
+      '@agents-jukebox/tsconfig':
+        specifier: workspace:*
+        version: link:../tsconfig
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
 
   packages/tsconfig: {}
 
