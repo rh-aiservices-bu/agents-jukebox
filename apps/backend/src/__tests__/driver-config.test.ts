@@ -14,9 +14,7 @@ describe('composeReposMount', () => {
         ],
         containers: {
           agent: {
-            volume_mounts: [
-              { name: 'repos', mount_path: '/sandbox/repos', read_only: false },
-            ],
+            volume_mounts: [{ name: 'repos', mount_path: '/sandbox/repos', read_only: false }],
           },
         },
       },
@@ -34,9 +32,7 @@ describe('composeReposMount', () => {
         ],
         containers: {
           agent: {
-            volume_mounts: [
-              { name: 'repos', mount_path: '/sandbox/repos', read_only: false },
-            ],
+            volume_mounts: [{ name: 'repos', mount_path: '/sandbox/repos', read_only: false }],
           },
         },
       },

@@ -17,10 +17,7 @@ async function makeRoot(): Promise<string> {
 
 async function cloneDir(root: string, name: string, branch: string) {
   await mkdir(join(root, name, '.git'), { recursive: true });
-  await writeFile(
-    join(root, name, '.git', 'HEAD'),
-    `ref: refs/heads/${branch}\n`,
-  );
+  await writeFile(join(root, name, '.git', 'HEAD'), `ref: refs/heads/${branch}\n`);
 }
 
 async function worktreeDir(root: string, name: string, branch: string) {
@@ -41,9 +38,7 @@ afterEach(async () => {
   } else {
     process.env.REPOS_ROOT = savedReposRoot;
   }
-  await Promise.all(
-    tempRoots.map((root) => rm(root, { recursive: true, force: true })),
-  );
+  await Promise.all(tempRoots.map((root) => rm(root, { recursive: true, force: true })));
   tempRoots.length = 0;
 });
 
