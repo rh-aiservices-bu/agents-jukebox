@@ -80,13 +80,62 @@ describe('composeCloneCreateRequest', () => {
       labels: { 'agents-jukebox.io/clone': 'myrepo' },
       spec: {
         providers: ['git-provider'],
-        command: ['git', 'clone', '--', URL_A, '/sandbox/repos/myrepo'],
+        command: [
+          'sh',
+          '-c',
+          expect.stringContaining('git clone "$1" "$2"'),
+          'sh',
+          URL_A,
+          '/sandbox/repos/myrepo',
+        ],
         tty: false,
       },
       workloadTemplate: 'repos-clone',
       workspaceScope: { selection: { case: 'workspace', value: 'default' } },
       requestId: 'request-1',
     });
+  });
+
+  it('appends the #24 bootstrap without new external-input surface', () => {
+    const req = composeCloneCreateRequest(
+      URL_A,
+      'myrepo',
+      'request-1',
+      'repos-clone',
+      'git-provider',
+      'default',
+    );
+    const command = req.spec.command;
+
+    // Structural pins: `sh -c` positional-parameter form — the script is
+    // argv[2], the URL/destination ride quoted as $1/$2 (never interpolated
+    // into the script text; new URL() does not neutralize shell
+    // metacharacters).
+    expect(command).toHaveLength(6);
+    expect(command[0]).toBe('sh');
+    expect(command[1]).toBe('-c');
+    expect(command[3]).toBe('sh');
+    expect(command[4]).toBe(URL_A);
+    expect(command[5]).toBe('/sandbox/repos/myrepo');
+
+    const script = command[2];
+    expect(typeof script).toBe('string');
+    // (d) S7 gotcha #1: no `--` token anywhere in the command.
+    expect(command.join(' ')).not.toContain('--');
+    // (a) Never-clobber guard: existing file OR stale link is skipped.
+    expect(script).toContain('[ -e "$f" ] || [ -L "$f" ]');
+    // (b) Plain `ln -s` — `ln -sfn` would signal a regression.
+    expect(script).toContain('ln -s');
+    expect(script).not.toContain('ln -sfn');
+    // (c) `|| true` on the wire call — an absent optional central file
+    // (CLAUDE.md/QWEN.md) must not flip a successful clone's exit status.
+    expect(script).toContain('|| true');
+    // (e) The AGENTS.md/CLAUDE.md/QWEN.md file loop.
+    expect(script).toContain('for f in AGENTS.md CLAUDE.md QWEN.md');
+    // A failed git clone must surface (not fall through the guarded loop).
+    expect(script).toContain('git clone "$1" "$2" || exit 1');
+    // The URL never enters the script text — injection pin.
+    expect(script).not.toContain(URL_A);
   });
 });
 
@@ -127,7 +176,14 @@ describe('POST /api/repos/clone', () => {
         requestId: expectedRequestId,
         spec: expect.objectContaining({
           providers: ['git-provider'],
-          command: ['git', 'clone', '--', URL_A, '/sandbox/repos/myrepo'],
+          command: [
+            'sh',
+            '-c',
+            expect.stringContaining('git clone "$1" "$2"'),
+            'sh',
+            URL_A,
+            '/sandbox/repos/myrepo',
+          ],
         }),
         workloadTemplate: 'repos-clone',
         workspaceScope: { selection: { case: 'workspace', value: 'default' } },

@@ -2,8 +2,8 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-12 — M1 in progress: #21, #22, #23 done + accepted; #24
-pending (light).
+Updated: 2026-10-12 — M1 in progress: #21, #22, #23, #24 done; #24's
+real-gateway leg pending (user side); milestone PR decision next.
 
 ## Current phase / milestone
 
@@ -16,7 +16,7 @@ Phase 1 — **M1 (Repos + clone flow) — IN PROGRESS.** Milestone branch
 | #21 | Shared repos PVC wiring — Helm `reposPvc` template + values, `composeReposMount` driver-config helper, central `.config/AGENTS.md` seed source | done + accepted (78ddeaaf; cluster leg verified: repos-pvc Bound, probe sandbox mounted, fail-loud negative) |
 | #22 | Repo list API — `@agents-jukebox/shared` package, `listRepos` scan, `GET /api/repos` (503 fail-loud) | done + accepted (431946bc + fix rounds; @ 306eae67) |
 | #23 | Clone flow — `POST /api/repos/clone` + status route, one-shot clone sandboxes, deterministic UUIDv5 `requestId`, structural gateway client (single runtime-SDK import point) | done + accepted (c175e505 + 14b1c36b + 90e6bbaa; post-acceptance integration follow-ups at 49ac6286) |
-| #24 | AGENTS.md bootstrap appended to the clone command (S7 `wire()`) | **pending** — light, spec posted, not built |
+| #24 | AGENTS.md bootstrap — clone command composed as a `sh -c` script (git clone + S7 `wire()` never-clobber loop for `AGENTS.md`/`CLAUDE.md`/`QWEN.md` → central `/sandbox/repos/.config/`; URL rides as a quoted positional, no `--` token) | done (build) — real-gateway leg pending: symlink resolves, never-clobber sha256, idempotence, optional-file absence |
 
 New in-flight issues filed during the run (both attached to M1, neither
 blocks the milestone PR): **#31** (clone-registry shrink + orphan-sandbox
@@ -24,8 +24,9 @@ sweeper — the plan-D7 pull-driven-cleanup residual) and **#32** (unified
 error-body shape — the clone API's `{ error: { code, message } }` vs the
 repo list's bare `{ error: string }`).
 
-**Next:** #24 (light — it extends #23's merged clone command; no open
-questions in its spec), then the milestone PR decision.
+**Next:** milestone PR decision (#21–#24 merged as one PR into `dev`); #24's
+real-gateway legs (symlink resolves, never-clobber sha256, idempotence,
+optional-file absence) fold into the pending real-clone checklist.
 
 **Pending on the user's side (real-gateway legs):** the git provider on
 the gateway (referenced by name via `GIT_PROVIDER_NAME` — required before

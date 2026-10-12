@@ -19,6 +19,35 @@ const TERMINAL_PHASES: Record<string, true> = {
   stopped: true,
 };
 
+// #24: AGENTS.md bootstrap, appended to #23's clone command. The command
+// is a canonical argv array with no shell parsing (openshell_pb.d.ts:
+// 549-551), so the bootstrap joins via `sh -c`: the script is a fixed
+// literal (S7-verified wire() at spikes/S7-central-agentsmd-wiring.md:
+// 133-147) and the URL/destination ride as quoted positional parameters —
+// never interpolated into the script text (new URL() does not neutralize
+// shell metacharacters; positionals make injection structurally
+// impossible). No `--` token anywhere (S7 gotcha #1, :210-217: a stray
+// `--` becomes the canonical main process and burns the provisioning
+// window); the option-injection threat `--` guarded is structurally
+// excluded by the route: a `-`-leading url cannot parse as http(s):// and
+// the destination is the mount path plus an [a-z0-9._-]-validated name.
+// Never-clobber guard: an existing file OR stale link is skipped, so
+// re-clones are idempotent and a repo's own file always wins (S7:149-151).
+// `|| true` per call: an absent optional central file (CLAUDE.md/QWEN.md)
+// must not flip a successful clone's exit status (spec adaptation).
+// `|| exit 1`: a failed git clone must not fall through the guarded loop
+// and mask its exit code (the status route surfaces S6 exitCode).
+const CLONE_COMMAND_SCRIPT = `git clone "$1" "$2" || exit 1
+CENTRAL=${REPOS_MOUNT_PATH}/.config
+wire() {
+  local f="$1/$2"
+  [ -e "$f" ] || [ -L "$f" ] && return 0
+  [ -e "$CENTRAL/$2" ] && ln -s "$CENTRAL/$2" "$f"
+}
+for f in AGENTS.md CLAUDE.md QWEN.md; do
+  wire "$2" "$f" || true
+done`;
+
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -50,10 +79,11 @@ export function deterministicCloneRequestId(workspace: string, name: string, url
 /**
  * Field-for-field clone create request. Per-create fields are exactly
  * `{providers, command, tty}` — workload/image fields are template-owned
- * and hard-rejected by the gateway (S6:322-325). The `--` in the argv
- * stops option injection; the single write target is the repos tree
- * subpath. #24 will append AGENTS.md bootstrap steps to this command
- * array; the signature stays stable.
+ * and hard-rejected by the gateway (S6:322-325). The command runs the
+ * `sh -c` clone script (CLONE_COMMAND_SCRIPT: git clone into the repos
+ * tree subpath, then the S7-verified AGENTS.md bootstrap); the URL and
+ * destination ride as quoted positional parameters ($1/$2) and the script
+ * carries no `--` token (S7 gotcha #1). The signature stays stable.
  */
 export function composeCloneCreateRequest(
   url: string,
@@ -68,7 +98,7 @@ export function composeCloneCreateRequest(
     labels: { 'agents-jukebox.io/clone': name },
     spec: {
       providers: [providerName],
-      command: ['git', 'clone', '--', url, `${REPOS_MOUNT_PATH}/${name}`],
+      command: ['sh', '-c', CLONE_COMMAND_SCRIPT, 'sh', url, `${REPOS_MOUNT_PATH}/${name}`],
       tty: false,
     },
     workloadTemplate: templateName,
