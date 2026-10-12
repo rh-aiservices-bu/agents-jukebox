@@ -37,7 +37,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `REPOS_TREE_DIR` folded into #22's `REPOS_ROOT` (same
   `/sandbox/repos` default), `apps/backend/AGENTS.md` SDK import rule
   made precise (runtime imports in `src/gateway/` only; tests may
-  import the SDK error classes).
+  import the SDK error classes). `driver-config.ts` re-exports the
+  shared `REPOS_MOUNT_PATH` constant (single definition source).
 - Founding documentation: architecture overview, ADR-001…ADR-006, overall
   plan (Phases 0–2), spike records S1–S8, project status, CONTRIBUTING
   workflow (dev/main branch model, milestone branches, release tagging),
