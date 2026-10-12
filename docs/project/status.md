@@ -2,8 +2,9 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-12 — M1 MERGED into `dev` (PR #34, `073d7bd6`); M2 next;
-real-gateway validation legs pending (user side).
+Updated: 2026-10-12 — M1 MERGED into `dev` (PR #34, `073d7bd6`); real-gateway
+clone legs PASSED (4a/4b + bad-URL; #21/#23/#24 comments); 4e/4f/4g
+remaining (need the PVC-backed root check); M2 next.
 
 ## Current phase / milestone
 
@@ -27,16 +28,23 @@ error-body shape — the clone API's `{ error: { code, message } }` vs the
 repo list's bare `{ error: string }`).
 
 **Next:** M2 (launch + terminal, #25–#28) — plan-milestone M2 next; the
-real-gateway validation legs for the merged M1 (below) remain on the
-user's side before M1 is validated end-to-end.
+remaining M1 validation legs (4e/4f/4g) need the PVC-backed root check
+(see below).
 
-**Pending on the user's side (real-gateway legs):** the git provider on
-the gateway (referenced by name via `GIT_PROVIDER_NAME` — required before
-any real clone), the one-time `repos-clone` template fixture (procedure
-below), the `@nvidia/openshell-sdk` smoke against the live gateway, the
-real-clone legs (clone on the real tree, terminal-phase delete,
-at-most-once replay, target-exists 409), and the wave-2-end
-list-vs-tree re-check.
+**Real-gateway legs (2026-10-12, first run):** git provider `github-clone`
+created (profile `github-https` imported platform-scoped — no built-in
+profiles on the gateway), `repos-clone` template fixture created (SDK,
+exact documented shape), SDK smoke passed (connect/mTLS, raw
+createSandbox + requestId, get/delete/waitDeleted, at-most-once
+enforced live). Clone legs: 4a PASS (real clone → `completed` exitCode
+0, ~2 min), 4b PASS (sandbox deleted after terminal, next poll
+`deleted`), bad-URL PASS (terminal `error` exitCode 1, no partial tree;
+sandbox orphaned — pull-driven cleanup never fired without a poll,
+cleaned manually, exactly the #31 residual). **Remaining (4e/4f/4g):**
+target-exists 409, #24 symlink inspection on the PVC, list-vs-tree
+re-check — all need the list/tree check to see the PVC-backed root,
+which the host-side backend cannot mount at `/sandbox/repos` (points
+`REPOS_ROOT` at a local mirror, or validates in-cluster at M2+).
 
 What M1 inherits from the spikes — one handoff bullet each:
 
@@ -95,7 +103,7 @@ What M1 inherits from the spikes — one handoff bullet each:
 
 ## Done
 
-### M1 (in progress)
+### M1 (merged + real-gateway validated)
 
 - #21 shared repos PVC wiring: Helm chart renders the admission-labeled
   `reposPvc` (ODF CephFS RWX 10Gi) into the gateway's sandbox namespace;
@@ -107,6 +115,9 @@ What M1 inherits from the spikes — one handoff bullet each:
   repos-pvc Bound, probe sandbox mounted the PVC, the
   caller-mount-replaces-workspace fact re-confirmed, the fail-loud
   negative rejected pre-create with the exact S4 admission error.
+  Re-confirmed through the full clone flow (2026-10-12, #23's legs):
+  the SDK-composed driverConfig mounted the PVC, the clone wrote the
+  shared tree, the sandbox was deleted after the terminal phase.
 - #22 repo list API: new `@agents-jukebox/shared` workspace package
   (`REPOS_MOUNT_PATH`, `RepoSummary`); backend `listRepos` (directory +
   `.git` dir/file worktree + bare detection, `defaultBranch` via the
