@@ -2,8 +2,7 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-10 — M0 wrap-up sync. M0 is complete; next milestone is
-M1.
+Updated: 2026-10-12 — M1 in progress (issue #23 clone flow landed).
 
 ## Current phase / milestone
 
@@ -75,6 +74,39 @@ spikes — one handoff bullet each:
   cluster exposes a Kata RuntimeClass.
 
 ## Done
+
+### M1 (in progress)
+
+- #23 clone flow landed: `POST /api/repos/clone` +
+  `GET /api/repos/clone/:name/status` (one-shot clone sandboxes on the
+  `repos-clone` template, deterministic UUIDv5 `requestId` for
+  at-most-once admission, best-effort delete on failure) and the
+  structural gateway client in `apps/backend/src/gateway/client.ts` —
+  the single runtime `@nvidia/openshell-sdk` import point;
+  `apps/backend/AGENTS.md` SDK rule updated (in use from M1, imports in
+  `src/gateway/` only). The git provider is referenced by NAME only
+  (`GIT_PROVIDER_NAME` — ADR-006, invariant 3).
+
+#### The `repos-clone` template — one-time cluster fixture
+
+Created once per cluster via the SDK (operator prose, NOT a chart
+artifact — OQ-2 decision, dated comment on issue #23, 2026-10-11). There
+is no template Update RPC in the SDK, so a spec change means delete +
+re-create. Re-run this before the first real clone after any template
+deletion:
+
+```ts
+await client.sandboxTemplates.create({
+  metadata: { name: 'repos-clone' },   // overridable via OPENSHELL_CLONE_TEMPLATE
+  spec: {
+    workload: {
+      image: 'quay.io/guimou/ccbox',   // S7: ccbox:2.1.289 carries git+tmux; pin tag per deployment
+      resources: { cpu: '2', memory: '4Gi' },
+    },
+    driverConfig: composeReposMount('repos-pvc'), // worktree src/driver-config.ts:8-24
+  },
+}, { workspace: 'default' });
+```
 
 ### M0 (2026-10-10)
 
