@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../app.js';
 import type { BackendConfig } from '../config.js';
-import type { GatewayClient } from '../gateway/client.js';
+import { createGatewayClient, type GatewayClient } from '../gateway/client.js';
 import { composeCloneCreateRequest, deterministicCloneRequestId } from '../repos/clone.js';
 
 const URL_A = 'https://example.com/team/repo-a.git';
@@ -235,8 +235,9 @@ describe('POST /api/repos/clone', () => {
       expect(res.statusCode).toBe(502);
       expect(await res.json()).toEqual({ error: { code, message: `[${code}] ${message}` } });
 
-      const expectedRequestId = deterministicCloneRequestId('default', 'myrepo', URL_A);
-      expect(fakes.deleteAndWait).toHaveBeenCalledWith('clone-myrepo', 120_000, expectedRequestId);
+      // POST error path: no sandbox id was ever returned, so the facade is
+      // called without an id guard (polls until the name is absent).
+      expect(fakes.deleteAndWait).toHaveBeenCalledWith('clone-myrepo', 120_000);
     },
   );
 });
@@ -274,15 +275,22 @@ describe('GET /api/repos/clone/:name/status', () => {
     expect(fakes.deleteAndWait).not.toHaveBeenCalled();
   });
 
-  it('deletes on terminal phase and reports it', async () => {
-    const { app, fakes } = await primedApp({ phase: 'completed', exitCode: 0 });
-    fakes.deleteAndWait.mockResolvedValue(undefined);
+  it.each([
+    ['completed', 0],
+    ['error', 1],
+    ['stopped', 0],
+  ] as [string, number][])(
+    'deletes on terminal phase %s and reports it',
+    async (phase, exitCode) => {
+      const { app, fakes } = await primedApp({ phase, exitCode });
+      fakes.deleteAndWait.mockResolvedValue(undefined);
 
-    const res = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
-    expect(res.statusCode).toBe(200);
-    expect(await res.json()).toEqual({ name: 'myrepo', phase: 'completed', exitCode: 0 });
-    expect(fakes.deleteAndWait).toHaveBeenCalledWith('clone-myrepo', 120_000, 'sb-1');
-  });
+      const res = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
+      expect(res.statusCode).toBe(200);
+      expect(await res.json()).toEqual({ name: 'myrepo', phase, exitCode });
+      expect(fakes.deleteAndWait).toHaveBeenCalledWith('clone-myrepo', 120_000, 'sb-1');
+    },
+  );
 
   it('reports deleted when the gateway returns not_found', async () => {
     const { app, fakes } = await primedApp(new SdkError('not_found', 'no such sandbox'));
@@ -300,5 +308,48 @@ describe('GET /api/repos/clone/:name/status', () => {
     const res = await app.inject({ method: 'GET', url: '/api/repos/clone/ghost/status' });
     expect(res.statusCode).toBe(404);
     expect((await res.json()).error.code).toBe('clone_not_found');
+  });
+});
+
+describe('createGatewayClient (real transport)', () => {
+  it('normalizes a raw-RPC ConnectError into a string-coded SdkError', async () => {
+    // Real (lazy) client pointed at a dead local port — connection refused
+    // is deterministic and needs no network. The raw createSandbox RPC is
+    // NOT normalized by the SDK (its curated methods wrap in fromConnect;
+    // the raw path is not), so the facade must rethrow through fromConnect
+    // itself: the route's string-code mapping is only sound if every
+    // rejection is an SdkError, not a numeric-coded ConnectError.
+    const config: BackendConfig = {
+      gateway: 'http://127.0.0.1:1',
+      clientCert: Buffer.alloc(0),
+      clientKey: Buffer.alloc(0),
+      workspace: 'default',
+      cloneTemplate: 'repos-clone',
+      gitProviderName: 'git-provider',
+      reposTreeDir: await emptyTree(),
+      port: 3000,
+    };
+    const gateway = await createGatewayClient(config);
+
+    let caught: unknown;
+    try {
+      await gateway.createClone(
+        composeCloneCreateRequest(
+          URL_A,
+          'myrepo',
+          'r-1',
+          config.cloneTemplate,
+          config.gitProviderName,
+          config.workspace,
+        ),
+      );
+      caught = new Error('createClone unexpectedly succeeded');
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(SdkError);
+    const err = caught as SdkError;
+    expect(typeof err.code).toBe('string');
+    expect(err.message).toMatch(/^\[([a-z_]+)\] /);
   });
 });

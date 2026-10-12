@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type { BackendConfig } from '../config.js';
 import { REPOS_MOUNT_PATH } from '../driver-config.js';
-import type { CloneCreateRequest, GatewayClient } from '../gateway/client.js';
+import { type CloneCreateRequest, errorCode, type GatewayClient } from '../gateway/client.js';
 
 // S6:337-338: delete drains in ~30-60 s; 120 s leaves headroom.
 const DELETE_TIMEOUT_MS = 120_000;
@@ -19,34 +19,6 @@ const TERMINAL_PHASES: Record<string, true> = {
   stopped: true,
 };
 
-// The full SdkErrorCode set (errors.d.ts). Structural detection — this
-// module must not import the SDK; an Error whose `code` is in this set is
-// treated as an SDK error.
-const SDK_CODES: Record<string, true> = {
-  invalid_config: true,
-  tls: true,
-  connect: true,
-  auth: true,
-  io: true,
-  not_found: true,
-  already_exists: true,
-  aborted: true,
-  canceled: true,
-  rpc: true,
-};
-
-function sdkErrorCode(err: unknown): string | null {
-  if (
-    err instanceof Error &&
-    'code' in err &&
-    typeof err.code === 'string' &&
-    SDK_CODES[err.code] === true
-  ) {
-    return err.code;
-  }
-  return null;
-}
-
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -54,7 +26,6 @@ function errorMessage(err: unknown): string {
 interface RegistryEntry {
   sandboxName: string;
   sandboxId: string;
-  requestId: string;
 }
 
 /**
@@ -155,8 +126,10 @@ export function registerCloneRoutes(app: FastifyInstance, deps: CloneDeps): void
       });
     }
 
-    // Local 409 before any gateway call: the tree entry exists only by a
-    // manual deletion + re-clone inside the 24 h replay window.
+    // Local 409 before any gateway call: the tree entry usually exists
+    // because a previous clone succeeded (its directory persists on the
+    // repos PVC); the other scenario is a manual deletion + re-clone
+    // inside the 24 h replay window.
     if (existsSync(join(config.reposTreeDir, name))) {
       return reply.code(409).send({
         error: {
@@ -178,10 +151,10 @@ export function registerCloneRoutes(app: FastifyInstance, deps: CloneDeps): void
 
     try {
       const { sandboxId } = await gateway.createClone(createReq);
-      registry.set(name, { sandboxName: `clone-${name}`, sandboxId, requestId });
+      registry.set(name, { sandboxName: `clone-${name}`, sandboxId });
       return reply.code(202).send({ name, url, sandboxName: `clone-${name}` });
     } catch (err) {
-      const code = sdkErrorCode(err);
+      const code = errorCode(err);
       const message = errorMessage(err);
       if (code === 'already_exists') {
         return reply.code(409).send({
@@ -196,16 +169,22 @@ export function registerCloneRoutes(app: FastifyInstance, deps: CloneDeps): void
       }
       if (code !== null) {
         // The gateway may have accepted the create before the RPC surfaced
-        // as an error — best-effort delete. `requestId` stands in for the
-        // expectedSandboxId: create never returned a sandbox id here, so it
-        // is the only stable per-request identity available (README:46-65
-        // id-guard rationale; at-most-once admission keyed on the same id).
+        // as an error — best-effort delete. No id guard: create never
+        // returned a sandbox id here, so `waitDeleted` polls until the
+        // name is absent (strictly stronger than a guard); the facade's
+        // `allowMissing` covers a create that never admitted a sandbox.
         gateway
-          .deleteAndWait(`clone-${name}`, DELETE_TIMEOUT_MS, requestId)
+          .deleteAndWait(`clone-${name}`, DELETE_TIMEOUT_MS)
           .catch((cleanupErr) => app.log.error(cleanupErr, 'best-effort clone cleanup failed'));
         return reply.code(502).send({ error: { code, message } });
       }
-      return reply.code(500).send({ error: { code: 'internal', message } });
+      // Non-SDK error — never leak the exception text (CWE-209: it can
+      // embed gateway URLs and internal state); full detail goes to the
+      // server log only.
+      app.log.error(err, 'clone create failed with a non-SDK error');
+      return reply.code(500).send({
+        error: { code: 'internal', message: 'internal error while cloning the repository' },
+      });
     }
   });
 
@@ -235,7 +214,7 @@ export function registerCloneRoutes(app: FastifyInstance, deps: CloneDeps): void
       }
       return reply.code(200).send(body);
     } catch (err) {
-      const code = sdkErrorCode(err);
+      const code = errorCode(err);
       const message = errorMessage(err);
       if (code === 'not_found') {
         // Deleted out from under us (or the delete raced) — report deleted.
@@ -249,7 +228,12 @@ export function registerCloneRoutes(app: FastifyInstance, deps: CloneDeps): void
       if (code !== null) {
         return reply.code(502).send({ error: { code, message } });
       }
-      return reply.code(500).send({ error: { code: 'internal', message } });
+      // Non-SDK error — never leak the exception text (CWE-209); full
+      // detail goes to the server log only.
+      app.log.error(err, 'clone status query failed with a non-SDK error');
+      return reply.code(500).send({
+        error: { code: 'internal', message: 'internal error while querying the clone status' },
+      });
     }
   });
 }

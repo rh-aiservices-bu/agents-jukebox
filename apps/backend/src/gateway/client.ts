@@ -1,9 +1,16 @@
 import {
   type ConnectOptions,
+  fromConnect,
   OpenShellClient,
   type SandboxPhaseName,
   SdkError,
 } from '@nvidia/openshell-sdk';
+
+// Re-exported so route modules can discriminate SdkError codes without
+// importing the SDK (gateway/client.ts is the single runtime-SDK import
+// point — ADR-006, invariant 3). `errorCode` returns the string code of
+// any SdkError and parses the `[code]` message prefix of anything else.
+export { errorCode } from '@nvidia/openshell-sdk';
 
 import type { BackendConfig } from '../config.js';
 
@@ -34,7 +41,7 @@ export interface SandboxStatus {
 export interface GatewayClient {
   createClone(req: CloneCreateRequest): Promise<CreateCloneResult>;
   getStatus(sandboxName: string): Promise<SandboxStatus>;
-  deleteAndWait(sandboxName: string, timeoutMs: number, expectedSandboxId: string): Promise<void>;
+  deleteAndWait(sandboxName: string, timeoutMs: number, expectedSandboxId?: string): Promise<void>;
 }
 
 /**
@@ -58,16 +65,25 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     /**
      * Raw createSandbox RPC — the curated `createFromTemplate` has no
      * `requestId` in its spec, and at-most-once admission requires one.
+     * The raw RPC is NOT normalized by the SDK, so real gateway failures
+     * surface as connect-es `ConnectError` with a NUMERIC code; the whole
+     * body runs inside `fromConnect` (the SDK's own curated-method
+     * pattern), so the route always sees a `SdkError` with a string code.
      */
     async createClone(req) {
-      const resp = await client.sandbox.raw.createSandbox(req);
-      const id = resp.sandbox?.metadata?.id;
-      if (id === undefined || id.length === 0) {
-        // Success-shaped response without a sandbox id — treat as an RPC
-        // failure so the route maps it to 502.
-        throw new SdkError('rpc', 'createSandbox response did not contain a sandbox id');
+      try {
+        const resp = await client.sandbox.raw.createSandbox(req);
+        const id = resp.sandbox?.metadata?.id;
+        if (id === undefined || id.length === 0) {
+          // Success-shaped response without a sandbox id — treat as an RPC
+          // failure so the route maps it to 502. `fromConnect` passes an
+          // SdkError through unchanged, so this stays string-coded.
+          throw new SdkError('rpc', 'createSandbox response did not contain a sandbox id');
+        }
+        return { sandboxId: id };
+      } catch (err) {
+        throw fromConnect(err);
       }
-      return { sandboxId: id };
     },
 
     /**
@@ -85,11 +101,18 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
 
     /**
      * Curated delete, then wait if the delete was only accepted. Same
-     * workspace on both calls; the id guard is mandatory (name reuse
-     * breaks retry-safety — README:46-65).
+     * workspace on both calls. Both callers are best-effort cleanup, so
+     * the delete uses `allowMissing: true` — a failed create may mean no
+     * sandbox was ever admitted (client.js:660 defaults it false, and
+     * waitDeleted errors on a missing sandbox unless this is set).
+     * `expectedSandboxId` is the name-reuse guard (README:46-65): the
+     * STATUS path passes the registry's true sandbox id; the POST error
+     * path omits it because create never returned one — without the
+     * guard, `waitDeleted` polls until the name is absent, which is
+     * strictly stronger.
      */
     async deleteAndWait(sandboxName, timeoutMs, expectedSandboxId) {
-      const result = await client.sandbox.delete(sandboxName, { workspace });
+      const result = await client.sandbox.delete(sandboxName, { workspace, allowMissing: true });
       if (result.outcome === 'completed' || result.outcome === 'already_absent') {
         return;
       }
