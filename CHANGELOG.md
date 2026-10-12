@@ -10,6 +10,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- AGENTS.md bootstrap (issue #24): the clone command is composed as a
+  `sh -c` script — `git clone` into the repos tree, then the S7-verified
+  never-clobber `wire()` loop symlinks `AGENTS.md` (plus optional
+  `CLAUDE.md`/`QWEN.md`) to the central `/sandbox/repos/.config/` seed
+  (`|| true`: an absent optional file is a no-op, not a failure). The URL
+  and destination ride as quoted positional parameters — never interpolated
+  into the script text — and the command carries no `--` token (S7 gotcha
+  #1).
 - Clone flow API (issue #23): `POST /api/repos/clone` and
   `GET /api/repos/clone/:name/status` launch one-shot clone sandboxes on
   the `repos-clone` template with a deterministic UUIDv5 `requestId`
