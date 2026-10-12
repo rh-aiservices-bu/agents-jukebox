@@ -2,14 +2,16 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-12 — M1 in progress: #21, #22, #23, #24 done + accepted;
-real-gateway legs pending (user side); milestone PR decision next.
+Updated: 2026-10-12 — M1 MERGED into `dev` (PR #34, `073d7bd6`); M2 next;
+real-gateway validation legs pending (user side).
 
 ## Current phase / milestone
 
-Phase 1 — **M1 (Repos + clone flow) — IN PROGRESS.** Milestone branch
-`milestone/m1-repos-clone-flow` (cut from `dev` @ 3a8bb98c); M0 merged into
-`dev` as PR #15 (3ec837b0).
+Phase 1 — **M1 (Repos + clone flow) — MERGED into `dev`** (PR #34, merge
+commit `073d7bd6`, CI green: Quality + Test + Classify pass, merge-skip
+gate skipped as expected). All four issues closed; #31/#32 remain open as
+M1 follow-ups; M2 is next (`M2 — Launch + terminal`, issues #25–#28).
+Milestone branch deleted (local + remote).
 
 | Issue | Deliverable | Status |
 |---|---|---|
@@ -24,9 +26,9 @@ sweeper — the plan-D7 pull-driven-cleanup residual) and **#32** (unified
 error-body shape — the clone API's `{ error: { code, message } }` vs the
 repo list's bare `{ error: string }`).
 
-**Next:** milestone PR decision (#21–#24 merged as one PR into `dev`); #24's
-real-gateway legs (symlink resolves, never-clobber sha256, idempotence,
-optional-file absence) fold into the pending real-clone checklist.
+**Next:** M2 (launch + terminal, #25–#28) — plan-milestone M2 next; the
+real-gateway validation legs for the merged M1 (below) remain on the
+user's side before M1 is validated end-to-end.
 
 **Pending on the user's side (real-gateway legs):** the git provider on
 the gateway (referenced by name via `GIT_PROVIDER_NAME` — required before
@@ -201,6 +203,10 @@ await client.sandboxTemplates.create({
 
 ## Notable changes
 
+- 2026-10-12: M1 MERGED into `dev` — PR #34 (merge commit `073d7bd6`, CI
+  green: Quality + Test + Classify pass, merge-skip gate skipped), all
+  four issues #21–#24 closed, #31/#32 remain open as M1 follow-ups,
+  milestone branch deleted (local + remote).
 - 2026-10-12: M1 wrap-up sync — this status rewrite; #21/#22/#23/#24 done +
   accepted on `milestone/m1-repos-clone-flow` (18 commits over `dev` @
   3a8bb98c, including the `REPOS_ROOT` unification and the

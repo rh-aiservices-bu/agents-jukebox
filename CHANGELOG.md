@@ -8,6 +8,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+M1 (Repos + clone flow) merged into `dev` via PR #34 (2026-10-12, merge
+commit `073d7bd6`, CI green).
+
 ### Added
 
 - AGENTS.md bootstrap (issue #24): the clone command is composed as a
