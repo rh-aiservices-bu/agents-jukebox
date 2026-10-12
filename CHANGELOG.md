@@ -31,6 +31,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   namespace), backend `composeReposMount` driver-config helper
   (`REPOS_MOUNT_PATH`, S4-verified mount shape), and the central
   `.config/AGENTS.md` seed source (`infra/repos/.config/`).
+- M1 integration housekeeping (issue #23 follow-ups): `pnpm-lock.yaml`
+  restored with the `packages/shared` workspace links, and the
+  repos-tree env unified on `REPOS_ROOT` — the clone flow's
+  `REPOS_TREE_DIR` folded into #22's `REPOS_ROOT` (same
+  `/sandbox/repos` default), `apps/backend/AGENTS.md` SDK import rule
+  made precise (runtime imports in `src/gateway/` only; tests may
+  import the SDK error classes).
 - Founding documentation: architecture overview, ADR-001…ADR-006, overall
   plan (Phases 0–2), spike records S1–S8, project status, CONTRIBUTING
   workflow (dev/main branch model, milestone branches, release tagging),

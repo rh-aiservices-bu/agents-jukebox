@@ -2,23 +2,40 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-12 — M1 in progress (issue #23 clone flow landed).
+Updated: 2026-10-12 — M1 in progress: #21, #22, #23 done + accepted; #24
+pending (light).
 
 ## Current phase / milestone
 
-Phase 0 — **M0 (Skeleton + reality checks) — COMPLETE.** The skeleton
-landed (#9: pnpm/Turborepo workspace, React 19 + PatternFly 6 frontend
-stub, Fastify backend stub, Biome + Vitest + CI, Helm chart at
-`infra/helm/agents-jukebox`; lockfile committed after the host-side
-install; host-side dynamic gate green). All nine cluster spikes landed
-with verdicts: **S5, S4, S2, S3, S6, S1, S7, S8 = go; S9 = Kata no-go on
-this cluster, runtime-class plumbing go**. ADR-001…ADR-006 updated with
-verified findings; every spike record filled under
-[`spikes/`](spikes/). Branch `milestone/m0-foundations` holds the full
-milestone diff; the PR into `dev` is the user's call.
+Phase 1 — **M1 (Repos + clone flow) — IN PROGRESS.** Milestone branch
+`milestone/m1-repos-clone-flow` (cut from `dev` @ 3a8bb98c); M0 merged into
+`dev` as PR #15 (3ec837b0).
 
-**Next: M1 — Repos + clone flow** (Phase 1). What M1 inherits from the
-spikes — one handoff bullet each:
+| Issue | Deliverable | Status |
+|---|---|---|
+| #21 | Shared repos PVC wiring — Helm `reposPvc` template + values, `composeReposMount` driver-config helper, central `.config/AGENTS.md` seed source | done + accepted (78ddeaaf; cluster leg verified: repos-pvc Bound, probe sandbox mounted, fail-loud negative) |
+| #22 | Repo list API — `@agents-jukebox/shared` package, `listRepos` scan, `GET /api/repos` (503 fail-loud) | done + accepted (431946bc + fix rounds; @ 306eae67) |
+| #23 | Clone flow — `POST /api/repos/clone` + status route, one-shot clone sandboxes, deterministic UUIDv5 `requestId`, structural gateway client (single runtime-SDK import point) | done + accepted (c175e505 + 14b1c36b + 90e6bbaa; post-acceptance integration follow-ups at 49ac6286) |
+| #24 | AGENTS.md bootstrap appended to the clone command (S7 `wire()`) | **pending** — light, spec posted, not built |
+
+New in-flight issues filed during the run (both attached to M1, neither
+blocks the milestone PR): **#31** (clone-registry shrink + orphan-sandbox
+sweeper — the plan-D7 pull-driven-cleanup residual) and **#32** (unified
+error-body shape — the clone API's `{ error: { code, message } }` vs the
+repo list's bare `{ error: string }`).
+
+**Next:** #24 (light — it extends #23's merged clone command; no open
+questions in its spec), then the milestone PR decision.
+
+**Pending on the user's side (real-gateway legs):** the git provider on
+the gateway (referenced by name via `GIT_PROVIDER_NAME` — required before
+any real clone), the one-time `repos-clone` template fixture (procedure
+below), the `@nvidia/openshell-sdk` smoke against the live gateway, the
+real-clone legs (clone on the real tree, terminal-phase delete,
+at-most-once replay, target-exists 409), and the wave-2-end
+list-vs-tree re-check.
+
+What M1 inherits from the spikes — one handoff bullet each:
 
 - **S5 (admission):** stack pins — Agent Sandbox controller v1.0.6,
   OpenShell 0.1.3, OpenShift 4.21.35 (single node, OVN-Kubernetes
@@ -77,15 +94,35 @@ spikes — one handoff bullet each:
 
 ### M1 (in progress)
 
-- #23 clone flow landed: `POST /api/repos/clone` +
-  `GET /api/repos/clone/:name/status` (one-shot clone sandboxes on the
-  `repos-clone` template, deterministic UUIDv5 `requestId` for
-  at-most-once admission, best-effort delete on failure) and the
-  structural gateway client in `apps/backend/src/gateway/client.ts` —
-  the single runtime `@nvidia/openshell-sdk` import point;
-  `apps/backend/AGENTS.md` SDK rule updated (in use from M1, imports in
-  `src/gateway/` only). The git provider is referenced by NAME only
-  (`GIT_PROVIDER_NAME` — ADR-006, invariant 3).
+- #21 shared repos PVC wiring: Helm chart renders the admission-labeled
+  `reposPvc` (ODF CephFS RWX 10Gi) into the gateway's sandbox namespace;
+  `composeReposMount` composes the S4-verified driver-config shape
+  (`volumes[]`/`volume_mounts[]` under `REPOS_MOUNT_PATH` =
+  `/sandbox/repos`); the central `.config/AGENTS.md` seed source lands
+  in `infra/repos/.config/` (seeded into the PVC between waves — it is
+  the S7 input #24 wires at clone time). Cluster leg verified:
+  repos-pvc Bound, probe sandbox mounted the PVC, the
+  caller-mount-replaces-workspace fact re-confirmed, the fail-loud
+  negative rejected pre-create with the exact S4 admission error.
+- #22 repo list API: new `@agents-jukebox/shared` workspace package
+  (`REPOS_MOUNT_PATH`, `RepoSummary`); backend `listRepos` (directory +
+  `.git` dir/file worktree + bare detection, `defaultBranch` via the
+  `HEAD` file only, metadata-only); `GET /api/repos` — bare array sorted
+  by name, `REPOS_ROOT` env default `/sandbox/repos`, 503 on a missing
+  root, no cache (the scan is the source at request time).
+- #23 clone flow: `POST /api/repos/clone` +
+  `GET /api/repos/clone/:name/status` launch one-shot clone sandboxes on
+  the `repos-clone` template with a deterministic UUIDv5 `requestId`
+  (at-most-once admission) and best-effort delete on failure; the
+  structural gateway client in `apps/backend/src/gateway/client.ts` is
+  the single runtime `@nvidia/openshell-sdk` import point (raw
+  `createSandbox` — the curated `createFromTemplate` has no
+  `requestId` — wrapped in the SDK's own `fromConnect` pattern; curated
+  get/delete/waitDeleted). The git provider is referenced by NAME only
+  (`GIT_PROVIDER_NAME` — ADR-006, invariant 3). The repos-tree env is
+  unified on `REPOS_ROOT` (same root the list route scans);
+  `apps/backend/AGENTS.md` SDK rule updated (in use from M1; runtime
+  imports in `src/gateway/` only).
 
 #### The `repos-clone` template — one-time cluster fixture
 
@@ -119,7 +156,9 @@ await client.sandboxTemplates.create({
   (S8), #11 (S9): all spiked, reviewed, verified, integrated; status
   comments on every issue; worktrees and issue branches removed.
 - ADR-001…ADR-006 updated with spike-verified findings; ADR-001 gained
-  the S9 runtime-class addendum.
+  the S9 runtime-class addendum; ADR-007 (OIDC source = Keycloak)
+  ratified at the M0 wrap-up.
+- Merged into `dev` as PR #15 (3ec837b0, 2026-10-10).
 
 ### Earlier
 
@@ -135,6 +174,13 @@ await client.sandboxTemplates.create({
   (invariant 4 unchanged as the target).
 - `sub_path` mount variant untested (ADR-003's per-repo fallback depends
   on it).
+- Clone-sandbox cleanup is pull-driven (a status poll observes the
+  terminal phase and deletes): the in-memory registry never shrinks,
+  and a poll that stops leaves a terminal-phase sandbox as an orphan —
+  tracked as **#31**.
+- Two error-body shapes across the backend API (clone's
+  `{ error: { code, message } }` vs repo list's bare `{ error: string }`)
+  — tracked as **#32**.
 - S3 residuals: numeric latency/reconnect sampling, resize-propagation
   and Ctrl-b checks wired but not observed to completion.
 - S7 harness-load leg unobserved (no harness-bearing image reachable) —
@@ -154,7 +200,13 @@ await client.sandboxTemplates.create({
 
 ## Notable changes
 
-- 2026-10-10: M0 wrap-up sync — this status rewrite; Phase 0 closed in
+- 2026-10-12: M1 wrap-up sync — this status rewrite; #21/#22/#23 done +
+  accepted on `milestone/m1-repos-clone-flow` (13 commits over `dev` @
+  3a8bb98c, including the `REPOS_ROOT` unification and the
+  `packages/shared` lockfile links); #31/#32 filed as in-flight issues;
+  PR draft at `.omp/plans/m1-pr.md` (local, not pushed); ADR candidates
+  listed in `.omp/reports/sync-m1.md` (not written).
+- 2026-10-10: M0 wrap-up sync — status rewrite; Phase 0 closed in
   `overall-plan.md` (M1 next); verified environment pins + auth-mode
   current-state note added to `architecture/overview.md`; agent profile
   M0-conditional wording collapsed.
