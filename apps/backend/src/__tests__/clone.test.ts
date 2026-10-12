@@ -38,7 +38,7 @@ function makeFakes(): GatewayFakes {
   return { createClone: vi.fn(), getStatus: vi.fn(), deleteAndWait: vi.fn() };
 }
 
-function makeConfig(reposTreeDir: string): BackendConfig {
+function makeConfig(reposRoot: string): BackendConfig {
   return {
     gateway: 'https://127.0.0.1:18080',
     clientCert: Buffer.alloc(0),
@@ -46,18 +46,18 @@ function makeConfig(reposTreeDir: string): BackendConfig {
     workspace: 'default',
     cloneTemplate: 'repos-clone',
     gitProviderName: 'git-provider',
-    reposTreeDir,
+    reposRoot,
     port: 3000,
   };
 }
 
-async function makeApp(fakes: GatewayFakes, reposTreeDir: string) {
+async function makeApp(fakes: GatewayFakes, reposRoot: string) {
   const gateway: GatewayClient = {
     createClone: fakes.createClone,
     getStatus: fakes.getStatus,
     deleteAndWait: fakes.deleteAndWait,
   };
-  return createApp({ clone: { gateway, config: makeConfig(reposTreeDir) } });
+  return createApp({ clone: { gateway, config: makeConfig(reposRoot) } });
 }
 
 async function emptyTree(): Promise<string> {
@@ -326,7 +326,7 @@ describe('createGatewayClient (real transport)', () => {
       workspace: 'default',
       cloneTemplate: 'repos-clone',
       gitProviderName: 'git-provider',
-      reposTreeDir: await emptyTree(),
+      reposRoot: await emptyTree(),
       port: 3000,
     };
     const gateway = await createGatewayClient(config);

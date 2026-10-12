@@ -130,7 +130,7 @@ export function registerCloneRoutes(app: FastifyInstance, deps: CloneDeps): void
     // because a previous clone succeeded (its directory persists on the
     // repos PVC); the other scenario is a manual deletion + re-clone
     // inside the 24 h replay window.
-    if (existsSync(join(config.reposTreeDir, name))) {
+    if (existsSync(join(config.reposRoot, name))) {
       return reply.code(409).send({
         error: {
           code: 'clone_target_exists',

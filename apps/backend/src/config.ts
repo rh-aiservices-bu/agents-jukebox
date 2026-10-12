@@ -8,7 +8,7 @@ export interface BackendConfig {
   workspace: string; // OPENSHELL_WORKSPACE, default 'default'
   cloneTemplate: string; // OPENSHELL_CLONE_TEMPLATE, default 'repos-clone'
   gitProviderName: string; // GIT_PROVIDER_NAME, required — provider NAME only, never material
-  reposTreeDir: string; // REPOS_TREE_DIR, default '/sandbox/repos'
+  reposRoot: string; // REPOS_ROOT, default '/sandbox/repos' — same root #22's list route scans
   port: number; // PORT, default 3000
 }
 
@@ -61,7 +61,7 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     workspace: env.OPENSHELL_WORKSPACE ?? 'default',
     cloneTemplate: env.OPENSHELL_CLONE_TEMPLATE ?? 'repos-clone',
     gitProviderName: requiredEnv(env, 'GIT_PROVIDER_NAME'),
-    reposTreeDir: env.REPOS_TREE_DIR ?? '/sandbox/repos',
+    reposRoot: env.REPOS_ROOT ?? '/sandbox/repos',
     port,
   };
 }
