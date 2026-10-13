@@ -2,36 +2,40 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-13 — M2 (Launch + terminal) **waves 1–2 done**: **#25**
+Updated: 2026-10-13 — M2 (Launch + terminal) **waves 1–3**: **#25**
 (sandbox launch + five templates + full M2 gateway-client surface +
 backend image/helm), **#26** (per-sandbox filesystem policy, `/dev/pts`
-included) and **#27** (gRPC exec → websocket terminal bridge + xterm host
-route) are implemented, reviewed and integrated on
-`milestone/m2-launch-terminal` @ `d7ac0ba` (15 commits over `dev` @
-`7d1cdac0`); **#28 (lifecycle panel) is wave 3**; in-cluster deployment
-and the real-gateway legs (incl. 4e/4f/4g) pending.
+included), **#27** (gRPC exec → websocket terminal bridge + xterm host
+route) and **#28** (sandbox lifecycle panel: list/stop/logs proxies +
+the frontend console shell) are implemented on
+`milestone/m2-launch-terminal` + `feat/m2-28-lifecycle-panel`; in-cluster
+deployment and the real-gateway legs (incl. the D7 stop leg, 4e/4f/4g)
+pending.
 
 ## Current phase / milestone
 
-Phase 1 — **M2 (Launch + terminal) — waves 1–2 complete, wave 3 pending**
-  (issues #25–#28). #25/#26/#27 are implemented, reviewed (multi-seat)
-  and integrated on `milestone/m2-launch-terminal` @ `d7ac0ba` (15
-  commits over `dev` @ `7d1cdac0`; merges 7b84af05 + fe5554a4 + 5ebc18d1,
-  gate fixes b00330e4 + 57626cb8 + d7ac0bad). Post-merge gates green:
-  backend tsc 0 + 96/96 tests (term 12, policy 6, clone 78), shared 4/4 +
-  tsc 0, biome fully clean (0 errors / 0 warnings, 21 files); frontend
-  tsc fails only on the pinned @xterm/xterm + @xterm/addon-fit (not yet
-  installed in-container — the user's host-side `pnpm install` lands
-  them). In-cluster deployment and the real-gateway legs are pending
-  (runbook below). M1 is merged and validated — its issue table is
-  preserved under `## Done` below.
+Phase 1 — **M2 (Launch + terminal) — waves 1–2 integrated, wave 3 (#28)
+  in flight** (issues #25–#28). #25/#26/#27 are implemented, reviewed
+  (multi-seat) and integrated on `milestone/m2-launch-terminal` @
+  `d7ac0ba` (15 commits over `dev` @ `7d1cdac0`; merges 7b84af05 +
+  fe5554a4 + 5ebc18d1, gate fixes b00330e4 + 57626cb8 + d7ac0bad).
+  #28 (lifecycle panel) is built on `feat/m2-28-lifecycle-panel` (the
+  five list/stop/logs/delete proxies + tightened facade + the frontend
+  console shell/panel/store/detail) — post-merge gates, the real-gateway
+  legs (incl. the D7 stop leg) and in-cluster deploy pending. Post-merge
+  gates green (waves 1–2): backend tsc 0 + 96/96 tests (term 12,
+  policy 6, clone 78), shared 4/4 + tsc 0, biome fully clean (0 errors /
+  0 warnings, 21 files); frontend tsc fails only on the pinned
+  @xterm/xterm + @xterm/addon-fit (not yet installed in-container — the
+  user's host-side `pnpm install` lands them). M1 is merged and
+  validated — its issue table is preserved under `## Done` below.
 
 | Issue | Deliverable | Status |
 |---|---|---|
 | #25 | Sandbox launch — `POST /api/sandboxes/launch` + `GET /api/sandboxes/:name/status`, five harness workload templates (`seedHarnessTemplates`), full M2 gateway-client surface, per-harness state-dir table, `REPOS_MOUNT_PATH` dedup, backend image + Helm mounts | done (integrated; gate fixes b00330e4 + 57626cb8); in-cluster deploy + real-gateway legs pending |
 | #26 | Per-sandbox filesystem policy (S2 pin) — pure `composePolicy` + `LaunchPolicy` on `LaunchCreateRequest.spec.policy`, request-level only, `/dev/pts` as the fifth rw baseline | done (integrated fe5554a4, gate fix d7ac0bad); real-gateway validation pending |
 | #27 | Terminal bridge (`ExecSandboxInteractive` → xterm.js) — `/term/:name` websocket, tmux setsid bootstrap, frame protocol, facade `execInteractive`/`execStream`, xterm host route | done (integrated 5ebc18d1); in-cluster deploy + real-gateway legs ride the M2 deploy |
-| #28 | Lifecycle panel (list/stop/logs) | not started (wave 3) |
+| #28 | Lifecycle panel (list/stop/logs/delete) — five backend proxies over the GatewayClient, facade fill (`listSandboxes`/`getSandbox`/`getSandboxLogs`/`stopSandbox`/`deleteSandbox`), frontend console shell + `DataList` panel + `useSyncExternalStore` store + Status/Logs/Terminal detail tabs | in flight (built on `feat/m2-28-lifecycle-panel`); post-merge gates + real-gateway legs pending (incl. the D7 stop leg) |
 
 New in-flight issues filed during the run (both attached to M1, neither
 blocks the milestone PR): **#31** (clone-registry shrink + orphan-sandbox
@@ -39,15 +43,21 @@ sweeper — the plan-D7 pull-driven-cleanup residual) and **#32** (unified
 error-body shape — the clone API's `{ error: { code, message } }` vs the
 repo list's bare `{ error: string }`).
 
-**Next:** wave 3 — #28 (lifecycle panel: list/stop/logs; the facade's
-`listSandboxes`/`stop`/`getLogs` members are pre-declared), then the
-milestone PR `milestone/m2-launch-terminal` → `dev` (user permission per
-`.omp/RULES.md`). Then the in-cluster deploy of the backend (runbook
-below) and the real-gateway legs — including the M1-deferred **4e/4f/4g**,
-now unblocked because the in-cluster backend mounts the repos PVC at
-`/sandbox/repos` (closing the list/tree check the host-side backend could
-not run). ADR-009 (launch-flow gateway contract) lands at the M2 wrap-up
-— candidates listed in the 2026-10-13 wrap-up sync, not yet written.
+**Next:** #28 (wave 3) is built — the five list/stop/logs/delete proxies
+and the frontend console shell (panel + store + detail tabs + launch
+form). Post-merge: the quality gate (backend tsc/tests, frontend tsc —
+which only fails on the pinned-but-uninstalled @xterm deps until the
+host-side `pnpm install`), then the in-cluster deploy of the backend
+(runbook below) and the real-gateway legs — the **D7 stop leg**
+(launch → `POST /api/sandboxes/:name/stop` → phase `stopping` →
+`stopped`, 24 h replay window), the panel's launch→highlight
+navigation, the D6 default rendering of a clone-labeled sandbox, and
+the M1-deferred **4e/4f/4g** (now unblocked because the in-cluster
+backend mounts the repos PVC at `/sandbox/repos`). Then the milestone
+PR `milestone/m2-launch-terminal` (+ the #28 branch) → `dev` (user
+permission per `.omp/RULES.md`). ADR-009 (launch-flow gateway contract)
+lands at the M2 wrap-up — candidates listed in the 2026-10-13 wrap-up
+sync, not yet written.
 
 **Real-gateway legs (2026-10-12, first run):** git provider `github-clone`
 created (profile `github-https` imported platform-scoped — no built-in
@@ -138,7 +148,40 @@ What M1 inherits from the spikes — one handoff bullet each:
 
 ## Done
 
-### M2 (waves 1–2 complete — #25 + #26 + #27 integrated; #28 pending)
+### M2 (waves 1–2 integrated — #25 + #26 + #27; wave 3 #28 in flight)
+
+- #28 lifecycle panel (wave 3, in flight): `apps/backend/src/sandboxes/`
+  with five REST proxies over the GatewayClient — `GET /api/sandboxes`
+  (bare summary array), `GET /api/sandboxes/:name` (full detail),
+  `GET /api/sandboxes/:name/logs` (`?lines=` 0-100000, absent = gateway
+  default 2000), `DELETE /api/sandboxes/:name` (idempotent 204),
+  `POST /api/sandboxes/:name/stop` (202, deterministic UUIDv5
+  `requestId` over `<workspace>\n<name>`). All five adopt the clone
+  route's `{ error: { code, message } }` (D5); `:name`/`lines` are
+  validated before any gateway call. The facade's three pre-declared
+  optional members are filled and tightened to required (`stop` →
+  `stopSandbox`, `getLogs` → `getSandboxLogs` renamed) plus new
+  `getSandbox`/`deleteSandbox`; the four constants
+  (`DELETE_TIMEOUT_MS`, `NAME_PATTERN`, `NAME_MAX_LENGTH`,
+  `TERMINAL_PHASES`) are exported from `repos/clone.ts` for reuse.
+  Frontend: `lib/sandboxStore.ts` (plain `useSyncExternalStore`, 5 s
+  poll, `stopUnavailable` D7 fallback latch — a stop 404 without
+  `error.code === 'sandbox_not_found'` skips the refresh; a genuine
+  `sandbox_not_found` still refreshes to drop the stale row),
+  `components/SandboxPanel.tsx` (`DataList` rows; colored phase `Label`;
+  clone/launch label chips with NO filter per D6; Stop/Delete gated by
+  confirmation modals; D7a — `stopped` is terminal, the delete modal
+  offers "no resume — delete to clear", NO start/resume; Stop disabled
+  for terminal/deleting phases, Delete only for `deleting`), and
+  `components/SandboxDetail.tsx` (Status/Logs/Terminal tabs; the
+  Terminal tab mounts #27's `Terminal` with the same wsUrl the
+  `/terminal/:name` host route computes; `Tabs` uses `mountOnEnter` so
+  the websocket opens on first tab visit only). `App.tsx` hosts the
+  console shell — the `/terminal/<name>` host route stays byte-for-byte,
+  a minimal launch form (harness `Select`, repo `TextInput` from
+  `GET /api/repos`, optional command, `POST /api/sandboxes/launch`; on
+  202 the panel highlights the new row) plus the panel. No new
+  dependencies; `vite.config.ts`, `main.tsx`, `Terminal.tsx` untouched.
 
 - #26 per-sandbox filesystem policy (S2 pin): `apps/backend/src/policy.ts`
   with the structural `LaunchPolicy` shape + a pure `composePolicy`
@@ -277,7 +320,14 @@ mounts the repos PVC at `/sandbox/repos`):
    `launch_exists` (deterministic UUIDv5 `requestId` replay).
 5. Launch the other four harnesses (ocbox/qcbox/cxbox/ompbox) — the D8
    layer-scan prerequisite for #27 (tmux/setsid present) is confirmed live.
-6. M1-deferred legs, closed by the in-cluster backend: **4e** target-exists
+6. **D7 stop leg** (#28): `POST /api/sandboxes/ccbox-<repo>/stop` → 202;
+   the panel polls `GET /api/sandboxes` and observes phase `stopping` →
+   `stopped` (the 24 h at-most-once window applies to the
+   `deterministicStopRequestId`). Record the observed behavior here
+   (acceptance | replay | unimplemented). If the 0.1.3 server rejects
+   `stopSandbox`, the post-merge fix commit removes the stop route and
+   the panel disables Stop (the D7 fallback).
+7. M1-deferred legs, closed by the in-cluster backend: **4e** target-exists
    409, **4f** #24 symlink resolution on the PVC, **4g** list-vs-tree
    re-check (the host-side backend could not run the list/tree check;
    the in-cluster mount closes it).
@@ -433,6 +483,26 @@ await client.sandboxTemplates.create({
 
 ## Notable changes
 
+- 2026-10-13: M2 wave 3 — #28 (lifecycle panel) implemented on
+  `feat/m2-28-lifecycle-panel`: the five backend list/stop/logs/delete
+  proxies (all D5 `{ error: { code, message } }`; `:name`/`lines`
+  validated pre-gateway; fixed 500 message on non-SDK errors, detail to
+  log only), the facade fill (`listSandboxes`/`getSandbox`/
+  `getSandboxLogs`/`stopSandbox`/`deleteSandbox` — the three pre-declared
+  optional members tightened to required; `deterministicStopRequestId`
+  UUIDv5 over `<workspace>\n<name>`; four constants exported from
+  `repos/clone.ts`), and the frontend console shell (`App.tsx` — the
+  `/terminal/<name>` host route byte-for-byte, a minimal launch form
+  and the panel), the `DataList` `SandboxPanel` (D6 no-filter label chips;
+  D7a — stopped is terminal, "no resume — delete to clear", NO
+  start/resume; Stop disabled for terminal/deleting, Delete only for
+  deleting), the `useSyncExternalStore` `sandboxStore` (5 s poll,
+  `stopUnavailable` D7 fallback latch), and the `SandboxDetail`
+  Status/Logs/Terminal tabs (Terminal mounts #27's `Terminal`,
+  `mountOnEnter` for a lazy websocket). Static-only in the worktree
+  (no node_modules in-container) — post-merge quality gate + the real-
+  gateway legs (incl. the D7 stop leg) and the in-cluster deploy are
+  pending; known-limitations gains nothing new.
 - 2026-10-13: M2 waves 1–2 complete — #26 (per-sandbox filesystem
   policy: pure `composePolicy` + structural `LaunchPolicy` on
   `LaunchCreateRequest.spec.policy`, request-level only; `/dev/pts` as
