@@ -19,6 +19,17 @@ commit `073d7bd6`, CI green).
   in `@agents-jukebox/shared`. `packages/shared` gains a `vitest` test home
   (`vitest.config.ts` + `harness-state-dirs.test.ts`, workspace-existing
   `vitest` devDep only — no new third-party dependency).
+- M2 (Launch + terminal) wave 1 (issue #25) — backend image + in-cluster
+  deployment: multi-stage `apps/backend/Dockerfile` (build context = repo
+  root; the GitHub-Packages `NPM_TOKEN` is a `--build-arg` consumed and
+  scrubbed in a single RUN layer; `pnpm deploy --prod` prunes dev tooling;
+  non-root `node` user) and root `.dockerignore`. The Helm backend
+  deployment now renders the full M2 env (gateway URL, workspace,
+  `GIT_PROVIDER_NAME` by name, `REPOS_ROOT=/sandbox/repos`, mTLS PEM file
+  PATHS — never secret material via env, invariant 6), mounts the
+  `openshell-client-tls` secret (existing-secret reference, name + key
+  paths only) and the shared repos PVC at `/sandbox/repos`, and sets pod
+  `fsGroup 1000790000` for cross-pod ownership on the shared CephFS PVC.
 - M2 (Launch + terminal) wave 1 (issue #25) — sandbox launch: `POST
   /api/sandboxes/launch` and `GET /api/sandboxes/:name/status`. A launch
   composes a raw `createSandbox` against the per-harness workload template

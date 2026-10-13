@@ -14,6 +14,10 @@ spec:
       labels:
         {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "backend") | nindent 8 }}
     spec:
+      {{- with .Values.backend.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: backend
           image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
@@ -21,9 +25,37 @@ spec:
           env:
             - name: PORT
               value: {{ .Values.backend.port | quote }}
+            - name: OPENSHELL_GATEWAY
+              value: {{ .Values.backend.openshell.gatewayUrl | quote }}
+            - name: OPENSHELL_WORKSPACE
+              value: {{ .Values.backend.openshell.workspace | quote }}
+            - name: GIT_PROVIDER_NAME
+              value: {{ .Values.backend.openshell.gitProviderName | quote }}
+            - name: REPOS_ROOT
+              value: {{ .Values.backend.repos.mountPath | quote }}
+            # File PATHS only — the backend reads each path to a Buffer;
+            # secret material never transits env (invariant 6).
+            - name: OPENSHELL_CLIENT_CERT
+              value: /etc/openshell-client/{{ .Values.backend.openshell.clientTlsCrtPath }}
+            - name: OPENSHELL_CLIENT_KEY
+              value: /etc/openshell-client/{{ .Values.backend.openshell.clientTlsKeyPath }}
+            {{- if .Values.backend.openshell.caCrtPath }}
+            - name: OPENSHELL_CA_CERT
+              value: /etc/openshell-client/{{ .Values.backend.openshell.caCrtPath }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.backend.port }}
+          volumeMounts:
+            # mTLS client certs — the chart's own secret, mounted by name
+            # only (no credential material in the chart).
+            - name: openshell-client
+              mountPath: /etc/openshell-client
+              readOnly: true
+            # Shared repos PVC — the backend's REPOS_ROOT and the same root
+            # the clone flow writes into (invariant 2).
+            - name: repos
+              mountPath: {{ .Values.backend.repos.mountPath }}
           readinessProbe:
             httpGet:
               path: /health
@@ -38,3 +70,10 @@ spec:
             periodSeconds: 20
           resources:
             {{- toYaml .Values.backend.resources | nindent 12 }}
+      volumes:
+        - name: openshell-client
+          secret:
+            secretName: {{ .Values.backend.openshell.clientTlsSecretName }}
+        - name: repos
+          persistentVolumeClaim:
+            claimName: {{ .Values.backend.repos.claimName }}

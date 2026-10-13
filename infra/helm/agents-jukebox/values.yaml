@@ -9,10 +9,36 @@ frontend:
 
 backend:
   image:
-    repository: agents-jukebox/backend
-    tag: "0.1.0"
+    # Built from apps/backend/Dockerfile (build context = repo root) and
+    # pushed to the registry the dev cluster pulls from. The final reference
+    # is a deploy-time value.
+    repository: quay.io/guimou/agents-jukebox-backend
+    tag: "0.2.0"
   port: 3000
   resources: {}
+  # OpenShell gateway connection (ADR-008 live facts: gRPC on 8080 h2+TLS,
+  # NOT 443). File PATHS below — the chart never templates credential
+  # material (invariant 6); `clientTlsSecretName` is an existing-secret
+  # reference the operator copies/creates in the release namespace.
+  openshell:
+    gatewayUrl: https://openshell.openshell.svc.cluster.local:8080
+    workspace: default
+    gitProviderName: git-provider
+    clientTlsSecretName: openshell-client-tls
+    clientTlsCrtPath: tls.crt
+    clientTlsKeyPath: tls.key
+    # Optional CA override; omit to trust the system pool.
+    caCrtPath: ca.crt
+  # Shared repos PVC mounted into the backend pod at /sandbox/repos
+  # (invariant 2). Defaults to the chart-created PVC name.
+  repos:
+    claimName: repos-pvc
+    mountPath: /sandbox/repos
+  # Cross-pod file ownership on the shared CephFS PVC (M2 wave-1 runbook):
+  # fsGroup chowns the mount so sandbox pods and the backend pod agree on
+  # ownership without per-file chmod.
+  podSecurityContext:
+    fsGroup: 1000790000
 # Shared repos PVC (ADR-002/ADR-003). The PVC must live in the gateway's
 # sandbox namespace (the gateway release namespace when
 # server.sandboxNamespace is unset — spike S4); the documented apply step
