@@ -1,0 +1,601 @@
+import { WebSocket } from 'ws';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import type { FastifyInstance } from 'fastify';
+
+import { createApp } from '../app.js';
+import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES } from '../config.js';
+import {
+  type GatewayClient,
+  type TermSessionControl,
+  type TermStreamEvent,
+} from '../gateway/client.js';
+import { SdkError } from '@nvidia/openshell-sdk';
+
+const SANDBOX = 'sb-1';
+
+// FakeSession mirrors the facade TermSessionControl contract: an async-
+// iterable output queue plus the control operations. Test state is observed
+// through event promises (waitForWrites / waitForResizes / done), never
+// wall-clock sleeps (ts-no-test-timers).
+class FakeSession {
+  readonly writes: Buffer[] = [];
+  readonly resizes: Array<{ cols: number; rows: number }> = [];
+  cancelCalls = 0;
+  done: Promise<number>;
+  lastExitCode: number | undefined;
+  private readonly values: TermStreamEvent[] = [];
+  private ended = false;
+  private pendingReject: unknown;
+  private readonly doneSettlers: Array<
+    (result: { code: number } | { error: unknown }) => void
+  > = [];
+  private doneSettled = false;
+  private readonly writeWaiters: Array<() => void> = [];
+  private readonly resizeWaiters: Array<() => void> = [];
+
+  constructor() {
+    this.done = new Promise<number>((resolve, reject) => {
+      const settle = (result: { code: number } | { error: unknown }): void => {
+        if ('code' in result) resolve(result.code);
+        else reject(result.error);
+      };
+      this.doneSettlers.push(settle);
+    });
+  }
+
+  private notifyDone(result: { code: number } | { error: unknown }): void {
+    if (this.doneSettled) return;
+    this.doneSettled = true;
+    for (const settle of this.doneSettlers) settle(result);
+  }
+
+  push(event: TermStreamEvent): void {
+    if ('type' in event) this.lastExitCode = event.exitCode;
+    if (this.nextWaiter) {
+      const waiter = this.nextWaiter;
+      this.nextWaiter = null;
+      waiter.resolve({ value: event, done: false });
+    } else {
+      this.values.push(event);
+    }
+  }
+
+  end(): void {
+    this.endWith(undefined);
+  }
+
+  endWith(error: unknown): void {
+    this.ended = true;
+    if (error === undefined) {
+      this.notifyDone({ code: this.lastExitCode ?? 0 });
+    } else {
+      this.pendingReject = error;
+      this.notifyDone({ error });
+    }
+    if (this.nextWaiter) {
+      const waiter = this.nextWaiter;
+      this.nextWaiter = null;
+      if (error === undefined) {
+        waiter.resolve({ value: undefined as unknown as TermStreamEvent, done: true });
+      } else {
+        // Mirror ExecOutputQueue: ending with an error rejects the consumer.
+        waiter.reject(error);
+      }
+    }
+  }
+
+  write(data: Buffer): void {
+    this.writes.push(data);
+    for (const fn of this.writeWaiters.splice(0)) fn();
+  }
+
+  resize(cols: number, rows: number): void {
+    this.resizes.push({ cols, rows });
+    for (const fn of this.resizeWaiters.splice(0)) fn();
+  }
+
+  closeInput(): void {
+    // Deliberately unrecorded: the real facade pairs closeInput with cancel,
+    // and the cases assert on cancel().
+  }
+
+  cancel(): void {
+    this.cancelCalls += 1;
+    this.endWith(new SdkError('canceled', 'exec cancelled'));
+  }
+
+  waitForWrites(count: number): Promise<void> {
+    if (this.writes.length >= count) return Promise.resolve();
+    return new Promise((resolve) => {
+      const check = (): void => {
+        if (this.writes.length >= count) resolve();
+        else this.writeWaiters.push(check);
+      };
+      this.writeWaiters.push(check);
+    });
+  }
+
+  waitForResizes(count: number): Promise<void> {
+    if (this.resizes.length >= count) return Promise.resolve();
+    return new Promise((resolve) => {
+      const check = (): void => {
+        if (this.resizes.length >= count) resolve();
+        else this.resizeWaiters.push(check);
+      };
+      this.resizeWaiters.push(check);
+    });
+  }
+
+  private nextWaiter:
+    | {
+        resolve: (result: IteratorResult<TermStreamEvent>) => void;
+        reject: (error: unknown) => void;
+      }
+    | null = null;
+
+  [Symbol.asyncIterator](): AsyncIterator<TermStreamEvent> {
+    return {
+      next: (): Promise<IteratorResult<TermStreamEvent>> => {
+        if (this.pendingReject !== undefined) {
+          const error = this.pendingReject;
+          this.pendingReject = undefined;
+          return Promise.reject(error);
+        }
+        if (this.values.length > 0) {
+          const value = this.values.shift();
+          if (value === undefined) {
+            return Promise.resolve({
+              value: undefined as unknown as TermStreamEvent,
+              done: true,
+            });
+          }
+          return Promise.resolve({ value, done: false });
+        }
+        if (this.ended) {
+          return Promise.resolve({
+            value: undefined as unknown as TermStreamEvent,
+            done: true,
+          });
+        }
+        return new Promise((resolve, reject) => {
+          this.nextWaiter = {
+            resolve: (result) => resolve(result),
+            reject: (error) => reject(error),
+          };
+        });
+      },
+      return: (): Promise<IteratorResult<TermStreamEvent>> => {
+        this.ended = true;
+        this.notifyDone({ code: this.lastExitCode ?? 0 });
+        return Promise.resolve({
+          value: undefined as unknown as TermStreamEvent,
+          done: true,
+        });
+      },
+    };
+  }
+}
+
+interface FakeGatewayOptions {
+  lsExit: number;
+  recipeExit?: number;
+  execError?: unknown;
+}
+
+class FakeGateway {
+  readonly sessions: FakeSession[] = [];
+  readonly lsCalls: string[][] = [];
+  readonly recipeCalls: string[][] = [];
+  readonly attachCalls: Array<{ name: string; command: string[]; options?: unknown }> = [];
+  private readonly lsExit: number;
+  private readonly recipeExit: number;
+  private readonly execError: unknown;
+  private readonly attachWaiters: Array<() => void> = [];
+
+  constructor(options: FakeGatewayOptions) {
+    this.lsExit = options.lsExit;
+    this.recipeExit = options.recipeExit ?? 0;
+    this.execError = options.execError;
+  }
+
+  private record(command: string[]): 'ls' | 'recipe' | 'other' {
+    if (command[command.length - 1] === 'ls') {
+      this.lsCalls.push(command);
+      return 'ls';
+    }
+    if (command[0] === 'setsid') {
+      this.recipeCalls.push(command);
+      return 'recipe';
+    }
+    return 'other';
+  }
+
+  async *execStream(_name: string, command: string[]): AsyncGenerator<TermStreamEvent> {
+    const kind = this.record(command);
+    const exitCode = kind === 'ls' ? this.lsExit : kind === 'recipe' ? this.recipeExit : 0;
+    yield { type: 'exit', exitCode };
+  }
+
+  async execInteractive(
+    name: string,
+    command: string[],
+    options?: { tty?: boolean; cols?: number; rows?: number },
+  ): Promise<TermSessionControl> {
+    if (this.execError !== undefined) throw this.execError;
+    this.attachCalls.push({ name, command, options });
+    for (const fn of this.attachWaiters.splice(0)) fn();
+    const session = new FakeSession();
+    this.sessions.push(session);
+    void session.done.then(
+      (code) => {
+        this.lastSettledCode = code;
+      },
+      (error: unknown) => {
+        this.lastSettledError = error;
+      },
+    );
+    return {
+      output: session,
+      write: (data: Buffer) => {
+        session.write(data);
+      },
+      resize: (cols: number, rows: number) => {
+        session.resize(cols, rows);
+      },
+      closeInput: () => {
+        session.closeInput();
+      },
+      cancel: () => {
+        session.cancel();
+      },
+      done: session.done,
+      get exitCode() {
+        return session.lastExitCode;
+      },
+    };
+  }
+
+  lastSettledCode: number | undefined;
+  lastSettledError: unknown;
+
+  waitForAttach(count: number): Promise<void> {
+    if (this.attachCalls.length >= count) return Promise.resolve();
+    return new Promise((resolve) => {
+      const check = (): void => {
+        if (this.attachCalls.length >= count) resolve();
+        else this.attachWaiters.push(check);
+      };
+      this.attachWaiters.push(check);
+    });
+  }
+}
+
+const toGatewayClient = (fake: FakeGateway): GatewayClient =>
+  ({
+    createClone: vi.fn(),
+    getStatus: vi.fn(),
+    deleteAndWait: vi.fn(),
+    createLaunch: vi.fn(),
+    createTemplate: vi.fn(),
+    deleteTemplate: vi.fn(),
+    listTemplates: vi.fn(),
+    execInteractive: (name: string, command: string[], options?: unknown) =>
+      fake.execInteractive(name, command, options),
+    execStream: (name: string, command: string[]) => fake.execStream(name, command),
+  }) as unknown as GatewayClient;
+
+function makeConfig(): BackendConfig {
+  return {
+    gateway: 'https://127.0.0.1:18080',
+    clientCert: Buffer.alloc(0),
+    clientKey: Buffer.alloc(0),
+    workspace: 'default',
+    cloneTemplate: 'repos-clone',
+    gitProviderName: 'git-provider',
+    reposRoot: '/tmp/term-test-repos',
+    harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
+    reposPvcClaim: 'repos-pvc',
+    port: 3000,
+    termMaxFrameBytes: 512,
+    termStdinWatermarkBytes: 64,
+    termIdleCloseMs: 50,
+  };
+}
+
+const apps: FastifyInstance[] = [];
+
+afterEach(async () => {
+  await Promise.all(apps.splice(0).map((app) => app.close()));
+  vi.restoreAllMocks();
+});
+
+async function startApp(fake: FakeGateway): Promise<{ app: FastifyInstance; port: number }> {
+  const app = await createApp({
+    term: { gateway: toGatewayClient(fake), config: makeConfig() },
+  });
+  apps.push(app);
+  const address = await app.listen({ port: 0, host: '127.0.0.1' });
+  const port = Number(address.split(':').pop());
+  return { app, port };
+}
+
+function connect(port: number, path = `/term/${SANDBOX}`): Promise<WebSocket> {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`);
+  return new Promise((resolve) => {
+    ws.on('open', () => resolve(ws));
+  });
+}
+
+function sendJson(ws: WebSocket, payload: unknown): void {
+  ws.send(JSON.stringify(payload));
+}
+
+function waitForFrame(ws: WebSocket, type: string): Promise<Record<string, unknown>> {
+  return new Promise((resolve) => {
+    const onMessage = (data: unknown): void => {
+      const frame = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+      if (frame.type !== type) return;
+      ws.off('message', onMessage);
+      resolve(frame);
+    };
+    ws.on('message', onMessage);
+  });
+}
+
+function waitForClose(ws: WebSocket): Promise<number> {
+  return new Promise((resolve) => {
+    ws.on('close', (code) => resolve(code));
+  });
+}
+
+describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
+  it('case 1: relays output chunks as base64 frames and writes input to the exec', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port } = await startApp(fake);
+    const ws = await connect(port);
+    const session = fake.sessions[0];
+    if (session === undefined) throw new Error('no session attached');
+
+    const outputFrame = waitForFrame(ws, 'output');
+    session.push({ stream: 'stdout', data: Buffer.from('ok\n', 'utf8') });
+    const frame = await outputFrame;
+    expect(frame.data).toBe(Buffer.from('ok\n', 'utf8').toString('base64'));
+
+    sendJson(ws, { type: 'input', data: 'ls\n' });
+    await session.waitForWrites(1);
+    expect(session.writes[0]?.toString('utf8')).toBe('ls\n');
+    ws.close();
+  });
+
+  it('case 2: bootstraps the exact tmux recipe on ls-exit-1 and attaches with tty; skips recipe on ls-exit-0', async () => {
+    const fresh = new FakeGateway({ lsExit: 1, recipeExit: 0 });
+    const a1 = await startApp(fresh);
+    await connect(a1.port);
+    await fresh.waitForAttach(1);
+    expect(fresh.lsCalls[0]).toEqual(['tmux', '-L', 'jukebox-sb-1', 'ls']);
+    expect(fresh.recipeCalls[0]).toEqual([
+      'setsid',
+      'tmux',
+      '-L',
+      'jukebox-sb-1',
+      '-f',
+      '/dev/null',
+      'new-session',
+      '-d',
+      '-s',
+      'sb-1',
+    ]);
+    const attach = fresh.attachCalls[0];
+    expect(attach?.name).toBe(SANDBOX);
+    expect(attach?.command).toEqual([
+      'tmux',
+      '-L',
+      'jukebox-sb-1',
+      '-f',
+      '/dev/null',
+      'attach-session',
+      '-t',
+      'sb-1',
+    ]);
+    expect(attach?.options).toEqual({ tty: true, cols: 0, rows: 0 });
+
+    const existing = new FakeGateway({ lsExit: 0 });
+    const a2 = await startApp(existing);
+    await connect(a2.port);
+    await existing.waitForAttach(1);
+    expect(existing.recipeCalls.length).toBe(0);
+    expect(existing.lsCalls.length).toBe(1);
+  });
+
+  it('case 3: unknown sandbox closes 4404; shape-invalid name closes 4404 before any gateway call', async () => {
+    const notFound = new FakeGateway({
+      lsExit: 0,
+      execError: new SdkError('not_found', 'nope'),
+    });
+    const a1 = await startApp(notFound);
+    const ws = await connect(a1.port);
+    expect(await waitForClose(ws)).toBe(4404);
+
+    const shape = new FakeGateway({ lsExit: 0 });
+    const a2 = await startApp(shape);
+    const ws2 = await connect(a2.port, '/term/BAD_NAME');
+    expect(await waitForClose(ws2)).toBe(4404);
+    expect(shape.lsCalls.length).toBe(0);
+    expect(shape.recipeCalls.length).toBe(0);
+    expect(shape.attachCalls.length).toBe(0);
+  });
+
+  it('case 4: malformed frames close 4400, oversized frames close 1009 (ws maxPayload), zero exec writes', async () => {
+    const bad = [
+      'not json',
+      '{"type":"bogus"}',
+      '{"type":"input"}',
+      '{"type":"input","data":123}',
+      '{"type":"resize","cols":"wide","rows":24}',
+    ];
+    for (const raw of bad) {
+      const fake = new FakeGateway({ lsExit: 0 });
+      const { port } = await startApp(fake);
+      const ws = await connect(port);
+      const session = fake.sessions[0];
+      if (session === undefined) throw new Error('no session attached');
+      ws.send(raw);
+      expect(await waitForClose(ws), `raw=${raw}`).toBe(4400);
+      expect(session.writes.length).toBe(0);
+    }
+
+    // Oversized frame: the ws maxPayload layer (termMaxFrameBytes = 512 in
+    // the test config) closes 1009 before the JSON-level 4400 check runs.
+    const big = new FakeGateway({ lsExit: 0 });
+    const a3 = await startApp(big);
+    const ws3 = await connect(a3.port);
+    const session3 = big.sessions[0];
+    if (session3 === undefined) throw new Error('no session attached');
+    ws3.send(JSON.stringify({ type: 'input', data: 'x'.repeat(600) }));
+    expect(await waitForClose(ws3)).toBe(1009);
+    expect(session3.writes.length).toBe(0);
+  });
+
+  it('case 5: stdin watermark flood closes 4400', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port } = await startApp(fake);
+    const ws = await connect(port);
+    const session = fake.sessions[0];
+    if (session === undefined) throw new Error('no session attached');
+    sendJson(ws, { type: 'input', data: 'x'.repeat(100) });
+    expect(await waitForClose(ws)).toBe(4400);
+    expect(session.writes.length).toBe(0);
+  });
+
+  it('case 6: resize frames propagate; invalid bounds close 4400', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port } = await startApp(fake);
+    const ws = await connect(port);
+    const session = fake.sessions[0];
+    if (session === undefined) throw new Error('no session attached');
+    sendJson(ws, { type: 'resize', cols: 120, rows: 40 });
+    await session.waitForResizes(1);
+    expect(session.resizes).toEqual([{ cols: 120, rows: 40 }]);
+    ws.close();
+
+    const invalid = [
+      { type: 'resize', cols: 0, rows: 24 },
+      { type: 'resize', cols: 501, rows: 24 },
+      { type: 'resize', cols: 1.5, rows: 24 },
+    ];
+    for (const frame of invalid) {
+      const fake2 = new FakeGateway({ lsExit: 0 });
+      const a2 = await startApp(fake2);
+      const ws2 = await connect(a2.port);
+      const session2 = fake2.sessions[0];
+      if (session2 === undefined) throw new Error('no session attached');
+      ws2.send(JSON.stringify(frame));
+      expect(await waitForClose(ws2)).toBe(4400);
+      expect(session2.resizes.length).toBe(0);
+    }
+  });
+
+  it('case 7: exit 74 emits exit frame with stdin-overflow reason; exit 0 emits none', async () => {
+    const flood = new FakeGateway({ lsExit: 0 });
+    const a1 = await startApp(flood);
+    const ws = await connect(a1.port);
+    const session = flood.sessions[0];
+    if (session === undefined) throw new Error('no session attached');
+    const exitFrame = waitForFrame(ws, 'exit');
+    session.push({ type: 'exit', exitCode: 74 });
+    const frame = await exitFrame;
+    expect(frame.code).toBe(74);
+    expect(frame.reason).toBe('stdin-overflow');
+    expect(await waitForClose(ws)).toBe(1000);
+
+    const clean = new FakeGateway({ lsExit: 0 });
+    const a2 = await startApp(clean);
+    const ws2 = await connect(a2.port);
+    const session2 = clean.sessions[0];
+    if (session2 === undefined) throw new Error('no session attached');
+    const exit2 = waitForFrame(ws2, 'exit');
+    session2.push({ type: 'exit', exitCode: 0 });
+    const frame2 = await exit2;
+    expect(frame2.code).toBe(0);
+    expect(frame2).not.toHaveProperty('reason');
+  });
+
+  it('case 8: idle timeout closes 1000 after closed/idle frame; reconnect re-attaches a fresh session', async () => {
+    const fake = new FakeGateway({ lsExit: 1 });
+    const { port } = await startApp(fake);
+    const ws = await connect(port);
+    const closedFrame = waitForFrame(ws, 'closed');
+    const closeCode = waitForClose(ws);
+    const frame = await closedFrame;
+    expect(frame.reason).toBe('idle');
+    expect(await closeCode).toBe(1000);
+    expect(fake.sessions[0]?.cancelCalls).toBe(1);
+
+    await connect(port);
+    await fake.waitForAttach(2);
+    expect(fake.sessions.length).toBe(2);
+  });
+
+  it('case 9: socket death cancels the exec and settles done best-effort', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port } = await startApp(fake);
+    const ws = await connect(port);
+    const session = fake.sessions[0];
+    if (session === undefined) throw new Error('no session attached');
+    ws.close();
+    await waitForClose(ws);
+    expect(session.cancelCalls).toBe(1);
+    await expect(session.done).rejects.toMatchObject({ code: 'canceled' });
+  });
+
+  it('case 10: session frames — invalid closes 4400, own name is a no-op, other is in-band error without close', async () => {
+    const invalid = new FakeGateway({ lsExit: 0 });
+    const a1 = await startApp(invalid);
+    const ws = await connect(a1.port);
+    ws.send(JSON.stringify({ type: 'session', name: 'BAD!' }));
+    expect(await waitForClose(ws)).toBe(4400);
+
+    const own = new FakeGateway({ lsExit: 0 });
+    const a2 = await startApp(own);
+    const ws2 = await connect(a2.port);
+    const session2 = own.sessions[0];
+    if (session2 === undefined) throw new Error('no session attached');
+    // The no-op is proven by the socket still relaying input afterwards.
+    ws2.send(JSON.stringify({ type: 'session', name: SANDBOX }));
+    ws2.send(JSON.stringify({ type: 'input', data: 'ok' }));
+    await session2.waitForWrites(1);
+    ws2.close();
+
+    const other = new FakeGateway({ lsExit: 0 });
+    const a3 = await startApp(other);
+    const ws3 = await connect(a3.port);
+    const session3 = other.sessions[0];
+    if (session3 === undefined) throw new Error('no session attached');
+    const errFrame = waitForFrame(ws3, 'error');
+    ws3.send(JSON.stringify({ type: 'session', name: 'other' }));
+    const frame = await errFrame;
+    expect(frame.code).toBe('session_unsupported');
+    // The in-band error must NOT close the socket: input still relays.
+    ws3.send(JSON.stringify({ type: 'input', data: 'ok' }));
+    await session3.waitForWrites(1);
+    ws3.close();
+  });
+
+  it('case 11: non-SDK bootstrap error surfaces a fixed message without the exception text', async () => {
+    const fake = new FakeGateway({
+      lsExit: 0,
+      execError: new Error('boom https://127.0.0.1:18080 secret'),
+    });
+    const { port } = await startApp(fake);
+    const ws = await connect(port);
+    const errFrame = waitForFrame(ws, 'error');
+    const closeCode = waitForClose(ws);
+    const frame = await errFrame;
+    expect(frame.code).toBe('internal');
+    expect(typeof frame.message).toBe('string');
+    expect(String(frame.message)).not.toContain('secret');
+    expect(String(frame.message)).not.toContain('https://127.0.0.1:18080');
+    expect(await closeCode).toBe(1011);
+  });
+});

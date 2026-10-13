@@ -72,9 +72,25 @@ What M1 inherits from the spikes — one handoff bullet each:
   bridge to xterm.js works end-to-end; the backend proxies **gRPC** (no
   Connect/WebSocket RPC endpoints on gateway 0.1.3); tmux bootstrap =
   durable setsid daemonization; installing the real
-  `@nvidia/openshell-sdk` needs a `read:packages` token; resize/Ctrl-b
-  passthrough and numeric latency/reconnect sampling are M2 re-run
-  residuals.
+  `@nvidia/openshell-sdk` needs a `read:packages` token. M2 re-run
+  (2026-10-13, #27 Step 0 — all four residuals observed): latency
+  **median 100.3–100.5 ms, p95 101.0–101.3 ms** (N=50, min 99.2 / max
+  102.5, stable across 4 runs); disconnect → reattach **replays pane
+  history** (the reconnect rides the durable tmux server); resize
+  propagates (`session.resize(120, 40)` → `stty size` = **`39 120`** —
+  tmux's status bar consumes one row; assertions must accept rows-1);
+  **Ctrl-b passthrough** intact (`0x02` + `c` → windows 1 → 2). ROOT
+  CAUSE: tmux **cannot run under the default discovered policy** —
+  `posix_openpt`/`openpty` is denied because `/dev/pts` is not in the
+  policy's path lists (deny-by-default Landlock; the misleading error
+  text is "fork failed: Permission denied"); policy `read_write` +=
+  `/dev/pts` fixes it — the policy field lands in **#26** (term.ts
+  documents the dependency, never adds the field). Supervisor-bound
+  observations: `session.cancel()` rejects the control object via an
+  uncaught-exception path (`SdkError('canceled', 'exec cancelled')` from
+  the SDK output queue) — the bridge catches the control-object rejection,
+  not only `done`; the attach draws a full pane redraw (~450 ms) before
+  the first prompt echo.
 - **S6 (create composition):** the backend composes `createFromTemplate`
   — one `SandboxWorkloadTemplate` per harness image owns
   image/resources/driver_config (the repos PVC mounts); the per-create
@@ -106,7 +122,7 @@ What M1 inherits from the spikes — one handoff bullet each:
 
 ## Done
 
-### M2 (wave 1, in progress — #25 implemented on branch)
+### M2 (wave 1–2, in progress — #25 + #27 implemented on branch)
 
 - #25 sandbox launch: `POST /api/sandboxes/launch` +
   `GET /api/sandboxes/:name/status`; five per-harness workload templates
@@ -120,6 +136,17 @@ What M1 inherits from the spikes — one handoff bullet each:
   (`apps/backend/Dockerfile`) + Helm repos-PVC/mTLS mounts + pod `fsGroup`.
   A launched worker is **not one-shot** — no terminal-phase cleanup; it
   stays `ready` until #28 stops/deletes it.
+- #27 terminal bridge: `ws://<backend>/term/<sandboxName>` (tmux + xterm
+  over the gRPC `ExecSandboxInteractive` stream) — idempotent setsid
+  bootstrap on socket `jukebox-<name>`, the frame protocol
+  (`input`/`resize`/`detach`/`session` ↔ `output`/`exit`/`closed`/`error`)
+  with close codes 4400/4404/1011/1009/1000, the facade's
+  `execInteractive`/`execStream` filled via two-phase `fromConnect`, the
+  `TERM_*` config bounds, and the frontend `/terminal/:name` xterm host
+  route (fit-driven resize, Reconnect). The Step-0 S3 residuals re-run is
+  recorded above (S3 bullet); the real-gateway legs ride the in-cluster
+  M2 deploy, and tmux requires the #26 per-sandbox policy to include
+  `/dev/pts` before any live attach can run.
 
 #### The five harness templates — one-time cluster fixtures
 
@@ -331,8 +358,19 @@ await client.sandboxTemplates.create({
 - Two error-body shapes across the backend API (clone's
   `{ error: { code, message } }` vs repo list's bare `{ error: string }`)
   — tracked as **#32**.
-- S3 residuals: numeric latency/reconnect sampling, resize-propagation
-  and Ctrl-b checks wired but not observed to completion.
+- S3 residuals: **all four observed** in the 2026-10-13 re-run (#27
+  Step 0) — latency **median 100.3–100.5 ms / p95 101.0–101.3 ms**
+  (N=50, min 99.2 / max 102.5, stable across 4 runs); disconnect →
+  reattach **replays pane history** (durable tmux server); resize
+  propagates (`stty size` = `39 120` after `resize(120, 40)` — tmux's
+  status bar takes a row: assert rows-1); **Ctrl-b** passes through
+  (`0x02` + `c` → windows 1 → 2). Root cause of the earlier
+  not-observed state: tmux cannot run under the default discovered
+  policy — `posix_openpt`/`openpty` denied (`/dev/pts` missing from the
+  path lists; deny-by-default Landlock); the policy fix lands in **#26**.
+  The 4 MiB pending-stdin and 60 s idle bounds were NOT exercised live
+  (need a controlled flood/idle window) — S3's original observation
+  stands as the source.
 - S7 harness-load leg unobserved (no harness-bearing image reachable) —
   the end-to-end "harness reads the wired file" check is doc-derived and
   re-runnable when a harness image exists.
@@ -347,6 +385,10 @@ await client.sandboxTemplates.create({
   (the S2 per-repo read-write pin is #26) — a launched worker mounts the
   whole repos PVC at `/sandbox/repos` via the template's driver config,
   same shape as `repos-clone`.
+- M2 wave 2: the terminal bridge (#27) requires the #26 per-sandbox
+  policy to include `/dev/pts` (tmux PTY allocation — Step-0 root
+  cause); the bridge documents the dependency, the policy field is
+  #26's.
 - M2 wave 1: the five harness templates, the launch routes, and the
   cross-pod CephFS `fsGroup` ownership are implemented but **not yet
   validated on the real gateway** — in-cluster deployment + real-gateway

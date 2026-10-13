@@ -1,6 +1,5 @@
 import {
   type ConnectOptions,
-  type ExecInteractiveSessionControl,
   fromConnect,
   OpenShellClient,
   type SandboxPhaseName,
@@ -107,6 +106,47 @@ export interface TemplateCreateRequest {
   };
 }
 
+/**
+ * #27 (terminal bridge) — structural exec-stream mirror types. term.ts
+ * imports these and never SDK types (single runtime-SDK import point,
+ * ADR-006 invariant 3). Shapes mirror the SDK 0.1.3 dist verbatim:
+ * `ExecStreamChunk`/`ExecExitEvent` (client.d.ts:184-193) and
+ * `ExecInteractiveSessionControl` (:222-229, without the base session's
+ * `close()` — `closeInput` is the control-plane spelling the bridge uses).
+ */
+export interface TermStreamChunk {
+  stream: 'stdout' | 'stderr';
+  data: Buffer;
+}
+export interface TermExitEvent {
+  type: 'exit';
+  exitCode: number;
+}
+export type TermStreamEvent = TermStreamChunk | TermExitEvent;
+/**
+ * Mirrors SDK ExecInteractiveOptions (client.d.ts:194-211) — the fields the
+ * bridge sets. SDK-only fields the bridge never sets (workdir/environment/
+ * timeoutSecs) are omitted; `workspace` is injected by the facade like
+ * getStatus below.
+ */
+export interface TermExecOptions {
+  tty?: boolean;
+  cols?: number;
+  rows?: number;
+  noLoginShell?: boolean;
+  signal?: AbortSignal;
+}
+/** Mirrors SDK ExecInteractiveSessionControl (client.d.ts:222-229), errors pre-normalized. */
+export interface TermSessionControl {
+  output: AsyncIterable<TermStreamEvent>;
+  write(data: Buffer): void;
+  resize(cols: number, rows: number): void;
+  closeInput(): void;
+  cancel(): void;
+  done: Promise<number>;
+  readonly exitCode: number | undefined;
+}
+
 export interface GatewayClient {
   // --- #25 (this issue) ---------------------------------------------------
   createClone(req: CloneCreateRequest): Promise<CreateCloneResult>;
@@ -119,12 +159,28 @@ export interface GatewayClient {
   // --- Pre-declared, filled by #NN (wave 2/3 implement + tighten) ---------
   /** Filled by #28 (lifecycle panel) — all worker sandboxes in the workspace. */
   listSandboxes?(): Promise<SandboxSummary[]>;
-  /** Filled by #27 (terminal bridge) — `ExecInteractiveSessionControl` is exported from the SDK main entry. */
-  execInteractive?(
+  /**
+   * #27 (terminal bridge) — interactive exec session over the gateway's
+   * `ExecSandboxInteractive` (the gRPC exec stream; gateway 0.1.3 exposes
+   * NO Connect/WebSocket RPC endpoints, S3). The facade injects
+   * `workspace` and normalizes BOTH phases through fromConnect: the
+   * connect RPC (gateway down → ConnectError numeric codes) and the
+   * post-connect stream (a mid-stream drop rejects the output iterator /
+   * `done`). term.ts therefore sees only string-coded SdkError, never a
+   * raw ConnectError or an SDK-internal rejection.
+   */
+  execInteractive(
     name: string,
     command: string[],
-    options?: unknown,
-  ): Promise<ExecInteractiveSessionControl>;
+    options?: TermExecOptions,
+  ): Promise<TermSessionControl>;
+  /**
+   * #27 — one-shot exec stream (drain-to-exit) for the bridge's
+   * tmux-ensure bootstrap (`tmux -L <socket> ls`, the setsid recipe).
+   * No options parameter: the bootstrap recipe needs none (additive later
+   * if ever required). Maps to the SDK `execStream(name, command, null)`.
+   */
+  execStream(name: string, command: string[]): AsyncGenerator<TermStreamEvent, void, void>;
   /** Filled by #28 — raw `stopSandbox` (its `StopSandboxRequest` carries a required `requestId`). */
   stop?(name: string): Promise<void>;
   /** Filled by #28 — raw `getSandboxLogs`; response = chronological log lines. */
@@ -267,6 +323,88 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       return all
         .map((t) => t.metadata?.name)
         .filter((n): n is string => typeof n === 'string' && n.length > 0);
+    },
+
+    /**
+     * #27 (terminal bridge) — interactive exec over
+     * `ExecSandboxInteractive`, two-phase fromConnect (ADR-008:44-54
+     * streaming form):
+     *
+     * CONNECT phase — the RPC `await` sits inside try/catch, byte-for-byte
+     * the raw-RPC pattern above; `workspace` is injected the way getStatus
+     * does. Gateway down → ConnectError numeric codes → string codes.
+     *
+     * STREAM phase — the promise resolves with a control object, not a
+     * unary response, so post-connect errors (mid-stream drop) land in
+     * the SDK's output queue / `done`. The facade ADAPTS the control:
+     * `output` is a wrapper whose iterator rethrows `fromConnect(err)`,
+     * `done` is re-rejected through `fromConnect`, and the rest are
+     * pass-throughs. A `cancel()` surfaces as `SdkError('canceled', 'exec
+     * cancelled')` on the in-flight output pull (the SDK ends its output
+     * queue with the error) — that rejection passes `fromConnect` through
+     * unchanged, so term.ts attaches its catch to the iterator, not only
+     * `done`.
+     */
+    async execInteractive(name, command, options) {
+      let session;
+      try {
+        session = await client.sandbox.execInteractive(name, command, {
+          ...options,
+          workspace,
+        });
+      } catch (err) {
+        throw fromConnect(err);
+      }
+      const done = session.done.catch((err: unknown) => {
+        throw fromConnect(err);
+      });
+      // The SDK guards its internal `done` the same way: `done` may settle
+      // with the cancel error before (or without) the bridge awaiting it —
+      // a lone handler keeps an unobserved rejection from surfacing as an
+      // unhandledRejection; real awaiters still receive it.
+      void done.catch(() => {});
+      return {
+        output: {
+          async *[Symbol.asyncIterator]() {
+            try {
+              for await (const event of session.output) {
+                yield event;
+              }
+            } catch (err) {
+              throw fromConnect(err);
+            }
+          },
+        },
+        // The five pass-throughs below are `TermSessionControl`'s DI
+        // boundary — kept as one-expression bodies per the ts-no-tiny-functions
+        // rule's DI-boundary allowance: spreading the SDK control instead would
+        // leak its `close()`, which the mirror type deliberately omits.
+        write: (data: Buffer) => session.write(data),
+        resize: (cols: number, rows: number) => session.resize(cols, rows),
+        closeInput: () => session.closeInput(),
+        cancel: () => session.cancel(),
+        get exitCode() {
+          return session.exitCode;
+        },
+        done,
+      };
+    },
+
+    /**
+     * #27 (terminal bridge) — one-shot exec stream for the bootstrap's
+     * tmux-ensure. The SDK generator backpressures while the caller drains
+     * (S3:58-60); the whole loop runs inside fromConnect so any stream
+     * failure (ConnectError numeric, SDK SdkError) surfaces to the bridge
+     * as a string-coded SdkError.
+     */
+    async *execStream(name, command) {
+      try {
+        for await (const event of client.sandbox.execStream(name, command, null)) {
+          yield event;
+        }
+      } catch (err) {
+        throw fromConnect(err);
+      }
     },
   };
 }

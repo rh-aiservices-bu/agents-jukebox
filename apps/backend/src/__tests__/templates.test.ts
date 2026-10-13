@@ -50,6 +50,9 @@ function makeSeedConfig(reposRoot: string): BackendConfig {
     harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
     reposPvcClaim: 'repos-pvc',
     port: 3000,
+    termMaxFrameBytes: 65536,
+    termStdinWatermarkBytes: 4194304,
+    termIdleCloseMs: 55000,
   };
 }
 
@@ -94,6 +97,8 @@ interface TemplateGatewayFakes {
   getStatus: Mock;
   deleteAndWait: Mock;
   createLaunch: Mock;
+  execInteractive: Mock;
+  execStream: Mock;
 }
 
 function makeTemplateFakes(): TemplateGatewayFakes {
@@ -105,6 +110,8 @@ function makeTemplateFakes(): TemplateGatewayFakes {
     getStatus: vi.fn(),
     deleteAndWait: vi.fn(),
     createLaunch: vi.fn(),
+    execInteractive: vi.fn(),
+    execStream: vi.fn(),
   };
 }
 
@@ -117,6 +124,8 @@ function makeGateway(fakes: TemplateGatewayFakes): GatewayClient {
     createTemplate: fakes.createTemplate,
     deleteTemplate: fakes.deleteTemplate,
     listTemplates: fakes.listTemplates,
+    execInteractive: fakes.execInteractive,
+    execStream: fakes.execStream,
   };
 }
 

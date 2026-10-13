@@ -14,6 +14,9 @@ export interface BackendConfig {
   harnessTemplates: Record<Harness, HarnessTemplateConfig>; // D8 defaults; templateName env-overridable per harness
   reposPvcClaim: string; // REPOS_PVC_CLAIM, default 'repos-pvc'
   port: number; // PORT, default 3000
+  termMaxFrameBytes: number; // TERM_MAX_FRAME_BYTES, default 65536 — ws maxPayload + JSON-level frame bound
+  termStdinWatermarkBytes: number; // TERM_STDIN_WATERMARK_BYTES, default 4194304 — supervisor's 4 MiB pending-stdin bound
+  termIdleCloseMs: number; // TERM_IDLE_CLOSE_MS, default 55000 — peer-idle close under the supervisor's 60 s
 }
 
 /** Per-harness sandbox workload template (D8, ratified Decision 2026-10-13):
@@ -69,6 +72,21 @@ function requiredEnv(env: Record<string, string | undefined>, name: string): str
   return value;
 }
 
+/** Positive-integer env with a default — the `PORT` fail-loud pattern
+ * generalized (same message shape); used by the three `TERM_*` bounds. */
+function positiveIntEnv(
+  env: Record<string, string | undefined>,
+  name: string,
+  defaultValue: number,
+): number {
+  const raw = env[name] ?? String(defaultValue);
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`${name} value ${raw} is not a valid positive integer`);
+  }
+  return value;
+}
+
 function readPemFile(env: Record<string, string | undefined>, name: string): Buffer | undefined {
   const path = env[name];
   if (path === undefined || path.trim().length === 0) {
@@ -92,6 +110,10 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     throw new Error(`PORT value ${portRaw} is not a valid port number`);
   }
+
+  const termMaxFrameBytes = positiveIntEnv(env, 'TERM_MAX_FRAME_BYTES', 65536);
+  const termStdinWatermarkBytes = positiveIntEnv(env, 'TERM_STDIN_WATERMARK_BYTES', 4194304);
+  const termIdleCloseMs = positiveIntEnv(env, 'TERM_IDLE_CLOSE_MS', 55000);
 
   const clientCert = readPemFile(env, 'OPENSHELL_CLIENT_CERT');
   const clientKey = readPemFile(env, 'OPENSHELL_CLIENT_KEY');
@@ -123,5 +145,8 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     harnessTemplates,
     reposPvcClaim: env.REPOS_PVC_CLAIM ?? 'repos-pvc',
     port,
+    termMaxFrameBytes,
+    termStdinWatermarkBytes,
+    termIdleCloseMs,
   };
 }
