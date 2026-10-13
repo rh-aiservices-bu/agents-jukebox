@@ -41,7 +41,7 @@ export function createApp(options?: CreateAppOptions): FastifyInstance {
   }
 
   if (options?.term) {
-    registerTermRoutes(app, options.term);
+    registerTermRoutes(app, { ...options.term, app });
   }
 
   return app;

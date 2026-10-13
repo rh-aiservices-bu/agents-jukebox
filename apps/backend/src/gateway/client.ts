@@ -1,5 +1,6 @@
 import {
   type ConnectOptions,
+  type ExecInteractiveSessionControl,
   fromConnect,
   OpenShellClient,
   type SandboxPhaseName,
@@ -354,7 +355,7 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * `done`.
      */
     async execInteractive(name, command, options) {
-      let session;
+      let session: ExecInteractiveSessionControl;
       try {
         session = await client.sandbox.execInteractive(name, command, {
           ...options,

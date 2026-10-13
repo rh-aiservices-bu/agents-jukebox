@@ -6,15 +6,7 @@ import { composePolicy } from '../policy.js';
 // translated to the proto's camelCase, plus the backend deltas:
 // `.config` on readOnly and the per-harness state dirs on readWrite,
 // and `/dev/pts` (S3 re-run 2026-10-13: tmux posix_openpt).
-const S2_BASELINE_READONLY = [
-  '/bin',
-  '/usr',
-  '/lib',
-  '/proc',
-  '/dev/urandom',
-  '/etc',
-  '/var/log',
-];
+const S2_BASELINE_READONLY = ['/bin', '/usr', '/lib', '/proc', '/dev/urandom', '/etc', '/var/log'];
 const S2_BASELINE_READWRITE = ['/tmp', '/dev/null', '/dev/pts'];
 
 describe('composePolicy', () => {
@@ -63,10 +55,11 @@ describe('composePolicy', () => {
   });
 
   it('edge — duplicates dedupe, invariants hold on the output', () => {
-    const { readOnly, readWrite } = composePolicy(
-      'myrepo',
-      ['/sandbox/.claude', '/sandbox/.claude', '/tmp'],
-    ).filesystem;
+    const { readOnly, readWrite } = composePolicy('myrepo', [
+      '/sandbox/.claude',
+      '/sandbox/.claude',
+      '/tmp',
+    ]).filesystem;
 
     expect(readWrite.filter((p) => p === '/sandbox/.claude')).toHaveLength(1);
     expect(readWrite.filter((p) => p === '/tmp')).toHaveLength(1);

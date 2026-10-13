@@ -5,7 +5,7 @@ import type { Harness } from '@agents-jukebox/shared';
 
 import { SdkError, type SdkErrorCode } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 
 import { createApp } from '../app.js';
 import type { BackendConfig, HarnessTemplateConfig } from '../config.js';

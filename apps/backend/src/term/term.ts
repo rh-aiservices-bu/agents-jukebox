@@ -22,7 +22,7 @@
  * `app.server.on('upgrade', ...)` with a noServer-mode `WebSocketServer`.
  */
 import type { FastifyInstance } from 'fastify';
-import { WebSocketServer, type WebSocket } from 'ws';
+import { type WebSocket, WebSocketServer } from 'ws';
 import type { BackendConfig } from '../config.js';
 import {
   errorCode,
@@ -34,6 +34,7 @@ import {
 export interface TermDeps {
   gateway: GatewayClient;
   config: BackendConfig;
+  app: FastifyInstance;
 }
 
 const SOCKET_PREFIX = 'jukebox-';
@@ -59,8 +60,8 @@ const ERROR_MESSAGES: Record<string, string> = {
 };
 
 function fixedErrorMessage(code: string | null): string {
-  if (code === null) return ERROR_MESSAGES['rpc'] ?? 'terminal exec failed';
-  return ERROR_MESSAGES[code] ?? ERROR_MESSAGES['rpc'] ?? 'terminal exec failed';
+  if (code === null) return ERROR_MESSAGES.rpc ?? 'terminal exec failed';
+  return ERROR_MESSAGES[code] ?? ERROR_MESSAGES.rpc ?? 'terminal exec failed';
 }
 
 function nameSocket(sandboxName: string): string {
@@ -117,9 +118,7 @@ async function drainExecStream(
   return { exitCode, stdout: parts.join('') };
 }
 
-function isExitEvent(
-  event: TermStreamEvent,
-): event is { type: 'exit'; exitCode: number } {
+function isExitEvent(event: TermStreamEvent): event is { type: 'exit'; exitCode: number } {
   return 'type' in event;
 }
 
@@ -146,10 +145,7 @@ function toFrameBuffer(data: Buffer | ArrayBuffer | Buffer[]): Buffer {
   return Buffer.from(data);
 }
 
-export function registerTermRoutes(
-  app: FastifyInstance,
-  deps: TermDeps,
-): void {
+export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
   const { config } = deps;
 
   const wss = new WebSocketServer({
@@ -203,25 +199,20 @@ async function handleSocket(
 ): Promise<void> {
   const { gateway, app } = deps;
   try {
-    const ls = await drainExecStream(
-      gateway,
-      sandboxName,
-      ['tmux', '-L', nameSocket(sandboxName), 'ls'],
-    );
+    const ls = await drainExecStream(gateway, sandboxName, [
+      'tmux',
+      '-L',
+      nameSocket(sandboxName),
+      'ls',
+    ]);
     if (ls.exitCode === null) {
       throw new Error('bootstrap ls stream ended without an exit event');
     }
     if (ls.exitCode === TMUX_NO_SERVER_EXIT) {
       // Idempotent bootstrap: no tmux server on this socket yet.
-      const recipe = await drainExecStream(
-        gateway,
-        sandboxName,
-        bootstrapRecipe(sandboxName),
-      );
+      const recipe = await drainExecStream(gateway, sandboxName, bootstrapRecipe(sandboxName));
       if (recipe.exitCode !== 0) {
-        throw new Error(
-          `tmux bootstrap recipe exited ${recipe.exitCode}: ${recipe.stdout.trim()}`,
-        );
+        throw new Error(`tmux bootstrap recipe exited ${recipe.exitCode}: ${recipe.stdout.trim()}`);
       }
     } else if (ls.exitCode !== 0) {
       throw new Error(`tmux ls exited ${ls.exitCode}: ${ls.stdout.trim()}`);
@@ -229,15 +220,11 @@ async function handleSocket(
 
     // A real-gateway attach draws a full pane redraw (~450 ms, Step-0 re-run)
     // before the first prompt echo — nothing below assumes instant readiness.
-    const session = await gateway.execInteractive(
-      sandboxName,
-      attachCommand(sandboxName),
-      {
-        tty: true,
-        cols: parseGeometryParam(params.get('cols')),
-        rows: parseGeometryParam(params.get('rows')),
-      },
-    );
+    const session = await gateway.execInteractive(sandboxName, attachCommand(sandboxName), {
+      tty: true,
+      cols: parseGeometryParam(params.get('cols')),
+      rows: parseGeometryParam(params.get('rows')),
+    });
     void runSession(ws, sandboxName, session, deps);
   } catch (err) {
     const code = errorCode(err);
@@ -255,7 +242,6 @@ async function handleSocket(
     ws.close(CLOSE_EXEC_ERROR);
   }
 }
-
 
 function sendJson(ws: WebSocket, payload: unknown): void {
   // 1 = OPEN

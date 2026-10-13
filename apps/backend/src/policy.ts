@@ -65,9 +65,13 @@ export function composePolicy(
     throw new Error(`repo name violates the launch name pattern: ${JSON.stringify(repoName)}`);
   }
 
-  // Dedupe the state dirs first (order-preserving); the system-path,
-  // `.config`, and pinned-repo literals are distinct by construction.
-  const dedupedStateDirs = stateDirs.filter((dir, i) => stateDirs.indexOf(dir) === i);
+  // Dedupe state dirs against the rw baseline (order-preserving): a state
+  // dir equal to a baseline path (/tmp, /dev/null, /dev/pts) would
+  // otherwise appear twice in readWrite and fail the S2 duplicate check.
+  const baseline = ['/tmp', '/dev/null', '/dev/pts'];
+  const dedupedStateDirs = stateDirs.filter(
+    (dir, i) => stateDirs.indexOf(dir) === i && !baseline.includes(dir),
+  );
 
   const readOnly = [
     // The seven S2 system paths (S2:57-64) + the .config extra (S2:233-237).

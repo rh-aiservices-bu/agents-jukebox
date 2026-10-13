@@ -90,8 +90,7 @@ export function composeLaunchCreateRequest(input: {
   workspace: string;
   policy: LaunchPolicy;
 }): LaunchCreateRequest {
-  const { harness, repo, command, providers, requestId, templateName, workspace, policy } =
-    input;
+  const { harness, repo, command, providers, requestId, templateName, workspace, policy } = input;
   const sandboxName = `${harness}-${repo}`;
   return {
     name: sandboxName,

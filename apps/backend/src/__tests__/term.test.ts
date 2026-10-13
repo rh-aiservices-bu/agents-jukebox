@@ -1,16 +1,10 @@
-import { WebSocket } from 'ws';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-
+import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
-
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { WebSocket } from 'ws';
 import { createApp } from '../app.js';
 import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES } from '../config.js';
-import {
-  type GatewayClient,
-  type TermSessionControl,
-  type TermStreamEvent,
-} from '../gateway/client.js';
-import { SdkError } from '@nvidia/openshell-sdk';
+import type { GatewayClient, TermSessionControl, TermStreamEvent } from '../gateway/client.js';
 
 const SANDBOX = 'sb-1';
 
@@ -27,9 +21,8 @@ class FakeSession {
   private readonly values: TermStreamEvent[] = [];
   private ended = false;
   private pendingReject: unknown;
-  private readonly doneSettlers: Array<
-    (result: { code: number } | { error: unknown }) => void
-  > = [];
+  private readonly doneSettlers: Array<(result: { code: number } | { error: unknown }) => void> =
+    [];
   private doneSettled = false;
   private readonly writeWaiters: Array<() => void> = [];
   private readonly resizeWaiters: Array<() => void> = [];
@@ -127,12 +120,10 @@ class FakeSession {
     });
   }
 
-  private nextWaiter:
-    | {
-        resolve: (result: IteratorResult<TermStreamEvent>) => void;
-        reject: (error: unknown) => void;
-      }
-    | null = null;
+  private nextWaiter: {
+    resolve: (result: IteratorResult<TermStreamEvent>) => void;
+    reject: (error: unknown) => void;
+  } | null = null;
 
   [Symbol.asyncIterator](): AsyncIterator<TermStreamEvent> {
     return {
@@ -280,8 +271,11 @@ const toGatewayClient = (fake: FakeGateway): GatewayClient =>
     createTemplate: vi.fn(),
     deleteTemplate: vi.fn(),
     listTemplates: vi.fn(),
-    execInteractive: (name: string, command: string[], options?: unknown) =>
-      fake.execInteractive(name, command, options),
+    execInteractive: (
+      name: string,
+      command: string[],
+      options?: { tty?: boolean; cols?: number; rows?: number },
+    ) => fake.execInteractive(name, command, options),
     execStream: (name: string, command: string[]) => fake.execStream(name, command),
   }) as unknown as GatewayClient;
 
@@ -333,7 +327,7 @@ function sendJson(ws: WebSocket, payload: unknown): void {
 
 function waitForFrame(ws: WebSocket, type: string): Promise<Record<string, unknown>> {
   return new Promise((resolve) => {
-    const onMessage = (data: unknown): void => {
+    const onMessage = (data: Buffer): void => {
       const frame = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
       if (frame.type !== type) return;
       ws.off('message', onMessage);
@@ -345,8 +339,35 @@ function waitForFrame(ws: WebSocket, type: string): Promise<Record<string, unkno
 
 function waitForClose(ws: WebSocket): Promise<number> {
   return new Promise((resolve) => {
-    ws.on('close', (code) => resolve(code));
+    ws.on('close', (code: number) => resolve(code));
   });
+}
+
+function captureFirstFrameAndClose(
+  port: number,
+  path = `/term/${SANDBOX}`,
+): {
+  frame: Promise<Record<string, unknown>>;
+  closeCode: Promise<number>;
+} {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`);
+  let frameResolve: (f: Record<string, unknown>) => void = () => {};
+  let closeResolve: (c: number) => void = () => {};
+  const frame = new Promise<Record<string, unknown>>((resolve) => {
+    frameResolve = resolve;
+  });
+  const closeCode = new Promise<number>((resolve) => {
+    closeResolve = resolve;
+  });
+  ws.on('message', (data: Buffer) => {
+    try {
+      frameResolve(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+    } catch {
+      // ignore malformed
+    }
+  });
+  ws.on('close', (code: number) => closeResolve(code));
+  return { frame, closeCode };
 }
 
 describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
@@ -587,16 +608,19 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
       lsExit: 0,
       execError: new Error('boom https://127.0.0.1:18080 secret'),
     });
+    // The bridge sends the error frame + closes during a handshake race:
+    // the fake's execInteractive throws on the first await tick, so both
+    // events can arrive before the client's 'open' resolves. Capture them
+    // from a client whose listeners attach before the handshake completes.
     const { port } = await startApp(fake);
-    const ws = await connect(port);
-    const errFrame = waitForFrame(ws, 'error');
-    const closeCode = waitForClose(ws);
-    const frame = await errFrame;
+    const captured = captureFirstFrameAndClose(port);
+    const frame = await captured.frame;
+    const closeCode = await captured.closeCode;
     expect(frame.code).toBe('internal');
     expect(typeof frame.message).toBe('string');
     expect(String(frame.message)).not.toContain('secret');
     expect(String(frame.message)).not.toContain('https://127.0.0.1:18080');
-    expect(await closeCode).toBe(1011);
+    expect(closeCode).toBe(1011);
   });
 
   it('case 12: detach frame cancels the exec, closes 1000, and tmux survives (no destructive call)', async () => {
