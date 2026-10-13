@@ -5,10 +5,12 @@ import type { GatewayClient } from './gateway/client.js';
 import { registerLaunchRoutes } from './launch/launch.js';
 import { registerCloneRoutes } from './repos/clone.js';
 import { listRepos } from './repos.js';
+import { registerTermRoutes } from './term/term.js';
 
 export interface CreateAppOptions {
   clone?: { gateway: GatewayClient; config: BackendConfig };
   launch?: { gateway: GatewayClient; config: BackendConfig };
+  term?: { gateway: GatewayClient; config: BackendConfig };
 }
 
 export function createApp(options?: CreateAppOptions): FastifyInstance {
@@ -36,6 +38,10 @@ export function createApp(options?: CreateAppOptions): FastifyInstance {
 
   if (options?.launch) {
     registerLaunchRoutes(app, options.launch);
+  }
+
+  if (options?.term) {
+    registerTermRoutes(app, options.term);
   }
 
   return app;

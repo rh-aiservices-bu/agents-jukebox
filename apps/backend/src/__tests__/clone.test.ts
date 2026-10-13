@@ -5,7 +5,7 @@ import type { Harness } from '@agents-jukebox/shared';
 
 import { SdkError, type SdkErrorCode } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import { createApp } from '../app.js';
 import type { BackendConfig, HarnessTemplateConfig } from '../config.js';
@@ -30,13 +30,15 @@ afterEach(async () => {
 });
 
 interface GatewayFakes {
-  createClone: ReturnType<typeof vi.fn>;
-  getStatus: ReturnType<typeof vi.fn>;
-  deleteAndWait: ReturnType<typeof vi.fn>;
-  createLaunch: ReturnType<typeof vi.fn>;
-  createTemplate: ReturnType<typeof vi.fn>;
-  deleteTemplate: ReturnType<typeof vi.fn>;
-  listTemplates: ReturnType<typeof vi.fn>;
+  createClone: Mock;
+  getStatus: Mock;
+  deleteAndWait: Mock;
+  createLaunch: Mock;
+  createTemplate: Mock;
+  deleteTemplate: Mock;
+  listTemplates: Mock;
+  execInteractive: Mock;
+  execStream: Mock;
 }
 
 function makeFakes(): GatewayFakes {
@@ -48,6 +50,8 @@ function makeFakes(): GatewayFakes {
     createTemplate: vi.fn(),
     deleteTemplate: vi.fn(),
     listTemplates: vi.fn(),
+    execInteractive: vi.fn(),
+    execStream: vi.fn(),
   };
 }
 
@@ -101,6 +105,9 @@ function makeConfig(reposRoot: string): BackendConfig {
     harnessTemplates: harnessTemplatesFixture(),
     reposPvcClaim: 'repos-pvc',
     port: 3000,
+    termMaxFrameBytes: 65536,
+    termStdinWatermarkBytes: 4194304,
+    termIdleCloseMs: 55000,
   };
 }
 
@@ -113,6 +120,8 @@ async function makeApp(fakes: GatewayFakes, reposRoot: string) {
     createTemplate: fakes.createTemplate,
     deleteTemplate: fakes.deleteTemplate,
     listTemplates: fakes.listTemplates,
+    execInteractive: fakes.execInteractive,
+    execStream: fakes.execStream,
   };
   return createApp({ clone: { gateway, config: makeConfig(reposRoot) } });
 }
@@ -443,6 +452,9 @@ describe('createGatewayClient (real transport)', () => {
       harnessTemplates: harnessTemplatesFixture(),
       reposPvcClaim: 'repos-pvc',
       port: 3000,
+      termMaxFrameBytes: 65536,
+      termStdinWatermarkBytes: 4194304,
+      termIdleCloseMs: 55000,
     };
     const gateway = await createGatewayClient(config);
 

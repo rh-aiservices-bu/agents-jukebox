@@ -5,7 +5,11 @@ import { createGatewayClient } from './gateway/client.js';
 async function run(): Promise<void> {
   const config = loadConfig(process.env);
   const gateway = await createGatewayClient(config);
-  const app = createApp({ clone: { gateway, config }, launch: { gateway, config } });
+  const app = createApp({
+    clone: { gateway, config },
+    launch: { gateway, config },
+    term: { gateway, config },
+  });
   await app.listen({ port: config.port, host: '0.0.0.0' });
 }
 

@@ -34,6 +34,8 @@ interface GatewayFakes {
   createTemplate: Mock;
   deleteTemplate: Mock;
   listTemplates: Mock;
+  execInteractive: Mock;
+  execStream: Mock;
 }
 
 function makeFakes(): GatewayFakes {
@@ -44,6 +46,8 @@ function makeFakes(): GatewayFakes {
     createTemplate: vi.fn(),
     deleteTemplate: vi.fn(),
     listTemplates: vi.fn(),
+    execInteractive: vi.fn(),
+    execStream: vi.fn(),
   };
 }
 
@@ -59,6 +63,9 @@ function makeConfig(reposRoot: string): BackendConfig {
     harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
     reposPvcClaim: 'repos-pvc',
     port: 3000,
+    termMaxFrameBytes: 65536,
+    termStdinWatermarkBytes: 4194304,
+    termIdleCloseMs: 55000,
   };
 }
 
@@ -71,6 +78,8 @@ async function makeApp(fakes: GatewayFakes, reposRoot: string) {
     deleteAndWait: fakes.deleteAndWait,
     deleteTemplate: fakes.deleteTemplate,
     listTemplates: fakes.listTemplates,
+    execInteractive: vi.fn(),
+    execStream: vi.fn(),
   };
   return createApp({ launch: { gateway, config: makeConfig(reposRoot) } });
 }
@@ -553,6 +562,9 @@ describe('createGatewayClient (real transport)', () => {
       harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
       reposPvcClaim: 'repos-pvc',
       port: 3000,
+      termMaxFrameBytes: 65536,
+      termStdinWatermarkBytes: 4194304,
+      termIdleCloseMs: 55000,
     };
     const gateway = await createGatewayClient(config);
 

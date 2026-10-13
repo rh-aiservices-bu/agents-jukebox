@@ -77,6 +77,31 @@ commit `073d7bd6`, CI green).
   `backend.repos.claimName` value removed) and the in-cluster runbook
   documents the `GIT_PROVIDER_NAME` / `gitProviderName` override (live
   fixture `github-clone`).
+- M2 (Launch + terminal) wave 2 (issue #27) — terminal bridge: `ws://<backend>/term/<sandboxName>`
+  maps the gRPC `ExecSandboxInteractive` stream to the browser. Idempotent
+  tmux bootstrap (`tmux -L jukebox-<name> ls` first; the `setsid`
+  new-session recipe only on the not-running exit, `-f /dev/null` config —
+  the Step-0 root cause: tmux PTY allocation needs `/dev/pts` in the
+  per-sandbox policy, which is #26's job); attach via `attach-session`.
+  Frame protocol: browser → `input`/`resize`/`detach`/`session`; bridge →
+  `output` (base64)/`exit`/`closed`/`error`. Close codes: `4400` invalid
+  frame / stdin watermark, `4404` unknown or shape-invalid name, `1011`
+  exec failure (after the in-band error frame), `1009` oversized frame (ws
+  `maxPayload`), `1000` exit/idle/detach. The bridge catches
+  `session.cancel()`'s control-object rejection (the SDK rejects the output
+  queue uncaught — Step-0 observation) so planned closes emit no in-band
+  error. The facade gains the two terminal members `execInteractive` /
+  `execStream` (two-phase `fromConnect`: control-object errors rethrown
+  through the same mapping).
+  Three config bounds: `TERM_MAX_FRAME_BYTES` (65536),
+  `TERM_STDIN_WATERMARK_BYTES` (4 MiB → exit 74 `stdin-overflow`),
+  `TERM_IDLE_CLOSE_MS` (55000 → in-band `closed` + cancel). The frontend
+  gains the xterm host route `/terminal/:name` (`Terminal.tsx`:
+  fit-propagated resize, keystroke relay, exit/closed/error banner +
+  Reconnect) and the vite dev proxy for `/term` (ws). New exact pins:
+  `@xterm/xterm` 6.0.0 + `@xterm/addon-fit` 0.11.0 (frontend), `ws`
+  8.22.0 + `@types/ws` 8.18.2 (backend) — deps not yet installed
+  in-container; the user installs post-merge.
 
 - AGENTS.md bootstrap (issue #24): the clone command is composed as a
   `sh -c` script — `git clone` into the repos tree, then the S7-verified
