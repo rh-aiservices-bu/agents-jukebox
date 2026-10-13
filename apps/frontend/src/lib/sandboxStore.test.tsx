@@ -6,14 +6,14 @@ import { POLL_INTERVAL_MS, phaseBadge, type SandboxSummary } from './sandboxStor
 
 function makeSummary(over: Partial<SandboxSummary> & { name: string }): SandboxSummary {
   return {
-    id: over.name,
+    ...over,
+    id: over.id ?? over.name,
     name: over.name,
     workspace: 'ws',
     phase: 'ready',
     labels: {},
     serviceUrls: {},
     restartCount: 0,
-    ...over,
   };
 }
 
@@ -35,7 +35,9 @@ function makeFetch(responses: Array<{ status: number; body: unknown }>) {
     const url = String(input);
     calls.push({ url, method: init?.method ?? 'GET' });
     const idx = calls.length - 1;
-    const r = idx < responses.length ? responses[idx] : responses[responses.length - 1];
+    const last = responses[responses.length - 1];
+    const r = idx < responses.length ? responses[idx] : last;
+    if (r === undefined) throw new Error('no scripted responses');
     return json(r.status, r.body);
   });
   return { mock, calls };
@@ -166,7 +168,7 @@ describe('sandboxStore', () => {
     });
     // exactly one new call (the POST) and no follow-up list refresh
     expect(calls.length).toBe(before + 1);
-    expect(`${calls[before].method} ${calls[before].url}`).toBe('POST /api/sandboxes/sb-1/stop');
+    expect(`${calls[before]?.method} ${calls[before]?.url}`).toBe('POST /api/sandboxes/sb-1/stop');
     expect(screen.getByTestId('stop-unavailable').textContent).toBe('true');
   });
 
@@ -192,8 +194,8 @@ describe('sandboxStore', () => {
     });
     // the POST plus a follow-up list refresh (route present, target gone)
     expect(calls.length).toBe(before + 2);
-    expect(`${calls[before].method} ${calls[before].url}`).toBe('POST /api/sandboxes/sb-1/stop');
-    expect(calls[before + 1].url).toBe('/api/sandboxes');
+    expect(`${calls[before]?.method} ${calls[before]?.url}`).toBe('POST /api/sandboxes/sb-1/stop');
+    expect(calls[before + 1]?.url).toBe('/api/sandboxes');
     expect(screen.getByTestId('stop-unavailable').textContent).toBe('false');
   });
 });

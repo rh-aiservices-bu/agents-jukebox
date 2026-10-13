@@ -93,7 +93,7 @@ function StatusTab({ name }: { name: string }) {
   }, [name]);
 
   if (notFound) {
-    return <EmptyState titleText="sandbox not found" titleHeadingLevel="h4" />;
+    return <EmptyState titleText="sandbox not found" headingLevel="h4" />;
   }
   if (error !== null) {
     return <Alert variant="danger" isInline title={error} />;

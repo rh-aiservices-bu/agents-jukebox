@@ -89,12 +89,12 @@ describe('SandboxPanel', () => {
     // The PF6 `Label` carries its color modifier on the OUTER span (the phase
     // text is nested in a `.pf-v6-c-label__text` span), so assert on the
     // row-scoped label element, not the text node.
-    const green = rows[0].querySelector('.pf-m-green');
+    const green = rows[0]?.querySelector('.pf-m-green');
     expect(green?.textContent).toBe('ready');
-    expect(rows[1].querySelector('.pf-m-blue')?.textContent).toBe('provisioning');
-    expect(rows[2].querySelector('.pf-m-red')?.textContent).toBe('error');
-    expect(rows[3].querySelectorAll('.pf-m-blue, .pf-m-green, .pf-m-red')).toHaveLength(0);
-    expect(within(rows[3]).getByText('unknown')).toBeInTheDocument();
+    expect(rows[1]?.querySelector('.pf-m-blue')?.textContent).toBe('provisioning');
+    expect(rows[2]?.querySelector('.pf-m-red')?.textContent).toBe('error');
+    expect(rows[3]?.querySelectorAll('.pf-m-blue, .pf-m-green, .pf-m-red')).toHaveLength(0);
+    expect(within(rows[3] as HTMLElement).getByText('unknown')).toBeInTheDocument();
   });
 
   it('offers "no resume — delete to clear" for a stopped row and no start action (D7a)', () => {

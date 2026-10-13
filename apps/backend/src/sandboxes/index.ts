@@ -13,7 +13,7 @@
  * differ). A stray GET /api/sandboxes/launch resolves to the detail route
  * with name `launch` (pattern-valid) → gateway 404 → 404; acceptable.
  */
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { BackendConfig } from '../config.js';
 import { errorCode, type GatewayClient } from '../gateway/client.js';
 import { NAME_MAX_LENGTH, NAME_PATTERN } from '../repos/clone.js';
@@ -48,7 +48,7 @@ function errorMessage(err: unknown): string {
  */
 function sendSandboxError(
   app: FastifyInstance,
-  reply: FastifyInstance['reply'],
+  reply: FastifyReply,
   err: unknown,
   context: string,
   opts: { notFoundStatus?: number; fixedInternal: string },

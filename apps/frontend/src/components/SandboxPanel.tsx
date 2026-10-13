@@ -88,7 +88,7 @@ export function SandboxPanel({ highlightName }: SandboxPanelProps) {
         </Alert>
       )}
       {sandboxes.length === 0 ? (
-        <EmptyState titleText="No sandboxes" titleHeadingLevel="h3">
+        <EmptyState titleText="No sandboxes" headingLevel="h3">
           <p>Launch a harness to see it here.</p>
         </EmptyState>
       ) : (
@@ -145,6 +145,7 @@ export function SandboxPanel({ highlightName }: SandboxPanelProps) {
                     <DataListCell key="actions">
                       <DataListAction
                         id={`sandbox-${s.name}-actions`}
+                        aria-labelledby={`sandbox-${s.name}-actions-label`}
                         aria-label={`${s.name} actions`}
                       >
                         <Button

@@ -153,7 +153,7 @@ describe('GET /api/sandboxes', () => {
     const app = await makeApp(fakes);
     const res = await app.inject({ method: 'GET', url: '/api/sandboxes' });
     expect(res.statusCode).toBe(502);
-    expect(res.json()).toEqual({ error: { code: 'rpc', message: 'boom' } });
+    expect(res.json()).toEqual({ error: { code: 'rpc', message: '[rpc] boom' } });
   });
 
   it('maps a non-SDK throw to a fixed 500 without leaking the exception text', async () => {
@@ -253,7 +253,7 @@ describe('DELETE /api/sandboxes/:name', () => {
     const app = await makeApp(fakes);
     const res = await app.inject({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
     expect(res.statusCode).toBe(502);
-    expect(res.json()).toEqual({ error: { code: 'rpc', message: 'boom' } });
+    expect(res.json()).toEqual({ error: { code: 'rpc', message: '[rpc] boom' } });
   });
 
   it('maps a non-SDK throw to a generic 500', async () => {

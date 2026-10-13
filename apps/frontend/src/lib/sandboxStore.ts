@@ -94,7 +94,9 @@ export const TERMINAL_UI_PHASES: Record<string, true> = {
   error: true,
   stopped: true,
 };
-let timer: number | null = null;
+/** The interval handle; the DOM `window.setInterval` overload pins it to `number`. */
+type PollTimer = number;
+let timer: PollTimer | null = null;
 
 export interface SandboxStoreState {
   sandboxes: SandboxSummary[];
@@ -171,14 +173,14 @@ function startPolling(): void {
     return;
   }
   void fetchList();
-  timer = setInterval(() => {
+  timer = window.setInterval(() => {
     void fetchList();
   }, POLL_INTERVAL_MS);
 }
 
 function stopPolling(): void {
   if (timer !== null) {
-    clearInterval(timer);
+    window.clearInterval(timer);
     timer = null;
   }
 }
