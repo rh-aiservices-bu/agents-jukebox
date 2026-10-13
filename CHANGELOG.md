@@ -82,8 +82,8 @@ commit `073d7bd6`, CI green).
   queue uncaught — Step-0 observation) so planned closes emit no in-band
   error. The facade gains the two terminal members `execInteractive` /
   `execStream` (two-phase `fromConnect`: control-object errors rethrown
-  through the same mapping) and a value re-export of the SDK's
-  `errorCode`. Three config bounds: `TERM_MAX_FRAME_BYTES` (65536),
+  through the same mapping).
+  Three config bounds: `TERM_MAX_FRAME_BYTES` (65536),
   `TERM_STDIN_WATERMARK_BYTES` (4 MiB → exit 74 `stdin-overflow`),
   `TERM_IDLE_CLOSE_MS` (55000 → in-band `closed` + cancel). The frontend
   gains the xterm host route `/terminal/:name` (`Terminal.tsx`:

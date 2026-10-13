@@ -2,24 +2,28 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-13 — M2 (Launch + terminal) wave 1 (#25) on
-`feat/m2-25-sandbox-launch`: launch routes + five sandbox templates + full
-M2 gateway-client surface + backend image/helm; in-cluster deployment
-pending; 4e/4f/4g legs now unblocked by the in-cluster backend.
+Updated: 2026-10-13 — M2 (Launch + terminal) waves 1–2: **#25** on
+`feat/m2-25-sandbox-launch` (launch routes + five sandbox templates + full
+M2 gateway-client surface + backend image/helm) and **#27** on
+`feat/m2-27-terminal-bridge` (gRPC exec → websocket terminal bridge + xterm
+host route); in-cluster deployment pending; 4e/4f/4g legs now unblocked by
+the in-cluster backend.
 
 ## Current phase / milestone
 
-Phase 1 — **M2 (Launch + terminal) — wave 1 in progress** (issues #25–#28).
-**#25 (sandbox launch, five templates) is implemented** on
-`feat/m2-25-sandbox-launch` (5 commits over `dev` @ `7d1cdac0`); in-cluster
-deployment and the real-gateway legs are pending (runbook below). M1 is
-merged and validated — its issue table is preserved under `## Done` below.
+Phase 1 — **M2 (Launch + terminal) — waves 1–2 in progress** (issues
+#25–#28). **#25 (sandbox launch, five templates) is implemented** on
+`feat/m2-25-sandbox-launch` (5 commits over `dev` @ `7d1cdac0`); **#27
+(terminal bridge) is implemented** on `feat/m2-27-terminal-bridge` (1
+commit over `57626cb8`); in-cluster deployment and the real-gateway legs
+are pending (runbook below). M1 is merged and validated — its issue table
+is preserved under `## Done` below.
 
 | Issue | Deliverable | Status |
 |---|---|---|
 | #25 | Sandbox launch — `POST /api/sandboxes/launch` + `GET /api/sandboxes/:name/status`, five harness workload templates (`seedHarnessTemplates`), full M2 gateway-client surface, per-harness state-dir table, `REPOS_MOUNT_PATH` dedup, backend image + Helm mounts | implemented on branch (5 commits); in-cluster deploy + real-gateway legs pending |
 | #26 | Per-sandbox filesystem policy (S2 pin) | not started (wave 1) |
-| #27 | Terminal bridge (`ExecSandboxInteractive` → xterm.js) | not started (wave 2) |
+| #27 | Terminal bridge (`ExecSandboxInteractive` → xterm.js) | implemented on branch (49cca88e); review round 1 fix commit pending; in-cluster deploy + real-gateway legs ride the M2 deploy |
 | #28 | Lifecycle panel (list/stop/logs) | not started (wave 3) |
 
 New in-flight issues filed during the run (both attached to M1, neither

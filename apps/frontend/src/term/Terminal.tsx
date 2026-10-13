@@ -77,7 +77,22 @@ export function Terminal({ sandboxName, wsUrl }: TerminalProps) {
     term.onData(onData);
 
     const handleBridgeFrame = (raw: string): boolean => {
-      const frame = JSON.parse(raw) as BridgeFrame;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        // The same-origin bridge only ever sends JSON.stringify payloads
+        // (term.ts sendJson); a malformed frame is dropped (same-origin
+        // trusted — cheap hardening, not a hard error).
+        return false;
+      }
+      if (typeof parsed !== 'object' || parsed === null) {
+        return false;
+      }
+      const frame = parsed as BridgeFrame;
+      if (typeof frame.type !== 'string') {
+        return false;
+      }
       switch (frame.type) {
         case 'output': {
           const binary = atob(frame.data);

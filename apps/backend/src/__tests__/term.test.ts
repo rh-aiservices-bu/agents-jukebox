@@ -598,4 +598,22 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
     expect(String(frame.message)).not.toContain('https://127.0.0.1:18080');
     expect(await closeCode).toBe(1011);
   });
+
+  it('case 12: detach frame cancels the exec, closes 1000, and tmux survives (no destructive call)', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port } = await startApp(fake);
+    const ws = await connect(port);
+    const session = fake.sessions[0];
+    if (session === undefined) throw new Error('no session attached');
+    sendJson(ws, { type: 'detach' });
+    expect(await waitForClose(ws)).toBe(1000);
+    // Channel-level cancel only (same closing-guard path as case 8): the
+    // exec is canceled, nothing targets the tmux session, and no in-band
+    // error frame is emitted — the done promise rejects `canceled`, not a
+    // gateway error.
+    expect(session.cancelCalls).toBe(1);
+    expect(fake.lsCalls.length).toBe(1);
+    expect(fake.recipeCalls.length).toBe(0);
+    await expect(session.done).rejects.toMatchObject({ code: 'canceled' });
+  });
 });

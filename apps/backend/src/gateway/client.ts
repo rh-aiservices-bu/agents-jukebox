@@ -178,7 +178,9 @@ export interface GatewayClient {
    * #27 — one-shot exec stream (drain-to-exit) for the bridge's
    * tmux-ensure bootstrap (`tmux -L <socket> ls`, the setsid recipe).
    * No options parameter: the bootstrap recipe needs none (additive later
-   * if ever required). Maps to the SDK `execStream(name, command, null)`.
+   * if ever required). The facade injects `workspace` like getStatus /
+   * execInteractive — passing the SDK a null options object would scope
+   * the preflight `get` to `default`, 404-ing non-default workspaces.
    */
   execStream(name: string, command: string[]): AsyncGenerator<TermStreamEvent, void, void>;
   /** Filled by #28 — raw `stopSandbox` (its `StopSandboxRequest` carries a required `requestId`). */
@@ -395,11 +397,16 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * tmux-ensure. The SDK generator backpressures while the caller drains
      * (S3:58-60); the whole loop runs inside fromConnect so any stream
      * failure (ConnectError numeric, SDK SdkError) surfaces to the bridge
-     * as a string-coded SdkError.
+     * as a string-coded SdkError. `workspace` is injected the way
+     * getStatus does: a `null` options object would let the SDK's
+     * `workspaceName` fall through to `default`, scoping the preflight
+     * lookup (client.js:741-743) to the wrong workspace.
      */
     async *execStream(name, command) {
       try {
-        for await (const event of client.sandbox.execStream(name, command, null)) {
+        for await (const event of client.sandbox.execStream(name, command, {
+          workspace,
+        })) {
           yield event;
         }
       } catch (err) {

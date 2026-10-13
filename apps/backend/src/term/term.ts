@@ -40,6 +40,7 @@ const SOCKET_PREFIX = 'jukebox-';
 const TMUX_NO_SERVER_EXIT = 1;
 const STDIN_OVERFLOW_EXIT = 74;
 const OUTPUT_BACKPRESSURE_BYTES = 1_048_576;
+// Poll cadence while the socket is backpressured (bufferedAmount ≥ 1 MiB).
 const OUTPUT_BACKPRESSURE_INTERVAL_MS = 5;
 const GEOMETRY_MAX = 500;
 const CLOSE_INVALID_FRAME = 4400;
@@ -149,8 +150,7 @@ export function registerTermRoutes(
   app: FastifyInstance,
   deps: TermDeps,
 ): void {
-  const { gateway, config } = deps;
-  const ctx = { app, config };
+  const { config } = deps;
 
   const wss = new WebSocketServer({
     noServer: true,
@@ -168,7 +168,13 @@ export function registerTermRoutes(
 
   app.server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
-    if (req.method !== 'GET' || !url.pathname.startsWith('/term/')) return;
+    if (req.method !== 'GET' || !url.pathname.startsWith('/term/')) {
+      // Once any upgrade listener exists, Node no longer destroys sockets
+      // it does not claim — a non-/term/ upgrade would hang the client
+      // (no response, no close) instead of being torn down.
+      socket.destroy();
+      return;
+    }
     const name = url.pathname.slice('/term/'.length);
     if (
       name.length === 0 ||
@@ -184,7 +190,7 @@ export function registerTermRoutes(
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
-      void handleSocket(ws, name, url.searchParams);
+      void handleSocket(ws, name, url.searchParams, deps);
     });
   });
 }
