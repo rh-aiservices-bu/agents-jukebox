@@ -1,7 +1,5 @@
 import { REPOS_MOUNT_PATH } from '@agents-jukebox/shared';
 
-export { REPOS_MOUNT_PATH };
-
 /** S4-verified Kubernetes driver config mounting the repos PVC.
  *  Output must deep-equal the shape at
  *  docs/project/spikes/S4-pvc-mounts-admission.md:53-58 (claim name

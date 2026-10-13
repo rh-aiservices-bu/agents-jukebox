@@ -2,23 +2,25 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-12 — M1 MERGED + validated (PR #34, `073d7bd6`); clone
-legs PASSED; 4e/4f/4g deferred to M2 (backend-in-cluster); M2 next.
+Updated: 2026-10-13 — M2 (Launch + terminal) wave 1 (#25) on
+`feat/m2-25-sandbox-launch`: launch routes + five sandbox templates + full
+M2 gateway-client surface + backend image/helm; in-cluster deployment
+pending; 4e/4f/4g legs now unblocked by the in-cluster backend.
 
 ## Current phase / milestone
 
-Phase 1 — **M1 (Repos + clone flow) — MERGED into `dev`** (PR #34, merge
-commit `073d7bd6`, CI green: Quality + Test + Classify pass, merge-skip
-gate skipped as expected). All four issues closed; #31/#32 remain open as
-M1 follow-ups; M2 is next (`M2 — Launch + terminal`, issues #25–#28).
-Milestone branch deleted (local + remote).
+Phase 1 — **M2 (Launch + terminal) — wave 1 in progress** (issues #25–#28).
+**#25 (sandbox launch, five templates) is implemented** on
+`feat/m2-25-sandbox-launch` (5 commits over `dev` @ `7d1cdac0`); in-cluster
+deployment and the real-gateway legs are pending (runbook below). M1 is
+merged and validated — its issue table is preserved under `## Done` below.
 
 | Issue | Deliverable | Status |
 |---|---|---|
-| #21 | Shared repos PVC wiring — Helm `reposPvc` template + values, `composeReposMount` driver-config helper, central `.config/AGENTS.md` seed source | done + accepted (78ddeaaf; cluster leg verified: repos-pvc Bound, probe sandbox mounted, fail-loud negative) |
-| #22 | Repo list API — `@agents-jukebox/shared` package, `listRepos` scan, `GET /api/repos` (503 fail-loud) | done + accepted (431946bc + fix rounds; @ 306eae67) |
-| #23 | Clone flow — `POST /api/repos/clone` + status route, one-shot clone sandboxes, deterministic UUIDv5 `requestId`, structural gateway client (single runtime-SDK import point) | done + accepted (c175e505 + 14b1c36b + 90e6bbaa; post-acceptance integration follow-ups at 49ac6286) |
-| #24 | AGENTS.md bootstrap — clone command composed as a `sh -c` script (git clone + S7 `wire()` never-clobber loop for `AGENTS.md`/`CLAUDE.md`/`QWEN.md` → central `/sandbox/repos/.config/`; URL rides as a quoted positional, no `--` token) | done + accepted (9f1b0688, merged 025db6c1; review PASS, 3 low; acceptance live-smoked wire/never-clobber/idempotence locally; real-gateway leg pending: symlink resolves, never-clobber sha256, idempotence, optional-file absence) |
+| #25 | Sandbox launch — `POST /api/sandboxes/launch` + `GET /api/sandboxes/:name/status`, five harness workload templates (`seedHarnessTemplates`), full M2 gateway-client surface, per-harness state-dir table, `REPOS_MOUNT_PATH` dedup, backend image + Helm mounts | implemented on branch (5 commits); in-cluster deploy + real-gateway legs pending |
+| #26 | Per-sandbox filesystem policy (S2 pin) | not started (wave 1) |
+| #27 | Terminal bridge (`ExecSandboxInteractive` → xterm.js) | not started (wave 2) |
+| #28 | Lifecycle panel (list/stop/logs) | not started (wave 3) |
 
 New in-flight issues filed during the run (both attached to M1, neither
 blocks the milestone PR): **#31** (clone-registry shrink + orphan-sandbox
@@ -26,10 +28,11 @@ sweeper — the plan-D7 pull-driven-cleanup residual) and **#32** (unified
 error-body shape — the clone API's `{ error: { code, message } }` vs the
 repo list's bare `{ error: string }`).
 
-**Next:** M2 (launch + terminal, #25–#28) — plan-milestone M2 next; the
-remaining M1 validation legs (4e/4f/4g) are **deferred to M2** (dated
-decisions on #22/#23/#24, 2026-10-12): the backend-in-cluster
-deployment mounts the repos PVC, closing the list/tree check.
+**Next:** in-cluster deploy of the backend (runbook below), then the
+real-gateway legs — including the M1-deferred **4e/4f/4g**, now unblocked
+because the in-cluster backend mounts the repos PVC at `/sandbox/repos`
+(closing the list/tree check the host-side backend could not run).
+Then issue #26 (policy), #27 (terminal), #28 (lifecycle panel).
 
 **Real-gateway legs (2026-10-12, first run):** git provider `github-clone`
 created (profile `github-https` imported platform-scoped — no built-in
@@ -103,7 +106,140 @@ What M1 inherits from the spikes — one handoff bullet each:
 
 ## Done
 
+### M2 (wave 1, in progress — #25 implemented on branch)
+
+- #25 sandbox launch: `POST /api/sandboxes/launch` +
+  `GET /api/sandboxes/:name/status`; five per-harness workload templates
+  (SDK-created fixtures via `seedHarnessTemplates`); the full M2
+  gateway-client surface (`createLaunch` / `createTemplate` /
+  `deleteTemplate` / `listTemplates`, plus the pre-declared optional
+  wave-2/3 members `listSandboxes`/`execInteractive`/`stop`/`getLogs`);
+  the per-harness state-dir table in `@agents-jukebox/shared`
+  (`Harness`, `HARNESS_NAMES`, `HARNESS_STATE_DIRS`); `REPOS_MOUNT_PATH`
+  deduplicated into `@agents-jukebox/shared`; the backend image
+  (`apps/backend/Dockerfile`) + Helm repos-PVC/mTLS mounts + pod `fsGroup`.
+  A launched worker is **not one-shot** — no terminal-phase cleanup; it
+  stays `ready` until #28 stops/deletes it.
+
+#### The five harness templates — one-time cluster fixtures
+
+SDK-created cluster fixtures (Q2: never chart/manifest-owned), seeded via
+`seedHarnessTemplates` — delete + re-create per template in `HARNESS_NAMES`
+order (idempotent; `deleteTemplate` tolerates a missing template via the
+facade's `allowMissing`, and there is no template Update RPC, so delete +
+re-create is the only maintenance path — same as `repos-clone`). Operator
+snippet — run once per cluster, and again after any template deletion,
+before the first real launch. `loadConfig`/`createGatewayClient` are the
+backend's own entrypoints (same PEM-file-read env the deployment sets), so
+the script inherits the deployment's gateway/workspace/claim config:
+
+```ts
+// operator fixture script — same env as the backend deployment (OPENSHELL_*),
+// run host-side with a gateway port-forward
+import { loadConfig } from './src/config.js';
+import { createGatewayClient } from './src/gateway/client.js';
+import { seedHarnessTemplates } from './src/launch/templates.js';
+
+const config = loadConfig(process.env);
+const gateway = await createGatewayClient(config);
+await seedHarnessTemplates(gateway, config);   // deletes then creates all five
+```
+
+The five templates (D8, ratified — Decision 2026-10-13). Image reference
+uses the **tag**; the index digest is recorded for the audit trail only.
+All five carry `usr/bin/tmux` + `usr/bin/setsid` (D8 layer scan) — #27's
+prerequisite. Resources `{ cpu: '2', memory: '4Gi' }` (the `repos-clone`
+precedent); the repos-PVC driver config is `composeReposMount('repos-pvc')`.
+
+| Harness | templateName | Image (`workload.image`) | Index digest (2026-10-12, recorded) |
+|---|---|---|---|
+| ccbox | `ccbox-worker` | `quay.io/guimou/ccbox:2.1.296` | `sha256:7618b492d759f06f376b78319ae71e2f144882c9db4e25e14493e6cc1259a33e` |
+| ocbox | `ocbox-worker` | `quay.io/guimou/ocbox:1.19.0` | `sha256:a1e99a183635f09f6a1f2fbd0a9defa4ed58f9ba90a05fd78ea6222d1109e096` |
+| qcbox | `qcbox-worker` | `quay.io/guimou/qcbox:0.25.1` | `sha256:b2d4a2234aef21b73fd9b7d91c08de112bf4eda73c15a3a6fbccffaabc99990f` |
+| cxbox | `cxbox-worker` | `quay.io/guimou/cxbox:0.162.1` | `sha256:eada5a7d6cfb91ab714c5152bbe4a50ad5adbf9f8040cb7766ee5b0d8eb9fc51` |
+| ompbox | `ompbox-worker` | `quay.io/guimou/ompbox:18.10.1` | `sha256:e34c9f545bfed00f508d4e7bdc67b5f96c426b18443f678ab1d5c9d228630315` |
+
+Per-harness template names are overridable via `LAUNCH_TEMPLATE_<HARNESS>`
+(templateName only — image/cpu/memory are ratified D8 code constants).
+
+#### In-cluster deployment runbook (M2 wave 1)
+
+```sh
+# 1. Build + push the backend image (build context = repo root).
+#    The GitHub-Packages NPM_TOKEN is a build-arg, scrubbed in one RUN layer.
+docker build -t quay.io/guimou/agents-jukebox-backend:0.2.0 \
+  --build-arg NPM_TOKEN="${NPM_TOKEN}" \
+  -f apps/backend/Dockerfile .
+docker push quay.io/guimou/agents-jukebox-backend:0.2.0
+
+# 2. mTLS client secret — the chart's own existing-secret reference (the
+#    chart templates only the secret NAME + key PATHS, never material —
+#    invariant 6). Copy the gateway client certs into the release namespace:
+kubectl -n openshell get secret openshell-client-tls -o yaml \
+  | kubectl apply -n agents-jukebox -f -
+#    (secret keys: tls.crt / tls.key / ca.crt)
+
+# 3. Deploy (values: backend.image.* + backend.openshell.* + backend.repos.*
+#    + backend.podSecurityContext.fsGroup).
+helm upgrade --install agents-jukebox infra/helm/agents-jukebox \
+  -n agents-jukebox --create-namespace \
+  --set backend.image.repository=quay.io/guimou/agents-jukebox-backend \
+  --set backend.image.tag=0.2.0
+```
+
+**`GIT_PROVIDER_NAME` / `backend.openshell.gitProviderName`:** the value
+must match the git provider name that exists on the gateway (the chart
+default `git-provider` does not on the dev cluster). Override it on deploy,
+e.g. `--set backend.openshell.gitProviderName=github-clone` — the live M1
+fixture is `github-clone`.
+
+**fsGroup rationale (cross-pod file ownership on the shared CephFS PVC):**
+the backend pod and the sandbox pods both write the shared repos tree.
+Sandbox processes run `uid=gid=1000790000` (the namespace SCC range);
+S4 verified the PVC root is `root:1000790000` setgid and **CephFS honors
+fsGroup**. Setting the backend pod's `fsGroup: 1000790000` makes the
+kubelet apply that gid to the CephFS volume root and add it to the
+backend pod's supplementary groups, so files either pod creates are
+readable/writable by both — no per-file chmod.
+
+Deploy-only verification (no real gateway needed):
+
+```sh
+kubectl -n agents-jukebox get pods   # backend Running
+# repos PVC mounted + fsGroup applied (entries owned 1000790000):
+kubectl -n agents-jukebox exec deploy/agents-jukebox-backend -- ls -ln /sandbox/repos
+# mTLS mounted by name (cert/key/ca present, no material in the manifest):
+kubectl -n agents-jukebox exec deploy/agents-jukebox-backend -- ls -l /etc/openshell-client
+kubectl -n agents-jukebox exec deploy/agents-jukebox-backend -- curl -s localhost:3000/health
+```
+
+Then the **real-gateway legs** (now unblocked — the in-cluster backend
+mounts the repos PVC at `/sandbox/repos`):
+
+1. Seed the five templates (snippet above).
+2. Clone a repo (M1 flow) so `REPOS_ROOT/<repo>` exists.
+3. `POST /api/sandboxes/launch` `{"harness":"ccbox","repo":"<repo>"}` →
+   202 `{ name, repo, harness, sandboxName: "ccbox-<repo>", requestId }`;
+   `GET /api/sandboxes/ccbox-<repo>/status` → 200 `{ name, phase }`.
+4. At-most-once: re-POST the same launch inside the window → 409
+   `launch_exists` (deterministic UUIDv5 `requestId` replay).
+5. Launch the other four harnesses (ocbox/qcbox/cxbox/ompbox) — the D8
+   layer-scan prerequisite for #27 (tmux/setsid present) is confirmed live.
+6. M1-deferred legs, closed by the in-cluster backend: **4e** target-exists
+   409, **4f** #24 symlink resolution on the PVC, **4g** list-vs-tree
+   re-check (the host-side backend could not run the list/tree check;
+   the in-cluster mount closes it).
+
 ### M1 (merged + real-gateway validated)
+
+M1 issue table (merged + validated — kept for reference):
+
+| Issue | Deliverable | Status |
+|---|---|---|
+| #21 | Shared repos PVC wiring — Helm `reposPvc` template + values, `composeReposMount` driver-config helper, central `.config/AGENTS.md` seed source | done + accepted (78ddeaaf; cluster leg verified: repos-pvc Bound, probe sandbox mounted, fail-loud negative) |
+| #22 | Repo list API — `@agents-jukebox/shared` package, `listRepos` scan, `GET /api/repos` (503 fail-loud) | done + accepted (431946bc + fix rounds; @ 306eae67) |
+| #23 | Clone flow — `POST /api/repos/clone` + status route, one-shot clone sandboxes, deterministic UUIDv5 `requestId`, structural gateway client (single runtime-SDK import point) | done + accepted (c175e505 + 14b1c36b + 90e6bbaa; post-acceptance integration follow-ups at 49ac6286) |
+| #24 | AGENTS.md bootstrap — clone command composed as a `sh -c` script (git clone + S7 `wire()` never-clobber loop for `AGENTS.md`/`CLAUDE.md`/`QWEN.md` → central `/sandbox/repos/.config/`; URL rides as a quoted positional, no `--` token) | done + accepted (9f1b0688, merged 025db6c1; review PASS, 3 low; acceptance live-smoked wire/never-clobber/idempotence locally; real-gateway leg pending: symlink resolves, never-clobber sha256, idempotence, optional-file absence) |
 
 - #21 shared repos PVC wiring: Helm chart renders the admission-labeled
   `reposPvc` (ODF CephFS RWX 10Gi) into the gateway's sandbox namespace;
@@ -204,8 +340,20 @@ await client.sandboxTemplates.create({
   blocked on the MaaS side, not on this repo.
 - ccbox `claude` binary not exec-readable by the sandbox uid (0700
   coder, no sudo) — ccbox-image/OpenShell-runtime integration item.
-- Chart image references are placeholders until an image build lands in
-  a later milestone.
+- The backend image reference is now real (built from
+  `apps/backend/Dockerfile`, `quay.io/guimou/agents-jukebox-backend:0.2.0`);
+  the **frontend** image reference in values.yaml is still a placeholder.
+- M2 wave 1: launched workers have **no per-sandbox filesystem policy yet**
+  (the S2 per-repo read-write pin is #26) — a launched worker mounts the
+  whole repos PVC at `/sandbox/repos` via the template's driver config,
+  same shape as `repos-clone`.
+- M2 wave 1: the five harness templates, the launch routes, and the
+  cross-pod CephFS `fsGroup` ownership are implemented but **not yet
+  validated on the real gateway** — in-cluster deployment + real-gateway
+  legs pending (runbook under M2 above).
+- M2 wave 1: launched workers are **not one-shot** — the launch status
+  route performs no terminal-phase cleanup; a worker stays `ready` until
+  #28 stops/deletes it (no stop/logs/terminal surface yet — #27/#28).
 - No template Update RPC (template changes = delete + re-create); the
   prover 0.1.3 needs byte-identical path sets for filesystem additions.
 - Throwaway spike fixtures remain on the cluster (gateway install
@@ -213,6 +361,20 @@ await client.sandboxTemplates.create({
   never merge.
 
 ## Notable changes
+
+- 2026-10-13: M2 (Launch + terminal) wave 1 — #25 (sandbox launch, five
+  templates) implemented on `feat/m2-25-sandbox-launch` (5 commits over
+  `dev` @ `7d1cdac0`): launch routes (`POST /api/sandboxes/launch` +
+  `GET /api/sandboxes/:name/status`), five harness workload templates
+  (`seedHarnessTemplates`, D8 ratified table with index digests), the full
+  M2 gateway-client surface (single runtime-SDK import point), the
+  per-harness state-dir table in `@agents-jukebox/shared`,
+  `REPOS_MOUNT_PATH` dedup, the backend image (`apps/backend/Dockerfile`)
+  plus Helm repos-PVC/mTLS mounts and pod `fsGroup 1000790000`.
+  In-cluster deployment + real-gateway legs pending; the M1-deferred
+  4e/4f/4g legs are unblocked by the in-cluster backend's repos-PVC mount.
+  ADR-009 (launch-flow gateway contract) is the M2 wrap-up ADR, filed
+  after integration — not in the #25 diff.
 
 - 2026-10-12: M1 MERGED into `dev` — PR #34 (merge commit `073d7bd6`, CI
   green: Quality + Test + Classify pass, merge-skip gate skipped), all

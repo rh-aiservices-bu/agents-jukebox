@@ -13,6 +13,61 @@ commit `073d7bd6`, CI green).
 
 ### Added
 
+- M2 (Launch + terminal) wave 1 (issue #25) — shared harness table: new
+  `Harness` type, `HARNESS_NAMES` (the five fixed harnesses in order) and
+  `HARNESS_STATE_DIRS` (per-harness state dirs each worker needs in
+  `read_write`, S2/S8-quoted paths; the cxbox dir is marked `[INFERENCE]`)
+  in `@agents-jukebox/shared`. `packages/shared` gains a `vitest` test home
+  (`vitest.config.ts` + `harness-state-dirs.test.ts`, workspace-existing
+  `vitest` devDep only — no new third-party dependency).
+- M2 (Launch + terminal) wave 1 (issue #25) — backend image + in-cluster
+  deployment: multi-stage `apps/backend/Dockerfile` (build context = repo
+  root; the GitHub-Packages `NPM_TOKEN` is a `--build-arg` consumed and
+  scrubbed in a single RUN layer; `pnpm deploy --prod` prunes dev tooling;
+  non-root `node` user) and root `.dockerignore`. The Helm backend
+  deployment now renders the full M2 env (gateway URL, workspace,
+  `GIT_PROVIDER_NAME` by name, `REPOS_ROOT=/sandbox/repos`, mTLS PEM file
+  PATHS — never secret material via env, invariant 6), mounts the
+  `openshell-client-tls` secret (existing-secret reference, name + key
+  paths only) and the shared repos PVC at `/sandbox/repos`, and sets pod
+  `fsGroup 1000790000` for cross-pod ownership on the shared CephFS PVC.
+- M2 (Launch + terminal) wave 1 (issue #25) — sandbox launch: `POST
+  /api/sandboxes/launch` and `GET /api/sandboxes/:name/status`. A launch
+  composes a raw `createSandbox` against the per-harness workload template
+  with the S6 overlay `{providers, command, tty, restartPolicy}` (the
+  gateway hard-rejects template+inline composition of anything else); `tty`
+  is fixed `true` (ADR-004), `restartPolicy` is the raw-path numeric enum
+  `NEVER`, and a deterministic UUIDv5 `requestId` (sha256 over
+  `workspace/sandboxName/harness/repo/JSON.stringify(command)`) gives
+  at-most-once admission. Launch is stateless (no in-memory registry) —
+  the `agents-jukebox.io/launch` label is the discovery surface. A failed
+  create best-effort deletes the same-named sandbox (no id guard — create
+  never returns one). The status route is read-only: a launched worker is
+  not one-shot and stays `ready` until #28 stops/deletes it.
+- M2 (Launch + terminal) wave 1 (issue #25) — five sandbox workload
+  templates: `DEFAULT_HARNESS_TEMPLATES` (the D8 table — image, 2 CPU,
+  4Gi memory per harness; `LAUNCH_TEMPLATE_<HARNESS>` env overrides the
+  template name only) and `seedHarnessTemplates` (operator-invoked
+  delete+re-create per template in `HARNESS_NAMES` order; the maintenance
+  path — there is no template Update RPC). Each template carries the
+  `repos-clone` driver config (S4-verified repos-PVC mount).
+- M2 (Launch + terminal) wave 1 (issue #25) — the gateway client gains the
+  full M2 surface: required `createLaunch` / `createTemplate` /
+  `deleteTemplate` / `listTemplates` and the pre-declared (declare-only,
+  filled by #27/#28) `listSandboxes` / `execInteractive` / `stop` /
+  `getLogs` members. `REPOS_PVC_CLAIM` config key (default `repos-pvc`)
+  carries the claim name to the template seeding.
+- M2 (Launch + terminal) wave 1 (issue #25, review round 1) — test + chart
+  hardening: launch tests now use light-my-request's `res.body` (the
+  non-existent `res.text()` was a TS2339 + runtime TypeError), cover the
+  `loadConfig` env overrides (per-harness `LAUNCH_TEMPLATE_*`, unknown-key
+  ignore, `REPOS_PVC_CLAIM` default + override) and the route-level
+  two-identical-POSTs `requestId` determinism; the Helm backend deployment
+  single-sources the repos claim from `reposPvc.name` (dead
+  `backend.repos.claimName` value removed) and the in-cluster runbook
+  documents the `GIT_PROVIDER_NAME` / `gitProviderName` override (live
+  fixture `github-clone`).
+
 - AGENTS.md bootstrap (issue #24): the clone command is composed as a
   `sh -c` script — `git clone` into the repos tree, then the S7-verified
   never-clobber `wire()` loop symlinks `AGENTS.md` (plus optional
@@ -263,6 +318,19 @@ commit `073d7bd6`, CI green).
 
 ### Changed
 
+- M2 (Launch + terminal) wave 1 (issue #25) — docs: `status.md` rewritten
+  for M2 wave 1 (M2 is current; M1 table preserved under `Done`); added
+  the five-harness-template seeding procedure (operator snippet calling
+  `seedHarnessTemplates`, delete + re-create as the only maintenance path
+  — no template Update RPC), the D8 ratified tag table with index digests
+  recorded for the audit trail, and the in-cluster deployment runbook
+  (image build/push, mTLS secret copy by name + key paths only, `fsGroup`
+  cross-pod CephFS ownership rationale, deploy-only verification, and the
+  real-gateway legs including the M1-deferred 4e/4f/4g).
+- M2 (Launch + terminal) wave 1 (issue #25) — `REPOS_MOUNT_PATH` dedup:
+  the constant is now imported from `@agents-jukebox/shared` in
+  `repos/clone.ts` (previously the re-export through
+  `driver-config.js`); `driver-config.ts` no longer re-exports it.
 - Documentation restructured for progressive disclosure: `AGENTS.md`
   reduced to index + invariants + instructions; knowledge moved to
   `docs/architecture/overview.md`; decisions split into

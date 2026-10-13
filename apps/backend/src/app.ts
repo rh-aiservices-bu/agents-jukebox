@@ -2,11 +2,13 @@ import { REPOS_MOUNT_PATH } from '@agents-jukebox/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { BackendConfig } from './config.js';
 import type { GatewayClient } from './gateway/client.js';
+import { registerLaunchRoutes } from './launch/launch.js';
 import { registerCloneRoutes } from './repos/clone.js';
 import { listRepos } from './repos.js';
 
 export interface CreateAppOptions {
   clone?: { gateway: GatewayClient; config: BackendConfig };
+  launch?: { gateway: GatewayClient; config: BackendConfig };
 }
 
 export function createApp(options?: CreateAppOptions): FastifyInstance {
@@ -30,6 +32,10 @@ export function createApp(options?: CreateAppOptions): FastifyInstance {
 
   if (options?.clone) {
     registerCloneRoutes(app, options.clone);
+  }
+
+  if (options?.launch) {
+    registerLaunchRoutes(app, options.launch);
   }
 
   return app;
