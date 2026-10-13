@@ -1,8 +1,7 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-import { SandboxPanel } from './SandboxPanel';
 import type { SandboxSummary } from '../lib/sandboxStore';
+import { SandboxPanel } from './SandboxPanel';
 
 const mocks = vi.hoisted(() => ({
   stop: vi.fn(async (_name: string) => {}),

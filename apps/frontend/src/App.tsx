@@ -7,8 +7,8 @@ import {
   PageSection,
   Select,
   SelectOption,
-  Title,
   TextInput,
+  Title,
 } from '@patternfly/react-core';
 import { useEffect, useState } from 'react';
 
@@ -189,9 +189,7 @@ export function App() {
               onChange={(_e, value) => setCommand(value)}
             />
           </FormGroup>
-          {launchError !== null && (
-            <Alert isInline title={launchError} variant="danger" />
-          )}
+          {launchError !== null && <Alert isInline title={launchError} variant="danger" />}
           <FormGroup>
             <Button
               isDisabled={launching || repo.trim().length === 0}

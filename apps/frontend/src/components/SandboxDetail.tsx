@@ -15,16 +15,12 @@ import {
   Label,
   Spinner,
   Tab,
-  TabTitleText,
   Tabs,
+  TabTitleText,
 } from '@patternfly/react-core';
 import { useCallback, useEffect, useState } from 'react';
 
-import {
-  type LogLine,
-  phaseBadge,
-  type SandboxDetail as DetailShape,
-} from '../lib/sandboxStore';
+import { type SandboxDetail as DetailShape, type LogLine, phaseBadge } from '../lib/sandboxStore';
 import { Terminal } from '../term/Terminal';
 
 export interface SandboxDetailProps {
@@ -137,15 +133,13 @@ function StatusTab({ name }: { name: string }) {
         </Label>
       </DescriptionListTerm>
       <DescriptionListDescription>
-        {serviceUrls.length === 0 ? (
-          '—'
-        ) : (
-          serviceUrls.map(([k, v]) => (
-            <div key={k}>
-              {k}: {v}
-            </div>
-          ))
-        )}
+        {serviceUrls.length === 0
+          ? '—'
+          : serviceUrls.map(([k, v]) => (
+              <div key={k}>
+                {k}: {v}
+              </div>
+            ))}
       </DescriptionListDescription>
       {detail.nextRestartAtMs !== undefined && (
         <DescriptionListTerm>
@@ -224,16 +218,17 @@ function LogsTab({ name, active }: { name: string; active: boolean }) {
           fontSize: '0.8rem',
         }}
       >
-        {lines.map((l, i) => (
-          // Log lines carry no stable id — a composite of the index prefix
-          // (noArrayIndexKey) plus the line's own fields is the key.
-          <div key={`${i}:${l.eventTime ?? ''}:${l.target}:${l.message}`}>
+        {lines.map((l) => (
+          // Log lines carry no stable id — the key is the line's own fields only.
+          <div key={`${l.eventTime ?? ''}-${l.target}-${l.message}`}>
             {l.eventTime !== undefined ? `${l.eventTime} ` : ''}
             {l.level} {l.target} {l.message}
           </div>
         ))}
       </pre>
-      <p>showing {lines.length} of {bufferTotal} buffered lines</p>
+      <p>
+        showing {lines.length} of {bufferTotal} buffered lines
+      </p>
     </div>
   );
 }

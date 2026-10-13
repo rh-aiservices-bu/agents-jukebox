@@ -82,8 +82,7 @@ function invalidNameError(): { code: number; body: { error: { code: string; mess
     body: {
       error: {
         code: 'invalid_name',
-        message:
-          'name must be 1-63 chars of [a-z0-9._-], not starting or ending with punctuation',
+        message: 'name must be 1-63 chars of [a-z0-9._-], not starting or ending with punctuation',
       },
     },
   };

@@ -290,9 +290,7 @@ describe('POST /api/sandboxes/:name/stop', () => {
     expect(second.statusCode).toBe(202);
     expect(fakes.stopSandbox).toHaveBeenCalledTimes(2);
     const id = deterministicStopRequestId('default', SANDBOX);
-    expect(id).toMatch(
-      /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
-    );
+    expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   });
 
   it('maps not_found to 404', async () => {

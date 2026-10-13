@@ -36,8 +36,6 @@ describe('App', () => {
   it('renders the terminal host route for /terminal/<name>', () => {
     window.history.pushState({}, '', '/terminal/sb-1');
     render(<App />);
-    expect(
-      screen.getByText(/^sb-1@ws:\/\/.+\/term\/sb-1$/),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/^sb-1@ws:\/\/.+\/term\/sb-1$/)).toBeInTheDocument();
   });
 });

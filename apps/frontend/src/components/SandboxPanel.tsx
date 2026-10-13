@@ -33,10 +33,10 @@ import { useEffect, useState } from 'react';
 import {
   phaseBadge,
   remove,
+  type SandboxSummary,
   stop,
   TERMINAL_UI_PHASES,
   useSandboxes,
-  type SandboxSummary,
 } from '../lib/sandboxStore';
 import { SandboxDetail } from './SandboxDetail';
 
@@ -50,7 +50,7 @@ export interface SandboxPanelProps {
 // row keeps a working Delete (D7a "no resume — delete to clear" is the
 // recovery path).
 function isStopDisabled(summary: SandboxSummary): boolean {
-  return summary.phase === 'deleting' || (summary.phase in TERMINAL_UI_PHASES);
+  return summary.phase === 'deleting' || summary.phase in TERMINAL_UI_PHASES;
 }
 
 export function SandboxPanel({ highlightName }: SandboxPanelProps) {
@@ -121,12 +121,7 @@ export function SandboxPanel({ highlightName }: SandboxPanelProps) {
                     >
                       <strong>{s.name}</strong>
                       {Object.entries(s.labels).map(([key, value]) => (
-                        <Label
-                          key={key}
-                          color="grey"
-                          isCompact
-                          style={{ marginLeft: '0.5rem' }}
-                        >
+                        <Label key={key} color="grey" isCompact style={{ marginLeft: '0.5rem' }}>
                           {key}={value}
                         </Label>
                       ))}

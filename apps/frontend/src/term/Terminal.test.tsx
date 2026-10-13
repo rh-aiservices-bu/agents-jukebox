@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { Terminal as XtermTerminal } from '@xterm/xterm';
-import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 
 import { Terminal } from './Terminal';
 
@@ -90,10 +90,7 @@ class FakeResizeObserver {
   ) => void;
 
   constructor(
-    callback: (
-      entries: ReadonlyArray<ResizeObserverEntry>,
-      observer: ResizeObserver,
-    ) => void,
+    callback: (entries: ReadonlyArray<ResizeObserverEntry>, observer: ResizeObserver) => void,
   ) {
     this.callback = callback;
     FakeResizeObserver.instances.push(this);
