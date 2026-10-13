@@ -236,8 +236,20 @@ export async function stop(name: string): Promise<void> {
 }
 
 // DELETE /api/sandboxes/<name> (204 = success, including the idempotent
-// absent-target 204), then refresh to drop the row.
+// absent-target 204), then refresh to drop the row. A non-204 DELETE or a
+// fetch failure surfaces as the panel's error text (the row stays visible —
+// the refresh confirms the sandbox is still present).
 export async function remove(name: string): Promise<void> {
-  await fetch(`/api/sandboxes/${name}`, { method: 'DELETE' });
+  let res: Response;
+  try {
+    res = await fetch(`/api/sandboxes/${name}`, { method: 'DELETE' });
+  } catch {
+    setState({ ...state, error: `delete ${name} failed` });
+    return;
+  }
+  if (!res.ok) {
+    const detail = await errorText(res, `HTTP ${res.status}`);
+    setState({ ...state, error: `delete ${name} failed (${detail})` });
+  }
   await refresh();
 }

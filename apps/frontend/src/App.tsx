@@ -41,11 +41,11 @@ interface LaunchResponse {
 
 export function App() {
   const name = window.location.pathname.match(TERMINAL_ROUTE_PATTERN)?.[1];
-  if (name !== undefined && name.length <= TERMINAL_NAME_MAX_LENGTH) {
-    const wsProtocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const wsUrl = `${wsProtocol}://${window.location.host}/term/${name}`;
-    return <Terminal sandboxName={name} wsUrl={wsUrl} />;
-  }
+  // The `/terminal/<name>` host route is computed BEFORE any hook (the rules
+  // of hooks forbid the early return above the useState/useEffect calls);
+  // the rendered terminal is byte-for-byte what the M2 wave-2 route returned.
+  const terminalName =
+    name !== undefined && name.length <= TERMINAL_NAME_MAX_LENGTH ? name : undefined;
   const [repos, setRepos] = useState<RepoSummary[]>([]);
   const [repoError, setRepoError] = useState<string | null>(null);
   const [harness, setHarness] = useState<Harness>('ccbox');
@@ -84,6 +84,11 @@ export function App() {
     };
   }, []);
 
+  if (terminalName !== undefined) {
+    const wsProtocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
+    const wsUrl = `${wsProtocol}://${window.location.host}/term/${terminalName}`;
+    return <Terminal sandboxName={terminalName} wsUrl={wsUrl} />;
+  }
   const launch = async (): Promise<void> => {
     setLaunching(true);
     setLaunchError(null);

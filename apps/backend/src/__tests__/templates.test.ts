@@ -126,6 +126,11 @@ function makeGateway(fakes: TemplateGatewayFakes): GatewayClient {
     listTemplates: fakes.listTemplates,
     execInteractive: fakes.execInteractive,
     execStream: fakes.execStream,
+    listSandboxes: vi.fn(),
+    getSandbox: vi.fn(),
+    getSandboxLogs: vi.fn(),
+    stopSandbox: vi.fn(),
+    deleteSandbox: vi.fn(),
   };
 }
 

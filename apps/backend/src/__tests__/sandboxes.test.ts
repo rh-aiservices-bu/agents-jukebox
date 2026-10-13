@@ -100,6 +100,7 @@ const LOG_LINES: LogLine[] = [
     eventTime: '2026-10-13T00:00:00.000Z',
     level: 'INFO',
     target: 'gw',
+    message: 'ok',
     source: 'gateway',
     fields: {},
   },

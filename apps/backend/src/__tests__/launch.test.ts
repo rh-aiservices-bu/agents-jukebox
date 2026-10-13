@@ -35,6 +35,7 @@ interface GatewayFakes {
   deleteTemplate: Mock;
   listTemplates: Mock;
   execInteractive: Mock;
+  execStream: Mock;
   listSandboxes: Mock;
   getSandbox: Mock;
   getSandboxLogs: Mock;
@@ -51,6 +52,7 @@ function makeFakes(): GatewayFakes {
     deleteTemplate: vi.fn(),
     listTemplates: vi.fn(),
     execInteractive: vi.fn(),
+    execStream: vi.fn(),
     listSandboxes: vi.fn(),
     getSandbox: vi.fn(),
     getSandboxLogs: vi.fn(),
@@ -87,6 +89,7 @@ async function makeApp(fakes: GatewayFakes, reposRoot: string) {
     deleteTemplate: fakes.deleteTemplate,
     listTemplates: fakes.listTemplates,
     execInteractive: vi.fn(),
+    execStream: vi.fn(),
     listSandboxes: vi.fn(),
     getSandbox: vi.fn(),
     getSandboxLogs: vi.fn(),

@@ -225,7 +225,9 @@ function LogsTab({ name, active }: { name: string; active: boolean }) {
         }}
       >
         {lines.map((l, i) => (
-          <div key={i}>
+          // Log lines carry no stable id — a composite of the index prefix
+          // (noArrayIndexKey) plus the line's own fields is the key.
+          <div key={`${i}:${l.eventTime ?? ''}:${l.target}:${l.message}`}>
             {l.eventTime !== undefined ? `${l.eventTime} ` : ''}
             {l.level} {l.target} {l.message}
           </div>

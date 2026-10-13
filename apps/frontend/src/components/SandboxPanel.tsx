@@ -58,15 +58,16 @@ export function SandboxPanel({ highlightName }: SandboxPanelProps) {
   const [detailName, setDetailName] = useState<string | null>(null);
   const [pendingStop, setPendingStop] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
-  const [highlightCleared, setHighlightCleared] = useState(false);
+  const [highlightedName, setHighlightedName] = useState<string | undefined>(undefined);
 
-  // A fresh launch re-highlights; the highlight clears on the next row
-  // interaction (the row click / action click below sets the flag).
+  // A fresh launch re-highlights: a new (or re-set) `highlightName` re-arms
+  // the state; the highlight clears on the next row interaction (the row
+  // click / action click below clear it).
   useEffect(() => {
-    setHighlightCleared(false);
+    if (highlightName !== undefined) {
+      setHighlightedName(highlightName);
+    }
   }, [highlightName]);
-  const highlightActive = highlightName !== undefined && !highlightCleared;
-  const highlightedName = highlightActive ? highlightName : undefined;
 
   if (loading && sandboxes.length === 0) {
     return (
@@ -113,7 +114,7 @@ export function SandboxPanel({ highlightName }: SandboxPanelProps) {
                       key="name"
                       id={rowLabelId}
                       onClick={() => {
-                        setHighlightCleared(true);
+                        setHighlightedName(undefined);
                         setDetailName(s.name);
                       }}
                       style={{ cursor: 'pointer' }}
@@ -155,7 +156,7 @@ export function SandboxPanel({ highlightName }: SandboxPanelProps) {
                           variant="link"
                           isInline
                           onClick={() => {
-                            setHighlightCleared(true);
+                            setHighlightedName(undefined);
                             setDetailName(s.name);
                           }}
                           isDisabled={detailName === s.name}
@@ -258,7 +259,9 @@ function StopModal({
       <ModalHeader
         title="Stop sandbox?"
         labelId="stop-modal-title"
-        description={name !== null ? `Stop ${name}? The session is preserved in tmux.` : undefined}
+        description={
+          name !== null ? `Stop ${name}? This stops the sandbox's main process.` : undefined
+        }
       />
       <ModalBody />
       <ModalFooter>

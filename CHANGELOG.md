@@ -56,6 +56,19 @@ via PR #34 (2026-10-12, merge commit `073d7bd6`, CI green).
   confirm-gated actions, the disable matrix, exit-code and D6 chip
   rendering). No new dependencies; `vite.config.ts`, `main.tsx` and
   `Terminal.tsx` are untouched.
+- M2 (Launch + terminal) wave 3 (issue #28, review round 1) — gate +
+  conformance fixes: re-added `execStream` to the `GatewayClient` mocks in
+  `clone.test.ts`/`launch.test.ts` (the wave-3 mock-completeness edit had
+  dropped it — TS2741), added the required `message` field to the
+  `sandboxes.test.ts` log fixture, and completed the pre-existing
+  `templates.test.ts` mock with the five #28 members. `App.tsx` computes
+  the `/terminal/<name>` host route before any hook (9 rules-of-hooks
+  violations on the early-return branch); the panel's launch highlight
+  derives from a `highlightedName` state (a conforming reset effect;
+  cleared on the next row interaction); log lines key off an index prefix
+  plus line fields (no stable id); the Stop confirmation now states the
+  truth — a stop stops the sandbox's main process, the session is NOT
+  preserved; the store surfaces a non-204 DELETE as its error text.
 - M2 (Launch + terminal) wave 3 (issue #28) — sandbox lifecycle
   proxies: new `apps/backend/src/sandboxes/index.ts` with five REST
   routes over the GatewayClient — `GET /api/sandboxes` (bare summary
