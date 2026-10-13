@@ -13,6 +13,16 @@ commit `073d7bd6`, CI green).
 
 ### Added
 
+- M2 (Launch + terminal) wave 2 (issue #26) — per-sandbox filesystem
+  policy on every launch: new `apps/backend/src/policy.ts` with the
+  structural `LaunchPolicy` shape and a pure `composePolicy` composer
+  (S2 candidate.yaml translated to the proto's camelCase, plus the backend
+  deltas — `.config` read-only, per-harness state dirs, and `/dev/pts`
+  read-write for tmux per the 2026-10-13 S3 re-run root-cause) with
+  fail-loud invariants. The launch route composes the policy inside its
+  create try (a composition throw maps to the sanitized 500 `internal`
+  arm) and `LaunchCreateRequest.spec` gains `policy`; `composePolicy` is
+  unit-covered in `apps/backend/src/__tests__/policy.test.ts`.
 - M2 (Launch + terminal) wave 1 (issue #25) — shared harness table: new
   `Harness` type, `HARNESS_NAMES` (the five fixed harnesses in order) and
   `HARNESS_STATE_DIRS` (per-harness state dirs each worker needs in

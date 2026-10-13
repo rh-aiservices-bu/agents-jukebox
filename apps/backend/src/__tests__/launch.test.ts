@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
+import { HARNESS_NAMES, HARNESS_STATE_DIRS, type Harness } from '@agents-jukebox/shared';
 import { SdkError, type SdkErrorCode } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
@@ -11,6 +11,7 @@ import { createApp } from '../app.js';
 import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES } from '../config.js';
 import { createGatewayClient, type GatewayClient } from '../gateway/client.js';
 import { composeLaunchCreateRequest, deterministicLaunchRequestId } from '../launch/launch.js';
+import { composePolicy } from '../policy.js';
 
 const tempRoots: string[] = [];
 
@@ -80,6 +81,7 @@ async function emptyTree(): Promise<string> {
 
 describe('composeLaunchCreateRequest', () => {
   it('builds the exact field-for-field create request', () => {
+    const policy = composePolicy('myrepo', [...HARNESS_STATE_DIRS.ccbox]);
     const req = composeLaunchCreateRequest({
       harness: 'ccbox',
       repo: 'myrepo',
@@ -88,6 +90,7 @@ describe('composeLaunchCreateRequest', () => {
       requestId: 'request-1',
       templateName: 'ccbox-worker',
       workspace: 'default',
+      policy,
     });
 
     expect(req).toEqual({
@@ -98,6 +101,7 @@ describe('composeLaunchCreateRequest', () => {
         command: ['claude'],
         tty: true,
         restartPolicy: expect.anything(),
+        policy,
       },
       workloadTemplate: 'ccbox-worker',
       workspaceScope: { selection: { case: 'workspace', value: 'default' } },
@@ -105,7 +109,8 @@ describe('composeLaunchCreateRequest', () => {
     });
   });
 
-  it('pins the S6 overlay to exactly the four per-create fields', () => {
+  it('pins the S6 overlay to exactly the five per-create fields', () => {
+    const policy = composePolicy('myrepo', [...HARNESS_STATE_DIRS.ccbox]);
     const req = composeLaunchCreateRequest({
       harness: 'ccbox',
       repo: 'myrepo',
@@ -114,10 +119,17 @@ describe('composeLaunchCreateRequest', () => {
       requestId: 'request-1',
       templateName: 'ccbox-worker',
       workspace: 'default',
+      policy,
     });
-    // The overlay is exactly {providers, command, tty, restartPolicy} — no
-    // template-owned workload/image fields (S6:126-132 hard reject).
-    expect(Object.keys(req.spec).sort()).toEqual(['command', 'providers', 'restartPolicy', 'tty']);
+    // The overlay is exactly {providers, command, tty, restartPolicy, policy}
+    // — no template-owned workload/image fields (S6:126-132 hard reject).
+    expect(Object.keys(req.spec).sort()).toEqual([
+      'command',
+      'policy',
+      'providers',
+      'restartPolicy',
+      'tty',
+    ]);
     // tty is fixed server-side (ADR-004), independent of the body.
     expect(req.spec.tty).toBe(true);
     expect(req.spec.restartPolicy).toBe(1); // NEVER
@@ -219,6 +231,10 @@ describe('POST /api/sandboxes/launch', () => {
       workspaceScope: { selection: { case: 'workspace', value: 'default' } },
       requestId: expectedRequestId,
     });
+    // #26: the composed per-sandbox policy rides on the same request.
+    expect(arg.spec.policy).toEqual(composePolicy('myrepo', [...HARNESS_STATE_DIRS.ccbox]));
+    expect(arg.spec.policy.landlock.compatibility).toBe('hard_requirement');
+    expect(arg.spec.policy.filesystem.readWrite[0]).toBe('/sandbox/repos/myrepo');
   });
 
   it('defaults command to [] and providers to [] when omitted', async () => {
@@ -272,6 +288,11 @@ describe('POST /api/sandboxes/launch', () => {
     // The workloadTemplate is the configured template for that harness.
     const arg = fakes.createLaunch.mock.calls[0]?.[0];
     expect(arg.workloadTemplate).toBe(DEFAULT_HARNESS_TEMPLATES[harness].templateName);
+    // #26: each harness's state dir is exactly once in the composed policy.
+    const stateDir = HARNESS_STATE_DIRS[harness][0];
+    expect(arg.spec.policy.filesystem.readWrite.filter((p: string) => p === stateDir)).toHaveLength(
+      1,
+    );
   });
 
   it('returns 400 invalid_harness for unknown and non-string harness', async () => {
@@ -546,6 +567,7 @@ describe('createGatewayClient (real transport)', () => {
           requestId: 'r-1',
           templateName: config.harnessTemplates.ccbox.templateName,
           workspace: config.workspace,
+          policy: composePolicy('myrepo', [...HARNESS_STATE_DIRS.ccbox]),
         }),
       );
       caught = new Error('createLaunch unexpectedly succeeded');
