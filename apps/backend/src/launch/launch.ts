@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
+import { HARNESS_NAMES, HARNESS_STATE_DIRS, type Harness } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 
 import type { BackendConfig } from '../config.js';
@@ -12,6 +12,7 @@ import {
   LAUNCH_RESTART_POLICY,
   type LaunchCreateRequest,
 } from '../gateway/client.js';
+import { composePolicy, type LaunchPolicy } from '../policy.js';
 
 // S6:337-338: delete drains in ~30-60 s; 120 s leaves headroom.
 const DELETE_TIMEOUT_MS = 120_000;
@@ -68,13 +69,16 @@ export function deterministicLaunchRequestId(
 
 /**
  * Field-for-field launch create request. The per-create S6 overlay is
- * exactly `{providers, command, tty, restartPolicy}` — workload/image
+ * exactly `{providers, command, tty, restartPolicy, policy}` — workload/image
  * fields are template-owned and hard-rejected by the gateway
- * (S6:126-132). `tty: true` is fixed server-side (ADR-004) — the body
- * exposes no tty toggle (an extra `tty` field is silently ignored). The
- * default command is empty: the gateway login shell + TTY is the worker's
- * main process (no tmux pre-bootstrap — the bridge owns the idempotent
- * ensure-on-connect in #27).
+ * (S6:126-132). `policy` is the per-sandbox filesystem policy (#26),
+ * composed by the route via `composePolicy` (src/policy.ts) and embedded
+ * here — a plain structural literal the raw createSandbox init shape
+ * accepts. `tty: true` is fixed server-side (ADR-004) — the body exposes no
+ * tty toggle (an extra `tty` field is silently ignored). The default command
+ * is empty: the gateway login shell + TTY is the worker's main process (no
+ * tmux pre-bootstrap — the bridge owns the idempotent ensure-on-connect in
+ * #27).
  */
 export function composeLaunchCreateRequest(input: {
   harness: Harness;
@@ -84,8 +88,10 @@ export function composeLaunchCreateRequest(input: {
   requestId: string;
   templateName: string;
   workspace: string;
+  policy: LaunchPolicy;
 }): LaunchCreateRequest {
-  const { harness, repo, command, providers, requestId, templateName, workspace } = input;
+  const { harness, repo, command, providers, requestId, templateName, workspace, policy } =
+    input;
   const sandboxName = `${harness}-${repo}`;
   return {
     name: sandboxName,
@@ -95,6 +101,7 @@ export function composeLaunchCreateRequest(input: {
       command,
       tty: true,
       restartPolicy: LAUNCH_RESTART_POLICY,
+      policy,
     },
     workloadTemplate: templateName,
     workspaceScope: { selection: { case: 'workspace', value: workspace } },
@@ -215,17 +222,22 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: LaunchDeps): vo
         repo,
         command,
       );
-      const createReq = composeLaunchCreateRequest({
-        harness: harnessName,
-        repo,
-        command,
-        providers,
-        requestId,
-        templateName: config.harnessTemplates[harnessName].templateName,
-        workspace: config.workspace,
-      });
-
       try {
+        // #26: compose INSIDE the try, immediately before the request — a
+        // throw is a non-SDK error (`errorCode` returns `null` for a bare
+        // `Error`), so the non-SDK catch arm below maps it to a sanitized
+        // 500 `internal` without leaking the message (CWE-209).
+        const policy = composePolicy(repo, HARNESS_STATE_DIRS[harnessName]);
+        const createReq = composeLaunchCreateRequest({
+          harness: harnessName,
+          repo,
+          command,
+          providers,
+          requestId,
+          templateName: config.harnessTemplates[harnessName].templateName,
+          workspace: config.workspace,
+          policy,
+        });
         await gateway.createLaunch(createReq);
         // No in-memory registry — launch is stateless (the label
         // `agents-jukebox.io/launch` is the discovery surface for #28's list).

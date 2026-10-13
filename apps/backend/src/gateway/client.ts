@@ -19,6 +19,7 @@ export { errorCode } from '@nvidia/openshell-sdk';
 export type { SandboxRestartPolicy } from '@nvidia/openshell-sdk/raw';
 
 import type { BackendConfig } from '../config.js';
+import type { LaunchPolicy } from '../policy.js';
 
 /**
  * Raw-path restart policy. The raw createSandbox request field is the numeric
@@ -45,11 +46,12 @@ export interface CloneCreateRequest {
 
 /**
  * Structural request shape for the launch raw createSandbox RPC — the S6
- * overlay-only spec (providers/command/tty/restart_policy; S6-
- * template-composition.md:126-132: the gateway hard-rejects template+inline
- * composition of anything else). Same TS2322 structural rationale as
- * `CloneCreateRequest`; `restartPolicy` is the numeric proto enum on the raw
- * path (drift §0.1).
+ * overlay-only spec (providers/command/tty/restart_policy + the per-sandbox
+ * filesystem policy; S6-template-composition.md:126-132: the gateway
+ * hard-rejects template+inline composition of anything else; the policy is
+ * part of the S2-settled per-create overlay, #26). Same TS2322 structural
+ * rationale as `CloneCreateRequest`; `restartPolicy` is the numeric proto
+ * enum on the raw path (drift §0.1).
  */
 export interface LaunchCreateRequest {
   name: string;
@@ -59,6 +61,10 @@ export interface LaunchCreateRequest {
     command: string[];
     tty: boolean;
     restartPolicy: SandboxRestartPolicy;
+    /** The per-sandbox filesystem policy (#26) — composed by
+     *  `composePolicy` (src/policy.ts); the launch route composes and the
+     *  raw createSandbox init shape accepts the plain structural literal. */
+    policy: LaunchPolicy;
   };
   workloadTemplate: string;
   workspaceScope: { selection: { case: 'workspace'; value: string } };
