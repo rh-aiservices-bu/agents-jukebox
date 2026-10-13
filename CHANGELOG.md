@@ -65,10 +65,15 @@ via PR #34 (2026-10-12, merge commit `073d7bd6`, CI green).
   the `/terminal/<name>` host route before any hook (9 rules-of-hooks
   violations on the early-return branch); the panel's launch highlight
   derives from a `highlightedName` state (a conforming reset effect;
-  cleared on the next row interaction); log lines key off an index prefix
-  plus line fields (no stable id); the Stop confirmation now states the
-  truth — a stop stops the sandbox's main process, the session is NOT
-  preserved; the store surfaces a non-204 DELETE as its error text.
+  cleared on the next row interaction); log lines key off the
+  field-only `eventTime-target-message` composite (no stable id; biome's
+  noArrayIndexKey rejects any index inside the key); the Stop confirmation
+  now states the truth — a stop stops the sandbox's main process, the
+  session is NOT preserved; the store surfaces a non-204 DELETE as its
+  error text. Round 2 also added `role="application"` to the xterm
+  container (`Terminal.tsx`, the #27 a11y residual) and enabled RTL
+  `afterEach(cleanup)` in `src/test/setup.ts` (duplicate host-route text
+  without it).
 - M2 (Launch + terminal) wave 3 (issue #28) — sandbox lifecycle
   proxies: new `apps/backend/src/sandboxes/index.ts` with five REST
   routes over the GatewayClient — `GET /api/sandboxes` (bare summary
