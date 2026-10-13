@@ -2,28 +2,35 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-13 — M2 (Launch + terminal) waves 1–2: **#25** on
-`feat/m2-25-sandbox-launch` (launch routes + five sandbox templates + full
-M2 gateway-client surface + backend image/helm) and **#27** on
-`feat/m2-27-terminal-bridge` (gRPC exec → websocket terminal bridge + xterm
-host route); in-cluster deployment pending; 4e/4f/4g legs now unblocked by
-the in-cluster backend.
+Updated: 2026-10-13 — M2 (Launch + terminal) **waves 1–2 done**: **#25**
+(sandbox launch + five templates + full M2 gateway-client surface +
+backend image/helm), **#26** (per-sandbox filesystem policy, `/dev/pts`
+included) and **#27** (gRPC exec → websocket terminal bridge + xterm host
+route) are implemented, reviewed and integrated on
+`milestone/m2-launch-terminal` @ `d7ac0ba` (15 commits over `dev` @
+`7d1cdac0`); **#28 (lifecycle panel) is wave 3**; in-cluster deployment
+and the real-gateway legs (incl. 4e/4f/4g) pending.
 
 ## Current phase / milestone
 
-Phase 1 — **M2 (Launch + terminal) — waves 1–2 in progress** (issues
-  #25–#28). **#25 (sandbox launch, five templates) is implemented** on
-`feat/m2-25-sandbox-launch` (5 commits over `dev` @ `7d1cdac0`); **#27
-(terminal bridge) is implemented** on `feat/m2-27-terminal-bridge` (1
-commit over `57626cb8`); in-cluster deployment and the real-gateway legs
-are pending (runbook below). M1 is merged and validated — its issue table
-is preserved under `## Done` below.
+Phase 1 — **M2 (Launch + terminal) — waves 1–2 complete, wave 3 pending**
+  (issues #25–#28). #25/#26/#27 are implemented, reviewed (multi-seat)
+  and integrated on `milestone/m2-launch-terminal` @ `d7ac0ba` (15
+  commits over `dev` @ `7d1cdac0`; merges 7b84af05 + fe5554a4 + 5ebc18d1,
+  gate fixes b00330e4 + 57626cb8 + d7ac0bad). Post-merge gates green:
+  backend tsc 0 + 96/96 tests (term 12, policy 6, clone 78), shared 4/4 +
+  tsc 0, biome fully clean (0 errors / 0 warnings, 21 files); frontend
+  tsc fails only on the pinned @xterm/xterm + @xterm/addon-fit (not yet
+  installed in-container — the user's host-side `pnpm install` lands
+  them). In-cluster deployment and the real-gateway legs are pending
+  (runbook below). M1 is merged and validated — its issue table is
+  preserved under `## Done` below.
 
 | Issue | Deliverable | Status |
 |---|---|---|
-| #25 | Sandbox launch — `POST /api/sandboxes/launch` + `GET /api/sandboxes/:name/status`, five harness workload templates (`seedHarnessTemplates`), full M2 gateway-client surface, per-harness state-dir table, `REPOS_MOUNT_PATH` dedup, backend image + Helm mounts | implemented on branch (5 commits); in-cluster deploy + real-gateway legs pending |
-| #26 | Per-sandbox filesystem policy (S2 pin) | implemented on branch (wave 2); real-gateway validation pending |
-| #27 | Terminal bridge (`ExecSandboxInteractive` → xterm.js) | implemented on branch (49cca88e + fix 2dd8ceca); in-cluster deploy + real-gateway legs ride the M2 deploy |
+| #25 | Sandbox launch — `POST /api/sandboxes/launch` + `GET /api/sandboxes/:name/status`, five harness workload templates (`seedHarnessTemplates`), full M2 gateway-client surface, per-harness state-dir table, `REPOS_MOUNT_PATH` dedup, backend image + Helm mounts | done (integrated; gate fixes b00330e4 + 57626cb8); in-cluster deploy + real-gateway legs pending |
+| #26 | Per-sandbox filesystem policy (S2 pin) — pure `composePolicy` + `LaunchPolicy` on `LaunchCreateRequest.spec.policy`, request-level only, `/dev/pts` as the fifth rw baseline | done (integrated fe5554a4, gate fix d7ac0bad); real-gateway validation pending |
+| #27 | Terminal bridge (`ExecSandboxInteractive` → xterm.js) — `/term/:name` websocket, tmux setsid bootstrap, frame protocol, facade `execInteractive`/`execStream`, xterm host route | done (integrated 5ebc18d1); in-cluster deploy + real-gateway legs ride the M2 deploy |
 | #28 | Lifecycle panel (list/stop/logs) | not started (wave 3) |
 
 New in-flight issues filed during the run (both attached to M1, neither
@@ -32,11 +39,15 @@ sweeper — the plan-D7 pull-driven-cleanup residual) and **#32** (unified
 error-body shape — the clone API's `{ error: { code, message } }` vs the
 repo list's bare `{ error: string }`).
 
-**Next:** in-cluster deploy of the backend (runbook below), then the
-real-gateway legs — including the M1-deferred **4e/4f/4g**, now unblocked
-because the in-cluster backend mounts the repos PVC at `/sandbox/repos`
-(closing the list/tree check the host-side backend could not run).
-Then issue #26 (policy), #27 (terminal), #28 (lifecycle panel).
+**Next:** wave 3 — #28 (lifecycle panel: list/stop/logs; the facade's
+`listSandboxes`/`stop`/`getLogs` members are pre-declared), then the
+milestone PR `milestone/m2-launch-terminal` → `dev` (user permission per
+`.omp/RULES.md`). Then the in-cluster deploy of the backend (runbook
+below) and the real-gateway legs — including the M1-deferred **4e/4f/4g**,
+now unblocked because the in-cluster backend mounts the repos PVC at
+`/sandbox/repos` (closing the list/tree check the host-side backend could
+not run). ADR-009 (launch-flow gateway contract) lands at the M2 wrap-up
+— candidates listed in the 2026-10-13 wrap-up sync, not yet written.
 
 **Real-gateway legs (2026-10-12, first run):** git provider `github-clone`
 created (profile `github-https` imported platform-scoped — no built-in
@@ -88,8 +99,9 @@ What M1 inherits from the spikes — one handoff bullet each:
   `posix_openpt`/`openpty` is denied because `/dev/pts` is not in the
   policy's path lists (deny-by-default Landlock; the misleading error
   text is "fork failed: Permission denied"); policy `read_write` +=
-  `/dev/pts` fixes it — the policy field lands in **#26** (term.ts
-  documents the dependency, never adds the field). Supervisor-bound
+  `/dev/pts` fixes it — **landed in #26**: `composePolicy` emits
+  `/dev/pts` as the fifth rw baseline (src/policy.ts); term.ts
+  documents the dependency. Supervisor-bound
   observations: `session.cancel()` rejects the control object via an
   uncaught-exception path (`SdkError('canceled', 'exec cancelled')` from
   the SDK output queue) — the bridge catches the control-object rejection,
@@ -126,17 +138,17 @@ What M1 inherits from the spikes — one handoff bullet each:
 
 ## Done
 
-### M2 (waves 1–2 in progress — #25 + #26 + #27 implemented on branch)
+### M2 (waves 1–2 complete — #25 + #26 + #27 integrated; #28 pending)
 
 - #26 per-sandbox filesystem policy (S2 pin): `apps/backend/src/policy.ts`
   with the structural `LaunchPolicy` shape + a pure `composePolicy`
   (S2 candidate.yaml verbatim → proto camelCase, plus the backend deltas —
   `.config` read-only, per-harness state dirs, and `/dev/pts` read-write
-  for tmux per the 2026-10-13 S3 re-run root-cause), fail-loud invariants.
-  The launch route composes it inside the create try and rides it on
-  `LaunchCreateRequest.spec.policy` (a composition throw maps to the
-  sanitized 500 `internal` arm). Request-level only — no helm/mount change;
-  `composeReposMount` stays read-write.
+  for tmux per the 2026-10-13 S3 re-run root-cause), fail-loud
+  invariants. The launch route composes it inside the create try and
+  rides it on `LaunchCreateRequest.spec.policy` (a composition throw
+  maps to the sanitized 500 `internal` arm). Request-level only — no
+  helm/mount change; `composeReposMount` stays read-write.
 - #27 terminal bridge: `ws://<backend>/term/<sandboxName>` (tmux + xterm
   over the gRPC `ExecSandboxInteractive` stream) — idempotent setsid
   bootstrap on socket `jukebox-<name>`, the frame protocol
@@ -146,8 +158,8 @@ What M1 inherits from the spikes — one handoff bullet each:
   `TERM_*` config bounds, and the frontend `/terminal/:name` xterm host
   route (fit-driven resize, Reconnect). The Step-0 S3 residuals re-run is
   recorded above (S3 bullet); the real-gateway legs ride the in-cluster
-  M2 deploy, and tmux requires the #26 per-sandbox policy to include
-  `/dev/pts` before any live attach can run.
+  M2 deploy, and the tmux prerequisite (`/dev/pts`) is satisfied by
+  #26's `composePolicy`.
 - #25 sandbox launch: `POST /api/sandboxes/launch` +
   `GET /api/sandboxes/:name/status`; five per-harness workload templates
   (SDK-created fixtures via `seedHarnessTemplates`); the full M2
@@ -378,12 +390,13 @@ await client.sandboxTemplates.create({
   propagates (`stty size` = `39 120` after `resize(120, 40)` — tmux's
   status bar takes a row: assert rows-1); **Ctrl-b** passes through
   (`0x02` + `c` → windows 1 → 2). Root cause of the earlier
-  not-observed state: tmux cannot run under the default discovered
-  policy — `posix_openpt`/`openpty` denied (`/dev/pts` missing from the
-  path lists; deny-by-default Landlock); the policy fix lands in **#26**.
-  The 4 MiB pending-stdin and 60 s idle bounds were NOT exercised live
-  (need a controlled flood/idle window) — S3's original observation
-  stands as the source.
+  not-observed state: tmux cannot run under a policy without
+  `/dev/pts` — deny-by-default Landlock denies `posix_openpt`, every
+  tmux window fork fails with the misleading "fork failed: Permission
+  denied" — **fixed by #26** (`composePolicy` emits `/dev/pts` as the
+  fifth rw baseline). Remaining unobserved: the 4 MiB pending-stdin and
+  60 s idle bounds (need a controlled flood/idle window) — S3's
+  original observation stands as the source.
 - S7 harness-load leg unobserved (no harness-bearing image reachable) —
   the end-to-end "harness reads the wired file" check is doc-derived and
   re-runnable when a harness image exists.
@@ -401,15 +414,17 @@ await client.sandboxTemplates.create({
 - M2 wave 2: the per-sandbox filesystem policy (#26) is implemented but
   **not yet validated on the real gateway** — a launched worker still
   mounts the whole repos PVC at `/sandbox/repos` (request-level policy,
-  same mount shape as `repos-clone`); the denial matrix (siblings,
-  PVC root, `/.openshell`) must hold live on the in-cluster backend.
-- M2 wave 2: the terminal bridge (#27) requires the #26 per-sandbox
-  policy to include `/dev/pts` (tmux PTY allocation — Step-0 root
-  cause); the bridge documents the dependency, the policy field is
-  #26's.
+  same mount shape as `repos-clone`); the composed shape (S2 candidate +
+  `.config` read-only + per-harness state dirs + `/dev/pts`) and the
+  denial matrix (siblings, PVC root, `/.openshell`) must hold live on
+  the in-cluster backend.
+- M2 wave 2: the terminal bridge (#27) needs the #26 policy's
+  `/dev/pts` for any live attach — satisfied by `composePolicy`; the
+  attach legs still ride the in-cluster M2 deploy.
 - M2 wave 1: launched workers are **not one-shot** — the launch status
   route performs no terminal-phase cleanup; a worker stays `ready` until
-  #28 stops/deletes it (no stop/logs/terminal surface yet — #27/#28).
+  #28 stops/deletes it (no stop/logs surface yet — #28; the terminal
+  surface landed in #27).
 - No template Update RPC (template changes = delete + re-create); the
   prover 0.1.3 needs byte-identical path sets for filesystem additions.
 - Throwaway spike fixtures remain on the cluster (gateway install
@@ -418,6 +433,21 @@ await client.sandboxTemplates.create({
 
 ## Notable changes
 
+- 2026-10-13: M2 waves 1–2 complete — #26 (per-sandbox filesystem
+  policy: pure `composePolicy` + structural `LaunchPolicy` on
+  `LaunchCreateRequest.spec.policy`, request-level only; `/dev/pts` as
+  the fifth rw baseline per the S3 re-run root cause; state dirs deduped
+  against the rw baseline) and #27 (terminal bridge: `/term/<name>`
+  websocket + durable setsid tmux bootstrap + the frame protocol with
+  close codes 4400/4404/1011/1009/1000 + facade `execInteractive`/
+  `execStream` + xterm `/terminal/:name` host route + vite `/term` ws
+  proxy) integrated on `milestone/m2-launch-terminal`; gate fixes
+  resolved (`d7ac0bad`: term-mock harness, dedupe baseline, biome
+  format/types); post-merge gates green in-container via direct
+  binaries. Wrap-up sync: status rewrite, overview/overall-plan/profile
+  updates, ADR candidates listed (the `/dev/pts` S2-policy requirement,
+  the terminal-bridge contract, the launch-flow gateway contract) — none
+  written yet.
 - 2026-10-13: M2 (Launch + terminal) wave 1 — #25 (sandbox launch, five
   templates) implemented on `feat/m2-25-sandbox-launch` (5 commits over
   `dev` @ `7d1cdac0`): launch routes (`POST /api/sandboxes/launch` +

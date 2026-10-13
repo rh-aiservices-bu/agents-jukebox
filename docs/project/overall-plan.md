@@ -27,18 +27,24 @@ Delivered: quality gate green (host-side dynamic gate + CI), spikes
 recorded in [`spikes/`](spikes/), ADRs updated with findings, and a
 skeleton deployable to the cluster.
 
-## Phase 1 — Core console (next)
+## Phase 1 — Core console (in progress — M1 done, M2 wave 3 remaining)
 
-**M1 — Repos + clone flow (next).** Repos PVC wiring, repo list from
-the PVC, clone-via-sandbox flow with the git provider. Consumes the
-settled S7 wiring (clone-time symlink bootstrap) and S6 create
+**M1 — Repos + clone flow. DONE (merged into `dev` via PR #34,
+2026-10-12; real-gateway clone legs validated).** Repos PVC wiring, repo
+list from the PVC, clone-via-sandbox flow with the git provider,
+AGENTS.md bootstrap. Consumed the settled S7 wiring and S6 create
 composition.
 
 **M2 — Launch + terminal.** Sandbox launch from (repo × harness), five
 sandbox templates, per-sandbox filesystem policy (S2 shape: pin +
 `hard_requirement` + recreate-on-change), tmux + xterm terminal bridge
 (S3: gRPC proxy + setsid bootstrap), lifecycle panel
-(status/logs/stop/delete).
+(status/logs/stop/delete). **Waves 1–2 done (2026-10-13):** #25 launch
+(routes, five templates, full M2 gateway-client surface, backend image +
+Helm mounts), #26 per-sandbox policy (`composePolicy`, `/dev/pts`
+included), #27 terminal bridge (`/term/<name>` websocket, xterm host
+route) — all on `milestone/m2-launch-terminal`, not yet merged to `dev`
+or validated on the real gateway. **#28 (lifecycle panel) remains.**
 
 **M3 — Credentials + editor links.** Provider attachments per create
 (S8: one profile per harness, by reference — the settled S6 shape),

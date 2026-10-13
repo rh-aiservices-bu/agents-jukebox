@@ -8,8 +8,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
-M1 (Repos + clone flow) merged into `dev` via PR #34 (2026-10-12, merge
-commit `073d7bd6`, CI green).
+M2 (Launch + terminal) waves 1–2 (#25, #26, #27) integrated on
+`milestone/m2-launch-terminal` (merges `7b84af05` + `fe5554a4` +
+`5ebc18d1`, gate fixes `b00330e4` + `57626cb8` + `d7ac0bad`); #28
+(lifecycle panel) is wave 3. M1 (Repos + clone flow) merged into `dev`
+via PR #34 (2026-10-12, merge commit `073d7bd6`, CI green).
 
 ### Added
 
@@ -18,7 +21,8 @@ commit `073d7bd6`, CI green).
   structural `LaunchPolicy` shape and a pure `composePolicy` composer
   (S2 candidate.yaml translated to the proto's camelCase, plus the backend
   deltas — `.config` read-only, per-harness state dirs, and `/dev/pts`
-  read-write for tmux per the 2026-10-13 S3 re-run root-cause) with
+  read-write for tmux per the 2026-10-13 S3 re-run root-cause; state
+  dirs deduped against the rw baseline) with
   fail-loud invariants. The launch route composes the policy inside its
   create try (a composition throw maps to the sanitized 500 `internal`
   arm) and `LaunchCreateRequest.spec` gains `policy`; `composePolicy` is
@@ -100,8 +104,12 @@ commit `073d7bd6`, CI green).
   fit-propagated resize, keystroke relay, exit/closed/error banner +
   Reconnect) and the vite dev proxy for `/term` (ws). New exact pins:
   `@xterm/xterm` 6.0.0 + `@xterm/addon-fit` 0.11.0 (frontend), `ws`
-  8.22.0 + `@types/ws` 8.18.2 (backend) — deps not yet installed
-  in-container; the user installs post-merge.
+  8.22.0 + `@types/ws` 8.18.2 (backend). Integration + gate fixes
+  (`d7ac0bad`): the term-mock harness attaches frame/close listeners
+  before the handshake completes (the bridge can close during the
+  handshake race), the policy dedupe baseline, biome format/types.
+  `/dev/pts` for tmux rides #26's `composePolicy` (term.ts documents the
+  dependency, never adds the field).
 
 - AGENTS.md bootstrap (issue #24): the clone command is composed as a
   `sh -c` script — `git clone` into the repos tree, then the S7-verified

@@ -35,17 +35,20 @@ ADR-006).
 All worker sandboxes mount one RWX repos PVC at `/sandbox/repos` (any
 mount under `/sandbox` replaces OpenShell's default workspace PVC —
 spike S4 verified go; ADR-002). A per-sandbox filesystem policy pins
-the one repository that session works in (spike S2 verified go:
-`hard_requirement`, recreate-on-change; ADR-003). Harness terminals
-run inside tmux in the sandbox; the backend bridges the interactive
-exec stream (gRPC `ExecSandboxInteractive`) to browser websockets
-(xterm.js) with resize forwarding (spike S3 verified go with
-conditions; ADR-004). Repository clones run as one-shot sandboxes with
-git provider credentials attached per endpoint, and wire the central
-per-harness instruction files in by clone-time symlink bootstrap from
-`/sandbox/repos/.config/` (spike S7 verified go; ADR-006). The
-console⇄gateway clone contract (one-shot lifecycle, deterministic
-requestId, error facade) is ADR-008.
+the one repository that session works in, read-write
+(`hard_requirement` fail-closed; ADR-003). Harness terminals run
+inside tmux in the sandbox; the backend bridges the interactive exec
+stream (gRPC `ExecSandboxInteractive`) to browser websockets
+(`/term/<sandbox>`; xterm.js) with resize forwarding (spike S3 verified
+go with conditions; ADR-004). One S2-policy requirement the spike's
+denial matrix missed: tmux needs `/dev/pts` read-write (deny-by-default
+Landlock denies `posix_openpt` otherwise) — the policy composer grants
+it on every launch. Repository clones run as one-shot
+sandboxes with git provider credentials attached per endpoint, and wire
+the central per-harness instruction files in by clone-time symlink
+bootstrap from `/sandbox/repos/.config/` (spike S7 verified go;
+ADR-006). The console⇄gateway clone contract (one-shot lifecycle,
+deterministic requestId, error facade) is ADR-008.
 
 Credential injection: sandbox env holds opaque placeholders (e.g.
 `ANTHROPIC_API_KEY=dummy`); the OpenShell supervisor substitutes the real
@@ -61,7 +64,7 @@ flowchart LR
     AS --> P2["Worker pod: e.g. ccbox<br/>tmux + harness · worktree"]
     AS --> C["Clone sandbox (one-shot)<br/>git provider creds"]
     CM["ConfigMap<br/>(shared non-secret env,<br/>read by backend)"] -.-> W
-    W -- "interactive exec stream ⇄ websocket<br/>(tmux attach, resize)" --> G
+    W -- "interactive exec stream ⇄ websocket /term/<sandbox><br/>(tmux attach, resize)" --> G
     P1 -.-> PVC[("repos PVC · RWX<br/>+ central .config/AGENTS.md")]
     P2 -.-> PVC
     C -.-> PVC
@@ -88,11 +91,14 @@ flowchart LR
 - Repos PVC labeled for external resource admission
   (`openshell.ai/sandbox-attachable=true` + workspace label) and
   mounted via caller PVC mounts (spike S4 verified go; ODF CephFS RWX).
-- Five sandbox templates, one per ccbox image — composed as
-  template-reference + per-create attachments (spike S6 settled; see
-  ADR-002/ADR-006).
+- Five sandbox workload templates, one per ccbox image
+  (`quay.io/guimou/<box>:<tag>`, tags ratified 2026-10-13 — index
+  digests recorded in [`../project/status.md`](../project/status.md)) —
+  SDK-created cluster fixtures seeded via `seedHarnessTemplates`
+  (delete + re-create is the only maintenance path — no template Update
+  RPC; spike S6 settled; see ADR-002/ADR-006).
 - Console (UI + backend) deployed in-cluster with OIDC client config.
-- **M0 Helm chart**: `infra/helm/agents-jukebox` — one Deployment+Service per app (frontend 8080, backend 3000 with `PORT` env and `/health` probes), plus the admission-labeled repos PVC template (`reposPvc` values; applied into the gateway's sandbox namespace, not released with the console — spike S4), placeholder images until builds land; no secret or credential wiring (invariant 6).
+- **M0 Helm chart**: `infra/helm/agents-jukebox` — one Deployment+Service per app (frontend 8080, backend 3000 with `PORT` env and `/health` probes), plus the admission-labeled repos PVC template (`reposPvc` values; applied into the gateway's sandbox namespace, not released with the console — spike S4), placeholder images until builds land; no secret or credential wiring (invariant 6). **M2 state**: the backend Deployment renders the full M2 env (gateway URL, workspace, `GIT_PROVIDER_NAME`, mTLS PEM file PATHS), mounts the `openshell-client-tls` secret + the shared repos PVC at `/sandbox/repos`, and sets pod `fsGroup` for cross-pod CephFS ownership; the backend image is real (`apps/backend/Dockerfile`, `quay.io/guimou/agents-jukebox-backend:0.2.0`); the frontend image reference is still a placeholder. In-cluster deployment pending — runbook in [`../project/status.md`](../project/status.md).
 
 Pinned versions from the M0 run: Agent Sandbox controller v1.0.6,
 OpenShell gateway/supervisor/sandbox-runtime 0.1.3, `openshell` CLI

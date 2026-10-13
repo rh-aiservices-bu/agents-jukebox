@@ -106,7 +106,8 @@ The repos-tree local path is env-configured once as **`REPOS_ROOT`**
 one env var for one path — the same root #22's list route scans and
 the clone flow's target-exists check reads. The shared constant
 `REPOS_MOUNT_PATH` (`@agents-jukebox/shared`) is the single definition
-source; `driver-config.ts` re-exports it.
+source — since M2 (commit c2a97363) `repos/clone.ts` imports it directly;
+`driver-config.ts` no longer re-exports it.
 
 ## References
 
