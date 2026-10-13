@@ -1,0 +1,521 @@
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
+import { SdkError, type SdkErrorCode } from '@nvidia/openshell-sdk';
+import type { FastifyInstance } from 'fastify';
+import { type Mock, afterEach, describe, expect, it, vi } from 'vitest';
+
+import { createApp } from '../app.js';
+import { DEFAULT_HARNESS_TEMPLATES, type BackendConfig } from '../config.js';
+import { createGatewayClient, type GatewayClient } from '../gateway/client.js';
+import {
+  composeLaunchCreateRequest,
+  deterministicLaunchRequestId,
+} from '../launch/launch.js';
+
+const tempRoots: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), prefix));
+  tempRoots.push(root);
+  return root;
+}
+
+afterEach(async () => {
+  await Promise.all(tempRoots.map((root) => rm(root, { recursive: true, force: true })));
+  tempRoots.length = 0;
+  vi.restoreAllMocks();
+});
+
+interface GatewayFakes {
+  createLaunch: Mock;
+  getStatus: Mock;
+  deleteAndWait: Mock;
+  createTemplate: Mock;
+  deleteTemplate: Mock;
+  listTemplates: Mock;
+}
+
+function makeFakes(): GatewayFakes {
+  return {
+    createLaunch: vi.fn(),
+    getStatus: vi.fn(),
+    deleteAndWait: vi.fn(),
+    createTemplate: vi.fn(),
+    deleteTemplate: vi.fn(),
+    listTemplates: vi.fn(),
+  };
+}
+
+function makeConfig(reposRoot: string): BackendConfig {
+  return {
+    gateway: 'https://127.0.0.1:18080',
+    clientCert: Buffer.alloc(0),
+    clientKey: Buffer.alloc(0),
+    workspace: 'default',
+    cloneTemplate: 'repos-clone',
+    gitProviderName: 'git-provider',
+    reposRoot,
+    harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
+    reposPvcClaim: 'repos-pvc',
+    port: 3000,
+  };
+}
+
+async function makeApp(fakes: GatewayFakes, reposRoot: string) {
+  const gateway: GatewayClient = {
+    createLaunch: fakes.createLaunch,
+    getStatus: fakes.getStatus,
+    deleteAndWait: fakes.deleteAndWait,
+    createTemplate: fakes.createTemplate,
+    deleteTemplate: fakes.deleteTemplate,
+    listTemplates: fakes.listTemplates,
+  };
+  return createApp({ launch: { gateway, config: makeConfig(reposRoot) } });
+}
+
+async function emptyTree(): Promise<string> {
+  return makeTempDir('launch-tree-');
+}
+
+describe('composeLaunchCreateRequest', () => {
+  it('builds the exact field-for-field create request', () => {
+    const req = composeLaunchCreateRequest({
+      harness: 'ccbox',
+      repo: 'myrepo',
+      command: ['claude'],
+      providers: ['git-provider'],
+      requestId: 'request-1',
+      templateName: 'ccbox-worker',
+      workspace: 'default',
+    });
+
+    expect(req).toEqual({
+      name: 'ccbox-myrepo',
+      labels: { 'agents-jukebox.io/launch': 'ccbox-myrepo' },
+      spec: {
+        providers: ['git-provider'],
+        command: ['claude'],
+        tty: true,
+        restartPolicy: expect.anything(),
+      },
+      workloadTemplate: 'ccbox-worker',
+      workspaceScope: { selection: { case: 'workspace', value: 'default' } },
+      requestId: 'request-1',
+    });
+  });
+
+  it('pins the S6 overlay to exactly the four per-create fields', () => {
+    const req = composeLaunchCreateRequest({
+      harness: 'ccbox',
+      repo: 'myrepo',
+      command: [],
+      providers: [],
+      requestId: 'request-1',
+      templateName: 'ccbox-worker',
+      workspace: 'default',
+    });
+    // The overlay is exactly {providers, command, tty, restartPolicy} — no
+    // template-owned workload/image fields (S6:126-132 hard reject).
+    expect(Object.keys(req.spec).sort()).toEqual(['command', 'providers', 'restartPolicy', 'tty']);
+    // tty is fixed server-side (ADR-004), independent of the body.
+    expect(req.spec.tty).toBe(true);
+    expect(req.spec.restartPolicy).toBe(1); // NEVER
+  });
+});
+
+describe('deterministicLaunchRequestId', () => {
+  it('is deterministic for the same inputs and UUIDv5-shaped', () => {
+    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', ['claude']);
+    const b = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', ['claude']);
+    expect(a).toBe(b);
+    expect(a).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+
+  it('differs when the harness differs', () => {
+    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', ['claude']);
+    const b = deterministicLaunchRequestId('default', 'ocbox-myrepo', 'ocbox', 'myrepo', ['claude']);
+    expect(b).not.toBe(a);
+  });
+
+  it('differs when the repo differs', () => {
+    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', ['claude']);
+    const b = deterministicLaunchRequestId('default', 'ccbox-other', 'ccbox', 'other', ['claude']);
+    expect(b).not.toBe(a);
+  });
+
+  it('differs when the command differs, including injective aliasing', () => {
+    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', ['a\nb']);
+    const b = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', ['a', 'b']);
+    expect(b).not.toBe(a);
+  });
+});
+
+describe('POST /api/sandboxes/launch', () => {
+  async function primedApp(): Promise<{ app: FastifyInstance; fakes: GatewayFakes; tree: string }> {
+    const fakes = makeFakes();
+    fakes.createLaunch.mockResolvedValue({ sandboxId: 'sb-1' });
+    const tree = await emptyTree();
+    await mkdir(join(tree, 'myrepo'));
+    const app = await makeApp(fakes, tree);
+    return { app, fakes, tree };
+  }
+
+  it('returns 202 and calls createLaunch with the configured template and full spec', async () => {
+    const { app, fakes } = await primedApp();
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sandboxes/launch',
+      payload: { repo: 'myrepo', harness: 'ccbox', command: ['claude'], providers: ['git-provider'] },
+    });
+
+    expect(res.statusCode).toBe(202);
+    const body = await res.json();
+    expect(body.name).toBe('myrepo');
+    expect(body.repo).toBe('myrepo');
+    expect(body.harness).toBe('ccbox');
+    expect(body.sandboxName).toBe('ccbox-myrepo');
+    expect(typeof body.requestId).toBe('string');
+
+    const expectedRequestId = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', ['claude']);
+    expect(body.requestId).toBe(expectedRequestId);
+
+    expect(fakes.createLaunch).toHaveBeenCalledTimes(1);
+    const arg = fakes.createLaunch.mock.calls[0]?.[0];
+    expect(arg).toMatchObject({
+      name: 'ccbox-myrepo',
+      labels: { 'agents-jukebox.io/launch': 'ccbox-myrepo' },
+      spec: {
+        providers: ['git-provider'],
+        command: ['claude'],
+        tty: true,
+      },
+      workloadTemplate: DEFAULT_HARNESS_TEMPLATES.ccbox.templateName,
+      workspaceScope: { selection: { case: 'workspace', value: 'default' } },
+      requestId: expectedRequestId,
+    });
+  });
+
+  it('defaults command to [] and providers to [] when omitted', async () => {
+    const { app, fakes } = await primedApp();
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sandboxes/launch',
+      payload: { repo: 'myrepo', harness: 'ccbox' },
+    });
+
+    expect(res.statusCode).toBe(202);
+    const arg = fakes.createLaunch.mock.calls[0]?.[0];
+    expect(arg.spec.command).toEqual([]);
+    expect(arg.spec.providers).toEqual([]);
+    expect(arg.spec.tty).toBe(true);
+    // tty fixed true even when command is empty.
+  });
+
+  it.each(HARNESS_NAMES)('accepts a valid launch for harness %s', async (harness: Harness) => {
+    const fakes = makeFakes();
+    fakes.createLaunch.mockResolvedValue({ sandboxId: 'sb-1' });
+    const tree = await emptyTree();
+    await mkdir(join(tree, 'myrepo'));
+    const app = await makeApp(fakes, tree);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sandboxes/launch',
+      payload: { repo: 'myrepo', harness },
+    });
+    expect(res.statusCode).toBe(202);
+    expect(fakes.createLaunch).toHaveBeenCalledTimes(1);
+    // The workloadTemplate is the configured template for that harness.
+    const arg = fakes.createLaunch.mock.calls[0]?.[0];
+    expect(arg.workloadTemplate).toBe(DEFAULT_HARNESS_TEMPLATES[harness].templateName);
+  });
+
+  it('returns 400 invalid_harness for unknown and non-string harness', async () => {
+    const { app, fakes } = await primedApp();
+    for (const harness of ['gptbox', 42, null]) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/sandboxes/launch',
+        payload: { repo: 'myrepo', harness },
+      });
+      expect(res.statusCode).toBe(400);
+      expect((await res.json()).error.code).toBe('invalid_harness');
+    }
+    expect(fakes.createLaunch).not.toHaveBeenCalled();
+  });
+
+  it('returns 400 invalid_repo for invalid and non-string repo names', async () => {
+    const { app, fakes } = await primedApp();
+    const cases = ['MyRepo', 'a'.repeat(64), '-repo', '', 'has space', 42];
+    for (const repo of cases) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/sandboxes/launch',
+        payload: { repo, harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(400);
+      expect((await res.json()).error.code).toBe('invalid_repo');
+    }
+    expect(fakes.createLaunch).not.toHaveBeenCalled();
+  });
+
+  it('returns 400 repo_not_found when the repo dir is absent', async () => {
+    const fakes = makeFakes();
+    fakes.createLaunch.mockResolvedValue({ sandboxId: 'sb-1' });
+    const app = await makeApp(fakes, await emptyTree());
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sandboxes/launch',
+      payload: { repo: 'myrepo', harness: 'ccbox' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect((await res.json()).error.code).toBe('repo_not_found');
+    expect(fakes.createLaunch).not.toHaveBeenCalled();
+  });
+
+  it('returns 400 invalid_command for malformed command arrays', async () => {
+    const { app, fakes } = await primedApp();
+    const cases = [
+      'not-an-array',
+      [],
+      Array(33).fill('a'),
+      ['ok', 42],
+      ['ok', 'x'.repeat(4097)],
+      [''],
+    ];
+    for (const command of cases) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/sandboxes/launch',
+        payload: { repo: 'myrepo', harness: 'ccbox', command },
+      });
+      expect(res.statusCode).toBe(400);
+      expect((await res.json()).error.code).toBe('invalid_command');
+    }
+    expect(fakes.createLaunch).not.toHaveBeenCalled();
+  });
+
+  it('returns 400 invalid_command for a bad first entry', async () => {
+    const { app, fakes } = await primedApp();
+    const cases = [['-flag'], ['/bin/sh'], ['has space']];
+    for (const command of cases) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/sandboxes/launch',
+        payload: { repo: 'myrepo', harness: 'ccbox', command },
+      });
+      expect(res.statusCode).toBe(400);
+      expect((await res.json()).error.code).toBe('invalid_command');
+    }
+    expect(fakes.createLaunch).not.toHaveBeenCalled();
+  });
+
+  it('returns 400 invalid_provider for malformed providers', async () => {
+    const { app, fakes } = await primedApp();
+    const cases = ['Git Provider', [''], [''], ['a'.repeat(129)], 42, 'git-provider'];
+    for (const providers of cases) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/sandboxes/launch',
+        payload: { repo: 'myrepo', harness: 'ccbox', providers },
+      });
+      expect(res.statusCode).toBe(400);
+      expect((await res.json()).error.code).toBe('invalid_provider');
+    }
+    expect(fakes.createLaunch).not.toHaveBeenCalled();
+  });
+
+  it('returns 409 launch_exists on SdkError already_exists', async () => {
+    const { app, fakes } = await primedApp();
+    fakes.createLaunch.mockRejectedValue(
+      new SdkError('already_exists', 'sandbox ccbox-myrepo exists'),
+    );
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sandboxes/launch',
+      payload: { repo: 'myrepo', harness: 'ccbox' },
+    });
+
+    expect(res.statusCode).toBe(409);
+    expect((await res.json()).error.code).toBe('launch_exists');
+  });
+
+  it('returns 500 internal (no detail) on SdkError invalid_config', async () => {
+    const { app, fakes } = await primedApp();
+    fakes.createLaunch.mockRejectedValue(new SdkError('invalid_config', 'secret internal detail'));
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sandboxes/launch',
+      payload: { repo: 'myrepo', harness: 'ccbox' },
+    });
+
+    expect(res.statusCode).toBe(500);
+    const body = await res.json();
+    expect(body.error.code).toBe('internal');
+    expect(res.text()).not.toContain('secret internal detail');
+  });
+
+  it.each([
+    ['auth', 'authentication failed'],
+    ['connect', 'connection refused'],
+  ] as [SdkErrorCode, string][])(
+    'returns 502 with the SDK code and best-effort deletes on %s',
+    async (code, message) => {
+      const { app, fakes } = await primedApp();
+      fakes.createLaunch.mockRejectedValue(new SdkError(code, message));
+      fakes.deleteAndWait.mockResolvedValue(undefined);
+
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/sandboxes/launch',
+        payload: { repo: 'myrepo', harness: 'ccbox' },
+      });
+
+      expect(res.statusCode).toBe(502);
+      expect(await res.json()).toEqual({ error: { code, message: `[${code}] ${message}` } });
+      // POST error path: no sandbox id was ever returned, so the facade is
+      // called without an id guard (polls until the name is absent).
+      expect(fakes.deleteAndWait).toHaveBeenCalledWith('ccbox-myrepo', 120_000);
+    },
+  );
+
+  it('returns 500 internal without leaking non-SDK error text', async () => {
+    const { app, fakes } = await primedApp();
+    fakes.createLaunch.mockRejectedValue(new Error('gateway at https://secret-host'));
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sandboxes/launch',
+      payload: { repo: 'myrepo', harness: 'ccbox' },
+    });
+
+    expect(res.statusCode).toBe(500);
+    expect((await res.json()).error.code).toBe('internal');
+    expect(res.text()).not.toContain('secret-host');
+  });
+});
+
+describe('GET /api/sandboxes/:name/status', () => {
+  async function statusApp(): Promise<{ app: FastifyInstance; fakes: GatewayFakes }> {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes, await emptyTree());
+    return { app, fakes };
+  }
+
+  it('returns 404 sandbox_not_found for a name no launch could produce', async () => {
+    const { app, fakes } = await statusApp();
+    for (const name of ['notadash', 'ccbox', 'gptbox-myrepo', 'ccbox-']) {
+      const res = await app.inject({ method: 'GET', url: `/api/sandboxes/${name}/status` });
+      expect(res.statusCode).toBe(404);
+      expect((await res.json()).error.code).toBe('sandbox_not_found');
+    }
+    expect(fakes.getStatus).not.toHaveBeenCalled();
+  });
+
+  it('returns 200 with phase when found', async () => {
+    const { app, fakes } = await statusApp();
+    fakes.getStatus.mockResolvedValue({ phase: 'ready' });
+
+    const res = await app.inject({ method: 'GET', url: '/api/sandboxes/ccbox-myrepo/status' });
+    expect(res.statusCode).toBe(200);
+    expect(await res.json()).toEqual({ name: 'ccbox-myrepo', phase: 'ready' });
+  });
+
+  it('includes exitCode when present', async () => {
+    const { app, fakes } = await statusApp();
+    fakes.getStatus.mockResolvedValue({ phase: 'stopped', exitCode: 3 });
+
+    const res = await app.inject({ method: 'GET', url: '/api/sandboxes/ccbox-myrepo/status' });
+    expect(res.statusCode).toBe(200);
+    expect(await res.json()).toEqual({ name: 'ccbox-myrepo', phase: 'stopped', exitCode: 3 });
+  });
+
+  it('reports deleted when the gateway returns not_found', async () => {
+    const { app, fakes } = await statusApp();
+    fakes.getStatus.mockRejectedValue(new SdkError('not_found', 'no such sandbox'));
+
+    const res = await app.inject({ method: 'GET', url: '/api/sandboxes/ccbox-myrepo/status' });
+    expect(res.statusCode).toBe(200);
+    expect(await res.json()).toEqual({ name: 'ccbox-myrepo', phase: 'deleted' });
+    expect(fakes.deleteAndWait).not.toHaveBeenCalled();
+  });
+
+  it('returns 500 internal on SdkError invalid_config', async () => {
+    const { app, fakes } = await statusApp();
+    fakes.getStatus.mockRejectedValue(new SdkError('invalid_config', 'bad config'));
+
+    const res = await app.inject({ method: 'GET', url: '/api/sandboxes/ccbox-myrepo/status' });
+    expect(res.statusCode).toBe(500);
+    expect((await res.json()).error.code).toBe('internal');
+  });
+
+  it.each([
+    ['auth', 'authentication failed'],
+    ['connect', 'connection refused'],
+  ] as [SdkErrorCode, string][])('returns 502 on SdkError %s', async (code, message) => {
+    const { app, fakes } = await statusApp();
+    fakes.getStatus.mockRejectedValue(new SdkError(code, message));
+
+    const res = await app.inject({ method: 'GET', url: '/api/sandboxes/ccbox-myrepo/status' });
+    expect(res.statusCode).toBe(502);
+    expect(await res.json()).toEqual({ error: { code, message: `[${code}] ${message}` } });
+  });
+
+  it('returns 500 internal without leaking non-SDK error text', async () => {
+    const { app, fakes } = await statusApp();
+    fakes.getStatus.mockRejectedValue(new Error('gateway at https://secret-host'));
+
+    const res = await app.inject({ method: 'GET', url: '/api/sandboxes/ccbox-myrepo/status' });
+    expect(res.statusCode).toBe(500);
+    expect((await res.json()).error.code).toBe('internal');
+    expect(res.text()).not.toContain('secret-host');
+  });
+});
+
+describe('createGatewayClient (real transport)', () => {
+  it('normalizes a launch raw-RPC ConnectError into a string-coded SdkError', async () => {
+    const config: BackendConfig = {
+      gateway: 'http://127.0.0.1:1',
+      clientCert: Buffer.alloc(0),
+      clientKey: Buffer.alloc(0),
+      workspace: 'default',
+      cloneTemplate: 'repos-clone',
+      gitProviderName: 'git-provider',
+      reposRoot: await emptyTree(),
+      harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
+      reposPvcClaim: 'repos-pvc',
+      port: 3000,
+    };
+    const gateway = await createGatewayClient(config);
+
+    let caught: unknown;
+    try {
+      await gateway.createLaunch(
+        composeLaunchCreateRequest({
+          harness: 'ccbox',
+          repo: 'myrepo',
+          command: [],
+          providers: [],
+          requestId: 'r-1',
+          templateName: config.harnessTemplates.ccbox.templateName,
+          workspace: config.workspace,
+        }),
+      );
+      caught = new Error('createLaunch unexpectedly succeeded');
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(SdkError);
+    const err = caught as SdkError;
+    expect(typeof err.code).toBe('string');
+    expect(err.message).toMatch(/^\[([a-z_]+)\] /);
+  });
+});

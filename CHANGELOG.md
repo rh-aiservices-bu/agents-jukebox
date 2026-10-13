@@ -19,6 +19,32 @@ commit `073d7bd6`, CI green).
   in `@agents-jukebox/shared`. `packages/shared` gains a `vitest` test home
   (`vitest.config.ts` + `harness-state-dirs.test.ts`, workspace-existing
   `vitest` devDep only — no new third-party dependency).
+- M2 (Launch + terminal) wave 1 (issue #25) — sandbox launch: `POST
+  /api/sandboxes/launch` and `GET /api/sandboxes/:name/status`. A launch
+  composes a raw `createSandbox` against the per-harness workload template
+  with the S6 overlay `{providers, command, tty, restartPolicy}` (the
+  gateway hard-rejects template+inline composition of anything else); `tty`
+  is fixed `true` (ADR-004), `restartPolicy` is the raw-path numeric enum
+  `NEVER`, and a deterministic UUIDv5 `requestId` (sha256 over
+  `workspace/sandboxName/harness/repo/JSON.stringify(command)`) gives
+  at-most-once admission. Launch is stateless (no in-memory registry) —
+  the `agents-jukebox.io/launch` label is the discovery surface. A failed
+  create best-effort deletes the same-named sandbox (no id guard — create
+  never returns one). The status route is read-only: a launched worker is
+  not one-shot and stays `ready` until #28 stops/deletes it.
+- M2 (Launch + terminal) wave 1 (issue #25) — five sandbox workload
+  templates: `DEFAULT_HARNESS_TEMPLATES` (the D8 table — image, 2 CPU,
+  4Gi memory per harness; `LAUNCH_TEMPLATE_<HARNESS>` env overrides the
+  template name only) and `seedHarnessTemplates` (operator-invoked
+  delete+re-create per template in `HARNESS_NAMES` order; the maintenance
+  path — there is no template Update RPC). Each template carries the
+  `repos-clone` driver config (S4-verified repos-PVC mount).
+- M2 (Launch + terminal) wave 1 (issue #25) — the gateway client gains the
+  full M2 surface: required `createLaunch` / `createTemplate` /
+  `deleteTemplate` / `listTemplates` and the pre-declared (declare-only,
+  filled by #27/#28) `listSandboxes` / `execInteractive` / `stop` /
+  `getLogs` members. `REPOS_PVC_CLAIM` config key (default `repos-pvc`)
+  carries the claim name to the template seeding.
 
 - AGENTS.md bootstrap (issue #24): the clone command is composed as a
   `sh -c` script — `git clone` into the repos tree, then the S7-verified

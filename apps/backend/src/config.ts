@@ -1,5 +1,7 @@
 import { readFileSync } from 'node:fs';
 
+import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
+
 export interface BackendConfig {
   gateway: string; // OPENSHELL_GATEWAY, required, e.g. https://127.0.0.1:18080
   clientCert: Buffer; // OPENSHELL_CLIENT_CERT — PEM file PATH, read to Buffer
@@ -9,8 +11,30 @@ export interface BackendConfig {
   cloneTemplate: string; // OPENSHELL_CLONE_TEMPLATE, default 'repos-clone'
   gitProviderName: string; // GIT_PROVIDER_NAME, required — provider NAME only, never material
   reposRoot: string; // REPOS_ROOT, default '/sandbox/repos' — same root #22's list route scans
+  harnessTemplates: Record<Harness, HarnessTemplateConfig>; // D8 defaults; templateName env-overridable per harness
+  reposPvcClaim: string; // REPOS_PVC_CLAIM, default 'repos-pvc'
   port: number; // PORT, default 3000
 }
+
+/** Per-harness sandbox workload template (D8, ratified Decision 2026-10-13):
+ * image/resources are code constants; only the templateName is env-configurable
+ * (`LAUNCH_TEMPLATE_<HARNESS>`). */
+export interface HarnessTemplateConfig {
+  templateName: string;
+  image: string;
+  cpu: string;
+  memory: string;
+}
+
+// D8 five-template table (ratified Decision 2026-10-13). Tags, not digests,
+// are the references (index digests recorded in docs/project/status.md).
+export const DEFAULT_HARNESS_TEMPLATES: Record<Harness, HarnessTemplateConfig> = {
+  ccbox: { templateName: 'ccbox-worker', image: 'quay.io/guimou/ccbox:2.1.296', cpu: '2', memory: '4Gi' },
+  ocbox: { templateName: 'ocbox-worker', image: 'quay.io/guimou/ocbox:1.19.0', cpu: '2', memory: '4Gi' },
+  qcbox: { templateName: 'qcbox-worker', image: 'quay.io/guimou/qcbox:0.25.1', cpu: '2', memory: '4Gi' },
+  cxbox: { templateName: 'cxbox-worker', image: 'quay.io/guimou/cxbox:0.162.1', cpu: '2', memory: '4Gi' },
+  ompbox: { templateName: 'ompbox-worker', image: 'quay.io/guimou/ompbox:18.10.1', cpu: '2', memory: '4Gi' },
+};
 
 function requiredEnv(env: Record<string, string | undefined>, name: string): string {
   const value = env[name];
@@ -53,6 +77,15 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     throw new Error('required environment variable OPENSHELL_CLIENT_KEY is missing or empty');
   }
 
+  const harnessTemplates = {} as Record<Harness, HarnessTemplateConfig>;
+  for (const harness of HARNESS_NAMES) {
+    const defaults = DEFAULT_HARNESS_TEMPLATES[harness];
+    harnessTemplates[harness] = {
+      ...defaults,
+      templateName: env[`LAUNCH_TEMPLATE_${harness.toUpperCase()}`] ?? defaults.templateName,
+    };
+  }
+
   return {
     gateway: requiredEnv(env, 'OPENSHELL_GATEWAY'),
     clientCert,
@@ -62,6 +95,8 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     cloneTemplate: env.OPENSHELL_CLONE_TEMPLATE ?? 'repos-clone',
     gitProviderName: requiredEnv(env, 'GIT_PROVIDER_NAME'),
     reposRoot: env.REPOS_ROOT ?? '/sandbox/repos',
+    harnessTemplates,
+    reposPvcClaim: env.REPOS_PVC_CLAIM ?? 'repos-pvc',
     port,
   };
 }
