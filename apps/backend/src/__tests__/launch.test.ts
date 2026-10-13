@@ -63,10 +63,11 @@ function makeConfig(reposRoot: string): BackendConfig {
 
 async function makeApp(fakes: GatewayFakes, reposRoot: string) {
   const gateway: GatewayClient = {
+    createClone: vi.fn(),
     createLaunch: fakes.createLaunch,
     getStatus: fakes.getStatus,
-    deleteAndWait: fakes.deleteAndWait,
     createTemplate: fakes.createTemplate,
+    deleteAndWait: fakes.deleteAndWait,
     deleteTemplate: fakes.deleteTemplate,
     listTemplates: fakes.listTemplates,
   };
