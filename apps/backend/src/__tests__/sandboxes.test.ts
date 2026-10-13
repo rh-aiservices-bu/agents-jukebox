@@ -1,0 +1,322 @@
+import { SdkError } from '@nvidia/openshell-sdk';
+import type { FastifyInstance } from 'fastify';
+import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
+
+import { createApp } from '../app.js';
+import type { BackendConfig } from '../config.js';
+import { deterministicStopRequestId, type GatewayClient, type LogLine } from '../gateway/client.js';
+
+// The lifecycle panel proxies are tested over `fastify.inject` with a fake
+// GatewayClient — the route's contract is its status/shape mapping; the
+// facade's SDK wiring is #25's surface (same discipline as clone.test.ts).
+
+interface SandboxFakes {
+  listSandboxes: Mock;
+  getSandbox: Mock;
+  getSandboxLogs: Mock;
+  stopSandbox: Mock;
+  deleteSandbox: Mock;
+}
+
+function makeFakes(): SandboxFakes {
+  return {
+    listSandboxes: vi.fn(),
+    getSandbox: vi.fn(),
+    getSandboxLogs: vi.fn(),
+    stopSandbox: vi.fn(),
+    deleteSandbox: vi.fn(),
+  };
+}
+
+function makeConfig(): BackendConfig {
+  return {
+    gateway: 'https://127.0.0.1:18080',
+    clientCert: Buffer.alloc(0),
+    clientKey: Buffer.alloc(0),
+    workspace: 'default',
+    cloneTemplate: 'repos-clone',
+    gitProviderName: 'git-provider',
+    reposRoot: '/sandbox/repos',
+    harnessTemplates: {
+      ccbox: {
+        templateName: 'ccbox-worker',
+        image: 'quay.io/guimou/ccbox:2.1.296',
+        cpu: '2',
+        memory: '4Gi',
+      },
+      ocbox: {
+        templateName: 'ocbox-worker',
+        image: 'quay.io/guimou/ocbox:1.19.0',
+        cpu: '2',
+        memory: '4Gi',
+      },
+      qcbox: {
+        templateName: 'qcbox-worker',
+        image: 'quay.io/guimou/qcbox:0.25.1',
+        cpu: '2',
+        memory: '4Gi',
+      },
+      cxbox: {
+        templateName: 'cxbox-worker',
+        image: 'quay.io/guimou/cxbox:0.162.1',
+        cpu: '2',
+        memory: '4Gi',
+      },
+      ompbox: {
+        templateName: 'ompbox-worker',
+        image: 'quay.io/guimou/ompbox:18.10.1',
+        cpu: '2',
+        memory: '4Gi',
+      },
+    },
+    reposPvcClaim: 'repos-pvc',
+    port: 3000,
+    termMaxFrameBytes: 65536,
+    termStdinWatermarkBytes: 4194304,
+    termIdleCloseMs: 55000,
+  };
+}
+
+const SANDBOX = 'ccbox-repo-a';
+
+const SUMMARY = {
+  id: 'sb-1',
+  name: SANDBOX,
+  workspace: 'default',
+  phase: 'provisioning' as const,
+  labels: { 'agents-jukebox.io/launch': SANDBOX },
+  serviceUrls: {},
+  restartCount: 0,
+};
+
+const DETAIL = {
+  ...SUMMARY,
+  phase: 'ready' as const,
+  mainProcessStartedAtMs: 1,
+};
+
+const LOG_LINES: LogLine[] = [
+  {
+    eventTime: '2026-10-13T00:00:00.000Z',
+    level: 'INFO',
+    target: 'gw',
+    source: 'gateway',
+    fields: {},
+  },
+];
+
+const NOT_FOUND_BODY = { error: { code: 'sandbox_not_found', message: 'sandbox not found' } };
+
+const apps: FastifyInstance[] = [];
+
+async function makeApp(fakes: SandboxFakes) {
+  const gateway: GatewayClient = {
+    createClone: vi.fn(),
+    createLaunch: vi.fn(),
+    getStatus: vi.fn(),
+    deleteAndWait: vi.fn(),
+    createTemplate: vi.fn(),
+    deleteTemplate: vi.fn(),
+    listTemplates: vi.fn(),
+    execInteractive: vi.fn(),
+    execStream: vi.fn(),
+    listSandboxes: fakes.listSandboxes,
+    getSandbox: fakes.getSandbox,
+    getSandboxLogs: fakes.getSandboxLogs,
+    stopSandbox: fakes.stopSandbox,
+    deleteSandbox: fakes.deleteSandbox,
+  };
+  const app = createApp({ sandboxes: { gateway, config: makeConfig() } });
+  apps.push(app);
+  return app;
+}
+
+afterEach(async () => {
+  await Promise.all(apps.splice(0).map((app) => app.close()));
+  vi.restoreAllMocks();
+});
+
+describe('GET /api/sandboxes', () => {
+  it('returns 200 and the bare summary array', async () => {
+    const fakes = makeFakes();
+    fakes.listSandboxes.mockResolvedValue([SUMMARY]);
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'GET', url: '/api/sandboxes' });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual([SUMMARY]);
+  });
+
+  it('maps a facade SdkError to 502 {error:{code,message}}', async () => {
+    const fakes = makeFakes();
+    fakes.listSandboxes.mockRejectedValue(new SdkError('rpc', 'boom'));
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'GET', url: '/api/sandboxes' });
+    expect(res.statusCode).toBe(502);
+    expect(res.json()).toEqual({ error: { code: 'rpc', message: 'boom' } });
+  });
+
+  it('maps a non-SDK throw to a fixed 500 without leaking the exception text', async () => {
+    const fakes = makeFakes();
+    fakes.listSandboxes.mockRejectedValue(new Error('gateway URL https://secret.internal leaked'));
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'GET', url: '/api/sandboxes' });
+    expect(res.statusCode).toBe(500);
+    const body = res.json();
+    expect(body.error.code).toBe('internal');
+    expect(JSON.stringify(res.body)).not.toContain('secret.internal');
+  });
+});
+
+describe('GET /api/sandboxes/:name', () => {
+  it('returns 200 and the full detail', async () => {
+    const fakes = makeFakes();
+    fakes.getSandbox.mockResolvedValue(DETAIL);
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'GET', url: `/api/sandboxes/${SANDBOX}` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual(DETAIL);
+  });
+
+  it('maps not_found to 404 {error:{code:sandbox_not_found}}', async () => {
+    const fakes = makeFakes();
+    fakes.getSandbox.mockRejectedValue(new SdkError('not_found', 'gone'));
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'GET', url: `/api/sandboxes/${SANDBOX}` });
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toEqual(NOT_FOUND_BODY);
+  });
+
+  it('rejects an invalid name with 400 before any gateway call', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'GET', url: '/api/sandboxes/-bad' });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_name');
+    expect(fakes.getSandbox).not.toHaveBeenCalled();
+  });
+});
+
+describe('GET /api/sandboxes/:name/logs', () => {
+  it('returns 200 {lines, bufferTotal}', async () => {
+    const fakes = makeFakes();
+    fakes.getSandboxLogs.mockResolvedValue({ lines: LOG_LINES, bufferTotal: 42 });
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'GET', url: `/api/sandboxes/${SANDBOX}/logs` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ lines: LOG_LINES, bufferTotal: 42 });
+  });
+
+  it('rejects a non-integer lines param with 400', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/sandboxes/${SANDBOX}/logs?lines=abc`,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_lines');
+    expect(fakes.getSandboxLogs).not.toHaveBeenCalled();
+  });
+
+  it('passes no lines value when the param is omitted', async () => {
+    const fakes = makeFakes();
+    fakes.getSandboxLogs.mockResolvedValue({ lines: [], bufferTotal: 0 });
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'GET', url: `/api/sandboxes/${SANDBOX}/logs` });
+    expect(res.statusCode).toBe(200);
+    expect(fakes.getSandboxLogs).toHaveBeenCalledWith(SANDBOX, undefined);
+  });
+});
+
+describe('DELETE /api/sandboxes/:name', () => {
+  it('returns 204 on success', async () => {
+    const fakes = makeFakes();
+    fakes.deleteSandbox.mockResolvedValue(undefined);
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
+    expect(res.statusCode).toBe(204);
+    expect(res.body).toBe('');
+  });
+
+  it('maps not_found to an idempotent 204', async () => {
+    const fakes = makeFakes();
+    fakes.deleteSandbox.mockRejectedValue(new SdkError('not_found', 'gone'));
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
+    expect(res.statusCode).toBe(204);
+  });
+
+  it('maps another SDK code to 502', async () => {
+    const fakes = makeFakes();
+    fakes.deleteSandbox.mockRejectedValue(new SdkError('rpc', 'boom'));
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
+    expect(res.statusCode).toBe(502);
+    expect(res.json()).toEqual({ error: { code: 'rpc', message: 'boom' } });
+  });
+
+  it('maps a non-SDK throw to a generic 500', async () => {
+    const fakes = makeFakes();
+    fakes.deleteSandbox.mockRejectedValue(new Error('gateway URL https://secret.internal leaked'));
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
+    expect(res.statusCode).toBe(500);
+    expect(res.json().error.code).toBe('internal');
+    expect(JSON.stringify(res.body)).not.toContain('secret.internal');
+  });
+});
+
+describe('POST /api/sandboxes/:name/stop', () => {
+  it('returns 202 on success', async () => {
+    const fakes = makeFakes();
+    fakes.stopSandbox.mockResolvedValue(undefined);
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
+    expect(res.statusCode).toBe(202);
+    expect(fakes.stopSandbox).toHaveBeenCalledWith(SANDBOX);
+  });
+
+  it('derives a deterministic at-most-once requestId (UUIDv5 over workspace+name)', async () => {
+    // The fake replaces the facade, so the requestId is the facade's to
+    // inject (deterministicStopRequestId) — the route's contract is the
+    // 202 + the facade helper's determinism/shape, asserted here.
+    const fakes = makeFakes();
+    fakes.stopSandbox.mockResolvedValue(undefined);
+    const app = await makeApp(fakes);
+    const first = await app.inject({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
+    const second = await app.inject({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
+    expect(first.statusCode).toBe(202);
+    expect(second.statusCode).toBe(202);
+    expect(fakes.stopSandbox).toHaveBeenCalledTimes(2);
+    const id = deterministicStopRequestId('default', SANDBOX);
+    expect(id).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+  });
+
+  it('maps not_found to 404', async () => {
+    const fakes = makeFakes();
+    fakes.stopSandbox.mockRejectedValue(new SdkError('not_found', 'gone'));
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toEqual(NOT_FOUND_BODY);
+  });
+});
+
+describe('deterministicStopRequestId', () => {
+  it('is deterministic for the same inputs', () => {
+    const a = deterministicStopRequestId('default', SANDBOX);
+    const b = deterministicStopRequestId('default', SANDBOX);
+    expect(a).toBe(b);
+  });
+
+  it('differs across names and workspaces', () => {
+    expect(deterministicStopRequestId('default', SANDBOX)).not.toBe(
+      deterministicStopRequestId('default', 'ccbox-repo-b'),
+    );
+    expect(deterministicStopRequestId('default', SANDBOX)).not.toBe(
+      deterministicStopRequestId('other', SANDBOX),
+    );
+  });
+});

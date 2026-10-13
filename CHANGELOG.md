@@ -16,6 +16,34 @@ via PR #34 (2026-10-12, merge commit `073d7bd6`, CI green).
 
 ### Added
 
+- M2 (Launch + terminal) wave 3 (issue #28) — sandbox lifecycle
+  proxies: new `apps/backend/src/sandboxes/index.ts` with five REST
+  routes over the GatewayClient — `GET /api/sandboxes` (bare summary
+  array), `GET /api/sandboxes/:name` (full detail), `GET
+  /api/sandboxes/:name/logs` (`?lines=` integer 0-100000, absent =
+  gateway default), `DELETE /api/sandboxes/:name` (idempotent 204),
+  `POST /api/sandboxes/:name/stop` (202 accepted; the phase moves
+  stopping → stopped, the panel polls). All five adopt the clone
+  route's `{ error: { code, message } }` shape (D5); `GET /api/repos`
+  keeps its bare shape until #32. `:name` (1-63, `[a-z0-9._-]`) and
+  `lines` are validated before any gateway call; non-SDK errors map to
+  a fixed 500 message with the full detail in the server log only.
+  The facade's three pre-declared optional members are filled and
+  tightened to required — `stop` → `stopSandbox` and `getLogs` →
+  `getSandboxLogs` (renamed; zero consumers) plus `listSandboxes` —
+  alongside new `getSandbox`/`deleteSandbox`. `stopSandbox` uses the
+  raw `stopSandbox` RPC (its `StopSandboxRequest` carries the required
+  at-most-once `requestId`) with a new exported
+  `deterministicStopRequestId` — UUIDv5 over `<workspace>\n<name>`,
+  same pattern as `deterministicCloneRequestId` but a separate helper
+  (a stop has no clone url; a sentinel would corrupt the payload
+  domain). `getSandboxLogs` uses the raw RPC via fromConnect with
+  `eventTime` (wire `Timestamp`) converted to ISO 8601; `deleteSandbox`
+  is the curated delete + wait sans the clone's id guard (the panel has
+  no registry). `SandboxDetail`/`LogLine` structural types added; the
+  four constants `DELETE_TIMEOUT_MS`, `NAME_PATTERN`,
+  `NAME_MAX_LENGTH`, `TERMINAL_PHASES` are exported from
+  `apps/backend/src/repos/clone.ts` for reuse.
 - M2 (Launch + terminal) wave 2 (issue #26) — per-sandbox filesystem
   policy on every launch: new `apps/backend/src/policy.ts` with the
   structural `LaunchPolicy` shape and a pure `composePolicy` composer
