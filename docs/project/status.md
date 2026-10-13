@@ -18,7 +18,7 @@ merged and validated — its issue table is preserved under `## Done` below.
 | Issue | Deliverable | Status |
 |---|---|---|
 | #25 | Sandbox launch — `POST /api/sandboxes/launch` + `GET /api/sandboxes/:name/status`, five harness workload templates (`seedHarnessTemplates`), full M2 gateway-client surface, per-harness state-dir table, `REPOS_MOUNT_PATH` dedup, backend image + Helm mounts | implemented on branch (5 commits); in-cluster deploy + real-gateway legs pending |
-| #26 | Per-sandbox filesystem policy (S2 pin) | not started (wave 1) |
+| #26 | Per-sandbox filesystem policy (S2 pin) | implemented on branch (wave 2); real-gateway validation pending |
 | #27 | Terminal bridge (`ExecSandboxInteractive` → xterm.js) | not started (wave 2) |
 | #28 | Lifecycle panel (list/stop/logs) | not started (wave 3) |
 
@@ -106,7 +106,7 @@ What M1 inherits from the spikes — one handoff bullet each:
 
 ## Done
 
-### M2 (wave 1, in progress — #25 implemented on branch)
+### M2 (waves 1–2 in progress — #25 + #26 implemented on branch)
 
 - #25 sandbox launch: `POST /api/sandboxes/launch` +
   `GET /api/sandboxes/:name/status`; five per-harness workload templates
@@ -120,6 +120,15 @@ What M1 inherits from the spikes — one handoff bullet each:
   (`apps/backend/Dockerfile`) + Helm repos-PVC/mTLS mounts + pod `fsGroup`.
   A launched worker is **not one-shot** — no terminal-phase cleanup; it
   stays `ready` until #28 stops/deletes it.
+- #26 per-sandbox filesystem policy (S2 pin): `apps/backend/src/policy.ts`
+  with the structural `LaunchPolicy` shape + a pure `composePolicy`
+  (S2 candidate.yaml verbatim → proto camelCase, plus the backend deltas —
+  `.config` read-only, per-harness state dirs, and `/dev/pts` read-write
+  for tmux per the 2026-10-13 S3 re-run root-cause), fail-loud invariants.
+  The launch route composes it inside the create try and rides it on
+  `LaunchCreateRequest.spec.policy` (a composition throw maps to the
+  sanitized 500 `internal` arm). Request-level only — no helm/mount change;
+  `composeReposMount` stays read-write.
 
 #### The five harness templates — one-time cluster fixtures
 
@@ -343,10 +352,11 @@ await client.sandboxTemplates.create({
 - The backend image reference is now real (built from
   `apps/backend/Dockerfile`, `quay.io/guimou/agents-jukebox-backend:0.2.0`);
   the **frontend** image reference in values.yaml is still a placeholder.
-- M2 wave 1: launched workers have **no per-sandbox filesystem policy yet**
-  (the S2 per-repo read-write pin is #26) — a launched worker mounts the
-  whole repos PVC at `/sandbox/repos` via the template's driver config,
-  same shape as `repos-clone`.
+- M2 wave 2: the per-sandbox filesystem policy (#26) is implemented but
+  **not yet validated on the real gateway** — a launched worker still
+  mounts the whole repos PVC at `/sandbox/repos` (request-level policy,
+  same mount shape as `repos-clone`); the denial matrix (siblings,
+  PVC root, `/.openshell`) must hold live on the in-cluster backend.
 - M2 wave 1: the five harness templates, the launch routes, and the
   cross-pod CephFS `fsGroup` ownership are implemented but **not yet
   validated on the real gateway** — in-cluster deployment + real-gateway
