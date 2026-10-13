@@ -296,6 +296,10 @@ commit `073d7bd6`, CI green).
 
 ### Changed
 
+- M2 (Launch + terminal) wave 1 (issue #25) — `REPOS_MOUNT_PATH` dedup:
+  the constant is now imported from `@agents-jukebox/shared` in
+  `repos/clone.ts` (previously the re-export through
+  `driver-config.js`); `driver-config.ts` no longer re-exports it.
 - Documentation restructured for progressive disclosure: `AGENTS.md`
   reduced to index + invariants + instructions; knowledge moved to
   `docs/architecture/overview.md`; decisions split into
