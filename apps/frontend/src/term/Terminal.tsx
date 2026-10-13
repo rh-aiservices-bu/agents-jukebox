@@ -181,6 +181,7 @@ export function Terminal({ sandboxName, wsUrl }: TerminalProps) {
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', width: '100%' }}>
       <div
         ref={containerRef}
+        role="application"
         aria-label={`Terminal for sandbox ${sandboxName}`}
         style={{ flex: 1, minHeight: 0 }}
       />

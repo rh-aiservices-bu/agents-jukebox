@@ -271,6 +271,11 @@ const toGatewayClient = (fake: FakeGateway): GatewayClient =>
     createTemplate: vi.fn(),
     deleteTemplate: vi.fn(),
     listTemplates: vi.fn(),
+    listSandboxes: vi.fn(),
+    getSandbox: vi.fn(),
+    getSandboxLogs: vi.fn(),
+    stopSandbox: vi.fn(),
+    deleteSandbox: vi.fn(),
     execInteractive: (
       name: string,
       command: string[],

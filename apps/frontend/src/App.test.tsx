@@ -1,5 +1,5 @@
 import { render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { App } from './App';
 
@@ -10,17 +10,32 @@ vi.mock('./term/Terminal', () => {
   return { Terminal };
 });
 
+// The panel is #28's surface under test on its own; here it only needs to be
+// a distinguishable marker of "the console shell mounted the panel".
+vi.mock('./components/SandboxPanel', () => {
+  function SandboxPanel(): string {
+    return 'sandbox-panel-mock';
+  }
+  return { SandboxPanel };
+});
+
 describe('App', () => {
-  it('renders the stub heading', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('renders the console shell with the sandbox panel', () => {
+    // The shell fetches `GET /api/repos` on mount; a bare empty array is the
+    // M1 shape (#32 leaves it un-unified).
+    vi.stubGlobal('fetch', async () => ({ ok: true, json: async () => [] }));
     render(<App />);
     expect(screen.getByRole('heading', { name: 'agents-jukebox' })).toBeInTheDocument();
+    expect(screen.getByText('sandbox-panel-mock')).toBeInTheDocument();
   });
 
   it('renders the terminal host route for /terminal/<name>', () => {
     window.history.pushState({}, '', '/terminal/sb-1');
     render(<App />);
-    expect(
-      screen.getByText(/^sb-1@ws:\/\/.+\/term\/sb-1$/),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/^sb-1@ws:\/\/.+\/term\/sb-1$/)).toBeInTheDocument();
   });
 });

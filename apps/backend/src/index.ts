@@ -9,6 +9,7 @@ async function run(): Promise<void> {
     clone: { gateway, config },
     launch: { gateway, config },
     term: { gateway, config },
+    sandboxes: { gateway, config },
   });
   await app.listen({ port: config.port, host: '0.0.0.0' });
 }

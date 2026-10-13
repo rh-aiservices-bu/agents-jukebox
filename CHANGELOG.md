@@ -16,6 +16,87 @@ via PR #34 (2026-10-12, merge commit `073d7bd6`, CI green).
 
 ### Added
 
+- M2 (Launch + terminal) wave 3 (issue #28) — sandbox lifecycle
+  console: new `apps/frontend/src/lib/sandboxStore.ts`, a plain
+  `useSyncExternalStore` module (no state library) that polls
+  `GET /api/sandboxes` every 5 s while any component is subscribed and
+  drives Stop/Delete through the #28 proxies; a stop `404` without a
+  structured `error.code === 'sandbox_not_found'` latches
+  `stopUnavailable` (the D7 fallback — a removed stop route) and skips
+  the refresh, while a genuine `sandbox_not_found` still refreshes to
+  drop the stale row. The summary/detail/log types are documented
+  structural mirrors of the backend facade (the frontend package has no
+  backend dependency). New `components/SandboxPanel.tsx` renders every
+  sandbox as a `DataList` row (no router, no state library): the colored
+  phase chip is a `Label` (PF6 `Badge` has no color prop), clone/launch
+  labels render as grey chips — NO filter (D6; the orphan sweeper is
+  #31's follow-up), `exit {code}` on error rows and `restarts {n}` when
+  non-zero, and Stop/Delete gated by confirmation modals (open → no
+  request; confirm → request). D7a presentation: `stopped` is terminal —
+  the stopped row's delete confirmation offers "no resume — delete to
+  clear" and NO start/resume control exists; Stop is disabled for
+  terminal/deleting phases (and when `stopUnavailable`), Delete only for
+  `deleting` (terminal rows keep a working Delete — the recovery path).
+  New `components/SandboxDetail.tsx` is the per-sandbox drill-down:
+  Status (the detail fetch, a `DescriptionList` of phase/exit/restarts/
+  template/service URLs/optional restart+process-start timestamps),
+  Logs (fetched once on first tab entry, `bufferTotal` shown), and
+  Terminal (mounts #27's `Terminal` with the same wsUrl the
+  `/terminal/:name` host route computes); `Tabs` uses `mountOnEnter` so
+  the terminal websocket opens on first tab visit only. `App.tsx` hosts
+  the console shell — the `/terminal/<name>` host route stays
+  byte-for-byte, and the stub `PageSection` becomes a minimal launch
+  form (harness `Select` over the five fixed harnesses, repo
+  `TextInput` populated from `GET /api/repos`, optional whitespace-split
+  command, `POST /api/sandboxes/launch` on submit; on `202` the panel
+  highlights the new sandbox's row until the next interaction) plus the
+  panel itself. Tests: `sandboxStore.test.tsx` (subscribe/interrupt
+  polling, stop/remove call order, both 404 arms, phase colors) and
+  `SandboxPanel.test.tsx` (badge colors, D7a copy + no-start,
+  confirm-gated actions, the disable matrix, exit-code and D6 chip
+  rendering). No new dependencies; `vite.config.ts`, `main.tsx` and
+  `Terminal.tsx` are untouched.
+- M2 (Launch + terminal) wave 3 (issue #28, review round 1) — gate +
+  conformance fixes: re-added `execStream` to the `GatewayClient` mocks in
+  `clone.test.ts`/`launch.test.ts` (the wave-3 mock-completeness edit had
+  dropped it — TS2741), added the required `message` field to the
+  `sandboxes.test.ts` log fixture, and completed the pre-existing
+  `templates.test.ts` mock with the five #28 members. `App.tsx` computes
+  the `/terminal/<name>` host route before any hook (9 rules-of-hooks
+  violations on the early-return branch); the panel's launch highlight
+  derives from a `highlightedName` state (a conforming reset effect;
+  cleared on the next row interaction); log lines key off an index prefix
+  plus line fields (no stable id); the Stop confirmation now states the
+  truth — a stop stops the sandbox's main process, the session is NOT
+  preserved; the store surfaces a non-204 DELETE as its error text.
+- M2 (Launch + terminal) wave 3 (issue #28) — sandbox lifecycle
+  proxies: new `apps/backend/src/sandboxes/index.ts` with five REST
+  routes over the GatewayClient — `GET /api/sandboxes` (bare summary
+  array), `GET /api/sandboxes/:name` (full detail), `GET
+  /api/sandboxes/:name/logs` (`?lines=` integer 0-100000, absent =
+  gateway default), `DELETE /api/sandboxes/:name` (idempotent 204),
+  `POST /api/sandboxes/:name/stop` (202 accepted; the phase moves
+  stopping → stopped, the panel polls). All five adopt the clone
+  route's `{ error: { code, message } }` shape (D5); `GET /api/repos`
+  keeps its bare shape until #32. `:name` (1-63, `[a-z0-9._-]`) and
+  `lines` are validated before any gateway call; non-SDK errors map to
+  a fixed 500 message with the full detail in the server log only.
+  The facade's three pre-declared optional members are filled and
+  tightened to required — `stop` → `stopSandbox` and `getLogs` →
+  `getSandboxLogs` (renamed; zero consumers) plus `listSandboxes` —
+  alongside new `getSandbox`/`deleteSandbox`. `stopSandbox` uses the
+  raw `stopSandbox` RPC (its `StopSandboxRequest` carries the required
+  at-most-once `requestId`) with a new exported
+  `deterministicStopRequestId` — UUIDv5 over `<workspace>\n<name>`,
+  same pattern as `deterministicCloneRequestId` but a separate helper
+  (a stop has no clone url; a sentinel would corrupt the payload
+  domain). `getSandboxLogs` uses the raw RPC via fromConnect with
+  `eventTime` (wire `Timestamp`) converted to ISO 8601; `deleteSandbox`
+  is the curated delete + wait sans the clone's id guard (the panel has
+  no registry). `SandboxDetail`/`LogLine` structural types added; the
+  four constants `DELETE_TIMEOUT_MS`, `NAME_PATTERN`,
+  `NAME_MAX_LENGTH`, `TERMINAL_PHASES` are exported from
+  `apps/backend/src/repos/clone.ts` for reuse.
 - M2 (Launch + terminal) wave 2 (issue #26) — per-sandbox filesystem
   policy on every launch: new `apps/backend/src/policy.ts` with the
   structural `LaunchPolicy` shape and a pure `composePolicy` composer

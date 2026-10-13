@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import {
   type ConnectOptions,
   type ExecInteractiveSessionControl,
@@ -20,6 +22,7 @@ export type { SandboxRestartPolicy } from '@nvidia/openshell-sdk/raw';
 
 import type { BackendConfig } from '../config.js';
 import type { LaunchPolicy } from '../policy.js';
+import { DELETE_TIMEOUT_MS } from '../repos/clone.js';
 
 /**
  * Raw-path restart policy. The raw createSandbox request field is the numeric
@@ -28,6 +31,27 @@ import type { LaunchPolicy } from '../policy.js';
  * that exits is done (the lifecycle panel, #28, surfaces `exitCode`/`restartCount`).
  */
 export const LAUNCH_RESTART_POLICY: SandboxRestartPolicy = SandboxRestartPolicy.NEVER;
+
+/**
+ * Deterministic stop requestId (#28): sha256 over `<workspace>\n<name>`,
+ * formatted as UUIDv5 (version nibble 5, variant bits from the digest) —
+ * the same pattern as `deterministicCloneRequestId` (repos/clone.ts:68-77).
+ * A separate helper rather than a reuse of the clone function: the clone id's
+ * payload is `<workspace>\n<name>\n<url>`; a stop has no url, and a sentinel
+ * third argument would corrupt the payload domain (a stop id and a clone id
+ * for the same workspace+name would collide in the 24 h replay window if the
+ * gateway ever routed both). The replay semantics are identical: a re-stop
+ * inside the window replays the original result (openshell_pb.d.ts:1613-1619).
+ */
+export function deterministicStopRequestId(workspace: string, name: string): string {
+  const bytes = Array.from(
+    createHash('sha256').update(`${workspace}\n${name}`).digest().subarray(0, 16),
+  );
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50; // version 5
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80; // variant 10xx
+  const hex = bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
 
 /**
  * Structural request shape for the raw createSandbox RPC. Deliberately NOT
@@ -98,6 +122,31 @@ export interface SandboxSummary {
 }
 
 /**
+ * #28 (lifecycle panel) — full ref projection for the detail view:
+ * `SandboxSummary` plus the restart/provenance timestamps the detail
+ * tab shows (`SandboxRef.nextRestartAtMs` /
+ * `mainProcessStartedAtMs`, client.d.ts:101-119).
+ */
+export interface SandboxDetail extends SandboxSummary {
+  nextRestartAtMs?: number;
+  mainProcessStartedAtMs?: number;
+}
+
+/**
+ * #28 (lifecycle panel) — structural log line: the raw `SandboxLogLine`
+ * (openshell_pb.d.ts:3173-3209) with `eventTime` converted to ISO 8601
+ * (the wire field is a `google.protobuf.Timestamp`, `seconds` bigint).
+ */
+export interface LogLine {
+  eventTime?: string;
+  level: string;
+  target: string;
+  message: string;
+  source: string;
+  fields: Record<string, string>;
+}
+
+/**
  * Structural template-create shape (mirrors the `repos-clone` fixture shape,
  * status.md:150-160). `driverConfig` stays loose (`Record<string, unknown>`)
  * and is cast once at the SDK boundary in `createTemplate`.
@@ -163,9 +212,11 @@ export interface GatewayClient {
   createTemplate(tpl: TemplateCreateRequest, workspace: string): Promise<void>;
   deleteTemplate(name: string, workspace: string): Promise<void>;
   listTemplates(workspace: string): Promise<string[]>;
-  // --- Pre-declared, filled by #NN (wave 2/3 implement + tighten) ---------
-  /** Filled by #28 (lifecycle panel) — all worker sandboxes in the workspace. */
-  listSandboxes?(): Promise<SandboxSummary[]>;
+  // --- #28 (lifecycle panel): pre-declared by #25, filled + tightened here --
+  /** #28 (lifecycle panel) — all worker sandboxes in the workspace. */
+  listSandboxes(): Promise<SandboxSummary[]>;
+  /** #28 (lifecycle panel) — full ref projection for the detail view. */
+  getSandbox(name: string): Promise<SandboxDetail>;
   /**
    * #27 (terminal bridge) — interactive exec session over the gateway's
    * `ExecSandboxInteractive` (the gRPC exec stream; gateway 0.1.3 exposes
@@ -190,10 +241,27 @@ export interface GatewayClient {
    * the preflight `get` to `default`, 404-ing non-default workspaces.
    */
   execStream(name: string, command: string[]): AsyncGenerator<TermStreamEvent, void, void>;
-  /** Filled by #28 — raw `stopSandbox` (its `StopSandboxRequest` carries a required `requestId`). */
-  stop?(name: string): Promise<void>;
-  /** Filled by #28 — raw `getSandboxLogs`; response = chronological log lines. */
-  getLogs?(name: string, lines?: number): Promise<string[]>;
+  /**
+   * #28 (lifecycle panel) — raw `stopSandbox` (client.d.ts:443-447; its
+   * `StopSandboxRequest` carries the required at-most-once `requestId`,
+   * openshell_pb.d.ts:1600-1627). The facade injects `workspace` and the
+   * deterministic UUIDv5 `requestId` (re-click within the 24 h replay
+   * window replays the original result).
+   */
+  stopSandbox(name: string): Promise<void>;
+  /**
+   * #28 (lifecycle panel) — raw `getSandboxLogs` (client.d.ts:628-632);
+   * `lines` 0 = gateway default 2000 (openshell_pb.d.ts:5426-5430).
+   * Response = chronological log lines + the gateway's buffered total.
+   */
+  getSandboxLogs(name: string, lines?: number): Promise<{ lines: LogLine[]; bufferTotal: number }>;
+  /**
+   * #28 (lifecycle panel) — curated delete + wait (the `deleteAndWait`
+   * body sans the clone's `expectedSandboxId` guard: the panel has no
+   * registry to guard against name reuse — without the id, `waitDeleted`
+   * polls until the name is absent, strictly stronger).
+   */
+  deleteSandbox(name: string): Promise<void>;
 }
 
 /**
@@ -419,6 +487,153 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       } catch (err) {
         throw fromConnect(err);
       }
+    },
+
+    /**
+     * #28 (lifecycle panel) — curated list, mapped to the structural
+     * `SandboxSummary` field-for-field (the curated-mapped style, exemplar
+     * `getStatus` above): the panel displays exactly the summary's fields,
+     * nothing more. `SdkError` re-thrown as-is — the route normalizes.
+     */
+    async listSandboxes() {
+      const refs = await client.sandbox.listAll({ workspace });
+      return refs.map((ref) => {
+        const summary: SandboxSummary = {
+          id: ref.id,
+          name: ref.name,
+          workspace: ref.workspace,
+          phase: ref.phase,
+          labels: { ...ref.labels },
+          serviceUrls: { ...ref.serviceUrls },
+          restartCount: ref.restartCount,
+        };
+        if (ref.exitCode !== undefined) {
+          summary.exitCode = ref.exitCode;
+        }
+        if (ref.createdFromWorkloadTemplate !== undefined) {
+          summary.createdFromWorkloadTemplate = {
+            name: ref.createdFromWorkloadTemplate.name,
+            resourceVersion: ref.createdFromWorkloadTemplate.resourceVersion,
+          };
+        }
+        return summary;
+      });
+    },
+
+    /**
+     * #28 (lifecycle panel) — curated get, mapped to `SandboxDetail`
+     * (the summary fields plus the two optional restart/provenance
+     * timestamps when present). Same call as `getStatus` (kept — the
+     * launch status route consumes it), projected wider.
+     */
+    async getSandbox(name) {
+      const ref = await client.sandbox.get(name, { workspace });
+      const detail: SandboxDetail = {
+        id: ref.id,
+        name: ref.name,
+        workspace: ref.workspace,
+        phase: ref.phase,
+        labels: { ...ref.labels },
+        serviceUrls: { ...ref.serviceUrls },
+        restartCount: ref.restartCount,
+      };
+      if (ref.exitCode !== undefined) {
+        detail.exitCode = ref.exitCode;
+      }
+      if (ref.createdFromWorkloadTemplate !== undefined) {
+        detail.createdFromWorkloadTemplate = {
+          name: ref.createdFromWorkloadTemplate.name,
+          resourceVersion: ref.createdFromWorkloadTemplate.resourceVersion,
+        };
+      }
+      if (ref.nextRestartAtMs !== undefined) {
+        detail.nextRestartAtMs = ref.nextRestartAtMs;
+      }
+      if (ref.mainProcessStartedAtMs !== undefined) {
+        detail.mainProcessStartedAtMs = ref.mainProcessStartedAtMs;
+      }
+      return detail;
+    },
+
+    /**
+     * #28 (lifecycle panel) — raw `getSandboxLogs` RPC (NOT SDK-normalized:
+     * unwrapped, real gateway failures surface as connect-es `ConnectError`
+     * with a NUMERIC code that dead-codes the route's string-code mapping —
+     * ADR-008:49-54), so the whole body runs inside `fromConnect`, the
+     * `createClone` pattern above. `eventTime` is the wire Timestamp
+     * (`seconds` bigint) — converted to ISO 8601 via structural access,
+     * zero @bufbuild/protobuf imports.
+     */
+    async getSandboxLogs(name, lines) {
+      try {
+        const resp = await client.sandbox.raw.getSandboxLogs({
+          sandbox: name,
+          lines: lines ?? 0, // 0 = gateway default 2000 (openshell_pb.d.ts:5426-5430)
+          sinceTime: undefined,
+          sources: [],
+          minLevel: '',
+          workspaceScope: { selection: { case: 'workspace', value: workspace } },
+        });
+        return {
+          lines: resp.logs.map((l) => {
+            const line: LogLine = {
+              level: l.level,
+              target: l.target,
+              message: l.message,
+              source: l.source,
+              fields: { ...l.fields },
+            };
+            if (l.eventTime !== undefined) {
+              const ms = Number(l.eventTime.seconds) * 1000 + Math.floor(l.eventTime.nanos / 1e6);
+              line.eventTime = new Date(ms).toISOString();
+            }
+            return line;
+          }),
+          bufferTotal: resp.bufferTotal,
+        };
+      } catch (err) {
+        throw fromConnect(err);
+      }
+    },
+
+    /**
+     * #28 (lifecycle panel) — raw `stopSandbox` RPC, same
+     * raw-inside-fromConnect rationale as `getSandboxLogs` above. The
+     * `requestId` is the deterministic UUIDv5 over `workspace\nname` —
+     * at-most-once admission (24 h replay window, openshell_pb.d.ts:
+     * 1613-1619): a re-stop inside the window replays the original
+     * result; past the window the gateway re-runs the stop (or the
+     * sandbox is gone and the route maps not_found to 404).
+     */
+    async stopSandbox(name) {
+      try {
+        await client.sandbox.raw.stopSandbox({
+          name,
+          workspaceScope: { selection: { case: 'workspace', value: workspace } },
+          requestId: deterministicStopRequestId(workspace, name),
+        });
+      } catch (err) {
+        throw fromConnect(err);
+      }
+    },
+
+    /**
+     * #28 (lifecycle panel) — curated delete + wait, the `deleteAndWait`
+     * body inline sans the id guard (the `this`-forward is unavailable in
+     * an object literal; inline keeps the two calls co-located). NO
+     * `expectedSandboxId`: the panel has no registry to guard against name
+     * reuse — without the id, `waitDeleted` polls until the name is absent
+     * (strictly stronger, `deleteAndWait` doc above). `allowMissing: true`
+     * makes an absent target success-shaped (`already_absent`).
+     */
+    async deleteSandbox(name) {
+      const result = await client.sandbox.delete(name, { workspace, allowMissing: true });
+      if (result.outcome === 'completed' || result.outcome === 'already_absent') {
+        return;
+      }
+      await client.sandbox.waitDeleted(name, Math.ceil(DELETE_TIMEOUT_MS / 1000), {
+        workspace,
+      });
     },
   };
 }
