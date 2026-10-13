@@ -29,11 +29,36 @@ export interface HarnessTemplateConfig {
 // D8 five-template table (ratified Decision 2026-10-13). Tags, not digests,
 // are the references (index digests recorded in docs/project/status.md).
 export const DEFAULT_HARNESS_TEMPLATES: Record<Harness, HarnessTemplateConfig> = {
-  ccbox: { templateName: 'ccbox-worker', image: 'quay.io/guimou/ccbox:2.1.296', cpu: '2', memory: '4Gi' },
-  ocbox: { templateName: 'ocbox-worker', image: 'quay.io/guimou/ocbox:1.19.0', cpu: '2', memory: '4Gi' },
-  qcbox: { templateName: 'qcbox-worker', image: 'quay.io/guimou/qcbox:0.25.1', cpu: '2', memory: '4Gi' },
-  cxbox: { templateName: 'cxbox-worker', image: 'quay.io/guimou/cxbox:0.162.1', cpu: '2', memory: '4Gi' },
-  ompbox: { templateName: 'ompbox-worker', image: 'quay.io/guimou/ompbox:18.10.1', cpu: '2', memory: '4Gi' },
+  ccbox: {
+    templateName: 'ccbox-worker',
+    image: 'quay.io/guimou/ccbox:2.1.296',
+    cpu: '2',
+    memory: '4Gi',
+  },
+  ocbox: {
+    templateName: 'ocbox-worker',
+    image: 'quay.io/guimou/ocbox:1.19.0',
+    cpu: '2',
+    memory: '4Gi',
+  },
+  qcbox: {
+    templateName: 'qcbox-worker',
+    image: 'quay.io/guimou/qcbox:0.25.1',
+    cpu: '2',
+    memory: '4Gi',
+  },
+  cxbox: {
+    templateName: 'cxbox-worker',
+    image: 'quay.io/guimou/cxbox:0.162.1',
+    cpu: '2',
+    memory: '4Gi',
+  },
+  ompbox: {
+    templateName: 'ompbox-worker',
+    image: 'quay.io/guimou/ompbox:18.10.1',
+    cpu: '2',
+    memory: '4Gi',
+  },
 };
 
 function requiredEnv(env: Record<string, string | undefined>, name: string): string {

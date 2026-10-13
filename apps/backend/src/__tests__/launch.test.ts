@@ -5,15 +5,12 @@ import { join } from 'node:path';
 import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
 import { SdkError, type SdkErrorCode } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
-import { type Mock, afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 
 import { createApp } from '../app.js';
-import { DEFAULT_HARNESS_TEMPLATES, type BackendConfig } from '../config.js';
+import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES } from '../config.js';
 import { createGatewayClient, type GatewayClient } from '../gateway/client.js';
-import {
-  composeLaunchCreateRequest,
-  deterministicLaunchRequestId,
-} from '../launch/launch.js';
+import { composeLaunchCreateRequest, deterministicLaunchRequestId } from '../launch/launch.js';
 
 const tempRoots: string[] = [];
 
@@ -128,27 +125,40 @@ describe('composeLaunchCreateRequest', () => {
 
 describe('deterministicLaunchRequestId', () => {
   it('is deterministic for the same inputs and UUIDv5-shaped', () => {
-    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', ['claude']);
-    const b = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', ['claude']);
+    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', [
+      'claude',
+    ]);
+    const b = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', [
+      'claude',
+    ]);
     expect(a).toBe(b);
     expect(a).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   });
 
   it('differs when the harness differs', () => {
-    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', ['claude']);
-    const b = deterministicLaunchRequestId('default', 'ocbox-myrepo', 'ocbox', 'myrepo', ['claude']);
+    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', [
+      'claude',
+    ]);
+    const b = deterministicLaunchRequestId('default', 'ocbox-myrepo', 'ocbox', 'myrepo', [
+      'claude',
+    ]);
     expect(b).not.toBe(a);
   });
 
   it('differs when the repo differs', () => {
-    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', ['claude']);
+    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', [
+      'claude',
+    ]);
     const b = deterministicLaunchRequestId('default', 'ccbox-other', 'ccbox', 'other', ['claude']);
     expect(b).not.toBe(a);
   });
 
   it('differs when the command differs, including injective aliasing', () => {
     const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', ['a\nb']);
-    const b = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', ['a', 'b']);
+    const b = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', [
+      'a',
+      'b',
+    ]);
     expect(b).not.toBe(a);
   });
 });
@@ -169,7 +179,12 @@ describe('POST /api/sandboxes/launch', () => {
     const res = await app.inject({
       method: 'POST',
       url: '/api/sandboxes/launch',
-      payload: { repo: 'myrepo', harness: 'ccbox', command: ['claude'], providers: ['git-provider'] },
+      payload: {
+        repo: 'myrepo',
+        harness: 'ccbox',
+        command: ['claude'],
+        providers: ['git-provider'],
+      },
     });
 
     expect(res.statusCode).toBe(202);
@@ -180,7 +195,13 @@ describe('POST /api/sandboxes/launch', () => {
     expect(body.sandboxName).toBe('ccbox-myrepo');
     expect(typeof body.requestId).toBe('string');
 
-    const expectedRequestId = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', ['claude']);
+    const expectedRequestId = deterministicLaunchRequestId(
+      'default',
+      'ccbox-myrepo',
+      'ccbox',
+      'myrepo',
+      ['claude'],
+    );
     expect(body.requestId).toBe(expectedRequestId);
 
     expect(fakes.createLaunch).toHaveBeenCalledTimes(1);
@@ -214,6 +235,23 @@ describe('POST /api/sandboxes/launch', () => {
     expect(arg.spec.providers).toEqual([]);
     expect(arg.spec.tty).toBe(true);
     // tty fixed true even when command is empty.
+  });
+
+  it('reuses one requestId through the route for two identical posts', async () => {
+    const { app, fakes } = await primedApp();
+
+    const payload = { repo: 'myrepo', harness: 'ccbox', command: ['claude'] };
+    const first = await app.inject({ method: 'POST', url: '/api/sandboxes/launch', payload });
+    const second = await app.inject({ method: 'POST', url: '/api/sandboxes/launch', payload });
+
+    expect(first.statusCode).toBe(202);
+    expect(second.statusCode).toBe(202);
+    // Identical request body twice → identical requestId (the at-most-once
+    // replay key), read from the fake's captured args, not just the response.
+    expect(fakes.createLaunch).toHaveBeenCalledTimes(2);
+    const firstId = fakes.createLaunch.mock.calls[0]?.[0].requestId;
+    const secondId = fakes.createLaunch.mock.calls[1]?.[0].requestId;
+    expect(firstId).toBe(secondId);
   });
 
   it.each(HARNESS_NAMES)('accepts a valid launch for harness %s', async (harness: Harness) => {
@@ -360,7 +398,7 @@ describe('POST /api/sandboxes/launch', () => {
     expect(res.statusCode).toBe(500);
     const body = await res.json();
     expect(body.error.code).toBe('internal');
-    expect(res.text()).not.toContain('secret internal detail');
+    expect(res.body).not.toContain('secret internal detail');
   });
 
   it.each([
@@ -399,7 +437,7 @@ describe('POST /api/sandboxes/launch', () => {
 
     expect(res.statusCode).toBe(500);
     expect((await res.json()).error.code).toBe('internal');
-    expect(res.text()).not.toContain('secret-host');
+    expect(res.body).not.toContain('secret-host');
   });
 });
 
@@ -476,7 +514,7 @@ describe('GET /api/sandboxes/:name/status', () => {
     const res = await app.inject({ method: 'GET', url: '/api/sandboxes/ccbox-myrepo/status' });
     expect(res.statusCode).toBe(500);
     expect((await res.json()).error.code).toBe('internal');
-    expect(res.text()).not.toContain('secret-host');
+    expect(res.body).not.toContain('secret-host');
   });
 });
 

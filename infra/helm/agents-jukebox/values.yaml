@@ -30,9 +30,8 @@ backend:
     # Optional CA override; omit to trust the system pool.
     caCrtPath: ca.crt
   # Shared repos PVC mounted into the backend pod at /sandbox/repos
-  # (invariant 2). Defaults to the chart-created PVC name.
+  # (invariant 2). The claim is single-sourced from reposPvc.name (below).
   repos:
-    claimName: repos-pvc
     mountPath: /sandbox/repos
   # Cross-pod file ownership on the shared CephFS PVC (M2 wave-1 runbook):
   # fsGroup chowns the mount so sandbox pods and the backend pod agree on

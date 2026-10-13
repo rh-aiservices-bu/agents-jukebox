@@ -56,11 +56,36 @@ function makeFakes(): GatewayFakes {
 // flow never reads them).
 function harnessTemplatesFixture(): Record<Harness, HarnessTemplateConfig> {
   return {
-    ccbox: { templateName: 'ccbox-worker', image: 'quay.io/guimou/ccbox:2.1.296', cpu: '2', memory: '4Gi' },
-    ocbox: { templateName: 'ocbox-worker', image: 'quay.io/guimou/ocbox:1.19.0', cpu: '2', memory: '4Gi' },
-    qcbox: { templateName: 'qcbox-worker', image: 'quay.io/guimou/qcbox:0.25.1', cpu: '2', memory: '4Gi' },
-    cxbox: { templateName: 'cxbox-worker', image: 'quay.io/guimou/cxbox:0.162.1', cpu: '2', memory: '4Gi' },
-    ompbox: { templateName: 'ompbox-worker', image: 'quay.io/guimou/ompbox:18.10.1', cpu: '2', memory: '4Gi' },
+    ccbox: {
+      templateName: 'ccbox-worker',
+      image: 'quay.io/guimou/ccbox:2.1.296',
+      cpu: '2',
+      memory: '4Gi',
+    },
+    ocbox: {
+      templateName: 'ocbox-worker',
+      image: 'quay.io/guimou/ocbox:1.19.0',
+      cpu: '2',
+      memory: '4Gi',
+    },
+    qcbox: {
+      templateName: 'qcbox-worker',
+      image: 'quay.io/guimou/qcbox:0.25.1',
+      cpu: '2',
+      memory: '4Gi',
+    },
+    cxbox: {
+      templateName: 'cxbox-worker',
+      image: 'quay.io/guimou/cxbox:0.162.1',
+      cpu: '2',
+      memory: '4Gi',
+    },
+    ompbox: {
+      templateName: 'ompbox-worker',
+      image: 'quay.io/guimou/ompbox:18.10.1',
+      cpu: '2',
+      memory: '4Gi',
+    },
   };
 }
 

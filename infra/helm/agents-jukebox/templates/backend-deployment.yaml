@@ -76,4 +76,4 @@ spec:
             secretName: {{ .Values.backend.openshell.clientTlsSecretName }}
         - name: repos
           persistentVolumeClaim:
-            claimName: {{ .Values.backend.repos.claimName }}
+            claimName: {{ .Values.reposPvc.name }}

@@ -1,7 +1,6 @@
-import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
-
-import { composeReposMount } from '../driver-config.js';
+import { HARNESS_NAMES } from '@agents-jukebox/shared';
 import type { BackendConfig, HarnessTemplateConfig } from '../config.js';
+import { composeReposMount } from '../driver-config.js';
 import type { GatewayClient, TemplateCreateRequest } from '../gateway/client.js';
 
 /**
@@ -34,10 +33,16 @@ export function composeHarnessTemplateSpec(
  * template via the facade's `allowMissing`; there is no template Update RPC —
  * status.md:209-210, so delete + re-create is the only maintenance path).
  */
-export async function seedHarnessTemplates(gateway: GatewayClient, config: BackendConfig): Promise<void> {
+export async function seedHarnessTemplates(
+  gateway: GatewayClient,
+  config: BackendConfig,
+): Promise<void> {
   for (const harness of HARNESS_NAMES) {
     const entry = config.harnessTemplates[harness];
     await gateway.deleteTemplate(entry.templateName, config.workspace);
-    await gateway.createTemplate(composeHarnessTemplateSpec(entry, config.reposPvcClaim), config.workspace);
+    await gateway.createTemplate(
+      composeHarnessTemplateSpec(entry, config.reposPvcClaim),
+      config.workspace,
+    );
   }
 }

@@ -12,6 +12,7 @@ M1 (Repos + clone flow) merged into `dev` via PR #34 (2026-10-12, merge
 commit `073d7bd6`, CI green).
 
 ### Added
+
 - M2 (Launch + terminal) wave 1 (issue #25) — shared harness table: new
   `Harness` type, `HARNESS_NAMES` (the five fixed harnesses in order) and
   `HARNESS_STATE_DIRS` (per-harness state dirs each worker needs in
@@ -56,6 +57,16 @@ commit `073d7bd6`, CI green).
   filled by #27/#28) `listSandboxes` / `execInteractive` / `stop` /
   `getLogs` members. `REPOS_PVC_CLAIM` config key (default `repos-pvc`)
   carries the claim name to the template seeding.
+- M2 (Launch + terminal) wave 1 (issue #25, review round 1) — test + chart
+  hardening: launch tests now use light-my-request's `res.body` (the
+  non-existent `res.text()` was a TS2339 + runtime TypeError), cover the
+  `loadConfig` env overrides (per-harness `LAUNCH_TEMPLATE_*`, unknown-key
+  ignore, `REPOS_PVC_CLAIM` default + override) and the route-level
+  two-identical-POSTs `requestId` determinism; the Helm backend deployment
+  single-sources the repos claim from `reposPvc.name` (dead
+  `backend.repos.claimName` value removed) and the in-cluster runbook
+  documents the `GIT_PROVIDER_NAME` / `gitProviderName` override (live
+  fixture `github-clone`).
 
 - AGENTS.md bootstrap (issue #24): the clone command is composed as a
   `sh -c` script — `git clone` into the repos tree, then the S7-verified

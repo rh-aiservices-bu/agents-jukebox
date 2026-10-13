@@ -1,13 +1,18 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
-import { type Mock, afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 
-import { DEFAULT_HARNESS_TEMPLATES, type BackendConfig } from '../config.js';
-import type { GatewayClient } from '../gateway/client.js';
+import {
+  type BackendConfig,
+  DEFAULT_HARNESS_TEMPLATES,
+  type HarnessTemplateConfig,
+  loadConfig,
+} from '../config.js';
 import { composeReposMount } from '../driver-config.js';
+import type { GatewayClient } from '../gateway/client.js';
 import { composeHarnessTemplateSpec, seedHarnessTemplates } from '../launch/templates.js';
 
 const tempRoots: string[] = [];
@@ -140,9 +145,13 @@ describe('seedHarnessTemplates', () => {
     // The create carries the full composed spec (D8 image + repos-clone
     // driverConfig shape) for that harness.
     const firstCreate = fakes.createTemplate.mock.calls[0]?.[0];
-    expect(firstCreate).toEqual(composeHarnessTemplateSpec(DEFAULT_HARNESS_TEMPLATES.ccbox, 'repos-pvc'));
+    expect(firstCreate).toEqual(
+      composeHarnessTemplateSpec(DEFAULT_HARNESS_TEMPLATES.ccbox, 'repos-pvc'),
+    );
     const lastCreate = fakes.createTemplate.mock.calls[4]?.[0];
-    expect(lastCreate).toEqual(composeHarnessTemplateSpec(DEFAULT_HARNESS_TEMPLATES.ompbox, 'repos-pvc'));
+    expect(lastCreate).toEqual(
+      composeHarnessTemplateSpec(DEFAULT_HARNESS_TEMPLATES.ompbox, 'repos-pvc'),
+    );
   });
 
   it('tolerates a missing template on delete (facade allowMissing)', async () => {
@@ -166,5 +175,60 @@ describe('seedHarnessTemplates', () => {
     await expect(
       seedHarnessTemplates(makeGateway(fakes), makeSeedConfig(await makeTempDir('seed-'))),
     ).rejects.toThrow('template create failed');
+  });
+});
+
+describe('loadConfig (env overrides)', () => {
+  // loadConfig reads the mTLS PEMs from disk, so each case writes temp PEM
+  // files and points the env at them (the blueprint's assumed side effect).
+  async function loadWith(overrides: Record<string, string>): Promise<BackendConfig> {
+    const dir = await makeTempDir('cfg-');
+    const cert = join(dir, 'client.crt');
+    const key = join(dir, 'client.key');
+    await writeFile(cert, 'CERT\n');
+    await writeFile(key, 'KEY\n');
+    const env: Record<string, string | undefined> = {
+      OPENSHELL_GATEWAY: 'https://127.0.0.1:18080',
+      OPENSHELL_CLIENT_CERT: cert,
+      OPENSHELL_CLIENT_KEY: key,
+      GIT_PROVIDER_NAME: 'git-provider',
+      ...overrides,
+    };
+    return loadConfig(env);
+  }
+
+  it('overrides only the named harness template via LAUNCH_TEMPLATE_<HARNESS>', async () => {
+    const config = await loadWith({ LAUNCH_TEMPLATE_CCBOX: 'custom-ccbox' });
+    const ccbox: HarnessTemplateConfig = config.harnessTemplates.ccbox;
+    expect(ccbox.templateName).toBe('custom-ccbox');
+    // image/cpu/memory ride on the D8 defaults — only the name is overridden.
+    expect(ccbox.image).toBe(DEFAULT_HARNESS_TEMPLATES.ccbox.image);
+    expect(ccbox.cpu).toBe('2');
+    expect(ccbox.memory).toBe('4Gi');
+    // No other harness is touched by the override.
+    for (const harness of HARNESS_NAMES) {
+      if (harness === 'ccbox') {
+        continue;
+      }
+      expect(config.harnessTemplates[harness].templateName).toBe(
+        DEFAULT_HARNESS_TEMPLATES[harness].templateName,
+      );
+    }
+  });
+
+  it('ignores an unknown LAUNCH_TEMPLATE_* key', async () => {
+    const config = await loadWith({ LAUNCH_TEMPLATE_FOOBOX: 'foo-worker' });
+    for (const harness of HARNESS_NAMES) {
+      expect(config.harnessTemplates[harness].templateName).toBe(
+        DEFAULT_HARNESS_TEMPLATES[harness].templateName,
+      );
+    }
+  });
+
+  it('defaults reposPvcClaim to repos-pvc and honours the REPOS_PVC_CLAIM override', async () => {
+    const def = await loadWith({});
+    expect(def.reposPvcClaim).toBe('repos-pvc');
+    const overridden = await loadWith({ REPOS_PVC_CLAIM: 'my-repos-pvc' });
+    expect(overridden.reposPvcClaim).toBe('my-repos-pvc');
   });
 });

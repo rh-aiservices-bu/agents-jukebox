@@ -6,7 +6,12 @@ import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 
 import type { BackendConfig } from '../config.js';
-import { type LaunchCreateRequest, type GatewayClient, LAUNCH_RESTART_POLICY, errorCode } from '../gateway/client.js';
+import {
+  errorCode,
+  type GatewayClient,
+  LAUNCH_RESTART_POLICY,
+  type LaunchCreateRequest,
+} from '../gateway/client.js';
 
 // S6:337-338: delete drains in ~30-60 s; 120 s leaves headroom.
 const DELETE_TIMEOUT_MS = 120_000;
@@ -113,7 +118,10 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: LaunchDeps): vo
       // 1. harness
       if (typeof harness !== 'string' || !HARNESS_NAMES.includes(harness as Harness)) {
         return reply.code(400).send({
-          error: { code: 'invalid_harness', message: 'harness must be one of the five fixed harnesses' },
+          error: {
+            code: 'invalid_harness',
+            message: 'harness must be one of the five fixed harnesses',
+          },
         });
       }
       const harnessName = harness as Harness;
@@ -128,7 +136,8 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: LaunchDeps): vo
         return reply.code(400).send({
           error: {
             code: 'invalid_repo',
-            message: 'repo must be 1-63 chars of [a-z0-9._-], not starting or ending with punctuation',
+            message:
+              'repo must be 1-63 chars of [a-z0-9._-], not starting or ending with punctuation',
           },
         });
       }
@@ -138,7 +147,10 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: LaunchDeps): vo
       // this is "the repo does not exist", not "a sandbox already exists").
       if (!existsSync(join(config.reposRoot, repo))) {
         return reply.code(400).send({
-          error: { code: 'repo_not_found', message: `repo ${repo} is not present in the repos tree` },
+          error: {
+            code: 'repo_not_found',
+            message: `repo ${repo} is not present in the repos tree`,
+          },
         });
       }
 
@@ -152,7 +164,9 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: LaunchDeps): vo
         !Array.isArray(rawCommand) ||
         rawCommand.length < 1 ||
         rawCommand.length > COMMAND_MAX_ENTRIES ||
-        !rawCommand.every((e) => typeof e === 'string' && e.length >= 1 && e.length <= COMMAND_ENTRY_MAX_LENGTH)
+        !rawCommand.every(
+          (e) => typeof e === 'string' && e.length >= 1 && e.length <= COMMAND_ENTRY_MAX_LENGTH,
+        )
       ) {
         return reply.code(400).send({
           error: {
@@ -168,7 +182,8 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: LaunchDeps): vo
         return reply.code(400).send({
           error: {
             code: 'invalid_command',
-            message: 'the first command entry must be a bare command name (no path, whitespace, or leading -)',
+            message:
+              'the first command entry must be a bare command name (no path, whitespace, or leading -)',
           },
         });
       }
@@ -193,7 +208,13 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: LaunchDeps): vo
       }
 
       const sandboxName = `${harnessName}-${repo}`;
-      const requestId = deterministicLaunchRequestId(config.workspace, sandboxName, harnessName, repo, command);
+      const requestId = deterministicLaunchRequestId(
+        config.workspace,
+        sandboxName,
+        harnessName,
+        repo,
+        command,
+      );
       const createReq = composeLaunchCreateRequest({
         harness: harnessName,
         repo,
@@ -208,19 +229,27 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: LaunchDeps): vo
         await gateway.createLaunch(createReq);
         // No in-memory registry — launch is stateless (the label
         // `agents-jukebox.io/launch` is the discovery surface for #28's list).
-        return reply.code(202).send({ name: repo, repo, harness: harnessName, sandboxName, requestId });
+        return reply
+          .code(202)
+          .send({ name: repo, repo, harness: harnessName, sandboxName, requestId });
       } catch (err) {
         const code = errorCode(err);
         const message = errorMessage(err);
         if (code === 'already_exists') {
           return reply.code(409).send({
-            error: { code: 'launch_exists', message: `a sandbox for ${sandboxName} already exists` },
+            error: {
+              code: 'launch_exists',
+              message: `a sandbox for ${sandboxName} already exists`,
+            },
           });
         }
         if (code === 'invalid_config') {
           // Our own composition is wrong — never leak details beyond the code.
           return reply.code(500).send({
-            error: { code: 'internal', message: 'internal error while composing the launch request' },
+            error: {
+              code: 'internal',
+              message: 'internal error while composing the launch request',
+            },
           });
         }
         if (code !== null) {
@@ -261,7 +290,10 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: LaunchDeps): vo
     }
     try {
       const status = await gateway.getStatus(name);
-      const body: { name: string; phase: string; exitCode?: number } = { name, phase: status.phase };
+      const body: { name: string; phase: string; exitCode?: number } = {
+        name,
+        phase: status.phase,
+      };
       if (status.exitCode !== undefined) {
         body.exitCode = status.exitCode;
       }

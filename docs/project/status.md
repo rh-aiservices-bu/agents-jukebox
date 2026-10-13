@@ -31,8 +31,8 @@ repo list's bare `{ error: string }`).
 **Next:** in-cluster deploy of the backend (runbook below), then the
 real-gateway legs — including the M1-deferred **4e/4f/4g**, now unblocked
 because the in-cluster backend mounts the repos PVC at `/sandbox/repos`
-(closing the list/tree check the host-side backend could not run). Then
-#26 (policy), #27 (terminal), #28 (lifecycle panel).
+(closing the list/tree check the host-side backend could not run).
+Then issue #26 (policy), #27 (terminal), #28 (lifecycle panel).
 
 **Real-gateway legs (2026-10-12, first run):** git provider `github-clone`
 created (profile `github-https` imported platform-scoped — no built-in
@@ -187,6 +187,12 @@ helm upgrade --install agents-jukebox infra/helm/agents-jukebox \
   --set backend.image.tag=0.2.0
 ```
 
+**`GIT_PROVIDER_NAME` / `backend.openshell.gitProviderName`:** the value
+must match the git provider name that exists on the gateway (the chart
+default `git-provider` does not on the dev cluster). Override it on deploy,
+e.g. `--set backend.openshell.gitProviderName=github-clone` — the live M1
+fixture is `github-clone`.
+
 **fsGroup rationale (cross-pod file ownership on the shared CephFS PVC):**
 the backend pod and the sandbox pods both write the shared repos tree.
 Sandbox processes run `uid=gid=1000790000` (the namespace SCC range);
@@ -223,7 +229,6 @@ mounts the repos PVC at `/sandbox/repos`):
    409, **4f** #24 symlink resolution on the PVC, **4g** list-vs-tree
    re-check (the host-side backend could not run the list/tree check;
    the in-cluster mount closes it).
-
 
 ### M1 (merged + real-gateway validated)
 
@@ -356,6 +361,7 @@ await client.sandboxTemplates.create({
   never merge.
 
 ## Notable changes
+
 - 2026-10-13: M2 (Launch + terminal) wave 1 — #25 (sandbox launch, five
   templates) implemented on `feat/m2-25-sandbox-launch` (5 commits over
   `dev` @ `7d1cdac0`): launch routes (`POST /api/sandboxes/launch` +
@@ -364,11 +370,11 @@ await client.sandboxTemplates.create({
   M2 gateway-client surface (single runtime-SDK import point), the
   per-harness state-dir table in `@agents-jukebox/shared`,
   `REPOS_MOUNT_PATH` dedup, the backend image (`apps/backend/Dockerfile`)
-  + Helm repos-PVC/mTLS mounts + pod `fsGroup 1000790000`. In-cluster
-  deployment + real-gateway legs pending; the M1-deferred 4e/4f/4g legs
-  are unblocked by the in-cluster backend's repos-PVC mount. ADR-009
-  (launch-flow gateway contract) is the M2 wrap-up ADR, filed after
-  integration — not in the #25 diff.
+  plus Helm repos-PVC/mTLS mounts and pod `fsGroup 1000790000`.
+  In-cluster deployment + real-gateway legs pending; the M1-deferred
+  4e/4f/4g legs are unblocked by the in-cluster backend's repos-PVC mount.
+  ADR-009 (launch-flow gateway contract) is the M2 wrap-up ADR, filed
+  after integration — not in the #25 diff.
 
 - 2026-10-12: M1 MERGED into `dev` — PR #34 (merge commit `073d7bd6`, CI
   green: Quality + Test + Classify pass, merge-skip gate skipped), all

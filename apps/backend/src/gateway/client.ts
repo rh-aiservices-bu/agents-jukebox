@@ -1,9 +1,9 @@
 import {
   type ConnectOptions,
+  type ExecInteractiveSessionControl,
   fromConnect,
   OpenShellClient,
   type SandboxPhaseName,
-  type ExecInteractiveSessionControl,
   SdkError,
 } from '@nvidia/openshell-sdk';
 import { SandboxRestartPolicy } from '@nvidia/openshell-sdk/raw';
@@ -120,7 +120,11 @@ export interface GatewayClient {
   /** Filled by #28 (lifecycle panel) — all worker sandboxes in the workspace. */
   listSandboxes?(): Promise<SandboxSummary[]>;
   /** Filled by #27 (terminal bridge) — `ExecInteractiveSessionControl` is exported from the SDK main entry. */
-  execInteractive?(name: string, command: string[], options?: unknown): Promise<ExecInteractiveSessionControl>;
+  execInteractive?(
+    name: string,
+    command: string[],
+    options?: unknown,
+  ): Promise<ExecInteractiveSessionControl>;
   /** Filled by #28 — raw `stopSandbox` (its `StopSandboxRequest` carries a required `requestId`). */
   stop?(name: string): Promise<void>;
   /** Filled by #28 — raw `getSandboxLogs`; response = chronological log lines. */
