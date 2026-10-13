@@ -11,11 +11,13 @@
   },
   "scripts": {
     "build": "tsc --build",
+    "test": "vitest run",
     "typecheck": "tsc --build",
     "clean": "rm -rf dist"
   },
   "devDependencies": {
     "@agents-jukebox/tsconfig": "workspace:*",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
   }
 }

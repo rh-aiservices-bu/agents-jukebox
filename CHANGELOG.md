@@ -12,6 +12,13 @@ M1 (Repos + clone flow) merged into `dev` via PR #34 (2026-10-12, merge
 commit `073d7bd6`, CI green).
 
 ### Added
+- M2 (Launch + terminal) wave 1 (issue #25) — shared harness table: new
+  `Harness` type, `HARNESS_NAMES` (the five fixed harnesses in order) and
+  `HARNESS_STATE_DIRS` (per-harness state dirs each worker needs in
+  `read_write`, S2/S8-quoted paths; the cxbox dir is marked `[INFERENCE]`)
+  in `@agents-jukebox/shared`. `packages/shared` gains a `vitest` test home
+  (`vitest.config.ts` + `harness-state-dirs.test.ts`, workspace-existing
+  `vitest` devDep only — no new third-party dependency).
 
 - AGENTS.md bootstrap (issue #24): the clone command is composed as a
   `sh -c` script — `git clone` into the repos tree, then the S7-verified
