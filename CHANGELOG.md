@@ -307,6 +307,15 @@ commit `073d7bd6`, CI green).
 
 ### Changed
 
+- M2 (Launch + terminal) wave 1 (issue #25) — docs: `status.md` rewritten
+  for M2 wave 1 (M2 is current; M1 table preserved under `Done`); added
+  the five-harness-template seeding procedure (operator snippet calling
+  `seedHarnessTemplates`, delete + re-create as the only maintenance path
+  — no template Update RPC), the D8 ratified tag table with index digests
+  recorded for the audit trail, and the in-cluster deployment runbook
+  (image build/push, mTLS secret copy by name + key paths only, `fsGroup`
+  cross-pod CephFS ownership rationale, deploy-only verification, and the
+  real-gateway legs including the M1-deferred 4e/4f/4g).
 - M2 (Launch + terminal) wave 1 (issue #25) — `REPOS_MOUNT_PATH` dedup:
   the constant is now imported from `@agents-jukebox/shared` in
   `repos/clone.ts` (previously the re-export through
