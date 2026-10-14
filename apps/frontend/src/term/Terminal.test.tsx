@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { Terminal as XtermTerminal } from '@xterm/xterm';
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 
@@ -202,14 +202,18 @@ describe('Terminal — xterm host over the /term/<name> bridge', () => {
     expect(lastSentFrame(ws)).toEqual({ type: 'resize', cols: 100, rows: 30 });
   });
 
-  it('offers a reconnect control after an idle close and re-attaches a new socket', () => {
+  it('offers a reconnect control after an idle close and re-attaches a new socket', async () => {
     const { unmount } = render(<Terminal sandboxName="sb-1" wsUrl={WS_URL} />);
     const ws = FakeWebSocket.instances[0];
     if (ws === undefined) {
       throw new Error('terminal did not mount');
     }
     ws.open();
-    ws.receive({ type: 'closed', reason: 'idle' });
+    // setStatus from the bridge frame is a React state update: outside act()
+    // it is scheduled, not flushed — getByText would race the re-render.
+    await act(async () => {
+      ws.receive({ type: 'closed', reason: 'idle' });
+    });
 
     expect(screen.getByText(/idle/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
@@ -226,14 +230,16 @@ describe('Terminal — xterm host over the /term/<name> bridge', () => {
     unmount();
   });
 
-  it('shows an exit banner with the code when the exec stream ends', () => {
+  it('shows an exit banner with the code when the exec stream ends', async () => {
     render(<Terminal sandboxName="sb-1" wsUrl={WS_URL} />);
     const ws = FakeWebSocket.instances[0];
     if (ws === undefined) {
       throw new Error('terminal did not mount');
     }
     ws.open();
-    ws.receive({ type: 'exit', code: 7 });
+    await act(async () => {
+      ws.receive({ type: 'exit', code: 7 });
+    });
     expect(screen.getByText(/exited with code 7/)).toBeInTheDocument();
   });
 });
