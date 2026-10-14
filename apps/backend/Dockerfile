@@ -25,11 +25,11 @@ RUN set -eu \
 # workspace dep @agents-jukebox/shared resolves with its built output: pnpm
 # deploy's file listing for a workspace package can omit the freshly built
 # dist, so overwrite it with package.json + dist from the source tree.
-# pnpm 9 refuses `--filter X... deploy` when the filter matches more than
-# one project (backend + workspace-dep shared → ERR_PNPM_CANNOT_DEPLOY_MANY);
-# running deploy from INSIDE the backend package dir matches exactly one.
-RUN cd apps/backend \
-    && pnpm deploy --prod /deploy \
+# pnpm 9's deploy: the recursive filter `X...` includes workspace deps
+# (backend + shared = 2 → ERR_PNPM_CANNOT_DEPLOY_MANY); filter-less deploy
+# selects nothing (ERR_PNPM_NOTHING_TO_DEPLOY). The exact-name filter
+# selects exactly the backend project; deploy still bundles its deps.
+RUN pnpm --filter @agents-jukebox/backend deploy --prod /deploy \
     && rm -rf /deploy/node_modules/@agents-jukebox/shared \
     && mkdir -p /deploy/node_modules/@agents-jukebox/shared \
     && cp /workspace/packages/shared/package.json /deploy/node_modules/@agents-jukebox/shared/ \
