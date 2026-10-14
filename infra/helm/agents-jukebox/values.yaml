@@ -35,9 +35,10 @@ backend:
     mountPath: /sandbox/repos
   # Cross-pod file ownership on the shared CephFS PVC (M2 wave-1 runbook):
   # fsGroup chowns the mount so sandbox pods and the backend pod agree on
-  # ownership without per-file chmod.
+  # ownership without per-file chmod. The release namespace's SCC range is
+  # the source (agents-jukebox: 1000800000/10000 — S5's SCC gotcha).
   podSecurityContext:
-    fsGroup: 1000790000
+    fsGroup: 1000800000
   # restricted-v2 requirements (the release namespace carries
   # pod-security audit/warn=restricted — S5's SCC gotcha): non-root,
   # no privilege escalation, all capabilities dropped, runtime seccomp.
