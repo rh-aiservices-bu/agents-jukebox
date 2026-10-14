@@ -464,10 +464,16 @@ await client.sandboxTemplates.create({
   blocked on the MaaS side, not on this repo.
 - ccbox `claude` binary not exec-readable by the sandbox uid (0700
   coder, no sudo) — ccbox-image/OpenShell-runtime integration item.
-- The backend image reference is now real (built from
-  `apps/backend/Dockerfile`,
-  `quay.io/rh-aiservices-bu/agents-jukebox-backend:0.2.0`); the
-  **frontend** image reference in values.yaml is still a placeholder.
+- The backend image is BUILT (podman host-side) and DEPLOYED in-cluster
+  (`agents-jukebox` ns @ helm revision 2): pod Running under
+  `restricted-v2`, `fsGroup`/uid 1000800000 (the namespace SCC range —
+  the annotation, not the `openshell` ns 1000790000), `/sandbox/repos`
+  mounted (file owner 1000800000:1000800000), `/etc/openshell-client`
+  mTLS mounted, `/health` ok, env verified. The **frontend** Deployment
+  pulls the placeholder `agents-jukebox/frontend:0.1.0` (never built; no
+  `apps/frontend/Dockerfile` exists — #25 scope covered only the backend
+  image) → ErrImagePull is the expected state until a frontend build
+  lands (#25 follow-up).
 - M2 (all waves): the five harness templates, the launch routes, the
   cross-pod CephFS `fsGroup` ownership, the per-sandbox filesystem
   policy (#26), the terminal bridge (#27) and the lifecycle panel (#28)
