@@ -27,18 +27,28 @@ Delivered: quality gate green (host-side dynamic gate + CI), spikes
 recorded in [`spikes/`](spikes/), ADRs updated with findings, and a
 skeleton deployable to the cluster.
 
-## Phase 1 — Core console (next)
+## Phase 1 — Core console (in progress — M1 + M2 done, milestone PR pending)
 
-**M1 — Repos + clone flow (next).** Repos PVC wiring, repo list from
-the PVC, clone-via-sandbox flow with the git provider. Consumes the
-settled S7 wiring (clone-time symlink bootstrap) and S6 create
+**M1 — Repos + clone flow. DONE (merged into `dev` via PR #34,
+2026-10-12; real-gateway clone legs validated).** Repos PVC wiring, repo
+list from the PVC, clone-via-sandbox flow with the git provider,
+AGENTS.md bootstrap. Consumed the settled S7 wiring and S6 create
 composition.
 
-**M2 — Launch + terminal.** Sandbox launch from (repo × harness), five
-sandbox templates, per-sandbox filesystem policy (S2 shape: pin +
-`hard_requirement` + recreate-on-change), tmux + xterm terminal bridge
-(S3: gRPC proxy + setsid bootstrap), lifecycle panel
-(status/logs/stop/delete).
+**M2 — Launch + terminal. DONE (2026-10-13, on
+`milestone/m2-launch-terminal` @ `2cdabc3b` — not yet merged to `dev`).**
+All four issues delivered: #25 sandbox launch from (repo × harness),
+five sandbox templates, full M2 gateway-client surface, backend image +
+Helm mounts; #26 per-sandbox filesystem policy (`composePolicy` on
+every launch, `/dev/pts` included); #27 tmux + xterm terminal bridge
+(`/term/<name>` websocket over the gRPC exec stream, setsid bootstrap);
+issue #28 lifecycle panel (list/stop/logs/delete proxies + the console
+shell). Verified + accepted in-container; the real-gateway legs (incl.
+the D7 stop leg) and 4e/4f/4g ride the in-cluster M2 deploy.
+
+**Next:** the M2 milestone PR → `dev`, then the in-cluster deploy +
+real-gateway validation legs (runbook in [`status.md`](status.md)),
+then **M3**.
 
 **M3 — Credentials + editor links.** Provider attachments per create
 (S8: one profile per harness, by reference — the settled S6 shape),

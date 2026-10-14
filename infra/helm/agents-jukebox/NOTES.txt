@@ -13,4 +13,6 @@ Repos PVC:
   The PVC must be applied into the gateway's sandbox namespace (spike S4) —
   this console chart itself is not deployed in M1.
 
-Note: the image references in values.yaml are placeholders — real image builds land in a later milestone.
+Note: the backend image is built from apps/backend/Dockerfile (build context =
+repo root) and pushed to {{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}
+before deploying; the frontend image is still a placeholder.

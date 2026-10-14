@@ -8,10 +8,197 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
-M1 (Repos + clone flow) merged into `dev` via PR #34 (2026-10-12, merge
-commit `073d7bd6`, CI green).
+M2 (Launch + terminal) waves 1–3 complete on `milestone/m2-launch-terminal`
+@ `2cdabc3b` (24 commits over `dev` @ `7d1cdac0`): merges `7b84af05` (#25) +
+`fe5554a4` (#26) + `5ebc18d1` (#27) + `1795c922` (#28), gate/verification
+fixes `b00330e4` + `57626cb8` + `d7ac0bad` + `f51fab5d` + `3891ea4a` +
+`ab9f4c90`. Verified + accepted in-container; the milestone PR, the
+in-cluster deploy and the real-gateway legs remain. M1 (Repos + clone
+flow) merged into `dev` via PR #34 (2026-10-12, merge commit `073d7bd6`,
+CI green).
 
 ### Added
+
+- M2 (Launch + terminal) wave 3 (issue #28) — sandbox lifecycle
+  console: new `apps/frontend/src/lib/sandboxStore.ts`, a plain
+  `useSyncExternalStore` module (no state library) that polls
+  `GET /api/sandboxes` every 5 s while any component is subscribed and
+  drives Stop/Delete through the #28 proxies; a stop `404` without a
+  structured `error.code === 'sandbox_not_found'` latches
+  `stopUnavailable` (the D7 fallback — a removed stop route) and skips
+  the refresh, while a genuine `sandbox_not_found` still refreshes to
+  drop the stale row. The summary/detail/log types are documented
+  structural mirrors of the backend facade (the frontend package has no
+  backend dependency). New `components/SandboxPanel.tsx` renders every
+  sandbox as a `DataList` row (no router, no state library): the colored
+  phase chip is a `Label` (PF6 `Badge` has no color prop), clone/launch
+  labels render as grey chips — NO filter (D6; the orphan sweeper is
+  #31's follow-up), `exit {code}` on error rows and `restarts {n}` when
+  non-zero, and Stop/Delete gated by confirmation modals (open → no
+  request; confirm → request). D7a presentation: `stopped` is terminal —
+  the stopped row's delete confirmation offers "no resume — delete to
+  clear" and NO start/resume control exists; Stop is disabled for
+  terminal/deleting phases (and when `stopUnavailable`), Delete only for
+  `deleting` (terminal rows keep a working Delete — the recovery path).
+  New `components/SandboxDetail.tsx` is the per-sandbox drill-down:
+  Status (the detail fetch, a `DescriptionList` of phase/exit/restarts/
+  template/service URLs/optional restart+process-start timestamps),
+  Logs (fetched once on first tab entry, `bufferTotal` shown), and
+  Terminal (mounts #27's `Terminal` with the same wsUrl the
+  `/terminal/:name` host route computes); `Tabs` uses `mountOnEnter` so
+  the terminal websocket opens on first tab visit only. `App.tsx` hosts
+  the console shell — the `/terminal/<name>` host route stays
+  byte-for-byte, and the stub `PageSection` becomes a minimal launch
+  form (harness `Select` over the five fixed harnesses, repo
+  `TextInput` populated from `GET /api/repos`, optional whitespace-split
+  command, `POST /api/sandboxes/launch` on submit; on `202` the panel
+  highlights the new sandbox's row until the next interaction) plus the
+  panel itself. Tests: `sandboxStore.test.tsx` (subscribe/interrupt
+  polling, stop/remove call order, both 404 arms, phase colors) and
+  `SandboxPanel.test.tsx` (badge colors, D7a copy + no-start,
+  confirm-gated actions, the disable matrix, exit-code and D6 chip
+  rendering). No new dependencies; `vite.config.ts`, `main.tsx` and
+  `Terminal.tsx` are untouched.
+- M2 (Launch + terminal) wave 3 (issue #28, review round 1) — gate +
+  conformance fixes: re-added `execStream` to the `GatewayClient` mocks in
+  `clone.test.ts`/`launch.test.ts` (the wave-3 mock-completeness edit had
+  dropped it — TS2741), added the required `message` field to the
+  `sandboxes.test.ts` log fixture, and completed the pre-existing
+  `templates.test.ts` mock with the five #28 members. `App.tsx` computes
+  the `/terminal/<name>` host route before any hook (9 rules-of-hooks
+  violations on the early-return branch); the panel's launch highlight
+  derives from a `highlightedName` state (a conforming reset effect;
+  cleared on the next row interaction); log lines key off the
+  field-only `eventTime-target-message` composite (no stable id; biome's
+  noArrayIndexKey rejects any index inside the key); the Stop confirmation
+  now states the truth — a stop stops the sandbox's main process, the
+  session is NOT preserved; the store surfaces a non-204 DELETE as its
+  error text. Round 2 also added `role="application"` to the xterm
+  container (`Terminal.tsx`, the #27 a11y residual) and enabled RTL
+  `afterEach(cleanup)` in `src/test/setup.ts` (duplicate host-route text
+  without it).
+- M2 (Launch + terminal) wave 3 (issue #28) — sandbox lifecycle
+  proxies: new `apps/backend/src/sandboxes/index.ts` with five REST
+  routes over the GatewayClient — `GET /api/sandboxes` (bare summary
+  array), `GET /api/sandboxes/:name` (full detail), `GET
+  /api/sandboxes/:name/logs` (`?lines=` integer 0-100000, absent =
+  gateway default), `DELETE /api/sandboxes/:name` (idempotent 204),
+  `POST /api/sandboxes/:name/stop` (202 accepted; the phase moves
+  stopping → stopped, the panel polls). All five adopt the clone
+  route's `{ error: { code, message } }` shape (D5); `GET /api/repos`
+  keeps its bare shape until #32. `:name` (1-63, `[a-z0-9._-]`) and
+  `lines` are validated before any gateway call; non-SDK errors map to
+  a fixed 500 message with the full detail in the server log only.
+  The facade's three pre-declared optional members are filled and
+  tightened to required — `stop` → `stopSandbox` and `getLogs` →
+  `getSandboxLogs` (renamed; zero consumers) plus `listSandboxes` —
+  alongside new `getSandbox`/`deleteSandbox`. `stopSandbox` uses the
+  raw `stopSandbox` RPC (its `StopSandboxRequest` carries the required
+  at-most-once `requestId`) with a new exported
+  `deterministicStopRequestId` — UUIDv5 over `<workspace>\n<name>`,
+  same pattern as `deterministicCloneRequestId` but a separate helper
+  (a stop has no clone url; a sentinel would corrupt the payload
+  domain). `getSandboxLogs` uses the raw RPC via fromConnect with
+  `eventTime` (wire `Timestamp`) converted to ISO 8601; `deleteSandbox`
+  is the curated delete + wait sans the clone's id guard (the panel has
+  no registry). `SandboxDetail`/`LogLine` structural types added; the
+  four constants `DELETE_TIMEOUT_MS`, `NAME_PATTERN`,
+  `NAME_MAX_LENGTH`, `TERMINAL_PHASES` are exported from
+  `apps/backend/src/repos/clone.ts` for reuse.
+- M2 (Launch + terminal) wave 2 (issue #26) — per-sandbox filesystem
+  policy on every launch: new `apps/backend/src/policy.ts` with the
+  structural `LaunchPolicy` shape and a pure `composePolicy` composer
+  (S2 candidate.yaml translated to the proto's camelCase, plus the backend
+  deltas — `.config` read-only, per-harness state dirs, and `/dev/pts`
+  read-write for tmux per the 2026-10-13 S3 re-run root-cause; state
+  dirs deduped against the rw baseline) with
+  fail-loud invariants. The launch route composes the policy inside its
+  create try (a composition throw maps to the sanitized 500 `internal`
+  arm) and `LaunchCreateRequest.spec` gains `policy`; `composePolicy` is
+  unit-covered in `apps/backend/src/__tests__/policy.test.ts`.
+- M2 (Launch + terminal) wave 1 (issue #25) — shared harness table: new
+  `Harness` type, `HARNESS_NAMES` (the five fixed harnesses in order) and
+  `HARNESS_STATE_DIRS` (per-harness state dirs each worker needs in
+  `read_write`, S2/S8-quoted paths; the cxbox dir is marked `[INFERENCE]`)
+  in `@agents-jukebox/shared`. `packages/shared` gains a `vitest` test home
+  (`vitest.config.ts` + `harness-state-dirs.test.ts`, workspace-existing
+  `vitest` devDep only — no new third-party dependency).
+- M2 (Launch + terminal) wave 1 (issue #25) — backend image + in-cluster
+  deployment: multi-stage `apps/backend/Dockerfile` (build context = repo
+  root; the GitHub-Packages `NPM_TOKEN` is a `--build-arg` consumed and
+  scrubbed in a single RUN layer; `pnpm deploy --prod` prunes dev tooling;
+  non-root `node` user) and root `.dockerignore`. The Helm backend
+  deployment now renders the full M2 env (gateway URL, workspace,
+  `GIT_PROVIDER_NAME` by name, `REPOS_ROOT=/sandbox/repos`, mTLS PEM file
+  PATHS — never secret material via env, invariant 6), mounts the
+  `openshell-client-tls` secret (existing-secret reference, name + key
+  paths only) and the shared repos PVC at `/sandbox/repos`, and sets pod
+  `fsGroup 1000790000` for cross-pod ownership on the shared CephFS PVC.
+- M2 (Launch + terminal) wave 1 (issue #25) — sandbox launch: `POST
+  /api/sandboxes/launch` and `GET /api/sandboxes/:name/status`. A launch
+  composes a raw `createSandbox` against the per-harness workload template
+  with the S6 overlay `{providers, command, tty, restartPolicy}` (the
+  gateway hard-rejects template+inline composition of anything else); `tty`
+  is fixed `true` (ADR-004), `restartPolicy` is the raw-path numeric enum
+  `NEVER`, and a deterministic UUIDv5 `requestId` (sha256 over
+  `workspace/sandboxName/harness/repo/JSON.stringify(command)`) gives
+  at-most-once admission. Launch is stateless (no in-memory registry) —
+  the `agents-jukebox.io/launch` label is the discovery surface. A failed
+  create best-effort deletes the same-named sandbox (no id guard — create
+  never returns one). The status route is read-only: a launched worker is
+  not one-shot and stays `ready` until #28 stops/deletes it.
+- M2 (Launch + terminal) wave 1 (issue #25) — five sandbox workload
+  templates: `DEFAULT_HARNESS_TEMPLATES` (the D8 table — image, 2 CPU,
+  4Gi memory per harness; `LAUNCH_TEMPLATE_<HARNESS>` env overrides the
+  template name only) and `seedHarnessTemplates` (operator-invoked
+  delete+re-create per template in `HARNESS_NAMES` order; the maintenance
+  path — there is no template Update RPC). Each template carries the
+  `repos-clone` driver config (S4-verified repos-PVC mount).
+- M2 (Launch + terminal) wave 1 (issue #25) — the gateway client gains the
+  full M2 surface: required `createLaunch` / `createTemplate` /
+  `deleteTemplate` / `listTemplates` and the pre-declared (declare-only,
+  filled by #27/#28) `listSandboxes` / `execInteractive` / `stop` /
+  `getLogs` members. `REPOS_PVC_CLAIM` config key (default `repos-pvc`)
+  carries the claim name to the template seeding.
+- M2 (Launch + terminal) wave 1 (issue #25, review round 1) — test + chart
+  hardening: launch tests now use light-my-request's `res.body` (the
+  non-existent `res.text()` was a TS2339 + runtime TypeError), cover the
+  `loadConfig` env overrides (per-harness `LAUNCH_TEMPLATE_*`, unknown-key
+  ignore, `REPOS_PVC_CLAIM` default + override) and the route-level
+  two-identical-POSTs `requestId` determinism; the Helm backend deployment
+  single-sources the repos claim from `reposPvc.name` (dead
+  `backend.repos.claimName` value removed) and the in-cluster runbook
+  documents the `GIT_PROVIDER_NAME` / `gitProviderName` override (live
+  fixture `github-clone`).
+- M2 (Launch + terminal) wave 2 (issue #27) — terminal bridge: `ws://<backend>/term/<sandboxName>`
+  maps the gRPC `ExecSandboxInteractive` stream to the browser. Idempotent
+  tmux bootstrap (`tmux -L jukebox-<name> ls` first; the `setsid`
+  new-session recipe only on the not-running exit, `-f /dev/null` config —
+  the Step-0 root cause: tmux PTY allocation needs `/dev/pts` in the
+  per-sandbox policy, which is #26's job); attach via `attach-session`.
+  Frame protocol: browser → `input`/`resize`/`detach`/`session`; bridge →
+  `output` (base64)/`exit`/`closed`/`error`. Close codes: `4400` invalid
+  frame / stdin watermark, `4404` unknown or shape-invalid name, `1011`
+  exec failure (after the in-band error frame), `1009` oversized frame (ws
+  `maxPayload`), `1000` exit/idle/detach. The bridge catches
+  `session.cancel()`'s control-object rejection (the SDK rejects the output
+  queue uncaught — Step-0 observation) so planned closes emit no in-band
+  error. The facade gains the two terminal members `execInteractive` /
+  `execStream` (two-phase `fromConnect`: control-object errors rethrown
+  through the same mapping).
+  Three config bounds: `TERM_MAX_FRAME_BYTES` (65536),
+  `TERM_STDIN_WATERMARK_BYTES` (4 MiB → exit 74 `stdin-overflow`),
+  `TERM_IDLE_CLOSE_MS` (55000 → in-band `closed` + cancel). The frontend
+  gains the xterm host route `/terminal/:name` (`Terminal.tsx`:
+  fit-propagated resize, keystroke relay, exit/closed/error banner +
+  Reconnect) and the vite dev proxy for `/term` (ws). New exact pins:
+  `@xterm/xterm` 6.0.0 + `@xterm/addon-fit` 0.11.0 (frontend), `ws`
+  8.22.0 + `@types/ws` 8.18.2 (backend). Integration + gate fixes
+  (`d7ac0bad`): the term-mock harness attaches frame/close listeners
+  before the handshake completes (the bridge can close during the
+  handshake race), the policy dedupe baseline, biome format/types.
+  `/dev/pts` for tmux rides #26's `composePolicy` (term.ts documents the
+  dependency, never adds the field).
 
 - AGENTS.md bootstrap (issue #24): the clone command is composed as a
   `sh -c` script — `git clone` into the repos tree, then the S7-verified
@@ -263,6 +450,19 @@ commit `073d7bd6`, CI green).
 
 ### Changed
 
+- M2 (Launch + terminal) wave 1 (issue #25) — docs: `status.md` rewritten
+  for M2 wave 1 (M2 is current; M1 table preserved under `Done`); added
+  the five-harness-template seeding procedure (operator snippet calling
+  `seedHarnessTemplates`, delete + re-create as the only maintenance path
+  — no template Update RPC), the D8 ratified tag table with index digests
+  recorded for the audit trail, and the in-cluster deployment runbook
+  (image build/push, mTLS secret copy by name + key paths only, `fsGroup`
+  cross-pod CephFS ownership rationale, deploy-only verification, and the
+  real-gateway legs including the M1-deferred 4e/4f/4g).
+- M2 (Launch + terminal) wave 1 (issue #25) — `REPOS_MOUNT_PATH` dedup:
+  the constant is now imported from `@agents-jukebox/shared` in
+  `repos/clone.ts` (previously the re-export through
+  `driver-config.js`); `driver-config.ts` no longer re-exports it.
 - Documentation restructured for progressive disclosure: `AGENTS.md`
   reduced to index + invariants + instructions; knowledge moved to
   `docs/architecture/overview.md`; decisions split into

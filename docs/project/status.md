@@ -2,23 +2,42 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-12 — M1 MERGED + validated (PR #34, `073d7bd6`); clone
-legs PASSED; 4e/4f/4g deferred to M2 (backend-in-cluster); M2 next.
+Updated: 2026-10-13 — M2 (Launch + terminal) **waves 1–3 COMPLETE**:
+**#25** (sandbox launch + five templates + full M2 gateway-client
+surface + backend image/helm), **#26** (per-sandbox filesystem policy,
+`/dev/pts` included), **#27** (gRPC exec → websocket terminal bridge +
+xterm host route) and **#28** (sandbox lifecycle panel: list/stop/logs/
+delete proxies + the frontend console shell) are implemented, verified
+and accepted on `milestone/m2-launch-terminal` @ `2cdabc3b` (24 commits
+over `dev` @ `7d1cdac0`, including the #28 feature branch merge
+`1795c922` + verification fixes `ab9f4c90`). Next: the milestone PR →
+`dev`, the in-cluster deploy and the real-gateway legs (incl. the D7
+stop leg, 4e/4f/4g).
 
 ## Current phase / milestone
 
-Phase 1 — **M1 (Repos + clone flow) — MERGED into `dev`** (PR #34, merge
-commit `073d7bd6`, CI green: Quality + Test + Classify pass, merge-skip
-gate skipped as expected). All four issues closed; #31/#32 remain open as
-M1 follow-ups; M2 is next (`M2 — Launch + terminal`, issues #25–#28).
-Milestone branch deleted (local + remote).
+Phase 1 — **M2 (Launch + terminal) — waves 1–3 COMPLETE** (issues
+  #25–#28). All four issues are implemented, multi-seat reviewed,
+  post-merge verified and accepted on `milestone/m2-launch-terminal` @
+  `2cdabc3b` (24 commits over `dev` @ `7d1cdac0`: merges 7b84af05 +
+  fe5554a4 + 5ebc18d1 + 1795c922, gate/verification fixes b00330e4 +
+  57626cb8 + d7ac0bad + ab9f4c90, docs d6ae1947 + 2cdabc3b).
+  Verification at HEAD: backend tsc 0 + 114/114 tests (9 files), shared
+  4/4 + tsc 0, frontend 16/16 on the #28 files (Terminal.test.tsx loads
+  only once @xterm is installed host-side), frontend tsc 0 on the #28
+  files, biome fully clean. Acceptance: ACCEPTED (accept-28.md — the
+  changelog correction + the benign call-time-deferred
+  gateway/client.ts ↔ repos/clone.ts import cycle recorded). The
+  milestone branch is **not yet merged to `dev`** — the milestone PR +
+  the in-cluster deploy + the real-gateway legs remain. M1 is merged
+  and validated — its issue table is preserved under `## Done` below.
 
 | Issue | Deliverable | Status |
 |---|---|---|
-| #21 | Shared repos PVC wiring — Helm `reposPvc` template + values, `composeReposMount` driver-config helper, central `.config/AGENTS.md` seed source | done + accepted (78ddeaaf; cluster leg verified: repos-pvc Bound, probe sandbox mounted, fail-loud negative) |
-| #22 | Repo list API — `@agents-jukebox/shared` package, `listRepos` scan, `GET /api/repos` (503 fail-loud) | done + accepted (431946bc + fix rounds; @ 306eae67) |
-| #23 | Clone flow — `POST /api/repos/clone` + status route, one-shot clone sandboxes, deterministic UUIDv5 `requestId`, structural gateway client (single runtime-SDK import point) | done + accepted (c175e505 + 14b1c36b + 90e6bbaa; post-acceptance integration follow-ups at 49ac6286) |
-| #24 | AGENTS.md bootstrap — clone command composed as a `sh -c` script (git clone + S7 `wire()` never-clobber loop for `AGENTS.md`/`CLAUDE.md`/`QWEN.md` → central `/sandbox/repos/.config/`; URL rides as a quoted positional, no `--` token) | done + accepted (9f1b0688, merged 025db6c1; review PASS, 3 low; acceptance live-smoked wire/never-clobber/idempotence locally; real-gateway leg pending: symlink resolves, never-clobber sha256, idempotence, optional-file absence) |
+| #25 | Sandbox launch — `POST /api/sandboxes/launch` + `GET /api/sandboxes/:name/status`, five harness workload templates (`seedHarnessTemplates`), full M2 gateway-client surface, per-harness state-dir table, `REPOS_MOUNT_PATH` dedup, backend image + Helm mounts | done (integrated; gate fixes b00330e4 + 57626cb8); in-cluster deploy + real-gateway legs pending |
+| #26 | Per-sandbox filesystem policy (S2 pin) — pure `composePolicy` + `LaunchPolicy` on `LaunchCreateRequest.spec.policy`, request-level only, `/dev/pts` as the fifth rw baseline | done (integrated fe5554a4, gate fix d7ac0bad); real-gateway validation pending |
+| #27 | Terminal bridge (`ExecSandboxInteractive` → xterm.js) — `/term/:name` websocket, tmux setsid bootstrap, frame protocol, facade `execInteractive`/`execStream`, xterm host route | done (integrated 5ebc18d1); in-cluster deploy + real-gateway legs ride the M2 deploy |
+| #28 | Lifecycle panel (list/stop/logs/delete) — five backend proxies over the GatewayClient, facade fill (`listSandboxes`/`getSandbox`/`getSandboxLogs`/`stopSandbox`/`deleteSandbox`), frontend console shell + `DataList` panel + `useSyncExternalStore` store + Status/Logs/Terminal detail tabs | done + accepted (merge 1795c922, fixes f51fab5d + 3891ea4a + ab9f4c90); in-cluster deploy + real-gateway legs pending (incl. the D7 stop leg) |
 
 New in-flight issues filed during the run (both attached to M1, neither
 blocks the milestone PR): **#31** (clone-registry shrink + orphan-sandbox
@@ -26,10 +45,23 @@ sweeper — the plan-D7 pull-driven-cleanup residual) and **#32** (unified
 error-body shape — the clone API's `{ error: { code, message } }` vs the
 repo list's bare `{ error: string }`).
 
-**Next:** M2 (launch + terminal, #25–#28) — plan-milestone M2 next; the
-remaining M1 validation legs (4e/4f/4g) are **deferred to M2** (dated
-decisions on #22/#23/#24, 2026-10-12): the backend-in-cluster
-deployment mounts the repos PVC, closing the list/tree check.
+**Next (order):** (1) the milestone PR `milestone/m2-launch-terminal` →
+`dev` (all of #28 is on the branch; no separate #28 branch to merge —
+user permission per `.omp/RULES.md`; PR draft at
+`.omp/plans/m2-pr.md`); (2) host-side `pnpm install` + the full gate
+(backend tsc/tests, shared, frontend tsc — which needs the pinned
+@xterm/xterm + @xterm/addon-fit installed); (3) the in-cluster deploy
+of the backend (runbook below); (4) the real-gateway legs — the five
+template seeds + list, launch each harness → `ready`, at-most-once
+requestId replay, the composed policy's denial matrix live, the
+terminal attach legs, the **D7 stop leg** (launch →
+`POST /api/sandboxes/:name/stop` → phase `stopping` → `stopped`, 24 h
+replay window), the panel's launch→highlight navigation, the D6
+default rendering of a clone-labeled sandbox, and the M1-deferred
+**4e/4f/4g** (unblocked once the in-cluster backend mounts the repos
+PVC at `/sandbox/repos`). ADR candidates (ADR-009 launch-flow gateway
+contract + the `/dev/pts` S2-policy note) are ratified at the M2
+wrap-up — listed in `.omp/plans/m2-pr.md`, not yet written.
 
 **Real-gateway legs (2026-10-12, first run):** git provider `github-clone`
 created (profile `github-https` imported platform-scoped — no built-in
@@ -69,9 +101,26 @@ What M1 inherits from the spikes — one handoff bullet each:
   bridge to xterm.js works end-to-end; the backend proxies **gRPC** (no
   Connect/WebSocket RPC endpoints on gateway 0.1.3); tmux bootstrap =
   durable setsid daemonization; installing the real
-  `@nvidia/openshell-sdk` needs a `read:packages` token; resize/Ctrl-b
-  passthrough and numeric latency/reconnect sampling are M2 re-run
-  residuals.
+  `@nvidia/openshell-sdk` needs a `read:packages` token. M2 re-run
+  (2026-10-13, #27 Step 0 — all four residuals observed): latency
+  **median 100.3–100.5 ms, p95 101.0–101.3 ms** (N=50, min 99.2 / max
+  102.5, stable across 4 runs); disconnect → reattach **replays pane
+  history** (the reconnect rides the durable tmux server); resize
+  propagates (`session.resize(120, 40)` → `stty size` = **`39 120`** —
+  tmux's status bar consumes one row; assertions must accept rows-1);
+  **Ctrl-b passthrough** intact (`0x02` + `c` → windows 1 → 2). ROOT
+  CAUSE: tmux **cannot run under the default discovered policy** —
+  `posix_openpt`/`openpty` is denied because `/dev/pts` is not in the
+  policy's path lists (deny-by-default Landlock; the misleading error
+  text is "fork failed: Permission denied"); policy `read_write` +=
+  `/dev/pts` fixes it — **landed in #26**: `composePolicy` emits
+  `/dev/pts` as the fifth rw baseline (src/policy.ts); term.ts
+  documents the dependency. Supervisor-bound
+  observations: `session.cancel()` rejects the control object via an
+  uncaught-exception path (`SdkError('canceled', 'exec cancelled')` from
+  the SDK output queue) — the bridge catches the control-object rejection,
+  not only `done`; the attach draws a full pane redraw (~450 ms) before
+  the first prompt echo.
 - **S6 (create composition):** the backend composes `createFromTemplate`
   — one `SandboxWorkloadTemplate` per harness image owns
   image/resources/driver_config (the repos PVC mounts); the per-create
@@ -103,7 +152,206 @@ What M1 inherits from the spikes — one handoff bullet each:
 
 ## Done
 
+### M2 (waves 1–3 complete — #25 + #26 + #27 + #28)
+
+- #28 lifecycle panel (wave 3, done + accepted): `apps/backend/src/sandboxes/`
+  with five REST proxies over the GatewayClient — `GET /api/sandboxes`
+  (bare summary array), `GET /api/sandboxes/:name` (full detail),
+  `GET /api/sandboxes/:name/logs` (`?lines=` 0-100000, absent = gateway
+  default 2000), `DELETE /api/sandboxes/:name` (idempotent 204),
+  `POST /api/sandboxes/:name/stop` (202, deterministic UUIDv5
+  `requestId` over `<workspace>\n<name>`). All five adopt the clone
+  route's `{ error: { code, message } }` (D5); `:name`/`lines` are
+  validated before any gateway call. The facade's three pre-declared
+  optional members are filled and tightened to required (`stop` →
+  `stopSandbox`, `getLogs` → `getSandboxLogs` renamed) plus new
+  `getSandbox`/`deleteSandbox`; the four constants
+  (`DELETE_TIMEOUT_MS`, `NAME_PATTERN`, `NAME_MAX_LENGTH`,
+  `TERMINAL_PHASES`) are exported from `repos/clone.ts` for reuse.
+  Frontend: `lib/sandboxStore.ts` (plain `useSyncExternalStore`, 5 s
+  poll, `stopUnavailable` D7 fallback latch — a stop 404 without
+  `error.code === 'sandbox_not_found'` skips the refresh; a genuine
+  `sandbox_not_found` still refreshes to drop the stale row),
+  `components/SandboxPanel.tsx` (`DataList` rows; colored phase `Label`;
+  clone/launch label chips with NO filter per D6; Stop/Delete gated by
+  confirmation modals; D7a — `stopped` is terminal, the delete modal
+  offers "no resume — delete to clear", NO start/resume; Stop disabled
+  for terminal/deleting phases, Delete only for `deleting`), and
+  `components/SandboxDetail.tsx` (Status/Logs/Terminal tabs; the
+  Terminal tab mounts #27's `Terminal` with the same wsUrl the
+  `/terminal/:name` host route computes; `Tabs` uses `mountOnEnter` so
+  the websocket opens on first tab visit only). `App.tsx` hosts the
+  console shell — the `/terminal/<name>` host route stays byte-for-byte,
+  a minimal launch form (harness `Select`, repo `TextInput` from
+  `GET /api/repos`, optional command, `POST /api/sandboxes/launch`; on
+  202 the panel highlights the new row) plus the panel. No new
+  dependencies; `vite.config.ts` and `main.tsx` untouched (fix rounds
+  added `role="application"` to the xterm container in
+  `src/term/Terminal.tsx` and RTL `afterEach(cleanup)` in
+  `src/test/setup.ts`).
+
+- #26 per-sandbox filesystem policy (S2 pin): `apps/backend/src/policy.ts`
+  with the structural `LaunchPolicy` shape + a pure `composePolicy`
+  (S2 candidate.yaml verbatim → proto camelCase, plus the backend deltas —
+  `.config` read-only, per-harness state dirs, and `/dev/pts` read-write
+  for tmux per the 2026-10-13 S3 re-run root-cause), fail-loud
+  invariants. The launch route composes it inside the create try and
+  rides it on `LaunchCreateRequest.spec.policy` (a composition throw
+  maps to the sanitized 500 `internal` arm). Request-level only — no
+  helm/mount change; `composeReposMount` stays read-write.
+- #27 terminal bridge: `ws://<backend>/term/<sandboxName>` (tmux + xterm
+  over the gRPC `ExecSandboxInteractive` stream) — idempotent setsid
+  bootstrap on socket `jukebox-<name>`, the frame protocol
+  (`input`/`resize`/`detach`/`session` ↔ `output`/`exit`/`closed`/`error`)
+  with close codes 4400/4404/1011/1009/1000, the facade's
+  `execInteractive`/`execStream` filled via two-phase `fromConnect`, the
+  `TERM_*` config bounds, and the frontend `/terminal/:name` xterm host
+  route (fit-driven resize, Reconnect). The Step-0 S3 residuals re-run is
+  recorded above (S3 bullet); the real-gateway legs ride the in-cluster
+  M2 deploy, and the tmux prerequisite (`/dev/pts`) is satisfied by
+  #26's `composePolicy`.
+- #25 sandbox launch: `POST /api/sandboxes/launch` +
+  `GET /api/sandboxes/:name/status`; five per-harness workload templates
+  (SDK-created fixtures via `seedHarnessTemplates`); the full M2
+  gateway-client surface (`createLaunch` / `createTemplate` /
+  `deleteTemplate` / `listTemplates`, plus the pre-declared optional
+  wave-2/3 members `listSandboxes`/`execInteractive`/`stop`/`getLogs`);
+  the per-harness state-dir table in `@agents-jukebox/shared`
+  (`Harness`, `HARNESS_NAMES`, `HARNESS_STATE_DIRS`); `REPOS_MOUNT_PATH`
+  deduplicated into `@agents-jukebox/shared`; the backend image
+  (`apps/backend/Dockerfile`) + Helm repos-PVC/mTLS mounts + pod `fsGroup`.
+  A launched worker is **not one-shot** — no terminal-phase cleanup; it
+  stays `ready` until #28 stops/deletes it.
+
+#### The five harness templates — one-time cluster fixtures
+
+SDK-created cluster fixtures (Q2: never chart/manifest-owned), seeded via
+`seedHarnessTemplates` — delete + re-create per template in `HARNESS_NAMES`
+order (idempotent; `deleteTemplate` tolerates a missing template via the
+facade's `allowMissing`, and there is no template Update RPC, so delete +
+re-create is the only maintenance path — same as `repos-clone`). Operator
+snippet — run once per cluster, and again after any template deletion,
+before the first real launch. `loadConfig`/`createGatewayClient` are the
+backend's own entrypoints (same PEM-file-read env the deployment sets), so
+the script inherits the deployment's gateway/workspace/claim config:
+
+```ts
+// operator fixture script — same env as the backend deployment (OPENSHELL_*),
+// run host-side with a gateway port-forward
+import { loadConfig } from './src/config.js';
+import { createGatewayClient } from './src/gateway/client.js';
+import { seedHarnessTemplates } from './src/launch/templates.js';
+
+const config = loadConfig(process.env);
+const gateway = await createGatewayClient(config);
+await seedHarnessTemplates(gateway, config);   // deletes then creates all five
+```
+
+The five templates (D8, ratified — Decision 2026-10-13). Image reference
+uses the **tag**; the index digest is recorded for the audit trail only.
+All five carry `usr/bin/tmux` + `usr/bin/setsid` (D8 layer scan) — #27's
+prerequisite. Resources `{ cpu: '2', memory: '4Gi' }` (the `repos-clone`
+precedent); the repos-PVC driver config is `composeReposMount('repos-pvc')`.
+
+| Harness | templateName | Image (`workload.image`) | Index digest (2026-10-12, recorded) |
+|---|---|---|---|
+| ccbox | `ccbox-worker` | `quay.io/guimou/ccbox:2.1.296` | `sha256:7618b492d759f06f376b78319ae71e2f144882c9db4e25e14493e6cc1259a33e` |
+| ocbox | `ocbox-worker` | `quay.io/guimou/ocbox:1.19.0` | `sha256:a1e99a183635f09f6a1f2fbd0a9defa4ed58f9ba90a05fd78ea6222d1109e096` |
+| qcbox | `qcbox-worker` | `quay.io/guimou/qcbox:0.25.1` | `sha256:b2d4a2234aef21b73fd9b7d91c08de112bf4eda73c15a3a6fbccffaabc99990f` |
+| cxbox | `cxbox-worker` | `quay.io/guimou/cxbox:0.162.1` | `sha256:eada5a7d6cfb91ab714c5152bbe4a50ad5adbf9f8040cb7766ee5b0d8eb9fc51` |
+| ompbox | `ompbox-worker` | `quay.io/guimou/ompbox:18.10.1` | `sha256:e34c9f545bfed00f508d4e7bdc67b5f96c426b18443f678ab1d5c9d228630315` |
+
+Per-harness template names are overridable via `LAUNCH_TEMPLATE_<HARNESS>`
+(templateName only — image/cpu/memory are ratified D8 code constants).
+
+#### In-cluster deployment runbook (M2 wave 1)
+
+```sh
+# 1. Build + push the backend image (build context = repo root; podman,
+#    not docker). The GitHub-Packages NPM_TOKEN is a build-arg, scrubbed
+#    in one RUN layer. The image lives in the rh-aiservices-bu org on
+#    quay.io (not guimou).
+podman build -t quay.io/rh-aiservices-bu/agents-jukebox-backend:0.2.0 \
+  --build-arg NPM_TOKEN="${NPM_TOKEN}" \
+  -f apps/backend/Dockerfile .
+podman login quay.io   # rh-aiservices-bu push rights required
+podman push quay.io/rh-aiservices-bu/agents-jukebox-backend:0.2.0
+
+# 2. mTLS client secret — the chart's own existing-secret reference (the
+#    chart templates only the secret NAME + key PATHS, never material —
+#    invariant 6). Copy the gateway client certs into the release namespace:
+kubectl -n openshell get secret openshell-client-tls -o yaml \
+  | kubectl apply -n agents-jukebox -f -
+#    (secret keys: tls.crt / tls.key / ca.crt)
+
+# 3. Deploy (values: backend.image.* + backend.openshell.* + backend.repos.*
+#    + backend.podSecurityContext.fsGroup).
+helm upgrade --install agents-jukebox infra/helm/agents-jukebox \
+  -n agents-jukebox --create-namespace \
+  --set backend.image.repository=quay.io/rh-aiservices-bu/agents-jukebox-backend \
+  --set backend.image.tag=0.2.0
+```
+
+**`GIT_PROVIDER_NAME` / `backend.openshell.gitProviderName`:** the value
+must match the git provider name that exists on the gateway (the chart
+default `git-provider` does not on the dev cluster). Override it on deploy,
+e.g. `--set backend.openshell.gitProviderName=github-clone` — the live M1
+fixture is `github-clone`.
+
+**fsGroup rationale (cross-pod file ownership on the shared CephFS PVC):**
+the backend pod and the sandbox pods both write the shared repos tree.
+Sandbox processes run `uid=gid=1000790000` (the namespace SCC range);
+S4 verified the PVC root is `root:1000790000` setgid and **CephFS honors
+fsGroup**. Setting the backend pod's `fsGroup: 1000790000` makes the
+kubelet apply that gid to the CephFS volume root and add it to the
+backend pod's supplementary groups, so files either pod creates are
+readable/writable by both — no per-file chmod.
+
+Deploy-only verification (no real gateway needed):
+
+```sh
+kubectl -n agents-jukebox get pods   # backend Running
+# repos PVC mounted + fsGroup applied (entries owned 1000790000):
+kubectl -n agents-jukebox exec deploy/agents-jukebox-backend -- ls -ln /sandbox/repos
+# mTLS mounted by name (cert/key/ca present, no material in the manifest):
+kubectl -n agents-jukebox exec deploy/agents-jukebox-backend -- ls -l /etc/openshell-client
+kubectl -n agents-jukebox exec deploy/agents-jukebox-backend -- curl -s localhost:3000/health
+```
+
+Then the **real-gateway legs** (now unblocked — the in-cluster backend
+mounts the repos PVC at `/sandbox/repos`):
+
+1. Seed the five templates (snippet above).
+2. Clone a repo (M1 flow) so `REPOS_ROOT/<repo>` exists.
+3. `POST /api/sandboxes/launch` `{"harness":"ccbox","repo":"<repo>"}` →
+   202 `{ name, repo, harness, sandboxName: "ccbox-<repo>", requestId }`;
+   `GET /api/sandboxes/ccbox-<repo>/status` → 200 `{ name, phase }`.
+4. At-most-once: re-POST the same launch inside the window → 409
+   `launch_exists` (deterministic UUIDv5 `requestId` replay).
+5. Launch the other four harnesses (ocbox/qcbox/cxbox/ompbox) — the D8
+   layer-scan prerequisite for #27 (tmux/setsid present) is confirmed live.
+6. **D7 stop leg** (#28): `POST /api/sandboxes/ccbox-<repo>/stop` → 202;
+   the panel polls `GET /api/sandboxes` and observes phase `stopping` →
+   `stopped` (the 24 h at-most-once window applies to the
+   `deterministicStopRequestId`). Record the observed behavior here
+   (acceptance | replay | unimplemented). If the 0.1.3 server rejects
+   `stopSandbox`, the post-merge fix commit removes the stop route and
+   the panel disables Stop (the D7 fallback).
+7. M1-deferred legs, closed by the in-cluster backend: **4e** target-exists
+   409, **4f** #24 symlink resolution on the PVC, **4g** list-vs-tree
+   re-check (the host-side backend could not run the list/tree check;
+   the in-cluster mount closes it).
+
 ### M1 (merged + real-gateway validated)
+
+M1 issue table (merged + validated — kept for reference):
+
+| Issue | Deliverable | Status |
+|---|---|---|
+| #21 | Shared repos PVC wiring — Helm `reposPvc` template + values, `composeReposMount` driver-config helper, central `.config/AGENTS.md` seed source | done + accepted (78ddeaaf; cluster leg verified: repos-pvc Bound, probe sandbox mounted, fail-loud negative) |
+| #22 | Repo list API — `@agents-jukebox/shared` package, `listRepos` scan, `GET /api/repos` (503 fail-loud) | done + accepted (431946bc + fix rounds; @ 306eae67) |
+| #23 | Clone flow — `POST /api/repos/clone` + status route, one-shot clone sandboxes, deterministic UUIDv5 `requestId`, structural gateway client (single runtime-SDK import point) | done + accepted (c175e505 + 14b1c36b + 90e6bbaa; post-acceptance integration follow-ups at 49ac6286) |
+| #24 | AGENTS.md bootstrap — clone command composed as a `sh -c` script (git clone + S7 `wire()` never-clobber loop for `AGENTS.md`/`CLAUDE.md`/`QWEN.md` → central `/sandbox/repos/.config/`; URL rides as a quoted positional, no `--` token) | done + accepted (9f1b0688, merged 025db6c1; review PASS, 3 low; acceptance live-smoked wire/never-clobber/idempotence locally; real-gateway leg pending: symlink resolves, never-clobber sha256, idempotence, optional-file absence) |
 
 - #21 shared repos PVC wiring: Helm chart renders the admission-labeled
   `reposPvc` (ODF CephFS RWX 10Gi) into the gateway's sandbox namespace;
@@ -195,8 +443,20 @@ await client.sandboxTemplates.create({
 - Two error-body shapes across the backend API (clone's
   `{ error: { code, message } }` vs repo list's bare `{ error: string }`)
   — tracked as **#32**.
-- S3 residuals: numeric latency/reconnect sampling, resize-propagation
-  and Ctrl-b checks wired but not observed to completion.
+- S3 residuals: **all four observed** in the 2026-10-13 re-run (#27
+  Step 0) — latency **median 100.3–100.5 ms / p95 101.0–101.3 ms**
+  (N=50, min 99.2 / max 102.5, stable across 4 runs); disconnect →
+  reattach **replays pane history** (durable tmux server); resize
+  propagates (`stty size` = `39 120` after `resize(120, 40)` — tmux's
+  status bar takes a row: assert rows-1); **Ctrl-b** passes through
+  (`0x02` + `c` → windows 1 → 2). Root cause of the earlier
+  not-observed state: tmux cannot run under a policy without
+  `/dev/pts` — deny-by-default Landlock denies `posix_openpt`, every
+  tmux window fork fails with the misleading "fork failed: Permission
+  denied" — **fixed by #26** (`composePolicy` emits `/dev/pts` as the
+  fifth rw baseline). Remaining unobserved: the 4 MiB pending-stdin and
+  60 s idle bounds (need a controlled flood/idle window) — S3's
+  original observation stands as the source.
 - S7 harness-load leg unobserved (no harness-bearing image reachable) —
   the end-to-end "harness reads the wired file" check is doc-derived and
   re-runnable when a harness image exists.
@@ -204,8 +464,50 @@ await client.sandboxTemplates.create({
   blocked on the MaaS side, not on this repo.
 - ccbox `claude` binary not exec-readable by the sandbox uid (0700
   coder, no sudo) — ccbox-image/OpenShell-runtime integration item.
-- Chart image references are placeholders until an image build lands in
-  a later milestone.
+- The backend image is BUILT (podman host-side) and DEPLOYED in-cluster
+  (`agents-jukebox` ns @ helm revision 2): pod Running under
+  `restricted-v2`, `fsGroup`/uid 1000800000 (the namespace SCC range —
+  the annotation, not the `openshell` ns 1000790000), `/sandbox/repos`
+  mounted (file owner 1000800000:1000800000), `/etc/openshell-client`
+  mTLS mounted, `/health` ok, env verified. The **frontend** Deployment
+  pulls the placeholder `agents-jukebox/frontend:0.1.0` (never built; no
+  `apps/frontend/Dockerfile` exists — #25 scope covered only the backend
+  image); the Deployment is **scaled to 0** by the operator (an
+  ErrImagePull pod serves nothing) — restore `replicas 1` when a frontend
+  build lands (#25 follow-up).
+- **LIVE FINDING (2026-10-14, topology):** the release namespace's
+  `repos-pvc` and the sandbox namespace's same-name claim are **different
+  filesystems** (PVCs are namespace-scoped — the backend in
+  `agents-jukebox` cannot mount the `openshell` claim). Clones land on
+  the **sandbox-namespace** claim (the sandbox pods resolve `repos-pvc`
+  there), so the backend's `existsSync(join(reposRoot, repo))` fails and
+  the console-launch flow rejects every repo (`repo_not_found`). The
+  backend must run in the **sandbox namespace** (or a shared-namespace
+  topology decision) — **M3 input**, launch legs blocked until then.
+- M2 (all waves): the five harness templates, the cross-pod CephFS
+  `fsGroup` ownership, the per-sandbox filesystem policy (#26), the
+  terminal bridge (#27) and the lifecycle panel (#28) are implemented
+  and verified in-container but **not yet validated on the real
+  gateway** — real-gateway legs pending. **D7 stop leg: PASS (2026-10-14,
+  15:35Z)** — direct-facade launch `ccbox-d7worker` (composing the
+  backend's own composer + policy + requestId, bypassing the
+  repo-validation route blocked by the finding below) → panel list shows
+  it `provisioning` → `ready` (label `agents-jukebox.io/launch`,
+  template `ccbox-worker`) → `POST /api/sandboxes/ccbox-d7worker/stop` →
+  **202**, phase **`stopped` within 5 s** (no observed `stopping`
+  intermediate — the poll interval missed it or the transition was
+  immediate); re-POST of the same stop within the window → **202**
+  (at-most-once `deterministicStopRequestId` replay, phase stayed
+  `stopped`, no error) — the endpoint ships, the D7 fallback (delete +
+  re-create) is NOT needed. The stopped row renders in the panel
+  (stopped is a ref phase, not deleted).
+  A launched worker still mounts the whole repos PVC at `/sandbox/repos`
+  (request-level policy, same mount shape as `repos-clone`); the composed
+  shape (S2 candidate + `.config` read-only + per-harness state dirs +
+  `/dev/pts`) and the denial matrix (siblings, PVC root, `/.openshell`)
+  must hold live. Launched workers are **not one-shot** — no
+  terminal-phase cleanup; a worker stays `ready` until the panel (#28)
+  stops/deletes it.
 - No template Update RPC (template changes = delete + re-create); the
   prover 0.1.3 needs byte-identical path sets for filesystem additions.
 - Throwaway spike fixtures remain on the cluster (gateway install
@@ -213,6 +515,58 @@ await client.sandboxTemplates.create({
   never merge.
 
 ## Notable changes
+
+- 2026-10-13: M2 wave 3 — #28 (lifecycle panel) implemented on
+  `feat/m2-28-lifecycle-panel`: the five backend list/stop/logs/delete
+  proxies (all D5 `{ error: { code, message } }`; `:name`/`lines`
+  validated pre-gateway; fixed 500 message on non-SDK errors, detail to
+  log only), the facade fill (`listSandboxes`/`getSandbox`/
+  `getSandboxLogs`/`stopSandbox`/`deleteSandbox` — the three pre-declared
+  optional members tightened to required; `deterministicStopRequestId`
+  UUIDv5 over `<workspace>\n<name>`; four constants exported from
+  `repos/clone.ts`), and the frontend console shell (`App.tsx` — the
+  `/terminal/<name>` host route byte-for-byte, a minimal launch form
+  and the panel), the `DataList` `SandboxPanel` (D6 no-filter label chips;
+  D7a — stopped is terminal, "no resume — delete to clear", NO
+  start/resume; Stop disabled for terminal/deleting, Delete only for
+  deleting), the `useSyncExternalStore` `sandboxStore` (5 s poll,
+  `stopUnavailable` D7 fallback latch), and the `SandboxDetail`
+  Status/Logs/Terminal tabs (Terminal mounts #27's `Terminal`,
+  `mountOnEnter` for a lazy websocket). Merged into
+  `milestone/m2-launch-terminal` (1795c922), verification fixes
+  ab9f4c90 (reply type, verbatim 502 messages, RTL cleanup, PF prop
+  names, store timer typing), acceptance ACCEPTED; post-merge gates
+  green (backend tsc 0 + 114/114, shared 4/4, frontend 16/16 on the
+  #28 files, biome clean); the real-gateway legs (incl. the D7 stop
+  leg) and the in-cluster deploy remain.
+- 2026-10-13: M2 waves 1–2 complete — #26 (per-sandbox filesystem
+  policy: pure `composePolicy` + structural `LaunchPolicy` on
+  `LaunchCreateRequest.spec.policy`, request-level only; `/dev/pts` as
+  the fifth rw baseline per the S3 re-run root cause; state dirs deduped
+  against the rw baseline) and #27 (terminal bridge: `/term/<name>`
+  websocket + durable setsid tmux bootstrap + the frame protocol with
+  close codes 4400/4404/1011/1009/1000 + facade `execInteractive`/
+  `execStream` + xterm `/terminal/:name` host route + vite `/term` ws
+  proxy) integrated on `milestone/m2-launch-terminal`; gate fixes
+  resolved (`d7ac0bad`: term-mock harness, dedupe baseline, biome
+  format/types); post-merge gates green in-container via direct
+  binaries. Wrap-up sync: status rewrite, overview/overall-plan/profile
+  updates, ADR candidates listed (the `/dev/pts` S2-policy requirement,
+  the terminal-bridge contract, the launch-flow gateway contract) — none
+  written yet.
+- 2026-10-13: M2 (Launch + terminal) wave 1 — #25 (sandbox launch, five
+  templates) implemented on `feat/m2-25-sandbox-launch` (5 commits over
+  `dev` @ `7d1cdac0`): launch routes (`POST /api/sandboxes/launch` +
+  `GET /api/sandboxes/:name/status`), five harness workload templates
+  (`seedHarnessTemplates`, D8 ratified table with index digests), the full
+  M2 gateway-client surface (single runtime-SDK import point), the
+  per-harness state-dir table in `@agents-jukebox/shared`,
+  `REPOS_MOUNT_PATH` dedup, the backend image (`apps/backend/Dockerfile`)
+  plus Helm repos-PVC/mTLS mounts and pod `fsGroup 1000790000`.
+  In-cluster deployment + real-gateway legs pending; the M1-deferred
+  4e/4f/4g legs are unblocked by the in-cluster backend's repos-PVC mount.
+  ADR-009 (launch-flow gateway contract) is the M2 wrap-up ADR, filed
+  after integration — not in the #25 diff.
 
 - 2026-10-12: M1 MERGED into `dev` — PR #34 (merge commit `073d7bd6`, CI
   green: Quality + Test + Classify pass, merge-skip gate skipped), all

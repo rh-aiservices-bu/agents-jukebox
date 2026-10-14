@@ -14,16 +14,48 @@ spec:
       labels:
         {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "backend") | nindent 8 }}
     spec:
+      securityContext:
+        {{- toYaml .Values.backend.podSecurityContext | nindent 8 }}
       containers:
         - name: backend
           image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
           imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- toYaml .Values.backend.containerSecurityContext | nindent 12 }}
           env:
             - name: PORT
               value: {{ .Values.backend.port | quote }}
+            - name: OPENSHELL_GATEWAY
+              value: {{ .Values.backend.openshell.gatewayUrl | quote }}
+            - name: OPENSHELL_WORKSPACE
+              value: {{ .Values.backend.openshell.workspace | quote }}
+            - name: GIT_PROVIDER_NAME
+              value: {{ .Values.backend.openshell.gitProviderName | quote }}
+            - name: REPOS_ROOT
+              value: {{ .Values.backend.repos.mountPath | quote }}
+            # File PATHS only — the backend reads each path to a Buffer;
+            # secret material never transits env (invariant 6).
+            - name: OPENSHELL_CLIENT_CERT
+              value: /etc/openshell-client/{{ .Values.backend.openshell.clientTlsCrtPath }}
+            - name: OPENSHELL_CLIENT_KEY
+              value: /etc/openshell-client/{{ .Values.backend.openshell.clientTlsKeyPath }}
+            {{- if .Values.backend.openshell.caCrtPath }}
+            - name: OPENSHELL_CA_CERT
+              value: /etc/openshell-client/{{ .Values.backend.openshell.caCrtPath }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.backend.port }}
+          volumeMounts:
+            # mTLS client certs — the chart's own secret, mounted by name
+            # only (no credential material in the chart).
+            - name: openshell-client
+              mountPath: /etc/openshell-client
+              readOnly: true
+            # Shared repos PVC — the backend's REPOS_ROOT and the same root
+            # the clone flow writes into (invariant 2).
+            - name: repos
+              mountPath: {{ .Values.backend.repos.mountPath }}
           readinessProbe:
             httpGet:
               path: /health
@@ -38,3 +70,18 @@ spec:
             periodSeconds: 20
           resources:
             {{- toYaml .Values.backend.resources | nindent 12 }}
+      volumes:
+        - name: openshell-client
+          secret:
+            secretName: {{ .Values.backend.openshell.clientTlsSecretName }}
+        - name: repos
+          persistentVolumeClaim:
+            # The release namespace's claim. PVCs are namespace-scoped: a pod
+            # can only mount claims in its own namespace, so the backend (in
+            # the release namespace) mounts the chart's PVC — NOT the sandbox
+            # namespace's same-name claim (live finding 2026-10-14: they are
+            # different filesystems; clones land on the sandbox-namespace
+            # claim and the backend's existsSync fails). The console-launch
+            # flow therefore requires the backend in the sandbox namespace
+            # (M3 input), or a shared-namespace topology decision.
+            claimName: {{ .Values.reposPvc.name }}

@@ -113,8 +113,9 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
 
 - **pnpm workspace, not a monorepo.** M0 (#9) landed the workspace:
   `apps/frontend`, `apps/backend`, `packages/tsconfig`, per-area
-  `AGENTS.md` files; the repository is still docs + agent config +
-  empty-application scaffold (no product code until M1).
+  `AGENTS.md` files; M1/M2 added product code — `packages/shared` (M1),
+  launch/policy/term modules in the backend, the terminal UI in the
+  frontend (M2).
 - **Worktree location:** `/workspace/.omp/worktrees/issue-<N>` (not
   `.claude/`; this project uses omp).
 - **Dependency install step (user host-side):** the dev container does
@@ -123,6 +124,7 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
   contract, long-term memory).
 - **Where things live:** UI in `apps/frontend/`
   (React 19 + PatternFly 6 + Vite), backend in `apps/backend/` (Fastify),
+  shared package `packages/shared` (repos/harness constants + types),
   shared tsconfig in `packages/tsconfig`, Helm chart in `infra/helm/agents-jukebox`,
   docs in `docs/`, agent config in `.omp/`.
 
@@ -141,7 +143,10 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
   `helm template` renders, values documented in `docs/architecture/`.
 - **Completeness layers:** for a docs/config change — every referencing file
   updated (grep the changed symbol), no stale links. After M0 — shared
-  types, backend, frontend, i18n, tests.
+  types, backend, frontend, i18n, tests. Since M2, the websocket
+  protocol lives in two places (`apps/backend/src/term/term.ts` bridge +
+  `apps/frontend/src/term/Terminal.tsx` client) — frame-shape changes
+  touch both.
 - **Docs gate (always available):** internal links resolve
   (`grep -oP '\]\([^)]+\)'` over changed `.md` files, each target exists);
   YAML frontmatter of edited `.omp` skills/agents parses.
@@ -164,7 +169,7 @@ Map to the generic list in `implement-milestone`:
 | Generic trigger | In this repo |
 |---|---|
 | Schema or migrations | none yet; after M0, anything under `apps/backend/src/db/` |
-| Shared packages | none yet; after M0, any package consumed by both apps |
+| Shared packages | `packages/shared` (in use since M1 — repos/harness constants consumed by both apps) |
 | Auth/session/scoping | OIDC source (S1), gateway auth config, session handling |
 | Secrets, credentials, env | OpenShell provider attachment, env injection, provider profiles (S8) — invariant 3/6 |
 | Infrastructure and CI | `infra/helm/**`, GitHub workflow files, M0 tooling config |
@@ -176,10 +181,11 @@ Map to the generic list in `implement-milestone`:
 
 - **Named rule sets:** `.omp/RULES.md` (git permissions, 5 rules);
   `AGENTS.md` invariants (7, numbered); `docs/README.md` documentation
-  rules. ADRs `docs/architecture/adrs/` (7, admission-gated).
-- **Boundary-review instructions:** none yet — `boundary-reviewer` agent's
-  dimensions apply as written (console/gateway contract, NetworkPolicy
-  pairs once `infra/helm/` exists).
+  rules. ADRs `docs/architecture/adrs/` (8, admission-gated).
+- **Boundary-review instructions:** none beyond the `boundary-reviewer`
+  agent's dimensions as written (console/gateway contract, NetworkPolicy
+  pairs — M1/M2 exercised the SDK create/exec boundary; M2 added the
+  `/term` websocket as a second browser-facing boundary).
 - **Project skills implementation may invoke:** none — the emauria-specific
   skills were removed in the adaptation sweep; skills remaining are
   workflow skills (`plan-milestone`, `implement-milestone`, `implement`,

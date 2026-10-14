@@ -1,0 +1,11 @@
+node_modules
+dist
+logs
+.omp
+.git
+.env
+.envrc
+.kubeconfig
+.kube
+.turbo
+.pnpm-store

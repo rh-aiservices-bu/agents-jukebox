@@ -1,19 +1,18 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-
+import { REPOS_MOUNT_PATH } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import type { BackendConfig } from '../config.js';
-import { REPOS_MOUNT_PATH } from '../driver-config.js';
 import { type CloneCreateRequest, errorCode, type GatewayClient } from '../gateway/client.js';
 
 // S6:337-338: delete drains in ~30-60 s; 120 s leaves headroom.
-const DELETE_TIMEOUT_MS = 120_000;
-const NAME_PATTERN = /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/;
-const NAME_MAX_LENGTH = 63;
+export const DELETE_TIMEOUT_MS = 120_000;
+export const NAME_PATTERN = /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/;
+export const NAME_MAX_LENGTH = 63;
 // Route-local terminal phases; 'stopping'/'deleting' are transitional and
 // reported as-is (SandboxPhaseName — SDK client.d.ts).
-const TERMINAL_PHASES: Record<string, true> = {
+export const TERMINAL_PHASES: Record<string, true> = {
   completed: true,
   error: true,
   stopped: true,

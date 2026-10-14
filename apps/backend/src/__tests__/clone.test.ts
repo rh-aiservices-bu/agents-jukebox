@@ -1,13 +1,14 @@
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Harness } from '@agents-jukebox/shared';
 
 import { SdkError, type SdkErrorCode } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 
 import { createApp } from '../app.js';
-import type { BackendConfig } from '../config.js';
+import type { BackendConfig, HarnessTemplateConfig } from '../config.js';
 import { createGatewayClient, type GatewayClient } from '../gateway/client.js';
 import { composeCloneCreateRequest, deterministicCloneRequestId } from '../repos/clone.js';
 
@@ -29,13 +30,77 @@ afterEach(async () => {
 });
 
 interface GatewayFakes {
-  createClone: ReturnType<typeof vi.fn>;
-  getStatus: ReturnType<typeof vi.fn>;
-  deleteAndWait: ReturnType<typeof vi.fn>;
+  createClone: Mock;
+  getStatus: Mock;
+  deleteAndWait: Mock;
+  createLaunch: Mock;
+  createTemplate: Mock;
+  deleteTemplate: Mock;
+  listTemplates: Mock;
+  execInteractive: Mock;
+  execStream: Mock;
+  listSandboxes: Mock;
+  getSandbox: Mock;
+  getSandboxLogs: Mock;
+  stopSandbox: Mock;
+  deleteSandbox: Mock;
 }
 
 function makeFakes(): GatewayFakes {
-  return { createClone: vi.fn(), getStatus: vi.fn(), deleteAndWait: vi.fn() };
+  return {
+    createClone: vi.fn(),
+    getStatus: vi.fn(),
+    deleteAndWait: vi.fn(),
+    createLaunch: vi.fn(),
+    createTemplate: vi.fn(),
+    deleteTemplate: vi.fn(),
+    listTemplates: vi.fn(),
+    execInteractive: vi.fn(),
+    execStream: vi.fn(),
+    listSandboxes: vi.fn(),
+    getSandbox: vi.fn(),
+    getSandboxLogs: vi.fn(),
+    stopSandbox: vi.fn(),
+    deleteSandbox: vi.fn(),
+  };
+}
+
+// The five-row harness template record the extended BackendConfig requires
+// (full shape, deterministic template names, any image strings — the clone
+// flow never reads them).
+function harnessTemplatesFixture(): Record<Harness, HarnessTemplateConfig> {
+  return {
+    ccbox: {
+      templateName: 'ccbox-worker',
+      image: 'quay.io/guimou/ccbox:2.1.296',
+      cpu: '2',
+      memory: '4Gi',
+    },
+    ocbox: {
+      templateName: 'ocbox-worker',
+      image: 'quay.io/guimou/ocbox:1.19.0',
+      cpu: '2',
+      memory: '4Gi',
+    },
+    qcbox: {
+      templateName: 'qcbox-worker',
+      image: 'quay.io/guimou/qcbox:0.25.1',
+      cpu: '2',
+      memory: '4Gi',
+    },
+    cxbox: {
+      templateName: 'cxbox-worker',
+      image: 'quay.io/guimou/cxbox:0.162.1',
+      cpu: '2',
+      memory: '4Gi',
+    },
+    ompbox: {
+      templateName: 'ompbox-worker',
+      image: 'quay.io/guimou/ompbox:18.10.1',
+      cpu: '2',
+      memory: '4Gi',
+    },
+  };
 }
 
 function makeConfig(reposRoot: string): BackendConfig {
@@ -47,7 +112,12 @@ function makeConfig(reposRoot: string): BackendConfig {
     cloneTemplate: 'repos-clone',
     gitProviderName: 'git-provider',
     reposRoot,
+    harnessTemplates: harnessTemplatesFixture(),
+    reposPvcClaim: 'repos-pvc',
     port: 3000,
+    termMaxFrameBytes: 65536,
+    termStdinWatermarkBytes: 4194304,
+    termIdleCloseMs: 55000,
   };
 }
 
@@ -56,6 +126,17 @@ async function makeApp(fakes: GatewayFakes, reposRoot: string) {
     createClone: fakes.createClone,
     getStatus: fakes.getStatus,
     deleteAndWait: fakes.deleteAndWait,
+    createLaunch: fakes.createLaunch,
+    createTemplate: fakes.createTemplate,
+    deleteTemplate: fakes.deleteTemplate,
+    listTemplates: fakes.listTemplates,
+    execInteractive: fakes.execInteractive,
+    execStream: fakes.execStream,
+    listSandboxes: fakes.listSandboxes,
+    getSandbox: fakes.getSandbox,
+    getSandboxLogs: fakes.getSandboxLogs,
+    stopSandbox: fakes.stopSandbox,
+    deleteSandbox: fakes.deleteSandbox,
   };
   return createApp({ clone: { gateway, config: makeConfig(reposRoot) } });
 }
@@ -383,7 +464,12 @@ describe('createGatewayClient (real transport)', () => {
       cloneTemplate: 'repos-clone',
       gitProviderName: 'git-provider',
       reposRoot: await emptyTree(),
+      harnessTemplates: harnessTemplatesFixture(),
+      reposPvcClaim: 'repos-pvc',
       port: 3000,
+      termMaxFrameBytes: 65536,
+      termStdinWatermarkBytes: 4194304,
+      termIdleCloseMs: 55000,
     };
     const gateway = await createGatewayClient(config);
 
