@@ -488,14 +488,26 @@ await client.sandboxTemplates.create({
   `fsGroup` ownership, the per-sandbox filesystem policy (#26), the
   terminal bridge (#27) and the lifecycle panel (#28) are implemented
   and verified in-container but **not yet validated on the real
-  gateway** — real-gateway legs pending
-  (runbook under M2 above). A launched worker still mounts the whole
-  repos PVC at `/sandbox/repos` (request-level policy, same mount shape
-  as `repos-clone`); the composed shape (S2 candidate + `.config`
-  read-only + per-harness state dirs + `/dev/pts`) and the denial
-  matrix (siblings, PVC root, `/.openshell`) must hold live.
-  Launched workers are **not one-shot** — no terminal-phase cleanup; a
-  worker stays `ready` until the panel (#28) stops/deletes it.
+  gateway** — real-gateway legs pending. **D7 stop leg: PASS (2026-10-14,
+  15:35Z)** — direct-facade launch `ccbox-d7worker` (composing the
+  backend's own composer + policy + requestId, bypassing the
+  repo-validation route blocked by the finding below) → panel list shows
+  it `provisioning` → `ready` (label `agents-jukebox.io/launch`,
+  template `ccbox-worker`) → `POST /api/sandboxes/ccbox-d7worker/stop` →
+  **202**, phase **`stopped` within 5 s** (no observed `stopping`
+  intermediate — the poll interval missed it or the transition was
+  immediate); re-POST of the same stop within the window → **202**
+  (at-most-once `deterministicStopRequestId` replay, phase stayed
+  `stopped`, no error) — the endpoint ships, the D7 fallback (delete +
+  re-create) is NOT needed. The stopped row renders in the panel
+  (stopped is a ref phase, not deleted).
+  A launched worker still mounts the whole repos PVC at `/sandbox/repos`
+  (request-level policy, same mount shape as `repos-clone`); the composed
+  shape (S2 candidate + `.config` read-only + per-harness state dirs +
+  `/dev/pts`) and the denial matrix (siblings, PVC root, `/.openshell`)
+  must hold live. Launched workers are **not one-shot** — no
+  terminal-phase cleanup; a worker stays `ready` until the panel (#28)
+  stops/deletes it.
 - No template Update RPC (template changes = delete + re-create); the
   prover 0.1.3 needs byte-identical path sets for filesystem additions.
 - Throwaway spike fixtures remain on the cluster (gateway install
