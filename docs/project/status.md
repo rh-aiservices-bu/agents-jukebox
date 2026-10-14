@@ -16,21 +16,22 @@ stop leg, 4e/4f/4g).
 
 ## Current phase / milestone
 
-Phase 1 — **M2 (Launch + terminal) — waves 1–3 COMPLETE** (issues
-  #25–#28). All four issues are implemented, multi-seat reviewed,
-  post-merge verified and accepted on `milestone/m2-launch-terminal` @
-  `2cdabc3b` (24 commits over `dev` @ `7d1cdac0`: merges 7b84af05 +
-  fe5554a4 + 5ebc18d1 + 1795c922, gate/verification fixes b00330e4 +
-  57626cb8 + d7ac0bad + ab9f4c90, docs d6ae1947 + 2cdabc3b).
-  Verification at HEAD: backend tsc 0 + 114/114 tests (9 files), shared
-  4/4 + tsc 0, frontend 16/16 on the #28 files (Terminal.test.tsx loads
-  only once @xterm is installed host-side), frontend tsc 0 on the #28
-  files, biome fully clean. Acceptance: ACCEPTED (accept-28.md — the
-  changelog correction + the benign call-time-deferred
-  gateway/client.ts ↔ repos/clone.ts import cycle recorded). The
-  milestone branch is **not yet merged to `dev`** — the milestone PR +
-  the in-cluster deploy + the real-gateway legs remain. M1 is merged
-  and validated — its issue table is preserved under `## Done` below.
+Phase 1 — **M2 (Launch + terminal) MERGED** (PR #35 → `dev`,
+  2026-10-14 20:19Z; all four issues #25–#28 auto-closed). The
+  milestone branch's full trail: 4 issues implemented, multi-seat
+  reviewed, post-merge verified and accepted; CI green after the
+  lockfile regen (`118c494f`); CI on dev is green. In-cluster deploy
+  verified (backend `Running` under `restricted-v2`, `/sandbox/repos`
+  and mTLS mounted, `/health` ok) and the real-gateway legs driven live:
+  template seed PASS, clone legs PASS (tiny), **D7 stop PASS** (202,
+  `stopped` < 5 s, at-most-once replay), 4g demonstrated.
+  **M2's GitHub milestone does not exist** (the issues were tracked
+  without one). Next: **plan M3** (credentials + editor links) with
+  plan-milestone; two open threads ride in: #36 (large-clone transfer
+  death, root cause unknown) and the console-topology decision
+  (backend namespace placement — the namespace-scoped PVC finding).
+  Frontend Deployment remains scaled to 0 until a frontend build lands
+  (#25 follow-up).
 
 | Issue | Deliverable | Status |
 |---|---|---|
@@ -45,23 +46,18 @@ sweeper — the plan-D7 pull-driven-cleanup residual) and **#32** (unified
 error-body shape — the clone API's `{ error: { code, message } }` vs the
 repo list's bare `{ error: string }`).
 
-**Next (order):** (1) the milestone PR `milestone/m2-launch-terminal` →
-`dev` (all of #28 is on the branch; no separate #28 branch to merge —
-user permission per `.omp/RULES.md`; PR draft at
-`.omp/plans/m2-pr.md`); (2) host-side `pnpm install` + the full gate
-(backend tsc/tests, shared, frontend tsc — which needs the pinned
-@xterm/xterm + @xterm/addon-fit installed); (3) the in-cluster deploy
-of the backend (runbook below); (4) the real-gateway legs — the five
-template seeds + list, launch each harness → `ready`, at-most-once
-requestId replay, the composed policy's denial matrix live, the
-terminal attach legs, the **D7 stop leg** (launch →
-`POST /api/sandboxes/:name/stop` → phase `stopping` → `stopped`, 24 h
-replay window), the panel's launch→highlight navigation, the D6
-default rendering of a clone-labeled sandbox, and the M1-deferred
-**4e/4f/4g** (unblocked once the in-cluster backend mounts the repos
-PVC at `/sandbox/repos`). ADR candidates (ADR-009 launch-flow gateway
-contract + the `/dev/pts` S2-policy note) are ratified at the M2
-wrap-up — listed in `.omp/plans/m2-pr.md`, not yet written.
+**Next (order):** (1) **plan M3** (credentials + editor links) — the
+`overall-plan.md` M3 candidates: provider attachments per create
+(S8: one profile per harness, by reference — the settled S6 shape),
+editor deep-links (`--editor vscode|cursor`), shared env ConfigMap
+(ADR-006 channel 1). Run plan-milestone over the M3 candidates + the
+riding threads (#36 large-clone transfer death; the console-topology
+decision from the namespace-scoped PVC finding — backend placement in
+the sandbox namespace or a topology change). (2) ADR writes: ADR-009
+(launch-flow gateway contract) and the `/dev/pts` S2-policy note are
+**ratified but unwritten** — they land with the M3 wrap-up or as a
+docs PR before it. (3) The frontend build + `apps/frontend/Dockerfile`
+(#25 follow-up; the Deployment is scaled to 0 until then).
 
 **Real-gateway legs (2026-10-12, first run):** git provider `github-clone`
 created (profile `github-https` imported platform-scoped — no built-in
