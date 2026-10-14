@@ -54,6 +54,12 @@ backend:
 # server.sandboxNamespace is unset — spike S4); the documented apply step
 # targets that namespace.
 reposPvc:
+  # The chart's release-namespace claim (the backend pod's mount). PVCs are
+  # namespace-scoped: the sandbox namespace's same-name claim is a DIFFERENT
+  # filesystem (live finding 2026-10-14) — the backend cannot mount it from
+  # another namespace. Clones land on the sandbox-namespace claim (the
+  # sandbox pods' resolution); the console-launch flow therefore requires
+  # the backend in the sandbox namespace (M3 input).
   name: repos-pvc
   storageClass: ocs-external-storagecluster-cephfs
   size: 10Gi
