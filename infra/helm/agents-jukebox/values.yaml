@@ -38,6 +38,16 @@ backend:
   # ownership without per-file chmod.
   podSecurityContext:
     fsGroup: 1000790000
+  # restricted-v2 requirements (the release namespace carries
+  # pod-security audit/warn=restricted — S5's SCC gotcha): non-root,
+  # no privilege escalation, all capabilities dropped, runtime seccomp.
+  containerSecurityContext:
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+    seccompProfile:
+      type: RuntimeDefault
 # Shared repos PVC (ADR-002/ADR-003). The PVC must live in the gateway's
 # sandbox namespace (the gateway release namespace when
 # server.sandboxNamespace is unset — spike S4); the documented apply step

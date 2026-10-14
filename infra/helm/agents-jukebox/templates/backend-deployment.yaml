@@ -14,14 +14,14 @@ spec:
       labels:
         {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "backend") | nindent 8 }}
     spec:
-      {{- with .Values.backend.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- toYaml .Values.backend.podSecurityContext | nindent 8 }}
       containers:
         - name: backend
           image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
           imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- toYaml .Values.backend.containerSecurityContext | nindent 12 }}
           env:
             - name: PORT
               value: {{ .Values.backend.port | quote }}
