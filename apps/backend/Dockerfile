@@ -15,7 +15,7 @@ COPY . .
 # .npmrc (registry routing only), consumed by install, and deleted in this
 # SAME RUN layer so it never persists in an image layer (invariant 6).
 ARG NPM_TOKEN
-RUN set -euo pipefail \
+RUN set -eu \
     && printf '//npm.pkg.github.com/:_authToken=%s\n' "${NPM_TOKEN}" >> .npmrc \
     && pnpm --filter @agents-jukebox/backend... --frozen-lockfile install \
     && pnpm --filter @agents-jukebox/backend... build \
