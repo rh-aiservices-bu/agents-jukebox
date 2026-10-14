@@ -8,11 +8,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
-M2 (Launch + terminal) waves 1–2 (#25, #26, #27) integrated on
-`milestone/m2-launch-terminal` (merges `7b84af05` + `fe5554a4` +
-`5ebc18d1`, gate fixes `b00330e4` + `57626cb8` + `d7ac0bad`); #28
-(lifecycle panel) is wave 3. M1 (Repos + clone flow) merged into `dev`
-via PR #34 (2026-10-12, merge commit `073d7bd6`, CI green).
+M2 (Launch + terminal) waves 1–3 complete on `milestone/m2-launch-terminal`
+@ `2cdabc3b` (24 commits over `dev` @ `7d1cdac0`): merges `7b84af05` (#25) +
+`fe5554a4` (#26) + `5ebc18d1` (#27) + `1795c922` (#28), gate/verification
+fixes `b00330e4` + `57626cb8` + `d7ac0bad` + `f51fab5d` + `3891ea4a` +
+`ab9f4c90`. Verified + accepted in-container; the milestone PR, the
+in-cluster deploy and the real-gateway legs remain. M1 (Repos + clone
+flow) merged into `dev` via PR #34 (2026-10-12, merge commit `073d7bd6`,
+CI green).
 
 ### Added
 

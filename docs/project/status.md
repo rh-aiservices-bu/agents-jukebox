@@ -2,40 +2,42 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-13 — M2 (Launch + terminal) **waves 1–3**: **#25**
-(sandbox launch + five templates + full M2 gateway-client surface +
-backend image/helm), **#26** (per-sandbox filesystem policy, `/dev/pts`
-included), **#27** (gRPC exec → websocket terminal bridge + xterm host
-route) and **#28** (sandbox lifecycle panel: list/stop/logs proxies +
-the frontend console shell) are implemented on
-`milestone/m2-launch-terminal` + `feat/m2-28-lifecycle-panel`; in-cluster
-deployment and the real-gateway legs (incl. the D7 stop leg, 4e/4f/4g)
-pending.
+Updated: 2026-10-13 — M2 (Launch + terminal) **waves 1–3 COMPLETE**:
+**#25** (sandbox launch + five templates + full M2 gateway-client
+surface + backend image/helm), **#26** (per-sandbox filesystem policy,
+`/dev/pts` included), **#27** (gRPC exec → websocket terminal bridge +
+xterm host route) and **#28** (sandbox lifecycle panel: list/stop/logs/
+delete proxies + the frontend console shell) are implemented, verified
+and accepted on `milestone/m2-launch-terminal` @ `2cdabc3b` (24 commits
+over `dev` @ `7d1cdac0`, including the #28 feature branch merge
+`1795c922` + verification fixes `ab9f4c90`). Next: the milestone PR →
+`dev`, the in-cluster deploy and the real-gateway legs (incl. the D7
+stop leg, 4e/4f/4g).
 
 ## Current phase / milestone
 
-Phase 1 — **M2 (Launch + terminal) — waves 1–2 integrated, wave 3 (#28)
-  in flight** (issues #25–#28). #25/#26/#27 are implemented, reviewed
-  (multi-seat) and integrated on `milestone/m2-launch-terminal` @
-  `d7ac0ba` (15 commits over `dev` @ `7d1cdac0`; merges 7b84af05 +
-  fe5554a4 + 5ebc18d1, gate fixes b00330e4 + 57626cb8 + d7ac0bad).
-  #28 (lifecycle panel) is built on `feat/m2-28-lifecycle-panel` (the
-  five list/stop/logs/delete proxies + tightened facade + the frontend
-  console shell/panel/store/detail) — post-merge gates, the real-gateway
-  legs (incl. the D7 stop leg) and in-cluster deploy pending. Post-merge
-  gates green (waves 1–2): backend tsc 0 + 96/96 tests (term 12,
-  policy 6, clone 78), shared 4/4 + tsc 0, biome fully clean (0 errors /
-  0 warnings, 21 files); frontend tsc fails only on the pinned
-  @xterm/xterm + @xterm/addon-fit (not yet installed in-container — the
-  user's host-side `pnpm install` lands them). M1 is merged and
-  validated — its issue table is preserved under `## Done` below.
+Phase 1 — **M2 (Launch + terminal) — waves 1–3 COMPLETE** (issues
+  #25–#28). All four issues are implemented, multi-seat reviewed,
+  post-merge verified and accepted on `milestone/m2-launch-terminal` @
+  `2cdabc3b` (24 commits over `dev` @ `7d1cdac0`: merges 7b84af05 +
+  fe5554a4 + 5ebc18d1 + 1795c922, gate/verification fixes b00330e4 +
+  57626cb8 + d7ac0bad + ab9f4c90, docs d6ae1947 + 2cdabc3b).
+  Verification at HEAD: backend tsc 0 + 114/114 tests (9 files), shared
+  4/4 + tsc 0, frontend 16/16 on the #28 files (Terminal.test.tsx loads
+  only once @xterm is installed host-side), frontend tsc 0 on the #28
+  files, biome fully clean. Acceptance: ACCEPTED (accept-28.md — the
+  changelog correction + the benign call-time-deferred
+  gateway/client.ts ↔ repos/clone.ts import cycle recorded). The
+  milestone branch is **not yet merged to `dev`** — the milestone PR +
+  the in-cluster deploy + the real-gateway legs remain. M1 is merged
+  and validated — its issue table is preserved under `## Done` below.
 
 | Issue | Deliverable | Status |
 |---|---|---|
 | #25 | Sandbox launch — `POST /api/sandboxes/launch` + `GET /api/sandboxes/:name/status`, five harness workload templates (`seedHarnessTemplates`), full M2 gateway-client surface, per-harness state-dir table, `REPOS_MOUNT_PATH` dedup, backend image + Helm mounts | done (integrated; gate fixes b00330e4 + 57626cb8); in-cluster deploy + real-gateway legs pending |
 | #26 | Per-sandbox filesystem policy (S2 pin) — pure `composePolicy` + `LaunchPolicy` on `LaunchCreateRequest.spec.policy`, request-level only, `/dev/pts` as the fifth rw baseline | done (integrated fe5554a4, gate fix d7ac0bad); real-gateway validation pending |
 | #27 | Terminal bridge (`ExecSandboxInteractive` → xterm.js) — `/term/:name` websocket, tmux setsid bootstrap, frame protocol, facade `execInteractive`/`execStream`, xterm host route | done (integrated 5ebc18d1); in-cluster deploy + real-gateway legs ride the M2 deploy |
-| #28 | Lifecycle panel (list/stop/logs/delete) — five backend proxies over the GatewayClient, facade fill (`listSandboxes`/`getSandbox`/`getSandboxLogs`/`stopSandbox`/`deleteSandbox`), frontend console shell + `DataList` panel + `useSyncExternalStore` store + Status/Logs/Terminal detail tabs | in flight (built on `feat/m2-28-lifecycle-panel`); post-merge gates + real-gateway legs pending (incl. the D7 stop leg) |
+| #28 | Lifecycle panel (list/stop/logs/delete) — five backend proxies over the GatewayClient, facade fill (`listSandboxes`/`getSandbox`/`getSandboxLogs`/`stopSandbox`/`deleteSandbox`), frontend console shell + `DataList` panel + `useSyncExternalStore` store + Status/Logs/Terminal detail tabs | done + accepted (merge 1795c922, fixes f51fab5d + 3891ea4a + ab9f4c90); in-cluster deploy + real-gateway legs pending (incl. the D7 stop leg) |
 
 New in-flight issues filed during the run (both attached to M1, neither
 blocks the milestone PR): **#31** (clone-registry shrink + orphan-sandbox
@@ -43,21 +45,23 @@ sweeper — the plan-D7 pull-driven-cleanup residual) and **#32** (unified
 error-body shape — the clone API's `{ error: { code, message } }` vs the
 repo list's bare `{ error: string }`).
 
-**Next:** #28 (wave 3) is built — the five list/stop/logs/delete proxies
-and the frontend console shell (panel + store + detail tabs + launch
-form). Post-merge: the quality gate (backend tsc/tests, frontend tsc —
-which only fails on the pinned-but-uninstalled @xterm deps until the
-host-side `pnpm install`), then the in-cluster deploy of the backend
-(runbook below) and the real-gateway legs — the **D7 stop leg**
-(launch → `POST /api/sandboxes/:name/stop` → phase `stopping` →
-`stopped`, 24 h replay window), the panel's launch→highlight
-navigation, the D6 default rendering of a clone-labeled sandbox, and
-the M1-deferred **4e/4f/4g** (now unblocked because the in-cluster
-backend mounts the repos PVC at `/sandbox/repos`). Then the milestone
-PR `milestone/m2-launch-terminal` (+ the #28 branch) → `dev` (user
-permission per `.omp/RULES.md`). ADR-009 (launch-flow gateway contract)
-lands at the M2 wrap-up — candidates listed in the 2026-10-13 wrap-up
-sync, not yet written.
+**Next (order):** (1) the milestone PR `milestone/m2-launch-terminal` →
+`dev` (all of #28 is on the branch; no separate #28 branch to merge —
+user permission per `.omp/RULES.md`; PR draft at
+`.omp/plans/m2-pr.md`); (2) host-side `pnpm install` + the full gate
+(backend tsc/tests, shared, frontend tsc — which needs the pinned
+@xterm/xterm + @xterm/addon-fit installed); (3) the in-cluster deploy
+of the backend (runbook below); (4) the real-gateway legs — the five
+template seeds + list, launch each harness → `ready`, at-most-once
+requestId replay, the composed policy's denial matrix live, the
+terminal attach legs, the **D7 stop leg** (launch →
+`POST /api/sandboxes/:name/stop` → phase `stopping` → `stopped`, 24 h
+replay window), the panel's launch→highlight navigation, the D6
+default rendering of a clone-labeled sandbox, and the M1-deferred
+**4e/4f/4g** (unblocked once the in-cluster backend mounts the repos
+PVC at `/sandbox/repos`). ADR candidates (ADR-009 launch-flow gateway
+contract + the `/dev/pts` S2-policy note) are ratified at the M2
+wrap-up — listed in `.omp/plans/m2-pr.md`, not yet written.
 
 **Real-gateway legs (2026-10-12, first run):** git provider `github-clone`
 created (profile `github-https` imported platform-scoped — no built-in
@@ -148,9 +152,9 @@ What M1 inherits from the spikes — one handoff bullet each:
 
 ## Done
 
-### M2 (waves 1–2 integrated — #25 + #26 + #27; wave 3 #28 in flight)
+### M2 (waves 1–3 complete — #25 + #26 + #27 + #28)
 
-- #28 lifecycle panel (wave 3, in flight): `apps/backend/src/sandboxes/`
+- #28 lifecycle panel (wave 3, done + accepted): `apps/backend/src/sandboxes/`
   with five REST proxies over the GatewayClient — `GET /api/sandboxes`
   (bare summary array), `GET /api/sandboxes/:name` (full detail),
   `GET /api/sandboxes/:name/logs` (`?lines=` 0-100000, absent = gateway
@@ -181,7 +185,10 @@ What M1 inherits from the spikes — one handoff bullet each:
   a minimal launch form (harness `Select`, repo `TextInput` from
   `GET /api/repos`, optional command, `POST /api/sandboxes/launch`; on
   202 the panel highlights the new row) plus the panel. No new
-  dependencies; `vite.config.ts`, `main.tsx`, `Terminal.tsx` untouched.
+  dependencies; `vite.config.ts` and `main.tsx` untouched (fix rounds
+  added `role="application"` to the xterm container in
+  `src/term/Terminal.tsx` and RTL `afterEach(cleanup)` in
+  `src/test/setup.ts`).
 
 - #26 per-sandbox filesystem policy (S2 pin): `apps/backend/src/policy.ts`
   with the structural `LaunchPolicy` shape + a pure `composePolicy`
@@ -457,24 +464,18 @@ await client.sandboxTemplates.create({
 - The backend image reference is now real (built from
   `apps/backend/Dockerfile`, `quay.io/guimou/agents-jukebox-backend:0.2.0`);
   the **frontend** image reference in values.yaml is still a placeholder.
-- M2 wave 1: the five harness templates, the launch routes, and the
-  cross-pod CephFS `fsGroup` ownership are implemented but **not yet
-  validated on the real gateway** — in-cluster deployment + real-gateway
-  legs pending (runbook under M2 above).
-- M2 wave 2: the per-sandbox filesystem policy (#26) is implemented but
-  **not yet validated on the real gateway** — a launched worker still
-  mounts the whole repos PVC at `/sandbox/repos` (request-level policy,
-  same mount shape as `repos-clone`); the composed shape (S2 candidate +
-  `.config` read-only + per-harness state dirs + `/dev/pts`) and the
-  denial matrix (siblings, PVC root, `/.openshell`) must hold live on
-  the in-cluster backend.
-- M2 wave 2: the terminal bridge (#27) needs the #26 policy's
-  `/dev/pts` for any live attach — satisfied by `composePolicy`; the
-  attach legs still ride the in-cluster M2 deploy.
-- M2 wave 1: launched workers are **not one-shot** — the launch status
-  route performs no terminal-phase cleanup; a worker stays `ready` until
-  #28 stops/deletes it (no stop/logs surface yet — #28; the terminal
-  surface landed in #27).
+- M2 (all waves): the five harness templates, the launch routes, the
+  cross-pod CephFS `fsGroup` ownership, the per-sandbox filesystem
+  policy (#26), the terminal bridge (#27) and the lifecycle panel (#28)
+  are implemented and verified in-container but **not yet validated on
+  the real gateway** — in-cluster deployment + real-gateway legs pending
+  (runbook under M2 above). A launched worker still mounts the whole
+  repos PVC at `/sandbox/repos` (request-level policy, same mount shape
+  as `repos-clone`); the composed shape (S2 candidate + `.config`
+  read-only + per-harness state dirs + `/dev/pts`) and the denial
+  matrix (siblings, PVC root, `/.openshell`) must hold live.
+  Launched workers are **not one-shot** — no terminal-phase cleanup; a
+  worker stays `ready` until the panel (#28) stops/deletes it.
 - No template Update RPC (template changes = delete + re-create); the
   prover 0.1.3 needs byte-identical path sets for filesystem additions.
 - Throwaway spike fixtures remain on the cluster (gateway install
@@ -499,10 +500,13 @@ await client.sandboxTemplates.create({
   deleting), the `useSyncExternalStore` `sandboxStore` (5 s poll,
   `stopUnavailable` D7 fallback latch), and the `SandboxDetail`
   Status/Logs/Terminal tabs (Terminal mounts #27's `Terminal`,
-  `mountOnEnter` for a lazy websocket). Static-only in the worktree
-  (no node_modules in-container) — post-merge quality gate + the real-
-  gateway legs (incl. the D7 stop leg) and the in-cluster deploy are
-  pending; known-limitations gains nothing new.
+  `mountOnEnter` for a lazy websocket). Merged into
+  `milestone/m2-launch-terminal` (1795c922), verification fixes
+  ab9f4c90 (reply type, verbatim 502 messages, RTL cleanup, PF prop
+  names, store timer typing), acceptance ACCEPTED; post-merge gates
+  green (backend tsc 0 + 114/114, shared 4/4, frontend 16/16 on the
+  #28 files, biome clean); the real-gateway legs (incl. the D7 stop
+  leg) and the in-cluster deploy remain.
 - 2026-10-13: M2 waves 1–2 complete — #26 (per-sandbox filesystem
   policy: pure `composePolicy` + structural `LaunchPolicy` on
   `LaunchCreateRequest.spec.policy`, request-level only; `/dev/pts` as
