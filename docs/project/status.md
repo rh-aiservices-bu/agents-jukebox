@@ -267,12 +267,15 @@ Per-harness template names are overridable via `LAUNCH_TEMPLATE_<HARNESS>`
 #### In-cluster deployment runbook (M2 wave 1)
 
 ```sh
-# 1. Build + push the backend image (build context = repo root).
-#    The GitHub-Packages NPM_TOKEN is a build-arg, scrubbed in one RUN layer.
-docker build -t quay.io/guimou/agents-jukebox-backend:0.2.0 \
+# 1. Build + push the backend image (build context = repo root; podman,
+#    not docker). The GitHub-Packages NPM_TOKEN is a build-arg, scrubbed
+#    in one RUN layer. The image lives in the rh-aiservices-bu org on
+#    quay.io (not guimou).
+podman build -t quay.io/rh-aiservices-bu/agents-jukebox-backend:0.2.0 \
   --build-arg NPM_TOKEN="${NPM_TOKEN}" \
   -f apps/backend/Dockerfile .
-docker push quay.io/guimou/agents-jukebox-backend:0.2.0
+podman login quay.io   # rh-aiservices-bu push rights required
+podman push quay.io/rh-aiservices-bu/agents-jukebox-backend:0.2.0
 
 # 2. mTLS client secret — the chart's own existing-secret reference (the
 #    chart templates only the secret NAME + key PATHS, never material —
@@ -285,7 +288,7 @@ kubectl -n openshell get secret openshell-client-tls -o yaml \
 #    + backend.podSecurityContext.fsGroup).
 helm upgrade --install agents-jukebox infra/helm/agents-jukebox \
   -n agents-jukebox --create-namespace \
-  --set backend.image.repository=quay.io/guimou/agents-jukebox-backend \
+  --set backend.image.repository=quay.io/rh-aiservices-bu/agents-jukebox-backend \
   --set backend.image.tag=0.2.0
 ```
 
@@ -462,8 +465,9 @@ await client.sandboxTemplates.create({
 - ccbox `claude` binary not exec-readable by the sandbox uid (0700
   coder, no sudo) — ccbox-image/OpenShell-runtime integration item.
 - The backend image reference is now real (built from
-  `apps/backend/Dockerfile`, `quay.io/guimou/agents-jukebox-backend:0.2.0`);
-  the **frontend** image reference in values.yaml is still a placeholder.
+  `apps/backend/Dockerfile`,
+  `quay.io/rh-aiservices-bu/agents-jukebox-backend:0.2.0`); the
+  **frontend** image reference in values.yaml is still a placeholder.
 - M2 (all waves): the five harness templates, the launch routes, the
   cross-pod CephFS `fsGroup` ownership, the per-sandbox filesystem
   policy (#26), the terminal bridge (#27) and the lifecycle panel (#28)
