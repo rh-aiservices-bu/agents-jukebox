@@ -475,11 +475,20 @@ await client.sandboxTemplates.create({
   image); the Deployment is **scaled to 0** by the operator (an
   ErrImagePull pod serves nothing) — restore `replicas 1` when a frontend
   build lands (#25 follow-up).
-- M2 (all waves): the five harness templates, the launch routes, the
-  cross-pod CephFS `fsGroup` ownership, the per-sandbox filesystem
-  policy (#26), the terminal bridge (#27) and the lifecycle panel (#28)
-  are implemented and verified in-container but **not yet validated on
-  the real gateway** — in-cluster deployment + real-gateway legs pending
+- **LIVE FINDING (2026-10-14, topology):** the release namespace's
+  `repos-pvc` and the sandbox namespace's same-name claim are **different
+  filesystems** (PVCs are namespace-scoped — the backend in
+  `agents-jukebox` cannot mount the `openshell` claim). Clones land on
+  the **sandbox-namespace** claim (the sandbox pods resolve `repos-pvc`
+  there), so the backend's `existsSync(join(reposRoot, repo))` fails and
+  the console-launch flow rejects every repo (`repo_not_found`). The
+  backend must run in the **sandbox namespace** (or a shared-namespace
+  topology decision) — **M3 input**, launch legs blocked until then.
+- M2 (all waves): the five harness templates, the cross-pod CephFS
+  `fsGroup` ownership, the per-sandbox filesystem policy (#26), the
+  terminal bridge (#27) and the lifecycle panel (#28) are implemented
+  and verified in-container but **not yet validated on the real
+  gateway** — real-gateway legs pending
   (runbook under M2 above). A launched worker still mounts the whole
   repos PVC at `/sandbox/repos` (request-level policy, same mount shape
   as `repos-clone`); the composed shape (S2 candidate + `.config`
