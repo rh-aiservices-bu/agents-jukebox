@@ -472,8 +472,9 @@ await client.sandboxTemplates.create({
   mTLS mounted, `/health` ok, env verified. The **frontend** Deployment
   pulls the placeholder `agents-jukebox/frontend:0.1.0` (never built; no
   `apps/frontend/Dockerfile` exists — #25 scope covered only the backend
-  image) → ErrImagePull is the expected state until a frontend build
-  lands (#25 follow-up).
+  image); the Deployment is **scaled to 0** by the operator (an
+  ErrImagePull pod serves nothing) — restore `replicas 1` when a frontend
+  build lands (#25 follow-up).
 - M2 (all waves): the five harness templates, the launch routes, the
   cross-pod CephFS `fsGroup` ownership, the per-sandbox filesystem
   policy (#26), the terminal bridge (#27) and the lifecycle panel (#28)
