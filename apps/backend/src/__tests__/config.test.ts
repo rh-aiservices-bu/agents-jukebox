@@ -1,0 +1,105 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { HARNESS_NAMES } from '@agents-jukebox/shared';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import {
+  type BackendConfig,
+  DEFAULT_HARNESS_TEMPLATES,
+  DEFAULT_PROVIDERS,
+  loadConfig,
+} from '../config.js';
+
+const tempRoots: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), prefix));
+  tempRoots.push(root);
+  return root;
+}
+
+afterEach(async () => {
+  await Promise.all(tempRoots.map((root) => rm(root, { recursive: true, force: true })));
+  tempRoots.length = 0;
+});
+
+describe('loadConfig (providers + shared env keys)', () => {
+  // loadConfig reads the mTLS PEMs from disk, so each case writes temp PEM
+  // files and points the env at them (the blueprint's assumed side effect).
+  async function loadWith(overrides: Record<string, string>): Promise<BackendConfig> {
+    const dir = await makeTempDir('cfg-');
+    const cert = join(dir, 'client.crt');
+    const key = join(dir, 'client.key');
+    await writeFile(cert, 'CERT\n');
+    await writeFile(key, 'KEY\n');
+    const env: Record<string, string | undefined> = {
+      OPENSHELL_GATEWAY: 'https://127.0.0.1:18080',
+      OPENSHELL_CLIENT_CERT: cert,
+      OPENSHELL_CLIENT_KEY: key,
+      GIT_PROVIDER_NAME: 'git-provider',
+      ...overrides,
+    };
+    return loadConfig(env);
+  }
+
+  it('defaults providers to the five ratified D6 ids', async () => {
+    const config = await loadWith({});
+    expect(config.providers.ccbox).toBe('m8-ccbox-claude-maas');
+    expect(config.providers.ocbox).toBe('m8-ocbox-opencode-maas');
+    expect(config.providers.qcbox).toBe('m8-qcbox-qwen-maas');
+    expect(config.providers.cxbox).toBe('m8-cxbox-codex-maas');
+    expect(config.providers.ompbox).toBe('m8-ompbox-omp-maas');
+    expect(config.sharedEnvConfigMap).toBe('agents-jukebox-shared-env');
+    expect(config.sharedEnvNamespace).toBeUndefined();
+  });
+
+  it('LAUNCH_PROVIDER_<HARNESS> overrides only the named harness', async () => {
+    const config = await loadWith({ LAUNCH_PROVIDER_QCBOX: 'custom-qwen' });
+    expect(config.providers.qcbox).toBe('custom-qwen');
+    // No other harness is touched by the override.
+    for (const harness of HARNESS_NAMES) {
+      if (harness === 'qcbox') {
+        continue;
+      }
+      expect(config.providers[harness]).toBe(DEFAULT_PROVIDERS[harness]);
+      expect(config.harnessTemplates[harness].templateName).toBe(
+        DEFAULT_HARNESS_TEMPLATES[harness].templateName,
+      );
+    }
+  });
+
+  it('an empty or whitespace-only override stores "" (opt-out)', async () => {
+    const empty = await loadWith({ LAUNCH_PROVIDER_CCBOX: '' });
+    expect(empty.providers.ccbox).toBe('');
+    const whitespace = await loadWith({ LAUNCH_PROVIDER_CCBOX: ' ' });
+    expect(whitespace.providers.ccbox).toBe('');
+  });
+
+  it('SHARED_ENV_CONFIGMAP / SHARED_ENV_NAMESPACE override', async () => {
+    const config = await loadWith({
+      SHARED_ENV_CONFIGMAP: 'my-env',
+      SHARED_ENV_NAMESPACE: 'openshell',
+    });
+    expect(config.sharedEnvConfigMap).toBe('my-env');
+    expect(config.sharedEnvNamespace).toBe('openshell');
+  });
+
+  it('a provider name failing the pattern throws at load', async () => {
+    await expect(loadWith({ LAUNCH_PROVIDER_CCBOX: 'Bad Name' })).rejects.toThrow(
+      'LAUNCH_PROVIDER_CCBOX',
+    );
+    const tooLong = 'a'.repeat(129);
+    await expect(loadWith({ LAUNCH_PROVIDER_CCBOX: tooLong })).rejects.toThrow(
+      'LAUNCH_PROVIDER_CCBOX',
+    );
+  });
+
+  it('an unknown LAUNCH_PROVIDER_* key is ignored', async () => {
+    const config = await loadWith({ LAUNCH_PROVIDER_FOOBOX: 'foo-provider' });
+    for (const harness of HARNESS_NAMES) {
+      expect(config.providers[harness]).toBe(DEFAULT_PROVIDERS[harness]);
+    }
+  });
+});

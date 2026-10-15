@@ -22,6 +22,18 @@ CI green).
 
 ### Added
 
+- M3 wave 1 (issue #38) — per-harness provider attachments by reference:
+  the launch route composes the per-harness inference provider INSTANCE
+  name from `config.providers` into the create overlay's `providers`
+  array when the body omits it (body `providers` remains a
+  full-replacement override; explicit `[]` = no-provider); config gains
+  the per-harness table `DEFAULT_PROVIDERS` (five ratified D6 ids:
+  m8-ccbox-claude-maas / m8-ocbox-opencode-maas / m8-qcbox-qwen-maas /
+  m8-cxbox-codex-maas / m8-ompbox-omp-maas) with `LAUNCH_PROVIDER_<HARNESS>`
+  per-harness env override (`` '' `` = opt-out, pattern-gated fail-loud
+  at load) plus the M3-c env-source keys `SHARED_ENV_CONFIGMAP` (default
+  `agents-jukebox-shared-env`) / `SHARED_ENV_NAMESPACE` (optional);
+  `PROVIDER_PATTERN` moved to config.ts as the single source of truth.
 - M3 wave 1 (issue #41) — frontend container image: new
   `apps/frontend/Dockerfile` (node:22-slim builder with the pnpm
   workspace install — `--filter @agents-jukebox/frontend...` links the

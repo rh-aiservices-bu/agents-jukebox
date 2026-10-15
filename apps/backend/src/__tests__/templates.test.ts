@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 import {
   type BackendConfig,
   DEFAULT_HARNESS_TEMPLATES,
+  DEFAULT_PROVIDERS,
   type HarnessTemplateConfig,
   loadConfig,
 } from '../config.js';
@@ -48,6 +49,8 @@ function makeSeedConfig(reposRoot: string): BackendConfig {
     gitProviderName: 'git-provider',
     reposRoot,
     harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
+    providers: { ...DEFAULT_PROVIDERS },
+    sharedEnvConfigMap: 'agents-jukebox-shared-env',
     reposPvcClaim: 'repos-pvc',
     port: 3000,
     termMaxFrameBytes: 65536,

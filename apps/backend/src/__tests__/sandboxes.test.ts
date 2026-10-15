@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 
 import { createApp } from '../app.js';
-import type { BackendConfig } from '../config.js';
+import { type BackendConfig, DEFAULT_PROVIDERS } from '../config.js';
 import { deterministicStopRequestId, type GatewayClient, type LogLine } from '../gateway/client.js';
 
 // The lifecycle panel proxies are tested over `fastify.inject` with a fake
@@ -69,6 +69,8 @@ function makeConfig(): BackendConfig {
         memory: '4Gi',
       },
     },
+    providers: { ...DEFAULT_PROVIDERS },
+    sharedEnvConfigMap: 'agents-jukebox-shared-env',
     reposPvcClaim: 'repos-pvc',
     port: 3000,
     termMaxFrameBytes: 65536,
