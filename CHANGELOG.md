@@ -8,6 +8,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+M3-a console topology complete (issue #37) on
+`fix/m3-37-console-topology`; the cluster redeploy is the end-of-wave leg.
+
 M2 (Launch + terminal) waves 1–3 complete on `milestone/m2-launch-terminal`
 @ `2cdabc3b` (24 commits over `dev` @ `7d1cdac0`): merges `7b84af05` (#25) +
 `fe5554a4` (#26) + `5ebc18d1` (#27) + `1795c922` (#28), gate/verification
@@ -445,6 +448,16 @@ CI green).
 
 ### Fixed
 
+- M3-a console topology (issue #37): one release into the `openshell`
+  sandbox namespace — the backend now reads the same `repos-pvc` the
+  sandboxes mount (the namespace-scoped PVC finding, the M2 LIVE
+  FINDING's root cause); `podSecurityContext.fsGroup` 1000800000 →
+  1000790000 (the `openshell` SCC range); the chart keeps rendering the
+  PVC (spec unchanged) and adopts the pre-existing bound claim via
+  `helm --take-ownership`; the runbook drops the mTLS secret-copy step
+  (`openshell-client-tls` originates in `openshell`) and gains teardown and
+  PVC pre-flight steps; NOTES.txt, overview.md and status.md updated;
+  no backend/frontend code change.
 - M0 skeleton review round 1 (issue #9): CI installs pnpm via `pnpm/action-setup` before `setup-node` caches it (setup-node's `cache: pnpm` requires pnpm on PATH); frontend `index.html` moved to `apps/frontend/index.html` (Vite default entry); Helm chart uses the `fullname` helper for resource names (honors `--release-name`) and `PORT` from `values.yaml`; dead root `@types/node` dep, dead turbo `lint`/`format` tasks and inert root vitest `include`/`exclude` removed; `CONTRIBUTING.md` quality-gate wording names the actual CI job order and the raw Biome command.
 - M0 drift findings: `docs/development/agent-profile.md` layout/verification/runtime sections updated to reflect landed M0 (pnpm workspace live, dependency install user host-side, scoped gate wording, dev-runtime host-side with log-based verification); `CONTRIBUTING.md` spike list corrected to S1–S9 (nine records) and the toolchain claim corrected (host shells install pnpm 9 directly, no Corepack).
 
