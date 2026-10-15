@@ -273,17 +273,32 @@ podman build -t quay.io/rh-aiservices-bu/agents-jukebox-backend:0.2.0 \
 podman login quay.io   # rh-aiservices-bu push rights required
 podman push quay.io/rh-aiservices-bu/agents-jukebox-backend:0.2.0
 
-# 2. mTLS client secret — the chart's own existing-secret reference (the
-#    chart templates only the secret NAME + key PATHS, never material —
-#    invariant 6). Copy the gateway client certs into the release namespace:
-kubectl -n openshell get secret openshell-client-tls -o yaml \
-  | kubectl apply -n agents-jukebox -f -
-#    (secret keys: tls.crt / tls.key / ca.crt)
+# 2. Pre-flight (PVC adoption): render the claim spec and diff it
+#    against the live one — PVC specs are immutable except size, so the
+#    storageClass (ocs-external-storagecluster-cephfs), accessModes
+#    (ReadWriteMany) and size (10Gi) must match, or the upgrade fails
+#    loudly:
+helm template agents-jukebox infra/helm/agents-jukebox \
+  -n openshell -s templates/repos-pvc.yaml
+kubectl -n openshell get pvc repos-pvc -o yaml
 
-# 3. Deploy (values: backend.image.* + backend.openshell.* + backend.repos.*
-#    + backend.podSecurityContext.fsGroup).
+# 3. Teardown: uninstall the old release in its own namespace. Its claim
+#    agents-jukebox/repos-pvc is the EMPTY one (the 2026-10-14 finding
+#    proved it) and goes with it; the data-bearing openshell claim is
+#    untouched.
+helm uninstall agents-jukebox -n agents-jukebox
+#    Optional follow-on (once the namespace is empty):
+#    kubectl delete ns agents-jukebox
+
+# 4. Deploy into the gateway's sandbox namespace (M3-a topology). No
+#    --create-namespace: openshell already exists. --take-ownership
+#    adopts the pre-existing bound repos-pvc (it carried no helm
+#    ownership annotations). The openshell-client-tls secret originates
+#    in openshell — there is no secret-copy step (values:
+#    backend.image.* + backend.openshell.* + backend.repos.* +
+#    backend.podSecurityContext.fsGroup).
 helm upgrade --install agents-jukebox infra/helm/agents-jukebox \
-  -n agents-jukebox --create-namespace \
+  -n openshell --take-ownership \
   --set backend.image.repository=quay.io/rh-aiservices-bu/agents-jukebox-backend \
   --set backend.image.tag=0.2.0
 ```
@@ -301,17 +316,20 @@ S4 verified the PVC root is `root:1000790000` setgid and **CephFS honors
 fsGroup**. Setting the backend pod's `fsGroup: 1000790000` makes the
 kubelet apply that gid to the CephFS volume root and add it to the
 backend pod's supplementary groups, so files either pod creates are
-readable/writable by both — no per-file chmod.
+readable/writable by both — no per-file chmod. `1000790000` is the
+`openshell` SCC range, and `openshell` is the release namespace since
+M3-a — the pre-fix chart shipped `1000800000` (the `agents-jukebox`
+range), the mismatch this diff fixes.
 
 Deploy-only verification (no real gateway needed):
 
 ```sh
-kubectl -n agents-jukebox get pods   # backend Running
+kubectl -n openshell get pods   # backend Running
 # repos PVC mounted + fsGroup applied (entries owned 1000790000):
-kubectl -n agents-jukebox exec deploy/agents-jukebox-backend -- ls -ln /sandbox/repos
+kubectl -n openshell exec deploy/agents-jukebox-backend -- ls -ln /sandbox/repos
 # mTLS mounted by name (cert/key/ca present, no material in the manifest):
-kubectl -n agents-jukebox exec deploy/agents-jukebox-backend -- ls -l /etc/openshell-client
-kubectl -n agents-jukebox exec deploy/agents-jukebox-backend -- curl -s localhost:3000/health
+kubectl -n openshell exec deploy/agents-jukebox-backend -- ls -l /etc/openshell-client
+kubectl -n openshell exec deploy/agents-jukebox-backend -- curl -s localhost:3000/health
 ```
 
 Then the **real-gateway legs** (now unblocked — the in-cluster backend
@@ -470,16 +488,22 @@ await client.sandboxTemplates.create({
   `apps/frontend/Dockerfile` exists — #25 scope covered only the backend
   image); the Deployment is **scaled to 0** by the operator (an
   ErrImagePull pod serves nothing) — restore `replicas 1` when a frontend
-  build lands (#25 follow-up).
-- **LIVE FINDING (2026-10-14, topology):** the release namespace's
-  `repos-pvc` and the sandbox namespace's same-name claim are **different
-  filesystems** (PVCs are namespace-scoped — the backend in
-  `agents-jukebox` cannot mount the `openshell` claim). Clones land on
-  the **sandbox-namespace** claim (the sandbox pods resolve `repos-pvc`
-  there), so the backend's `existsSync(join(reposRoot, repo))` fails and
-  the console-launch flow rejects every repo (`repo_not_found`). The
-  backend must run in the **sandbox namespace** (or a shared-namespace
-  topology decision) — **M3 input**, launch legs blocked until then.
+  build lands (#25 follow-up). The console release moves to the
+  `openshell` sandbox namespace on the next deploy (M3-a); the recorded
+  `fsGroup`/uid 1000800000 state is pre-M3-a history.
+- **LIVE FINDING (2026-10-14, topology) — RESOLVED by M3-a (2026-10-15):**
+  one release into `openshell` (chart + runbook updated; the pre-existing
+  bound `repos-pvc` adopted via `helm --take-ownership`; `fsGroup` →
+  1000790000; the cluster redeploy is the end-of-wave leg). Original
+  finding, kept as history: the release namespace's `repos-pvc` and the
+  sandbox namespace's same-name claim are **different filesystems**
+  (PVCs are namespace-scoped — the backend in `agents-jukebox` cannot
+  mount the `openshell` claim). Clones land on the **sandbox-namespace**
+  claim (the sandbox pods resolve `repos-pvc` there), so the backend's
+  `existsSync(join(reposRoot, repo))` fails and the console-launch flow
+  rejects every repo (`repo_not_found`). The backend must run in the
+  **sandbox namespace** (or a shared-namespace topology decision) —
+  **M3 input**, launch legs blocked until then.
 - M2 (all waves): the five harness templates, the cross-pod CephFS
   `fsGroup` ownership, the per-sandbox filesystem policy (#26), the
   terminal bridge (#27) and the lifecycle panel (#28) are implemented
