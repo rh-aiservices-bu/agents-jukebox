@@ -77,6 +77,8 @@ function makeConfig(): BackendConfig {
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,
     termIdleCloseMs: 55000,
+    cloneSweepIntervalMs: 60_000,
+    cloneOrphanAgeMs: 600_000,
   };
 }
 
@@ -129,6 +131,7 @@ async function makeApp(fakes: SandboxFakes) {
     getSandboxLogs: fakes.getSandboxLogs,
     stopSandbox: fakes.stopSandbox,
     deleteSandbox: fakes.deleteSandbox,
+    listCloneSweepCandidates: vi.fn(),
   };
   const app = createApp({ sandboxes: { gateway, config: makeConfig() } });
   apps.push(app);

@@ -271,6 +271,7 @@ const toGatewayClient = (fake: FakeGateway): GatewayClient =>
     createTemplate: vi.fn(),
     deleteTemplate: vi.fn(),
     listTemplates: vi.fn(),
+    listCloneSweepCandidates: vi.fn(),
     listSandboxes: vi.fn(),
     getSandbox: vi.fn(),
     getSandboxLogs: vi.fn(),
@@ -302,6 +303,8 @@ function makeConfig(): BackendConfig {
     termMaxFrameBytes: 512,
     termStdinWatermarkBytes: 64,
     termIdleCloseMs: 50,
+    cloneSweepIntervalMs: 60_000,
+    cloneOrphanAgeMs: 600_000,
   };
 }
 

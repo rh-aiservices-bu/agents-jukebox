@@ -24,6 +24,8 @@ export interface BackendConfig {
   termMaxFrameBytes: number; // TERM_MAX_FRAME_BYTES, default 65536 — ws maxPayload + JSON-level frame bound
   termStdinWatermarkBytes: number; // TERM_STDIN_WATERMARK_BYTES, default 4194304 — supervisor's 4 MiB pending-stdin bound
   termIdleCloseMs: number; // TERM_IDLE_CLOSE_MS, default 55000 — peer-idle close under the supervisor's 60 s
+  cloneSweepIntervalMs: number; // CLONE_SWEEP_INTERVAL_MS, default 60000 — #31 orphan-sweeper tick period
+  cloneOrphanAgeMs: number; // CLONE_ORPHAN_AGE_MS, default 600000 — #31 terminal-phase age threshold (10 min)
 }
 
 /** Per-harness sandbox workload template (D8, ratified Decision 2026-10-13):
@@ -144,6 +146,8 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   const termMaxFrameBytes = positiveIntEnv(env, 'TERM_MAX_FRAME_BYTES', 65536);
   const termStdinWatermarkBytes = positiveIntEnv(env, 'TERM_STDIN_WATERMARK_BYTES', 4194304);
   const termIdleCloseMs = positiveIntEnv(env, 'TERM_IDLE_CLOSE_MS', 55000);
+  const cloneSweepIntervalMs = positiveIntEnv(env, 'CLONE_SWEEP_INTERVAL_MS', 60_000);
+  const cloneOrphanAgeMs = positiveIntEnv(env, 'CLONE_ORPHAN_AGE_MS', 600_000);
 
   const clientCert = readPemFile(env, 'OPENSHELL_CLIENT_CERT');
   const clientKey = readPemFile(env, 'OPENSHELL_CLIENT_KEY');
@@ -194,5 +198,7 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     termMaxFrameBytes,
     termStdinWatermarkBytes,
     termIdleCloseMs,
+    cloneSweepIntervalMs,
+    cloneOrphanAgeMs,
   };
 }

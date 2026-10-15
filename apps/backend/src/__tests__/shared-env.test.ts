@@ -1,4 +1,4 @@
-import { DEFAULT_HARNESS_TEMPLATES, type BackendConfig } from '../config.js';
+import { DEFAULT_HARNESS_TEMPLATES, DEFAULT_PROVIDERS, type BackendConfig } from '../config.js';
 import { readSharedEnv, type SharedEnvRequest } from '../shared-env.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -25,11 +25,13 @@ function makeConfig(): BackendConfig {
     gitProviderName: 'git-provider',
     reposRoot: '/sandbox/repos',
     harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
-    reposPvcClaim: 'repos-pvc',
+    providers: { ...DEFAULT_PROVIDERS },
     port: 3000,
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,
     termIdleCloseMs: 55000,
+    cloneSweepIntervalMs: 60_000,
+    cloneOrphanAgeMs: 600_000,
   };
 }
 

@@ -65,6 +65,24 @@ CI green).
   unchanged) + the `BACKEND_SERVICE_URL` env on the frontend Deployment;
   `replicaCount: 1` re-renders the previously scaled-to-0 Deployment at
   the next `helm upgrade`.
+- M3 wave 1 (issue #31) — clone-registry eviction + orphan-sandbox
+  sweeper: the clone status route evicts its registry entry when a poll
+  observes `not_found` (the documented terminal → `deleted` → 404 poll
+  sequence is preserved — eviction lands one observation after the
+  terminal one, and the terminal arm's fire-and-forget cleanup delete is
+  unchanged); new `repos/sweeper.ts` (`sweepOnce` + `startCloneSweeper`)
+  deletes clone-labeled (`agents-jukebox.io/clone`) sandboxes in a
+  terminal phase older than `CLONE_ORPHAN_AGE_MS` (default `600000`) on a
+  `CLONE_SWEEP_INTERVAL_MS` tick (default `60000`), each delete riding
+  `deleteAndWait` with the listed sandbox id as `expectedSandboxId`
+  (at-most-once + the delete-vs-recreate guard — a second, additive
+  cleanup channel to the pull-driven path, ADR-008 decision 1); new
+  raw-RPC facade member `listCloneSweepCandidates` (server-side label
+  selector, `pageSize: 0` + `nextPageToken` pagination, numeric-enum
+  phase mapping, `metadata.createdTime` → ms projection); two
+  `positiveIntEnv` config knobs `cloneSweepIntervalMs` /
+  `cloneOrphanAgeMs` (fail-loud, env-overridable, chart untouched per the
+  `TERM_*` precedent).
 - M2 (Launch + terminal) wave 3 (issue #28) — sandbox lifecycle
   console: new `apps/frontend/src/lib/sandboxStore.ts`, a plain
   `useSyncExternalStore` module (no state library) that polls

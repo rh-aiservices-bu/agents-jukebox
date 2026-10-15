@@ -82,6 +82,8 @@ function makeConfig(
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,
     termIdleCloseMs: 55000,
+    cloneSweepIntervalMs: 60_000,
+    cloneOrphanAgeMs: 600_000,
   };
 }
 
@@ -105,6 +107,7 @@ async function makeApp(
     getSandboxLogs: vi.fn(),
     stopSandbox: vi.fn(),
     deleteSandbox: vi.fn(),
+    listCloneSweepCandidates: vi.fn(),
   };
   return createApp({
     launch: { gateway, config: makeConfig(reposRoot, providerOverrides) },
@@ -645,6 +648,8 @@ describe('createGatewayClient (real transport)', () => {
       termMaxFrameBytes: 65536,
       termStdinWatermarkBytes: 4194304,
       termIdleCloseMs: 55000,
+      cloneSweepIntervalMs: 60_000,
+      cloneOrphanAgeMs: 600_000,
     };
     const gateway = await createGatewayClient(config);
 
