@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 
 import {
   type BackendConfig,
+  DEFAULT_CLONE_TEMPLATE,
   DEFAULT_HARNESS_TEMPLATES,
   type HarnessTemplateConfig,
   loadConfig,
@@ -38,6 +39,10 @@ const D8_IMAGES: Record<Harness, string> = {
   ompbox: 'quay.io/guimou/ompbox:18.10.1',
 };
 
+// #39 (M3-c) — the shared non-secret env (ADR-006 channel 1) every seeded
+// template carries when non-empty.
+const SHARED_ENV = { TZ: 'UTC', HTTPS_PROXY: 'http://127.0.0.1:3128' };
+
 function makeSeedConfig(reposRoot: string): BackendConfig {
   return {
     gateway: 'https://127.0.0.1:18080',
@@ -45,6 +50,7 @@ function makeSeedConfig(reposRoot: string): BackendConfig {
     clientKey: Buffer.alloc(0),
     workspace: 'default',
     cloneTemplate: 'repos-clone',
+    sharedEnvConfigMap: 'agents-jukebox-shared-env',
     gitProviderName: 'git-provider',
     reposRoot,
     harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
@@ -69,7 +75,7 @@ describe('DEFAULT_HARNESS_TEMPLATES (D8 table)', () => {
 describe('composeHarnessTemplateSpec', () => {
   it.each(HARNESS_NAMES)('deep-equals the repos-clone shape for %s', (harness: Harness) => {
     const entry = DEFAULT_HARNESS_TEMPLATES[harness];
-    const spec = composeHarnessTemplateSpec(entry, 'repos-pvc');
+    const spec = composeHarnessTemplateSpec(entry, 'repos-pvc', {});
     expect(spec).toEqual({
       metadata: { name: `${harness}-worker` },
       spec: {
@@ -84,8 +90,36 @@ describe('composeHarnessTemplateSpec', () => {
 
   it('substitutes the claim name verbatim in the driverConfig', () => {
     const entry = DEFAULT_HARNESS_TEMPLATES.ccbox;
-    const spec = composeHarnessTemplateSpec(entry, 'spike-s4-repos');
+    const spec = composeHarnessTemplateSpec(entry, 'spike-s4-repos', {});
     expect(spec.spec.driverConfig).toEqual(composeReposMount('spike-s4-repos'));
+  });
+
+  it.each(HARNESS_NAMES)(
+    'bakes the shared env into spec.workload.environment for %s',
+    (harness: Harness) => {
+      const entry = DEFAULT_HARNESS_TEMPLATES[harness];
+      const spec = composeHarnessTemplateSpec(entry, 'repos-pvc', SHARED_ENV);
+      expect(spec.spec.workload.environment).toEqual(SHARED_ENV);
+      // image/resources/driverConfig are untouched by the env.
+      expect(spec.spec.workload.image).toBe(D8_IMAGES[harness]);
+      expect(spec.spec.workload.resources).toEqual({ cpu: '2', memory: '4Gi' });
+      expect(spec.spec.driverConfig).toEqual(composeReposMount('repos-pvc'));
+    },
+  );
+
+  it('omits the environment key entirely for an empty shared env map', () => {
+    const entry = DEFAULT_HARNESS_TEMPLATES.ccbox;
+    const spec = composeHarnessTemplateSpec(entry, 'repos-pvc', {});
+    expect('environment' in spec.spec.workload).toBe(false);
+  });
+
+  it('copies the shared env — mutating the returned map never aliases the caller', () => {
+    const entry = DEFAULT_HARNESS_TEMPLATES.ccbox;
+    const spec = composeHarnessTemplateSpec(entry, 'repos-pvc', SHARED_ENV);
+    const env = spec.spec.workload.environment;
+    expect(env).toBeDefined();
+    (env as Record<string, string>).TZ = 'MUTATED';
+    expect(SHARED_ENV.TZ).toBe('UTC');
   });
 });
 
@@ -135,50 +169,85 @@ function makeGateway(fakes: TemplateGatewayFakes): GatewayClient {
 }
 
 describe('seedHarnessTemplates', () => {
-  it('deletes then creates each template in HARNESS_NAMES order', async () => {
+  it('deletes then creates each of the SIX templates in order', async () => {
     const fakes = makeTemplateFakes();
     fakes.deleteTemplate.mockResolvedValue(undefined);
     fakes.createTemplate.mockResolvedValue(undefined);
 
-    await seedHarnessTemplates(makeGateway(fakes), makeSeedConfig(await makeTempDir('seed-')));
+    await seedHarnessTemplates(
+      makeGateway(fakes),
+      makeSeedConfig(await makeTempDir('seed-')),
+      SHARED_ENV,
+    );
 
-    // Five deletes and five creates, one pair per harness.
-    expect(fakes.deleteTemplate).toHaveBeenCalledTimes(5);
-    expect(fakes.createTemplate).toHaveBeenCalledTimes(5);
+    // Six deletes and six creates: one pair per harness in HARNESS_NAMES
+    // order, then the clone flow's sixth (config.cloneTemplate).
+    expect(fakes.deleteTemplate).toHaveBeenCalledTimes(6);
+    expect(fakes.createTemplate).toHaveBeenCalledTimes(6);
 
-    // Per-harness name pairs, in HARNESS_NAMES order — the loop deletes
-    // then creates, so the i-th delete and i-th create share a template name.
+    // Per-template name pairs in order — the loop deletes then creates,
+    // so the i-th delete and i-th create share a template name.
     const deleteNames = fakes.deleteTemplate.mock.calls.map((c) => c[0] as string);
     const createNames = fakes.createTemplate.mock.calls.map((c) => c[0].metadata.name);
     const workspaceArgs = fakes.createTemplate.mock.calls.map((c) => c[1]);
-    const expectedNames = HARNESS_NAMES.map((h) => `${h}-worker`);
+    const expectedNames = [...HARNESS_NAMES.map((h) => `${h}-worker`), 'repos-clone'];
     expect(deleteNames).toEqual(expectedNames);
     expect(createNames).toEqual(expectedNames);
     expect(workspaceArgs.every((w) => w === 'default')).toBe(true);
+
+    // Every create bakes the shared env into spec.workload.environment.
+    for (const call of fakes.createTemplate.mock.calls) {
+      expect(call[0].spec.workload.environment).toEqual(SHARED_ENV);
+    }
 
     // The create carries the full composed spec (D8 image + repos-clone
     // driverConfig shape) for that harness.
     const firstCreate = fakes.createTemplate.mock.calls[0]?.[0];
     expect(firstCreate).toEqual(
-      composeHarnessTemplateSpec(DEFAULT_HARNESS_TEMPLATES.ccbox, 'repos-pvc'),
+      composeHarnessTemplateSpec(DEFAULT_HARNESS_TEMPLATES.ccbox, 'repos-pvc', SHARED_ENV),
     );
-    const lastCreate = fakes.createTemplate.mock.calls[4]?.[0];
+    // The sixth (index 5) is the clone flow's template: DEFAULT_CLONE_TEMPLATE
+    // (ccbox D8 image + resources) under config.cloneTemplate's name.
+    const lastCreate = fakes.createTemplate.mock.calls[5]?.[0];
     expect(lastCreate).toEqual(
-      composeHarnessTemplateSpec(DEFAULT_HARNESS_TEMPLATES.ompbox, 'repos-pvc'),
+      composeHarnessTemplateSpec(
+        { ...DEFAULT_CLONE_TEMPLATE, templateName: 'repos-clone' },
+        'repos-pvc',
+        SHARED_ENV,
+      ),
     );
+  });
+
+  it('honours the cloneTemplate override for the sixth pair', async () => {
+    const fakes = makeTemplateFakes();
+    fakes.deleteTemplate.mockResolvedValue(undefined);
+    fakes.createTemplate.mockResolvedValue(undefined);
+
+    const config = makeSeedConfig(await makeTempDir('seed-'));
+    config.cloneTemplate = 'custom-clone';
+    await seedHarnessTemplates(makeGateway(fakes), config, SHARED_ENV);
+
+    const deleteNames = fakes.deleteTemplate.mock.calls.map((c) => c[0] as string);
+    const createNames = fakes.createTemplate.mock.calls.map((c) => c[0].metadata.name);
+    expect(deleteNames[5]).toBe('custom-clone');
+    expect(createNames[5]).toBe('custom-clone');
   });
 
   it('tolerates a missing template on delete (facade allowMissing)', async () => {
     const fakes = makeTemplateFakes();
     // delete resolves (the facade's allowMissing turns not_found into
-    // already_absent) — seeding proceeds to create for every harness.
+    // already_absent) — seeding proceeds to create for all six templates.
     fakes.deleteTemplate.mockResolvedValue(undefined);
     fakes.createTemplate.mockResolvedValue(undefined);
 
     await expect(
-      seedHarnessTemplates(makeGateway(fakes), makeSeedConfig(await makeTempDir('seed-'))),
+      seedHarnessTemplates(
+        makeGateway(fakes),
+        makeSeedConfig(await makeTempDir('seed-')),
+        SHARED_ENV,
+      ),
     ).resolves.toBeUndefined();
-    expect(fakes.createTemplate).toHaveBeenCalledTimes(5);
+    expect(fakes.createTemplate).toHaveBeenCalledTimes(6);
   });
 
   it('surfaces a rejected create', async () => {
@@ -187,7 +256,11 @@ describe('seedHarnessTemplates', () => {
     fakes.createTemplate.mockRejectedValueOnce(new Error('template create failed'));
 
     await expect(
-      seedHarnessTemplates(makeGateway(fakes), makeSeedConfig(await makeTempDir('seed-'))),
+      seedHarnessTemplates(
+        makeGateway(fakes),
+        makeSeedConfig(await makeTempDir('seed-')),
+        SHARED_ENV,
+      ),
     ).rejects.toThrow('template create failed');
   });
 });
@@ -244,5 +317,17 @@ describe('loadConfig (env overrides)', () => {
     expect(def.reposPvcClaim).toBe('repos-pvc');
     const overridden = await loadWith({ REPOS_PVC_CLAIM: 'my-repos-pvc' });
     expect(overridden.reposPvcClaim).toBe('my-repos-pvc');
+  });
+
+  it('defaults the shared env ConfigMap name and honours both SHARED_ENV_* keys', async () => {
+    const def = await loadWith({});
+    expect(def.sharedEnvConfigMap).toBe('agents-jukebox-shared-env');
+    expect(def.sharedEnvNamespace).toBeUndefined();
+    const overridden = await loadWith({
+      SHARED_ENV_CONFIGMAP: 'my-shared-env',
+      SHARED_ENV_NAMESPACE: 'other-ns',
+    });
+    expect(overridden.sharedEnvConfigMap).toBe('my-shared-env');
+    expect(overridden.sharedEnvNamespace).toBe('other-ns');
   });
 });

@@ -219,35 +219,46 @@ What M1 inherits from the spikes — one handoff bullet each:
   A launched worker is **not one-shot** — no terminal-phase cleanup; it
   stays `ready` until #28 stops/deletes it.
 
-#### The five harness templates — one-time cluster fixtures
+#### The six workload templates — one-time cluster fixtures
 
 SDK-created cluster fixtures (Q2: never chart/manifest-owned), seeded via
-`seedHarnessTemplates` — delete + re-create per template in `HARNESS_NAMES`
-order (idempotent; `deleteTemplate` tolerates a missing template via the
-facade's `allowMissing`, and there is no template Update RPC, so delete +
-re-create is the only maintenance path — same as `repos-clone`). Operator
-snippet — run once per cluster, and again after any template deletion,
-before the first real launch. `loadConfig`/`createGatewayClient` are the
-backend's own entrypoints (same PEM-file-read env the deployment sets), so
-the script inherits the deployment's gateway/workspace/claim config:
+`seedHarnessTemplates` — delete + re-create per template: the five
+`HARNESS_NAMES` harness templates in order, then the clone flow's sixth
+(`config.cloneTemplate` — #39, so the clone sandboxes carry the shared
+env like the workers do). Idempotent (`deleteTemplate` tolerates a
+missing template via the facade's `allowMissing`, and there is no
+template Update RPC, so delete + re-create is the only maintenance path).
+Operator-invoked — run once per cluster, and again after any template
+deletion, before the first real launch. **Conformant run mode (M3-c):
+in-pod** — the shared-env read (ADR-006 channel 1) needs the pod's own
+ServiceAccount token, so host-side-with-port-forward is no longer
+conformant for the env leg:
 
-```ts
-// operator fixture script — same env as the backend deployment (OPENSHELL_*),
-// run host-side with a gateway port-forward
-import { loadConfig } from './src/config.js';
-import { createGatewayClient } from './src/gateway/client.js';
-import { seedHarnessTemplates } from './src/launch/templates.js';
-
+```sh
+kubectl -n openshell exec deploy/<release>-backend -- node --input-type=module -e "
+const { loadConfig } = await import('/deploy/dist/config.js');
+const { createGatewayClient } = await import('/deploy/dist/gateway/client.js');
+const { readSharedEnv } = await import('/deploy/dist/shared-env.js');
+const { seedHarnessTemplates } = await import('/deploy/dist/launch/templates.js');
 const config = loadConfig(process.env);
+const sharedEnv = await readSharedEnv(config);
 const gateway = await createGatewayClient(config);
-await seedHarnessTemplates(gateway, config);   // deletes then creates all five
+await seedHarnessTemplates(gateway, config, sharedEnv);   // deletes then creates all six
+console.log('seeded six templates with', Object.keys(sharedEnv).length, 'shared env entries');
+"
 ```
 
-The five templates (D8, ratified — Decision 2026-10-13). Image reference
-uses the **tag**; the index digest is recorded for the audit trail only.
-All five carry `usr/bin/tmux` + `usr/bin/setsid` (D8 layer scan) — #27's
-prerequisite. Resources `{ cpu: '2', memory: '4Gi' }` (the `repos-clone`
-precedent); the repos-PVC driver config is `composeReposMount('repos-pvc')`.
+The six templates (D8, ratified — Decision 2026-10-13; the sixth is the
+clone flow's `repos-clone` — see below). Image reference uses the **tag**;
+the index digest is recorded for the audit trail only. All six carry
+`usr/bin/tmux` + `usr/bin/setsid` (D8 layer scan — the `repos-clone` sixth
+reuses the ccbox D8 image) — #27's prerequisite. Resources
+`{ cpu: '2', memory: '4Gi' }` for all six; the repos-PVC driver config is
+`composeReposMount('repos-pvc')`. #39: each seeded template bakes the
+shared non-secret env into `spec.workload.environment` (ADR-006 channel 1
+— `readSharedEnv` reads the `agents-jukebox-shared-env` ConfigMap
+in-cluster via the backend's ServiceAccount; empty or absent ConfigMap →
+the key is omitted entirely).
 
 | Harness | templateName | Image (`workload.image`) | Index digest (2026-10-12, recorded) |
 |---|---|---|---|
@@ -335,7 +346,7 @@ kubectl -n openshell exec deploy/agents-jukebox-backend -- curl -s localhost:300
 Then the **real-gateway legs** (now unblocked — the in-cluster backend
 mounts the repos PVC at `/sandbox/repos`):
 
-1. Seed the five templates (snippet above).
+1. Seed the six templates (snippet above, in-pod).
 2. Clone a repo (M1 flow) so `REPOS_ROOT/<repo>` exists.
 3. `POST /api/sandboxes/launch` `{"harness":"ccbox","repo":"<repo>"}` →
    202 `{ name, repo, harness, sandboxName: "ccbox-<repo>", requestId }`;
@@ -402,11 +413,17 @@ M1 issue table (merged + validated — kept for reference):
 
 #### The `repos-clone` template — one-time cluster fixture
 
-Created once per cluster via the SDK (operator prose, NOT a chart
-artifact — OQ-2 decision, dated comment on issue #23, 2026-10-11). There
-is no template Update RPC in the SDK, so a spec change means delete +
-re-create. Re-run this before the first real clone after any template
-deletion:
+**#39 (M3-c):** now seeded by the same `seedHarnessTemplates` path — the
+sixth delete+create pair after the five harness templates (image = the
+ccbox D8 tag via `DEFAULT_CLONE_TEMPLATE`, resources `2`/`4Gi` per the
+repos-clone precedent, the shared env baked in like the workers; the name
+is still `OPENSHELL_CLONE_TEMPLATE`-overridable). It is re-created on
+every shared-env change (six templates, delete + re-create — no Update
+RPC). The manual SDK snippet below remains the documented fallback
+(operator prose, NOT a chart artifact — OQ-2 decision, dated comment on
+issue #23, 2026-10-11); re-run it only if the seed path is unavailable.
+There is no template Update RPC in the SDK, so a spec change means
+delete-and-recreate:
 
 ```ts
 await client.sandboxTemplates.create({

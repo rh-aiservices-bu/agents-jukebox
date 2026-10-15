@@ -149,13 +149,17 @@ export interface LogLine {
 /**
  * Structural template-create shape (mirrors the `repos-clone` fixture shape,
  * status.md:150-160). `driverConfig` stays loose (`Record<string, unknown>`)
- * and is cast once at the SDK boundary in `createTemplate`.
+ * and is cast once at the SDK boundary in `createTemplate`. `environment`
+ * is the template-owned shared env (ADR-006 channel 1), baked at template
+ * create; per-launch `spec.environment` is hard-rejected on the template
+ * path (S6:126-132) and `composeLaunchCreateRequest` stays untouched.
  */
 export interface TemplateCreateRequest {
   metadata: { name: string };
   spec: {
     workload: {
       image: string;
+      environment?: Record<string, string>;
       resources: { cpu: string; memory: string };
     };
     driverConfig: Record<string, unknown>;

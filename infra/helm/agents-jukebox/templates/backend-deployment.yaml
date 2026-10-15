@@ -16,6 +16,8 @@ spec:
     spec:
       securityContext:
         {{- toYaml .Values.backend.podSecurityContext | nindent 8 }}
+      # Reads the shared-env ConfigMap (backend-role: get on the one ConfigMap).
+      serviceAccountName: {{ include "agents-jukebox.fullname" . }}-backend
       containers:
         - name: backend
           image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
@@ -33,6 +35,12 @@ spec:
               value: {{ .Values.backend.openshell.gitProviderName | quote }}
             - name: REPOS_ROOT
               value: {{ .Values.backend.repos.mountPath | quote }}
+            - name: SHARED_ENV_CONFIGMAP
+              value: {{ .Values.sharedEnv.configMapName | quote }}
+            {{- if .Values.sharedEnv.namespace }}
+            - name: SHARED_ENV_NAMESPACE
+              value: {{ .Values.sharedEnv.namespace | quote }}
+            {{- end }}
             # File PATHS only — the backend reads each path to a Buffer;
             # secret material never transits env (invariant 6).
             - name: OPENSHELL_CLIENT_CERT
