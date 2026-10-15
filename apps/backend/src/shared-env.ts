@@ -102,6 +102,17 @@ function defaultRequest(
  * into a secret path. */
 const CREDENTIAL_LOOKING_KEY = /(password|passwd|secret|token|api[_-]?key|credential)/i;
 
+/** Reserved Object.prototype keys — a `env[key] = value` with one of
+ * these (notably `__proto__`, where JSON.parse creates an own key the
+ * literal syntax would not) would invoke the inherited accessor and
+ * swap the record's [[Prototype]] instead of setting an own entry
+ * (SEC-39-01). */
+const RESERVED_ENV_KEYS: Record<string, boolean> = {
+  "__proto__": true,
+  constructor: true,
+  prototype: true,
+};
+
 /**
  * Read the shared-env ConfigMap's `data` as `Record<string, string>`.
  *
@@ -156,6 +167,12 @@ export async function readSharedEnv(
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(parsed.data ?? {})) {
     if (value === null || value === undefined) {
+      continue;
+    }
+    // SEC-39-01: `__proto__`/`constructor`/`prototype` would hit the
+    // inherited accessors on assignment; JSON numbers/bools/objects are
+    // not env strings — skip both (a conformant ConfigMap is unaffected).
+    if (Object.hasOwn(RESERVED_ENV_KEYS, key) || typeof value !== 'string') {
       continue;
     }
     if (CREDENTIAL_LOOKING_KEY.test(key)) {

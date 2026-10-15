@@ -37,7 +37,8 @@ CI green).
 - M3 (Credentials + editor links) wave 1 (issue #39) — shared env
   ConfigMap (ADR-006 channel 1): `shared-env.ts` in-cluster ConfigMap
   read (SA token, 404→empty, 403 fail-loud, credential-looking keys
-  warn+include), `seedHarnessTemplates` re-creates SIX templates (five
+  warn+include, reserved Object.prototype keys and non-string values
+  skipped), `seedHarnessTemplates` re-creates SIX templates (five
   harness + `config.cloneTemplate`) with `spec.workload.environment`
   baked in, `DEFAULT_CLONE_TEMPLATE` (ccbox D8 image), the chart's
   FIRST SA/Role/RoleBinding + the ConfigMap template,
