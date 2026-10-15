@@ -139,12 +139,12 @@ describe('startCloneSweeper', () => {
     expect(unrefSpy).toHaveBeenCalledWith(expect.any(Function), 60_000);
     expect(unref).toHaveBeenCalledTimes(1);
     timer = unrefSpy.mock.results[0]?.value as NodeJS.Timeout | undefined;
-    vi.restoreAllMocks();
     clearInterval(timer);
     // Microtask flush: the registration tick resolved its list call once.
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
     expect(gateway.listCloneSweepCandidates).toHaveBeenCalledTimes(1);
+    vi.restoreAllMocks();
   });
 });
