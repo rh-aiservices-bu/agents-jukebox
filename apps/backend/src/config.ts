@@ -13,8 +13,6 @@ export interface BackendConfig {
   caCert?: Buffer; // OPENSHELL_CA_CERT — optional PEM file PATH
   workspace: string; // OPENSHELL_WORKSPACE, default 'default'
   cloneTemplate: string; // OPENSHELL_CLONE_TEMPLATE, default 'repos-clone'
-  sharedEnvConfigMap: string; // SHARED_ENV_CONFIGMAP, default 'agents-jukebox-shared-env' — #38 pre-declares; M3-c channel-1 ConfigMap name
-  sharedEnvNamespace?: string; // SHARED_ENV_NAMESPACE, optional — absent falls back to the in-cluster SA namespace file
   gitProviderName: string; // GIT_PROVIDER_NAME, required — provider NAME only, never material
   sharedEnvConfigMap: string; // SHARED_ENV_CONFIGMAP, default 'agents-jukebox-shared-env' — ConfigMap NAME only, read by M3-c via the backend SA (ADR-006 channel 1)
   sharedEnvNamespace?: string; // SHARED_ENV_NAMESPACE, optional, no default — in-cluster consumer falls back to the SA namespace file; host-side operator flows set it explicitly
