@@ -2,7 +2,10 @@ replicaCount: 1
 
 frontend:
   image:
-    repository: agents-jukebox/frontend
+    # Built from apps/frontend/Dockerfile (build context = repo root) and
+    # pushed to the registry the dev cluster pulls from. The final reference
+    # is a deploy-time value.
+    repository: quay.io/rh-aiservices-bu/agents-jukebox-frontend
     tag: "0.1.0"
   port: 8080
   resources: {}

@@ -22,6 +22,28 @@ CI green).
 
 ### Added
 
+- M3 wave 1 (issue #41) — frontend container image: new
+  `apps/frontend/Dockerfile` (node:22-slim builder with the pnpm
+  workspace install — `--filter @agents-jukebox/frontend...` links the
+  workspace tsconfig devDep; token-less, no frontend dep resolves under
+  `@nvidia` — and `nginxinc/nginx-unprivileged:1.30.6` runtime) serving
+  the vite SPA at `/usr/share/nginx/html` with `try_files $uri
+  /index.html` (the `/terminal/:name` SPA fallback), and
+  `apps/frontend/nginx.conf.template` (baked at
+  `/etc/nginx/templates/default.conf.template`, envsubst-rendered at
+  container start) reverse-proxying `/api/` (http;
+  `proxy_read_timeout 130s` — `DELETE /api/sandboxes/:name` blocks up to
+  the backend's 120 s drain) and `/term/` (websocket:
+  `proxy_http_version 1.1` + `Upgrade`/`Connection` headers +
+  `proxy_read_timeout 3600s` — the term bridge idles clients itself at
+  `TERM_IDLE_CLOSE_MS` 55000) to `${BACKEND_SERVICE_URL}` (the image's
+  `ENV` default `http://localhost:3000` for bare runs; the frontend
+  Deployment's env overrides it in-cluster with the release's backend
+  Service, in-namespace DNS). Chart: `frontend.image.repository`
+  → `quay.io/rh-aiservices-bu/agents-jukebox-frontend` (tag `0.1.0`
+  unchanged) + the `BACKEND_SERVICE_URL` env on the frontend Deployment;
+  `replicaCount: 1` re-renders the previously scaled-to-0 Deployment at
+  the next `helm upgrade`.
 - M2 (Launch + terminal) wave 3 (issue #28) — sandbox lifecycle
   console: new `apps/frontend/src/lib/sandboxStore.ts`, a plain
   `useSyncExternalStore` module (no state library) that polls

@@ -22,4 +22,5 @@ Repos PVC:
 
 Note: the backend image is built from apps/backend/Dockerfile (build context =
 repo root) and pushed to {{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}
-before deploying; the frontend image is still a placeholder.
+before deploying; the frontend likewise from apps/frontend/Dockerfile
+(pushed to {{ .Values.frontend.image.repository }}:{{ .Values.frontend.image.tag }}).
