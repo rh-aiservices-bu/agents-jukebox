@@ -26,6 +26,7 @@ function makeConfig(): BackendConfig {
     reposRoot: '/sandbox/repos',
     harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
     providers: { ...DEFAULT_PROVIDERS },
+    reposPvcClaim: 'repos-pvc',
     port: 3000,
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,

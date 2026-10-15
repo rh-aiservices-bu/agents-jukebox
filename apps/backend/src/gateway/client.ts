@@ -49,6 +49,14 @@ const RAW_PHASE_NAMES: Record<SandboxPhase, SandboxPhaseName> = {
   [SandboxPhase.COMPLETED]: 'completed',
 };
 
+// #31 raw-pagination defense-in-depth cap: the `listCloneSweepCandidates`
+// loop is otherwise bounded only by the gateway's `nextPageToken`; a
+// non-conformant gateway could loop a sweep tick forever. The SDK's
+// curated Pager guards the same class with a continuation-token budget
+// (client.js:413-435); 100 pages × the gateway-default page size (100) =
+// 10 000 sandboxes — far beyond any realistic workspace.
+const SWEEP_MAX_PAGES = 100;
+
 /**
  * Deterministic stop requestId (#28): sha256 over `<workspace>\n<name>`,
  * formatted as UUIDv5 (version nibble 5, variant bits from the digest) —
@@ -576,8 +584,26 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     async listCloneSweepCandidates() {
       try {
         const out: CloneSweepCandidate[] = [];
+        // Defense-in-depth against a non-conformant gateway: the loop is
+        // otherwise bounded only by `nextPageToken`, and a gateway
+        // pagination bug could loop a sweep tick forever. Ports the SDK
+        // Pager's repeated-token check (client.js:405-435) and adds the
+        // page-count cap above; the throws are safe because `sweepOnce`
+        // is catch-all (the next tick retries).
+        const consumedTokens = new Set<string>();
+        let pages = 0;
         let pageToken = '';
         do {
+          if (pages >= SWEEP_MAX_PAGES) {
+            throw new Error(`clone sweep list exceeded ${SWEEP_MAX_PAGES} pages`);
+          }
+          if (pageToken !== '') {
+            if (consumedTokens.has(pageToken)) {
+              throw new Error('clone sweep list received a repeated continuation token');
+            }
+            consumedTokens.add(pageToken);
+          }
+          pages += 1;
           const resp = await client.sandbox.raw.listSandboxes({
             workspaceScope: { selection: { case: 'workspace', value: workspace } },
             pageSize: 0,
