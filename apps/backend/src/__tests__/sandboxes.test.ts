@@ -35,7 +35,6 @@ function makeConfig(): BackendConfig {
     clientKey: Buffer.alloc(0),
     workspace: 'default',
     cloneTemplate: 'repos-clone',
-    sharedEnvConfigMap: 'agents-jukebox-shared-env',
     gitProviderName: 'git-provider',
     reposRoot: '/sandbox/repos',
     harnessTemplates: {

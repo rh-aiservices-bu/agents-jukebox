@@ -1,5 +1,6 @@
+import type { IncomingMessage } from 'node:http';
 import { readFileSync } from 'node:fs';
-import { request, type IncomingMessage } from 'node:https';
+import { request } from 'node:https';
 
 import type { BackendConfig } from './config.js';
 

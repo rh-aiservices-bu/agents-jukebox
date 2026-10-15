@@ -57,7 +57,7 @@ describe('sweepOnce', () => {
     expect(gateway.deleteAndWait).toHaveBeenCalledWith('clone-repo-a', DELETE_TIMEOUT_MS, 'sb-1');
   });
 
-  it.each(['error', 'stopped'])('deletes the other terminal phases (%s)', async (phase) => {
+  it.each(['error', 'stopped'] as const)('deletes the other terminal phases (%s)', async (phase) => {
     const { gateway } = await tick([{ ...BASE, phase }]);
     expect(gateway.deleteAndWait).toHaveBeenCalledWith('clone-repo-a', DELETE_TIMEOUT_MS, 'sb-1');
   });

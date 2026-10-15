@@ -56,7 +56,6 @@ function makeSeedConfig(reposRoot: string): BackendConfig {
     reposRoot,
     harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
     providers: { ...DEFAULT_PROVIDERS },
-    sharedEnvConfigMap: 'agents-jukebox-shared-env',
     reposPvcClaim: 'repos-pvc',
     port: 3000,
     termMaxFrameBytes: 65536,
