@@ -1,0 +1,13 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "agents-jukebox.fullname" . }}-backend
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+rules:
+  # Least privilege: read-only on the ONE shared-env ConfigMap (nothing else).
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ .Values.sharedEnv.configMapName | quote }}]
+    verbs: ["get"]

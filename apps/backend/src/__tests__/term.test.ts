@@ -291,6 +291,7 @@ function makeConfig(): BackendConfig {
     clientKey: Buffer.alloc(0),
     workspace: 'default',
     cloneTemplate: 'repos-clone',
+    sharedEnvConfigMap: 'agents-jukebox-shared-env',
     gitProviderName: 'git-provider',
     reposRoot: '/tmp/term-test-repos',
     harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
