@@ -114,4 +114,12 @@ describe('readSharedEnv', () => {
 
     await expect(readSharedEnv(makeConfig(), request)).rejects.toThrow(/500/);
   });
+
+  it('rejects with the fail-loud shape on a 200 with a non-JSON body', async () => {
+    const { request } = makeFakeRequest({ status: 200, body: '<html>proxy error</html>' });
+
+    await expect(readSharedEnv(makeConfig(), request)).rejects.toThrow(
+      /SHARED_ENV_CONFIGMAP shared-env read failed: unparseable body/,
+    );
+  });
 });

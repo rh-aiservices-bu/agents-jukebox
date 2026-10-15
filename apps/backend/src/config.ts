@@ -155,7 +155,7 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     workspace: env.OPENSHELL_WORKSPACE ?? 'default',
     cloneTemplate: env.OPENSHELL_CLONE_TEMPLATE ?? 'repos-clone',
     sharedEnvConfigMap: env.SHARED_ENV_CONFIGMAP ?? 'agents-jukebox-shared-env',
-    sharedEnvNamespace: env.SHARED_ENV_NAMESPACE,
+    sharedEnvNamespace: env.SHARED_ENV_NAMESPACE || undefined, // empty = unset — SA-namespace fallback still fires (fix r1)
     gitProviderName: requiredEnv(env, 'GIT_PROVIDER_NAME'),
     reposRoot: env.REPOS_ROOT ?? '/sandbox/repos',
     harnessTemplates,

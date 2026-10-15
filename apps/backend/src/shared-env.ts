@@ -83,8 +83,13 @@ function defaultRequest(
     },
   );
   req.on('error', reject);
-  // Fail loud on a hung API — seeding must never hang.
-  req.setTimeout(10_000, () => req.destroy(new Error('shared env ConfigMap read timed out')));
+  // Fail loud on a hung API — seeding must never hang. The URL carries
+  // the ConfigMap name + namespace, so the timeout message is greppable
+  // like its sibling failures.
+  req.setTimeout(
+    10_000,
+    () => req.destroy(new Error(`shared env ConfigMap read timed out (GET ${url})`)),
+  );
   req.end();
   return promise;
 }
@@ -137,7 +142,17 @@ export async function readSharedEnv(
     );
   }
 
-  const parsed = JSON.parse(res.body) as { data?: Record<string, string | null> };
+  let parsed: { data?: Record<string, string | null> };
+  try {
+    parsed = JSON.parse(res.body) as { data?: Record<string, string | null> };
+  } catch {
+    // 200 with a non-JSON body (captive proxy page, misrouted response) —
+    // same fail-loud shape as the non-200 arm, so the ConfigMap name and
+    // namespace are in every failure message an operator greps for.
+    throw new Error(
+      `SHARED_ENV_CONFIGMAP ${config.sharedEnvConfigMap} read failed: unparseable body (HTTP 200) in namespace ${namespace}`,
+    );
+  }
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(parsed.data ?? {})) {
     if (value === null || value === undefined) {

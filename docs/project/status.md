@@ -236,10 +236,10 @@ conformant for the env leg:
 
 ```sh
 kubectl -n openshell exec deploy/<release>-backend -- node --input-type=module -e "
-const { loadConfig } = await import('/deploy/dist/config.js');
-const { createGatewayClient } = await import('/deploy/dist/gateway/client.js');
-const { readSharedEnv } = await import('/deploy/dist/shared-env.js');
-const { seedHarnessTemplates } = await import('/deploy/dist/launch/templates.js');
+const { loadConfig } = await import('/app/apps/backend/dist/config.js');
+const { createGatewayClient } = await import('/app/apps/backend/dist/gateway/client.js');
+const { readSharedEnv } = await import('/app/apps/backend/dist/shared-env.js');
+const { seedHarnessTemplates } = await import('/app/apps/backend/dist/launch/templates.js');
 const config = loadConfig(process.env);
 const sharedEnv = await readSharedEnv(config);
 const gateway = await createGatewayClient(config);

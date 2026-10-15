@@ -8,14 +8,14 @@ import { composeReposMount } from '../driver-config.js';
 import type { GatewayClient, TemplateCreateRequest } from '../gateway/client.js';
 
 /**
- * Pure per-harness template spec — the exact `repos-clone` shape
- * (status.md:150-160) PLUS the shared non-secret env (ADR-006 channel
- * 1): the template name, the D8 image, the D8 resources, the
- * S4-verified repos-PVC driver config (invariant 2), and — when
- * `sharedEnv` is non-empty — the `spec.workload.environment` map (a
- * copy; an empty map omits the key entirely). The harness name rides
- * inside `entry.templateName`; the config lookup lives in
- * `seedHarnessTemplates`.
+ * Pure per-harness template spec — the exact `repos-clone` shape (the
+ * `repos-clone` fixture section in status.md) PLUS the shared
+ * non-secret env (ADR-006 channel 1): the template name, the D8
+ * image, the D8 resources, the S4-verified repos-PVC driver config
+ * (invariant 2), and — when `sharedEnv` is non-empty — the
+ * `spec.workload.environment` map (a copy; an empty map omits the key
+ * entirely). The harness name rides inside `entry.templateName`; the
+ * config lookup lives in `seedHarnessTemplates`.
  */
 export function composeHarnessTemplateSpec(
   entry: HarnessTemplateConfig,
