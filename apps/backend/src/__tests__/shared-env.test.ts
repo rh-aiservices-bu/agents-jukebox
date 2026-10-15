@@ -122,4 +122,15 @@ describe('readSharedEnv', () => {
       /SHARED_ENV_CONFIGMAP shared-env read failed: unparseable body/,
     );
   });
+
+  it('skips reserved Object.prototype keys and non-string values (clean keys survive)', async () => {
+    const { request } = makeFakeRequest({
+      status: 200,
+      body: '{"data":{"__proto__":"evil","TZ":"UTC","PORT":8080}}',
+    });
+
+    const env = await readSharedEnv(makeConfig(), request);
+
+    expect(env).toEqual({ TZ: 'UTC' });
+  });
 });
