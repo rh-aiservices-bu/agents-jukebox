@@ -18,6 +18,10 @@ export const TERMINAL_PHASES: Record<string, true> = {
   stopped: true,
 };
 
+// The label the sweeper's server-side selector and client-side filter key
+// on (composeCloneCreateRequest sets it; launch sandboxes never carry it).
+export const CLONE_LABEL_KEY = 'agents-jukebox.io/clone';
+
 // #24: AGENTS.md bootstrap, appended to #23's clone command. The command
 // is a canonical argv array with no shell parsing (openshell_pb.d.ts:
 // 549-551), so the bootstrap joins via `sh -c`: the script is a fixed
@@ -94,7 +98,7 @@ export function composeCloneCreateRequest(
 ): CloneCreateRequest {
   return {
     name: `clone-${name}`,
-    labels: { 'agents-jukebox.io/clone': name },
+    labels: { [CLONE_LABEL_KEY]: name },
     spec: {
       providers: [providerName],
       command: ['sh', '-c', CLONE_COMMAND_SCRIPT, 'sh', url, `${REPOS_MOUNT_PATH}/${name}`],
@@ -116,7 +120,9 @@ export function registerCloneRoutes(app: FastifyInstance, deps: CloneDeps): void
 
   // Per-registration registry (single-process M1, no persistence). Source
   // of truth for status 404s and the expectedSandboxId guard. Orphans
-  // (crash before first poll) are discoverable via the clone label.
+  // (crash before first poll) are recovered by the periodic sweeper
+  // (repos/sweeper.ts); the entry itself is evicted when a poll observes
+  // the sandbox gone (#31).
   const registry = new Map<string, RegistryEntry>();
 
   app.post<{ Body: { url?: unknown; name?: unknown } }>('/api/repos/clone', async (req, reply) => {
@@ -246,7 +252,9 @@ export function registerCloneRoutes(app: FastifyInstance, deps: CloneDeps): void
       const code = errorCode(err);
       const message = errorMessage(err);
       if (code === 'not_found') {
-        // Deleted out from under us (or the delete raced) — report deleted.
+        // Eviction (#31): the sandbox is observably gone — the delete completed
+        // (or beat us to it). The entry is dead weight; a further poll 404s.
+        registry.delete(name);
         return reply.code(200).send({ name, phase: 'deleted' });
       }
       if (code === 'invalid_config') {

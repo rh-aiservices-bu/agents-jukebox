@@ -44,6 +44,7 @@ interface GatewayFakes {
   getSandboxLogs: Mock;
   stopSandbox: Mock;
   deleteSandbox: Mock;
+  listCloneSweepCandidates: Mock;
 }
 
 function makeFakes(): GatewayFakes {
@@ -62,6 +63,8 @@ function makeFakes(): GatewayFakes {
     getSandboxLogs: vi.fn(),
     stopSandbox: vi.fn(),
     deleteSandbox: vi.fn(),
+    // The sweeper's registration tick; [] keeps existing tests silent.
+    listCloneSweepCandidates: vi.fn(async () => []),
   };
 }
 
@@ -121,6 +124,8 @@ function makeConfig(reposRoot: string): BackendConfig {
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,
     termIdleCloseMs: 55000,
+    cloneSweepIntervalMs: 60_000,
+    cloneOrphanAgeMs: 600_000,
   };
 }
 
@@ -140,6 +145,7 @@ async function makeApp(fakes: GatewayFakes, reposRoot: string) {
     getSandboxLogs: fakes.getSandboxLogs,
     stopSandbox: fakes.stopSandbox,
     deleteSandbox: fakes.deleteSandbox,
+    listCloneSweepCandidates: fakes.listCloneSweepCandidates,
   };
   return createApp({ clone: { gateway, config: makeConfig(reposRoot) } });
 }
@@ -413,6 +419,14 @@ describe('GET /api/repos/clone/:name/status', () => {
     expect(stopping.statusCode).toBe(200);
     expect(await stopping.json()).toEqual({ name: 'myrepo', phase: 'stopping' });
     expect(fakes.deleteAndWait).not.toHaveBeenCalled();
+
+    // Never evicts while non-terminal (the registry stays intact through
+    // three polls — the next poll is still a 200, not a 404).
+    fakes.getStatus.mockResolvedValue({ phase: 'provisioning' });
+    const stillProvisioning = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
+    expect(stillProvisioning.statusCode).toBe(200);
+    expect(await stillProvisioning.json()).toEqual({ name: 'myrepo', phase: 'provisioning' });
+    expect(fakes.deleteAndWait).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -439,6 +453,39 @@ describe('GET /api/repos/clone/:name/status', () => {
     expect(res.statusCode).toBe(200);
     expect(await res.json()).toEqual({ name: 'myrepo', phase: 'deleted' });
     expect(fakes.deleteAndWait).not.toHaveBeenCalled();
+
+    // Eviction (#31): the not_found observation evicts the registry entry
+    // — the next poll 404s instead of returning `deleted` again.
+    const evicted = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
+    expect(evicted.statusCode).toBe(404);
+    expect((await evicted.json()).error.code).toBe('clone_not_found');
+  });
+
+  it('preserves the full terminal → deleted → 404 sequence (eviction at not_found only)', async () => {
+    const { app, fakes } = await primedApp({ phase: 'completed' });
+    fakes.deleteAndWait.mockResolvedValue(undefined);
+
+    // Poll 1: the terminal observation fires the cleanup delete once and
+    // reports the terminal phase.
+    const first = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
+    expect(first.statusCode).toBe(200);
+    expect(await first.json()).toEqual({ name: 'myrepo', phase: 'completed' });
+    expect(fakes.deleteAndWait).toHaveBeenCalledTimes(1);
+    expect(fakes.deleteAndWait).toHaveBeenCalledWith('clone-myrepo', 120_000, 'sb-1');
+
+    // Poll 2: the sandbox is observably gone — 200 `deleted`, the delete is
+    // NOT re-fired, and the entry is evicted in this observation.
+    fakes.getStatus.mockRejectedValue(new SdkError('not_found', 'no such sandbox'));
+    const second = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
+    expect(second.statusCode).toBe(200);
+    expect(await second.json()).toEqual({ name: 'myrepo', phase: 'deleted' });
+    expect(fakes.deleteAndWait).toHaveBeenCalledTimes(1);
+
+    // Poll 3: the evicted entry 404s (the middle poll never collapses).
+    const third = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
+    expect(third.statusCode).toBe(404);
+    expect((await third.json()).error.code).toBe('clone_not_found');
+    expect(fakes.deleteAndWait).toHaveBeenCalledTimes(1);
   });
 
   it('returns 404 clone_not_found for an unknown clone name', async () => {
@@ -476,6 +523,8 @@ describe('createGatewayClient (real transport)', () => {
       termMaxFrameBytes: 65536,
       termStdinWatermarkBytes: 4194304,
       termIdleCloseMs: 55000,
+      cloneSweepIntervalMs: 60_000,
+      cloneOrphanAgeMs: 600_000,
     };
     const gateway = await createGatewayClient(config);
 

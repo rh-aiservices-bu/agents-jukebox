@@ -102,4 +102,25 @@ describe('loadConfig (providers + shared env keys)', () => {
       expect(config.providers[harness]).toBe(DEFAULT_PROVIDERS[harness]);
     }
   });
+
+  it('defaults the #31 orphan-sweeper knobs to the ratified values', async () => {
+    const config = await loadWith({});
+    expect(config.cloneSweepIntervalMs).toBe(60_000);
+    expect(config.cloneOrphanAgeMs).toBe(600_000);
+  });
+
+  it('CLONE_SWEEP_INTERVAL_MS / CLONE_ORPHAN_AGE_MS overrides are honored', async () => {
+    const config = await loadWith({ CLONE_SWEEP_INTERVAL_MS: '5000', CLONE_ORPHAN_AGE_MS: '120000' });
+    expect(config.cloneSweepIntervalMs).toBe(5000);
+    expect(config.cloneOrphanAgeMs).toBe(120000);
+  });
+
+  it('CLONE_SWEEP_INTERVAL_MS / CLONE_ORPHAN_AGE_MS fail loud on non-positive-integer values', async () => {
+    await expect(loadWith({ CLONE_SWEEP_INTERVAL_MS: 'abc' })).rejects.toThrow('CLONE_SWEEP_INTERVAL_MS');
+    await expect(loadWith({ CLONE_SWEEP_INTERVAL_MS: '0' })).rejects.toThrow('CLONE_SWEEP_INTERVAL_MS');
+    await expect(loadWith({ CLONE_SWEEP_INTERVAL_MS: '-1' })).rejects.toThrow('CLONE_SWEEP_INTERVAL_MS');
+    await expect(loadWith({ CLONE_SWEEP_INTERVAL_MS: '1.5' })).rejects.toThrow('CLONE_SWEEP_INTERVAL_MS');
+    await expect(loadWith({ CLONE_ORPHAN_AGE_MS: '0' })).rejects.toThrow('CLONE_ORPHAN_AGE_MS');
+  });
+
 });

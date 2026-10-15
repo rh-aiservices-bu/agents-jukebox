@@ -7,8 +7,9 @@
  *
  * Every Stop/Delete action is gated by a confirmation `Modal` (open → NO
  * request; confirm → request). D6: clone-labeled sandboxes are rendered
- * with their label visible — NO filter (the orphan sweeper is #31's M1
- * follow-up). D7a: `stopped` is terminal — the delete modal offers "no
+ * with their label visible — NO filter (the sweeper is backend-side, #31;
+ * the panel still renders clone rows unfiltered). D7a: `stopped` is
+ * terminal — the delete modal offers "no
  * resume — delete to clear" and NO start/resume control exists anywhere.
  */
 import {
