@@ -8,7 +8,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 
 import { createApp } from '../app.js';
-import type { BackendConfig, HarnessTemplateConfig } from '../config.js';
+import { type BackendConfig, type HarnessTemplateConfig, DEFAULT_PROVIDERS } from '../config.js';
 import { createGatewayClient, type GatewayClient } from '../gateway/client.js';
 import { composeCloneCreateRequest, deterministicCloneRequestId } from '../repos/clone.js';
 
@@ -113,6 +113,8 @@ function makeConfig(reposRoot: string): BackendConfig {
     gitProviderName: 'git-provider',
     reposRoot,
     harnessTemplates: harnessTemplatesFixture(),
+    providers: { ...DEFAULT_PROVIDERS },
+    sharedEnvConfigMap: 'agents-jukebox-shared-env',
     reposPvcClaim: 'repos-pvc',
     port: 3000,
     termMaxFrameBytes: 65536,
@@ -465,6 +467,8 @@ describe('createGatewayClient (real transport)', () => {
       gitProviderName: 'git-provider',
       reposRoot: await emptyTree(),
       harnessTemplates: harnessTemplatesFixture(),
+      providers: { ...DEFAULT_PROVIDERS },
+      sharedEnvConfigMap: 'agents-jukebox-shared-env',
       reposPvcClaim: 'repos-pvc',
       port: 3000,
       termMaxFrameBytes: 65536,

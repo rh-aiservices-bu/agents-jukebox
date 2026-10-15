@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { createApp } from '../app.js';
-import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES } from '../config.js';
+import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES, DEFAULT_PROVIDERS } from '../config.js';
 import type { GatewayClient, TermSessionControl, TermStreamEvent } from '../gateway/client.js';
 
 const SANDBOX = 'sb-1';
@@ -294,6 +294,8 @@ function makeConfig(): BackendConfig {
     gitProviderName: 'git-provider',
     reposRoot: '/tmp/term-test-repos',
     harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
+    providers: { ...DEFAULT_PROVIDERS },
+    sharedEnvConfigMap: 'agents-jukebox-shared-env',
     reposPvcClaim: 'repos-pvc',
     port: 3000,
     termMaxFrameBytes: 512,
