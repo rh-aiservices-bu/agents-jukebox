@@ -5,23 +5,30 @@ server {
   location / {
     # SPA fallback — /terminal/<name> is a directly navigable URL
     # (TERMINAL_ROUTE_PATTERN, apps/frontend/src/App.tsx:18; rendered
-    # direct at App.test.tsx:36-39). try_files $uri /index.html
+    # direct at App.test.tsx:36-39).
     try_files $uri /index.html;
   }
 
   location /api/ {
     # Variable + no URI part: the original request URI passes unchanged,
-    # so the backend sees /api/repos exactly as today. envsubst renders
-    # ${BACKEND_SERVICE_URL} from the Deployment env; the shell-form
-    # default survives when unset (bare podman run checks).
-    proxy_pass ${BACKEND_SERVICE_URL:-http://localhost:3000};
+    # so the backend sees /api/repos exactly as today. ${BACKEND_SERVICE_URL}
+    # is envsubst-rendered at container start from the image's ENV
+    # (bare runs) or the Deployment env (in-cluster).
+    proxy_pass ${BACKEND_SERVICE_URL};
+    # DELETE /api/sandboxes/:name blocks up to the backend's 120 s
+    # DELETE_TIMEOUT_MS drain (apps/backend/src/repos/clone.ts:10); nginx's
+    # default 60 s would 504 while the delete still succeeds. Pin 130 s.
+    proxy_read_timeout 130s;
+    # No proxy_set_header Host: nginx sends Host: $proxy_host (the
+    # upstream), unlike vite's dev proxy, which passes the browser's
+    # Host. The backend validates no Host, so no impact today.
   }
 
   location /term/ {
     # Websocket boundary: the backend claims upgrades on app.server.on('upgrade')
     # and validates /term/ (apps/backend/src/term/term.ts:165-191) — without the
     # Upgrade/Connection headers the request never reaches the bridge.
-    proxy_pass ${BACKEND_SERVICE_URL:-http://localhost:3000};
+    proxy_pass ${BACKEND_SERVICE_URL};
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";

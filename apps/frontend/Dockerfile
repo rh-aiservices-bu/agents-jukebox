@@ -35,5 +35,10 @@ FROM nginxinc/nginx-unprivileged:1.30.6
 # Vite output (default base '/' — index.html at the root) + the envsubst
 # server-conf template baked at the image's template path.
 COPY --from=builder /workspace/apps/frontend/dist/ /usr/share/nginx/html/
+# The image's envsubst entrypoint only substitutes bare ${NAME} tokens
+# (one per defined env) — the shell-default form ${VAR:-default} is
+# never substituted and nginx cannot parse it; this ENV is the bare-run
+# localhost default, overridden in-cluster by the Deployment env.
+ENV BACKEND_SERVICE_URL=http://localhost:3000
 COPY apps/frontend/nginx.conf.template /etc/nginx/templates/default.conf.template
 EXPOSE 8080
