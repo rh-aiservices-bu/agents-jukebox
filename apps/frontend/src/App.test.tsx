@@ -26,7 +26,7 @@ describe('App', () => {
 
   it('renders the console shell with the sandbox panel', () => {
     // The shell fetches `GET /api/repos` on mount; a bare empty array is the
-    // M1 shape (#32 leaves it un-unified).
+    // success shape (unchanged by #32, which unified only the error body).
     vi.stubGlobal('fetch', async () => ({ ok: true, json: async () => [] }));
     render(<App />);
     expect(screen.getByRole('heading', { name: 'agents-jukebox' })).toBeInTheDocument();

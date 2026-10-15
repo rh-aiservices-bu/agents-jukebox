@@ -116,7 +116,10 @@ describe('GET /api/repos', () => {
 
     expect(res.statusCode).toBe(503);
     expect(await res.json()).toEqual({
-      error: `repos root not accessible: ${missing}`,
+      error: {
+        code: 'repos_root_unavailable',
+        message: `repos root not accessible: ${missing}`,
+      },
     });
   });
 
@@ -128,7 +131,10 @@ describe('GET /api/repos', () => {
 
     expect(res.statusCode).toBe(503);
     expect(await res.json()).toEqual({
-      error: 'repos root not accessible: /sandbox/repos',
+      error: {
+        code: 'repos_root_unavailable',
+        message: 'repos root not accessible: /sandbox/repos',
+      },
     });
   });
 });

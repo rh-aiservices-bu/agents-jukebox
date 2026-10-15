@@ -66,8 +66,8 @@ export function App() {
           }
           return;
         }
-        // `GET /api/repos` returns the bare `RepoSummary[]` array (M1 shape,
-        // #32 leaves it un-unified) — no D5 envelope to parse.
+        // `GET /api/repos` returns the bare `RepoSummary[]` array (no D5
+        // envelope) — the error shape is unified as of #32.
         const body = (await res.json()) as RepoSummary[];
         if (!cancelled) {
           setRepos(body);
