@@ -332,5 +332,8 @@ describe('loadConfig (env overrides)', () => {
     });
     expect(overridden.sharedEnvConfigMap).toBe('my-shared-env');
     expect(overridden.sharedEnvNamespace).toBe('other-ns');
+    // Empty string = unset (fix round 1) — the SA-namespace fallback still fires.
+    const emptyNs = await loadWith({ SHARED_ENV_NAMESPACE: '' });
+    expect(emptyNs.sharedEnvNamespace).toBeUndefined();
   });
 });
