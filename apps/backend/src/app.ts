@@ -27,7 +27,10 @@ export function createApp(options?: CreateAppOptions): FastifyInstance {
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         return reply.code(503).send({
-          error: `repos root not accessible: ${reposRoot}`,
+          error: {
+            code: 'repos_root_unavailable',
+            message: `repos root not accessible: ${reposRoot}`,
+          },
         });
       }
       throw err;
