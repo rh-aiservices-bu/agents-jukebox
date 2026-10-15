@@ -15,7 +15,7 @@ Repos PVC:
   bound (cloned trees) — adopt it with helm upgrade --install
   --take-ownership; there is no separate apply step. First-time pre-flight:
   diff the rendered spec
-  (helm template agents-jukebox <this chart dir> -n openshell -s templates/repos-pvc.yaml)
+  `helm template agents-jukebox <this chart dir> -n openshell -s templates/repos-pvc.yaml`
   against `kubectl -n openshell get pvc repos-pvc -o yaml` — PVC specs are
   immutable except size, so the rendered class/modes/size must match the
   live claim or the upgrade fails loudly.

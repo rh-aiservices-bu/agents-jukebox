@@ -19,7 +19,8 @@ backend:
   # OpenShell gateway connection (ADR-008 live facts: gRPC on 8080 h2+TLS,
   # NOT 443). File PATHS below — the chart never templates credential
   # material (invariant 6); `clientTlsSecretName` is an existing-secret
-  # reference the operator copies/creates in the release namespace.
+  # reference — the secret originates in the release namespace (openshell
+  # since M3-a) and is never copied.
   openshell:
     gatewayUrl: https://openshell.openshell.svc.cluster.local:8080
     workspace: default
