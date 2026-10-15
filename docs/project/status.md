@@ -483,12 +483,15 @@ await client.sandboxTemplates.create({
   `restricted-v2`, `fsGroup`/uid 1000800000 (the namespace SCC range —
   the annotation, not the `openshell` ns 1000790000), `/sandbox/repos`
   mounted (file owner 1000800000:1000800000), `/etc/openshell-client`
-  mTLS mounted, `/health` ok, env verified. The **frontend** Deployment
-  pulls the placeholder `agents-jukebox/frontend:0.1.0` (never built; no
-  `apps/frontend/Dockerfile` exists — #25 scope covered only the backend
-  image); the Deployment is **scaled to 0** by the operator (an
-  ErrImagePull pod serves nothing) — restore `replicas 1` when a frontend
-  build lands (#25 follow-up). The console release moves to the
+  mTLS mounted, `/health` ok, env verified. The **frontend** image is
+  BUILT (`apps/frontend/Dockerfile`, token-less — no frontend dep
+  resolves under `@nvidia`) and the chart carries the real reference
+  (`quay.io/rh-aiservices-bu/agents-jukebox-frontend:0.1.0`) with the
+  `BACKEND_SERVICE_URL` env on the frontend Deployment (nginx proxies
+  `/api` + `/term` to the backend Service). The Deployment was **scaled
+  to 0** by the operator while the image was a placeholder; the next
+  `helm upgrade` re-renders `replicas` from `replicaCount: 1` (the
+  cluster roll is the end-of-wave leg). The console release moves to the
   `openshell` sandbox namespace on the next deploy (M3-a); the recorded
   `fsGroup`/uid 1000800000 state is pre-M3-a history.
 - **LIVE FINDING (2026-10-14, topology) — RESOLVED by M3-a (2026-10-15):**

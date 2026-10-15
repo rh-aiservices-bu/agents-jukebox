@@ -21,6 +21,9 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.frontend.port }}
+          env:
+            - name: BACKEND_SERVICE_URL
+              value: http://{{ include "agents-jukebox.fullname" . }}-backend:{{ .Values.backend.port }}
           readinessProbe:
             tcpSocket:
               port: http

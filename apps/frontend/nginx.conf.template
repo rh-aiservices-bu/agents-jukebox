@@ -1,0 +1,33 @@
+server {
+  listen 8080;
+  root /usr/share/nginx/html;
+
+  location / {
+    # SPA fallback — /terminal/<name> is a directly navigable URL
+    # (TERMINAL_ROUTE_PATTERN, apps/frontend/src/App.tsx:18; rendered
+    # direct at App.test.tsx:36-39). try_files $uri /index.html
+    try_files $uri /index.html;
+  }
+
+  location /api/ {
+    # Variable + no URI part: the original request URI passes unchanged,
+    # so the backend sees /api/repos exactly as today. envsubst renders
+    # ${BACKEND_SERVICE_URL} from the Deployment env; the shell-form
+    # default survives when unset (bare podman run checks).
+    proxy_pass ${BACKEND_SERVICE_URL:-http://localhost:3000};
+  }
+
+  location /term/ {
+    # Websocket boundary: the backend claims upgrades on app.server.on('upgrade')
+    # and validates /term/ (apps/backend/src/term/term.ts:165-191) — without the
+    # Upgrade/Connection headers the request never reaches the bridge.
+    proxy_pass ${BACKEND_SERVICE_URL:-http://localhost:3000};
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    # The bridge idles out client connections itself at TERM_IDLE_CLOSE_MS
+    # (default 55000 — config.ts:116); nginx must never be the first to
+    # idle-timeout (default 60s would race the bridge). Pin 3600s.
+    proxy_read_timeout 3600s;
+  }
+}
