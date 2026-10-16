@@ -22,7 +22,7 @@ export type { SandboxRestartPolicy } from '@nvidia/openshell-sdk/raw';
 
 import type { BackendConfig } from '../config.js';
 import type { LaunchPolicy } from '../policy.js';
-import { CLONE_LABEL_KEY, DELETE_TIMEOUT_MS } from '../repos/clone.js';
+import { DELETE_TIMEOUT_MS } from '../repos/clone.js';
 
 /**
  * Raw-path restart policy. The raw createSandbox request field is the numeric
