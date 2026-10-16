@@ -81,9 +81,10 @@ crashes the harness main process); the documented no-command worker
 shape works. The `(ccbox,leg7-repo)` replay domain is poisoned for
 24 h (three consumed ids → three distinct 502 conflict states: stale
 replay, admitted-without-success, no-longer-replayable — new
-documented states for ADR-009). The milestone PR draft sits at
-`.omp/plans/m3-pr.md`; the PR itself needs user permission
-(`.omp/RULES.md`).
+documented states for ADR-009). The milestone PR is OPEN: **PR #42**
+(`milestone/m3-credentials-editor-links` @ `53f3c034` → `dev`, pushed
+and opened with the user's permission 2026-10-17; merge state UNSTABLE
+pending CI).
 
 **Real-gateway legs (2026-10-12, first run):** git provider `github-clone`
 created (profile `github-https` imported platform-scoped — no built-in
