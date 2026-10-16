@@ -479,11 +479,15 @@ needs delete + re-import, or `profile update <id> -f <file>`) →
 
 ```sh
 export MAAS_API_KEY="$(cat /workspace/logs/credentials/maas-api-key)"   # never printed
-openshell profile lint /path/to/m8-ccbox-claude-maas.yaml
-openshell profile import /path/to/m8-ccbox-claude-maas.yaml
+P=/workspace/.omp/reports/profiles   # the five YAMLs are operator-local (gitignored)
+openshell profile lint "$P/m8-ccbox-claude-maas.yaml"
+openshell profile import "$P/m8-ccbox-claude-maas.yaml"
 openshell provider create --name m8-ccbox-claude-maas \
   --type m8-ccbox-claude-maas --credential MAAS_API_KEY
-# … repeat for the other four (import + provider create per id)
+# … repeat for the other four (import + provider create per id):
+#   m8-ocbox-opencode-maas (OPENCODE_API_KEY), m8-qcbox-qwen-maas (QWEN_API_KEY),
+#   m8-cxbox-codex-maas (CODEX_API_KEY), m8-ompbox-omp-maas (AIAND_API_KEY;
+#   launch with AIAND_BASE_URL=https://maas.apps.ocp.cloud.rhai-tmm.dev/v1)
 ```
 
 **Step 7 — validation legs (in order):**
