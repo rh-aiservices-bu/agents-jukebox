@@ -42,15 +42,40 @@ Phase 1 — **M3 (Credentials + editor links) CODE COMPLETE** on
 | #31 | 1/2 | Clone-registry eviction + orphan-sandbox sweeper — status-route eviction on `not_found`, `sweepOnce`/`startCloneSweeper` deletes terminal-phase clone-labeled sandboxes older than `CLONE_ORPHAN_AGE_MS` (600 s) on a 60 s tick, `listCloneSweepCandidates` raw-RPC facade member | done (cf2cf5f2 + review fixes, merged c8cea466); real-sandbox sweep legs ride the cluster session |
 | #40 | 2 | Editor deep-links (ADR-005 v1 scope, final item) — launch-form editor Select (`vscode` / `cursor`, optional, empty default) appends `--editor <value>` as a non-first suffix into the harness command (frontend-local); Select disabled while the command field is empty; panel deep-link form deferred (no image ships a code server) | done (43d5246c, verified merge-ready — tsc 0, frontend 27/27, biome clean; merged af14ab1a); in-sandbox CLI-flag probe (`--help` per harness) rides the cluster session |
 
-**Next (order):** (1) the **end-of-wave cluster session** (resume
-checklist: openshell CLI reinstall, mTLS bundle, `--local` gateway
-registration, port-forward): `helm upgrade --install` into `openshell`
-with `--take-ownership` (both images must be built + pushed first), the
-in-pod six-template seed (the shared-env read needs the pod's SA), the
-five `m8-*` profile creations (credential values via exported env —
-never inline), then the validation legs: launch carries provider +
-shared env, clone carries env, D7 stop, #31 sweep observation, the #40
-CLI-flag probe, 4e/4f/4g. (2) The milestone PR draft at
+**End-of-wave cluster session (2026-10-16): COMPLETE — all legs driven
+live.** Deploy verified (release rev 1 → rev 2 with `0.2.1`); six
+templates seeded (ConfigMap `data` empty → no env entries; populate
+`values.sharedEnv.data` to bake defaults); five `m8-*` profiles
+imported + providers created (key from the operator's credential file
+via exported env, never printed; each provider takes the env name its
+profile declares — the fail-closed key-name check validated live). Leg
+results: **clone PASS** (202 → provisioning → completed exitCode 0;
+pull-driven cleanup fired; en route `clone_target_exists` 409), **launch
+PASS** (202 + requestId + ready; the provider policy block attached —
+endpoints + binaries incl. claude; the credential placeholder appears
+ONLY in the exec-channel env, not the pod spec or `kubectl exec` env;
+the raw placeholder at the authorized endpoint → 200 with 7 MaaS
+models — the substitution round-trip, no claude run), **at-most-once
+PASS** (re-POST → same requestId replay 202; changed payload → 409
+`launch_exists`), **other four harnesses PASS** (all ready; tmux 3.7c +
+setsid live), **D7 stop PASS** (202 in 94 ms; `stopped` in 86 ms;
+re-POST 202 replay), **M1-deferred 4e/4f/4g DONE** (target-exists 409;
+AGENTS.md symlink resolves, sha256 byte-identical to the `.config`
+source; list matches tree, 9 repos), **UI PASS** (SPA serves; the
+editor Select renders, enables and picks; the panel renders the full
+list; the form launch POSTs; the terminal bridge renders a live xterm
+shell and echoes through the browser keyboard). TWO FINDINGS: (1) the
+issue #31 sweeper never swept — the gateway's list RPC rejects a bare-key
+label selector; fixed `04a3c735` (needs image rebuild + `helm upgrade`
+to verify the sweep leg live). (2) A main-process command launch
+(`['claude','--editor','vscode']`) HUNG provisioning — boundary
+connection lost 1 s after start, recovery deadline expired (S8 gotcha 1
+at product scale: the claude binary not exec by the sandbox uid
+crashes the harness main process); the documented no-command worker
+shape works. The `(ccbox,leg7-repo)` replay domain is poisoned for
+24 h (three consumed ids → three distinct 502 conflict states: stale
+replay, admitted-without-success, no-longer-replayable — new
+documented states for ADR-009). The milestone PR draft sits at
 `.omp/plans/m3-pr.md`; the PR itself needs user permission
 (`.omp/RULES.md`).
 

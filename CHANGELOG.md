@@ -530,6 +530,13 @@ CI green).
 - M3 wave 2 (issue #40, merged `af14ab1a`): launch-form editor Select —
   see the Added entry above.
 
+- M3 end-of-wave validation (issue #31): the sweeper's server-side label
+  selector composed as a bare key — the gateway's list RPC requires
+  `key=value` and rejected `invalid_argument`, so the sweeper never
+  swept (every tick surfaced invalid_config, logged + retried). Fixed:
+  existence-selector `key=` matches any value; the client-side filter
+  re-checks the label.
+
 ### Fixed
 
 - M3-a console topology (issue #37): one release into the `openshell`
