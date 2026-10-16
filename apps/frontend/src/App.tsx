@@ -22,6 +22,11 @@ const TERMINAL_NAME_MAX_LENGTH = 63;
 // `@agents-jukebox/shared` dependency (package.json), so they are declared here.
 const HARNESSES = ['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox'] as const;
 type Harness = (typeof HARNESSES)[number];
+// Frontend-local editor union (frontend mirrors rule — no `packages/shared`
+// export, same reason as `HARNESSES` above). ADR-005 v1 scope: `--editor
+// vscode|cursor`.
+const EDITORS = ['vscode', 'cursor'] as const;
+type EditorChoice = (typeof EDITORS)[number];
 
 // Mirror of `RepoSummary` in `packages/shared` — same reason, no shared import.
 interface RepoSummary {
@@ -51,6 +56,8 @@ export function App() {
   const [harness, setHarness] = useState<Harness>('ccbox');
   const [repo, setRepo] = useState('');
   const [command, setCommand] = useState('');
+  const [editor, setEditor] = useState<EditorChoice | ''>('');
+  const [editorOpen, setEditorOpen] = useState(false);
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [highlightName, setHighlightName] = useState<string | undefined>(undefined);
@@ -96,7 +103,13 @@ export function App() {
       const commandTokens = command.split(/\s+/).filter((t) => t.length > 0);
       const body: Record<string, unknown> = { repo, harness };
       if (commandTokens.length > 0) {
-        body.command = commandTokens;
+        // The editor flag is a non-first suffix on a command-bearing launch: the
+        // backend rejects a lone first `-` entry (`launch.ts:187-195`), and a
+        // command-less launch has no carrier for it (empty command = the gateway
+        // login shell). Appended AFTER the user's tokens, two tokens, only when a
+        // value is picked AND a command is present — with no editor picked the
+        // body is byte-identical to today's.
+        body.command = editor === '' ? commandTokens : [...commandTokens, '--editor', editor];
       }
       const res = await fetch('/api/sandboxes/launch', {
         method: 'POST',
@@ -188,6 +201,38 @@ export function App() {
               value={command}
               onChange={(_e, value) => setCommand(value)}
             />
+          </FormGroup>
+          <FormGroup label="Editor">
+            <Select
+              aria-label="editor"
+              isOpen={editorOpen}
+              onOpenChange={setEditorOpen}
+              onSelect={(_e, value) => {
+                setEditor((value as EditorChoice | '') || '');
+                setEditorOpen(false);
+              }}
+              selected={editor}
+              toggle={(toggleRef) => (
+                <Button
+                  ref={toggleRef}
+                  variant="plain"
+                  aria-label="editor"
+                  isDisabled={command.trim().length === 0}
+                  onClick={() => setEditorOpen(!editorOpen)}
+                >
+                  {editor === '' ? 'None' : editor}
+                </Button>
+              )}
+            >
+              <SelectOption key="none" value="">
+                None
+              </SelectOption>
+              {EDITORS.map((e) => (
+                <SelectOption key={e} value={e}>
+                  {e}
+                </SelectOption>
+              ))}
+            </Select>
           </FormGroup>
           {launchError !== null && <Alert isInline title={launchError} variant="danger" />}
           <FormGroup>

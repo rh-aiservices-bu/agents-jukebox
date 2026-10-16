@@ -84,6 +84,12 @@ CI green).
   `positiveIntEnv` config knobs `cloneSweepIntervalMs` /
   `cloneOrphanAgeMs` (fail-loud, env-overridable, chart untouched per the
   `TERM_*` precedent).
+- M3 (Credentials + editor links) wave 2 (issue #40) — launch-form
+  editor Select (`vscode | cursor`, optional, empty default): the
+  choice appends `--editor <value>` as a non-first suffix into the
+  launch body's `command` tokens (frontend-local; the backend command
+  validation already admits non-first `-` entries); the Select is
+  disabled while the command field is empty.
 - M2 (Launch + terminal) wave 3 (issue #28) — sandbox lifecycle
   console: new `apps/frontend/src/lib/sandboxStore.ts`, a plain
   `useSyncExternalStore` module (no state library) that polls
