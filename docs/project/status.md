@@ -2,62 +2,57 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-13 — M2 (Launch + terminal) **waves 1–3 COMPLETE**:
-**#25** (sandbox launch + five templates + full M2 gateway-client
-surface + backend image/helm), **#26** (per-sandbox filesystem policy,
-`/dev/pts` included), **#27** (gRPC exec → websocket terminal bridge +
-xterm host route) and **#28** (sandbox lifecycle panel: list/stop/logs/
-delete proxies + the frontend console shell) are implemented, verified
-and accepted on `milestone/m2-launch-terminal` @ `2cdabc3b` (24 commits
-over `dev` @ `7d1cdac0`, including the #28 feature branch merge
-`1795c922` + verification fixes `ab9f4c90`). Next: the milestone PR →
-`dev`, the in-cluster deploy and the real-gateway legs (incl. the D7
-stop leg, 4e/4f/4g).
+Updated: 2026-10-16 — **M3 (Credentials + editor links) CODE COMPLETE**:
+all seven issues implemented, reviewed and merged on
+`milestone/m3-credentials-editor-links` @ `af14ab1a` — **#37** (console
+topology: one release into `openshell`, repos-pvc adoption, fsGroup
+flip), **#41** (frontend image + nginx conf), **#38** (per-harness
+provider attachments by reference), **#39** (shared env ConfigMap —
+ADR-006 channel 1, six templates), **#32** (unified error shape on
+`GET /api/repos`), **#31** (clone-registry eviction + orphan-sandbox
+sweeper) and **#40** (launch-form editor Select → `--editor` tokens).
+Wrap-up ADRs written: ADR-009, ADR-003 addendum (`/dev/pts`), ADR-006
+addendum (six-template lifecycle), ADR-005 v1 scope closed. Next: the
+end-of-wave cluster session (redeploy + six-template seed + five
+`m8-*` profiles + validation legs), then the milestone PR → `dev`
+(needs user permission).
 
 ## Current phase / milestone
 
-Phase 1 — **M2 (Launch + terminal) MERGED** (PR #35 → `dev`,
-  2026-10-14 20:19Z; all four issues #25–#28 auto-closed). The
-  milestone branch's full trail: 4 issues implemented, multi-seat
-  reviewed, post-merge verified and accepted; CI green after the
-  lockfile regen (`118c494f`); CI on dev is green. In-cluster deploy
-  verified (backend `Running` under `restricted-v2`, `/sandbox/repos`
-  and mTLS mounted, `/health` ok) and the real-gateway legs driven live:
-  template seed PASS, clone legs PASS (tiny), **D7 stop PASS** (202,
-  `stopped` < 5 s, at-most-once replay), 4g demonstrated.
-  **M2's GitHub milestone does not exist** (the issues were tracked
-  without one). Next: **plan M3** (credentials + editor links) with
-  plan-milestone; two open threads ride in: #36 (large-clone transfer
-  death, root cause unknown) and the console-topology decision
-  (backend namespace placement — the namespace-scoped PVC finding).
-  Frontend Deployment remains scaled to 0 until a frontend build lands
-  (#25 follow-up).
+Phase 1 — **M3 (Credentials + editor links) CODE COMPLETE** on
+  `milestone/m3-credentials-editor-links` @ `af14ab1a` (cut from `dev` @
+  `2da3e589`; all seven issues merged; no GitHub milestone object —
+  tracked without one). The trail: **#37** console topology merged first
+  (wave 0), then **#41**/#38/#39 (wave 1), then **#32**/#31 (wave 1/2),
+  then **#40** (wave 2, verified merge-ready by the gate run — tsc 0,
+  frontend 27/27, biome clean) and merged `af14ab1a`. Wrap-up ADRs
+  written (ADR-009 + ADR-003/ADR-006 addenda + ADR-005 v1 closed).
+  Next: **end-of-wave cluster session** — helm redeploy into `openshell`
+  (`--take-ownership`), in-pod six-template seed, five `m8-*` provider
+  profiles (creds via exported env), then the validation legs — then
+  the milestone PR → `dev` (needs user permission).
 
-| Issue | Deliverable | Status |
-|---|---|---|
-| #25 | Sandbox launch — `POST /api/sandboxes/launch` + `GET /api/sandboxes/:name/status`, five harness workload templates (`seedHarnessTemplates`), full M2 gateway-client surface, per-harness state-dir table, `REPOS_MOUNT_PATH` dedup, backend image + Helm mounts | done (integrated; gate fixes b00330e4 + 57626cb8); in-cluster deploy + real-gateway legs pending |
-| #26 | Per-sandbox filesystem policy (S2 pin) — pure `composePolicy` + `LaunchPolicy` on `LaunchCreateRequest.spec.policy`, request-level only, `/dev/pts` as the fifth rw baseline | done (integrated fe5554a4, gate fix d7ac0bad); real-gateway validation pending |
-| #27 | Terminal bridge (`ExecSandboxInteractive` → xterm.js) — `/term/:name` websocket, tmux setsid bootstrap, frame protocol, facade `execInteractive`/`execStream`, xterm host route | done (integrated 5ebc18d1); in-cluster deploy + real-gateway legs ride the M2 deploy |
-| #28 | Lifecycle panel (list/stop/logs/delete) — five backend proxies over the GatewayClient, facade fill (`listSandboxes`/`getSandbox`/`getSandboxLogs`/`stopSandbox`/`deleteSandbox`), frontend console shell + `DataList` panel + `useSyncExternalStore` store + Status/Logs/Terminal detail tabs | done + accepted (merge 1795c922, fixes f51fab5d + 3891ea4a + ab9f4c90); in-cluster deploy + real-gateway legs pending (incl. the D7 stop leg) |
+| Issue | Wave | Deliverable | Status |
+|---|---|---|---|
+| #37 | 0 | Console topology — one Helm release into the `openshell` sandbox namespace (backend reads the same `repos-pvc` the sandboxes mount), PVC adoption via `--take-ownership`, fsGroup 1000800000 → 1000790000, mTLS secret-copy step eliminated | done (bba111f8 + fix e77c3b9e); the cluster redeploy is the end-of-wave leg |
+| #41 | 0/1 | Frontend container image — `apps/frontend/Dockerfile` (node:22-slim + nginx-unprivileged, token-less), nginx conf proxying `/api/` + `/term/` (websocket), chart reference + `BACKEND_SERVICE_URL` | done (c5638192 + fixes); `replicaCount 1` re-renders the scaled-to-0 Deployment at the next `helm upgrade` |
+| #38 | 1 | Per-harness provider attachments by reference — launch composes the provider INSTANCE name from `config.providers` (`DEFAULT_PROVIDERS`, five `m8-*` ids, `LAUNCH_PROVIDER_<HARNESS>` override), body `providers` = full-replacement override | done (158490d1); attach leg rides the cluster session (profiles must exist first) |
+| #39 | 1 | Shared env ConfigMap (ADR-006 channel 1) — `readSharedEnv` in-cluster ConfigMap read, `seedHarnessTemplates` re-creates SIX templates with `spec.workload.environment` baked in (five harness + `repos-clone`), chart's first SA/Role/RoleBinding + ConfigMap template, reserved-key hardening | done (4aeb2960 + merge b9fd1491 + SEC hardening aee33e29); seed leg rides the cluster session |
+| #32 | 1/2 | Unified error-body shape — `GET /api/repos` 503 arm becomes `{ error: { code: 'repos_root_unavailable', message } }`; every backend route speaks the D5 shape | done (7fa39847, merged 0e8121b5) |
+| #31 | 1/2 | Clone-registry eviction + orphan-sandbox sweeper — status-route eviction on `not_found`, `sweepOnce`/`startCloneSweeper` deletes terminal-phase clone-labeled sandboxes older than `CLONE_ORPHAN_AGE_MS` (600 s) on a 60 s tick, `listCloneSweepCandidates` raw-RPC facade member | done (cf2cf5f2 + review fixes, merged c8cea466); real-sandbox sweep legs ride the cluster session |
+| #40 | 2 | Editor deep-links (ADR-005 v1 scope, final item) — launch-form editor Select (`vscode` / `cursor`, optional, empty default) appends `--editor <value>` as a non-first suffix into the harness command (frontend-local); Select disabled while the command field is empty; panel deep-link form deferred (no image ships a code server) | done (43d5246c, verified merge-ready — tsc 0, frontend 27/27, biome clean; merged af14ab1a); in-sandbox CLI-flag probe (`--help` per harness) rides the cluster session |
 
-New in-flight issues filed during the run (both attached to M1, neither
-blocks the milestone PR): **#31** (clone-registry shrink + orphan-sandbox
-sweeper — the plan-D7 pull-driven-cleanup residual) and **#32** (unified
-error-body shape — the clone API's `{ error: { code, message } }` vs the
-repo list's bare `{ error: string }`).
-
-**Next (order):** (1) **plan M3** (credentials + editor links) — the
-`overall-plan.md` M3 candidates: provider attachments per create
-(S8: one profile per harness, by reference — the settled S6 shape),
-editor deep-links (`--editor vscode|cursor`), shared env ConfigMap
-(ADR-006 channel 1). Run plan-milestone over the M3 candidates + the
-riding threads (#36 large-clone transfer death; the console-topology
-decision from the namespace-scoped PVC finding — backend placement in
-the sandbox namespace or a topology change). (2) ADR writes: ADR-009
-(launch-flow gateway contract) and the `/dev/pts` S2-policy note are
-**ratified but unwritten** — they land with the M3 wrap-up or as a
-docs PR before it. (3) The frontend build + `apps/frontend/Dockerfile`
-(#25 follow-up; the Deployment is scaled to 0 until then).
+**Next (order):** (1) the **end-of-wave cluster session** (resume
+checklist: openshell CLI reinstall, mTLS bundle, `--local` gateway
+registration, port-forward): `helm upgrade --install` into `openshell`
+with `--take-ownership` (both images must be built + pushed first), the
+in-pod six-template seed (the shared-env read needs the pod's SA), the
+five `m8-*` profile creations (credential values via exported env —
+never inline), then the validation legs: launch carries provider +
+shared env, clone carries env, D7 stop, #31 sweep observation, the #40
+CLI-flag probe, 4e/4f/4g. (2) The milestone PR draft at
+`.omp/plans/m3-pr.md`; the PR itself needs user permission
+(`.omp/RULES.md`).
 
 **Real-gateway legs (2026-10-12, first run):** git provider `github-clone`
 created (profile `github-https` imported platform-scoped — no built-in
@@ -68,11 +63,12 @@ enforced live). Clone legs: 4a PASS (real clone → `completed` exitCode
 0, ~2 min), 4b PASS (sandbox deleted after terminal, next poll
 `deleted`), bad-URL PASS (terminal `error` exitCode 1, no partial tree;
 sandbox orphaned — pull-driven cleanup never fired without a poll,
-cleaned manually, exactly the #31 residual). **4e/4f/4g DEFERRED TO M2**
-(dated decisions on #22/#23/#24): target-exists 409, #24 symlink
-inspection on the PVC, list-vs-tree re-check — the backend-in-cluster
-deployment mounts the repos PVC at `/sandbox/repos`, closing the
-list/tree check the host-side backend cannot run.
+cleaned manually, exactly the #31 residual that #31's sweeper now
+closes). **4e/4f/4g DEFERRED TO M2** (dated decisions on #22/#23/#24):
+target-exists 409, #24 symlink inspection on the PVC, list-vs-tree
+re-check — the in-cluster backend mounts the repos PVC at
+`/sandbox/repos`, closing the list/tree check the host-side backend
+cannot run.
 
 What M1 inherits from the spikes — one handoff bullet each:
 
@@ -147,6 +143,106 @@ What M1 inherits from the spikes — one handoff bullet each:
   cluster exposes a Kata RuntimeClass.
 
 ## Done
+
+### M3 (code complete — all seven issues merged)
+
+- #37 console topology (wave 0, done): one Helm release into the
+  `openshell` sandbox namespace — the backend reads the same
+  `repos-pvc` the sandboxes mount (the namespace-scoped PVC finding,
+  the M2 LIVE FINDING's root cause: the pre-M3-a backend in
+  `agents-jukebox` read its own empty claim, so every console launch
+  400'd `repo_not_found`). `podSecurityContext.fsGroup` 1000800000 →
+  1000790000 (the `openshell` SCC range — sandbox processes run
+  uid=gid=1000790000, CephFS honors fsGroup, so files either pod
+  creates are readable/writable by both). The chart keeps rendering
+  the PVC (spec unchanged) and adopts the pre-existing bound claim via
+  `helm --take-ownership` (PVC specs are immutable except size — the
+  pre-flight renders the claim spec and diffs it against the live
+  one). The mTLS secret-copy step is eliminated (`openshell-client-tls`
+  originates in `openshell`). `bba111f8` + fix `e77c3b9e`; NOTES.txt,
+  overview.md and the runbook updated.
+- #41 frontend image (wave 0/1, done): `apps/frontend/Dockerfile`
+  (node:22-slim builder with the pnpm workspace install — token-less,
+  no frontend dep resolves under `@nvidia` — and
+  `nginxinc/nginx-unprivileged:1.30.6` runtime) serving the vite SPA
+  with the `/terminal/:name` fallback; `nginx.conf.template`
+  (envsubst-rendered at container start) reverse-proxying `/api/`
+  (http, `proxy_read_timeout 130s` — the DELETE drain) and `/term/`
+  (websocket, `proxy_read_timeout 3600s` — the bridge idles clients
+  itself at 55000). Chart: real image reference +
+  `BACKEND_SERVICE_URL` env on the frontend Deployment;
+  `replicaCount: 1` re-renders the scaled-to-0 Deployment at the next
+  `helm upgrade`. `c5638192` + fixes (`2f81e874` envsubst grammar
+  crash, `/api/` timeout).
+- #38 provider attachments by reference (wave 1, done): the launch
+  route composes the per-harness inference provider INSTANCE name
+  from `config.providers` into the create overlay's `providers` array
+  when the body omits it (body `providers` = full-replacement
+  override; explicit `[]` = no-provider). `DEFAULT_PROVIDERS` (five
+  ratified `m8-*` ids) with `LAUNCH_PROVIDER_<HARNESS>` per-harness
+  override (`` '' `` = opt-out, pattern-gated fail-loud at load);
+  `PROVIDER_PATTERN` moved to config.ts as the single source. Invariant
+  3 by construction: names only, never values. `158490d1` + merge
+  `7b892ddd`.
+- #39 shared env ConfigMap (wave 1, done; ADR-006 channel 1 + the
+  six-template addendum): `shared-env.ts` reads the
+  `agents-jukebox-shared-env` ConfigMap in-cluster via the backend's
+  own ServiceAccount (404/absent → empty, 403 fail-loud,
+  credential-looking keys warn+include, reserved Object.prototype keys
+  and non-string values skipped);
+  `seedHarnessTemplates` re-creates SIX templates (five harness +
+  `config.cloneTemplate`) with `spec.workload.environment` baked in —
+  per-launch `spec.environment` is hard-rejected when a template is
+  set (ADR-006), so the template path is the only conformant channel.
+  Chart: first SA/Role/RoleBinding + the ConfigMap template. Secrets
+  never ride this channel (invariant 6). `4aeb2960` + merge `b9fd1491`
+  plus SEC hardening `aee33e29`.
+- #32 unified error shape (wave 1/2, done): `GET /api/repos`'s bare
+  `{ error: string }` 503 arm becomes the D5 structured
+  `{ error: { code: 'repos_root_unavailable', message } }` — every
+  backend route now speaks one shape. Frontend comments updated (the
+  structured arm is the only shape; `errorText` gains no second
+  parser). `7fa39847`, merged `0e8121b5`.
+- #31 clone-registry shrink + orphan sweeper (wave 1/2, done): the
+  clone status route evicts its registry entry when a poll observes
+  `not_found` (the terminal → `deleted` → 404 poll sequence is
+  preserved; eviction lands one observation after the terminal one);
+  `repos/sweeper.ts` (`sweepOnce` + `startCloneSweeper`) deletes
+  clone-labeled sandboxes in a terminal phase older than
+  `CLONE_ORPHAN_AGE_MS` (default 600 s) on a `CLONE_SWEEP_INTERVAL_MS`
+  tick (default 60 s), each delete riding `deleteAndWait` with the
+  listed sandbox id as `expectedSandboxId` — a second, additive
+  cleanup channel to the pull-driven path (ADR-008 decision 1). New
+  raw-RPC facade member `listCloneSweepCandidates` (server-side label
+  selector, pagination, numeric-enum phase mapping). `cf2cf5f2` +
+  review fixes + `4ee4f721`/`33253d97` gate fixes, merged `c8cea466`.
+- #40 editor deep-links (wave 2, done — ADR-005's v1 scope closes):
+  launch-form editor `Select` (`vscode | cursor`, optional, empty
+  default) beside the Harness group; the choice appends
+  `['--editor', '<value>']` AFTER the user's command tokens, only when
+  a value is picked AND a command is present (a command-less launch
+  has no carrier — empty command = the gateway login shell; a lone
+  first `-` entry is rejected `400 invalid_command` by the backend).
+  With no editor picked the body is byte-identical to pre-#40 (no
+  silent default; the requestId is unchanged for the same inputs).
+  The Select is disabled while the command field is empty. Frontend
+  mirrors rule: `EDITORS`/`EditorChoice` declared frontend-local, no
+  `packages/shared` export. Panel deep-link form NOT in M3 (URL-target
+  problem: the repo lives inside the sandbox; no image ships a code
+  server) — may revisit later. Verification: tsc 0, frontend suite
+  27/27 (5 new tests assert exact POST bodies: appended tokens,
+  no-picked byte-identical, no-lone-`--editor` after clear, disabled
+  while empty, None un-pick), biome clean on the changed files.
+  `43d5246c`, verified merge-ready by the gate run, merged `af14ab1a`.
+
+Wrap-up ADRs (2026-10-16): **ADR-009** (launch-flow gateway contract —
+raw createSandbox, S6 overlay-only spec, deterministic UUIDv5
+requestId, stateless launch, launched workers NOT one-shot, the error
+mapping table; extends ADR-008), the **ADR-003 addendum** (`/dev/pts`
+must be read-write for tmux — the S2 denial matrix missed it; the
+2026-10-13 S3 re-run root cause), the **ADR-006 addendum** (the
+six-template re-create lifecycle, Q2 ratified), and **ADR-005's v1
+scope line** marked COMPLETE.
 
 ### M2 (waves 1–3 complete — #25 + #26 + #27 + #28)
 
@@ -467,13 +563,15 @@ await client.sandboxTemplates.create({
   (invariant 4 unchanged as the target).
 - `sub_path` mount variant untested (ADR-003's per-repo fallback depends
   on it).
-- Clone-sandbox cleanup is pull-driven (a status poll observes the
-  terminal phase and deletes): the in-memory registry never shrinks,
-  and a poll that stops leaves a terminal-phase sandbox as an orphan —
-  tracked as **#31**.
-- Two error-body shapes across the backend API (clone's
-  `{ error: { code, message } }` vs repo list's bare `{ error: string }`)
-  — tracked as **#32**.
+- Clone-sandbox cleanup: the pull-driven path (a status poll observes
+  the terminal phase and deletes) is now BACKED by #31's channels — the
+  status route evicts its registry entry on `not_found`, and the
+  sweeper deletes terminal-phase clone-labeled sandboxes older than 10
+  min on a 60 s tick. A poll that stops no longer orphans a
+  terminal-phase sandbox (the sweeper covers it); the in-memory
+  registry shrinks.
+- Error bodies are UNIFIED (one D5 structured shape across the whole
+  backend API) — #32 closed the two-shape debt.
 - S3 residuals: **all four observed** in the 2026-10-13 re-run (#27
   Step 0) — latency **median 100.3–100.5 ms / p95 101.0–101.3 ms**
   (N=50, min 99.2 / max 102.5, stable across 4 runs); disconnect →
@@ -495,59 +593,52 @@ await client.sandboxTemplates.create({
   blocked on the MaaS side, not on this repo.
 - ccbox `claude` binary not exec-readable by the sandbox uid (0700
   coder, no sudo) — ccbox-image/OpenShell-runtime integration item.
-- The backend image is BUILT (podman host-side) and DEPLOYED in-cluster
-  (`agents-jukebox` ns @ helm revision 2): pod Running under
-  `restricted-v2`, `fsGroup`/uid 1000800000 (the namespace SCC range —
-  the annotation, not the `openshell` ns 1000790000), `/sandbox/repos`
-  mounted (file owner 1000800000:1000800000), `/etc/openshell-client`
-  mTLS mounted, `/health` ok, env verified. The **frontend** image is
-  BUILT (`apps/frontend/Dockerfile`, token-less — no frontend dep
-  resolves under `@nvidia`) and the chart carries the real reference
+- **In-cluster deploy state (pre-M3-a, superseded by the pending
+  redeploy):** the backend image is BUILT (podman host-side) and was
+  DEPLOYED in `agents-jukebox` @ helm revision 2 (pod Running under
+  `restricted-v2`, `/sandbox/repos` + mTLS mounted, `/health` ok); the
+  **frontend** image is BUILT (`apps/frontend/Dockerfile`, token-less)
+  and the chart carries the real reference
   (`quay.io/rh-aiservices-bu/agents-jukebox-frontend:0.1.0`) with the
-  `BACKEND_SERVICE_URL` env on the frontend Deployment (nginx proxies
-  `/api` + `/term` to the backend Service). The Deployment was **scaled
-  to 0** by the operator while the image was a placeholder; the next
-  `helm upgrade` re-renders `replicas` from `replicaCount: 1` (the
-  cluster roll is the end-of-wave leg). The console release moves to the
-  `openshell` sandbox namespace on the next deploy (M3-a); the recorded
-  `fsGroup`/uid 1000800000 state is pre-M3-a history.
-- **LIVE FINDING (2026-10-14, topology) — RESOLVED by M3-a (2026-10-15):**
-  one release into `openshell` (chart + runbook updated; the pre-existing
-  bound `repos-pvc` adopted via `helm --take-ownership`; `fsGroup` →
-  1000790000; the cluster redeploy is the end-of-wave leg). Original
-  finding, kept as history: the release namespace's `repos-pvc` and the
-  sandbox namespace's same-name claim are **different filesystems**
-  (PVCs are namespace-scoped — the backend in `agents-jukebox` cannot
-  mount the `openshell` claim). Clones land on the **sandbox-namespace**
-  claim (the sandbox pods resolve `repos-pvc` there), so the backend's
-  `existsSync(join(reposRoot, repo))` fails and the console-launch flow
-  rejects every repo (`repo_not_found`). The backend must run in the
-  **sandbox namespace** (or a shared-namespace topology decision) —
-  **M3 input**, launch legs blocked until then.
-- M2 (all waves): the five harness templates, the cross-pod CephFS
+  `BACKEND_SERVICE_URL` env. The M3-a release (one release into
+  `openshell`, PVC adoption, fsGroup 1000790000) renders at the NEXT
+  `helm upgrade` — the recorded `agents-jukebox` ns / 1000800000 state
+  is pre-M3-a history. Both images must be rebuilt + pushed at the
+  M3 commit (`af14ab1a`) before that upgrade.
+- **LIVE FINDING (2026-10-14, topology) — RESOLVED by M3-a (#37, merged;
+  the cluster redeploy is the end-of-wave leg):** one release into
+  `openshell` (chart + runbook updated; the pre-existing bound
+  `repos-pvc` adopted via `helm --take-ownership`; `fsGroup` →
+  1000790000). Original finding, kept as history: the release
+  namespace's `repos-pvc` and the sandbox namespace's same-name claim
+  are **different filesystems** (PVCs are namespace-scoped — the
+  backend in `agents-jukebox` cannot mount the `openshell` claim).
+  Clones land on the **sandbox-namespace** claim, so the backend's
+  `existsSync(join(reposRoot, repo))` failed and the console-launch
+  flow rejected every repo (`repo_not_found`) — fixed by co-locating
+  the release with the sandboxes.
+- M2 (all waves) + M3: the harness templates, the cross-pod CephFS
   `fsGroup` ownership, the per-sandbox filesystem policy (#26), the
-  terminal bridge (#27) and the lifecycle panel (#28) are implemented
-  and verified in-container but **not yet validated on the real
-  gateway** — real-gateway legs pending. **D7 stop leg: PASS (2026-10-14,
-  15:35Z)** — direct-facade launch `ccbox-d7worker` (composing the
-  backend's own composer + policy + requestId, bypassing the
-  repo-validation route blocked by the finding below) → panel list shows
-  it `provisioning` → `ready` (label `agents-jukebox.io/launch`,
-  template `ccbox-worker`) → `POST /api/sandboxes/ccbox-d7worker/stop` →
-  **202**, phase **`stopped` within 5 s** (no observed `stopping`
-  intermediate — the poll interval missed it or the transition was
-  immediate); re-POST of the same stop within the window → **202**
-  (at-most-once `deterministicStopRequestId` replay, phase stayed
-  `stopped`, no error) — the endpoint ships, the D7 fallback (delete +
-  re-create) is NOT needed. The stopped row renders in the panel
-  (stopped is a ref phase, not deleted).
-  A launched worker still mounts the whole repos PVC at `/sandbox/repos`
-  (request-level policy, same mount shape as `repos-clone`); the composed
-  shape (S2 candidate + `.config` read-only + per-harness state dirs +
-  `/dev/pts`) and the denial matrix (siblings, PVC root, `/.openshell`)
-  must hold live. Launched workers are **not one-shot** — no
-  terminal-phase cleanup; a worker stays `ready` until the panel (#28)
-  stops/deletes it.
+  terminal bridge (#27), the lifecycle panel (#28), the provider
+  attachments (#38), the shared env (#39), the frontend image (#41)
+  and the editor Select (#40) are implemented, verified in-container
+  and merged, but **not yet validated on the real gateway** — the
+  end-of-wave cluster session owns the legs. **D7 stop leg: PASS
+  (2026-10-14, 15:35Z)** — direct-facade launch `ccbox-d7worker` →
+  panel `provisioning` → `ready` → `POST …/stop` → **202**, phase
+  **`stopped` within 5 s** (no observed `stopping` intermediate — the
+  poll interval missed it or the transition was immediate); re-POST of
+  the same stop within the window → **202** (at-most-once
+  `deterministicStopRequestId` replay, phase stayed `stopped`, no
+  error) — the endpoint ships, the D7 fallback (delete + re-create) is
+  NOT needed.
+  A launched worker mounts the whole repos PVC at `/sandbox/repos`
+  (request-level policy, same mount shape as `repos-clone`); the
+  composed shape (S2 candidate + `.config` read-only + per-harness
+  state dirs + `/dev/pts`) and the denial matrix (siblings, PVC root,
+  `/.openshell`) must hold live. Launched workers are **not
+  one-shot** — no terminal-phase cleanup; a worker stays `ready` until
+  the panel (#28) stops/deletes it.
 - No template Update RPC (template changes = delete + re-create); the
   prover 0.1.3 needs byte-identical path sets for filesystem additions.
 - Throwaway spike fixtures remain on the cluster (gateway install
@@ -556,6 +647,15 @@ await client.sandboxTemplates.create({
 
 ## Notable changes
 
+- 2026-10-15/16: M3 code complete — all seven issues implemented,
+  reviewed and merged on `milestone/m3-credentials-editor-links` @
+  `af14ab1a` (waves: #37 topology → #41/#38/#39 → #32/#31 → #40; the
+  per-issue trail is under Done). Wrap-up ADRs written: ADR-009 (the
+  launch-flow gateway contract), the ADR-003 `/dev/pts` addendum, the
+  ADR-006 six-template addendum, ADR-005's v1 scope marked COMPLETE.
+  Remaining: the end-of-wave cluster session (redeploy + six-template
+  seed + five `m8-*` profiles + validation legs) and the milestone PR
+  → `dev` (needs user permission).
 - 2026-10-13: M2 wave 3 — #28 (lifecycle panel) implemented on
   `feat/m2-28-lifecycle-panel`: the five backend list/stop/logs/delete
   proxies (all D5 `{ error: { code, message } }`; `:name`/`lines`
@@ -605,8 +705,8 @@ await client.sandboxTemplates.create({
   plus Helm repos-PVC/mTLS mounts and pod `fsGroup 1000790000`.
   In-cluster deployment + real-gateway legs pending; the M1-deferred
   4e/4f/4g legs are unblocked by the in-cluster backend's repos-PVC mount.
-  ADR-009 (launch-flow gateway contract) is the M2 wrap-up ADR, filed
-  after integration — not in the #25 diff.
+  ADR-009 (launch-flow gateway contract) is the M2 wrap-up ADR — now
+  WRITTEN (2026-10-16, M3 wrap-up).
 
 - 2026-10-12: M1 MERGED into `dev` — PR #34 (merge commit `073d7bd6`, CI
   green: Quality + Test + Classify pass, merge-skip gate skipped), all

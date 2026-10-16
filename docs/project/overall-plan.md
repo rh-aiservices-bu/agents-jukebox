@@ -27,7 +27,7 @@ Delivered: quality gate green (host-side dynamic gate + CI), spikes
 recorded in [`spikes/`](spikes/), ADRs updated with findings, and a
 skeleton deployable to the cluster.
 
-## Phase 1 — Core console (in progress — M1 + M2 done, milestone PR pending)
+## Phase 1 — Core console (in progress — M1 + M2 + M3 done, milestone PR pending)
 
 **M1 — Repos + clone flow. DONE (merged into `dev` via PR #34,
 2026-10-12; real-gateway clone legs validated).** Repos PVC wiring, repo
@@ -35,25 +35,27 @@ list from the PVC, clone-via-sandbox flow with the git provider,
 AGENTS.md bootstrap. Consumed the settled S7 wiring and S6 create
 composition.
 
-**M2 — Launch + terminal. DONE (2026-10-13, on
-`milestone/m2-launch-terminal` @ `2cdabc3b` — not yet merged to `dev`).**
-All four issues delivered: #25 sandbox launch from (repo × harness),
-five sandbox templates, full M2 gateway-client surface, backend image +
-Helm mounts; #26 per-sandbox filesystem policy (`composePolicy` on
-every launch, `/dev/pts` included); #27 tmux + xterm terminal bridge
-(`/term/<name>` websocket over the gRPC exec stream, setsid bootstrap);
-issue #28 lifecycle panel (list/stop/logs/delete proxies + the console
-shell). Verified + accepted in-container; the real-gateway legs (incl.
-the D7 stop leg) and 4e/4f/4g ride the in-cluster M2 deploy.
+**M2 — Launch + terminal. DONE (merged into `dev` via PR #35,
+2026-10-14; D7 stop leg + clone legs validated live).** All four issues
+delivered: #25 sandbox launch from (repo × harness), five sandbox
+templates, full M2 gateway-client surface, backend image + Helm mounts,
+the #26 per-sandbox filesystem policy (`composePolicy` on every launch,
+`/dev/pts` included), the #27 tmux + xterm terminal bridge
+(`/term/<name>` websocket over the gRPC exec stream, setsid bootstrap),
+and the #28 lifecycle panel (list/stop/logs/delete proxies + the
+console shell).
 
-**Next:** the M2 milestone PR → `dev`, then the in-cluster deploy +
-real-gateway validation legs (runbook in [`status.md`](status.md)),
-then **M3**.
-
-**M3 — Credentials + editor links.** Provider attachments per create
-(S8: one profile per harness, by reference — the settled S6 shape),
-editor deep-links (`--editor vscode|cursor`), shared env ConfigMap
-(ADR-006 channel 1).
+**M3 — Credentials + editor links. CODE COMPLETE (2026-10-16, on
+`milestone/m3-credentials-editor-links` @ `af14ab1a` — not yet merged to
+`dev`).** All seven issues delivered: #37 console topology (one release
+into `openshell`, repos-pvc adoption), #41 frontend image, #38
+provider attachments by reference, #39 shared env ConfigMap (six
+templates), #32 unified error shape, #31 orphan-sandbox sweeper, #40
+launch-form editor Select (`--editor vscode|cursor`). Wrap-up ADRs
+written (ADR-009 + ADR-003/ADR-006 addenda). The end-of-wave cluster
+session (redeploy + six-template seed + five `m8-*` profiles +
+validation legs) and the milestone PR → `dev` remain — runbook in
+[`status.md`](status.md).
 
 ## Phase 2 — Productization
 

@@ -52,7 +52,10 @@ deterministic requestId, error facade) is ADR-008.
 The console lists, inspects, stops and deletes sandboxes through REST
 proxies over the same facade (`/api/sandboxes[...]`) — the lifecycle
 panel polls every 5 s; stop carries its own deterministic requestId
-(at-most-once, same contract shape as launch).
+(at-most-once, same contract shape as launch). The launch flow
+(`POST /api/sandboxes/launch` + status route — raw createSandbox with
+the S6 overlay-only spec, deterministic UUIDv5 requestId, stateless
+launch, launched workers NOT one-shot) is ADR-009.
 
 Credential injection: sandbox env holds opaque placeholders (e.g.
 `ANTHROPIC_API_KEY=dummy`); the OpenShell supervisor substitutes the real

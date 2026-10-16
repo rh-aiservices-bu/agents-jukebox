@@ -61,3 +61,14 @@ working repository.
   the console may warn when launching a second worker on a repo that
   already has one running. Branch/index/commit races remain the user's
   responsibility.
+- **Addendum (2026-10-16, M2 #27 re-run): `read_write` must include
+  `/dev/pts`.** Tmux cannot run under a policy without it — deny-by-default
+  Landlock denies `posix_openpt`/`openpty`, every tmux window fork fails
+  with the misleading error text "fork failed: Permission denied" (the
+  real cause is the missing path, not a permission fault). Root-caused in
+  the 2026-10-13 S3 re-run (`docs/project/spikes/S3-terminal-streaming.md`);
+  the S2 denial matrix missed it because the spike probed file paths on
+  the PVC only, never a PTY allocation. `composePolicy` (`apps/backend/src/policy.ts`)
+  emits `/dev/pts` read-write as the fifth rw baseline on every launch —
+  the terminal bridge's prerequisite (ADR-004/#27 `term.ts` documents the
+  dependency).

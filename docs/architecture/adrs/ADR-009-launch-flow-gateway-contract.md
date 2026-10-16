@@ -1,0 +1,104 @@
+# ADR-009 — Launch-flow gateway contract: raw createSandbox, S6 overlay-only spec, deterministic requestId, stateless launch
+
+Status: decided + live-verified (D7 stop leg, 2026-10-14 — direct-facade
+launch → panel `provisioning` → `ready` → stop 202 → `stopped` < 5 s;
+at-most-once replay 202, no error)
+
+## Context
+
+M2 #25 delivered the console's launch flow (`POST /api/sandboxes/launch`
+and `GET /api/sandboxes/:name/status`): a launched worker is the product
+path — the clone flow (ADR-008) is its one-shot sibling. The launch
+composes through the same structural GatewayClient seam, but the M2
+build and validation run surfaced contract facts distinct from the clone
+contract: the raw-path spec shape, the requestId domain, the stateless
+lifecycle, and the D7 stop behavior nothing in the spikes proved.
+
+## Decision
+
+1. **Raw `createSandbox` with the S6 overlay-only spec.** The launch
+   path uses `workloadTemplate` exclusively (`launch.ts` — template +
+   inline workload fields are mutually exclusive; the gateway
+   hard-rejects `spec.environment` and other workload fields when a
+   template is set, ADR-006). The per-create overlay is exactly
+   `{providers, command, tty, restartPolicy, policy}`:
+   - `tty: true` is fixed server-side (ADR-004) — the body exposes no
+     tty toggle.
+   - `restartPolicy` is the raw-path **numeric enum** (`NEVER`) — the
+     raw `SandboxRestartPolicy` wire type, not the curated string.
+   - `policy` is the per-sandbox filesystem policy (#26), composed by
+     the route via `composePolicy` inside the create try — a
+     composition throw is a non-SDK error mapping to the sanitized 500
+     `internal` arm.
+   - `providers` is the per-harness inference provider **by reference**
+     (names only, composed from `config.providers`, #38) — invariant 3
+     by construction; the body field is a full-replacement override.
+   - `command` is optional (default empty = the gateway login shell +
+     TTY is the worker's main process); the first entry must be a bare
+     command name (no path, whitespace, or leading `-` — the
+     option-injection guard; the argv array has no shell parsing).
+2. **Deterministic launch requestId**: sha256 over
+   `<workspace>\n<sandboxName>\n<harness>\n<repo>\n<JSON.stringify(command)>`,
+   UUIDv5-formatted. `JSON.stringify` is the injective command-join (a
+   raw `join('\n')` would alias `['a\nb']` with `['a','b']`).
+   Providers are deliberately NOT hashed: a per-deploy provider
+   rotation (`LAUNCH_PROVIDER_<HARNESS>`) must not fork replay
+   identities inside the 24 h window.
+3. **Stateless launch.** No in-memory registry — the
+   `agents-jukebox.io/launch` label (value = `<harness>-<repo>`) is the
+   discovery surface for the lifecycle list (#28). At-most-once
+   admission rides the requestId alone; a same-named live sandbox is
+   the common collision and 409s `launch_exists` first.
+4. **Launched workers are NOT one-shot.** No terminal-phase cleanup —
+   a worker stays `ready` until the lifecycle panel stops/deletes it
+   (#28; D7: `stopped` is terminal, "no resume — delete to clear").
+   The D7 stop endpoint uses the raw `stopSandbox` RPC with its own
+   deterministic `deterministicStopRequestId` (UUIDv5 over
+   `<workspace>\n<name>` — a stop has no clone url; a sentinel would
+   corrupt the payload domain), live-verified 2026-10-14.
+5. **Error mapping at the route** (extends ADR-008's table):
+   `already_exists`→409 `launch_exists`, `invalid_config`→500
+   `internal` (sanitized — our own composition is wrong), other
+   SDK-error codes→502 with the code verbatim + a best-effort
+   `deleteAndWait` cleanup (no id guard — create never returns a
+   sandbox id; the facade's `allowMissing` covers a create that never
+   admitted), non-SDK exceptions→500 `internal` with the full detail
+   in the server log only (CWE-209: the text can embed gateway URLs).
+   The status route normalizes a name no launch could have produced
+   (`<harness>-<repo>` parse + `HARNESS_NAMES` + `NAME_PATTERN`) to 404.
+
+## Why
+
+- The curated `createFromTemplate` has no `requestId` (S6; SDK
+  `SandboxFromTemplateSpec`) — at-most-once admission needs the raw
+  path, same as the clone flow (ADR-008 decision 2).
+- Real gateway failures surface as connect-es `ConnectError` with
+  numeric codes; the `fromConnect` facade (ADR-008 decision 3) is what
+  makes the string-code error table live.
+- A registry would reintroduce the pull-driven-cleanup residual the
+  clone flow carries (ADR-008 consequences; #31 bounds it there) for
+  no benefit: the label query is the source of truth, and launch has
+  no artifact phase to track.
+
+## Consequences
+
+- Re-launching the same `(harness, repo, command)` inside the gateway's
+  24 h replay window after the sandbox is deleted replays the stale
+  202 — M2-accepted documented edge (`already_exists` 409 fires first
+  in the normal flow). Changing the command forks the identity; rotating
+  the provider does not.
+- Launched workers hold cluster resources until stopped — the lifecycle
+  panel is the operator surface; the orphan-sandbox sweeper (#31)
+  covers clone-labeled sandboxes only, not launch-labeled ones.
+- The launch contract rides the template set: the five harness
+  templates must exist before the first real launch
+  (`seedHarnessTemplates`, one-time cluster fixtures — no template
+  Update RPC, delete + re-create per ADR-006).
+
+## References
+
+- ADR-006 (template-path constraint), ADR-008 (the clone contract this
+  extends), ADR-003 (the composed policy), ADR-004 (the fixed tty).
+- `apps/backend/src/launch/launch.ts` — `composeLaunchCreateRequest`,
+  `deterministicLaunchRequestId`, the route validation + error mapping.
+- `docs/project/spikes/S6-create-composition.md` — the S6 overlay.

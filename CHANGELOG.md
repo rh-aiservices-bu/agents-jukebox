@@ -8,8 +8,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
-M3-a console topology complete (issue #37) on
-`fix/m3-37-console-topology`; the cluster redeploy is the end-of-wave leg.
+M3 (Credentials + editor links) complete on
+`milestone/m3-credentials-editor-links` @ `af14ab1a` (all seven
+issues #37/#38/#39/#40/#41/#31/#32 merged; 2026-10-15/16): the in-cluster
+redeploy, the six-template seed and the real-gateway validation legs
+remain (runbook in `docs/project/status.md`). The wrap-up ADRs are
+written: ADR-009 (launch-flow gateway contract), ADR-003 addendum
+(`/dev/pts`), ADR-006 addendum (six-template lifecycle), ADR-005 v1
+scope closed.
 
 M2 (Launch + terminal) waves 1–3 complete on `milestone/m2-launch-terminal`
 @ `2cdabc3b` (24 commits over `dev` @ `7d1cdac0`): merges `7b84af05` (#25) +
@@ -513,6 +519,16 @@ CI green).
   configuration documentation tracked in #13.
   `docs/project/spikes/S1-oidc-source.md` filled, ADR-005 IdP decision
   recorded, status page updated.
+
+- M3 wave 1/2 (issue #32) — unified error-body shape on `GET /api/repos`:
+  the route's bare `{ error: string }` 503 arm becomes the D5 structured
+  `{ error: { code: 'repos_root_unavailable', message } }` — every
+  backend route now speaks the one shape; the frontend `App.tsx` comment
+  and `sandboxStore.ts` `errorText` comment updated (the structured arm
+  is the only shape; no second parser), `repos.test.ts` pins the new
+  body.
+- M3 wave 2 (issue #40, merged `af14ab1a`): launch-form editor Select —
+  see the Added entry above.
 
 ### Fixed
 
