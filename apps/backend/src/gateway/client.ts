@@ -608,7 +608,12 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
             workspaceScope: { selection: { case: 'workspace', value: workspace } },
             pageSize: 0,
             pageToken,
-            labelSelector: CLONE_LABEL_KEY,
+            // The gateway's list RPC requires a `key=value` selector — a bare
+            // key is rejected `invalid_argument` (live finding, M3 end-of-wave
+            // validation: the sweeper never swept; every tick surfaced
+            // invalid_config). `key=` matches any value; the client-side
+            // filter re-checks the label below.
+            labelSelector: `${CLONE_LABEL_KEY}=`,
           });
           for (const sandbox of resp.sandboxes) {
             const meta = sandbox.metadata;
