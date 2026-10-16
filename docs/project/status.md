@@ -66,8 +66,14 @@ editor Select renders, enables and picks; the panel renders the full
 list; the form launch POSTs; the terminal bridge renders a live xterm
 shell and echoes through the browser keyboard). TWO FINDINGS: (1) the
 issue #31 sweeper never swept — the gateway's list RPC rejects a bare-key
-label selector; fixed `04a3c735` (needs image rebuild + `helm upgrade`
-to verify the sweep leg live). (2) A main-process command launch
+label selector AND `key=` matches the literal-empty value only (no
+existence-selector form — live: the aged orphan with a non-empty label
+value returned 0 candidates). Fixed: the sweep lists UNFILTERED and
+re-checks the clone label client-side (`04a3c735` + `289eac2` +
+`1947d190`); LIVE-VERIFIED on 0.2.3 (helm rev 4): the first 60-s tick
+after boot deleted the aged orphan `clone-sweep-repo` (Completed,
+terminal-phase, aged 3h25m) — the gateway list now shows 14 sandboxes,
+0 clone-labeled. (2) A main-process command launch
 (`['claude','--editor','vscode']`) HUNG provisioning — boundary
 connection lost 1 s after start, recovery deadline expired (S8 gotcha 1
 at product scale: the claude binary not exec by the sandbox uid
