@@ -610,10 +610,13 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
             pageToken,
             // The gateway's list RPC requires a `key=value` selector — a bare
             // key is rejected `invalid_argument` (live finding, M3 end-of-wave
-            // validation: the sweeper never swept; every tick surfaced
-            // invalid_config). `key=` matches any value; the client-side
-            // filter re-checks the label below.
-            labelSelector: `${CLONE_LABEL_KEY}=`,
+            // validation). `key=` matches the literal-empty value only (the
+            // gateway has no existence-selector form — live: the aged orphan
+            // with a non-empty label value returned 0 candidates), so no
+            // selector expresses "any value". The sweep therefore lists with
+            // NO server-side selector and re-checks the label client-side
+            // (sweeper.ts) — the pagination cap still bounds the loop.
+            labelSelector: '',
           });
           for (const sandbox of resp.sandboxes) {
             const meta = sandbox.metadata;
