@@ -367,101 +367,173 @@ the key is omitted entirely).
 Per-harness template names are overridable via `LAUNCH_TEMPLATE_<HARNESS>`
 (templateName only — image/cpu/memory are ratified D8 code constants).
 
-#### In-cluster deployment runbook (M2 wave 1)
+#### M3 cluster-session runbook (end-of-wave; operator = the user)
+
+Prereq: the openshell CLI + gateway registration are EPHEMERAL — the
+resume checklist (managed skill `agents-jukebox-resume-checklist`)
+covers the reinstall, the mTLS bundle extraction, the `--local`
+gateway registration (NEVER cloud — `gateway add <endpoint>` defaults
+to CLOUD and demands a browser edge login) and the port-forward
+(`KUBECONFIG=/workspace/.kubeconfig oc -n openshell port-forward
+svc/openshell 18080:8080`). Every cluster CLI call runs with
+`KUBECONFIG=/workspace/.kubeconfig`; never read/print the kubeconfig
+or the credential file contents.
+
+**Step 1 — build + push both images (HOST-side, podman; the container
+runs no engine).** Build context = repo root, at the M3 commit
+(`278d289a`). The backend image needs the GitHub-Packages `NPM_TOKEN`
+build-arg (scrubbed in one RUN layer); the frontend build is
+token-less. Both live in the `rh-aiservices-bu` org on quay.io (not
+guimou); push rights required.
 
 ```sh
-# 1. Build + push the backend image (build context = repo root; podman,
-#    not docker). The GitHub-Packages NPM_TOKEN is a build-arg, scrubbed
-#    in one RUN layer. The image lives in the rh-aiservices-bu org on
-#    quay.io (not guimou).
 podman build -t quay.io/rh-aiservices-bu/agents-jukebox-backend:0.2.0 \
-  --build-arg NPM_TOKEN="${NPM_TOKEN}" \
-  -f apps/backend/Dockerfile .
-podman login quay.io   # rh-aiservices-bu push rights required
+  --build-arg NPM_TOKEN="${NPM_TOKEN}" -f apps/backend/Dockerfile .
+podman build -t quay.io/rh-aiservices-bu/agents-jukebox-frontend:0.1.0 \
+  -f apps/frontend/Dockerfile .
+podman login quay.io
 podman push quay.io/rh-aiservices-bu/agents-jukebox-backend:0.2.0
-
-# 2. Pre-flight (PVC adoption): render the claim spec and diff it
-#    against the live one — PVC specs are immutable except size, so the
-#    storageClass (ocs-external-storagecluster-cephfs), accessModes
-#    (ReadWriteMany) and size (10Gi) must match, or the upgrade fails
-#    loudly:
-helm template agents-jukebox infra/helm/agents-jukebox \
-  -n openshell -s templates/repos-pvc.yaml
-kubectl -n openshell get pvc repos-pvc -o yaml
-
-# 3. Teardown: uninstall the old release in its own namespace. Its claim
-#    agents-jukebox/repos-pvc is the EMPTY one (the 2026-10-14 finding
-#    proved it) and goes with it; the data-bearing openshell claim is
-#    untouched.
-helm uninstall agents-jukebox -n agents-jukebox
-#    Optional follow-on (once the namespace is empty):
-#    kubectl delete ns agents-jukebox
-
-# 4. Deploy into the gateway's sandbox namespace (M3-a topology). No
-#    --create-namespace: openshell already exists. --take-ownership
-#    adopts the pre-existing bound repos-pvc (it carried no helm
-#    ownership annotations). The openshell-client-tls secret originates
-#    in openshell — there is no secret-copy step (values:
-#    backend.image.* + backend.openshell.* + backend.repos.* +
-#    backend.podSecurityContext.fsGroup).
-helm upgrade --install agents-jukebox infra/helm/agents-jukebox \
-  -n openshell --take-ownership \
-  --set backend.image.repository=quay.io/rh-aiservices-bu/agents-jukebox-backend \
-  --set backend.image.tag=0.2.0
+podman push quay.io/rh-aiservices-bu/agents-jukebox-frontend:0.1.0
 ```
 
-**`GIT_PROVIDER_NAME` / `backend.openshell.gitProviderName`:** the value
-must match the git provider name that exists on the gateway (the chart
-default `git-provider` does not on the dev cluster). Override it on deploy,
-e.g. `--set backend.openshell.gitProviderName=github-clone` — the live M1
-fixture is `github-clone`.
-
-**fsGroup rationale (cross-pod file ownership on the shared CephFS PVC):**
-the backend pod and the sandbox pods both write the shared repos tree.
-Sandbox processes run `uid=gid=1000790000` (the namespace SCC range);
-S4 verified the PVC root is `root:1000790000` setgid and **CephFS honors
-fsGroup**. Setting the backend pod's `fsGroup: 1000790000` makes the
-kubelet apply that gid to the CephFS volume root and add it to the
-backend pod's supplementary groups, so files either pod creates are
-readable/writable by both — no per-file chmod. `1000790000` is the
-`openshell` SCC range, and `openshell` is the release namespace since
-M3-a — the pre-fix chart shipped `1000800000` (the `agents-jukebox`
-range), the mismatch this diff fixes.
-
-Deploy-only verification (no real gateway needed):
+**Step 2 — PVC pre-flight (host, kubectl/helm).** PVC specs are
+immutable except size: the rendered claim spec must match the live one
+(storageClass `ocs-external-storagecluster-cephfs`, accessModes
+`ReadWriteMany`, size `10Gi`) or `--take-ownership` fails loudly.
 
 ```sh
-kubectl -n openshell get pods   # backend Running
-# repos PVC mounted + fsGroup applied (entries owned 1000790000):
-kubectl -n openshell exec deploy/agents-jukebox-backend -- ls -ln /sandbox/repos
-# mTLS mounted by name (cert/key/ca present, no material in the manifest):
-kubectl -n openshell exec deploy/agents-jukebox-backend -- ls -l /etc/openshell-client
-kubectl -n openshell exec deploy/agents-jukebox-backend -- curl -s localhost:3000/health
+KUBECONFIG=/workspace/.kubeconfig helm template agents-jukebox \
+  infra/helm/agents-jukebox -n openshell -s templates/repos-pvc.yaml
+KUBECONFIG=/workspace/.kubeconfig kubectl -n openshell get pvc repos-pvc -o yaml
 ```
 
-Then the **real-gateway legs** (now unblocked — the in-cluster backend
-mounts the repos PVC at `/sandbox/repos`):
+**Step 3 — teardown of the pre-M3-a release (host).** Its claim
+`agents-jukebox/repos-pvc` is the EMPTY one (the 2026-10-14 finding
+proved it) and goes with it; the data-bearing `openshell` claim is
+untouched.
 
-1. Seed the six templates (snippet above, in-pod).
-2. Clone a repo (M1 flow) so `REPOS_ROOT/<repo>` exists.
-3. `POST /api/sandboxes/launch` `{"harness":"ccbox","repo":"<repo>"}` →
-   202 `{ name, repo, harness, sandboxName: "ccbox-<repo>", requestId }`;
-   `GET /api/sandboxes/ccbox-<repo>/status` → 200 `{ name, phase }`.
-4. At-most-once: re-POST the same launch inside the window → 409
-   `launch_exists` (deterministic UUIDv5 `requestId` replay).
-5. Launch the other four harnesses (ocbox/qcbox/cxbox/ompbox) — the D8
-   layer-scan prerequisite for #27 (tmux/setsid present) is confirmed live.
-6. **D7 stop leg** (#28): `POST /api/sandboxes/ccbox-<repo>/stop` → 202;
-   the panel polls `GET /api/sandboxes` and observes phase `stopping` →
-   `stopped` (the 24 h at-most-once window applies to the
-   `deterministicStopRequestId`). Record the observed behavior here
-   (acceptance | replay | unimplemented). If the 0.1.3 server rejects
-   `stopSandbox`, the post-merge fix commit removes the stop route and
-   the panel disables Stop (the D7 fallback).
-7. M1-deferred legs, closed by the in-cluster backend: **4e** target-exists
-   409, **4f** #24 symlink resolution on the PVC, **4g** list-vs-tree
-   re-check (the host-side backend could not run the list/tree check;
-   the in-cluster mount closes it).
+```sh
+KUBECONFIG=/workspace/.kubeconfig helm uninstall agents-jukebox -n agents-jukebox
+# optional once the namespace is empty:
+KUBECONFIG=/workspace/.kubeconfig kubectl delete ns agents-jukebox
+```
+
+**Step 4 — deploy into the sandbox namespace (host).** No
+`--create-namespace` (`openshell` exists). `--take-ownership` adopts
+the pre-existing bound `repos-pvc` (no helm ownership annotations).
+`openshell-client-tls` originates in `openshell` — no secret-copy
+step. The git provider name MUST match the live gateway fixture
+(`github-clone`; the chart default `git-provider` does not exist on
+the dev cluster). `fsGroup: 1000790000` (the `openshell` SCC range —
+sandbox processes run uid=gid=1000790000; CephFS honors fsGroup, so
+files either pod creates are readable/writable by both).
+
+```sh
+KUBECONFIG=/workspace/.kubeconfig helm upgrade --install agents-jukebox \
+  infra/helm/agents-jukebox -n openshell --take-ownership \
+  --set backend.image.repository=quay.io/rh-aiservices-bu/agents-jukebox-backend \
+  --set backend.image.tag=0.2.0 \
+  --set backend.openshell.gitProviderName=github-clone
+```
+
+Deploy-only verification (before any gateway leg):
+
+```sh
+KUBECONFIG=/workspace/.kubeconfig kubectl -n openshell get pods   # backend + frontend Running
+# repos PVC mounted + fsGroup applied (entries owned 1000790000):
+KUBECONFIG=/workspace/.kubeconfig kubectl -n openshell exec deploy/agents-jukebox-backend -- ls -ln /sandbox/repos
+# mTLS mounted by name (cert/key/ca present):
+KUBECONFIG=/workspace/.kubeconfig kubectl -n openshell exec deploy/agents-jukebox-backend -- ls -l /etc/openshell-client
+KUBECONFIG=/workspace/.kubeconfig kubectl -n openshell exec deploy/agents-jukebox-backend -- curl -s localhost:3000/health
+```
+
+**Step 5 — seed the six templates (IN-POD — the shared-env read needs
+the pod's own ServiceAccount token; host-side-with-port-forward is not
+conformant for the env leg).** Delete + re-create per template (no
+template Update RPC); the `repos-clone` sixth carries the env like the
+workers.
+
+```sh
+KUBECONFIG=/workspace/.kubeconfig kubectl -n openshell exec deploy/agents-jukebox-backend -- node --input-type=module -e "
+const { loadConfig } = await import('/app/apps/backend/dist/config.js');
+const { createGatewayClient } = await import('/app/apps/backend/dist/gateway/client.js');
+const { readSharedEnv } = await import('/app/apps/backend/dist/shared-env.js');
+const { seedHarnessTemplates } = await import('/app/apps/backend/dist/launch/templates.js');
+const config = loadConfig(process.env);
+const sharedEnv = await readSharedEnv(config);
+const gateway = await createGatewayClient(config);
+await seedHarnessTemplates(gateway, config, sharedEnv);   // deletes then creates all six
+console.log('seeded six templates with', Object.keys(sharedEnv).length, 'shared env entries');
+"
+```
+
+**Step 6 — the five `m8-*` provider profiles (host, via the
+port-forward; credentials from the user's env — exported env vars,
+NEVER inline values: shell history/process-table leak, S8 gotcha 3).**
+Per profile: `profile lint` → `profile import` (create-only — a fix
+needs delete + re-import, or `profile update <id> -f <file>`) →
+`provider create`. The verified exemplar is `m8-ccbox-claude-maas`
+(S8 §3); the four adaptations follow S8 §4. The five ratified ids:
+`m8-ccbox-claude-maas` / `m8-ocbox-opencode-maas` /
+`m8-qcbox-qwen-maas` / `m8-cxbox-codex-maas` / `m8-ompbox-omp-maas`.
+
+```sh
+export MAAS_API_KEY="$(cat /workspace/logs/credentials/maas-api-key)"   # never printed
+openshell profile lint /path/to/m8-ccbox-claude-maas.yaml
+openshell profile import /path/to/m8-ccbox-claude-maas.yaml
+openshell provider create --name m8-ccbox-claude-maas \
+  --type m8-ccbox-claude-maas --credential MAAS_API_KEY
+# … repeat for the other four (import + provider create per id)
+```
+
+**Step 7 — validation legs (in order):**
+
+1. **Clone (M1 flow)** — `POST /api/repos/clone` `{"url": "<small-repo>"}`
+   → 202; poll `GET /api/repos/clone/<name>/status` → `completed`
+   exitCode 0; the sandbox is deleted after the terminal phase. Gives
+   `REPOS_ROOT/<repo>` for the launch legs.
+2. **Launch carries provider + shared env** — `POST /api/sandboxes/launch`
+   `{"harness":"ccbox","repo":"<repo>"}` → 202 `{ name, repo, harness,
+   sandboxName: "ccbox-<repo>", requestId }`; `GET
+   /api/sandboxes/ccbox-<repo>/status` → 200 `{ name, phase }`. Then
+   in-sandbox: `printenv MAAS_API_KEY` shows the opaque placeholder
+   (`openshell:resolve:env:…`, NOT the real key) and the authenticated
+   `GET /v1/models` through the sandbox proxy returns 200 (catalog
+   `data: []` = success; S8 gotcha 2) — the substitution round-trip,
+   NOT a claude run (S8 gotcha 1: the claude binary is not exec by the
+   sandbox uid; recorded, not fixed here).
+3. **At-most-once** — re-POST the same launch inside the window → 409
+   `launch_exists`.
+4. **The other four harnesses** (ocbox/qcbox/cxbox/ompbox) — D8
+   layer-scan prerequisite (tmux/setsid) confirmed live.
+5. **D7 stop leg (#28)** — `POST /api/sandboxes/ccbox-<repo>/stop` →
+   202; the panel polls `GET /api/sandboxes` and observes
+   `stopping` → `stopped` (the 24 h at-most-once window applies to
+   the `deterministicStopRequestId`). Already PASS 2026-10-14; re-run
+   against the M3 image.
+6. **#31 sweep observation** — after a clone completes, let the
+   terminal-phase sandbox age past `CLONE_ORPHAN_AGE_MS` (600 s)
+   without polling; the sweeper deletes it within a
+   `CLONE_SWEEP_INTERVAL_MS` tick (60 s). Observe via `kubectl -n
+   openshell get sandboxes -l agents-jukebox.io/clone`.
+7. **#40 CLI-flag probe** — in a launched sandbox, probe `--help` per
+   harness CLI (claude/opencode/qwen/codex/omp) to record which accept
+   `--editor` and the argv shape (two tokens vs `--editor=<value>`);
+   the editor control gets per-harness gating if some CLIs lack the
+   flag (#40 decision comment). NOTE: the probe rides S8 gotcha 1 —
+   the claude binary may not be exec by the sandbox uid; record what
+   is observable.
+8. **M1-deferred legs, closed by the in-cluster backend** — **4e**
+   target-exists 409, **4f** #24 symlink resolution on the PVC,
+   **4g** list-vs-tree re-check.
+9. **UI legs (#41/#40/#28)** — the frontend Route serves the console
+   (port-forward-compatible only, M3 decision): the launch form's
+   editor Select renders, the panel polls, the terminal bridge opens.
+
+Record observed behavior per leg in `status.md` (PASS/FAIL + the
+exact observation). Fixture state from M0/M1 remains on the cluster
+(`spike-s4-repos` PVC, the `github-clone` git provider) — fixtures
+only, never merged.
 
 ### M1 (merged + real-gateway validated)
 
