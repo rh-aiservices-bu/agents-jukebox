@@ -28,6 +28,13 @@ CI green).
 
 ### Added
 
+- M4 wave 3 (issue #44) — git-worktree guidance on the launch form: one
+  plain-text line inside the #43 second-worker warning Alert ("Multiple
+  workers on this repo — use git worktrees to avoid conflicts."; no link —
+  the frontend has no anchor usage) — the conflict-avoidance mechanism
+  ADR-003 names; the same `workersOnRepo` condition drives warning and
+  guidance; `SandboxPanel.tsx`, the launch POST body and `lib/workers.ts`
+  unchanged.
 - M4 wave 2 (issue #43) — second-worker warning per repo in the launch form:
   `workersOnRepo` in the new `apps/frontend/src/lib/workers.ts` (exact
   `agents-jukebox.io/launch` label-value match `<harness>-<repo>` across all
