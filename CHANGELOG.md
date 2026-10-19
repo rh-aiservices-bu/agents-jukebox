@@ -8,14 +8,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
-M3 (Credentials + editor links) complete on
-`milestone/m3-credentials-editor-links` @ `af14ab1a` (all seven
-issues #37/#38/#39/#40/#41/#31/#32 merged; 2026-10-15/16): the in-cluster
-redeploy, the six-template seed and the real-gateway validation legs
-remain (runbook in `docs/project/status.md`). The wrap-up ADRs are
-written: ADR-009 (launch-flow gateway contract), ADR-003 addendum
-(`/dev/pts`), ADR-006 addendum (six-template lifecycle), ADR-005 v1
-scope closed.
+M4 (Multi-worker guardrails) code complete on
+`milestone/m4-multi-worker-guardrails` @ `ad283842` (the three issues
+merged in three waves, 2026-10-19): sandbox naming
+conventions single-sourced in `packages/shared`, the second-worker
+warning + git-worktree guidance on the launch form, and the
+`docs/architecture/overview.md` naming section. Wrap-up ADR candidates
+listed, not yet written. M3 (Credentials + editor links) merged into
+`dev` via PR #42 @ `8df40418` (CI green on `fbc13339`, 2026-10-19;
+fresh-cluster session re-validated every leg live); the M4 milestone
+PR → `dev` is the remaining gate.
 
 M2 (Launch + terminal) waves 1–3 complete on `milestone/m2-launch-terminal`
 @ `2cdabc3b` (24 commits over `dev` @ `7d1cdac0`): merges `7b84af05` (#25) +
@@ -579,6 +581,15 @@ CI green).
 - M0 drift findings: `docs/development/agent-profile.md` layout/verification/runtime sections updated to reflect landed M0 (pnpm workspace live, dependency install user host-side, scoped gate wording, dev-runtime host-side with log-based verification); `CONTRIBUTING.md` spike list corrected to S1–S9 (nine records) and the toolchain claim corrected (host shells install pnpm 9 directly, no Corepack).
 
 ### Changed
+
+- M4 wrap-up (docs sync) — `status.md` rewritten for M4 (current-phase
+  table with the three issues and SHAs; the M3 fresh-cluster session,
+  spike-handoff bullets and runbook consolidated under Done); M3 marked
+  merged and M4 marked done in `overall-plan.md` (M5 next); the
+  second-worker warning added to `overview.md` § System description;
+  ADR-003's two-workers consequence updated from "may warn" to the
+  implemented advisory Alert; `docs/development/agent-profile.md` ADR
+  count corrected to 9.
 
 - M2 (Launch + terminal) wave 1 (issue #25) — docs: `status.md` rewritten
   for M2 wave 1 (M2 is current; M1 table preserved under `Done`); added

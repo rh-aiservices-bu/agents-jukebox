@@ -2,43 +2,41 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-19 — **M3 MERGED + fresh-cluster session COMPLETE**:
-PR #42 (the M3 milestone) merged into `dev` @ `8df40418` (CI green on
-`fbc13339`: Quality + Test + Classify). The dev cluster was deleted
-over the weekend and REBUILT from scratch 2026-10-19: Agent Sandbox
-controller v1.0.6, OpenShell gateway 0.1.3, console release rev 1
-(backend 0.2.3 + frontend 0.1.0 into `openshell`), six templates
-seeded, six profiles imported (github-https + five `m8-*`),
-`github-clone` + five inference providers created — ALL validation
-legs PASS on the fresh cluster. Phase 1 scope closed. Next: **M4
-(multi-worker guardrails)** per `overall-plan.md` Phase 2.
+Updated: 2026-10-19 — **M4 MERGED (multi-worker guardrails)**: all three
+issues (#45/#43/#44) implemented and merged into
+`milestone/m4-multi-worker-guardrails` @ `ad283842` — the sandbox
+naming conventions are single-sourced in `packages/shared`, the launch
+form warns on a second worker per repo and carries the git-worktree
+guidance, and `docs/architecture/overview.md` documents the conventions.
+The docs wrap-up (status/overall-plan sync, ADR candidates) is in
+flight; the M4 milestone PR → `dev` is not yet opened. Next: **M5
+(release readiness)** per `overall-plan.md` Phase 2.
 
 ## Current phase / milestone
 
-Phase 1 — **M3 (Credentials + editor links) MERGED + LIVE-VALIDATED**:
-PR #42 merged into `dev` @ `8df40418` (merge commit; head `fbc13339`
-with the biome-format fix chain 1daf91ac→fbc13339 that turned CI
-green). All seven issues (#37/#41/#38/#39/#32/#31/#40) closed by the
-merge. The dev cluster was deleted over the weekend and rebuilt
-2026-10-19 — the full stack is LIVE and every M3 leg re-PASSED on the
-fresh cluster (see below). Next milestone: **M4 (multi-worker
-guardrails)** per `overall-plan.md` Phase 2.
+Phase 2 — **M4 (Multi-worker guardrails) CODE COMPLETE (2026-10-19, on
+`milestone/m4-multi-worker-guardrails` @ `ad283842` — not yet merged to
+`dev`).** All three issues delivered in three waves: #45 naming
+conventions (wave 1, Full), #43 second-worker warning (wave 2, Full),
+\#44 worktree guidance (wave 3, Light — dropped from full by the user's
+2026-10-19 decision comment). All gates green at each wave (5 gates +
+13 shared shape tests + 6 frontend tests); every wave ACCEPTED
+(independent acceptance + orchestrator spot re-run) except #44 (Light,
+0 fix rounds). The docs wrap-up (this rewrite + ADR candidates) is the
+last gate before the milestone PR → `dev`.
 
 | Issue | Wave | Deliverable | Status |
 |---|---|---|---|
-| #37 | 0 | Console topology — one Helm release into the `openshell` sandbox namespace (backend reads the same `repos-pvc` the sandboxes mount), PVC adoption via `--take-ownership`, fsGroup 1000800000 → 1000790000, mTLS secret-copy step eliminated | done + live (fresh cluster 2026-10-19: rev 1 into `openshell`, `repos-pvc` created + bound 10Gi RWX CephFS, all pods `restricted-v2`) |
-| #41 | 0/1 | Frontend container image — `apps/frontend/Dockerfile` (node:22-slim + nginx-unprivileged, token-less), nginx conf proxying `/api/` + `/term/` (websocket), chart reference + `BACKEND_SERVICE_URL` | done + live (frontend 0.1.0 Running; SPA 200 through nginx, `/api/` proxied, `/term/` websocket live) |
-| #38 | 1 | Per-harness provider attachments by reference — launch composes the provider INSTANCE name from `config.providers` (`DEFAULT_PROVIDERS`, five `m8-*` ids, `LAUNCH_PROVIDER_<HARNESS>` override), body `providers` = full-replacement override | done + live (all five harnesses launched with their `m8-*` provider; placeholder in exec-channel env only) |
-| #39 | 1 | Shared env ConfigMap (ADR-006 channel 1) — `readSharedEnv` in-cluster ConfigMap read, `seedHarnessTemplates` re-creates SIX templates with `spec.workload.environment` baked in (five harness + `repos-clone`), chart's first SA/Role/RoleBinding + ConfigMap template, reserved-key hardening | done + live (in-pod seed re-created six templates; ConfigMap `data` empty → 0 env entries baked — populate `values.sharedEnv.data` to bake defaults) |
-| #32 | 1/2 | Unified error-body shape — `GET /api/repos` 503 arm becomes `{ error: { code: 'repos_root_unavailable', message } }`; every backend route speaks the D5 shape | done + live (the 409 `launch_exists` and 502 `rpc` arms observed with the exact shape through the UI) |
-| #31 | 1/2 | Clone-registry eviction + orphan-sandbox sweeper — status-route eviction on `not_found`, `sweepOnce`/`startCloneSweeper` deletes terminal-phase clone-labeled sandboxes older than `CLONE_ORPHAN_AGE_MS` (600 s) on a 60 s tick, `listCloneSweepCandidates` raw-RPC facade member | done + live (completed `clone-hello-world3` deleted within one 60-s tick; registry evicted; 0 clone-labeled sandboxes remain) |
-| #40 | 2 | Editor deep-links (ADR-005 v1 scope, final item) — launch-form editor Select (`vscode` / `cursor`, optional, empty default) appends `--editor <value>` as a non-first suffix into the harness command (frontend-local); Select disabled while the command field is empty; panel deep-link form deferred (no image ships a code server) | done + live (Select renders `None`, disables while command empty, enables + picks `vscode` after typing; the form POSTs with the editor attached) |
+| #45 | 1 | Sandbox naming conventions single-sourced — `workerSandboxName`/`cloneSandboxName` helpers + `WORKER_LABEL_KEY`/`CLONE_LABEL_KEY`/`NAME_PATTERN`/`NAME_MAX_LENGTH` move to `packages/shared`; both launch composition sites, the clone composition and the panel-route name-pattern import re-point; `docs/architecture/overview.md` gains the "Sandbox naming conventions" section (shape table, exact key=value labelSelector contract, label-value asymmetry, requestId cross-refs to ADR-008/ADR-009) | done (merged `1c9f3174`; commits `82c76081` + `df9f6b48`; 13 shape tests, reviewers CLEAN, verify PASS, ACCEPTED) |
+| #43 | 2 | Second-worker warning per repo — `workersOnRepo` in the new `apps/frontend/src/lib/workers.ts` (exact `agents-jukebox.io/launch` label-value match `<harness>-<repo>` across all five harnesses, no prefix/suffix parsing; clone rows excluded by label absence; running = provisioning/starting/ready, terminal phases never warn) + `App.tsx` advisory inline warning Alert above Launch + store `refresh()` immediately before the launch POST; backend unchanged (ADR-009 stateless launch; ADR-003 warn-not-block) | done (merged `adcea24a`; commit `25793b90`; 6 new tests, reviewers CLEAN, verify PASS, ACCEPTED) |
+| #44 | 3 | Worktree guidance on the launch form — one plain-text line inside the #43 warning Alert ("Multiple workers on this repo — use git worktrees to avoid conflicts."; no link); the same `workersOnRepo` condition drives warning and guidance; test assertions extended (H1 inheritance: a `repo-a` worker never surfaces guidance for `a`) | done (merged `ad283842`; commit `d406ade0`; Light pipeline, review 0 high/0 medium/2 low, no fix round) |
 
-**Fresh-cluster session (2026-10-19): COMPLETE — the dev cluster was
-deleted over the weekend and rebuilt from scratch; all legs re-PASSED
-live.** Stack install order reconstructed: Agent Sandbox controller
-v1.0.6 (`kubectl apply -f sandbox.yaml` from the release) → OpenShell
-gateway chart 0.1.3 (SCC-overridden: `podSecurityContext.fsGroup=1000790000`,
+**M3 fresh-cluster session (2026-10-19; per-issue trail under Done →
+`### M3`): the dev cluster was deleted over the weekend and rebuilt
+from scratch; all legs re-PASSED live.** Stack install order
+reconstructed: Agent Sandbox controller v1.0.6 (`kubectl apply -f
+sandbox.yaml` from the release) → OpenShell gateway chart 0.1.3
+(SCC-overridden: `podSecurityContext.fsGroup=1000790000`,
 `securityContext.runAsUser=1000790000`, `allowDriverConfig=true`,
 label admission on; `openshell` ns annotated with the SCC uid range)
 → console release rev 1 into `openshell` (backend 0.2.3 + frontend
@@ -718,6 +716,14 @@ await client.sandboxTemplates.create({
   `--global` the import lands workspace-scoped; providers created
   from a workspace-scoped profile may not resolve for the console
   backend — always `profile import --global --file <p>.yaml`.
+- M4 residuals (2026-10-19): the second-worker warning's browser leg is
+  unobserved (no cluster session this milestone — the frontend suite is
+  the verification: 33/33 with the 6 new warning tests; the fresh
+  cluster's frontend image 0.1.0 predates M4 and needs
+  rebuild+push+redeploy for the warning to run live); the docs wrap-up
+  ADR candidates (refresh-before-POST freshness, the running-definition
+  positive list, the frontend mirror rule standing) are listed, not
+  yet written.
 - No template Update RPC (template changes = delete + re-create); the
   prover 0.1.3 needs byte-identical path sets for filesystem additions.
 - The fresh cluster (2026-10-19) runs NO pre-existing spike fixtures —
@@ -728,6 +734,18 @@ await client.sandboxTemplates.create({
 
 ## Notable changes
 
+- 2026-10-19: **M4 CODE COMPLETE (multi-worker guardrails)** — all three
+  issues merged into `milestone/m4-multi-worker-guardrails` @ `ad283842`
+  (waves: #45 naming conventions → #43 second-worker warning → #44
+  worktree guidance; the per-issue trail is under Done). Sandbox naming
+  single-sourced in `packages/shared` (`workerSandboxName`/
+  `cloneSandboxName`, the two label keys, `NAME_PATTERN`/
+  `NAME_MAX_LENGTH`), `docs/architecture/overview.md` gained the
+  "Sandbox naming conventions" section, and the launch form warns on a
+  second worker per repo (advisory, refresh-before-POST, exact
+  label-value match) with the git-worktree guidance line. Every wave
+  ACCEPTED (Full ×2 + Light ×1, 0 fix rounds); docs wrap-up sync is the
+  last gate before the M4 milestone PR → `dev`.
 - 2026-10-19: M3 MERGED (PR #42 @ `8df40418`, CI green on `fbc13339`
   after the biome-format fix chain) + the dev cluster rebuilt from
   scratch (weekend teardown) — full stack re-installed (Agent Sandbox
@@ -737,8 +755,7 @@ await client.sandboxTemplates.create({
   created, and ALL validation legs re-PASSED live (clone, launch +
   provider substitution round-trip, at-most-once, four harnesses, D7
   stop, #24 symlink sha256, #31 sweeper tick, UI incl. the editor
-  Select + terminal bridge keyboard echo). Phase 1 scope closed; next
-  milestone M4.
+  Select + terminal bridge keyboard echo). Phase 1 scope closed.
 
 - 2026-10-15/16: M3 code complete — all seven issues implemented,
   reviewed and merged on `milestone/m3-credentials-editor-links` @

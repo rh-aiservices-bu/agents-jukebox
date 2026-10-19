@@ -56,6 +56,11 @@ panel polls every 5 s; stop carries its own deterministic requestId
 (`POST /api/sandboxes/launch` + status route — raw createSandbox with
 the S6 overlay-only spec, deterministic UUIDv5 requestId, stateless
 launch, launched workers NOT one-shot) is ADR-009.
+Launching a second worker on a repo that already has one running is
+allowed (ADR-003): the launch form warns — an advisory, non-blocking
+Alert over the polled sandbox rows, refreshed immediately before the
+POST (which proceeds regardless) — and points at git worktrees as the
+conflict-avoidance mechanism.
 
 Credential injection: sandbox env holds opaque placeholders (e.g.
 `ANTHROPIC_API_KEY=dummy`); the OpenShell supervisor substitutes the real
