@@ -245,6 +245,7 @@ export function App() {
           {workersOnThisRepo.length > 0 && (
             <Alert isInline variant="warning" title="Workers already running on this repo">
               <p>{workersOnThisRepo.map((s) => s.name).join(', ')}</p>
+              <p>Multiple workers on this repo — use git worktrees to avoid conflicts.</p>
             </Alert>
           )}
           <FormGroup>

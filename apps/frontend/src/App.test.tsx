@@ -296,6 +296,9 @@ describe('App', () => {
     // The warning renders BEFORE any POST (advisory, decision 6).
     await screen.findByText('Workers already running on this repo');
     expect(screen.getByText('ccbox-repo-a')).toBeInTheDocument();
+    // #44: the guidance rides the same condition — plain-text line, no link.
+    expect(screen.getByText(/use git worktrees to avoid conflicts/i)).toBeInTheDocument();
+    expect(screen.getByText(/worktree/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Launch' }));
     await waitFor(() =>
       expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(true),
@@ -342,16 +345,20 @@ describe('App', () => {
     render(<App />);
     await waitFor(() => expect(screen.getByLabelText('repo')).not.toBeDisabled());
     fireEvent.change(screen.getByLabelText('repo'), { target: { value: 'a' } });
-    await waitFor(() =>
-      expect(screen.queryByText('Workers already running on this repo')).not.toBeInTheDocument(),
-    );
+    await waitFor(() => {
+      expect(screen.queryByText('Workers already running on this repo')).not.toBeInTheDocument();
+      // #44 H1 inheritance: a repo-a worker must not surface guidance for `a`.
+      expect(screen.queryByText(/worktree/i)).not.toBeInTheDocument();
+    });
     fireEvent.change(screen.getByLabelText('repo'), { target: { value: 'repo-a-b' } });
-    await waitFor(() =>
-      expect(screen.queryByText('Workers already running on this repo')).not.toBeInTheDocument(),
-    );
+    await waitFor(() => {
+      expect(screen.queryByText('Workers already running on this repo')).not.toBeInTheDocument();
+      expect(screen.queryByText(/worktree/i)).not.toBeInTheDocument();
+    });
     fireEvent.change(screen.getByLabelText('repo'), { target: { value: 'repo-a' } });
     await screen.findByText('Workers already running on this repo');
     expect(screen.getByText('ccbox-repo-a')).toBeInTheDocument();
+    expect(screen.getByText(/use git worktrees to avoid conflicts/i)).toBeInTheDocument();
   });
 
   it('does not warn on clone-only rows', async () => {
@@ -384,9 +391,11 @@ describe('App', () => {
     render(<App />);
     await waitFor(() => expect(screen.getByLabelText('repo')).not.toBeDisabled());
     fireEvent.change(screen.getByLabelText('repo'), { target: { value: 'repo-a' } });
-    await waitFor(() =>
-      expect(screen.queryByText('Workers already running on this repo')).not.toBeInTheDocument(),
-    );
+    await waitFor(() => {
+      expect(screen.queryByText('Workers already running on this repo')).not.toBeInTheDocument();
+      // #44: clone rows are excluded by label absence — no guidance either.
+      expect(screen.queryByText(/worktree/i)).not.toBeInTheDocument();
+    });
   });
 
   it('warns on the same harness and renders the launch_exists 409 error (L5)', async () => {
@@ -457,9 +466,11 @@ describe('App', () => {
     render(<App />);
     await waitFor(() => expect(screen.getByLabelText('repo')).not.toBeDisabled());
     fireEvent.change(screen.getByLabelText('repo'), { target: { value: 'repo-a' } });
-    await waitFor(() =>
-      expect(screen.queryByText('Workers already running on this repo')).not.toBeInTheDocument(),
-    );
+    await waitFor(() => {
+      expect(screen.queryByText('Workers already running on this repo')).not.toBeInTheDocument();
+      // #44: no matching worker → neither warning nor guidance.
+      expect(screen.queryByText(/worktree/i)).not.toBeInTheDocument();
+    });
   });
 
   it('renders no warning and keeps the form working when the sandbox list fails', async () => {
@@ -486,9 +497,11 @@ describe('App', () => {
     render(<App />);
     await waitFor(() => expect(screen.getByLabelText('repo')).not.toBeDisabled());
     fireEvent.change(screen.getByLabelText('repo'), { target: { value: 'repo-a' } });
-    await waitFor(() =>
-      expect(screen.queryByText('Workers already running on this repo')).not.toBeInTheDocument(),
-    );
+    await waitFor(() => {
+      expect(screen.queryByText('Workers already running on this repo')).not.toBeInTheDocument();
+      // #44: list failure → neither warning nor guidance; the form still works.
+      expect(screen.queryByText(/worktree/i)).not.toBeInTheDocument();
+    });
     expect(screen.getByLabelText('repo')).toBeInTheDocument();
   });
 });
