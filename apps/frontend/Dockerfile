@@ -29,9 +29,13 @@ RUN pnpm --filter @agents-jukebox/frontend... --frozen-lockfile install \
 # nginxinc/nginx-unprivileged pinned at M3 build time (the pnpm-pin
 # precedent, backend Dockerfile:4-6): current stable 1.30.6 as of
 # 2026-10-15 (verify before pushing: podman pull and record the digest).
-# Non-root by design (uid 101), listens on 8080 — matches frontend.port
-# and the restricted PSA. Runtime default user — no USER line.
-FROM quay.io/nginxinc/nginx-unprivileged:1.30.6
+# Docker Hub is the upstream registry — quay.io/nginxinc/nginx-unprivileged
+# is a RED-HAT-AUTH-ONLY mirror (verified 2026-10-19: every tag 401s
+# anonymously, the registry API lists 0 active tags); docker.io publishes
+# 1.30.6 publicly (hub.docker.com API). Non-root by design (uid 101),
+# listens on 8080 — matches frontend.port and the restricted PSA.
+# Runtime default user — no USER line.
+FROM docker.io/nginxinc/nginx-unprivileged:1.30.6
 # Vite output (default base '/' — index.html at the root) + the envsubst
 # server-conf template baked at the image's template path.
 COPY --from=builder /workspace/apps/frontend/dist/ /usr/share/nginx/html/
