@@ -13,17 +13,15 @@ import {
 import { useEffect, useState } from 'react';
 
 import { SandboxPanel } from './components/SandboxPanel';
+import { refresh, useSandboxes } from './lib/sandboxStore';
+import { HARNESSES, type Harness, workersOnRepo } from './lib/workers';
 import { Terminal } from './term/Terminal';
 
 const TERMINAL_ROUTE_PATTERN = /^\/terminal\/([a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)$/;
 const TERMINAL_NAME_MAX_LENGTH = 63;
 
-// Mirror of the backend's five fixed harnesses — `apps/frontend` has no
-// `@agents-jukebox/shared` dependency (package.json), so they are declared here.
-const HARNESSES = ['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox'] as const;
-type Harness = (typeof HARNESSES)[number];
 // Frontend-local editor union (frontend mirrors rule — no `packages/shared`
-// export, same reason as `HARNESSES` above). ADR-005 v1 scope: `--editor
+// export, same reason as `HARNESSES` (lib/workers)). ADR-005 v1 scope: `--editor
 // vscode|cursor`.
 const EDITORS = ['vscode', 'cursor'] as const;
 type EditorChoice = (typeof EDITORS)[number];
@@ -61,6 +59,11 @@ export function App() {
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [highlightName, setHighlightName] = useState<string | undefined>(undefined);
+  // The sandbox store is subscribed HERE, above the /terminal/<name> early
+  // return (the rules of hooks — the same constraint the comment at :49-51
+  // documents for terminalName); the warning derives from the polled rows.
+  const { sandboxes } = useSandboxes();
+  const workersOnThisRepo = workersOnRepo(repo, sandboxes);
 
   useEffect(() => {
     let cancelled = false;
@@ -111,6 +114,10 @@ export function App() {
         // body is byte-identical to today's.
         body.command = editor === '' ? commandTokens : [...commandTokens, '--editor', editor];
       }
+      // Decision 2026-10-19 #1: refresh the store immediately before the POST
+      // (no staleness; one extra list call per launch). The POST proceeds
+      // regardless of what the refresh shows — the warning is advisory.
+      await refresh();
       const res = await fetch('/api/sandboxes/launch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -235,6 +242,11 @@ export function App() {
             </Select>
           </FormGroup>
           {launchError !== null && <Alert isInline title={launchError} variant="danger" />}
+          {workersOnThisRepo.length > 0 && (
+            <Alert isInline variant="warning" title="Workers already running on this repo">
+              <p>{workersOnThisRepo.map((s) => s.name).join(', ')}</p>
+            </Alert>
+          )}
           <FormGroup>
             <Button
               isDisabled={launching || repo.trim().length === 0}
