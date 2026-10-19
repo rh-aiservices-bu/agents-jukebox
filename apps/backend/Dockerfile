@@ -1,6 +1,6 @@
 # Multi-stage backend image (M2, issue #25). Build context = repo root.
 # No secrets, no .kubeconfig, no logs land in the final image (invariant 6).
-FROM node:22-slim AS builder
+FROM docker.io/library/node:22-slim AS builder
 # pnpm pinned to the root `packageManager` field. Corepack is a host-shell
 # concern only; inside the image a plain global install is simplest.
 RUN npm install -g pnpm@9.15.9
@@ -35,7 +35,7 @@ RUN pnpm --filter @agents-jukebox/backend deploy --prod /deploy \
     && cp /workspace/packages/shared/package.json /deploy/node_modules/@agents-jukebox/shared/ \
     && cp -r /workspace/packages/shared/dist /deploy/node_modules/@agents-jukebox/shared/dist
 
-FROM node:22-slim AS runtime
+FROM docker.io/library/node:22-slim AS runtime
 WORKDIR /app
 ENV PORT=3000
 # Pruned prod node_modules (self-contained — @agents-jukebox/shared materialized

@@ -2,7 +2,7 @@
 # No secrets in the image (invariant 6): the install needs no NPM_TOKEN —
 # .npmrc routes only @nvidia to GitHub Packages and no frontend dep
 # resolves under @nvidia (public registry only).
-FROM node:22-slim AS builder
+FROM docker.io/library/node:22-slim AS builder
 # pnpm pinned to the root `packageManager` field, matching the backend
 # image (backend Dockerfile:4-6).
 RUN npm install -g pnpm@9.15.9
@@ -31,7 +31,7 @@ RUN pnpm --filter @agents-jukebox/frontend... --frozen-lockfile install \
 # 2026-10-15 (verify before pushing: podman pull and record the digest).
 # Non-root by design (uid 101), listens on 8080 — matches frontend.port
 # and the restricted PSA. Runtime default user — no USER line.
-FROM nginxinc/nginx-unprivileged:1.30.6
+FROM quay.io/nginxinc/nginx-unprivileged:1.30.6
 # Vite output (default base '/' — index.html at the root) + the envsubst
 # server-conf template baked at the image's template path.
 COPY --from=builder /workspace/apps/frontend/dist/ /usr/share/nginx/html/
