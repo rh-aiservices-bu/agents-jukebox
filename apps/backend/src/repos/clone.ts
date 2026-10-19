@@ -1,15 +1,19 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { REPOS_MOUNT_PATH } from '@agents-jukebox/shared';
+import {
+  CLONE_LABEL_KEY,
+  cloneSandboxName,
+  NAME_MAX_LENGTH,
+  NAME_PATTERN,
+  REPOS_MOUNT_PATH,
+} from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import type { BackendConfig } from '../config.js';
 import { type CloneCreateRequest, errorCode, type GatewayClient } from '../gateway/client.js';
 
 // S6:337-338: delete drains in ~30-60 s; 120 s leaves headroom.
 export const DELETE_TIMEOUT_MS = 120_000;
-export const NAME_PATTERN = /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/;
-export const NAME_MAX_LENGTH = 63;
 // Route-local terminal phases; 'stopping'/'deleting' are transitional and
 // reported as-is (SandboxPhaseName — SDK client.d.ts).
 export const TERMINAL_PHASES: Record<string, true> = {
@@ -17,10 +21,6 @@ export const TERMINAL_PHASES: Record<string, true> = {
   error: true,
   stopped: true,
 };
-
-// The label the sweeper's server-side selector and client-side filter key
-// on (composeCloneCreateRequest sets it; launch sandboxes never carry it).
-export const CLONE_LABEL_KEY = 'agents-jukebox.io/clone';
 
 // #24: AGENTS.md bootstrap, appended to #23's clone command. The command
 // is a canonical argv array with no shell parsing (openshell_pb.d.ts:
@@ -97,7 +97,7 @@ export function composeCloneCreateRequest(
   workspace: string,
 ): CloneCreateRequest {
   return {
-    name: `clone-${name}`,
+    name: cloneSandboxName(name),
     labels: { [CLONE_LABEL_KEY]: name },
     spec: {
       providers: [providerName],
@@ -186,8 +186,8 @@ export function registerCloneRoutes(app: FastifyInstance, deps: CloneDeps): void
 
     try {
       const { sandboxId } = await gateway.createClone(createReq);
-      registry.set(name, { sandboxName: `clone-${name}`, sandboxId });
-      return reply.code(202).send({ name, url, sandboxName: `clone-${name}` });
+      registry.set(name, { sandboxName: cloneSandboxName(name), sandboxId });
+      return reply.code(202).send({ name, url, sandboxName: cloneSandboxName(name) });
     } catch (err) {
       const code = errorCode(err);
       const message = errorMessage(err);
@@ -209,7 +209,7 @@ export function registerCloneRoutes(app: FastifyInstance, deps: CloneDeps): void
         // name is absent (strictly stronger than a guard); the facade's
         // `allowMissing` covers a create that never admitted a sandbox.
         gateway
-          .deleteAndWait(`clone-${name}`, DELETE_TIMEOUT_MS)
+          .deleteAndWait(cloneSandboxName(name), DELETE_TIMEOUT_MS)
           .catch((cleanupErr) => app.log.error(cleanupErr, 'best-effort clone cleanup failed'));
         return reply.code(502).send({ error: { code, message } });
       }

@@ -13,10 +13,10 @@
  * differ). A stray GET /api/sandboxes/launch resolves to the detail route
  * with name `launch` (pattern-valid) → gateway 404 → 404; acceptable.
  */
+import { NAME_MAX_LENGTH, NAME_PATTERN } from '@agents-jukebox/shared';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { BackendConfig } from '../config.js';
 import { errorCode, type GatewayClient } from '../gateway/client.js';
-import { NAME_MAX_LENGTH, NAME_PATTERN } from '../repos/clone.js';
 
 export interface SandboxDeps {
   gateway: GatewayClient;

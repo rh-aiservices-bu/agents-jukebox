@@ -27,7 +27,7 @@ Delivered: quality gate green (host-side dynamic gate + CI), spikes
 recorded in [`spikes/`](spikes/), ADRs updated with findings, and a
 skeleton deployable to the cluster.
 
-## Phase 1 — Core console (in progress — M1 + M2 + M3 done, milestone PR pending)
+## Phase 1 — Core console (complete)
 
 **M1 — Repos + clone flow. DONE (merged into `dev` via PR #34,
 2026-10-12; real-gateway clone legs validated).** Repos PVC wiring, repo
@@ -45,24 +45,27 @@ the #26 per-sandbox filesystem policy (`composePolicy` on every launch,
 and the #28 lifecycle panel (list/stop/logs/delete proxies + the
 console shell).
 
-**M3 — Credentials + editor links. CODE COMPLETE (2026-10-16, on
-`milestone/m3-credentials-editor-links` @ `af14ab1a` — not yet merged to
-`dev`).** All seven issues delivered: #37 console topology (one release
+**M3 — Credentials + editor links. DONE (merged into `dev` via PR #42
+@ `8df40418`, 2026-10-19; fresh-cluster session re-validated every leg
+live).** All seven issues delivered: #37 console topology (one release
 into `openshell`, repos-pvc adoption), #41 frontend image, #38
 provider attachments by reference, #39 shared env ConfigMap (six
 templates), #32 unified error shape, #31 orphan-sandbox sweeper, #40
 launch-form editor Select (`--editor vscode|cursor`). Wrap-up ADRs
-written (ADR-009 + ADR-003/ADR-006 addenda). The end-of-wave cluster
-session (redeploy + six-template seed + five `m8-*` profiles +
-validation legs) and the milestone PR → `dev` remain — runbook in
-[`status.md`](status.md).
+written (ADR-009 + ADR-003/ADR-006 addenda).
 
-## Phase 2 — Productization
+## Phase 2 — Productization (in progress — M4 done, M5 next)
 
-**M4 — Multi-worker guardrails.** Second-worker warning per repo
-(ADR-003), worktree guidance in the UI, sandbox naming conventions.
+**M4 — Multi-worker guardrails. DONE (code complete 2026-10-19 on
+`milestone/m4-multi-worker-guardrails` @ `ad283842` — the milestone PR
+→ `dev` is the remaining gate).** All three issues delivered: #45
+sandbox naming conventions (single-sourced in `packages/shared`,
+documented in `overview.md`), #43 second-worker warning per repo
+(advisory launch-form Alert, exact label-value match,
+refresh-before-POST), #44 git-worktree guidance (one line in the #43
+Alert). Wrap-up ADR candidates listed, not yet written.
 
-**M5 — Release readiness.** Helm polish, OpenShift Route + OIDC (S1:
+**M5 — Release readiness (NEXT).** Helm polish, OpenShift Route + OIDC (S1:
 Keycloak wiring, the `--set-string` auth-only gotcha, enable/revert
 commands recorded in the S1 spike), CHANGELOG discipline, version
 tags, first tagged release from `dev` to `main`.

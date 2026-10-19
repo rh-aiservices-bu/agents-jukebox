@@ -2,7 +2,15 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { HARNESS_NAMES, HARNESS_STATE_DIRS, type Harness } from '@agents-jukebox/shared';
+import {
+  HARNESS_NAMES,
+  HARNESS_STATE_DIRS,
+  type Harness,
+  NAME_MAX_LENGTH,
+  NAME_PATTERN,
+  WORKER_LABEL_KEY,
+  workerSandboxName,
+} from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 
 import { type BackendConfig, PROVIDER_PATTERN } from '../config.js';
@@ -16,8 +24,6 @@ import { composePolicy, type LaunchPolicy } from '../policy.js';
 
 // S6:337-338: delete drains in ~30-60 s; 120 s leaves headroom.
 const DELETE_TIMEOUT_MS = 120_000;
-const NAME_PATTERN = /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/;
-const NAME_MAX_LENGTH = 63;
 const COMMAND_ENTRY_MAX_LENGTH = 4096;
 const COMMAND_MAX_ENTRIES = 32;
 // First-entry rule: no whitespace, no path separator (it is the canonical
@@ -92,10 +98,10 @@ export function composeLaunchCreateRequest(input: {
   policy: LaunchPolicy;
 }): LaunchCreateRequest {
   const { harness, repo, command, providers, requestId, templateName, workspace, policy } = input;
-  const sandboxName = `${harness}-${repo}`;
+  const sandboxName = workerSandboxName(harness, repo);
   return {
     name: sandboxName,
-    labels: { 'agents-jukebox.io/launch': sandboxName },
+    labels: { [WORKER_LABEL_KEY]: sandboxName },
     spec: {
       providers,
       command,
@@ -217,7 +223,7 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: LaunchDeps): vo
         providers = rawProviders;
       }
 
-      const sandboxName = `${harnessName}-${repo}`;
+      const sandboxName = workerSandboxName(harnessName, repo);
       const requestId = deterministicLaunchRequestId(
         config.workspace,
         sandboxName,

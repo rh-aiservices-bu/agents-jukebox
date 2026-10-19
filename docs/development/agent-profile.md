@@ -181,7 +181,7 @@ Map to the generic list in `implement-milestone`:
 
 - **Named rule sets:** `.omp/RULES.md` (git permissions, 5 rules);
   `AGENTS.md` invariants (7, numbered); `docs/README.md` documentation
-  rules. ADRs `docs/architecture/adrs/` (8, admission-gated).
+  rules. ADRs `docs/architecture/adrs/` (9, admission-gated).
 - **Boundary-review instructions:** none beyond the `boundary-reviewer`
   agent's dimensions as written (console/gateway contract, NetworkPolicy
   pairs — M1/M2 exercised the SDK create/exec boundary; M2 added the

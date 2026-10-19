@@ -8,14 +8,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
-M3 (Credentials + editor links) complete on
-`milestone/m3-credentials-editor-links` @ `af14ab1a` (all seven
-issues #37/#38/#39/#40/#41/#31/#32 merged; 2026-10-15/16): the in-cluster
-redeploy, the six-template seed and the real-gateway validation legs
-remain (runbook in `docs/project/status.md`). The wrap-up ADRs are
-written: ADR-009 (launch-flow gateway contract), ADR-003 addendum
-(`/dev/pts`), ADR-006 addendum (six-template lifecycle), ADR-005 v1
-scope closed.
+M4 (Multi-worker guardrails) code complete on
+`milestone/m4-multi-worker-guardrails` @ `1352df3` (the three issues
+merged in three waves + the wrap-up docs sync + one drift-check comment
+fix, 2026-10-19): sandbox naming conventions single-sourced in
+`packages/shared`, the second-worker warning + git-worktree guidance on
+the launch form, and the `docs/architecture/overview.md` naming section.
+Wrap-up ADR candidates listed, not yet written. M3 (Credentials + editor
+links) merged into `dev` via PR #42 @ `8df40418` (CI green on `fbc13339`,
+2026-10-19; fresh-cluster session re-validated every leg live); the M4
+milestone PR → `dev` is the remaining gate.
 
 M2 (Launch + terminal) waves 1–3 complete on `milestone/m2-launch-terminal`
 @ `2cdabc3b` (24 commits over `dev` @ `7d1cdac0`): merges `7b84af05` (#25) +
@@ -28,6 +30,32 @@ CI green).
 
 ### Added
 
+- M4 wave 3 (issue #44) — git-worktree guidance on the launch form: one
+  plain-text line inside the #43 second-worker warning Alert ("Multiple
+  workers on this repo — use git worktrees to avoid conflicts."; no link —
+  the frontend has no anchor usage) — the conflict-avoidance mechanism
+  ADR-003 names; the same `workersOnRepo` condition drives warning and
+  guidance; `SandboxPanel.tsx`, the launch POST body and `lib/workers.ts`
+  unchanged.
+- M4 wave 2 (issue #43) — second-worker warning per repo in the launch form:
+  `workersOnRepo` in the new `apps/frontend/src/lib/workers.ts` (exact
+  `agents-jukebox.io/launch` label-value match `<harness>-<repo>` across all
+  five harnesses, no prefix/suffix parsing; clone rows excluded by label
+  absence; running = provisioning/starting/ready, terminal phases never
+  warn) plus the HARNESSES mirror rehomed from `App.tsx` (frontend keeps no
+  `@agents-jukebox/shared` dependency); `App.tsx` renders the advisory
+  inline warning Alert above Launch and calls the store's `refresh()`
+  immediately before the launch POST; backend unchanged (ADR-009 stateless
+  launch; ADR-003 warn-not-block).
+- M4 wave 1 (issue #45) — sandbox naming conventions documented and
+  single-sourced: `workerSandboxName`/`cloneSandboxName` helpers plus
+  `WORKER_LABEL_KEY`/`CLONE_LABEL_KEY`/`NAME_PATTERN`/`NAME_MAX_LENGTH` move
+  to `packages/shared` (launch label value = the full sandbox name, clone
+  label value = the bare repo name); both launch composition sites, the
+  clone composition and the panel-route name-pattern import re-point;
+  `docs/architecture/overview.md` gains the "Sandbox naming conventions"
+  section (shape table, exact key=value labelSelector contract, requestId
+  cross-refs to ADR-008/ADR-009).
 - M3 wave 1 (issue #38) — per-harness provider attachments by reference:
   the launch route composes the per-harness inference provider INSTANCE
   name from `config.providers` into the create overlay's `providers`
@@ -539,6 +567,12 @@ CI green).
 
 ### Fixed
 
+- M4 wrap-up (drift check): `sandboxStore.ts` comment updated — the
+  `TERMINAL_UI_PHASES` reference to the backend's `TERMINAL_PHASES` now
+  points at `clone.ts:19` (wave 1 moved the constant); comment-only.
+  Residual stale `clone.ts` line references in `sweeper.ts` comments filed
+  as issue #46 (not M4-caused, comment-only).
+
 - M3-a console topology (issue #37): one release into the `openshell`
   sandbox namespace — the backend now reads the same `repos-pvc` the
   sandboxes mount (the namespace-scoped PVC finding, the M2 LIVE
@@ -553,6 +587,15 @@ CI green).
 - M0 drift findings: `docs/development/agent-profile.md` layout/verification/runtime sections updated to reflect landed M0 (pnpm workspace live, dependency install user host-side, scoped gate wording, dev-runtime host-side with log-based verification); `CONTRIBUTING.md` spike list corrected to S1–S9 (nine records) and the toolchain claim corrected (host shells install pnpm 9 directly, no Corepack).
 
 ### Changed
+
+- M4 wrap-up (docs sync) — `status.md` rewritten for M4 (current-phase
+  table with the three issues and SHAs; the M3 fresh-cluster session,
+  spike-handoff bullets and runbook consolidated under Done); M3 marked
+  merged and M4 marked done in `overall-plan.md` (M5 next); the
+  second-worker warning added to `overview.md` § System description;
+  ADR-003's two-workers consequence updated from "may warn" to the
+  implemented advisory Alert; `docs/development/agent-profile.md` ADR
+  count corrected to 9.
 
 - M2 (Launch + terminal) wave 1 (issue #25) — docs: `status.md` rewritten
   for M2 wave 1 (M2 is current; M1 table preserved under `Done`); added
