@@ -1,8 +1,9 @@
+import { CLONE_LABEL_KEY } from '@agents-jukebox/shared';
 import type { FastifyBaseLogger } from 'fastify';
 
 import type { BackendConfig } from '../config.js';
 import type { CloneSweepCandidate, GatewayClient } from '../gateway/client.js';
-import { CLONE_LABEL_KEY, DELETE_TIMEOUT_MS, TERMINAL_PHASES } from './clone.js';
+import { DELETE_TIMEOUT_MS, TERMINAL_PHASES } from './clone.js';
 
 /** The two facade members the sweep reads — the full GatewayClient satisfies it. */
 type SweepGateway = Pick<GatewayClient, 'listCloneSweepCandidates' | 'deleteAndWait'>;

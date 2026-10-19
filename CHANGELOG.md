@@ -28,6 +28,15 @@ CI green).
 
 ### Added
 
+- M4 wave 1 (issue #45) — sandbox naming conventions documented and
+  single-sourced: `workerSandboxName`/`cloneSandboxName` helpers plus
+  `WORKER_LABEL_KEY`/`CLONE_LABEL_KEY`/`NAME_PATTERN`/`NAME_MAX_LENGTH` move
+  to `packages/shared` (launch label value = the full sandbox name, clone
+  label value = the bare repo name); both launch composition sites, the
+  clone composition and the panel-route name-pattern import re-point;
+  `docs/architecture/overview.md` gains the "Sandbox naming conventions"
+  section (shape table, exact key=value labelSelector contract, requestId
+  cross-refs to ADR-008/ADR-009).
 - M3 wave 1 (issue #38) — per-harness provider attachments by reference:
   the launch route composes the per-harness inference provider INSTANCE
   name from `config.providers` into the create overlay's `providers`

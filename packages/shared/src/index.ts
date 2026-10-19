@@ -10,6 +10,25 @@ export type Harness = 'ccbox' | 'ocbox' | 'qcbox' | 'cxbox' | 'ompbox';
 
 export const HARNESS_NAMES: readonly Harness[] = ['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox'];
 
+// Sandbox naming conventions (issue #45): the shapes the console composes and
+// the labels the panel, sweeper and #43/#44 guardrails key on. Documented in
+// docs/architecture/overview.md § Sandbox naming conventions; the requestId
+// derivations are ADR-008 §2 (clone) / ADR-009 §2 (launch) — never restated.
+export const WORKER_LABEL_KEY = 'agents-jukebox.io/launch';
+export const CLONE_LABEL_KEY = 'agents-jukebox.io/clone';
+// Unbounded on purpose: length is a separate NAME_MAX_LENGTH check at the
+// call sites (launch/clone admission, panel routes), not part of the regex.
+export const NAME_PATTERN = /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/;
+export const NAME_MAX_LENGTH = 63;
+
+export function workerSandboxName(harness: Harness, repo: string): string {
+  return `${harness}-${repo}`;
+}
+
+export function cloneSandboxName(name: string): string {
+  return `clone-${name}`;
+}
+
 // Per-harness state dirs each harness needs in `read_write` (S2:136-149 — dirs
 // do not pre-exist on the k8s path; #26 also needs the pinned repo + /tmp for
 // tmux sockets + /dev/null + the .config read-only entry, S2:233-237).
