@@ -28,6 +28,16 @@ CI green).
 
 ### Added
 
+- M4 wave 2 (issue #43) — second-worker warning per repo in the launch form:
+  `workersOnRepo` in the new `apps/frontend/src/lib/workers.ts` (exact
+  `agents-jukebox.io/launch` label-value match `<harness>-<repo>` across all
+  five harnesses, no prefix/suffix parsing; clone rows excluded by label
+  absence; running = provisioning/starting/ready, terminal phases never
+  warn) plus the HARNESSES mirror rehomed from `App.tsx` (frontend keeps no
+  `@agents-jukebox/shared` dependency); `App.tsx` renders the advisory
+  inline warning Alert above Launch and calls the store's `refresh()`
+  immediately before the launch POST; backend unchanged (ADR-009 stateless
+  launch; ADR-003 warn-not-block).
 - M4 wave 1 (issue #45) — sandbox naming conventions documented and
   single-sourced: `workerSandboxName`/`cloneSandboxName` helpers plus
   `WORKER_LABEL_KEY`/`CLONE_LABEL_KEY`/`NAME_PATTERN`/`NAME_MAX_LENGTH` move

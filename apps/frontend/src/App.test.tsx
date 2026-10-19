@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { App } from './App';
+import type { SandboxSummary } from './lib/sandboxStore';
 
 vi.mock('./term/Terminal', () => {
   function Terminal(props: { sandboxName: string; wsUrl: string }): string {
@@ -248,5 +249,246 @@ describe('App', () => {
       harness: 'ccbox',
       command: ['claude'],
     });
+  });
+
+  function makeSummary(name: string, over: Partial<SandboxSummary> = {}): SandboxSummary {
+    return {
+      id: name,
+      name,
+      workspace: 'ws',
+      phase: 'ready',
+      labels: {},
+      serviceUrls: {},
+      restartCount: 0,
+      ...over,
+    };
+  }
+
+  it('warns on a different harness and still POSTs the unchanged body', async () => {
+    const rows: SandboxSummary[] = [
+      makeSummary('ccbox-repo-a', { labels: { 'agents-jukebox.io/launch': 'ccbox-repo-a' } }),
+    ];
+    const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        return {
+          ok: true,
+          status: 202,
+          json: async () => ({
+            name: 'repo-a',
+            repo: 'repo-a',
+            harness: 'ompbox',
+            sandboxName: 'ompbox-repo-a',
+            requestId: 'r1',
+          }),
+        };
+      }
+      if (input === '/api/repos') {
+        return { ok: true, json: async () => [{ name: 'repo-a', path: '/sandbox/repos/repo-a' }] };
+      }
+      return { ok: true, status: 200, json: async () => rows };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<App />);
+    await waitFor(() => expect(screen.getByLabelText('repo')).not.toBeDisabled());
+    fireEvent.click(screen.getByRole('button', { name: 'harness' }));
+    fireEvent.click(screen.getAllByRole('option')[4] as HTMLElement); // ompbox
+    fireEvent.change(screen.getByLabelText('repo'), { target: { value: 'repo-a' } });
+    // The warning renders BEFORE any POST (advisory, decision 6).
+    await screen.findByText('Workers already running on this repo');
+    expect(screen.getByText('ccbox-repo-a')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Launch' }));
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(true),
+    );
+    const postIdx = fetchMock.mock.calls.findIndex(([, init]) => init?.method === 'POST');
+    // Decision 1: the store refresh()es immediately before the POST — the
+    // subscribe poll + the refresh are both GET /api/sandboxes before it.
+    const listsBeforePost = fetchMock.mock.calls
+      .slice(0, postIdx)
+      .filter(([url, init]) => url === '/api/sandboxes' && init === undefined);
+    expect(listsBeforePost.length).toBeGreaterThanOrEqual(2);
+    expect(
+      JSON.parse((fetchMock.mock.calls[postIdx] as [unknown, RequestInit])[1].body as string),
+    ).toEqual({
+      repo: 'repo-a',
+      harness: 'ompbox',
+    });
+  });
+
+  it('warns only on the exact <harness>-<repo> label match (H1)', async () => {
+    const rows: SandboxSummary[] = [
+      makeSummary('ccbox-repo-a', { labels: { 'agents-jukebox.io/launch': 'ccbox-repo-a' } }),
+    ];
+    const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        return {
+          ok: true,
+          status: 202,
+          json: async () => ({
+            name: 'repo-a',
+            repo: 'repo-a',
+            harness: 'ccbox',
+            sandboxName: 'ccbox-repo-a',
+            requestId: 'r1',
+          }),
+        };
+      }
+      if (input === '/api/repos') {
+        return { ok: true, json: async () => [{ name: 'repo-a', path: '/sandbox/repos/repo-a' }] };
+      }
+      return { ok: true, status: 200, json: async () => rows };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<App />);
+    await waitFor(() => expect(screen.getByLabelText('repo')).not.toBeDisabled());
+    fireEvent.change(screen.getByLabelText('repo'), { target: { value: 'a' } });
+    await waitFor(() =>
+      expect(screen.queryByText('Workers already running on this repo')).not.toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('repo'), { target: { value: 'repo-a-b' } });
+    await waitFor(() =>
+      expect(screen.queryByText('Workers already running on this repo')).not.toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('repo'), { target: { value: 'repo-a' } });
+    await screen.findByText('Workers already running on this repo');
+    expect(screen.getByText('ccbox-repo-a')).toBeInTheDocument();
+  });
+
+  it('does not warn on clone-only rows', async () => {
+    const rows: SandboxSummary[] = [
+      makeSummary('clone-repo-a', {
+        phase: 'stopped',
+        labels: { 'agents-jukebox.io/clone': 'repo-a' },
+      }),
+    ];
+    const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        return {
+          ok: true,
+          status: 202,
+          json: async () => ({
+            name: 'repo-a',
+            repo: 'repo-a',
+            harness: 'ccbox',
+            sandboxName: 'ccbox-repo-a',
+            requestId: 'r1',
+          }),
+        };
+      }
+      if (input === '/api/repos') {
+        return { ok: true, json: async () => [{ name: 'repo-a', path: '/sandbox/repos/repo-a' }] };
+      }
+      return { ok: true, status: 200, json: async () => rows };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<App />);
+    await waitFor(() => expect(screen.getByLabelText('repo')).not.toBeDisabled());
+    fireEvent.change(screen.getByLabelText('repo'), { target: { value: 'repo-a' } });
+    await waitFor(() =>
+      expect(screen.queryByText('Workers already running on this repo')).not.toBeInTheDocument(),
+    );
+  });
+
+  it('warns on the same harness and renders the launch_exists 409 error (L5)', async () => {
+    const rows: SandboxSummary[] = [
+      makeSummary('ccbox-repo-a', { labels: { 'agents-jukebox.io/launch': 'ccbox-repo-a' } }),
+    ];
+    const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({
+            error: { code: 'launch_exists', message: 'a sandbox for ccbox-repo-a already exists' },
+          }),
+        };
+      }
+      if (input === '/api/repos') {
+        return { ok: true, json: async () => [{ name: 'repo-a', path: '/sandbox/repos/repo-a' }] };
+      }
+      return { ok: true, status: 200, json: async () => rows };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<App />);
+    await waitFor(() => expect(screen.getByLabelText('repo')).not.toBeDisabled());
+    fireEvent.change(screen.getByLabelText('repo'), { target: { value: 'repo-a' } });
+    // The selected harness stays in the list (decision 3) — the row exists.
+    await screen.findByText('Workers already running on this repo');
+    fireEvent.click(screen.getByRole('button', { name: 'Launch' }));
+    // The deterministic same-name collision 409s; the existing error path renders it.
+    expect(
+      await screen.findByText('a sandbox for ccbox-repo-a already exists'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Workers already running on this repo')).toBeInTheDocument();
+  });
+
+  it('renders no warning when no worker runs on the repo', async () => {
+    const rows: SandboxSummary[] = [
+      makeSummary('ccbox-other', { labels: { 'agents-jukebox.io/launch': 'ccbox-other' } }),
+      makeSummary('ccbox-repo-a', {
+        phase: 'stopped',
+        labels: { 'agents-jukebox.io/launch': 'ccbox-repo-a' },
+      }),
+      makeSummary('clone-repo-a', {
+        phase: 'stopped',
+        labels: { 'agents-jukebox.io/clone': 'repo-a' },
+      }),
+    ];
+    const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        return {
+          ok: true,
+          status: 202,
+          json: async () => ({
+            name: 'repo-a',
+            repo: 'repo-a',
+            harness: 'ccbox',
+            sandboxName: 'ccbox-repo-a',
+            requestId: 'r1',
+          }),
+        };
+      }
+      if (input === '/api/repos') {
+        return { ok: true, json: async () => [{ name: 'repo-a', path: '/sandbox/repos/repo-a' }] };
+      }
+      return { ok: true, status: 200, json: async () => rows };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<App />);
+    await waitFor(() => expect(screen.getByLabelText('repo')).not.toBeDisabled());
+    fireEvent.change(screen.getByLabelText('repo'), { target: { value: 'repo-a' } });
+    await waitFor(() =>
+      expect(screen.queryByText('Workers already running on this repo')).not.toBeInTheDocument(),
+    );
+  });
+
+  it('renders no warning and keeps the form working when the sandbox list fails', async () => {
+    const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        return {
+          ok: true,
+          status: 202,
+          json: async () => ({
+            name: 'repo-a',
+            repo: 'repo-a',
+            harness: 'ccbox',
+            sandboxName: 'ccbox-repo-a',
+            requestId: 'r1',
+          }),
+        };
+      }
+      if (input === '/api/repos') {
+        return { ok: true, json: async () => [{ name: 'repo-a', path: '/sandbox/repos/repo-a' }] };
+      }
+      return Promise.reject(new Error('network down'));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<App />);
+    await waitFor(() => expect(screen.getByLabelText('repo')).not.toBeDisabled());
+    fireEvent.change(screen.getByLabelText('repo'), { target: { value: 'repo-a' } });
+    await waitFor(() =>
+      expect(screen.queryByText('Workers already running on this repo')).not.toBeInTheDocument(),
+    );
+    expect(screen.getByLabelText('repo')).toBeInTheDocument();
   });
 });
