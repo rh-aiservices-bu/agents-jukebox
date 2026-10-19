@@ -2,28 +2,27 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-19 — **M4 MERGED (multi-worker guardrails)**: all three
-issues (#45/#43/#44) implemented and merged into
-`milestone/m4-multi-worker-guardrails` @ `ad283842` — the sandbox
-naming conventions are single-sourced in `packages/shared`, the launch
-form warns on a second worker per repo and carries the git-worktree
-guidance, and `docs/architecture/overview.md` documents the conventions.
-The docs wrap-up (status/overall-plan sync, ADR candidates) is in
-flight; the M4 milestone PR → `dev` is not yet opened. Next: **M5
-(release readiness)** per `overall-plan.md` Phase 2.
+Updated: 2026-10-19 — **M4 MERGED (multi-worker guardrails)**: PR #47
+merged into `dev` @ `e9cc337b` (merge commit; head `41ce320b` with the
+docs sync + drift-fix + changelog chain). All three issues (#45/#43/#44)
+closed by the merge. Live UI legs (warning + guidance in the browser
+against the real gateway) still pending — the user's dev-runtime check.
+ADR candidates (running-definition positive list, refresh-before-POST,
+frontend mirror rule) await user ratification. Next: **M5 (release
+readiness)** per `overall-plan.md` Phase 2.
 
 ## Current phase / milestone
 
-Phase 2 — **M4 (Multi-worker guardrails) CODE COMPLETE (2026-10-19, on
-`milestone/m4-multi-worker-guardrails` @ `ad283842` — not yet merged to
-`dev`).** All three issues delivered in three waves: #45 naming
+Phase 2 — **M4 (Multi-worker guardrails) MERGED (PR #47 @ `e9cc337b`,
+2026-10-19).** All three issues delivered in three waves: #45 naming
 conventions (wave 1, Full), #43 second-worker warning (wave 2, Full),
-\#44 worktree guidance (wave 3, Light — dropped from full by the user's
-2026-10-19 decision comment). All gates green at each wave (5 gates +
-13 shared shape tests + 6 frontend tests); every wave ACCEPTED
-(independent acceptance + orchestrator spot re-run) except #44 (Light,
-0 fix rounds). The docs wrap-up (this rewrite + ADR candidates) is the
-last gate before the milestone PR → `dev`.
+\#44 worktree guidance (wave 3, Light). Full gates green at each wave
+(shared 17/17, frontend 33/33, backend 155/155, biome, build, dedupe,
+markdownlint); both Full issues ACCEPTED (independent acceptance +
+orchestrator spot re-run); #44 Light with 0 fix rounds. Wrap-up:
+`status.md`/`overall-plan.md` synchronized (`f6d6ba0c`), drift check
+clean (1 comment fix `1352df37`, 2 stale-comment refs filed as #46),
+changelog updated.
 
 | Issue | Wave | Deliverable | Status |
 |---|---|---|---|
