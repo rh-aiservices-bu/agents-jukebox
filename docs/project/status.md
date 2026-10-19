@@ -2,13 +2,17 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-19 — **M4 MERGED (multi-worker guardrails)**: PR #47
-merged into `dev` @ `e9cc337b` (merge commit; head `41ce320b` with the
-docs sync + drift-fix + changelog chain). All three issues (#45/#43/#44)
-closed by the merge. Live UI legs (warning + guidance in the browser
-against the real gateway) still pending — the user's dev-runtime check.
-ADR candidates (running-definition positive list, refresh-before-POST,
-frontend mirror rule) await user ratification. Next: **M5 (release
+Updated: 2026-10-19 — **M4 LIVE-VALIDATED (multi-worker guardrails)**:
+PR #47 merged into `dev` @ `e9cc337b`; the frontend rebuilt (0.2.0) +
+backend 0.2.4 (chart values bumped `417493a6`), and the M4 warning +
+worktree guidance OBSERVED LIVE in the browser against the real
+gateway (user session 2026-10-19): the yellow advisory Alert renders
+above the Launch button listing ALL running workers on the repo
+(ompbox+ocbox+ccbox-hello-world3 simultaneously), the worktree
+guidance line rides it, Launch proceeds (warn-not-block), terminal
+bridge + S2 policy verified in-sandbox. ADR candidates
+(running-definition positive list, refresh-before-POST, frontend
+mirror rule) await user ratification. Next: **M5 (release
 readiness)** per `overall-plan.md` Phase 2.
 
 ## Current phase / milestone
@@ -715,14 +719,18 @@ await client.sandboxTemplates.create({
   `--global` the import lands workspace-scoped; providers created
   from a workspace-scoped profile may not resolve for the console
   backend — always `profile import --global --file <p>.yaml`.
-- M4 residuals (2026-10-19): the second-worker warning's browser leg is
-  unobserved (no cluster session this milestone — the frontend suite is
-  the verification: 33/33 with the 6 new warning tests; the fresh
-  cluster's frontend image 0.1.0 predates M4 and needs
-  rebuild+push+redeploy for the warning to run live); the docs wrap-up
-  ADR candidates (refresh-before-POST freshness, the running-definition
-  positive list, the frontend mirror rule standing) are listed, not
-  yet written.
+- M4 residuals (2026-10-19, RESOLVED): the second-worker warning +
+  worktree guidance were observed LIVE in the browser 2026-10-19
+  (frontend 0.2.0 + backend 0.2.4 rebuilt/redeployed after the merge;
+  the yellow advisory Alert rendered above the Launch button listing
+  all three workers on hello-world3 — ompbox+ocbox+ccbox
+  simultaneously — with the worktree line, and Launch proceeded).
+  REMAINING residuals: the docs wrap-up ADR candidates
+  (refresh-before-POST freshness, the running-definition positive
+  list, the frontend mirror rule standing) are listed, not yet
+  written; the harness Select renders bare-text with no affordance
+  (the menu DOES open and select — cosmetic; a MenuToggle upgrade is
+  the polish candidate).
 - No template Update RPC (template changes = delete + re-create); the
   prover 0.1.3 needs byte-identical path sets for filesystem additions.
 - The fresh cluster (2026-10-19) runs NO pre-existing spike fixtures —
