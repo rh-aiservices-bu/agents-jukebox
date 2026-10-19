@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { HARNESS_NAMES, HARNESS_STATE_DIRS, type Harness } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 
-import { PROVIDER_PATTERN, type BackendConfig } from '../config.js';
+import { type BackendConfig, PROVIDER_PATTERN } from '../config.js';
 import {
   errorCode,
   type GatewayClient,

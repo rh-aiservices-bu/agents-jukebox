@@ -110,17 +110,27 @@ describe('loadConfig (providers + shared env keys)', () => {
   });
 
   it('CLONE_SWEEP_INTERVAL_MS / CLONE_ORPHAN_AGE_MS overrides are honored', async () => {
-    const config = await loadWith({ CLONE_SWEEP_INTERVAL_MS: '5000', CLONE_ORPHAN_AGE_MS: '120000' });
+    const config = await loadWith({
+      CLONE_SWEEP_INTERVAL_MS: '5000',
+      CLONE_ORPHAN_AGE_MS: '120000',
+    });
     expect(config.cloneSweepIntervalMs).toBe(5000);
     expect(config.cloneOrphanAgeMs).toBe(120000);
   });
 
   it('CLONE_SWEEP_INTERVAL_MS / CLONE_ORPHAN_AGE_MS fail loud on non-positive-integer values', async () => {
-    await expect(loadWith({ CLONE_SWEEP_INTERVAL_MS: 'abc' })).rejects.toThrow('CLONE_SWEEP_INTERVAL_MS');
-    await expect(loadWith({ CLONE_SWEEP_INTERVAL_MS: '0' })).rejects.toThrow('CLONE_SWEEP_INTERVAL_MS');
-    await expect(loadWith({ CLONE_SWEEP_INTERVAL_MS: '-1' })).rejects.toThrow('CLONE_SWEEP_INTERVAL_MS');
-    await expect(loadWith({ CLONE_SWEEP_INTERVAL_MS: '1.5' })).rejects.toThrow('CLONE_SWEEP_INTERVAL_MS');
+    await expect(loadWith({ CLONE_SWEEP_INTERVAL_MS: 'abc' })).rejects.toThrow(
+      'CLONE_SWEEP_INTERVAL_MS',
+    );
+    await expect(loadWith({ CLONE_SWEEP_INTERVAL_MS: '0' })).rejects.toThrow(
+      'CLONE_SWEEP_INTERVAL_MS',
+    );
+    await expect(loadWith({ CLONE_SWEEP_INTERVAL_MS: '-1' })).rejects.toThrow(
+      'CLONE_SWEEP_INTERVAL_MS',
+    );
+    await expect(loadWith({ CLONE_SWEEP_INTERVAL_MS: '1.5' })).rejects.toThrow(
+      'CLONE_SWEEP_INTERVAL_MS',
+    );
     await expect(loadWith({ CLONE_ORPHAN_AGE_MS: '0' })).rejects.toThrow('CLONE_ORPHAN_AGE_MS');
   });
-
 });

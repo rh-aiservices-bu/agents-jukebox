@@ -1,6 +1,6 @@
-import { DEFAULT_HARNESS_TEMPLATES, DEFAULT_PROVIDERS, type BackendConfig } from '../config.js';
-import { readSharedEnv, type SharedEnvRequest } from '../shared-env.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES, DEFAULT_PROVIDERS } from '../config.js';
+import { readSharedEnv, type SharedEnvRequest } from '../shared-env.js';
 
 // The two SA credential file PATHS `readSharedEnv` forwards through the
 // `SharedEnvRequest` seam (shared-env.ts: SA_CA_PATH / SA_TOKEN_PATH) —

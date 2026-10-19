@@ -1,9 +1,8 @@
 import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyBaseLogger } from 'fastify';
 import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
-
-import { DELETE_TIMEOUT_MS } from '../repos/clone.js';
 import type { CloneSweepCandidate } from '../gateway/client.js';
+import { DELETE_TIMEOUT_MS } from '../repos/clone.js';
 import { startCloneSweeper, sweepOnce } from '../repos/sweeper.js';
 
 // Direct dependency injection — the deps are the seam (no Fastify app, no
@@ -57,10 +56,13 @@ describe('sweepOnce', () => {
     expect(gateway.deleteAndWait).toHaveBeenCalledWith('clone-repo-a', DELETE_TIMEOUT_MS, 'sb-1');
   });
 
-  it.each(['error', 'stopped'] as const)('deletes the other terminal phases (%s)', async (phase) => {
-    const { gateway } = await tick([{ ...BASE, phase }]);
-    expect(gateway.deleteAndWait).toHaveBeenCalledWith('clone-repo-a', DELETE_TIMEOUT_MS, 'sb-1');
-  });
+  it.each(['error', 'stopped'] as const)(
+    'deletes the other terminal phases (%s)',
+    async (phase) => {
+      const { gateway } = await tick([{ ...BASE, phase }]);
+      expect(gateway.deleteAndWait).toHaveBeenCalledWith('clone-repo-a', DELETE_TIMEOUT_MS, 'sb-1');
+    },
+  );
 
   it('never sweeps an in-flight phase', async () => {
     const { gateway } = await tick([{ ...BASE, phase: 'ready' }]);
@@ -103,19 +105,36 @@ describe('sweepOnce', () => {
   it('tolerates a delete failure and still attempts the remaining candidates', async () => {
     const candidates = [
       BASE,
-      { ...BASE, name: 'clone-repo-b', sandboxId: 'sb-2', labels: { 'agents-jukebox.io/clone': 'repo-b' } },
+      {
+        ...BASE,
+        name: 'clone-repo-b',
+        sandboxId: 'sb-2',
+        labels: { 'agents-jukebox.io/clone': 'repo-b' },
+      },
     ];
     const gateway = {
       listCloneSweepCandidates: vi.fn(async () => candidates),
       deleteAndWait: vi.fn((name: string) =>
-        name === 'clone-repo-a' ? Promise.reject(new SdkError('rpc', 'delete failed')) : Promise.resolve(),
+        name === 'clone-repo-a'
+          ? Promise.reject(new SdkError('rpc', 'delete failed'))
+          : Promise.resolve(),
       ),
     };
     const log = makeLog();
     await sweepOnce({ gateway, ageMs: 600_000, log });
     expect(gateway.deleteAndWait).toHaveBeenCalledTimes(2);
-    expect(gateway.deleteAndWait).toHaveBeenNthCalledWith(1, 'clone-repo-a', DELETE_TIMEOUT_MS, 'sb-1');
-    expect(gateway.deleteAndWait).toHaveBeenNthCalledWith(2, 'clone-repo-b', DELETE_TIMEOUT_MS, 'sb-2');
+    expect(gateway.deleteAndWait).toHaveBeenNthCalledWith(
+      1,
+      'clone-repo-a',
+      DELETE_TIMEOUT_MS,
+      'sb-1',
+    );
+    expect(gateway.deleteAndWait).toHaveBeenNthCalledWith(
+      2,
+      'clone-repo-b',
+      DELETE_TIMEOUT_MS,
+      'sb-2',
+    );
     expect(log.error).toHaveBeenCalledTimes(1);
   });
 });
@@ -124,7 +143,6 @@ describe('startCloneSweeper', () => {
   it("runs one tick immediately and installs an unref'd interval on the configured period", async () => {
     const gateway = { listCloneSweepCandidates: vi.fn(async () => []), deleteAndWait: vi.fn() };
     const unref = vi.fn();
-    let timer: NodeJS.Timeout | undefined;
     const unrefSpy = vi
       .spyOn(global, 'setInterval')
       .mockReturnValue({ unref } as unknown as NodeJS.Timeout);
@@ -138,7 +156,7 @@ describe('startCloneSweeper', () => {
     expect(unrefSpy).toHaveBeenCalledTimes(1);
     expect(unrefSpy).toHaveBeenCalledWith(expect.any(Function), 60_000);
     expect(unref).toHaveBeenCalledTimes(1);
-    timer = unrefSpy.mock.results[0]?.value as NodeJS.Timeout | undefined;
+    const timer = unrefSpy.mock.results[0]?.value as NodeJS.Timeout | undefined;
     clearInterval(timer);
     // Microtask flush: the registration tick resolved its list call once.
     await Promise.resolve();

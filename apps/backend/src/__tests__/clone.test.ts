@@ -8,7 +8,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 
 import { createApp } from '../app.js';
-import { type BackendConfig, type HarnessTemplateConfig, DEFAULT_PROVIDERS } from '../config.js';
+import { type BackendConfig, DEFAULT_PROVIDERS, type HarnessTemplateConfig } from '../config.js';
 import { createGatewayClient, type GatewayClient } from '../gateway/client.js';
 import { composeCloneCreateRequest, deterministicCloneRequestId } from '../repos/clone.js';
 
@@ -422,7 +422,10 @@ describe('GET /api/repos/clone/:name/status', () => {
     // Never evicts while non-terminal (the registry stays intact through
     // three polls — the next poll is still a 200, not a 404).
     fakes.getStatus.mockResolvedValue({ phase: 'provisioning' });
-    const stillProvisioning = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
+    const stillProvisioning = await app.inject({
+      method: 'GET',
+      url: '/api/repos/clone/myrepo/status',
+    });
     expect(stillProvisioning.statusCode).toBe(200);
     expect(await stillProvisioning.json()).toEqual({ name: 'myrepo', phase: 'provisioning' });
     expect(fakes.deleteAndWait).not.toHaveBeenCalled();

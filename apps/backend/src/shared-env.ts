@@ -1,5 +1,5 @@
-import type { IncomingMessage } from 'node:http';
 import { readFileSync } from 'node:fs';
+import type { IncomingMessage } from 'node:http';
 import { request } from 'node:https';
 
 import type { BackendConfig } from './config.js';
@@ -87,9 +87,8 @@ function defaultRequest(
   // Fail loud on a hung API — seeding must never hang. The URL carries
   // the ConfigMap name + namespace, so the timeout message is greppable
   // like its sibling failures.
-  req.setTimeout(
-    10_000,
-    () => req.destroy(new Error(`shared env ConfigMap read timed out (GET ${url})`)),
+  req.setTimeout(10_000, () =>
+    req.destroy(new Error(`shared env ConfigMap read timed out (GET ${url})`)),
   );
   req.end();
   return promise;
@@ -109,7 +108,7 @@ const CREDENTIAL_LOOKING_KEY = /(password|passwd|secret|token|api[_-]?key|creden
  * swap the record's [[Prototype]] instead of setting an own entry
  * (SEC-39-01). */
 const RESERVED_ENV_KEYS: Record<string, boolean> = {
-  "__proto__": true,
+  __proto__: true,
   constructor: true,
   prototype: true,
 };

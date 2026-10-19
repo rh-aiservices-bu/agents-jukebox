@@ -4,8 +4,8 @@ import type { BackendConfig } from './config.js';
 import type { GatewayClient } from './gateway/client.js';
 import { registerLaunchRoutes } from './launch/launch.js';
 import { registerCloneRoutes } from './repos/clone.js';
-import { listRepos } from './repos.js';
 import { startCloneSweeper } from './repos/sweeper.js';
+import { listRepos } from './repos.js';
 import { registerSandboxRoutes } from './sandboxes/index.js';
 import { registerTermRoutes } from './term/term.js';
 
@@ -40,7 +40,11 @@ export function createApp(options?: CreateAppOptions): FastifyInstance {
 
   if (options?.clone) {
     registerCloneRoutes(app, options.clone);
-    startCloneSweeper({ gateway: options.clone.gateway, config: options.clone.config, log: app.log });
+    startCloneSweeper({
+      gateway: options.clone.gateway,
+      config: options.clone.config,
+      log: app.log,
+    });
   }
 
   if (options?.launch) {
