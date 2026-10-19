@@ -88,7 +88,7 @@ export function phaseBadge(phase: SandboxPhase): { color: 'green' | 'blue' | 're
 // the target is already leaving). Presentation mirror — frontend modules
 // cannot import the backend's `TERMINAL_PHASES` (a different package), so the
 // small gateway-owned union is declared here. `Record<string, true>` matches
-// the backend's `TERMINAL_PHASES` (clone.ts:15) — a static string-keyed lookup.
+// the backend's `TERMINAL_PHASES` (clone.ts:19) — a static string-keyed lookup.
 export const TERMINAL_UI_PHASES: Record<string, true> = {
   completed: true,
   error: true,
