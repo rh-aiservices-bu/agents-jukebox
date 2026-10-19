@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { createApp } from '../app.js';
-import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES } from '../config.js';
+import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES, DEFAULT_PROVIDERS } from '../config.js';
 import type { GatewayClient, TermSessionControl, TermStreamEvent } from '../gateway/client.js';
 
 const SANDBOX = 'sb-1';
@@ -271,6 +271,7 @@ const toGatewayClient = (fake: FakeGateway): GatewayClient =>
     createTemplate: vi.fn(),
     deleteTemplate: vi.fn(),
     listTemplates: vi.fn(),
+    listCloneSweepCandidates: vi.fn(),
     listSandboxes: vi.fn(),
     getSandbox: vi.fn(),
     getSandboxLogs: vi.fn(),
@@ -291,14 +292,18 @@ function makeConfig(): BackendConfig {
     clientKey: Buffer.alloc(0),
     workspace: 'default',
     cloneTemplate: 'repos-clone',
+    sharedEnvConfigMap: 'agents-jukebox-shared-env',
     gitProviderName: 'git-provider',
     reposRoot: '/tmp/term-test-repos',
     harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
+    providers: { ...DEFAULT_PROVIDERS },
     reposPvcClaim: 'repos-pvc',
     port: 3000,
     termMaxFrameBytes: 512,
     termStdinWatermarkBytes: 64,
     termIdleCloseMs: 50,
+    cloneSweepIntervalMs: 60_000,
+    cloneOrphanAgeMs: 600_000,
   };
 }
 

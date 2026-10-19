@@ -8,6 +8,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+M3 (Credentials + editor links) complete on
+`milestone/m3-credentials-editor-links` @ `af14ab1a` (all seven
+issues #37/#38/#39/#40/#41/#31/#32 merged; 2026-10-15/16): the in-cluster
+redeploy, the six-template seed and the real-gateway validation legs
+remain (runbook in `docs/project/status.md`). The wrap-up ADRs are
+written: ADR-009 (launch-flow gateway contract), ADR-003 addendum
+(`/dev/pts`), ADR-006 addendum (six-template lifecycle), ADR-005 v1
+scope closed.
+
 M2 (Launch + terminal) waves 1–3 complete on `milestone/m2-launch-terminal`
 @ `2cdabc3b` (24 commits over `dev` @ `7d1cdac0`): merges `7b84af05` (#25) +
 `fe5554a4` (#26) + `5ebc18d1` (#27) + `1795c922` (#28), gate/verification
@@ -19,6 +28,74 @@ CI green).
 
 ### Added
 
+- M3 wave 1 (issue #38) — per-harness provider attachments by reference:
+  the launch route composes the per-harness inference provider INSTANCE
+  name from `config.providers` into the create overlay's `providers`
+  array when the body omits it (body `providers` remains a
+  full-replacement override; explicit `[]` = no-provider); config gains
+  the per-harness table `DEFAULT_PROVIDERS` (five ratified D6 ids:
+  m8-ccbox-claude-maas / m8-ocbox-opencode-maas / m8-qcbox-qwen-maas /
+  m8-cxbox-codex-maas / m8-ompbox-omp-maas) with `LAUNCH_PROVIDER_<HARNESS>`
+  per-harness env override (`` '' `` = opt-out, pattern-gated fail-loud
+  at load) plus the M3-c env-source keys `SHARED_ENV_CONFIGMAP` (default
+  `agents-jukebox-shared-env`) / `SHARED_ENV_NAMESPACE` (optional);
+  `PROVIDER_PATTERN` moved to config.ts as the single source of truth.
+- M3 (Credentials + editor links) wave 1 (issue #39) — shared env
+  ConfigMap (ADR-006 channel 1): `shared-env.ts` in-cluster ConfigMap
+  read (SA token, 404→empty, 403 fail-loud, credential-looking keys
+  warn+include, reserved Object.prototype keys and non-string values
+  skipped), `seedHarnessTemplates` re-creates SIX templates (five
+  harness + `config.cloneTemplate`) with `spec.workload.environment`
+  baked in, `DEFAULT_CLONE_TEMPLATE` (ccbox D8 image), the chart's
+  FIRST SA/Role/RoleBinding + the ConfigMap template,
+  `SHARED_ENV_CONFIGMAP`/`SHARED_ENV_NAMESPACE` wiring; secrets never
+  ride this channel (invariant 6).
+- M3 wave 1 (issue #41) — frontend container image: new
+  `apps/frontend/Dockerfile` (node:22-slim builder with the pnpm
+  workspace install — `--filter @agents-jukebox/frontend...` links the
+  workspace tsconfig devDep; token-less, no frontend dep resolves under
+  `@nvidia` — and `nginxinc/nginx-unprivileged:1.30.6` runtime) serving
+  the vite SPA at `/usr/share/nginx/html` with `try_files $uri
+  /index.html` (the `/terminal/:name` SPA fallback), and
+  `apps/frontend/nginx.conf.template` (baked at
+  `/etc/nginx/templates/default.conf.template`, envsubst-rendered at
+  container start) reverse-proxying `/api/` (http;
+  `proxy_read_timeout 130s` — `DELETE /api/sandboxes/:name` blocks up to
+  the backend's 120 s drain) and `/term/` (websocket:
+  `proxy_http_version 1.1` + `Upgrade`/`Connection` headers +
+  `proxy_read_timeout 3600s` — the term bridge idles clients itself at
+  `TERM_IDLE_CLOSE_MS` 55000) to `${BACKEND_SERVICE_URL}` (the image's
+  `ENV` default `http://localhost:3000` for bare runs; the frontend
+  Deployment's env overrides it in-cluster with the release's backend
+  Service, in-namespace DNS). Chart: `frontend.image.repository`
+  → `quay.io/rh-aiservices-bu/agents-jukebox-frontend` (tag `0.1.0`
+  unchanged) + the `BACKEND_SERVICE_URL` env on the frontend Deployment;
+  `replicaCount: 1` re-renders the previously scaled-to-0 Deployment at
+  the next `helm upgrade`.
+- M3 wave 1 (issue #31) — clone-registry eviction + orphan-sandbox
+  sweeper: the clone status route evicts its registry entry when a poll
+  observes `not_found` (the documented terminal → `deleted` → 404 poll
+  sequence is preserved — eviction lands one observation after the
+  terminal one, and the terminal arm's fire-and-forget cleanup delete is
+  unchanged); new `repos/sweeper.ts` (`sweepOnce` + `startCloneSweeper`)
+  deletes clone-labeled (`agents-jukebox.io/clone`) sandboxes in a
+  terminal phase older than `CLONE_ORPHAN_AGE_MS` (default `600000`) on a
+  `CLONE_SWEEP_INTERVAL_MS` tick (default `60000`), each delete riding
+  `deleteAndWait` with the listed sandbox id as `expectedSandboxId`
+  (at-most-once + the delete-vs-recreate guard — a second, additive
+  cleanup channel to the pull-driven path, ADR-008 decision 1); new
+  raw-RPC facade member `listCloneSweepCandidates` (server-side label
+  selector, `pageSize: 0` + `nextPageToken` pagination, numeric-enum
+  phase mapping, `metadata.createdTime` → ms projection); two
+  `positiveIntEnv` config knobs `cloneSweepIntervalMs` /
+  `cloneOrphanAgeMs` (fail-loud, env-overridable, chart untouched per the
+  `TERM_*` precedent).
+- M3 (Credentials + editor links) wave 2 (issue #40) — launch-form
+  editor Select (`vscode | cursor`, optional, empty default): the
+  choice appends `--editor <value>` as a non-first suffix into the
+  launch body's `command` tokens (frontend-local; the backend command
+  validation already admits non-first `-` entries); the Select is
+  disabled while the command field is empty.
 - M2 (Launch + terminal) wave 3 (issue #28) — sandbox lifecycle
   console: new `apps/frontend/src/lib/sandboxStore.ts`, a plain
   `useSyncExternalStore` module (no state library) that polls
@@ -443,8 +520,35 @@ CI green).
   `docs/project/spikes/S1-oidc-source.md` filled, ADR-005 IdP decision
   recorded, status page updated.
 
+- M3 wave 1/2 (issue #32) — unified error-body shape on `GET /api/repos`:
+  the route's bare `{ error: string }` 503 arm becomes the D5 structured
+  `{ error: { code: 'repos_root_unavailable', message } }` — every
+  backend route now speaks the one shape; the frontend `App.tsx` comment
+  and `sandboxStore.ts` `errorText` comment updated (the structured arm
+  is the only shape; no second parser), `repos.test.ts` pins the new
+  body.
+- M3 wave 2 (issue #40, merged `af14ab1a`): launch-form editor Select —
+  see the Added entry above.
+
+- M3 end-of-wave validation (issue #31): the sweeper's server-side label
+  selector composed as a bare key — the gateway's list RPC requires
+  `key=value` and rejected `invalid_argument`, so the sweeper never
+  swept (every tick surfaced invalid_config, logged + retried). Fixed:
+  existence-selector `key=` matches any value; the client-side filter
+  re-checks the label.
+
 ### Fixed
 
+- M3-a console topology (issue #37): one release into the `openshell`
+  sandbox namespace — the backend now reads the same `repos-pvc` the
+  sandboxes mount (the namespace-scoped PVC finding, the M2 LIVE
+  FINDING's root cause); `podSecurityContext.fsGroup` 1000800000 →
+  1000790000 (the `openshell` SCC range); the chart keeps rendering the
+  PVC (spec unchanged) and adopts the pre-existing bound claim via
+  `helm --take-ownership`; the runbook drops the mTLS secret-copy step
+  (`openshell-client-tls` originates in `openshell`) and gains teardown and
+  PVC pre-flight steps; NOTES.txt, overview.md and status.md updated;
+  no backend/frontend code change.
 - M0 skeleton review round 1 (issue #9): CI installs pnpm via `pnpm/action-setup` before `setup-node` caches it (setup-node's `cache: pnpm` requires pnpm on PATH); frontend `index.html` moved to `apps/frontend/index.html` (Vite default entry); Helm chart uses the `fullname` helper for resource names (honors `--release-name`) and `PORT` from `values.yaml`; dead root `@types/node` dep, dead turbo `lint`/`format` tasks and inert root vitest `include`/`exclude` removed; `CONTRIBUTING.md` quality-gate wording names the actual CI job order and the raw Biome command.
 - M0 drift findings: `docs/development/agent-profile.md` layout/verification/runtime sections updated to reflect landed M0 (pnpm workspace live, dependency install user host-side, scoped gate wording, dev-runtime host-side with log-based verification); `CONTRIBUTING.md` spike list corrected to S1–S9 (nine records) and the toolchain claim corrected (host shells install pnpm 9 directly, no Corepack).
 

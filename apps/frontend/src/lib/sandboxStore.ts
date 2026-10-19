@@ -150,8 +150,9 @@ async function fetchList(): Promise<void> {
   }
 }
 
-// The D5 shape carries `error.message`; the repo-list's bare `{error:string}`
-// arm is #32's — accept only the structured arm here, else the fixed message.
+// The D5 shape carries `error.message`; the backend no longer emits any bare
+// `{error:string}` arm (#32 unified the repo-list) — the structured arm is the
+// only shape, else the fixed message.
 async function errorText(res: Response, fallback: string): Promise<string> {
   try {
     const body = (await res.json()) as { error?: { message?: string; code?: string } | string };

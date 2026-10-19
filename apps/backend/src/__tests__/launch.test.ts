@@ -8,7 +8,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 
 import { createApp } from '../app.js';
-import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES } from '../config.js';
+import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES, DEFAULT_PROVIDERS } from '../config.js';
 import { createGatewayClient, type GatewayClient } from '../gateway/client.js';
 import { composeLaunchCreateRequest, deterministicLaunchRequestId } from '../launch/launch.js';
 import { composePolicy } from '../policy.js';
@@ -61,25 +61,36 @@ function makeFakes(): GatewayFakes {
   };
 }
 
-function makeConfig(reposRoot: string): BackendConfig {
+function makeConfig(
+  reposRoot: string,
+  providerOverrides: Partial<Record<Harness, string>> = {},
+): BackendConfig {
   return {
     gateway: 'https://127.0.0.1:18080',
     clientCert: Buffer.alloc(0),
     clientKey: Buffer.alloc(0),
     workspace: 'default',
     cloneTemplate: 'repos-clone',
+    sharedEnvConfigMap: 'agents-jukebox-shared-env',
     gitProviderName: 'git-provider',
     reposRoot,
     harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
+    providers: { ...DEFAULT_PROVIDERS, ...providerOverrides },
     reposPvcClaim: 'repos-pvc',
     port: 3000,
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,
     termIdleCloseMs: 55000,
+    cloneSweepIntervalMs: 60_000,
+    cloneOrphanAgeMs: 600_000,
   };
 }
 
-async function makeApp(fakes: GatewayFakes, reposRoot: string) {
+async function makeApp(
+  fakes: GatewayFakes,
+  reposRoot: string,
+  providerOverrides: Partial<Record<Harness, string>> = {},
+) {
   const gateway: GatewayClient = {
     createClone: vi.fn(),
     createLaunch: fakes.createLaunch,
@@ -95,8 +106,11 @@ async function makeApp(fakes: GatewayFakes, reposRoot: string) {
     getSandboxLogs: vi.fn(),
     stopSandbox: vi.fn(),
     deleteSandbox: vi.fn(),
+    listCloneSweepCandidates: vi.fn(),
   };
-  return createApp({ launch: { gateway, config: makeConfig(reposRoot) } });
+  return createApp({
+    launch: { gateway, config: makeConfig(reposRoot, providerOverrides) },
+  });
 }
 
 async function emptyTree(): Promise<string> {
@@ -261,7 +275,7 @@ describe('POST /api/sandboxes/launch', () => {
     expect(arg.spec.policy.filesystem.readWrite[0]).toBe('/sandbox/repos/myrepo');
   });
 
-  it('defaults command to [] and providers to [] when omitted', async () => {
+  it('defaults command to [] and composes the harness provider when omitted', async () => {
     const { app, fakes } = await primedApp();
 
     const res = await app.inject({
@@ -273,9 +287,56 @@ describe('POST /api/sandboxes/launch', () => {
     expect(res.statusCode).toBe(202);
     const arg = fakes.createLaunch.mock.calls[0]?.[0];
     expect(arg.spec.command).toEqual([]);
-    expect(arg.spec.providers).toEqual([]);
+    expect(arg.spec.providers).toEqual([DEFAULT_PROVIDERS.ccbox]);
     expect(arg.spec.tty).toBe(true);
     // tty fixed true even when command is empty.
+  });
+
+  it('composes no provider when the harness opted out via config', async () => {
+    const fakes = makeFakes();
+    fakes.createLaunch.mockResolvedValue({ sandboxId: 'sb-1' });
+    const tree = await emptyTree();
+    await mkdir(join(tree, 'myrepo'));
+    const app = await makeApp(fakes, tree, { ccbox: '' });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sandboxes/launch',
+      payload: { repo: 'myrepo', harness: 'ccbox' },
+    });
+
+    expect(res.statusCode).toBe(202);
+    const arg = fakes.createLaunch.mock.calls[0]?.[0];
+    expect(arg.spec.providers).toEqual([]);
+  });
+
+  it('the body providers array replaces the composed default (full replacement, not merge)', async () => {
+    const { app, fakes } = await primedApp();
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sandboxes/launch',
+      payload: { repo: 'myrepo', harness: 'ccbox', providers: ['custom-name'] },
+    });
+
+    expect(res.statusCode).toBe(202);
+    const arg = fakes.createLaunch.mock.calls[0]?.[0];
+    expect(arg.spec.providers).toEqual(['custom-name']);
+    expect(arg.spec.providers).not.toContain(DEFAULT_PROVIDERS.ccbox);
+  });
+
+  it('an explicit body providers: [] is a no-provider override', async () => {
+    const { app, fakes } = await primedApp();
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sandboxes/launch',
+      payload: { repo: 'myrepo', harness: 'ccbox', providers: [] },
+    });
+
+    expect(res.statusCode).toBe(202);
+    const arg = fakes.createLaunch.mock.calls[0]?.[0];
+    expect(arg.spec.providers).toEqual([]);
   });
 
   it('reuses one requestId through the route for two identical posts', async () => {
@@ -317,6 +378,9 @@ describe('POST /api/sandboxes/launch', () => {
     expect(arg.spec.policy.filesystem.readWrite.filter((p: string) => p === stateDir)).toHaveLength(
       1,
     );
+
+    // M3-b: the composed provider rides by reference when the body omits providers.
+    expect(arg.spec.providers).toEqual([DEFAULT_PROVIDERS[harness]]);
   });
 
   it('returns 400 invalid_harness for unknown and non-string harness', async () => {
@@ -572,14 +636,18 @@ describe('createGatewayClient (real transport)', () => {
       clientKey: Buffer.alloc(0),
       workspace: 'default',
       cloneTemplate: 'repos-clone',
+      sharedEnvConfigMap: 'agents-jukebox-shared-env',
       gitProviderName: 'git-provider',
       reposRoot: await emptyTree(),
       harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
+      providers: { ...DEFAULT_PROVIDERS },
       reposPvcClaim: 'repos-pvc',
       port: 3000,
       termMaxFrameBytes: 65536,
       termStdinWatermarkBytes: 4194304,
       termIdleCloseMs: 55000,
+      cloneSweepIntervalMs: 60_000,
+      cloneOrphanAgeMs: 600_000,
     };
     const gateway = await createGatewayClient(config);
 

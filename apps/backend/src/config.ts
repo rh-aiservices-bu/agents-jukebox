@@ -2,6 +2,10 @@ import { readFileSync } from 'node:fs';
 
 import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
 
+// Provider names only, never values (invariant 3). Empty entries are
+// rejected by the pattern; '' as a stored per-harness value means opt-out.
+export const PROVIDER_PATTERN = /^[a-z0-9._-]{1,128}$/;
+
 export interface BackendConfig {
   gateway: string; // OPENSHELL_GATEWAY, required, e.g. https://127.0.0.1:18080
   clientCert: Buffer; // OPENSHELL_CLIENT_CERT — PEM file PATH, read to Buffer
@@ -10,13 +14,18 @@ export interface BackendConfig {
   workspace: string; // OPENSHELL_WORKSPACE, default 'default'
   cloneTemplate: string; // OPENSHELL_CLONE_TEMPLATE, default 'repos-clone'
   gitProviderName: string; // GIT_PROVIDER_NAME, required — provider NAME only, never material
+  sharedEnvConfigMap: string; // SHARED_ENV_CONFIGMAP, default 'agents-jukebox-shared-env' — ConfigMap NAME only, read by M3-c via the backend SA (ADR-006 channel 1)
+  sharedEnvNamespace?: string; // SHARED_ENV_NAMESPACE, optional, no default — in-cluster consumer falls back to the SA namespace file; host-side operator flows set it explicitly
   reposRoot: string; // REPOS_ROOT, default '/sandbox/repos' — same root #22's list route scans
   harnessTemplates: Record<Harness, HarnessTemplateConfig>; // D8 defaults; templateName env-overridable per harness
+  providers: Record<Harness, string>; // D6 defaults (DEFAULT_PROVIDERS); LAUNCH_PROVIDER_<HARNESS> env-overridable per harness; '' = attach none
   reposPvcClaim: string; // REPOS_PVC_CLAIM, default 'repos-pvc'
   port: number; // PORT, default 3000
   termMaxFrameBytes: number; // TERM_MAX_FRAME_BYTES, default 65536 — ws maxPayload + JSON-level frame bound
   termStdinWatermarkBytes: number; // TERM_STDIN_WATERMARK_BYTES, default 4194304 — supervisor's 4 MiB pending-stdin bound
   termIdleCloseMs: number; // TERM_IDLE_CLOSE_MS, default 55000 — peer-idle close under the supervisor's 60 s
+  cloneSweepIntervalMs: number; // CLONE_SWEEP_INTERVAL_MS, default 60000 — #31 orphan-sweeper tick period
+  cloneOrphanAgeMs: number; // CLONE_ORPHAN_AGE_MS, default 600000 — #31 terminal-phase age threshold (10 min)
 }
 
 /** Per-harness sandbox workload template (D8, ratified Decision 2026-10-13):
@@ -62,6 +71,29 @@ export const DEFAULT_HARNESS_TEMPLATES: Record<Harness, HarnessTemplateConfig> =
     cpu: '2',
     memory: '4Gi',
   },
+};
+
+// M3-b (D6, ratified Decision 2026-10-15): per-harness inference provider
+// INSTANCE names on the gateway (== profile ids, S8 §4/§5 flow). Names
+// only — never values (invariant 3). Instance name == profile id.
+export const DEFAULT_PROVIDERS: Record<Harness, string> = {
+  ccbox: 'm8-ccbox-claude-maas',
+  ocbox: 'm8-ocbox-opencode-maas',
+  qcbox: 'm8-qcbox-qwen-maas',
+  cxbox: 'm8-cxbox-codex-maas',
+  ompbox: 'm8-ompbox-omp-maas',
+};
+
+/** #39 (M3-c) — the clone flow's sixth template. Image reuses the ccbox D8
+ * row's tagged reference (one drifting ccbox tag, not two — the M1 fixture's
+ * tagless image at status.md:416 predates D8); resources are the
+ * repos-clone precedent. The effective template name is config.cloneTemplate
+ * (OPENSHELL_CLONE_TEMPLATE), not this constant's templateName. */
+export const DEFAULT_CLONE_TEMPLATE: HarnessTemplateConfig = {
+  templateName: 'repos-clone',
+  image: DEFAULT_HARNESS_TEMPLATES.ccbox.image,
+  cpu: '2',
+  memory: '4Gi',
 };
 
 function requiredEnv(env: Record<string, string | undefined>, name: string): string {
@@ -114,6 +146,8 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   const termMaxFrameBytes = positiveIntEnv(env, 'TERM_MAX_FRAME_BYTES', 65536);
   const termStdinWatermarkBytes = positiveIntEnv(env, 'TERM_STDIN_WATERMARK_BYTES', 4194304);
   const termIdleCloseMs = positiveIntEnv(env, 'TERM_IDLE_CLOSE_MS', 55000);
+  const cloneSweepIntervalMs = positiveIntEnv(env, 'CLONE_SWEEP_INTERVAL_MS', 60_000);
+  const cloneOrphanAgeMs = positiveIntEnv(env, 'CLONE_ORPHAN_AGE_MS', 600_000);
 
   const clientCert = readPemFile(env, 'OPENSHELL_CLIENT_CERT');
   const clientKey = readPemFile(env, 'OPENSHELL_CLIENT_KEY');
@@ -133,6 +167,19 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     };
   }
 
+  const providers = {} as Record<Harness, string>;
+  for (const harness of HARNESS_NAMES) {
+    const envName = `LAUNCH_PROVIDER_${harness.toUpperCase()}`;
+    const raw = env[envName];
+    const value = raw === undefined ? DEFAULT_PROVIDERS[harness] : raw.trim();
+    // '' (opt-out) passes; anything else must be a valid provider name —
+    // the PORT fail-loud pattern (config.ts:108-112).
+    if (value !== '' && !PROVIDER_PATTERN.test(value)) {
+      throw new Error(`${envName} value ${raw} is not a valid provider name`);
+    }
+    providers[harness] = value;
+  }
+
   return {
     gateway: requiredEnv(env, 'OPENSHELL_GATEWAY'),
     clientCert,
@@ -140,13 +187,18 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     caCert: readPemFile(env, 'OPENSHELL_CA_CERT'),
     workspace: env.OPENSHELL_WORKSPACE ?? 'default',
     cloneTemplate: env.OPENSHELL_CLONE_TEMPLATE ?? 'repos-clone',
+    sharedEnvConfigMap: env.SHARED_ENV_CONFIGMAP ?? 'agents-jukebox-shared-env',
+    sharedEnvNamespace: env.SHARED_ENV_NAMESPACE || undefined, // empty = unset — SA-namespace fallback still fires (fix r1)
     gitProviderName: requiredEnv(env, 'GIT_PROVIDER_NAME'),
     reposRoot: env.REPOS_ROOT ?? '/sandbox/repos',
     harnessTemplates,
+    providers,
     reposPvcClaim: env.REPOS_PVC_CLAIM ?? 'repos-pvc',
     port,
     termMaxFrameBytes,
     termStdinWatermarkBytes,
     termIdleCloseMs,
+    cloneSweepIntervalMs,
+    cloneOrphanAgeMs,
   };
 }

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { HARNESS_NAMES, HARNESS_STATE_DIRS, type Harness } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 
-import type { BackendConfig } from '../config.js';
+import { type BackendConfig, PROVIDER_PATTERN } from '../config.js';
 import {
   errorCode,
   type GatewayClient,
@@ -18,9 +18,6 @@ import { composePolicy, type LaunchPolicy } from '../policy.js';
 const DELETE_TIMEOUT_MS = 120_000;
 const NAME_PATTERN = /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/;
 const NAME_MAX_LENGTH = 63;
-// Provider names only, never values (invariant 3). Empty entries are
-// rejected by the pattern.
-const PROVIDER_PATTERN = /^[a-z0-9._-]{1,128}$/;
 const COMMAND_ENTRY_MAX_LENGTH = 4096;
 const COMMAND_MAX_ENTRIES = 32;
 // First-entry rule: no whitespace, no path separator (it is the canonical
@@ -47,6 +44,10 @@ function errorMessage(err: unknown): string {
  * after the sandbox is deleted replays the stale success. M2-accepted: the
  * already-exists 409 fires first in the normal flow (a same-named live
  * sandbox is the common collision).
+ *
+ * Providers are deliberately NOT hashed: a per-deploy provider rotation
+ * (LAUNCH_PROVIDER_<HARNESS>) must not fork replay identities inside the
+ * 24 h window (M2-accepted documented edge).
  */
 export function deterministicLaunchRequestId(
   workspace: string,
@@ -194,11 +195,14 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: LaunchDeps): vo
         });
       }
 
-      // 5. providers — optional, default [] (names only, never values —
-      // invariant 3)
+      // 5. providers — the body field is the explicit override (full
+      // replacement); otherwise the per-harness provider is composed from
+      // config by reference (names only — invariant 3). '' in config means
+      // the harness opted out at load (LAUNCH_PROVIDER_<HARNESS>).
       let providers: string[];
       if (rawProviders === undefined) {
-        providers = [];
+        const composed = config.providers[harnessName];
+        providers = composed ? [composed] : [];
       } else if (
         !Array.isArray(rawProviders) ||
         !rawProviders.every((p) => typeof p === 'string' && PROVIDER_PATTERN.test(p))

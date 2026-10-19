@@ -2,7 +2,8 @@
 
 Status: decided (2026-10-09) · create-request composition settled + verified
 live (spike S6, 2026-10-10) · channel-3 wiring mechanism spike-verified
-(spike S7, 2026-10-10)
+(spike S7, 2026-10-10) · six-template re-create lifecycle addendum
+(2026-10-16, M3 #39)
 
 ## Context
 
@@ -105,3 +106,18 @@ fallback.
   beats `@`-import wrappers for the console flow: an absolute `@import`
   resolving outside the repo triggers Claude Code's one-time
   external-import approval dialog (spike S7 §1).
+**Addendum (2026-10-16, M3 #39 — the six-template re-create lifecycle,
+Q2 ratified):** channel 1's env source is the backend's own ConfigMap
+read (`readSharedEnv` — SA token, 404/absent → empty, 403 fail-loud);
+on the template path the env bakes into `spec.workload.environment` at
+template create, so every env change re-creates the SIX console-owned
+templates — the five harness templates AND the clone flow's
+`repos-clone` (both must carry the env like the workers do; the clone
+template is seeded by the same `seedHarnessTemplates` path, as its
+sixth delete+create pair). This is the only conformant maintenance
+path: there is no template Update RPC (four RPCs: Create/Get/List/
+Delete), and per-launch `spec.environment` is hard-rejected when a
+template is set (Decision above). Consequences unchanged: env changes
+take effect on *new* sandboxes only; running sandboxes keep their env.
+Secrets never ride this channel — credential-looking keys warn+include
+but the channel 2 boundary (providers only) is unchanged.

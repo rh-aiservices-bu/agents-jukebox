@@ -42,4 +42,7 @@ The console needs a scope for v1: users, harness coverage, UI stack.
   `docs/project/spikes/S8-provider-profiles.md`.
 - v1 scope: launch + live terminal, clone-via-sandbox flow, sandbox
   lifecycle panel (status/logs/stop/delete), editor deep-link
-  (`--editor vscode|cursor`).
+  (`--editor vscode|cursor`) — COMPLETE (M3 #40, 2026-10-16; the surface
+  is the launch-form editor Select appending `--editor <value>` into the
+  harness command, frontend-local; the panel deep-link form is deferred —
+  the repo lives inside the sandbox and no image ships a code server).

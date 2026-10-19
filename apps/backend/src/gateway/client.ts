@@ -8,7 +8,7 @@ import {
   type SandboxPhaseName,
   SdkError,
 } from '@nvidia/openshell-sdk';
-import { SandboxRestartPolicy } from '@nvidia/openshell-sdk/raw';
+import { SandboxPhase, SandboxRestartPolicy } from '@nvidia/openshell-sdk/raw';
 
 // Re-exported so route modules can discriminate SdkError codes without
 // importing the SDK (gateway/client.ts is the single runtime-SDK import
@@ -31,6 +31,31 @@ import { DELETE_TIMEOUT_MS } from '../repos/clone.js';
  * that exits is done (the lifecycle panel, #28, surfaces `exitCode`/`restartCount`).
  */
 export const LAUNCH_RESTART_POLICY: SandboxRestartPolicy = SandboxRestartPolicy.NEVER;
+
+// Raw ListSandboxes returns the numeric proto enum (gen SandboxPhase,
+// openshell_pb.d.ts:7777-7821); the facade normalizes to the string union
+// route modules know. Mirrors the SDK's internal PHASE_NAMES
+// (client.js:54-65), which the package root does not re-export.
+const RAW_PHASE_NAMES: Record<SandboxPhase, SandboxPhaseName> = {
+  [SandboxPhase.UNSPECIFIED]: 'unspecified',
+  [SandboxPhase.PROVISIONING]: 'provisioning',
+  [SandboxPhase.READY]: 'ready',
+  [SandboxPhase.ERROR]: 'error',
+  [SandboxPhase.DELETING]: 'deleting',
+  [SandboxPhase.UNKNOWN]: 'unknown',
+  [SandboxPhase.STOPPING]: 'stopping',
+  [SandboxPhase.STOPPED]: 'stopped',
+  [SandboxPhase.STARTING]: 'starting',
+  [SandboxPhase.COMPLETED]: 'completed',
+};
+
+// #31 raw-pagination defense-in-depth cap: the `listCloneSweepCandidates`
+// loop is otherwise bounded only by the gateway's `nextPageToken`; a
+// non-conformant gateway could loop a sweep tick forever. The SDK's
+// curated Pager guards the same class with a continuation-token budget
+// (client.js:413-435); 100 pages × the gateway-default page size (100) =
+// 10 000 sandboxes — far beyond any realistic workspace.
+const SWEEP_MAX_PAGES = 100;
 
 /**
  * Deterministic stop requestId (#28): sha256 over `<workspace>\n<name>`,
@@ -133,6 +158,23 @@ export interface SandboxDetail extends SandboxSummary {
 }
 
 /**
+ * #31 (orphan sweeper) — one clone-labeled sandbox from the raw
+ * ListSandboxes response, with the raw creation timestamp the curated
+ * projection lacks (SandboxRef has no createdAt, client.d.ts:107-124;
+ * ObjectMeta.createdTime does, datamodel_pb.d.ts:78-84). `sandboxId` is
+ * `''` when the gateway omitted metadata.id — the sweeper passes it as
+ * `undefined` then (waitDeleted polls until the name is absent, the
+ * documented no-guard semantics, clone.ts:201-205).
+ */
+export interface CloneSweepCandidate {
+  name: string;
+  sandboxId: string;
+  phase: SandboxPhaseName;
+  labels: Record<string, string>;
+  createdAtMs?: number;
+}
+
+/**
  * #28 (lifecycle panel) — structural log line: the raw `SandboxLogLine`
  * (openshell_pb.d.ts:3173-3209) with `eventTime` converted to ISO 8601
  * (the wire field is a `google.protobuf.Timestamp`, `seconds` bigint).
@@ -149,13 +191,17 @@ export interface LogLine {
 /**
  * Structural template-create shape (mirrors the `repos-clone` fixture shape,
  * status.md:150-160). `driverConfig` stays loose (`Record<string, unknown>`)
- * and is cast once at the SDK boundary in `createTemplate`.
+ * and is cast once at the SDK boundary in `createTemplate`. `environment`
+ * is the template-owned shared env (ADR-006 channel 1), baked at template
+ * create; per-launch `spec.environment` is hard-rejected on the template
+ * path (S6:126-132) and `composeLaunchCreateRequest` stays untouched.
  */
 export interface TemplateCreateRequest {
   metadata: { name: string };
   spec: {
     workload: {
       image: string;
+      environment?: Record<string, string>;
       resources: { cpu: string; memory: string };
     };
     driverConfig: Record<string, unknown>;
@@ -262,6 +308,14 @@ export interface GatewayClient {
    * polls until the name is absent, strictly stronger).
    */
   deleteSandbox(name: string): Promise<void>;
+
+  // --- #31 (orphan sweeper) -------------------------------------------------
+  /**
+   * #31 — clone-labeled sandboxes in the workspace, raw-path: the age filter
+   * needs a creation timestamp, which only the raw ListSandboxes response
+   * carries (`metadata.createdTime`). Server-side label-selector filtered.
+   */
+  listCloneSweepCandidates(): Promise<CloneSweepCandidate[]>;
 }
 
 /**
@@ -518,6 +572,78 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         }
         return summary;
       });
+    },
+
+    /**
+     * #31 (orphan sweeper) — raw `listSandboxes` with the clone-label
+     * selector, same raw-inside-`fromConnect` rationale as `getSandboxLogs`
+     * below. `pageSize: 0` = gateway default 100/call; the raw path does NOT
+     * auto-paginate (the curated `listAll` Pager does), hence the loop on
+     * `nextPageToken`.
+     */
+    async listCloneSweepCandidates() {
+      try {
+        const out: CloneSweepCandidate[] = [];
+        // Defense-in-depth against a non-conformant gateway: the loop is
+        // otherwise bounded only by `nextPageToken`, and a gateway
+        // pagination bug could loop a sweep tick forever. Ports the SDK
+        // Pager's repeated-token check (client.js:405-435) and adds the
+        // page-count cap above; the throws are safe because `sweepOnce`
+        // is catch-all (the next tick retries).
+        const consumedTokens = new Set<string>();
+        let pages = 0;
+        let pageToken = '';
+        do {
+          if (pages >= SWEEP_MAX_PAGES) {
+            throw new Error(`clone sweep list exceeded ${SWEEP_MAX_PAGES} pages`);
+          }
+          if (pageToken !== '') {
+            if (consumedTokens.has(pageToken)) {
+              throw new Error('clone sweep list received a repeated continuation token');
+            }
+            consumedTokens.add(pageToken);
+          }
+          pages += 1;
+          const resp = await client.sandbox.raw.listSandboxes({
+            workspaceScope: { selection: { case: 'workspace', value: workspace } },
+            pageSize: 0,
+            pageToken,
+            // The gateway's list RPC requires a `key=value` selector — a bare
+            // key is rejected `invalid_argument` (live finding, M3 end-of-wave
+            // validation). `key=` matches the literal-empty value only (the
+            // gateway has no existence-selector form — live: the aged orphan
+            // with a non-empty label value returned 0 candidates), so no
+            // selector expresses "any value". The sweep therefore lists with
+            // NO server-side selector and re-checks the label client-side
+            // (sweeper.ts) — the pagination cap still bounds the loop.
+            labelSelector: '',
+          });
+          for (const sandbox of resp.sandboxes) {
+            const meta = sandbox.metadata;
+            const phase = sandbox.status?.phase;
+            // Fail-safe (ADR-003's fail-closed spirit): a sandbox the gateway
+            // shipped without identity or status can never be sweep-judged.
+            if (meta === undefined || meta.name.length === 0 || phase === undefined) {
+              continue;
+            }
+            const candidate: CloneSweepCandidate = {
+              name: meta.name,
+              sandboxId: meta.id,
+              phase: RAW_PHASE_NAMES[phase] ?? 'unspecified',
+              labels: { ...meta.labels },
+            };
+            if (meta.createdTime !== undefined) {
+              candidate.createdAtMs =
+                Number(meta.createdTime.seconds) * 1000 + Math.floor(meta.createdTime.nanos / 1e6);
+            }
+            out.push(candidate);
+          }
+          pageToken = resp.nextPageToken;
+        } while (pageToken !== '');
+        return out;
+      } catch (err) {
+        throw fromConnect(err);
+      }
     },
 
     /**

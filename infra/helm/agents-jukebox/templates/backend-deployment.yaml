@@ -16,6 +16,8 @@ spec:
     spec:
       securityContext:
         {{- toYaml .Values.backend.podSecurityContext | nindent 8 }}
+      # Reads the shared-env ConfigMap (backend-role: get on the one ConfigMap).
+      serviceAccountName: {{ include "agents-jukebox.fullname" . }}-backend
       containers:
         - name: backend
           image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
@@ -33,6 +35,12 @@ spec:
               value: {{ .Values.backend.openshell.gitProviderName | quote }}
             - name: REPOS_ROOT
               value: {{ .Values.backend.repos.mountPath | quote }}
+            - name: SHARED_ENV_CONFIGMAP
+              value: {{ .Values.sharedEnv.configMapName | quote }}
+            {{- if .Values.sharedEnv.namespace }}
+            - name: SHARED_ENV_NAMESPACE
+              value: {{ .Values.sharedEnv.namespace | quote }}
+            {{- end }}
             # File PATHS only — the backend reads each path to a Buffer;
             # secret material never transits env (invariant 6).
             - name: OPENSHELL_CLIENT_CERT
@@ -76,12 +84,11 @@ spec:
             secretName: {{ .Values.backend.openshell.clientTlsSecretName }}
         - name: repos
           persistentVolumeClaim:
-            # The release namespace's claim. PVCs are namespace-scoped: a pod
-            # can only mount claims in its own namespace, so the backend (in
-            # the release namespace) mounts the chart's PVC — NOT the sandbox
-            # namespace's same-name claim (live finding 2026-10-14: they are
-            # different filesystems; clones land on the sandbox-namespace
-            # claim and the backend's existsSync fails). The console-launch
-            # flow therefore requires the backend in the sandbox namespace
-            # (M3 input), or a shared-namespace topology decision.
+            # The release namespace's claim. Since M3-a the release deploys
+            # into the gateway's sandbox namespace (`openshell` — M3-a
+            # topology), so this claim IS the one the sandbox pods mount:
+            # the backend reads the same repos tree the clones write into.
+            # The live claim pre-existed bound and data-bearing and was
+            # adopted into the release via `helm --take-ownership` (it
+            # carried no helm ownership annotations).
             claimName: {{ .Values.reposPvc.name }}
