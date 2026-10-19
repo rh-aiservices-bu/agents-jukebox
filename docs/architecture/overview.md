@@ -85,6 +85,41 @@ flowchart LR
 | `/sandbox/repos/.state/<box>/...` | Per-project harness state (history, sessions), ccbox layout preserved so CLI and console share data |
 | `/sandbox/repos/.config/` | Central shared config: per-harness AGENTS.md/CLAUDE.md files + wiring into each repo (ADR-006, spike S7) |
 
+## Sandbox naming conventions
+
+Every sandbox the console creates carries a deterministic name and one
+`agents-jukebox.io/*` label. The shapes and keys are single-sourced in
+`packages/shared/src/index.ts` (`workerSandboxName`/`cloneSandboxName`,
+`WORKER_LABEL_KEY`/`CLONE_LABEL_KEY`, `NAME_PATTERN`/`NAME_MAX_LENGTH`).
+
+| Sandbox | Name | Label key | Label value | requestId derivation |
+|---|---|---|---|---|
+| Worker | `<harness>-<repo>` | `agents-jukebox.io/launch` | the full sandbox name | [ADR-009 §2](adrs/ADR-009-launch-flow-gateway-contract.md) |
+| Clone | `clone-<name>` | `agents-jukebox.io/clone` | the bare repo name (NOT `clone-<name>`) | [ADR-008 §2](adrs/ADR-008-clone-flow-gateway-contract.md) |
+
+The label **value asymmetry** is load-bearing: a launch's label value is the
+full sandbox name (`<harness>-<repo>`), a clone's is the bare repo name — a
+sandbox can carry the launch key with a `clone-<name>`-shaped value without
+being a clone. Detection that needs "a worker on repo R" filters client-side
+on an exact `key=value` match: the gateway's labelSelector supports exact
+`key=value` only (no bare-key, no existence form — the clone sweeper's
+label-absence filter is the precedent).
+
+Repo names satisfy `NAME_PATTERN` (1–63 chars per `NAME_MAX_LENGTH`, starting
+and ending `[a-z0-9]`, inner `[a-z0-9._-]`), enforced at clone admission, at
+launch admission, and on the panel routes' `:name` validation. A repo name
+containing `-` is unambiguous inside `<harness>-<repo>`: the status route
+(`GET /api/sandboxes/:name/status`) splits on the FIRST `-` and checks the
+harness segment against the five fixed harnesses — the harness segment is
+verified, never parsed, so the remainder is the repo regardless of its own
+dashes.
+
+The deterministic requestId derivations are ADR-008 §2 (clone: sha256 over
+`<workspace>\n<name>\n<url>`, UUIDv5-formatted) and ADR-009 §2 (launch: sha256
+over the payload fields, UUIDv5-formatted, providers deliberately not hashed)
+— cross-referenced, not restated. A deterministic same-name collision surfaces
+as the gateway's `already_exists` → 409 `launch_exists` (ADR-009 §3).
+
 ## Deployment topology
 
 - OpenShell gateway via Helm (0.1.3): `compute_driver = "kubernetes"`,
