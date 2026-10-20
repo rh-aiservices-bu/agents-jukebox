@@ -8,16 +8,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+M4 wrap-up ADR candidates ratified (2026-10-20): ADR-003 addendum (the
+"running" positive phase list `provisioning+starting+ready`, never the
+inverse of terminal), ADR-009 addendum (the launch form refreshes the
+staleness surface immediately before the POST — client-side freshness
+only, advisory), ADR-005 addendum (the frontend mirror rule standing —
+frontend-local mirrors with source-of-truth comments, no
+`@agents-jukebox/shared` dependency).
 M4 (Multi-worker guardrails) code complete on
 `milestone/m4-multi-worker-guardrails` @ `1352df3` (the three issues
 merged in three waves + the wrap-up docs sync + one drift-check comment
 fix, 2026-10-19): sandbox naming conventions single-sourced in
 `packages/shared`, the second-worker warning + git-worktree guidance on
 the launch form, and the `docs/architecture/overview.md` naming section.
-Wrap-up ADR candidates listed, not yet written. M3 (Credentials + editor
-links) merged into `dev` via PR #42 @ `8df40418` (CI green on `fbc13339`,
-2026-10-19; fresh-cluster session re-validated every leg live); the M4
-milestone PR → `dev` is the remaining gate.
+M3 (Credentials + editor links) merged into `dev` via PR #42 @
+`8df40418` (2026-10-19; fresh-cluster session re-validated every leg
+live); the M4 milestone PR → `dev` is the remaining gate.
 
 M2 (Launch + terminal) waves 1–3 complete on `milestone/m2-launch-terminal`
 @ `2cdabc3b` (24 commits over `dev` @ `7d1cdac0`): merges `7b84af05` (#25) +

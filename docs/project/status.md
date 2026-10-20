@@ -2,7 +2,8 @@
 
 One-page answer to "where are we now?". Rewritten constantly; disposable.
 
-Updated: 2026-10-19 — **M4 LIVE-VALIDATED (multi-worker guardrails)**:
+Updated: 2026-10-20 (ADR candidates ratified) — **M4 LIVE-VALIDATED
+(multi-worker guardrails)**:
 PR #47 merged into `dev` @ `e9cc337b`; the frontend rebuilt (0.2.0) +
 backend 0.2.4 (chart values bumped `417493a6`), and the M4 warning +
 worktree guidance OBSERVED LIVE in the browser against the real
@@ -12,8 +13,10 @@ above the Launch button listing ALL running workers on the repo
 guidance line rides it, Launch proceeds (warn-not-block), terminal
 bridge + S2 policy verified in-sandbox. ADR candidates
 (running-definition positive list, refresh-before-POST, frontend
-mirror rule) await user ratification. Next: **M5 (release
-readiness)** per `overall-plan.md` Phase 2.
+mirror rule) RATIFIED 2026-10-20 — written as ADR addenda: ADR-003
+("running" positive phase list), ADR-009 (refresh-before-POST
+freshness), ADR-005 (frontend mirror rule standing). Next: **M5
+(release readiness)** per `overall-plan.md` Phase 2.
 
 ## Current phase / milestone
 
@@ -725,12 +728,12 @@ await client.sandboxTemplates.create({
   the yellow advisory Alert rendered above the Launch button listing
   all three workers on hello-world3 — ompbox+ocbox+ccbox
   simultaneously — with the worktree line, and Launch proceeded).
-  REMAINING residuals: the docs wrap-up ADR candidates
-  (refresh-before-POST freshness, the running-definition positive
-  list, the frontend mirror rule standing) are listed, not yet
-  written; the harness Select renders bare-text with no affordance
-  (the menu DOES open and select — cosmetic; a MenuToggle upgrade is
-  the polish candidate).
+  RESIDUAL RESOLVED 2026-10-20: the docs wrap-up ADR candidates were
+  ratified and written as ADR addenda (ADR-003 running-definition
+  positive list, ADR-009 refresh-before-POST freshness, ADR-005
+  frontend mirror rule standing). Still open: the harness Select
+  renders bare-text with no affordance (the menu DOES open and select —
+  cosmetic; a MenuToggle upgrade is the polish candidate).
 - No template Update RPC (template changes = delete + re-create); the
   prover 0.1.3 needs byte-identical path sets for filesystem additions.
 - The fresh cluster (2026-10-19) runs NO pre-existing spike fixtures —

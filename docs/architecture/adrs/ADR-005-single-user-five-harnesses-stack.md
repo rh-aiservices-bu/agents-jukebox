@@ -46,3 +46,21 @@ The console needs a scope for v1: users, harness coverage, UI stack.
   is the launch-form editor Select appending `--editor <value>` into the
   harness command, frontend-local; the panel deep-link form is deferred —
   the repo lives inside the sandbox and no image ships a code server).
+
+## Addendum (2026-10-20, M4 wrap-up ratification): frontend mirror rule
+
+`apps/frontend` has no `@agents-jukebox/shared` dependency
+(`package.json` — the SPA keeps its bundle free of backend-adjacent
+workspace code). Constants the UI needs from the shared package are
+declared as frontend-local mirrors, each with a comment naming the
+source of truth and the sync obligation. Precedents:
+`HARNESSES`/`Harness` (`apps/frontend/src/lib/workers.ts`, order matches
+`HARNESS_NAMES`), `WORKER_LABEL_KEY` (same file, must stay in sync with
+`composeLaunchCreateRequest`), the `RepoSummary`/`SandboxSummary`/
+`SandboxDetail`/`LogLine` shapes (`App.tsx`, `lib/sandboxStore.ts`,
+mirroring the facade types). Ratified as the standing rule: do NOT add
+`@agents-jukebox/shared` to the frontend to remove a mirror; add the
+mirror with the source-of-truth comment instead. A mirror change is a
+two-file change (frontend copy + shared source) and MUST keep the
+comment's sync note accurate. New backend-visible constants that the UI
+consumes land in `packages/shared` first, then get mirrored.

@@ -78,3 +78,23 @@ working repository.
   emits `/dev/pts` read-write as the fifth rw baseline on every launch —
   the terminal bridge's prerequisite (ADR-004/#27 `term.ts` documents the
   dependency).
+
+## Addendum (2026-10-20, M4 wrap-up ratification): "running" phases
+
+The M4 second-worker warning (#43/#44) must decide which sandbox phases
+count as "a worker is running on this repo". The ratified definition: the
+positive list `provisioning + starting + ready` — the exact list the
+gateway's own lifecycle transitions through toward `ready`. Terminal
+phases (`stopped`/`completed`/`error`) never warn. Crucially, the list is
+NOT `!TERMINAL`: `deleting`/unspecified/unknown phases are neither
+terminal nor running, so an inverse of the terminal set would warn on
+rows the gateway is tearing down or has not yet classified. Implemented
+as `RUNNING_PHASES` (`apps/frontend/src/lib/workers.ts`), a
+`Partial<Record<SandboxPhase, true>>` literal — a set-keyed lookup with
+absence reading as "not running" (the repo's ts-set-map rule, precedent
+`TERMINAL_PHASES`). Future consumers of "is a worker on repo R" must
+reuse the positive list, not re-derive it from the terminal set.
+
+Live-verified 2026-10-19 (M4 legs): the warning rendered over three
+simultaneous workers on `hello-world3` (ompbox+ocbox+ccbox), and a
+terminal-phase row never surfaced the warning.

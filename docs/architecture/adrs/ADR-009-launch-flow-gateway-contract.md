@@ -102,3 +102,20 @@ lifecycle, and the D7 stop behavior nothing in the spikes proved.
 - `apps/backend/src/launch/launch.ts` — `composeLaunchCreateRequest`,
   `deterministicLaunchRequestId`, the route validation + error mapping.
 - `docs/project/spikes/S6-create-composition.md` — the S6 overlay.
+
+## Addendum (2026-10-20, M4 wrap-up ratification): refresh-before-POST
+
+The #43 second-worker warning keys on polled sandbox rows; a stale
+snapshot can hide a worker started seconds earlier (another tab, another
+harness on the same repo). Ratified contract: the frontend calls
+`store.refresh()` immediately before the launch POST
+(`apps/frontend/src/App.tsx`, decision 2026-10-19 #1) — one extra
+`GET /api/sandboxes` list call per launch, no staleness window. The POST
+proceeds regardless of what the refresh shows: the warning stays
+advisory (ADR-003 warn-not-block), and the launch remains stateless
+server-side — the refresh is a client-side freshness guarantee only, it
+adds no backend read-before-write check and does not change the
+deterministic requestId or the at-most-once admission (§2/§3). Future
+launch-adjacent surfaces that present cluster state to the user before
+an action SHOULD follow the same pattern: refresh before the mutating
+call, never block on it.
