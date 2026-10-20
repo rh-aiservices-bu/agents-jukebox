@@ -573,6 +573,21 @@ CI green).
   channel-1 Decision text; chart version/appVersion unchanged (release
   issue 8 owns it), `templates/` untouched.
 
+- M5 wave 1 (issue #13) — Keycloak (RHBK) configuration guide: new
+  `docs/architecture/keycloak-configuration.md` consolidating the S1
+  spike's platform-side OIDC configuration — realm `agents-jukebox`
+  (access 900 s / refresh 1800 s / `sslRequired=external`), the two
+  clients (`agents-jukebox-console` public PKCE + device-grant
+  attribute + audience and groups mappers; `agents-jukebox-gateway`
+  confidential `client_credentials` seeding the `agents-jukebox-oidc`
+  Secret, names/keys only), issuer/JWKS (publicly trusted route cert,
+  no private-CA ConfigMap), the `groups`-claim mapping path with its
+  ADR-005 rationale, the OpenShell-chart enable command with explicit
+  `--set-string` empties (the TOML empty-string omission gotcha) and
+  the CrashLoopBackOff recovery path; `docs/architecture/overview.md`
+  Deployment topology points at the guide instead of the #13 issue
+  pointer.
+
 ### Fixed
 
 - M4 wrap-up (drift check): `sandboxStore.ts` comment updated — the
