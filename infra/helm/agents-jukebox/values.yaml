@@ -59,14 +59,18 @@ backend:
 # via its own ServiceAccount and bakes the entries into all six workload
 # templates at create time — new sandboxes only (each env change re-creates
 # six templates; delete + re-create, no Update RPC). Secrets NEVER ride this
-# channel (invariant 6; ADR-006 channel 2 = providers, issue #38). The
-# operator fills TZ / proxy / tool defaults here.
+# channel (invariant 6; ADR-006 channel 2 = providers, issue #38).
+# Baked defaults: TZ (deterministic, non-secret, needed by every harness).
+# Operator fill-ins (cluster-specific, NOT baked): HTTPS_PROXY / HTTP_PROXY /
+# NO_PROXY, and any harness tool defaults — values here land in the six
+# templates at the next re-seed.
 sharedEnv:
   configMapName: agents-jukebox-shared-env
   # Optional namespace override; empty = the backend pod's own ServiceAccount
   # namespace (the release namespace — correct by construction since M3-a).
   namespace: ""
-  data: {}
+  data:
+    TZ: "UTC"
 # Shared repos PVC (ADR-002/ADR-003): one RWX claim in the gateway's
 # sandbox namespace, mounted by every worker sandbox AND the console
 # backend — the release deploys into that namespace (M3-a topology), so

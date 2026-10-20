@@ -25,6 +25,9 @@ Option 2, via three supported channels:
    ConfigMap of shared non-secret env vars (TZ, proxy, tool defaults) via
    its own ServiceAccount and injects them into every sandbox it launches.
    Nothing secret: the agent can read plain env values.
+   M5 note: the console chart bakes `TZ: "UTC"` as the default under
+   `values.sharedEnv.data` (operator-extendable — proxy/tool keys stay
+   fill-ins, cluster-specific values are deliberately not defaulted).
 2. **Secrets via OpenShell providers only.** Secret env (API keys, tokens)
    never goes through `--env` or file mounts; it attaches per create via
    providers (inference, git), injected only for approved endpoints, never
