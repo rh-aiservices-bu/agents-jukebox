@@ -128,9 +128,9 @@ as the gateway's `already_exists` → 409 `launch_exists` (ADR-009 §3).
 ## Deployment topology
 
 - OpenShell gateway via Helm (0.1.3): `compute_driver = "kubernetes"`,
-  `allow_driver_config = true`, OIDC auth mode. **M0 spike state: the
   dev-cluster gateway runs unauthenticated (mTLS registration); the
-  OIDC wiring (Keycloak) is decided but lands in M5/#13.**
+  OIDC wiring (Keycloak) is decided — realm/client configuration is
+  documented in [`keycloak-configuration.md`](keycloak-configuration.md).**
 - [Agent Sandbox](https://agent-sandbox.sigs.k8s.io) controller
   (v1.0.6) installed once per cluster; OVN-Kubernetes enforces
   `NetworkPolicy` (a hard OpenShell requirement — verified by spike S5
