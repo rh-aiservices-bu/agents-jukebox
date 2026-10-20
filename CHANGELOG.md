@@ -572,6 +572,21 @@ CI green).
   (cluster-specific, deliberately not defaulted), noted under ADR-006's
   channel-1 Decision text; chart version/appVersion unchanged (release
   issue 8 owns it), `templates/` untouched.
+- M5 wave 1 (issue #14) — cluster prerequisites deployment document: new
+  `docs/architecture/deployment.md` — the one document a cluster admin
+  follows to stand up everything agents-jukebox needs platform-side: the
+  OLM operators table (cert-manager `v1.20.1`, RHBK `v26.4.16-opr.1`, ODF
+  `v4.20.19-rhodf`, OLM built-in) and the NOT-OLM components table (Agent
+  Sandbox controller v1.0.6 via kubectl manifest, OpenShell gateway chart
+  0.1.3 via Helm) in separate sections, the optional Kata/sandboxed-
+  containers path (S9/#11-gated), the install order (storage before PVC
+  work, cert-manager before routes, Keycloak before OIDC registration,
+  console release last), the `ocs-external-storagecluster-cephfs` RWX
+  storage class, and the fresh-cluster gotchas (the SCC range 1000790000,
+  PVC adoption via `--take-ownership`, fsGroup/CephFS ownership); versions
+  are the 2026-10-10 observed baseline; `overview.md`'s issue-pointer line
+  now links the doc (topology cross-linked, not duplicated); no operator
+  YAML in the repo — deployment stays platform-side.
 
 ### Fixed
 
