@@ -3,7 +3,6 @@ import {
   Button,
   Form,
   FormGroup,
-  Page,
   PageSection,
   Select,
   SelectOption,
@@ -11,7 +10,7 @@ import {
   Title,
 } from '@patternfly/react-core';
 import { useEffect, useState } from 'react';
-
+import { ConsoleShell } from './components/ConsoleShell';
 import { SandboxPanel } from './components/SandboxPanel';
 import { refresh, useSandboxes } from './lib/sandboxStore';
 import { HARNESSES, type Harness, workersOnRepo } from './lib/workers';
@@ -59,6 +58,9 @@ export function App() {
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [highlightName, setHighlightName] = useState<string | undefined>(undefined);
+  // Client-side view switch (no router lib — ADR-005): above the early
+  // return, same rules-of-hooks constraint as the states above it.
+  const [activeItem, setActiveItem] = useState<'launch' | 'sandboxes'>('launch');
   // The sandbox store is subscribed HERE, above the /terminal/<name> early
   // return (the rules of hooks — the same constraint the comment at :49-51
   // documents for terminalName); the warning derives from the polled rows.
@@ -126,6 +128,9 @@ export function App() {
       if (res.status === 202) {
         const launched = (await res.json()) as LaunchResponse;
         setHighlightName(launched.sandboxName);
+        // Rendered state only (the POST body is untouched): the view flips so
+        // the highlight lands on the visible panel.
+        setActiveItem('sandboxes');
         return;
       }
       let message = `launch failed (HTTP ${res.status})`;
@@ -154,114 +159,114 @@ export function App() {
   };
 
   return (
-    <Page>
-      <PageSection>
-        <Title headingLevel="h1">agents-jukebox</Title>
-      </PageSection>
-      <PageSection>
-        <Title headingLevel="h2">Launch</Title>
-        <Form
-          isWidthLimited
-          onSubmit={(e) => {
-            e.preventDefault();
-            void launch();
-          }}
-        >
-          <FormGroup label="Harness" isRequired>
-            <Select
-              aria-label="harness"
-              onSelect={(_e, value) => setHarness((value as Harness) ?? 'ccbox')}
-              selected={harness}
-              toggle={(toggleRef) => (
-                <Button ref={toggleRef} variant="plain" aria-label="harness">
-                  {harness}
-                </Button>
-              )}
-            >
-              {HARNESSES.map((h) => (
-                <SelectOption key={h} value={h} />
-              ))}
-            </Select>
-          </FormGroup>
-          <FormGroup label="Repo" isRequired>
-            <TextInput
-              aria-label="repo"
-              isDisabled={repoError !== null || repos.length === 0}
-              id="launch-repo"
-              type="text"
-              value={repo}
-              onChange={(_e, value) => setRepo(value)}
-            />
-            {repoError !== null && <p role="alert">{repoError}</p>}
-          </FormGroup>
-          {repos.length > 0 && (
-            <FormGroup label="Available repos">
-              <span>{repos.map((r) => r.name).join(', ')}</span>
+    <ConsoleShell activeItem={activeItem} onSelect={setActiveItem}>
+      {activeItem === 'launch' ? (
+        <PageSection>
+          <Title headingLevel="h2">Launch</Title>
+          <Form
+            isWidthLimited
+            onSubmit={(e) => {
+              e.preventDefault();
+              void launch();
+            }}
+          >
+            <FormGroup label="Harness" isRequired>
+              <Select
+                aria-label="harness"
+                onSelect={(_e, value) => setHarness((value as Harness) ?? 'ccbox')}
+                selected={harness}
+                toggle={(toggleRef) => (
+                  <Button ref={toggleRef} variant="plain" aria-label="harness">
+                    {harness}
+                  </Button>
+                )}
+              >
+                {HARNESSES.map((h) => (
+                  <SelectOption key={h} value={h} />
+                ))}
+              </Select>
             </FormGroup>
-          )}
-          <FormGroup label="Command (optional)">
-            <TextInput
-              aria-label="command"
-              id="launch-command"
-              placeholder="one arg per whitespace token"
-              type="text"
-              value={command}
-              onChange={(_e, value) => setCommand(value)}
-            />
-          </FormGroup>
-          <FormGroup label="Editor">
-            <Select
-              aria-label="editor"
-              isOpen={editorOpen}
-              onOpenChange={setEditorOpen}
-              onSelect={(_e, value) => {
-                setEditor((value as EditorChoice | '') || '');
-                setEditorOpen(false);
-              }}
-              selected={editor}
-              toggle={(toggleRef) => (
-                <Button
-                  ref={toggleRef}
-                  variant="plain"
-                  aria-label="editor"
-                  isDisabled={command.trim().length === 0}
-                  onClick={() => setEditorOpen(!editorOpen)}
-                >
-                  {editor === '' ? 'None' : editor}
-                </Button>
-              )}
-            >
-              <SelectOption key="none" value="">
-                None
-              </SelectOption>
-              {EDITORS.map((e) => (
-                <SelectOption key={e} value={e}>
-                  {e}
+            <FormGroup label="Repo" isRequired>
+              <TextInput
+                aria-label="repo"
+                isDisabled={repoError !== null || repos.length === 0}
+                id="launch-repo"
+                type="text"
+                value={repo}
+                onChange={(_e, value) => setRepo(value)}
+              />
+              {repoError !== null && <p role="alert">{repoError}</p>}
+            </FormGroup>
+            {repos.length > 0 && (
+              <FormGroup label="Available repos">
+                <span>{repos.map((r) => r.name).join(', ')}</span>
+              </FormGroup>
+            )}
+            <FormGroup label="Command (optional)">
+              <TextInput
+                aria-label="command"
+                id="launch-command"
+                placeholder="one arg per whitespace token"
+                type="text"
+                value={command}
+                onChange={(_e, value) => setCommand(value)}
+              />
+            </FormGroup>
+            <FormGroup label="Editor">
+              <Select
+                aria-label="editor"
+                isOpen={editorOpen}
+                onOpenChange={setEditorOpen}
+                onSelect={(_e, value) => {
+                  setEditor((value as EditorChoice | '') || '');
+                  setEditorOpen(false);
+                }}
+                selected={editor}
+                toggle={(toggleRef) => (
+                  <Button
+                    ref={toggleRef}
+                    variant="plain"
+                    aria-label="editor"
+                    isDisabled={command.trim().length === 0}
+                    onClick={() => setEditorOpen(!editorOpen)}
+                  >
+                    {editor === '' ? 'None' : editor}
+                  </Button>
+                )}
+              >
+                <SelectOption key="none" value="">
+                  None
                 </SelectOption>
-              ))}
-            </Select>
-          </FormGroup>
-          {launchError !== null && <Alert isInline title={launchError} variant="danger" />}
-          {workersOnThisRepo.length > 0 && (
-            <Alert isInline variant="warning" title="Workers already running on this repo">
-              <p>{workersOnThisRepo.map((s) => s.name).join(', ')}</p>
-              <p>Multiple workers on this repo — use git worktrees to avoid conflicts.</p>
-            </Alert>
-          )}
-          <FormGroup>
-            <Button
-              isDisabled={launching || repo.trim().length === 0}
-              type="submit"
-              variant="primary"
-            >
-              {launching ? 'Launching…' : 'Launch'}
-            </Button>
-          </FormGroup>
-        </Form>
-      </PageSection>
-      <PageSection>
-        <SandboxPanel highlightName={highlightName} />
-      </PageSection>
-    </Page>
+                {EDITORS.map((e) => (
+                  <SelectOption key={e} value={e}>
+                    {e}
+                  </SelectOption>
+                ))}
+              </Select>
+            </FormGroup>
+            {launchError !== null && <Alert isInline title={launchError} variant="danger" />}
+            {workersOnThisRepo.length > 0 && (
+              <Alert isInline variant="warning" title="Workers already running on this repo">
+                <p>{workersOnThisRepo.map((s) => s.name).join(', ')}</p>
+                <p>Multiple workers on this repo — use git worktrees to avoid conflicts.</p>
+              </Alert>
+            )}
+            <FormGroup>
+              <Button
+                isDisabled={launching || repo.trim().length === 0}
+                type="submit"
+                variant="primary"
+              >
+                {launching ? 'Launching…' : 'Launch'}
+              </Button>
+            </FormGroup>
+          </Form>
+        </PageSection>
+      ) : (
+        <PageSection>
+          <SandboxPanel highlightName={highlightName} />
+        </PageSection>
+      )}
+    </ConsoleShell>
   );
 }

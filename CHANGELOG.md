@@ -637,3 +637,16 @@ CI green).
   negative-test results, gotchas), ADR-005's S8 consequence updated with
   the verified per-harness profile path and the go decision, status page
   S8 row closed (M0 spikes complete).
+
+- M5 wave 1 (issue #48) — console UI shell: one PatternFly v6 `Page` with a
+  masthead (brand, static user pill, theme-toggle placeholder), a vertical
+  left nav (Launch, Sandboxes) with active-item highlight (client-side view
+  switching, `useState` — no router lib, ADR-005), and a footer with the
+  build-time version (`__APP_VERSION__` Vite `define` from
+  `apps/frontend/package.json`) + the GitHub source link; the launch form
+  and sandbox panel move into the shell's content area unchanged (POST
+  bodies, refresh-before-POST, second-worker warning and 409 rendering
+  behavior-locked); `/terminal/<name>` stays the bare full-page terminal
+  (rules-of-hooks guard untouched); `@patternfly/react-core` 6.6.1 exports
+  dist-verified (`Masthead*`, `Nav*`, `Page*`; no `PageFooter` in 6.6.1 —
+  plain `<footer>`).
