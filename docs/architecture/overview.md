@@ -155,7 +155,8 @@ ODF CephFS RWX storage) — see
 [`../project/spikes/S5-openshift-admission.md`](../project/spikes/S5-openshift-admission.md).
 
 Setup order and spike-gated steps: [`../project/overall-plan.md`](../project/overall-plan.md).
-Cluster prerequisites (operators, versions, install order): issue #14.
+Cluster prerequisites (operators, versions, install order):
+[`deployment.md`](deployment.md).
 
 ## Relation to ccbox
 
