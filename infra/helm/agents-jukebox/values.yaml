@@ -33,6 +33,19 @@ backend:
     clientTlsKeyPath: tls.key
     # Optional CA override; omit to trust the system pool.
     caCrtPath: ca.crt
+    # OIDC bearer credential for the gateway (wave 2: the enable issue).
+    # issuer/clientId/audience are non-secret config; the client secret is
+    # NEVER a value — it rides the existing Secret `secretName` as a file at
+    # `mountPath`/`secretKey`, and the backend env carries only the PATH
+    # (invariant 6, the mTLS pattern above). All empty = no oidc wiring; the
+    # rendered backend Deployment stays byte-identical to today's.
+    oidc:
+      issuer: ""
+      clientId: ""
+      audience: ""
+      secretName: "" # existing Secret in the release namespace (agents-jukebox-oidc per the M5 plan); chart never templates it
+      secretKey: "" # key inside that Secret holding the client secret
+      mountPath: /etc/openshell-oidc
   # Shared repos PVC mounted into the backend pod at /sandbox/repos
   # (invariant 2). The claim is single-sourced from reposPvc.name (below).
   repos:
@@ -59,14 +72,18 @@ backend:
 # via its own ServiceAccount and bakes the entries into all six workload
 # templates at create time — new sandboxes only (each env change re-creates
 # six templates; delete + re-create, no Update RPC). Secrets NEVER ride this
-# channel (invariant 6; ADR-006 channel 2 = providers, issue #38). The
-# operator fills TZ / proxy / tool defaults here.
+# channel (invariant 6; ADR-006 channel 2 = providers, issue #38).
+# Baked defaults: TZ (deterministic, non-secret, needed by every harness).
+# Operator fill-ins (cluster-specific, NOT baked): HTTPS_PROXY / HTTP_PROXY /
+# NO_PROXY, and any harness tool defaults — values here land in the six
+# templates at the next re-seed.
 sharedEnv:
   configMapName: agents-jukebox-shared-env
   # Optional namespace override; empty = the backend pod's own ServiceAccount
   # namespace (the release namespace — correct by construction since M3-a).
   namespace: ""
-  data: {}
+  data:
+    TZ: "UTC"
 # Shared repos PVC (ADR-002/ADR-003): one RWX claim in the gateway's
 # sandbox namespace, mounted by every worker sandbox AND the console
 # backend — the release deploys into that namespace (M3-a topology), so
@@ -84,3 +101,15 @@ reposPvc:
   accessModes:
     - ReadWriteMany
   workspace: default
+
+# OpenShift Route exposing the console frontend: publicly-trusted edge
+# termination in front of the plain-HTTP frontend Service — the cluster
+# wildcard cert terminates TLS at the router, the frontend keeps serving
+# HTTP on 8080. `spec.host` is OMITTED so OpenShift auto-assigns
+# `<route-name>-<namespace>.<apps-domain>`; with the pinned name the
+# deployed host matches #13's redirect-URI pattern
+# `https://agents-jukebox-<namespace>.apps.<cluster>/callback`. The name is
+# a value (route.name) so a colliding release name can override it.
+route:
+  enabled: true
+  name: agents-jukebox

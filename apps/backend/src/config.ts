@@ -11,6 +11,10 @@ export interface BackendConfig {
   clientCert: Buffer; // OPENSHELL_CLIENT_CERT — PEM file PATH, read to Buffer
   clientKey: Buffer; // OPENSHELL_CLIENT_KEY — PEM file PATH, read to Buffer
   caCert?: Buffer; // OPENSHELL_CA_CERT — optional PEM file PATH
+  oidcIssuer?: string; // OIDC_ISSUER — optional; presence (with clientId + secretPath) enables the gateway bearer credential
+  oidcClientId?: string; // OIDC_CLIENT_ID — optional; non-secret identifier
+  oidcClientSecretPath?: string; // OIDC_CLIENT_SECRET_PATH — optional; mounted-Secret file PATH, never the material (invariant 6)
+  oidcAudience?: string; // OIDC_AUDIENCE — optional; the gateway's resource-server client name (ADR-007)
   workspace: string; // OPENSHELL_WORKSPACE, default 'default'
   cloneTemplate: string; // OPENSHELL_CLONE_TEMPLATE, default 'repos-clone'
   gitProviderName: string; // GIT_PROVIDER_NAME, required — provider NAME only, never material
@@ -180,6 +184,20 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     providers[harness] = value;
   }
 
+  // #51 — the OIDC triple must arrive together; a partial set is a deploy
+  // error, fail loud at boot (the requiredEnv message shape, generalized
+  // across the three vars). audience is deliberately out of the guard —
+  // the SDK treats it as optional (oidc.d.ts:10); it rides along when the
+  // triple is set.
+  const oidcSet = [env.OIDC_ISSUER, env.OIDC_CLIENT_ID, env.OIDC_CLIENT_SECRET_PATH].filter(
+    (v) => v !== undefined && v.trim().length > 0,
+  ).length;
+  if (oidcSet > 0 && oidcSet < 3) {
+    throw new Error(
+      `OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET_PATH must be set together (got ${oidcSet} of 3)`,
+    );
+  }
+
   return {
     gateway: requiredEnv(env, 'OPENSHELL_GATEWAY'),
     clientCert,
@@ -189,6 +207,10 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     cloneTemplate: env.OPENSHELL_CLONE_TEMPLATE ?? 'repos-clone',
     sharedEnvConfigMap: env.SHARED_ENV_CONFIGMAP ?? 'agents-jukebox-shared-env',
     sharedEnvNamespace: env.SHARED_ENV_NAMESPACE || undefined, // empty = unset — SA-namespace fallback still fires (fix r1)
+    oidcIssuer: env.OIDC_ISSUER || undefined,
+    oidcClientId: env.OIDC_CLIENT_ID || undefined,
+    oidcClientSecretPath: env.OIDC_CLIENT_SECRET_PATH || undefined,
+    oidcAudience: env.OIDC_AUDIENCE || undefined,
     gitProviderName: requiredEnv(env, 'GIT_PROVIDER_NAME'),
     reposRoot: env.REPOS_ROOT ?? '/sandbox/repos',
     harnessTemplates,

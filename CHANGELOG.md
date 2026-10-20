@@ -564,12 +564,57 @@ CI green).
 - M3 wave 2 (issue #40, merged `af14ab1a`): launch-form editor Select —
   see the Added entry above.
 
-- M3 end-of-wave validation (issue #31): the sweeper's server-side label
-  selector composed as a bare key — the gateway's list RPC requires
-  `key=value` and rejected `invalid_argument`, so the sweeper never
-  swept (every tick surfaced invalid_config, logged + retried). Fixed:
-  existence-selector `key=` matches any value; the client-side filter
-  re-checks the label.
+- M5 wave 1 (issue #49) — Helm sharedEnv polish: the console chart bakes
+  `TZ: "UTC"` as the default under `values.sharedEnv.data` (ADR-006
+  channel 1), so the six sandbox templates carry a deterministic timezone
+  at the next re-seed (the M3-c fresh-cluster finding: empty `data` → 0
+  env entries); proxy and tool-default keys stay operator fill-ins
+  (cluster-specific, deliberately not defaulted), noted under ADR-006's
+  channel-1 Decision text; chart version/appVersion unchanged (release
+  issue 8 owns it), `templates/` untouched.
+- M5 wave 1 (issue #50) — OpenShift Route template: new
+  `infra/helm/agents-jukebox/templates/route.yaml` exposing the frontend
+  Service (targetRef `{{ fullname }}-frontend`, targetPort the Service's named
+  port `http`) with `spec.tls.termination: edge` (the cluster wildcard cert is
+  publicly trusted per S1:67-68; the frontend stays plain HTTP on 8080) and
+  `spec.host` OMITTED — OpenShift auto-assigns
+  `<route-name>-<namespace>.<apps-domain>`, which matches #13's redirect-URI
+  pattern under the pinned `metadata.name: agents-jukebox`; values keys
+  `route.enabled` (default true, `--set route.enabled=false` renders no Route)
+  and `route.name` (override for a colliding release name) under the existing
+  values structure; Chart.yaml version/appVersion unchanged (release issue 8
+  owns it); CONTRIBUTING.md's Helm gate line renders the Route in its
+  expectation.
+- M5 wave 1 (issue #14) — cluster prerequisites deployment document: new
+  `docs/architecture/deployment.md` — the one document a cluster admin
+  follows to stand up everything agents-jukebox needs platform-side: the
+  OLM operators table (cert-manager `v1.20.1`, RHBK `v26.4.16-opr.1`, ODF
+  `v4.20.19-rhodf`, OLM built-in) and the NOT-OLM components table (Agent
+  Sandbox controller v1.0.6 via kubectl manifest, OpenShell gateway chart
+  0.1.3 via Helm) in separate sections, the optional Kata/sandboxed-
+  containers path (S9/#11-gated), the install order (storage before PVC
+  work, cert-manager before routes, Keycloak before OIDC registration,
+  console release last), the `ocs-external-storagecluster-cephfs` RWX
+  storage class, and the fresh-cluster gotchas (the SCC range 1000790000,
+  PVC adoption via `--take-ownership`, fsGroup/CephFS ownership); versions
+  are the 2026-10-10 observed baseline; `overview.md`'s issue-pointer line
+  now links the doc (topology cross-linked, not duplicated); no operator
+  YAML in the repo — deployment stays platform-side.
+
+- M5 wave 1 (issue #13) — Keycloak (RHBK) configuration guide: new
+  `docs/architecture/keycloak-configuration.md` consolidating the S1
+  spike's platform-side OIDC configuration — realm `agents-jukebox`
+  (access 900 s / refresh 1800 s / `sslRequired=external`), the two
+  clients (`agents-jukebox-console` public PKCE + device-grant
+  attribute + audience and groups mappers; `agents-jukebox-gateway`
+  confidential `client_credentials` seeding the `agents-jukebox-oidc`
+  Secret, names/keys only), issuer/JWKS (publicly trusted route cert,
+  no private-CA ConfigMap), the `groups`-claim mapping path with its
+  ADR-005 rationale, the OpenShell-chart enable command with explicit
+  `--set-string` empties (the TOML empty-string omission gotcha) and
+  the CrashLoopBackOff recovery path; `docs/architecture/overview.md`
+  Deployment topology points at the guide instead of the #13 issue
+  pointer.
 
 ### Fixed
 
@@ -635,3 +680,26 @@ CI green).
   negative-test results, gotchas), ADR-005's S8 consequence updated with
   the verified per-harness profile path and the go decision, status page
   S8 row closed (M0 spikes complete).
+- M5 wave 1 (issue #51) — Backend OIDC service credential: four optional
+  backend config keys (`oidcIssuer`/`oidcClientId`/`oidcClientSecretPath`/
+  `oidcAudience`, env `OIDC_*`, partial set fails loud at load), an
+  `oidcTokenProvider` wire into `createGatewayClient` (SDK `clientCredentials`,
+  the client secret read lazily from the mounted file per token exchange —
+  PATH in env only, invariant 6), and the values-gated Secret volume +
+  mount + env block on the backend Deployment (all-empty defaults render the
+  manifest byte-identical); chart version/appVersion unchanged (release
+  issue 8 owns it). The gateway auth-mode enable stays wave 2 (issue #52);
+  this issue is code-only.
+
+- M5 wave 1 (issue #48) — console UI shell: one PatternFly v6 `Page` with a
+  masthead (brand, static user pill, theme-toggle placeholder), a vertical
+  left nav (Launch, Sandboxes) with active-item highlight (client-side view
+  switching, `useState` — no router lib, ADR-005), and a footer with the
+  build-time version (`__APP_VERSION__` Vite `define` from
+  `apps/frontend/package.json`) + the GitHub source link; the launch form
+  and sandbox panel move into the shell's content area unchanged (POST
+  bodies, refresh-before-POST, second-worker warning and 409 rendering
+  behavior-locked); `/terminal/<name>` stays the bare full-page terminal
+  (rules-of-hooks guard untouched); `@patternfly/react-core` 6.6.1 exports
+  dist-verified (`Masthead*`, `Nav*`, `Page*`; no `PageFooter` in 6.6.1 —
+  plain `<footer>`).
