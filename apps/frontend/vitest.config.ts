@@ -1,11 +1,15 @@
 import { resolve } from 'node:path';
 import { defineConfig } from 'vitest/config';
+import pkg from './package.json';
 
 export default defineConfig({
   resolve: {
     alias: {
       '@': resolve(__dirname, './src'),
     },
+  },
+  define: {
+    __APP_VERSION__: JSON.stringify(pkg.version),
   },
   test: {
     include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],

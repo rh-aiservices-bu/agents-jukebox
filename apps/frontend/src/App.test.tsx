@@ -34,8 +34,10 @@ describe('App', () => {
   it('renders the console shell with the sandbox panel', () => {
     // The shell fetches `GET /api/repos` on mount; a bare empty array is the
     // success shape (unchanged by #32, which unified only the error body).
+    // The panel renders in the Sandboxes view — click the nav item first.
     vi.stubGlobal('fetch', async () => ({ ok: true, json: async () => [] }));
     render(<App />);
+    fireEvent.click(screen.getByRole('link', { name: 'Sandboxes' }));
     expect(screen.getByRole('heading', { name: 'agents-jukebox' })).toBeInTheDocument();
     expect(screen.getByText('sandbox-panel-mock')).toBeInTheDocument();
   });
@@ -44,6 +46,70 @@ describe('App', () => {
     window.history.pushState({}, '', '/terminal/sb-1');
     render(<App />);
     expect(screen.getByText(/^sb-1@ws:\/\/.+\/term\/sb-1$/)).toBeInTheDocument();
+    // The terminal host route renders the bare full-page terminal — no shell.
+    expect(screen.queryByRole('navigation')).not.toBeInTheDocument();
+  });
+
+  it('renders the masthead brand and both nav items', () => {
+    vi.stubGlobal('fetch', async () => ({ ok: true, json: async () => [] }));
+    render(<App />);
+    expect(screen.getByRole('navigation', { name: 'Console' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'agents-jukebox' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Launch' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Sandboxes' })).toBeInTheDocument();
+  });
+
+  it('switches the content view and highlights the active nav item on click', () => {
+    vi.stubGlobal('fetch', async () => ({ ok: true, json: async () => [] }));
+    render(<App />);
+    expect(screen.getByRole('link', { name: 'Launch' })).toHaveAttribute('aria-current', 'page');
+    fireEvent.click(screen.getByRole('link', { name: 'Sandboxes' }));
+    expect(screen.getByText('sandbox-panel-mock')).toBeInTheDocument();
+    expect(screen.queryByLabelText('repo')).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Sandboxes' })).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('link', { name: 'Launch' })).not.toHaveAttribute('aria-current');
+    fireEvent.click(screen.getByRole('link', { name: 'Launch' }));
+    expect(screen.getByLabelText('repo')).toBeInTheDocument();
+    expect(screen.queryByText('sandbox-panel-mock')).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Launch' })).toHaveAttribute('aria-current', 'page');
+  });
+
+  it('renders the footer with the build version and the GitHub source link', () => {
+    vi.stubGlobal('fetch', async () => ({ ok: true, json: async () => [] }));
+    render(<App />);
+    expect(screen.getByText('0.0.0')).toBeInTheDocument();
+    const link = screen.getByRole('link', { name: 'Source on GitHub' });
+    expect(link).toHaveAttribute('href', 'https://github.com/rh-aiservices-bu/agents-jukebox');
+  });
+
+  it('switches to the Sandboxes view after a 202 launch', async () => {
+    const fetchMock = vi.fn(async (_input: unknown, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        return {
+          ok: true,
+          status: 202,
+          json: async () => ({
+            name: 'ccbox-myrepo',
+            repo: 'myrepo',
+            harness: 'ccbox',
+            sandboxName: 'ccbox-myrepo',
+            requestId: 'r1',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => [{ name: 'myrepo', path: '/sandbox/repos/myrepo' }],
+      };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<App />);
+    await waitFor(() => expect(screen.getByLabelText('repo')).not.toBeDisabled());
+    fireEvent.change(screen.getByLabelText('repo'), { target: { value: 'myrepo' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Launch' }));
+    await waitFor(() => expect(screen.getByText('sandbox-panel-mock')).toBeInTheDocument());
+    expect(screen.queryByLabelText('repo')).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Sandboxes' })).toHaveAttribute('aria-current', 'page');
   });
 
   it('appends the editor tokens into the command when an editor is picked', async () => {
@@ -187,7 +253,10 @@ describe('App', () => {
       repo: 'myrepo',
       harness: 'ccbox',
     });
-    expect(screen.getByRole('button', { name: 'editor' })).toBeDisabled();
+    // The 202 auto-switches the nav view to Sandboxes, unmounting the launch
+    // form — the composition guard above is pinned by the POST body. The
+    // disabled-when-empty behavior is locked by its dedicated test.
+    expect(screen.queryByRole('button', { name: 'editor' })).not.toBeInTheDocument();
   });
 
   it('disables the editor select while the command is empty', async () => {
