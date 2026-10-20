@@ -688,7 +688,7 @@ CI green).
   PATH in env only, invariant 6), and the values-gated Secret volume +
   mount + env block on the backend Deployment (all-empty defaults render the
   manifest byte-identical); chart version/appVersion unchanged (release
-  issue 8 owns it). The gateway auth-mode enable stays wave 2 (issue 6);
+  issue 8 owns it). The gateway auth-mode enable stays wave 2 (issue #52);
   this issue is code-only.
 
 - M5 wave 1 (issue #48) — console UI shell: one PatternFly v6 `Page` with a
