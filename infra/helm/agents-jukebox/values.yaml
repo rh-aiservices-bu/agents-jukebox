@@ -88,3 +88,15 @@ reposPvc:
   accessModes:
     - ReadWriteMany
   workspace: default
+
+# OpenShift Route exposing the console frontend: publicly-trusted edge
+# termination in front of the plain-HTTP frontend Service — the cluster
+# wildcard cert terminates TLS at the router, the frontend keeps serving
+# HTTP on 8080. `spec.host` is OMITTED so OpenShift auto-assigns
+# `<route-name>-<namespace>.<apps-domain>`; with the pinned name the
+# deployed host matches #13's redirect-URI pattern
+# `https://agents-jukebox-<namespace>.apps.<cluster>/callback`. The name is
+# a value (route.name) so a colliding release name can override it.
+route:
+  enabled: true
+  name: agents-jukebox

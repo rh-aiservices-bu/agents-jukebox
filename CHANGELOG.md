@@ -572,6 +572,19 @@ CI green).
   (cluster-specific, deliberately not defaulted), noted under ADR-006's
   channel-1 Decision text; chart version/appVersion unchanged (release
   issue 8 owns it), `templates/` untouched.
+- M5 wave 1 (issue #50) — OpenShift Route template: new
+  `infra/helm/agents-jukebox/templates/route.yaml` exposing the frontend
+  Service (targetRef `{{ fullname }}-frontend`, targetPort the Service's named
+  port `http`) with `spec.tls.termination: edge` (the cluster wildcard cert is
+  publicly trusted per S1:67-68; the frontend stays plain HTTP on 8080) and
+  `spec.host` OMITTED — OpenShift auto-assigns
+  `<route-name>-<namespace>.<apps-domain>`, which matches #13's redirect-URI
+  pattern under the pinned `metadata.name: agents-jukebox`; values keys
+  `route.enabled` (default true, `--set route.enabled=false` renders no Route)
+  and `route.name` (override for a colliding release name) under the existing
+  values structure; Chart.yaml version/appVersion unchanged (release issue 8
+  owns it); CONTRIBUTING.md's Helm gate line renders the Route in its
+  expectation.
 
 ### Fixed
 
