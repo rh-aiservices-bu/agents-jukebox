@@ -33,6 +33,19 @@ backend:
     clientTlsKeyPath: tls.key
     # Optional CA override; omit to trust the system pool.
     caCrtPath: ca.crt
+    # OIDC bearer credential for the gateway (wave 2: the enable issue).
+    # issuer/clientId/audience are non-secret config; the client secret is
+    # NEVER a value — it rides the existing Secret `secretName` as a file at
+    # `mountPath`/`secretKey`, and the backend env carries only the PATH
+    # (invariant 6, the mTLS pattern above). All empty = no oidc wiring; the
+    # rendered backend Deployment stays byte-identical to today's.
+    oidc:
+      issuer: ""
+      clientId: ""
+      audience: ""
+      secretName: "" # existing Secret in the release namespace (agents-jukebox-oidc per the M5 plan); chart never templates it
+      secretKey: "" # key inside that Secret holding the client secret
+      mountPath: /etc/openshell-oidc
   # Shared repos PVC mounted into the backend pod at /sandbox/repos
   # (invariant 2). The claim is single-sourced from reposPvc.name (below).
   repos:

@@ -637,3 +637,13 @@ CI green).
   negative-test results, gotchas), ADR-005's S8 consequence updated with
   the verified per-harness profile path and the go decision, status page
   S8 row closed (M0 spikes complete).
+- M5 wave 1 (issue #51) — Backend OIDC service credential: four optional
+  backend config keys (`oidcIssuer`/`oidcClientId`/`oidcClientSecretPath`/
+  `oidcAudience`, env `OIDC_*`, partial set fails loud at load), an
+  `oidcTokenProvider` wire into `createGatewayClient` (SDK `clientCredentials`,
+  the client secret read lazily from the mounted file per token exchange —
+  PATH in env only, invariant 6), and the values-gated Secret volume +
+  mount + env block on the backend Deployment (all-empty defaults render the
+  manifest byte-identical); chart version/appVersion unchanged (release
+  issue 8 owns it). The gateway auth-mode enable stays wave 2 (issue 6);
+  this issue is code-only.
