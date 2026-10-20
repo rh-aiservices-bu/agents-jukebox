@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 import {
   type ConnectOptions,
+  clientCredentials,
   type ExecInteractiveSessionControl,
   fromConnect,
   OpenShellClient,
@@ -321,7 +323,12 @@ export interface GatewayClient {
 /**
  * The single runtime-SDK integration point (ADR-006, invariant 3).
  * `OpenShellClient.connect` is lazy — no network request until the first
- * RPC, so the dev port-forward may start after the backend.
+ * RPC, so the dev port-forward may start after the backend. An
+ * oidc-configured client is lazy the same way: the bearer provider defers
+ * discovery + token exchange to the first authorized RPC (getToken inside
+ * the transport interceptor, oidc.js:93-101), so a dead port still
+ * surfaces as a string-coded `SdkError` from the transport, not from
+ * connect.
  */
 export async function createGatewayClient(config: BackendConfig): Promise<GatewayClient> {
   const options: ConnectOptions = {
@@ -331,6 +338,31 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
   };
   if (config.caCert !== undefined) {
     options.caCert = config.caCert;
+  }
+  if (config.oidcIssuer !== undefined) {
+    // loadConfig's triple guard guarantees clientId + secretPath are set
+    // whenever the issuer is; the throw below keeps a malformed config
+    // (constructed bypassing loadConfig) failing loud at first RPC instead
+    // of silently dropping the bearer credential.
+    const oidcClientId = config.oidcClientId;
+    const oidcClientSecretPath = config.oidcClientSecretPath;
+    if (oidcClientId === undefined || oidcClientSecretPath === undefined) {
+      throw new Error(
+        'OIDC config is incomplete: oidcIssuer is set but oidcClientId or ' +
+          'oidcClientSecretPath is unset (the partial-set guard at load should have caught this).',
+      );
+    }
+    // Bearer + mTLS coexist: mTLS authenticates the CALLER transport, the
+    // bearer authenticates the gateway's OIDC mode (S1 §3 — post-enable,
+    // mTLS-only is rejected). The secret is read lazily per exchange
+    // (oidc.js #secret()), never at boot (invariant 6: the env carries a
+    // PATH, not the material).
+    options.oidcTokenProvider = clientCredentials({
+      issuer: config.oidcIssuer,
+      clientId: oidcClientId,
+      audience: config.oidcAudience,
+      clientSecret: () => readFileSync(oidcClientSecretPath, 'utf8'),
+    });
   }
   const client = await OpenShellClient.connect(options);
   const workspace = config.workspace;

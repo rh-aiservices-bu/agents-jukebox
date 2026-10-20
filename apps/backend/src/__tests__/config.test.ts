@@ -133,4 +133,61 @@ describe('loadConfig (providers + shared env keys)', () => {
     );
     await expect(loadWith({ CLONE_ORPHAN_AGE_MS: '0' })).rejects.toThrow('CLONE_ORPHAN_AGE_MS');
   });
+
+  it('leaves the oidc fields unset by default', async () => {
+    const config = await loadWith({});
+    expect(config.oidcIssuer).toBeUndefined();
+    expect(config.oidcClientId).toBeUndefined();
+    expect(config.oidcClientSecretPath).toBeUndefined();
+    expect(config.oidcAudience).toBeUndefined();
+  });
+
+  it('parses the four OIDC_* keys when set together', async () => {
+    const dir = await makeTempDir('oidc-');
+    const secretPath = join(dir, 'client-secret');
+    await writeFile(secretPath, 'SECRET');
+    const config = await loadWith({
+      OIDC_ISSUER: 'https://sso.example.test/realms/agents-jukebox',
+      OIDC_CLIENT_ID: 'agents-jukebox-gateway',
+      OIDC_CLIENT_SECRET_PATH: secretPath,
+      OIDC_AUDIENCE: 'agents-jukebox-gateway',
+    });
+    expect(config.oidcIssuer).toBe('https://sso.example.test/realms/agents-jukebox');
+    expect(config.oidcClientId).toBe('agents-jukebox-gateway');
+    expect(config.oidcClientSecretPath).toBe(secretPath);
+    expect(config.oidcAudience).toBe('agents-jukebox-gateway');
+  });
+
+  it('fails loud when only some of issuer/clientId/secretPath are set', async () => {
+    const dir = await makeTempDir('oidc-');
+    const secretPath = join(dir, 'client-secret');
+    await writeFile(secretPath, 'SECRET');
+    await expect(
+      loadWith({
+        OIDC_ISSUER: 'https://sso.example.test/realms/agents-jukebox',
+      }),
+    ).rejects.toThrow('OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET_PATH');
+    await expect(
+      loadWith({
+        OIDC_CLIENT_ID: 'agents-jukebox-gateway',
+      }),
+    ).rejects.toThrow('OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET_PATH');
+    await expect(
+      loadWith({
+        OIDC_CLIENT_SECRET_PATH: secretPath,
+      }),
+    ).rejects.toThrow('OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET_PATH');
+  });
+
+  it('treats empty OIDC_* env values as unset', async () => {
+    const config = await loadWith({
+      OIDC_ISSUER: '',
+      OIDC_CLIENT_ID: '',
+      OIDC_CLIENT_SECRET_PATH: '',
+    });
+    expect(config.oidcIssuer).toBeUndefined();
+    expect(config.oidcClientId).toBeUndefined();
+    expect(config.oidcClientSecretPath).toBeUndefined();
+    expect(config.oidcAudience).toBeUndefined();
+  });
 });

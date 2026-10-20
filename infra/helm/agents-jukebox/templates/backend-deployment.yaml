@@ -51,6 +51,27 @@ spec:
             - name: OPENSHELL_CA_CERT
               value: /etc/openshell-client/{{ .Values.backend.openshell.caCrtPath }}
             {{- end }}
+            {{- if .Values.backend.openshell.oidc.secretName }}
+            # Non-secret OIDC config (issuer/clientId/audience) + the secret
+            # PATH only — material never transits env (invariant 6, the
+            # file-PATH comment pattern at lines 44-45).
+            {{- if .Values.backend.openshell.oidc.issuer }}
+            - name: OIDC_ISSUER
+              value: {{ .Values.backend.openshell.oidc.issuer | quote }}
+            {{- end }}
+            {{- if .Values.backend.openshell.oidc.clientId }}
+            - name: OIDC_CLIENT_ID
+              value: {{ .Values.backend.openshell.oidc.clientId | quote }}
+            {{- end }}
+            {{- if .Values.backend.openshell.oidc.audience }}
+            - name: OIDC_AUDIENCE
+              value: {{ .Values.backend.openshell.oidc.audience | quote }}
+            {{- end }}
+            {{- if .Values.backend.openshell.oidc.secretKey }}
+            - name: OIDC_CLIENT_SECRET_PATH
+              value: {{ .Values.backend.openshell.oidc.mountPath }}/{{ .Values.backend.openshell.oidc.secretKey }}
+            {{- end }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.backend.port }}
@@ -60,6 +81,13 @@ spec:
             - name: openshell-client
               mountPath: /etc/openshell-client
               readOnly: true
+            {{- if .Values.backend.openshell.oidc.secretName }}
+            # OIDC client secret — an existing Secret mounted by name only
+            # (no credential material in the chart).
+            - name: openshell-oidc
+              mountPath: {{ .Values.backend.openshell.oidc.mountPath }}
+              readOnly: true
+            {{- end }}
             # Shared repos PVC — the backend's REPOS_ROOT and the same root
             # the clone flow writes into (invariant 2).
             - name: repos
@@ -82,6 +110,11 @@ spec:
         - name: openshell-client
           secret:
             secretName: {{ .Values.backend.openshell.clientTlsSecretName }}
+        {{- if .Values.backend.openshell.oidc.secretName }}
+        - name: openshell-oidc
+          secret:
+            secretName: {{ .Values.backend.openshell.oidc.secretName }}
+        {{- end }}
         - name: repos
           persistentVolumeClaim:
             # The release namespace's claim. Since M3-a the release deploys
