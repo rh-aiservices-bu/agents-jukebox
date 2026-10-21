@@ -550,4 +550,43 @@ describe('createGatewayClient (real transport)', () => {
     expect(typeof err.code).toBe('string');
     expect(err.message).toMatch(/^\[([a-z_]+)\] /);
   });
+
+  it('normalizes a stop-RPC ConnectError into a string-coded SdkError', async () => {
+    // The stop twin of the createSandbox test above: the raw stopSandbox
+    // RPC rides the same fromConnect normalization in the facade, and the
+    // #60 bump-once retry rethrows the mapped error untouched on a
+    // connection refusal (a dead local port is deterministic, no network).
+    const config: BackendConfig = {
+      gateway: 'http://127.0.0.1:1',
+      clientCert: Buffer.alloc(0),
+      clientKey: Buffer.alloc(0),
+      workspace: 'default',
+      cloneTemplate: 'repos-clone',
+      sharedEnvConfigMap: 'agents-jukebox-shared-env',
+      gitProviderName: 'git-provider',
+      reposRoot: await emptyTree(),
+      harnessTemplates: harnessTemplatesFixture(),
+      providers: { ...DEFAULT_PROVIDERS },
+      reposPvcClaim: 'repos-pvc',
+      port: 3000,
+      termMaxFrameBytes: 65536,
+      termStdinWatermarkBytes: 4194304,
+      termIdleCloseMs: 55000,
+      cloneSweepIntervalMs: 60_000,
+      cloneOrphanAgeMs: 600_000,
+    };
+    const gateway = await createGatewayClient(config);
+
+    let caught: unknown;
+    try {
+      await gateway.stopSandbox('myrepo');
+      caught = new Error('stopSandbox unexpectedly succeeded');
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(SdkError);
+    const err = caught as SdkError;
+    expect(typeof err.code).toBe('string');
+    expect(err.message).toMatch(/^\[([a-z_]+)\] /);
+  });
 });
