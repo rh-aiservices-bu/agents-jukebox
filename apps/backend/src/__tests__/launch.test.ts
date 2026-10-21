@@ -9,7 +9,11 @@ import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 
 import { createApp } from '../app.js';
 import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES, DEFAULT_PROVIDERS } from '../config.js';
-import { createGatewayClient, type GatewayClient } from '../gateway/client.js';
+import {
+  createGatewayClient,
+  type GatewayClient,
+  type LaunchCreateRequest,
+} from '../gateway/client.js';
 import { composeLaunchCreateRequest, deterministicLaunchRequestId } from '../launch/launch.js';
 import { composePolicy } from '../policy.js';
 
@@ -569,16 +573,21 @@ describe('POST /api/sandboxes/launch', () => {
 
     expect(res.statusCode).toBe(202);
     expect(fakes.createLaunch).toHaveBeenCalledTimes(2);
-    const [first, second] = fakes.createLaunch.mock.calls as [LaunchCreateRequest][];
-    expect(second[0].requestId).not.toBe(first[0].requestId);
-    expect(second[0].requestId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(fakes.createLaunch.mock.calls).toHaveLength(2);
+    const first = fakes.createLaunch.mock.calls[0]?.[0] as LaunchCreateRequest | undefined;
+    const second = fakes.createLaunch.mock.calls[1]?.[0] as LaunchCreateRequest | undefined;
+    expect(first).toBeDefined();
+    expect(second).toBeDefined();
+    if (first === undefined || second === undefined) return;
+    expect(second.requestId).not.toBe(first.requestId);
+    expect(second.requestId).toMatch(/^[0-9a-f-]{36}$/);
     // Everything else in the bumped request is identical — the bump forks
     // ONLY the admission identity, not the payload.
-    const { requestId: _f, ...firstRest } = first[0];
-    const { requestId: _s, ...secondRest } = second[0];
+    const { requestId: _f, ...firstRest } = first;
+    const { requestId: _s, ...secondRest } = second;
     expect(secondRest).toEqual(firstRest);
     // The 202 body carries the BUMPED id (the one the gateway admitted).
-    expect((await res.json()).requestId).toBe(second[0].requestId);
+    expect((await res.json()).requestId).toBe(second.requestId);
     // No cleanup delete: the retry admitted the sandbox successfully.
     expect(fakes.deleteAndWait).not.toHaveBeenCalled();
   });
