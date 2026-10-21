@@ -1,10 +1,10 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-
 import {
   type ConnectOptions,
   clientCredentials,
   type ExecInteractiveSessionControl,
+  errorCode,
   fromConnect,
   OpenShellClient,
   type SandboxPhaseName,
@@ -12,15 +12,15 @@ import {
 } from '@nvidia/openshell-sdk';
 import { SandboxPhase, SandboxRestartPolicy } from '@nvidia/openshell-sdk/raw';
 
-// Re-exported so route modules can discriminate SdkError codes without
-// importing the SDK (gateway/client.ts is the single runtime-SDK import
-// point — ADR-006, invariant 3). `errorCode` returns the string code of
-// any SdkError and parses the `[code]` message prefix of anything else.
-export { errorCode } from '@nvidia/openshell-sdk';
 // The numeric proto enum on the raw createSandbox path (drift §0.1): the
 // curated `createFromTemplate` spec only knows the string name union, but
 // the raw request field is `openshell_pb.d.ts:575` (the numeric enum).
 export type { SandboxRestartPolicy } from '@nvidia/openshell-sdk/raw';
+// Re-exported so route modules can discriminate SdkError codes without
+// importing the SDK (gateway/client.ts is the single runtime-SDK import
+// point — ADR-006, invariant 3). `errorCode` returns the string code of
+// any SdkError and parses the `[code]` message prefix of anything else.
+export { errorCode };
 
 import type { BackendConfig } from '../config.js';
 import type { LaunchPolicy } from '../policy.js';
@@ -762,16 +762,36 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * 1613-1619): a re-stop inside the window replays the original
      * result; past the window the gateway re-runs the stop (or the
      * sandbox is gone and the route maps not_found to 404).
+     *
+     * #60: a poisoned stop identity (a previous stop under the same
+     * workspace\nname whose conflict aged past the gateway's resolution
+     * window) is permanently consumed for the 24 h TTL — the gateway
+     * rejects every retry with `no longer replayable` and derives the
+     * verdict at RPC time (verified live 2026-10-21, the launch-route
+     * twin of this fix). The retry below forks ONLY the poisoned case:
+     * one bumped non-deterministic requestId lets the gateway execute
+     * the stop, while the deterministic identity stays for the normal
+     * replay window (a re-stop inside the window still replays).
      */
     async stopSandbox(name) {
+      const buildReq = (rid: string) => ({
+        name,
+        workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+        requestId: rid,
+      });
       try {
-        await client.sandbox.raw.stopSandbox({
-          name,
-          workspaceScope: { selection: { case: 'workspace', value: workspace } },
-          requestId: deterministicStopRequestId(workspace, name),
-        });
+        await client.sandbox.raw.stopSandbox(buildReq(deterministicStopRequestId(workspace, name)));
       } catch (err) {
-        throw fromConnect(err);
+        const mapped = fromConnect(err);
+        if (
+          errorCode(mapped) === 'rpc' &&
+          mapped instanceof Error &&
+          mapped.message.includes('no longer replayable')
+        ) {
+          await client.sandbox.raw.stopSandbox(buildReq(randomUUID()));
+        } else {
+          throw mapped;
+        }
       }
     },
 
