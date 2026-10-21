@@ -8,6 +8,31 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+## [0.3.2] — 2026-10-21
+
+### Fixed
+
+- Stop button on previously-stopped pairs: the facade's `stopSandbox`
+  now retries once with a fresh non-deterministic requestId on the
+  gateway's `no longer replayable` rejection (the launch twin of the
+  #60 fix, #61 covered the launch surface) — clicking Stop no longer
+  fails silently.
+- Deployments never rescheduled on a rebuilt image: both Deployments
+  now carry a per-upgrade `agents-jukebox.io/deploy-rollout`
+  annotation (`randAlphaNum`) and `imagePullPolicy: Always` — the quay
+  tags are mutable (a rebuild + push at the same tag changes the
+  digest under an unchanged image string), so `IfNotPresent` + an
+  unchanged template never triggered a rollout. Every `helm upgrade`
+  now reschedules the pods with the new digest.
+
+### Changed
+
+- Version 0.3.2 across all four surfaces (Chart.yaml
+  `version`/`appVersion`, the three workspace package.json versions,
+  both image tags): the quay `backend:0.3.1` tag predates the stop
+  fix, so the tag is not reused — the fix ships in a fresh 0.3.2
+  backend build.
+
 ## [0.3.1] — 2026-10-21
 
 ### Fixed
