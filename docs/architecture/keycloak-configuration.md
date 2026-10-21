@@ -36,7 +36,7 @@ Two clients, one per consumer:
 | Client | Kind | Flows | Notes |
 | --- | --- | --- | --- |
 | `agents-jukebox-console` | public (PKCE, no secret) | authorization-code + PKCE (S256), device grant | audience mapper adds `agents-jukebox-gateway` to access tokens; groups mapper adds `groups` |
-| `agents-jukebox-gateway` | confidential, service account | `client_credentials` | resource-server client whose name is the gateway's `oidc.audience` |
+| `agents-jukebox-gateway` | confidential, service account | `client_credentials` | resource-server client whose name is the gateway's `oidc.audience`; its OWN audience mapper is required (see below) |
 
 ### Console client `agents-jukebox-console`
 
@@ -67,16 +67,40 @@ Two clients, one per consumer:
   at enable time. Note: the console's in-app login flow is a later
   milestone (M5 plan scope decision); the client is configured now so
   later milestones inherit it.
+- **CLI browser flow needs localhost redirect URIs (observed live,
+  2026-10-21)**: `openshell gateway add` opens Keycloak's
+  authorization-code + PKCE flow with an EPHEMERAL localhost callback
+  (`http://127.0.0.1:<random>/callback`) — with only the Route callback
+  in Valid Redirect URIs, Keycloak rejects `Invalid parameter:
+  redirect_uri`. Add `http://127.0.0.1:*` + `http://localhost:*` to the
+  console client's Valid Redirect URIs for the browser flow (optional —
+  the headless Device Authorization Grant, `OPENSHELL_NO_BROWSER=1`,
+  needs no redirect URI and is the working CLI path). Not executed on
+  the dev realm; recorded so the gap is documented.
 
 ### Gateway client `agents-jukebox-gateway`
 
 - **Confidential service-account client** — enable Service accounts,
-  flows = `client_credentials` only, no mappers.
-- Its **name is the gateway's `oidc.audience`**: tokens minted for it
-  carry `aud` including `agents-jukebox-gateway`, and the gateway only
-  checks that its configured audience is present. Keycloak's default
-  `account` audience rides along on every token and is harmless (S1
-  §2, verified accepted).
+  flows = `client_credentials` only.
+- **Its OWN audience mapper is required (observed live, 2026-10-21)**:
+  a service-account token minted for a client with NO mappers carries
+  only Keycloak's default `aud: "account"` — the gateway rejects it
+  `[auth] invalid token: InvalidAudience` (rpc status 16). Add an
+  audience mapper ON THE GATEWAY CLIENT (Client scopes → dedicated
+  scope → Mappers → oidc-audience-mapper, access-token claim,
+  included client audience = `agents-jukebox-gateway`; named
+  `agents-jukebox-gateway-self-audience` on the dev realm), then
+  RESTART the backend pod — the SDK's `clientCredentials` provider
+  caches the minted token, so the old pod keeps replaying the bad
+  token within its TTL.
+- Its **name is the gateway's `oidc.audience`**: with the self-audience
+  mapper above, tokens minted for it carry `aud` including
+  `agents-jukebox-gateway`, and the gateway only checks that its
+  configured audience is present. Keycloak's default `account` audience
+  rides along on every token and is harmless (S1 §2, verified
+  accepted). The S1 §2 record `aud: ["agents-jukebox-gateway",
+  "account"]` came from the CONSOLE client's mapper — service-account
+  tokens never ride the console client's scopes.
 - Its **client-id + client-secret seed the `agents-jukebox-oidc`
   Secret** on the cluster (keys `client-id` + `client-secret`) — the
   Secret is created platform-side per the wave-2 checklist and
