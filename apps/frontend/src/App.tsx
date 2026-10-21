@@ -3,13 +3,15 @@ import {
   Button,
   Form,
   FormGroup,
+  MenuToggle,
+  type MenuToggleElement,
   PageSection,
   Select,
   SelectOption,
   TextInput,
   Title,
 } from '@patternfly/react-core';
-import { useEffect, useState } from 'react';
+import { type RefObject, useEffect, useState } from 'react';
 import { ConsoleShell } from './components/ConsoleShell';
 import { SandboxPanel } from './components/SandboxPanel';
 import { refresh, useSandboxes } from './lib/sandboxStore';
@@ -51,6 +53,7 @@ export function App() {
   const [repos, setRepos] = useState<RepoSummary[]>([]);
   const [repoError, setRepoError] = useState<string | null>(null);
   const [harness, setHarness] = useState<Harness>('ccbox');
+  const [harnessOpen, setHarnessOpen] = useState(false);
   const [repo, setRepo] = useState('');
   const [command, setCommand] = useState('');
   const [editor, setEditor] = useState<EditorChoice | ''>('');
@@ -172,17 +175,29 @@ export function App() {
           >
             <FormGroup label="Harness" isRequired>
               <Select
-                aria-label="harness"
-                onSelect={(_e, value) => setHarness((value as Harness) ?? 'ccbox')}
+                isOpen={harnessOpen}
+                onOpenChange={setHarnessOpen}
+                onSelect={(_e, value) => {
+                  setHarness((value as Harness) ?? 'ccbox');
+                  setHarnessOpen(false);
+                }}
                 selected={harness}
                 toggle={(toggleRef) => (
-                  <Button ref={toggleRef} variant="plain" aria-label="harness">
+                  <MenuToggle
+                    ref={toggleRef as RefObject<MenuToggleElement>}
+                    aria-label="harness"
+                    aria-haspopup="listbox"
+                    isExpanded={harnessOpen}
+                    onClick={() => setHarnessOpen(!harnessOpen)}
+                  >
                     {harness}
-                  </Button>
+                  </MenuToggle>
                 )}
               >
                 {HARNESSES.map((h) => (
-                  <SelectOption key={h} value={h} />
+                  <SelectOption key={h} value={h}>
+                    {h}
+                  </SelectOption>
                 ))}
               </Select>
             </FormGroup>
@@ -223,15 +238,16 @@ export function App() {
                 }}
                 selected={editor}
                 toggle={(toggleRef) => (
-                  <Button
-                    ref={toggleRef}
-                    variant="plain"
+                  <MenuToggle
+                    ref={toggleRef as RefObject<MenuToggleElement>}
                     aria-label="editor"
+                    aria-haspopup="listbox"
+                    isExpanded={editorOpen}
                     isDisabled={command.trim().length === 0}
                     onClick={() => setEditorOpen(!editorOpen)}
                   >
                     {editor === '' ? 'None' : editor}
-                  </Button>
+                  </MenuToggle>
                 )}
               >
                 <SelectOption key="none" value="">

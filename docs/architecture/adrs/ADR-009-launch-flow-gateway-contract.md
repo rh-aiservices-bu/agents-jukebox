@@ -95,6 +95,36 @@ lifecycle, and the D7 stop behavior nothing in the spikes proved.
   (`seedHarnessTemplates`, one-time cluster fixtures — no template
   Update RPC, delete + re-create per ADR-006).
 
+## Addendum (2026-10-21, live-validated): replay-conflict recovery
+
+The M3 fresh-cluster session documented three replay-conflict states as
+a candidate; all three were re-observed live in the wave-3 validation
+and the recovery path is now proven. A re-launch of a stopped worker
+pair 502s `[rpc] request is admitted but has no confirmed replayable
+success; reconcile effects before starting a new request` — the
+re-POST carries the SAME deterministic requestId (§2), and the
+gateway's 24 h at-most-once window still holds the poisoned state. The
+gateway resolves the conflict through a two-phase behavior:
+
+1. **Inside the poisoning window** (minutes to hours; the exact TTL was
+   not observable): every retry of the same payload keeps 502ing —
+   first `admitted but has no confirmed replayable success`, later
+   `the original scope, protected payload, or result is no longer
+   replayable; this request was not executed again`.
+2. **A new requestId launches immediately**: changing any hashed field
+   (the `command` is the practical fork — §2) produces a fresh
+   identity that 202s and reaches `ready` in ~45–60 s.
+
+The operator recovery path (all four legs verified 2026-10-21 on
+ompbox/ocbox/cxbox/ccbox pairs): `stop` 202 (works on a
+suspended-CR/`stopped` sandbox) → `DELETE` 204 (drains the CR; the
+first delete can 504 while the drain holds — retry once after ~10 s) →
+re-launch. A same-payload re-launch after the delete still rides the
+poisoned requestId until the window expires; a changed command
+bypasses it. There is intentionally NO start/resume control (D7:
+`stopped` is terminal, "no resume — delete to clear") — delete +
+re-launch is the only path.
+
 ## References
 
 - ADR-006 (template-path constraint), ADR-008 (the clone contract this
