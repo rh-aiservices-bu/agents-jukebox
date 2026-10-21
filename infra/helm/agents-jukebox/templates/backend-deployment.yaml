@@ -27,6 +27,13 @@ spec:
       serviceAccountName: {{ include "agents-jukebox.fullname" . }}-backend
       containers:
         - name: backend
+          # Fail loud on an empty tag: a stale user overlay that strips or
+          # nulls the tag renders an unpullable `repo:` reference — the
+          # chart's tag default is the single source, so an empty rendered
+          # tag is a deploy-recipe error, not a silent bad deploy.
+          {{- if not .Values.backend.image.tag }}
+          {{- fail "backend.image.tag rendered empty — the user-supplied overlay overrode the chart default; upgrade WITHOUT carrying the old image tag forward" }}
+          {{- end }}
           image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
           imagePullPolicy: Always
           securityContext:
