@@ -6,9 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
-## [0.3.0] — 2026-10-21
-
 ## [Unreleased]
+
+## [0.3.1] — 2026-10-21
+
+### Fixed
+
+- Launch-form Selects (UI findings from the wave-3 launch-flow
+  validation): the Harness and Editor toggles were `variant="plain"`
+  Buttons rendering as floating bare text — both are now PatternFly
+  `MenuToggle` components (controlled `isOpen`/`onOpenChange`,
+  `isExpanded`, `aria-haspopup=listbox`; the editor stays disabled
+  while the command field is empty), and the Harness menu's five
+  options now carry their names as children (they rendered empty
+  rows). Verified in a real browser against the dev server + live
+  gateway.
+
+### Changed
+
+- Version 0.3.1 across all four surfaces (Chart.yaml
+  `version`/`appVersion`, the three workspace package.json versions,
+  both image tags): the quay `frontend:0.3.0` tag predates the Select
+  fix, so the tag is not reused — the fix ships in a fresh 0.3.1
+  frontend build.
+
+## [0.3.0] — 2026-10-21
 
 ### Added
 
