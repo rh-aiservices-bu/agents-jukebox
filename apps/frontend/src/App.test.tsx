@@ -77,7 +77,7 @@ describe('App', () => {
   it('renders the footer with the build version and the GitHub source link', () => {
     vi.stubGlobal('fetch', async () => ({ ok: true, json: async () => [] }));
     render(<App />);
-    expect(screen.getByText('0.0.0')).toBeInTheDocument();
+    expect(screen.getByText(__APP_VERSION__)).toBeInTheDocument();
     const link = screen.getByRole('link', { name: 'Source on GitHub' });
     expect(link).toHaveAttribute('href', 'https://github.com/rh-aiservices-bu/agents-jukebox');
   });
