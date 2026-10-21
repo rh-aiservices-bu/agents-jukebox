@@ -140,6 +140,16 @@ fragile — a single failed or stopped empty-command launch poisons the
 common path for the whole 24 h TTL; launching with a nominal command
 (`["sleep", "3600"]`) keeps the default identity clean.
 
+**Implemented mitigation (#60, 2026-10-21)**: the launch route retries
+ONCE with a fresh non-deterministic requestId when the gateway returns
+the `no longer replayable` rpc error (`apps/backend/src/launch/launch.ts`
+— the bumped identity forks only the admission identity, every other
+payload field is identical, and the 202 body carries the bumped id the
+gateway admitted). The deterministic requestId stays for the normal
+replay window (a network-flap retry still replays the success); the
+bump covers only the poisoned case, making it self-healing for the
+user.
+
 ## References
 
 - ADR-006 (template-path constraint), ADR-008 (the clone contract this

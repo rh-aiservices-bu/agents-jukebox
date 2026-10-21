@@ -549,6 +549,55 @@ describe('POST /api/sandboxes/launch', () => {
     expect((await res.json()).error.code).toBe('internal');
     expect(res.body).not.toContain('secret-host');
   });
+
+  it('retries once with a fresh requestId on the no-longer-replayable rpc error', async () => {
+    const { app, fakes } = await primedApp();
+    fakes.createLaunch
+      .mockRejectedValueOnce(
+        new SdkError(
+          'rpc',
+          '[rpc] the original scope, protected payload, or result is no longer replayable; this request was not executed again',
+        ),
+      )
+      .mockResolvedValueOnce({ requestId: 'bumped' });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sandboxes/launch',
+      payload: { repo: 'myrepo', harness: 'ccbox' },
+    });
+
+    expect(res.statusCode).toBe(202);
+    expect(fakes.createLaunch).toHaveBeenCalledTimes(2);
+    const [first, second] = fakes.createLaunch.mock.calls as [LaunchCreateRequest][];
+    expect(second[0].requestId).not.toBe(first[0].requestId);
+    expect(second[0].requestId).toMatch(/^[0-9a-f-]{36}$/);
+    // Everything else in the bumped request is identical — the bump forks
+    // ONLY the admission identity, not the payload.
+    const { requestId: _f, ...firstRest } = first[0];
+    const { requestId: _s, ...secondRest } = second[0];
+    expect(secondRest).toEqual(firstRest);
+    // The 202 body carries the BUMPED id (the one the gateway admitted).
+    expect((await res.json()).requestId).toBe(second[0].requestId);
+    // No cleanup delete: the retry admitted the sandbox successfully.
+    expect(fakes.deleteAndWait).not.toHaveBeenCalled();
+  });
+
+  it('does not retry on other rpc errors (single createLaunch call)', async () => {
+    const { app, fakes } = await primedApp();
+    fakes.createLaunch.mockRejectedValue(new SdkError('rpc', '[rpc] some other gateway failure'));
+    fakes.deleteAndWait.mockResolvedValue(undefined);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sandboxes/launch',
+      payload: { repo: 'myrepo', harness: 'ccbox' },
+    });
+
+    expect(res.statusCode).toBe(502);
+    expect(fakes.createLaunch).toHaveBeenCalledTimes(1);
+    expect(fakes.deleteAndWait).toHaveBeenCalledWith('ccbox-myrepo', 120_000);
+  });
 });
 
 describe('GET /api/sandboxes/:name/status', () => {
