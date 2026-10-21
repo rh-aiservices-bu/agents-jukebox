@@ -13,6 +13,13 @@ spec:
     metadata:
       labels:
         {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "backend") | nindent 8 }}
+      # Force a new pod-template hash on every helm upgrade: the quay tags
+      # are mutable (a rebuild + push at the same tag changes the digest
+      # under an unchanged image string), so IfNotPresent + an unchanged
+      # template would never reschedule the pods. `randAlphaNum` re-renders
+      # per upgrade → new hash → rollout.
+      annotations:
+        agents-jukebox.io/deploy-rollout: {{ randAlphaNum 8 | quote }}
     spec:
       securityContext:
         {{- toYaml .Values.backend.podSecurityContext | nindent 8 }}
@@ -21,7 +28,7 @@ spec:
       containers:
         - name: backend
           image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
-          imagePullPolicy: IfNotPresent
+          imagePullPolicy: Always
           securityContext:
             {{- toYaml .Values.backend.containerSecurityContext | nindent 12 }}
           env:

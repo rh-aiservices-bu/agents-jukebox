@@ -13,11 +13,16 @@ spec:
     metadata:
       labels:
         {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "frontend") | nindent 8 }}
+      # Force a new pod-template hash on every helm upgrade (the backend
+      # deployment carries the same annotation — mutable quay tags change
+      # the digest under an unchanged image string).
+      annotations:
+        agents-jukebox.io/deploy-rollout: {{ randAlphaNum 8 | quote }}
     spec:
       containers:
         - name: frontend
           image: "{{ .Values.frontend.image.repository }}:{{ .Values.frontend.image.tag }}"
-          imagePullPolicy: IfNotPresent
+          imagePullPolicy: Always
           ports:
             - name: http
               containerPort: {{ .Values.frontend.port }}
