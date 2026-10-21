@@ -125,6 +125,31 @@ bypasses it. There is intentionally NO start/resume control (D7:
 `stopped` is terminal, "no resume — delete to clear") — delete +
 re-launch is the only path.
 
+**Terminal state (observed 2026-10-21, later the same day)**: once the
+conflict state ages past its resolution window on the gateway, the
+requestId becomes PERMANENTLY consumed for its 24 h TTL — every retry
+of any payload under that identity returns `no longer replayable; this
+request was not executed again` (verified: fresh `sleep 3600` commands,
+different harnesses, post-delete retries — all 502 under the poisoned
+identities while fresh command strings launched immediately). The
+escalated `reconcile effects` message from the same session's earlier
+attempts did NOT clear it. Recovery is ONLY a new identity: change the
+`command` (any string differs from the original) or wait out the 24 h
+window. The empty-command identity (the UI's default) is the most
+fragile — a single failed or stopped empty-command launch poisons the
+common path for the whole 24 h TTL; launching with a nominal command
+(`["sleep", "3600"]`) keeps the default identity clean.
+
+**Implemented mitigation (#60, 2026-10-21)**: the launch route retries
+ONCE with a fresh non-deterministic requestId when the gateway returns
+the `no longer replayable` rpc error (`apps/backend/src/launch/launch.ts`
+— the bumped identity forks only the admission identity, every other
+payload field is identical, and the 202 body carries the bumped id the
+gateway admitted). The deterministic requestId stays for the normal
+replay window (a network-flap retry still replays the success); the
+bump covers only the poisoned case, making it self-healing for the
+user.
+
 ## References
 
 - ADR-006 (template-path constraint), ADR-008 (the clone contract this

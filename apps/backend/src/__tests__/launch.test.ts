@@ -9,7 +9,11 @@ import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 
 import { createApp } from '../app.js';
 import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES, DEFAULT_PROVIDERS } from '../config.js';
-import { createGatewayClient, type GatewayClient } from '../gateway/client.js';
+import {
+  createGatewayClient,
+  type GatewayClient,
+  type LaunchCreateRequest,
+} from '../gateway/client.js';
 import { composeLaunchCreateRequest, deterministicLaunchRequestId } from '../launch/launch.js';
 import { composePolicy } from '../policy.js';
 
@@ -548,6 +552,60 @@ describe('POST /api/sandboxes/launch', () => {
     expect(res.statusCode).toBe(500);
     expect((await res.json()).error.code).toBe('internal');
     expect(res.body).not.toContain('secret-host');
+  });
+
+  it('retries once with a fresh requestId on the no-longer-replayable rpc error', async () => {
+    const { app, fakes } = await primedApp();
+    fakes.createLaunch
+      .mockRejectedValueOnce(
+        new SdkError(
+          'rpc',
+          '[rpc] the original scope, protected payload, or result is no longer replayable; this request was not executed again',
+        ),
+      )
+      .mockResolvedValueOnce({ requestId: 'bumped' });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sandboxes/launch',
+      payload: { repo: 'myrepo', harness: 'ccbox' },
+    });
+
+    expect(res.statusCode).toBe(202);
+    expect(fakes.createLaunch).toHaveBeenCalledTimes(2);
+    expect(fakes.createLaunch.mock.calls).toHaveLength(2);
+    const first = fakes.createLaunch.mock.calls[0]?.[0] as LaunchCreateRequest | undefined;
+    const second = fakes.createLaunch.mock.calls[1]?.[0] as LaunchCreateRequest | undefined;
+    expect(first).toBeDefined();
+    expect(second).toBeDefined();
+    if (first === undefined || second === undefined) return;
+    expect(second.requestId).not.toBe(first.requestId);
+    expect(second.requestId).toMatch(/^[0-9a-f-]{36}$/);
+    // Everything else in the bumped request is identical — the bump forks
+    // ONLY the admission identity, not the payload.
+    const { requestId: _f, ...firstRest } = first;
+    const { requestId: _s, ...secondRest } = second;
+    expect(secondRest).toEqual(firstRest);
+    // The 202 body carries the BUMPED id (the one the gateway admitted).
+    expect((await res.json()).requestId).toBe(second.requestId);
+    // No cleanup delete: the retry admitted the sandbox successfully.
+    expect(fakes.deleteAndWait).not.toHaveBeenCalled();
+  });
+
+  it('does not retry on other rpc errors (single createLaunch call)', async () => {
+    const { app, fakes } = await primedApp();
+    fakes.createLaunch.mockRejectedValue(new SdkError('rpc', '[rpc] some other gateway failure'));
+    fakes.deleteAndWait.mockResolvedValue(undefined);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sandboxes/launch',
+      payload: { repo: 'myrepo', harness: 'ccbox' },
+    });
+
+    expect(res.statusCode).toBe(502);
+    expect(fakes.createLaunch).toHaveBeenCalledTimes(1);
+    expect(fakes.deleteAndWait).toHaveBeenCalledWith('ccbox-myrepo', 120_000);
   });
 });
 

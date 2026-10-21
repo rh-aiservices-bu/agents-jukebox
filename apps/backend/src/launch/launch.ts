@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -231,28 +231,61 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: LaunchDeps): vo
         repo,
         command,
       );
+      // The deterministic requestId gives at-most-once admission (ADR-009
+      // §2), but a poisoned identity (a failed/stopped launch under the same
+      // workspace/sandboxName/harness/repo/command) is permanently consumed
+      // for the gateway's 24 h TTL — the gateway rejects every retry with
+      // `no longer replayable` and derives the verdict at RPC time (the
+      // admission DB row's deletion does not clear it; verified live
+      // 2026-10-21). The retry below forks ONLY the poisoned case: one
+      // bumped non-deterministic requestId lets the gateway execute the
+      // create, while the deterministic identity stays for the normal
+      // replay window (a network-flap retry still replays the success).
+      let effectiveRequestId = requestId;
       try {
         // #26: compose INSIDE the try, immediately before the request — a
         // throw is a non-SDK error (`errorCode` returns `null` for a bare
         // `Error`), so the non-SDK catch arm below maps it to a sanitized
         // 500 `internal` without leaking the message (CWE-209).
         const policy = composePolicy(repo, HARNESS_STATE_DIRS[harnessName]);
-        const createReq = composeLaunchCreateRequest({
-          harness: harnessName,
-          repo,
-          command,
-          providers,
-          requestId,
-          templateName: config.harnessTemplates[harnessName].templateName,
-          workspace: config.workspace,
-          policy,
-        });
-        await gateway.createLaunch(createReq);
+        const buildCreateReq = (rid: string) =>
+          composeLaunchCreateRequest({
+            harness: harnessName,
+            repo,
+            command,
+            providers,
+            requestId: rid,
+            templateName: config.harnessTemplates[harnessName].templateName,
+            workspace: config.workspace,
+            policy,
+          });
+        try {
+          await gateway.createLaunch(buildCreateReq(effectiveRequestId));
+        } catch (err) {
+          if (errorCode(err) === 'rpc' && errorMessage(err).includes('no longer replayable')) {
+            effectiveRequestId = randomUUID();
+            app.log.info(
+              {
+                sandboxName,
+                deterministicRequestId: requestId,
+                bumpedRequestId: effectiveRequestId,
+              },
+              'launch requestId poisoned (no longer replayable) — retrying once with a fresh identity',
+            );
+            await gateway.createLaunch(buildCreateReq(effectiveRequestId));
+          } else {
+            throw err;
+          }
+        }
         // No in-memory registry — launch is stateless (the label
         // `agents-jukebox.io/launch` is the discovery surface for #28's list).
-        return reply
-          .code(202)
-          .send({ name: repo, repo, harness: harnessName, sandboxName, requestId });
+        return reply.code(202).send({
+          name: repo,
+          repo,
+          harness: harnessName,
+          sandboxName,
+          requestId: effectiveRequestId,
+        });
       } catch (err) {
         const code = errorCode(err);
         const message = errorMessage(err);
