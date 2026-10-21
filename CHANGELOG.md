@@ -8,6 +8,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+## [0.3.3] — 2026-10-22
+
 ### Added
 
 - Sandbox resume (#64): a stopped sandbox's Kubernetes CR persists
@@ -18,6 +20,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `stopped` rows (confirmation modal, Start renders only on stopped
   rows). ADR-009 §4 (D7) AMENDED: `stopped` is resumable; delete
   remains the fresh-sandbox/recovery path.
+
+### Changed
+
+- Version 0.3.3 across all four surfaces (Chart.yaml
+  `version`/`appVersion`, the three workspace package.json versions,
+  both image tags): the live 0.3.2 backend image predates the resume
+  feature (#66 merged after the 0.3.2 build), so the tag is not
+  reused — the Start button ships in a fresh 0.3.3 backend build.
 
 ## [0.3.2] — 2026-10-21
 
