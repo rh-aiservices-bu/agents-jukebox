@@ -33,8 +33,8 @@ export async function sweepOnce(deps: SweepOnceDeps): Promise<void> {
       if (TERMINAL_PHASES[candidate.phase] !== true) continue;
       if (candidate.createdAtMs === undefined) continue;
       if (Date.now() - candidate.createdAtMs < deps.ageMs) continue;
-      if (!candidate.name.startsWith('clone-')) continue; // composeCloneCreateRequest's prefix (clone.ts:96)
-      // Fire-and-forget (the clone.ts:233-235 pattern): one failed delete
+      if (!candidate.name.startsWith('clone-')) continue; // composeCloneCreateRequest's prefix (clone.ts:100)
+      // Fire-and-forget (the clone.ts:237-241 pattern): one failed delete
       // must not stop the remaining candidates. The sweep's delete is
       // at-most-once and addressed by NAME (the SDK's delete RPC carries no
       // sandbox-id field — DeleteSandboxRequest is
@@ -46,7 +46,7 @@ export async function sweepOnce(deps: SweepOnceDeps): Promise<void> {
       // spurious 120 s `DELETE_TIMEOUT_MS` wait when the name was
       // recycled; passing the listed id is still the right call. The
       // residual list→delete same-name-reuse race is shared with the
-      // shipped pull-driven channel (clone.ts:233-235 passes the same
+      // shipped pull-driven channel (clone.ts:237-241 passes the same
       // registry id to the same name-addressed delete). An empty id
       // (gateway omitted metadata.id) degrades to wait-until-absent.
       deps.gateway
