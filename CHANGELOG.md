@@ -6,35 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
+## [0.3.0] — 2026-10-21
+
 ## [Unreleased]
 
-M4 wrap-up ADR candidates ratified (2026-10-20): ADR-003 addendum (the
-"running" positive phase list `provisioning+starting+ready`, never the
-inverse of terminal), ADR-009 addendum (the launch form refreshes the
-staleness surface immediately before the POST — client-side freshness
-only, advisory), ADR-005 addendum (the frontend mirror rule standing —
-frontend-local mirrors with source-of-truth comments, no
-`@agents-jukebox/shared` dependency).
-M4 (Multi-worker guardrails) code complete on
-`milestone/m4-multi-worker-guardrails` @ `1352df3` (the three issues
-merged in three waves + the wrap-up docs sync + one drift-check comment
-fix, 2026-10-19): sandbox naming conventions single-sourced in
-`packages/shared`, the second-worker warning + git-worktree guidance on
-the launch form, and the `docs/architecture/overview.md` naming section.
-M3 (Credentials + editor links) merged into `dev` via PR #42 @
-`8df40418` (2026-10-19; fresh-cluster session re-validated every leg
-live); the M4 milestone PR → `dev` is the remaining gate.
-
-M2 (Launch + terminal) waves 1–3 complete on `milestone/m2-launch-terminal`
-@ `2cdabc3b` (24 commits over `dev` @ `7d1cdac0`): merges `7b84af05` (#25) +
-`fe5554a4` (#26) + `5ebc18d1` (#27) + `1795c922` (#28), gate/verification
-fixes `b00330e4` + `57626cb8` + `d7ac0bad` + `f51fab5d` + `3891ea4a` +
-`ab9f4c90`. Verified + accepted in-container; the milestone PR, the
-in-cluster deploy and the real-gateway legs remain. M1 (Repos + clone
-flow) merged into `dev` via PR #34 (2026-10-12, merge commit `073d7bd6`,
-CI green).
-
 ### Added
+
+- M5 wave 2 (issue #52) — OIDC enable on the dev gateway: the `openshell`
+  release flipped to OIDC auth mode against the realm `agents-jukebox`
+  (the S1 §7 `--set-string` command with the three explicit-empty role
+  keys), the backend 0.3.0 image carrying the #51 bearer credential
+  deployed BEFORE the enable, and every leg verified live — console
+  end-to-end through the new bearer credential (repos/sandboxes/launch/
+  poll/stop all 200/202, zero status-16 rejections after the in-run
+  audience fix), the Route browser path (SPA 200), `/healthz` 200, and
+  the authenticated CLI `whoami` (device grant, `Provider: oidc`); the
+  revert leg recorded, not executed; the run-notes checklist fully
+  ticked.
+- M5 wave 3 (release prep, issue #53) — version 0.3.0 across all four
+  surfaces: Chart.yaml `version`/`appVersion` 0.1.0 → 0.3.0, the three
+  workspace package.json versions 0.0.0 → 0.3.0 (the footer reads the
+  frontend's at build time via the `__APP_VERSION__` Vite define), and
+  both image tags → 0.3.0 (`backend.image.tag` was still 0.2.4 in the
+  chart — the wave-2 0.3.0 image deployed via `--set`, the repo bump
+  never landed); CHANGELOG `[Unreleased]` → `[0.3.0]` restructured into
+  Added/Fixed/Changed blocks (Keep-a-Changelog convention).
+- M5 wave 1 (issues #48/#49/#50/#51/#13/#14) — console UI shell,
+  sharedEnv default, OpenShift Route, backend OIDC credential plumbing,
+  Keycloak configuration guide, cluster prerequisites deployment
+  document (entries below).
 
 - M4 wave 3 (issue #44) — git-worktree guidance on the launch form: one
   plain-text line inside the #43 second-worker warning Alert ("Multiple
@@ -617,6 +617,18 @@ CI green).
   pointer.
 
 ### Fixed
+
+- M5 wave 3 (issue #46) — stale `clone.ts` line references in
+  `apps/backend/src/repos/sweeper.ts` comments updated to the post-#45
+  numbers (`clone.ts:96` → `:100`; `clone.ts:233-235` → `:237-241`);
+  comment-only, zero behavior impact (the M4 drift-check residue).
+- M5 wave 3 — Keycloak configuration guide corrected from the #52 live
+  runs: the gateway client's OWN audience mapper is required (a
+  mapper-less service-account token carries `aud: account` only → the
+  gateway rejects `InvalidAudience`; backend pod restart needed — the
+  SDK caches the minted token), and the CLI browser flow needs
+  localhost wildcard redirect URIs on the console client (the headless
+  device grant needs none and is the working path).
 
 - M4 wrap-up (drift check): `sandboxStore.ts` comment updated — the
   `TERMINAL_UI_PHASES` reference to the backend's `TERMINAL_PHASES` now
