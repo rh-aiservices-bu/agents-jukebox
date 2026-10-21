@@ -4,6 +4,7 @@ import type { SandboxSummary } from '../lib/sandboxStore';
 import { SandboxPanel } from './SandboxPanel';
 
 const mocks = vi.hoisted(() => ({
+  start: vi.fn(async (_name: string) => {}),
   stop: vi.fn(async (_name: string) => {}),
   remove: vi.fn(async (_name: string) => {}),
 }));
@@ -40,6 +41,7 @@ vi.mock('../lib/sandboxStore', () => {
     useSandboxes: () => storeState,
     phaseBadge,
     TERMINAL_UI_PHASES: { completed: true, error: true, stopped: true },
+    start: mocks.start,
     stop: mocks.stop,
     remove: mocks.remove,
   };
@@ -97,12 +99,27 @@ describe('SandboxPanel', () => {
     expect(within(rows[3] as HTMLElement).getByText('unknown')).toBeInTheDocument();
   });
 
-  it('offers "no resume — delete to clear" for a stopped row and no start action (D7a)', () => {
+  it('offers the Start control on a stopped row (resume, supersedes D7a no-resume)', () => {
+    storeState.sandboxes = [makeSummary('sb-stopped', { phase: 'stopped' })];
+    render(<SandboxPanel />);
+    expect(screen.getByTestId('start-sb-stopped')).toBeEnabled();
+  });
+
+  it('start: opens the modal on click, calls start only on confirm', () => {
+    storeState.sandboxes = [makeSummary('sb-stopped', { phase: 'stopped' })];
+    render(<SandboxPanel />);
+    fireEvent.click(screen.getByTestId('start-sb-stopped'));
+    expect(screen.getByText('Start sandbox?')).toBeInTheDocument();
+    expect(mocks.start).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('start-confirm'));
+    expect(mocks.start).toHaveBeenCalledWith('sb-stopped');
+  });
+
+  it('delete modal on a stopped row still offers "delete to clear" (the recovery path)', () => {
     storeState.sandboxes = [makeSummary('sb-stopped', { phase: 'stopped' })];
     render(<SandboxPanel />);
     fireEvent.click(screen.getByTestId('delete-sb-stopped'));
     expect(screen.getByText('no resume — delete to clear')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /start|resume/i })).toBeNull();
   });
 
   it('stop: opens the modal on click, calls stop only on confirm', () => {
@@ -142,6 +159,11 @@ describe('SandboxPanel', () => {
     expect(screen.getByTestId('delete-sb-deleting')).toBeDisabled();
     for (const name of ['sb-stopped', 'sb-completed', 'sb-error']) {
       expect(screen.getByTestId(`delete-${name}`)).toBeEnabled();
+    }
+    // #64: Start renders only on stopped rows.
+    expect(screen.getByTestId('start-sb-stopped')).toBeEnabled();
+    for (const name of ['sb-ready', 'sb-deleting', 'sb-completed', 'sb-error']) {
+      expect(screen.queryByTestId(`start-${name}`)).toBeNull();
     }
   });
 

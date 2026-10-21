@@ -8,6 +8,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Added
+
+- Sandbox resume (#64): a stopped sandbox's Kubernetes CR persists
+  (`SandboxSuspended`) and the gateway exposes a `startSandbox` RPC —
+  the console now surfaces it end to end: a `startSandbox` facade
+  member (the #61/#62 bump-once pattern on a poisoned requestId), a
+  `POST /api/sandboxes/:name/start` route (202), and a Start button on
+  `stopped` rows (confirmation modal, Start renders only on stopped
+  rows). ADR-009 §4 (D7) AMENDED: `stopped` is resumable; delete
+  remains the fresh-sandbox/recovery path.
+
 ## [0.3.2] — 2026-10-21
 
 ### Fixed

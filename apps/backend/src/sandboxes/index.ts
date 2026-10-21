@@ -195,4 +195,23 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
       });
     }
   });
+
+  // 6. Start (resume) — a stopped sandbox's CR persists (`SandboxSuspended`);
+  // the gateway's startSandbox RPC returns it to ready without a re-launch.
+  // #64: supersedes the D7 no-resume line (amended in ADR-009).
+  app.post<{ Params: { name: string } }>('/api/sandboxes/:name/start', async (req, reply) => {
+    const { name } = req.params;
+    if (!isValidName(name)) {
+      const e = invalidNameError();
+      return reply.code(e.code).send(e.body);
+    }
+    try {
+      await gateway.startSandbox(name);
+      return reply.code(202).send();
+    } catch (err) {
+      sendSandboxError(app, reply, err, `start ${name}`, {
+        fixedInternal: 'internal error while starting the sandbox',
+      });
+    }
+  });
 }

@@ -43,6 +43,7 @@ interface GatewayFakes {
   getSandbox: Mock;
   getSandboxLogs: Mock;
   stopSandbox: Mock;
+  startSandbox: Mock;
   deleteSandbox: Mock;
   listCloneSweepCandidates: Mock;
 }
@@ -61,9 +62,9 @@ function makeFakes(): GatewayFakes {
     listSandboxes: vi.fn(),
     getSandbox: vi.fn(),
     getSandboxLogs: vi.fn(),
+    startSandbox: vi.fn(),
     stopSandbox: vi.fn(),
     deleteSandbox: vi.fn(),
-    // The sweeper's registration tick; [] keeps existing tests silent.
     listCloneSweepCandidates: vi.fn(async () => []),
   };
 }
@@ -143,6 +144,7 @@ async function makeApp(fakes: GatewayFakes, reposRoot: string) {
     getSandbox: fakes.getSandbox,
     getSandboxLogs: fakes.getSandboxLogs,
     stopSandbox: fakes.stopSandbox,
+    startSandbox: fakes.startSandbox,
     deleteSandbox: fakes.deleteSandbox,
     listCloneSweepCandidates: fakes.listCloneSweepCandidates,
   };

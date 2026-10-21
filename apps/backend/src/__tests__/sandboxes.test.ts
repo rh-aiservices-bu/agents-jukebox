@@ -14,6 +14,7 @@ interface SandboxFakes {
   listSandboxes: Mock;
   getSandbox: Mock;
   getSandboxLogs: Mock;
+  startSandbox: Mock;
   stopSandbox: Mock;
   deleteSandbox: Mock;
 }
@@ -23,6 +24,7 @@ function makeFakes(): SandboxFakes {
     listSandboxes: vi.fn(),
     getSandbox: vi.fn(),
     getSandboxLogs: vi.fn(),
+    startSandbox: vi.fn(),
     stopSandbox: vi.fn(),
     deleteSandbox: vi.fn(),
   };
@@ -129,6 +131,7 @@ async function makeApp(fakes: SandboxFakes) {
     getSandbox: fakes.getSandbox,
     getSandboxLogs: fakes.getSandboxLogs,
     stopSandbox: fakes.stopSandbox,
+    startSandbox: fakes.startSandbox,
     deleteSandbox: fakes.deleteSandbox,
     listCloneSweepCandidates: vi.fn(),
   };
@@ -305,6 +308,34 @@ describe('POST /api/sandboxes/:name/stop', () => {
     const res = await app.inject({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
     expect(res.statusCode).toBe(404);
     expect(res.json()).toEqual(NOT_FOUND_BODY);
+  });
+});
+
+describe('POST /api/sandboxes/:name/start', () => {
+  it('returns 202 on success', async () => {
+    const fakes = makeFakes();
+    fakes.startSandbox.mockResolvedValue(undefined);
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/start` });
+    expect(res.statusCode).toBe(202);
+    expect(fakes.startSandbox).toHaveBeenCalledWith(SANDBOX);
+  });
+
+  it('maps not_found to 404', async () => {
+    const fakes = makeFakes();
+    fakes.startSandbox.mockRejectedValue(new SdkError('not_found', 'gone'));
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/start` });
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toEqual(NOT_FOUND_BODY);
+  });
+
+  it('rejects an invalid name with 400', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'POST', url: '/api/sandboxes/BAD_NAME/start' });
+    expect(res.statusCode).toBe(400);
+    expect(fakes.startSandbox).not.toHaveBeenCalled();
   });
 });
 
