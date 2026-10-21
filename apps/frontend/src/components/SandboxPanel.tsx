@@ -35,6 +35,7 @@ import {
   phaseBadge,
   remove,
   type SandboxSummary,
+  start,
   stop,
   TERMINAL_UI_PHASES,
   useSandboxes,
@@ -57,6 +58,7 @@ function isStopDisabled(summary: SandboxSummary): boolean {
 export function SandboxPanel({ highlightName }: SandboxPanelProps) {
   const { sandboxes, error, loading, stopUnavailable } = useSandboxes();
   const [detailName, setDetailName] = useState<string | null>(null);
+  const [pendingStart, setPendingStart] = useState<string | null>(null);
   const [pendingStop, setPendingStop] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const [highlightedName, setHighlightedName] = useState<string | undefined>(undefined);
@@ -160,6 +162,16 @@ export function SandboxPanel({ highlightName }: SandboxPanelProps) {
                         >
                           Details
                         </Button>
+                        {s.phase === 'stopped' ? (
+                          <Button
+                            variant="link"
+                            isInline
+                            onClick={() => setPendingStart(s.name)}
+                            data-testid={`start-${s.name}`}
+                          >
+                            Start
+                          </Button>
+                        ) : null}
                         {stopDisabled ? (
                           <Tooltip content={stopTooltip}>
                             <Button
@@ -214,6 +226,17 @@ export function SandboxPanel({ highlightName }: SandboxPanelProps) {
       {detailName !== null && (
         <SandboxDetail name={detailName} onClose={() => setDetailName(null)} />
       )}
+      <StartModal
+        name={pendingStart}
+        onConfirm={async () => {
+          const name = pendingStart;
+          setPendingStart(null);
+          if (name !== null) {
+            await start(name);
+          }
+        }}
+        onClose={() => setPendingStart(null)}
+      />
       <StopModal
         name={pendingStop}
         onConfirm={async () => {
@@ -239,6 +262,39 @@ export function SandboxPanel({ highlightName }: SandboxPanelProps) {
         onClose={() => setPendingDelete(null)}
       />
     </section>
+  );
+}
+
+function StartModal({
+  name,
+  onConfirm,
+  onClose,
+}: {
+  name: string | null;
+  onConfirm: () => void;
+  onClose: () => void;
+}) {
+  return (
+    <Modal variant="small" isOpen={name !== null} onClose={onClose} aria-label="Start sandbox">
+      <ModalHeader
+        title="Start sandbox?"
+        labelId="start-modal-title"
+        description={
+          name !== null
+            ? `Start ${name}? This resumes the suspended sandbox without a re-launch.`
+            : undefined
+        }
+      />
+      <ModalBody />
+      <ModalFooter>
+        <Button variant="primary" onClick={onConfirm} data-testid="start-confirm">
+          Start
+        </Button>
+        <Button variant="link" onClick={onClose}>
+          Cancel
+        </Button>
+      </ModalFooter>
+    </Modal>
   );
 }
 

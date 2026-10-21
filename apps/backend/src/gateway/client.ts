@@ -81,6 +81,25 @@ export function deterministicStopRequestId(workspace: string, name: string): str
 }
 
 /**
+ * Deterministic start requestId (#64): sha256 over `<workspace>\nstart-<name>`,
+ * formatted as UUIDv5 — the same pattern as `deterministicStopRequestId`
+ * (client.d.ts:73). A separate payload domain from the stop id: the stop id's
+ * payload is `<workspace>\n<name>`; a sentinel reuse would collide in the
+ * 24 h replay window if the gateway ever routed a start and a stop of the
+ * same workspace+name. Replay semantics identical: a re-start inside the
+ * window replays the original result (openshell_pb.d.ts:1643-1647).
+ */
+export function deterministicStartRequestId(workspace: string, name: string): string {
+  const bytes = Array.from(
+    createHash('sha256').update(`${workspace}\nstart-${name}`).digest().subarray(0, 16),
+  );
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50; // version 5
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80; // variant 10xx
+  const hex = bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+/**
  * Structural request shape for the raw createSandbox RPC. Deliberately NOT
  * annotated as `CreateSandboxRequest` — the generated init type carries
  * `$typeName` on `workspaceScope`/`spec`, which a plain structural literal
@@ -297,6 +316,15 @@ export interface GatewayClient {
    * window replays the original result).
    */
   stopSandbox(name: string): Promise<void>;
+  /**
+   * #64 (sandbox resume) — raw `startSandbox` (client.d.ts:448/878; the
+   * `StartSandboxRequest` carries the required at-most-once `requestId`,
+   * openshell_pb.d.ts:1629-1651). The facade injects `workspace` and the
+   * deterministic UUIDv5 `requestId` (re-click within the 24 h replay
+   * window replays the original result; the #60 bump-once pattern covers
+   * a poisoned identity).
+   */
+  startSandbox(name: string): Promise<void>;
   /**
    * #28 (lifecycle panel) — raw `getSandboxLogs` (client.d.ts:628-632);
    * `lines` 0 = gateway default 2000 (openshell_pb.d.ts:5426-5430).
@@ -789,6 +817,44 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
           mapped.message.includes('no longer replayable')
         ) {
           await client.sandbox.raw.stopSandbox(buildReq(randomUUID()));
+        } else {
+          throw mapped;
+        }
+      }
+    },
+
+    /**
+     * #64 (sandbox resume) — raw `startSandbox` RPC (client.d.ts:448/878;
+     * `StartSandboxRequest` = workspaceScope + name + the required
+     * at-most-once `requestId`, openshell_pb.d.ts:1629-1651). The facade
+     * injects `workspace` and the deterministic UUIDv5 `requestId` over
+     * `workspace\\nstart-<name>` — a separate payload domain from the stop
+     * id (a sentinel reuse would collide in the 24 h replay window), so a
+     * re-start inside the window replays the original result.
+     *
+     * #60: the bump-once pattern (the launch/stop twin) — a poisoned
+     * start identity is permanently consumed for the 24 h TTL; the retry
+     * below forks ONLY the poisoned case with a fresh non-deterministic
+     * requestId.
+     */
+    async startSandbox(name) {
+      const buildReq = (rid: string) => ({
+        name,
+        workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+        requestId: rid,
+      });
+      try {
+        await client.sandbox.raw.startSandbox(
+          buildReq(deterministicStartRequestId(workspace, name)),
+        );
+      } catch (err) {
+        const mapped = fromConnect(err);
+        if (
+          errorCode(mapped) === 'rpc' &&
+          mapped instanceof Error &&
+          mapped.message.includes('no longer replayable')
+        ) {
+          await client.sandbox.raw.startSandbox(buildReq(randomUUID()));
         } else {
           throw mapped;
         }

@@ -51,11 +51,18 @@ lifecycle, and the D7 stop behavior nothing in the spikes proved.
    the common collision and 409s `launch_exists` first.
 4. **Launched workers are NOT one-shot.** No terminal-phase cleanup —
    a worker stays `ready` until the lifecycle panel stops/deletes it
-   (#28; D7: `stopped` is terminal, "no resume — delete to clear").
+   (#28; D7: `stopped` is terminal — AMENDED 2026-10-21, #64: `stopped`
+   is RESUMABLE via the gateway's `startSandbox` RPC; the console
+   surfaces a Start control on stopped rows, and delete remains the
+   recovery/cleanup path).
    The D7 stop endpoint uses the raw `stopSandbox` RPC with its own
    deterministic `deterministicStopRequestId` (UUIDv5 over
    `<workspace>\n<name>` — a stop has no clone url; a sentinel would
-   corrupt the payload domain), live-verified 2026-10-14.
+   corrupt the payload domain), live-verified 2026-10-14. The #64 start
+   endpoint uses the raw `startSandbox` RPC with its own deterministic
+   `deterministicStartRequestId` (UUIDv5 over
+   `<workspace>\nstart-<name>` — a separate payload domain from the
+   stop id), live-verified 2026-10-21.
 5. **Error mapping at the route** (extends ADR-008's table):
    `already_exists`→409 `launch_exists`, `invalid_config`→500
    `internal` (sanitized — our own composition is wrong), other
@@ -122,8 +129,11 @@ first delete can 504 while the drain holds — retry once after ~10 s) →
 re-launch. A same-payload re-launch after the delete still rides the
 poisoned requestId until the window expires; a changed command
 bypasses it. There is intentionally NO start/resume control (D7:
-`stopped` is terminal, "no resume — delete to clear") — delete +
-re-launch is the only path.
+`stopped` is terminal, "no resume — delete to clear" — AMENDED
+2026-10-21, #64: the console surfaces a Start control that resumes the
+suspended CR via the gateway's `startSandbox` RPC, so resume no longer
+requires a delete) — delete +
+re-launch remains the fresh-sandbox path.
 
 **Terminal state (observed 2026-10-21, later the same day)**: once the
 conflict state ages past its resolution window on the gateway, the
@@ -157,6 +167,9 @@ user.
 - `apps/backend/src/launch/launch.ts` — `composeLaunchCreateRequest`,
   `deterministicLaunchRequestId`, the route validation + error mapping.
 - `docs/project/spikes/S6-create-composition.md` — the S6 overlay.
+- `apps/backend/src/sandboxes/index.ts` + `apps/backend/src/gateway/client.ts`
+  — the stop/start/delete surfaces (#64: `startSandbox` +
+  `deterministicStartRequestId`, the Start control's route proxy).
 
 ## Addendum (2026-10-20, M4 wrap-up ratification): refresh-before-POST
 

@@ -167,6 +167,7 @@ function makeGateway(fakes: TemplateGatewayFakes): GatewayClient {
     listSandboxes: vi.fn(),
     getSandbox: vi.fn(),
     getSandboxLogs: vi.fn(),
+    startSandbox: vi.fn(),
     stopSandbox: vi.fn(),
     deleteSandbox: vi.fn(),
     listCloneSweepCandidates: vi.fn(),

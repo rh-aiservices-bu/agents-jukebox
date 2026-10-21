@@ -238,6 +238,26 @@ export async function stop(name: string): Promise<void> {
   await refresh();
 }
 
+// POST /api/sandboxes/<name>/start (202 = the resume RPC admitted), then
+// refresh so the stopped row moves back to its live phase. #64: supersedes
+// the D7 no-resume line — a stopped sandbox's CR persists and the gateway's
+// startSandbox RPC returns it to ready without a re-launch.
+export async function start(name: string): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch(`/api/sandboxes/${name}/start`, { method: 'POST' });
+  } catch {
+    setState({ ...state, error: `start ${name} failed` });
+    return;
+  }
+  if (!res.ok) {
+    const detail = await errorText(res, `HTTP ${res.status}`);
+    setState({ ...state, error: `start ${name} failed (${detail})` });
+    return;
+  }
+  await refresh();
+}
+
 // DELETE /api/sandboxes/<name> (204 = success, including the idempotent
 // absent-target 204), then refresh to drop the row. A non-204 DELETE or a
 // fetch failure surfaces as the panel's error text and returns early so the
