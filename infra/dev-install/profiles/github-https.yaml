@@ -1,0 +1,25 @@
+id: github-https
+display_name: GitHub over HTTPS (clone PAT)
+description: "GitHub HTTPS clone credential — git sends the PAT as the HTTPS basic-auth password; scoped to github.com:443 for git + curl only"
+category: source_control
+credentials:
+- name: token
+  description: GitHub PAT (classic or fine-grained, repo read scope)
+  env_vars:
+  - GIT_TOKEN
+  required: true
+  auth_style: basic
+discovery:
+  credentials:
+  - token
+endpoints:
+- host: github.com
+  port: 443
+  path: /**
+  protocol: rest
+  access: read-write
+  enforcement: enforce
+  allow_uninspected_credentials: true
+binaries:
+- /usr/bin/git
+- /usr/bin/curl
