@@ -1,0 +1,133 @@
+# infra/dev-install — reproducible dev-environment install recipe
+
+Brings up one namespace holding a Keycloak realm, an OpenShell gateway
+release, the agents-jukebox console release, six platform provider
+profiles and six sandbox templates — the full stack behind
+`docs/architecture/overview.md`, reproducibly, on a fresh OpenShift
+cluster or a fresh namespace on an existing one.
+
+Every step converges: it reads the live state, diffs it against what
+this recipe wants, and either changes nothing (prints `unchanged`) or
+makes the minimal change (a realm-resource `PUT`, a `helm upgrade
+--install`, …). Running `./install.sh all` twice in a row with nothing
+else changed is the idempotency check — the second run should print
+`unchanged` at every step.
+
+## Prerequisites
+
+- An OpenShift cluster (or namespace) where you can create namespaces
+  and have cluster-admin-ish rights to the target namespace, and a
+  Keycloak instance already running somewhere reachable from your
+  shell and from the cluster (this recipe never deploys Keycloak —
+  ADR-007, amended).
+- `oc`, `helm` (>=3.14), `jq`, `yq` (v4), `curl`, `base64`, `shellcheck`
+  — `install.sh check` verifies these are present and fails closed if
+  any are missing.
+- The `openshell` CLI, for the one step this script cannot do itself
+  (see Providers below).
+
+## 1. Params file
+
+Copy `params.env.example` to `logs/dev-install/<ns>.env` (gitignored —
+see `.gitignore`'s `logs/` entry) and fill in your values, or point
+`-p` at your own copy anywhere on disk. Every key is documented in the
+example file.
+
+```bash
+mkdir -p logs/dev-install
+cp infra/dev-install/params.env.example logs/dev-install/my-ns.env
+# edit logs/dev-install/my-ns.env
+export AJ_NS=my-ns   # so install.sh finds logs/dev-install/my-ns.env by default
+```
+
+## 2. Preflight
+
+```bash
+./infra/dev-install/install.sh check
+```
+
+Lists every failure it finds (tools, cluster access, storage classes,
+disk pressure, the console image tag, Keycloak reachability) and exits
+1 if there's anything to fix. Fully read-only.
+
+## 3. Bring up the stack
+
+```bash
+./infra/dev-install/install.sh all
+```
+
+Runs, in order: `check`, `namespace`, `controller` (Agent Sandbox
+controller CRD/Deployment), `gateway` (OpenShell gateway chart, no
+OIDC yet), `realm` (Keycloak realm/clients/mappers/groups, reconciled
+through the admin API — never `partialImport`, which would regenerate
+the gateway client's secret), `oidc-secret` (relays the gateway
+client's secret into a Kubernetes Secret), `oidc-enable` (re-converges
+the gateway chart with OIDC turned on), `console-secrets` (generates
+the PostgreSQL and session secrets if absent), `console` (the
+agents-jukebox console chart).
+
+It then checks whether the console Deployment is `Available`. If not
+yet — which is expected on a first run, since the providers below
+don't exist yet — it stops there and prints a pointer to
+`providers.md` instead of touching provider credentials itself
+(invariant 3, ADR-012). If it is already `Available` (e.g. a re-run),
+it continues straight through `profiles`, `templates` and `verify`.
+
+## 4. Providers (user-only)
+
+Follow **[`providers.md`](providers.md)** yourself, in your own shell.
+This script never creates, reads or relays a provider credential.
+
+## 5. Finish and verify
+
+```bash
+./infra/dev-install/install.sh all
+# or, equivalently once providers exist:
+./infra/dev-install/install.sh profiles templates verify
+```
+
+`verify` checks pods are Ready, the console Route is Admitted, the
+gateway log shows OIDC enabled, `/api/health` is 200, `/api/auth/me` is
+401 unauthenticated, `/api/auth/login` redirects to Keycloak, and
+`profiles`/`templates` are reported 6/6 in sync (via the console's own
+ops CLI — `./install.sh` never talks to the gateway's SDK directly).
+It exits 1 and lists everything outstanding if anything is off.
+
+### Manual acceptance (not automated)
+
+- Log in through the console's Route in a browser as the Keycloak test
+  user (or your own admin-group user) and confirm the SSO round trip.
+- Create a sandbox from each of the six harnesses at least once.
+- Confirm a sandbox can reach `github.com` (clone) and the MaaS host
+  for its own harness, and nothing else (filesystem/network policy —
+  invariant 2).
+
+## Re-running
+
+Every step is safe to re-run, any number of times, in any combination
+(as long as you run them in the documented order — `realm` before
+`oidc-secret`, `console-secrets` before `console`, and so on).
+`./install.sh all` itself is the normal way to pick back up after
+fixing something `check` or `verify` flagged.
+
+## Upgrading from a 0.3.x install
+
+The chart's `console` release is converged with `helm upgrade --install
+--reset-values` (not `--reuse-values`), so a change to any
+`console-values.yaml` key this recipe sets always takes effect — it
+never silently keeps a stale value from a previous install. If you've
+been running a pre-dev-install 0.3.x deployment by hand with different
+values, review `logs/dev-install/console-values.yaml` after running
+`console` once and reconcile anything you were relying on that this
+recipe doesn't set.
+
+## What this never does
+
+- Never prints, logs, or writes a secret value anywhere but the one
+  gitignored 0600 test-user password file (contracts §3).
+- Never deploys or manages Keycloak itself (ADR-007, amended) — only
+  configures the one realm, through its admin API.
+- Never creates provider credentials (invariant 3, ADR-012) — see
+  `providers.md`.
+- Never touches anything outside the namespace(s) named in your params
+  file plus `agent-sandbox-system` (the controller's fixed namespace).
