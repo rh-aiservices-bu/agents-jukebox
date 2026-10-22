@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+
 import { HARNESS_NAMES } from '@agents-jukebox/shared';
 import {
   type BackendConfig,
@@ -5,7 +7,12 @@ import {
   type HarnessTemplateConfig,
 } from '../config.js';
 import { composeReposMount } from '../driver-config.js';
-import type { GatewayClient, TemplateCreateRequest } from '../gateway/client.js';
+import {
+  errorCode,
+  type GatewayClient,
+  type TemplateCreateRequest,
+  type TemplateDetail,
+} from '../gateway/client.js';
 
 /**
  * Pure per-harness template spec — the exact `repos-clone` shape (the
@@ -53,6 +60,7 @@ export function composeHarnessTemplateSpec(
  * missing template via the facade's `allowMissing`; there is no
  * template Update RPC — status.md:209-210, so delete + re-create is
  * the only maintenance path).
+ * operator path: `ops/cli.ts templates` (dev-install)
  */
 export async function seedHarnessTemplates(
   gateway: GatewayClient,
@@ -76,4 +84,131 @@ export async function seedHarnessTemplates(
     composeHarnessTemplateSpec(cloneEntry, config.reposPvcClaim, sharedEnv),
     config.workspace,
   );
+}
+
+export interface EnsureTemplatesResult {
+  created: string[];
+  recreated: string[];
+  unchanged: string[];
+}
+
+/** The fields `ensureHarnessTemplates` compares to decide drift —
+ * `TemplateDetail`'s read projection against the composed
+ * `TemplateCreateRequest`, exactly the fields `composeHarnessTemplateSpec`
+ * sets (name, image, cpu/memory, the baked shared env, the repos-PVC
+ * driver config). An absent `environment` key on the desired side (empty
+ * shared env) compares against the gateway's always-present (possibly
+ * empty) map. */
+function templateMatches(live: TemplateDetail, desired: TemplateCreateRequest): boolean {
+  return (
+    live.name === desired.metadata.name &&
+    live.image === desired.spec.workload.image &&
+    live.resources.cpu === desired.spec.workload.resources.cpu &&
+    live.resources.memory === desired.spec.workload.resources.memory &&
+    isDeepStrictEqual(live.environment, desired.spec.workload.environment ?? {}) &&
+    isDeepStrictEqual(live.driverConfig, desired.spec.driverConfig)
+  );
+}
+
+/** The six desired templates — the same set `seedHarnessTemplates`
+ * writes: the five `HARNESS_NAMES` harness templates plus
+ * `config.cloneTemplate`'s clone-flow template. */
+function desiredHarnessTemplates(
+  config: BackendConfig,
+  sharedEnv: Record<string, string>,
+): Array<{ name: string; spec: TemplateCreateRequest }> {
+  const desired = HARNESS_NAMES.map((harness) => {
+    const entry = config.harnessTemplates[harness];
+    return {
+      name: entry.templateName,
+      spec: composeHarnessTemplateSpec(entry, config.reposPvcClaim, sharedEnv),
+    };
+  });
+  const cloneEntry = { ...DEFAULT_CLONE_TEMPLATE, templateName: config.cloneTemplate };
+  desired.push({
+    name: config.cloneTemplate,
+    spec: composeHarnessTemplateSpec(cloneEntry, config.reposPvcClaim, sharedEnv),
+  });
+  return desired;
+}
+
+/** `getTemplate`, with the gateway's `not_found` mapped to `undefined`;
+ * every other error propagates. */
+async function getLiveTemplate(
+  gateway: GatewayClient,
+  name: string,
+  workspace: string,
+): Promise<TemplateDetail | undefined> {
+  try {
+    return await gateway.getTemplate(name, workspace);
+  } catch (err) {
+    if (errorCode(err) === 'not_found') {
+      return undefined;
+    }
+    throw err;
+  }
+}
+
+export interface CheckTemplatesResult {
+  missing: string[];
+  drifted: string[];
+  inSync: string[];
+}
+
+/**
+ * #118 — read-only content check for `ops/cli.ts status`: the same
+ * per-template comparison `ensureHarnessTemplates` makes, with no writes,
+ * so "in sync" here means an `ensure` run would make no calls. Names only.
+ */
+export async function checkHarnessTemplates(
+  gateway: GatewayClient,
+  config: BackendConfig,
+  sharedEnv: Record<string, string>,
+): Promise<CheckTemplatesResult> {
+  const result: CheckTemplatesResult = { missing: [], drifted: [], inSync: [] };
+  for (const { name, spec } of desiredHarnessTemplates(config, sharedEnv)) {
+    const live = await getLiveTemplate(gateway, name, config.workspace);
+    if (live === undefined) {
+      result.missing.push(name);
+    } else if (templateMatches(live, spec)) {
+      result.inSync.push(name);
+    } else {
+      result.drifted.push(name);
+    }
+  }
+  return result;
+}
+
+/**
+ * #118 (dev-install ops CLI) — idempotent sibling of `seedHarnessTemplates`:
+ * the same six desired templates, but `get`-before-write instead of
+ * unconditional delete+create — a converged dev-install re-run performs no
+ * gateway writes at all (the idempotency contract, #118). Per template:
+ * missing → create; present and drifted (`templateMatches` above) →
+ * delete + create; present and matching → left alone. `sharedEnv` is the
+ * shared-env ConfigMap read (`readSharedEnv`), exactly as the
+ * `seedHarnessTemplates` re-seed one-liner passes it (deployment.md) — a
+ * caller that passed `{}` would see every template drift and re-create
+ * them without the shared env.
+ */
+export async function ensureHarnessTemplates(
+  gateway: GatewayClient,
+  config: BackendConfig,
+  sharedEnv: Record<string, string>,
+): Promise<EnsureTemplatesResult> {
+  const result: EnsureTemplatesResult = { created: [], recreated: [], unchanged: [] };
+  for (const { name, spec } of desiredHarnessTemplates(config, sharedEnv)) {
+    const live = await getLiveTemplate(gateway, name, config.workspace);
+    if (live === undefined) {
+      await gateway.createTemplate(spec, config.workspace);
+      result.created.push(name);
+    } else if (templateMatches(live, spec)) {
+      result.unchanged.push(name);
+    } else {
+      await gateway.deleteTemplate(name, config.workspace);
+      await gateway.createTemplate(spec, config.workspace);
+      result.recreated.push(name);
+    }
+  }
+  return result;
 }
