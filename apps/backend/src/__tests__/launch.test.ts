@@ -396,11 +396,13 @@ describe('POST /api/sandboxes/launch', () => {
     // The workloadTemplate is the configured template for that harness.
     const arg = fakes.createLaunch.mock.calls[0]?.[0];
     expect(arg.workloadTemplate).toBe(DEFAULT_HARNESS_TEMPLATES[harness].templateName);
-    // #26: each harness's state dir is exactly once in the composed policy.
-    const stateDir = HARNESS_STATE_DIRS[harness][0];
-    expect(arg.spec.policy.filesystem.readWrite.filter((p: string) => p === stateDir)).toHaveLength(
-      1,
-    );
+    // #26/#68: every one of the harness's state dirs is exactly once in the
+    // composed policy.
+    for (const stateDir of HARNESS_STATE_DIRS[harness]) {
+      expect(
+        arg.spec.policy.filesystem.readWrite.filter((p: string) => p === stateDir),
+      ).toHaveLength(1);
+    }
 
     // M3-b: the composed provider rides by reference when the body omits providers.
     expect(arg.spec.providers).toEqual([DEFAULT_PROVIDERS[harness]]);

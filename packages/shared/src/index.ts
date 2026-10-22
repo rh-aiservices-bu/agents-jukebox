@@ -29,15 +29,21 @@ export function cloneSandboxName(name: string): string {
   return `clone-${name}`;
 }
 
-// Per-harness state dirs each harness needs in `read_write` (S2:136-149 — dirs
-// do not pre-exist on the k8s path; #26 also needs the pinned repo + /tmp for
-// tmux sockets + /dev/null + the .config read-only entry, S2:233-237).
+// Per-harness state dirs each harness needs in `read_write` (#68). Each dir
+// is pre-created 0777 in the image and listed in
+// `/etc/codebox/sandbox-state-dirs`. Landlock skips any path that does not
+// exist at start, so the two lists must match exactly.
 export const HARNESS_STATE_DIRS: Record<Harness, readonly string[]> = {
-  ccbox: ['/sandbox/.claude'], // S8:104 — ANTHROPIC_API_KEY, ~/.claude
-  ocbox: ['/sandbox/.local/share/opencode'], // S8:105 — auth.json at ~/.local/share/opencode
-  qcbox: ['/sandbox/.qwen'], // S8:106 — oauth_creds.json at ~/.qwen
-  cxbox: ['/sandbox/.codex'], // S8:107 — CODEX_AUTH_* env; dir inferred [INFERENCE]
-  ompbox: ['/sandbox/.omp/agent'], // S8:108 — ~/.omp/agent/.env
+  ccbox: ['/sandbox/.claude'],
+  ocbox: [
+    '/sandbox/.config/opencode',
+    '/sandbox/.local/share/opencode',
+    '/sandbox/.local/state/opencode',
+    '/sandbox/.cache/opencode',
+  ],
+  qcbox: ['/sandbox/.qwen'],
+  cxbox: ['/sandbox/.codex'],
+  ompbox: ['/sandbox/.omp'],
 };
 
 export * from './auth.js';

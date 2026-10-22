@@ -1,6 +1,8 @@
 # ADR-003 — Repo isolation: whole PVC + per-sandbox filesystem policy
 
 > **Superseded by [ADR-010](ADR-010-agent-entity-and-storage.md) (2026-10-22).** Isolation is now a volume boundary (one PVC per agent) with a mandatory per-sandbox policy granting that volume, not a policy pinning one repo on a shared PVC. The verified policy constraints (startup-only, prover limits, `/dev/pts`) remain valid: see `docs/project/lessons.md`.
+>
+> **Amended (2026-10-22, #68):** the state dirs are now pre-created by the image, and ompbox's dir is `/sandbox/.omp`; see `lessons.md`.
 
 Status: decided + spike-verified (spike S2 **go**, 2026-10-10 — per-sandbox
 filesystem policy pins the working repo, enforced under `hard_requirement`,

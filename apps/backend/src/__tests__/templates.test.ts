@@ -31,13 +31,19 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-// D8 (ratified 2026-10-13) — image tags in config, digests in status.md.
+// D8 (ratified 2026-10-13), pins updated for #68 — image refs are
+// `tag@sha256` (invariant 5), matching DEFAULT_HARNESS_TEMPLATES in config.ts.
 const D8_IMAGES: Record<Harness, string> = {
-  ccbox: 'quay.io/guimou/ccbox:2.1.296',
-  ocbox: 'quay.io/guimou/ocbox:1.19.0',
-  qcbox: 'quay.io/guimou/qcbox:0.25.1',
-  cxbox: 'quay.io/guimou/cxbox:0.162.1',
-  ompbox: 'quay.io/guimou/ompbox:18.10.1',
+  ccbox:
+    'quay.io/guimou/ccbox:2.1.303-1@sha256:ece8da7e84dac5c2a91941633ae2c78de56d2a03a5f86c6602b054c56fa51b34',
+  ocbox:
+    'quay.io/guimou/ocbox:1.19.3-1@sha256:da104761057380af557dd4c36b8bac52045b07486e8adf012d1cfe1a01583e95',
+  qcbox:
+    'quay.io/guimou/qcbox:0.25.3-1@sha256:fd20e896b2b4e2904bc190825670b68cbfff58652f4a6f0611956fe191762319',
+  cxbox:
+    'quay.io/guimou/cxbox:0.163.0-1@sha256:ccb605df68cc76f0edfb6fe2e28ff33e81f7083ba32aab9e824eabb4c7c3101b',
+  ompbox:
+    'quay.io/guimou/ompbox:18.12.2-1@sha256:d7b245c93a57ae67a9415e83f47a4a99c5be991e999387fc22d8f327a7692f60',
 };
 
 // #39 (M3-c) — the shared non-secret env (ADR-006 channel 1) every seeded

@@ -27,10 +27,25 @@ describe('HARNESS_STATE_DIRS', () => {
     }
   });
 
-  it('matches the S8-quoted paths exactly', () => {
+  it('matches the #68 ccbox sandbox-state-dirs manifests exactly', () => {
     expect(HARNESS_STATE_DIRS.ccbox).toEqual(['/sandbox/.claude']);
-    expect(HARNESS_STATE_DIRS.ocbox).toEqual(['/sandbox/.local/share/opencode']);
+    expect(HARNESS_STATE_DIRS.ocbox).toEqual([
+      '/sandbox/.config/opencode',
+      '/sandbox/.local/share/opencode',
+      '/sandbox/.local/state/opencode',
+      '/sandbox/.cache/opencode',
+    ]);
     expect(HARNESS_STATE_DIRS.qcbox).toEqual(['/sandbox/.qwen']);
-    expect(HARNESS_STATE_DIRS.ompbox).toEqual(['/sandbox/.omp/agent']);
+    expect(HARNESS_STATE_DIRS.cxbox).toEqual(['/sandbox/.codex']);
+    expect(HARNESS_STATE_DIRS.ompbox).toEqual(['/sandbox/.omp']);
+  });
+
+  it('no entry is /sandbox itself, and none lies under /sandbox/repos', () => {
+    for (const harness of HARNESS_NAMES) {
+      for (const dir of HARNESS_STATE_DIRS[harness]) {
+        expect(dir).not.toBe('/sandbox');
+        expect(dir === '/sandbox/repos' || dir.startsWith('/sandbox/repos/')).toBe(false);
+      }
+    }
   });
 });
