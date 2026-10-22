@@ -1,6 +1,6 @@
 ---
 name: domain-rules
-description: agents-jukebox's hard invariants and documentation rules as a review checklist — OpenShell-native workers, repos PVC + filesystem policy, credential handling, gateway auth, one image per harness, no ConfigMap/Secret mounts, PR-only git flow. Preloaded into the implementer, blueprint-implementer and reviewer agents via their autoloadSkills frontmatter; load it when writing or reviewing changes outside those agents.
+description: agents-jukebox's hard invariants and documentation rules as a review checklist — OpenShell-native agent sandboxes, agent volume + filesystem policy, credentials relayed never persisted, authenticated console and gateway, one image per harness, no ConfigMap/Secret mounts, backend-enforced authorization, PR-only git flow. Preloaded into the implementer, blueprint-implementer and reviewer agents via their autoloadSkills frontmatter; load it when writing or reviewing changes outside those agents.
 hide: true
 ---
 
@@ -9,60 +9,79 @@ hide: true
 These are the non-negotiable rules for this repository. Every change must
 comply. Violations break the product's integrity.
 
-> **See also:** the `AGENTS.md` invariants (numbered 1–7) and the ADRs in
-> `docs/architecture/adrs/` — these rules restate them as review checks.
+> **See also:** the `AGENTS.md` invariants (numbered 1–8) and the ADRs in
+> `docs/architecture/adrs/` (ADR-010 to ADR-013 are the Phase 3
+> decisions) — these rules restate them as review checks. Verified
+> platform facts are in `docs/project/lessons.md`.
 
-## 1. OpenShell-native workers (ADR-001)
+## 1. OpenShell-native agent sandboxes (ADR-001, invariant 1)
 
-Workers are OpenShell sandboxes on the gateway's Kubernetes driver. Never
-Apptainer-in-container, never plain pods bypassing OpenShell, never a
-launch path that bypasses the OpenShell SDK.
+Agents run as OpenShell sandboxes on the gateway's Kubernetes driver.
+Never Apptainer-in-container, never plain pods bypassing OpenShell, never
+a create path that bypasses the OpenShell SDK.
 
-**Check:** any sandbox-creation code path goes through the gateway's
-Kubernetes driver via `@nvidia/openshell-sdk`. No local container runtimes
-in the launch path.
+**Check:** any sandbox-creation code path goes through the gateway facade
+(`apps/backend/src/gateway/`, the only runtime SDK import point). No local
+container runtimes, no direct pod creation.
 
-## 2. Repos PVC + filesystem policy (ADR-003)
+## 2. Agent volume + filesystem policy (ADR-010, invariant 2)
 
-Every worker sandbox mounts the repos PVC at `/sandbox/repos` AND carries a
-per-sandbox filesystem policy pinning the one working repository. No launch
-path skips the policy.
+Every agent sandbox mounts its agent PVC at `/sandbox` (plus the optional
+shared volume at `/sandbox/shared/<name>`) AND carries a per-sandbox
+filesystem policy granting exactly those paths under `hard_requirement`.
+No create path skips the policy.
 
-**Check:** every create request the console composes includes the repos PVC
-mount and the per-sandbox filesystem policy. A create without both is a
-high finding.
+**Check:** every create request the console composes includes the agent
+volume mount and the policy; `read_write` never contains `/`; policy
+changes trigger a recreate (filesystem policy is startup-only). A create
+without both is a high finding.
 
-## 3. Credential isolation (ADR-006)
+## 3. Credentials never persisted (ADR-012, invariant 3)
 
-Harness/LLM credentials never live in the console backend or sandbox env.
-They attach per create via OpenShell providers (git, inference), injected
-only for provider-profile-authorized endpoints. Secrets never go through
-`--env` or volume mounts — the Kubernetes driver does not support
-caller-selected ConfigMap/Secret mounts; do not add them.
+Harness/LLM/tool credentials are never persisted by the console: not in
+the database, env, logs or chart values. They are relayed once to
+OpenShell providers and referenced by name afterwards. Secrets never go
+through `--env` or volume mounts — the Kubernetes driver does not support
+caller-selected ConfigMap/Secret mounts; do not add them (invariant 6).
 
-**Check:** no secret value, token or API key in backend code, sandbox env
-composition, or config files. Shared non-secret env is injected by the
-backend at create time from its ConfigMap. A hardcoded credential or a
-`--env` secret is a high finding.
+**Check:** the relay route stores only `{name, provider_name, hosts,
+env_var}`; its body is excluded from request logging; a log-scrubber test
+exists; no secret value in backend code, migrations, sandbox env
+composition, chart values or config files. Shared non-secret env rides the
+inline spec `environment` only. A persisted or logged secret is a high
+finding.
 
-## 4. Gateway authentication (ADR-001, invariant 4)
+## 4. Nothing unauthenticated (ADR-011, invariant 4)
 
-The gateway is never exposed unauthenticated: browser traffic via OIDC,
-backend-to-gateway via service credential.
+Every `/api/*` route except `/api/health` and `/api/auth/*`, and every
+`/term` websocket upgrade, requires the Keycloak session (session JWT or
+single-use ticket). Backend-to-gateway uses the service credential.
 
-**Check:** no unauthenticated route to the gateway in UI code, backend
-client code or Helm values. An anonymous access path is a high finding.
+**Check:** new routes register `authenticate` (or `requireAdmin`); the
+websocket rejects before upgrade; no anonymous path to the gateway in UI,
+backend or Helm values. An anonymous access path is a high finding.
 
-## 5. One image per harness (ADR-005, invariant 5)
+## 5. One image per harness (invariant 5)
 
-Sandbox templates (`quay.io/guimou/<box>:<tag>`) are one per ccbox image.
-Never bundle harnesses into one image; never hardcode an image that belongs
-in a template value.
+Harness images (`quay.io/guimou/<box>:<tag>`, pinned by digest in the
+catalog) are one per ccbox image. Never bundle harnesses into one image;
+never hardcode an image that belongs in catalog data.
 
-**Check:** harness-to-template mapping is data (template names), not
-baked-in image logic. Five harnesses, five templates.
+**Check:** harness-to-image mapping is data (catalog rows or
+`DEFAULT_HARNESS_TEMPLATES` until M10), not baked-in logic.
 
-## 6. Git permissions (`.omp/RULES.md`)
+## 6. Backend-enforced authorization (ADR-011, invariant 8)
+
+Every agent operation is authorized in the backend against owner,
+shared-with principals (user or group) and the admin group. The UI is
+never the only gate.
+
+**Check:** every agent route resolves the agent through the shared
+authorization helper before acting; route tests cover owner / shared user
+/ shared group / admin / stranger / unauthenticated. A route that trusts a
+client-supplied owner or role is a high finding.
+
+## 7. Git permissions (`.omp/RULES.md`)
 
 Committing is allowed without asking — on the correct branch per
 `CONTRIBUTING.md` (never `main`, never direct pushes to `dev`). Pushing to
@@ -73,23 +92,33 @@ branch the user has already reviewed without asking again.
 **Check:** no push, no PR, no `git commit` on `main`/`dev`, no force-push
 in any agent instruction or code path. Issue closing is the user's.
 
-## 7. Documentation is the project's memory (`docs/README.md`)
+## 8. Documentation is the project's memory (`docs/README.md`)
 
 `AGENTS.md` stays lean (index + invariants + instructions); knowledge lives
-in `docs/` pointed at from there. ADRs are admission-gated — a decision
-record exists only if a future engineer could plausibly get it wrong at
-real cost without it. Spikes are recorded under `docs/project/spikes/`;
-an unrun spike gates the surfaces that depend on it.
+in `docs/` pointed at from there. ADRs are admission-gated and superseded,
+never deleted. Verified platform facts go to `docs/project/lessons.md`.
+Spikes are recorded under `docs/project/spikes/`; an unrun spike gates the
+surfaces that depend on it (S11 gates the network allowlist composition).
 
 **Check:** a behavior/design change updates `docs/architecture/`,
-`docs/project/status.md`, and ADRs where admission applies; obsolete docs
-are removed. No gated surface built before its spike lands.
+`docs/project/status.md`, `lessons.md` and ADRs where admission applies;
+obsolete docs are removed. No gated surface built before its spike lands.
 
-## 8. Verification discipline (`AGENTS.md` instructions)
+## 9. UI pattern (ADR-013)
 
-Lint + typecheck + tests before completing work; UI changes verified in the
-browser; sandbox behavior changes exercised against a real gateway, not
-mocks only.
+PatternFly 6 only, `pf-v6-` classes, `--pf-t--` tokens, no hardcoded
+colors; the shell and contexts follow `rh-aiservices-bu/sardeenz`; both
+themes verified; session token never in `localStorage`.
+
+**Check:** a UI diff with a `pf-v5`/bare `pf-` class, a hex color outside
+assets, or a new shell component that duplicates a sardeenz one is a
+finding.
+
+## 10. Verification discipline (`AGENTS.md` instructions)
+
+Lint + typecheck + tests before completing work; UI changes verified in
+the browser in both themes; sandbox behavior changes exercised against a
+real gateway, not mocks only.
 
 **Check:** completion claims carry gate evidence; a UI change without
 browser verification or a sandbox change without real-gateway exercise is

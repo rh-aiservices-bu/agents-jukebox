@@ -1,5 +1,7 @@
 # ADR-006 — Shared configuration: backend-injected env and PVC-hosted central AGENTS.md, not ConfigMap mounts
 
+> **Amended by [ADR-012](ADR-012-credential-relay-and-curated-exposure.md) (2026-10-22).** Channel 1 (shared non-secret env) now rides the inline create spec `environment`, merged with per-agent env, instead of being baked into templates. Channel 2 (providers) is unchanged in mechanism; the relay is its creation path. Channel 3 (central `.config/AGENTS.md` by clone-time symlink) is retired with the shared repos PVC.
+
 Status: decided (2026-10-09) · create-request composition settled + verified
 live (spike S6, 2026-10-10) · channel-3 wiring mechanism spike-verified
 (spike S7, 2026-10-10) · six-template re-create lifecycle addendum

@@ -1,0 +1,192 @@
+# Phase 3 plan — Agent portal
+
+Status: **drafted 2026-10-22 and mirrored to GitHub** (milestones M6–M11,
+issues #68–#97, plus #52 carried into M7). The issue is the tracker;
+this file is the revision artifact — revise here first, then amend the
+issue.
+
+| Item | Issue | Item | Issue | Item | Issue |
+|---|---|---|---|---|---|
+| 6.1 | #68 | 7.5 | #76 | 9.3 | #86 |
+| 6.2 | #69 | 8.1 | #77 | 9.4 | #87 |
+| 6.3 | #70 | 8.2 | #78 | 9.5 | #88 |
+| 6.4 | #71 | 8.3 | #79 | 9.6 | #89 |
+| 7.1 | #72 | 8.4 | #80 | 10.1 | #90 |
+| 7.2 | #73 | 8.5 | #81 | 10.2 | #91 |
+| 7.3 | #74 | 8.6 | #82 | 10.3 | #92 |
+| 7.4 | #75 | 8.7 | #83 | 10.4 | #93 |
+| (gateway OIDC enable) | #52 → M7 | 9.1 | #84 | 10.5 | #94 |
+| | | 9.2 | #85 | 11.1–11.3 | #95–#97 |
+
+Read with: [`../overall-plan.md`](../overall-plan.md) (why this phase
+exists and what we keep from Phases 0–2),
+[`../lessons.md`](../lessons.md) (verified facts about the gateway and
+the cluster that every item below relies on),
+[`../../architecture/overview.md`](../../architecture/overview.md)
+(target architecture), ADR-010 to ADR-013 (the decisions this phase
+implements).
+
+## Goal
+
+A user of the organization opens the console URL, logs in with the
+configured Keycloak realm, sees the agents available to them, starts or
+resumes one and works with it in a browser terminal. They can create
+further agents by picking a harness and storage, configure each agent's
+OpenShell exposure (allowed websites, environment variables, credentials
+substituted at LLM or tool endpoints) from the console, and share an
+agent with other users or groups. An administrator curates which
+harnesses exist, which network access is allowed globally, and which
+shared credentials and volumes users may attach.
+
+Everything below is the technical foundation; scenario helpers ("an agent
+for my accounting tasks") come after this phase.
+
+## What changes versus Phases 0–2
+
+| Phase 0–2 shape | Phase 3 shape |
+|---|---|
+| Stateless launch of `<harness>-<repo>` sandboxes | Persistent **agent** record (PostgreSQL); the sandbox is the agent's runtime |
+| One shared repos PVC, policy pins one repo | Private volume per agent; optional admin-provided shared volume (ADR-010) |
+| Repo list + clone-via-sandbox as entry point | Retired; the agent clones inside its own volume |
+| No console authentication | Keycloak OIDC login on every API and websocket route; owner / shared-with / admin (ADR-011) |
+| Credentials pre-created by the operator with the CLI | Relayed by the backend to OpenShell providers, never persisted; admin shared providers (ADR-012) |
+| Two images (nginx + backend) | One image, Fastify serves the SPA (ADR-013) |
+| Hand-rolled PatternFly shell | sardeenz UI skeleton: masthead, sidebar, theme toggle, notifications, user menu (ADR-013) |
+| Empty default command (login shell); harness never ran | Harness starts at launch inside tmux; images adapted for the sandbox uid |
+
+## Milestones
+
+Numbering continues from M5. Each milestone is one shippable increment
+with a milestone branch and one PR into `dev`. Items are sized for a
+fresh agent with this repository's context; each carries acceptance
+criteria and the verification expected. "Real gateway" means the dev
+cluster's OpenShell gateway, never a mock only.
+
+### M6 — Harness runs
+
+Goal: a harness actually starts through the console and makes a real
+LLM call through provider substitution. Nothing later is testable
+without this; it is also the smallest milestone.
+
+| # | Item | Acceptance | Verification |
+|---|---|---|---|
+| 6.1 | **ccbox images usable by an arbitrary uid.** In `guimou/ccbox` (user-owned), make the five images run as any uid in the OpenShift SCC range: group-writable `/home/coder` (`chgrp 0`, `chmod g=u`), harness binaries and their npm trees world-readable and executable, `HOME` honoured when the driver sets it (OpenShell sets `/sandbox`). Keep the images working for the workstation launchers. Publish tags and record their digests. | `openshell sandbox exec` as uid 1000790000 runs `<harness> --version` in all five images; the workstation `ccbox` smoke still passes in the ccbox repo. | Live on the dev cluster; digest table in `lessons.md`. |
+| 6.2 | **Launch starts the harness.** Default sandbox command becomes the harness CLI inside the tmux session (not a login shell); `HOME` and harness state dirs live on the agent volume (M8) — for M6, on the sandbox's own workspace. Remove the free-text command and editor Select from the launch form. | Opening the terminal shows the harness prompt, not a shell; a stopped-then-started sandbox resumes the same tmux session. | Real gateway, browser terminal, screenshot in the PR. |
+| 6.3 | **First end-to-end LLM call.** With the `m8-*` providers attached, a prompt typed in the harness returns a model answer through the MaaS endpoint; the real key never appears in the pod env. | One recorded transcript per harness that has a working provider profile (minimum: ccbox). | Real gateway; S8 spike record updated with the result, `lessons.md` gotcha 1 closed. |
+| 6.4 | **Harness network baselines.** Import `firewall-domains-<harness>.txt` from ccbox into `packages/shared` as the per-harness minimum egress allowlist (the hosts a harness needs to function at all). Data only; consumed by M9. | Shared constant per harness with a provenance comment and a test that it is non-empty and well-formed. | Unit tests. |
+
+### M7 — Platform: one image, PostgreSQL, login, UI shell
+
+Goal: the deployable foundation. One container serves API and SPA, every
+route is authenticated against Keycloak, the database exists with a
+migration runner, and the sardeenz UI skeleton is in place with empty
+pages. Nothing agent-specific yet.
+
+| # | Item | Acceptance | Verification |
+|---|---|---|---|
+| 7.1 | **Single image.** Backend serves the built frontend with `@fastify/static` (SPA fallback); one `Dockerfile` at the repo root; Helm chart collapses to one Deployment, one Service, one Route; nginx config and the frontend image are removed; version surfaces reduced to Chart `version`/`appVersion`, the workspace `package.json` files and one image tag. | `helm template` renders 1 Deployment + 1 Service + 1 Route + PVC + ConfigMap; `curl /` returns the SPA and `/api/health` the JSON. | Gate + Helm lint + live deploy on the dev cluster. |
+| 7.2 | **PostgreSQL store.** `pg` pool from `DATABASE_URL`, numbered SQL migrations under `apps/backend/src/db/migrations/`, runner under a Postgres advisory lock (sardeenz pattern), `schema_migrations` table, run at startup; Helm template for an in-cluster PostgreSQL (StatefulSet + PVC + existing-Secret reference, never a templated password) with an `external.url` alternative; dev instructions for a local Postgres. Integration tests run against a real database when `TEST_DATABASE_URL` is set, skip otherwise. | Backend refuses to start without a reachable DB; migrations idempotent across two replicas. | Gate + a CI job with a Postgres service container. |
+| 7.3 | **Keycloak login (backend).** OIDC Authorization Code flow with PKCE against the realm's console client; backend-issued session JWT (`@fastify/jwt`) carrying `sub`, username, email, groups; `authenticate` and `requireAdmin` decorators; admin = member of the configured Keycloak group; public routes limited to `/api/health`, `/api/auth/*`, static assets; websocket `/term` authenticated by a short-lived ticket. Users table upserted at login (`sub`, username, email, last groups snapshot). Rework the existing `OIDC_*` env into a documented auth config block; the gateway service credential (M5 #51) is unchanged. | Unauthenticated `/api/*` → 401; non-admin on an admin route → 403; login round-trip against the dev Keycloak works; token never in `localStorage`. | Gate + live login on the dev cluster. |
+| 7.4 | **UI shell (sardeenz pattern).** Add `react-router`; port the sardeenz skeleton to React 19 + Biome: `Page` with masthead (hamburger, brand, Sun/Moon theme toggle writing `pf-v6-theme-dark`, notification badge + drawer, user dropdown with logout), sidebar `Nav` from a routes table with version footer, `AuthContext`, `NotificationContext` (toasts + drawer), `ConnectionContext` states (initializing, connecting, failed, access denied), Login / OAuth callback / Access denied pages. Pages: Agents (empty state), Administration (admin only, empty). Remove `ConsoleShell.tsx` and the launch form. | Both themes render correctly; keyboard navigation and ARIA labels on every control; no `pf-` class without the `v6` prefix; no hardcoded colors. | Vitest + browser verification in both themes with screenshots. |
+| 7.5 | **Deployment docs.** Rewrite `deployment.md` and `keycloak-configuration.md` for the single release: console client redirect URIs, groups mapper, admin group, DB secret, image. Record the from-scratch install order and verify it on the dev cluster. | A fresh namespace reaches the login page following the doc only. | Live run; doc links resolve. |
+
+### M8 — Agents
+
+Goal: the agent as the unit. A user lists their agents (owned and shared),
+creates one by choosing a harness and storage, launches, stops, resumes,
+deletes it, and works in its terminal. Legacy repo-centric code is
+retired.
+
+| # | Item | Acceptance | Verification |
+|---|---|---|---|
+| 8.1 | **Agent schema + store.** Migrations: `agents` (id, name, description, owner_sub, harness, storage_mode `private`/`shared`, volume_name, shared_volume_name, generation, created_at, updated_at), `agent_shares` (agent_id, principal_type `user`/`group`, principal, granted_by, created_at). Store module with typed queries; access query "agents visible to (sub, groups)". | Store tests against the real DB; unique (owner, name). | Integration tests. |
+| 8.2 | **Agent API with authorization.** `GET/POST /api/agents`, `GET/PATCH/DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`. Every handler resolves the agent then checks owner / shared / admin in the backend; the UI is never the only gate (invariant 8). Error shape stays the unified `{error:{code,message}}`. | 403 for a non-shared user, 404 never leaks existence to strangers (use 403 consistently or 404 consistently — decide and document). | Gate + route tests. |
+| 8.3 | **Private volume per agent.** Backend creates a PVC per agent through the Kubernetes API with its ServiceAccount (admission labels `openshell.ai/sandbox-attachable=true` + workspace label; size from harness defaults); mounted at `/sandbox` so it is `HOME`, harness state and workspace at once; deleted with the agent (confirmation + explicit "delete data" switch). Optional shared volume (admin-registered PVC name, M10) mounted at `/sandbox/shared/<name>`. Policy: `read_write` grants the agent volume paths and the shared mount; `hard_requirement`; `/dev/pts` and `/tmp` as before. | Two agents on the same harness never see each other's files; stop/start keeps data; recreate (generation bump) keeps data. | Real gateway denial matrix (S2 method) recorded in `lessons.md`. |
+| 8.4 | **Agent runtime lifecycle.** Sandbox name `agent-<id>`; create through the **inline** spec path (S6-verified; the template path rejects per-create env and M9 needs env) with image/resources from the harness catalog; requestId derived from (workspace, agent id, generation) with the bump-once retry on poisoned ids; `start`, `stop`, `recreate` (generation+1, used when config requires it), `status` projected onto the agent (`off`, `starting`, `running`, `stopping`, `error`). Remove `seedHarnessTemplates` and the six templates. | State machine tests; live start/stop/resume/recreate on the dev cluster. | Real gateway. |
+| 8.5 | **Terminal per agent.** `/term/:agentId` reuses the tmux + xterm bridge with the M7 ticket auth and the 8.2 authorization; reconnect replays tmux history. | Owner and a shared user both reach the same session; a stranger gets 403 before the upgrade. | Real gateway + browser. |
+| 8.6 | **Agents UI.** Agents page: cards or table with harness, status, owner, shared badge, Start/Stop/Open/Delete; Create-agent modal (name, harness from the catalog, storage private or shared volume); Agent page with a Terminal tab and a Sharing tab (add user or group principal). Notifications for lifecycle transitions. | Browser-verified in both themes; empty, loading, error states; confirmation on delete. | Vitest + browser screenshots. |
+| 8.7 | **Retire the repo-centric code.** Remove `repos.ts`, clone routes, the clone sweeper, `<harness>-<repo>` naming helpers, worker labels, the second-worker warning, `infra/repos/.config`, their tests and docs; mark ADR-008 superseded and fold its replay-state findings into ADR-009's amendment. | No reference to `repos`, `clone`, `WORKER_LABEL_KEY` remains outside `lessons.md` and superseded ADRs. | `rg` sweep + gate. |
+
+### M9 — Agent configuration
+
+Goal: the curated OpenShell exposure per agent, intersected with the
+admin's global policy; credentials relayed and never stored.
+
+| # | Item | Acceptance | Verification |
+|---|---|---|---|
+| 9.1 | **Spike S11 — network policy shape.** Verify on OpenShell 0.1.3: the `network_policies` schema (host/port/path allow rules, binary scoping), whether `policy update` applies host changes live (S2 hinted yes), interaction with the K8s `NetworkPolicy` (S5: allow-all at K8s level, OpenShell governs), DNS behaviour, and the prover's coverage of network rules. Record in `docs/project/spikes/S11-network-policy.md`. Gates 9.3. | Written verdict with the exact policy YAML that worked. | Live spike. |
+| 9.2 | **Config schema + API.** `agent_config` (agent_id, allowed_hosts text[], env jsonb non-secret, updated_at); `agent_credentials` (agent_id, name, provider_name, hosts text[], env_var, created_at) — values are never columns. `GET/PUT /api/agents/:id/config`; validation (hostnames, env names, reserved names such as `HOME`, `PATH`). Changing config marks the agent `restart required` unless S11 shows live update. | Store + route tests; a secret value in a PUT is rejected at the schema level. | Integration tests. |
+| 9.3 | **Network allowlist composition.** Effective allowlist = harness baseline (6.4) ∪ agent `allowed_hosts`, ∩ admin global allowlist (M10; until then, a config-file allowlist). Compose the OpenShell network policy at create/recreate; apply live when S11 permits. | Agent reaches an allowed host and is denied a non-allowed one; an admin-blocked host is denied even if the agent lists it. | Real gateway denial test. |
+| 9.4 | **Credential relay.** `POST /api/agents/:id/credentials` with `{name, envVar, hosts[], value}`: backend generates a provider profile from the S8 harness adaptation table (binaries per harness) plus the hosts, creates the OpenShell provider with the value in the same request, stores only the reference, logs never contain the value; `DELETE` removes the provider; rotation = delete + create. Attach the agent's providers (and admin shared ones) at create/recreate. | Value absent from DB, logs, pod spec and sandbox env; substitution observed at the authorized host; deny on a wrong host. | Real gateway; invariant 3 test in the backend (log scrubber). |
+| 9.5 | **Env injection.** Inline spec `environment` = admin shared env (ConfigMap, ADR-006 channel 1) merged with agent env (agent wins except reserved names); placeholders for credentials come from the provider profile. | Env visible inside the sandbox exactly as composed; secrets never present. | Real gateway. |
+| 9.6 | **Configuration UI.** Agent page gains a Configuration tab: allowed websites (chips with validation, baseline shown read-only, admin-blocked shown disabled), environment variables (key/value table), credentials (name, env var, hosts, value field write-only, "replace" action), and a "Restart to apply" banner. | Browser-verified both themes; write-only secret fields never echo a value. | Vitest + screenshots. |
+
+### M10 — Administration
+
+Goal: the admin supersedes user choices and curates what users can pick.
+
+| # | Item | Acceptance | Verification |
+|---|---|---|---|
+| 10.1 | **Harness catalog.** Table `harnesses` (key, display name, image, tag, digest, default command, resources, volume size default, enabled, provider profile template) seeded from today's `DEFAULT_HARNESS_TEMPLATES`; admin CRUD API + UI; the create-agent modal lists enabled harnesses only. | Disabling a harness hides it from users but keeps existing agents runnable. | Tests + browser. |
+| 10.2 | **Global network policy.** Table `global_network_policy` (allowed hosts, blocked hosts, mode `allowlist`/`open`); admin UI; 9.3 reads it. | Effective policy of an agent is viewable by its owner and the admin. | Tests + real gateway. |
+| 10.3 | **Shared providers and volumes.** Admin registers gateway providers (created with the CLI or through the relay) as shareable, and PVCs as attachable shared volumes; users pick from these lists. | A shared provider attaches to an agent without the user knowing the value; a shared volume mounts read-write at `/sandbox/shared/<name>`. | Real gateway. |
+| 10.4 | **Advanced policy panel (admin).** Read-only view of the composed OpenShell policy per agent plus a raw override (YAML) applied at next recreate, with the prover result shown. | Override round-trips; a prover `unsupported` result is shown, not hidden. | Real gateway. |
+| 10.5 | **Resource and quota defaults.** Per-harness CPU/memory/volume defaults from the catalog, admin-editable; per-user agent count limit. | Limits enforced in the backend with clear 4xx codes. | Tests. |
+
+### M11 — Release 0.4.0
+
+| # | Item | Acceptance | Verification |
+|---|---|---|---|
+| 11.1 | **From-scratch deployment run.** Fresh namespace, follow `deployment.md` only: Keycloak client, DB secret, chart install, first login, first agent, first LLM answer. Fix every doc gap found. | Runbook executes without tribal knowledge. | Live. |
+| 11.2 | **Docs and ADR sweep.** `overview.md`, `status.md`, `lessons.md`, ADR statuses, per-area `AGENTS.md`; remove anything describing the Phase 0–2 shape as current. | Link sweep clean; markdownlint clean. | Docs gate. |
+| 11.3 | **Release.** CHANGELOG `0.4.0`, version surfaces, PR `dev` → `main`, tag `v0.4.0` (the first tag ever; `main` is at the founding commit today). | Tag exists; `main` matches `dev`. | GitHub. |
+
+## Execution order and dependencies
+
+```text
+M6 ──► M7 ──► M8 ──► M9 ──► M10 ──► M11
+ │      │      │      │
+ │      │      │      └─ 9.1 (spike S11) first; 9.3 depends on it
+ │      │      └─ 8.1 → 8.2 → 8.3/8.4 → 8.5 → 8.6; 8.7 last
+ │      └─ 7.1 and 7.2 independent; 7.3 needs 7.2; 7.4 needs 7.3
+ └─ 6.1 first (image work in the ccbox repo); 6.2/6.3 need it; 6.4 independent
+```
+
+M6 is deliberately small and first: it closes the one blocker that has
+been open since spike S8 and gives every later milestone a working
+harness to test against.
+
+## Risks and open questions
+
+- **Inline create path and per-agent env (8.4, 9.5).** S6 verified the
+  inline path equivalent to the template path, including resources and
+  mounts. It has not been exercised with `environment` plus providers
+  plus a network policy in one request. First live test of 8.4 should
+  send the full shape.
+- **PVC creation by the backend (8.3).** Needs RBAC on
+  `persistentvolumeclaims` in the sandbox namespace and the admission
+  labels; CephFS RWX is what the cluster offers. RWO would also do for a
+  private volume but prevents the console from reading it; keep RWX for
+  now.
+- **Policy with `/sandbox` as HOME (8.3).** `read_write` may not contain
+  `/`; `/sandbox` is fine. Driver HOME is `/sandbox` (S2 finding) which
+  is why the agent volume mounts there.
+- **Live network-policy update (9.1).** If `policy update` does not
+  apply host changes live, every allowlist edit means a recreate; the
+  UI already models "restart required", so the product still works.
+- **ccbox image changes (6.1)** happen in another repository with its own
+  release cadence. The console pins digests, so a ccbox change never
+  surprises a deployed console.
+- **Shared agents share everything** (storage, credentials, session).
+  Accepted for this phase (decision 3 in `overall-plan.md`); per-user
+  sessions on a shared agent are a later phase.
+- **Keycloak reachability from the browser** for the code flow: the
+  realm must be reachable at the issuer URL used by the backend. The
+  dev RHBK instance is platform-side; verify in 7.3 before building the
+  UI on it.
+
+## Not in this phase
+
+Scenario helpers and harness auto-selection; chat-mode UI per harness;
+per-user sessions inside a shared agent; namespace-per-user tenancy;
+metrics; Kata runtime class (S9 no-go on this cluster).

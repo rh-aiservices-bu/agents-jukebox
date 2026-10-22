@@ -8,6 +8,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Changed
+
+- **Project redirection to the agent portal (Phase 3).** The product is
+  an organizational portal where users log in, create, share and work
+  with persistent agents, not a stateless `<harness>-<repo>` launcher.
+  New decisions ADR-010 (agent entity + private volume), ADR-011 (users,
+  ownership, sharing, admin group), ADR-012 (credential relay, curated
+  exposure), ADR-013 (single image, PostgreSQL, sardeenz UI pattern);
+  ADR-002/003/005/008 superseded, ADR-006/009 amended. Plan in
+  `docs/project/plans/phase-3.md` (M6–M11), roadmap and status
+  rewritten, verified platform facts collected in
+  `docs/project/lessons.md`, invariants 2–4 reworded and invariant 8
+  added in `AGENTS.md`. No code changes in this entry.
+
 ## [0.3.3] — 2026-10-22
 
 ### Added

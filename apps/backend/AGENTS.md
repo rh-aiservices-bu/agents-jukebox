@@ -3,13 +3,33 @@
 ## Context
 
 - Node 22 + TypeScript (ESM, `module: NodeNext`) + Fastify 5.
-- `src/app.ts` exports `createApp(): FastifyInstance` (the injection point for all routes/features); `src/index.ts` is the only file that calls `.listen()`.
-- **Gotcha:** NodeNext ESM requires the `.js` extension on relative imports (`import { createApp } from './app.js'`) — TypeScript resolves it to the `.ts` source.
-- Port: `PORT` env, default 3000; listens on `0.0.0.0` (host-reachable at `host.containers.internal:3000`); logs teed to `logs/backend.log`.
-- Repos root: `REPOS_ROOT` env (non-secret path config), default `/sandbox/repos` (the repos PVC mount); read in `createApp()` so tests drive it per case; `GET /api/repos` fails loud with 503 when the root is missing.
-- Tests use `fastify.inject` (in-memory, no sockets) — never start a server in a test.
-- @nvidia/openshell-sdk is in use from M1 (clone flow). ALL runtime SDK imports live in src/gateway/ (single integration point; other modules may import SDK types — and test files the SDK error classes — only). No credentials or secrets here, ever — the git provider is referenced by NAME only (GIT_PROVIDER_NAME); credential material is user-side on the gateway (ADR-006, invariant 3).
+- `src/app.ts` exports `createApp()` (the injection point for all routes);
+  `src/index.ts` is the only file that calls `.listen()`.
+- **Gotcha:** NodeNext ESM requires the `.js` extension on relative
+  imports (`import { createApp } from './app.js'`).
+- Port: `PORT` env, default 3000; listens on `0.0.0.0`; logs teed to
+  `logs/backend.log`.
+- `@nvidia/openshell-sdk` runtime imports live ONLY in `src/gateway/`
+  (single integration point; other modules import SDK types only).
+- Tests use `fastify.inject` (in-memory, no sockets) — never start a
+  server in a test. Store tests run against a real PostgreSQL when
+  `TEST_DATABASE_URL` is set and skip otherwise (Phase 3, M7).
+- Target module layout (Phase 3, `docs/architecture/overview.md`
+  § Backend modules): `gateway/`, `db/` (pool, `migrations/*.sql`,
+  stores), `auth/`, `agents/`, `policy/`, `credentials/`, `term/`,
+  `admin/`. Phase 0–2 modules (`repos.ts`, `repos/`, `launch/templates.ts`,
+  `shared-env.ts` template baking) are retired in M8.
+- Patterns to lift from `rh-aiservices-bu/sardeenz`
+  (`apps/backend/src/`): `db/migrate.ts` (advisory lock, numbered SQL),
+  `plugins/auth.ts` (`authenticate` / `requireRole` decorators, public
+  route prefixes), `routes/auth.ts` (OAuth state in the DB). Adapt role
+  resolution to the Keycloak groups claim, not Kubernetes RBAC.
+- Credentials: a relay route holds a secret value for one request only;
+  its body is never logged (invariant 3, ADR-012). Add a log-scrubber
+  test whenever a route receives a secret.
+- Error bodies: one structured shape, `{ error: { code, message } }`.
 
 ## Commands
 
-- `pnpm -C apps/backend dev` / `build` / `test` / `typecheck` (gate commands: `CONTRIBUTING.md` § Quality gate).
+- `pnpm -C apps/backend dev` / `build` / `test` / `typecheck` (gate
+  commands: `CONTRIBUTING.md` § Quality gate).

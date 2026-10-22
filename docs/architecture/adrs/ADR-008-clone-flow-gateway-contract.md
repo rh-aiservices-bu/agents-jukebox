@@ -1,5 +1,7 @@
 # ADR-008 — Clone-flow gateway contract: one-shot sandboxes, deterministic requestId, fromConnect error facade
 
+> **Superseded by [ADR-010](ADR-010-agent-entity-and-storage.md) (2026-10-22).** The clone flow is retired: an agent clones inside its own volume with its own credentials (ADR-012). The requestId / at-most-once / replay-state findings and the exec-stream truncation (#36) are kept in `docs/project/lessons.md` and in ADR-009's amendment.
+
 Status: decided + live-verified (M1 validation run, 2026-10-12 — real
 clone through the console: 202 → provisioning → completed → sandbox
 deleted; at-most-once enforced live)
