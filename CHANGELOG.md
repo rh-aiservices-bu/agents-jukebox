@@ -16,6 +16,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `firewall-domains*.txt` (provenance commit recorded in
   `network-baselines.ts`), with a documented refresh script. Data only —
   M9 (9.3) composes it into the effective policy.
+- PostgreSQL store (#73): `pg` pool, `DATABASE_*` env, advisory-locked
+  numbered migrations at startup (fails loud), `postgresql.*` chart values
+  (StatefulSet + PVC + Service, existing-Secret password, `externalUrlSecret`
+  alternative), CI Postgres service container.
 
 ### Changed
 

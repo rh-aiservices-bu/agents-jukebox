@@ -73,13 +73,55 @@ before it.
    realm and both clients to exist.
 6. **The console Helm release last** — one release into the `openshell`
    sandbox namespace (M3-a topology); it mounts the repos PVC and calls
-   the gateway, so everything above must be in place.
+   the gateway, so everything above must be in place. Create the
+   PostgreSQL password Secret (`postgresql.existingSecret`, below) before
+   this step — the chart never templates it and `helm install` fails
+   loud without it.
 
 ## Storage classes
 
 | Class | Provisioner | Required for |
 | --- | --- | --- |
 | `ocs-external-storagecluster-cephfs` | ODF (CephFS) | The shared repos PVC — the RWX class both the S4 repos-PVC mount and the chart's `reposPvc.storageClass` require (`infra/helm/agents-jukebox/values.yaml`) |
+
+## PostgreSQL
+
+Pre-create the password Secret before `helm install`/`upgrade` — the chart
+never templates a password value (invariant 6):
+
+```sh
+oc -n openshell create secret generic agents-jukebox-postgresql \
+  --from-literal=password="$(openssl rand -hex 24)"
+```
+
+Values (all under `postgresql.*` unless noted):
+
+| Key | Meaning |
+|---|---|
+| `postgresql.enabled` | `true` = in-cluster StatefulSet; `false` = external database via `externalUrlSecret` |
+| `postgresql.image.{repository,tag,digest}` | Red Hat sclorg `rhel9/postgresql-16`, pinned by digest |
+| `postgresql.database` / `postgresql.username` | Non-secret identifiers |
+| `postgresql.existingSecret` / `existingSecretPasswordKey` | Pre-created Secret NAME + key holding the password |
+| `postgresql.persistence.{size,storageClass}` | PVC size/class (`volumeClaimTemplate data`) |
+| `postgresql.externalUrlSecret.{name,key}` | Pre-created Secret holding the full `postgresql://` URL (external case only) |
+| `console.database.{mountPath,poolMax}` | Where the console mounts the DB Secret; `DATABASE_POOL_MAX` |
+
+External alternative: set `postgresql.enabled=false` and
+`postgresql.externalUrlSecret.name` to a Secret whose `key` (default `url`)
+holds the full URL — append `?sslmode=require` (or similar) to the URL
+itself if the external database needs it; the chart has no separate
+`sslmode` value. Setting both `postgresql.enabled=true` and
+`externalUrlSecret.name`, or neither, fails the render loudly.
+
+The in-cluster image needs the `registry.redhat.io` pull secret present in
+the release namespace (the OpenShift global pull secret normally covers
+this — verify on cluster). The `data-<release>-postgresql-0` PVC is
+**retained on uninstall** (no `volumeClaimTemplates` cleanup) — delete it
+manually to fully tear down a release. Replicas are safe: the migration
+runner serialises on a Postgres advisory lock, so the first console pod to
+reach `runMigrations` wins and the rest no-op. The first console pod may
+restart a few times until PostgreSQL's readiness probe passes — this is
+expected, not a failure.
 
 ## Fresh-cluster gotchas
 
@@ -120,8 +162,9 @@ in one Deployment `<release>-console`: Fastify serves `/api/*`, the
 paths, hashed `/assets/*` cached immutable, `index.html` `no-cache`); one
 ClusterIP Service on `console.port` (3000); one edge-TLS Route
 (`route.name`, host auto-assigned) straight to that Service — no proxy
-tier; plus the repos PVC, the shared-env ConfigMap and the console
-ServiceAccount/Role/RoleBinding; probes on `/api/health`. Chart values
+tier; plus the repos PVC, the shared-env ConfigMap, the console
+ServiceAccount/Role/RoleBinding and the PostgreSQL StatefulSet/Service
+(issue #73, `## PostgreSQL` above); probes on `/api/health`. Chart values
 live under `console.*` (renamed from `backend.*` in #72; `frontend.*`
 removed — a stale overlay fails the render). The full picture — gateway,
 controller, PVC, templates, relation to ccbox — lives in the

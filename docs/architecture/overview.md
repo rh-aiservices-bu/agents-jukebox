@@ -88,7 +88,7 @@ flowchart LR
 | Module | Role |
 |---|---|
 | `gateway/` | The only place that imports the OpenShell SDK at runtime; facade with deterministic requestIds and the bump-once retry (ADR-009) |
-| `db/` | `pg` pool, migrations, stores (agents, shares, config, credentials refs, users, catalog) |
+| `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog) |
 | `auth/` | OIDC code flow, session JWT, `authenticate` / `requireAdmin`, websocket tickets |
 | `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |

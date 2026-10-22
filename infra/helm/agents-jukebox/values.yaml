@@ -60,6 +60,11 @@ console:
       drop: ["ALL"]
     seccompProfile:
       type: RuntimeDefault
+  # PostgreSQL client side (issue #73). The DB Secret is mounted read-only at
+  # mountPath; the backend env carries only file PATHS (invariant 6 pattern).
+  database:
+    mountPath: /etc/agents-jukebox-db
+    poolMax: 10
 # Shared NON-SECRET env (ADR-006 channel 1): the console reads this ConfigMap
 # via its own ServiceAccount and bakes the entries into all six workload
 # templates at create time — new sandboxes only (each env change re-creates
@@ -93,6 +98,42 @@ reposPvc:
   accessModes:
     - ReadWriteMany
   workspace: default
+
+# PostgreSQL (ADR-013, issue #73). Exactly ONE of:
+#  - enabled: true — in-cluster StatefulSet + Service + PVC (volumeClaimTemplate
+#    `data`, retained on uninstall). The password is NEVER a value: it lives in
+#    the pre-created Secret `existingSecret` under `existingSecretPasswordKey`
+#    (docs/architecture/deployment.md § PostgreSQL).
+#  - enabled: false + externalUrlSecret.name — an existing Secret whose `key`
+#    holds the full postgresql:// URL of an external database.
+postgresql:
+  enabled: true
+  # Red Hat sclorg image: runs under the arbitrary uid restricted-v2 assigns
+  # (no runAsUser/fsGroup set); POSTGRESQL_* env; data in /var/lib/pgsql/data.
+  image:
+    repository: registry.redhat.io/rhel9/postgresql-16
+    tag: "9.8-1791974013"
+    digest: "sha256:791a6f14563178d1bbcd3515bc7dc80c1ae0788a829ff26551cdedbf8f50f0d2"
+  database: agents_jukebox
+  username: agents_jukebox
+  existingSecret: agents-jukebox-postgresql # Secret NAME only; chart never templates it
+  existingSecretPasswordKey: password
+  persistence:
+    size: 1Gi
+    storageClass: "" # empty = cluster default class (RWO)
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: 500m, memory: 512Mi }
+  containerSecurityContext:
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+    seccompProfile:
+      type: RuntimeDefault
+  externalUrlSecret:
+    name: "" # existing Secret holding the full URL (used only when enabled=false)
+    key: url
 
 # OpenShift Route exposing the console: publicly-trusted edge
 # termination in front of the plain-HTTP console Service — the cluster

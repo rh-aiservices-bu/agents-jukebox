@@ -18,7 +18,9 @@ sandbox uid, harness started at launch, first real LLM answer).
 
 M7 in progress on `milestone/m7-platform`: 7.1 single image (#72) — one
 Fastify image serves API, websocket and SPA; chart = one
-Deployment/Service/Route.
+Deployment/Service/Route. 7.2 PostgreSQL store (#73) — `pg` pool,
+advisory-locked migrations, chart StatefulSet; live DB deploy verify on
+cluster.
 
 ## What works today (0.3.3 on `dev`, live-validated 2026-10-19/22)
 

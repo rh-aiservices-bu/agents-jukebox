@@ -18,7 +18,9 @@
   (single integration point; other modules import SDK types only).
 - Tests use `fastify.inject` (in-memory, no sockets) — never start a
   server in a test. Store tests run against a real PostgreSQL when
-  `TEST_DATABASE_URL` is set and skip otherwise (Phase 3, M7).
+  `TEST_DATABASE_URL` is set and skip otherwise (Phase 3, M7) — use
+  `src/__tests__/helpers/test-database.ts` (`describeWithDatabase`,
+  `createTestSchema`).
 - Target module layout (Phase 3, `docs/architecture/overview.md`
   § Backend modules): `gateway/`, `db/` (pool, `migrations/*.sql`,
   stores), `auth/`, `agents/`, `policy/`, `credentials/`, `term/`,
@@ -33,6 +35,41 @@
   its body is never logged (invariant 3, ADR-012). Add a log-scrubber
   test whenever a route receives a secret.
 - Error bodies: one structured shape, `{ error: { code, message } }`.
+
+## Database
+
+- Layout under `src/db/`: `connection.ts` (env loader + `Pool` factory +
+  `verifyConnection`), `migrate.ts` (advisory-locked runner),
+  `migrations/NNN-name.sql` (numbered SQL files), `stores/` (one module per
+  aggregate, added from #73 onward).
+- Env (loaded by `loadDatabaseConfig`, never `loadConfig`):
+
+  | Var | Required | Default |
+  |---|---|---|
+  | `DATABASE_URL` | exactly one of this or `DATABASE_URL_PATH` | — |
+  | `DATABASE_URL_PATH` | exactly one of this or `DATABASE_URL` | — |
+  | `DATABASE_PASSWORD_PATH` | optional; overrides the URL's password | — |
+  | `DATABASE_POOL_MAX` | optional | 10 |
+  | `DATABASE_CONNECT_TIMEOUT_MS` | optional | 10000 |
+
+- Startup order (`src/index.ts`): config → DB config → pool → `verifyConnection`
+  → `runMigrations` → gateway → `createApp` → `listen`. Any failure prints one
+  `ERR: database unreachable at <host>:<port>/<db>: <code>: <message>` line
+  (never the connection string) and exits 1.
+- Migration rules: next free 3-digit number (`NNN-name.sql`, lowercase
+  kebab-case name); never edit an already-applied file — add a new one;
+  transaction-safe SQL only (no `CREATE INDEX CONCURRENTLY`, no own
+  `BEGIN`/`COMMIT` — the runner wraps each file); idempotent where cheap
+  (`CREATE TABLE IF NOT EXISTS`, etc.).
+- The `build` script copies `src/db/migrations` → `dist/db/migrations` (the
+  Dockerfile ships whatever lands in `dist/`) — `tsc` alone does not copy
+  `.sql` files.
+- Store convention: one module per aggregate, `src/db/stores/<aggregate>-store.ts`;
+  every function takes a `Queryable` (a `Pool` or a transaction `PoolClient`)
+  as its first argument — no module-level pool singleton; a
+  `<Aggregate>Row` interface mirrors the table's snake_case columns and is
+  mapped to the camelCase domain type; parameterised `$n` queries only
+  (never interpolate values into SQL); no ORM.
 
 ## Commands
 
