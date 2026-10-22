@@ -117,7 +117,14 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 - Kata runtime class: plumbing works, runtime unavailable on this cluster
   (S9 no-go).
 - Image pulls of the ccbox images take ~2 min cold; a sandbox is `ready`
-  in ~45 s warm; stop takes ~9 s.
+  in ~45 s warm; stop takes ~9 s. The #68 images (~5.4 GB each) took up
+  to ~4.5 min cold, and five parallel first pulls on the single dev node
+  hit `DiskPressure`: kubelet evicted a provisioning sandbox and the
+  gateway dropped it (the retry, from the cached image, was ready in
+  6 s). The node reports disk pressure repeatedly; after a re-seed,
+  pre-pull or launch harnesses one at a time, and prune old images.
+  Sandbox state (e.g. codex's ~414 MB `~/.codex`) is ephemeral storage
+  too.
 
 ## ccbox images
 
@@ -146,9 +153,9 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   18.10.1 — digests in git history of `status.md` at `f917a4dc`.)
 - **omp natives (#68 L0):** omp looks for natives in `PI_NATIVES_DIR`
   first, then `~/.omp/natives`. A root-owned, read-only natives dir is
-  fine for loading pre-extracted natives; the root-owned case is only
-  partly proven at L0 (the owning uid's `utimes` still succeeds), so L2
-  is the real proof. Tree-sitter grammar downloads into
+  fine for loading pre-extracted natives: proven at L2 (omp maps
+  `/usr/local/lib/omp/natives/<ver>/pi_natives.*.node` from the root-owned
+  dir and nothing lands in `~/.omp/natives`). Tree-sitter grammar downloads into
   `<natives>/grammars` soft-fail against a read-only dir and retry after
   5 minutes (tracked in #117, accepted for now).
 - **codex, for #69/M8 (#68 L0):** on first start it copies about 430 MB
