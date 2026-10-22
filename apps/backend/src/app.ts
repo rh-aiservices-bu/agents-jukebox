@@ -1,5 +1,6 @@
 import { REPOS_MOUNT_PATH } from '@agents-jukebox/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
+import type { Pool } from 'pg';
 import type { BackendConfig } from './config.js';
 import type { GatewayClient } from './gateway/client.js';
 import { registerLaunchRoutes } from './launch/launch.js';
@@ -16,6 +17,7 @@ export interface CreateAppOptions {
   term?: { gateway: GatewayClient; config: BackendConfig };
   sandboxes?: { gateway: GatewayClient; config: BackendConfig };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
+  db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
 }
 
 export function createApp(options?: CreateAppOptions): FastifyInstance {
@@ -23,6 +25,13 @@ export function createApp(options?: CreateAppOptions): FastifyInstance {
   const reposRoot = process.env.REPOS_ROOT ?? REPOS_MOUNT_PATH;
 
   app.get('/api/health', async () => ({ status: 'ok' }));
+
+  if (options?.db) {
+    const db = options.db;
+    app.addHook('onClose', async () => {
+      await db.end();
+    });
+  }
 
   app.get('/api/repos', async (_request, reply) => {
     try {

@@ -121,3 +121,6 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   execution worked for M0–M3; M4–M5 skipped the plan step and drifted.
 - Status is disposable: history belongs in git and CHANGELOG, facts worth
   keeping belong here.
+- turbo 2 runs tasks in Strict env mode: an env var a task needs (e.g.
+  `TEST_DATABASE_URL`) must be listed in `turbo.json` or it is silently
+  filtered (installed turbo docs).

@@ -1,0 +1,86 @@
+{{- if .Values.postgresql.enabled }}
+{{- if not .Values.postgresql.existingSecret }}
+{{- fail "postgresql.existingSecret is required when postgresql.enabled — create the Secret first; the chart never templates a password" }}
+{{- end }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "agents-jukebox.fullname" . }}-postgresql
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "agents-jukebox.fullname" . }}-postgresql
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "postgresql") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "postgresql") | nindent 8 }}
+    spec:
+      # No runAsUser/fsGroup: restricted-v2 assigns them from the namespace range.
+      containers:
+        - name: postgresql
+          image: "{{ .Values.postgresql.image.repository }}:{{ .Values.postgresql.image.tag }}{{ with .Values.postgresql.image.digest }}@{{ . }}{{ end }}"
+          securityContext:
+            {{- toYaml .Values.postgresql.containerSecurityContext | nindent 12 }}
+          env:
+            - name: POSTGRESQL_USER
+              value: {{ .Values.postgresql.username | quote }}
+            # The image's only password channel; a reference to the existing
+            # Secret, never a templated value (ADR-013 § database credentials).
+            - name: POSTGRESQL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgresql.existingSecret }}
+                  key: {{ .Values.postgresql.existingSecretPasswordKey }}
+            - name: POSTGRESQL_DATABASE
+              value: {{ .Values.postgresql.database | quote }}
+          ports:
+            - name: postgresql
+              containerPort: 5432
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/pgsql/data
+          readinessProbe:
+            exec:
+              command: ["/usr/libexec/check-container"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["/usr/libexec/check-container", "--live"]
+            initialDelaySeconds: 120
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.postgresql.resources | nindent 12 }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "agents-jukebox.labels" . | nindent 10 }}
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.postgresql.persistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.postgresql.persistence.size | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "agents-jukebox.fullname" . }}-postgresql
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: postgresql
+      port: 5432
+      targetPort: postgresql
+  selector:
+    {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "postgresql") | nindent 4 }}
+{{- end }}

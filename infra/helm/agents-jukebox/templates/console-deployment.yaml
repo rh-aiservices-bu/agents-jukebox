@@ -4,6 +4,12 @@
 {{- if .Values.frontend }}
 {{- fail "values key frontend.* was removed (issue #72, single image) — drop it from the overlay" }}
 {{- end }}
+{{- if and .Values.postgresql.enabled .Values.postgresql.externalUrlSecret.name }}
+{{- fail "set exactly one database: postgresql.enabled=true OR postgresql.externalUrlSecret.name, not both" }}
+{{- end }}
+{{- if and (not .Values.postgresql.enabled) (not .Values.postgresql.externalUrlSecret.name) }}
+{{- fail "no database configured: set postgresql.enabled=true (with postgresql.existingSecret) or postgresql.externalUrlSecret.name" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -92,6 +98,20 @@ spec:
               value: {{ .Values.console.openshell.oidc.mountPath }}/{{ .Values.console.openshell.oidc.secretKey }}
             {{- end }}
             {{- end }}
+            # Database (issue #73): the target as a non-secret value, the
+            # secret material as a mounted-Secret file PATH only (the
+            # OPENSHELL_CLIENT_* / OIDC_CLIENT_SECRET_PATH pattern above).
+            {{- if .Values.postgresql.enabled }}
+            - name: DATABASE_URL
+              value: {{ printf "postgresql://%s@%s-postgresql:5432/%s" .Values.postgresql.username (include "agents-jukebox.fullname" .) .Values.postgresql.database | quote }}
+            - name: DATABASE_PASSWORD_PATH
+              value: {{ .Values.console.database.mountPath }}/{{ .Values.postgresql.existingSecretPasswordKey }}
+            {{- else }}
+            - name: DATABASE_URL_PATH
+              value: {{ .Values.console.database.mountPath }}/{{ .Values.postgresql.externalUrlSecret.key }}
+            {{- end }}
+            - name: DATABASE_POOL_MAX
+              value: {{ .Values.console.database.poolMax | quote }}
           ports:
             - name: http
               containerPort: {{ .Values.console.port }}
@@ -112,6 +132,11 @@ spec:
             # the clone flow writes into (invariant 2).
             - name: repos
               mountPath: {{ .Values.console.repos.mountPath }}
+            # Database Secret — the password (in-cluster) or the full URL
+            # (external), mounted by name only (no credential in the chart).
+            - name: database
+              mountPath: {{ .Values.console.database.mountPath }}
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /api/health
@@ -145,3 +170,16 @@ spec:
             # adopted into the release via `helm --take-ownership` (it
             # carried no helm ownership annotations).
             claimName: {{ .Values.reposPvc.name }}
+        - name: database
+          secret:
+            {{- if .Values.postgresql.enabled }}
+            secretName: {{ .Values.postgresql.existingSecret }}
+            items:
+              - key: {{ .Values.postgresql.existingSecretPasswordKey }}
+                path: {{ .Values.postgresql.existingSecretPasswordKey }}
+            {{- else }}
+            secretName: {{ .Values.postgresql.externalUrlSecret.name }}
+            items:
+              - key: {{ .Values.postgresql.externalUrlSecret.key }}
+                path: {{ .Values.postgresql.externalUrlSecret.key }}
+            {{- end }}

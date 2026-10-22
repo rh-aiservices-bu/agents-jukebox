@@ -27,3 +27,13 @@ pushed to {{ .Values.console.image.repository }}:{{ .Values.console.image.tag }}
 
 Values rename (issue #72): backend.* is now console.*; frontend.* is gone.
 An overlay still carrying either key fails the render — move or drop it.
+
+Database:
+{{- if .Values.postgresql.enabled }}
+  StatefulSet/Service {{ include "agents-jukebox.fullname" . }}-postgresql, password from Secret
+  {{ .Values.postgresql.existingSecret }} (key {{ .Values.postgresql.existingSecretPasswordKey }}) — must exist
+  before install; the PVC data-{{ include "agents-jukebox.fullname" . }}-postgresql-0 is retained on uninstall.
+{{- else }}
+  URL from Secret {{ .Values.postgresql.externalUrlSecret.name }} (key {{ .Values.postgresql.externalUrlSecret.key }}).
+{{- end }}
+  The console pod may restart until PostgreSQL is ready — it refuses to start without a reachable DB.

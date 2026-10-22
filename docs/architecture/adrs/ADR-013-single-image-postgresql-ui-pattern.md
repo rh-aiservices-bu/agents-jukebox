@@ -60,3 +60,12 @@ other console, `rh-aiservices-bu/sardeenz`.
 - Theming and layout decisions defer to sardeenz; when this project
   needs a component sardeenz lacks, build it in PatternFly 6 following
   sardeenz's `docs/development/pf6-guide/` conventions.
+- **Database credentials (#73).** The console reads the DB password/URL
+  as a mounted-Secret file PATH only (`DATABASE_PASSWORD_PATH` /
+  `DATABASE_URL_PATH`), never as an env value — the same pattern as the
+  mTLS and OIDC client-secret env (`OPENSHELL_CLIENT_*`,
+  `OIDC_CLIENT_SECRET_PATH`). The PostgreSQL pod itself receives
+  `POSTGRESQL_PASSWORD` via `secretKeyRef` — the sclorg image's only
+  supported channel — which is a Kubernetes reference, never a templated
+  value. Neither is a harness/LLM credential, so ADR-012 (which governs
+  those) does not apply; nothing is templated in either case.

@@ -120,7 +120,7 @@ function requiredEnv(env: Record<string, string | undefined>, name: string): str
 
 /** Positive-integer env with a default — the `PORT` fail-loud pattern
  * generalized (same message shape); used by the three `TERM_*` bounds. */
-function positiveIntEnv(
+export function positiveIntEnv(
   env: Record<string, string | undefined>,
   name: string,
   defaultValue: number,
