@@ -9,7 +9,7 @@ export type Harness = (typeof HARNESSES)[number];
 
 // Mirror of the launch label key (WORKER_LABEL_KEY — packages/shared). The
 // frontend cannot import it (no shared dependency); the value must stay in
-// sync with the backend's composeLaunchCreateRequest (launch.ts:104).
+// sync with the backend's composeLaunchCreateRequest (launch.ts, composeLaunchCreateRequest).
 const WORKER_LABEL_KEY = 'agents-jukebox.io/launch';
 
 // Phases that count as "a worker is running on this repo" (decision
