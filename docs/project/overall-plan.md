@@ -49,11 +49,11 @@ admin), ADR-012 (credential relay and curated exposure), ADR-013
 
 | Milestone | Goal |
 |---|---|
-| **M6 — Harness runs** | Images usable by the sandbox uid; the harness starts at launch; first real LLM answer through provider substitution. |
+| **M6 — Harness runs** | OpenShell 0.1.5 on the dev cluster and in the SDK; images usable by the sandbox uid; the harness starts at launch; first real LLM answer through provider substitution. |
 | **M7 — Platform** | One image serving API + SPA; PostgreSQL with migrations; Keycloak login on every route; sardeenz UI shell. |
 | **M8 — Agents** | Persistent agent entity with private volume, owner and sharing; lifecycle (start/stop/resume/recreate); terminal per agent; legacy retired. |
-| **M9 — Agent configuration** | Allowed websites, env vars and credentials per agent, relayed never stored, intersected with the admin policy. |
-| **M10 — Administration** | Harness catalog, global network policy, shared providers and volumes, advanced policy panel, quotas. |
+| **M9 — Agent configuration** | Allowed websites, env vars and credentials per agent, relayed never stored, intersected with the admin policy; review of the gateway's pending network rules by owners and admins; spikes S11 (network policy, drafts, advisor) and S12 (exposing a web UI). |
+| **M10 — Administration** | Harness catalog, global network policy, shared providers and volumes, advanced policy panel, quotas; policy advisor on, manual approval only; exposed services for web-UI harnesses if S12 allows. |
 | **M11 — Release 0.4.0** | From-scratch deployment run, docs sweep, first tag, `main` advanced. |
 
 User decisions that shape this phase (2026-10-21/22):
@@ -78,6 +78,21 @@ User decisions that shape this phase (2026-10-21/22):
 8. UI: follow `rh-aiservices-bu/sardeenz` (PatternFly 6, masthead, left
    nav, dark/light, user menu, notifications); one image serving the
    SPA from the backend.
+
+Added 2026-10-22 after the AgentOps workshop review
+(`plans/phase-3.md` § Amendment 2026-10-22):
+
+- **(9)** Pending network rules drafted by the gateway are reviewed by
+  the agent's owner and by admins, beside the typed hostname list; the
+  admin global allowlist is the ceiling.
+- **(10)** The OpenShell policy advisor is enabled gateway-wide in
+  manual approval mode; no auto mode is offered.
+- **(11)** Agents may serve a web UI (a tweaked VS Code harness)
+  exposed through the gateway, but only behind the Keycloak session;
+  spike S12 decides how before anything is built.
+- **(12)** OpenShell is upgraded to 0.1.5 before the live M6 work;
+  the upstream Agent Sandbox controller stays the dev-cluster pin, the
+  Red Hat build is the recorded alternative.
 
 ## Later (coarse, will change)
 

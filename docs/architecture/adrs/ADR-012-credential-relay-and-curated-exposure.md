@@ -1,7 +1,9 @@
 # ADR-012 — Credentials are relayed, never stored; OpenShell exposure is a curated subset intersected with the admin policy
 
 Status: decided (2026-10-22, Phase 3 redirection) · amends ADR-006
-(channels) · to be live-verified in M9 (plan items 9.3–9.5)
+(channels) · **amended 2026-10-22** (§ Amendment: pending-rule review,
+policy advisor, exposed services) · to be live-verified in M9 (plan
+items 9.3–9.5, 9.8) and M10 (10.6, 10.7)
 
 ## Context
 
@@ -83,3 +85,47 @@ relayed once to OpenShell providers and referenced by name afterwards.
 - A credential's authorized hosts and the allowed-websites list are
   distinct: the first is where a value may be substituted, the second is
   where the agent may connect at all. The UI explains both.
+
+## Amendment 2026-10-22 — pending-rule review, policy advisor, exposed services
+
+Context: the AgentOps workshop review (plan § Amendment 2026-10-22)
+showed two gateway features the curated model had not accounted for.
+The gateway **drafts a pending network rule** for every blocked
+binary → host:port (`GetDraftPolicy` / `ApproveDraftChunk` /
+`RejectDraftChunk`, with prover risk findings and a `review_token`),
+and the **policy advisor** lets the agent itself propose a rule from
+inside the sandbox (`http://policy.local`, approval mode `manual` or
+`auto`). Both are callable from the SDK the console already uses.
+
+Options considered for pending rules: (i) ignore them, typed list only;
+(ii) admins only review them; (iii) **owners and admins review them,
+with the admin global allowlist as the ceiling**, beside the typed
+list. For the advisor: (a) off; (b) **on gateway-wide, manual approval
+only**; (c) auto mode offered per agent.
+
+Decision: (iii) and (b).
+
+- **Pending-rule review** is a third source of allowed hosts next to
+  the harness baseline and the typed list: effective allowlist =
+  baseline ∪ typed hosts ∪ approved chunks, ∩ admin allowlist. Owner,
+  shared-with users and admins may approve or reject (the same
+  authorization as every agent operation, ADR-011); a chunk whose host
+  the admin policy blocks is shown but not approvable by a non-admin.
+  Approved chunks are recorded on the agent so a recreate keeps them;
+  the gateway's draft history is the audit trail. The UI shows the
+  prover's risk findings with each chunk and never hides a flagged one.
+- **Policy advisor** is enabled gateway-wide with
+  `proposal_approval_mode = manual`. A proposal is a pending chunk
+  with a justification and flows through the same review; the console
+  offers no auto mode and never passes `--approval-mode auto`. The
+  reason is the same as for option b above: an agent that can grant
+  itself network access makes the curated allowlist meaningless.
+- **Exposed services** (`ExposeService`) are wanted for harnesses that
+  serve a web UI, but only behind the Keycloak session (invariant 4).
+  How that gate is built — console reverse proxy or gateway-gated URL —
+  is spike S12's question; nothing is exposed before it lands.
+
+Consequences: items 9.8, 10.6 and 10.7 in the Phase 3 plan; spikes S11
+(questions 4–5) and S12; the credential profile's authorized hosts
+remain distinct from all three allowlist sources. The composition
+formula in § Decision reads with "∪ approved chunks" inserted.

@@ -40,7 +40,8 @@ the agent's PVC mounted at `/sandbox` (HOME, state and workspace in
 one), an optional admin-registered shared PVC at `/sandbox/shared/<name>`,
 a filesystem policy granting exactly those paths under `hard_requirement`
 (invariant 2), a network policy composed from the harness baseline, the
-agent's allowed websites and the admin global allowlist (ADR-012 [M9]),
+agent's allowed websites, the pending rules its owner or an admin
+approved, and the admin global allowlist (ADR-012 as amended [M9]),
 the merged environment (admin shared env + agent env), and the agent's
 providers by name. The sandbox is stopped and resumed without losing
 state and recreated (generation bump) when a startup-only setting
@@ -58,6 +59,16 @@ only the reference. The sandbox env carries placeholders; the supervisor
 substitutes the real value only on requests to the profile's authorized
 hosts from the profile's binaries. Admins may register shared providers
 and shared volumes for users to pick from [M10].
+
+When the harness tries a host it was not given, the gateway drafts a
+pending rule (binary, host, port, prover risk findings) and the console
+shows it beside the typed allowlist for the owner or an admin to approve
+or reject within the admin's ceiling [M9 9.8]. The gateway's policy
+advisor is on in manual mode, so a harness may also propose a rule from
+inside the sandbox; the proposal is just another pending chunk and is
+never auto-approved [M10 10.6]. Harnesses that serve a web UI can be
+exposed through the gateway and opened from the console behind the
+session, once spike S12 settles how [M10 10.7, provisional].
 
 ```mermaid
 flowchart LR
@@ -162,12 +173,15 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
 
 ## Deployment topology
 
-- OpenShell gateway via Helm (0.1.3): `compute_driver = "kubernetes"`,
-  `allow_driver_config = true`, resource admission on, OIDC mode with
-  Keycloak as issuer (ADR-007); the console talks to it with a service
-  credential (client credentials) over mTLS gRPC on 8080.
-- Agent Sandbox controller (v1.0.6) installed once per cluster;
-  OVN-Kubernetes enforces `NetworkPolicy` (S5).
+- OpenShell gateway via Helm (0.1.3 live; 0.1.5 target, plan item
+  6.0): `compute_driver = "kubernetes"`, `allow_driver_config = true`,
+  resource admission on, policy advisor on in manual mode [M10], OIDC
+  mode with Keycloak as issuer (ADR-007); the console talks to it with a
+  service credential (client credentials) over mTLS gRPC on 8080.
+- Agent Sandbox controller (upstream v1.0.6; the Red Hat build of Agent
+  Sandbox on OpenShift AI is the recorded alternative, `deployment.md`)
+  installed once per cluster; OVN-Kubernetes enforces `NetworkPolicy`
+  (S5).
 - Console release in the same namespace as the gateway (its sandbox
   namespace): one Deployment, one Service, one edge-TLS Route,
   PostgreSQL (in-cluster StatefulSet or external URL), the shared-env
