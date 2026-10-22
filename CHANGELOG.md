@@ -10,6 +10,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Dev-environment install recipe (#118): `infra/dev-install/install.sh`
+  converges a namespace through `check`/`namespace`/`controller`/
+  `gateway`/`realm`/`oidc-secret`/`oidc-enable`/`console-secrets`/
+  `console`/`profiles`/`templates`/`verify`, reconciling the Keycloak
+  realm per resource (never `partialImport`) and the six provider
+  profiles/templates through a new backend ops CLI
+  (`apps/backend/src/ops/`), run inside the console pod. No secret
+  value is ever an argument, printed, or written under the repo.
 - Console image CI (#115): `console-image.yml` builds and pushes
   `quay.io/rh-aiservices-bu/agents-jukebox` on `vX.Y.Z` tags and on branch
   dispatch (`<branch-slug>-<shortsha>`), registry token as BuildKit
@@ -57,6 +65,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- Helm chart `console.image.tag` is now required (#118): no default —
+  rendering or upgrading without it fails loudly instead of resolving
+  to the stale, nonexistent `"0.3.3"` placeholder. Added an optional
+  `console.image.digest` pin (renders `repo:tag@digest`), and the repos
+  PVC now carries `helm.sh/resource-policy: keep` so it survives a
+  `helm uninstall`.
 - Harness images usable by the arbitrary sandbox uid (#68, M6 6.1).
   `guimou/ccbox#86` pre-creates each harness's exact state dirs under
   `/sandbox` at 0777 (manifest `/etc/codebox/sandbox-state-dirs`,
