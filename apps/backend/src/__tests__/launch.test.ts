@@ -258,7 +258,12 @@ describe('POST /api/sandboxes/launch', () => {
     expect(body.sandboxName).toBe('ccbox-myrepo');
     expect(typeof body.requestId).toBe('string');
 
-    const expectedRequestId = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo');
+    const expectedRequestId = deterministicLaunchRequestId(
+      'default',
+      'ccbox-myrepo',
+      'ccbox',
+      'myrepo',
+    );
     expect(body.requestId).toBe(expectedRequestId);
 
     expect(fakes.createLaunch).toHaveBeenCalledTimes(1);
