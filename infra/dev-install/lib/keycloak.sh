@@ -17,7 +17,7 @@ kc_token() {
   KC_TOKEN=$(
     oc -n "$KEYCLOAK_NAMESPACE" get secret keycloak-initial-admin -o jsonpath='{.data.password}' |
       base64 -d |
-      curl -sf \
+      curl -sSf \
         --data-urlencode password@- \
         -d grant_type=password \
         -d client_id=admin-cli \
@@ -25,15 +25,21 @@ kc_token() {
         "${KEYCLOAK_URL}/realms/master/protocol/openid-connect/token" |
       jq -r '.access_token // empty'
   )
+  # -S (with -s) still prints curl's own diagnostic (e.g. "401
+  # Unauthorized") to stderr right before this die message, instead of
+  # swallowing it along with the rest of curl's stdout (N3) — useful when
+  # the admin password in keycloak-initial-admin is wrong or stale.
   [ -n "$KC_TOKEN" ] || die "failed to obtain a Keycloak admin token (check KEYCLOAK_URL/KEYCLOAK_NAMESPACE)"
 }
 
 # Raw call against an arbitrary absolute URL (used only for POST
-# /admin/realms, which is not scoped under the realm name).
+# /admin/realms, which is not scoped under the realm name). -S alongside
+# -f: a failing response prints curl's own diagnostic to stderr instead of
+# only the generic "curl: (22)" exit — callers still check the exit code.
 _kc_raw() {
   local method="$1" url="$2"
   shift 2
-  curl -sf -X "$method" \
+  curl -sSf -X "$method" \
     -H @<(printf 'Authorization: Bearer %s\n' "$KC_TOKEN") \
     -H 'Content-Type: application/json' \
     "$url" \
@@ -58,17 +64,34 @@ realm_template_path() {
 # Reconciles one client from the template. Returns 0 if it changed
 # something (create or PUT), 1 if it left the client unchanged (not an
 # error — see the `&&`-chain note in step_realm).
+#
+# This function (and everything it calls) runs inside `if
+# _realm_reconcile_client ...; then` in step_realm — bash's documented
+# behavior is that `errexit` is suppressed for the WHOLE call tree under
+# an `if`/`while`/`&&`/`||` condition, so `set -e` alone does not abort on
+# a failing kc_api/curl call in here (review finding B4: this used to
+# fail open — a 500 or a dropped connection was silently treated as "no
+# change needed" instead of aborting the install). Every mutating call and
+# every GET whose non-empty result the rest of the function relies on
+# therefore has its own explicit `|| die`.
 _realm_reconcile_client() {
   local tpl_client="$1" client_id
   client_id=$(jq -r '.clientId' <<<"$tpl_client")
 
-  local redirect_uri post_logout web_origin
-  redirect_uri="${PUBLIC_URL}/api/auth/callback"
-  post_logout="${PUBLIC_URL}/"
-  web_origin="${PUBLIC_URL}"
+  # Restrict the redirect/webOrigin/post-logout union to the console
+  # client only (review finding S4) — agents-jukebox-gateway is a
+  # service client with no browser redirect of its own; unioning the
+  # console's PUBLIC_URL into it was never correct.
+  local redirect_uri="" post_logout="" web_origin=""
+  if [ "$client_id" = "agents-jukebox-console" ]; then
+    redirect_uri="${PUBLIC_URL}/api/auth/callback"
+    post_logout="${PUBLIC_URL}/"
+    web_origin="${PUBLIC_URL}"
+  fi
 
   local existing
-  existing=$(kc_api GET "/clients?clientId=${client_id}" | jq -c '.[0] // empty')
+  existing=$(kc_api GET "/clients?clientId=${client_id}" | jq -c '.[0] // empty') ||
+    die "failed to look up client $client_id"
 
   local tpl_no_mappers
   tpl_no_mappers=$(jq -c 'del(.protocolMappers)' <<<"$tpl_client")
@@ -83,13 +106,16 @@ _realm_reconcile_client() {
       --arg postlogout "$post_logout" \
       '
         $tpl
-        | .redirectUris = (($tpl.redirectUris // []) + [$redirect] | unique)
-        | .webOrigins   = (($tpl.webOrigins // [])   + [$origin]   | unique)
+        | .redirectUris = (($tpl.redirectUris // []) + (if $redirect == "" then [] else [$redirect] end) | unique)
+        | .webOrigins   = (($tpl.webOrigins // [])   + (if $origin == "" then [] else [$origin] end)   | unique)
         | .attributes   = ($tpl.attributes // {})
-        | .attributes["post.logout.redirect.uris"] = $postlogout
+        | .attributes["post.logout.redirect.uris"] = (if $postlogout == "" then $tpl.attributes["post.logout.redirect.uris"] // "" else $postlogout end)
       ')
-    printf '%s' "$create_body" | kc_api POST '/clients' --data-binary @-
-    existing=$(kc_api GET "/clients?clientId=${client_id}" | jq -c '.[0] // empty')
+    printf '%s' "$create_body" | kc_api POST '/clients' --data-binary @- ||
+      die "failed to create client $client_id"
+    existing=$(kc_api GET "/clients?clientId=${client_id}" | jq -c '.[0] // empty') ||
+      die "failed to re-fetch client $client_id after creating it"
+    [ -n "$existing" ] || die "client $client_id not found immediately after creating it"
   else
     local id merged
     id=$(jq -r '.id' <<<"$existing")
@@ -102,12 +128,14 @@ _realm_reconcile_client() {
       '
         ($live * $tpl) as $base
         | $base
-        | .redirectUris = (($live.redirectUris // []) + ($tpl.redirectUris // []) + [$redirect] | unique)
-        | .webOrigins   = (($live.webOrigins // [])   + ($tpl.webOrigins // [])   + [$origin]   | unique)
+        | .redirectUris = (($live.redirectUris // []) + ($tpl.redirectUris // []) + (if $redirect == "" then [] else [$redirect] end) | unique)
+        | .webOrigins   = (($live.webOrigins // [])   + ($tpl.webOrigins // [])   + (if $origin == "" then [] else [$origin] end)   | unique)
         | .attributes   = (($live.attributes // {}) * ($tpl.attributes // {}))
         | .attributes["post.logout.redirect.uris"] = (
-            ((($live.attributes["post.logout.redirect.uris"] // "") | split("##") | map(select(length > 0)))
-             + [$postlogout] | unique | join("##"))
+            if $postlogout == "" then ($live.attributes["post.logout.redirect.uris"] // "")
+            else (((($live.attributes["post.logout.redirect.uris"] // "") | split("##") | map(select(length > 0)))
+             + [$postlogout] | unique | join("##")))
+            end
           )
         | del(.secret)
         | .id = $live.id
@@ -115,7 +143,8 @@ _realm_reconcile_client() {
     if [ "$(jq -S -c . <<<"$existing" | jq -S -c 'del(.secret)')" = "$(jq -S -c . <<<"$merged")" ]; then
       client_changed=0
     else
-      printf '%s' "$merged" | kc_api PUT "/clients/${id}" --data-binary @-
+      printf '%s' "$merged" | kc_api PUT "/clients/${id}" --data-binary @- ||
+        die "failed to update client $client_id"
     fi
   fi
 
@@ -132,17 +161,21 @@ _realm_reconcile_client() {
 }
 
 # Reconciles one protocol mapper by name under client id $1. Returns 0 if
-# it created or updated the mapper, 1 if it was already in sync.
+# it created or updated the mapper, 1 if it was already in sync. Called
+# from inside _realm_reconcile_client's own `if`, so (review finding B4)
+# every mutating/relied-upon call here needs its own `|| die` too.
 _realm_reconcile_mapper() {
   local client_id="$1" tpl_mapper="$2" name
   name=$(jq -r '.name' <<<"$tpl_mapper")
 
   local existing
   existing=$(kc_api GET "/clients/${client_id}/protocol-mappers/models" |
-    jq -c --arg n "$name" '[.[] | select(.name==$n)][0] // empty')
+    jq -c --arg n "$name" '[.[] | select(.name==$n)][0] // empty') ||
+    die "failed to look up protocol mapper $name on client $client_id"
 
   if [ -z "$existing" ]; then
-    printf '%s' "$tpl_mapper" | kc_api POST "/clients/${client_id}/protocol-mappers/models" --data-binary @-
+    printf '%s' "$tpl_mapper" | kc_api POST "/clients/${client_id}/protocol-mappers/models" --data-binary @- ||
+      die "failed to create protocol mapper $name on client $client_id"
     return 0
   fi
 
@@ -152,32 +185,41 @@ _realm_reconcile_mapper() {
   if [ "$(jq -S -c . <<<"$existing")" = "$(jq -S -c . <<<"$merged")" ]; then
     return 1
   fi
-  printf '%s' "$merged" | kc_api PUT "/clients/${client_id}/protocol-mappers/models/${id}" --data-binary @-
+  printf '%s' "$merged" | kc_api PUT "/clients/${client_id}/protocol-mappers/models/${id}" --data-binary @- ||
+    die "failed to update protocol mapper $name on client $client_id"
 }
 
 # --- groups --------------------------------------------------------------
 
-# Returns 0 (changed) if it created the group, 1 (unchanged) if it already existed.
+# Returns 0 (changed) if it created the group, 1 (unchanged) if it already
+# existed. Called from inside step_realm's own `if`, so (review finding
+# B4) the lookup and the create each need an explicit `|| die`.
 _realm_ensure_group() {
   local name="$1" existing
-  existing=$(kc_api GET "/groups?search=${name}&exact=true" | jq -r --arg n "$name" '[.[] | select(.name==$n) | .id][0] // empty')
+  existing=$(kc_api GET "/groups?search=${name}&exact=true" | jq -r --arg n "$name" '[.[] | select(.name==$n) | .id][0] // empty') ||
+    die "failed to look up group $name"
   [ -n "$existing" ] && return 1
-  printf '{"name":"%s"}' "$name" | kc_api POST '/groups' --data-binary @-
+  printf '{"name":"%s"}' "$name" | kc_api POST '/groups' --data-binary @- ||
+    die "failed to create group $name"
 }
 
 _group_id() {
-  kc_api GET "/groups?search=${1}&exact=true" | jq -r --arg n "$1" '[.[] | select(.name==$n) | .id][0] // empty'
+  kc_api GET "/groups?search=${1}&exact=true" | jq -r --arg n "$1" '[.[] | select(.name==$n) | .id][0] // empty' ||
+    die "failed to look up group $1"
 }
 
 # --- optional test user ----------------------------------------------------
 
 # Returns 0 (changed) on create or a group-membership fix, 1 (unchanged)
 # when the user already exists with both group memberships. Never resets
-# the password on an existing user (spec).
+# the password on an existing user (spec). Called from inside step_realm's
+# own `if`, so (review finding B4) every mutating/relied-upon call here
+# needs its own `|| die`.
 _realm_ensure_test_user() {
   local email existing user_id changed=0
   email="${TEST_USER}@agents-jukebox.local"
-  existing=$(kc_api GET "/users?username=${TEST_USER}&exact=true" | jq -c '.[0] // empty')
+  existing=$(kc_api GET "/users?username=${TEST_USER}&exact=true" | jq -c '.[0] // empty') ||
+    die "failed to look up test user $TEST_USER"
 
   local admins_id users_id
   admins_id=$(_group_id agents-jukebox-admins)
@@ -187,32 +229,46 @@ _realm_ensure_test_user() {
 
   if [ -z "$existing" ]; then
     jq -n --arg u "$TEST_USER" --arg e "$email" '{username:$u, email:$e, enabled:true, emailVerified:true}' |
-      kc_api POST '/users' --data-binary @-
-    existing=$(kc_api GET "/users?username=${TEST_USER}&exact=true" | jq -c '.[0] // empty')
+      kc_api POST '/users' --data-binary @- ||
+      die "failed to create test user $TEST_USER"
+    existing=$(kc_api GET "/users?username=${TEST_USER}&exact=true" | jq -c '.[0] // empty') ||
+      die "failed to re-fetch test user $TEST_USER after creating it"
     user_id=$(jq -r '.id' <<<"$existing")
+    [ -n "$user_id" ] && [ "$user_id" != "null" ] ||
+      die "test user $TEST_USER not found immediately after creating it"
 
-    kc_api PUT "/users/${user_id}/groups/${admins_id}" --data-binary '{}'
-    kc_api PUT "/users/${user_id}/groups/${users_id}" --data-binary '{}'
+    kc_api PUT "/users/${user_id}/groups/${admins_id}" --data-binary '{}' ||
+      die "failed to add test user $TEST_USER to agents-jukebox-admins"
+    kc_api PUT "/users/${user_id}/groups/${users_id}" --data-binary '{}' ||
+      die "failed to add test user $TEST_USER to agents-jukebox-users"
 
     local pwfile pass
     pwfile="$(test_user_password_path "$NS")"
     pass=$(rand_secret 24)
     printf '%s' "$pass" | write_secret_file "$pwfile"
-    jq -n --arg v "$pass" '{type:"password", value:$v, temporary:false}' |
-      kc_api PUT "/users/${user_id}/reset-password" --data-binary @-
+    # Read the password back from the 0600 file we just wrote, via
+    # --rawfile, instead of --arg: --arg would put the plaintext value
+    # itself in this process's argv (visible in /proc, ps, a core dump —
+    # review finding B3), whereas --rawfile takes only a path.
+    jq -n --rawfile v "$pwfile" '{type:"password", value:$v, temporary:false}' |
+      kc_api PUT "/users/${user_id}/reset-password" --data-binary @- ||
+      die "failed to set the test user's initial password"
     log "test user '${TEST_USER}' created; password written to $pwfile"
     return 0
   fi
 
   user_id=$(jq -r '.id' <<<"$existing")
   local member_ids
-  member_ids=$(kc_api GET "/users/${user_id}/groups" | jq -r '.[].id')
+  member_ids=$(kc_api GET "/users/${user_id}/groups" | jq -r '.[].id') ||
+    die "failed to list group memberships for test user $TEST_USER"
   if ! grep -qx "$admins_id" <<<"$member_ids"; then
-    kc_api PUT "/users/${user_id}/groups/${admins_id}" --data-binary '{}'
+    kc_api PUT "/users/${user_id}/groups/${admins_id}" --data-binary '{}' ||
+      die "failed to add test user $TEST_USER to agents-jukebox-admins"
     changed=1
   fi
   if ! grep -qx "$users_id" <<<"$member_ids"; then
-    kc_api PUT "/users/${user_id}/groups/${users_id}" --data-binary '{}'
+    kc_api PUT "/users/${user_id}/groups/${users_id}" --data-binary '{}' ||
+      die "failed to add test user $TEST_USER to agents-jukebox-users"
     changed=1
   fi
   [ "$changed" = "1" ]
@@ -291,18 +347,28 @@ step_oidc_secret() {
   # mounts it at a fixed name); confirmed against the chart template.
   secret_key="client-secret"
 
+  # Fetch into a shell variable first and validate it is non-empty before
+  # ever applying it (review finding S2) — piping the GET straight into
+  # secret_apply meant a transient failure (empty curl output, still exit
+  # 0 through the pipe under `-f`'s edge cases, or an empty `.value`) could
+  # overwrite the live Secret with an empty client secret. The value still
+  # never touches argv or a file: it stays in this one shell variable,
+  # scoped to this function, never echoed or exported.
+  local client_secret
+  client_secret=$(kc_api GET "/clients/${gw_id}/client-secret" | jq -j '.value') ||
+    die "failed to fetch the gateway client secret"
+  [ -n "$client_secret" ] || die "gateway client secret came back empty; refusing to apply it"
+
   if oc -n "$NS" get secret agents-jukebox-oidc >/dev/null 2>&1; then
     if cmp -s \
-      <(kc_api GET "/clients/${gw_id}/client-secret" | jq -j '.value') \
+      <(printf '%s' "$client_secret") \
       <(oc -n "$NS" get secret agents-jukebox-oidc -o jsonpath="{.data.${secret_key}}" | base64 -d); then
       log "unchanged"
       return 0
     fi
   fi
 
-  kc_api GET "/clients/${gw_id}/client-secret" |
-    jq -j '.value' |
-    secret_apply agents-jukebox-oidc "$secret_key"
+  printf '%s' "$client_secret" | secret_apply agents-jukebox-oidc "$secret_key"
 
   if oc -n "$NS" get deploy/agents-jukebox-console >/dev/null 2>&1; then
     oc -n "$NS" rollout restart deploy/agents-jukebox-console
