@@ -47,4 +47,10 @@ export const AUTH_ERROR_CODES = [
 
 export type AuthErrorCode = (typeof AUTH_ERROR_CODES)[number];
 
+// The callback redirects to `${publicUrl}/?auth_error=<code>` on failure
+// (apps/backend/src/auth/routes.ts) — name the query param here so a
+// consumer (#75's login UI) reads it from the contract instead of
+// hardcoding the string.
+export const AUTH_ERROR_QUERY_PARAM = 'auth_error';
+
 export const TERM_TICKET_PATH = '/api/term/ticket';

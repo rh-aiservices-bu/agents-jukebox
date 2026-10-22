@@ -84,3 +84,10 @@ seeded. Console release rev at backend 0.3.3 / frontend 0.3.3.
 - `.omp/` orchestration skills and `docs/development/agent-profile.md`
   describe the Phase 0–2 layout (repos PVC, templates); refresh when
   the Phase 3 code lands.
+- Console admin detection (#74) is unverified on the dev realm: the
+  `agents-jukebox-admins` group does not exist yet (only
+  `agents-jukebox-users` does, #52), and the console client's groups
+  mapper needs its **Add to ID token** flag confirmed ON (not just the
+  claim existing) or every user — including admins — gets `roles: []`.
+  The backend logs a warning naming the missing claim if this is
+  wrong; check that log first if admin detection looks broken.

@@ -87,8 +87,13 @@ the three choices this decision deferred:
   shape this ADR already named.
 - **Websocket (`/term`) tickets are single-use, short-lived and held in
   an in-memory per-pod store**, minted by an authenticated
-  `POST /api/term/ticket` and bound to the sandbox name and the
-  requesting session's `sub`. This is correct only because the console
+  `POST /api/term/ticket` and bound to the sandbox name; the ticket
+  also records the minting session's `sub`, but the upgrade handler
+  does not re-verify it against anything (there is no per-agent
+  ownership model yet — any authenticated user may mint a ticket for
+  any sandbox name, same as every other route today). The recorded
+  `sub` is for the per-agent authorization work landing in #75+, not a
+  guarantee enforced by #74. This is correct only because the console
   runs `replicaCount: 1` (`docs/architecture/deployment.md` § Console
   login); a multi-replica console needs a shared ticket store
   (follow-up, not built in #74).

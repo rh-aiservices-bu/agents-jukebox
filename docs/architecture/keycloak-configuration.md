@@ -61,7 +61,17 @@ Two clients, one per consumer:
   so tokens carry `groups: ["agents-jukebox-users"]` — the group→role
   path below consumes group names (S1 §6). The admin group is
   `agents-jukebox-admins` (`AUTH_ADMIN_GROUP` default, issue #74) —
-  membership grants the console's `admin` role.
+  membership grants the console's `admin` role. **This mapper is
+  distinct from the gateway client's own mapper setup above and must
+  be checked independently**: creating the claim WITHOUT "Add to ID
+  token" (e.g. the access-token-only form some kcadm recipes default
+  to) leaves the console's ID token with no `groups` claim at all —
+  the backend then logs `id token carries no groups claim — check the
+  console client groups mapper "Add to ID token"` (claim name only,
+  never a value) and silently grants every user zero roles, including
+  members of `agents-jukebox-admins`. If the console ever shows "admin
+  detection not working" with no other error, check this setting
+  first.
 - **Redirect URI**: Valid redirect URIs =
   `https://<route-host>/api/auth/callback` — the console Route
   auto-assigns the host `<route-name>-<namespace>.<apps-domain>` from
@@ -74,10 +84,14 @@ Two clients, one per consumer:
   end-session URL with this as `post_logout_redirect_uri`; it must be
   in the client's Valid post-logout redirect URIs or Keycloak rejects
   the redirect.
-- **Web origin**: `https://<route-host>` — required for the
-  browser-side authorization-code + PKCE request (issue #74); without
-  it Keycloak's CORS check rejects the authorization request from the
-  console's own origin.
+- **Web origin**: `https://<route-host>` — defensive, not load-bearing
+  for the current flow (issue #74): the authorization request is a
+  top-level browser redirect and the code exchange happens
+  server-to-server from the backend, so Keycloak's Web Origins CORS
+  check (which only gates direct browser XHR to Keycloak, e.g. a JS
+  adapter's silent-SSO iframe or a userinfo call) never runs against
+  this design today. Set it anyway so a future direct browser call to
+  Keycloak from the console origin isn't blocked by a missing entry.
 - **CLI browser flow needs localhost redirect URIs (observed live,
   2026-10-21)**: `openshell gateway add` opens Keycloak's
   authorization-code + PKCE flow with an EPHEMERAL localhost callback

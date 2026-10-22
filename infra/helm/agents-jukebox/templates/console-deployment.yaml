@@ -223,7 +223,10 @@ spec:
         # Console login Secret(s) (issue #74): a projected volume, because
         # the session secret and the optional client secret may live in two
         # different existing Secrets — a plain `secret:` volume can only
-        # reference one. defaultMode 0400 mirrors the database volume above.
+        # reference one. defaultMode 0400 (owner read-only; the database
+        # volume above takes Kubernetes' own `secret:` default, 0444) is
+        # fine under the restricted SCC the same way: `fsGroup` adds the
+        # group read bit regardless of the file mode's owner bits.
         - name: auth
           projected:
             defaultMode: 0400

@@ -21,6 +21,12 @@ export function buildLoggerOptions(
 ): FastifyServerOptions['logger'] {
   const options: NonNullable<FastifyServerOptions['logger']> = {
     level,
+    // `req.headers.*` paths are belt-and-braces only: the custom `req`
+    // serializer below replaces the whole request object with
+    // method/url/remoteAddress before pino ever sees it, so headers never
+    // reach redaction in the normal request-log path. They still apply to
+    // an ad-hoc `log.info({ headers }, ...)` call elsewhere, which is why
+    // they are kept rather than dropped (quality review L4).
     redact: {
       paths: [
         'req.headers.authorization',
@@ -40,7 +46,7 @@ export function buildLoggerOptions(
     },
   };
   if (stream !== undefined) {
-    (options as { stream?: NodeJS.WritableStream }).stream = stream;
+    options.stream = stream;
   }
   return options;
 }

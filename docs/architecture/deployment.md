@@ -160,9 +160,9 @@ Values (all under `console.auth.*` unless noted):
 on them — unlike the PostgreSQL exactly-one-of guard above), but
 `NOTES.txt` prints a warning and the console container fails fast at
 startup (`loadAuthConfig` requires both). The session is a stateless
-signed cookie (ASSUMPTION A1/A2 in issue #74's blueprint) — no
-server-side revocation, no refresh; expiry forces re-login. `/term`
-upgrade tickets are minted in-memory per console pod (ASSUMPTION A4) —
+signed cookie (ADR-011 as amended by issue #74) — no server-side
+revocation, no refresh; expiry forces re-login. `/term` upgrade
+tickets are minted in-memory per console pod (ADR-011 amendment) —
 safe only because `replicaCount: 1` (the single-image console runs one
 replica; a multi-replica ticket store is tracked as a follow-up, not
 built here).

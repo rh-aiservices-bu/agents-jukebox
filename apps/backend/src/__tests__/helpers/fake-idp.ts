@@ -1,4 +1,5 @@
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { sha256CodeChallenge } from '../../auth/oidc.js';
 
 export interface FakeIdpOverrides {
   claims?: Record<string, unknown>;
@@ -21,10 +22,18 @@ export interface FakeIdp {
 interface PendingAuth {
   codeChallenge: string;
   nonce: string;
+  redirectUri: string;
 }
 
-export async function createFakeIdp(opts: { issuer: string; clientId: string }): Promise<FakeIdp> {
-  const { issuer, clientId } = opts;
+export async function createFakeIdp(opts: {
+  issuer: string;
+  clientId: string;
+  /** Set to exercise the confidential-client path: the token endpoint
+   * then REQUIRES an `Authorization: Basic base64(clientId:clientSecret)`
+   * header instead of a `client_id` body param (M2). */
+  clientSecret?: string;
+}): Promise<FakeIdp> {
+  const { issuer, clientId, clientSecret } = opts;
   const { publicKey, privateKey } = await generateKeyPair('RS256');
   const { privateKey: foreignPrivateKey } = await generateKeyPair('RS256');
   const jwk = await exportJWK(publicKey);
@@ -43,8 +52,9 @@ export async function createFakeIdp(opts: { issuer: string; clientId: string }):
       const url = new URL(location);
       const codeChallenge = url.searchParams.get('code_challenge') ?? '';
       const nonce = url.searchParams.get('nonce') ?? '';
+      const redirectUri = url.searchParams.get('redirect_uri') ?? '';
       const code = `code-${codeCounter++}`;
-      pendingByCode.set(code, { codeChallenge, nonce });
+      pendingByCode.set(code, { codeChallenge, nonce, redirectUri });
       return code;
     },
     fetch: (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -77,7 +87,42 @@ export async function createFakeIdp(opts: { issuer: string; clientId: string }):
         const code = params.get('code') ?? '';
         const pending = pendingByCode.get(code);
         if (pending === undefined) {
-          return new Response('invalid_grant', { status: 400 });
+          return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
+        }
+        // Single-use, mirroring a real token endpoint: a code cannot be
+        // exchanged twice, so the verifier/redirect_uri/client checks below
+        // can never pass twice for the same pending auth either.
+        pendingByCode.delete(code);
+
+        // --- PKCE verifier (M2): the body's code_verifier must hash (S256)
+        // to the code_challenge recorded when the authorization URL was
+        // built — never just "a verifier was present".
+        const codeVerifier = params.get('code_verifier') ?? '';
+        if (sha256CodeChallenge(codeVerifier) !== pending.codeChallenge) {
+          return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
+        }
+
+        // --- redirect_uri equality (M2): must match the value used to
+        // mint the authorization request.
+        const redirectUri = params.get('redirect_uri') ?? '';
+        if (redirectUri !== pending.redirectUri) {
+          return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
+        }
+
+        // --- client authentication (M2): a confidential client (fake IdP
+        // configured with a clientSecret) must authenticate with HTTP
+        // Basic; a public client must send client_id in the body. Only
+        // one or the other is accepted, matching createOidcClient's
+        // either/or behaviour (oidc.ts:128-132).
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        const authHeader = headers.authorization ?? headers.Authorization;
+        if (clientSecret !== undefined) {
+          const expected = `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}`;
+          if (authHeader !== expected) {
+            return new Response(JSON.stringify({ error: 'invalid_client' }), { status: 401 });
+          }
+        } else if (params.get('client_id') !== clientId) {
+          return new Response(JSON.stringify({ error: 'invalid_client' }), { status: 401 });
         }
 
         const claims: Record<string, unknown> = {
@@ -126,8 +171,4 @@ export async function createFakeIdp(opts: { issuer: string; clientId: string }):
   };
 
   return state;
-}
-
-export async function signWithForeignKey(): Promise<void> {
-  // retained for naming parity with the blueprint's test plan; exercised via FakeIdpOverrides.wrongKey.
 }

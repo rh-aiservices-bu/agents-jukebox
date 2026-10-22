@@ -80,15 +80,30 @@ The gate is the contract for every change. Run it locally before pushing and it 
 - **Local Keycloak login** (#74): the backend also refuses to start without
   `AUTH_*` env. Minimum for local dev against a real realm:
   `AUTH_ISSUER` (the realm's issuer URL — `http://` only accepted for a
-  loopback host), `AUTH_PUBLIC_URL` (the backend's own externally-reachable
-  base URL, no path — e.g. `http://localhost:3000`), `AUTH_CLIENT_ID`
-  (default `agents-jukebox-console`), and `AUTH_SESSION_SECRET_PATH`
-  pointing at a local file holding a random secret at least 32 characters
-  long, e.g. `openssl rand -base64 48 > .auth-session-secret &&
+  loopback host), `AUTH_PUBLIC_URL`, `AUTH_CLIENT_ID` (default
+  `agents-jukebox-console`), and `AUTH_SESSION_SECRET_PATH` pointing at a
+  local file holding a random secret at least 32 characters long, e.g.
+  `openssl rand -base64 48 > .auth-session-secret &&
   export AUTH_SESSION_SECRET_PATH=$PWD/.auth-session-secret` (gitignored;
   never commit it). Optional: `AUTH_CLIENT_SECRET_PATH` (confidential
   client only — omit for a public client), `AUTH_ADMIN_GROUP` (default
   `agents-jukebox-admins`), `AUTH_SESSION_HOURS` (default 8, range 1..24).
+
+  **`AUTH_PUBLIC_URL` is the browser's origin, not the backend's own
+  port** — under `pnpm dev` that is `http://localhost:5173` (the Vite dev
+  server the browser actually loads the SPA from), never
+  `http://localhost:3000` (the backend). It drives two things that both
+  break if it names the wrong origin: the CSRF Origin check in
+  `apps/backend/src/auth/plugin.ts` (the gate compares it against the
+  browser-sent `Origin` header on every unsafe method — `/api/term/ticket`,
+  `/api/auth/logout`, sandbox start/stop — so `AUTH_PUBLIC_URL=…:3000`
+  makes every one of those fail `403 origin_mismatch` under `pnpm dev`,
+  since the browser's `Origin` is always `:5173`); and the post-login
+  redirect target `${AUTH_PUBLIC_URL}/`, which must be an origin that
+  serves the SPA — `:3000` alone serves only the API. Use the backend's
+  own port only when the backend itself serves the built SPA (no Vite
+  proxy in front, e.g. against a production build).
+
   See `docs/architecture/keycloak-configuration.md` for setting up the
   realm/client and `docs/architecture/deployment.md` § Console login for
   the production chart-value equivalents.

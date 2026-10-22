@@ -125,7 +125,19 @@ export function Terminal({ sandboxName, wsUrl }: TerminalProps) {
       }
     };
 
+    // Generation guard (quality review L7): `openSocket` is async (it
+    // awaits the ticket fetch before creating a WebSocket). A Reconnect
+    // click — or any other `openSocket()` call — while a previous call's
+    // fetch is still in flight would otherwise let BOTH calls create a
+    // socket; the second overwrites `wsRef.current`, leaking the first.
+    // Each call captures the generation at start and bails before
+    // creating anything if a later call has already superseded it.
+    let socketGeneration = 0;
+
     const openSocket = (): void => {
+      const myGeneration = ++socketGeneration;
+      const isCurrent = (): boolean => !disposed && myGeneration === socketGeneration;
+
       void (async (): Promise<void> => {
         let ticket: string;
         try {
@@ -136,13 +148,13 @@ export function Terminal({ sandboxName, wsUrl }: TerminalProps) {
             body: JSON.stringify({ sandbox: sandboxName }),
           });
           if (res.status === 401) {
-            if (!disposed) {
+            if (isCurrent()) {
               setStatus({ kind: 'error', message: 'not signed in — reload to sign in' });
             }
             return;
           }
           if (!res.ok) {
-            if (!disposed) {
+            if (isCurrent()) {
               setStatus({ kind: 'closed', reason: 'connection lost' });
             }
             return;
@@ -150,12 +162,12 @@ export function Terminal({ sandboxName, wsUrl }: TerminalProps) {
           const body = (await res.json()) as { ticket: string };
           ticket = body.ticket;
         } catch {
-          if (!disposed) {
+          if (isCurrent()) {
             setStatus({ kind: 'closed', reason: 'connection lost' });
           }
           return;
         }
-        if (disposed) {
+        if (!isCurrent()) {
           return;
         }
 

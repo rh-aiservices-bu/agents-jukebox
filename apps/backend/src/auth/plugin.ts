@@ -39,6 +39,16 @@ function isApiPath(path: string): boolean {
   return path === '/api' || path.startsWith('/api/');
 }
 
+/** Best-effort percent-decode; an undecodable path is kept raw (still
+ * checked against isApiPath, so it never slips through as "not API"). */
+function tryDecode(path: string): string {
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
+  }
+}
+
 async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<void> {
   const { deps } = opts;
   const routeTable: Array<{ method: string; url: string }> = [];
@@ -90,13 +100,42 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
   });
 
   app.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
-    const path = request.url.split('?')[0] ?? '/';
-    if (!isApiPath(path)) {
+    // Decide "is this an API request" fail-closed from THREE signals, any
+    // one of which is enough: the raw path, the percent-decoded path, and
+    // (authoritative — it is what will actually run) the matched route's
+    // pattern. find-my-way decodes percent-escapes and accepts absolute-
+    // form request targets (`GET http://host/api/x`) when matching, so a
+    // raw-url-only check here could see a non-"/api" path while the
+    // handler that is about to run is a protected /api/* route
+    // (`GET /%61pi/repos`, `GET http://host/api/repos`). Matching on the
+    // raw path alone is still required for 404s, where no route (and so no
+    // routeOptions.url) exists yet.
+    let rawPath: string;
+    try {
+      rawPath = new URL(request.url, 'http://localhost').pathname;
+    } catch {
+      rawPath = request.url.split('?')[0] ?? '/';
+    }
+    const decodedPath = tryDecode(rawPath);
+    const routeUrl = request.routeOptions?.url;
+
+    const isApi =
+      isApiPath(rawPath) ||
+      isApiPath(decodedPath) ||
+      (routeUrl !== undefined && isApiPath(routeUrl));
+    if (!isApi) {
       return;
     }
 
-    const routeUrl = request.routeOptions?.url ?? '';
-    const isPublic = PUBLIC_API_ROUTES.has(routeUrl) && path === routeUrl;
+    // Public only when the matched route IS one of the exact public
+    // routes AND the raw and decoded request paths are that exact route
+    // too — an encoded or absolute-form request for a public route still
+    // requires a session, it never becomes public.
+    const isPublic =
+      routeUrl !== undefined &&
+      PUBLIC_API_ROUTES.has(routeUrl) &&
+      rawPath === routeUrl &&
+      decodedPath === routeUrl;
 
     if (!isPublic) {
       if (!deps) {

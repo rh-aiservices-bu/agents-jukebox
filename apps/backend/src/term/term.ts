@@ -209,7 +209,17 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
 
   app.server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
-    if (req.method !== 'GET' || !url.pathname.startsWith('/term/')) {
+    // Percent-decode defensively (mirrors plugin.ts's gate normalisation):
+    // an undecodable pathname is kept raw, which still fails the
+    // '/term/' prefix check or the NAME_PATTERN check below — never a
+    // bypass, only fail-closed.
+    let pathname = url.pathname;
+    try {
+      pathname = decodeURIComponent(pathname);
+    } catch {
+      // keep raw pathname
+    }
+    if (req.method !== 'GET' || !pathname.startsWith('/term/')) {
       // Once any upgrade listener exists, Node no longer destroys sockets
       // it does not claim — a non-/term/ upgrade would hang the client
       // (no response, no close) instead of being torn down.
@@ -230,7 +240,7 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
       return;
     }
 
-    const name = url.pathname.slice('/term/'.length);
+    const name = pathname.slice('/term/'.length);
     if (
       name.length === 0 ||
       name.includes('/') ||

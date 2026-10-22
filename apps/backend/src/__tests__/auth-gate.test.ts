@@ -1,9 +1,13 @@
+import net from 'node:net';
+import type { FastifyInstance } from 'fastify';
 import Fastify from 'fastify';
 import { describe, expect, it } from 'vitest';
 
 import { createApp } from '../app.js';
 import { registerAuth } from '../auth/index.js';
 import { PUBLIC_API_ROUTES } from '../auth/plugin.js';
+import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES, DEFAULT_PROVIDERS } from '../config.js';
+import type { GatewayClient } from '../gateway/client.js';
 import {
   sessionHeaders,
   TEST_ADMIN,
@@ -13,18 +17,94 @@ import {
   withSession,
 } from './helpers/auth.js';
 
+// The gate is global today, so these routes never reach a handler — the
+// stub below is never actually called. It exists so EVERY route module is
+// wired (M1): a module registered without stub deps would be silently
+// absent from app.authRouteTable, and this test's sentinel-url assertion
+// below would catch that regression.
+function stubGatewayClient(): GatewayClient {
+  return {} as GatewayClient;
+}
+
+function stubConfig(): BackendConfig {
+  return {
+    gateway: 'https://127.0.0.1:18080',
+    clientCert: Buffer.alloc(0),
+    clientKey: Buffer.alloc(0),
+    workspace: 'default',
+    cloneTemplate: 'repos-clone',
+    sharedEnvConfigMap: 'agents-jukebox-shared-env',
+    gitProviderName: 'git-provider',
+    reposRoot: '/tmp/auth-gate-test-repos',
+    harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
+    providers: { ...DEFAULT_PROVIDERS },
+    reposPvcClaim: 'repos-pvc',
+    port: 3000,
+    termMaxFrameBytes: 65536,
+    termStdinWatermarkBytes: 4_194_304,
+    termIdleCloseMs: 55_000,
+    cloneSweepIntervalMs: 60_000,
+    cloneOrphanAgeMs: 600_000,
+  };
+}
+
+/** Enumeration app: every route module wired with stub deps, so
+ * `authRouteTable` reflects the FULL set of registered /api routes, not
+ * just the handful the default `createApp()` call wires. A module added
+ * later without being plugged in here makes the sentinel-url assertion
+ * fail, instead of silently enumerating fewer routes (M1). */
+async function createEnumerationApp(): Promise<FastifyInstance> {
+  const auth = await testAuthDeps();
+  const gateway = stubGatewayClient();
+  const config = stubConfig();
+  return createApp({
+    auth,
+    clone: { gateway, config },
+    launch: { gateway, config },
+    term: { gateway, config },
+    sandboxes: { gateway, config },
+  });
+}
+
+const KNOWN_NON_PUBLIC_ROUTES = [
+  '/api/repos',
+  '/api/auth/me',
+  '/api/sandboxes',
+  '/api/sandboxes/:name',
+  '/api/sandboxes/:name/logs',
+  '/api/sandboxes/:name/stop',
+  '/api/sandboxes/:name/start',
+  '/api/sandboxes/launch',
+  '/api/sandboxes/:name/status',
+  '/api/term/ticket',
+  '/api/repos/clone',
+  '/api/repos/clone/:name/status',
+];
+
 describe('auth gate', () => {
   it('every registered /api route except PUBLIC_API_ROUTES returns 401 anonymously', async () => {
-    const app = await createApp({ auth: await testAuthDeps() });
+    const app = await createEnumerationApp();
     const apiRoutes = app.authRouteTable.filter(
       (r) => r.url === '/api' || r.url.startsWith('/api/'),
     );
     expect(apiRoutes.length).toBeGreaterThan(0);
 
+    // Guard against silent shrinkage: a route module registered without
+    // being wired into createEnumerationApp (or whose registration is
+    // itself broken) must fail this test, not just enumerate fewer routes.
+    const enumeratedUrls = new Set(apiRoutes.map((r) => r.url));
+    const missingSentinels = KNOWN_NON_PUBLIC_ROUTES.filter((url) => !enumeratedUrls.has(url));
+    expect(missingSentinels, 'expected sentinel routes missing from authRouteTable').toEqual([]);
+
     for (const route of apiRoutes) {
       if (PUBLIC_API_ROUTES.has(route.url)) continue;
       const res = await app.inject({ method: route.method as 'GET', url: route.url });
       expect(res.statusCode, `${route.method} ${route.url}`).toBe(401);
+      // HEAD responses carry no body by HTTP contract; only GET/POST/etc.
+      // bodies carry the unified error shape.
+      if (route.method !== 'HEAD') {
+        expect(res.json().error.code, `${route.method} ${route.url}`).toBe('unauthenticated');
+      }
     }
     await app.close();
   });
@@ -55,6 +135,67 @@ describe('auth gate', () => {
     const withQuery = await app.inject({ method: 'GET', url: '/api/repos?x=1' });
     expect(withQuery.statusCode).toBe(401);
     await app.close();
+  });
+
+  it('H1 regression: a percent-encoded path that still matches a protected route is gated', async () => {
+    const app = await createApp({ auth: await testAuthDeps() });
+    // '/%61pi/repos' decodes to '/api/repos' and find-my-way matches it to
+    // the GET /api/repos route — the gate must see that, not bail out
+    // early because the RAW path doesn't start with '/api/'.
+    const res = await app.inject({ method: 'GET', url: '/%61pi/repos' });
+    expect(res.statusCode).toBe(401);
+    expect((await res.json()).error.code).toBe('unauthenticated');
+    await app.close();
+  });
+
+  it('H1 regression: POST /%61pi/term/ticket is gated (401, never reaches the Origin check bypassed)', async () => {
+    const auth = await testAuthDeps();
+    const app = await createApp({
+      auth,
+      term: { gateway: stubGatewayClient(), config: stubConfig() },
+    });
+    const res = await app.inject({
+      method: 'POST',
+      url: '/%61pi/term/ticket',
+      headers: { origin: 'https://evil.example.com' },
+      payload: { sandbox: 'sb-1' },
+    });
+    expect(res.statusCode).toBe(401);
+    expect((await res.json()).error.code).toBe('unauthenticated');
+    await app.close();
+  });
+
+  it('H1 regression: case, trailing-slash and double-slash variants never bypass the gate', async () => {
+    const app = await createApp({ auth: await testAuthDeps() });
+    for (const url of ['/API/repos', '/api/repos/', '//api/repos', '/api//repos']) {
+      const res = await app.inject({ method: 'GET', url });
+      expect(res.statusCode, url).not.toBe(200);
+    }
+    await app.close();
+  });
+
+  it('H1 regression: an absolute-form request target over a real socket is gated', async () => {
+    const app = await createApp({ auth: await testAuthDeps() });
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+    const port = Number(address.split(':').pop());
+    try {
+      const response = await new Promise<string>((resolve, reject) => {
+        const socket = net.createConnection({ port, host: '127.0.0.1' }, () => {
+          socket.write(
+            `GET ${TEST_PUBLIC_URL}/api/repos HTTP/1.1\r\n` +
+              `Host: ${new URL(TEST_PUBLIC_URL).host}\r\n` +
+              'Connection: close\r\n\r\n',
+          );
+        });
+        const chunks: Buffer[] = [];
+        socket.on('data', (chunk) => chunks.push(chunk));
+        socket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        socket.on('error', reject);
+      });
+      expect(response).toMatch(/^HTTP\/1\.1 401/);
+    } finally {
+      await app.close();
+    }
   });
 
   it('POST with a foreign Origin is rejected with 403 origin_mismatch', async () => {
@@ -125,9 +266,5 @@ describe('auth gate', () => {
     // 404s — the point is that it's a plain 404, not a 401 from the gate.
     expect(res.statusCode).toBe(404);
     await app.close();
-  });
-
-  it('TEST_PUBLIC_URL is used consistently as the allowed Origin', () => {
-    expect(TEST_PUBLIC_URL).toBe('https://console.test');
   });
 });

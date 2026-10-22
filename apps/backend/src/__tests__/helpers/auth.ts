@@ -101,7 +101,11 @@ export async function testAuthDeps(overrides?: {
   now?: () => number;
 }): Promise<TestAuthDeps> {
   const config = testAuthConfig(overrides?.config);
-  const idp = await createFakeIdp({ issuer: config.issuer, clientId: config.clientId });
+  const idp = await createFakeIdp({
+    issuer: config.issuer,
+    clientId: config.clientId,
+    clientSecret: config.clientSecret,
+  });
   const oidc = createOidcClient(config, { fetch: idp.fetch });
   return {
     config,

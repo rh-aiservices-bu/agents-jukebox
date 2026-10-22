@@ -55,9 +55,18 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
     const codeChallenge = sha256CodeChallenge(codeVerifier);
     const redirectUri = `${config.publicUrl}/api/auth/callback`;
 
-    let authorizationUrl: string;
     try {
       await stores.saveOAuthState({ state, codeVerifier, nonce, ttlSeconds: STATE_TTL_SECONDS });
+    } catch (err) {
+      // A store failure here is a database problem, not an IdP problem —
+      // keep the two causes distinguishable in both the log and the
+      // redirect code (conformance review C3/quality L5).
+      request.log.error({ err }, 'failed to save oauth state');
+      return redirectToError(reply, config.publicUrl, 'login_failed');
+    }
+
+    let authorizationUrl: string;
+    try {
       authorizationUrl = await oidc.authorizationUrl({ state, codeChallenge, nonce, redirectUri });
     } catch (err) {
       request.log.warn({ err }, 'oidc discovery failed on login');
@@ -151,6 +160,17 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
         return fail('login_failed');
       }
 
+      if (!claims.groupsClaimPresent) {
+        // Claim NAME only — never claim values or the token itself
+        // (invariant 3). A missing claim means the Keycloak client's
+        // groups mapper isn't writing to the ID token (see
+        // docs/architecture/keycloak-configuration.md); roles stay
+        // empty rather than failing the login.
+        request.log.warn(
+          'id token carries no groups claim — check the console client groups mapper "Add to ID token"',
+        );
+      }
+
       try {
         await stores.upsertUser({
           sub: claims.sub,
@@ -188,6 +208,11 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
 
   app.get(
     '/api/auth/me',
+    // Redundant with the global gate (every /api/* route already runs
+    // app.authenticate via the onRequest hook) — kept as explicit
+    // defense-in-depth on the one route whose whole job is "who am I",
+    // not a sign the gate is being bypassed. Do not "fix" the gate to
+    // remove this; it is intentional (quality review L6).
     { preHandler: app.authenticate },
     async (request): Promise<CurrentUserResponse> => {
       const user = request.user;

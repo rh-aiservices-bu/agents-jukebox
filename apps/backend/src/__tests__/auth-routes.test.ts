@@ -1,8 +1,10 @@
+import { Writable } from 'node:stream';
 import type { LightMyRequestResponse } from 'fastify';
 import { describe, expect, it } from 'vitest';
 
 import { createApp } from '../app.js';
 import { SESSION_COOKIE, STATE_COOKIE } from '../auth/session.js';
+import { buildLoggerOptions } from '../logging.js';
 import {
   sessionHeaders,
   TEST_ADMIN_GROUP,
@@ -200,22 +202,25 @@ describe('GET /api/auth/callback', () => {
 
 describe('GET /api/auth/me', () => {
   it('returns CurrentUserResponse with roles: ["admin"] for the admin group', async () => {
-    const { callbackRes: _unused, app } = await fullLogin({
+    // Real flow end to end: the admin group comes off the fake IdP's ID
+    // token through verifyIdToken → the session JWT minted by the
+    // callback, not a separately-minted test cookie (quality review L1 —
+    // the groups → roles chain must be proven through the actual login,
+    // not just through `sessionHeaders`' shortcut).
+    const { callbackRes, app } = await fullLogin({
       claims: { groups: [TEST_ADMIN_GROUP] },
     });
-    void _unused;
-    const { cookie: sessionCookie } = sessionHeaders(app, {
-      sub: 'admin-sub-2',
-      username: 'bob',
-      groups: [TEST_ADMIN_GROUP],
-    });
+    const sessionCookie = cookie(callbackRes, SESSION_COOKIE);
+    if (sessionCookie === undefined) throw new Error('no session cookie set by callback');
     const res = await app.inject({
       method: 'GET',
       url: '/api/auth/me',
-      headers: { cookie: sessionCookie },
+      headers: { cookie: `${SESSION_COOKIE}=${sessionCookie.value}` },
     });
     expect(res.statusCode).toBe(200);
-    expect((await res.json()).roles).toEqual(['admin']);
+    const body = await res.json();
+    expect(body.groups).toEqual([TEST_ADMIN_GROUP]);
+    expect(body.roles).toEqual(['admin']);
     await app.close();
   });
 
@@ -240,18 +245,17 @@ describe('GET /api/auth/me', () => {
   });
 
   it('401s with an expired token', async () => {
-    const now = Date.now();
     const auth = await testAuthDeps({ config: { sessionHours: 1 } });
     const app = await createApp({ auth });
-    const token = app.jwt.sign({ sub: 'u', username: 'u', groups: [] }, { expiresIn: '1s' });
-    await new Promise((r) => setTimeout(r, 1100));
+    // Already-expired at mint time (negative expiresIn) — no wall-clock
+    // sleep needed (quality review L2).
+    const token = app.jwt.sign({ sub: 'u', username: 'u', groups: [] }, { expiresIn: '-1s' });
     const res = await app.inject({
       method: 'GET',
       url: '/api/auth/me',
       headers: { cookie: `${SESSION_COOKIE}=${token}` },
     });
     expect(res.statusCode).toBe(401);
-    void now;
     await app.close();
   });
 
@@ -289,6 +293,69 @@ describe('POST /api/auth/logout', () => {
       headers: { origin: 'https://evil.example.com' },
     });
     expect(res.statusCode).toBe(403);
+    await app.close();
+  });
+});
+
+function captureStream(): { stream: Writable; text: () => string } {
+  const chunks: string[] = [];
+  const stream = new Writable({
+    write(chunk, _enc, cb) {
+      chunks.push(chunk.toString('utf8'));
+      cb();
+    },
+  });
+  return { stream, text: () => chunks.join('') };
+}
+
+describe('GET /api/auth/callback — missing groups claim (boundary #74)', () => {
+  it('logs a warning naming the claim, never its value, and still completes login with empty roles', async () => {
+    const { stream, text } = captureStream();
+    const auth = await testAuthDeps();
+    // No `groups` override: the fake IdP's default claims already omit a
+    // literal `groups: []` value distinct from "absent" — force absence
+    // explicitly so the assertion is unambiguous.
+    auth.idp.overrides.claims = { groups: undefined };
+    const app = await createApp({ auth, logger: buildLoggerOptions('info', stream) });
+
+    const loginRes = await app.inject({
+      method: 'GET',
+      url: '/api/auth/login',
+      headers: { origin: TEST_PUBLIC_URL },
+    });
+    const stateCookie = cookie(loginRes, STATE_COOKIE);
+    if (stateCookie === undefined) throw new Error('no state cookie set by login');
+    const location = loginRes.headers.location as string;
+    const code = await auth.idp.authorize(location);
+    const callbackUrl = new URL(location);
+    const state = callbackUrl.searchParams.get('state') ?? '';
+
+    const callbackRes = await app.inject({
+      method: 'GET',
+      url: `/api/auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+      headers: { cookie: `${STATE_COOKIE}=${stateCookie.value}`, origin: TEST_PUBLIC_URL },
+    });
+    expect(callbackRes.statusCode).toBe(302);
+    expect(callbackRes.headers.location).toBe(`${TEST_PUBLIC_URL}/`);
+
+    const sessionCookie = cookie(callbackRes, SESSION_COOKIE);
+    if (sessionCookie === undefined) throw new Error('no session cookie set by callback');
+    const meRes = await app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: `${SESSION_COOKIE}=${sessionCookie.value}` },
+    });
+    const body = await meRes.json();
+    expect(body.groups).toEqual([]);
+    expect(body.roles).toEqual([]);
+
+    const logText = text();
+    expect(logText).toContain('no groups claim');
+    expect(logText).toContain('groups mapper');
+    // Never the token, a group name, or any other claim value.
+    expect(logText).not.toContain(code);
+    expect(logText).not.toContain(sessionCookie.value);
+
     await app.close();
   });
 });

@@ -163,9 +163,10 @@ postgresql:
 # wildcard cert terminates TLS at the router, the console keeps serving
 # HTTP on `console.port` (3000). `spec.host` is OMITTED so OpenShift auto-assigns
 # `<route-name>-<namespace>.<apps-domain>`; with the pinned name the
-# deployed host matches #13's redirect-URI pattern
-# `https://agents-jukebox-<namespace>.apps.<cluster>/callback`. The name is
-# a value (route.name) so a colliding release name can override it.
+# deployed host matches the Keycloak console client's redirect URI
+# pattern `https://agents-jukebox-<namespace>.apps.<cluster>/api/auth/callback`
+# (issue #74; see docs/architecture/keycloak-configuration.md). The name
+# is a value (route.name) so a colliding release name can override it.
 route:
   enabled: true
   name: agents-jukebox

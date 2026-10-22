@@ -7,7 +7,11 @@ const REDIRECT_URI = 'https://console.test/api/auth/callback';
 
 async function setup(overrides?: Parameters<typeof testAuthConfig>[0]) {
   const config = testAuthConfig(overrides);
-  const idp = await createFakeIdp({ issuer: config.issuer, clientId: config.clientId });
+  const idp = await createFakeIdp({
+    issuer: config.issuer,
+    clientId: config.clientId,
+    clientSecret: config.clientSecret,
+  });
   const client = createOidcClient(config, { fetch: idp.fetch });
   return { config, idp, client };
 }
@@ -90,7 +94,11 @@ describe('createOidcClient', () => {
   });
 
   it('exchangeCode uses HTTP Basic auth for a confidential client', async () => {
-    const { client, idp, config } = await setup();
+    // The fake IdP is configured WITH a clientSecret, so its token
+    // endpoint requires `Authorization: Basic base64(clientId:secret)`
+    // and rejects a `client_id` body param instead — this fails unless
+    // createOidcClient actually sends the Basic header (oidc.ts:128-129).
+    const { client, idp, config } = await setup({ clientSecret: 'test-client-secret' });
     const authUrl = await client.authorizationUrl({
       state: 's',
       codeChallenge: sha256CodeChallenge('verifier'),
@@ -98,16 +106,72 @@ describe('createOidcClient', () => {
       redirectUri: REDIRECT_URI,
     });
     const code = await idp.authorize(authUrl);
-    // The fake IdP's token endpoint doesn't branch on auth scheme, only on
-    // config.clientSecret being set, which selects the Basic-auth header
-    // path in createOidcClient — verified by a successful exchange.
-    void config;
     const { idToken } = await client.exchangeCode({
       code,
       codeVerifier: 'verifier',
       redirectUri: REDIRECT_URI,
     });
     expect(typeof idToken).toBe('string');
+    void config;
+  });
+
+  it('exchangeCode rejects when the token endpoint requires Basic auth and none is sent', async () => {
+    // Prove the fake IdP's client-auth check is real: a client configured
+    // WITHOUT a secret (public, sends client_id in the body) exchanging
+    // against an IdP instance that requires Basic auth must fail.
+    const config = testAuthConfig(); // no clientSecret -> createOidcClient sends client_id
+    const idp = await createFakeIdp({
+      issuer: config.issuer,
+      clientId: config.clientId,
+      clientSecret: 'idp-side-secret',
+    });
+    const client = createOidcClient(config, { fetch: idp.fetch });
+    const authUrl = await client.authorizationUrl({
+      state: 's',
+      codeChallenge: sha256CodeChallenge('verifier'),
+      nonce: 'n',
+      redirectUri: REDIRECT_URI,
+    });
+    const code = await idp.authorize(authUrl);
+    await expect(
+      client.exchangeCode({ code, codeVerifier: 'verifier', redirectUri: REDIRECT_URI }),
+    ).rejects.toMatchObject({ code: 'token_exchange_failed' });
+  });
+
+  it('exchangeCode rejects a wrong PKCE code_verifier (M2 negative case)', async () => {
+    const { client, idp } = await setup();
+    const authUrl = await client.authorizationUrl({
+      state: 's',
+      codeChallenge: sha256CodeChallenge('the-real-verifier'),
+      nonce: 'n',
+      redirectUri: REDIRECT_URI,
+    });
+    const code = await idp.authorize(authUrl);
+    await expect(
+      client.exchangeCode({
+        code,
+        codeVerifier: 'a-wrong-verifier',
+        redirectUri: REDIRECT_URI,
+      }),
+    ).rejects.toMatchObject({ code: 'token_exchange_failed' });
+  });
+
+  it('exchangeCode rejects a redirect_uri that does not match the authorization request', async () => {
+    const { client, idp } = await setup();
+    const authUrl = await client.authorizationUrl({
+      state: 's',
+      codeChallenge: sha256CodeChallenge('verifier'),
+      nonce: 'n',
+      redirectUri: REDIRECT_URI,
+    });
+    const code = await idp.authorize(authUrl);
+    await expect(
+      client.exchangeCode({
+        code,
+        codeVerifier: 'verifier',
+        redirectUri: 'https://console.test/api/auth/callback-other',
+      }),
+    ).rejects.toMatchObject({ code: 'token_exchange_failed' });
   });
 
   it('exchangeCode error never includes the response body', async () => {
@@ -227,12 +291,22 @@ describe('createOidcClient', () => {
     });
   });
 
-  it('groups claim that is not an array becomes []', async () => {
+  it('groups claim that is not an array becomes [] but is still "present"', async () => {
     const { client, idp } = await setup();
     idp.overrides.claims = { groups: 'not-an-array' };
     const { idToken, nonce } = await validIdToken(idp, client);
     const claims = await client.verifyIdToken(idToken, nonce);
     expect(claims.groups).toEqual([]);
+    expect(claims.groupsClaimPresent).toBe(true);
+  });
+
+  it('a missing groups claim is reported as absent, not just empty (boundary #74)', async () => {
+    const { client, idp } = await setup();
+    idp.overrides.claims = { groups: undefined };
+    const { idToken, nonce } = await validIdToken(idp, client);
+    const claims = await client.verifyIdToken(idToken, nonce);
+    expect(claims.groups).toEqual([]);
+    expect(claims.groupsClaimPresent).toBe(false);
   });
 
   it('username falls back to sub when preferred_username is absent', async () => {

@@ -4,6 +4,10 @@ import type { AuthConfig } from './config.js';
 
 export type OidcErrorCode = 'discovery_failed' | 'token_exchange_failed' | 'id_token_invalid';
 
+// A hung/slow IdP must not pin a request indefinitely (undici's default
+// body timeout is 300 s) — bound discovery and the token exchange.
+const FETCH_TIMEOUT_MS = 10_000;
+
 export class OidcError extends Error {
   readonly code: OidcErrorCode;
   constructor(code: OidcErrorCode, message: string) {
@@ -18,6 +22,12 @@ export interface IdentityClaims {
   username: string;
   email?: string;
   groups: string[];
+  /** Whether the ID token carried a `groups` claim at all (true even if
+   * it was present but empty/malformed and so filtered to []). false
+   * means the claim was absent — distinct from "present but empty" so
+   * the caller can tell "no groups" from "the Keycloak mapper isn't
+   * writing groups to the ID token" (boundary review #74). */
+  groupsClaimPresent: boolean;
   exp: number;
 }
 
@@ -55,7 +65,9 @@ export function createOidcClient(cfg: AuthConfig, deps?: { fetch?: typeof fetch 
       discoveryPromise = (async () => {
         let res: Response;
         try {
-          res = await fetchImpl(`${cfg.issuer}/.well-known/openid-configuration`);
+          res = await fetchImpl(`${cfg.issuer}/.well-known/openid-configuration`, {
+            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+          });
         } catch (err) {
           throw new OidcError('discovery_failed', `discovery request failed: ${String(err)}`);
         }
@@ -126,13 +138,24 @@ export function createOidcClient(cfg: AuthConfig, deps?: { fetch?: typeof fetch 
         'content-type': 'application/x-www-form-urlencoded',
       };
       if (cfg.clientSecret !== undefined) {
-        headers.authorization = `Basic ${Buffer.from(`${cfg.clientId}:${cfg.clientSecret}`).toString('base64')}`;
+        // RFC 6749 §2.3.1: application/x-www-form-urlencoded-encode each
+        // value BEFORE base64 — a reserved character (':' itself cannot
+        // appear unescaped in either part) in the id/secret would
+        // otherwise be sent as a literal byte inside the Basic credential.
+        const user = encodeURIComponent(cfg.clientId).replace(/%20/g, '+');
+        const pass = encodeURIComponent(cfg.clientSecret).replace(/%20/g, '+');
+        headers.authorization = `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}`;
       } else {
         body.set('client_id', cfg.clientId);
       }
       let res: Response;
       try {
-        res = await fetchImpl(doc.token_endpoint, { method: 'POST', headers, body });
+        res = await fetchImpl(doc.token_endpoint, {
+          method: 'POST',
+          headers,
+          body,
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        });
       } catch {
         throw new OidcError('token_exchange_failed', 'token exchange request failed');
       }
@@ -182,6 +205,7 @@ export function createOidcClient(cfg: AuthConfig, deps?: { fetch?: typeof fetch 
       if (typeof exp !== 'number') {
         throw new OidcError('id_token_invalid', 'id token is missing exp');
       }
+      const groupsClaimPresent = payload.groups !== undefined;
       const groups = Array.isArray(payload.groups)
         ? payload.groups.filter((g): g is string => typeof g === 'string')
         : [];
@@ -190,7 +214,7 @@ export function createOidcClient(cfg: AuthConfig, deps?: { fetch?: typeof fetch 
         typeof preferredUsername === 'string' && preferredUsername.length > 0
           ? preferredUsername
           : sub;
-      const claims: IdentityClaims = { sub, username, groups, exp };
+      const claims: IdentityClaims = { sub, username, groups, groupsClaimPresent, exp };
       const email = payload.email;
       if (typeof email === 'string') {
         claims.email = email;

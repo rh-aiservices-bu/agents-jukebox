@@ -691,7 +691,9 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
   it('case 13: upgrade without a ticket is rejected (no 101)', async () => {
     const fake = new FakeGateway({ lsExit: 0 });
     const { port } = await startApp(fake);
-    await expect(connect(port, `/term/${SANDBOX}`, null)).rejects.toBeDefined();
+    await expect(connect(port, `/term/${SANDBOX}`, null)).rejects.toThrow(
+      /Unexpected server response: 401/,
+    );
     expect(fake.attachCalls.length).toBe(0);
   });
 
@@ -699,7 +701,9 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
     const fake = new FakeGateway({ lsExit: 0 });
     const { port, tickets } = await startApp(fake);
     const foreign = tickets.issue({ sandbox: 'other-sandbox', sub: TEST_USER.sub }).ticket;
-    await expect(connect(port, `/term/${SANDBOX}`, foreign)).rejects.toBeDefined();
+    await expect(connect(port, `/term/${SANDBOX}`, foreign)).rejects.toThrow(
+      /Unexpected server response: 401/,
+    );
     expect(fake.attachCalls.length).toBe(0);
   });
 
@@ -710,7 +714,9 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
     const ws1 = await connect(port, `/term/${SANDBOX}`, ticket);
     ws1.close();
     await waitForClose(ws1);
-    await expect(connect(port, `/term/${SANDBOX}`, ticket)).rejects.toBeDefined();
+    await expect(connect(port, `/term/${SANDBOX}`, ticket)).rejects.toThrow(
+      /Unexpected server response: 401/,
+    );
   });
 
   it('case 16: a foreign Origin header is rejected before the ticket is consumed', async () => {
@@ -721,9 +727,10 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
       `ws://127.0.0.1:${port}/term/${SANDBOX}?ticket=${encodeURIComponent(ticket)}`,
       { headers: { origin: 'https://evil.test' } },
     );
-    await new Promise<void>((resolve) => {
-      ws.on('error', () => resolve());
+    const err = await new Promise<Error>((resolve) => {
+      ws.on('error', (e: Error) => resolve(e));
     });
+    expect(err.message).toMatch(/Unexpected server response: 403/);
     expect(fake.attachCalls.length).toBe(0);
     // The ticket was never consumed — origin is checked first. consume()
     // deletes on lookup, so a second consume() call on an un-consumed
