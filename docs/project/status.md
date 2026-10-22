@@ -14,13 +14,14 @@ exposing a web UI), 9.8 (pending network-rule review), 10.6 (policy
 advisor, manual), 10.7 (exposed services, provisional); spikes
 [S11](spikes/S11-network-policy.md) and
 [S12](spikes/S12-service-expose.md) written, unrun; ADR-012 amended.
-The amendment is **not pushed and not mirrored to GitHub issues yet**.
+PR [#108](https://github.com/rh-aiservices-bu/agents-jukebox/pull/108)
+into `dev`; new items filed as #109–#113, #84/#86/#89/#93 amended.
 
 ## Current phase / milestone
 
 Phase 3 — plan in [`plans/phase-3.md`](plans/phase-3.md), decisions in
 ADR-010 to ADR-013, GitHub milestones M6–M11 with one issue per plan
-item (the 2026-10-22 amendment's items still to file). **M7 — Platform
+item (the 2026-10-22 amendment's items are #109–#113). **M7 — Platform
 is done** (`milestone/m7-platform` merged as #104), plus M6 item 6.4
 (#71). **Next: M6 live items, starting with 6.0.**
 
@@ -65,10 +66,9 @@ lint/template; nothing exercised on a cluster):
   backend code flow (redirect/post-logout URIs per origin, public or
   confidential client, admin group, logout confirmation page).
 
-Next, in order: (1) review and merge the plan amendment branch (PR
-into `dev`, user's call), then file the new items as GitHub issues
-under M6/M9/M10 and amend #84, #86, #89, #93; (2) **M6 live work on the
-dev cluster**: 6.0 upgrade gateway, CLI and SDK to OpenShell 0.1.5,
+Next, in order: (1) review and merge PR #108; (2) **M6 live work on
+the dev cluster**: 6.0 (#109) upgrade gateway, CLI and SDK to OpenShell
+0.1.5,
 then 6.1–6.3 (#68–#70: ccbox images usable by the sandbox uid, harness
 started at launch, first real LLM answer) — these need cluster and
 ccbox work; (3) the M7 live checks below, on 0.1.5; (4) **M8 — Agents**

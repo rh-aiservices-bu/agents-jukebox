@@ -5,8 +5,8 @@ issues #68–#97, plus #52 carried into M7). The issue is the tracker;
 this file is the revision artifact — revise here first, then amend the
 issue. **Amended 2026-10-22** after the AgentOps workshop review
 (§ Amendment 2026-10-22): items 6.0, 9.7, 9.8, 10.6, 10.7 and spikes
-S11/S12 are new and **not mirrored to GitHub yet**; 9.1, 9.3, 9.6 and
-10.4 changed.
+S11/S12 are new (issues #109–#113); 9.1, 9.3, 9.6 and 10.4 changed
+(#84, #86, #89, #93 amended).
 
 | Item | Issue | Item | Issue | Item | Issue |
 |---|---|---|---|---|---|
@@ -19,8 +19,8 @@ S11/S12 are new and **not mirrored to GitHub yet**; 9.1, 9.3, 9.6 and
 | 7.3 | #74 | 8.6 | #82 | 10.3 | #92 |
 | 7.4 | #75 | 8.7 | #83 | 10.4 | #93 |
 | (gateway OIDC enable) | #52 → M7 | 9.1 | #84 | 10.5 | #94 |
-| 6.0 | *to file* | 9.2 | #85 | 10.6 | *to file* |
-| 9.7 | *to file* | 9.8 | *to file* | 10.7 | *to file* |
+| 6.0 | #109 | 9.2 | #85 | 10.6 | #112 |
+| 9.7 | #110 | 9.8 | #111 | 10.7 | #113 |
 | | | | | 11.1–11.3 | #95–#97 |
 
 Read with: [`../overall-plan.md`](../overall-plan.md) (why this phase
@@ -269,9 +269,7 @@ Decisions, one per question reviewed with the user:
    supported alternative in `deployment.md` and validated when a
    cluster with it is available. No plan item.
 
-Until the new items are mirrored to GitHub (one issue each under M6,
-M9 and M10, plus the edits to #84, #86, #89, #93), this file is the
-only tracker for them.
+Mirrored to GitHub on 2026-10-22 as issues #109 (6.0), #110 (9.7), #111 (9.8), #112 (10.6) and #113 (10.7); amendment notes appended to issues #84, #86, #89 and #93.
 
 ## Not in this phase
 
