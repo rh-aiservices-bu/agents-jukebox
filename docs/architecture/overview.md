@@ -122,7 +122,11 @@ the images stay usable from the workstation launchers and gain
 arbitrary-uid friendliness for OpenShell. Its per-harness firewall
 domain lists are the egress baseline per harness. Egress control moves
 from namespace `EgressFirewall` scripts to the OpenShell per-sandbox
-network policy.
+network policy. The baseline itself is data in `packages/shared`
+(`HARNESS_NETWORK_BASELINE`, `HARNESS_NETWORK_BASELINE_COMMON`,
+`harnessNetworkBaseline()`), refreshed from a local ccbox checkout via
+`packages/shared/scripts/refresh-network-baselines.mjs`; M9 (9.3) composes
+it with agent hosts and the admin allowlist.
 
 ## Relation to sardeenz
 
