@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Run the repository quality gate on the changed paths — docs and agent-config gates (link sweep, frontmatter parse, `git diff --check`) now; pnpm workspace gates (Biome, typecheck, Vitest) once M0 lands — then fix what it finds. Use after implementing a feature, fixing a bug, or before committing. Runs as a `task` spawn (not by the orchestrator) with the target argument in the task text.
+description: Run the repository quality gate on the changed paths — docs and agent-config gates (link sweep, frontmatter parse, markdownlint, `git diff --check`) plus the pnpm workspace gates (Biome, typecheck, Vitest, Postgres integration tests when `TEST_DATABASE_URL` is set) — then fix what it finds. Use after implementing a feature, fixing a bug, or before committing. Runs as a `task` spawn (not by the orchestrator) with the target argument in the task text.
 ---
 
 # Verify — agents-jukebox Quality Gate
@@ -14,11 +14,10 @@ the raw output. This skill edits; the `verifier` agent (milestone pipeline)
 never does.
 
 The gates and their constraints live in `docs/development/agent-profile.md`
-(*Verification*, *Runtime verification*). Read those sections first. This
-repository is documentation and agent configuration until M0 lands; the
-code gates (Biome, typecheck, Vitest) arrive with the M0 workspace (#9).
-Never invent commands for code that does not exist — run the docs gate and
-report the code gates N/A, not PASS.
+(*Verification*, *Runtime verification*). Read those sections first. Run
+only the gates whose area the diff touches; a gate you cannot run here
+(no `node_modules`, no database) is reported N/A with the reason, never
+PASS.
 
 ## Step 1: Scope
 
@@ -63,12 +62,13 @@ What to check for:
 
 A failure is a FAIL unless its signature is proven environmental.
 
-## Step 3: Code gates (after M0, #9)
+## Step 3: Code gates
 
-Once the M0 workspace exists, run per the profile *Verification* for the
-touched area — frontend, backend, shared types — sequentially, one suite at
-a time, never in parallel with another suite, build or install; shared
-packages rebuilt before a typecheck. Until then report this step N/A.
+Run per the profile *Verification* for the touched area — shared types,
+backend (unit + Postgres integration when `TEST_DATABASE_URL` is set),
+frontend, Helm — sequentially, one suite at a time, never in parallel with
+another suite, build or install; shared packages rebuilt before a
+typecheck. A gate whose runtime is absent is N/A with the reason.
 
 ## Step 4: Over-Engineering Check
 
@@ -84,11 +84,11 @@ referencing consumers.
 
 ## Step 5: Runtime
 
-- **No runtime yet** (no code before M0). After M0, runtime checks follow
-  the profile's *Runtime verification*: `pnpm dev` for the console, browser
-  verification of changed UI reported sanitized, real-gateway exercise for
-  sandbox behavior changes (hard instruction, `AGENTS.md`), `helm lint` /
-  `helm template` for Helm changes with deploy-only effects stated as such.
+- Runtime checks follow the profile's *Runtime verification*: `pnpm dev`
+  for the console (host-side), browser verification of changed UI in both
+  themes reported sanitized, real-gateway exercise for sandbox behavior
+  changes (hard instruction, `AGENTS.md`), `helm lint` / `helm template`
+  for Helm changes with deploy-only effects stated as such.
 
 ## Step 6: Report
 
@@ -99,14 +99,14 @@ referencing consumers.
 - [ ] Frontmatter parse: PASS/FAIL (X files)
 - [ ] Reference sweep: PASS/FAIL (X stale)
 - [ ] Whitespace: PASS/FAIL
-### Code gates (post-M0)
+### Code gates
 - [ ] Typecheck: PASS/FAIL/N/A
 - [ ] Tests: PASS/FAIL/N/A
 - [ ] Lint: PASS/FAIL/N/A
 ### Over-engineering
 - [ ] Dead weight: PASS/FAIL
 ### Runtime
-- [ ] Runtime checks: SKIPPED (no runtime pre-M0)
+- [ ] Runtime checks: PASS/FAIL/SKIPPED (reason)
 ### Files edited (one-line reason each)
 - <path> — <reason>
 ### Issues Found

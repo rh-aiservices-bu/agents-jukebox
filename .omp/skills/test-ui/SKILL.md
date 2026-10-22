@@ -1,13 +1,13 @@
 ---
 name: test-ui
-description: Run interactive e2e test scenarios using the Eval browser facade (Chromium tabs) against the running agents-jukebox console. Validates login, repo list, sandbox launch, terminal streaming and the lifecycle panel. Use when a change needs browser verification; it runs in a subagent and returns a sanitized pass/fail report, so the orchestrating session never drives the browser itself. Dispatch as a `task` spawn (not by the orchestrator) with the scenario argument in the task text.
+description: Run interactive e2e test scenarios using the Eval browser facade (Chromium tabs) against the running agents-jukebox console. Validates Keycloak login, the agents list, agent creation, start/stop, terminal streaming and the configuration tab. Use when a change needs browser verification; it runs in a subagent and returns a sanitized pass/fail report, so the orchestrating session never drives the browser itself. Dispatch as a `task` spawn (not by the orchestrator) with the scenario argument in the task text.
 ---
 
 # Test UI — Interactive E2E Scenarios
 
 Execute browser test scenarios against the running agents-jukebox console.
 Scenarios are structured markdown files in `dev-tools/e2e-scenarios/` that
-you follow step-by-step (none exist before M0 creates the UI — if the
+you follow step-by-step (none exist yet for the Phase 3 UI — if the
 directory is missing or empty, abort and report that).
 
 > **You run as a spawned subagent, by design.** Your report is the only
@@ -21,7 +21,7 @@ directory is missing or empty, abort and report that).
 
 The task text names one of:
 
-- A scenario ID or partial match (e.g., `01`, `login`, `launch`, `terminal`)
+- A scenario ID or partial match (e.g., `01`, `login`, `create-agent`, `terminal`)
 - `all` — run every scenario in numeric order
 - Empty — same as `all`
 
@@ -86,9 +86,10 @@ For each matched scenario:
 
 ### LOGIN()
 
-The console authenticates via OIDC (source decided by spike S1 — OpenShift
-OAuth or Keycloak). The scenario file names the exact selectors; the shape
-is:
+The console authenticates via Keycloak OIDC (ADR-007, ADR-011): the backend
+runs the code flow, the browser leaves for the realm's login form and
+returns to `/api/auth/callback`. The scenario file names the exact
+selectors; the shape is:
 
 ```text
 1. browser.open / tab.goto http://localhost:5173
@@ -96,7 +97,7 @@ is:
 3. tab.click the login control
 4. Complete the IdP form if redirected (fields per scenario file)
 5. tab.waitForUrl returning to the console with an authenticated layout
-6. tab.observe() — verify the authenticated layout (repo list visible)
+6. tab.observe() — verify the authenticated layout (masthead with the user menu, Agents page)
 ```
 
 ### LOGOUT()
@@ -110,37 +111,43 @@ is:
 
 ### POLL(description, max_seconds, interval_seconds)
 
-Used after triggering async operations (sandbox launch, terminal attach):
+Used after triggering async operations (agent start/stop, terminal attach):
 
 ```text
 1. Set attempts = max_seconds / interval_seconds
 2. Loop up to attempts times:
    a. tab.observe() the current page
-   b. Look for terminal status text named in the scenario (Running, Failed, Stopped)
+   b. Look for the status label named in the scenario (Running, Error, Off)
    c. If terminal status found: break, return the status
    d. If still in progress: sleep interval_seconds, re-observe
 3. If loop exhausted: return "TIMED_OUT"
 ```
 
-### LAUNCH_SANDBOX(repo, harness)
+### CREATE_AGENT(name, harness, storage)
 
-Reusable sub-flow for scenarios that launch a sandbox:
+Reusable sub-flow for scenarios that create an agent:
 
 ```text
-1. Navigate to the launch form (repo × harness selection)
-2. tab.observe() — find the form controls
-3. Select the repository and harness per the scenario
-4. tab.click the launch button
-5. Wait for the sandbox to appear in the lifecycle panel (POLL)
-6. tab.observe() — verify the sandbox entry shows Running
-7. Return the sandbox id from the panel or URL
+1. On the Agents page, tab.click the Create agent button
+2. tab.observe() — find the modal controls
+3. Fill the name, select the harness and the storage option per the scenario
+4. tab.click the Create button; tab.waitForText the new agent's card/row
+5. Return the agent id from the card link or URL
 ```
 
-### ATTACH_TERMINAL(sandboxId)
+### START_AGENT(agentId)
 
 ```text
-1. Click the sandbox's terminal link in the lifecycle panel
-2. tab.waitForText the terminal prompt or first output
+1. tab.click the agent's Start action
+2. POLL for the status label to reach Running (image pull can take ~2 min cold)
+3. Return the status
+```
+
+### ATTACH_TERMINAL(agentId)
+
+```text
+1. Open the agent page and its Terminal tab
+2. tab.waitForText the harness prompt or first output
 3. tab.observe() — verify the xterm canvas is interactive
 4. Return ok
 ```
@@ -166,7 +173,7 @@ brief names:
 | # | Scenario | Status | Duration | Notes |
 |---|----------|--------|----------|-------|
 | 01 | Login | PASS | 25s | |
-| 02 | Sandbox launch | PASS | 40s | |
+| 02 | Create and start agent | PASS | 150s | |
 | ... | ... | ... | ... | ... |
 
 ### Failures (if any)
@@ -182,8 +189,10 @@ brief names:
 - **Terminal canvas** (xterm.js): output renders to a canvas; verify via
   `tab.ariaSnapshot()` labels and the surrounding panel state, not by
   reading terminal text in observations.
-- **Lifecycle panel**: status badges update asynchronously — POLL for
-  terminal states rather than asserting immediately after launch.
+- **Agent status labels**: update asynchronously (5 s poll) — POLL for
+  terminal states rather than asserting immediately after Start.
+- **Themes**: scenarios that verify UI changes run twice, light and dark
+  (toggle in the masthead), and record a screenshot path for each.
 - **OIDC redirect**: the login flow leaves localhost; wait for the return
   URL, never assert mid-redirect.
 - **Between scenarios**: close the browser tab to ensure clean state.

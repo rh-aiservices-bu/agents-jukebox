@@ -20,7 +20,7 @@ You orchestrate one ad-hoc task the way `implement-milestone` orchestrates one m
    git branch --show-current
    ```
 
-   - If on `dev`: create and checkout a new branch with a descriptive name following the project's branch naming convention (e.g., `feat/terminal-streaming`, `fix/pvc-mount-order`, `chore/update-workflow`). Use the conventional commit type as prefix.
+   - If on `dev`: create and checkout a new branch with a descriptive name following the project's branch naming convention (e.g., `feat/agent-create-modal`, `fix/requestid-retry`, `chore/update-workflow`). Use the conventional commit type as prefix.
    - If on any other branch: proceed on the current branch (the user has already set up their branch).
 
    Call the branch you end on `<B>`, the task `<slug>` (short kebab-case; the part after `<type>/` when you created the branch) and the worktree `<W>` = `/workspace/.omp/worktrees/task-<slug>` (absolute, valid from any checkout because all worktrees share one repo).
@@ -63,7 +63,7 @@ Read the `implement-milestone` skill: the role chain and invariants in *Spawning
 | *Failure handling* "move to the next unblocked issue"; interrupt note | stop and report to the user; the summary says where the run stopped |
 | Step 4 *Wrap-up* | item 1 only (worktree cleanup); CHANGELOG only when the spec's *Where* names it |
 
-Worktree and integration run from the main checkout, the checkout where `<B>` is checked out (`git rev-parse --show-toplevel`). Runtime verification is N/A pre-M0 (no runtime); after M0, follow the profile's *Runtime verification*. Run the profile's commands with `-C <main checkout>`, and `pnpm install` first if that checkout has no `node_modules`:
+Worktree and integration run from the main checkout, the checkout where `<B>` is checked out (`git rev-parse --show-toplevel`). Runtime verification follows the profile's *Runtime verification*. Run the profile's commands with `-C <main checkout>`, and `pnpm install` first if that checkout has no `node_modules`:
 
 ```bash
 git worktree add -b wt/<slug> <W> <B>   # L1 / F1, then install deps per profile *Layout*

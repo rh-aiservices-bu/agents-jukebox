@@ -8,8 +8,11 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
 
 ## Identity
 
-- **Project:** agents-jukebox — OpenShift-native web console for launching
-  AI coding harnesses (ccbox images) as OpenShell sandboxes. Repository:
+- **Project:** agents-jukebox — OpenShift-native portal where users log in
+  (Keycloak), create and share AI agents (ccbox harness images running as
+  OpenShell sandboxes with their own persistent volume) and work with them
+  in the browser. Phase 3 (M6–M11, `docs/project/plans/phase-3.md`)
+  rebuilds the product around the agent entity. Repository:
   `rh-aiservices-bu/agents-jukebox` on GitHub (private).
 - **Ownership:** the user owns pushes, PRs, issue closing. The agent commits
   locally on the correct branch but never pushes or opens PRs without
@@ -81,19 +84,20 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
   `docs/project/spikes/`); pipeline labels `pipeline/direct`,
   `pipeline/light`, `pipeline/full` and `security` exist (created
   2026-10-09).
-- **Milestone naming:** `M<N> — <title>` (e.g. `M0 - Skeleton + reality
-  checks`). `$ARGUMENTS` matches by milestone title or `M<N>` token, both
-  case-insensitive, hyphen/underscore-tolerant.
+- **Milestone naming:** `M<N> — <title>` (e.g. `M6 — Foundations: DB, auth,
+  shell`). Open milestones are M6–M11 (#68–#97 plus #52); M1–M5 are closed
+  with a Phase 3 note. `$ARGUMENTS` matches by milestone title or `M<N>`
+  token, both case-insensitive, hyphen/underscore-tolerant.
 
 ## Branching
 
 - **Base branch:** `dev` (default and integration branch). `main` is the
   release branch.
 - **Milestone branch:** `milestone/<name>` cut from `dev`
-  (e.g. `milestone/m0-foundations`).
+  (e.g. `milestone/m6-foundations`).
 - **Issue branch:** `<type>/<milestone>-<N>-<kebab-title>` off the milestone
   branch, where `<type>` is `feat|fix|chore|spike` (e.g.
-  `feat/m0-3-terminal-stream`).
+  `feat/m7-74-agent-create`).
 - **Commit format:** imperative, conventional-commit type prefix, one
   logical change: `<type>(<scope>): <summary>`. Milestone-issue commits add
   `(#<N>)` to the merge-commit message.
@@ -111,47 +115,62 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
 
 ## Layout
 
-> **Phase 3 note (2026-10-22):** this profile still describes the Phase
-> 0–2 layout (repos PVC, templates, clone flow). Until it is refreshed,
-> `docs/project/plans/phase-3.md` and `docs/architecture/overview.md`
-> § Backend modules are authoritative for where new code goes.
-
-- **pnpm workspace, not a monorepo.** M0 (#9) landed the workspace:
-  `apps/frontend`, `apps/backend`, `packages/tsconfig`, per-area
-  `AGENTS.md` files; M1/M2 added product code — `packages/shared` (M1),
-  launch/policy/term modules in the backend, the terminal UI in the
-  frontend (M2).
+- **pnpm workspace** (pnpm 9 + Turborepo): `apps/frontend` (React 19 +
+  PatternFly 6 + Vite), `apps/backend` (Fastify 5 + `@nvidia/openshell-sdk`
+  0.1.3 + `pg`), `packages/shared`, `packages/tsconfig`, per-area
+  `AGENTS.md` files. Phase 3 target module map:
+  `docs/architecture/overview.md` § Backend modules — backend
+  `src/gateway/` (only runtime SDK import), `src/db/` (pool + numbered SQL
+  migrations), `src/auth/` (Keycloak code flow, session JWT, tickets),
+  `src/agents/` (entity, lifecycle, authorization helper), `src/policy/`,
+  `src/credentials/` (relay, never at rest), `src/term/`, `src/admin/`;
+  frontend `src/App.tsx` shell + `contexts/` + `pages/` ported from
+  `rh-aiservices-bu/sardeenz` (ADR-013). Phase 0–2 modules that the plan
+  does not keep (repos PVC, clone flow, templates) are deleted as their
+  M6/M7 items land, not maintained.
+- **Single image:** the backend serves the built SPA; the Helm chart ships
+  one Deployment plus PostgreSQL (ADR-013). The old frontend image and
+  the frontend-mirror rule are gone.
 - **Worktree location:** `/workspace/.omp/worktrees/issue-<N>` (not
   `.claude/`; this project uses omp).
 - **Dependency install step (user host-side):** the dev container does
   NOT install packages; the user runs `pnpm install` on the host (shared
   /workspace mount). Never run pnpm/turbo in-container (binding runtime
   contract, long-term memory).
-- **Where things live:** UI in `apps/frontend/`
-  (React 19 + PatternFly 6 + Vite), backend in `apps/backend/` (Fastify),
-  shared package `packages/shared` (repos/harness constants + types),
-  shared tsconfig in `packages/tsconfig`, Helm chart in `infra/helm/agents-jukebox`,
-  docs in `docs/`, agent config in `.omp/`.
+- **Where things live:** UI in `apps/frontend/`, backend in
+  `apps/backend/`, shared package `packages/shared` (agent/harness/config
+  types shared by both apps), shared tsconfig in `packages/tsconfig`, Helm
+  chart in `infra/helm/agents-jukebox`, docs in `docs/` (plan, lessons,
+  ADRs, spikes), agent config in `.omp/`, e2e scenarios in
+  `dev-tools/e2e-scenarios/`.
 
 ## Verification
 
 - **Cheap gate (Direct):** `git diff --check` for docs/config changes;
-  after M0, `pnpm biome check <changed-paths>`.
+  `pnpm biome check <changed-paths>` for code;
+  `node_modules/.bin/markdownlint-cli2 <files>` for Markdown (the
+  pre-commit hook runs it too).
 - **Scoped gate (Light):** per area (user host-side; static in-container
   verification is grep/frontmatter only):
   - frontend: `pnpm -C apps/frontend typecheck && pnpm -C apps/frontend test`
-  - backend: `pnpm -C apps/backend typecheck && pnpm -C apps/backend test`
+  - backend: `pnpm -C apps/backend typecheck && pnpm -C apps/backend test`;
+    Postgres integration tests run when `TEST_DATABASE_URL` points at a
+    disposable database, otherwise they skip and the report says so.
   For docs/config-only work the gate is the link/reference sweep below.
-- **Full gate (Full):** after M0, `pnpm -r typecheck && pnpm -r test` from
-  the root, sequentially, plus lint on changed paths.
+- **Full gate (Full):** `pnpm -r typecheck && pnpm -r test` from the root,
+  sequentially, plus lint on changed paths (`CONTRIBUTING.md` § Quality
+  gate is authoritative).
 - **Infra completeness (Helm changes):** `helm lint infra/helm/agents-jukebox`,
   `helm template` renders, values documented in `docs/architecture/`.
 - **Completeness layers:** for a docs/config change — every referencing file
-  updated (grep the changed symbol), no stale links. After M0 — shared
-  types, backend, frontend, i18n, tests. Since M2, the websocket
-  protocol lives in two places (`apps/backend/src/term/term.ts` bridge +
-  `apps/frontend/src/term/Terminal.tsx` client) — frame-shape changes
-  touch both.
+  updated (grep the changed symbol), no stale links. For code — shared
+  types, DB migration + store, backend route + authorization, frontend,
+  Helm values, tests, `docs/architecture/overview.md` where the module map
+  moves. The websocket protocol lives in two places
+  (`apps/backend/src/term/term.ts` bridge + `apps/frontend/src/term/Terminal.tsx`
+  client) — frame-shape changes touch both. Every agent route carries an
+  authorization test matrix (owner / shared user / shared group / admin /
+  stranger / unauthenticated).
 - **Docs gate (always available):** internal links resolve
   (`grep -oP '\]\([^)]+\)'` over changed `.md` files, each target exists);
   YAML frontmatter of edited `.omp` skills/agents parses.
@@ -162,10 +181,13 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
   host.containers.internal); the agent reads logs from `logs/` and verifies
   via user reports. Sandbox behavior changes are exercised against
   a real OpenShell gateway, not mocks only (hard instruction, `AGENTS.md`).
-- **Frontend:** after M0, browser verification of changed UI in the dev
-  server; sanitized reporting per *Content hazards*.
-- **Infra changes:** `helm lint`/`helm template` locally; NetworkPolicy and
-  OIDC effects are deploy-only — state "verifiable only on the cluster".
+- **Frontend:** browser verification of changed UI in the dev server, in
+  both themes (masthead toggle); sanitized reporting per *Content hazards*.
+- **Database:** migrations exercised against a disposable Postgres
+  (`TEST_DATABASE_URL`); a migration that cannot run twice is a failure.
+- **Infra changes:** `helm lint`/`helm template` locally; network policy,
+  PVC admission and OIDC effects are deploy-only — state "verifiable only
+  on the cluster".
 
 ## Hard triggers
 
@@ -173,24 +195,27 @@ Map to the generic list in `implement-milestone`:
 
 | Generic trigger | In this repo |
 |---|---|
-| Schema or migrations | none yet; after M0, anything under `apps/backend/src/db/` |
-| Shared packages | `packages/shared` (in use since M1 — repos/harness constants consumed by both apps) |
-| Auth/session/scoping | OIDC source (S1), gateway auth config, session handling |
-| Secrets, credentials, env | OpenShell provider attachment, env injection, provider profiles (S8) — invariant 3/6 |
-| Infrastructure and CI | `infra/helm/**`, GitHub workflow files, M0 tooling config |
+| Schema or migrations | anything under `apps/backend/src/db/` (numbered SQL migrations, advisory-locked runner) |
+| Shared packages | `packages/shared` (agent/harness/config types consumed by both apps) |
+| Auth/session/scoping | `apps/backend/src/auth/` (Keycloak code flow, session JWT, websocket tickets), the agent authorization helper in `src/agents/`, admin group resolution — invariants 4/8, ADR-011 |
+| Secrets, credentials, env | `apps/backend/src/credentials/` relay, provider attachment, env composition, log scrubbing — invariants 3/6, ADR-012 |
+| Infrastructure and CI | `infra/helm/**`, GitHub workflow files, Dockerfile (single image) |
 | Security label | issue carries `security` |
-| External input parsing | SDK create-request composition (S6), filesystem policy inputs (S2) |
-| Cross-service | console ↔ gateway contract (`@nvidia/openshell-sdk` usage) |
+| External input parsing | inline create-spec composition (S6), filesystem/network policy inputs (S2, S11), agent env and allowlist forms |
+| Cross-service | console ↔ gateway contract (`@nvidia/openshell-sdk` usage), console ↔ Kubernetes API (agent PVCs), console ↔ Keycloak |
 
 ## Project references
 
 - **Named rule sets:** `.omp/RULES.md` (git permissions, 5 rules);
-  `AGENTS.md` invariants (7, numbered); `docs/README.md` documentation
-  rules. ADRs `docs/architecture/adrs/` (9, admission-gated).
-- **Boundary-review instructions:** none beyond the `boundary-reviewer`
-  agent's dimensions as written (console/gateway contract, NetworkPolicy
-  pairs — M1/M2 exercised the SDK create/exec boundary; M2 added the
-  `/term` websocket as a second browser-facing boundary).
+  `AGENTS.md` invariants (8, numbered); `docs/README.md` documentation
+  rules. ADRs `docs/architecture/adrs/` (13, admission-gated; ADR-010 to
+  ADR-013 are the Phase 3 decisions, earlier ones carry superseded/amended
+  notices). Verified platform facts: `docs/project/lessons.md` — rely on
+  them, do not re-discover them.
+- **Boundary-review instructions:** the `boundary-reviewer` agent's
+  dimensions as written (inline create-spec composition, credential relay,
+  auth/authorization, exec-stream bridge, console API, gateway requestIds,
+  volume/policy coverage, database boundary).
 - **Project skills implementation may invoke:** none — the emauria-specific
   skills were removed in the adaptation sweep; skills remaining are
   workflow skills (`plan-milestone`, `implement-milestone`, `implement`,
@@ -203,7 +228,10 @@ Map to the generic list in `implement-milestone`:
 - **Plan file** (written by `plan-milestone`): `.omp/plans/<milestone>-plan.md`.
 - **Notes file** (per milestone): `.omp/plans/<milestone>-notes.md`.
 - **Status document:** `docs/project/status.md`.
-- **Roadmap:** `docs/project/overall-plan.md`.
+- **Roadmap:** `docs/project/overall-plan.md`; phase detail
+  `docs/project/plans/phase-3.md` (item → issue mapping table).
+- **Lessons:** `docs/project/lessons.md` — append a verified platform fact
+  the moment a spike or a deploy proves it.
 - **Decision records:** `docs/architecture/adrs/ADR-00N-<slug>.md`, status
   vocabulary `decided` / `provisional` / `superseded by ADR-X`.
 - **Changelog:** `CHANGELOG.md`, one `### Added/Changed/Fixed` block per
@@ -212,9 +240,11 @@ Map to the generic list in `implement-milestone`:
 
 ## Content hazards
 
-- None known. This project's content is infrastructure and workflow text;
-  no medical/security/legal page content in this repo. If a spike later
-  renders harness terminal output in the browser, revisit this section.
+- Terminal output and agent configuration pages can carry credential
+  values, tokens and private repository content. Browser verification
+  reports per-step pass/fail, screenshot paths, element roles — never
+  verbatim terminal text, env values or credential fields. Credential
+  values never appear in logs, reports or transcripts (invariant 3).
 
 ## Instrumentation
 
@@ -235,3 +265,9 @@ Map to the generic list in `implement-milestone`:
   still referenced its profile, workspaces and e2e accounts; the adaptation
   sweep rewrote them for this repo and created this profile
   (`chore/adaptation-sweep`).
+- 2026-10-22: Phase 0–2 had drifted into a repo-centric launcher; the
+  project was redirected to the agent portal (Phase 3, ADR-010..013,
+  milestones M6–M11). Skills, agents and this profile were refreshed in
+  content only; the omp format stayed. Keep them in step with
+  `docs/architecture/overview.md` — a stale profile sends every fresh
+  agent to the wrong layout.
