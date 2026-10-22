@@ -41,7 +41,11 @@ Two groups:
 
 UI paths: Groups → Create group; Users → *user* → Groups → Join group.
 Group **names** (full path off) reach the `groups` claim; membership is
-read at login (changes apply at the next login, not live).
+read at login (changes apply at the next login, not live). A fresh
+realm has no users: Users → Add user → set a username, then
+Credentials → Set password (temporary off) before joining it to
+`agents-jukebox-users` and, for an admin test login,
+`agents-jukebox-admins`.
 
 ## Clients
 
@@ -55,13 +59,36 @@ Two clients, one per consumer:
 ### Console client `agents-jukebox-console`
 
 - **Client type**: public by default — *Client authentication* off, no
-  secret, the backend sends `client_id` in the token request; S256 is
-  the enforced default for public clients on modern RHBK and needs no
-  extra configuration (S1 §5). Confidential is also supported: *Client
-  authentication* on, the secret goes into Secret
-  `agents-jukebox-console-client` per `deployment.md` § Console login;
-  the backend then authenticates with HTTP Basic
-  (`client_secret_basic`) — not yet verified against RHBK.
+  secret, the backend sends `client_id` in the token request. The
+  backend always sends `code_challenge`/`code_challenge_method=S256`
+  (`oidc.ts:124-125`) and spike S1 §5 observed Keycloak *accept* those
+  parameters without extra configuration — but S1 never tested a
+  request *without* them, so do not rely on acceptance meaning
+  enforcement. Explicitly require it on the client: Client details →
+  Advanced → **Proof Key for Code Exchange Code Challenge Method** =
+  `S256` (equivalent `kcadm.sh`: `kcadm.sh update clients/<id> -r
+  agents-jukebox -s 'attributes."pkce.code.challenge.method"=S256'`).
+  This closes authorization-code injection against the public client
+  (OAuth 2.1 §7.5.1) and is harmless for the confidential variant too.
+  Confidential is also supported: *Client authentication* on, the
+  secret goes into Secret `agents-jukebox-console-client` per
+  `deployment.md` § Console login; the backend then authenticates with
+  HTTP Basic (`client_secret_basic`) — not yet verified against RHBK.
+  **Impact on other flows sharing this `client_id`**: the headless CLI
+  login (`openshell`, `OPENSHELL_NO_BROWSER=1`) uses the Device
+  Authorization Grant (RFC 8628), which never hits the authorization
+  endpoint and therefore has no `code_challenge` to supply — enforcing
+  S256 does not affect it. The optional interactive `openshell` CLI
+  browser flow (`http://127.0.0.1:*` / `http://localhost:*` redirect
+  rows below) is an authorization-code flow; whether the installed CLI
+  sends a `code_challenge` on that path has not been verified against
+  this repo's facts — S1 §5's PKCE prototype was a standalone probe,
+  not the CLI itself. Treat this as unverified either way: before
+  enforcing S256 in a namespace where the interactive CLI browser login
+  is used, check it against a real `openshell` CLI login on the
+  cluster (verify on cluster, alongside the other unverified items
+  this guide flags the same way) rather than assuming it will or
+  won't break.
 - **Standard flow** on, **Direct access grants** off.
 - **ID token signature**: leave the realm default RS256 — the console
   accepts only RS256.
@@ -126,8 +153,10 @@ Two clients, one per consumer:
 
 User menu → Log out → the backend's `POST /api/auth/logout` clears
 `aj_session` and returns the IdP's end-session URL with
-`post_logout_redirect_uri` = the console origin (no `id_token_hint`,
-since the console keeps no ID token) → Keycloak ≥18 (RHBK 26) shows its
+`post_logout_redirect_uri` = the console origin followed by `/`
+(`${publicUrl}/`, exactly matching the client's registered entry; no
+`id_token_hint`, since the console keeps no ID token) → Keycloak ≥18
+(RHBK 26) shows its
 "Do you want to log out?" confirmation page, then redirects back. A
 post-logout URI missing from the client's Valid post logout redirect
 URIs makes Keycloak show "Invalid redirect uri" instead.
@@ -189,8 +218,10 @@ The spike S1 cluster's example (`https://sso.apps.cluster-bhdmn.dyn.redhatworksh
 The tokens carry a top-level `groups` claim via the
 `oidc-group-membership-mapper` (group **names**, not full paths) —
 chosen over Keycloak's canonical `realm_access.roles` path to match
-ADR-011's group-based model: the gateway consumes group names
-directly, no role translation in between (S1 §6).
+ADR-011's group-based model: the console consumes group names
+directly, no role translation in between (S1 §6). The gateway itself
+is in auth-only mode this phase (below) and consumes no role claim at
+all.
 
 - **Console**: `admin` = member of `AUTH_ADMIN_GROUP`
   (`agents-jukebox-admins` default).
@@ -256,9 +287,10 @@ was enabled this way on 2026-10-20 (#52).
   the rollback does not take while the wedged pod holds the slot (S1
   §7).
 - **Checklist order**: realm, both clients, mappers, both groups,
-  device-grant attribute, the console origin's redirect/post-logout
-  URIs, the `agents-jukebox-oidc` Secret in the namespace — then the
-  enable (the enable is the last step).
+  device-grant attribute, the console client's PKCE Code Challenge
+  Method = `S256` (§ Console client), the console origin's
+  redirect/post-logout URIs, the `agents-jukebox-oidc` Secret in the
+  namespace — then the enable (the enable is the last step).
 - The revert path (disable OIDC, export the previous values, delete
   the clients/realm) is recorded in spike S1 §8; execute it only to
   undo an enable.

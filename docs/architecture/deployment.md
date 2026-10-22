@@ -39,7 +39,7 @@ Traffic:
 - console → Kubernetes API (`get` on the shared-env ConfigMap only,
   `console-role.yaml`).
 
-Mounted Secrets (file paths, invariant 6 — never a value):
+Mounted Secrets (file paths, invariant 3 — never a value):
 
 | Secret | Mounted at |
 |---|---|
@@ -105,18 +105,41 @@ breach node etiquette (see S9 §1).
 | --- | --- | --- |
 | `ocs-external-storagecluster-cephfs` | ODF (CephFS) | The shared repos PVC — the RWX class both the S4 repos-PVC mount and the chart's `reposPvc.storageClass` require (`infra/helm/agents-jukebox/values.yaml`) |
 
-## Install order
+## Prerequisites
 
-Every step below is a fenced `sh` block that runs as-is in one shell,
-top to bottom.
+- **Access**: cluster-admin (or an equivalent cluster-scoped grant) on
+  the target cluster. Step 1 reads the cluster-scoped
+  `ingresses.config.openshift.io` plus CRDs/StorageClasses; step 3's
+  gateway chart creates a ClusterRole/ClusterRoleBinding
+  (`openshell-node-reader-$NS`, see
+  [§ Fresh-cluster gotchas](#fresh-cluster-gotchas)). A project-admin
+  alone fails at steps 0, 1 and 3 with `Forbidden`.
+- **CLI tools**, on whichever machine runs each step: `oc`, `helm`
+  ≥ 3.8 (OCI registry support, needed by steps 3 and 8), `podman`
+  (step 6), `jq`, `openssl`, `curl`.
+- **Not every step is the same shell.** Steps 0, 1, 2, 3, 5, 7, 8 and 9
+  are `sh` blocks meant to run top to bottom in one shell, with the
+  variables exported in step 0 still in scope. **Step 4 is a Keycloak
+  admin-console (UI) task** — there is no shell block to paste. **Step
+  6 (image build/push) is a host-side step**, typically run from a
+  separate shell or machine with `podman` and the registry
+  credentials; it does not need the cluster variables from step 0
+  beyond `$TAG`.
+
+## Install order
 
 ### 0. Variables
 
+Fill in `ISSUER` (the Keycloak realm issuer; `oc -n keycloak get
+routes`) and `TAG` (the image tag from step 6) before running this
+block — the `${VAR:?…}` guards fail loudly instead of running with an
+empty or literal placeholder value:
+
 ```sh
-export NS=aj-fresh   # the namespace to create; gateway and console share it
+export NS=aj-fresh   # change me: the namespace to create; gateway and console share it
 export APPS="$(oc get ingresses.config.openshift.io cluster -o jsonpath='{.spec.domain}')"
-export ISSUER=https://<keycloak-route-host>/realms/agents-jukebox   # oc -n keycloak get routes
-export TAG=<pushed image tag>   # step 6
+export ISSUER="${ISSUER:?export ISSUER=https://<keycloak-route-host>/realms/agents-jukebox first}"
+export TAG="${TAG:?export TAG=<pushed image tag, see step 6> first}"
 export PUBLIC_URL="https://agents-jukebox-$NS.$APPS"   # <route.name>-<namespace>.<apps-domain>
 curl -fsS "$ISSUER/.well-known/openid-configuration" | jq -r .issuer   # must print $ISSUER exactly
 ```
@@ -133,7 +156,7 @@ oc get storageclass ocs-external-storagecluster-cephfs
 oc get crd sandboxes.agents.x-k8s.io
 ```
 
-Plus the RHBK realm per [§ Keycloak](#4-keycloak) below. See
+Plus the RHBK realm per [§ Keycloak](#4-keycloak-ui-step) below. See
 [§ OLM operators](#olm-operators), [§ Not OLM operators](#not-olm-operators)
 and [§ Storage classes](#storage-classes) for what each check depends on.
 
@@ -159,9 +182,12 @@ oc -n "$NS" get secret openshell-client-tls   # created by the chart's certgen h
 ```
 
 See [§ Fresh-cluster gotchas](#fresh-cluster-gotchas) for why the SCC
-overrides are needed.
+overrides are needed. This step needs a cluster-scoped grant (see
+[§ Prerequisites](#prerequisites)): the chart creates a
+ClusterRole/ClusterRoleBinding (`openshell-node-reader-$NS`), so run it
+as cluster-admin, or have one pre-create those objects.
 
-### 4. Keycloak
+### 4. Keycloak (UI step)
 
 Follow [`keycloak-configuration.md`](keycloak-configuration.md) for the
 realm and both clients. For this namespace, add to the console client:
@@ -169,6 +195,12 @@ realm and both clients. For this namespace, add to the console client:
 - Valid redirect URI `$PUBLIC_URL/api/auth/callback`
 - Valid post-logout redirect URI `$PUBLIC_URL/`
 - Web origin `$PUBLIC_URL`
+- Advanced → Proof Key for Code Exchange Code Challenge Method = `S256`
+  (once per client, not per namespace — see
+  [`keycloak-configuration.md` § Console client](keycloak-configuration.md#console-client-agents-jukebox-console)
+  for the impact on the CLI's device grant vs. its optional interactive
+  browser login before enforcing this on a namespace that uses the
+  latter)
 
 and make sure the `agents-jukebox-admins` group exists and the groups
 mapper has *Add to ID token* on.
@@ -183,7 +215,7 @@ printf '%s\n' "$PUBLIC_URL/api/auth/callback" "$PUBLIC_URL/" "$PUBLIC_URL"
 read -rsp 'agents-jukebox-gateway client secret: ' GW_SECRET; echo
 oc -n "$NS" create secret generic agents-jukebox-oidc \
   --from-literal=client-id=agents-jukebox-gateway \
-  --from-literal=client-secret="$GW_SECRET"
+  --from-file=client-secret=/dev/stdin <<< "$GW_SECRET"
 unset GW_SECRET
 ```
 
@@ -193,7 +225,7 @@ The value is the gateway client's secret (Keycloak: Clients →
 (the console can be installed before or after — it always sends the
 bearer once `console.openshell.oidc.*` is set).
 
-### 6. Image
+### 6. Image (host step)
 
 ```sh
 podman build --secret id=npm_token,env=NPM_TOKEN -t "quay.io/rh-aiservices-bu/agents-jukebox:$TAG" .
@@ -209,10 +241,11 @@ without one. Skip when `$TAG` is already pushed.
 Public client + in-cluster PostgreSQL (the default):
 
 ```sh
+umask 077
 oc -n "$NS" create secret generic agents-jukebox-postgresql \
-  --from-literal=password="$(openssl rand -hex 24)"
+  --from-file=password=/dev/stdin <<< "$(openssl rand -hex 24)"
 oc -n "$NS" create secret generic agents-jukebox-session \
-  --from-literal=session-secret="$(openssl rand -base64 48)"
+  --from-file=session-secret=/dev/stdin <<< "$(openssl rand -base64 48)"
 ```
 
 Variants: external database → [§ PostgreSQL](#postgresql); confidential
@@ -220,10 +253,14 @@ client → [§ Console login (Keycloak)](#console-login-keycloak).
 
 ### 8. Console release
 
-Run from the repo root:
+Run from the repo root (the values file itself is written outside the
+repo, so it never shows up in `git status`):
 
 ```sh
-cat > "values-$NS.yaml" <<EOF
+export CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agents-jukebox"
+mkdir -p "$CONFIG_DIR"
+export VALUES_FILE="$CONFIG_DIR/values-$NS.yaml"
+cat > "$VALUES_FILE" <<EOF
 console:
   image:
     tag: "$TAG"
@@ -241,12 +278,12 @@ console:
     issuer: $ISSUER
     publicUrl: $PUBLIC_URL
 EOF
-helm upgrade --install agents-jukebox infra/helm/agents-jukebox -n "$NS" -f "values-$NS.yaml"
+helm upgrade --install agents-jukebox infra/helm/agents-jukebox -n "$NS" -f "$VALUES_FILE"
 oc -n "$NS" rollout status deployment/agents-jukebox-console --timeout=10m
 ```
 
-Keep `values-$NS.yaml` for later upgrades (no secret in it — invariant
-6); the console pod may restart until PostgreSQL is Ready (expected);
+Keep `$VALUES_FILE` for later upgrades (no secret in it — invariant 3);
+the console pod may restart until PostgreSQL is Ready (expected);
 `NOTES.txt` prints a WARNING when issuer/publicUrl is empty.
 
 Variant flags (same command, appended):
@@ -261,11 +298,12 @@ See [§ Fresh-namespace walk-through](#fresh-namespace-walk-through).
 ## PostgreSQL
 
 Pre-create the password Secret before `helm install`/`upgrade` — the
-chart never templates a password value (invariant 6):
+chart never templates a password value (invariant 3):
 
 ```sh
+umask 077
 oc -n "$NS" create secret generic agents-jukebox-postgresql \
-  --from-literal=password="$(openssl rand -hex 24)"
+  --from-file=password=/dev/stdin <<< "$(openssl rand -hex 24)"
 ```
 
 Values (all under `postgresql.*` unless noted):
@@ -282,13 +320,19 @@ Values (all under `postgresql.*` unless noted):
 
 External alternative: set `postgresql.enabled=false` and
 `postgresql.externalUrlSecret.name` to a Secret whose `key` (default
-`url`) holds the full URL — append `?sslmode=require` (or similar) to
-the URL itself if the external database needs it; the chart has no
-separate `sslmode` value.
+`url`) holds the full URL — append `?sslmode=verify-full&sslrootcert=<path-to-ca>`
+to the URL itself for a database reachable over the network (verifies
+the server certificate against a known CA, closing the MITM gap
+`sslmode=require` leaves open); `sslmode=require` is acceptable only
+when the connection cannot leave the pod network (e.g. a sidecar or a
+cluster-internal database already covered by the service mesh/CNI).
+The chart has no separate `sslmode` value — it is part of the URL.
 
 ```sh
+umask 077
 read -rsp 'PostgreSQL URL: ' DB_URL; echo
-oc -n "$NS" create secret generic agents-jukebox-db-url --from-literal=url="$DB_URL"
+oc -n "$NS" create secret generic agents-jukebox-db-url \
+  --from-file=url=/dev/stdin <<< "$DB_URL"
 unset DB_URL
 ```
 
@@ -300,14 +344,18 @@ event); a missing PG password leaves `agents-jukebox-postgresql-0` in
 `CreateContainerConfigError`. `oc -n "$NS" get events` names the Secret.
 
 The in-cluster image needs the `registry.redhat.io` pull secret present
-in the release namespace (the OpenShift global pull secret normally
-covers this — verify on cluster). The `data-<release>-postgresql-0`
+in the release namespace; the OpenShift global pull secret normally
+covers this (confirm in [§ Fresh-namespace walk-through](#fresh-namespace-walk-through)
+if the PostgreSQL pod shows `ImagePullBackOff`). The `data-<release>-postgresql-0`
 PVC is **retained on uninstall** (no `volumeClaimTemplates` cleanup) —
-delete it manually to fully tear down a release. Replicas are safe: the
-migration runner serialises on a Postgres advisory lock, so the first
-console pod to reach `runMigrations` wins and the rest no-op. The first
-console pod may restart a few times until PostgreSQL's readiness probe
-passes — this is expected, not a failure.
+delete it manually to fully tear down a release. The migration step
+alone is safe under multiple pods: the migration runner serialises on
+a Postgres advisory lock, so the first console pod to reach
+`runMigrations` wins and the rest no-op — this does not lift the
+`replicaCount: 1` requirement from [§ Console topology](#console-topology)
+(#101), which is about the in-memory session/ticket state, not
+migrations. The first console pod may restart a few times until
+PostgreSQL's readiness probe passes — this is expected, not a failure.
 
 ## Console login (Keycloak)
 
@@ -316,11 +364,12 @@ gateway uses (`docs/architecture/keycloak-configuration.md` covers the
 realm/client/mapper setup — the console client's redirect URI,
 post-logout redirect URI and web origin all key off the Route host).
 Pre-create the session-signing Secret before `helm install`/`upgrade` —
-the chart never templates a secret value (invariant 6):
+the chart never templates a secret value (invariant 3):
 
 ```sh
+umask 077
 oc -n "$NS" create secret generic agents-jukebox-session \
-  --from-literal=session-secret="$(openssl rand -base64 48)"
+  --from-file=session-secret=/dev/stdin <<< "$(openssl rand -base64 48)"
 ```
 
 Values (all under `console.auth.*` unless noted):
@@ -339,7 +388,11 @@ Values (all under `console.auth.*` unless noted):
 
 **Public vs confidential client.** Public is the default: no Secret,
 Keycloak *Client authentication* off, the backend sends `client_id` in
-the token request, PKCE S256 always. Confidential: *Client
+the token request, and the backend always sends PKCE S256 — but the
+Keycloak client must also be set to *require* it (Client details →
+Advanced → Proof Key for Code Exchange Code Challenge Method = `S256`,
+see `keycloak-configuration.md` § Console client); do not rely on an
+unverified "enforced by default" assumption. Confidential: *Client
 authentication* on, copy its secret into Secret
 `agents-jukebox-console-client` key `client-secret`, set
 `console.auth.clientSecret.secretName`; the backend then authenticates
@@ -347,9 +400,10 @@ with HTTP Basic (`client_secret_basic`) — not yet verified against RHBK
 (verify on cluster).
 
 ```sh
+umask 077
 read -rsp 'agents-jukebox-console client secret: ' CONSOLE_SECRET; echo
 oc -n "$NS" create secret generic agents-jukebox-console-client \
-  --from-literal=client-secret="$CONSOLE_SECRET"
+  --from-file=client-secret=/dev/stdin <<< "$CONSOLE_SECRET"
 unset CONSOLE_SECRET
 ```
 
@@ -364,18 +418,15 @@ on them — unlike the PostgreSQL exactly-one-of guard above), but
 `NOTES.txt` prints a warning and the console container fails fast at
 startup (`loadAuthConfig` requires both). The session is a stateless
 signed cookie (ADR-011 as amended by issue #74) — no server-side
-revocation, no refresh; expiry forces re-login. `/term` upgrade
-tickets are minted in-memory per console pod (ADR-011 amendment) —
-safe only because `replicaCount: 1` (the single-image console runs one
-replica; a multi-replica ticket store is tracked as a follow-up (#101),
-not built here).
+revocation, no refresh; expiry forces re-login. See
+[§ Console topology](#console-topology) for the single-replica
+constraint this depends on (`/term` tickets are in-memory per pod).
 
-**Logout.** User menu → Log out → the console clears `aj_session` →
-the browser goes to Keycloak's end-session endpoint → Keycloak ≥18
-shows "Do you want to log out?" (the console keeps no ID token, so it
-sends no `id_token_hint`) → confirm → back to `$PUBLIC_URL/` → login
-page. Cancelling leaves the Keycloak SSO session alive: the next "Log
-in with SSO" signs in without a password prompt.
+**Logout.** See
+[`keycloak-configuration.md` § Logout](keycloak-configuration.md#logout)
+for the flow; cancelling the Keycloak confirmation leaves the SSO
+session alive, so the next "Log in with SSO" signs in without a
+password prompt.
 
 ### Login symptoms
 
