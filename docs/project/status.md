@@ -16,12 +16,16 @@ decisions in ADR-010 to ADR-013, GitHub milestones M6–M11 with one issue
 per plan item. **Next: M6 — Harness runs** (ccbox images usable by the
 sandbox uid, harness started at launch, first real LLM answer).
 
+M7 in progress on `milestone/m7-platform`: 7.1 single image (#72) — one
+Fastify image serves API, websocket and SPA; chart = one
+Deployment/Service/Route.
+
 ## What works today (0.3.3 on `dev`, live-validated 2026-10-19/22)
 
 - Deployable with the Helm chart into the `openshell` namespace next to
-  the gateway: backend + nginx frontend, Route, repos PVC, shared-env
+  the gateway: backend + frontend images, Route, repos PVC, shared-env
   ConfigMap, mTLS client cert, OIDC service credential wiring for the
-  gateway (`values.backend.openshell.oidc`).
+  gateway (`backend.openshell.oidc` in 0.3.3; `console.openshell.oidc` since #72).
 - Sandbox create / list / status / logs / stop / start / delete through
   the backend facade over `@nvidia/openshell-sdk`, deterministic
   requestIds with the bump-once retry.

@@ -111,9 +111,18 @@ providers from scratch (the M3 fresh-cluster session did exactly this).
 
 ## Console topology
 
-The console is one Helm release (UI + backend) co-located with the
-sandboxes it drives in the `openshell` sandbox namespace (M3-a topology):
-the backend reads the same `repos-pvc` the sandboxes mount (the
-namespace-scoped PVC finding). The full picture — gateway, controller,
-PVC, templates, relation to ccbox — lives in the [architecture
-overview's Deployment topology](overview.md) section.
+The console is one Helm release co-located with the sandboxes it drives
+in the `openshell` sandbox namespace (M3-a topology): the console reads
+the same `repos-pvc` the sandboxes mount (the namespace-scoped PVC
+finding). It runs ONE image `quay.io/rh-aiservices-bu/agents-jukebox:<version>`
+in one Deployment `<release>-console`: Fastify serves `/api/*`, the
+`/term/<name>` websocket and the built SPA (SPA fallback for other GET
+paths, hashed `/assets/*` cached immutable, `index.html` `no-cache`); one
+ClusterIP Service on `console.port` (3000); one edge-TLS Route
+(`route.name`, host auto-assigned) straight to that Service — no proxy
+tier; plus the repos PVC, the shared-env ConfigMap and the console
+ServiceAccount/Role/RoleBinding; probes on `/api/health`. Chart values
+live under `console.*` (renamed from `backend.*` in #72; `frontend.*`
+removed — a stale overlay fails the render). The full picture — gateway,
+controller, PVC, templates, relation to ccbox — lives in the
+[architecture overview's Deployment topology](overview.md) section.

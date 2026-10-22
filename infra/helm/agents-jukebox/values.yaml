@@ -1,21 +1,13 @@
 replicaCount: 1
 
-frontend:
+# Renamed from `backend:` in #72 (single image); a values overlay
+# still using `backend:` or `frontend:` fails the render.
+console:
   image:
-    # Built from apps/frontend/Dockerfile (build context = repo root) and
-    # pushed to the registry the dev cluster pulls from. The final reference
-    # is a deploy-time value.
-    repository: quay.io/rh-aiservices-bu/agents-jukebox-frontend
-    tag: "0.3.3"
-  port: 8080
-  resources: {}
-
-backend:
-  image:
-    # Built from apps/backend/Dockerfile (build context = repo root) and
-    # pushed to the registry the dev cluster pulls from. The final reference
-    # is a deploy-time value.
-    repository: quay.io/rh-aiservices-bu/agents-jukebox-backend
+    # Built from the repo-root `Dockerfile` (build context = repo root; see
+    # CONTRIBUTING § Versioning) — the one image serving API, websocket and
+    # SPA.
+    repository: quay.io/rh-aiservices-bu/agents-jukebox
     tag: "0.3.3"
   port: 3000
   resources: {}
@@ -46,12 +38,12 @@ backend:
       secretName: "" # existing Secret in the release namespace (agents-jukebox-oidc per the M5 plan); chart never templates it
       secretKey: "" # key inside that Secret holding the client secret
       mountPath: /etc/openshell-oidc
-  # Shared repos PVC mounted into the backend pod at /sandbox/repos
+  # Shared repos PVC mounted into the console pod at /sandbox/repos
   # (invariant 2). The claim is single-sourced from reposPvc.name (below).
   repos:
     mountPath: /sandbox/repos
   # Cross-pod file ownership on the shared CephFS PVC (M2 wave-1 runbook):
-  # fsGroup chowns the mount so sandbox pods and the backend pod agree on
+  # fsGroup chowns the mount so sandbox pods and the console pod agree on
   # ownership without per-file chmod. The RELEASE namespace's SCC range is
   # the source, and since M3-a the release namespace is the gateway
   # sandbox namespace `openshell` (M3-a topology): range 1000790000/10000
@@ -68,7 +60,7 @@ backend:
       drop: ["ALL"]
     seccompProfile:
       type: RuntimeDefault
-# Shared NON-SECRET env (ADR-006 channel 1): the backend reads this ConfigMap
+# Shared NON-SECRET env (ADR-006 channel 1): the console reads this ConfigMap
 # via its own ServiceAccount and bakes the entries into all six workload
 # templates at create time — new sandboxes only (each env change re-creates
 # six templates; delete + re-create, no Update RPC). Secrets NEVER ride this
@@ -79,14 +71,14 @@ backend:
 # templates at the next re-seed.
 sharedEnv:
   configMapName: agents-jukebox-shared-env
-  # Optional namespace override; empty = the backend pod's own ServiceAccount
+  # Optional namespace override; empty = the console pod's own ServiceAccount
   # namespace (the release namespace — correct by construction since M3-a).
   namespace: ""
   data:
     TZ: "UTC"
 # Shared repos PVC (ADR-002/ADR-003): one RWX claim in the gateway's
 # sandbox namespace, mounted by every worker sandbox AND the console
-# backend — the release deploys into that namespace (M3-a topology), so
+# — the release deploys into that namespace (M3-a topology), so
 # the release-namespace claim and the sandbox pods' claim are the same
 # filesystem. The `openshell` claim pre-exists BOUND and data-bearing
 # (the cloned trees), so the first `openshell` release adopts it via
@@ -102,10 +94,10 @@ reposPvc:
     - ReadWriteMany
   workspace: default
 
-# OpenShift Route exposing the console frontend: publicly-trusted edge
-# termination in front of the plain-HTTP frontend Service — the cluster
-# wildcard cert terminates TLS at the router, the frontend keeps serving
-# HTTP on 8080. `spec.host` is OMITTED so OpenShift auto-assigns
+# OpenShift Route exposing the console: publicly-trusted edge
+# termination in front of the plain-HTTP console Service — the cluster
+# wildcard cert terminates TLS at the router, the console keeps serving
+# HTTP on `console.port` (3000). `spec.host` is OMITTED so OpenShift auto-assigns
 # `<route-name>-<namespace>.<apps-domain>`; with the pinned name the
 # deployed host matches #13's redirect-URI pattern
 # `https://agents-jukebox-<namespace>.apps.<cluster>/callback`. The name is

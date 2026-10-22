@@ -1,5 +1,5 @@
 import { createApp } from './app.js';
-import { loadConfig } from './config.js';
+import { loadConfig, resolveStaticDir } from './config.js';
 import { createGatewayClient } from './gateway/client.js';
 
 async function run(): Promise<void> {
@@ -10,6 +10,7 @@ async function run(): Promise<void> {
     launch: { gateway, config },
     term: { gateway, config },
     sandboxes: { gateway, config },
+    staticDir: resolveStaticDir(process.env),
   });
   await app.listen({ port: config.port, host: '0.0.0.0' });
 }

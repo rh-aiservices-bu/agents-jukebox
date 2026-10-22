@@ -9,7 +9,9 @@ import {
   type BackendConfig,
   DEFAULT_HARNESS_TEMPLATES,
   DEFAULT_PROVIDERS,
+  DEFAULT_STATIC_DIR,
   loadConfig,
+  resolveStaticDir,
 } from '../config.js';
 
 const tempRoots: string[] = [];
@@ -189,5 +191,20 @@ describe('loadConfig (providers + shared env keys)', () => {
     expect(config.oidcClientId).toBeUndefined();
     expect(config.oidcClientSecretPath).toBeUndefined();
     expect(config.oidcAudience).toBeUndefined();
+  });
+});
+
+describe('resolveStaticDir', () => {
+  it('defaults to DEFAULT_STATIC_DIR, which resolves to apps/frontend/dist', () => {
+    expect(resolveStaticDir({})).toBe(DEFAULT_STATIC_DIR);
+    expect(DEFAULT_STATIC_DIR.endsWith(join('apps', 'frontend', 'dist'))).toBe(true);
+  });
+
+  it('STATIC_DIR overrides the default', () => {
+    expect(resolveStaticDir({ STATIC_DIR: '/srv/spa' })).toBe('/srv/spa');
+  });
+
+  it('an empty or whitespace-only STATIC_DIR falls back to the default', () => {
+    expect(resolveStaticDir({ STATIC_DIR: '  ' })).toBe(DEFAULT_STATIC_DIR);
   });
 });

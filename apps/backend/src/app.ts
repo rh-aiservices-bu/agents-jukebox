@@ -7,6 +7,7 @@ import { registerCloneRoutes } from './repos/clone.js';
 import { startCloneSweeper } from './repos/sweeper.js';
 import { listRepos } from './repos.js';
 import { registerSandboxRoutes } from './sandboxes/index.js';
+import { registerStatic } from './static.js';
 import { registerTermRoutes } from './term/term.js';
 
 export interface CreateAppOptions {
@@ -14,13 +15,14 @@ export interface CreateAppOptions {
   launch?: { gateway: GatewayClient; config: BackendConfig };
   term?: { gateway: GatewayClient; config: BackendConfig };
   sandboxes?: { gateway: GatewayClient; config: BackendConfig };
+  staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
 }
 
 export function createApp(options?: CreateAppOptions): FastifyInstance {
   const app = Fastify();
   const reposRoot = process.env.REPOS_ROOT ?? REPOS_MOUNT_PATH;
 
-  app.get('/health', async () => ({ status: 'ok' }));
+  app.get('/api/health', async () => ({ status: 'ok' }));
 
   app.get('/api/repos', async (_request, reply) => {
     try {
@@ -58,6 +60,8 @@ export function createApp(options?: CreateAppOptions): FastifyInstance {
   if (options?.sandboxes) {
     registerSandboxRoutes(app, options.sandboxes);
   }
+
+  registerStatic(app, options?.staticDir);
 
   return app;
 }

@@ -1,0 +1,29 @@
+agents-jukebox deployed.
+
+Console (one image — API, /term websocket and the SPA):
+  Service {{ include "agents-jukebox.fullname" . }}-console  (ClusterIP, port {{ .Values.console.port }})
+{{- if .Values.route.enabled }}
+  Route   {{ .Values.route.name }}  (edge TLS; host auto-assigned: oc get route {{ .Values.route.name }})
+{{- end }}
+
+Try it:
+  kubectl port-forward svc/{{ include "agents-jukebox.fullname" . }}-console {{ .Values.console.port }}:{{ .Values.console.port }}
+  then open http://localhost:{{ .Values.console.port }}/ (SPA) and /api/health (JSON)
+
+Repos PVC:
+  The chart renders the claim into the release namespace, and the release
+  deploys into the gateway's sandbox namespace (openshell — M3-a), so the
+  rendered claim IS the sandbox pods' claim. The openshell claim pre-exists
+  bound (cloned trees) — adopt it with helm upgrade --install
+  --take-ownership; there is no separate apply step. First-time pre-flight:
+  diff the rendered spec
+  `helm template agents-jukebox <this chart dir> -n openshell -s templates/repos-pvc.yaml`
+  against `kubectl -n openshell get pvc repos-pvc -o yaml` — PVC specs are
+  immutable except size, so the rendered class/modes/size must match the
+  live claim or the upgrade fails loudly.
+
+Image: built from the repo-root Dockerfile (build context = repo root) and
+pushed to {{ .Values.console.image.repository }}:{{ .Values.console.image.tag }} before deploying.
+
+Values rename (issue #72): backend.* is now console.*; frontend.* is gone.
+An overlay still carrying either key fails the render — move or drop it.
