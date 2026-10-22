@@ -227,7 +227,14 @@ The value is the gateway client's secret (Keycloak: Clients →
 (the console can be installed before or after — it always sends the
 bearer once `console.openshell.oidc.*` is set).
 
-### 6. Image (host step)
+### 6. Image (CI)
+
+Dispatch the "Console image" workflow (Actions → Console image → Run
+workflow) on the branch under test, or use a release tag's `X.Y.Z` — see
+`CONTRIBUTING.md` § Versioning for the trigger/tag rules. Take `TAG`
+from the run's job summary.
+
+Fallback (host build, e.g. when CI is unavailable):
 
 ```sh
 podman build --secret id=npm_token,env=NPM_TOKEN -t "quay.io/rh-aiservices-bu/agents-jukebox:$TAG" .
