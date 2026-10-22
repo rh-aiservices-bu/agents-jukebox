@@ -154,9 +154,10 @@ skipped) and a live deploy.
   new namespace and record it under § Dev cluster state; also the
   confidential-client Basic auth (`client_secret_basic`) against RHBK if
   a confidential client is used; whether setting the console client's
-  PKCE Code Challenge Method to `S256` breaks the optional interactive
-  `openshell` CLI browser login (`keycloak-configuration.md` § Console
-  client) — unverified either way.
+  PKCE Code Challenge Method to `S256` breaks the `openshell` CLI's
+  headless device grant or its optional interactive browser login
+  (`keycloak-configuration.md` § Console client) — unverified either
+  way, for both flows.
 
 ## Dev cluster state
 

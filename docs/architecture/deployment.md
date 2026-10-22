@@ -108,23 +108,25 @@ breach node etiquette (see S9 §1).
 ## Prerequisites
 
 - **Access**: cluster-admin (or an equivalent cluster-scoped grant) on
-  the target cluster. Step 1 reads the cluster-scoped
-  `ingresses.config.openshift.io` plus CRDs/StorageClasses; step 3's
-  gateway chart creates a ClusterRole/ClusterRoleBinding
+  the target cluster. Step 0 reads the cluster-scoped
+  `ingresses.config.openshift.io`; step 1 reads CRDs/StorageClasses;
+  step 3's gateway chart creates a ClusterRole/ClusterRoleBinding
   (`openshell-node-reader-$NS`, see
   [§ Fresh-cluster gotchas](#fresh-cluster-gotchas)). A project-admin
   alone fails at steps 0, 1 and 3 with `Forbidden`.
 - **CLI tools**, on whichever machine runs each step: `oc`, `helm`
-  ≥ 3.8 (OCI registry support, needed by steps 3 and 8), `podman`
+  ≥ 3.8 (OCI registry support, needed by steps 3 and 5), `podman`
   (step 6), `jq`, `openssl`, `curl`.
-- **Not every step is the same shell.** Steps 0, 1, 2, 3, 5, 7, 8 and 9
+- **Not every step is the same shell.** Steps 0, 1, 2, 3, 5, 7 and 8
   are `sh` blocks meant to run top to bottom in one shell, with the
   variables exported in step 0 still in scope. **Step 4 is a Keycloak
   admin-console (UI) task** — there is no shell block to paste. **Step
   6 (image build/push) is a host-side step**, typically run from a
   separate shell or machine with `podman` and the registry
   credentials; it does not need the cluster variables from step 0
-  beyond `$TAG`.
+  beyond `$TAG`. **Step 9 is a link** to
+  [§ Fresh-namespace walk-through](#fresh-namespace-walk-through), not
+  a shell block.
 
 ## Install order
 
@@ -197,10 +199,10 @@ realm and both clients. For this namespace, add to the console client:
 - Web origin `$PUBLIC_URL`
 - Advanced → Proof Key for Code Exchange Code Challenge Method = `S256`
   (once per client, not per namespace — see
-  [`keycloak-configuration.md` § Console client](keycloak-configuration.md#console-client-agents-jukebox-console)
-  for the impact on the CLI's device grant vs. its optional interactive
-  browser login before enforcing this on a namespace that uses the
-  latter)
+  [`keycloak-configuration.md` § Console client](keycloak-configuration.md#console-client-agents-jukebox-console):
+  the impact on the `openshell` CLI's headless device grant and its
+  optional interactive browser login is unverified for both — verify
+  on cluster before enforcing this in a namespace used for CLI login)
 
 and make sure the `agents-jukebox-admins` group exists and the groups
 mapper has *Add to ID token* on.
@@ -213,9 +215,9 @@ printf '%s\n' "$PUBLIC_URL/api/auth/callback" "$PUBLIC_URL/" "$PUBLIC_URL"
 
 ```sh
 read -rsp 'agents-jukebox-gateway client secret: ' GW_SECRET; echo
-oc -n "$NS" create secret generic agents-jukebox-oidc \
+printf '%s' "$GW_SECRET" | oc -n "$NS" create secret generic agents-jukebox-oidc \
   --from-literal=client-id=agents-jukebox-gateway \
-  --from-file=client-secret=/dev/stdin <<< "$GW_SECRET"
+  --from-file=client-secret=/dev/stdin
 unset GW_SECRET
 ```
 
@@ -241,11 +243,14 @@ without one. Skip when `$TAG` is already pushed.
 Public client + in-cluster PostgreSQL (the default):
 
 ```sh
-umask 077
-oc -n "$NS" create secret generic agents-jukebox-postgresql \
-  --from-file=password=/dev/stdin <<< "$(openssl rand -hex 24)"
-oc -n "$NS" create secret generic agents-jukebox-session \
-  --from-file=session-secret=/dev/stdin <<< "$(openssl rand -base64 48)"
+openssl rand -hex 24 | tr -d '\n' | oc -n "$NS" create secret generic agents-jukebox-postgresql \
+  --from-file=password=/dev/stdin
+openssl rand -base64 48 | tr -d '\n' | oc -n "$NS" create secret generic agents-jukebox-session \
+  --from-file=session-secret=/dev/stdin
+oc -n "$NS" get secret agents-jukebox-postgresql -o jsonpath='{.data.password}' | base64 -d | od -c | tail -2
+# must not end in \n — a trailing newline here means the password Secret
+# will not match what the console reads (readSecretFile trims, the
+# PostgreSQL pod does not)
 ```
 
 Variants: external database → [§ PostgreSQL](#postgresql); confidential
@@ -301,9 +306,8 @@ Pre-create the password Secret before `helm install`/`upgrade` — the
 chart never templates a password value (invariant 3):
 
 ```sh
-umask 077
-oc -n "$NS" create secret generic agents-jukebox-postgresql \
-  --from-file=password=/dev/stdin <<< "$(openssl rand -hex 24)"
+openssl rand -hex 24 | tr -d '\n' | oc -n "$NS" create secret generic agents-jukebox-postgresql \
+  --from-file=password=/dev/stdin
 ```
 
 Values (all under `postgresql.*` unless noted):
@@ -320,19 +324,27 @@ Values (all under `postgresql.*` unless noted):
 
 External alternative: set `postgresql.enabled=false` and
 `postgresql.externalUrlSecret.name` to a Secret whose `key` (default
-`url`) holds the full URL — append `?sslmode=verify-full&sslrootcert=<path-to-ca>`
-to the URL itself for a database reachable over the network (verifies
-the server certificate against a known CA, closing the MITM gap
-`sslmode=require` leaves open); `sslmode=require` is acceptable only
-when the connection cannot leave the pod network (e.g. a sidecar or a
-cluster-internal database already covered by the service mesh/CNI).
+`url`) holds the full URL — append `?sslmode=verify-full` to the URL
+itself for a database reachable over the network. The console passes
+the URL to `pg@8.23.1`, whose connection-string parser
+(`pg-connection-string@2.14.1`) verifies the server certificate and
+hostname against Node's bundled CA store by default (`require` and
+`verify-ca` behave the same today but print a deprecation warning —
+use `verify-full`). A database with a private/self-signed CA needs
+that CA inside the console pod via `sslrootcert=<mounted path>`, which
+the chart does not yet support (no CA ConfigMap/Secret mount,
+`NODE_EXTRA_CA_CERTS` not templated) — open an issue for that before
+pointing the console at such a database; do not use
+`sslmode=no-verify` or `uselibpqcompat=true&sslmode=require`. TLS to
+PostgreSQL beyond a publicly-trusted server certificate is out of
+scope for the default in-cluster install (verify on cluster /
+follow-up).
 The chart has no separate `sslmode` value — it is part of the URL.
 
 ```sh
-umask 077
 read -rsp 'PostgreSQL URL: ' DB_URL; echo
-oc -n "$NS" create secret generic agents-jukebox-db-url \
-  --from-file=url=/dev/stdin <<< "$DB_URL"
+printf '%s' "$DB_URL" | oc -n "$NS" create secret generic agents-jukebox-db-url \
+  --from-file=url=/dev/stdin
 unset DB_URL
 ```
 
@@ -367,9 +379,8 @@ Pre-create the session-signing Secret before `helm install`/`upgrade` —
 the chart never templates a secret value (invariant 3):
 
 ```sh
-umask 077
-oc -n "$NS" create secret generic agents-jukebox-session \
-  --from-file=session-secret=/dev/stdin <<< "$(openssl rand -base64 48)"
+openssl rand -base64 48 | tr -d '\n' | oc -n "$NS" create secret generic agents-jukebox-session \
+  --from-file=session-secret=/dev/stdin
 ```
 
 Values (all under `console.auth.*` unless noted):
@@ -400,10 +411,9 @@ with HTTP Basic (`client_secret_basic`) — not yet verified against RHBK
 (verify on cluster).
 
 ```sh
-umask 077
 read -rsp 'agents-jukebox-console client secret: ' CONSOLE_SECRET; echo
-oc -n "$NS" create secret generic agents-jukebox-console-client \
-  --from-file=client-secret=/dev/stdin <<< "$CONSOLE_SECRET"
+printf '%s' "$CONSOLE_SECRET" | oc -n "$NS" create secret generic agents-jukebox-console-client \
+  --from-file=client-secret=/dev/stdin
 unset CONSOLE_SECRET
 ```
 

@@ -61,34 +61,25 @@ Two clients, one per consumer:
 - **Client type**: public by default — *Client authentication* off, no
   secret, the backend sends `client_id` in the token request. The
   backend always sends `code_challenge`/`code_challenge_method=S256`
-  (`oidc.ts:124-125`) and spike S1 §5 observed Keycloak *accept* those
-  parameters without extra configuration — but S1 never tested a
-  request *without* them, so do not rely on acceptance meaning
-  enforcement. Explicitly require it on the client: Client details →
-  Advanced → **Proof Key for Code Exchange Code Challenge Method** =
-  `S256` (equivalent `kcadm.sh`: `kcadm.sh update clients/<id> -r
-  agents-jukebox -s 'attributes."pkce.code.challenge.method"=S256'`).
-  This closes authorization-code injection against the public client
-  (OAuth 2.1 §7.5.1) and is harmless for the confidential variant too.
+  (`oidc.ts:124-125`); spike S1 §5 only observed Keycloak *accept*
+  those parameters, never a request without them. Explicitly require
+  it on the client: Client details → Advanced → **Proof Key for Code
+  Exchange Code Challenge Method** = `S256` (UI path only). This
+  mitigates authorization-code injection (RFC 7636 §1) against the
+  public client and is harmless for the confidential variant too.
   Confidential is also supported: *Client authentication* on, the
   secret goes into Secret `agents-jukebox-console-client` per
   `deployment.md` § Console login; the backend then authenticates with
   HTTP Basic (`client_secret_basic`) — not yet verified against RHBK.
-  **Impact on other flows sharing this `client_id`**: the headless CLI
-  login (`openshell`, `OPENSHELL_NO_BROWSER=1`) uses the Device
-  Authorization Grant (RFC 8628), which never hits the authorization
-  endpoint and therefore has no `code_challenge` to supply — enforcing
-  S256 does not affect it. The optional interactive `openshell` CLI
-  browser flow (`http://127.0.0.1:*` / `http://localhost:*` redirect
-  rows below) is an authorization-code flow; whether the installed CLI
-  sends a `code_challenge` on that path has not been verified against
-  this repo's facts — S1 §5's PKCE prototype was a standalone probe,
-  not the CLI itself. Treat this as unverified either way: before
-  enforcing S256 in a namespace where the interactive CLI browser login
-  is used, check it against a real `openshell` CLI login on the
-  cluster (verify on cluster, alongside the other unverified items
-  this guide flags the same way) rather than assuming it will or
-  won't break.
+- **PKCE impact on the `openshell` CLI is unverified for both flows
+  sharing this `client_id`**: Keycloak's device endpoint enforces the
+  client's PKCE method too (`DeviceEndpoint` →
+  `AuthorizationEndpointChecker.checkPKCEParams`), so enforcing S256
+  may also require a `code_challenge` on the headless device grant
+  (`OPENSHELL_NO_BROWSER=1`), not only on the optional interactive
+  browser flow; whether the installed CLI sends one on either path is
+  unverified. Verify on cluster (`status.md` § Verify on cluster)
+  before enforcing S256 in a namespace used for CLI login.
 - **Standard flow** on, **Direct access grants** off.
 - **ID token signature**: leave the realm default RS256 — the console
   accepts only RS256.
@@ -250,7 +241,7 @@ gateway binary applies its compiled defaults
 `role 'openshell-user' required` despite "auth-only" configuration.
 The enable must pass **explicit `--set-string` empties**:
 
-```shell
+```sh
 helm upgrade openshell \
   oci://ghcr.io/nvidia/openshell/helm-chart \
   --version 0.1.3 \
@@ -287,8 +278,10 @@ was enabled this way on 2026-10-20 (#52).
   the rollback does not take while the wedged pod holds the slot (S1
   §7).
 - **Checklist order**: realm, both clients, mappers, both groups,
-  device-grant attribute, the console client's PKCE Code Challenge
-  Method = `S256` (§ Console client), the console origin's
+  device-grant attribute, verify an `openshell` CLI login against this
+  realm (both flows if used, since PKCE enforcement is unverified for
+  either — § Console client) before setting the console client's PKCE
+  Code Challenge Method = `S256`, then the console origin's
   redirect/post-logout URIs, the `agents-jukebox-oidc` Secret in the
   namespace — then the enable (the enable is the last step).
 - The revert path (disable OIDC, export the previous values, delete
