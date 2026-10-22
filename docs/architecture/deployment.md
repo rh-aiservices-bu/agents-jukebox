@@ -254,7 +254,7 @@ credentials itself.
 ### 10. Provider profiles — `profiles`
 
 Converges the six platform provider profiles
-(`infra/dev-install/profiles/*.yaml`, MaaS host substituted from
+(`infra/openshell/profiles/*.yaml`, MaaS host substituted from
 `MAAS_HOST`) against the gateway, through the console pod's own ops CLI
 — the recipe never talks to the gateway's SDK directly, since only the
 console pod holds the service credential (invariant 4). See

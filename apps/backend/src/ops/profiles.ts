@@ -15,7 +15,7 @@ import {
 
 /**
  * #118 (dev-install ops CLI) — pure converter from the CLI YAML profile
- * shape (the shape in `infra/dev-install/profiles/*.yaml`, mirroring the
+ * shape (the shape in `infra/openshell/profiles/*.yaml`, mirroring the
  * OpenShell CLI's own `profile.rs:983 to_proto` / `:1640 endpoint_to_proto`)
  * to the gateway SDK's raw `ProviderProfile` init shape (`ProfileInit`,
  * `../gateway/client.ts`). No SDK runtime import here — the enum VALUES

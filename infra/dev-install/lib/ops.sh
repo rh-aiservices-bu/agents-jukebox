@@ -21,7 +21,7 @@ ops_exec() {
 profile_bundle() {
   local repo f
   repo="$(repo_root)"
-  for f in "$repo"/infra/dev-install/profiles/*.yaml; do
+  for f in "$repo"/infra/openshell/profiles/*.yaml; do
     yq -o=json "$f" | jq --arg h "$MAAS_HOST" 'walk(if type == "string" then gsub("maas\\.invalid"; $h) else . end)'
   done | jq -s .
 }
