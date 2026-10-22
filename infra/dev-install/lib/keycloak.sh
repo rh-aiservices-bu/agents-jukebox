@@ -351,28 +351,31 @@ step_oidc_secret() {
   # mounts it at a fixed name); confirmed against the chart template.
   secret_key="client-secret"
 
-  # Fetch into a shell variable first and validate it is non-empty before
-  # ever applying it (review finding S2) — piping the GET straight into
-  # secret_apply meant a transient failure (empty curl output, still exit
-  # 0 through the pipe under `-f`'s edge cases, or an empty `.value`) could
-  # overwrite the live Secret with an empty client secret. The value still
-  # never touches argv or a file: it stays in this one shell variable,
-  # scoped to this function, never echoed or exported.
-  local client_secret
-  client_secret=$(kc_api GET "/clients/${gw_id}/client-secret" | jq -j '.value') ||
-    die "failed to fetch the gateway client secret"
-  [ -n "$client_secret" ] || die "gateway client secret came back empty; refusing to apply it"
+  # Validate before ever applying (review finding S2), without putting
+  # the plaintext in a shell variable — that would break the "the
+  # plaintext never lands in a shell variable, argv, or a file" promise
+  # in this function's own docstring above. A validation-only GET first:
+  # `.value` must be present, a string, and non-empty, so a transient
+  # failure (an empty body, or a JSON `null`) is caught before it could
+  # ever become the literal string "null" or an empty secret applied to
+  # the cluster. The real fetch-and-apply below stays pipe-only; `jq -j
+  # '.value // empty'` means a `null` (or missing) `.value` becomes
+  # nothing on stdout rather than the 4-byte string "null".
+  kc_api GET "/clients/${gw_id}/client-secret" | jq -e '.value | strings | length > 0' >/dev/null ||
+    die "gateway client secret came back empty or non-string; refusing to apply it"
 
   if oc -n "$NS" get secret agents-jukebox-oidc >/dev/null 2>&1; then
     if cmp -s \
-      <(printf '%s' "$client_secret") \
+      <(kc_api GET "/clients/${gw_id}/client-secret" | jq -j '.value // empty') \
       <(oc -n "$NS" get secret agents-jukebox-oidc -o jsonpath="{.data.${secret_key}}" | base64 -d); then
       log "unchanged"
       return 0
     fi
   fi
 
-  printf '%s' "$client_secret" | secret_apply agents-jukebox-oidc "$secret_key"
+  kc_api GET "/clients/${gw_id}/client-secret" |
+    jq -j '.value // empty' |
+    secret_apply agents-jukebox-oidc "$secret_key"
 
   if oc -n "$NS" get deploy/agents-jukebox-console >/dev/null 2>&1; then
     oc -n "$NS" rollout restart deploy/agents-jukebox-console
