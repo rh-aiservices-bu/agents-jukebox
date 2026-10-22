@@ -10,17 +10,40 @@ import {
   type SandboxPhaseName,
   SdkError,
 } from '@nvidia/openshell-sdk';
-import { SandboxPhase, SandboxRestartPolicy } from '@nvidia/openshell-sdk/raw';
+import {
+  NetworkAccessPreset,
+  NetworkEnforcementMode,
+  NetworkTlsMode,
+  type ProviderProfile,
+  ProviderProfileCategory,
+  type ProviderProfileDiagnostic,
+  SandboxPhase,
+  SandboxRestartPolicy,
+} from '@nvidia/openshell-sdk/raw';
 
 // The numeric proto enum on the raw createSandbox path (drift §0.1): the
 // curated `createFromTemplate` spec only knows the string name union, but
 // the raw request field is `openshell_pb.d.ts:575` (the numeric enum).
 export type { SandboxRestartPolicy } from '@nvidia/openshell-sdk/raw';
-// Re-exported so route modules can discriminate SdkError codes without
-// importing the SDK (gateway/client.ts is the single runtime-SDK import
-// point — ADR-006, invariant 3). `errorCode` returns the string code of
-// any SdkError and parses the `[code]` message prefix of anything else.
-export { errorCode };
+// `errorCode` is re-exported so route modules can discriminate SdkError
+// codes without importing the SDK (gateway/client.ts is the single
+// runtime-SDK import point — ADR-006, invariant 3); it returns the string
+// code of any SdkError and parses the `[code]` message prefix of anything
+// else. The enums alongside it are #118 (dev-install ops CLI) value
+// re-exports (not `export type`): the converter in `ops/profiles.ts`
+// builds raw enum VALUES (e.g. `ProviderProfileCategory.SOURCE_CONTROL`)
+// when mapping the CLI YAML shape to the init shape, so it needs the enum
+// objects at runtime, not only their types. Re-exporting the
+// already-imported values keeps the `@nvidia/openshell-sdk/raw` import
+// itself confined to this file (ADR-006, invariant 3) — `ops/profiles.ts`
+// imports these from `../gateway/client.js`, never from the SDK package.
+export {
+  errorCode,
+  NetworkAccessPreset,
+  NetworkEnforcementMode,
+  NetworkTlsMode,
+  ProviderProfileCategory,
+};
 
 import type { BackendConfig } from '../config.js';
 import type { LaunchPolicy } from '../policy.js';
@@ -58,6 +81,61 @@ const RAW_PHASE_NAMES: Record<SandboxPhase, SandboxPhaseName> = {
 // (client.js:413-435); 100 pages × the gateway-default page size (100) =
 // 10 000 sandboxes — far beyond any realistic workspace.
 const SWEEP_MAX_PAGES = 100;
+
+// #118 (dev-install ops CLI) — same defense-in-depth cap as
+// `SWEEP_MAX_PAGES`, for `listPlatformProfiles`'s raw-pagination loop.
+const PROFILE_LIST_MAX_PAGES = 100;
+
+/**
+ * #118 — raw `ProviderProfile` (`openshell_pb.d.ts:4247-4300`) projected to
+ * the structural `ProfileLive`, field-for-field: strips `$typeName` and the
+ * server-only fields `annotations`/`source`/`scope`/`files` that
+ * `ensurePlatformProfiles` never compares or sends back.
+ */
+function mapProfileLive(profile: ProviderProfile): ProfileLive {
+  return {
+    id: profile.id,
+    displayName: profile.displayName,
+    description: profile.description,
+    category: profile.category,
+    credentials: profile.credentials.map((c) => ({
+      name: c.name,
+      description: c.description,
+      envVars: [...c.envVars],
+      required: c.required,
+      authStyle: c.authStyle,
+      headerName: c.headerName,
+      queryParam: c.queryParam,
+      pathTemplate: c.pathTemplate,
+    })),
+    endpoints: profile.endpoints.map((e) => ({
+      host: e.host,
+      port: e.port,
+      protocol: e.protocol,
+      tls: e.tls,
+      enforcement: e.enforcement,
+      access: e.access,
+      path: e.path,
+      allowUninspectedCredentials: e.allowUninspectedCredentials,
+    })),
+    binaries: profile.binaries.map((b) => ({ path: b.path })),
+    inferenceCapable: profile.inferenceCapable,
+    discovery: { credentials: [...(profile.discovery?.credentials ?? [])] },
+    resourceVersion: profile.resourceVersion,
+  };
+}
+
+/** #118 — raw `ProviderProfileDiagnostic` projected to the structural
+ * `ProfileDiagnostic` (strips `$typeName`). */
+function mapProfileDiagnostic(diagnostic: ProviderProfileDiagnostic): ProfileDiagnostic {
+  return {
+    source: diagnostic.source,
+    profileId: diagnostic.profileId,
+    field: diagnostic.field,
+    message: diagnostic.message,
+    severity: diagnostic.severity,
+  };
+}
 
 /**
  * Deterministic stop requestId (#28): sha256 over `<workspace>\n<name>`,
@@ -230,6 +308,112 @@ export interface TemplateCreateRequest {
 }
 
 /**
+ * #118 (dev-install ops CLI) — structural read projection of
+ * `SandboxWorkloadTemplate` (`gen/openshell_pb.d.ts:711-730`), the fields
+ * `ensureHarnessTemplates` (`launch/templates.ts`) compares against the
+ * composed `TemplateCreateRequest` to decide unchanged/drifted. Mirrors the
+ * `TemplateCreateRequest` field names exactly (no `environment`/`driverConfig`
+ * optionality on read — the gateway always returns the map, empty or not).
+ */
+export interface TemplateDetail {
+  name: string;
+  image: string;
+  environment: Record<string, string>;
+  resources: { cpu: string; memory: string };
+  driverConfig: Record<string, unknown>;
+}
+
+/**
+ * #118 (dev-install ops CLI) — structural init shape for
+ * `openshell.v1.ProviderProfile` (`gen/openshell_pb.d.ts:4247-4300`), the
+ * fields the CLI YAML profile shape maps onto (`ops/profiles.ts`
+ * `toProfileInit`). Server-only fields (`resourceVersion`, `annotations`,
+ * `source`, `scope`, `files`) are deliberately absent — those never ride on
+ * an import/update payload (the proto doc comments on `source`/`scope` say
+ * so explicitly). Kept structural (no `$typeName`) like `TemplateCreateRequest`
+ * — the one boundary cast lives in `createGatewayClient`.
+ */
+export interface ProfileCredentialInit {
+  name: string;
+  description: string;
+  envVars: string[];
+  required: boolean;
+  authStyle: string;
+  headerName: string;
+  queryParam: string;
+  pathTemplate: string;
+}
+
+/** #118 — structural init shape for `openshell.sandbox.v1.NetworkEndpoint`
+ * (`gen/sandbox_pb.d.ts:259-345`), the subset the CLI YAML endpoint shape
+ * sets. */
+export interface ProfileEndpointInit {
+  host: string;
+  port: number;
+  protocol: string;
+  tls: NetworkTlsMode;
+  enforcement: NetworkEnforcementMode;
+  access: NetworkAccessPreset;
+  path: string;
+  allowUninspectedCredentials: boolean;
+}
+
+/** #118 — structural init shape for `openshell.sandbox.v1.NetworkBinary`
+ * (`gen/sandbox_pb.d.ts:746-751`). */
+export interface ProfileBinaryInit {
+  path: string;
+}
+
+export interface ProfileInit {
+  id: string;
+  displayName: string;
+  description: string;
+  category: ProviderProfileCategory;
+  credentials: ProfileCredentialInit[];
+  endpoints: ProfileEndpointInit[];
+  binaries: ProfileBinaryInit[];
+  inferenceCapable: boolean;
+  discovery: { credentials: string[] };
+}
+
+/** #118 — `ProfileInit` plus the server-set fields `ensurePlatformProfiles`
+ * needs to decide drift (`resourceVersion`, for the optimistic-concurrency
+ * update) — the read projection of a live platform `ProviderProfile`. */
+export interface ProfileLive extends ProfileInit {
+  resourceVersion: bigint;
+}
+
+/** #118 — one entry of an `importProviderProfiles` call
+ * (`openshell.v1.ProviderProfileImportItem`, `gen/openshell_pb.d.ts:4432-4449`). */
+export interface ProfileImportItem {
+  profile: ProfileInit;
+  source: string;
+}
+
+/** #118 — one `openshell.v1.ProviderProfileDiagnostic`
+ * (`gen/openshell_pb.d.ts:3618-3637`). `severity` is a gateway-owned string
+ * ("error"/"warning"); `ensurePlatformProfiles` treats "error" as fatal. */
+export interface ProfileDiagnostic {
+  source: string;
+  profileId: string;
+  field: string;
+  message: string;
+  severity: string;
+}
+
+export interface ProfileImportResult {
+  diagnostics: ProfileDiagnostic[];
+  profiles: ProfileLive[];
+  imported: boolean;
+}
+
+export interface ProfileUpdateResult {
+  diagnostics: ProfileDiagnostic[];
+  profile?: ProfileLive;
+  updated: boolean;
+}
+
+/**
  * #27 (terminal bridge) — structural exec-stream mirror types. term.ts
  * imports these and never SDK types (single runtime-SDK import point,
  * ADR-006 invariant 3). Shapes mirror the SDK 0.1.3 dist verbatim
@@ -280,6 +464,38 @@ export interface GatewayClient {
   createTemplate(tpl: TemplateCreateRequest, workspace: string): Promise<void>;
   deleteTemplate(name: string, workspace: string): Promise<void>;
   listTemplates(workspace: string): Promise<string[]>;
+  /**
+   * #118 (dev-install ops CLI) — curated get, projected to `TemplateDetail`.
+   * Re-throws `SdkError` (incl. `not_found`) as-is, the `getStatus` pattern:
+   * this facade stays a thin transport, `ensureHarnessTemplates` decides
+   * missing-vs-drifted via `errorCode`.
+   */
+  getTemplate(name: string, workspace: string): Promise<TemplateDetail>;
+  // --- #118 (dev-install ops CLI): platform provider profiles ------------
+  /**
+   * Platform-scoped `listProviderProfiles` (no `workspaceScope` — platform
+   * scope, `openshell_pb.d.ts:3544-3554`). Auto-paginates (the raw RPC does
+   * not) and projects each `ProviderProfile` to `ProfileLive`.
+   */
+  listPlatformProfiles(): Promise<ProfileLive[]>;
+  /**
+   * Platform-scoped `importProviderProfiles` (no `workspaceScope`). Create-only:
+   * importing an id that already exists returns a conflict diagnostic rather
+   * than updating it — `ensurePlatformProfiles` routes drift through
+   * `updatePlatformProfile` instead.
+   */
+  importPlatformProfiles(profiles: ProfileImportItem[]): Promise<ProfileImportResult>;
+  /**
+   * Platform-scoped `updateProviderProfiles` (no `workspaceScope`), one
+   * profile per call (the RPC's `profile` field is singular, not repeated).
+   * `expectedResourceVersion` is optimistic concurrency — the server rejects
+   * a stale version rather than silently overwriting a newer definition.
+   */
+  updatePlatformProfile(
+    id: string,
+    profile: ProfileInit,
+    resourceVersion: bigint,
+  ): Promise<ProfileUpdateResult>;
   // --- #28 (lifecycle panel): pre-declared by #25, filled + tightened here --
   /** #28 (lifecycle panel) — all worker sandboxes in the workspace. */
   listSandboxes(): Promise<SandboxSummary[]>;
@@ -515,6 +731,107 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       return all
         .map((t) => t.metadata?.name)
         .filter((n): n is string => typeof n === 'string' && n.length > 0);
+    },
+
+    /**
+     * #118 (dev-install ops CLI) — curated get, mapped to the structural
+     * `TemplateDetail` field-for-field (the `getStatus`/`getSandbox`
+     * curated-mapped style). `SdkError` (incl. `not_found`) is re-thrown
+     * as-is — `ensureHarnessTemplates` decides missing-vs-drifted.
+     */
+    async getTemplate(name, workspace) {
+      const tpl = await client.sandboxTemplates.get(name, { workspace });
+      const workload = tpl.spec?.workload;
+      const resources = workload?.resources;
+      return {
+        name: tpl.metadata?.name ?? name,
+        image: workload?.image ?? '',
+        environment: { ...(workload?.environment ?? {}) },
+        resources: { cpu: resources?.cpu ?? '', memory: resources?.memory ?? '' },
+        driverConfig: { ...(tpl.spec?.driverConfig ?? {}) } as Record<string, unknown>,
+      };
+    },
+
+    /**
+     * #118 — platform `listProviderProfiles`. The raw RPC does NOT
+     * auto-paginate (same rationale as `listCloneSweepCandidates` above);
+     * `PROFILE_LIST_MAX_PAGES` is defense-in-depth against a non-conformant
+     * gateway looping the continuation token.
+     */
+    async listPlatformProfiles() {
+      try {
+        const out: ProfileLive[] = [];
+        const consumedTokens = new Set<string>();
+        let pages = 0;
+        let pageToken = '';
+        do {
+          if (pages >= PROFILE_LIST_MAX_PAGES) {
+            throw new Error(`platform profile list exceeded ${PROFILE_LIST_MAX_PAGES} pages`);
+          }
+          if (pageToken !== '') {
+            if (consumedTokens.has(pageToken)) {
+              throw new Error('platform profile list received a repeated continuation token');
+            }
+            consumedTokens.add(pageToken);
+          }
+          pages += 1;
+          const resp = await client.raw.listProviderProfiles({ pageSize: 0, pageToken });
+          out.push(...resp.profiles.map(mapProfileLive));
+          pageToken = resp.nextPageToken;
+        } while (pageToken !== '');
+        return out;
+      } catch (err) {
+        throw fromConnect(err);
+      }
+    },
+
+    /**
+     * #118 — platform `importProviderProfiles`. No `workspaceScope` —
+     * omitting it is what makes the import platform-scoped
+     * (`openshell_pb.d.ts:4402-4421`).
+     */
+    async importPlatformProfiles(profiles) {
+      try {
+        const resp = await client.raw.importProviderProfiles({
+          profiles: profiles as Parameters<typeof client.raw.importProviderProfiles>[0]['profiles'],
+          requestId: randomUUID(),
+        });
+        return {
+          diagnostics: resp.diagnostics.map(mapProfileDiagnostic),
+          profiles: resp.profiles.map(mapProfileLive),
+          imported: resp.imported,
+        };
+      } catch (err) {
+        throw fromConnect(err);
+      }
+    },
+
+    /**
+     * #118 — platform `updateProviderProfiles`, one profile per call (the
+     * RPC's `profile` field is singular). No `workspaceScope` — platform
+     * scope, matching `importPlatformProfiles` above.
+     */
+    async updatePlatformProfile(id, profile, resourceVersion) {
+      try {
+        const resp = await client.raw.updateProviderProfiles({
+          id,
+          expectedResourceVersion: resourceVersion,
+          profile: { profile, source: 'dev-install' } as Parameters<
+            typeof client.raw.updateProviderProfiles
+          >[0]['profile'],
+          requestId: randomUUID(),
+        });
+        const result: ProfileUpdateResult = {
+          diagnostics: resp.diagnostics.map(mapProfileDiagnostic),
+          updated: resp.updated,
+        };
+        if (resp.profile !== undefined) {
+          result.profile = mapProfileLive(resp.profile);
+        }
+        return result;
+      } catch (err) {
+        throw fromConnect(err);
+      }
     },
 
     /**
