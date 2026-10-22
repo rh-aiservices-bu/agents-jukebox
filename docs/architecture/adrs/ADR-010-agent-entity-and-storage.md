@@ -1,0 +1,81 @@
+# ADR-010 — The agent is the unit: persistent record, private volume, optional shared volume
+
+Status: decided (2026-10-22, Phase 3 redirection) · supersedes ADR-002 and
+ADR-003 · to be live-verified in M8 (plan items 8.3, 8.4)
+
+## Context
+
+Phases 0–2 modelled a **launch**: a stateless `<harness>-<repo>` sandbox
+over one shared repos PVC, isolated by a per-sandbox filesystem policy
+pinning one repo (ADR-002, ADR-003). The user's actual goal is a portal
+where people own and share **agents** that persist across sessions and
+carry their own configuration, storage and credentials. A stateless
+launch has nowhere to hang that state, and a shared repos PVC makes
+"my agent's data" a policy artefact rather than a volume.
+
+## Options considered
+
+1. Keep the shared repos PVC and add an agent record pointing at a repo
+   directory.
+2. **Agent record in PostgreSQL + one console-owned PVC per agent, mounted
+   at `/sandbox`; optional admin-registered shared PVC mounted at
+   `/sandbox/shared/<name>`.**
+3. Rely on OpenShell's default per-sandbox workspace PVC as the agent's
+   storage.
+
+## Decision
+
+Option 2.
+
+- An **agent** is a row: id, name, owner, harness, storage mode, volume
+  names, generation, plus configuration (ADR-012) and shares (ADR-011).
+- The agent's **sandbox** is its runtime, named `agent-<id>`, created
+  from the inline spec (image and resources from the harness catalog),
+  stopped and resumed without losing state, **recreated** (generation
+  bump) when a startup-only setting changes.
+- The agent's **volume** is a PVC the backend creates through the
+  Kubernetes API with the admission labels, mounted at `/sandbox`: it is
+  `HOME`, the harness state and the workspace at once. It lives as long
+  as the agent; deleting the agent deletes it after explicit
+  confirmation.
+- A **shared volume** is a PVC an administrator registered; a user may
+  attach one at creation, mounted read-write at `/sandbox/shared/<name>`.
+- The per-sandbox **filesystem policy** stays mandatory (invariant 2):
+  `read_write` grants `/sandbox` (and the shared mount), `/tmp`,
+  `/dev/pts`; `hard_requirement`; nothing else from the cluster is
+  visible.
+
+## Why
+
+- Option 1 keeps every Phase 0–2 constraint (byte-identical prover
+  boundaries, policy-as-isolation between neighbours on one volume,
+  clone-as-entry) for no product gain.
+- Option 3 ties data to the sandbox: a recreate (needed for any
+  filesystem-policy change, see `lessons.md`) would destroy it.
+- Driver `HOME` is `/sandbox` on the Kubernetes path and any mount under
+  `/sandbox` replaces the default workspace PVC (S2, S4), so mounting the
+  agent volume there needs no image or driver change.
+- Isolation becomes a volume boundary first and a policy second: two
+  agents never share a filesystem unless an admin volume is attached on
+  purpose.
+
+## Consequences
+
+- The backend needs RBAC on `persistentvolumeclaims` in the sandbox
+  namespace; the chart grants it. Volumes are CephFS RWX (what the
+  cluster offers; RWO would also work but hides the volume from the
+  console).
+- The repo list, clone flow, clone sweeper, `<harness>-<repo>` naming,
+  worker labels and the second-worker warning are retired (plan item
+  8.7). Cloning is something the agent does inside its volume with its
+  own git credentials (ADR-012).
+- Sandbox templates are retired: the inline path is required for
+  per-agent env (template path rejects `spec.environment`), and S6 showed
+  it equivalent. The harness catalog (M10) replaces the template set.
+- The requestId derivation changes to (workspace, agent id, generation);
+  the bump-once retry on poisoned ids stays (ADR-009 amendment).
+- Shared agents share the volume, the credentials and the tmux session.
+  Accepted for Phase 3; per-user sessions are later work.
+- Open verification: the full inline spec (image + mounts + env +
+  providers + network policy) in one create request has not been sent
+  live yet; item 8.4 does it first.

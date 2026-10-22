@@ -1,78 +1,90 @@
 # Overall plan — agents-jukebox
 
-Phases and milestones with goals and rough scope. Cross-cutting work (CI,
-deployment, docs) is explicit. Only the next phase is planned in detail
-(`docs/project/plans/phase-<N>.md` — created after the previous phase
-finishes, revised with the user before execution); the rest is coarse and
-will be reshaped by what we learn.
+Phases and milestones with goals and rough scope. Only the current phase
+is planned in detail (`docs/project/plans/phase-<N>.md`, revised with the
+user before execution); the rest is coarse and will be reshaped by what
+we learn.
 
-Read with: [`status.md`](status.md) (where we are), [`../architecture/overview.md`](../architecture/overview.md)
-(how it works), [`../architecture/adrs/`](../architecture/adrs/) (why),
+Read with: [`status.md`](status.md) (where we are),
+[`lessons.md`](lessons.md) (what Phases 0–2 taught us),
+[`../architecture/overview.md`](../architecture/overview.md) (how it
+works), [`../architecture/adrs/`](../architecture/adrs/) (why),
 [`spikes/`](spikes/) (what is unverified).
 
-## Phase 0 — Foundations (complete)
+## The goal
 
-**M0 — Skeleton + reality checks. DONE (2026-10-10).** The quality gate
-works (pnpm/Turborepo workspace, lint, typecheck, test runner, CI on PRs
-into `dev`), the Helm chart deployment path renders (2 Deployments + 2
-Services), and all nine cluster reality checks landed with verdicts —
-S4/S5/S2/S3/S6/S1/S7/S8 **go**, S9 **Kata no-go on the current cluster**
-(runtime-class plumbing go). The stack is pinned from the run: Agent
-Sandbox controller v1.0.6, OpenShell 0.1.3, target cluster OpenShift
-4.21.35 (single node, OVN-Kubernetes, ODF CephFS RWX). Findings in
-[`spikes/`](spikes/), ADRs updated with the verified consequences,
-current state in [`status.md`](status.md).
+Let anyone in an organization provision and work with AI agents from a
+browser: log in, pick or create an agent, work with it, without knowing
+harness names, models or API keys. agents-jukebox is the technical
+foundation: an OpenShift-native console that runs each agent as an
+NVIDIA OpenShell sandbox with a harness image, persistent storage,
+governed network access and credentials substituted outside the agent's
+reach. Scenario helpers ("an agent for my accounting tasks") come once
+the foundation stands.
 
-Delivered: quality gate green (host-side dynamic gate + CI), spikes
-recorded in [`spikes/`](spikes/), ADRs updated with findings, and a
-skeleton deployable to the cluster.
+## Phases 0–2 — Foundations and the launcher (2026-10-09 → 2026-10-22, closed)
 
-## Phase 1 — Core console (complete)
+M0–M5 built and live-validated the plumbing: OpenShell-native workers on
+OpenShift, caller PVC mounts, per-sandbox filesystem policy, the tmux +
+xterm terminal bridge, provider-based credential substitution, a Helm
+chart, a Keycloak realm, CI, and nine spikes. They also built a product
+shape we are not keeping: a stateless launcher of `<harness>-<repo>`
+sandboxes over one shared repos PVC, with a clone flow as the entry
+point, no console authentication, and a harness that never actually
+started (image uid issue, S8 gotcha 1).
 
-**M1 — Repos + clone flow. DONE (merged into `dev` via PR #34,
-2026-10-12; real-gateway clone legs validated).** Repos PVC wiring, repo
-list from the PVC, clone-via-sandbox flow with the git provider,
-AGENTS.md bootstrap. Consumed the settled S7 wiring and S6 create
-composition.
+What we keep: the gateway facade and its contracts, the policy composer
+pattern, the terminal bridge, provider wiring, the chart skeleton, the
+Keycloak configuration, the spikes, and the facts in
+[`lessons.md`](lessons.md). What we retire is listed in
+[`plans/phase-3.md`](plans/phase-3.md) item 8.7. GitHub milestones M1,
+M3, M4, M5 were closed on 2026-10-22 with a pointer here.
 
-**M2 — Launch + terminal. DONE (merged into `dev` via PR #35,
-2026-10-14; D7 stop leg + clone legs validated live).** All four issues
-delivered: #25 sandbox launch from (repo × harness), five sandbox
-templates, full M2 gateway-client surface, backend image + Helm mounts,
-the #26 per-sandbox filesystem policy (`composePolicy` on every launch,
-`/dev/pts` included), the #27 tmux + xterm terminal bridge
-(`/term/<name>` websocket over the gRPC exec stream, setsid bootstrap),
-and the #28 lifecycle panel (list/stop/logs/delete proxies + the
-console shell).
+## Phase 3 — Agent portal (current)
 
-**M3 — Credentials + editor links. DONE (merged into `dev` via PR #42
-@ `8df40418`, 2026-10-19; fresh-cluster session re-validated every leg
-live).** All seven issues delivered: #37 console topology (one release
-into `openshell`, repos-pvc adoption), #41 frontend image, #38
-provider attachments by reference, #39 shared env ConfigMap (six
-templates), #32 unified error shape, #31 orphan-sandbox sweeper, #40
-launch-form editor Select (`--editor vscode|cursor`). Wrap-up ADRs
-written (ADR-009 + ADR-003/ADR-006 addenda).
+Detailed plan: [`plans/phase-3.md`](plans/phase-3.md). Decisions:
+ADR-010 (agent and storage model), ADR-011 (users, ownership, sharing,
+admin), ADR-012 (credential relay and curated exposure), ADR-013
+(single image, PostgreSQL, sardeenz UI pattern).
 
-## Phase 2 — Productization (in progress — M4 done, M5 next)
+| Milestone | Goal |
+|---|---|
+| **M6 — Harness runs** | Images usable by the sandbox uid; the harness starts at launch; first real LLM answer through provider substitution. |
+| **M7 — Platform** | One image serving API + SPA; PostgreSQL with migrations; Keycloak login on every route; sardeenz UI shell. |
+| **M8 — Agents** | Persistent agent entity with private volume, owner and sharing; lifecycle (start/stop/resume/recreate); terminal per agent; legacy retired. |
+| **M9 — Agent configuration** | Allowed websites, env vars and credentials per agent, relayed never stored, intersected with the admin policy. |
+| **M10 — Administration** | Harness catalog, global network policy, shared providers and volumes, advanced policy panel, quotas. |
+| **M11 — Release 0.4.0** | From-scratch deployment run, docs sweep, first tag, `main` advanced. |
 
-**M4 — Multi-worker guardrails. DONE (code complete 2026-10-19 on
-`milestone/m4-multi-worker-guardrails` @ `ad283842` — the milestone PR
-→ `dev` is the remaining gate).** All three issues delivered: #45
-sandbox naming conventions (single-sourced in `packages/shared`,
-documented in `overview.md`), #43 second-worker warning per repo
-(advisory launch-form Alert, exact label-value match,
-refresh-before-POST), #44 git-worktree guidance (one line in the #43
-Alert). Wrap-up ADR candidates listed, not yet written.
+User decisions that shape this phase (2026-10-21/22):
 
-**M5 — Release readiness (NEXT).** Helm polish, OpenShift Route + OIDC (S1:
-Keycloak wiring, the `--set-string` auth-only gotcha, enable/revert
-commands recorded in the S1 spike), CHANGELOG discipline, version
-tags, first tagged release from `dev` to `main`.
+1. Storage: private volume per agent by default; attaching an
+   admin-provided shared volume is optional.
+2. Credentials: the backend relays user-entered secrets to OpenShell
+   providers in one request and never persists them; admins may
+   pre-create shared providers.
+3. Users: Keycloak OIDC login; an agent has an owner and a shared-with
+   list (users and groups); one Keycloak group grants admin; one gateway
+   workspace; the backend enforces access. Shared agents share storage,
+   credentials and session; full tenancy is deferred.
+4. Medium: browser terminal now, with room for a per-harness chat mode
+   later.
+5. Exposure: a curated subset (websites, env vars, credentials)
+   intersected with the admin's global allowlist, plus an admin-only
+   advanced raw-policy panel.
+6. Store: PostgreSQL.
+7. Images: the user owns `guimou/ccbox`; images are adapted for this
+   project rather than worked around.
+8. UI: follow `rh-aiservices-bu/sardeenz` (PatternFly 6, masthead, left
+   nav, dark/light, user menu, notifications); one image serving the
+   SPA from the backend.
 
 ## Later (coarse, will change)
 
-- Team mode: namespace per user, RBAC mapping via the gateway's OIDC
-  `roles_claim=groups` mode (builds on S1's group-mapping finding).
-- Sandbox metrics surfaced in the lifecycle panel.
-- Harness config screens (central `.config/` management UI).
+- Scenario helpers: pick a harness, model and credentials from a task
+  description; agent templates.
+- Chat-mode UI per harness next to the terminal.
+- Per-user sessions inside a shared agent; namespace-per-user tenancy
+  using the gateway's `roles_claim=groups` mode.
+- Agent metrics and cost.
+- Omnigent gap analysis (S10, PR #33): pursue, don't adopt.

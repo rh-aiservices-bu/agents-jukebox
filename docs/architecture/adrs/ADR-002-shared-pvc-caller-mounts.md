@@ -1,5 +1,7 @@
 # ADR-002 — The n:m model: shared PVC via caller mounts, one template per harness
 
+> **Superseded by [ADR-010](ADR-010-agent-entity-and-storage.md) (2026-10-22).** The shared repos PVC and the one-template-per-harness composition are retired; each agent gets its own volume, created from the inline spec. The caller-mount mechanism and admission-label facts remain valid and are recorded in `docs/project/lessons.md`.
+
 Status: decided (2026-10-09) · verified **go** (spike S4, 2026-10-10) ·
 create composition settled (spike S6, 2026-10-10, verified live)
 

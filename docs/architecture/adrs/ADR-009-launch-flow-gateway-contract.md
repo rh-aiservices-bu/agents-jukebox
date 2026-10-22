@@ -1,5 +1,7 @@
 # ADR-009 — Launch-flow gateway contract: raw createSandbox, S6 overlay-only spec, deterministic requestId, stateless launch
 
+> **Amended by [ADR-010](ADR-010-agent-entity-and-storage.md) (2026-10-22).** Launch is no longer stateless: the sandbox is an agent's runtime (`agent-<id>`), created from the inline spec (not `createFromTemplate`), with the requestId derived from (workspace, agent id, generation). Unchanged and still binding: deterministic requestIds, the at-most-once replay states, the bump-once retry (#60–#62), stop/start/delete semantics (§4), refresh-before-POST freshness. The `<harness>-<repo>` naming and label contract in §1–§3 is retired.
+
 Status: decided + live-verified (D7 stop leg, 2026-10-14 — direct-facade
 launch → panel `provisioning` → `ready` → stop 202 → `stopped` < 5 s;
 at-most-once replay 202, no error)

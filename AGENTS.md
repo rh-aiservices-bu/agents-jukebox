@@ -1,54 +1,65 @@
 # AGENTS.md — agents-jukebox
 
-OpenShift-native web console for launching AI coding harnesses (ccbox
-images) as OpenShell sandboxes. Lean index: knowledge lives in the docs —
-read what the task needs, don't guess.
+OpenShift-native portal where users log in, create and share AI agents
+(ccbox harness images running as OpenShell sandboxes) and work with them
+in the browser. Lean index: knowledge lives in the docs — read what the
+task needs, don't guess.
 
 ## Index
 
 | Read | When |
 |---|---|
 | [`.omp/RULES.md`](.omp/RULES.md) | Hard behavior rules: commit freely, but ALWAYS ask before pushing or creating PRs |
-| [`docs/architecture/overview.md`](docs/architecture/overview.md) | How the system works: topology, diagram, PVC layout, deployment |
-| [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way — decisions with rationale; do not weaken them without a written counter-argument |
-| [`docs/project/overall-plan.md`](docs/project/overall-plan.md) | What we build, in what order (phases, milestones) |
 | [`docs/project/status.md`](docs/project/status.md) | Where we are right now — read first every session |
+| [`docs/project/overall-plan.md`](docs/project/overall-plan.md) | What we build, in what order; the user decisions that shape Phase 3 |
+| [`docs/project/plans/phase-3.md`](docs/project/plans/phase-3.md) | The current phase in detail: milestones M6–M11, one item per GitHub issue |
+| [`docs/project/lessons.md`](docs/project/lessons.md) | Verified facts about the gateway, the cluster and the images — rely on them, don't re-discover them |
+| [`docs/architecture/overview.md`](docs/architecture/overview.md) | How the target system works: topology, agent model, modules |
+| [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-013 are the Phase 3 decisions, earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |
 | [`docs/project/spikes/`](docs/project/spikes/) | Unverified assumptions; do not build gated surfaces before the spike lands |
 | [`docs/README.md`](docs/README.md) | Documentation rules: lean context, admission-gated ADRs, recorded spikes |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Workflow: `dev` integration branch, milestone branches, PRs, releases |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Workflow: `dev` integration branch, milestone branches, PRs, quality gate, releases |
 
 ## Invariants — never violate
 
-1. Workers are OpenShell sandboxes (Kubernetes driver). Never
+1. Agents run as OpenShell sandboxes (Kubernetes driver). Never
    Apptainer-in-container, never plain pods bypassing OpenShell.
-2. Every worker sandbox mounts the repos PVC at `/sandbox/repos` AND
-   carries a per-sandbox filesystem policy pinning the working repo. No
-   launch path skips the policy.
-3. Harness/LLM credentials never live in the console backend or sandbox
-   env. They attach per create via OpenShell providers (git, inference).
-4. The gateway is never exposed unauthenticated: browser via OIDC; backend
-   to gateway via service credential.
-5. One image per harness: sandbox templates (`quay.io/guimou/<box>:<tag>`),
-   never bundled into one image.
-6. Secrets never go through `--env` or volume mounts; the Kubernetes driver
-   does not support caller-selected ConfigMap/Secret mounts — do not add
-   them. Shared non-secret env is injected by the backend at create time
-   (ADR-006).
+2. Every agent sandbox mounts its agent volume AND carries a per-sandbox
+   filesystem policy granting exactly its volumes under
+   `hard_requirement`. No create path skips the policy.
+3. Harness/LLM/tool credentials are never persisted by the console: not
+   in the database, env, logs or chart values. They are relayed once to
+   OpenShell providers and referenced by name afterwards (ADR-012).
+4. Nothing is exposed unauthenticated: every `/api/*` route except
+   health and auth, and every `/term` upgrade, requires the Keycloak
+   session; backend to gateway uses the service credential.
+5. One image per harness (`quay.io/guimou/<box>:<tag>`, pinned by
+   digest), never bundled into one image.
+6. Secrets never go through `--env` or volume mounts; the Kubernetes
+   driver does not support caller-selected ConfigMap/Secret mounts — do
+   not add them. Shared non-secret env is injected by the backend in the
+   inline create spec (ADR-006 as amended).
 7. Never push directly to `main` or `dev`; everything goes through PRs.
+8. Authorization is enforced in the backend for every agent operation
+   (owner, shared-with, admin). The UI is never the only gate (ADR-011).
 
 ## Instructions
 
 - Verification: lint + typecheck + tests before completing work; UI
-  changes verified in the browser; sandbox behavior changes exercised
-  against a real gateway, not mocked only.
+  changes verified in the browser in both themes; sandbox behavior
+  changes exercised against a real gateway, not mocked only
   (gate commands: `CONTRIBUTING.md` § Quality gate).
+- UI follows the sardeenz pattern (ADR-013): PatternFly 6 only,
+  `pf-v6-` classes, `--pf-t--` tokens, no hardcoded colors; port
+  sardeenz components rather than inventing new shells.
 - Documentation is the project's memory: update
-  `docs/architecture/`, `docs/project/status.md`, and ADRs whenever
-  behavior or design changes; remove obsolete docs.
-- Per-area `AGENTS.md` files (`frontend/`, `backend/`, ...) hold only that
-  area's specifics; keep this file lean — derivable content moves to docs.
+  `docs/architecture/`, `docs/project/status.md`, `lessons.md` and ADRs
+  whenever behavior or design changes; remove obsolete docs.
+- Per-area `AGENTS.md` files (`apps/frontend/`, `apps/backend/`) hold
+  only that area's specifics; keep this file lean — derivable content
+  moves to docs.
 
-<!-- BEGIN:turborepo-agent-rules -->
+<!-- markdownlint-disable MD025 -- turbo-managed block below, re-added automatically -->
 
 # This is NOT the Turborepo you know
 
@@ -57,4 +68,3 @@ Turborepo configuration, task behavior, and CLI commands can vary between instal
 Read `docs/README.md` inside that installed package first, then read the relevant pages from its `docs/` directory before changing Turborepo configuration or commands. Heed deprecation notices. These bundled docs match the installed package version and are available without network access.
 
 This block is written and re-added by `turbo` before repository-scoped commands when an AI agent is detected. In the Turborepo source repository, its template is defined in `crates/turborepo-cli/src/cli/agent_guidance.rs`. Removing the managed block while updates are enabled means a later qualifying invocation will add it again. Set `"agentGuidance": false` in the root `turbo.json` or `turbo.jsonc` to opt out; this does not remove an existing block. Keep the block committed with your work to avoid an uncommitted change on the next agent invocation.
-<!-- END:turborepo-agent-rules -->

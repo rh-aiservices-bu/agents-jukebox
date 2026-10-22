@@ -1,5 +1,7 @@
 # ADR-005 — Single-user v1, all five harnesses, PatternFly TypeScript stack
 
+> **Superseded (2026-10-22):** the single-user scope by [ADR-011](ADR-011-users-ownership-sharing-admin.md); the stack/UI parts and the frontend mirror rule by [ADR-013](ADR-013-single-image-postgresql-ui-pattern.md). Kept: PatternFly + TypeScript, all five harnesses, Keycloak as issuer (ADR-007).
+
 Status: decided (2026-10-09) · IdP decision spike-verified (spike S1
 **go**, 2026-10-10; record: ADR-007) · S8 consequence spike-verified
 (spike S8 **go**, 2026-10-10)

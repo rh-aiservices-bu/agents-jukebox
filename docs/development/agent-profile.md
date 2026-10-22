@@ -111,6 +111,11 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
 
 ## Layout
 
+> **Phase 3 note (2026-10-22):** this profile still describes the Phase
+> 0–2 layout (repos PVC, templates, clone flow). Until it is refreshed,
+> `docs/project/plans/phase-3.md` and `docs/architecture/overview.md`
+> § Backend modules are authoritative for where new code goes.
+
 - **pnpm workspace, not a monorepo.** M0 (#9) landed the workspace:
   `apps/frontend`, `apps/backend`, `packages/tsconfig`, per-area
   `AGENTS.md` files; M1/M2 added product code — `packages/shared` (M1),

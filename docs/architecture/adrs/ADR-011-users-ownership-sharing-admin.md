@@ -1,0 +1,68 @@
+# ADR-011 — Users: Keycloak login on the console, owner + shared-with on every agent, one admin group
+
+Status: decided (2026-10-22, Phase 3 redirection) · supersedes the
+single-user scope of ADR-005 · builds on ADR-007 (Keycloak as issuer)
+
+## Context
+
+ADR-005 scoped v1 to a single user and left the console API
+unauthenticated (only the gateway leg was to be secured). The portal
+goal needs real users: a person logs in, sees their agents, shares one
+with colleagues, and an administrator curates the catalog. Full tenancy
+(namespace per user, per-user gateway workspaces) is more than the
+foundation needs now.
+
+## Options considered
+
+1. Gateway-side identity only (the console forwards the user's token to
+   the gateway; the gateway's workspaces and RBAC do the rest).
+2. **Console-side identity and authorization: Keycloak OIDC login, agent
+   records with owner and shared-with principals, one admin group; one
+   gateway workspace and one service credential.**
+3. Namespace-per-user tenancy from the start.
+
+## Decision
+
+Option 2.
+
+- **Login:** OIDC Authorization Code flow with PKCE against the Keycloak
+  realm's console client, run by the backend. The backend issues its own
+  session JWT (sub, username, email, groups) and keeps it out of
+  `localStorage` (sessionStorage or cookie; sardeenz pattern). Websocket
+  routes authenticate with a short-lived ticket minted from the session.
+- **Every** `/api/*` route except health and auth, and every `/term`
+  upgrade, requires authentication (invariant 4 now covers the console).
+- **Authorization** lives in the backend: an agent is visible and
+  operable to its owner, to any principal in its shared-with list (a
+  user `sub` or a Keycloak group), and to admins. The UI never is the
+  only gate (invariant 8).
+- **Admin** = membership of one configured Keycloak group
+  (`groups` claim, mapper documented in `keycloak-configuration.md`).
+- **Users table** is upserted at login for display names and the last
+  groups snapshot; it is not an identity store.
+- One gateway workspace; the backend talks to the gateway with its own
+  service credential (M5 #51). Gateway-side RBAC is not used for
+  per-user isolation in this phase.
+
+## Why
+
+- Option 1 makes every console feature a gateway feature and pushes
+  sharing into gateway workspace management the user never sees.
+- Option 3 multiplies namespaces, PVC admission labels and provider
+  scopes before there is a product to protect.
+- The sardeenz project already runs this shape (JWT plugin, decorators,
+  role check, login/callback pages) and is the mandated UI pattern.
+
+## Consequences
+
+- Threat model: the backend is the policy enforcement point for agent
+  access; a backend bug is a cross-user leak. Route tests must cover the
+  stranger / shared / owner / admin matrix for every agent route.
+- Shared agents share storage, credentials and the live session; the
+  UI says so when sharing.
+- Groups are read at login; a group change takes effect at the next
+  login (session lifetime bounded to hours).
+- The Keycloak console client needs the console's redirect URI and a
+  groups mapper; the gateway client (ADR-007) is unchanged.
+- Later tenancy can map Keycloak groups to gateway workspaces without
+  changing the agent model.
