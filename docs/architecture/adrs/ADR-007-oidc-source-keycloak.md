@@ -2,6 +2,12 @@
 
 Status: decided (spike S1 verified go, 2026-10-10)
 
+**Amended 2026-10-22 (#118):** realm configuration as code via the
+Keycloak admin API (`infra/dev-install/keycloak/`) is in scope for the
+dev-install recipe; deploying, upgrading or operating Keycloak itself
+stays out of scope — this is not a reversal, Keycloak remains
+platform-side/external.
+
 ## Context
 
 Invariant #4 requires the gateway to never be exposed unauthenticated:
