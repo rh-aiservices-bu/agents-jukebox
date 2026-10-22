@@ -49,6 +49,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - nginx frontend image (`apps/frontend/Dockerfile`, `apps/frontend/nginx.conf.template`),
   `apps/backend/Dockerfile`, the `frontend-*` chart templates and `frontend.*` values.
 
+### Known issues
+
+- Milestone M7 is partial on this line: #71–#73 landed; Keycloak login
+  (#74), the UI shell (#75) and the deployment docs (#76) are pending, so
+  the console API and `/term` remain unauthenticated.
+- A malformed `/term` upgrade request target stops the console process
+  (#102, also present in 0.3.3).
+- `pnpm dev` does not pass `DATABASE_URL` to the backend under turbo strict
+  env mode (#103).
+
 ## [0.3.3] — 2026-10-22
 
 ### Added
