@@ -41,9 +41,24 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   and the PVC labels `openshell.ai/sandbox-attachable=true` plus the
   workspace label; unlabeled PVCs are rejected when resource admission is
   on.
-- **Driver `HOME` is `/sandbox`** on the Kubernetes path (S2). Harness
-  state dirs do not pre-exist; grant them (or `/sandbox`) in
-  `read_write`.
+- **Driver `HOME` is `/sandbox`** on the Kubernetes path (S2); `HOME`
+  itself is not listable under Landlock (#68 L0, 2026-10-22). The agent
+  container runs as an arbitrary uid with `supplementalGroups: []` and no
+  gid 0, so the OpenShift `chgrp 0 / g=u` pattern does not work: harness
+  state dirs must be pre-created in the image at 0777 (not 1777 — the
+  sticky bit is risky for harnesses that save by renaming over existing
+  files). Landlock (`landlock.rs`) silently skips any `read_write` path
+  missing at sandbox start, so the image's
+  `/etc/codebox/sandbox-state-dirs` manifest and `HARNESS_STATE_DIRS`
+  must list exactly the same paths (#68).
+- **profile.d env, corrected (#68 L0):** exec sessions clear the image
+  ENV and run `<login shell> -lc`, which sources `/etc/profile.d/*.sh`.
+  `HISTSIZE` being non-empty proves only that a login shell ran — bash
+  sets it itself, not profile.d. `DEBUGINFOD_URLS` (set by
+  `/etc/profile.d/debuginfod.sh` on the Fedora-based ccbox images) is
+  what actually proves profile.d sourcing. `OPENSHELL_SANDBOX`
+  (`sandbox_env.rs`) is the reliable guard for sandbox-only env, e.g.
+  `CLAUDE_CONFIG_DIR`.
 - **Filesystem policy is startup-only.** `policy set` additions are saved
   but not applied; removals and Landlock changes are rejected. `policy
   update` changes only `network_policies` (live). Any filesystem change
@@ -109,16 +124,40 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 - `/home/coder` ships `0700 coder:1000`; OpenShell execs as an arbitrary
   uid with no sudo, so the `claude` binary under `/home/coder/.local` was
   not executable (S8 gotcha 1). This is why no harness ever ran through
-  the console in Phases 0–2. Fix at the image level (M6 6.1): the user
-  owns `guimou/ccbox`.
+  the console in Phases 0–2. Fixed at the image level (#68, M6 6.1):
+  `claude` now installs to `/usr/local/bin` (workstation keeps a
+  `~/.local/bin/claude` symlink) and omp natives extract to
+  `/usr/local/lib/omp/natives` (`PI_NATIVES_DIR`), both readable by any
+  uid. The user owns `guimou/ccbox`; it stays a base/example image, not
+  the project's own catalog.
 - Per-harness firewall allowlists exist in ccbox
   (`firewall-domains-<harness>.txt`); they are the natural egress
   baseline per harness.
 - All five harnesses read a repo-root `AGENTS.md` natively (Claude Code
   since v2.1.277, Qwen, OpenCode, Codex, omp).
-- Tags validated 2026-10-13 (digests in git history of `status.md` at
-  `f917a4dc`): ccbox 2.1.296, ocbox 1.19.0, qcbox 0.25.1, cxbox 0.162.1,
-  ompbox 18.10.1.
+- Each image now ships `/etc/codebox/sandbox-state-dirs`, a manifest of
+  its exact per-harness state paths under `/sandbox`, pre-created at
+  0777 and matching `HARNESS_STATE_DIRS` exactly (#68) — see the S2
+  `HOME` bullet above for why. `/sandbox` itself stays root `0755`.
+- Pins released 2026-10-22 (#68, `guimou/ccbox#86`, digests in
+  `config.ts`): ccbox 2.1.303-1, ocbox 1.19.3-1, qcbox 0.25.3-1, cxbox
+  0.163.0-1, ompbox 18.12.2-1. (Superseded tags validated 2026-10-13:
+  ccbox 2.1.296, ocbox 1.19.0, qcbox 0.25.1, cxbox 0.162.1, ompbox
+  18.10.1 — digests in git history of `status.md` at `f917a4dc`.)
+- **omp natives (#68 L0):** omp looks for natives in `PI_NATIVES_DIR`
+  first, then `~/.omp/natives`. A root-owned, read-only natives dir is
+  fine for loading pre-extracted natives; the root-owned case is only
+  partly proven at L0 (the owning uid's `utimes` still succeeds), so L2
+  is the real proof. Tree-sitter grammar downloads into
+  `<natives>/grammars` soft-fail against a read-only dir and retry after
+  5 minutes (tracked in #117, accepted for now).
+- **codex, for #69/M8 (#68 L0):** on first start it copies about 430 MB
+  of binaries into `~/.codex/packages`. It starts a managed
+  `codex app-server` daemon that survives a `tmux kill`, so #69's
+  stop/cleanup must account for it. It logs a bubblewrap/user-namespace
+  error — its own Linux sandbox cannot work inside OpenShell. Untested
+  knobs: `CODEX_MANAGED_PACKAGE_ROOT`, `CODEX_INSTALL_DAEMON_ONLY`,
+  `CODEX_SQLITE_HOME`.
 
 ## Observed on other clusters (AgentOps workshop, 2026-10-22)
 

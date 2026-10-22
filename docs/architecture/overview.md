@@ -187,8 +187,12 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   ConfigMap, RBAC for PVC management [M8].
 - Per-agent PVCs created by the console with the admission labels
   (`openshell.ai/sandbox-attachable=true` + workspace label), CephFS RWX.
-- Harness images: `quay.io/guimou/<box>:<tag>` adapted to run as an
-  arbitrary uid [M6], pinned by digest in the catalog.
+- Harness images: `quay.io/guimou/<box>:<tag>@sha256:<digest>` adapted to
+  run as an arbitrary uid [M6, #68]: per-harness state dirs pre-created
+  0777 under `/sandbox` (manifest `/etc/codebox/sandbox-state-dirs`,
+  matching `HARNESS_STATE_DIRS`), `claude` and omp natives relocated
+  under `/usr/local` (Landlock needs `/home` ungranted), pinned by
+  manifest-list digest in `config.ts`.
 
 Install runbook (prerequisites, install order, fresh-namespace walk-through): [`deployment.md`](deployment.md).
 Keycloak realm and clients: [`keycloak-configuration.md`](keycloak-configuration.md).
@@ -197,8 +201,12 @@ Keycloak realm and clients: [`keycloak-configuration.md`](keycloak-configuration
 
 `guimou/ccbox` is owned by the same author and adapted for this project:
 the images stay usable from the workstation launchers and gain
-arbitrary-uid friendliness for OpenShell. Its per-harness firewall
-domain lists are the egress baseline per harness. Egress control moves
+arbitrary-uid friendliness for OpenShell (#68: pre-created 0777 state
+dirs under `/sandbox`, binaries and natives relocated under
+`/usr/local`, a `profile.d` script restoring the env exec sessions
+drop). It is only a base/example image; a later project-owned catalog
+will replace it, so the recipe is kept portable. Its per-harness
+firewall domain lists are the egress baseline per harness. Egress control moves
 from namespace `EgressFirewall` scripts to the OpenShell per-sandbox
 network policy. The baseline itself is data in `packages/shared`
 (`HARNESS_NETWORK_BASELINE`, `HARNESS_NETWORK_BASELINE_COMMON`,

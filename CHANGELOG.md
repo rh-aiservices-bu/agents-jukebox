@@ -57,6 +57,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- Harness images usable by the arbitrary sandbox uid (#68, M6 6.1).
+  `guimou/ccbox#86` pre-creates each harness's exact state dirs under
+  `/sandbox` at 0777 (manifest `/etc/codebox/sandbox-state-dirs`,
+  matching `HARNESS_STATE_DIRS`, now ocbox's full four-dir XDG set and
+  ompbox's whole `~/.omp`), relocates `claude` and omp natives under
+  `/usr/local` (Landlock needs `/home` ungranted), and restores
+  sandbox-only env via `/etc/profile.d` (`CLAUDE_CONFIG_DIR`,
+  `PI_NATIVES_DIR`, the autoupdater opt-outs) behind the
+  `OPENSHELL_SANDBOX` guard. `DEFAULT_HARNESS_TEMPLATES` and
+  `DEFAULT_CLONE_TEMPLATE` (`config.ts`) now pin all five images by
+  `tag@sha256` digest (invariant 5, regex-tested): ccbox 2.1.303-1,
+  ocbox 1.19.3-1, qcbox 0.25.3-1, cxbox 0.163.0-1, ompbox 18.12.2-1.
+  `deployment.md` documents the re-seed one-liner for bumping a pin on
+  an already-deployed console. omp's tree-sitter grammar downloads now
+  soft-fail against the read-only natives dir (tracked follow-up, #117).
 - OpenShell upgraded to 0.1.5 (#109): `@nvidia/openshell-sdk` `^0.1.5`;
   `deployment.md` step 3 installs chart 0.1.5 with the gateway's
   `fsGroup`/`runAsUser` nulled so `restricted-v2` assigns the namespace

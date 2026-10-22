@@ -3,8 +3,8 @@
 Status: done (2026-10-10) · verdict: **go — per-harness OpenShell provider
 profiles verified end-to-end; placeholder-only env in the sandbox, real
 credential substituted only at the profile-authorized endpoint,
-deny-closed elsewhere** · gates: ADR-005 (per-harness launch), invariant
-#3 (credentials never in sandbox), M3 launch path
+deny-closed elsewhere** · gates: ADR-005 (per-harness launch),
+invariant #3 (credentials never in sandbox), M3 launch path
 
 ## Question
 
@@ -101,7 +101,7 @@ layers 19+.
 
 | Harness image | Harness CLI (real path) | Install form | Credential env (harness side) | API hosts the CLI dials (from the image `firewall-domains-*.txt` layer + binary strings) |
 | --- | --- | --- | --- | --- |
-| `quay.io/guimou/ccbox` | **claude** → `/home/coder/.local/bin/claude` (symlink → `…/versions/2.1.289`, ELF/Bun) | Anthropic native installer under `/home/coder/.local` | `ANTHROPIC_API_KEY` (`.claude/.credentials.json` empty in image) | `api.anthropic.com` (+ telemetry `sentry.io`, `statsig.anthropic.com`, `statsig.com`) |
+| `quay.io/guimou/ccbox` | **claude** → `/usr/local/bin/claude` (relocated #68; was `/home/coder/.local/bin/claude`, symlink → `…/versions/2.1.289`, ELF/Bun) | Anthropic native installer, root-installed under `/usr/local` since #68 | `ANTHROPIC_API_KEY` (`.claude/.credentials.json` empty in image) | `api.anthropic.com` (+ telemetry `sentry.io`, `statsig.anthropic.com`, `statsig.com`) |
 | `quay.io/guimou/ocbox` | **opencode** → `/usr/local/bin/opencode` (+ `…/node_modules/opencode-linux-x64/bin/opencode`) | npm global | opencode `auth.json` (`~/.local/share/opencode/auth.json`, empty in image) | `opencode.ai`, `api.opencode.ai`, `models.dev`, `api.anthropic.com`, `api.openai.com`, `openrouter.ai`, `generativelanguage.googleapis.com` |
 | `quay.io/guimou/qcbox` | **qwen** → `/usr/local/bin/qwen` (+ `…/node_modules/@qwen-code/`) | npm global | `~/.qwen/oauth_creds.json` (empty in image) | `chat.qwen.ai`, `portal.qwen.ai`, `dashscope.aliyuncs.com`, `dashscope-intl.aliyuncs.com`, `coding.dashscope.aliyuncs.com`, `coding-intl.dashscope.aliyuncs.com`, `api-inference.modelscope.cn`, `openrouter.ai` |
 | `quay.io/guimou/cxbox` | **codex** → `/usr/local/bin/codex` (+ `…/node_modules/@openai/codex/.../bin/codex`) | npm global | `CODEX_AUTH_*` OAuth tokens | `api.openai.com`, `auth.openai.com`, `chatgpt.com`, `openrouter.ai`, `api.anthropic.com`, `generativelanguage.googleapis.com` |
@@ -143,7 +143,7 @@ endpoints:
 binaries:
   - /usr/bin/curl
   - /usr/local/bin/curl
-  - /home/coder/.local/bin/claude
+  - /usr/local/bin/claude  # relocated #68; was /home/coder/.local/bin/claude
   - /home/coder/.local/share/claude/versions/**
 ```
 
@@ -163,7 +163,7 @@ _provider_m8_claude_maas:
   binaries:
     - path: /usr/bin/curl
     - path: /usr/local/bin/curl
-    - path: /home/coder/.local/bin/claude
+    - path: /usr/local/bin/claude  # relocated #68; was /home/coder/.local/bin/claude
     - path: /home/coder/.local/share/claude/versions/**
 ```
 
@@ -206,7 +206,7 @@ persisted in the repo). Host-side baseline first:
 
 In-sandbox (success criterion: real authenticated call, key invisible):
 
-```
+```sh
 $ printenv MAAS_API_KEY
 openshell:resolve:env:v1522…   ← opaque placeholder, NOT the real key
 $ curl -sS -w "\nHTTP %{http_code}\n" \

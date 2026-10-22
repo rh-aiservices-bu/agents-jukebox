@@ -377,6 +377,29 @@ a Postgres advisory lock, so the first console pod to reach
 migrations. The first console pod may restart a few times until
 PostgreSQL's readiness probe passes — this is expected, not a failure.
 
+## Re-seed harness templates after an image bump
+
+The six sandbox templates (five harness templates + the clone template,
+`seedHarnessTemplates` in `launch/templates.ts`) are baked at deploy
+time from `DEFAULT_HARNESS_TEMPLATES`/`DEFAULT_CLONE_TEMPLATE`
+(`config.ts`) and the shared env (`readSharedEnv`); the gateway does not
+pick up a `config.ts` pin change on its own. After bumping an image pin
+(#68: a ccbox release, or any future harness-catalog release), re-seed
+the already-deployed console's templates without a redeploy by running
+the backend's own built modules inside the console pod:
+
+```sh
+kubectl exec -n openshell deploy/<console> -- node --input-type=module -e "import{loadConfig}from'/app/apps/backend/dist/config.js';import{createGatewayClient}from'/app/apps/backend/dist/gateway/client.js';import{readSharedEnv}from'/app/apps/backend/dist/shared-env.js';import{seedHarnessTemplates}from'/app/apps/backend/dist/launch/templates.js';const c=loadConfig();await seedHarnessTemplates(createGatewayClient(c),c,await readSharedEnv(c));"
+```
+
+`seedHarnessTemplates` deletes and re-creates all six templates, so this
+is safe to re-run after every bump; it reads `OPENSHELL_*`/env already
+present in the pod, so it needs no extra credentials. Verified against
+the built `apps/backend/dist` (#68): the four export names above
+(`loadConfig`, `createGatewayClient`, `readSharedEnv`,
+`seedHarnessTemplates`) match `dist/config.js`, `dist/gateway/client.js`,
+`dist/shared-env.js` and `dist/launch/templates.js` exactly.
+
 ## Console login (Keycloak)
 
 The console is an OIDC relying party of the same Keycloak realm the
