@@ -15,14 +15,16 @@ else changed is the idempotency check — the second run should print
 
 ## Prerequisites
 
-- An OpenShift cluster (or namespace) where you can create namespaces
-  and have cluster-admin-ish rights to the target namespace, and a
-  Keycloak instance already running somewhere reachable from your
-  shell and from the cluster (this recipe never deploys Keycloak —
-  ADR-007, amended).
-- `oc`, `helm` (>=3.14), `jq`, `yq` (v4), `curl`, `base64`, `shellcheck`
+- An OpenShift cluster, with an `oc` session that passes `oc auth can-i
+  '*' '*' --all-namespaces` (the gateway chart creates a cluster-scoped
+  ClusterRole/ClusterRoleBinding — a project-admin session is not
+  enough), and a Keycloak instance already running somewhere reachable
+  from your shell and from the cluster (this recipe never deploys
+  Keycloak — ADR-007, amended).
+- `oc`, `helm` (>=3.14), `jq`, `yq` (v4), `curl`, `base64`, `sha256sum`
   — `install.sh check` verifies these are present and fails closed if
-  any are missing.
+  any are missing. `shellcheck` is a CI-only requirement (quality gate),
+  not something `install.sh` itself needs.
 - The `openshell` CLI, for the one step this script cannot do itself
   (see Providers below).
 
@@ -66,12 +68,11 @@ the gateway chart with OIDC turned on), `console-secrets` (generates
 the PostgreSQL and session secrets if absent), `console` (the
 agents-jukebox console chart).
 
-It then checks whether the console Deployment is `Available`. If not
-yet — which is expected on a first run, since the providers below
-don't exist yet — it stops there and prints a pointer to
-`providers.md` instead of touching provider credentials itself
-(invariant 3, ADR-012). If it is already `Available` (e.g. a re-run),
-it continues straight through `profiles`, `templates` and `verify`.
+It then continues straight through `profiles`, `templates` and
+`verify` — none of those need provider credentials to exist — and
+always prints a pointer to `providers.md` at the end, as a reminder of
+where to add providers if you haven't yet. This script never touches a
+provider credential itself (invariant 3, ADR-012).
 
 ## 4. Providers (user-only)
 

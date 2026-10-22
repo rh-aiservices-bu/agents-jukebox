@@ -116,8 +116,10 @@ breach node etiquette (see S9 §1).
   [§ Fresh-cluster gotchas](#fresh-cluster-gotchas)); a project-admin
   alone fails that step with `Forbidden`.
 - **CLI tools**, on whichever machine runs `install.sh`: `oc`, `helm`
-  ≥ 3.14, `jq`, `yq` (v4), `curl`, `base64`, `sha256sum`, `shellcheck`.
-  `install.sh check` lists anything missing.
+  ≥ 3.14, `jq`, `yq` (v4), `curl`, `base64`, `sha256sum`.
+  `install.sh check` lists anything missing. `shellcheck` is a CI-only
+  requirement (the quality gate lints `install.sh` itself) — the
+  operator running the recipe doesn't need it installed.
 - **One recipe, one script.** `infra/dev-install/install.sh` (#118) now
   owns every step below — see
   [`infra/dev-install/README.md`](../../infra/dev-install/README.md)
@@ -129,17 +131,17 @@ breach node etiquette (see S9 §1).
   step `install.sh` runs) and supplying provider credentials
   ([`infra/dev-install/providers.md`](../../infra/dev-install/providers.md),
   invariant 3/ADR-012) — the script never takes a secret as an
-  argument or creates one on the operator's behalf, and it stops right
-  before the `profiles` step on a first run to say so.
+  argument or creates one on the operator's behalf, and `all` always
+  prints a pointer to `providers.md` at the end to say so.
 
 ## Install order
 
 Each step below names the `install.sh` step that performs it
 (`./install.sh <step>`, or `./install.sh all` to run every step in
-order — it stops right before `profiles` until the console Deployment
-is `Available`). Every step converges: re-running it with nothing
-changed prints `unchanged` and makes no API call that would show up as
-a new Helm revision or a Keycloak write.
+order, top to bottom, with a provider-credentials reminder printed at
+the end). Every step converges: re-running it with nothing changed
+prints `unchanged` and makes no API call that would show up as a new
+Helm revision or a Keycloak write.
 
 ### 0. Preflight — `check`
 
@@ -182,7 +184,13 @@ on, and `resourceAdmission.enabled` explicit (the chart's own default is
 already `true`; the recipe sets it explicitly rather than relying on
 the default holding). OIDC is deliberately a separate step — see
 below — so that a gateway with a typo'd issuer never comes up
-auth-enabled on the first try.
+auth-enabled on the first try: `gateway` only converges to the no-OIDC
+block on a release that hasn't had `oidc-enable` run against it yet.
+Once it has, re-running `gateway` (directly, or every time `all` runs)
+converges to the SAME OIDC-enabled values already live, so it prints
+`unchanged` instead of reverting the gateway and restarting it, then
+having `oidc-enable` immediately re-apply OIDC and restart it a second
+time.
 
 ### 4. Realm — `realm`
 
@@ -236,10 +244,12 @@ digest, when pinned), `gitProviderName: github-clone` (the dev-install
 recipe's explicit choice — the chart's own default stays
 `git-provider` unchanged, see
 [§ Upgrading from a 0.3.x install](#upgrading-from-a-03x-install)),
-the namespace's uid for `podSecurityContext.fsGroup`, both storage
-classes, and the Keycloak issuer/client id/public URL. Waits for the
-Deployment to roll out, then `install.sh all` checks whether it's
-`Available` before continuing.
+`console.openshell.gatewayUrl` pointed at the in-cluster
+`openshell.$NS.svc.cluster.local:8080` Service (the chart's own default
+hardcodes the `openshell` namespace, which is wrong whenever `$NS`
+isn't literally `openshell`), the namespace's uid for
+`podSecurityContext.fsGroup`, both storage classes, and the Keycloak
+issuer/client id/public URL. Waits for the Deployment to roll out.
 
 ### 9. Providers (user-only, never scripted)
 
@@ -247,9 +257,10 @@ Provider credentials are never created, read or relayed by
 `install.sh` (invariant 3, ADR-012) — only a human, in their own shell,
 runs [`infra/dev-install/providers.md`](../../infra/dev-install/providers.md):
 add the gateway via device-code login, then create the `github-clone`
-provider and the five MaaS providers. `install.sh all` stops right
-before the next step and prints this pointer instead of touching
-credentials itself.
+provider and the five MaaS providers. None of the remaining steps
+(`profiles`/`templates`/`verify`) need a provider to exist, so
+`install.sh all` runs straight through them and prints this pointer
+only at the very end, as a reminder.
 
 ### 10. Provider profiles — `profiles`
 
@@ -500,12 +511,12 @@ An OIDC-mode gateway rejects mTLS-only calls (see the keycloak doc
 
 ## Fresh-namespace walk-through
 
-Run `./infra/dev-install/install.sh all` (steps `check` through
-`console`, then `profiles`/`templates`/`verify` once the providers from
-[step 9](#9-providers-user-only-never-scripted) exist — see
-[§ Install order](#install-order)), or `./infra/dev-install/install.sh
-verify` on its own once everything above is already up, then confirm
-the same things by hand:
+Run `./infra/dev-install/install.sh all` (every step, `check` through
+`verify` — see [§ Install order](#install-order)), add the providers
+from [step 9](#9-providers-user-only-never-scripted) yourself (not
+needed for `all` itself to succeed, only for sandboxes to actually
+run), or `./infra/dev-install/install.sh verify` on its own once
+everything above is already up, then confirm the same things by hand:
 
 ```sh
 oc -n "$NS" get pods   # openshell-0, agents-jukebox-console-…, agents-jukebox-postgresql-0: Running, Ready

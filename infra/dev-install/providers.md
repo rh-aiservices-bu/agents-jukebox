@@ -6,8 +6,10 @@ run everything below yourself, in your own shell, against the namespace
 you installed into (`$NS`).
 
 These steps assume `./install.sh all` has already brought up the
-namespace, gateway, realm and console (it stops right before `profiles`
-and prints this pointer if the console Deployment isn't Available yet).
+namespace, gateway, realm, console, profiles and templates — it runs
+all the way through `verify` and always prints a pointer to this file
+at the end, as a reminder, since none of those steps need a provider
+credential to exist.
 
 ## 1. Port-forward to the gateway
 
@@ -45,10 +47,10 @@ openshell provider create --name github-clone --type github-https --credential G
 unset GIT_TOKEN
 ```
 
-`export "$key=$value"` is a shell builtin — the token value never
-appears as a process argument, so it never shows up in `ps` or in
-another user's view of the process table. **Never run `env
-GIT_TOKEN=... cmd`** — that form puts the secret directly in argv.
+`export` is a shell builtin — the token value never appears as a
+process argument, so it never shows up in `ps` or in another user's
+view of the process table. **Never run `env GIT_TOKEN=... cmd`** —
+that form puts the secret directly in argv.
 
 Idempotency: if `github-clone` already exists, `provider create` fails.
 Check first:
@@ -90,9 +92,11 @@ unset MAAS_KEY
 ```
 
 The subshell `( export "$key=$MAAS_KEY"; ... )` keeps the exported env
-var scoped to that one `provider create` call. As in step 3, the
-builtin form is what keeps the key out of argv and out of any other
-process's view — **never `env KEY=value cmd`**.
+var scoped to that one `provider create` call. `export "$key=$value"`
+is a shell builtin — unlike `env KEY=value cmd`, it never puts the
+secret value in argv, so it never shows up in `ps` or in another
+user's view of the process table. As in step 3, **never `env
+KEY=value cmd`**.
 
 To rotate a MaaS key for a profile that already has a provider, use
 `openshell provider update <id> --credential <KEY>` (same env-var
@@ -101,7 +105,9 @@ re-create.
 
 ## 5. Next
 
-Re-run `./install.sh all` (or just `./install.sh profiles templates
-verify`). With the gateway added and all six providers created, it will
-proceed past the point where it stopped and run `profiles`, `templates`
-and `verify` to completion.
+Nothing else to re-run on the `install.sh` side — `profiles`,
+`templates` and `verify` already ran as part of `all` and don't depend
+on providers existing. With the gateway added and all six providers
+created, you're ready for the manual acceptance pass in the main
+`README.md` (sign in through the console, create a sandbox from each
+harness).
