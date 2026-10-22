@@ -73,10 +73,10 @@ own provider id and credential env var name:
 read -rsp 'MaaS key: ' MAAS_KEY; echo
 
 for p in \
-  m8-ccbox-claude-maas:MAAS_API_KEY \
+  m8-ccbox-claude-maas:ANTHROPIC_AUTH_TOKEN \
   m8-cxbox-codex-maas:CODEX_API_KEY \
   m8-ocbox-opencode-maas:OPENCODE_API_KEY \
-  m8-qcbox-qwen-maas:QWEN_API_KEY \
+  m8-qcbox-qwen-maas:OPENAI_API_KEY \
   m8-ompbox-omp-maas:AIAND_API_KEY \
 ; do
   id=${p%%:*}
@@ -102,6 +102,46 @@ To rotate a MaaS key for a profile that already has a provider, use
 `openshell provider update <id> --credential <KEY>` (same env-var
 convention) if your CLI build supports it; otherwise delete and
 re-create.
+
+## 4b. After a credential env var rename (upgrading a pre-#70 install)
+
+Issue #70 renamed two of the five profiles' credential env vars to match what
+the CLI actually reads natively: `m8-ccbox-claude-maas` moved from
+`MAAS_API_KEY` to `ANTHROPIC_AUTH_TOKEN`, and `m8-qcbox-qwen-maas` from
+`QWEN_API_KEY` to `OPENAI_API_KEY`. The other three are unchanged.
+
+A provider stores its credential under the env-var name it was created
+with. A profile rename does not migrate it, so a provider created
+before the rename keeps injecting the old name into the sandbox — the
+rename alone does not fix a stale provider (ASSUMPTION; confirm live by
+checking the `env | grep -E 'KEY|TOKEN|SECRET|AUTH|CRED'` output in a
+launched sandbox, as the #70 live-acceptance plan does).
+
+Recovery is delete and re-create, by the user only, one provider at a
+time:
+
+```bash
+read -rsp 'MaaS key: ' MAAS_KEY; echo
+openshell provider delete m8-ccbox-claude-maas
+( export "ANTHROPIC_AUTH_TOKEN=$MAAS_KEY"; openshell provider create --name m8-ccbox-claude-maas --type m8-ccbox-claude-maas --credential ANTHROPIC_AUTH_TOKEN )
+openshell provider delete m8-qcbox-qwen-maas
+( export "OPENAI_API_KEY=$MAAS_KEY"; openshell provider create --name m8-qcbox-qwen-maas --type m8-qcbox-qwen-maas --credential OPENAI_API_KEY )
+unset MAAS_KEY
+```
+
+Order matters: run `./install.sh profiles` first, so the profile
+carries the new env-var name, and only then re-create the provider —
+re-creating against a stale profile just recreates the old mismatch.
+
+Sandboxes created before the provider is re-created keep the old
+provider binding; delete and relaunch them to pick up the fix.
+
+If `openshell provider delete` refuses because the provider is still
+attached to something, delete the sandboxes using it first.
+
+This is a one-time migration step, not a rotation — rotating the key
+itself afterward is `openshell provider update` (ADR-012: rotation =
+delete + create, if the CLI build lacks `update`).
 
 ## 5. Next
 

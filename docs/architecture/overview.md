@@ -57,6 +57,53 @@ forwarding, reconnect replays history; ADR-004). Stop/Start gives a
 fresh harness session (no continuity across Stop/Start until the agent
 volume, 8.3).
 
+### Inference wiring (#70)
+
+Two non-secret ADR-006 channel 1 shared-env keys, `JUKEBOX_LLM_BASE_URL`
+(the MaaS OpenAI-compatible base, ending `/v1`) and `JUKEBOX_LLM_MODEL`
+(the full served model id, e.g. `publishers/prelude-maas/models/gemma4`),
+drive the LLM wiring for every harness. The backend derives each
+harness's own native env var names from these two generic keys
+(`apps/backend/src/launch/inference-env.ts`), because template env
+cannot alias one variable to another (spike S-C) and every CLI reads a
+different name:
+
+- ccbox, qcbox, ompbox: derived template env
+  (`ANTHROPIC_BASE_URL`/`ANTHROPIC_MODEL`/…, `OPENAI_BASE_URL`/
+  `OPENAI_MODEL`, `AIAND_BASE_URL`).
+- ocbox: a single `OPENCODE_CONFIG_CONTENT` JSON blob (non-secret; its
+  API key field is opencode's own `{env:…}` runtime reference, resolved
+  by opencode itself, not baked by the backend).
+- cxbox: codex ignores base-URL env entirely, so its wiring is a fixed
+  CLI shim in the term bootstrap's wrapper script
+  (`apps/backend/src/term/bootstrap.ts`), not template env — see below.
+
+Neither key set is the "inference wiring off" state (today's behaviour,
+unchanged); setting exactly one, or a value that fails validation, or a
+shared env that collides with a key the derivation would set, fails the
+template seed loud, naming the offending key only (never its value,
+invariant 3).
+
+The MaaS credential rides channel 2 (an OpenShell provider), named per
+profile to match the env var the CLI reads natively: `ANTHROPIC_AUTH_TOKEN`
+(ccbox), `OPENCODE_API_KEY`, `OPENAI_API_KEY` (qcbox), `CODEX_API_KEY`,
+`AIAND_API_KEY` (ompbox) — `infra/openshell/profiles/*.yaml`.
+
+For qcbox, cxbox and ompbox, the CLI also needs flags the template env
+alone cannot provide (`qwen --auth-type openai`, codex's `-c
+model_provider=…`, `omp --model`). `harnessWrapperScript` prepends a
+compile-time-literal shell function of the CLI's own name
+(`export -f`'d) that reads the sandbox's actual inference env at run
+time and falls back to the bare CLI when it is unset — never a config
+coupling in `term.ts`.
+
+ccbox is wired (derived env, profile credential, binary) but excluded
+from live acceptance: MaaS's `/v1/messages` stream never sends its
+terminating chunk, so Claude Code hangs waiting for it
+(`docs/project/lessons.md`, `.omp/plans/m6-spike-sc.md`). Tracked as a
+follow-up (translating proxy, or an upstream fix) linked from
+`docs/project/plans/phase-3.md` row 6.3.
+
 Credentials (ADR-012 [M9]) never rest in the console: the user enters a
 value in the agent's configuration, the backend creates an OpenShell
 provider with a harness-adapted profile in the same request and keeps

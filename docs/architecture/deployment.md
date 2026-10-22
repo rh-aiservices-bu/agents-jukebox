@@ -411,6 +411,14 @@ mid-rollout silently changes what's live for in-flight sandboxes with
 no operator in the loop; re-seeding stays a decision someone makes, not
 a side effect of a deploy.
 
+The shared-env ConfigMap carries two optional MaaS inference keys,
+`JUKEBOX_LLM_BASE_URL` and `JUKEBOX_LLM_MODEL` (#70; `overview.md` §
+Inference wiring); dev-install's `cluster.sh step_console` fills them
+in from `MAAS_HOST`/`MAAS_MODEL`. Changing either takes the same
+`install.sh templates` (or `ops templates`) re-seed as any other
+shared-env change, and only affects *new* sandboxes — ADR-006's
+existing consequence, unchanged.
+
 ## Console login (Keycloak)
 
 The console is an OIDC relying party of the same Keycloak realm the

@@ -36,6 +36,17 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 - **Template path rejects `spec.environment`**; only the inline path
   carries per-create env. This is why per-agent env forces the inline
   path.
+- **Provider substitution is `auth_style`-scoped (#70, spike S-C).** A
+  profile's credential is substituted into exactly the header `auth_style`
+  names: `bearer` → `Authorization: Bearer <value>`, never `x-api-key`.
+  Claude Code's SDK accepts either header name but MaaS requires bearer,
+  so Claude Code must read the key as `ANTHROPIC_AUTH_TOKEN`
+  (`ANTHROPIC_API_KEY` sends `x-api-key` and gets 401).
+- **A provider keeps the env-var name it was created with (#70,
+  unverified — mark it confirmed once the live acceptance's step 5
+  checks it).** A profile `env_vars` rename does not migrate an existing
+  provider's injected name; recovery is delete + re-create
+  (`providers.md` §4b).
 - **Any mount under `/sandbox` replaces the default workspace PVC** for
   that sandbox (S4). Caller PVC mounts require `allow_driver_config=true`
   and the PVC labels `openshell.ai/sandbox-attachable=true` plus the
@@ -232,6 +243,45 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   `CODEX_MANAGED_PACKAGE_ROOT`, `CODEX_INSTALL_DAEMON_ONLY`,
   `CODEX_SQLITE_HOME`, and codex's sandbox mode inside OpenShell — #119
   evaluates these alongside #70's provider work.
+- **MaaS model ids are the full served path (#70, spike S-C).** `GET
+  /v1/models` returns ids like `publishers/prelude-maas/models/gemma4`;
+  a bare name (`gemma4`) or a short form (`prelude-maas/gemma4`) 404s.
+  Always send the id exactly as `/v1/models` returns it.
+  `publishers/prelude-maas/models/gemma4` and `glm-53-flash` both made
+  tool calls under omp and opencode; gemma4 is the default
+  (`MAAS_MODEL`).
+- **`/v1/messages` and `/v1/responses` never send the terminating
+  zero-length chunk (#70, spike S-C); `/v1/chat/completions` does.**
+  Both endpoints return a valid, complete event sequence through
+  `message_stop`/`response.completed` in well under a second, but the
+  HTTP chunked-transfer connection then stays open until the client's
+  own timeout. codex survives because its Responses client stops
+  reading at `response.completed`; Claude Code's Bun HTTP client never
+  yields the chunks to its SSE reader and hangs indefinitely
+  (`timeout 240` → rc 124, `ANTHROPIC_LOG=debug` shows "Slow first byte"
+  after the 200). `curl --raw` shows the missing `0\r\n` directly on the
+  wire. Not root-caused between MaaS/vLLM and the OpenShell L7 relay — a
+  direct call from outside the sandbox with the real key is needed to
+  tell them apart (`.omp/plans/m6-spike-sc.md` §6 step 9). ccbox is wired
+  but blocked on this until a translating proxy or an upstream fix lands.
+- **Template env cannot alias one variable to another (#70, spike
+  S-C).** `OPENAI_API_KEY="$QWEN_API_KEY"`-style aliasing inside a
+  template's env map does not expand — the credential env var must be
+  named exactly what the CLI reads natively, which is why #70 renamed
+  two profiles' `env_vars` instead of aliasing in the template.
+- **A node-script CLI connects as the node executable, not its own
+  wrapper path (#70, spike S-C).** qwen's `/usr/local/bin/qwen` is a
+  node script; the process that opens the egress socket is
+  `/usr/bin/node-24`, so the profile's `binaries` allowlist must list
+  the node executable itself, not just the script path.
+- **codex ignores `OPENAI_BASE_URL` entirely (#70, spike S-C).** It
+  still dials `wss://api.openai.com` regardless of env; it must be
+  pointed at MaaS via `-c model_provider=…` flags (or a seeded
+  `$CODEX_HOME/config.toml`), which is why codex's MaaS wiring is a term
+  wrapper shim (`term/bootstrap.ts`) rather than template env.
+- **qwen's `--allowed-tools` swallows a following positional argument
+  (#70, spike S-C).** It is an array-valued flag; the prompt must be
+  given before `--allowed-tools`, not after.
 
 ## Observed on other clusters (AgentOps workshop, 2026-10-22)
 

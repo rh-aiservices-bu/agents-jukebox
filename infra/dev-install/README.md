@@ -102,6 +102,15 @@ It exits 1 and lists everything outstanding if anything is off.
 - Confirm a sandbox can reach `github.com` (clone) and the MaaS host
   for its own harness, and nothing else (filesystem/network policy —
   invariant 2).
+- One prompt per harness (`.omp/plans/m6-70-live.md` is the live
+  acceptance log) — run them one harness at a time, not concurrently
+  (DiskPressure on a single dev node with five ~5 GB images,
+  `docs/project/lessons.md`). **ccbox is expected to hang**: MaaS's
+  `/v1/messages` stream never sends its terminating chunk, so Claude
+  Code waits past any reasonable timeout (#70, spike S-C). This is a
+  known, tracked limitation, not an install failure — see
+  `docs/project/lessons.md` and the follow-up issue linked from the
+  phase-3 plan.
 
 ## Re-running
 
