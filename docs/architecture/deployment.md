@@ -75,13 +75,14 @@ OLM/package-server is listed for completeness):
 These components are NOT OLM operators — they install via a kubectl
 manifest or a Helm chart and are documented separately from the list
 above. Versions observed 2026-10-10 (spike
-[S5](../project/spikes/S5-openshift-admission.md)):
+[S5](../project/spikes/S5-openshift-admission.md)); OpenShell upgraded to 0.1.5
+on 2026-10-22 (#109):
 
 | Component | Version (observed) | Install method |
 | --- | --- | --- |
 | Agent Sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller:v1.0.6` (CRD `sandboxes.agents.x-k8s.io/v1beta1`) | `kubectl apply -f sandbox.yaml` from the release — the one-time install spike #1 (S5) does. **Alternative, not validated here:** on OpenShift AI 3.5 the Red Hat build of Agent Sandbox is an OLM Subscription (`agent-sandbox-operator`, channel `preview-0.9`, same CRD group); the AgentOps workshop runs the gateway on it. Install one or the other, never both |
-| OpenShell gateway | `helm-chart-0.1.3` (OCI `ghcr.io/nvidia/openshell/helm-chart`; gateway/supervisor/sandbox-runtime images 0.1.3). Upgrade to 0.1.5 planned as Phase 3 item 6.0; this doc is updated with it | Helm chart, one release per namespace — § Install order step 3 |
-| `openshell` CLI | 0.1.3 (0.1.5 with item 6.0) | Linux musl tarball from the GitHub release |
+| OpenShell gateway | `helm-chart-0.1.5` (OCI `ghcr.io/nvidia/openshell/helm-chart`; gateway/supervisor/sandbox-runtime images 0.1.5) | Helm chart, one release per namespace — § Install order step 3 |
+| `openshell` CLI | 0.1.5 | Linux musl tarball from the GitHub release |
 
 Network prerequisite: OVN-Kubernetes is the CNI — it enforces the
 per-sandbox `NetworkPolicy`, a hard OpenShell requirement (verified by
@@ -174,17 +175,17 @@ echo "$UID0"   # first uid of the namespace range, e.g. 1000790000 for openshell
 
 ```sh
 helm install openshell oci://ghcr.io/nvidia/openshell/helm-chart \
-  --version 0.1.3 \
+  --version 0.1.5 \
   --namespace "$NS" \
   --set server.drivers.kubernetes.allowDriverConfig=true \
-  --set podSecurityContext.fsGroup="$UID0" \
-  --set securityContext.runAsUser="$UID0"
+  --set podSecurityContext.fsGroup=null \
+  --set securityContext.runAsUser=null
 oc -n "$NS" rollout status statefulset/openshell --timeout=5m
 oc -n "$NS" get secret openshell-client-tls   # created by the chart's certgen hook
 ```
 
 See [§ Fresh-cluster gotchas](#fresh-cluster-gotchas) for why the SCC
-overrides are needed. This step needs a cluster-scoped grant (see
+values are nulled. This step needs a cluster-scoped grant (see
 [§ Prerequisites](#prerequisites)): the chart creates a
 ClusterRole/ClusterRoleBinding (`openshell-node-reader-$NS`), so run it
 as cluster-admin, or have one pre-create those objects.
@@ -502,7 +503,7 @@ Fix every doc gap found in this file before recording.
 Paste into `docs/project/status.md` § Dev cluster state:
 
 ```text
-- Fresh-namespace walk-through (#76), <YYYY-MM-DD>: namespace `<ns>`, image `<tag>`, gateway 0.1.3 OIDC on; login as `<user>` → `/api/auth/me` roles `["admin"]`; logout via the Keycloak confirmation page; doc gaps: <none | each fixed here or filed as #N>.
+- Fresh-namespace walk-through (#76), <YYYY-MM-DD>: namespace `<ns>`, image `<tag>`, gateway 0.1.5 OIDC on; login as `<user>` → `/api/auth/me` roles `["admin"]`; logout via the Keycloak confirmation page; doc gaps: <none | each fixed here or filed as #N>.
 ```
 
 ### Teardown
@@ -517,13 +518,16 @@ Also remove the three `$PUBLIC_URL` entries from the console client.
 
 ## Fresh-cluster gotchas
 
-**SCC uid range is per namespace.** Gateway `podSecurityContext.fsGroup`
-and `securityContext.runAsUser`, and console
-`console.podSecurityContext.fsGroup`, take the namespace's first uid
-(step 2); the chart default 1000 is rejected by `restricted-v2`
-(`unable to validate against any security context constraint`); the
-values default `1000790000` is the dev `openshell` range only. Sandbox
-pods and PostgreSQL need no override.
+**SCC uid range is per namespace.** The OpenShell chart's default uid
+1000 is rejected by `restricted-v2` (`unable to validate against any
+security context constraint`). Step 3 sets the gateway's
+`podSecurityContext.fsGroup` and `securityContext.runAsUser` to `null`
+so `restricted-v2` assigns the namespace's first uid (0.1.5 OpenShift
+doc; verified in a fresh namespace 2026-10-22, #109). Pinning that uid
+explicitly also works — the dev `openshell` release still does. The
+console's `console.podSecurityContext.fsGroup` takes the first uid from
+step 2; its values default `1000790000` is the dev `openshell` range
+only. Sandbox pods and PostgreSQL need no override.
 
 **fsGroup makes CephFS RWX shareable** across pods without per-file
 chmod; `/sandbox/repos` showed `0:1000790000`. `kubectl cp` cannot write

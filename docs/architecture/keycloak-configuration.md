@@ -244,7 +244,7 @@ The enable must pass **explicit `--set-string` empties**:
 ```sh
 helm upgrade openshell \
   oci://ghcr.io/nvidia/openshell/helm-chart \
-  --version 0.1.3 \
+  --version 0.1.5 \
   --namespace "$NS" \
   --reuse-values \
   --set "gatewayConfig.openshell\.gateway\.oidc.issuer=$ISSUER" \
@@ -268,7 +268,7 @@ was enabled this way on 2026-10-20 (#52).
   only when a client CA was configured at install.
 - **Preflight**: run `helm get values -n "$NS" openshell` on the
   live release first (confirm the live chart version before relying on
-  `--version 0.1.3` and `--reuse-values`).
+  `--version 0.1.5` and `--reuse-values`).
 
 ## Operational gotchas
 

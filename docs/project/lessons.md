@@ -13,7 +13,7 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 |---|---|
 | OpenShift | 4.21.35 (single node, OVN-Kubernetes, ODF CephFS RWX) |
 | Agent Sandbox controller | v1.0.6 |
-| OpenShell gateway / supervisor / runtime / CLI | 0.1.3 |
+| OpenShell gateway / supervisor / runtime / CLI | 0.1.5 (since 2026-10-22, #109) |
 | `openshell` namespace SCC uid range | 1000790000/10000 |
 | Keycloak | platform-side RHBK operator instance (realm `agents-jukebox`) |
 
@@ -74,7 +74,8 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   client credentials (M5 #51) once the gateway runs in OIDC mode.
 - The gateway's provider-refresh worker logs `watched_count=0` on this
   install (static-credential providers only); harmless.
-- **The OpenShell chart is namespace-portable** (0.1.3): its certgen hook
+- **The OpenShell chart is namespace-portable** (0.1.3, re-checked on
+  0.1.5): its certgen hook
   creates `openshell-server-tls`/`openshell-client-tls` in the release
   namespace with SANs `openshell.<namespace>.svc[.cluster.local]`,
   sandboxes default to the release namespace, and its cluster-scoped
@@ -126,7 +127,7 @@ OpenShift AI 3.5, OpenShell chart 0.0.92 / CLI 0.0.88, Red Hat build of
 Agent Sandbox) and recorded in `rhpds/agentops-in-action-workshop`
 `automation/gitops/tenant-openshell` and
 `rh-aiservices-bu/agent-harness-in-a-box`. Not reproduced on our
-cluster or on 0.1.5 yet; S11 and item 6.0 re-check the ones we rely on.
+cluster unless marked; S11 re-checks the network ones we rely on.
 
 - **There is no OpenShell web UI.** The workshop's "OpenShell console"
   is the CLI's TUI (`openshell term`, crate `openshell-tui`) served by
@@ -153,8 +154,10 @@ cluster or on 0.1.5 yet; S11 and item 6.0 re-check the ones we rely on.
   in-cluster callers use the Service on 8080 as we do.
 - **Gateway values on OpenShift**: `podSecurityContext.fsGroup: null`
   and `securityContext.runAsUser: null` let the namespace range apply
-  (0.1.5 OpenShift doc says the same; we pin the range's first uid,
-  item 6.0 decides which to keep). On their chart the sandbox
+  (0.1.5 OpenShift doc says the same). Verified on our cluster with
+  chart 0.1.5 in a fresh namespace (#109): `restricted-v2`, uid and
+  fsGroup = the range's first uid, certgen secrets created; the dev
+  `openshell` release keeps its pinned first uid, which also works. On their chart the sandbox
   ServiceAccount `<release>-sandbox` needed the `privileged` SCC; on
   0.1.3 our S9 pod ran `restricted-v2`-compatible (`runAsNonRoot`,
   drop ALL), so do not copy that grant without observing a failure.
@@ -184,17 +187,35 @@ cluster or on 0.1.5 yet; S11 and item 6.0 re-check the ones we rely on.
   same CRD group `agents.x-k8s.io`. We keep the upstream v1.0.6 pin on
   the dev cluster (plan amendment decision 6).
 
-From the 0.1.4 / 0.1.5 release notes (documented, to be observed in
-item 6.0): restricted-PSS install with `pkiInitJob.securityContext`;
+## OpenShell 0.1.5 (upgraded 2026-10-22, #109)
+
+Verified on the dev cluster (gateway 0.1.5, SDK 0.1.5 via the console
+facade, run inside the backend pod):
+
+- **Sandbox metadata labels still pass.** The raw `createSandbox`
+  top-level `labels` (our `agents-jukebox.io/launch` key) are accepted
+  with no `allowed_pod_labels` setting; the 0.1.5 rejection applies to
+  pod labels/annotations on the *template* (`SandboxTemplate.labels` /
+  `.annotations`), which the console never sets.
+- **Create → exec → stop → start → exec → delete** works on a labeled
+  launch sandbox: ready ~9 s after create, `stopped` right after stop,
+  ready ~6 s after start, exec exit 0 both times, uid = the namespace
+  range's first uid, the repo dir mounted.
+- **`helm upgrade` 0.1.3 → 0.1.5 with `--reuse-values`** kept the
+  certgen secrets, OIDC mode and the existing sandboxes (a long-
+  suspended one is listed `stopped`).
+- **`requestId` must be a hyphenated non-zero UUID** — anything else is
+  `INVALID_ARGUMENT` (`request_id must be a nonzero hyphenated UUID`).
+
+From the 0.1.4 / 0.1.5 release notes, documented, not yet observed
+here: restricted-PSS install with `pkiInitJob.securityContext`;
 stop/start of a sandbox stuck in `Error` keeps its workspace; labeled
 workspaces no longer `PermissionDenied` after a gateway start; PVC
 mounts may not overlap driver paths; hostname rules bound to supervisor
-DNS; OCSF log file renamed `.jsonl`; caller-set template labels or
-annotations rejected unless `allowed_pod_labels` /
-`allowed_pod_annotations` are set in `[openshell.drivers.kubernetes]`,
-and the `internal.openshell.ai/` prefix always rejected; operator-only
-provider credential retrieval; stable credential placeholders; gRPC
-reflection; TS SDK `watchLogs` and `createdAtMs`.
+DNS (S11); OCSF log file renamed `.jsonl`; the `internal.openshell.ai/`
+annotation prefix always rejected; operator-only provider credential
+retrieval; stable credential placeholders; gRPC reflection; TS SDK
+`watchLogs` and `createdAtMs`.
 
 ## Process
 

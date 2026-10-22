@@ -173,8 +173,7 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
 
 ## Deployment topology
 
-- OpenShell gateway via Helm (0.1.3 live; 0.1.5 target, plan item
-  6.0): `compute_driver = "kubernetes"`, `allow_driver_config = true`,
+- OpenShell gateway via Helm (0.1.5): `compute_driver = "kubernetes"`, `allow_driver_config = true`,
   resource admission on, policy advisor on in manual mode [M10], OIDC
   mode with Keycloak as issuer (ADR-007); the console talks to it with a
   service credential (client credentials) over mTLS gRPC on 8080.
