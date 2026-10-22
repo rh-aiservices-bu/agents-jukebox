@@ -389,16 +389,23 @@ the already-deployed console's templates without a redeploy by running
 the backend's own built modules inside the console pod:
 
 ```sh
-kubectl exec -n openshell deploy/<console> -- node --input-type=module -e "import{loadConfig}from'/app/apps/backend/dist/config.js';import{createGatewayClient}from'/app/apps/backend/dist/gateway/client.js';import{readSharedEnv}from'/app/apps/backend/dist/shared-env.js';import{seedHarnessTemplates}from'/app/apps/backend/dist/launch/templates.js';const c=loadConfig();await seedHarnessTemplates(createGatewayClient(c),c,await readSharedEnv(c));"
+kubectl exec -n "$NS" deploy/<release>-console -- node --input-type=module -e "import{loadConfig}from'/app/apps/backend/dist/config.js';import{createGatewayClient}from'/app/apps/backend/dist/gateway/client.js';import{readSharedEnv}from'/app/apps/backend/dist/shared-env.js';import{seedHarnessTemplates}from'/app/apps/backend/dist/launch/templates.js';const c=loadConfig(process.env);await seedHarnessTemplates(await createGatewayClient(c),c,await readSharedEnv(c));"
 ```
 
 `seedHarnessTemplates` deletes and re-creates all six templates, so this
 is safe to re-run after every bump; it reads `OPENSHELL_*`/env already
-present in the pod, so it needs no extra credentials. Verified against
-the built `apps/backend/dist` (#68): the four export names above
-(`loadConfig`, `createGatewayClient`, `readSharedEnv`,
-`seedHarnessTemplates`) match `dist/config.js`, `dist/gateway/client.js`,
-`dist/shared-env.js` and `dist/launch/templates.js` exactly.
+present in the pod, so it needs no extra credentials. `loadConfig` takes
+the env map explicitly (`config.ts`) and `createGatewayClient` is async
+(`gateway/client.ts`) — both must be called exactly as shown, mirroring
+`apps/backend/src/index.ts`. Verified (#68) by re-running this exact
+import chain and call shape against the existing, unmodified
+`apps/backend/dist/{config,gateway/client,shared-env,launch/templates}.js`
+with a minimal fake env (a dummy cert/key pair, no real gateway, outside
+a pod): it passes `loadConfig` and `createGatewayClient` without error,
+then fails inside `readSharedEnv` because
+`/var/run/secrets/kubernetes.io/serviceaccount/namespace` does not
+exist on this host — expected outside a real pod, and past the two
+points this fix corrects.
 
 ## Console login (Keycloak)
 
