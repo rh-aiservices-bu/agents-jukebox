@@ -75,6 +75,7 @@ describe('bootstrapRecipe: injection safety', () => {
   for (const name of ['ccbox-my.repo', 'ompbox-a--b', 'qcbox-0']) {
     it(`keeps the name out of the shell string for ${name}`, () => {
       const recipe = bootstrapRecipe(name);
+      const repo = name.slice(name.indexOf('-') + 1);
       // The name only ever appears as the -L, -s and -c elements.
       const nameIndexes = [3, 9, 11];
       for (let i = 0; i < recipe.length; i += 1) {
@@ -85,6 +86,10 @@ describe('bootstrapRecipe: injection safety', () => {
         }
         if (i === 9) {
           expect(el).toBe(name);
+          continue;
+        }
+        if (i === 11) {
+          expect(el).toBe(`/sandbox/repos/${repo}`);
           continue;
         }
         if (nameIndexes.includes(i)) continue;

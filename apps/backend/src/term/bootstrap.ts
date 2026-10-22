@@ -21,12 +21,14 @@
  *   ccbox-my.repo` parses as a pane reference and fails); `-t '=<name>:'`
  *   (exact match, session only) works for every valid name.
  * - A missing `-c` dir silently falls back to HOME.
- * - A non-interactive wrapper script dies with its child on SIGINT unless
- *   it traps and ignores INT first — `trap : INT;` lets the wrapper exec
- *   the harness and keep the pane alive after a stray Ctrl-C hits a
- *   process that has already exited. A signal the child *catches* is reset
- *   to default across `exec`, so the harness and the final shell keep
- *   normal Ctrl-C behaviour.
+ * - A non-interactive wrapper script exits when its foreground child dies
+ *   of SIGINT (a Ctrl-C while the harness runs kills the harness with
+ *   SIGINT; bash's wait-and-cooperative-exit then kills the untrapped
+ *   wrapper too), unless the wrapper traps and ignores INT first —
+ *   `trap : INT;` lets the wrapper survive that Ctrl-C and exec the
+ *   harness. A signal the child *catches* is reset to default across
+ *   `exec`, so the harness and the final shell keep normal Ctrl-C
+ *   behaviour.
  *
  * Decisions (#69 blueprint D1-D2, D4):
  * - For a worker sandbox (`<harness>-<repo>`, parsed by
@@ -82,7 +84,7 @@ function assertName(label: string, name: string): void {
 }
 
 function assertHarness(harness: string): asserts harness is Harness {
-  if (!(harness in HARNESS_CLI)) {
+  if (!Object.hasOwn(HARNESS_CLI, harness)) {
     throw new Error(`bootstrapRecipe: invalid harness ${JSON.stringify(harness)}`);
   }
 }

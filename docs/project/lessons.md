@@ -126,12 +126,14 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   session only) works for every valid name — this is the fix for the
   dotted-repo-name attach defect that predated #69.
 - **A missing `-c` dir silently falls back to `HOME`.**
-- **A non-interactive wrapper script dies with its child on SIGINT**
-  unless it traps and ignores INT first (`trap : INT;` before the
-  harness exec) — otherwise a stray Ctrl-C after the child has already
-  exited kills the whole pane and strands the user. A signal the child
-  itself *catches* is reset to default across `exec`, so the harness and
-  the final shell keep normal Ctrl-C behaviour either way.
+- **A non-interactive wrapper script exits when its foreground child
+  dies of SIGINT** — a Ctrl-C while the harness runs kills the harness
+  with SIGINT, and bash's wait-and-cooperative-exit then kills the
+  untrapped wrapper too, stranding the user. Trapping and ignoring INT
+  first (`trap : INT;` before the harness exec) lets the wrapper
+  survive that Ctrl-C. A signal the child itself *catches* is reset to
+  default across `exec`, so the harness and the final shell keep normal
+  Ctrl-C behaviour either way.
 
 ## OpenShift and cluster
 
@@ -199,9 +201,9 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   itself is a free live test of the #69 wrapper's "harness exit drops
   to a login shell" behaviour.
 - **codex: per-start ~430 MB copy, daemon outlives the TUI, no
-  bubblewrap under OpenShell (#68 L0; evaluated for #69, deferred to a
-  follow-up issue for M8).** On first start it copies about 430 MB of
-  binaries into
+  bubblewrap under OpenShell (#68 L0; evaluated for #69, filed as
+  [#119](https://github.com/rh-aiservices-bu/agents-jukebox/issues/119)
+  for M8).** On first start it copies about 430 MB of binaries into
   `~/.codex/packages` and starts a managed `codex app-server --managed-
   daemon` plus a `pid-update-loop` that outlive both the codex TUI and
   the tmux session; they are reparented orphans inside a running pod
@@ -212,8 +214,8 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   sandbox cannot work inside OpenShell, which affects codex *tool
   execution*, not the #69 terminal prompt. Untested knobs:
   `CODEX_MANAGED_PACKAGE_ROOT`, `CODEX_INSTALL_DAEMON_ONLY`,
-  `CODEX_SQLITE_HOME`, and codex's sandbox mode inside OpenShell — a
-  follow-up issue should evaluate these alongside #70's provider work.
+  `CODEX_SQLITE_HOME`, and codex's sandbox mode inside OpenShell — #119
+  evaluates these alongside #70's provider work.
 
 ## Observed on other clusters (AgentOps workshop, 2026-10-22)
 
