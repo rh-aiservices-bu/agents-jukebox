@@ -11,10 +11,9 @@
 # Usage: install.sh [-p PARAMS_FILE] <check|list|all|STEP...>
 #   list   — print the ordered steps and exit; needs no params file or cluster.
 #   check  — read-only preflight; lists every failure found, then exits 1.
-#   all    — runs the ordered steps top to bottom. Stops right before
-#            'profiles' if the console Deployment is not yet Available, and
-#            prints a pointer to providers.md (no values) instead of
-#            touching provider credentials.
+#   all    — runs every ordered step top to bottom, then always prints a
+#            pointer to providers.md (no values) — provider credentials
+#            are never this script's concern (invariant 3, ADR-012).
 #   STEP…  — run one or more named steps directly, in the order given.
 #
 # Steps, in order: check, namespace, controller, gateway, realm,
@@ -105,14 +104,18 @@ run_all() {
   for s in check namespace controller gateway realm oidc-secret oidc-enable console-secrets console; do
     run_step "$s"
   done
-  if ! console_available; then
-    log "console deployment not yet Available — stopping before 'profiles'"
-    print_provider_pointer
-    return 0
-  fi
+  # step_console's own `oc rollout status` already blocks until the
+  # Deployment is Available (or times out), so by the time we get here
+  # console_available is true on any successful run — the old "stop and
+  # print the pointer only if NOT yet Available" branch never actually
+  # fired, and the operator never saw where to go set up providers
+  # (review finding S1). Run profiles/templates/verify regardless (they
+  # don't need providers to exist), then print the pointer unconditionally
+  # at the end, every time, as a plain reminder of where providers live.
   for s in profiles templates verify; do
     run_step "$s"
   done
+  print_provider_pointer
 }
 
 main() {
