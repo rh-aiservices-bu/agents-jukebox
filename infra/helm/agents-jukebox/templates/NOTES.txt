@@ -16,16 +16,13 @@ Try it:
   Use the Route (oc get route {{ .Values.route.name }}) for the SPA and login.
 
 Repos PVC:
-  The chart renders the claim into the release namespace, and the release
-  deploys into the gateway's sandbox namespace (openshell — M3-a), so the
-  rendered claim IS the sandbox pods' claim. The openshell claim pre-exists
-  bound (cloned trees) — adopt it with helm upgrade --install
-  --take-ownership; there is no separate apply step. First-time pre-flight:
-  diff the rendered spec
-  `helm template agents-jukebox <this chart dir> -n openshell -s templates/repos-pvc.yaml`
-  against `kubectl -n openshell get pvc repos-pvc -o yaml` — PVC specs are
-  immutable except size, so the rendered class/modes/size must match the
-  live claim or the upgrade fails loudly.
+  {{ .Values.reposPvc.name }} is rendered into the release namespace — the gateway's
+  sandbox namespace, so it is the claim sandbox pods mount. On a fresh namespace
+  the chart creates it. If a bound claim with that name already exists (the dev
+  openshell namespace), adopt it with helm upgrade --install --take-ownership;
+  PVC specs are immutable except size, so first diff
+  `helm template {{ .Release.Name }} <this chart dir> -n {{ .Release.Namespace }} -s templates/repos-pvc.yaml`
+  against `kubectl -n {{ .Release.Namespace }} get pvc {{ .Values.reposPvc.name }} -o yaml`.
 
 Image: built from the repo-root Dockerfile (build context = repo root) and
 pushed to {{ .Values.console.image.repository }}:{{ .Values.console.image.tag }} before deploying.

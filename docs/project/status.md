@@ -4,11 +4,12 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-10-22 — **M7 partly built on `milestone/m7-platform`:
-single image, PostgreSQL store and the network baselines are in; login
-stopped in review; UI shell and deployment docs blocked behind it.**
-Nothing from M7 is merged to `dev` or deployed yet. `dev` (0.3.3) is
-still the Phase 0–2 launcher.
+Updated: 2026-10-22 — **M7 progressing on `milestone/m7-platform`:
+single image, PostgreSQL store, network baselines, Keycloak login
+(#74) and the UI shell (#75) are merged to the milestone branch;
+deployment docs (#76) are on their own branch going through review.**
+Nothing from M7 is merged to `dev` or deployed/live-validated on a
+cluster yet. `dev` (0.3.3) is still the Phase 0–2 launcher.
 
 ## Current phase / milestone
 
@@ -40,6 +41,12 @@ helm lint/template; nothing exercised on a cluster):
   numbered migrations at startup (startup fails loud when unreachable),
   `postgresql.*` chart values (sclorg StatefulSet + PVC + Service from an
   existing Secret, or `externalUrlSecret`), CI Postgres service container.
+- **#74 (7.3) Keycloak login** — authorization-code + PKCE flow run by
+  the backend (`src/auth/{config,routes,oidc,plugin,session}.ts`),
+  signed HttpOnly session cookie, `authenticate`/`requireAdmin` guards
+  on every `/api/*` route except `/api/health` and `/api/auth/*`,
+  in-memory per-pod `/term` upgrade tickets. Merged to
+  `milestone/m7-platform`.
 - **#75 (7.4) UI shell** — sardeenz-pattern SPA shell ported onto React
   19 + PatternFly 6 + `react-router` 7 (declarative mode): masthead,
   sidebar nav, theme toggle (`agents-jukebox-theme` in `localStorage`,
@@ -47,28 +54,18 @@ helm lint/template; nothing exercised on a cluster):
   consuming `/api/auth/*`, `ConnectionContext` backoff gating, protected
   routes (`/agents`, admin-only `/administration`), `Login`,
   `AccessDenied`, `NotFound`. Launch form and `ConsoleShell` removed; no
-  `OAuthCallback` page (the backend owns `/api/auth/callback`). Built on
-  `milestone/m7-platform` on top of the #74 merge; not yet merged to
-  `dev`.
+  `OAuthCallback` page (the backend owns `/api/auth/callback`). Merged
+  to `milestone/m7-platform` on top of the #74 merge.
+- **#76 (7.5) deployment docs** — `deployment.md` is the fresh-namespace
+  runbook (gateway + console per namespace, install order, walk-through),
+  `keycloak-configuration.md` covers the backend code flow (redirect/
+  post-logout URIs per origin, public or confidential client, admin
+  group, logout confirmation). On branch `feat/m7-76-deployment-docs`,
+  going through review. Live walk-through pending (below).
 
-Stopped:
-
-- **#74 (7.3) Keycloak login** — stopped after the 3-round review cap,
-  **not integrated**. Work kept on local branch
-  `feat/m7-74-keycloak-login` (not pushed). Open medium: the `/term`
-  upgrade handler ends rejected sockets without an `'error'` listener, so
-  an anonymous upgrade followed by a TCP reset crashes the process
-  (`ECONNRESET`); the fix is known (see the #74 issue comment). Plus lows
-  listed there.
-
-Blocked:
-
-- **#76 (7.5) deployment docs** — documents the login/deployed result of
-  7.1–7.4.
-
-Next: fix the #74 medium on its branch, re-review security, integrate;
-then #75, #76; then the milestone PR into `dev` (its first CI run must
-show the integration suite executing, not skipped) and a live deploy.
+Next: merge #76 once review passes; then the milestone PR into `dev`
+(its first CI run must show the integration suite executing, not
+skipped) and a live deploy.
 
 ## What works today (0.3.3 on `dev`, live-validated 2026-10-19/22)
 
@@ -150,9 +147,17 @@ show the integration suite executing, not skipped) and a live deploy.
   release namespace; first console pod restarts until PostgreSQL is
   ready, then migrates; two console replicas migrate once (advisory
   lock); PVC retained on uninstall.
-- Cluster (#74, once integrated): Keycloak reachable from the browser at
-  the issuer URL (Phase 3 risk); login round-trip; client Basic-auth
-  encoding (RFC 6749) against RHBK.
+- Cluster (#74, merged to the milestone branch, not yet cluster-verified):
+  Keycloak reachable from the browser at the issuer URL (Phase 3 risk);
+  login round-trip; client Basic-auth encoding (RFC 6749) against RHBK.
+- Cluster (#76): run `deployment.md` § Fresh-namespace walk-through in a
+  new namespace and record it under § Dev cluster state; also the
+  confidential-client Basic auth (`client_secret_basic`) against RHBK if
+  a confidential client is used; whether setting the console client's
+  PKCE Code Challenge Method to `S256` breaks the `openshell` CLI's
+  headless device grant or its optional interactive browser login
+  (`keycloak-configuration.md` § Console client) — unverified either
+  way, for both flows.
 
 ## Dev cluster state
 
@@ -163,6 +168,19 @@ this run). Six profiles imported `--global`; providers `github-clone` and
 five `m8-*` exist. `repos-pvc` created by the chart; `.config/AGENTS.md`
 seeded. Console release rev at backend 0.3.3 / frontend 0.3.3 — no M7
 build deployed.
+
+- Keycloak realm `agents-jukebox` (#52, 2026-10-20/21): console client
+  public, standard flow, device-grant attribute, mappers
+  `agents-jukebox-gateway-audience` and `agents-jukebox-groups`; gateway
+  client confidential `client_credentials` with mapper
+  `agents-jukebox-gateway-self-audience`; group `agents-jukebox-users`,
+  user `console-user`; Secret `agents-jukebox-oidc` in `openshell`;
+  gateway `openshell` OIDC-enabled — not yet configured for the M7
+  login: `/api/auth/callback` + post-logout URIs for the `openshell`
+  Route, the `agents-jukebox-admins` group, the groups mapper's
+  *Add to ID token* check.
+- Fresh-namespace walk-through (#76): not run yet — record it here with
+  the template in `deployment.md` § Record the run.
 
 ## Known limitations / debt
 

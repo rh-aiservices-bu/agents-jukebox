@@ -74,6 +74,14 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   client credentials (M5 #51) once the gateway runs in OIDC mode.
 - The gateway's provider-refresh worker logs `watched_count=0` on this
   install (static-credential providers only); harmless.
+- **The OpenShell chart is namespace-portable** (0.1.3): its certgen hook
+  creates `openshell-server-tls`/`openshell-client-tls` in the release
+  namespace with SANs `openshell.<namespace>.svc[.cluster.local]`,
+  sandboxes default to the release namespace, and its cluster-scoped
+  ClusterRole/Binding are suffixed `-<namespace>`, so a second gateway
+  release in a fresh namespace does not collide. Its
+  `checksum/gateway-config` annotation rolls the gateway on a
+  `gatewayConfig` change (rendered locally with `helm template`, #76).
 
 ## OpenShift and cluster
 
