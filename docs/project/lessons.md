@@ -87,6 +87,20 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 - **Gateway gRPC is on 8080 (h2 + TLS), not 443.** mTLS client cert from
   the `openshell-client-tls` Secret; OIDC bearer for the backend via
   client credentials (M5 #51) once the gateway runs in OIDC mode.
+- **Exec argv is per-element escaped, then run under a login shell
+  (v0.1.5, #69).** `build_remote_exec_command`
+  (`crates/openshell-server/src/grpc/sandbox.rs:3404-3426`) runs
+  `shell_escape` on each argv element (`:3343-3358`, single-quoting
+  anything outside `[A-Za-z0-9./_-]`, rejecting NUL) and joins them with
+  spaces; the supervisor then runs `<login shell> -lc "<joined>"`
+  (`crates/openshell-sandbox/src/boundary_exec.rs:137-143`,
+  `noLoginShell` unset). Every argv element reaches the sandbox as
+  exactly one word, so a caller building argv (not a shell string) gets
+  injection safety by construction, whatever a single element contains.
+- **Stop deletes the pod (0.1.5, spike S-B, #69).** tmux, `/tmp` and
+  every process are gone after Stop; only the agent's mounted volume
+  (`/sandbox/repos` today) survives. Start creates a fresh pod in ~4 s —
+  the first attach after Start always re-bootstraps.
 - The gateway's provider-refresh worker logs `watched_count=0` on this
   install (static-credential providers only); harmless.
 - **The OpenShell chart is namespace-portable** (0.1.3, re-checked on
@@ -98,6 +112,26 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   release in a fresh namespace does not collide. Its
   `checksum/gateway-config` annotation rolls the gateway on a
   `gatewayConfig` change (rendered locally with `helm template`, #76).
+
+## tmux 3.7c (#69, reproduced locally against the version the images ship)
+
+- **`-c`/`-s` are format-expanded.** A `#{...}`/`#(...)` in a `-c` or
+  `-s` argument runs as tmux format syntax, and `#(...)` runs a shell
+  command. `NAME_PATTERN` (`[a-z0-9._-]`) excludes `#`, so a valid
+  sandbox/repo name can never trigger this — but any future name source
+  must keep excluding `#`.
+- **`-t <name>` breaks for a name containing `.`.** `attach -t
+  ccbox-my.repo` (and `-t =ccbox-my.repo`) parses as a pane reference
+  and fails with `can't find pane: repo`. `-t '=<name>:'` (exact match,
+  session only) works for every valid name — this is the fix for the
+  dotted-repo-name attach defect that predated #69.
+- **A missing `-c` dir silently falls back to `HOME`.**
+- **A non-interactive wrapper script dies with its child on SIGINT**
+  unless it traps and ignores INT first (`trap : INT;` before the
+  harness exec) — otherwise a stray Ctrl-C after the child has already
+  exited kills the whole pane and strands the user. A signal the child
+  itself *catches* is reset to default across `exec`, so the harness and
+  the final shell keep normal Ctrl-C behaviour either way.
 
 ## OpenShift and cluster
 
@@ -158,13 +192,28 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   dir and nothing lands in `~/.omp/natives`). Tree-sitter grammar downloads into
   `<natives>/grammars` soft-fail against a read-only dir and retry after
   5 minutes (tracked in #117, accepted for now).
-- **codex, for #69/M8 (#68 L0):** on first start it copies about 430 MB
-  of binaries into `~/.codex/packages`. It starts a managed
-  `codex app-server` daemon that survives a `tmux kill`, so #69's
-  stop/cleanup must account for it. It logs a bubblewrap/user-namespace
-  error — its own Linux sandbox cannot work inside OpenShell. Untested
-  knobs: `CODEX_MANAGED_PACKAGE_ROOT`, `CODEX_INSTALL_DAEMON_ONLY`,
-  `CODEX_SQLITE_HOME`.
+- **claude exits immediately without egress (#69).** With no provider
+  and no egress wired yet, `claude` prints its banner, fails to reach
+  `api.anthropic.com` (`ECONNREFUSED`) and exits straight to the shell.
+  Expected until #70 adds a provider and egress; the exit-to-shell
+  itself is a free live test of the #69 wrapper's "harness exit drops
+  to a login shell" behaviour.
+- **codex: per-start ~430 MB copy, daemon outlives the TUI, no
+  bubblewrap under OpenShell (#68 L0; evaluated for #69, deferred to a
+  follow-up issue for M8).** On first start it copies about 430 MB of
+  binaries into
+  `~/.codex/packages` and starts a managed `codex app-server --managed-
+  daemon` plus a `pid-update-loop` that outlive both the codex TUI and
+  the tmux session; they are reparented orphans inside a running pod
+  and reused by the next codex start (unverified whether reuse avoids
+  re-copying). Stop deletes the pod, which cleans them up, so the ~430
+  MB copy repeats on every Start until 8.3 gives agents a persistent
+  home. It also logs a bubblewrap/user-namespace error — its own Linux
+  sandbox cannot work inside OpenShell, which affects codex *tool
+  execution*, not the #69 terminal prompt. Untested knobs:
+  `CODEX_MANAGED_PACKAGE_ROOT`, `CODEX_INSTALL_DAEMON_ONLY`,
+  `CODEX_SQLITE_HOME`, and codex's sandbox mode inside OpenShell — a
+  follow-up issue should evaluate these alongside #70's provider work.
 
 ## Observed on other clusters (AgentOps workshop, 2026-10-22)
 

@@ -57,6 +57,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- Launch starts the harness in the terminal's tmux session (#69). The
+  term bootstrap starts a worker sandbox's harness CLI (via a fixed
+  per-harness wrapper script, cwd'd into the repo) instead of a bare
+  login shell; on harness exit the pane drops to a login shell, with no
+  auto-restart. The attach target becomes `=<name>:`, fixing terminal
+  attach for a repo name containing `.`. Non-worker sandbox names are
+  unaffected.
 - Harness images usable by the arbitrary sandbox uid (#68, M6 6.1).
   `guimou/ccbox#86` pre-creates each harness's exact state dirs under
   `/sandbox` at 0777 (manifest `/etc/codebox/sandbox-state-dirs`,
@@ -114,6 +121,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Removed
 
+- The `command` launch body field (#69, ADR-009 as amended): a body
+  carrying a `command` key at all (including `null` or `[]`) now gets
+  400 `invalid_command`. `deterministicLaunchRequestId` drops to 4
+  hashed fields (workspace, sandboxName, harness, repo) — every launch
+  requestId changed once at this deploy.
 - nginx frontend image (`apps/frontend/Dockerfile`, `apps/frontend/nginx.conf.template`),
   `apps/backend/Dockerfile`, the `frontend-*` chart templates and `frontend.*` values.
 - `components/ConsoleShell.tsx` (#75): replaced by the sardeenz-pattern
@@ -123,6 +135,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- Terminal attach for a repo name containing `.` (#69): the attach
+  target was `-t <name>`, which tmux 3.7c parses as a pane reference for
+  a dotted name and fails; it is now `-t '=<name>:'` (exact match,
+  session only).
 - `/term` upgrade listener no longer crashes the console (#102, fixed by
   #74): request-target parsing is guarded, every upgrade socket gets an
   `'error'` listener before any write, a rejected socket is destroyed
