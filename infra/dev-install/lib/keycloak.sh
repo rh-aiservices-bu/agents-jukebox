@@ -109,7 +109,7 @@ _realm_reconcile_client() {
         | .redirectUris = (($tpl.redirectUris // []) + (if $redirect == "" then [] else [$redirect] end) | unique)
         | .webOrigins   = (($tpl.webOrigins // [])   + (if $origin == "" then [] else [$origin] end)   | unique)
         | .attributes   = ($tpl.attributes // {})
-        | .attributes["post.logout.redirect.uris"] = (if $postlogout == "" then $tpl.attributes["post.logout.redirect.uris"] // "" else $postlogout end)
+        | if $postlogout == "" then . else .attributes["post.logout.redirect.uris"] = $postlogout end
       ')
     printf '%s' "$create_body" | kc_api POST '/clients' --data-binary @- ||
       die "failed to create client $client_id"
@@ -131,12 +131,12 @@ _realm_reconcile_client() {
         | .redirectUris = (($live.redirectUris // []) + ($tpl.redirectUris // []) + (if $redirect == "" then [] else [$redirect] end) | unique)
         | .webOrigins   = (($live.webOrigins // [])   + ($tpl.webOrigins // [])   + (if $origin == "" then [] else [$origin] end)   | unique)
         | .attributes   = (($live.attributes // {}) * ($tpl.attributes // {}))
-        | .attributes["post.logout.redirect.uris"] = (
-            if $postlogout == "" then ($live.attributes["post.logout.redirect.uris"] // "")
-            else (((($live.attributes["post.logout.redirect.uris"] // "") | split("##") | map(select(length > 0)))
-             + [$postlogout] | unique | join("##")))
-            end
-          )
+        | if $postlogout == "" then . else
+            .attributes["post.logout.redirect.uris"] = (
+              ((($live.attributes["post.logout.redirect.uris"] // "") | split("##") | map(select(length > 0)))
+               + [$postlogout] | unique | join("##"))
+            )
+          end
         | del(.secret)
         | .id = $live.id
       ')
