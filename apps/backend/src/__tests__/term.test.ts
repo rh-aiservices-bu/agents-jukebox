@@ -485,13 +485,59 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
       '/dev/null',
       'attach-session',
       '-t',
-      'sb-1',
+      '=sb-1:',
     ]);
     expect(attach?.options).toEqual({ tty: true, cols: 0, rows: 0 });
 
     const existing = new FakeGateway({ lsExit: 0 });
     const a2 = await startApp(existing);
     await connect(a2.port);
+    await existing.waitForAttach(1);
+    expect(existing.recipeCalls.length).toBe(0);
+    expect(existing.lsCalls.length).toBe(1);
+  });
+
+  it('case 2b: a worker sandbox name starts the harness wrapper; re-attach never restarts it', async () => {
+    const workerName = 'ccbox-myrepo';
+    const fresh = new FakeGateway({ lsExit: 1, recipeExit: 0 });
+    const a1 = await startApp(fresh);
+    await connect(a1.port, `/term/${workerName}`);
+    await fresh.waitForAttach(1);
+    expect(fresh.lsCalls[0]).toEqual(['tmux', '-L', `jukebox-${workerName}`, 'ls']);
+    expect(fresh.recipeCalls[0]).toEqual([
+      'setsid',
+      'tmux',
+      '-L',
+      `jukebox-${workerName}`,
+      '-f',
+      '/dev/null',
+      'new-session',
+      '-d',
+      '-s',
+      workerName,
+      '-c',
+      '/sandbox/repos/myrepo',
+      '--',
+      'bash',
+      '-lc',
+      expect.stringContaining('claude'),
+    ]);
+    const attach = fresh.attachCalls[0];
+    expect(attach?.command).toEqual([
+      'tmux',
+      '-L',
+      `jukebox-${workerName}`,
+      '-f',
+      '/dev/null',
+      'attach-session',
+      '-t',
+      `=${workerName}:`,
+    ]);
+
+    // Re-attach (ls exits 0, a server already exists): no recipe runs again.
+    const existing = new FakeGateway({ lsExit: 0 });
+    const a2 = await startApp(existing);
+    await connect(a2.port, `/term/${workerName}`);
     await existing.waitForAttach(1);
     expect(existing.recipeCalls.length).toBe(0);
     expect(existing.lsCalls.length).toBe(1);

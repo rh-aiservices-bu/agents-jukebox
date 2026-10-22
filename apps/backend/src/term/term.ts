@@ -9,7 +9,11 @@
  * tmux layout: each sandbox gets a socket-named tmux server
  * (`tmux -L jukebox-<name> -f /dev/null`). The bridge idempotently bootstraps
  * a detached session on connect (durable setsid daemonization — S3) and then
- * attaches to it, so the PTY outlives any single websocket connection.
+ * attaches to it, so the PTY outlives any single websocket connection. For a
+ * worker sandbox (`<harness>-<repo>`) the bootstrap starts the harness CLI
+ * inside that session (#69, bootstrap.ts); on exit the pane drops to a login
+ * shell. Stop deletes the pod, so the next attach after Start re-bootstraps
+ * a fresh harness session (no cross-Stop continuity yet).
  *
  * NOTE (#26): the per-create filesystem policy MUST include `/dev/pts` for
  * tmux PTY allocation — Step-0 re-run root cause: under the default
@@ -34,6 +38,7 @@ import {
   type TermSessionControl,
   type TermStreamEvent,
 } from '../gateway/client.js';
+import { attachCommand, bootstrapRecipe, nameSocket } from './bootstrap.js';
 
 export interface TermDeps {
   gateway: GatewayClient;
@@ -43,7 +48,6 @@ export interface TermDeps {
   allowedOrigin?: string;
 }
 
-const SOCKET_PREFIX = 'jukebox-';
 const TMUX_NO_SERVER_EXIT = 1;
 const STDIN_OVERFLOW_EXIT = 74;
 const OUTPUT_BACKPRESSURE_BYTES = 1_048_576;
@@ -68,38 +72,6 @@ const ERROR_MESSAGES: Record<string, string> = {
 function fixedErrorMessage(code: string | null): string {
   if (code === null) return ERROR_MESSAGES.rpc ?? 'terminal exec failed';
   return ERROR_MESSAGES[code] ?? ERROR_MESSAGES.rpc ?? 'terminal exec failed';
-}
-
-function nameSocket(sandboxName: string): string {
-  return `${SOCKET_PREFIX}${sandboxName}`;
-}
-
-function bootstrapRecipe(sandboxName: string): string[] {
-  return [
-    'setsid',
-    'tmux',
-    '-L',
-    nameSocket(sandboxName),
-    '-f',
-    '/dev/null',
-    'new-session',
-    '-d',
-    '-s',
-    sandboxName,
-  ];
-}
-
-function attachCommand(sandboxName: string): string[] {
-  return [
-    'tmux',
-    '-L',
-    nameSocket(sandboxName),
-    '-f',
-    '/dev/null',
-    'attach-session',
-    '-t',
-    sandboxName,
-  ];
 }
 
 interface DrainResult {

@@ -24,14 +24,6 @@ import { composePolicy, type LaunchPolicy } from '../policy.js';
 
 // S6:337-338: delete drains in ~30-60 s; 120 s leaves headroom.
 const DELETE_TIMEOUT_MS = 120_000;
-const COMMAND_ENTRY_MAX_LENGTH = 4096;
-const COMMAND_MAX_ENTRIES = 32;
-// First-entry rule: no whitespace, no path separator (it is the canonical
-// command — a path would make the harness CLI a shell argument), plus no
-// leading `-` (option-injection guard — the argv array has no shell parsing,
-// gen/openshell_pb.d.ts:549-551, so a leading `-` would become an option of
-// the harness CLI; same reasoning as the clone route's `--` guard).
-const COMMAND_FIRST_PATTERN = /^[^\s/]+$/;
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -39,11 +31,15 @@ function errorMessage(err: unknown): string {
 
 /**
  * Deterministic launch requestId: sha256 over
- * `<workspace>\n<sandboxName>\n<harness>\n<repo>\n<JSON.stringify(command)>`,
- * formatted as UUIDv5 (version nibble 5, variant bits from the digest).
+ * `<workspace>\n<sandboxName>\n<harness>\n<repo>`, formatted as UUIDv5
+ * (version nibble 5, variant bits from the digest).
  *
- * `JSON.stringify(command)` is the injective command-join — a raw
- * `join('\n')` would alias `['a\nb']` with `['a','b']`.
+ * #69 removed the `command` launch body field (ADR-009 as amended): the
+ * harness starts in the term bootstrap, not as the sandbox's main process,
+ * so there is no command to fold into the hash. Every launch requestId
+ * changed once at the #69 deploy — a same-named relaunch inside the 24 h
+ * replay window gets a fresh identity instead of replaying an
+ * old-formula success (D6, acceptable one-off).
  *
  * Documented edge: the gateway replay window is 24 h (gen
  * openshell_pb.d.ts, `requestId` comment) — a re-launch inside the window
@@ -60,11 +56,10 @@ export function deterministicLaunchRequestId(
   sandboxName: string,
   harness: string,
   repo: string,
-  command: readonly string[],
 ): string {
   const bytes = Array.from(
     createHash('sha256')
-      .update(`${workspace}\n${sandboxName}\n${harness}\n${repo}\n${JSON.stringify(command)}`)
+      .update(`${workspace}\n${sandboxName}\n${harness}\n${repo}`)
       .digest()
       .subarray(0, 16),
   );
@@ -82,29 +77,28 @@ export function deterministicLaunchRequestId(
  * composed by the route via `composePolicy` (src/policy.ts) and embedded
  * here — a plain structural literal the raw createSandbox init shape
  * accepts. `tty: true` is fixed server-side (ADR-004) — the body exposes no
- * tty toggle (an extra `tty` field is silently ignored). The default command
- * is empty: the gateway login shell + TTY is the worker's main process (no
- * tmux pre-bootstrap — the bridge owns the idempotent ensure-on-connect in
- * #27).
+ * tty toggle (an extra `tty` field is silently ignored). `command` is
+ * always `[]`: the main process is the gateway login shell + TTY, and the
+ * harness CLI starts in the term bootstrap instead (ADR-004, #69) — the
+ * launch body no longer accepts a `command` input.
  */
 export function composeLaunchCreateRequest(input: {
   harness: Harness;
   repo: string;
-  command: string[];
   providers: string[];
   requestId: string;
   templateName: string;
   workspace: string;
   policy: LaunchPolicy;
 }): LaunchCreateRequest {
-  const { harness, repo, command, providers, requestId, templateName, workspace, policy } = input;
+  const { harness, repo, providers, requestId, templateName, workspace, policy } = input;
   const sandboxName = workerSandboxName(harness, repo);
   return {
     name: sandboxName,
     labels: { [WORKER_LABEL_KEY]: sandboxName },
     spec: {
       providers,
-      command,
+      command: [],
       tty: true,
       restartPolicy: LAUNCH_RESTART_POLICY,
       policy,
@@ -123,10 +117,24 @@ export interface LaunchDeps {
 export function registerLaunchRoutes(app: FastifyInstance, deps: LaunchDeps): void {
   const { gateway, config } = deps;
 
-  app.post<{ Body: { repo?: unknown; harness?: unknown; command?: unknown; providers?: unknown } }>(
+  app.post<{ Body: { repo?: unknown; harness?: unknown; providers?: unknown } }>(
     '/api/sandboxes/launch',
     async (req, reply) => {
-      const { repo, harness, command: rawCommand, providers: rawProviders } = req.body ?? {};
+      // 0. command — no longer accepted (#69, ADR-009 as amended): the
+      // harness starts in the term bootstrap, not as the sandbox's main
+      // process. Checked first, before harness/repo validation.
+      // `Object.hasOwn` so `command: null` and `command: []` are rejected
+      // too, not just a truthy value.
+      if (Object.hasOwn(req.body ?? {}, 'command')) {
+        return reply.code(400).send({
+          error: {
+            code: 'invalid_command',
+            message: 'command is not accepted: the harness starts in the terminal session',
+          },
+        });
+      }
+
+      const { repo, harness, providers: rawProviders } = req.body ?? {};
 
       // 1. harness
       if (typeof harness !== 'string' || !HARNESS_NAMES.includes(harness as Harness)) {
@@ -167,41 +175,7 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: LaunchDeps): vo
         });
       }
 
-      // 4. command — optional, default []. When present it must be a
-      // 1-32-entry array of 1-4096-char strings, and the first entry must be
-      // a bare command name (COMMAND_FIRST_PATTERN, no leading `-`).
-      let command: string[];
-      if (rawCommand === undefined) {
-        command = [];
-      } else if (
-        !Array.isArray(rawCommand) ||
-        rawCommand.length < 1 ||
-        rawCommand.length > COMMAND_MAX_ENTRIES ||
-        !rawCommand.every(
-          (e) => typeof e === 'string' && e.length >= 1 && e.length <= COMMAND_ENTRY_MAX_LENGTH,
-        )
-      ) {
-        return reply.code(400).send({
-          error: {
-            code: 'invalid_command',
-            message: 'command must be 1-32 entries of 1-4096 chars each',
-          },
-        });
-      } else {
-        command = rawCommand;
-      }
-      const first = command[0];
-      if (first !== undefined && (!COMMAND_FIRST_PATTERN.test(first) || first.startsWith('-'))) {
-        return reply.code(400).send({
-          error: {
-            code: 'invalid_command',
-            message:
-              'the first command entry must be a bare command name (no path, whitespace, or leading -)',
-          },
-        });
-      }
-
-      // 5. providers — the body field is the explicit override (full
+      // 4. providers — the body field is the explicit override (full
       // replacement); otherwise the per-harness provider is composed from
       // config by reference (names only — invariant 3). '' in config means
       // the harness opted out at load (LAUNCH_PROVIDER_<HARNESS>).
@@ -229,12 +203,11 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: LaunchDeps): vo
         sandboxName,
         harnessName,
         repo,
-        command,
       );
       // The deterministic requestId gives at-most-once admission (ADR-009
       // §2), but a poisoned identity (a failed/stopped launch under the same
-      // workspace/sandboxName/harness/repo/command) is permanently consumed
-      // for the gateway's 24 h TTL — the gateway rejects every retry with
+      // workspace/sandboxName/harness/repo) is permanently consumed for the
+      // gateway's 24 h TTL — the gateway rejects every retry with
       // `no longer replayable` and derives the verdict at RPC time (the
       // admission DB row's deletion does not clear it; verified live
       // 2026-10-21). The retry below forks ONLY the poisoned case: one
@@ -252,7 +225,6 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: LaunchDeps): vo
           composeLaunchCreateRequest({
             harness: harnessName,
             repo,
-            command,
             providers,
             requestId: rid,
             templateName: config.harnessTemplates[harnessName].templateName,
