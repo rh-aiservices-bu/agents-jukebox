@@ -9,6 +9,9 @@ metadata:
     # sandbox mount of this PVC, read-only mounts included.
     openshell.ai/sandbox-attachable: "true"
     openshell.ai/sandbox-attachable-workspace: {{ .Values.reposPvc.workspace | quote }}
+  annotations:
+    # Keep the claim (and its data) across `helm uninstall` (G4).
+    helm.sh/resource-policy: keep
 spec:
   accessModes:
     {{- toYaml .Values.reposPvc.accessModes | nindent 4 }}
