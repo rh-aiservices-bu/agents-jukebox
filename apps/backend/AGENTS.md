@@ -49,7 +49,8 @@
 - Layout under `src/db/`: `connection.ts` (env loader + `Pool` factory +
   `verifyConnection`), `migrate.ts` (advisory-locked runner),
   `migrations/NNN-name.sql` (numbered SQL files), `stores/` (one module per
-  aggregate, added from #73 onward).
+  aggregate; first stores `user-store.ts` and `oauth-state-store.ts`
+  arrived with #74).
 - Env (loaded by `loadDatabaseConfig`, never `loadConfig`):
 
   | Var | Required | Default |
@@ -78,6 +79,42 @@
   `<Aggregate>Row` interface mirrors the table's snake_case columns and is
   mapped to the camelCase domain type; parameterised `$n` queries only
   (never interpolate values into SQL); no ORM.
+
+## Auth and `/term`
+
+- Flow, session and gate are described in
+  `docs/architecture/overview.md` § Console authentication; the code is
+  `src/auth/` (`config.ts` loads the `AUTH_*` block, separate from the
+  gateway's `OIDC_*` service credential).
+- The gate is one global `onRequest` hook in `auth/plugin.ts`, fail-closed.
+  A new `/api/*` route is protected by default; never add it to
+  `PUBLIC_API_ROUTES` (exactly `/api/health` + four `/api/auth/*` routes).
+  Admin-only routes add `preHandler: app.requireAdmin`. Never gate on the
+  raw `request.url` alone: compare the raw, percent-decoded and matched
+  route paths (encoded `/%61pi/…` and absolute-form targets bypassed a
+  raw-url check in #74 review).
+- Every route module is covered by the route-enumeration test
+  (`auth-gate.test.ts` over `app.authRouteTable`); wire a new module into
+  that app.
+- Never log a token, cookie, code or secret: log `OidcError.code` and claim
+  names only (invariant 3).
+- The raw `http.Server 'upgrade'` listener in `term/term.ts` runs outside
+  Fastify (no gate, no error handler). Rules for it and for any future
+  websocket route:
+  1. attach `socket.on('error', …)` (log the code, destroy) as the first
+     statement, before any write;
+  2. guard every parse (`new URL`, `decodeURIComponent`) and destroy on
+     failure;
+  3. authenticate before `handleUpgrade` (Origin, then ticket, then name)
+     and reject with a raw HTTP 401/403 via `rejectUpgrade`, which destroys
+     instead of writing when the socket is no longer writable;
+  4. destroy sockets for paths the listener does not own (Node stops doing
+     it once any upgrade listener exists);
+  5. attach an `'error'` listener on every accepted `ws`;
+  6. test with real sockets: malformed target, missing/expired/reused
+     ticket, wrong Origin, `resetAndDestroy()` mid-handshake.
+- Tickets are in memory per pod (`auth/tickets.ts`, 30 s, single use,
+  deleted before the expiry check); more than one replica needs #101.
 
 ## Commands
 

@@ -89,12 +89,57 @@ flowchart LR
 |---|---|
 | `gateway/` | The only place that imports the OpenShell SDK at runtime; facade with deterministic requestIds and the bump-once retry (ADR-009) |
 | `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog) |
-| `auth/` | OIDC code flow, session JWT, `authenticate` / `requireAdmin`, websocket tickets |
+| `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts`) — see § Console authentication |
 | `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
 | `credentials/` | Relay to providers, profile generation per harness, log scrubbing |
-| `term/` | tmux + websocket bridge |
+| `term/` | `POST /api/term/ticket` and the raw `'upgrade'` listener (Origin → ticket → name, rejected before the handshake), tmux + websocket bridge |
 | `admin/` | Catalog, global network policy, shared providers and volumes, quotas |
+
+Implemented today (M7): `gateway/`, `db/` (stores `user-store`,
+`oauth-state-store`; migrations `001`–`003`), `auth/`, `term/`, plus the
+Phase 0–2 modules (`repos`, `launch/`, `sandboxes/`) that M8 retires.
+
+## Console authentication
+
+Implemented in M7 (#74; decisions in ADR-011 and its 2026-10-22
+amendment; realm setup in
+[`keycloak-configuration.md`](keycloak-configuration.md)).
+
+- **Login** — `GET /api/auth/login` stores a one-time `state` row
+  (PKCE verifier + nonce) in `oauth_states`, sets the same `state` in
+  an HttpOnly cookie scoped to the callback path and redirects to
+  Keycloak; `GET /api/auth/callback` compares the two, consumes the
+  row, exchanges the code (public
+  client, or `client_secret_basic` when `AUTH_CLIENT_SECRET_PATH` is
+  set), verifies the ID token against the realm JWKS, upserts the
+  `users` row and sets the session cookie. Errors land the browser on
+  `/?auth_error=<code>` (the SPA shows it on the login page).
+- **Session** — a stateless HS256 JWT (`iss=agents-jukebox`,
+  `aud=agents-jukebox-session`, `AUTH_SESSION_HOURS`, default 8) in the
+  HttpOnly, `SameSite=Lax` cookie `aj_session` (`Secure` behind TLS),
+  carrying `sub`, username, email and groups. No refresh, no
+  server-side revocation; the SPA never sees the token. Admin = member
+  of `AUTH_ADMIN_GROUP` in the ID token's `groups` claim (a warning is
+  logged when the claim is missing). `POST /api/auth/logout` clears the
+  cookie and returns Keycloak's end-session URL (no `id_token_hint`, so
+  Keycloak ≥ 18 asks for confirmation).
+- **Gate** — one global `onRequest` hook, fail-closed: a request is
+  `/api` if its raw path, its percent-decoded path or its matched route
+  is under `/api`; only five exact routes are public (`/api/health`,
+  `/api/auth/{info,login,callback,logout}`), and only when all three
+  forms equal the route. Without auth configured every protected route
+  answers 401 (the backend also refuses to start without a complete
+  `AUTH_*` block). Unsafe methods additionally need an `Origin` equal to
+  `AUTH_PUBLIC_URL` (or `Sec-Fetch-Site: same-origin`), else 403
+  `origin_mismatch`.
+- **Websocket** — the SPA mints a single-use ticket (`POST
+  /api/term/ticket`, 30 s, bound to the sandbox name and `sub`) and
+  opens `/term/<name>?ticket=…`. The `/term` upgrade runs on the raw
+  `http.Server 'upgrade'` event, outside Fastify's gate: it checks
+  Origin, consumes the ticket and checks the name before
+  `handleUpgrade`, answering a raw 401/403 otherwise. Tickets live in
+  memory per pod, so the console runs one replica until #101.
 
 ## Frontend modules
 

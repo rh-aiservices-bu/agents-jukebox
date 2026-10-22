@@ -2,7 +2,7 @@
 
 What the first part of the project taught us about the gateway, the
 cluster and the images. Everything here was observed live (or, for
-tooling facts, reproduced locally), not assumed.
+tooling and code-level facts, reproduced locally), not assumed.
 Phase 3 builds on these facts; the code that produced them was largely
 retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 [`spikes/`](spikes/) hold the full evidence; ADRs hold the decisions.
@@ -140,11 +140,28 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   changes per release (chart version, `app.kubernetes.io/version`) placed
   there makes every `helm upgrade` fail. Keep only stable selector labels
   in them (#73 review).
-- A raw `http.Server` `'upgrade'` listener runs outside Fastify: it must
-  guard its own parsing (`new URL(req.url)` throws on a malformed target)
-  and attach an `'error'` listener to every socket it rejects, or a client
-  reset (`ECONNRESET`) crashes the process. Reproduced locally in the #74
-  security review (400/400); raw-socket tests (`resetAndDestroy()`) catch it.
+- A raw `http.Server` `'upgrade'` listener runs outside Fastify (no
+  hooks, no error handler). Node removes its own socket `'error'`
+  listener before emitting `'upgrade'`, so a client reset
+  (`ECONNRESET`) during a rejection write is an unhandled error that
+  exits the process (reproduced 400/400 in the #74 security review); an
+  unguarded `new URL(req.url)` on a malformed absolute-form target
+  throws there too; and once any upgrade listener exists, Node no longer
+  destroys upgrade sockets nobody claims, so they hang. Rules and tests:
+  `apps/backend/AGENTS.md` § Auth and `/term`.
+- Fastify 5 routing (find-my-way) percent-decodes paths and accepts
+  absolute-form request targets (`GET http://host/api/x`) when matching,
+  so an auth hook that checks only the raw `request.url` prefix lets
+  `/%61pi/…` reach a protected `/api` handler (reproduced, #74 security
+  r1). Gate on the matched route as well as the decoded path.
+- A bash here-string always appends a newline (`cat <<< abc | od -c` →
+  `a b c \n`), and `oc`/`kubectl create secret --from-file=k=/dev/stdin`
+  stores the bytes verbatim (both reproduced locally, `kubectl
+  --dry-run=client`, #76 review). The sclorg PostgreSQL image and the
+  console's gateway client-secret reader (`gateway/client.ts`) use the
+  value untrimmed (only `readSecretFile` trims), so a here-string Secret
+  mismatches the DB password and the gateway client secret. Pipe with
+  `printf '%s'` or `tr -d '\n'` instead.
 - PatternFly 6.6.1 `NavItem` clones a single React element child (e.g. a
   router `Link`), adding the nav-link class, `pf-m-current`,
   `aria-current="page"` and its select handler itself (dist `NavItem.js`

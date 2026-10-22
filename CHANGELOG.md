@@ -27,7 +27,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `/api/*` route except health and the four public auth routes plus an
   Origin/CSRF check on unsafe methods, admin role from the
   `AUTH_ADMIN_GROUP` groups claim, and short-lived single-use tickets
-  (`POST /api/term/ticket`) authenticating `/term` websocket upgrades.
+  (`POST /api/term/ticket`, 30 s, in memory) authenticating `/term`
+  websocket upgrades before the handshake. Migrations `002-users.sql`
+  (upserted at login) and `003-oauth-states.sql` (login state + PKCE
+  verifier, consumed once). The backend refuses to start without a
+  complete `AUTH_*` block.
   `console.auth.*` chart values (existing-Secret session/client secret
   references only), `docs/architecture/keycloak-configuration.md` and
   `deployment.md` updated for the console client's redirect/post-logout
@@ -92,17 +96,37 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   are no longer mounted by `App.tsx` (kept with their tests; M8 item 8.6
   re-hosts them inside the agent page).
 
+### Fixed
+
+- `/term` upgrade listener no longer crashes the console (#102, fixed by
+  #74): request-target parsing is guarded, every upgrade socket gets an
+  `'error'` listener before any write, a rejected socket is destroyed
+  instead of written when the peer is gone, and a bad frame or a reset
+  during the exec bootstrap no longer crashes or leaks the exec.
+- Vite dev proxy key is `/term/` (trailing slash) instead of `/term`:
+  Vite matches proxy keys by prefix, so the bare key also sent the SPA
+  route `/terminal/<name>` to the backend in `pnpm dev` (#75).
+
 ### Known issues
 
-- Milestone M7 is partial on this line: #71–#73 landed; the UI shell
-  (#75) is built but not integrated (depends on the stopped #74 login
-  work); Keycloak login (#74) and the deployment docs (#76) are pending,
-  so the console API and `/term` remain unauthenticated.
-- A malformed `/term` upgrade request target stops the console process
-  (#102, also present in 0.3.3).
+- Nothing in this section has run on a cluster yet: the single-release
+  deploy, the live Keycloak login round-trip, admin detection (needs the
+  `agents-jukebox-admins` group and the groups mapper's *Add to ID token*
+  on the dev realm) and the fresh-namespace walk-through (#76) are
+  pending (`docs/project/status.md` § Verify on cluster / host).
 - `pnpm dev` does not pass `DATABASE_URL` to the backend under turbo strict
-  env mode (#103).
-- The fresh-namespace walk-through (#76) has not been run on a cluster yet.
+  env mode (#103); start the backend outside the root dev task.
+- `/term` tickets live in memory per pod: the console must run one replica
+  (#101). Any authenticated user may mint a ticket for any sandbox until
+  per-agent authorization lands (M8).
+- Sessions are stateless JWTs with no server-side revocation; logout
+  without `id_token_hint` shows Keycloak's logout confirmation page;
+  `/api/auth/login` is not rate-limited (#105).
+- The SPA does not yet react to a mid-session 401 (only the expiry timer
+  returns to login) and responses carry no CSP header (#106).
+- A PostgreSQL server with a private CA cannot be verified: the chart has
+  no CA bundle mount (#107).
+- No harness runs through the console yet (M6 6.1–6.3).
 
 ## [0.3.3] — 2026-10-22
 

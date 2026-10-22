@@ -50,8 +50,15 @@
 - Tests: Vitest + Testing Library in `happy-dom`; setup in
   `src/test/setup.ts`. UI changes are also verified in the browser, both
   themes, screenshots in the PR.
-- Dev server: port 5173, bound `0.0.0.0`, proxies `/api` and `/term` to
-  the backend; logs teed to `logs/frontend.log`. In production the
+- Dev server: port 5173, bound `0.0.0.0`, proxies `/api` and `/term/` to
+  the backend; logs teed to `logs/frontend.log`. Keep the trailing slash
+  on `/term/`: Vite matches proxy keys by prefix, so `/term` would also
+  capture the SPA route `/terminal/<name>`. Logging in through the dev
+  server needs the backend's `AUTH_PUBLIC_URL=http://localhost:5173`
+  (`CONTRIBUTING.md`), or the logout Origin check answers 403.
+- Terminal: `term/Terminal.tsx` mints a ticket with `POST
+  /api/term/ticket` before each websocket open
+  (`/term/<name>?ticket=…`); a 401 shows a "not signed in" banner. In production the
   backend serves the built SPA (single image, M7).
 
 ## Commands
