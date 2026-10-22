@@ -137,3 +137,12 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   and attach an `'error'` listener to every socket it rejects, or a client
   reset (`ECONNRESET`) crashes the process. Reproduced locally in the #74
   security review (400/400); raw-socket tests (`resetAndDestroy()`) catch it.
+- PatternFly 6.6.1 `NavItem` clones a single React element child (e.g. a
+  router `Link`), adding the nav-link class, `pf-m-current`,
+  `aria-current="page"` and its select handler itself (dist `NavItem.js`
+  `renderClonedChild`; covered by `App.test.tsx`) (#75).
+- `@agents-jukebox/shared` is only resolvable by its built `dist/`
+  output; `pnpm dedupe --check` re-resolves the whole lockfile and 401s
+  on `@nvidia/openshell-sdk` without a GitHub Packages token, but `pnpm
+  install --frozen-lockfile --prefer-offline` validates the committed
+  lockfile without it (#75).

@@ -212,8 +212,8 @@ function LogsTab({ name, active }: { name: string; active: boolean }) {
         style={{
           maxHeight: '24rem',
           overflow: 'auto',
-          background: 'var(--pf-v6-global--BackgroundColor--background-200, #151515)',
-          color: 'var(--pf-v6-global--TextColor--regular, #f0f0f0)',
+          background: 'var(--pf-t--global--background--color--secondary--default)',
+          color: 'var(--pf-t--global--text--color--regular)',
           padding: '0.75rem',
           fontSize: '0.8rem',
         }}

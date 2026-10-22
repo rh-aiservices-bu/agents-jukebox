@@ -2,15 +2,36 @@
 
 ## Context
 
-- React 19 + PatternFly 6 + Vite 7; `react-router` arrives with the M7
-  shell. No other state or i18n libraries.
-- **UI pattern is sardeenz** (ADR-013): port the shell and contexts from
-  `rh-aiservices-bu/sardeenz` `apps/frontend/src/` (`App.tsx` masthead +
-  sidebar, `contexts/AuthContext.tsx`, `NotificationContext.tsx`,
-  `ConnectionContext.tsx`, `components/NotificationDrawer.tsx`,
-  `AlertToastGroup.tsx`, `ProtectedRoute.tsx`, `pages/Login.tsx`,
-  `OAuthCallback.tsx`, `AccessDenied.tsx`). Port to React 19, Biome and
-  `fetch`; sardeenz is React 18 + eslint + axios.
+- React 19 + PatternFly 6 + Vite 7; `react-router` 7 (declarative mode —
+  `BrowserRouter`, imports from `'react-router'`, never
+  `'react-router-dom'`) landed with the M7 UI shell (#75). No other
+  state or i18n libraries.
+- **UI pattern is sardeenz** (ADR-013): the shell and contexts were
+  ported from `rh-aiservices-bu/sardeenz` `apps/frontend/src/`
+  (`App.tsx` masthead + sidebar, `contexts/AuthContext.tsx`,
+  `NotificationContext.tsx`, `ConnectionContext.tsx`,
+  `components/NotificationDrawer.tsx`, `AlertToastGroup.tsx`,
+  `ProtectedRoute.tsx`, `pages/Login.tsx`, `AccessDenied.tsx`). Ported to
+  React 19, Biome and `fetch`; sardeenz is React 18 + eslint + axios.
+  Sardeenz's `OAuthCallback.tsx` has no port here: this console's login
+  is a single redirect to `/api/auth/login` and the Keycloak callback is
+  handled entirely by the backend (ADR-012), so there is no SPA-side
+  callback route or page.
+- Icons: deep per-icon imports only, e.g.
+  `@patternfly/react-icons/dist/esm/icons/bell-icon`; never the
+  `@patternfly/react-icons` barrel import.
+- Routes (`src/routes.tsx`): `/agents` → `Agents`, `/administration` →
+  `Administration` (`requiredRole: 'admin'`); `/login` and
+  `/terminal/:name` are outside the route table (handled directly in
+  `App.tsx`); unmatched paths render `NotFound`.
+- `@agents-jukebox/shared` is consumed through its built `dist/` output
+  — run `pnpm -C packages/shared build` (or the root build) before
+  relying on fresh shared-type changes in the frontend; a stale `dist/`
+  silently serves old types.
+- Test helpers live in `src/test/`: `api.ts` (`stubApi`), `fixtures.ts`
+  (`ME_USER`, `ME_ADMIN`, `AUTH_INFO`, `authenticatedApi()`,
+  `anonymousApi()`), `renderWithProviders.tsx` (wraps a component in the
+  full provider stack plus a location probe for route assertions).
 - PatternFly 6 rules: `pf-v6-` class prefix only, semantic `--pf-t--`
   tokens only, never hardcoded colors or spacing, test both themes
   (`pf-v6-theme-dark` on `<html>`), ARIA labels on every control. For
@@ -22,7 +43,10 @@
 - Path alias `@/` → `src/`.
 - Shared types may be imported from `@agents-jukebox/shared` (the
   ADR-005 mirror rule is dropped by ADR-013).
-- Session token: never in `localStorage`.
+- Session token: never in `localStorage`. The only key the SPA writes to
+  `localStorage` is the theme preference (`agents-jukebox-theme`); the
+  session itself lives solely in the HttpOnly `aj_session` cookie and
+  the SPA never reads or writes it.
 - Tests: Vitest + Testing Library in `happy-dom`; setup in
   `src/test/setup.ts`. UI changes are also verified in the browser, both
   themes, screenshots in the PR.

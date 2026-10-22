@@ -1,11 +1,8 @@
+import { TERM_TICKET_PATH, type TermTicketResponse } from '@agents-jukebox/shared';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal as XtermTerminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'react';
-
-// Mirrors the shared constant (packages/shared/src/auth.ts); no dependency
-// added here (#74 ASSUMPTION A11 — the shared package is wired in #75).
-const TERM_TICKET_PATH = '/api/term/ticket';
 
 export interface TerminalProps {
   sandboxName: string;
@@ -159,7 +156,7 @@ export function Terminal({ sandboxName, wsUrl }: TerminalProps) {
             }
             return;
           }
-          const body = (await res.json()) as { ticket: string };
+          const body = (await res.json()) as TermTicketResponse;
           ticket = body.ticket;
         } catch {
           if (isCurrent()) {

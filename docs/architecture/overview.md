@@ -96,6 +96,23 @@ flowchart LR
 | `term/` | tmux + websocket bridge |
 | `admin/` | Catalog, global network policy, shared providers and volumes, quotas |
 
+## Frontend modules
+
+| Module | Role |
+|---|---|
+| `App.tsx` | Connection/auth gating, the sardeenz-pattern shell (masthead, sidebar nav, notification drawer) and the top-level route tree |
+| `contexts/ConnectionContext.tsx` | Polls backend reachability with backoff before anything else renders |
+| `contexts/AuthContext.tsx` | Fetches `/api/auth/info` + `/api/auth/me`, tracks session expiry, exposes `login`/`logout`/`hasRole` |
+| `contexts/NotificationContext.tsx` | In-memory notification list and toast queue, deduped |
+| `pages/Login.tsx`, `AccessDenied.tsx`, `Agents.tsx`, `Administration.tsx`, `NotFound.tsx`, `TerminalPage.tsx` | Routed pages; `routes.tsx` holds the route table |
+| `components/SandboxPanel.tsx`, `components/SandboxDetail.tsx`, `lib/sandboxStore.ts`, `lib/workers.ts` | Not mounted by `App.tsx` since the #75 shell replaced `ConsoleShell.tsx`; kept with their tests because M8 item 8.6 re-hosts the sandbox detail/panel inside the agent page |
+
+Login is a single redirect to `/api/auth/login`; the Keycloak code-flow
+callback is handled entirely by the backend (ADR-012), so there is no
+SPA-side OAuth callback route. The SPA never reads or writes the
+session: it lives only in the HttpOnly `aj_session` cookie, sent with
+`credentials: 'same-origin'` on every API call.
+
 ## Deployment topology
 
 - OpenShell gateway via Helm (0.1.3): `compute_driver = "kubernetes"`,
