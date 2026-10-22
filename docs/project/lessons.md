@@ -204,6 +204,17 @@ facade, run inside the backend pod):
 - **`helm upgrade` 0.1.3 → 0.1.5 with `--reuse-values`** kept the
   certgen secrets, OIDC mode and the existing sandboxes (a long-
   suspended one is listed `stopped`).
+- **CLI 0.1.5: `openshell status`, not `gateway status`** (no such
+  subcommand). It reports `Status: Connected` and `Version` without an
+  OIDC login, so a port-forward
+  (`kubectl -n openshell port-forward svc/openshell 18080:8080`) plus
+  `OPENSHELL_NO_BROWSER=1 openshell gateway add https://127.0.0.1:18080
+  --oidc-issuer … --oidc-client-id agents-jukebox-console
+  --oidc-audience agents-jukebox-gateway` and `status
+  --gateway-insecure` (`127.0.0.1` is not in the server cert SANs) is
+  enough for a version check. `gateway login` always opens a browser
+  with a `127.0.0.1` callback, so it cannot complete inside the dev
+  container.
 - **`requestId` must be a hyphenated non-zero UUID** — anything else is
   `INVALID_ARGUMENT` (`request_id must be a nonzero hyphenated UUID`).
 
