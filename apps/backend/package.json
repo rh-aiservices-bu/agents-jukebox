@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "mkdir -p ../../logs && tsx watch src/index.ts 2>&1 | tee ../../logs/backend.log",
-    "build": "tsc --build && mkdir -p dist/db && cp -R src/db/migrations dist/db/",
+    "build": "tsc --build && rm -rf dist/db/migrations && mkdir -p dist/db && cp -R src/db/migrations dist/db/",
     "test": "vitest run",
     "typecheck": "tsc --build",
     "clean": "rm -rf dist"

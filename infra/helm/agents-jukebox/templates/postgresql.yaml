@@ -20,6 +20,7 @@ spec:
         {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "postgresql") | nindent 8 }}
     spec:
       # No runAsUser/fsGroup: restricted-v2 assigns them from the namespace range.
+      automountServiceAccountToken: false
       containers:
         - name: postgresql
           image: "{{ .Values.postgresql.image.repository }}:{{ .Values.postgresql.image.tag }}{{ with .Values.postgresql.image.digest }}@{{ . }}{{ end }}"
@@ -56,10 +57,14 @@ spec:
           resources:
             {{- toYaml .Values.postgresql.resources | nindent 12 }}
   volumeClaimTemplates:
+    # Selector labels ONLY — `spec.volumeClaimTemplates` is immutable after
+    # creation (Kubernetes rejects any `helm upgrade` that changes it), and
+    # `agents-jukebox.labels` carries `helm.sh/chart`/`app.kubernetes.io/version`,
+    # which bump on every release. Never add those version-bearing labels here.
     - metadata:
         name: data
         labels:
-          {{- include "agents-jukebox.labels" . | nindent 10 }}
+          {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "postgresql") | nindent 10 }}
       spec:
         accessModes: ["ReadWriteOnce"]
         {{- with .Values.postgresql.persistence.storageClass }}

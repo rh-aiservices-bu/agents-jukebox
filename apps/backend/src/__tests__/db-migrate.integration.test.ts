@@ -6,7 +6,7 @@ import { Pool } from 'pg';
 import { afterEach, expect, it } from 'vitest';
 
 import { verifyConnection } from '../db/connection.js';
-import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
+import { MIGRATION_LOCK_KEY, MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
 import {
   createTestSchema,
   describeWithDatabase,
@@ -119,9 +119,11 @@ describeWithDatabase('runMigrations (integration)', () => {
       expect(versions.rows.map((r: { version: number }) => r.version)).toEqual([1, 2]);
 
       const lockPool = s.createPool();
-      const tryLock = await lockPool.query('SELECT pg_try_advisory_lock($1) AS ok', [1634362466]);
+      const tryLock = await lockPool.query('SELECT pg_try_advisory_lock($1) AS ok', [
+        MIGRATION_LOCK_KEY,
+      ]);
       expect(tryLock.rows[0].ok).toBe(true);
-      await lockPool.query('SELECT pg_advisory_unlock($1)', [1634362466]);
+      await lockPool.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]);
     } finally {
       await s.drop();
     }

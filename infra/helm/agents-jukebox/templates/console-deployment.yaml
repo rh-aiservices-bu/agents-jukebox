@@ -103,7 +103,12 @@ spec:
             # OPENSHELL_CLIENT_* / OIDC_CLIENT_SECRET_PATH pattern above).
             {{- if .Values.postgresql.enabled }}
             - name: DATABASE_URL
-              value: {{ printf "postgresql://%s@%s-postgresql:5432/%s" .Values.postgresql.username (include "agents-jukebox.fullname" .) .Values.postgresql.database | quote }}
+              # `urlquery` percent-encodes the username/database segments so an
+              # operator-chosen value containing `@`, `:` or `/` still renders a
+              # URL the backend's `new URL()` parser accepts (a `regexMatch`
+              # `fail` guard would reject those chars at render time instead,
+              # but encoding also keeps safe values working unchanged).
+              value: {{ printf "postgresql://%s@%s-postgresql:5432/%s" (.Values.postgresql.username | urlquery) (include "agents-jukebox.fullname" .) (.Values.postgresql.database | urlquery) | quote }}
             - name: DATABASE_PASSWORD_PATH
               value: {{ .Values.console.database.mountPath }}/{{ .Values.postgresql.existingSecretPasswordKey }}
             {{- else }}

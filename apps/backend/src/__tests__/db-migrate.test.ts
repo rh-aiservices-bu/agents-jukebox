@@ -108,7 +108,7 @@ function makeFakeClient(opts: { present: boolean; versions: number[]; failOnFile
 }
 
 describe('runMigrations (fake client)', () => {
-  it('empty DB: applies in order, locks and unlocks, releases(false)', async () => {
+  it('empty DB: applies in order, locks and unlocks, releases(false) — exact call sequence', async () => {
     const dir = await makeTempDir('mig-');
     await writeFile(join(dir, '001-a.sql'), 'CREATE TABLE a (id int);');
     await writeFile(join(dir, '002-b.sql'), 'CREATE TABLE b (id int);');
@@ -118,14 +118,28 @@ describe('runMigrations (fake client)', () => {
     const result = await runMigrations(pool, { dir, log });
 
     expect(result.applied).toEqual(['001-a.sql', '002-b.sql']);
-    const calls = client.query.mock.calls.map((c) => c[0] as string);
-    expect(calls[0]).toBe('SELECT pg_advisory_lock($1)');
-    expect(client.query.mock.calls[0]?.[1]).toEqual([MIGRATION_LOCK_KEY]);
-    expect(calls).toContain("SELECT to_regclass('schema_migrations') IS NOT NULL AS present");
-    expect(calls.filter((c) => c === 'BEGIN')).toHaveLength(2);
-    expect(calls.filter((c) => c === 'COMMIT')).toHaveLength(2);
-    expect(calls).toContain('SELECT pg_advisory_unlock($1)');
+    const calls = client.query.mock.calls.map((c) => [c[0], c[1]]);
+    expect(calls).toEqual([
+      ['SELECT pg_advisory_lock($1)', [MIGRATION_LOCK_KEY]],
+      ["SELECT to_regclass('schema_migrations') IS NOT NULL AS present", undefined],
+      ['BEGIN', undefined],
+      ['CREATE TABLE a (id int);', undefined],
+      ['INSERT INTO schema_migrations (version, name) VALUES ($1, $2)', [1, 'a']],
+      ['COMMIT', undefined],
+      ['BEGIN', undefined],
+      ['CREATE TABLE b (id int);', undefined],
+      ['INSERT INTO schema_migrations (version, name) VALUES ($1, $2)', [2, 'b']],
+      ['COMMIT', undefined],
+      ['SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]],
+    ]);
     expect(client.release).toHaveBeenCalledWith(false);
+    // release() must happen only after the lock has been released, i.e.
+    // unlock cannot have moved before the per-file loop or after release.
+    const unlockIndex = calls.findIndex((c) => c[0] === 'SELECT pg_advisory_unlock($1)');
+    expect(unlockIndex).toBe(calls.length - 1);
+    expect(client.release.mock.invocationCallOrder[0]).toBeGreaterThan(
+      client.query.mock.invocationCallOrder[unlockIndex] as number,
+    );
   });
 
   it('skips already-applied versions', async () => {
@@ -138,7 +152,7 @@ describe('runMigrations (fake client)', () => {
     expect(result.applied).toEqual(['002-b.sql']);
   });
 
-  it('failing file: ROLLBACK, later files not run, unlock + release still happen, error names the file', async () => {
+  it('failing file: ROLLBACK then unlock then release(false), later files not run, error names the file', async () => {
     const dir = await makeTempDir('mig-');
     await writeFile(join(dir, '001-a.sql'), 'CREATE TABLE a (id int);');
     await writeFile(join(dir, '002-bad.sql'), 'BROKEN SQL');
@@ -153,10 +167,70 @@ describe('runMigrations (fake client)', () => {
       'migration 002-bad.sql failed',
     );
     const calls = client.query.mock.calls.map((c) => c[0] as string);
-    expect(calls).toContain('ROLLBACK');
-    expect(calls).not.toContain('CREATE TABLE c (id int);');
-    expect(calls).toContain('SELECT pg_advisory_unlock($1)');
-    expect(client.release).toHaveBeenCalled();
+    expect(calls).toEqual([
+      'SELECT pg_advisory_lock($1)',
+      "SELECT to_regclass('schema_migrations') IS NOT NULL AS present",
+      'BEGIN',
+      'CREATE TABLE a (id int);',
+      'INSERT INTO schema_migrations (version, name) VALUES ($1, $2)',
+      'COMMIT',
+      'BEGIN',
+      'BROKEN SQL',
+      'ROLLBACK',
+      'SELECT pg_advisory_unlock($1)',
+    ]);
+    // ROLLBACK must come strictly before the unlock, which must come
+    // strictly before release() — a reordering would un-gate other
+    // replicas while the failed transaction is still open.
+    const rollbackIndex = calls.indexOf('ROLLBACK');
+    const unlockIndex = calls.indexOf('SELECT pg_advisory_unlock($1)');
+    expect(rollbackIndex).toBeLessThan(unlockIndex);
+    expect(unlockIndex).toBe(calls.length - 1);
+    expect(client.release).toHaveBeenCalledWith(false);
+  });
+
+  it('migration SQL throws: ROLLBACK then unlock then release(false) (unlock itself succeeds)', async () => {
+    const dir = await makeTempDir('mig-');
+    await writeFile(join(dir, '001-bad.sql'), 'BROKEN SQL');
+    const { client, pool } = makeFakeClient({
+      present: false,
+      versions: [],
+      failOnFile: 'BROKEN SQL',
+    });
+
+    await expect(runMigrations(pool, { dir, log: () => {} })).rejects.toThrow(
+      'migration 001-bad.sql failed',
+    );
+    const calls = client.query.mock.calls.map((c) => c[0] as string);
+    expect(calls).toEqual([
+      'SELECT pg_advisory_lock($1)',
+      "SELECT to_regclass('schema_migrations') IS NOT NULL AS present",
+      'BEGIN',
+      'BROKEN SQL',
+      'ROLLBACK',
+      'SELECT pg_advisory_unlock($1)',
+    ]);
+    expect(client.release).toHaveBeenCalledWith(false);
+  });
+
+  it('unlock throws: release(true) destroys the session', async () => {
+    const dir = await makeTempDir('mig-');
+    await writeFile(join(dir, '001-a.sql'), 'CREATE TABLE a (id int);');
+    const { client, pool } = makeFakeClient({ present: false, versions: [] });
+    client.query.mockImplementation(async (sql: string, _params?: unknown[]) => {
+      if (sql === 'SELECT pg_advisory_unlock($1)') {
+        throw new Error('connection reset');
+      }
+      if (sql.includes('to_regclass')) {
+        return { rows: [{ present: false }] };
+      }
+      return { rows: [] };
+    });
+
+    const result = await runMigrations(pool, { dir, log: () => {} });
+
+    expect(result.applied).toEqual(['001-a.sql']);
+    expect(client.release).toHaveBeenCalledWith(true);
   });
 
   it('bad filename fails before connecting', async () => {
