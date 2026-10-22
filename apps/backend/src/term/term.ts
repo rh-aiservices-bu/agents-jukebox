@@ -156,6 +156,11 @@ function toFrameBuffer(data: Buffer | ArrayBuffer | Buffer[]): Buffer {
  * never gets a switched-protocol response for a request we are refusing;
  * the ticket (and any other auth detail) is never included in the body. */
 function rejectUpgrade(socket: Duplex, status: number, code: string): void {
+  // The peer may already be gone (FIN/RST); never write to a dead socket.
+  if (!socket.writable) {
+    socket.destroy();
+    return;
+  }
   const body = JSON.stringify({ error: { code } });
   const reason = status === 401 ? 'Unauthorized' : 'Forbidden';
   const response =
@@ -207,7 +212,26 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
     done();
   });
 
+  // A WebSocket emits 'error' for a protocol violation by the peer (bad
+  // opcode, oversized frame, ...) as soon as the handshake completes — while
+  // the tmux bootstrap is still awaiting the gateway, before runSession
+  // attaches its own handlers. An 'error' with no listener throws and kills
+  // the process, so one is attached the moment the socket is handed over.
+  function onEarlyWsError(err: Error & { code?: string }): void {
+    app.log.debug({ code: err.code }, 'term websocket error');
+  }
+
   app.server.on('upgrade', (req, socket, head) => {
+    // Node removes its own 'error' listener from the socket before emitting
+    // 'upgrade'. Without one, a peer RST while we write a rejection (or at
+    // any point before `ws` installs its own) is an unhandled 'error' event
+    // that kills the process. Installed first so every path below — reject,
+    // destroy, handoff to ws — is covered. Never rethrows; logs only the
+    // error code (no request data).
+    socket.on('error', (err: NodeJS.ErrnoException) => {
+      app.log.debug({ code: err.code }, 'term upgrade socket error');
+      socket.destroy();
+    });
     // Guard against an unparsable absolute-form request-target (e.g. a
     // malformed host like `http://[::1`): the WHATWG URL parser throws,
     // and this listener runs outside Fastify's error handling — an
@@ -260,6 +284,7 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
       // Complete the handshake first so the client gets a real close code
       // (4404) for a shape-invalid name, before any gateway interaction.
       wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on('error', onEarlyWsError);
         ws.close(CLOSE_NOT_FOUND);
       });
       return;
@@ -271,6 +296,7 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
     }
 
     wss.handleUpgrade(req, socket, head, (ws) => {
+      ws.on('error', onEarlyWsError);
       void handleSocket(ws, name, url.searchParams, deps);
     });
   });
@@ -310,6 +336,14 @@ async function handleSocket(
       cols: parseGeometryParam(params.get('cols')),
       rows: parseGeometryParam(params.get('rows')),
     });
+    // 1 = OPEN. The client may have closed or reset during the awaits
+    // above; its 'close' has then already fired and runSession's handlers
+    // would never run, leaking the attached exec. Cancel it instead.
+    if (ws.readyState !== 1) {
+      session.cancel();
+      void session.done.catch(() => {});
+      return;
+    }
     void runSession(ws, sandboxName, session, deps);
   } catch (err) {
     const code = errorCode(err);
