@@ -1,8 +1,22 @@
 # Phase 3 plan — Agent portal
 
-Status: **draft for user revision** (2026-10-22). Once revised, each
-milestone becomes a GitHub milestone and each work item a GitHub issue;
-the issue is then the tracker, this file is the revision artifact.
+Status: **drafted 2026-10-22 and mirrored to GitHub** (milestones M6–M11,
+issues #68–#97, plus #52 carried into M7). The issue is the tracker;
+this file is the revision artifact — revise here first, then amend the
+issue.
+
+| Item | Issue | Item | Issue | Item | Issue |
+|---|---|---|---|---|---|
+| 6.1 | #68 | 7.5 | #76 | 9.3 | #86 |
+| 6.2 | #69 | 8.1 | #77 | 9.4 | #87 |
+| 6.3 | #70 | 8.2 | #78 | 9.5 | #88 |
+| 6.4 | #71 | 8.3 | #79 | 9.6 | #89 |
+| 7.1 | #72 | 8.4 | #80 | 10.1 | #90 |
+| 7.2 | #73 | 8.5 | #81 | 10.2 | #91 |
+| 7.3 | #74 | 8.6 | #82 | 10.3 | #92 |
+| 7.4 | #75 | 8.7 | #83 | 10.4 | #93 |
+| (gateway OIDC enable) | #52 → M7 | 9.1 | #84 | 10.5 | #94 |
+| | | 9.2 | #85 | 11.1–11.3 | #95–#97 |
 
 Read with: [`../overall-plan.md`](../overall-plan.md) (why this phase
 exists and what we keep from Phases 0–2),
