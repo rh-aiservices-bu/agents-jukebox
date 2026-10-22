@@ -325,6 +325,14 @@ reposPvc:
 postgresql:
   persistence:
     storageClass: "${STORAGE_CLASS_RWO}"
+# #70 — the two MaaS inference shared-env keys (ADR-006 channel 1); the
+# backend derives each harness's native env from them at 'ops templates'
+# time (apps/backend/src/launch/inference-env.ts). Helm deep-merges maps,
+# so the chart's sharedEnv.data.TZ default is kept alongside these.
+sharedEnv:
+  data:
+    JUKEBOX_LLM_BASE_URL: "https://${MAAS_HOST}/v1"
+    JUKEBOX_LLM_MODEL: "${MAAS_MODEL}"
 EOF
 
   if [ -n "${CONSOLE_DIGEST:-}" ]; then
