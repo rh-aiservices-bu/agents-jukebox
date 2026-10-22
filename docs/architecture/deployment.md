@@ -116,15 +116,15 @@ breach node etiquette (see S9 §1).
   alone fails at steps 0, 1 and 3 with `Forbidden`.
 - **CLI tools**, on whichever machine runs each step: `oc`, `helm`
   ≥ 3.8 (OCI registry support, needed by steps 3 and 5), `podman`
-  (step 6), `jq`, `openssl`, `curl`.
+  (only for the step-6 host fallback), `jq`, `openssl`, `curl`.
 - **Not every step is the same shell.** Steps 0, 1, 2, 3, 5, 7 and 8
   are `sh` blocks meant to run top to bottom in one shell, with the
   variables exported in step 0 still in scope. **Step 4 is a Keycloak
   admin-console (UI) task** — there is no shell block to paste. **Step
-  6 (image build/push) is a host-side step**, typically run from a
-  separate shell or machine with `podman` and the registry
-  credentials; it does not need the cluster variables from step 0
-  beyond `$TAG`. **Step 9 is a link** to
+  6 (image build/push) is a GitHub Actions dispatch** (or a release
+  tag push), not a shell block; only its host fallback needs `podman`
+  and registry credentials on a machine, and even that fallback needs
+  nothing from step 0 beyond `$TAG`. **Step 9 is a link** to
   [§ Fresh-namespace walk-through](#fresh-namespace-walk-through), not
   a shell block.
 

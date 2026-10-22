@@ -150,7 +150,8 @@ never built on the host for a real push:
 - The resulting digest is printed in the run's job summary.
 
 Repo secrets: `QUAY_USERNAME`/`QUAY_PASSWORD` (a robot account with Write
-on the quay repo; the user creates these — not yet set up by CI) and the
+on the quay repo; created by hand in the repository settings, not by
+CI) and the
 existing `GH_PACKAGES_TOKEN` (shared with the `ci.yml` installs), passed
 to the build only as the BuildKit secret `npm_token` — never as a
 build-arg or env var.

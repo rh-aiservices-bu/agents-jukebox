@@ -45,6 +45,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check required secrets
         env:
@@ -83,11 +85,11 @@ jobs:
             case "$REF" in
               refs/heads/*) ;;
               *)
-                echo "::error::workflow_dispatch from a branch; release tags build on tag push."
+                echo "::error::workflow_dispatch must run on a branch (got '${REF}'); release tags build on tag push."
                 exit 1
                 ;;
             esac
-            slug=$(printf '%s' "$REF_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^[-.]+//; s/-+$//' | cut -c1-100)
+            slug=$(printf '%s' "$REF_NAME" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -E 's/[^a-z0-9._-]+/-/g; s/^[-.]+//; s/-+$//' | cut -c1-100)
             if [ -z "$slug" ]; then
               echo "::error::Branch name '${REF_NAME}' produced an empty slug."
               exit 1
@@ -140,6 +142,10 @@ jobs:
             npm_token=${{ secrets.GH_PACKAGES_TOKEN }}
           provenance: false
           sbom: false
+          # mode=max exports every builder layer (source + node_modules; no
+          # secret, since the token line is removed within the same RUN).
+          # GHA layer caches on the default branch are readable by fork-PR
+          # runs — acceptable here since no secret ever lands in a layer.
           cache-from: type=gha,scope=console-image
           cache-to: type=gha,mode=max,scope=console-image
 
@@ -148,6 +154,7 @@ jobs:
       # this before the push would need a load-then-push double build, which
       # this workflow does not do — accepted and documented.
       - name: Verify no token in the image
+        id: verify
         env:
           TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
           REF: ${{ steps.tag.outputs.ref }}
@@ -169,19 +176,46 @@ jobs:
             exit 1
           fi
 
-          docker run --rm --entrypoint sh "${IMAGE}@${DIGEST}" -c '! grep -rqs _authToken /app /root /home 2>/dev/null'
+          # uid 1000 (the image's runtime user) can't read /root, so it's
+          # left out — a false "clean" there would be silent, not reassuring.
+          docker run --rm --entrypoint sh "${IMAGE}@${DIGEST}" -c '! grep -rqs _authToken /app /home 2>/dev/null'
 
       - name: Job summary
-        if: success()
+        if: always()
         env:
           REF: ${{ steps.tag.outputs.ref }}
           TAG: ${{ steps.tag.outputs.tag }}
           DIGEST: ${{ steps.build.outputs.digest }}
           COMMIT: ${{ github.sha }}
           TRIGGER: ${{ github.event_name }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
         run: |
           set -euo pipefail
+
+          if [ -z "$DIGEST" ]; then
+            # Build itself never produced a digest — nothing pushed, nothing
+            # to summarize beyond the run's own failed-step annotation.
+            echo "Console image build failed before a digest was produced; see the failed step above." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
           echo "Digest: ${IMAGE}@${DIGEST}"
+
+          if [ "$VERIFY_OUTCOME" != "success" ]; then
+            {
+              echo "## Console image — DO NOT DEPLOY"
+              echo
+              echo "The post-push token check failed on this image. It is already"
+              echo "pushed and public, but must not be deployed until re-verified."
+              echo
+              echo "| | |"
+              echo "|---|---|"
+              echo "| Tag | \`${TAG}\` |"
+              echo "| Digest | \`${DIGEST}\` |"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
           {
             echo "## Console image"
             echo
