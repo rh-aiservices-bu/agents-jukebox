@@ -252,7 +252,11 @@ _realm_ensure_test_user() {
     # review finding B3), whereas --rawfile takes only a path.
     jq -n --rawfile v "$pwfile" '{type:"password", value:$v, temporary:false}' |
       kc_api PUT "/users/${user_id}/reset-password" --data-binary @- ||
-      die "failed to set the test user's initial password"
+      die "failed to set the test user's initial password after creating the user and writing $pwfile. \
+To recover: either set the password by hand in the Keycloak admin console for user '${TEST_USER}', \
+or delete both the Keycloak user and $pwfile and re-run 'realm' — re-running as-is will NOT retry this \
+step, since the user now already exists and _realm_ensure_test_user never resets a password on an \
+existing user (by design)."
     log "test user '${TEST_USER}' created; password written to $pwfile"
     return 0
   fi
