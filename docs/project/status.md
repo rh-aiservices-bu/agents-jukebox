@@ -88,10 +88,12 @@ show the integration suite executing, not skipped) and a live deploy.
 - **The console API and websocket are unauthenticated** (invariant 4
   only half met) — on `dev` and on the milestone branch; #74 closes this
   once integrated.
-- The milestone branch's `/term` upgrade listener (`term/term.ts`) parses
-  `req.url` with an unguarded `new URL()`: a malformed request target
-  throws in a raw listener outside Fastify. Pre-existing; fixed on the
-  #74 branch, so it lands with #74.
+- The `/term` upgrade listener (`term/term.ts`) parses `req.url` with an
+  unguarded `new URL()`: a malformed request target throws in a raw
+  listener outside Fastify and stops the console — on `dev` and on the
+  milestone branch (#102). Fixed on the #74 branch.
+- `pnpm dev` drops `DATABASE_URL` under turbo strict env mode, so the
+  backend does not start through the root dev task (#103).
 - The backend now refuses to start without a reachable PostgreSQL
   (`DATABASE_URL`; local recipe in `CONTRIBUTING.md` § Quality gate).
 - Repo list, clone flow and sweeper, `<harness>-<repo>` naming, second
