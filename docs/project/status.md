@@ -4,21 +4,28 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-10-22 — **M7 complete on `milestone/m7-platform`
-(#71–#76 merged and accepted), awaiting PR
-[#104](https://github.com/rh-aiservices-bu/agents-jukebox/pull/104) into
-`dev`.** Nothing from M7 is deployed or live-validated on a cluster yet;
-`dev` (0.3.3) is still the Phase 0–2 launcher.
+Updated: 2026-10-22 — **M7 merged into `dev` (PR
+[#104](https://github.com/rh-aiservices-bu/agents-jukebox/pull/104)).**
+Nothing from M7 is deployed or live-validated on a cluster yet. **Phase 3
+plan amended** on branch `docs/plan-amendment-agentops-workshop` after
+the AgentOps workshop review (`plans/phase-3.md` § Amendment
+2026-10-22): new items 6.0 (OpenShell 0.1.5 upgrade), 9.7 (spike S12,
+exposing a web UI), 9.8 (pending network-rule review), 10.6 (policy
+advisor, manual), 10.7 (exposed services, provisional); spikes
+[S11](spikes/S11-network-policy.md) and
+[S12](spikes/S12-service-expose.md) written, unrun; ADR-012 amended.
+The amendment is **not pushed and not mirrored to GitHub issues yet**.
 
 ## Current phase / milestone
 
 Phase 3 — plan in [`plans/phase-3.md`](plans/phase-3.md), decisions in
 ADR-010 to ADR-013, GitHub milestones M6–M11 with one issue per plan
-item. **Current: M7 — Platform** on `milestone/m7-platform` (cut from
-`dev` @ 86dfbf30), plus M6 item 6.4 (#71).
+item (the 2026-10-22 amendment's items still to file). **M7 — Platform
+is done** (`milestone/m7-platform` merged as #104), plus M6 item 6.4
+(#71). **Next: M6 live items, starting with 6.0.**
 
-Done on the milestone branch (gate green: lint, typecheck, tests, build,
-helm lint/template; nothing exercised on a cluster):
+Done in M7 (gate green: lint, typecheck, tests, build, helm
+lint/template; nothing exercised on a cluster):
 
 - **#71 (6.4) network baselines** — per-harness egress baselines from the
   ccbox `firewall-domains*.txt` as data in `packages/shared`
@@ -58,21 +65,24 @@ helm lint/template; nothing exercised on a cluster):
   backend code flow (redirect/post-logout URIs per origin, public or
   confidential client, admin group, logout confirmation page).
 
-Next: PR #104 into `dev` (its first CI run must show the DB integration
-suite executing, not skipped; it closes #102), then the live checks
-below. Next milestone per the plan's execution order is **M8 — Agents**
+Next, in order: (1) review and merge the plan amendment branch (PR
+into `dev`, user's call), then file the new items as GitHub issues
+under M6/M9/M10 and amend #84, #86, #89, #93; (2) **M6 live work on the
+dev cluster**: 6.0 upgrade gateway, CLI and SDK to OpenShell 0.1.5,
+then 6.1–6.3 (#68–#70: ccbox images usable by the sandbox uid, harness
+started at launch, first real LLM answer) — these need cluster and
+ccbox work; (3) the M7 live checks below, on 0.1.5; (4) **M8 — Agents**
 (8.1 schema → 8.2 API → 8.3/8.4 volume and lifecycle → 8.5 terminal →
-8.6 UI; 8.7 last). M6 items 6.1–6.3 (#68–#70: ccbox images usable by
-the sandbox uid, harness started at launch, first real LLM answer) are
-still open, precede M7 in that order, and need cluster and ccbox work.
+8.6 UI; 8.7 last). Confirm #104's CI run showed the DB integration
+suite executing, not skipped.
 
-## What works today (0.3.3 on `dev`, live-validated 2026-10-19/22)
+## What works today (0.3.3 live on the dev cluster, validated 2026-10-19/22; `dev` itself now carries M7, undeployed)
 
 - Deployable with the Helm chart into the `openshell` namespace next to
   the gateway: backend + frontend images, Route, repos PVC, shared-env
   ConfigMap, mTLS client cert, OIDC service credential wiring for the
   gateway (`backend.openshell.oidc` in 0.3.3; `console.openshell.oidc` on
-  the milestone branch).
+  `dev` since M7).
 - Sandbox create / list / status / logs / stop / start / delete through
   the backend facade over `@nvidia/openshell-sdk`, deterministic
   requestIds with the bump-once retry.
@@ -87,11 +97,7 @@ still open, precede M7 in that order, and need cluster and ccbox work.
 - **No harness has ever run through the console**: the default command
   is a login shell and the ccbox `claude` binary is not executable by
   the sandbox uid (`lessons.md` § ccbox images). M6 closes this.
-- **On `dev` (0.3.3)** the console API and websocket are still
-  unauthenticated and a malformed `/term` upgrade target stops the
-  process (#102); both are fixed on the milestone branch and reach `dev`
-  with PR #104.
-- On the milestone branch the shell has empty pages: no production
+- On `dev` the shell has empty pages: no production
   route uses `requireAdmin` yet and the sandbox panel is not mounted
   (M8 8.6 re-hosts it); any authenticated user may mint a `/term`
   ticket for any sandbox until per-agent authorization (M8 8.2/8.5).
@@ -110,7 +116,7 @@ still open, precede M7 in that order, and need cluster and ccbox work.
 - PR #33 (spike S10, Omnigent gap analysis): docs-only; merge or close
   is the user's call.
 
-## Notable changes on the milestone branch
+## Notable changes from M7 (on `dev`, not yet deployed)
 
 - **Chart break for existing releases:** values `backend.*` →
   `console.*`, `frontend.*` removed (a stale overlay fails the render);
@@ -188,7 +194,8 @@ frontend 0.3.3 — no M7 build deployed.
   URIs for the `openshell` Route, the `agents-jukebox-admins` group, the
   groups mapper's *Add to ID token* check.
 - Fresh-namespace walk-through (#76): not run yet — record it here with
-  the template in `deployment.md` § Record the run.
+  the template in `deployment.md` § Record the run; run it on 0.1.5
+  after item 6.0 so it is not repeated.
 
 ## Known limitations / debt
 

@@ -3,7 +3,10 @@
 Status: **drafted 2026-10-22 and mirrored to GitHub** (milestones M6–M11,
 issues #68–#97, plus #52 carried into M7). The issue is the tracker;
 this file is the revision artifact — revise here first, then amend the
-issue.
+issue. **Amended 2026-10-22** after the AgentOps workshop review
+(§ Amendment 2026-10-22): items 6.0, 9.7, 9.8, 10.6, 10.7 and spikes
+S11/S12 are new and **not mirrored to GitHub yet**; 9.1, 9.3, 9.6 and
+10.4 changed.
 
 | Item | Issue | Item | Issue | Item | Issue |
 |---|---|---|---|---|---|
@@ -16,7 +19,9 @@ issue.
 | 7.3 | #74 | 8.6 | #82 | 10.3 | #92 |
 | 7.4 | #75 | 8.7 | #83 | 10.4 | #93 |
 | (gateway OIDC enable) | #52 → M7 | 9.1 | #84 | 10.5 | #94 |
-| | | 9.2 | #85 | 11.1–11.3 | #95–#97 |
+| 6.0 | *to file* | 9.2 | #85 | 10.6 | *to file* |
+| 9.7 | *to file* | 9.8 | *to file* | 10.7 | *to file* |
+| | | | | 11.1–11.3 | #95–#97 |
 
 Read with: [`../overall-plan.md`](../overall-plan.md) (why this phase
 exists and what we keep from Phases 0–2),
@@ -34,9 +39,13 @@ resumes one and works with it in a browser terminal. They can create
 further agents by picking a harness and storage, configure each agent's
 OpenShell exposure (allowed websites, environment variables, credentials
 substituted at LLM or tool endpoints) from the console, and share an
-agent with other users or groups. An administrator curates which
-harnesses exist, which network access is allowed globally, and which
-shared credentials and volumes users may attach.
+agent with other users or groups. When an agent is blocked on a host it
+was not given, the owner sees the gateway's pending rule and approves or
+rejects it within the administrator's ceiling. An administrator curates
+which harnesses exist, which network access is allowed globally, and
+which shared credentials and volumes users may attach. Agents that
+serve a web UI (a tweaked VS Code harness) can be opened from the
+console once spike S12 shows how to gate that behind the session.
 
 Everything below is the technical foundation; scenario helpers ("an agent
 for my accounting tasks") come after this phase.
@@ -70,6 +79,7 @@ without this; it is also the smallest milestone.
 
 | # | Item | Acceptance | Verification |
 |---|---|---|---|
+| 6.0 | **Upgrade to OpenShell 0.1.5 (gateway, CLI, SDK).** Before any live M6 work: `helm upgrade` the dev gateway to chart 0.1.5 (images 0.1.5), CLI 0.1.5, `@nvidia/openshell-sdk` `^0.1.5` in the backend; regenerate nothing by hand — the chart's certgen hook and `checksum/gateway-config` roll what is needed. Re-verify the `lessons.md` facts the release notes touch: restricted-PSS install (`pkiInitJob.securityContext`, `fsGroup`/`runAsUser` null per the 0.1.5 OpenShift doc versus our namespace-range values), stop/start of a sandbox in `Error`, labeled workspaces after a gateway restart, the OCSF log file now `.jsonl`, hostname rules bound to supervisor DNS. **Breaking:** SDK callers that set pod labels or annotations on the template are rejected unless `allowed_pod_labels` / `allowed_pod_annotations` are set in `[openshell.drivers.kubernetes]`; audit `gateway/client.ts` for any label we send (the Phase 0–2 worker labels go in 8.7) and the reserved `internal.openshell.ai/` prefix. Update `deployment.md`, `lessons.md` § Stack and the chart pin. | Gateway reports 0.1.5; the existing create/stop/start/exec facade tests pass against it; `deployment.md` step 3 installs 0.1.5 in a fresh namespace. | Live on the dev cluster; gate. |
 | 6.1 | **ccbox images usable by an arbitrary uid.** In `guimou/ccbox` (user-owned), make the five images run as any uid in the OpenShift SCC range: group-writable `/home/coder` (`chgrp 0`, `chmod g=u`), harness binaries and their npm trees world-readable and executable, `HOME` honoured when the driver sets it (OpenShell sets `/sandbox`). Keep the images working for the workstation launchers. Publish tags and record their digests. | `openshell sandbox exec` as uid 1000790000 runs `<harness> --version` in all five images; the workstation `ccbox` smoke still passes in the ccbox repo. | Live on the dev cluster; digest table in `lessons.md`. |
 | 6.2 | **Launch starts the harness.** Default sandbox command becomes the harness CLI inside the tmux session (not a login shell); `HOME` and harness state dirs live on the agent volume (M8) — for M6, on the sandbox's own workspace. Remove the free-text command and editor Select from the launch form. | Opening the terminal shows the harness prompt, not a shell; a stopped-then-started sandbox resumes the same tmux session. | Real gateway, browser terminal, screenshot in the PR. |
 | 6.3 | **First end-to-end LLM call.** With the `m8-*` providers attached, a prompt typed in the harness returns a model answer through the MaaS endpoint; the real key never appears in the pod env. | One recorded transcript per harness that has a working provider profile (minimum: ccbox). | Real gateway; S8 spike record updated with the result, `lessons.md` gotcha 1 closed. |
@@ -114,12 +124,14 @@ admin's global policy; credentials relayed and never stored.
 
 | # | Item | Acceptance | Verification |
 |---|---|---|---|
-| 9.1 | **Spike S11 — network policy shape.** Verify on OpenShell 0.1.3: the `network_policies` schema (host/port/path allow rules, binary scoping), whether `policy update` applies host changes live (S2 hinted yes), interaction with the K8s `NetworkPolicy` (S5: allow-all at K8s level, OpenShell governs), DNS behaviour, and the prover's coverage of network rules. Record in `docs/project/spikes/S11-network-policy.md`. Gates 9.3. | Written verdict with the exact policy YAML that worked. | Live spike. |
+| 9.1 | **Spike S11 — network policy shape, drafts, advisor.** Run [`S11-network-policy.md`](../spikes/S11-network-policy.md) on OpenShell 0.1.5 (after 6.0): the `network_policies` schema (host/wildcard, port, preset, binary scoping, method/path rules), whether `policy update` applies host changes live and whether a running harness sees them, the pending-rule draft RPCs (`GetDraftPolicy`, `ApproveDraftChunk`, `RejectDraftChunk`, `WatchSandbox`) through the SDK with the console's service credential, the policy advisor in manual mode (`policy.local`, skills file), K8s `NetworkPolicy` and DNS interaction, in-cluster TLS egress through the proxy's public-roots trust store, and the prover's coverage of network rules. Gates 9.3, 9.8, 10.6. | Written verdict per question with the exact policy YAML and SDK calls that worked. | Live spike. |
 | 9.2 | **Config schema + API.** `agent_config` (agent_id, allowed_hosts text[], env jsonb non-secret, updated_at); `agent_credentials` (agent_id, name, provider_name, hosts text[], env_var, created_at) — values are never columns. `GET/PUT /api/agents/:id/config`; validation (hostnames, env names, reserved names such as `HOME`, `PATH`). Changing config marks the agent `restart required` unless S11 shows live update. | Store + route tests; a secret value in a PUT is rejected at the schema level. | Integration tests. |
-| 9.3 | **Network allowlist composition.** Effective allowlist = harness baseline (6.4) ∪ agent `allowed_hosts`, ∩ admin global allowlist (M10; until then, a config-file allowlist). Compose the OpenShell network policy at create/recreate; apply live when S11 permits. | Agent reaches an allowed host and is denied a non-allowed one; an admin-blocked host is denied even if the agent lists it. | Real gateway denial test. |
+| 9.3 | **Network allowlist composition.** Effective allowlist = harness baseline (6.4) ∪ agent `allowed_hosts` ∪ approved pending rules (9.8), ∩ admin global allowlist (M10; until then, a config-file allowlist). Compose the OpenShell network policy at create/recreate; apply live through `UpdatePolicy` when S11 permits, and tell the user whether the running harness picks the change up or needs a restart (S11 question 3). Rules are per binary: the harness catalog's S8 binary table supplies the `binaries` list. | Agent reaches an allowed host and is denied a non-allowed one; an admin-blocked host is denied even if the agent lists it or a pending rule for it was approved. | Real gateway denial test. |
 | 9.4 | **Credential relay.** `POST /api/agents/:id/credentials` with `{name, envVar, hosts[], value}`: backend generates a provider profile from the S8 harness adaptation table (binaries per harness) plus the hosts, creates the OpenShell provider with the value in the same request, stores only the reference, logs never contain the value; `DELETE` removes the provider; rotation = delete + create. Attach the agent's providers (and admin shared ones) at create/recreate. | Value absent from DB, logs, pod spec and sandbox env; substitution observed at the authorized host; deny on a wrong host. | Real gateway; invariant 3 test in the backend (log scrubber). |
 | 9.5 | **Env injection.** Inline spec `environment` = admin shared env (ConfigMap, ADR-006 channel 1) merged with agent env (agent wins except reserved names); placeholders for credentials come from the provider profile. | Env visible inside the sandbox exactly as composed; secrets never present. | Real gateway. |
-| 9.6 | **Configuration UI.** Agent page gains a Configuration tab: allowed websites (chips with validation, baseline shown read-only, admin-blocked shown disabled), environment variables (key/value table), credentials (name, env var, hosts, value field write-only, "replace" action), and a "Restart to apply" banner. | Browser-verified both themes; write-only secret fields never echo a value. | Vitest + screenshots. |
+| 9.6 | **Configuration UI.** Agent page gains a Configuration tab: allowed websites (chips with validation, baseline shown read-only, admin-blocked shown disabled) with the **pending requests** list from 9.8 beside it, environment variables (key/value table), credentials (name, env var, hosts, value field write-only, "replace" action), and a "Restart to apply" banner. | Browser-verified both themes; write-only secret fields never echo a value. | Vitest + screenshots. |
+| 9.7 | **Spike S12 — exposing an agent's web UI.** Run [`S12-service-expose.md`](../spikes/S12-service-expose.md) on 0.1.5: gateway service-domain prerequisites, who can reach an `ExposeService` URL in `STRIP` and `BEARER_PASSTHROUGH`, console reverse-proxy under the Keycloak session (hypothesis A) versus a gateway-gated URL (B), lifecycle across stop/start/recreate. Gates 10.7. Can run in parallel with 9.2–9.6. | Verdict A, B or neither, with gateway values and the console changes required. | Live spike. |
+| 9.8 | **Pending network-rule review.** The gateway drafts one pending chunk per blocked binary → host:port in every sandbox (S11 question 4). Backend: `GET /api/agents/:id/network-requests` (pending chunks with host, port, binary, prover `security_notes` and risk findings), `POST …/network-requests/:chunkId/approve` and `…/reject` with the gateway `review_token`; owner, shared-with and admin may act (8.2 authorization), **but approval is capped by the admin global allowlist**: a chunk whose host the admin policy blocks is shown as "blocked by policy" and cannot be approved by a non-admin. Approved chunks are recorded in `agent_config` so a recreate keeps them (9.3). A `WatchSandbox` subscription (or polling until S11 proves it) updates the count; the agent card shows a badge. UI: a "Pending requests" list beside the allowed-websites chips in 9.6 with host, binary, risk findings, Approve / Reject, and a note when the harness must be restarted to use the new rule. | Owner approves a chunk → the host is reachable; non-admin cannot approve an admin-blocked host (403 with a clear code); rejected chunks disappear; the agent card badge counts pending chunks. | Real gateway (S11 fixture) + Vitest + screenshots. |
 
 ### M10 — Administration
 
@@ -130,8 +142,10 @@ Goal: the admin supersedes user choices and curates what users can pick.
 | 10.1 | **Harness catalog.** Table `harnesses` (key, display name, image, tag, digest, default command, resources, volume size default, enabled, provider profile template) seeded from today's `DEFAULT_HARNESS_TEMPLATES`; admin CRUD API + UI; the create-agent modal lists enabled harnesses only. | Disabling a harness hides it from users but keeps existing agents runnable. | Tests + browser. |
 | 10.2 | **Global network policy.** Table `global_network_policy` (allowed hosts, blocked hosts, mode `allowlist`/`open`); admin UI; 9.3 reads it. | Effective policy of an agent is viewable by its owner and the admin. | Tests + real gateway. |
 | 10.3 | **Shared providers and volumes.** Admin registers gateway providers (created with the CLI or through the relay) as shareable, and PVCs as attachable shared volumes; users pick from these lists. | A shared provider attaches to an agent without the user knowing the value; a shared volume mounts read-write at `/sandbox/shared/<name>`. | Real gateway. |
-| 10.4 | **Advanced policy panel (admin).** Read-only view of the composed OpenShell policy per agent plus a raw override (YAML) applied at next recreate, with the prover result shown. | Override round-trips; a prover `unsupported` result is shown, not hidden. | Real gateway. |
+| 10.4 | **Advanced policy panel (admin).** Read-only view of the composed OpenShell policy per agent (typed rules, approved pending chunks, advisor-proposed rules each labelled with their origin) plus a raw override (YAML) applied at next recreate, with the prover result shown; `GetDraftHistory` as an audit trail of who approved what. | Override round-trips; a prover `unsupported` result is shown, not hidden; the history lists approvals by console user. | Real gateway. |
 | 10.5 | **Resource and quota defaults.** Per-harness CPU/memory/volume defaults from the catalog, admin-editable; per-user agent count limit. | Limits enforced in the backend with clear 4xx codes. | Tests. |
+| 10.6 | **Policy advisor, gateway-wide, manual approval only.** Set `agent_policy_proposals_enabled = true` and `proposal_approval_mode = manual` in the gateway config (chart `gatewayConfig`, documented in `deployment.md` step 3); never pass `--approval-mode auto` and offer no auto mode in the UI. The harness's proposals (`POST http://policy.local/v1/proposals`) arrive as pending chunks and flow through 9.8 unchanged; the proposal's `justification` is shown next to the chunk. Admin UI: a read-only switch showing the advisor is on, with the explanation that agents may ask but never self-approve. | A proposal made from inside a sandbox appears in the owner's pending list with its justification; `tcp` / `tls: skip` proposals are refused by the gateway (S11 question 5). | Real gateway. |
+| 10.7 | **Exposed services for web-UI harnesses** *(provisional, gated by S12 — do not start before the spike's verdict).* Harness catalog gains optional `exposedPort` + `serviceName`; the backend exposes the service at create/recreate (`ExposeService`) and the agent page gains "Open app", gated the way S12 decides (console reverse proxy under the session, or gateway-gated URL). First harness: the tweaked VS Code image, in the user's ccbox repo. | Owner and shared user open the app after login; a stranger gets 403; a stopped agent shows "not running"; the exposure survives recreate. | Real gateway + browser. |
 
 ### M11 — Release 0.4.0
 
@@ -145,16 +159,21 @@ Goal: the admin supersedes user choices and curates what users can pick.
 
 ```text
 M6 ──► M7 ──► M8 ──► M9 ──► M10 ──► M11
- │      │      │      │
- │      │      │      └─ 9.1 (spike S11) first; 9.3 depends on it
+ │      │      │      │       │
+ │      │      │      │       └─ 10.6 needs 9.8; 10.7 needs S12 (9.7) and 10.1
+ │      │      │      └─ 9.1 (spike S11) first; 9.3 and 9.8 depend on it;
+ │      │      │         9.7 (spike S12) in parallel with 9.2–9.6
  │      │      └─ 8.1 → 8.2 → 8.3/8.4 → 8.5 → 8.6; 8.7 last
- │      └─ 7.1 and 7.2 independent; 7.3 needs 7.2; 7.4 needs 7.3
- └─ 6.1 first (image work in the ccbox repo); 6.2/6.3 need it; 6.4 independent
+ │      └─ 7.1 and 7.2 independent; 7.3 needs 7.2; 7.4 needs 7.3 (done, PR #104)
+ └─ 6.0 first (gateway + SDK on 0.1.5); then 6.1 (image work in the ccbox
+    repo); 6.2/6.3 need both; 6.4 independent (done, #71)
 ```
 
 M6 is deliberately small and first: it closes the one blocker that has
 been open since spike S8 and gives every later milestone a working
-harness to test against.
+harness to test against. M7 landed before M6's live items (PR #104);
+6.0 now opens the live work so that every later live check runs on
+0.1.5 and nothing is verified twice.
 
 ## Risks and open questions
 
@@ -174,6 +193,29 @@ harness to test against.
 - **Live network-policy update (9.1).** If `policy update` does not
   apply host changes live, every allowlist edit means a recreate; the
   UI already models "restart required", so the product still works.
+  Even when it does, the workshop's agent only saw new rules after a
+  restart because it connected to its tools at startup; our harnesses
+  may behave the same for a long-lived LLM connection. S11 question 3
+  decides what the 9.8 UI says after an approval.
+- **Pending-rule RPCs need `config:write` and the workspace `admin`
+  role (9.8).** The console's service credential must carry them;
+  if the gateway's OIDC role mapping gives it less, 9.8 falls back to
+  the typed list only. S11 checks this first.
+- **In-cluster TLS egress (9.3, 6.3).** The egress proxy trusts only
+  public roots (workshop observation, S11 question 7): an agent cannot
+  reach a model server or MCP gateway signed by the OpenShift service
+  CA, even when allowed. Model endpoints must be public-CA Routes or
+  reached through a plain-HTTP in-cluster relay; the MaaS endpoint used
+  in 6.3 is public, so M6 is not affected.
+- **0.1.5 label/annotation admission (6.0).** The SDK rejects
+  caller-set pod labels unless allowlisted in the driver config; the
+  console sets none after 8.7, but the Phase 0–2 worker labels still
+  exist on `dev` until then — 6.0 must either allowlist them or drop
+  them early.
+- **Exposed services and the session gate (9.7, 10.7).** A gateway URL
+  that anyone with network reach can open would break invariant 4;
+  that is why 10.7 is provisional until S12 shows how to put the
+  Keycloak session in front of it.
 - **ccbox image changes (6.1)** happen in another repository with its own
   release cadence. The console pins digests, so a ccbox change never
   surprises a deployed console.
@@ -185,8 +227,56 @@ harness to test against.
   dev RHBK instance is platform-side; verify in 7.3 before building the
   UI on it.
 
+## Amendment 2026-10-22 — AgentOps workshop review
+
+Source: the team's [AgentOps in Action
+workshop](https://rhpds.github.io/agentops-in-action-workshop/modules/index.html)
+(OpenShift 4.22, OpenShift AI 3.5, Red Hat build of Agent Sandbox,
+OpenShell gateway per participant, Hermes agent in a sandbox), its
+GitOps charts (`rhpds/agentops-in-action-workshop`
+`automation/gitops/tenant-openshell`) and the recipe repos
+`rh-aiservices-bu/agentops-rh1-lab` and
+`rh-aiservices-bu/agent-harness-in-a-box`. The "OpenShell console" of
+module 2 is the CLI's TUI (`openshell term`) served through ttyd; there
+is no upstream web UI, so our M9/M10 surfaces remain our own build, but
+the TUI's `sandbox_draft` screen showed a gateway feature the plan had
+missed. Verified facts carried into `lessons.md` § Observed on other
+clusters.
+
+Decisions, one per question reviewed with the user:
+
+1. **Pending network-rule review** (TUI "draft" screen): owners *and*
+   admins review and approve the gateway's pending rules, the admin
+   global allowlist is the ceiling, and the list sits beside the typed
+   hostname chips. → new item 9.8; 9.3, 9.6, 10.4 amended; ADR-012
+   amended.
+2. **Policy advisor**: enabled gateway-wide, manual approval only, no
+   auto mode offered anywhere. → new item 10.6; ADR-012 amended.
+3. **Exposing an agent's web UI** (`service expose`): wanted, for a
+   tweaked VS Code harness among others; the auth story (console proxy
+   under the Keycloak session versus a gateway-gated URL) is unproven.
+   → new spike S12 (item 9.7) and provisional item 10.7.
+4. **OpenShell 0.1.5**: upgrade gateway chart, CLI and SDK now, before
+   the live M6/M8 work. → new item 6.0; S11 and S12 run on 0.1.5.
+5. **Recipes**: image conventions (binaries under `/usr/local/bin`,
+   HOME `/sandbox`, shared dirs `1777` at build), per-binary rule
+   templates, the passthrough-TLS Route for gRPC, the in-cluster TLS
+   egress limitation, the sandbox-pod label the chart's NetworkPolicy
+   misses. → `lessons.md`; inputs to 6.1, 9.3 and S11.
+6. **Agent Sandbox controller**: keep the upstream pin (v1.0.6) for
+   the dev cluster; the Red Hat build (OLM `agent-sandbox-operator`,
+   channel `preview-0.9`, OpenShift AI 3.5) is recorded as the
+   supported alternative in `deployment.md` and validated when a
+   cluster with it is available. No plan item.
+
+Until the new items are mirrored to GitHub (one issue each under M6,
+M9 and M10, plus the edits to #84, #86, #89, #93), this file is the
+only tracker for them.
+
 ## Not in this phase
 
 Scenario helpers and harness auto-selection; chat-mode UI per harness;
 per-user sessions inside a shared agent; namespace-per-user tenancy;
-metrics; Kata runtime class (S9 no-go on this cluster).
+metrics; Kata runtime class (S9 no-go on this cluster); the policy
+advisor's auto-approval mode (decision 2 above); exposed services
+beyond what S12 proves.

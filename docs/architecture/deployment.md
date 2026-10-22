@@ -79,9 +79,9 @@ above. Versions observed 2026-10-10 (spike
 
 | Component | Version (observed) | Install method |
 | --- | --- | --- |
-| Agent Sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller:v1.0.6` (CRD `sandboxes.agents.x-k8s.io/v1beta1`) | `kubectl apply -f sandbox.yaml` from the release — the one-time install spike #1 (S5) does |
-| OpenShell gateway | `helm-chart-0.1.3` (OCI `ghcr.io/nvidia/openshell/helm-chart`; gateway/supervisor/sandbox-runtime images 0.1.3) | Helm chart, one release per namespace — § Install order step 3 |
-| `openshell` CLI | 0.1.3 | Linux musl tarball from the GitHub release |
+| Agent Sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller:v1.0.6` (CRD `sandboxes.agents.x-k8s.io/v1beta1`) | `kubectl apply -f sandbox.yaml` from the release — the one-time install spike #1 (S5) does. **Alternative, not validated here:** on OpenShift AI 3.5 the Red Hat build of Agent Sandbox is an OLM Subscription (`agent-sandbox-operator`, channel `preview-0.9`, same CRD group); the AgentOps workshop runs the gateway on it. Install one or the other, never both |
+| OpenShell gateway | `helm-chart-0.1.3` (OCI `ghcr.io/nvidia/openshell/helm-chart`; gateway/supervisor/sandbox-runtime images 0.1.3). Upgrade to 0.1.5 planned as Phase 3 item 6.0; this doc is updated with it | Helm chart, one release per namespace — § Install order step 3 |
+| `openshell` CLI | 0.1.3 (0.1.5 with item 6.0) | Linux musl tarball from the GitHub release |
 
 Network prerequisite: OVN-Kubernetes is the CNI — it enforces the
 per-sandbox `NetworkPolicy`, a hard OpenShell requirement (verified by

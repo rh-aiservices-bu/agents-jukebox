@@ -119,6 +119,83 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   `f917a4dc`): ccbox 2.1.296, ocbox 1.19.0, qcbox 0.25.1, cxbox 0.162.1,
   ompbox 18.10.1.
 
+## Observed on other clusters (AgentOps workshop, 2026-10-22)
+
+Facts the team verified on the workshop clusters (OpenShift 4.22,
+OpenShift AI 3.5, OpenShell chart 0.0.92 / CLI 0.0.88, Red Hat build of
+Agent Sandbox) and recorded in `rhpds/agentops-in-action-workshop`
+`automation/gitops/tenant-openshell` and
+`rh-aiservices-bu/agent-harness-in-a-box`. Not reproduced on our
+cluster or on 0.1.5 yet; S11 and item 6.0 re-check the ones we rely on.
+
+- **There is no OpenShell web UI.** The workshop's "OpenShell console"
+  is the CLI's TUI (`openshell term`, crate `openshell-tui`) served by
+  ttyd in a browser tab, restarted in a loop because `q` exits it. Its
+  `sandbox_draft` screen is the pending-rule review the gateway
+  drafts for every blocked binary → host:port.
+- **The egress proxy trusts only public roots.** OpenShell re-originates
+  TLS; a Service signed by the OpenShift service CA logs `NET:OPEN
+  ALLOWED` then `NET:FAIL` ~20 ms later and the client sees a handshake
+  failure. The chart exposes no trust-store setting. The workshop
+  relayed MLflow through a plain-HTTP nginx sidecar in the same
+  namespace; plain HTTP to an in-cluster host (their MCP gateway) works.
+- **A harness that connects to its tools at startup does not see a
+  live rule.** Hermes listed MCP tools once; after every `policy
+  update` the start script was re-run. The gateway side was live.
+- **Sandbox pods carry only `agents.x-k8s.io/sandbox-name-hash`**, not
+  `openshell.ai/managed-by`, so the chart's own sandbox NetworkPolicy
+  selected nothing on that chart version; theirs select the hash label
+  (ingress to the sandbox only from the gateway on 2222; ingress to the
+  gateway only from the console pod and sandbox pods).
+- **gRPC to the gateway through an OpenShift Route needs passthrough
+  TLS.** HAProxy strips gRPC trailers on edge and reencrypt
+  (`agent-harness-in-a-box/docs/openshell-gateway-passthrough-tls.md`);
+  in-cluster callers use the Service on 8080 as we do.
+- **Gateway values on OpenShift**: `podSecurityContext.fsGroup: null`
+  and `securityContext.runAsUser: null` let the namespace range apply
+  (0.1.5 OpenShift doc says the same; we pin the range's first uid,
+  item 6.0 decides which to keep). On their chart the sandbox
+  ServiceAccount `<release>-sandbox` needed the `privileged` SCC; on
+  0.1.3 our S9 pod ran `restricted-v2`-compatible (`runAsNonRoot`,
+  drop ALL), so do not copy that grant without observing a failure.
+- **`service expose` in practice**: `openshell service expose <sb>
+  <port> <name>` yields `https://default--<sb>--<name>.<domain>:8080/`;
+  the workshop's relay called it with the gateway mTLS client cert and
+  a `Host` header from another pod, and polled `openshell service list`
+  to re-adopt it after a restart. Who else can reach that URL is S12's
+  question.
+- **Image recipes** (agent-harness-in-a-box): harness binaries under
+  `/usr/local/bin` (readable under the default policy; `/opt` is not),
+  `HOME=/sandbox`, `/sandbox/.local/bin` on `PATH`, shared drop
+  directories created `1777` at build time because a non-root uid
+  cannot `mkdir` under `/`; policy YAML `version: 1`,
+  `filesystem_policy.include_workdir: true`, `landlock.compatibility:
+  best_effort`, `process.run_as_user: sandbox`, one network rule per
+  binary (`/usr/bin/curl`, `/usr/bin/python3`, `/usr/bin/node`,
+  `/usr/local/bin/claude`, `/usr/local/bin/opencode`) with `access:
+  full|read-only` and wildcard hosts. Inputs to 6.1, 9.3 and the S8
+  binary table.
+- **`sandbox upload`** nests the uploaded directory under the target
+  (`/hermes` → `/sandbox/hermes`) and, like `sandbox create`'s first
+  command, goes over ssh: the calling image needs an ssh client or
+  create ends with a misleading "No such file or directory".
+- **Red Hat build of Agent Sandbox** installs as OLM Subscription
+  `agent-sandbox-operator`, channel `preview-0.9`, on OpenShift AI 3.5;
+  same CRD group `agents.x-k8s.io`. We keep the upstream v1.0.6 pin on
+  the dev cluster (plan amendment decision 6).
+
+From the 0.1.4 / 0.1.5 release notes (documented, to be observed in
+item 6.0): restricted-PSS install with `pkiInitJob.securityContext`;
+stop/start of a sandbox stuck in `Error` keeps its workspace; labeled
+workspaces no longer `PermissionDenied` after a gateway start; PVC
+mounts may not overlap driver paths; hostname rules bound to supervisor
+DNS; OCSF log file renamed `.jsonl`; caller-set template labels or
+annotations rejected unless `allowed_pod_labels` /
+`allowed_pod_annotations` are set in `[openshell.drivers.kubernetes]`,
+and the `internal.openshell.ai/` prefix always rejected; operator-only
+provider credential retrieval; stable credential placeholders; gRPC
+reflection; TS SDK `watchLogs` and `createdAtMs`.
+
 ## Process
 
 - Pinning versions and digests in the chart, and bumping them with the
