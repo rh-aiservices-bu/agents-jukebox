@@ -19,6 +19,14 @@ import { checkPlatformProfiles, ensurePlatformProfiles, toProfileInit } from './
  * spirit extended to stdout): never a profile body, a config value, or an
  * env value. Errors print the message only — no stack, no config dump —
  * and exit 2; a successful run exits 0.
+ *
+ * #70: `templates` and `status` read the shared env (`readSharedEnv`) and
+ * pass it through `checkHarnessTemplates`/`ensureHarnessTemplates`, which
+ * derive the per-harness MaaS inference env (`launch/inference-env.ts`).
+ * A D3 config error (one of the two `JUKEBOX_LLM_*` keys set without the
+ * other, an invalid URL/model, or a key collision) is just another thrown
+ * `Error` here — it surfaces through the same message-only, exit-2 path,
+ * naming the offending key and never its value.
  */
 
 async function readStdin(): Promise<string> {

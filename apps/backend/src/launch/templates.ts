@@ -13,16 +13,22 @@ import {
   type TemplateCreateRequest,
   type TemplateDetail,
 } from '../gateway/client.js';
+import { harnessTemplateEnv } from './inference-env.js';
 
 /**
  * Pure per-harness template spec — the exact `repos-clone` shape (the
  * `repos-clone` fixture section in status.md) PLUS the shared
- * non-secret env (ADR-006 channel 1): the template name, the D8
+ * non-secret env (ADR-006 channel 1) and the per-harness derived
+ * inference env (#70, `inference-env.ts`): the template name, the D8
  * image, the D8 resources, the S4-verified repos-PVC driver config
- * (invariant 2), and — when `sharedEnv` is non-empty — the
- * `spec.workload.environment` map (a copy; an empty map omits the key
- * entirely). The harness name rides inside `entry.templateName`; the
- * config lookup lives in `seedHarnessTemplates`.
+ * (invariant 2), and — when the caller's `sharedEnv` argument is
+ * non-empty — the `spec.workload.environment` map (a copy; an empty map
+ * omits the key entirely). The parameter is named `sharedEnv` for
+ * history, but the caller may pass any env map; the harness templates'
+ * callers pass shared ∪ derived (`harnessTemplateEnv`), the clone
+ * template's caller passes the shared env alone. The harness name rides
+ * inside `entry.templateName`; the config lookup and the env merge live
+ * in the caller.
  */
 export function composeHarnessTemplateSpec(
   entry: HarnessTemplateConfig,
@@ -71,7 +77,11 @@ export async function seedHarnessTemplates(
     const entry = config.harnessTemplates[harness];
     await gateway.deleteTemplate(entry.templateName, config.workspace);
     await gateway.createTemplate(
-      composeHarnessTemplateSpec(entry, config.reposPvcClaim, sharedEnv),
+      composeHarnessTemplateSpec(
+        entry,
+        config.reposPvcClaim,
+        harnessTemplateEnv(harness, sharedEnv),
+      ),
       config.workspace,
     );
   }
@@ -121,7 +131,11 @@ function desiredHarnessTemplates(
     const entry = config.harnessTemplates[harness];
     return {
       name: entry.templateName,
-      spec: composeHarnessTemplateSpec(entry, config.reposPvcClaim, sharedEnv),
+      spec: composeHarnessTemplateSpec(
+        entry,
+        config.reposPvcClaim,
+        harnessTemplateEnv(harness, sharedEnv),
+      ),
     };
   });
   const cloneEntry = { ...DEFAULT_CLONE_TEMPLATE, templateName: config.cloneTemplate };
