@@ -1,8 +1,12 @@
 import '@patternfly/patternfly/patternfly.css';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
+import { BrowserRouter } from 'react-router';
 
 import { App } from './App';
+import { AuthProvider } from './contexts/AuthContext';
+import { ConnectionProvider } from './contexts/ConnectionContext';
+import { NotificationProvider } from './contexts/NotificationContext';
 
 const rootElement = document.getElementById('root');
 if (!rootElement) {
@@ -11,6 +15,14 @@ if (!rootElement) {
 
 createRoot(rootElement).render(
   <StrictMode>
-    <App />
+    <NotificationProvider>
+      <BrowserRouter>
+        <ConnectionProvider>
+          <AuthProvider>
+            <App />
+          </AuthProvider>
+        </ConnectionProvider>
+      </BrowserRouter>
+    </NotificationProvider>
   </StrictMode>,
 );

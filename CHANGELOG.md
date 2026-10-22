@@ -32,6 +32,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   references only), `docs/architecture/keycloak-configuration.md` and
   `deployment.md` updated for the console client's redirect/post-logout
   URIs and web origin.
+- sardeenz-pattern UI shell (#75): `App.tsx` gates on connection and auth
+  state, then renders the masthead (theme toggle, notification badge,
+  user menu) and sidebar nav over `react-router` 7 (declarative mode),
+  with `ProtectedRoute` guarding `/agents` and the admin-only
+  `/administration`, a `Login` page driving `/api/auth/login` and
+  surfacing every `auth_error` notice, a full-page `AccessDenied` for a
+  403 session and a section one for a role mismatch, and `NotFound` for
+  unmatched paths. Ported `ConnectionContext` (backoff health polling),
+  `AuthContext` (session/expiry tracking against `/api/auth/*`) and
+  `NotificationContext` (deduped notifications and toasts,
+  `NotificationDrawer`, `AlertToastGroup`) from sardeenz onto React 19 +
+  `fetch`. Theme preference is the SPA's only `localStorage` key
+  (`agents-jukebox-theme`); the session stays solely in the HttpOnly
+  cookie.
 
 ### Changed
 
@@ -60,12 +74,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 - nginx frontend image (`apps/frontend/Dockerfile`, `apps/frontend/nginx.conf.template`),
   `apps/backend/Dockerfile`, the `frontend-*` chart templates and `frontend.*` values.
+- `components/ConsoleShell.tsx` (#75): replaced by the sardeenz-pattern
+  shell built into `App.tsx`/`AppBrand.tsx`.
 
 ### Known issues
 
-- Milestone M7 is partial on this line: #71–#73 landed; Keycloak login
-  (#74), the UI shell (#75) and the deployment docs (#76) are pending, so
-  the console API and `/term` remain unauthenticated.
+- Milestone M7 is partial on this line: #71–#73 landed; the UI shell
+  (#75) is built but not integrated (depends on the stopped #74 login
+  work); Keycloak login (#74) and the deployment docs (#76) are pending,
+  so the console API and `/term` remain unauthenticated.
 - A malformed `/term` upgrade request target stops the console process
   (#102, also present in 0.3.3).
 - `pnpm dev` does not pass `DATABASE_URL` to the backend under turbo strict

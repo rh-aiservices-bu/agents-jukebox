@@ -69,3 +69,11 @@ other console, `rh-aiservices-bu/sardeenz`.
   supported channel — which is a Kubernetes reference, never a templated
   value. Neither is a harness/LLM credential, so ADR-012 (which governs
   those) does not apply; nothing is templated in either case.
+- **UI shell (#75).** The sardeenz shell (masthead, sidebar, login,
+  theme toggle, notification drawer) was ported as the SPA's top-level
+  structure, using `react-router` 7 in declarative mode and
+  `@patternfly/react-icons` deep per-icon imports. Sardeenz's
+  `OAuthCallback.tsx` was not ported: this console's login flow is a
+  single redirect to `/api/auth/login`, with the Keycloak callback
+  handled entirely server-side (ADR-012), so there is no SPA-side OAuth
+  callback route.

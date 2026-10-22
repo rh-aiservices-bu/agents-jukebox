@@ -40,6 +40,15 @@ helm lint/template; nothing exercised on a cluster):
   numbered migrations at startup (startup fails loud when unreachable),
   `postgresql.*` chart values (sclorg StatefulSet + PVC + Service from an
   existing Secret, or `externalUrlSecret`), CI Postgres service container.
+- **#75 (7.4) UI shell** — sardeenz-pattern SPA shell ported onto React
+  19 + PatternFly 6 + `react-router` 7 (declarative mode): masthead,
+  sidebar nav, theme toggle (`agents-jukebox-theme` in `localStorage`,
+  the only SPA storage key), notification drawer/toasts, `AuthContext`
+  consuming `/api/auth/*`, `ConnectionContext` backoff gating, protected
+  routes (`/agents`, admin-only `/administration`), `Login`,
+  `AccessDenied`, `NotFound`. Built on the `#74` branch
+  (`feat/m7-74-keycloak-login`, not yet integrated) in a separate
+  worktree; not yet merged anywhere.
 
 Stopped:
 
@@ -53,8 +62,6 @@ Stopped:
 
 Blocked:
 
-- **#75 (7.4) UI shell** — consumes #74's `/api/auth/*`, auth types and
-  the term ticket.
 - **#76 (7.5) deployment docs** — documents the login/deployed result of
   7.1–7.4.
 
@@ -128,6 +135,9 @@ show the integration suite executing, not skipped) and a live deploy.
 - Host: build the image with `podman build --secret …`; `pnpm dedupe
   --check` (blocked in the container: no registry token for
   `@nvidia/openshell-sdk`).
+- Host (#75): browser screenshots of the shell in both themes and a
+  live Keycloak login round-trip through the real backend — not
+  attempted in the sandboxed implementer environment.
 - CI: the milestone PR's first run shows the DB integration tests
   executing (5 passed), not skipped.
 - Cluster (#72): live deploy of the single release; `curl /` returns the
@@ -166,8 +176,6 @@ build deployed.
 - Shared agents will share storage, credentials and session (ADR-011).
 - `sub_path` mount variant untested (not needed by ADR-010).
 - S3 residuals unobserved: 4 MiB pending-stdin and 60 s idle bounds.
-- Harness Select renders bare text (cosmetic; the shell is replaced by
-  #75).
 - `.omp/` orchestration skills and `docs/development/agent-profile.md`
   describe the Phase 0–2 layout (repos PVC, templates); refresh when
   the Phase 3 code lands. M7 showed raw `'upgrade'` socket handling needs

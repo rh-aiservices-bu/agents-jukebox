@@ -1,288 +1,345 @@
+/**
+ * App shell (#75) — sardeenz-pattern masthead + sidebar (ADR-013), ported
+ * to React 19 + Biome + `fetch` + cookie-session auth. Gates on connection
+ * and auth status before rendering the router; `Shell` is the
+ * authenticated layout (masthead toolbar, nav, notification drawer).
+ */
 import {
-  Alert,
   Button,
-  Form,
-  FormGroup,
+  Content,
+  ContentVariants,
+  Drawer,
+  DrawerContent,
+  DrawerContentBody,
+  DrawerPanelContent,
+  Dropdown,
+  DropdownItem,
+  DropdownList,
+  EmptyState,
+  EmptyStateActions,
+  EmptyStateBody,
+  EmptyStateFooter,
+  Masthead,
+  MastheadContent,
+  MastheadMain,
+  MastheadToggle,
   MenuToggle,
   type MenuToggleElement,
+  Nav,
+  NavItem,
+  NavList,
+  Page,
   PageSection,
-  Select,
-  SelectOption,
-  TextInput,
-  Title,
+  PageSidebar,
+  PageSidebarBody,
+  Spinner,
+  ToggleGroup,
+  ToggleGroupItem,
+  Toolbar,
+  ToolbarContent,
+  ToolbarGroup,
+  ToolbarItem,
 } from '@patternfly/react-core';
-import { type RefObject, useEffect, useState } from 'react';
-import { ConsoleShell } from './components/ConsoleShell';
-import { SandboxPanel } from './components/SandboxPanel';
-import { refresh, useSandboxes } from './lib/sandboxStore';
-import { HARNESSES, type Harness, workersOnRepo } from './lib/workers';
-import { Terminal } from './term/Terminal';
+import BarsIcon from '@patternfly/react-icons/dist/esm/icons/bars-icon';
+import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
+import MoonIcon from '@patternfly/react-icons/dist/esm/icons/moon-icon';
+import SunIcon from '@patternfly/react-icons/dist/esm/icons/sun-icon';
+import UserIcon from '@patternfly/react-icons/dist/esm/icons/user-icon';
+import type { ComponentType, RefObject } from 'react';
+import { useState } from 'react';
+import { Link, Navigate, Outlet, Route, Routes, useLocation } from 'react-router';
+import { AlertToastGroup } from './components/AlertToastGroup';
+import { AppBrand } from './components/AppBrand';
+import { NotificationBadgeButton, NotificationDrawer } from './components/NotificationDrawer';
+import { ProtectedRoute } from './components/ProtectedRoute';
+import { useAuth } from './contexts/AuthContext';
+import { useConnection } from './contexts/ConnectionContext';
+import { useNotifications } from './contexts/NotificationContext';
+import { type Theme, useTheme } from './lib/theme';
+import { AccessDenied } from './pages/AccessDenied';
+import { Login } from './pages/Login';
+import { NotFound } from './pages/NotFound';
+import { TerminalPage } from './pages/TerminalPage';
+import { DEFAULT_ROUTE, LOGIN_ROUTE, routes } from './routes';
 
-const TERMINAL_ROUTE_PATTERN = /^\/terminal\/([a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)$/;
-const TERMINAL_NAME_MAX_LENGTH = 63;
-
-// Frontend-local editor union (frontend mirrors rule — no `packages/shared`
-// export, same reason as `HARNESSES` (lib/workers)). ADR-005 v1 scope: `--editor
-// vscode|cursor`.
-const EDITORS = ['vscode', 'cursor'] as const;
-type EditorChoice = (typeof EDITORS)[number];
-
-// Mirror of `RepoSummary` in `packages/shared` — same reason, no shared import.
-interface RepoSummary {
-  name: string;
-  path: string;
-  defaultBranch?: string;
+function StatusPage({
+  titleText,
+  headingLevel,
+  icon,
+  status,
+  body,
+  action,
+}: {
+  titleText: string;
+  headingLevel: 'h2';
+  icon: ComponentType;
+  status?: 'danger';
+  body: string;
+  action?: { label: string; onClick: () => void };
+}) {
+  return (
+    <Page
+      masthead={
+        <Masthead>
+          <MastheadMain>
+            <AppBrand />
+          </MastheadMain>
+        </Masthead>
+      }
+    >
+      <PageSection isFilled>
+        <EmptyState titleText={titleText} headingLevel={headingLevel} icon={icon} status={status}>
+          <EmptyStateBody>{body}</EmptyStateBody>
+          {action && (
+            <EmptyStateFooter>
+              <EmptyStateActions>
+                <Button variant="primary" onClick={action.onClick}>
+                  {action.label}
+                </Button>
+              </EmptyStateActions>
+            </EmptyStateFooter>
+          )}
+        </EmptyState>
+      </PageSection>
+    </Page>
+  );
 }
 
-// 202 body of `POST /api/sandboxes/launch` (see `apps/backend/src/launch/launch.ts`).
-interface LaunchResponse {
-  name: string;
-  repo: string;
-  harness: string;
-  sandboxName: string;
-  requestId: string;
+function Shell({ theme, onThemeChange }: { theme: Theme; onThemeChange: (theme: Theme) => void }) {
+  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+  const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
+  const { toastNotifications, removeToastNotification, unreadCount } = useNotifications();
+  const { user, isAdmin, hasRole, logout } = useAuth();
+  const location = useLocation();
+
+  const toolbar = (
+    <Toolbar isFullHeight isStatic>
+      <ToolbarContent>
+        <ToolbarGroup
+          variant="action-group-plain"
+          align={{ default: 'alignEnd' }}
+          gap={{ default: 'gapMd' }}
+        >
+          <ToolbarItem>
+            <ToggleGroup aria-label="Theme toggle">
+              <ToggleGroupItem
+                icon={<SunIcon />}
+                aria-label="Light theme"
+                isSelected={theme === 'light'}
+                onChange={() => onThemeChange('light')}
+              />
+              <ToggleGroupItem
+                icon={<MoonIcon />}
+                aria-label="Dark theme"
+                isSelected={theme === 'dark'}
+                onChange={() => onThemeChange('dark')}
+              />
+            </ToggleGroup>
+          </ToolbarItem>
+          <ToolbarItem>
+            <NotificationBadgeButton
+              onClick={() => setIsDrawerOpen(!isDrawerOpen)}
+              unreadCount={unreadCount}
+              isExpanded={isDrawerOpen}
+            />
+          </ToolbarItem>
+          <ToolbarItem>
+            <Dropdown
+              isOpen={isUserMenuOpen}
+              onSelect={() => setIsUserMenuOpen(false)}
+              onOpenChange={setIsUserMenuOpen}
+              popperProps={{ position: 'right' }}
+              shouldFocusToggleOnSelect
+              toggle={(toggleRef) => (
+                <MenuToggle
+                  ref={toggleRef as RefObject<MenuToggleElement>}
+                  icon={<UserIcon />}
+                  isExpanded={isUserMenuOpen}
+                  aria-label={`User menu for ${user?.username ?? 'user'}`}
+                  onClick={() => setIsUserMenuOpen((open) => !open)}
+                >
+                  {user?.username}
+                  {isAdmin ? ' (admin)' : ''}
+                </MenuToggle>
+              )}
+            >
+              <DropdownList>
+                <DropdownItem key="logout" onClick={() => void logout()}>
+                  Log out
+                </DropdownItem>
+              </DropdownList>
+            </Dropdown>
+          </ToolbarItem>
+        </ToolbarGroup>
+      </ToolbarContent>
+    </Toolbar>
+  );
+
+  const masthead = (
+    <Masthead>
+      <MastheadMain>
+        <MastheadToggle>
+          <Button
+            variant="plain"
+            icon={<BarsIcon />}
+            aria-label="Global navigation"
+            aria-expanded={isSidebarOpen}
+            onClick={() => setIsSidebarOpen((open) => !open)}
+          />
+        </MastheadToggle>
+        <AppBrand />
+      </MastheadMain>
+      <MastheadContent>{toolbar}</MastheadContent>
+    </Masthead>
+  );
+
+  const sidebar = (
+    <PageSidebar isSidebarOpen={isSidebarOpen}>
+      <PageSidebarBody isFilled>
+        <Nav aria-label="Global">
+          <NavList>
+            {routes
+              .filter((route) => !route.requiredRole || hasRole(route.requiredRole))
+              .map((route) => (
+                <NavItem
+                  key={route.itemId}
+                  itemId={route.itemId}
+                  isActive={
+                    location.pathname === route.path ||
+                    location.pathname.startsWith(`${route.path}/`)
+                  }
+                >
+                  <Link to={route.path}>{route.label}</Link>
+                </NavItem>
+              ))}
+          </NavList>
+        </Nav>
+      </PageSidebarBody>
+      <PageSidebarBody>
+        <Content component={ContentVariants.small}>Version {__APP_VERSION__}</Content>
+        <Content
+          component={ContentVariants.a}
+          href="https://github.com/rh-aiservices-bu/agents-jukebox"
+          target="_blank"
+          rel="noreferrer"
+        >
+          Source on GitHub
+        </Content>
+      </PageSidebarBody>
+    </PageSidebar>
+  );
+
+  return (
+    <>
+      <AlertToastGroup notifications={toastNotifications} onRemove={removeToastNotification} />
+      <Page masthead={masthead} sidebar={sidebar}>
+        <Drawer isExpanded={isDrawerOpen} onExpand={() => setIsDrawerOpen(true)}>
+          <DrawerContent
+            panelContent={
+              <DrawerPanelContent>
+                <NotificationDrawer onClose={() => setIsDrawerOpen(false)} />
+              </DrawerPanelContent>
+            }
+          >
+            <DrawerContentBody>
+              <Outlet />
+            </DrawerContentBody>
+          </DrawerContent>
+        </Drawer>
+      </Page>
+    </>
+  );
 }
 
 export function App() {
-  const name = window.location.pathname.match(TERMINAL_ROUTE_PATTERN)?.[1];
-  // The `/terminal/<name>` host route is computed BEFORE any hook (the rules
-  // of hooks forbid the early return above the useState/useEffect calls);
-  // the rendered terminal is byte-for-byte what the M2 wave-2 route returned.
-  const terminalName =
-    name !== undefined && name.length <= TERMINAL_NAME_MAX_LENGTH ? name : undefined;
-  const [repos, setRepos] = useState<RepoSummary[]>([]);
-  const [repoError, setRepoError] = useState<string | null>(null);
-  const [harness, setHarness] = useState<Harness>('ccbox');
-  const [harnessOpen, setHarnessOpen] = useState(false);
-  const [repo, setRepo] = useState('');
-  const [command, setCommand] = useState('');
-  const [editor, setEditor] = useState<EditorChoice | ''>('');
-  const [editorOpen, setEditorOpen] = useState(false);
-  const [launching, setLaunching] = useState(false);
-  const [launchError, setLaunchError] = useState<string | null>(null);
-  const [highlightName, setHighlightName] = useState<string | undefined>(undefined);
-  // Client-side view switch (no router lib — ADR-005): above the early
-  // return, same rules-of-hooks constraint as the states above it.
-  const [activeItem, setActiveItem] = useState<'launch' | 'sandboxes'>('launch');
-  // The sandbox store is subscribed HERE, above the /terminal/<name> early
-  // return (the rules of hooks — the same constraint the comment at :49-51
-  // documents for terminalName); the warning derives from the polled rows.
-  const { sandboxes } = useSandboxes();
-  const workersOnThisRepo = workersOnRepo(repo, sandboxes);
+  const { theme, setTheme } = useTheme();
+  const { status, retryConnection } = useConnection();
+  const auth = useAuth();
 
-  useEffect(() => {
-    let cancelled = false;
-    const load = async (): Promise<void> => {
-      try {
-        const res = await fetch('/api/repos');
-        if (!res.ok) {
-          if (!cancelled) {
-            setRepoError(`failed to load repos (HTTP ${res.status})`);
-          }
-          return;
-        }
-        // `GET /api/repos` returns the bare `RepoSummary[]` array (no D5
-        // envelope) — the error shape is unified as of #32.
-        const body = (await res.json()) as RepoSummary[];
-        if (!cancelled) {
-          setRepos(body);
-        }
-      } catch {
-        if (!cancelled) {
-          setRepoError('failed to load repos');
-        }
-      }
-    };
-    void load();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  if (terminalName !== undefined) {
-    const wsProtocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const wsUrl = `${wsProtocol}://${window.location.host}/term/${terminalName}`;
-    return <Terminal sandboxName={terminalName} wsUrl={wsUrl} />;
+  if (status === 'initializing') {
+    return (
+      <StatusPage
+        titleText="Initializing…"
+        headingLevel="h2"
+        icon={Spinner}
+        body="Loading agents-jukebox…"
+      />
+    );
   }
-  const launch = async (): Promise<void> => {
-    setLaunching(true);
-    setLaunchError(null);
-    try {
-      const commandTokens = command.split(/\s+/).filter((t) => t.length > 0);
-      const body: Record<string, unknown> = { repo, harness };
-      if (commandTokens.length > 0) {
-        // The editor flag is a non-first suffix on a command-bearing launch: the
-        // backend rejects a lone first `-` entry (`launch.ts:187-195`), and a
-        // command-less launch has no carrier for it (empty command = the gateway
-        // login shell). Appended AFTER the user's tokens, two tokens, only when a
-        // value is picked AND a command is present — with no editor picked the
-        // body is byte-identical to today's.
-        body.command = editor === '' ? commandTokens : [...commandTokens, '--editor', editor];
-      }
-      // Decision 2026-10-19 #1: refresh the store immediately before the POST
-      // (no staleness; one extra list call per launch). The POST proceeds
-      // regardless of what the refresh shows — the warning is advisory.
-      await refresh();
-      const res = await fetch('/api/sandboxes/launch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (res.status === 202) {
-        const launched = (await res.json()) as LaunchResponse;
-        setHighlightName(launched.sandboxName);
-        // Rendered state only (the POST body is untouched): the view flips so
-        // the highlight lands on the visible panel.
-        setActiveItem('sandboxes');
-        return;
-      }
-      let message = `launch failed (HTTP ${res.status})`;
-      try {
-        // The launch route uses the D5 `{ error: { code, message } }` shape;
-        // the string arm guards the (pre-D5) fallback.
-        const errBody = (await res.json()) as { error?: { message?: string } | string };
-        if (typeof errBody.error === 'string') {
-          message = errBody.error;
-        } else if (
-          errBody.error !== undefined &&
-          typeof errBody.error === 'object' &&
-          typeof errBody.error.message === 'string'
-        ) {
-          message = errBody.error.message;
-        }
-      } catch {
-        // non-JSON error body — keep the fixed message
-      }
-      setLaunchError(message);
-    } catch {
-      setLaunchError('launch failed');
-    } finally {
-      setLaunching(false);
-    }
-  };
+  if (status === 'connecting') {
+    return (
+      <StatusPage
+        titleText="Connecting to server…"
+        headingLevel="h2"
+        icon={Spinner}
+        body="Waiting for the backend to become available."
+      />
+    );
+  }
+  if (status === 'failed') {
+    return (
+      <StatusPage
+        titleText="Unable to connect to server"
+        headingLevel="h2"
+        icon={ExclamationCircleIcon}
+        status="danger"
+        body="The backend server is not responding."
+        action={{ label: 'Retry connection', onClick: retryConnection }}
+      />
+    );
+  }
+  if (auth.status === 'loading') {
+    return (
+      <StatusPage
+        titleText="Initializing…"
+        headingLevel="h2"
+        icon={Spinner}
+        body="Loading authentication…"
+      />
+    );
+  }
+  if (auth.status === 'denied') {
+    return <AccessDenied fullPage />;
+  }
 
   return (
-    <ConsoleShell activeItem={activeItem} onSelect={setActiveItem}>
-      {activeItem === 'launch' ? (
-        <PageSection>
-          <Title headingLevel="h2">Launch</Title>
-          <Form
-            isWidthLimited
-            onSubmit={(e) => {
-              e.preventDefault();
-              void launch();
-            }}
-          >
-            <FormGroup label="Harness" isRequired>
-              <Select
-                isOpen={harnessOpen}
-                onOpenChange={setHarnessOpen}
-                onSelect={(_e, value) => {
-                  setHarness((value as Harness) ?? 'ccbox');
-                  setHarnessOpen(false);
-                }}
-                selected={harness}
-                toggle={(toggleRef) => (
-                  <MenuToggle
-                    ref={toggleRef as RefObject<MenuToggleElement>}
-                    aria-label="harness"
-                    aria-haspopup="listbox"
-                    isExpanded={harnessOpen}
-                    onClick={() => setHarnessOpen(!harnessOpen)}
-                  >
-                    {harness}
-                  </MenuToggle>
-                )}
-              >
-                {HARNESSES.map((h) => (
-                  <SelectOption key={h} value={h}>
-                    {h}
-                  </SelectOption>
-                ))}
-              </Select>
-            </FormGroup>
-            <FormGroup label="Repo" isRequired>
-              <TextInput
-                aria-label="repo"
-                isDisabled={repoError !== null || repos.length === 0}
-                id="launch-repo"
-                type="text"
-                value={repo}
-                onChange={(_e, value) => setRepo(value)}
-              />
-              {repoError !== null && <p role="alert">{repoError}</p>}
-            </FormGroup>
-            {repos.length > 0 && (
-              <FormGroup label="Available repos">
-                <span>{repos.map((r) => r.name).join(', ')}</span>
-              </FormGroup>
-            )}
-            <FormGroup label="Command (optional)">
-              <TextInput
-                aria-label="command"
-                id="launch-command"
-                placeholder="one arg per whitespace token"
-                type="text"
-                value={command}
-                onChange={(_e, value) => setCommand(value)}
-              />
-            </FormGroup>
-            <FormGroup label="Editor">
-              <Select
-                aria-label="editor"
-                isOpen={editorOpen}
-                onOpenChange={setEditorOpen}
-                onSelect={(_e, value) => {
-                  setEditor((value as EditorChoice | '') || '');
-                  setEditorOpen(false);
-                }}
-                selected={editor}
-                toggle={(toggleRef) => (
-                  <MenuToggle
-                    ref={toggleRef as RefObject<MenuToggleElement>}
-                    aria-label="editor"
-                    aria-haspopup="listbox"
-                    isExpanded={editorOpen}
-                    isDisabled={command.trim().length === 0}
-                    onClick={() => setEditorOpen(!editorOpen)}
-                  >
-                    {editor === '' ? 'None' : editor}
-                  </MenuToggle>
-                )}
-              >
-                <SelectOption key="none" value="">
-                  None
-                </SelectOption>
-                {EDITORS.map((e) => (
-                  <SelectOption key={e} value={e}>
-                    {e}
-                  </SelectOption>
-                ))}
-              </Select>
-            </FormGroup>
-            {launchError !== null && <Alert isInline title={launchError} variant="danger" />}
-            {workersOnThisRepo.length > 0 && (
-              <Alert isInline variant="warning" title="Workers already running on this repo">
-                <p>{workersOnThisRepo.map((s) => s.name).join(', ')}</p>
-                <p>Multiple workers on this repo — use git worktrees to avoid conflicts.</p>
-              </Alert>
-            )}
-            <FormGroup>
-              <Button
-                isDisabled={launching || repo.trim().length === 0}
-                type="submit"
-                variant="primary"
-              >
-                {launching ? 'Launching…' : 'Launch'}
-              </Button>
-            </FormGroup>
-          </Form>
-        </PageSection>
-      ) : (
-        <PageSection>
-          <SandboxPanel highlightName={highlightName} />
-        </PageSection>
-      )}
-    </ConsoleShell>
+    <Routes>
+      <Route
+        path={LOGIN_ROUTE}
+        element={auth.isAuthenticated ? <Navigate to={DEFAULT_ROUTE} replace /> : <Login />}
+      />
+      <Route
+        path="/terminal/:name"
+        element={
+          <ProtectedRoute>
+            <TerminalPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        element={
+          <ProtectedRoute>
+            <Shell theme={theme} onThemeChange={setTheme} />
+          </ProtectedRoute>
+        }
+      >
+        <Route path="/" element={<Navigate to={DEFAULT_ROUTE} replace />} />
+        {routes.map((route) => (
+          <Route
+            key={route.path}
+            path={route.path}
+            element={
+              route.requiredRole ? (
+                <ProtectedRoute requiredRole={route.requiredRole}>{route.element}</ProtectedRoute>
+              ) : (
+                route.element
+              )
+            }
+          />
+        ))}
+        <Route path="*" element={<NotFound />} />
+      </Route>
+    </Routes>
   );
 }
