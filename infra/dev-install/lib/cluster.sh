@@ -19,6 +19,14 @@ _check_tool_version_ok() {
 
 step_check() {
   log "==> step: check"
+  # `"${failures[@]}"`/`"${warnings[@]}"` on a still-empty array is only
+  # safe under `set -u` on bash >= 4.4 (pre-4.4 raises "unbound variable"
+  # even for an explicitly `local x=()`-declared array). This repo's CI
+  # and the dev-install operator image are both bash 5.x, but the `for w
+  # in "${warnings[@]:-}"` below keeps the `:-` fallback anyway, belt and
+  # suspenders, since it costs nothing; the `failures` loops further down
+  # are always behind an explicit `${#failures[@]} -gt 0` count check
+  # first, which sidesteps the question entirely.
   local failures=() warnings=() tool
 
   for tool in oc helm jq yq curl base64 sha256sum; do
@@ -172,10 +180,13 @@ _gateway_chart_tgz() {
   printf '%s\n' "$tgz"
 }
 
-# Base gateway values, no OIDC block (deliberately — see `oidc-enable`).
-# fsGroup/runAsUser are null: under helm 4.2.2 a `roles_claim: ""` value
-# renders empty TOML keys, and nulling fsGroup/runAsUser removes those
-# keys entirely rather than rendering them empty (Facts).
+# Gateway values. `with_oidc=0` is the base, mTLS-only block `gateway`
+# converges to on a fresh release (so a typo'd issuer never comes up
+# auth-enabled on the first try); `with_oidc=1` is what `oidc-enable`
+# converges to afterward. fsGroup/runAsUser are null: under helm 4.2.2 a
+# `roles_claim: ""` value renders empty TOML keys, and nulling
+# fsGroup/runAsUser removes those keys entirely rather than rendering them
+# empty (Facts).
 _write_gateway_values() {
   local path="$1" with_oidc="$2" issuer
   if [ "$with_oidc" = "1" ]; then
@@ -215,12 +226,28 @@ EOF
   fi
 }
 
+# True if the live `openshell` release's values already carry our OIDC
+# config block — i.e. `oidc-enable` has already converged it once before.
+_gateway_oidc_enabled_live() {
+  helm get values openshell -n "$NS" -o json 2>/dev/null |
+    jq -e '(."gatewayConfig"."openshell.gateway.oidc".issuer // "") | length > 0' >/dev/null 2>&1
+}
+
+# `gateway` and `oidc-enable` used to converge the SAME release to two
+# DIFFERENT values files (one without the OIDC block, one with it), so
+# every `all` run cost two helm revisions and two pod restarts even when
+# nothing had actually changed (review finding B2). The fix: `gateway`
+# only writes the no-OIDC values on a release that isn't already
+# OIDC-enabled; once `oidc-enable` has run, re-running `gateway` (directly
+# or via `all`) converges to the SAME with-OIDC values already live, so
+# `helm_converge` finds it unchanged instead of reverting and re-applying.
 step_gateway() {
   log "==> step: gateway"
-  local tgz values
+  local tgz values with_oidc=0
   tgz="$(_gateway_chart_tgz)"
   values="$(values_file_path gateway-values.yaml)"
-  _write_gateway_values "$values" 0
+  _gateway_oidc_enabled_live && with_oidc=1
+  _write_gateway_values "$values" "$with_oidc"
   helm_converge openshell "$tgz" "$values"
   oc -n "$NS" rollout status statefulset/openshell --timeout=10m
 }
@@ -229,7 +256,7 @@ step_oidc_enable() {
   log "==> step: oidc-enable"
   local tgz values
   tgz="$(_gateway_chart_tgz)"
-  values="$(values_file_path gateway-values-oidc.yaml)"
+  values="$(values_file_path gateway-values.yaml)"
   _write_gateway_values "$values" 1
   helm_converge openshell "$tgz" "$values"
   oc -n "$NS" rollout status statefulset/openshell --timeout=10m
@@ -277,6 +304,7 @@ console:
   image:
     tag: "${CONSOLE_TAG}"
   openshell:
+    gatewayUrl: "https://openshell.${NS}.svc.cluster.local:8080"
     gitProviderName: github-clone
     oidc:
       issuer: "${issuer}"
@@ -303,10 +331,6 @@ EOF
 
   helm_converge agents-jukebox "$chart_dir" "$values"
   oc -n "$NS" rollout status deploy/agents-jukebox-console --timeout=10m
-}
-
-console_available() {
-  [ "$(oc -n "$NS" get deploy/agents-jukebox-console -o jsonpath='{.status.conditions[?(@.type=="Available")].status}' 2>/dev/null)" = "True" ]
 }
 
 # --- seed-repos (optional) ----------------------------------------------------
@@ -352,6 +376,19 @@ step_verify() {
 
   oc -n "$NS" logs statefulset/openshell 2>/dev/null | grep -q 'OIDC authentication enabled' ||
     failures+=("gateway log missing 'OIDC authentication enabled'")
+
+  # A curl TLS failure (self-signed/untrusted Route cert) produces the
+  # exact same symptom as a dead host — %{http_code} comes back empty —
+  # so the three checks below would otherwise report a bare "<no
+  # response>" either way, leaving the operator to guess. Check once,
+  # explicitly, and give the real reason (review finding N4).
+  local tls_err_file
+  tls_err_file=$(mktemp -p "$TMPD")
+  if ! curl -sS -o /dev/null "${PUBLIC_URL}/api/health" 2>"$tls_err_file"; then
+    if grep -qi 'certificate\|SSL\|TLS' "$tls_err_file"; then
+      failures+=("TLS to ${PUBLIC_URL} is not trusted by this host's CA bundle: $(cat "$tls_err_file")")
+    fi
+  fi
 
   local code
   code=$(curl -s -o /dev/null -w '%{http_code}' "${PUBLIC_URL}/api/health" 2>/dev/null)
