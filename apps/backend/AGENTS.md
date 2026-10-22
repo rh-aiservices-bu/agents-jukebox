@@ -9,6 +9,11 @@
   imports (`import { createApp } from './app.js'`).
 - Port: `PORT` env, default 3000; listens on `0.0.0.0`; logs teed to
   `logs/backend.log`.
+- Production serves the built SPA: `registerStatic` (`src/static.ts`) mounts `@fastify/static` on
+  `STATIC_DIR` (default `apps/frontend/dist`, resolved from the module) with an SPA fallback for GET/HEAD
+  outside `/api`, `/term`, `/assets`; hashed `assets/*` are `immutable`, everything else `no-cache`; an
+  absent dir disables it. Unknown routes return `{ error: { code: 'route_not_found', … } }`. Health is
+  `GET /api/health`.
 - `@nvidia/openshell-sdk` runtime imports live ONLY in `src/gateway/`
   (single integration point; other modules import SDK types only).
 - Tests use `fastify.inject` (in-memory, no sockets) — never start a

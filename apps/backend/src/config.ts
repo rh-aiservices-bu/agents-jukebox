@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
 
@@ -99,6 +100,15 @@ export const DEFAULT_CLONE_TEMPLATE: HarnessTemplateConfig = {
   cpu: '2',
   memory: '4Gi',
 };
+
+/** The built SPA, resolved relative to this module: apps/backend/{src,dist}/config.* → apps/frontend/dist
+ * (in the image: /app/apps/frontend/dist). STATIC_DIR overrides; empty = default. */
+export const DEFAULT_STATIC_DIR = fileURLToPath(new URL('../../frontend/dist', import.meta.url));
+
+export function resolveStaticDir(env: Record<string, string | undefined>): string {
+  const raw = env.STATIC_DIR?.trim();
+  return raw ? raw : DEFAULT_STATIC_DIR;
+}
 
 function requiredEnv(env: Record<string, string | undefined>, name: string): string {
   const value = env[name];

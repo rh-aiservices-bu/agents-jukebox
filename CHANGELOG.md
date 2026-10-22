@@ -30,6 +30,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   rewritten, verified platform facts collected in
   `docs/project/lessons.md`, invariants 2–4 reworded and invariant 8
   added in `AGENTS.md`. No code changes in this entry.
+- **Single console image (#72, ADR-013).** The backend serves the built SPA with
+  `@fastify/static` (SPA fallback outside `/api`, `/term`, `/assets`; hashed assets
+  `immutable`, `index.html` `no-cache`; `STATIC_DIR` override); unknown routes return
+  `{ error: { code: 'route_not_found' } }`; health moved from `/health` to `/api/health`.
+  One repo-root `Dockerfile` (pnpm + turbo, registry token as a build secret mount) builds
+  `quay.io/rh-aiservices-bu/agents-jukebox:<version>`. Chart: one Deployment/Service
+  (`<release>-console`) and the Route pointing at it; values `backend.*` renamed
+  `console.*` (a stale `backend:`/`frontend:` overlay fails the render); `NOTES.txt`
+  moved under `templates/` so Helm renders it.
+
+### Removed
+
+- nginx frontend image (`apps/frontend/Dockerfile`, `apps/frontend/nginx.conf.template`),
+  `apps/backend/Dockerfile`, the `frontend-*` chart templates and `frontend.*` values.
 
 ## [0.3.3] — 2026-10-22
 

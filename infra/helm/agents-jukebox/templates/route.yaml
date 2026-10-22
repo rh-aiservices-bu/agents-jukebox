@@ -8,7 +8,7 @@ metadata:
 spec:
   to:
     kind: Service
-    name: {{ include "agents-jukebox.fullname" . }}-frontend
+    name: {{ include "agents-jukebox.fullname" . }}-console
     weight: 100
   port:
     targetPort: http

@@ -74,12 +74,21 @@ The gate is the contract for every change. Run it locally before pushing and it 
   - `pnpm dedupe --check`
 - Docs: `pnpm exec markdownlint-cli2 '**/*.md'` and keep all doc links resolving.
 - Scoped (iterate fast): `pnpm -C apps/frontend typecheck && pnpm -C apps/frontend test` (same for `apps/backend`); recursive: `pnpm -r typecheck && pnpm -r test`.
-- Helm: `helm lint infra/helm/agents-jukebox` and `helm template agents-jukebox infra/helm/agents-jukebox` (must render 2 Deployments + 2 Services + NOTES.txt + the `reposPvc.name` PersistentVolumeClaim + the `route.name` Route — edge TLS, no `spec.host`).
+- Helm: `helm lint infra/helm/agents-jukebox` and `helm template agents-jukebox infra/helm/agents-jukebox` (must render 1 Deployment + 1 Service + the `route.name` Route — edge TLS, no `spec.host` — + the `reposPvc.name` PersistentVolumeClaim + the shared-env ConfigMap + ServiceAccount/Role/RoleBinding; `templates/NOTES.txt` renders on `helm install`/`upgrade`, e.g. `helm install agents-jukebox infra/helm/agents-jukebox --dry-run=client`).
 - Dev servers: `pnpm dev` (turbo, persistent) — frontend on 5173, backend on 3000, both bound `0.0.0.0` (reachable from the host at `host.containers.internal`). Output is teed to `logs/frontend.log` and `logs/backend.log` (gitignored) — tail them for live logs.
 
 ## Versioning
 
 Semantic versioning (`X.Y.Z`) on the release tag. `0.x` while pre-1.0.
+
+Version surfaces (bump together): Chart `version` and `appVersion`, the
+`version` of `apps/backend`, `apps/frontend` and `packages/shared`
+`package.json`, and `console.image.tag` in the chart values. One image,
+`quay.io/rh-aiservices-bu/agents-jukebox:<version>`, built from the
+repo-root `Dockerfile` (host side): `podman build --secret
+id=npm_token,env=NPM_TOKEN -t
+quay.io/rh-aiservices-bu/agents-jukebox:<version> .` (`NPM_TOKEN` = a
+GitHub Packages read token).
 
 ## Commits and PRs
 

@@ -1,18 +1,24 @@
+{{- if .Values.backend }}
+{{- fail "values key backend.* was renamed to console.* (issue #72) — move the overlay keys under console:" }}
+{{- end }}
+{{- if .Values.frontend }}
+{{- fail "values key frontend.* was removed (issue #72, single image) — drop it from the overlay" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "agents-jukebox.fullname" . }}-backend
+  name: {{ include "agents-jukebox.fullname" . }}-console
   labels:
     {{- include "agents-jukebox.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:
     matchLabels:
-      {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "backend") | nindent 6 }}
+      {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "console") | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "backend") | nindent 8 }}
+        {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "console") | nindent 8 }}
       # Force a new pod-template hash on every helm upgrade: the quay tags
       # are mutable (a rebuild + push at the same tag changes the digest
       # under an unchanged image string), so IfNotPresent + an unchanged
@@ -22,119 +28,119 @@ spec:
         agents-jukebox.io/deploy-rollout: {{ randAlphaNum 8 | quote }}
     spec:
       securityContext:
-        {{- toYaml .Values.backend.podSecurityContext | nindent 8 }}
-      # Reads the shared-env ConfigMap (backend-role: get on the one ConfigMap).
-      serviceAccountName: {{ include "agents-jukebox.fullname" . }}-backend
+        {{- toYaml .Values.console.podSecurityContext | nindent 8 }}
+      # Reads the shared-env ConfigMap (console-role: get on the one ConfigMap).
+      serviceAccountName: {{ include "agents-jukebox.fullname" . }}-console
       containers:
-        - name: backend
+        - name: console
           # Fail loud on an empty tag: a stale user overlay that strips or
           # nulls the tag renders an unpullable `repo:` reference — the
           # chart's tag default is the single source, so an empty rendered
           # tag is a deploy-recipe error, not a silent bad deploy.
-          {{- if not .Values.backend.image.tag }}
-          {{- fail "backend.image.tag rendered empty — the user-supplied overlay overrode the chart default; upgrade WITHOUT carrying the old image tag forward" }}
+          {{- if not .Values.console.image.tag }}
+          {{- fail "console.image.tag rendered empty — the user-supplied overlay overrode the chart default; upgrade WITHOUT carrying the old image tag forward" }}
           {{- end }}
-          image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
+          image: "{{ .Values.console.image.repository }}:{{ .Values.console.image.tag }}"
           imagePullPolicy: Always
           securityContext:
-            {{- toYaml .Values.backend.containerSecurityContext | nindent 12 }}
+            {{- toYaml .Values.console.containerSecurityContext | nindent 12 }}
           env:
             - name: PORT
-              value: {{ .Values.backend.port | quote }}
+              value: {{ .Values.console.port | quote }}
             - name: OPENSHELL_GATEWAY
-              value: {{ .Values.backend.openshell.gatewayUrl | quote }}
+              value: {{ .Values.console.openshell.gatewayUrl | quote }}
             - name: OPENSHELL_WORKSPACE
-              value: {{ .Values.backend.openshell.workspace | quote }}
+              value: {{ .Values.console.openshell.workspace | quote }}
             - name: GIT_PROVIDER_NAME
-              value: {{ .Values.backend.openshell.gitProviderName | quote }}
+              value: {{ .Values.console.openshell.gitProviderName | quote }}
             - name: REPOS_ROOT
-              value: {{ .Values.backend.repos.mountPath | quote }}
+              value: {{ .Values.console.repos.mountPath | quote }}
             - name: SHARED_ENV_CONFIGMAP
               value: {{ .Values.sharedEnv.configMapName | quote }}
             {{- if .Values.sharedEnv.namespace }}
             - name: SHARED_ENV_NAMESPACE
               value: {{ .Values.sharedEnv.namespace | quote }}
             {{- end }}
-            # File PATHS only — the backend reads each path to a Buffer;
+            # File PATHS only — the console reads each path to a Buffer;
             # secret material never transits env (invariant 6).
             - name: OPENSHELL_CLIENT_CERT
-              value: /etc/openshell-client/{{ .Values.backend.openshell.clientTlsCrtPath }}
+              value: /etc/openshell-client/{{ .Values.console.openshell.clientTlsCrtPath }}
             - name: OPENSHELL_CLIENT_KEY
-              value: /etc/openshell-client/{{ .Values.backend.openshell.clientTlsKeyPath }}
-            {{- if .Values.backend.openshell.caCrtPath }}
+              value: /etc/openshell-client/{{ .Values.console.openshell.clientTlsKeyPath }}
+            {{- if .Values.console.openshell.caCrtPath }}
             - name: OPENSHELL_CA_CERT
-              value: /etc/openshell-client/{{ .Values.backend.openshell.caCrtPath }}
+              value: /etc/openshell-client/{{ .Values.console.openshell.caCrtPath }}
             {{- end }}
-            {{- if .Values.backend.openshell.oidc.secretName }}
+            {{- if .Values.console.openshell.oidc.secretName }}
             # Non-secret OIDC config (issuer/clientId/audience) + the secret
             # PATH only — material never transits env (invariant 6, the
             # file-PATH comment pattern at lines 44-45).
-            {{- if .Values.backend.openshell.oidc.issuer }}
+            {{- if .Values.console.openshell.oidc.issuer }}
             - name: OIDC_ISSUER
-              value: {{ .Values.backend.openshell.oidc.issuer | quote }}
+              value: {{ .Values.console.openshell.oidc.issuer | quote }}
             {{- end }}
-            {{- if .Values.backend.openshell.oidc.clientId }}
+            {{- if .Values.console.openshell.oidc.clientId }}
             - name: OIDC_CLIENT_ID
-              value: {{ .Values.backend.openshell.oidc.clientId | quote }}
+              value: {{ .Values.console.openshell.oidc.clientId | quote }}
             {{- end }}
-            {{- if .Values.backend.openshell.oidc.audience }}
+            {{- if .Values.console.openshell.oidc.audience }}
             - name: OIDC_AUDIENCE
-              value: {{ .Values.backend.openshell.oidc.audience | quote }}
+              value: {{ .Values.console.openshell.oidc.audience | quote }}
             {{- end }}
-            {{- if .Values.backend.openshell.oidc.secretKey }}
+            {{- if .Values.console.openshell.oidc.secretKey }}
             - name: OIDC_CLIENT_SECRET_PATH
-              value: {{ .Values.backend.openshell.oidc.mountPath }}/{{ .Values.backend.openshell.oidc.secretKey }}
+              value: {{ .Values.console.openshell.oidc.mountPath }}/{{ .Values.console.openshell.oidc.secretKey }}
             {{- end }}
             {{- end }}
           ports:
             - name: http
-              containerPort: {{ .Values.backend.port }}
+              containerPort: {{ .Values.console.port }}
           volumeMounts:
             # mTLS client certs — the chart's own secret, mounted by name
             # only (no credential material in the chart).
             - name: openshell-client
               mountPath: /etc/openshell-client
               readOnly: true
-            {{- if .Values.backend.openshell.oidc.secretName }}
+            {{- if .Values.console.openshell.oidc.secretName }}
             # OIDC client secret — an existing Secret mounted by name only
             # (no credential material in the chart).
             - name: openshell-oidc
-              mountPath: {{ .Values.backend.openshell.oidc.mountPath }}
+              mountPath: {{ .Values.console.openshell.oidc.mountPath }}
               readOnly: true
             {{- end }}
-            # Shared repos PVC — the backend's REPOS_ROOT and the same root
+            # Shared repos PVC — the console's REPOS_ROOT and the same root
             # the clone flow writes into (invariant 2).
             - name: repos
-              mountPath: {{ .Values.backend.repos.mountPath }}
+              mountPath: {{ .Values.console.repos.mountPath }}
           readinessProbe:
             httpGet:
-              path: /health
+              path: /api/health
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet:
-              path: /health
+              path: /api/health
               port: http
             initialDelaySeconds: 15
             periodSeconds: 20
           resources:
-            {{- toYaml .Values.backend.resources | nindent 12 }}
+            {{- toYaml .Values.console.resources | nindent 12 }}
       volumes:
         - name: openshell-client
           secret:
-            secretName: {{ .Values.backend.openshell.clientTlsSecretName }}
-        {{- if .Values.backend.openshell.oidc.secretName }}
+            secretName: {{ .Values.console.openshell.clientTlsSecretName }}
+        {{- if .Values.console.openshell.oidc.secretName }}
         - name: openshell-oidc
           secret:
-            secretName: {{ .Values.backend.openshell.oidc.secretName }}
+            secretName: {{ .Values.console.openshell.oidc.secretName }}
         {{- end }}
         - name: repos
           persistentVolumeClaim:
             # The release namespace's claim. Since M3-a the release deploys
             # into the gateway's sandbox namespace (`openshell` — M3-a
             # topology), so this claim IS the one the sandbox pods mount:
-            # the backend reads the same repos tree the clones write into.
+            # the console reads the same repos tree the clones write into.
             # The live claim pre-existed bound and data-bearing and was
             # adopted into the release via `helm --take-ownership` (it
             # carried no helm ownership annotations).
