@@ -53,6 +53,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- OpenShell upgraded to 0.1.5 (#109): `@nvidia/openshell-sdk` `^0.1.5`;
+  `deployment.md` step 3 installs chart 0.1.5 with the gateway's
+  `fsGroup`/`runAsUser` nulled so `restricted-v2` assigns the namespace
+  uid; deployment, Keycloak, overview and lessons docs pinned to 0.1.5.
+  No console code change: the console sets no template pod labels or
+  annotations, which 0.1.5 now rejects unless allowlisted.
 - **Project redirection to the agent portal (Phase 3).** The product is
   an organizational portal where users log in, create, share and work
   with persistent agents, not a stateless `<harness>-<repo>` launcher.

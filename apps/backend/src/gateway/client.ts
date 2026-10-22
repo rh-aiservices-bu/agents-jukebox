@@ -232,7 +232,8 @@ export interface TemplateCreateRequest {
 /**
  * #27 (terminal bridge) — structural exec-stream mirror types. term.ts
  * imports these and never SDK types (single runtime-SDK import point,
- * ADR-006 invariant 3). Shapes mirror the SDK 0.1.3 dist verbatim:
+ * ADR-006 invariant 3). Shapes mirror the SDK 0.1.3 dist verbatim
+ * (unchanged in 0.1.5; line refs are 0.1.3's):
  * `ExecStreamChunk`/`ExecExitEvent` (client.d.ts:184-193) and
  * `ExecInteractiveSessionControl` (:222-229, without the base session's
  * `close()` — `closeInput` is the control-plane spelling the bridge uses).
