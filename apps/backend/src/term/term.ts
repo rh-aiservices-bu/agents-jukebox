@@ -21,8 +21,12 @@
  * 'upgrade' key), so the upgrade is handled on the underlying http.Server via
  * `app.server.on('upgrade', ...)` with a noServer-mode `WebSocketServer`.
  */
+
+import type { Duplex } from 'node:stream';
+import type { TermTicketResponse } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { type WebSocket, WebSocketServer } from 'ws';
+import type { TicketStore } from '../auth/tickets.js';
 import type { BackendConfig } from '../config.js';
 import {
   errorCode,
@@ -35,6 +39,8 @@ export interface TermDeps {
   gateway: GatewayClient;
   config: BackendConfig;
   app: FastifyInstance;
+  tickets?: TicketStore;
+  allowedOrigin?: string;
 }
 
 const SOCKET_PREFIX = 'jukebox-';
@@ -145,8 +151,52 @@ function toFrameBuffer(data: Buffer | ArrayBuffer | Buffer[]): Buffer {
   return Buffer.from(data);
 }
 
+/** Raw HTTP rejection before the ws handshake completes — mirrors the `ws`
+ * library's own `abortHandshake` pattern. Used for 401/403 so the browser
+ * never gets a switched-protocol response for a request we are refusing;
+ * the ticket (and any other auth detail) is never included in the body. */
+function rejectUpgrade(socket: Duplex, status: number, code: string): void {
+  // The peer may already be gone (FIN/RST); never write to a dead socket.
+  if (!socket.writable) {
+    socket.destroy();
+    return;
+  }
+  const body = JSON.stringify({ error: { code } });
+  const reason = status === 401 ? 'Unauthorized' : 'Forbidden';
+  const response =
+    `HTTP/1.1 ${status} ${reason}\r\n` +
+    'Connection: close\r\n' +
+    'Content-Type: application/json\r\n' +
+    `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
+  socket.once('finish', () => socket.destroy());
+  socket.end(response);
+}
+
 export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
-  const { config } = deps;
+  const { config, tickets, allowedOrigin } = deps;
+
+  app.post<{ Body: { sandbox?: unknown } }>('/api/term/ticket', async (request, reply) => {
+    const sandbox = request.body?.sandbox;
+    if (
+      typeof sandbox !== 'string' ||
+      sandbox.length === 0 ||
+      sandbox.includes('/') ||
+      sandbox.length > NAME_MAX_LENGTH ||
+      !NAME_PATTERN.test(sandbox)
+    ) {
+      return reply
+        .code(400)
+        .send({ error: { code: 'invalid_name', message: 'invalid sandbox name' } });
+    }
+    if (tickets === undefined) {
+      return reply
+        .code(503)
+        .send({ error: { code: 'auth_unavailable', message: 'ticket issuance unavailable' } });
+    }
+    const { ticket, expiresAt } = tickets.issue({ sandbox, sub: request.user.sub });
+    const response: TermTicketResponse = { ticket, expiresAt: new Date(expiresAt).toISOString() };
+    return response;
+  });
 
   const wss = new WebSocketServer({
     noServer: true,
@@ -162,16 +212,69 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
     done();
   });
 
+  // A WebSocket emits 'error' for a protocol violation by the peer (bad
+  // opcode, oversized frame, ...) as soon as the handshake completes — while
+  // the tmux bootstrap is still awaiting the gateway, before runSession
+  // attaches its own handlers. An 'error' with no listener throws and kills
+  // the process, so one is attached the moment the socket is handed over.
+  function onEarlyWsError(err: Error & { code?: string }): void {
+    app.log.debug({ code: err.code }, 'term websocket error');
+  }
+
   app.server.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url ?? '/', 'http://localhost');
-    if (req.method !== 'GET' || !url.pathname.startsWith('/term/')) {
+    // Node removes its own 'error' listener from the socket before emitting
+    // 'upgrade'. Without one, a peer RST while we write a rejection (or at
+    // any point before `ws` installs its own) is an unhandled 'error' event
+    // that kills the process. Installed first so every path below — reject,
+    // destroy, handoff to ws — is covered. Never rethrows; logs only the
+    // error code (no request data).
+    socket.on('error', (err: NodeJS.ErrnoException) => {
+      app.log.debug({ code: err.code }, 'term upgrade socket error');
+      socket.destroy();
+    });
+    // Guard against an unparsable absolute-form request-target (e.g. a
+    // malformed host like `http://[::1`): the WHATWG URL parser throws,
+    // and this listener runs outside Fastify's error handling — an
+    // uncaught throw here would crash the whole process.
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost');
+    } catch {
+      socket.destroy();
+      return;
+    }
+    // Percent-decode defensively (mirrors plugin.ts's gate normalisation):
+    // an undecodable pathname is kept raw, which still fails the
+    // '/term/' prefix check or the NAME_PATTERN check below — never a
+    // bypass, only fail-closed.
+    let pathname = url.pathname;
+    try {
+      pathname = decodeURIComponent(pathname);
+    } catch {
+      // keep raw pathname
+    }
+    if (req.method !== 'GET' || !pathname.startsWith('/term/')) {
       // Once any upgrade listener exists, Node no longer destroys sockets
       // it does not claim — a non-/term/ upgrade would hang the client
       // (no response, no close) instead of being torn down.
       socket.destroy();
       return;
     }
-    const name = url.pathname.slice('/term/'.length);
+
+    const origin = req.headers.origin;
+    if (origin !== undefined && origin !== allowedOrigin) {
+      rejectUpgrade(socket, 403, 'origin_mismatch');
+      return;
+    }
+
+    const ticket = url.searchParams.get('ticket');
+    const consumed = ticket === null || tickets === undefined ? undefined : tickets.consume(ticket);
+    if (consumed === undefined) {
+      rejectUpgrade(socket, 401, 'unauthenticated');
+      return;
+    }
+
+    const name = pathname.slice('/term/'.length);
     if (
       name.length === 0 ||
       name.includes('/') ||
@@ -181,11 +284,19 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
       // Complete the handshake first so the client gets a real close code
       // (4404) for a shape-invalid name, before any gateway interaction.
       wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on('error', onEarlyWsError);
         ws.close(CLOSE_NOT_FOUND);
       });
       return;
     }
+
+    if (consumed.sandbox !== name) {
+      rejectUpgrade(socket, 401, 'unauthenticated');
+      return;
+    }
+
     wss.handleUpgrade(req, socket, head, (ws) => {
+      ws.on('error', onEarlyWsError);
       void handleSocket(ws, name, url.searchParams, deps);
     });
   });
@@ -225,6 +336,14 @@ async function handleSocket(
       cols: parseGeometryParam(params.get('cols')),
       rows: parseGeometryParam(params.get('rows')),
     });
+    // 1 = OPEN. The client may have closed or reset during the awaits
+    // above; its 'close' has then already fired and runSession's handlers
+    // would never run, leaking the attached exec. Cancel it instead.
+    if (ws.readyState !== 1) {
+      session.cancel();
+      void session.done.catch(() => {});
+      return;
+    }
     void runSession(ws, sandboxName, session, deps);
   } catch (err) {
     const code = errorCode(err);

@@ -3,6 +3,10 @@ import { Terminal as XtermTerminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'react';
 
+// Mirrors the shared constant (packages/shared/src/auth.ts); no dependency
+// added here (#74 ASSUMPTION A11 — the shared package is wired in #75).
+const TERM_TICKET_PATH = '/api/term/ticket';
+
 export interface TerminalProps {
   sandboxName: string;
   wsUrl: string;
@@ -42,6 +46,7 @@ export function Terminal({ sandboxName, wsUrl }: TerminalProps) {
       return;
     }
 
+    let disposed = false;
     const term = new XtermTerminal();
     term.open(container);
     const fit = new FitAddon();
@@ -120,34 +125,82 @@ export function Terminal({ sandboxName, wsUrl }: TerminalProps) {
       }
     };
 
-    const openSocket = (): void => {
-      let sawTerminalFrame = false;
-      const ws = new WebSocket(wsUrl);
-      wsRef.current = ws;
+    // Generation guard (quality review L7): `openSocket` is async (it
+    // awaits the ticket fetch before creating a WebSocket). A Reconnect
+    // click — or any other `openSocket()` call — while a previous call's
+    // fetch is still in flight would otherwise let BOTH calls create a
+    // socket; the second overwrites `wsRef.current`, leaking the first.
+    // Each call captures the generation at start and bails before
+    // creating anything if a later call has already superseded it.
+    let socketGeneration = 0;
 
-      const onSocketOpen = (): void => {
-        // The bridge attached at 0x0 (server default); re-deliver the fitted
-        // geometry after every (re)attach by resetting the change tracker.
-        lastCols = 0;
-        lastRows = 0;
-        fitAndSendGeometry();
-      };
-      const onSocketMessage = (event: MessageEvent): void => {
-        const raw = String(event.data);
-        sawTerminalFrame = handleBridgeFrame(raw);
-      };
-      const onSocketClose = (): void => {
-        if (sawTerminalFrame) {
+    const openSocket = (): void => {
+      const myGeneration = ++socketGeneration;
+      const isCurrent = (): boolean => !disposed && myGeneration === socketGeneration;
+
+      void (async (): Promise<void> => {
+        let ticket: string;
+        try {
+          const res = await fetch(TERM_TICKET_PATH, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ sandbox: sandboxName }),
+          });
+          if (res.status === 401) {
+            if (isCurrent()) {
+              setStatus({ kind: 'error', message: 'not signed in — reload to sign in' });
+            }
+            return;
+          }
+          if (!res.ok) {
+            if (isCurrent()) {
+              setStatus({ kind: 'closed', reason: 'connection lost' });
+            }
+            return;
+          }
+          const body = (await res.json()) as { ticket: string };
+          ticket = body.ticket;
+        } catch {
+          if (isCurrent()) {
+            setStatus({ kind: 'closed', reason: 'connection lost' });
+          }
           return;
         }
-        // Abnormal close without an in-band frame (bridge restart, network
-        // death) — still surface the reconnect control.
-        setStatus({ kind: 'closed', reason: 'connection lost' });
-      };
+        if (!isCurrent()) {
+          return;
+        }
 
-      ws.onopen = onSocketOpen;
-      ws.onmessage = onSocketMessage;
-      ws.onclose = onSocketClose;
+        let sawTerminalFrame = false;
+        const url = new URL(wsUrl, window.location.href);
+        url.searchParams.set('ticket', ticket);
+        const ws = new WebSocket(url);
+        wsRef.current = ws;
+
+        const onSocketOpen = (): void => {
+          // The bridge attached at 0x0 (server default); re-deliver the fitted
+          // geometry after every (re)attach by resetting the change tracker.
+          lastCols = 0;
+          lastRows = 0;
+          fitAndSendGeometry();
+        };
+        const onSocketMessage = (event: MessageEvent): void => {
+          const raw = String(event.data);
+          sawTerminalFrame = handleBridgeFrame(raw);
+        };
+        const onSocketClose = (): void => {
+          if (sawTerminalFrame) {
+            return;
+          }
+          // Abnormal close without an in-band frame (bridge restart, network
+          // death) — still surface the reconnect control.
+          setStatus({ kind: 'closed', reason: 'connection lost' });
+        };
+
+        ws.onopen = onSocketOpen;
+        ws.onmessage = onSocketMessage;
+        ws.onclose = onSocketClose;
+      })();
     };
     openSocketRef.current = openSocket;
 
@@ -161,12 +214,13 @@ export function Terminal({ sandboxName, wsUrl }: TerminalProps) {
     openSocket();
 
     return () => {
+      disposed = true;
       observer.disconnect();
       wsRef.current?.close();
       wsRef.current = null;
       term.dispose();
     };
-  }, [wsUrl]);
+  }, [wsUrl, sandboxName]);
 
   const handleReconnect = (): void => {
     const previous = wsRef.current;

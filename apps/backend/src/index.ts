@@ -1,22 +1,39 @@
 import { createApp } from './app.js';
+import {
+  bindAuthStores,
+  createOidcClient,
+  createTicketStore,
+  loadAuthConfig,
+} from './auth/index.js';
 import { loadConfig, resolveStaticDir } from './config.js';
 import { createPool, loadDatabaseConfig, runMigrations, verifyConnection } from './db/index.js';
 import { createGatewayClient } from './gateway/client.js';
+import { buildLoggerOptions, resolveLogLevel } from './logging.js';
 
 async function run(): Promise<void> {
   const config = loadConfig(process.env);
+  // Load the auth config BEFORE connecting the pool so a misconfigured
+  // AUTH_* leg fails fast, before any network I/O.
+  const authConfig = loadAuthConfig(process.env);
   const dbConfig = loadDatabaseConfig(process.env);
   const db = createPool(dbConfig);
   await verifyConnection(db, dbConfig.target);
   await runMigrations(db);
   const gateway = await createGatewayClient(config);
-  const app = createApp({
+  const app = await createApp({
     clone: { gateway, config },
     launch: { gateway, config },
     term: { gateway, config },
     sandboxes: { gateway, config },
     staticDir: resolveStaticDir(process.env),
     db,
+    logger: buildLoggerOptions(resolveLogLevel(process.env)),
+    auth: {
+      config: authConfig,
+      oidc: createOidcClient(authConfig),
+      stores: bindAuthStores(db),
+      tickets: createTicketStore(),
+    },
   });
   await app.listen({ port: config.port, host: '0.0.0.0' });
 }

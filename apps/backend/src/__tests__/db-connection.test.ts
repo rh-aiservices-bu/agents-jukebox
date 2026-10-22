@@ -160,14 +160,14 @@ describe('verifyConnection', () => {
 
 describe('createApp db option', () => {
   it('createApp() without db still serves /api/health', async () => {
-    const app = createApp();
+    const app = await createApp();
     const res = await app.inject({ method: 'GET', url: '/api/health' });
     expect(res.statusCode).toBe(200);
   });
 
   it('createApp({ db }) ends the pool on app.close()', async () => {
     const end = vi.fn().mockResolvedValue(undefined);
-    const app = createApp({ db: { end } as unknown as Pool });
+    const app = await createApp({ db: { end } as unknown as Pool });
     await app.close();
     expect(end).toHaveBeenCalledOnce();
   });

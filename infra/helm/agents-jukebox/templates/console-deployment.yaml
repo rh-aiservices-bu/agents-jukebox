@@ -98,6 +98,32 @@ spec:
               value: {{ .Values.console.openshell.oidc.mountPath }}/{{ .Values.console.openshell.oidc.secretKey }}
             {{- end }}
             {{- end }}
+            # Console login (issue #74): issuer/publicUrl are non-secret but
+            # have no safe default (NOTES.txt warns when either is empty);
+            # the session secret — and the IdP client secret, when set — are
+            # file PATHS only (invariant 6, the OIDC pattern above).
+            {{- if .Values.console.auth.issuer }}
+            - name: AUTH_ISSUER
+              value: {{ .Values.console.auth.issuer | quote }}
+            {{- end }}
+            {{- if .Values.console.auth.publicUrl }}
+            - name: AUTH_PUBLIC_URL
+              value: {{ .Values.console.auth.publicUrl | quote }}
+            {{- end }}
+            - name: AUTH_CLIENT_ID
+              value: {{ .Values.console.auth.clientId | quote }}
+            - name: AUTH_ADMIN_GROUP
+              value: {{ .Values.console.auth.adminGroup | quote }}
+            - name: AUTH_SESSION_HOURS
+              value: {{ .Values.console.auth.sessionHours | quote }}
+            - name: AUTH_SESSION_SECRET_PATH
+              value: {{ .Values.console.auth.mountPath }}/session-secret
+            {{- if .Values.console.auth.clientSecret.secretName }}
+            - name: AUTH_CLIENT_SECRET_PATH
+              value: {{ .Values.console.auth.mountPath }}/client-secret
+            {{- end }}
+            - name: LOG_LEVEL
+              value: {{ .Values.console.logLevel | quote }}
             # Database (issue #73): the target as a non-secret value, the
             # secret material as a mounted-Secret file PATH only (the
             # OPENSHELL_CLIENT_* / OIDC_CLIENT_SECRET_PATH pattern above).
@@ -141,6 +167,12 @@ spec:
             # (external), mounted by name only (no credential in the chart).
             - name: database
               mountPath: {{ .Values.console.database.mountPath }}
+              readOnly: true
+            # Console login Secret(s) (issue #74) — session secret and,
+            # when set, the confidential-client secret, projected under one
+            # mount as fixed filenames (no credential material in the chart).
+            - name: auth
+              mountPath: {{ .Values.console.auth.mountPath }}
               readOnly: true
           readinessProbe:
             httpGet:
@@ -188,3 +220,26 @@ spec:
               - key: {{ .Values.postgresql.externalUrlSecret.key }}
                 path: {{ .Values.postgresql.externalUrlSecret.key }}
             {{- end }}
+        # Console login Secret(s) (issue #74): a projected volume, because
+        # the session secret and the optional client secret may live in two
+        # different existing Secrets — a plain `secret:` volume can only
+        # reference one. defaultMode 0400 (owner read-only; the database
+        # volume above takes Kubernetes' own `secret:` default, 0444) is
+        # fine under the restricted SCC the same way: `fsGroup` adds the
+        # group read bit regardless of the file mode's owner bits.
+        - name: auth
+          projected:
+            defaultMode: 0400
+            sources:
+              - secret:
+                  name: {{ .Values.console.auth.sessionSecret.secretName }}
+                  items:
+                    - key: {{ .Values.console.auth.sessionSecret.secretKey }}
+                      path: session-secret
+              {{- if .Values.console.auth.clientSecret.secretName }}
+              - secret:
+                  name: {{ .Values.console.auth.clientSecret.secretName }}
+                  items:
+                    - key: {{ .Values.console.auth.clientSecret.secretKey }}
+                      path: client-secret
+              {{- end }}

@@ -55,18 +55,43 @@ Two clients, one per consumer:
   first login mints `aud: "account"` and the gateway rejects
   `invalid token: InvalidAudience` (S1 §4).
 - **Groups mapper**: add a group-membership mapper writing the
-  top-level claim `groups` with Full group path **off**, so tokens
-  carry `groups: ["agents-jukebox-users"]` — the group→role path
-  below consumes group names (S1 §6).
+  top-level claim `groups` with Full group path **off** and
+  **Add to ID token** ON (issue #74: the console's OIDC relying party
+  reads `groups` off the verified ID token, never the access token),
+  so tokens carry `groups: ["agents-jukebox-users"]` — the group→role
+  path below consumes group names (S1 §6). The admin group is
+  `agents-jukebox-admins` (`AUTH_ADMIN_GROUP` default, issue #74) —
+  membership grants the console's `admin` role. **This mapper is
+  distinct from the gateway client's own mapper setup above and must
+  be checked independently**: creating the claim WITHOUT "Add to ID
+  token" (e.g. the access-token-only form some kcadm recipes default
+  to) leaves the console's ID token with no `groups` claim at all —
+  the backend then logs `id token carries no groups claim — check the
+  console client groups mapper "Add to ID token"` (claim name only,
+  never a value) and silently grants every user zero roles, including
+  members of `agents-jukebox-admins`. If the console ever shows "admin
+  detection not working" with no other error, check this setting
+  first.
 - **Redirect URI**: Valid redirect URIs =
-  `https://agents-jukebox-<namespace>.apps.<cluster>/callback` — the
-  console Route auto-assigns the host `<route-name>-<namespace>.<apps-domain>`
-  from the pinned route name `agents-jukebox` (edge termination,
+  `https://<route-host>/api/auth/callback` — the console Route
+  auto-assigns the host `<route-name>-<namespace>.<apps-domain>` from
+  the pinned route name `agents-jukebox` (edge termination,
   `spec.host` omitted; M5 wave-1 Route template, decision 6 of the
   M5 plan). Substitute the dev-cluster actual namespace + apps domain
-  at enable time. Note: the console's in-app login flow is a later
-  milestone (M5 plan scope decision); the client is configured now so
-  later milestones inherit it.
+  at enable time.
+- **Post-logout redirect URI**: `https://<route-host>/` — the
+  console's `POST /api/auth/logout` (issue #74) returns the IdP's
+  end-session URL with this as `post_logout_redirect_uri`; it must be
+  in the client's Valid post-logout redirect URIs or Keycloak rejects
+  the redirect.
+- **Web origin**: `https://<route-host>` — defensive, not load-bearing
+  for the current flow (issue #74): the authorization request is a
+  top-level browser redirect and the code exchange happens
+  server-to-server from the backend, so Keycloak's Web Origins CORS
+  check (which only gates direct browser XHR to Keycloak, e.g. a JS
+  adapter's silent-SSO iframe or a userinfo call) never runs against
+  this design today. Set it anyway so a future direct browser call to
+  Keycloak from the console origin isn't blocked by a missing entry.
 - **CLI browser flow needs localhost redirect URIs (observed live,
   2026-10-21)**: `openshell gateway add` opens Keycloak's
   authorization-code + PKCE flow with an EPHEMERAL localhost callback

@@ -65,6 +65,29 @@ console:
   database:
     mountPath: /etc/agents-jukebox-db
     poolMax: 10
+  # Keycloak OIDC login for the console UI (issue #74). issuer/publicUrl
+  # are non-secret config but have no safe default — empty renders a
+  # backend that fails to start (loadAuthConfig requires both); NOTES.txt
+  # warns when either is empty. The session signing secret and the
+  # (optional, confidential-client) IdP client secret are NEVER values:
+  # both ride existing-Secret references only (invariant 6), mounted
+  # read-only at mountPath as session-secret / client-secret.
+  auth:
+    issuer: "" # e.g. https://keycloak.example.com/realms/agents-jukebox
+    clientId: agents-jukebox-console
+    publicUrl: "" # e.g. https://agents-jukebox-<namespace>.apps.<cluster> — origin only, no path
+    adminGroup: agents-jukebox-admins
+    sessionHours: 8
+    sessionSecret:
+      secretName: agents-jukebox-session # oc create secret generic agents-jukebox-session --from-literal=session-secret="$(openssl rand -base64 48)"
+      secretKey: session-secret
+    clientSecret:
+      secretName: "" # existing Secret in the release namespace; empty = public client (no client secret)
+      secretKey: client-secret
+    mountPath: /etc/agents-jukebox-auth
+  # Backend pino log level; redaction of cookie/authorization headers is
+  # unconditional regardless of level (src/logging.ts).
+  logLevel: info
 # Shared NON-SECRET env (ADR-006 channel 1): the console reads this ConfigMap
 # via its own ServiceAccount and bakes the entries into all six workload
 # templates at create time — new sandboxes only (each env change re-creates
@@ -140,9 +163,10 @@ postgresql:
 # wildcard cert terminates TLS at the router, the console keeps serving
 # HTTP on `console.port` (3000). `spec.host` is OMITTED so OpenShift auto-assigns
 # `<route-name>-<namespace>.<apps-domain>`; with the pinned name the
-# deployed host matches #13's redirect-URI pattern
-# `https://agents-jukebox-<namespace>.apps.<cluster>/callback`. The name is
-# a value (route.name) so a colliding release name can override it.
+# deployed host matches the Keycloak console client's redirect URI
+# pattern `https://agents-jukebox-<namespace>.apps.<cluster>/api/auth/callback`
+# (issue #74; see docs/architecture/keycloak-configuration.md). The name
+# is a value (route.name) so a colliding release name can override it.
 route:
   enabled: true
   name: agents-jukebox

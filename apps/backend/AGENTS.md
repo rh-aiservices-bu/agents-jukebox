@@ -17,10 +17,18 @@
 - `@nvidia/openshell-sdk` runtime imports live ONLY in `src/gateway/`
   (single integration point; other modules import SDK types only).
 - Tests use `fastify.inject` (in-memory, no sockets) — never start a
-  server in a test. Store tests run against a real PostgreSQL when
+  server in a test (the one exception is `term.test.ts`, which
+  legitimately needs a real HTTP+WS server to exercise the upgrade
+  handshake). Store tests run against a real PostgreSQL when
   `TEST_DATABASE_URL` is set and skip otherwise (Phase 3, M7) — use
   `src/__tests__/helpers/test-database.ts` (`describeWithDatabase`,
-  `createTestSchema`).
+  `createTestSchema`). Any route behind the auth gate needs a session:
+  `src/__tests__/helpers/auth.ts` exports `testAuthDeps()` (an
+  `AuthDeps` wired to a fake in-process IdP, `src/__tests__/helpers/fake-idp.ts`)
+  to pass as `createApp({ auth: await testAuthDeps() })`, and
+  `withSession(app)` wraps `app.inject` with a signed session cookie +
+  matching Origin header — `withSession(app)({ method, url, ... })` in
+  place of `app.inject({ ... })`.
 - Target module layout (Phase 3, `docs/architecture/overview.md`
   § Backend modules): `gateway/`, `db/` (pool, `migrations/*.sql`,
   stores), `auth/`, `agents/`, `policy/`, `credentials/`, `term/`,

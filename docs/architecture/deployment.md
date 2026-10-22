@@ -74,9 +74,12 @@ before it.
 6. **The console Helm release last** — one release into the `openshell`
    sandbox namespace (M3-a topology); it mounts the repos PVC and calls
    the gateway, so everything above must be in place. Create the
-   PostgreSQL password Secret (`postgresql.existingSecret`, below) before
-   this step — the chart never templates it and `helm install` fails
-   loud without it.
+   PostgreSQL password Secret (`postgresql.existingSecret`, below) and
+   the console login session Secret (`console.auth.sessionSecret`,
+   `## Console login (Keycloak)` below) before this step — the chart
+   never templates either and `helm install` fails loud without the
+   PostgreSQL one; the console pod itself fails to start without a
+   readable session secret.
 
 ## Storage classes
 
@@ -122,6 +125,47 @@ runner serialises on a Postgres advisory lock, so the first console pod to
 reach `runMigrations` wins and the rest no-op. The first console pod may
 restart a few times until PostgreSQL's readiness probe passes — this is
 expected, not a failure.
+
+## Console login (Keycloak)
+
+Issue #74: the console is an OIDC relying party of the same Keycloak
+realm the gateway uses (`docs/architecture/keycloak-configuration.md`
+covers the realm/client/mapper setup — the console client's redirect
+URI, post-logout redirect URI and web origin all key off the Route
+host). Pre-create the session-signing Secret before `helm
+install`/`upgrade` — the chart never templates a secret value
+(invariant 6):
+
+```sh
+oc -n openshell create secret generic agents-jukebox-session \
+  --from-literal=session-secret="$(openssl rand -base64 48)"
+```
+
+Values (all under `console.auth.*` unless noted):
+
+| Key | Meaning |
+|---|---|
+| `console.auth.issuer` | Keycloak realm issuer URL (`AUTH_ISSUER`) — no safe default; empty fails the console at startup |
+| `console.auth.publicUrl` | Console origin, no path (`AUTH_PUBLIC_URL`) — no safe default; empty fails the console at startup |
+| `console.auth.clientId` | Console client id (`AUTH_CLIENT_ID`), default `agents-jukebox-console` |
+| `console.auth.adminGroup` | Group granting the console's `admin` role (`AUTH_ADMIN_GROUP`), default `agents-jukebox-admins` |
+| `console.auth.sessionHours` | Session cookie lifetime in hours (`AUTH_SESSION_HOURS`), default `8`, range 1..24 |
+| `console.auth.sessionSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the HS256 session-signing secret (≥32 chars) |
+| `console.auth.clientSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the IdP client secret — empty `secretName` = public client (PKCE, no secret) |
+| `console.auth.mountPath` | Where the console mounts the auth Secret(s), default `/etc/agents-jukebox-auth` |
+| `console.logLevel` | Backend pino log level (`LOG_LEVEL`), default `info`; cookie/authorization headers are redacted at every level |
+
+`helm template`/`install` without `console.auth.issuer` and
+`console.auth.publicUrl` set still renders (the chart does not `fail`
+on them — unlike the PostgreSQL exactly-one-of guard above), but
+`NOTES.txt` prints a warning and the console container fails fast at
+startup (`loadAuthConfig` requires both). The session is a stateless
+signed cookie (ADR-011 as amended by issue #74) — no server-side
+revocation, no refresh; expiry forces re-login. `/term` upgrade
+tickets are minted in-memory per console pod (ADR-011 amendment) —
+safe only because `replicaCount: 1` (the single-image console runs one
+replica; a multi-replica ticket store is tracked as a follow-up, not
+built here).
 
 ## Fresh-cluster gotchas
 
@@ -169,3 +213,11 @@ live under `console.*` (renamed from `backend.*` in #72; `frontend.*`
 removed — a stale overlay fails the render). The full picture — gateway,
 controller, PVC, templates, relation to ccbox — lives in the
 [architecture overview's Deployment topology](overview.md) section.
+
+Login (issue #74) rides the same single Deployment: the session is an
+HttpOnly signed cookie (not server-side state) and `/term` upgrade
+tickets live in an in-memory, per-pod store — both are safe only
+because the console is ONE replica (`replicaCount: 1`). Scaling the
+console to more than one replica would need a shared ticket store (and
+likely a shared or sticky-routed session verification path); that is
+explicitly out of scope here and tracked as a follow-up, not built.

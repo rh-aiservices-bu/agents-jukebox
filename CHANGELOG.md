@@ -20,6 +20,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   numbered migrations at startup (fails loud), `postgresql.*` chart values
   (StatefulSet + PVC + Service, existing-Secret password, `externalUrlSecret`
   alternative), CI Postgres service container.
+- Keycloak login on the console (#74): OIDC Authorization Code + PKCE
+  flow (`src/auth/`), an HttpOnly signed session cookie (`@fastify/jwt`,
+  8h default, `AUTH_SESSION_HOURS`), `GET /api/auth/{info,login,callback,me}`
+  and `POST /api/auth/logout`, a single global gate rejecting every
+  `/api/*` route except health and the four public auth routes plus an
+  Origin/CSRF check on unsafe methods, admin role from the
+  `AUTH_ADMIN_GROUP` groups claim, and short-lived single-use tickets
+  (`POST /api/term/ticket`) authenticating `/term` websocket upgrades.
+  `console.auth.*` chart values (existing-Secret session/client secret
+  references only), `docs/architecture/keycloak-configuration.md` and
+  `deployment.md` updated for the console client's redirect/post-logout
+  URIs and web origin.
 
 ### Changed
 
