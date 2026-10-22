@@ -8,6 +8,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Added
+
+- Per-harness network baselines (#71): `packages/shared` exports
+  `HARNESS_NETWORK_BASELINE`, `HARNESS_NETWORK_BASELINE_COMMON` and a
+  `harnessNetworkBaseline()` helper, derived from ccbox's
+  `firewall-domains*.txt` (provenance commit recorded in
+  `network-baselines.ts`), with a documented refresh script. Data only —
+  M9 (9.3) composes it into the effective policy.
+
 ### Changed
 
 - **Project redirection to the agent portal (Phase 3).** The product is
