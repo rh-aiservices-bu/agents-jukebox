@@ -130,6 +130,7 @@ step_namespace() {
 
 step_controller() {
   log "==> step: controller"
+  _ensure_cache_dir
   local file="$CACHE_DIR/sandbox.yaml"
   if [ ! -f "$file" ]; then
     curl -sfL -o "$file" "$SANDBOX_URL" || {
@@ -167,6 +168,7 @@ step_controller() {
 
 _gateway_chart_tgz() {
   local tgz
+  _ensure_cache_dir
   tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "helm-chart-${GATEWAY_CHART_VERSION}.tgz" -print -quit 2>/dev/null)
   if [ -z "$tgz" ]; then
     helm pull "$GATEWAY_CHART_REF" --version "$GATEWAY_CHART_VERSION" -d "$CACHE_DIR"
@@ -382,6 +384,7 @@ step_verify() {
   # so the three checks below would otherwise report a bare "<no
   # response>" either way, leaving the operator to guess. Check once,
   # explicitly, and give the real reason (review finding N4).
+  _ensure_cache_dir
   local tls_err_file
   tls_err_file=$(mktemp -p "$TMPD")
   if ! curl -sS -o /dev/null "${PUBLIC_URL}/api/health" 2>"$tls_err_file"; then

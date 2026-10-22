@@ -231,14 +231,27 @@ readonly SANDBOX_SHA256="b995db5839f2bdca3a24b8bbefdec405df662d6dd223eec8f5dc740
 # Under logs/dev-install/cache/, not $HOME/.cache (review finding N2):
 # the home directory resets on container restart in this project's dev
 # sandboxes (lessons.md), same reasoning as every other durable path this
-# file defines. Verified gitignored the same way those are.
+# file defines.
+#
+# The path itself is computed eagerly, at source time: repo_root() has a
+# non-git fallback, so this alone never requires git — `install.sh list`
+# stays git-less. Verifying it's actually gitignored (require_gitignored
+# shells out to `git check-ignore`) and creating the directory/TMPD are
+# deferred to _ensure_cache_dir, called by the one or two steps that
+# actually need a download cache or a scratch dir — not at source time,
+# so `list` and any step that touches neither never pay that cost or
+# that requirement.
 CACHE_DIR="$(repo_root)/logs/dev-install/cache"
-require_gitignored "$CACHE_DIR"
-mkdir -p -- "$CACHE_DIR"
+TMPD=""
 
-TMPD=$(mktemp -d -p "$CACHE_DIR")
-# shellcheck disable=SC2064 # intentional: expand TMPD now, not at trap time.
-trap "rm -rf -- '$TMPD'" EXIT
+_ensure_cache_dir() {
+  [ -n "$TMPD" ] && return 0
+  require_gitignored "$CACHE_DIR"
+  mkdir -p -- "$CACHE_DIR"
+  TMPD=$(mktemp -d -p "$CACHE_DIR")
+  # shellcheck disable=SC2064 # intentional: expand TMPD now, not at trap time.
+  trap "rm -rf -- '$TMPD'" EXIT
+}
 
 # --- secret-safe primitives --------------------------------------------------
 
