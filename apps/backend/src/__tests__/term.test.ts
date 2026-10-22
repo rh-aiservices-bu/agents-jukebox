@@ -1,3 +1,4 @@
+import net from 'node:net';
 import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -773,5 +774,47 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
     });
     expect(bad.statusCode).toBe(400);
     expect(bad.json().error.code).toBe('invalid_name');
+  });
+
+  it('M1 regression: an unparsable absolute-form upgrade target closes the socket instead of crashing the process', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port } = await startApp(fake);
+
+    // Absolute-form request-target with a malformed IPv6 host (no closing
+    // `]`): `new URL(req.url, 'http://localhost')` throws for this target,
+    // and the raw 'upgrade' listener ran outside any try/catch — an
+    // uncaught throw there crashed the whole process (term.ts:211).
+    const response = await new Promise<Buffer>((resolve, reject) => {
+      const socket = net.createConnection({ port, host: '127.0.0.1' }, () => {
+        socket.write(
+          'GET http://[::1/term/sb-1?ticket=x HTTP/1.1\r\n' +
+            'Host: 127.0.0.1\r\n' +
+            'Upgrade: websocket\r\n' +
+            'Connection: Upgrade\r\n' +
+            'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+            'Sec-WebSocket-Version: 13\r\n\r\n',
+        );
+      });
+      const chunks: Buffer[] = [];
+      socket.on('data', (chunk) => chunks.push(chunk));
+      socket.on('close', () => resolve(Buffer.concat(chunks)));
+      socket.on('error', reject);
+    });
+    // Never a successful handshake (101); either no bytes (destroyed
+    // before any response) or a plain HTTP rejection — never a crash.
+    expect(response.toString('utf8')).not.toMatch(/^HTTP\/1\.1 101/);
+
+    // The server (and the process it runs in) must still be alive and
+    // serving requests afterward.
+    const health = await new Promise<Buffer>((resolve, reject) => {
+      const socket = net.createConnection({ port, host: '127.0.0.1' }, () => {
+        socket.write('GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n');
+      });
+      const chunks: Buffer[] = [];
+      socket.on('data', (chunk) => chunks.push(chunk));
+      socket.on('end', () => resolve(Buffer.concat(chunks)));
+      socket.on('error', reject);
+    });
+    expect(health.toString('utf8')).toMatch(/^HTTP\/1\.1 200/);
   });
 });

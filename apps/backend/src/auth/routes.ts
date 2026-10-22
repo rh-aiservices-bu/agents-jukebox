@@ -1,9 +1,10 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import type {
-  AuthErrorCode,
-  AuthInfoResponse,
-  CurrentUserResponse,
-  LogoutResponse,
+import {
+  AUTH_ERROR_QUERY_PARAM,
+  type AuthErrorCode,
+  type AuthInfoResponse,
+  type CurrentUserResponse,
+  type LogoutResponse,
 } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { sha256CodeChallenge } from './oidc.js';
@@ -21,7 +22,7 @@ function redirectToError(
   publicUrl: string,
   code: AuthErrorCode,
 ): unknown {
-  return reply.redirect(`${publicUrl}/?auth_error=${code}`);
+  return reply.redirect(`${publicUrl}/?${AUTH_ERROR_QUERY_PARAM}=${code}`);
 }
 
 function timingSafeStringEqual(a: string, b: string): boolean {

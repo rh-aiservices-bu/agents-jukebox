@@ -115,6 +115,29 @@ describe('createOidcClient', () => {
     void config;
   });
 
+  it('exchangeCode uses HTTP Basic auth for a confidential client whose secret has reserved characters', async () => {
+    // RFC 6749 §2.3.1: the client_id/client_secret pair is form-urlencoded
+    // before being base64-encoded into the Basic header. A secret with
+    // reserved characters (+, /, =, %, :) only round-trips if both oidc.ts
+    // and the IdP decode it that way — this fails on a naive raw
+    // `Buffer.from(id:secret)` comparison.
+    const { client, idp, config } = await setup({ clientSecret: 'a+b/c=d%e:f' });
+    const authUrl = await client.authorizationUrl({
+      state: 's',
+      codeChallenge: sha256CodeChallenge('verifier'),
+      nonce: 'n',
+      redirectUri: REDIRECT_URI,
+    });
+    const code = await idp.authorize(authUrl);
+    const { idToken } = await client.exchangeCode({
+      code,
+      codeVerifier: 'verifier',
+      redirectUri: REDIRECT_URI,
+    });
+    expect(typeof idToken).toBe('string');
+    void config;
+  });
+
   it('exchangeCode rejects when the token endpoint requires Basic auth and none is sent', async () => {
     // Prove the fake IdP's client-auth check is real: a client configured
     // WITHOUT a secret (public, sends client_id in the body) exchanging

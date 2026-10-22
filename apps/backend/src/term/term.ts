@@ -208,7 +208,17 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
   });
 
   app.server.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url ?? '/', 'http://localhost');
+    // Guard against an unparsable absolute-form request-target (e.g. a
+    // malformed host like `http://[::1`): the WHATWG URL parser throws,
+    // and this listener runs outside Fastify's error handling — an
+    // uncaught throw here would crash the whole process.
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost');
+    } catch {
+      socket.destroy();
+      return;
+    }
     // Percent-decode defensively (mirrors plugin.ts's gate normalisation):
     // an undecodable pathname is kept raw, which still fails the
     // '/term/' prefix check or the NAME_PATTERN check below — never a

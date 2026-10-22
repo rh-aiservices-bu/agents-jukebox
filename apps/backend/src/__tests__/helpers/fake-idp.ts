@@ -117,8 +117,23 @@ export async function createFakeIdp(opts: {
         const headers = (init?.headers ?? {}) as Record<string, string>;
         const authHeader = headers.authorization ?? headers.Authorization;
         if (clientSecret !== undefined) {
-          const expected = `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}`;
-          if (authHeader !== expected) {
+          // RFC 6749 §2.3.1: the id and secret are application/x-www-form-
+          // urlencoded, THEN base64-encoded into the Basic header — mirror
+          // oidc.ts's encoding so a secret with reserved characters
+          // (`+`, `/`, `=`, `%`, `:`, ...) round-trips the same way a real
+          // IdP (e.g. Keycloak) decodes it.
+          let decoded: { user: string; pass: string } | undefined;
+          if (authHeader?.startsWith('Basic ') === true) {
+            const raw = Buffer.from(authHeader.slice('Basic '.length), 'base64').toString('utf8');
+            const sep = raw.indexOf(':');
+            if (sep !== -1) {
+              decoded = {
+                user: decodeURIComponent(raw.slice(0, sep).replace(/\+/g, '%20')),
+                pass: decodeURIComponent(raw.slice(sep + 1).replace(/\+/g, '%20')),
+              };
+            }
+          }
+          if (decoded === undefined || decoded.user !== clientId || decoded.pass !== clientSecret) {
             return new Response(JSON.stringify({ error: 'invalid_client' }), { status: 401 });
           }
         } else if (params.get('client_id') !== clientId) {
