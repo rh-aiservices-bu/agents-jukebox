@@ -137,8 +137,10 @@ amendment; realm setup in
   /api/term/ticket`, 30 s, bound to the sandbox name and `sub`) and
   opens `/term/<name>?ticket=…`. The `/term` upgrade runs on the raw
   `http.Server 'upgrade'` event, outside Fastify's gate: it checks
-  Origin, consumes the ticket and checks the name before
-  `handleUpgrade`, answering a raw 401/403 otherwise. Tickets live in
+  Origin and consumes the ticket before `handleUpgrade`, answering a raw
+  401/403 on a bad Origin or a missing/expired/reused ticket; a
+  shape-invalid name (ticket otherwise valid) instead completes the
+  handshake and closes with 4404. Tickets live in
   memory per pod, so the console runs one replica until #101.
 
 ## Frontend modules
@@ -153,7 +155,7 @@ amendment; realm setup in
 | `components/SandboxPanel.tsx`, `components/SandboxDetail.tsx`, `lib/sandboxStore.ts`, `lib/workers.ts` | Not mounted by `App.tsx` since the #75 shell replaced `ConsoleShell.tsx`; kept with their tests because M8 item 8.6 re-hosts the sandbox detail/panel inside the agent page |
 
 Login is a single redirect to `/api/auth/login`; the Keycloak code-flow
-callback is handled entirely by the backend (ADR-012), so there is no
+callback is handled entirely by the backend (ADR-011), so there is no
 SPA-side OAuth callback route. The SPA never reads or writes the
 session: it lives only in the HttpOnly `aj_session` cookie, sent with
 `credentials: 'same-origin'` on every API call.

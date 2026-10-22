@@ -92,11 +92,11 @@ the three choices this decision deferred:
   does not re-verify it against anything (there is no per-agent
   ownership model yet — any authenticated user may mint a ticket for
   any sandbox name, same as every other route today). The recorded
-  `sub` is for the per-agent authorization work landing in #75+, not a
+  `sub` is for the per-agent authorization work in M8 (8.2/8.5), not a
   guarantee enforced by #74. This is correct only because the console
   runs `replicaCount: 1` (`docs/architecture/deployment.md` § Console
-  login); a multi-replica console needs a shared ticket store
-  (follow-up, not built in #74).
+  login); a multi-replica console needs a shared ticket store, tracked
+  as #101.
 
 No option considered above changes; this records the transport/storage
 details the original decision left to the implementation.

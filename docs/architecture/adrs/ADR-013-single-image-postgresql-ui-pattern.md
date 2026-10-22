@@ -75,5 +75,5 @@ other console, `rh-aiservices-bu/sardeenz`.
   `@patternfly/react-icons` deep per-icon imports. Sardeenz's
   `OAuthCallback.tsx` was not ported: this console's login flow is a
   single redirect to `/api/auth/login`, with the Keycloak callback
-  handled entirely server-side (ADR-012), so there is no SPA-side OAuth
+  handled entirely server-side (ADR-011), so there is no SPA-side OAuth
   callback route.

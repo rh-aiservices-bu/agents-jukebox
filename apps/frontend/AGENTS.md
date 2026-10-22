@@ -15,7 +15,7 @@
   React 19, Biome and `fetch`; sardeenz is React 18 + eslint + axios.
   Sardeenz's `OAuthCallback.tsx` has no port here: this console's login
   is a single redirect to `/api/auth/login` and the Keycloak callback is
-  handled entirely by the backend (ADR-012), so there is no SPA-side
+  handled entirely by the backend (ADR-011), so there is no SPA-side
   callback route or page.
 - Icons: deep per-icon imports only, e.g.
   `@patternfly/react-icons/dist/esm/icons/bell-icon`; never the

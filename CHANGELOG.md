@@ -127,6 +127,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - A PostgreSQL server with a private CA cannot be verified: the chart has
   no CA bundle mount (#107).
 - No harness runs through the console yet (M6 6.1–6.3).
+- M7 hardening and doc lows from the #72/#73 reviews and the drift checks
+  (#99): items 1–29, partly fixed (14 and 17–23 fixed, by #74–#76 and
+  later doc fixes; the rest open).
+- PostgreSQL has no NetworkPolicy restricting ingress to the console pod
+  (#100).
 
 ## [0.3.3] — 2026-10-22
 

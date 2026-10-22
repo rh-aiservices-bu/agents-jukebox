@@ -195,7 +195,7 @@ frontend 0.3.3 — no M7 build deployed.
 - Follow-ups from the M7 reviews:
   [#99](https://github.com/rh-aiservices-bu/agents-jukebox/issues/99)
   hardening lows (static serving, image build context, DB URL, docs;
-  items 17 and 20–23 fixed by #76);
+  items 14 and 17–23 fixed, by #74–#76 and later doc fixes);
   [#100](https://github.com/rh-aiservices-bu/agents-jukebox/issues/100)
   NetworkPolicy restricting PostgreSQL ingress to the console pod;
   [#101](https://github.com/rh-aiservices-bu/agents-jukebox/issues/101)

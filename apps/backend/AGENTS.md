@@ -61,10 +61,18 @@
   | `DATABASE_POOL_MAX` | optional | 10 |
   | `DATABASE_CONNECT_TIMEOUT_MS` | optional | 10000 |
 
-- Startup order (`src/index.ts`): config → DB config → pool → `verifyConnection`
-  → `runMigrations` → gateway → `createApp` → `listen`. Any failure prints one
-  `ERR: database unreachable at <host>:<port>/<db>: <code>: <message>` line
-  (never the connection string) and exits 1.
+- Startup order (`src/index.ts`): `loadConfig` → `loadAuthConfig` →
+  `loadDatabaseConfig` → `createPool` → `verifyConnection` → `runMigrations`
+  → `createGatewayClient` → `createApp` → `listen`. `loadAuthConfig` runs
+  right after `loadConfig` and before any DB/gateway I/O, so a
+  misconfigured `AUTH_*` block fails fast. A single top-level `.catch` wraps
+  the whole sequence and prints `ERR: <message>` (never the connection
+  string) before `process.exit(1)` — the message differs by failing step:
+  a missing/invalid env var reports its own `required environment variable
+  … is missing or empty` (or similar) message, a DB connectivity failure
+  from `verifyConnection` reports `database unreachable at <host>:<port>/<db>:
+  <code>: <message>`, and a migration failure reports `runMigrations`'s own
+  message (e.g. `migrations directory not found: …`).
 - Migration rules: next free 3-digit number (`NNN-name.sql`, lowercase
   kebab-case name); never edit an already-applied file — add a new one;
   transaction-safe SQL only (no `CREATE INDEX CONCURRENTLY`, no own
