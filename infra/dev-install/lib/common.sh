@@ -228,7 +228,12 @@ readonly SANDBOX_SHA256="b995db5839f2bdca3a24b8bbefdec405df662d6dd223eec8f5dc740
 
 # --- cache / scratch (download cache only — never secret material) ---------
 
-CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agents-jukebox"
+# Under logs/dev-install/cache/, not $HOME/.cache (review finding N2):
+# the home directory resets on container restart in this project's dev
+# sandboxes (lessons.md), same reasoning as every other durable path this
+# file defines. Verified gitignored the same way those are.
+CACHE_DIR="$(repo_root)/logs/dev-install/cache"
+require_gitignored "$CACHE_DIR"
 mkdir -p -- "$CACHE_DIR"
 
 TMPD=$(mktemp -d -p "$CACHE_DIR")
@@ -237,14 +242,22 @@ trap "rm -rf -- '$TMPD'" EXIT
 
 # --- secret-safe primitives --------------------------------------------------
 
-# Prints N random alphanumeric characters with NO trailing newline — use
-# only in a pipe or command substitution, never bare (bare would put the
-# value on stdout as a terminal line, which contracts §3 forbids for
-# anything but the test-user password path's own write). openssl is not
-# installed on the operator's host (Facts), so this uses /dev/urandom.
+# Prints exactly N random alphanumeric characters with NO trailing
+# newline — use only in a pipe or command substitution, never bare (bare
+# would put the value on stdout as a terminal line, which contracts §3
+# forbids for anything but the test-user password path's own write).
+# openssl is not installed on the operator's host (Facts), so this uses
+# /dev/urandom. base64's alphabet is 64 symbols wide but only 62 are
+# alnum (+ and / are stripped by `tr -dc`), so a single `head -c 48 |
+# base64` pass can come up short of N filtered characters (review finding
+# S5 — this used to silently hand back 61-63 chars for N=64). Loop,
+# pulling more entropy each time, until there's enough to cut to exactly N.
 rand_secret() {
-  local n="$1"
-  head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c "$n"
+  local n="$1" buf=""
+  while [ "${#buf}" -lt "$n" ]; do
+    buf+=$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')
+  done
+  printf '%s' "${buf:0:$n}"
 }
 
 # Creates/updates a single-key Secret from this function's own stdin.
