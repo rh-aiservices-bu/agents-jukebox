@@ -1,14 +1,23 @@
 # MaaS host is substituted at install; see infra/dev-install/README.md
+#
+# #70/spike S-C: calling RHOAI MaaS's Anthropic Messages route
+# (`/v1/messages`) — the route exists and returns a valid Anthropic
+# Messages response, but the chunked stream never sends the terminating
+# zero-length chunk, so Claude Code hangs waiting for it (confirmed with
+# this exact profile, `ANTHROPIC_LOG=debug`: 200 in ~0.5s, then "Slow
+# first byte", no further output). Wired and blocked pending a follow-up
+# issue (translating proxy, or an upstream fix) — see
+# docs/project/lessons.md and .omp/plans/m6-spike-sc.md.
 id: m8-ccbox-claude-maas
 display_name: ccbox Claude Code via RHOAI MaaS
-description: Claude Code CLI inside quay.io/guimou/ccbox calling the RHOAI MaaS OpenAI-compatible gateway
+description: Claude Code CLI inside quay.io/guimou/ccbox calling RHOAI MaaS's Anthropic Messages route (`/v1/messages`)
 category: inference
 inference_capable: true
 credentials:
 - name: api_key
-  description: MaaS API key for m8-ccbox-claude-maas (user-supplied)
+  description: MaaS API key, presented by Claude Code as ANTHROPIC_AUTH_TOKEN (bearer)
   env_vars:
-  - MAAS_API_KEY
+  - ANTHROPIC_AUTH_TOKEN
   required: true
   auth_style: bearer
   header_name: authorization
@@ -26,4 +35,3 @@ binaries:
 - /usr/bin/curl
 - /usr/local/bin/curl
 - /usr/local/bin/claude
-- /home/coder/.local/share/claude/versions/**
