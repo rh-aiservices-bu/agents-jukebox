@@ -1,8 +1,12 @@
 import { spawnSync } from 'node:child_process';
-import { describe, expect, it } from 'vitest';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   attachCommand,
   bootstrapRecipe,
+  harnessCliShim,
   harnessWrapperScript,
   nameSocket,
 } from '../term/bootstrap.js';
@@ -18,9 +22,34 @@ const HARNESS_CLI_TABLE: Record<string, string> = {
   ompbox: 'omp',
 };
 
+// #70 D4 — the literal per-CLI shim, written out here (not derived from
+// HARNESS_CLI_SHIM) so the test fails if the shim ever drifts silently.
+// Split across `+` so the literal `${` never appears whole in one string —
+// see bootstrap.ts's HARNESS_CLI_SHIM comment (biome noTemplateCurlyInString).
+const SHIM_TABLE: Record<string, string> = {
+  qwen:
+    'qwen() { if [ -n "$' +
+    '{OPENAI_BASE_URL:-}" ]; then command qwen --auth-type openai "$@"; ' +
+    'else command qwen "$@"; fi; }; export -f qwen; ',
+  codex:
+    'codex() { if [ -n "$' +
+    '{JUKEBOX_LLM_MODEL:-}" ]; then command codex ' +
+    '-c model_provider=maas -c model_providers.maas.name=MaaS ' +
+    '-c "model_providers.maas.base_url=$JUKEBOX_LLM_BASE_URL" ' +
+    '-c model_providers.maas.env_key=CODEX_API_KEY ' +
+    '-c model_providers.maas.wire_api=responses -c "model=$JUKEBOX_LLM_MODEL" "$@"; ' +
+    'else command codex "$@"; fi; }; export -f codex; ',
+  omp:
+    'omp() { if [ -n "$' +
+    '{JUKEBOX_LLM_MODEL:-}" ]; then ' +
+    'command omp --model "aiand/$JUKEBOX_LLM_MODEL" "$@"; else command omp "$@"; fi; }; ' +
+    'export -f omp; ',
+};
+
 function wrapperFor(cli: string): string {
+  const shim = SHIM_TABLE[cli] ?? '';
   return (
-    `trap : INT; ${cli}; rc=$?; ` +
+    `trap : INT; ${shim}${cli}; rc=$?; ` +
     `printf "\\n[%s exited with status %s; run %s to start it again]\\n" ${cli} "$rc" ${cli}; ` +
     'exec bash -l'
   );
@@ -123,6 +152,148 @@ describe('harnessWrapperScript', () => {
       expect(result.status).toBe(0);
     });
   }
+});
+
+describe('harnessCliShim', () => {
+  it('returns the literal shim for codex, omp and qwen', () => {
+    expect(harnessCliShim('codex')).toBe(SHIM_TABLE.codex);
+    expect(harnessCliShim('omp')).toBe(SHIM_TABLE.omp);
+    expect(harnessCliShim('qwen')).toBe(SHIM_TABLE.qwen);
+  });
+
+  it('returns an empty string for a CLI with no shim', () => {
+    expect(harnessCliShim('claude')).toBe('');
+    expect(harnessCliShim('opencode')).toBe('');
+    expect(harnessCliShim('unknown')).toBe('');
+  });
+});
+
+// #70 D4 behaviour tests — run the real shim in a real bash against stub
+// executables, so the argv assertions are not just a string comparison of
+// the script.
+describe('CLI shim behaviour (real bash, stub executables)', () => {
+  let dir: string;
+
+  afterEach(async () => {
+    if (dir) await rm(dir, { recursive: true, force: true });
+  });
+
+  async function makeStubBin(): Promise<string> {
+    dir = await mkdtemp(join(tmpdir(), 'shim-bin-'));
+    for (const name of ['codex', 'omp', 'qwen']) {
+      const path = join(dir, name);
+      await writeFile(path, '#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done\n');
+      await chmod(path, 0o755);
+    }
+    return dir;
+  }
+
+  function runShim(bin: string, cli: string, args: string, env: Record<string, string>) {
+    const shim = harnessCliShim(cli);
+    return spawnSync('bash', ['-c', `${shim}${cli} ${args}`], {
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ...env },
+      encoding: 'utf8',
+    });
+  }
+
+  it('qwen: inference env set adds --auth-type openai before the rest of argv', async () => {
+    const bin = await makeStubBin();
+    const result = runShim(bin, 'qwen', 'a "b c"', {
+      OPENAI_BASE_URL: 'https://maas.example.invalid/v1',
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout.split('\n').filter(Boolean)).toEqual([
+      '--auth-type',
+      'openai',
+      'a',
+      'b c',
+    ]);
+  });
+
+  it('qwen: env unset runs the bare CLI, argv unchanged', async () => {
+    const bin = await makeStubBin();
+    const result = runShim(bin, 'qwen', 'a "b c"', {});
+    expect(result.status).toBe(0);
+    expect(result.stdout.split('\n').filter(Boolean)).toEqual(['a', 'b c']);
+  });
+
+  it('omp: inference env set adds --model "aiand/$JUKEBOX_LLM_MODEL"', async () => {
+    const bin = await makeStubBin();
+    const result = runShim(bin, 'omp', 'a "b c"', {
+      JUKEBOX_LLM_MODEL: 'publishers/prelude-maas/models/gemma4',
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout.split('\n').filter(Boolean)).toEqual([
+      '--model',
+      'aiand/publishers/prelude-maas/models/gemma4',
+      'a',
+      'b c',
+    ]);
+  });
+
+  it('omp: env unset runs the bare CLI, argv unchanged', async () => {
+    const bin = await makeStubBin();
+    const result = runShim(bin, 'omp', 'a "b c"', {});
+    expect(result.status).toBe(0);
+    expect(result.stdout.split('\n').filter(Boolean)).toEqual(['a', 'b c']);
+  });
+
+  it('codex: inference env set adds the -c model_provider flags', async () => {
+    const bin = await makeStubBin();
+    const result = runShim(bin, 'codex', 'a "b c"', {
+      JUKEBOX_LLM_BASE_URL: 'https://maas.example.invalid/v1',
+      JUKEBOX_LLM_MODEL: 'publishers/prelude-maas/models/gemma4',
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout.split('\n').filter(Boolean)).toEqual([
+      '-c',
+      'model_provider=maas',
+      '-c',
+      'model_providers.maas.name=MaaS',
+      '-c',
+      'model_providers.maas.base_url=https://maas.example.invalid/v1',
+      '-c',
+      'model_providers.maas.env_key=CODEX_API_KEY',
+      '-c',
+      'model_providers.maas.wire_api=responses',
+      '-c',
+      'model=publishers/prelude-maas/models/gemma4',
+      'a',
+      'b c',
+    ]);
+  });
+
+  it('codex: env unset runs the bare CLI, argv unchanged', async () => {
+    const bin = await makeStubBin();
+    const result = runShim(bin, 'codex', 'a "b c"', {});
+    expect(result.status).toBe(0);
+    expect(result.stdout.split('\n').filter(Boolean)).toEqual(['a', 'b c']);
+  });
+
+  it('a hostile JUKEBOX_LLM_MODEL reaches argv as one literal word, never re-parsed as shell', async () => {
+    const bin = await makeStubBin();
+    const hostile = `x $(touch ${bin}/pwned) "y`;
+    const result = runShim(bin, 'codex', 'a', {
+      JUKEBOX_LLM_BASE_URL: 'https://maas.example.invalid/v1',
+      JUKEBOX_LLM_MODEL: hostile,
+    });
+    expect(result.status).toBe(0);
+    const lines = result.stdout.split('\n').filter(Boolean);
+    expect(lines).toContain(`model=${hostile}`);
+    const { existsSync } = await import('node:fs');
+    expect(existsSync(join(bin, 'pwned'))).toBe(false);
+  });
+
+  it('export -f survives exec bash -c, so a re-run after exec still sees the function', async () => {
+    const bin = await makeStubBin();
+    const shim = harnessCliShim('codex');
+    const result = spawnSync('bash', ['-c', `${shim}exec bash -c "type -t codex"`], {
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      encoding: 'utf8',
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe('function');
+  });
 });
 
 describe('attachCommand', () => {
