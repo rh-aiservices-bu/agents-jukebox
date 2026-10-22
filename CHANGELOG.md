@@ -10,6 +10,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Console image CI (#115): `console-image.yml` builds and pushes
+  `quay.io/rh-aiservices-bu/agents-jukebox` on `vX.Y.Z` tags and on branch
+  dispatch (`<branch-slug>-<shortsha>`), registry token as BuildKit
+  secret only, digest in the job summary.
 - Per-harness network baselines (#71): `packages/shared` exports
   `HARNESS_NETWORK_BASELINE`, `HARNESS_NETWORK_BASELINE_COMMON` and a
   `harnessNetworkBaseline()` helper, derived from ccbox's

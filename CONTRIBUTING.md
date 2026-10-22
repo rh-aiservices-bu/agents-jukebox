@@ -46,6 +46,7 @@
    (`git tag -a vX.Y.Z -m "..." && git push origin vX.Y.Z`). Release notes
    summarize the milestones included. `main` is only ever advanced by release
    PRs, and each release PR is followed immediately by its version tag.
+   The tag push builds and pushes the image (§ Versioning).
 7. **Issues during execution.** Defects detected while implementing and
    follow-ups discovered along the way become GitHub issues **immediately**
    — fully documented at creation (summary, why, constraints, validation),
@@ -136,9 +137,27 @@ Semantic versioning (`X.Y.Z`) on the release tag. `0.x` while pre-1.0.
 Version surfaces (bump together): Chart `version` and `appVersion`, the
 `version` of `apps/backend`, `apps/frontend` and `packages/shared`
 `package.json`, and `console.image.tag` in the chart values. One image,
-`quay.io/rh-aiservices-bu/agents-jukebox:<version>`, built from the
-repo-root `Dockerfile` (host side): `podman build --secret
-id=npm_token,env=NPM_TOKEN -t
+`quay.io/rh-aiservices-bu/agents-jukebox`, built and pushed by
+`.github/workflows/console-image.yml` from the repo-root `Dockerfile` —
+never built on the host for a real push:
+
+- Tag push `vX.Y.Z` → image tag `X.Y.Z` (release).
+- Actions → "Console image" → Run workflow, on a branch → image tag
+  `<branch-slug>-<shortsha>` (dev/cluster testing of work still on a
+  branch).
+- `latest` is never pushed; every pull names an explicit tag.
+- No PR or branch-push build — only the two triggers above.
+- The resulting digest is printed in the run's job summary.
+
+Repo secrets: `QUAY_USERNAME`/`QUAY_PASSWORD` (a robot account with Write
+on the quay repo; created by hand in the repository settings, not by
+CI) and the
+existing `GH_PACKAGES_TOKEN` (shared with the `ci.yml` installs), passed
+to the build only as the BuildKit secret `npm_token` — never as a
+build-arg or env var.
+
+Fallback (local/host build, e.g. when CI is unavailable): `podman build
+--secret id=npm_token,env=NPM_TOKEN -t
 quay.io/rh-aiservices-bu/agents-jukebox:<version> .` (`NPM_TOKEN` = a
 GitHub Packages read token).
 
