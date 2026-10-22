@@ -1,9 +1,9 @@
-import { act, fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { stubApi } from '../test/api';
 import { anonymousApi, authenticatedApi, ME_ADMIN, ME_USER } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
-import { useAuth } from './AuthContext';
+import { MAX_TIMER_MS, useAuth } from './AuthContext';
 import { useNotifications } from './NotificationContext';
 
 function AuthProbe() {
@@ -27,6 +27,7 @@ function AuthProbe() {
 }
 
 afterEach(() => {
+  cleanup();
   vi.unstubAllGlobals();
   localStorage.clear();
   sessionStorage.clear();
@@ -36,42 +37,48 @@ describe('AuthProvider', () => {
   it('becomes authenticated for a 200 /me', async () => {
     stubApi(authenticatedApi());
     renderWithProviders(<AuthProbe />);
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('authenticated'));
-    expect(screen.getByTestId('username')).toHaveTextContent('alice');
-    expect(screen.getByTestId('isAdmin')).toHaveTextContent('false');
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^authenticated$/));
+    expect(screen.getByTestId('username')).toHaveTextContent(/^alice$/);
+    expect(screen.getByTestId('isAdmin')).toHaveTextContent(/^false$/);
   });
 
   it('reports isAdmin for an admin user', async () => {
     stubApi(authenticatedApi(ME_ADMIN));
     renderWithProviders(<AuthProbe />);
-    await waitFor(() => expect(screen.getByTestId('isAdmin')).toHaveTextContent('true'));
+    await waitFor(() => expect(screen.getByTestId('isAdmin')).toHaveTextContent(/^true$/));
   });
 
   it('becomes unauthenticated for a 401 /me with no notice', async () => {
     stubApi(anonymousApi());
     renderWithProviders(<AuthProbe />);
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('unauthenticated'));
-    expect(screen.getByTestId('notice')).toHaveTextContent('');
+    await waitFor(() =>
+      expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/),
+    );
+    expect(screen.getByTestId('notice')).toHaveTextContent(/^$/);
   });
 
   it('becomes denied for a 403 /me', async () => {
     stubApi(authenticatedApi(ME_USER, { 'GET /api/auth/me': { status: 403 } }));
     renderWithProviders(<AuthProbe />);
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('denied'));
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^denied$/));
   });
 
   it('becomes unauthenticated with auth_unavailable on a 500 /me', async () => {
     stubApi(authenticatedApi(ME_USER, { 'GET /api/auth/me': { status: 500 } }));
     renderWithProviders(<AuthProbe />);
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('unauthenticated'));
-    expect(screen.getByTestId('notice')).toHaveTextContent('auth_unavailable');
+    await waitFor(() =>
+      expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/),
+    );
+    expect(screen.getByTestId('notice')).toHaveTextContent(/^auth_unavailable$/);
   });
 
   it('becomes unauthenticated with auth_unavailable when /me rejects', async () => {
     stubApi(authenticatedApi(ME_USER, { 'GET /api/auth/me': new Error('network down') }));
     renderWithProviders(<AuthProbe />);
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('unauthenticated'));
-    expect(screen.getByTestId('notice')).toHaveTextContent('auth_unavailable');
+    await waitFor(() =>
+      expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/),
+    );
+    expect(screen.getByTestId('notice')).toHaveTextContent(/^auth_unavailable$/);
   });
 
   it('reads and strips a known auth_error from the URL', async () => {
@@ -79,27 +86,35 @@ describe('AuthProvider', () => {
     const { getByTestId } = renderWithProviders(<AuthProbe />, {
       route: '/?auth_error=state_expired',
     });
-    await waitFor(() => expect(getByTestId('notice')).toHaveTextContent('state_expired'));
-    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/'));
+    await waitFor(() => expect(getByTestId('notice')).toHaveTextContent(/^state_expired$/));
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/$/));
+    await waitFor(() =>
+      expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/),
+    );
   });
 
   it('maps an unknown auth_error value to login_failed', async () => {
     stubApi(anonymousApi());
     renderWithProviders(<AuthProbe />, { route: '/?auth_error=%3Cscript%3E' });
-    await waitFor(() => expect(screen.getByTestId('notice')).toHaveTextContent('login_failed'));
+    await waitFor(() => expect(screen.getByTestId('notice')).toHaveTextContent(/^login_failed$/));
+    await waitFor(() =>
+      expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/),
+    );
   });
 
   it('clears a stale auth_error notice once a valid session loads', async () => {
     stubApi(authenticatedApi());
     renderWithProviders(<AuthProbe />, { route: '/?auth_error=state_expired' });
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('authenticated'));
-    expect(screen.getByTestId('notice')).toHaveTextContent('');
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^authenticated$/));
+    expect(screen.getByTestId('notice')).toHaveTextContent(/^$/);
   });
 
   it('login redirects to the oauth login url', async () => {
     stubApi(anonymousApi());
     const { redirect } = renderWithProviders(<AuthProbe />);
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('unauthenticated'));
+    await waitFor(() =>
+      expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/),
+    );
     fireEvent.click(screen.getByRole('button', { name: 'Login' }));
     expect(redirect).toHaveBeenCalledWith('/api/auth/login');
   });
@@ -107,7 +122,9 @@ describe('AuthProvider', () => {
   it('login does nothing when auth info failed to load', async () => {
     stubApi(anonymousApi({ 'GET /api/auth/info': { status: 500 } }));
     const { redirect } = renderWithProviders(<AuthProbe />);
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('unauthenticated'));
+    await waitFor(() =>
+      expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/),
+    );
     fireEvent.click(screen.getByRole('button', { name: 'Login' }));
     expect(redirect).not.toHaveBeenCalled();
   });
@@ -122,9 +139,11 @@ describe('AuthProvider', () => {
       }),
     );
     const { redirect } = renderWithProviders(<AuthProbe />);
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('authenticated'));
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^authenticated$/));
     fireEvent.click(screen.getByRole('button', { name: 'Logout' }));
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('unauthenticated'));
+    await waitFor(() =>
+      expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/),
+    );
     expect(redirect).toHaveBeenCalledWith('https://kc.example/logout?x=1');
   });
 
@@ -135,28 +154,30 @@ describe('AuthProvider', () => {
       }),
     );
     const { redirect } = renderWithProviders(<AuthProbe />);
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('authenticated'));
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^authenticated$/));
     fireEvent.click(screen.getByRole('button', { name: 'Logout' }));
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('unauthenticated'));
+    await waitFor(() =>
+      expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/),
+    );
     expect(redirect).not.toHaveBeenCalled();
   });
 
   it('logout failure (500) keeps the user signed in and notifies', async () => {
     stubApi(authenticatedApi(ME_USER, { 'POST /api/auth/logout': { status: 500 } }));
     renderWithProviders(<AuthProbe />);
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('authenticated'));
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^authenticated$/));
     fireEvent.click(screen.getByRole('button', { name: 'Logout' }));
-    await waitFor(() => expect(screen.getByTestId('notification-count')).toHaveTextContent('1'));
-    expect(screen.getByTestId('status')).toHaveTextContent('authenticated');
+    await waitFor(() => expect(screen.getByTestId('notification-count')).toHaveTextContent(/^1$/));
+    expect(screen.getByTestId('status')).toHaveTextContent(/^authenticated$/);
   });
 
   it('logout failure (network) keeps the user signed in and notifies', async () => {
     stubApi(authenticatedApi(ME_USER, { 'POST /api/auth/logout': new Error('network down') }));
     renderWithProviders(<AuthProbe />);
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('authenticated'));
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^authenticated$/));
     fireEvent.click(screen.getByRole('button', { name: 'Logout' }));
-    await waitFor(() => expect(screen.getByTestId('notification-count')).toHaveTextContent('1'));
-    expect(screen.getByTestId('status')).toHaveTextContent('authenticated');
+    await waitFor(() => expect(screen.getByTestId('notification-count')).toHaveTextContent(/^1$/));
+    expect(screen.getByTestId('status')).toHaveTextContent(/^authenticated$/);
   });
 
   it('expires the session when expiresAt is reached', async () => {
@@ -164,13 +185,38 @@ describe('AuthProvider', () => {
     const soon = { ...ME_USER, expiresAt: new Date(Date.now() + 30).toISOString() };
     stubApi(authenticatedApi(soon));
     renderWithProviders(<AuthProbe />);
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('authenticated'));
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^authenticated$/));
     await act(async () => {
       vi.advanceTimersByTime(40);
     });
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('unauthenticated'));
-    expect(screen.getByTestId('notice')).toHaveTextContent('session_expired');
+    await waitFor(() =>
+      expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/),
+    );
+    expect(screen.getByTestId('notice')).toHaveTextContent(/^session_expired$/);
     vi.useRealTimers();
+  });
+
+  it('never calls /api/auth/* while the health check keeps failing', async () => {
+    const mock = stubApi({});
+    renderWithProviders(<AuthProbe />);
+    await waitFor(() => expect(mock).toHaveBeenCalledWith('/api/health', expect.anything()));
+    // Give the connection loop (maxWaitMs=20 in renderWithProviders) time to give up.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.getByTestId('status')).toHaveTextContent(/^loading$/);
+    expect(mock).not.toHaveBeenCalledWith('/api/auth/info', expect.anything());
+    expect(mock).not.toHaveBeenCalledWith('/api/auth/me', expect.anything());
+  });
+
+  it('stays authenticated when expiresAt is far enough out to overflow the timer guard', async () => {
+    const farFuture = {
+      ...ME_USER,
+      expiresAt: new Date(Date.now() + MAX_TIMER_MS + 1_000).toISOString(),
+    };
+    stubApi(authenticatedApi(farFuture));
+    renderWithProviders(<AuthProbe />);
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^authenticated$/));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.getByTestId('status')).toHaveTextContent(/^authenticated$/);
   });
 
   it('never stores anything in localStorage or sessionStorage', async () => {
@@ -180,9 +226,11 @@ describe('AuthProvider', () => {
       }),
     );
     renderWithProviders(<AuthProbe />);
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('authenticated'));
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^authenticated$/));
     fireEvent.click(screen.getByRole('button', { name: 'Logout' }));
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('unauthenticated'));
+    await waitFor(() =>
+      expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/),
+    );
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
   });

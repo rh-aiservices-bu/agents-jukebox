@@ -24,7 +24,6 @@ import {
   MastheadMain,
   MastheadToggle,
   MenuToggle,
-  type MenuToggleElement,
   Nav,
   NavItem,
   NavList,
@@ -45,11 +44,11 @@ import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclam
 import MoonIcon from '@patternfly/react-icons/dist/esm/icons/moon-icon';
 import SunIcon from '@patternfly/react-icons/dist/esm/icons/sun-icon';
 import UserIcon from '@patternfly/react-icons/dist/esm/icons/user-icon';
-import type { ComponentType, RefObject } from 'react';
+import type { ComponentType, ReactNode } from 'react';
 import { useState } from 'react';
 import { Link, Navigate, Outlet, Route, Routes, useLocation } from 'react-router';
 import { AlertToastGroup } from './components/AlertToastGroup';
-import { AppBrand } from './components/AppBrand';
+import { AppBrand, BrandMasthead } from './components/AppBrand';
 import { NotificationBadgeButton, NotificationDrawer } from './components/NotificationDrawer';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { useAuth } from './contexts/AuthContext';
@@ -64,31 +63,21 @@ import { DEFAULT_ROUTE, LOGIN_ROUTE, routes } from './routes';
 
 function StatusPage({
   titleText,
-  headingLevel,
   icon,
   status,
   body,
   action,
 }: {
   titleText: string;
-  headingLevel: 'h2';
   icon: ComponentType;
   status?: 'danger';
   body: string;
   action?: { label: string; onClick: () => void };
 }) {
   return (
-    <Page
-      masthead={
-        <Masthead>
-          <MastheadMain>
-            <AppBrand />
-          </MastheadMain>
-        </Masthead>
-      }
-    >
+    <Page masthead={<BrandMasthead />}>
       <PageSection isFilled>
-        <EmptyState titleText={titleText} headingLevel={headingLevel} icon={icon} status={status}>
+        <EmptyState titleText={titleText} headingLevel="h2" icon={icon} status={status}>
           <EmptyStateBody>{body}</EmptyStateBody>
           {action && (
             <EmptyStateFooter>
@@ -109,7 +98,7 @@ function Shell({ theme, onThemeChange }: { theme: Theme; onThemeChange: (theme: 
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
-  const { toastNotifications, removeToastNotification, unreadCount } = useNotifications();
+  const { unreadCount } = useNotifications();
   const { user, isAdmin, hasRole, logout } = useAuth();
   const location = useLocation();
 
@@ -153,7 +142,7 @@ function Shell({ theme, onThemeChange }: { theme: Theme; onThemeChange: (theme: 
               shouldFocusToggleOnSelect
               toggle={(toggleRef) => (
                 <MenuToggle
-                  ref={toggleRef as RefObject<MenuToggleElement>}
+                  ref={toggleRef}
                   icon={<UserIcon />}
                   isExpanded={isUserMenuOpen}
                   aria-label={`User menu for ${user?.username ?? 'user'}`}
@@ -231,24 +220,21 @@ function Shell({ theme, onThemeChange }: { theme: Theme; onThemeChange: (theme: 
   );
 
   return (
-    <>
-      <AlertToastGroup notifications={toastNotifications} onRemove={removeToastNotification} />
-      <Page masthead={masthead} sidebar={sidebar}>
-        <Drawer isExpanded={isDrawerOpen} onExpand={() => setIsDrawerOpen(true)}>
-          <DrawerContent
-            panelContent={
-              <DrawerPanelContent>
-                <NotificationDrawer onClose={() => setIsDrawerOpen(false)} />
-              </DrawerPanelContent>
-            }
-          >
-            <DrawerContentBody>
-              <Outlet />
-            </DrawerContentBody>
-          </DrawerContent>
-        </Drawer>
-      </Page>
-    </>
+    <Page masthead={masthead} sidebar={sidebar}>
+      <Drawer isExpanded={isDrawerOpen} onExpand={() => setIsDrawerOpen(true)}>
+        <DrawerContent
+          panelContent={
+            <DrawerPanelContent>
+              <NotificationDrawer onClose={() => setIsDrawerOpen(false)} />
+            </DrawerPanelContent>
+          }
+        >
+          <DrawerContentBody>
+            <Outlet />
+          </DrawerContentBody>
+        </DrawerContent>
+      </Drawer>
+    </Page>
   );
 }
 
@@ -256,90 +242,83 @@ export function App() {
   const { theme, setTheme } = useTheme();
   const { status, retryConnection } = useConnection();
   const auth = useAuth();
+  const { toastNotifications, removeToastNotification } = useNotifications();
 
+  let content: ReactNode;
   if (status === 'initializing') {
-    return (
-      <StatusPage
-        titleText="Initializing…"
-        headingLevel="h2"
-        icon={Spinner}
-        body="Loading agents-jukebox…"
-      />
+    content = (
+      <StatusPage titleText="Initializing…" icon={Spinner} body="Loading agents-jukebox…" />
     );
-  }
-  if (status === 'connecting') {
-    return (
+  } else if (status === 'connecting') {
+    content = (
       <StatusPage
         titleText="Connecting to server…"
-        headingLevel="h2"
         icon={Spinner}
         body="Waiting for the backend to become available."
       />
     );
-  }
-  if (status === 'failed') {
-    return (
+  } else if (status === 'failed') {
+    content = (
       <StatusPage
         titleText="Unable to connect to server"
-        headingLevel="h2"
         icon={ExclamationCircleIcon}
         status="danger"
         body="The backend server is not responding."
         action={{ label: 'Retry connection', onClick: retryConnection }}
       />
     );
-  }
-  if (auth.status === 'loading') {
-    return (
-      <StatusPage
-        titleText="Initializing…"
-        headingLevel="h2"
-        icon={Spinner}
-        body="Loading authentication…"
-      />
+  } else if (auth.status === 'loading') {
+    content = (
+      <StatusPage titleText="Initializing…" icon={Spinner} body="Loading authentication…" />
     );
-  }
-  if (auth.status === 'denied') {
-    return <AccessDenied fullPage />;
+  } else if (auth.status === 'denied') {
+    content = <AccessDenied fullPage />;
+  } else {
+    content = (
+      <Routes>
+        <Route
+          path={LOGIN_ROUTE}
+          element={auth.isAuthenticated ? <Navigate to={DEFAULT_ROUTE} replace /> : <Login />}
+        />
+        <Route
+          path="/terminal/:name"
+          element={
+            <ProtectedRoute>
+              <TerminalPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          element={
+            <ProtectedRoute>
+              <Shell theme={theme} onThemeChange={setTheme} />
+            </ProtectedRoute>
+          }
+        >
+          <Route path="/" element={<Navigate to={DEFAULT_ROUTE} replace />} />
+          {routes.map((route) => (
+            <Route
+              key={route.path}
+              path={route.path}
+              element={
+                route.requiredRole ? (
+                  <ProtectedRoute requiredRole={route.requiredRole}>{route.element}</ProtectedRoute>
+                ) : (
+                  route.element
+                )
+              }
+            />
+          ))}
+          <Route path="*" element={<NotFound />} />
+        </Route>
+      </Routes>
+    );
   }
 
   return (
-    <Routes>
-      <Route
-        path={LOGIN_ROUTE}
-        element={auth.isAuthenticated ? <Navigate to={DEFAULT_ROUTE} replace /> : <Login />}
-      />
-      <Route
-        path="/terminal/:name"
-        element={
-          <ProtectedRoute>
-            <TerminalPage />
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        element={
-          <ProtectedRoute>
-            <Shell theme={theme} onThemeChange={setTheme} />
-          </ProtectedRoute>
-        }
-      >
-        <Route path="/" element={<Navigate to={DEFAULT_ROUTE} replace />} />
-        {routes.map((route) => (
-          <Route
-            key={route.path}
-            path={route.path}
-            element={
-              route.requiredRole ? (
-                <ProtectedRoute requiredRole={route.requiredRole}>{route.element}</ProtectedRoute>
-              ) : (
-                route.element
-              )
-            }
-          />
-        ))}
-        <Route path="*" element={<NotFound />} />
-      </Route>
-    </Routes>
+    <>
+      <AlertToastGroup notifications={toastNotifications} onRemove={removeToastNotification} />
+      {content}
+    </>
   );
 }

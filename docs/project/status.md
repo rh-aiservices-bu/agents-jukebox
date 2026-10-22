@@ -46,9 +46,10 @@ helm lint/template; nothing exercised on a cluster):
   the only SPA storage key), notification drawer/toasts, `AuthContext`
   consuming `/api/auth/*`, `ConnectionContext` backoff gating, protected
   routes (`/agents`, admin-only `/administration`), `Login`,
-  `AccessDenied`, `NotFound`. Built on the `#74` branch
-  (`feat/m7-74-keycloak-login`, not yet integrated) in a separate
-  worktree; not yet merged anywhere.
+  `AccessDenied`, `NotFound`. Launch form and `ConsoleShell` removed; no
+  `OAuthCallback` page (the backend owns `/api/auth/callback`). Built on
+  `milestone/m7-platform` on top of the #74 merge; not yet merged to
+  `dev`.
 
 Stopped:
 
@@ -135,9 +136,11 @@ show the integration suite executing, not skipped) and a live deploy.
 - Host: build the image with `podman build --secret …`; `pnpm dedupe
   --check` (blocked in the container: no registry token for
   `@nvidia/openshell-sdk`).
-- Host (#75): browser screenshots of the shell in both themes and a
-  live Keycloak login round-trip through the real backend — not
-  attempted in the sandboxed implementer environment.
+- Host (#75): login → shell → logout round-trip against the #74 backend,
+  both themes, with browser screenshots — needs
+  `AUTH_PUBLIC_URL=http://localhost:5173` (otherwise the logout `Origin`
+  check 403s) and the backend started outside the turbo `dev` task until
+  #103 is fixed; not attempted in the sandboxed implementer environment.
 - CI: the milestone PR's first run shows the DB integration tests
   executing (5 passed), not skipped.
 - Cluster (#72): live deploy of the single release; `curl /` returns the

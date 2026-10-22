@@ -5,7 +5,16 @@
  * writes state after a newer one (or an unmount) supersedes it. Adds the
  * spec's `initializing` state (sardeenz starts straight at `connecting`).
  */
-import { createContext, type ReactNode, useContext, useEffect, useRef, useState } from 'react';
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 
 export type ConnectionStatus = 'initializing' | 'connecting' | 'connected' | 'failed';
 
@@ -103,15 +112,14 @@ export function ConnectionProvider({
     };
   }, [retryToken, initialDelayMs, maxDelayMs, maxWaitMs]);
 
-  const retryConnection = (): void => {
+  const retryConnection = useCallback((): void => {
     setRetryToken((t) => t + 1);
-  };
+  }, []);
 
-  return (
-    <ConnectionContext.Provider
-      value={{ status, isConnected: status === 'connected', retryConnection }}
-    >
-      {children}
-    </ConnectionContext.Provider>
+  const value: ConnectionContextValue = useMemo(
+    () => ({ status, isConnected: status === 'connected', retryConnection }),
+    [status, retryConnection],
   );
+
+  return <ConnectionContext.Provider value={value}>{children}</ConnectionContext.Provider>;
 }

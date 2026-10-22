@@ -105,6 +105,7 @@ flowchart LR
 | `contexts/AuthContext.tsx` | Fetches `/api/auth/info` + `/api/auth/me`, tracks session expiry, exposes `login`/`logout`/`hasRole` |
 | `contexts/NotificationContext.tsx` | In-memory notification list and toast queue, deduped |
 | `pages/Login.tsx`, `AccessDenied.tsx`, `Agents.tsx`, `Administration.tsx`, `NotFound.tsx`, `TerminalPage.tsx` | Routed pages; `routes.tsx` holds the route table |
+| `components/SandboxPanel.tsx`, `components/SandboxDetail.tsx`, `lib/sandboxStore.ts`, `lib/workers.ts` | Not mounted by `App.tsx` since the #75 shell replaced `ConsoleShell.tsx`; kept with their tests because M8 item 8.6 re-hosts the sandbox detail/panel inside the agent page |
 
 Login is a single redirect to `/api/auth/login`; the Keycloak code-flow
 callback is handled entirely by the backend (ADR-012), so there is no

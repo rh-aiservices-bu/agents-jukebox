@@ -75,7 +75,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - nginx frontend image (`apps/frontend/Dockerfile`, `apps/frontend/nginx.conf.template`),
   `apps/backend/Dockerfile`, the `frontend-*` chart templates and `frontend.*` values.
 - `components/ConsoleShell.tsx` (#75): replaced by the sardeenz-pattern
-  shell built into `App.tsx`/`AppBrand.tsx`.
+  shell built into `App.tsx`/`AppBrand.tsx`. `SandboxPanel`/`SandboxDetail`
+  are no longer mounted by `App.tsx` (kept with their tests; M8 item 8.6
+  re-hosts them inside the agent page).
 
 ### Known issues
 

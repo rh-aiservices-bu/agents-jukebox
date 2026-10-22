@@ -28,18 +28,19 @@ describe('NotificationDrawer', () => {
   it('shows an empty state with no notifications', () => {
     render(<Harness />, { wrapper: NotificationProvider });
     expect(screen.getByText('No notifications')).toBeInTheDocument();
+    expect(screen.getByText('0 unread')).toBeInTheDocument();
   });
 
-  it('lists an added notification and marks it read on click', () => {
+  it('lists an added notification, shows the unread count, and marks it read on click', () => {
     render(<Harness />, { wrapper: NotificationProvider });
     fireEvent.click(screen.getByRole('button', { name: 'add' }));
-    const items = screen.getAllByText('Hello');
-    expect(items.length).toBeGreaterThan(0);
-    const item = items[0]?.closest('li');
+    expect(screen.getByText('1 unread')).toBeInTheDocument();
+    const item = screen.getAllByText('Hello')[0]?.closest('li');
     expect(item).not.toBeNull();
     if (item) {
       fireEvent.click(item);
     }
+    expect(screen.getByText('0 unread')).toBeInTheDocument();
   });
 
   it('removes a notification via its remove button', () => {
@@ -49,7 +50,17 @@ describe('NotificationDrawer', () => {
     expect(screen.getByText('No notifications')).toBeInTheDocument();
   });
 
-  it('actions menu marks all as read and clears all', () => {
+  it('actions menu marks all as read without removing notifications', () => {
+    render(<Harness />, { wrapper: NotificationProvider });
+    fireEvent.click(screen.getByRole('button', { name: 'add' }));
+    expect(screen.getByText('1 unread')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Notification actions' }));
+    fireEvent.click(screen.getByText('Mark all as read'));
+    expect(screen.getByText('0 unread')).toBeInTheDocument();
+    expect(screen.getAllByText('Hello').length).toBeGreaterThan(0);
+  });
+
+  it('actions menu clears all notifications', () => {
     render(<Harness />, { wrapper: NotificationProvider });
     fireEvent.click(screen.getByRole('button', { name: 'add' }));
     fireEvent.click(screen.getByRole('button', { name: 'Notification actions' }));
@@ -70,5 +81,6 @@ describe('NotificationDrawer', () => {
     const closeButtons = screen.getAllByTitle(/Close Hello/i);
     expect(closeButtons.length).toBeGreaterThan(0);
     fireEvent.click(closeButtons.at(0) as HTMLElement);
+    expect(screen.queryByTitle(/Close Hello/i)).not.toBeInTheDocument();
   });
 });

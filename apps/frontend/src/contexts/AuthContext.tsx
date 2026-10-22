@@ -14,7 +14,15 @@ import {
   type CurrentUserResponse,
   type LogoutResponse,
 } from '@agents-jukebox/shared';
-import { createContext, type ReactNode, useCallback, useContext, useEffect, useState } from 'react';
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import { useConnection } from './ConnectionContext';
 import { useNotifications } from './NotificationContext';
@@ -61,10 +69,23 @@ export interface AuthProviderProps {
   redirect?: (url: string) => void;
 }
 
-export function AuthProvider({
-  children,
-  redirect = (url) => window.location.assign(url),
-}: AuthProviderProps) {
+function defaultRedirect(url: string): void {
+  window.location.assign(url);
+}
+
+// Defense-in-depth: `endSessionUrl` comes from the backend's OIDC discovery
+// document, not user input, but reject anything that is not an http(s) URL
+// before navigating there (security review L2).
+function isHttpUrl(value: string): boolean {
+  try {
+    const protocol = new URL(value, window.location.href).protocol;
+    return protocol === 'http:' || protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function AuthProvider({ children, redirect = defaultRedirect }: AuthProviderProps) {
   const { isConnected } = useConnection();
   const { addNotification } = useNotifications();
   const location = useLocation();
@@ -76,17 +97,24 @@ export function AuthProvider({
   const [notice, setNotice] = useState<AuthNotice | null>(() => parseAuthError(location.search));
 
   // Strip `?auth_error=` from the URL once read (replace, no history entry).
+  // A pathname starting with `//` resolves as a cross-origin URL in
+  // `history.replaceState` and throws a `SecurityError`; skip the strip
+  // rather than crash on a crafted link (security review L1).
   useEffect(() => {
     const params = new URLSearchParams(location.search);
-    if (!params.has(AUTH_ERROR_QUERY_PARAM)) {
+    if (!params.has(AUTH_ERROR_QUERY_PARAM) || location.pathname.startsWith('//')) {
       return;
     }
     params.delete(AUTH_ERROR_QUERY_PARAM);
     const rest = params.toString();
-    navigate(
-      { pathname: location.pathname, search: rest ? `?${rest}` : '', hash: location.hash },
-      { replace: true },
-    );
+    try {
+      navigate(
+        { pathname: location.pathname, search: rest ? `?${rest}` : '', hash: location.hash },
+        { replace: true },
+      );
+    } catch {
+      // Ignore: worst case the auth_error param stays in the URL.
+    }
   }, [location.pathname, location.search, location.hash, navigate]);
 
   // Fetch auth info + current user once the backend is reachable.
@@ -222,7 +250,7 @@ export function AuthProvider({
     setUser(null);
     setStatus('unauthenticated');
     setNotice(null);
-    if (body?.endSessionUrl) {
+    if (body?.endSessionUrl && isHttpUrl(body.endSessionUrl)) {
       redirect(body.endSessionUrl);
     }
   }, [addNotification, redirect]);
@@ -231,19 +259,22 @@ export function AuthProvider({
 
   const hasRole = useCallback((role: AuthRole) => user?.roles.includes(role) ?? false, [user]);
 
-  const value: AuthContextValue = {
-    status,
-    isLoading: status === 'loading',
-    isAuthenticated: status === 'authenticated',
-    user,
-    isAdmin: user?.roles.includes('admin') ?? false,
-    hasRole,
-    canLogin: authInfo !== null,
-    notice,
-    login,
-    logout,
-    clearNotice,
-  };
+  const value: AuthContextValue = useMemo(
+    () => ({
+      status,
+      isLoading: status === 'loading',
+      isAuthenticated: status === 'authenticated',
+      user,
+      isAdmin: user?.roles.includes('admin') ?? false,
+      hasRole,
+      canLogin: authInfo !== null,
+      notice,
+      login,
+      logout,
+      clearNotice,
+    }),
+    [status, user, hasRole, authInfo, notice, login, logout, clearNotice],
+  );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

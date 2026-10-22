@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConnectionProvider, useConnection } from './ConnectionContext';
 
@@ -15,6 +15,7 @@ function Probe() {
 }
 
 afterEach(() => {
+  cleanup();
   vi.unstubAllGlobals();
 });
 
@@ -27,7 +28,8 @@ describe('ConnectionProvider', () => {
         <Probe />
       </ConnectionProvider>,
     );
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('connected'));
+    expect(screen.getByTestId('status')).toHaveTextContent(/^initializing$/);
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^connected$/));
     expect(fetchMock).toHaveBeenCalledWith('/api/health', { credentials: 'same-origin' });
   });
 
@@ -46,7 +48,7 @@ describe('ConnectionProvider', () => {
         <Probe />
       </ConnectionProvider>,
     );
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('connected'));
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^connected$/));
   });
 
   it('ends failed when health never succeeds, then retries to connected', async () => {
@@ -58,10 +60,10 @@ describe('ConnectionProvider', () => {
         <Probe />
       </ConnectionProvider>,
     );
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('failed'));
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^failed$/));
     healthy = true;
     screen.getByRole('button', { name: 'Retry' }).click();
-    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('connected'));
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^connected$/));
   });
 
   it('stops issuing fetches after unmount', async () => {
