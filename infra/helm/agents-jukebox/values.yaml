@@ -17,6 +17,7 @@ console:
   # reference — the secret originates in the release namespace (openshell
   # since M3-a) and is never copied.
   openshell:
+    # Service `openshell` of the gateway release in the release namespace: https://openshell.<namespace>.svc.cluster.local:8080.
     gatewayUrl: https://openshell.openshell.svc.cluster.local:8080
     workspace: default
     gitProviderName: git-provider
@@ -25,17 +26,17 @@ console:
     clientTlsKeyPath: tls.key
     # Optional CA override; omit to trust the system pool.
     caCrtPath: ca.crt
-    # OIDC bearer credential for the gateway (wave 2: the enable issue).
+    # OIDC bearer credential for the gateway (client `agents-jukebox-gateway`;
+    # docs/architecture/deployment.md § Gateway service credential).
     # issuer/clientId/audience are non-secret config; the client secret is
     # NEVER a value — it rides the existing Secret `secretName` as a file at
     # `mountPath`/`secretKey`, and the backend env carries only the PATH
-    # (invariant 6, the mTLS pattern above). All empty = no oidc wiring; the
-    # rendered backend Deployment stays byte-identical to today's.
+    # (invariant 6, the mTLS pattern above).
     oidc:
       issuer: ""
       clientId: ""
       audience: ""
-      secretName: "" # existing Secret in the release namespace (agents-jukebox-oidc per the M5 plan); chart never templates it
+      secretName: "" # existing Secret in the release namespace (agents-jukebox-oidc, created per install namespace); secretName empty = no OIDC env and no Secret mount (mTLS-only gateway calls, which a gateway in OIDC mode rejects)
       secretKey: "" # key inside that Secret holding the client secret
       mountPath: /etc/openshell-oidc
   # Shared repos PVC mounted into the console pod at /sandbox/repos
@@ -106,14 +107,13 @@ sharedEnv:
     TZ: "UTC"
 # Shared repos PVC (ADR-002/ADR-003): one RWX claim in the gateway's
 # sandbox namespace, mounted by every worker sandbox AND the console
-# — the release deploys into that namespace (M3-a topology), so
-# the release-namespace claim and the sandbox pods' claim are the same
-# filesystem. The `openshell` claim pre-exists BOUND and data-bearing
-# (the cloned trees), so the first `openshell` release adopts it via
-# `helm upgrade --install --take-ownership` (decision: adoption — no
-# `reposPvc.manage` key). PVC specs are immutable except size: the
-# rendered spec (class/modes/size) must match the live claim, or the
-# upgrade fails loudly.
+# — the release deploys into that namespace, so the release-namespace
+# claim and the sandbox pods' claim are the same filesystem. On a fresh
+# namespace the chart creates the claim; an existing bound claim with
+# that name (the dev `openshell` namespace) is adopted via
+# `helm upgrade --install --take-ownership`, and its rendered spec
+# (class/modes/size) must match the live claim — PVC specs are
+# immutable except size.
 reposPvc:
   name: repos-pvc
   storageClass: ocs-external-storagecluster-cephfs

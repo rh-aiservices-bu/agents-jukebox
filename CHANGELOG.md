@@ -70,6 +70,19 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `console.*` (a stale `backend:`/`frontend:` overlay fails the render); `NOTES.txt`
   moved under `templates/` so Helm renders it.
 
+- **Deployment docs for the single release (#76).** `deployment.md` =
+  fresh-namespace runbook (one namespace = gateway + console, install
+  order as copy-paste steps, console topology, gateway service
+  credential, login symptoms, gotchas with the clone-era ones dropped,
+  walk-through + record + teardown); `keycloak-configuration.md` =
+  backend code flow (redirect/post-logout URIs per origin incl. local
+  dev, public or confidential client, groups mapper *Add to ID token*,
+  `agents-jukebox-admins`, Keycloak logout confirmation), ADR links
+  fixed; CONTRIBUTING local login (`AUTH_PUBLIC_URL=http://localhost:5173`,
+  redirect URI, session secret outside the repo, #103 workaround); chart
+  description/comments and NOTES repos-PVC text refreshed (#99 items 17,
+  20–23).
+
 ### Removed
 
 - nginx frontend image (`apps/frontend/Dockerfile`, `apps/frontend/nginx.conf.template`),
@@ -89,6 +102,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   (#102, also present in 0.3.3).
 - `pnpm dev` does not pass `DATABASE_URL` to the backend under turbo strict
   env mode (#103).
+- The fresh-namespace walk-through (#76) has not been run on a cluster yet.
 
 ## [0.3.3] — 2026-10-22
 

@@ -121,15 +121,16 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   credential (client credentials) over mTLS gRPC on 8080.
 - Agent Sandbox controller (v1.0.6) installed once per cluster;
   OVN-Kubernetes enforces `NetworkPolicy` (S5).
-- Console release in the sandbox namespace: one Deployment, one Service,
-  one edge-TLS Route, PostgreSQL (in-cluster StatefulSet or external
-  URL), the shared-env ConfigMap, RBAC for PVC management [M7/M8].
+- Console release in the same namespace as the gateway (its sandbox
+  namespace): one Deployment, one Service, one edge-TLS Route,
+  PostgreSQL (in-cluster StatefulSet or external URL), the shared-env
+  ConfigMap, RBAC for PVC management [M8].
 - Per-agent PVCs created by the console with the admission labels
   (`openshell.ai/sandbox-attachable=true` + workspace label), CephFS RWX.
 - Harness images: `quay.io/guimou/<box>:<tag>` adapted to run as an
   arbitrary uid [M6], pinned by digest in the catalog.
 
-Cluster prerequisites and install order: [`deployment.md`](deployment.md).
+Install runbook (prerequisites, install order, fresh-namespace walk-through): [`deployment.md`](deployment.md).
 Keycloak realm and clients: [`keycloak-configuration.md`](keycloak-configuration.md).
 
 ## Relation to ccbox
