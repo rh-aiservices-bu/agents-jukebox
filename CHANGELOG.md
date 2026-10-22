@@ -8,6 +8,49 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Added
+
+- Per-harness network baselines (#71): `packages/shared` exports
+  `HARNESS_NETWORK_BASELINE`, `HARNESS_NETWORK_BASELINE_COMMON` and a
+  `harnessNetworkBaseline()` helper, derived from ccbox's
+  `firewall-domains*.txt` (provenance commit recorded in
+  `network-baselines.ts`), with a documented refresh script. Data only —
+  M9 (9.3) composes it into the effective policy.
+- PostgreSQL store (#73): `pg` pool, `DATABASE_*` env, advisory-locked
+  numbered migrations at startup (fails loud), `postgresql.*` chart values
+  (StatefulSet + PVC + Service, existing-Secret password, `externalUrlSecret`
+  alternative), CI Postgres service container.
+- Keycloak login on the console (#74): OIDC Authorization Code + PKCE
+  flow (`src/auth/`), an HttpOnly signed session cookie (`@fastify/jwt`,
+  8h default, `AUTH_SESSION_HOURS`), `GET /api/auth/{info,login,callback,me}`
+  and `POST /api/auth/logout`, a single global gate rejecting every
+  `/api/*` route except health and the four public auth routes plus an
+  Origin/CSRF check on unsafe methods, admin role from the
+  `AUTH_ADMIN_GROUP` groups claim, and short-lived single-use tickets
+  (`POST /api/term/ticket`, 30 s, in memory) authenticating `/term`
+  websocket upgrades before the handshake. Migrations `002-users.sql`
+  (upserted at login) and `003-oauth-states.sql` (login state + PKCE
+  verifier, consumed once). The backend refuses to start without a
+  complete `AUTH_*` block.
+  `console.auth.*` chart values (existing-Secret session/client secret
+  references only), `docs/architecture/keycloak-configuration.md` and
+  `deployment.md` updated for the console client's redirect/post-logout
+  URIs and web origin.
+- sardeenz-pattern UI shell (#75): `App.tsx` gates on connection and auth
+  state, then renders the masthead (theme toggle, notification badge,
+  user menu) and sidebar nav over `react-router` 7 (declarative mode),
+  with `ProtectedRoute` guarding `/agents` and the admin-only
+  `/administration`, a `Login` page driving `/api/auth/login` and
+  surfacing every `auth_error` notice, a full-page `AccessDenied` for a
+  403 session and a section one for a role mismatch, and `NotFound` for
+  unmatched paths. Ported `ConnectionContext` (backoff health polling),
+  `AuthContext` (session/expiry tracking against `/api/auth/*`) and
+  `NotificationContext` (deduped notifications and toasts,
+  `NotificationDrawer`, `AlertToastGroup`) from sardeenz onto React 19 +
+  `fetch`. Theme preference is the SPA's only `localStorage` key
+  (`agents-jukebox-theme`); the session stays solely in the HttpOnly
+  cookie.
+
 ### Changed
 
 - **Project redirection to the agent portal (Phase 3).** The product is
@@ -21,6 +64,74 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   rewritten, verified platform facts collected in
   `docs/project/lessons.md`, invariants 2–4 reworded and invariant 8
   added in `AGENTS.md`. No code changes in this entry.
+- **Single console image (#72, ADR-013).** The backend serves the built SPA with
+  `@fastify/static` (SPA fallback outside `/api`, `/term`, `/assets`; hashed assets
+  `immutable`, `index.html` `no-cache`; `STATIC_DIR` override); unknown routes return
+  `{ error: { code: 'route_not_found' } }`; health moved from `/health` to `/api/health`.
+  One repo-root `Dockerfile` (pnpm + turbo, registry token as a build secret mount) builds
+  `quay.io/rh-aiservices-bu/agents-jukebox:<version>`. Chart: one Deployment/Service
+  (`<release>-console`) and the Route pointing at it; values `backend.*` renamed
+  `console.*` (a stale `backend:`/`frontend:` overlay fails the render); `NOTES.txt`
+  moved under `templates/` so Helm renders it.
+
+- **Deployment docs for the single release (#76).** `deployment.md` =
+  fresh-namespace runbook (one namespace = gateway + console, install
+  order as copy-paste steps, console topology, gateway service
+  credential, login symptoms, gotchas with the clone-era ones dropped,
+  walk-through + record + teardown); `keycloak-configuration.md` =
+  backend code flow (redirect/post-logout URIs per origin incl. local
+  dev, public or confidential client, groups mapper *Add to ID token*,
+  `agents-jukebox-admins`, Keycloak logout confirmation), ADR links
+  fixed; CONTRIBUTING local login (`AUTH_PUBLIC_URL=http://localhost:5173`,
+  redirect URI, session secret outside the repo, #103 workaround); chart
+  description/comments and NOTES repos-PVC text refreshed (#99 items 17,
+  20–23).
+
+### Removed
+
+- nginx frontend image (`apps/frontend/Dockerfile`, `apps/frontend/nginx.conf.template`),
+  `apps/backend/Dockerfile`, the `frontend-*` chart templates and `frontend.*` values.
+- `components/ConsoleShell.tsx` (#75): replaced by the sardeenz-pattern
+  shell built into `App.tsx`/`AppBrand.tsx`. `SandboxPanel`/`SandboxDetail`
+  are no longer mounted by `App.tsx` (kept with their tests; M8 item 8.6
+  re-hosts them inside the agent page).
+
+### Fixed
+
+- `/term` upgrade listener no longer crashes the console (#102, fixed by
+  #74): request-target parsing is guarded, every upgrade socket gets an
+  `'error'` listener before any write, a rejected socket is destroyed
+  instead of written when the peer is gone, and a bad frame or a reset
+  during the exec bootstrap no longer crashes or leaks the exec.
+- Vite dev proxy key is `/term/` (trailing slash) instead of `/term`:
+  Vite matches proxy keys by prefix, so the bare key also sent the SPA
+  route `/terminal/<name>` to the backend in `pnpm dev` (#75).
+
+### Known issues
+
+- Nothing in this section has run on a cluster yet: the single-release
+  deploy, the live Keycloak login round-trip, admin detection (needs the
+  `agents-jukebox-admins` group and the groups mapper's *Add to ID token*
+  on the dev realm) and the fresh-namespace walk-through (#76) are
+  pending (`docs/project/status.md` § Verify on cluster / host).
+- `pnpm dev` does not pass `DATABASE_URL` to the backend under turbo strict
+  env mode (#103); start the backend outside the root dev task.
+- `/term` tickets live in memory per pod: the console must run one replica
+  (#101). Any authenticated user may mint a ticket for any sandbox until
+  per-agent authorization lands (M8).
+- Sessions are stateless JWTs with no server-side revocation; logout
+  without `id_token_hint` shows Keycloak's logout confirmation page;
+  `/api/auth/login` is not rate-limited (#105).
+- The SPA does not yet react to a mid-session 401 (only the expiry timer
+  returns to login) and responses carry no CSP header (#106).
+- A PostgreSQL server with a private CA cannot be verified: the chart has
+  no CA bundle mount (#107).
+- No harness runs through the console yet (M6 6.1–6.3).
+- M7 hardening and doc lows from the #72/#73 reviews and the drift checks
+  (#99): items 1–29, partly fixed (14 and 17–23 fixed, by #74–#76 and
+  later doc fixes; the rest open).
+- PostgreSQL has no NetworkPolicy restricting ingress to the console pod
+  (#100).
 
 ## [0.3.3] — 2026-10-22
 

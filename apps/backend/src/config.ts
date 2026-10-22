@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
 
@@ -100,6 +101,15 @@ export const DEFAULT_CLONE_TEMPLATE: HarnessTemplateConfig = {
   memory: '4Gi',
 };
 
+/** The built SPA, resolved relative to this module: apps/backend/{src,dist}/config.* → apps/frontend/dist
+ * (in the image: /app/apps/frontend/dist). STATIC_DIR overrides; empty = default. */
+export const DEFAULT_STATIC_DIR = fileURLToPath(new URL('../../frontend/dist', import.meta.url));
+
+export function resolveStaticDir(env: Record<string, string | undefined>): string {
+  const raw = env.STATIC_DIR?.trim();
+  return raw ? raw : DEFAULT_STATIC_DIR;
+}
+
 function requiredEnv(env: Record<string, string | undefined>, name: string): string {
   const value = env[name];
   if (value === undefined || value.trim().length === 0) {
@@ -110,7 +120,7 @@ function requiredEnv(env: Record<string, string | undefined>, name: string): str
 
 /** Positive-integer env with a default — the `PORT` fail-loud pattern
  * generalized (same message shape); used by the three `TERM_*` bounds. */
-function positiveIntEnv(
+export function positiveIntEnv(
   env: Record<string, string | undefined>,
   name: string,
   defaultValue: number,

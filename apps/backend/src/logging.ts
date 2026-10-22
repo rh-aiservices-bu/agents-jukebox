@@ -1,0 +1,52 @@
+import type { FastifyServerOptions } from 'fastify';
+
+const LOG_LEVELS = new Set(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']);
+
+export function resolveLogLevel(env: Record<string, string | undefined>): string {
+  const raw = env.LOG_LEVEL?.trim();
+  if (raw === undefined || raw === '') {
+    return 'info';
+  }
+  if (!LOG_LEVELS.has(raw)) {
+    throw new Error(
+      `LOG_LEVEL value ${raw} is not one of fatal|error|warn|info|debug|trace|silent`,
+    );
+  }
+  return raw;
+}
+
+export function buildLoggerOptions(
+  level: string,
+  stream?: NodeJS.WritableStream,
+): FastifyServerOptions['logger'] {
+  const options: NonNullable<FastifyServerOptions['logger']> = {
+    level,
+    // `req.headers.*` paths are belt-and-braces only: the custom `req`
+    // serializer below replaces the whole request object with
+    // method/url/remoteAddress before pino ever sees it, so headers never
+    // reach redaction in the normal request-log path. They still apply to
+    // an ad-hoc `log.info({ headers }, ...)` call elsewhere, which is why
+    // they are kept rather than dropped (quality review L4).
+    redact: {
+      paths: [
+        'req.headers.authorization',
+        'req.headers.cookie',
+        'res.headers["set-cookie"]',
+        'headers.cookie',
+        'headers.authorization',
+      ],
+      censor: '[redacted]',
+    },
+    serializers: {
+      req: (req: { method: string; url: string; socket?: { remoteAddress?: string } }) => ({
+        method: req.method,
+        url: req.url.split('?')[0],
+        remoteAddress: req.socket?.remoteAddress,
+      }),
+    },
+  };
+  if (stream !== undefined) {
+    options.stream = stream;
+  }
+  return options;
+}

@@ -1,7 +1,8 @@
 # Lessons — verified facts from Phases 0–2
 
 What the first part of the project taught us about the gateway, the
-cluster and the images. Everything here was observed live, not assumed.
+cluster and the images. Everything here was observed live (or, for
+tooling and code-level facts, reproduced locally), not assumed.
 Phase 3 builds on these facts; the code that produced them was largely
 retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 [`spikes/`](spikes/) hold the full evidence; ADRs hold the decisions.
@@ -73,6 +74,14 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   client credentials (M5 #51) once the gateway runs in OIDC mode.
 - The gateway's provider-refresh worker logs `watched_count=0` on this
   install (static-credential providers only); harmless.
+- **The OpenShell chart is namespace-portable** (0.1.3): its certgen hook
+  creates `openshell-server-tls`/`openshell-client-tls` in the release
+  namespace with SANs `openshell.<namespace>.svc[.cluster.local]`,
+  sandboxes default to the release namespace, and its cluster-scoped
+  ClusterRole/Binding are suffixed `-<namespace>`, so a second gateway
+  release in a fresh namespace does not collide. Its
+  `checksum/gateway-config` annotation rolls the gateway on a
+  `gatewayConfig` change (rendered locally with `helm template`, #76).
 
 ## OpenShift and cluster
 
@@ -121,3 +130,44 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   execution worked for M0–M3; M4–M5 skipped the plan step and drifted.
 - Status is disposable: history belongs in git and CHANGELOG, facts worth
   keeping belong here.
+- turbo 2 runs tasks in Strict env mode: an env var a task needs (e.g.
+  `TEST_DATABASE_URL`) must be listed in `turbo.json` or it is silently
+  filtered (installed turbo docs).
+- Helm renders `NOTES.txt` only from `templates/`; at the chart root it is
+  silently ignored (found in #72, confirmed with a local
+  `helm install --dry-run`).
+- A StatefulSet's `volumeClaimTemplates` are immutable: any label that
+  changes per release (chart version, `app.kubernetes.io/version`) placed
+  there makes every `helm upgrade` fail. Keep only stable selector labels
+  in them (#73 review).
+- A raw `http.Server` `'upgrade'` listener runs outside Fastify (no
+  hooks, no error handler). Node removes its own socket `'error'`
+  listener before emitting `'upgrade'`, so a client reset
+  (`ECONNRESET`) during a rejection write is an unhandled error that
+  exits the process (reproduced 400/400 in the #74 security review); an
+  unguarded `new URL(req.url)` on a malformed absolute-form target
+  throws there too; and once any upgrade listener exists, Node no longer
+  destroys upgrade sockets nobody claims, so they hang. Rules and tests:
+  `apps/backend/AGENTS.md` § Auth and `/term`.
+- Fastify 5 routing (find-my-way) percent-decodes paths and accepts
+  absolute-form request targets (`GET http://host/api/x`) when matching,
+  so an auth hook that checks only the raw `request.url` prefix lets
+  `/%61pi/…` reach a protected `/api` handler (reproduced, #74 security
+  r1). Gate on the matched route as well as the decoded path.
+- A bash here-string always appends a newline (`cat <<< abc | od -c` →
+  `a b c \n`), and `oc`/`kubectl create secret --from-file=k=/dev/stdin`
+  stores the bytes verbatim (both reproduced locally, `kubectl
+  --dry-run=client`, #76 review). The sclorg PostgreSQL image and the
+  console's gateway client-secret reader (`gateway/client.ts`) use the
+  value untrimmed (only `readSecretFile` trims), so a here-string Secret
+  mismatches the DB password and the gateway client secret. Pipe with
+  `printf '%s'` or `tr -d '\n'` instead.
+- PatternFly 6.6.1 `NavItem` clones a single React element child (e.g. a
+  router `Link`), adding the nav-link class, `pf-m-current`,
+  `aria-current="page"` and its select handler itself (dist `NavItem.js`
+  `renderClonedChild`; covered by `App.test.tsx`) (#75).
+- `@agents-jukebox/shared` is only resolvable by its built `dist/`
+  output; `pnpm dedupe --check` re-resolves the whole lockfile and 401s
+  on `@nvidia/openshell-sdk` without a GitHub Packages token, but `pnpm
+  install --frozen-lockfile --prefer-offline` validates the committed
+  lockfile without it (#75).

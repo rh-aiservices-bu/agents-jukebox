@@ -1,11 +1,13 @@
-node_modules
-dist
+**/node_modules
+**/dist
+**/.turbo
+**/*.tsbuildinfo
 logs
 .omp
 .git
 .env
+.env.*
 .envrc
 .kubeconfig
 .kube
-.turbo
 .pnpm-store

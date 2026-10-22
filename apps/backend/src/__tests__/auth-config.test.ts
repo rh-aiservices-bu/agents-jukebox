@@ -1,0 +1,130 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { loadAuthConfig } from '../auth/config.js';
+
+const tempRoots: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), prefix));
+  tempRoots.push(root);
+  return root;
+}
+
+afterEach(async () => {
+  await Promise.all(tempRoots.map((root) => rm(root, { recursive: true, force: true })));
+  tempRoots.length = 0;
+});
+
+const SECRET_32 = 'x'.repeat(32);
+
+async function baseEnv(overrides: Record<string, string | undefined> = {}) {
+  const dir = await makeTempDir('auth-cfg-');
+  const secretPath = join(dir, 'session-secret');
+  await writeFile(secretPath, SECRET_32);
+  return {
+    AUTH_ISSUER: 'https://idp.example.com/realms/agents-jukebox',
+    AUTH_CLIENT_ID: 'agents-jukebox-console',
+    AUTH_ADMIN_GROUP: 'agents-jukebox-admins',
+    AUTH_SESSION_SECRET_PATH: secretPath,
+    AUTH_PUBLIC_URL: 'https://console.example.com',
+    ...overrides,
+  };
+}
+
+describe('loadAuthConfig', () => {
+  it('loads a complete config', async () => {
+    const env = await baseEnv();
+    const config = loadAuthConfig(env);
+    expect(config).toEqual({
+      issuer: 'https://idp.example.com/realms/agents-jukebox',
+      clientId: 'agents-jukebox-console',
+      adminGroup: 'agents-jukebox-admins',
+      sessionSecret: SECRET_32,
+      sessionHours: 8,
+      publicUrl: 'https://console.example.com',
+      publicOrigin: 'https://console.example.com',
+      secureCookies: true,
+    });
+  });
+
+  it('rejects missing AUTH_ISSUER with the required-variable message', async () => {
+    const env = await baseEnv({ AUTH_ISSUER: undefined });
+    expect(() => loadAuthConfig(env)).toThrow(/AUTH_ISSUER/);
+  });
+
+  it('rejects an http issuer unless loopback', async () => {
+    const env = await baseEnv({ AUTH_ISSUER: 'http://idp.example.com/realms/agents-jukebox' });
+    expect(() => loadAuthConfig(env)).toThrow(/https:/);
+  });
+
+  it('accepts an http issuer on loopback (local dev)', async () => {
+    const env = await baseEnv({ AUTH_ISSUER: 'http://127.0.0.1:8080/realms/agents-jukebox' });
+    expect(() => loadAuthConfig(env)).not.toThrow();
+  });
+
+  it('strips a trailing slash from the issuer', async () => {
+    const env = await baseEnv({ AUTH_ISSUER: 'https://idp.example.com/realms/agents-jukebox/' });
+    const config = loadAuthConfig(env);
+    expect(config.issuer).toBe('https://idp.example.com/realms/agents-jukebox');
+  });
+
+  it('rejects AUTH_PUBLIC_URL with a path', async () => {
+    const env = await baseEnv({ AUTH_PUBLIC_URL: 'https://console.example.com/app' });
+    expect(() => loadAuthConfig(env)).toThrow(/origin/);
+  });
+
+  it('rejects a session secret shorter than 32 characters', async () => {
+    const dir = await makeTempDir('auth-cfg-short-');
+    const secretPath = join(dir, 'short-secret');
+    await writeFile(secretPath, 'too-short');
+    const env = await baseEnv({ AUTH_SESSION_SECRET_PATH: secretPath });
+    expect(() => loadAuthConfig(env)).toThrow(/at least 32 characters/);
+  });
+
+  it('AUTH_SESSION_HOURS defaults to 8', async () => {
+    const env = await baseEnv();
+    expect(loadAuthConfig(env).sessionHours).toBe(8);
+  });
+
+  it('rejects AUTH_SESSION_HOURS of 0', async () => {
+    const env = await baseEnv({ AUTH_SESSION_HOURS: '0' });
+    expect(() => loadAuthConfig(env)).toThrow();
+  });
+
+  it('rejects AUTH_SESSION_HOURS of 25', async () => {
+    const env = await baseEnv({ AUTH_SESSION_HOURS: '25' });
+    expect(() => loadAuthConfig(env)).toThrow(/between 1 and 24/);
+  });
+
+  it('client secret path optional — present makes a confidential client', async () => {
+    const dir = await makeTempDir('auth-cfg-cs-');
+    const secretPath = join(dir, 'client-secret');
+    await writeFile(secretPath, 'super-secret-value');
+    const env = await baseEnv({ AUTH_CLIENT_SECRET_PATH: secretPath });
+    const config = loadAuthConfig(env);
+    expect(config.clientSecret).toBe('super-secret-value');
+  });
+
+  it('client secret path absent leaves clientSecret undefined (public client)', async () => {
+    const env = await baseEnv();
+    const config = loadAuthConfig(env);
+    expect(config.clientSecret).toBeUndefined();
+  });
+
+  it('error messages never contain secret contents', async () => {
+    const dir = await makeTempDir('auth-cfg-short2-');
+    const secretPath = join(dir, 'short-secret');
+    await writeFile(secretPath, 'leaked-secret-value');
+    const env = await baseEnv({ AUTH_SESSION_SECRET_PATH: secretPath });
+    try {
+      loadAuthConfig(env);
+      throw new Error('expected loadAuthConfig to throw');
+    } catch (err) {
+      expect(String((err as Error).message)).not.toContain('leaked-secret-value');
+    }
+  });
+});

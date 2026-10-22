@@ -1,10 +1,13 @@
+import net from 'node:net';
 import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { createApp } from '../app.js';
+import type { TicketStore } from '../auth/tickets.js';
 import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES, DEFAULT_PROVIDERS } from '../config.js';
 import type { GatewayClient, TermSessionControl, TermStreamEvent } from '../gateway/client.js';
+import { TEST_PUBLIC_URL, TEST_USER, testAuthDeps, withSession } from './helpers/auth.js';
 
 const SANDBOX = 'sb-1';
 
@@ -262,6 +265,25 @@ class FakeGateway {
   }
 }
 
+/** Holds every bootstrap exec (`tmux ls`, recipe) until `release()` — keeps
+ * the bridge parked in its async bootstrap after the 101 so a test can act
+ * on the client side during that window. */
+class GatedGateway extends FakeGateway {
+  private releaseGate: () => void = () => {};
+  private readonly gate = new Promise<void>((resolve) => {
+    this.releaseGate = resolve;
+  });
+
+  release(): void {
+    this.releaseGate();
+  }
+
+  override async *execStream(name: string, command: string[]): AsyncGenerator<TermStreamEvent> {
+    await this.gate;
+    yield* super.execStream(name, command);
+  }
+}
+
 const toGatewayClient = (fake: FakeGateway): GatewayClient =>
   ({
     createClone: vi.fn(),
@@ -314,20 +336,49 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function startApp(fake: FakeGateway): Promise<{ app: FastifyInstance; port: number }> {
+const ticketStoreByPort = new Map<number, TicketStore>();
+
+async function startApp(
+  fake: FakeGateway,
+  configOverrides: Partial<BackendConfig> = {},
+): Promise<{ app: FastifyInstance; port: number; tickets: TicketStore }> {
+  const auth = await testAuthDeps();
   const app = await createApp({
-    term: { gateway: toGatewayClient(fake), config: makeConfig() },
+    term: { gateway: toGatewayClient(fake), config: { ...makeConfig(), ...configOverrides } },
+    auth,
   });
   apps.push(app);
   const address = await app.listen({ port: 0, host: '127.0.0.1' });
   const port = Number(address.split(':').pop());
-  return { app, port };
+  ticketStoreByPort.set(port, auth.tickets);
+  return { app, port, tickets: auth.tickets };
 }
 
-function connect(port: number, path = `/term/${SANDBOX}`): Promise<WebSocket> {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`);
-  return new Promise((resolve) => {
+/** Auto-mints a ticket for the sandbox named in `path` via the app's ticket
+ * store (blueprint §4 term.test.ts update), unless `ticketOverride` is
+ * given: `null` connects with no ticket query param at all, a string uses
+ * it verbatim (e.g. a stale/foreign/reused ticket). */
+function connect(
+  port: number,
+  path = `/term/${SANDBOX}`,
+  ticketOverride?: string | null,
+): Promise<WebSocket> {
+  let url = `ws://127.0.0.1:${port}${path}`;
+  if (ticketOverride !== null) {
+    let ticket = ticketOverride;
+    if (ticket === undefined) {
+      const sandboxName = path.slice('/term/'.length);
+      const tickets = ticketStoreByPort.get(port);
+      ticket = tickets?.issue({ sandbox: sandboxName, sub: TEST_USER.sub }).ticket;
+    }
+    if (ticket !== undefined) {
+      url += `?ticket=${encodeURIComponent(ticket)}`;
+    }
+  }
+  const ws = new WebSocket(url, { headers: { origin: TEST_PUBLIC_URL } });
+  return new Promise((resolve, reject) => {
     ws.on('open', () => resolve(ws));
+    ws.on('error', (err) => reject(err));
   });
 }
 
@@ -360,7 +411,14 @@ function captureFirstFrameAndClose(
   frame: Promise<Record<string, unknown>>;
   closeCode: Promise<number>;
 } {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`);
+  const sandboxName = path.slice('/term/'.length);
+  const tickets = ticketStoreByPort.get(port);
+  const ticket = tickets?.issue({ sandbox: sandboxName, sub: TEST_USER.sub }).ticket;
+  const url =
+    ticket === undefined
+      ? `ws://127.0.0.1:${port}${path}`
+      : `ws://127.0.0.1:${port}${path}?ticket=${encodeURIComponent(ticket)}`;
+  const ws = new WebSocket(url, { headers: { origin: TEST_PUBLIC_URL } });
   let frameResolve: (f: Record<string, unknown>) => void = () => {};
   let closeResolve: (c: number) => void = () => {};
   const frame = new Promise<Record<string, unknown>>((resolve) => {
@@ -650,4 +708,299 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
     expect(fake.recipeCalls.length).toBe(0);
     await expect(session.done).rejects.toMatchObject({ code: 'canceled' });
   });
+
+  it('case 13: upgrade without a ticket is rejected (no 101)', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port } = await startApp(fake);
+    await expect(connect(port, `/term/${SANDBOX}`, null)).rejects.toThrow(
+      /Unexpected server response: 401/,
+    );
+    expect(fake.attachCalls.length).toBe(0);
+  });
+
+  it('case 14: a ticket minted for another sandbox is rejected', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port, tickets } = await startApp(fake);
+    const foreign = tickets.issue({ sandbox: 'other-sandbox', sub: TEST_USER.sub }).ticket;
+    await expect(connect(port, `/term/${SANDBOX}`, foreign)).rejects.toThrow(
+      /Unexpected server response: 401/,
+    );
+    expect(fake.attachCalls.length).toBe(0);
+  });
+
+  it('case 15: a reused ticket is rejected on the second upgrade', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port, tickets } = await startApp(fake);
+    const ticket = tickets.issue({ sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
+    const ws1 = await connect(port, `/term/${SANDBOX}`, ticket);
+    ws1.close();
+    await waitForClose(ws1);
+    await expect(connect(port, `/term/${SANDBOX}`, ticket)).rejects.toThrow(
+      /Unexpected server response: 401/,
+    );
+  });
+
+  it('case 16: a foreign Origin header is rejected before the ticket is consumed', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port, tickets } = await startApp(fake);
+    const ticket = tickets.issue({ sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/term/${SANDBOX}?ticket=${encodeURIComponent(ticket)}`,
+      { headers: { origin: 'https://evil.test' } },
+    );
+    const err = await new Promise<Error>((resolve) => {
+      ws.on('error', (e: Error) => resolve(e));
+    });
+    expect(err.message).toMatch(/Unexpected server response: 403/);
+    expect(fake.attachCalls.length).toBe(0);
+    // The ticket was never consumed — origin is checked first. consume()
+    // deletes on lookup, so a second consume() call on an un-consumed
+    // ticket still returns it.
+    expect(tickets.consume(ticket)).toEqual({
+      sandbox: SANDBOX,
+      sub: TEST_USER.sub,
+      expiresAt: expect.any(Number),
+    });
+  });
+
+  it('case 17: POST /api/term/ticket — 200 authenticated, 401 anonymous, 400 bad name', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const auth = await testAuthDeps();
+    const app = await createApp({
+      term: { gateway: toGatewayClient(fake), config: makeConfig() },
+      auth,
+    });
+    apps.push(app);
+
+    const ok = await withSession(app)({
+      method: 'POST',
+      url: '/api/term/ticket',
+      payload: { sandbox: SANDBOX },
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json().ticket).toBeTypeOf('string');
+
+    const anon = await app.inject({
+      method: 'POST',
+      url: '/api/term/ticket',
+      payload: { sandbox: SANDBOX },
+    });
+    expect(anon.statusCode).toBe(401);
+
+    const bad = await withSession(app)({
+      method: 'POST',
+      url: '/api/term/ticket',
+      payload: { sandbox: 'BAD NAME' },
+    });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.json().error.code).toBe('invalid_name');
+  });
+
+  it('M1 regression: an unparsable absolute-form upgrade target closes the socket instead of crashing the process', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port } = await startApp(fake);
+
+    // Absolute-form request-target with a malformed IPv6 host (no closing
+    // `]`): `new URL(req.url, 'http://localhost')` throws for this target,
+    // and the raw 'upgrade' listener ran outside any try/catch — an
+    // uncaught throw there crashed the whole process (the `new URL()` parse
+    // at the top of the upgrade handler).
+    const response = await new Promise<Buffer>((resolve, reject) => {
+      const socket = net.createConnection({ port, host: '127.0.0.1' }, () => {
+        socket.write(
+          'GET http://[::1/term/sb-1?ticket=x HTTP/1.1\r\n' +
+            'Host: 127.0.0.1\r\n' +
+            'Upgrade: websocket\r\n' +
+            'Connection: Upgrade\r\n' +
+            'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+            'Sec-WebSocket-Version: 13\r\n\r\n',
+        );
+      });
+      const chunks: Buffer[] = [];
+      socket.on('data', (chunk) => chunks.push(chunk));
+      socket.on('close', () => resolve(Buffer.concat(chunks)));
+      socket.on('error', reject);
+    });
+    // Never a successful handshake (101); either no bytes (destroyed
+    // before any response) or a plain HTTP rejection — never a crash.
+    expect(response.toString('utf8')).not.toMatch(/^HTTP\/1\.1 101/);
+
+    // The server (and the process it runs in) must still be alive and
+    // serving requests afterward.
+    const health = await new Promise<Buffer>((resolve, reject) => {
+      const socket = net.createConnection({ port, host: '127.0.0.1' }, () => {
+        socket.write('GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n');
+      });
+      const chunks: Buffer[] = [];
+      socket.on('data', (chunk) => chunks.push(chunk));
+      socket.on('end', () => resolve(Buffer.concat(chunks)));
+      socket.on('error', reject);
+    });
+    expect(health.toString('utf8')).toMatch(/^HTTP\/1\.1 200/);
+  });
+
+  it('M2 regression: a TCP reset while the 401/403 rejection is written never crashes the process', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port } = await startApp(fake);
+    const uncaught = recordUncaught();
+    try {
+      // Node strips its own socket 'error' listener before emitting
+      // 'upgrade'; writing the rejection to a peer that has already reset
+      // raised an unhandled ECONNRESET/EPIPE and killed the process.
+      for (let i = 0; i < 50; i++) {
+        await upgradeThenReset(port, `/term/${SANDBOX}?ticket=bogus`);
+      }
+      for (let i = 0; i < 50; i++) {
+        await upgradeThenReset(
+          port,
+          `/term/${SANDBOX}?ticket=bogus`,
+          'Origin: https://evil.test\r\n',
+        );
+      }
+      expect(await rawHealth(port)).toMatch(/^HTTP\/1\.1 200/);
+      expect(uncaught.errors).toEqual([]);
+    } finally {
+      uncaught.stop();
+    }
+    expect(fake.attachCalls.length).toBe(0);
+  });
+
+  it('M2 regression: a protocol-violating frame during the async bootstrap never crashes the process', async () => {
+    const fake = new GatedGateway({ lsExit: 0 });
+    const { port, tickets } = await startApp(fake);
+    const uncaught = recordUncaught();
+    try {
+      // Valid ticket → 101, then the bridge awaits the (gated) tmux
+      // bootstrap; a reserved-opcode frame sent in that window makes the
+      // server WebSocket emit 'error' before runSession attaches handlers.
+      // Also the shape-invalid-name path (101 then close 4404).
+      for (const name of [SANDBOX, 'BAD!']) {
+        const ticket = tickets.issue({ sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
+        const reply = await upgradeThenSend(
+          port,
+          `/term/${name}?ticket=${encodeURIComponent(ticket)}`,
+          // FIN + reserved opcode 0x3, masked, empty payload.
+          Buffer.from([0x83, 0x80, 1, 2, 3, 4]),
+        );
+        expect(reply).toMatch(/^HTTP\/1\.1 101/);
+      }
+      fake.release();
+      expect(await rawHealth(port)).toMatch(/^HTTP\/1\.1 200/);
+      expect(uncaught.errors).toEqual([]);
+    } finally {
+      uncaught.stop();
+    }
+  });
+
+  it('M2 regression: a client reset during the async bootstrap cancels the attached exec (no leak)', async () => {
+    const fake = new GatedGateway({ lsExit: 0 });
+    // Long idle timeout: only the reset itself may trigger the cancel.
+    const { app, port, tickets } = await startApp(fake, { termIdleCloseMs: 600_000 });
+    let serverSocketClosed: () => void = () => {};
+    const closed = new Promise<void>((resolve) => {
+      serverSocketClosed = resolve;
+    });
+    app.server.prependListener('upgrade', (_req, socket) => {
+      socket.once('close', () => serverSocketClosed());
+    });
+    const ticket = tickets.issue({ sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
+    const reply = await upgradeThenReset(
+      port,
+      `/term/${SANDBOX}?ticket=${encodeURIComponent(ticket)}`,
+      '',
+      'after-101',
+    );
+    expect(reply).toMatch(/^HTTP\/1\.1 101/);
+    // Let the server observe the reset and the WebSocket emit 'close'
+    // before the bootstrap resumes.
+    await closed;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    fake.release();
+    await fake.waitForAttach(1);
+    const session = fake.sessions[0];
+    if (session === undefined) throw new Error('no session attached');
+    await vi.waitFor(() => expect(session.cancelCalls).toBe(1));
+    await expect(session.done).rejects.toMatchObject({ code: 'canceled' });
+  });
 });
+
+const RAW_UPGRADE_HEADERS =
+  'Host: 127.0.0.1\r\n' +
+  'Upgrade: websocket\r\n' +
+  'Connection: Upgrade\r\n' +
+  'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+  'Sec-WebSocket-Version: 13\r\n';
+
+/** Collects process-level uncaught exceptions for the duration of a test. */
+function recordUncaught(): { errors: unknown[]; stop: () => void } {
+  const errors: unknown[] = [];
+  const onError = (err: unknown): void => {
+    errors.push(err);
+  };
+  process.on('uncaughtException', onError);
+  return { errors, stop: () => process.off('uncaughtException', onError) };
+}
+
+/** Raw upgrade request followed by a TCP RST (SO_LINGER 0) — immediately
+ * after the request is flushed, or once the 101 arrives (`after-101`).
+ * Resolves with whatever bytes arrived before the reset. */
+function upgradeThenReset(
+  port: number,
+  path: string,
+  extraHeaders = '',
+  when: 'after-write' | 'after-101' = 'after-write',
+): Promise<string> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    const socket = net.createConnection({ port, host: '127.0.0.1' }, () => {
+      socket.setNoDelay(true);
+      socket.write(`GET ${path} HTTP/1.1\r\n${RAW_UPGRADE_HEADERS}${extraHeaders}\r\n`, () => {
+        if (when === 'after-write') socket.resetAndDestroy();
+      });
+    });
+    socket.on('data', (chunk) => {
+      chunks.push(chunk);
+      if (when === 'after-101' && Buffer.concat(chunks).includes('\r\n\r\n')) {
+        socket.resetAndDestroy();
+      }
+    });
+    socket.on('error', () => {});
+    socket.on('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
+  });
+}
+
+/** Raw upgrade request; once the response head arrives, sends `frame` and
+ * resolves with the response head when the server closes the connection. */
+function upgradeThenSend(port: number, path: string, frame: Buffer): Promise<string> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let sent = false;
+    const socket = net.createConnection({ port, host: '127.0.0.1' }, () => {
+      socket.write(`GET ${path} HTTP/1.1\r\n${RAW_UPGRADE_HEADERS}\r\n`);
+    });
+    socket.on('data', (chunk) => {
+      chunks.push(chunk);
+      if (!sent && Buffer.concat(chunks).includes('\r\n\r\n')) {
+        sent = true;
+        socket.write(frame);
+      }
+    });
+    socket.on('end', () => socket.end());
+    socket.on('error', () => {});
+    socket.on('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
+  });
+}
+
+/** Plain `GET /api/health` over a fresh raw connection; resolves the response. */
+function rawHealth(port: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    const socket = net.createConnection({ port, host: '127.0.0.1' }, () => {
+      socket.write('GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n');
+    });
+    socket.on('data', (chunk) => chunks.push(chunk));
+    socket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    socket.on('error', reject);
+  });
+}

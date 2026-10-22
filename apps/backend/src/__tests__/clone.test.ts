@@ -11,6 +11,7 @@ import { createApp } from '../app.js';
 import { type BackendConfig, DEFAULT_PROVIDERS, type HarnessTemplateConfig } from '../config.js';
 import { createGatewayClient, type GatewayClient } from '../gateway/client.js';
 import { composeCloneCreateRequest, deterministicCloneRequestId } from '../repos/clone.js';
+import { testAuthDeps, withSession } from './helpers/auth.js';
 
 const URL_A = 'https://example.com/team/repo-a.git';
 const URL_B = 'https://example.com/team/repo-b.git';
@@ -148,7 +149,10 @@ async function makeApp(fakes: GatewayFakes, reposRoot: string) {
     deleteSandbox: fakes.deleteSandbox,
     listCloneSweepCandidates: fakes.listCloneSweepCandidates,
   };
-  return createApp({ clone: { gateway, config: makeConfig(reposRoot) } });
+  return createApp({
+    clone: { gateway, config: makeConfig(reposRoot) },
+    auth: await testAuthDeps(),
+  });
 }
 
 async function emptyTree(): Promise<string> {
@@ -251,7 +255,7 @@ describe('POST /api/repos/clone', () => {
     fakes.createClone.mockResolvedValue({ sandboxId: 'sb-1' });
     const app = await makeApp(fakes, await emptyTree());
 
-    const res = await app.inject({
+    const res = await withSession(app)({
       method: 'POST',
       url: '/api/repos/clone',
       payload: { url: URL_A, name: 'myrepo' },
@@ -284,15 +288,28 @@ describe('POST /api/repos/clone', () => {
     // Registry entry verified via a subsequent status call (404 would mean
     // it was never stored).
     fakes.getStatus.mockResolvedValue({ phase: 'provisioning' });
-    const status = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
+    const status = await withSession(app)({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
     expect(status.statusCode).toBe(200);
     expect(await status.json()).toEqual({ name: 'myrepo', phase: 'provisioning' });
+  });
+
+  it('401s anonymously', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes, await emptyTree());
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/repos/clone',
+      payload: { url: URL_A, name: 'myrepo' },
+    });
+
+    expect(res.statusCode).toBe(401);
   });
 
   it('returns 400 for unparseable and wrong-protocol urls', async () => {
     const fakes = makeFakes();
     const app = await makeApp(fakes, await emptyTree());
-    const bad = await app.inject({
+    const bad = await withSession(app)({
       method: 'POST',
       url: '/api/repos/clone',
       payload: { url: 'not a url', name: 'myrepo' },
@@ -300,7 +317,7 @@ describe('POST /api/repos/clone', () => {
     expect(bad.statusCode).toBe(400);
     expect((await bad.json()).error.code).toBe('invalid_url');
 
-    const ssh = await app.inject({
+    const ssh = await withSession(app)({
       method: 'POST',
       url: '/api/repos/clone',
       payload: { url: 'ssh://git@host/repo.git', name: 'myrepo' },
@@ -317,7 +334,7 @@ describe('POST /api/repos/clone', () => {
 
     const cases = ['MyRepo', 'a'.repeat(64), '-myrepo'];
     for (const name of cases) {
-      const res = await app.inject({
+      const res = await withSession(app)({
         method: 'POST',
         url: '/api/repos/clone',
         payload: { url: URL_A, name },
@@ -334,7 +351,7 @@ describe('POST /api/repos/clone', () => {
     const fakes = makeFakes();
     const app = await makeApp(fakes, tree);
 
-    const res = await app.inject({
+    const res = await withSession(app)({
       method: 'POST',
       url: '/api/repos/clone',
       payload: { url: URL_A, name: 'myrepo' },
@@ -352,7 +369,7 @@ describe('POST /api/repos/clone', () => {
     );
     const app = await makeApp(fakes, await emptyTree());
 
-    const res = await app.inject({
+    const res = await withSession(app)({
       method: 'POST',
       url: '/api/repos/clone',
       payload: { url: URL_A, name: 'myrepo' },
@@ -373,7 +390,7 @@ describe('POST /api/repos/clone', () => {
       fakes.deleteAndWait.mockResolvedValue(undefined);
       const app = await makeApp(fakes, await emptyTree());
 
-      const res = await app.inject({
+      const res = await withSession(app)({
         method: 'POST',
         url: '/api/repos/clone',
         payload: { url: URL_A, name: 'myrepo' },
@@ -394,7 +411,7 @@ describe('GET /api/repos/clone/:name/status', () => {
     const fakes = makeFakes();
     fakes.createClone.mockResolvedValue({ sandboxId: 'sb-1' });
     const app = await makeApp(fakes, await emptyTree());
-    await app.inject({
+    await withSession(app)({
       method: 'POST',
       url: '/api/repos/clone',
       payload: { url: URL_A, name: 'myrepo' },
@@ -410,13 +427,16 @@ describe('GET /api/repos/clone/:name/status', () => {
   it('passes through non-terminal phases without deleting', async () => {
     const { app, fakes } = await primedApp({ phase: 'provisioning' });
 
-    const res = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
+    const res = await withSession(app)({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
     expect(res.statusCode).toBe(200);
     expect(await res.json()).toEqual({ name: 'myrepo', phase: 'provisioning' });
     expect(fakes.deleteAndWait).not.toHaveBeenCalled();
 
     fakes.getStatus.mockResolvedValue({ phase: 'stopping' });
-    const stopping = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
+    const stopping = await withSession(app)({
+      method: 'GET',
+      url: '/api/repos/clone/myrepo/status',
+    });
     expect(stopping.statusCode).toBe(200);
     expect(await stopping.json()).toEqual({ name: 'myrepo', phase: 'stopping' });
     expect(fakes.deleteAndWait).not.toHaveBeenCalled();
@@ -424,7 +444,7 @@ describe('GET /api/repos/clone/:name/status', () => {
     // Never evicts while non-terminal (the registry stays intact through
     // three polls — the next poll is still a 200, not a 404).
     fakes.getStatus.mockResolvedValue({ phase: 'provisioning' });
-    const stillProvisioning = await app.inject({
+    const stillProvisioning = await withSession(app)({
       method: 'GET',
       url: '/api/repos/clone/myrepo/status',
     });
@@ -443,7 +463,7 @@ describe('GET /api/repos/clone/:name/status', () => {
       const { app, fakes } = await primedApp({ phase, exitCode });
       fakes.deleteAndWait.mockResolvedValue(undefined);
 
-      const res = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
+      const res = await withSession(app)({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
       expect(res.statusCode).toBe(200);
       expect(await res.json()).toEqual({ name: 'myrepo', phase, exitCode });
       expect(fakes.deleteAndWait).toHaveBeenCalledWith('clone-myrepo', 120_000, 'sb-1');
@@ -453,14 +473,17 @@ describe('GET /api/repos/clone/:name/status', () => {
   it('reports deleted when the gateway returns not_found', async () => {
     const { app, fakes } = await primedApp(new SdkError('not_found', 'no such sandbox'));
 
-    const res = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
+    const res = await withSession(app)({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
     expect(res.statusCode).toBe(200);
     expect(await res.json()).toEqual({ name: 'myrepo', phase: 'deleted' });
     expect(fakes.deleteAndWait).not.toHaveBeenCalled();
 
     // Eviction (#31): the not_found observation evicts the registry entry
     // — the next poll 404s instead of returning `deleted` again.
-    const evicted = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
+    const evicted = await withSession(app)({
+      method: 'GET',
+      url: '/api/repos/clone/myrepo/status',
+    });
     expect(evicted.statusCode).toBe(404);
     expect((await evicted.json()).error.code).toBe('clone_not_found');
   });
@@ -471,7 +494,7 @@ describe('GET /api/repos/clone/:name/status', () => {
 
     // Poll 1: the terminal observation fires the cleanup delete once and
     // reports the terminal phase.
-    const first = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
+    const first = await withSession(app)({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
     expect(first.statusCode).toBe(200);
     expect(await first.json()).toEqual({ name: 'myrepo', phase: 'completed' });
     expect(fakes.deleteAndWait).toHaveBeenCalledTimes(1);
@@ -480,13 +503,13 @@ describe('GET /api/repos/clone/:name/status', () => {
     // Poll 2: the sandbox is observably gone — 200 `deleted`, the delete is
     // NOT re-fired, and the entry is evicted in this observation.
     fakes.getStatus.mockRejectedValue(new SdkError('not_found', 'no such sandbox'));
-    const second = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
+    const second = await withSession(app)({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
     expect(second.statusCode).toBe(200);
     expect(await second.json()).toEqual({ name: 'myrepo', phase: 'deleted' });
     expect(fakes.deleteAndWait).toHaveBeenCalledTimes(1);
 
     // Poll 3: the evicted entry 404s (the middle poll never collapses).
-    const third = await app.inject({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
+    const third = await withSession(app)({ method: 'GET', url: '/api/repos/clone/myrepo/status' });
     expect(third.statusCode).toBe(404);
     expect((await third.json()).error.code).toBe('clone_not_found');
     expect(fakes.deleteAndWait).toHaveBeenCalledTimes(1);
@@ -496,7 +519,7 @@ describe('GET /api/repos/clone/:name/status', () => {
     const fakes = makeFakes();
     const app = await makeApp(fakes, await emptyTree());
 
-    const res = await app.inject({ method: 'GET', url: '/api/repos/clone/ghost/status' });
+    const res = await withSession(app)({ method: 'GET', url: '/api/repos/clone/ghost/status' });
     expect(res.statusCode).toBe(404);
     expect((await res.json()).error.code).toBe('clone_not_found');
   });

@@ -9,11 +9,26 @@
   imports (`import { createApp } from './app.js'`).
 - Port: `PORT` env, default 3000; listens on `0.0.0.0`; logs teed to
   `logs/backend.log`.
+- Production serves the built SPA: `registerStatic` (`src/static.ts`) mounts `@fastify/static` on
+  `STATIC_DIR` (default `apps/frontend/dist`, resolved from the module) with an SPA fallback for GET/HEAD
+  outside `/api`, `/term`, `/assets`; hashed `assets/*` are `immutable`, everything else `no-cache`; an
+  absent dir disables it. Unknown routes return `{ error: { code: 'route_not_found', … } }`. Health is
+  `GET /api/health`.
 - `@nvidia/openshell-sdk` runtime imports live ONLY in `src/gateway/`
   (single integration point; other modules import SDK types only).
 - Tests use `fastify.inject` (in-memory, no sockets) — never start a
-  server in a test. Store tests run against a real PostgreSQL when
-  `TEST_DATABASE_URL` is set and skip otherwise (Phase 3, M7).
+  server in a test (the one exception is `term.test.ts`, which
+  legitimately needs a real HTTP+WS server to exercise the upgrade
+  handshake). Store tests run against a real PostgreSQL when
+  `TEST_DATABASE_URL` is set and skip otherwise (Phase 3, M7) — use
+  `src/__tests__/helpers/test-database.ts` (`describeWithDatabase`,
+  `createTestSchema`). Any route behind the auth gate needs a session:
+  `src/__tests__/helpers/auth.ts` exports `testAuthDeps()` (an
+  `AuthDeps` wired to a fake in-process IdP, `src/__tests__/helpers/fake-idp.ts`)
+  to pass as `createApp({ auth: await testAuthDeps() })`, and
+  `withSession(app)` wraps `app.inject` with a signed session cookie +
+  matching Origin header — `withSession(app)({ method, url, ... })` in
+  place of `app.inject({ ... })`.
 - Target module layout (Phase 3, `docs/architecture/overview.md`
   § Backend modules): `gateway/`, `db/` (pool, `migrations/*.sql`,
   stores), `auth/`, `agents/`, `policy/`, `credentials/`, `term/`,
@@ -28,6 +43,86 @@
   its body is never logged (invariant 3, ADR-012). Add a log-scrubber
   test whenever a route receives a secret.
 - Error bodies: one structured shape, `{ error: { code, message } }`.
+
+## Database
+
+- Layout under `src/db/`: `connection.ts` (env loader + `Pool` factory +
+  `verifyConnection`), `migrate.ts` (advisory-locked runner),
+  `migrations/NNN-name.sql` (numbered SQL files), `stores/` (one module per
+  aggregate; first stores `user-store.ts` and `oauth-state-store.ts`
+  arrived with #74).
+- Env (loaded by `loadDatabaseConfig`, never `loadConfig`):
+
+  | Var | Required | Default |
+  |---|---|---|
+  | `DATABASE_URL` | exactly one of this or `DATABASE_URL_PATH` | — |
+  | `DATABASE_URL_PATH` | exactly one of this or `DATABASE_URL` | — |
+  | `DATABASE_PASSWORD_PATH` | optional; overrides the URL's password | — |
+  | `DATABASE_POOL_MAX` | optional | 10 |
+  | `DATABASE_CONNECT_TIMEOUT_MS` | optional | 10000 |
+
+- Startup order (`src/index.ts`): `loadConfig` → `loadAuthConfig` →
+  `loadDatabaseConfig` → `createPool` → `verifyConnection` → `runMigrations`
+  → `createGatewayClient` → `createApp` → `listen`. `loadAuthConfig` runs
+  right after `loadConfig` and before any DB/gateway I/O, so a
+  misconfigured `AUTH_*` block fails fast. A single top-level `.catch` wraps
+  the whole sequence and prints `ERR: <message>` (never the connection
+  string) before `process.exit(1)` — the message differs by failing step:
+  a missing/invalid env var reports its own `required environment variable
+  … is missing or empty` (or similar) message, a DB connectivity failure
+  from `verifyConnection` reports `database unreachable at <host>:<port>/<db>:
+  <code>: <message>`, and a migration failure reports `runMigrations`'s own
+  message (e.g. `migrations directory not found: …`).
+- Migration rules: next free 3-digit number (`NNN-name.sql`, lowercase
+  kebab-case name); never edit an already-applied file — add a new one;
+  transaction-safe SQL only (no `CREATE INDEX CONCURRENTLY`, no own
+  `BEGIN`/`COMMIT` — the runner wraps each file); idempotent where cheap
+  (`CREATE TABLE IF NOT EXISTS`, etc.).
+- The `build` script copies `src/db/migrations` → `dist/db/migrations` (the
+  Dockerfile ships whatever lands in `dist/`) — `tsc` alone does not copy
+  `.sql` files.
+- Store convention: one module per aggregate, `src/db/stores/<aggregate>-store.ts`;
+  every function takes a `Queryable` (a `Pool` or a transaction `PoolClient`)
+  as its first argument — no module-level pool singleton; a
+  `<Aggregate>Row` interface mirrors the table's snake_case columns and is
+  mapped to the camelCase domain type; parameterised `$n` queries only
+  (never interpolate values into SQL); no ORM.
+
+## Auth and `/term`
+
+- Flow, session and gate are described in
+  `docs/architecture/overview.md` § Console authentication; the code is
+  `src/auth/` (`config.ts` loads the `AUTH_*` block, separate from the
+  gateway's `OIDC_*` service credential).
+- The gate is one global `onRequest` hook in `auth/plugin.ts`, fail-closed.
+  A new `/api/*` route is protected by default; never add it to
+  `PUBLIC_API_ROUTES` (exactly `/api/health` + four `/api/auth/*` routes).
+  Admin-only routes add `preHandler: app.requireAdmin`. Never gate on the
+  raw `request.url` alone: compare the raw, percent-decoded and matched
+  route paths (encoded `/%61pi/…` and absolute-form targets bypassed a
+  raw-url check in #74 review).
+- Every route module is covered by the route-enumeration test
+  (`auth-gate.test.ts` over `app.authRouteTable`); wire a new module into
+  that app.
+- Never log a token, cookie, code or secret: log `OidcError.code` and claim
+  names only (invariant 3).
+- The raw `http.Server 'upgrade'` listener in `term/term.ts` runs outside
+  Fastify (no gate, no error handler). Rules for it and for any future
+  websocket route:
+  1. attach `socket.on('error', …)` (log the code, destroy) as the first
+     statement, before any write;
+  2. guard every parse (`new URL`, `decodeURIComponent`) and destroy on
+     failure;
+  3. authenticate before `handleUpgrade` (Origin, then ticket, then name)
+     and reject with a raw HTTP 401/403 via `rejectUpgrade`, which destroys
+     instead of writing when the socket is no longer writable;
+  4. destroy sockets for paths the listener does not own (Node stops doing
+     it once any upgrade listener exists);
+  5. attach an `'error'` listener on every accepted `ws`;
+  6. test with real sockets: malformed target, missing/expired/reused
+     ticket, wrong Origin, `resetAndDestroy()` mid-handshake.
+- Tickets are in memory per pod (`auth/tickets.ts`, 30 s, single use,
+  deleted before the expiry check); more than one replica needs #101.
 
 ## Commands
 

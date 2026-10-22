@@ -74,12 +74,73 @@ The gate is the contract for every change. Run it locally before pushing and it 
   - `pnpm dedupe --check`
 - Docs: `pnpm exec markdownlint-cli2 '**/*.md'` and keep all doc links resolving.
 - Scoped (iterate fast): `pnpm -C apps/frontend typecheck && pnpm -C apps/frontend test` (same for `apps/backend`); recursive: `pnpm -r typecheck && pnpm -r test`.
-- Helm: `helm lint infra/helm/agents-jukebox` and `helm template agents-jukebox infra/helm/agents-jukebox` (must render 2 Deployments + 2 Services + NOTES.txt + the `reposPvc.name` PersistentVolumeClaim + the `route.name` Route — edge TLS, no `spec.host`).
-- Dev servers: `pnpm dev` (turbo, persistent) — frontend on 5173, backend on 3000, both bound `0.0.0.0` (reachable from the host at `host.containers.internal`). Output is teed to `logs/frontend.log` and `logs/backend.log` (gitignored) — tail them for live logs.
+- Helm: `helm lint infra/helm/agents-jukebox` and `helm template agents-jukebox infra/helm/agents-jukebox` (must render 1 Deployment + 1 StatefulSet (`<release>-postgresql`, volumeClaimTemplate `data`) + 2 Services (console, postgresql) + the `route.name` Route — edge TLS, no `spec.host` — + the `reposPvc.name` PersistentVolumeClaim + the shared-env ConfigMap + ServiceAccount/Role/RoleBinding; `templates/NOTES.txt` renders on `helm install`/`upgrade`, e.g. `helm install agents-jukebox infra/helm/agents-jukebox --dry-run=client`). `--set postgresql.enabled=false,postgresql.externalUrlSecret.name=x` renders no PostgreSQL objects (external database); setting both or neither fails the render.
+- Dev servers: `pnpm dev` (turbo, persistent) — frontend on 5173, backend on 3000, both bound `0.0.0.0` (reachable from the host at `host.containers.internal`). Output is teed to `logs/frontend.log` and `logs/backend.log` (gitignored) — tail them for live logs. The Vite dev server proxies `/api` and `/term/` (websocket; the trailing
+  slash matters — Vite matches proxy keys by prefix, so a bare `/term` key
+  also catches the SPA route `/terminal/<name>`) to `VITE_BACKEND_URL`
+  (default `http://localhost:3000`).
+- **Local PostgreSQL**: `podman run -d --name aj-postgres -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=agents_jukebox -p 127.0.0.1:5432:5432 docker.io/library/postgres:16`; then `export DATABASE_URL=postgresql://postgres@127.0.0.1:5432/agents_jukebox` in the backend's shell (see **Until #103 lands** below) — the backend refuses to start without it. Integration tests: create a second database (`podman exec aj-postgres createdb -U postgres agents_jukebox_test`) and run `TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/agents_jukebox_test pnpm -C apps/backend test`.
+- **Local Keycloak login** (#74): the backend also refuses to start without
+  `AUTH_*` env. Minimum for local dev against a real realm:
+  `AUTH_ISSUER` (the realm's issuer URL — `http://` only accepted for a
+  loopback host), `AUTH_PUBLIC_URL`, `AUTH_CLIENT_ID` (required, no
+  default — e.g. `agents-jukebox-console`), `AUTH_ADMIN_GROUP` (required,
+  no default — e.g. `agents-jukebox-admins`; the Helm chart's
+  `values.yaml` defaults both for the cluster deploy, but the backend
+  itself does not), and `AUTH_SESSION_SECRET_PATH` pointing at a
+  local file holding a random secret at least 32 characters long, e.g.
+  `(umask 077; mkdir -p ~/.config/agents-jukebox && openssl rand -base64 48 >
+  ~/.config/agents-jukebox/session-secret) && export
+  AUTH_SESSION_SECRET_PATH=$HOME/.config/agents-jukebox/session-secret`
+  — outside the repository, so it cannot be committed. Optional:
+  `AUTH_CLIENT_SECRET_PATH` (confidential client only — omit for a
+  public client), `AUTH_SESSION_HOURS` (default 8, range 1..24).
+
+  **`AUTH_PUBLIC_URL` is the browser's origin, not the backend's own
+  port** — under local dev that is `http://localhost:5173` (the Vite
+  dev server the browser actually loads the SPA from; export it in the
+  backend's shell, see **Until #103 lands** below), never
+  `http://localhost:3000` (the backend). It drives two things that both
+  break if it names the wrong origin: the CSRF Origin check in
+  `apps/backend/src/auth/plugin.ts` (the gate compares it against the
+  browser-sent `Origin` header on every unsafe method — `/api/term/ticket`,
+  `/api/auth/logout`, sandbox start/stop — so `AUTH_PUBLIC_URL=…:3000`
+  makes every one of those fail `403 origin_mismatch` under `pnpm dev`,
+  since the browser's `Origin` is always `:5173`); and the post-login
+  redirect target `${AUTH_PUBLIC_URL}/`, which must be an origin that
+  serves the SPA — `:3000` alone serves only the API. Use the backend's
+  own port only when the backend itself serves the built SPA (no Vite
+  proxy in front, e.g. against a production build).
+
+  **Keycloak client entries for local dev**: on the console client add
+  Valid redirect URI `http://localhost:5173/api/auth/callback`,
+  post-logout `http://localhost:5173/`, web origin
+  `http://localhost:5173` (dev realm only); load the SPA at exactly
+  `http://localhost:5173` — `http:` is accepted only on a loopback host.
+  `AUTH_ISSUER` stays the realm's `https://` issuer.
+
+  **Until #103 lands**: `pnpm dev` (turbo strict env) does not pass
+  `DATABASE_URL` or `AUTH_*` to the backend; run `pnpm -C packages/shared
+  build`, then `pnpm -C apps/backend dev` and `pnpm -C apps/frontend dev`
+  in two shells, with the variables above exported in the backend's
+  shell.
+
+  See `docs/architecture/keycloak-configuration.md` for setting up the
+  realm/client and `docs/architecture/deployment.md` § Console login for
+  the production chart-value equivalents.
 
 ## Versioning
 
 Semantic versioning (`X.Y.Z`) on the release tag. `0.x` while pre-1.0.
+
+Version surfaces (bump together): Chart `version` and `appVersion`, the
+`version` of `apps/backend`, `apps/frontend` and `packages/shared`
+`package.json`, and `console.image.tag` in the chart values. One image,
+`quay.io/rh-aiservices-bu/agents-jukebox:<version>`, built from the
+repo-root `Dockerfile` (host side): `podman build --secret
+id=npm_token,env=NPM_TOKEN -t
+quay.io/rh-aiservices-bu/agents-jukebox:<version> .` (`NPM_TOKEN` = a
+GitHub Packages read token).
 
 ## Commits and PRs
 

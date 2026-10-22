@@ -66,3 +66,37 @@ Option 2.
   groups mapper; the gateway client (ADR-007) is unchanged.
 - Later tenancy can map Keycloak groups to gateway workspaces without
   changing the agent model.
+
+## Amendment (2026-10-22, issue #74 — login implemented)
+
+This ADR left "sessionStorage or cookie" open. Implementing #74 settled
+the three choices this decision deferred:
+
+- **Session transport is an HttpOnly cookie**, not sessionStorage + a
+  `#token=` URL fragment — it keeps the token out of JS and out of
+  URLs/logs. CSRF is handled with `SameSite=Lax` plus an Origin check
+  on unsafe `/api/*` methods, not a double-submit token. The session
+  itself is a stateless signed JWT (HS256, `iss=agents-jukebox`,
+  `aud=agents-jukebox-session`), default lifetime 8h (range 1..24,
+  `AUTH_SESSION_HOURS`) — no refresh and no server-side revocation list
+  in this phase; expiry forces re-login.
+- **Admin is computed from the `groups` claim** on the verified ID
+  token, checked against one configured group
+  (`AUTH_ADMIN_GROUP`, default `agents-jukebox-admins`) at request
+  time — never trusted from the client, matching the `admin_role`
+  shape this ADR already named.
+- **Websocket (`/term`) tickets are single-use, short-lived and held in
+  an in-memory per-pod store**, minted by an authenticated
+  `POST /api/term/ticket` and bound to the sandbox name; the ticket
+  also records the minting session's `sub`, but the upgrade handler
+  does not re-verify it against anything (there is no per-agent
+  ownership model yet — any authenticated user may mint a ticket for
+  any sandbox name, same as every other route today). The recorded
+  `sub` is for the per-agent authorization work in M8 (8.2/8.5), not a
+  guarantee enforced by #74. This is correct only because the console
+  runs `replicaCount: 1` (`docs/architecture/deployment.md` § Console
+  login); a multi-replica console needs a shared ticket store, tracked
+  as #101.
+
+No option considered above changes; this records the transport/storage
+details the original decision left to the implementation.

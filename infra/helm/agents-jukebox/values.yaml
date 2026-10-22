@@ -1,30 +1,24 @@
 replicaCount: 1
 
-frontend:
+# Renamed from `backend:` in #72 (single image); a values overlay
+# still using `backend:` or `frontend:` fails the render.
+console:
   image:
-    # Built from apps/frontend/Dockerfile (build context = repo root) and
-    # pushed to the registry the dev cluster pulls from. The final reference
-    # is a deploy-time value.
-    repository: quay.io/rh-aiservices-bu/agents-jukebox-frontend
-    tag: "0.3.3"
-  port: 8080
-  resources: {}
-
-backend:
-  image:
-    # Built from apps/backend/Dockerfile (build context = repo root) and
-    # pushed to the registry the dev cluster pulls from. The final reference
-    # is a deploy-time value.
-    repository: quay.io/rh-aiservices-bu/agents-jukebox-backend
+    # Built from the repo-root `Dockerfile` (build context = repo root; see
+    # CONTRIBUTING § Versioning) — the one image serving API, websocket and
+    # SPA.
+    repository: quay.io/rh-aiservices-bu/agents-jukebox
     tag: "0.3.3"
   port: 3000
   resources: {}
   # OpenShell gateway connection (ADR-008 live facts: gRPC on 8080 h2+TLS,
   # NOT 443). File PATHS below — the chart never templates credential
   # material (invariant 6); `clientTlsSecretName` is an existing-secret
-  # reference — the secret originates in the release namespace (openshell
-  # since M3-a) and is never copied.
+  # reference — the secret originates in the release namespace (the
+  # namespace this release's gateway and console both live in) and is
+  # never copied.
   openshell:
+    # Service `openshell` of the gateway release in the release namespace: https://openshell.<namespace>.svc.cluster.local:8080.
     gatewayUrl: https://openshell.openshell.svc.cluster.local:8080
     workspace: default
     gitProviderName: git-provider
@@ -33,25 +27,25 @@ backend:
     clientTlsKeyPath: tls.key
     # Optional CA override; omit to trust the system pool.
     caCrtPath: ca.crt
-    # OIDC bearer credential for the gateway (wave 2: the enable issue).
+    # OIDC bearer credential for the gateway (client `agents-jukebox-gateway`;
+    # docs/architecture/deployment.md § Gateway service credential).
     # issuer/clientId/audience are non-secret config; the client secret is
     # NEVER a value — it rides the existing Secret `secretName` as a file at
     # `mountPath`/`secretKey`, and the backend env carries only the PATH
-    # (invariant 6, the mTLS pattern above). All empty = no oidc wiring; the
-    # rendered backend Deployment stays byte-identical to today's.
+    # (invariant 6, the mTLS pattern above).
     oidc:
       issuer: ""
       clientId: ""
       audience: ""
-      secretName: "" # existing Secret in the release namespace (agents-jukebox-oidc per the M5 plan); chart never templates it
+      secretName: "" # existing Secret in the release namespace (agents-jukebox-oidc, created per install namespace); secretName empty = no OIDC env and no Secret mount (mTLS-only gateway calls, which a gateway in OIDC mode rejects)
       secretKey: "" # key inside that Secret holding the client secret
       mountPath: /etc/openshell-oidc
-  # Shared repos PVC mounted into the backend pod at /sandbox/repos
+  # Shared repos PVC mounted into the console pod at /sandbox/repos
   # (invariant 2). The claim is single-sourced from reposPvc.name (below).
   repos:
     mountPath: /sandbox/repos
   # Cross-pod file ownership on the shared CephFS PVC (M2 wave-1 runbook):
-  # fsGroup chowns the mount so sandbox pods and the backend pod agree on
+  # fsGroup chowns the mount so sandbox pods and the console pod agree on
   # ownership without per-file chmod. The RELEASE namespace's SCC range is
   # the source, and since M3-a the release namespace is the gateway
   # sandbox namespace `openshell` (M3-a topology): range 1000790000/10000
@@ -68,7 +62,35 @@ backend:
       drop: ["ALL"]
     seccompProfile:
       type: RuntimeDefault
-# Shared NON-SECRET env (ADR-006 channel 1): the backend reads this ConfigMap
+  # PostgreSQL client side (issue #73). The DB Secret is mounted read-only at
+  # mountPath; the backend env carries only file PATHS (invariant 6 pattern).
+  database:
+    mountPath: /etc/agents-jukebox-db
+    poolMax: 10
+  # Keycloak OIDC login for the console UI (issue #74). issuer/publicUrl
+  # are non-secret config but have no safe default — empty renders a
+  # backend that fails to start (loadAuthConfig requires both); NOTES.txt
+  # warns when either is empty. The session signing secret and the
+  # (optional, confidential-client) IdP client secret are NEVER values:
+  # both ride existing-Secret references only (invariant 6), mounted
+  # read-only at mountPath as session-secret / client-secret.
+  auth:
+    issuer: "" # e.g. https://keycloak.example.com/realms/agents-jukebox
+    clientId: agents-jukebox-console
+    publicUrl: "" # e.g. https://agents-jukebox-<namespace>.apps.<cluster> — origin only, no path
+    adminGroup: agents-jukebox-admins
+    sessionHours: 8
+    sessionSecret:
+      secretName: agents-jukebox-session # oc create secret generic agents-jukebox-session --from-literal=session-secret="$(openssl rand -base64 48)"
+      secretKey: session-secret
+    clientSecret:
+      secretName: "" # existing Secret in the release namespace; empty = public client (no client secret)
+      secretKey: client-secret
+    mountPath: /etc/agents-jukebox-auth
+  # Backend pino log level; redaction of cookie/authorization headers is
+  # unconditional regardless of level (src/logging.ts).
+  logLevel: info
+# Shared NON-SECRET env (ADR-006 channel 1): the console reads this ConfigMap
 # via its own ServiceAccount and bakes the entries into all six workload
 # templates at create time — new sandboxes only (each env change re-creates
 # six templates; delete + re-create, no Update RPC). Secrets NEVER ride this
@@ -79,21 +101,20 @@ backend:
 # templates at the next re-seed.
 sharedEnv:
   configMapName: agents-jukebox-shared-env
-  # Optional namespace override; empty = the backend pod's own ServiceAccount
+  # Optional namespace override; empty = the console pod's own ServiceAccount
   # namespace (the release namespace — correct by construction since M3-a).
   namespace: ""
   data:
     TZ: "UTC"
 # Shared repos PVC (ADR-002/ADR-003): one RWX claim in the gateway's
 # sandbox namespace, mounted by every worker sandbox AND the console
-# backend — the release deploys into that namespace (M3-a topology), so
-# the release-namespace claim and the sandbox pods' claim are the same
-# filesystem. The `openshell` claim pre-exists BOUND and data-bearing
-# (the cloned trees), so the first `openshell` release adopts it via
-# `helm upgrade --install --take-ownership` (decision: adoption — no
-# `reposPvc.manage` key). PVC specs are immutable except size: the
-# rendered spec (class/modes/size) must match the live claim, or the
-# upgrade fails loudly.
+# — the release deploys into that namespace, so the release-namespace
+# claim and the sandbox pods' claim are the same filesystem. On a fresh
+# namespace the chart creates the claim; an existing bound claim with
+# that name (the dev `openshell` namespace) is adopted via
+# `helm upgrade --install --take-ownership`, and its rendered spec
+# (class/modes/size) must match the live claim — PVC specs are
+# immutable except size.
 reposPvc:
   name: repos-pvc
   storageClass: ocs-external-storagecluster-cephfs
@@ -102,14 +123,51 @@ reposPvc:
     - ReadWriteMany
   workspace: default
 
-# OpenShift Route exposing the console frontend: publicly-trusted edge
-# termination in front of the plain-HTTP frontend Service — the cluster
-# wildcard cert terminates TLS at the router, the frontend keeps serving
-# HTTP on 8080. `spec.host` is OMITTED so OpenShift auto-assigns
+# PostgreSQL (ADR-013, issue #73). Exactly ONE of:
+#  - enabled: true — in-cluster StatefulSet + Service + PVC (volumeClaimTemplate
+#    `data`, retained on uninstall). The password is NEVER a value: it lives in
+#    the pre-created Secret `existingSecret` under `existingSecretPasswordKey`
+#    (docs/architecture/deployment.md § PostgreSQL).
+#  - enabled: false + externalUrlSecret.name — an existing Secret whose `key`
+#    holds the full postgresql:// URL of an external database.
+postgresql:
+  enabled: true
+  # Red Hat sclorg image: runs under the arbitrary uid restricted-v2 assigns
+  # (no runAsUser/fsGroup set); POSTGRESQL_* env; data in /var/lib/pgsql/data.
+  image:
+    repository: registry.redhat.io/rhel9/postgresql-16
+    tag: "9.8-1791974013"
+    digest: "sha256:791a6f14563178d1bbcd3515bc7dc80c1ae0788a829ff26551cdedbf8f50f0d2"
+  database: agents_jukebox
+  username: agents_jukebox
+  existingSecret: agents-jukebox-postgresql # Secret NAME only; chart never templates it
+  existingSecretPasswordKey: password
+  persistence:
+    size: 1Gi
+    storageClass: "" # empty = cluster default class (RWO)
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: 500m, memory: 512Mi }
+  containerSecurityContext:
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+    seccompProfile:
+      type: RuntimeDefault
+  externalUrlSecret:
+    name: "" # existing Secret holding the full URL (used only when enabled=false)
+    key: url
+
+# OpenShift Route exposing the console: publicly-trusted edge
+# termination in front of the plain-HTTP console Service — the cluster
+# wildcard cert terminates TLS at the router, the console keeps serving
+# HTTP on `console.port` (3000). `spec.host` is OMITTED so OpenShift auto-assigns
 # `<route-name>-<namespace>.<apps-domain>`; with the pinned name the
-# deployed host matches #13's redirect-URI pattern
-# `https://agents-jukebox-<namespace>.apps.<cluster>/callback`. The name is
-# a value (route.name) so a colliding release name can override it.
+# deployed host matches the Keycloak console client's redirect URI
+# pattern `https://agents-jukebox-<namespace>.apps.<cluster>/api/auth/callback`
+# (issue #74; see docs/architecture/keycloak-configuration.md). The name
+# is a value (route.name) so a colliding release name can override it.
 route:
   enabled: true
   name: agents-jukebox

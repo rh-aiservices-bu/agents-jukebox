@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { createApp } from '../app.js';
+import { testAuthDeps, withSession } from './helpers/auth.js';
 
 const savedReposRoot = process.env.REPOS_ROOT;
 const tempRoots: string[] = [];
@@ -49,8 +50,8 @@ describe('GET /api/repos', () => {
     await cloneDir(root, 'repo-a', 'main');
     await worktreeDir(root, 'repo-b', 'dev');
 
-    const app = createApp();
-    const res = await app.inject({ method: 'GET', url: '/api/repos' });
+    const app = await createApp({ auth: await testAuthDeps() });
+    const res = await withSession(app)({ method: 'GET', url: '/api/repos' });
 
     expect(res.statusCode).toBe(200);
     expect(await res.json()).toEqual([
@@ -69,8 +70,8 @@ describe('GET /api/repos', () => {
       '0123456789abcdef0123456789abcdef01234567\n',
     );
 
-    const app = createApp();
-    const res = await app.inject({ method: 'GET', url: '/api/repos' });
+    const app = await createApp({ auth: await testAuthDeps() });
+    const res = await withSession(app)({ method: 'GET', url: '/api/repos' });
 
     expect(res.statusCode).toBe(200);
     expect(await res.json()).toEqual([
@@ -80,8 +81,8 @@ describe('GET /api/repos', () => {
 
     const empty = await makeRoot();
     process.env.REPOS_ROOT = empty;
-    const emptyApp = createApp();
-    const emptyRes = await emptyApp.inject({
+    const emptyApp = await createApp({ auth: await testAuthDeps() });
+    const emptyRes = await withSession(emptyApp)({
       method: 'GET',
       url: '/api/repos',
     });
@@ -100,8 +101,8 @@ describe('GET /api/repos', () => {
     await writeFile(join(root, '.config', 'AGENTS.md'), 'central\n');
     await writeFile(join(root, 'stray.txt'), 'x\n');
 
-    const app = createApp();
-    const res = await app.inject({ method: 'GET', url: '/api/repos' });
+    const app = await createApp({ auth: await testAuthDeps() });
+    const res = await withSession(app)({ method: 'GET', url: '/api/repos' });
 
     expect(res.statusCode).toBe(200);
     expect(await res.json()).toEqual([]);
@@ -111,8 +112,8 @@ describe('GET /api/repos', () => {
     const missing = join(tmpdir(), 'repos-does-not-exist-22');
     process.env.REPOS_ROOT = missing;
 
-    const app = createApp();
-    const res = await app.inject({ method: 'GET', url: '/api/repos' });
+    const app = await createApp({ auth: await testAuthDeps() });
+    const res = await withSession(app)({ method: 'GET', url: '/api/repos' });
 
     expect(res.statusCode).toBe(503);
     expect(await res.json()).toEqual({
@@ -126,8 +127,8 @@ describe('GET /api/repos', () => {
   it('falls back to /sandbox/repos when REPOS_ROOT is unset', async () => {
     delete process.env.REPOS_ROOT;
 
-    const app = createApp();
-    const res = await app.inject({ method: 'GET', url: '/api/repos' });
+    const app = await createApp({ auth: await testAuthDeps() });
+    const res = await withSession(app)({ method: 'GET', url: '/api/repos' });
 
     expect(res.statusCode).toBe(503);
     expect(await res.json()).toEqual({
@@ -136,5 +137,11 @@ describe('GET /api/repos', () => {
         message: 'repos root not accessible: /sandbox/repos',
       },
     });
+  });
+
+  it('401s anonymously', async () => {
+    const app = await createApp({ auth: await testAuthDeps() });
+    const res = await app.inject({ method: 'GET', url: '/api/repos' });
+    expect(res.statusCode).toBe(401);
   });
 });

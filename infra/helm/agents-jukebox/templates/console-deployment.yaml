@@ -1,0 +1,245 @@
+{{- if .Values.backend }}
+{{- fail "values key backend.* was renamed to console.* (issue #72) — move the overlay keys under console:" }}
+{{- end }}
+{{- if .Values.frontend }}
+{{- fail "values key frontend.* was removed (issue #72, single image) — drop it from the overlay" }}
+{{- end }}
+{{- if and .Values.postgresql.enabled .Values.postgresql.externalUrlSecret.name }}
+{{- fail "set exactly one database: postgresql.enabled=true OR postgresql.externalUrlSecret.name, not both" }}
+{{- end }}
+{{- if and (not .Values.postgresql.enabled) (not .Values.postgresql.externalUrlSecret.name) }}
+{{- fail "no database configured: set postgresql.enabled=true (with postgresql.existingSecret) or postgresql.externalUrlSecret.name" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agents-jukebox.fullname" . }}-console
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "console") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "console") | nindent 8 }}
+      # Force a new pod-template hash on every helm upgrade: the quay tags
+      # are mutable (a rebuild + push at the same tag changes the digest
+      # under an unchanged image string), so IfNotPresent + an unchanged
+      # template would never reschedule the pods. `randAlphaNum` re-renders
+      # per upgrade → new hash → rollout.
+      annotations:
+        agents-jukebox.io/deploy-rollout: {{ randAlphaNum 8 | quote }}
+    spec:
+      securityContext:
+        {{- toYaml .Values.console.podSecurityContext | nindent 8 }}
+      # Reads the shared-env ConfigMap (console-role: get on the one ConfigMap).
+      serviceAccountName: {{ include "agents-jukebox.fullname" . }}-console
+      containers:
+        - name: console
+          # Fail loud on an empty tag: a stale user overlay that strips or
+          # nulls the tag renders an unpullable `repo:` reference — the
+          # chart's tag default is the single source, so an empty rendered
+          # tag is a deploy-recipe error, not a silent bad deploy.
+          {{- if not .Values.console.image.tag }}
+          {{- fail "console.image.tag rendered empty — the user-supplied overlay overrode the chart default; upgrade WITHOUT carrying the old image tag forward" }}
+          {{- end }}
+          image: "{{ .Values.console.image.repository }}:{{ .Values.console.image.tag }}"
+          imagePullPolicy: Always
+          securityContext:
+            {{- toYaml .Values.console.containerSecurityContext | nindent 12 }}
+          env:
+            - name: PORT
+              value: {{ .Values.console.port | quote }}
+            - name: OPENSHELL_GATEWAY
+              value: {{ .Values.console.openshell.gatewayUrl | quote }}
+            - name: OPENSHELL_WORKSPACE
+              value: {{ .Values.console.openshell.workspace | quote }}
+            - name: GIT_PROVIDER_NAME
+              value: {{ .Values.console.openshell.gitProviderName | quote }}
+            - name: REPOS_ROOT
+              value: {{ .Values.console.repos.mountPath | quote }}
+            - name: SHARED_ENV_CONFIGMAP
+              value: {{ .Values.sharedEnv.configMapName | quote }}
+            {{- if .Values.sharedEnv.namespace }}
+            - name: SHARED_ENV_NAMESPACE
+              value: {{ .Values.sharedEnv.namespace | quote }}
+            {{- end }}
+            # File PATHS only — the console reads each path to a Buffer;
+            # secret material never transits env (invariant 6).
+            - name: OPENSHELL_CLIENT_CERT
+              value: /etc/openshell-client/{{ .Values.console.openshell.clientTlsCrtPath }}
+            - name: OPENSHELL_CLIENT_KEY
+              value: /etc/openshell-client/{{ .Values.console.openshell.clientTlsKeyPath }}
+            {{- if .Values.console.openshell.caCrtPath }}
+            - name: OPENSHELL_CA_CERT
+              value: /etc/openshell-client/{{ .Values.console.openshell.caCrtPath }}
+            {{- end }}
+            {{- if .Values.console.openshell.oidc.secretName }}
+            # Non-secret OIDC config (issuer/clientId/audience) + the secret
+            # PATH only — material never transits env (invariant 6, the
+            # file-PATH comment pattern at lines 44-45).
+            {{- if .Values.console.openshell.oidc.issuer }}
+            - name: OIDC_ISSUER
+              value: {{ .Values.console.openshell.oidc.issuer | quote }}
+            {{- end }}
+            {{- if .Values.console.openshell.oidc.clientId }}
+            - name: OIDC_CLIENT_ID
+              value: {{ .Values.console.openshell.oidc.clientId | quote }}
+            {{- end }}
+            {{- if .Values.console.openshell.oidc.audience }}
+            - name: OIDC_AUDIENCE
+              value: {{ .Values.console.openshell.oidc.audience | quote }}
+            {{- end }}
+            {{- if .Values.console.openshell.oidc.secretKey }}
+            - name: OIDC_CLIENT_SECRET_PATH
+              value: {{ .Values.console.openshell.oidc.mountPath }}/{{ .Values.console.openshell.oidc.secretKey }}
+            {{- end }}
+            {{- end }}
+            # Console login (issue #74): issuer/publicUrl are non-secret but
+            # have no safe default (NOTES.txt warns when either is empty);
+            # the session secret — and the IdP client secret, when set — are
+            # file PATHS only (invariant 6, the OIDC pattern above).
+            {{- if .Values.console.auth.issuer }}
+            - name: AUTH_ISSUER
+              value: {{ .Values.console.auth.issuer | quote }}
+            {{- end }}
+            {{- if .Values.console.auth.publicUrl }}
+            - name: AUTH_PUBLIC_URL
+              value: {{ .Values.console.auth.publicUrl | quote }}
+            {{- end }}
+            - name: AUTH_CLIENT_ID
+              value: {{ .Values.console.auth.clientId | quote }}
+            - name: AUTH_ADMIN_GROUP
+              value: {{ .Values.console.auth.adminGroup | quote }}
+            - name: AUTH_SESSION_HOURS
+              value: {{ .Values.console.auth.sessionHours | quote }}
+            - name: AUTH_SESSION_SECRET_PATH
+              value: {{ .Values.console.auth.mountPath }}/session-secret
+            {{- if .Values.console.auth.clientSecret.secretName }}
+            - name: AUTH_CLIENT_SECRET_PATH
+              value: {{ .Values.console.auth.mountPath }}/client-secret
+            {{- end }}
+            - name: LOG_LEVEL
+              value: {{ .Values.console.logLevel | quote }}
+            # Database (issue #73): the target as a non-secret value, the
+            # secret material as a mounted-Secret file PATH only (the
+            # OPENSHELL_CLIENT_* / OIDC_CLIENT_SECRET_PATH pattern above).
+            {{- if .Values.postgresql.enabled }}
+            - name: DATABASE_URL
+              # `urlquery` percent-encodes the username/database segments so an
+              # operator-chosen value containing `@`, `:` or `/` still renders a
+              # URL the backend's `new URL()` parser accepts (a `regexMatch`
+              # `fail` guard would reject those chars at render time instead,
+              # but encoding also keeps safe values working unchanged).
+              value: {{ printf "postgresql://%s@%s-postgresql:5432/%s" (.Values.postgresql.username | urlquery) (include "agents-jukebox.fullname" .) (.Values.postgresql.database | urlquery) | quote }}
+            - name: DATABASE_PASSWORD_PATH
+              value: {{ .Values.console.database.mountPath }}/{{ .Values.postgresql.existingSecretPasswordKey }}
+            {{- else }}
+            - name: DATABASE_URL_PATH
+              value: {{ .Values.console.database.mountPath }}/{{ .Values.postgresql.externalUrlSecret.key }}
+            {{- end }}
+            - name: DATABASE_POOL_MAX
+              value: {{ .Values.console.database.poolMax | quote }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.console.port }}
+          volumeMounts:
+            # mTLS client certs — the chart's own secret, mounted by name
+            # only (no credential material in the chart).
+            - name: openshell-client
+              mountPath: /etc/openshell-client
+              readOnly: true
+            {{- if .Values.console.openshell.oidc.secretName }}
+            # OIDC client secret — an existing Secret mounted by name only
+            # (no credential material in the chart).
+            - name: openshell-oidc
+              mountPath: {{ .Values.console.openshell.oidc.mountPath }}
+              readOnly: true
+            {{- end }}
+            # Shared repos PVC — the console's REPOS_ROOT and the same root
+            # the clone flow writes into (invariant 2).
+            - name: repos
+              mountPath: {{ .Values.console.repos.mountPath }}
+            # Database Secret — the password (in-cluster) or the full URL
+            # (external), mounted by name only (no credential in the chart).
+            - name: database
+              mountPath: {{ .Values.console.database.mountPath }}
+              readOnly: true
+            # Console login Secret(s) (issue #74) — session secret and,
+            # when set, the confidential-client secret, projected under one
+            # mount as fixed filenames (no credential material in the chart).
+            - name: auth
+              mountPath: {{ .Values.console.auth.mountPath }}
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.console.resources | nindent 12 }}
+      volumes:
+        - name: openshell-client
+          secret:
+            secretName: {{ .Values.console.openshell.clientTlsSecretName }}
+        {{- if .Values.console.openshell.oidc.secretName }}
+        - name: openshell-oidc
+          secret:
+            secretName: {{ .Values.console.openshell.oidc.secretName }}
+        {{- end }}
+        - name: repos
+          persistentVolumeClaim:
+            # The release namespace's claim. Since M3-a the release deploys
+            # into the gateway's sandbox namespace (`openshell` — M3-a
+            # topology), so this claim IS the one the sandbox pods mount:
+            # the console reads the same repos tree the clones write into.
+            # The live claim pre-existed bound and data-bearing and was
+            # adopted into the release via `helm --take-ownership` (it
+            # carried no helm ownership annotations).
+            claimName: {{ .Values.reposPvc.name }}
+        - name: database
+          secret:
+            {{- if .Values.postgresql.enabled }}
+            secretName: {{ .Values.postgresql.existingSecret }}
+            items:
+              - key: {{ .Values.postgresql.existingSecretPasswordKey }}
+                path: {{ .Values.postgresql.existingSecretPasswordKey }}
+            {{- else }}
+            secretName: {{ .Values.postgresql.externalUrlSecret.name }}
+            items:
+              - key: {{ .Values.postgresql.externalUrlSecret.key }}
+                path: {{ .Values.postgresql.externalUrlSecret.key }}
+            {{- end }}
+        # Console login Secret(s) (issue #74): a projected volume, because
+        # the session secret and the optional client secret may live in two
+        # different existing Secrets — a plain `secret:` volume can only
+        # reference one. defaultMode 0400 (owner read-only; the database
+        # volume above takes Kubernetes' own `secret:` default, 0444) is
+        # fine under the restricted SCC the same way: `fsGroup` adds the
+        # group read bit regardless of the file mode's owner bits.
+        - name: auth
+          projected:
+            defaultMode: 0400
+            sources:
+              - secret:
+                  name: {{ .Values.console.auth.sessionSecret.secretName }}
+                  items:
+                    - key: {{ .Values.console.auth.sessionSecret.secretKey }}
+                      path: session-secret
+              {{- if .Values.console.auth.clientSecret.secretName }}
+              - secret:
+                  name: {{ .Values.console.auth.clientSecret.secretName }}
+                  items:
+                    - key: {{ .Values.console.auth.clientSecret.secretKey }}
+                      path: client-secret
+              {{- end }}

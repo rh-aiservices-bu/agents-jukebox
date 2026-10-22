@@ -1,5 +1,8 @@
 import { REPOS_MOUNT_PATH } from '@agents-jukebox/shared';
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
+import type { Pool } from 'pg';
+import type { AuthDeps } from './auth/index.js';
+import { registerAuth } from './auth/index.js';
 import type { BackendConfig } from './config.js';
 import type { GatewayClient } from './gateway/client.js';
 import { registerLaunchRoutes } from './launch/launch.js';
@@ -7,6 +10,7 @@ import { registerCloneRoutes } from './repos/clone.js';
 import { startCloneSweeper } from './repos/sweeper.js';
 import { listRepos } from './repos.js';
 import { registerSandboxRoutes } from './sandboxes/index.js';
+import { registerStatic } from './static.js';
 import { registerTermRoutes } from './term/term.js';
 
 export interface CreateAppOptions {
@@ -14,13 +18,26 @@ export interface CreateAppOptions {
   launch?: { gateway: GatewayClient; config: BackendConfig };
   term?: { gateway: GatewayClient; config: BackendConfig };
   sandboxes?: { gateway: GatewayClient; config: BackendConfig };
+  staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
+  db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
+  auth?: AuthDeps; // #74 — Keycloak OIDC login; absent = every non-public /api/* route 401s (fail-closed)
+  logger?: FastifyServerOptions['logger']; // default false, preserving test silence
 }
 
-export function createApp(options?: CreateAppOptions): FastifyInstance {
-  const app = Fastify();
+export async function createApp(options?: CreateAppOptions): Promise<FastifyInstance> {
+  const app = Fastify({ logger: options?.logger ?? false });
   const reposRoot = process.env.REPOS_ROOT ?? REPOS_MOUNT_PATH;
 
-  app.get('/health', async () => ({ status: 'ok' }));
+  await registerAuth(app, options?.auth);
+
+  app.get('/api/health', async () => ({ status: 'ok' }));
+
+  if (options?.db) {
+    const db = options.db;
+    app.addHook('onClose', async () => {
+      await db.end();
+    });
+  }
 
   app.get('/api/repos', async (_request, reply) => {
     try {
@@ -52,12 +69,19 @@ export function createApp(options?: CreateAppOptions): FastifyInstance {
   }
 
   if (options?.term) {
-    registerTermRoutes(app, { ...options.term, app });
+    registerTermRoutes(app, {
+      ...options.term,
+      app,
+      tickets: options.auth?.tickets,
+      allowedOrigin: options.auth?.config.publicOrigin,
+    });
   }
 
   if (options?.sandboxes) {
     registerSandboxRoutes(app, options.sandboxes);
   }
+
+  registerStatic(app, options?.staticDir);
 
   return app;
 }

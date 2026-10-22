@@ -39,3 +39,9 @@ export const HARNESS_STATE_DIRS: Record<Harness, readonly string[]> = {
   cxbox: ['/sandbox/.codex'], // S8:107 — CODEX_AUTH_* env; dir inferred [INFERENCE]
   ompbox: ['/sandbox/.omp/agent'], // S8:108 — ~/.omp/agent/.env
 };
+
+export * from './auth.js';
+// Per-harness network egress baselines (#71), derived from ccbox's
+// firewall-domains*.txt. See network-baselines.ts for provenance and the
+// refresh procedure.
+export * from './network-baselines.js';

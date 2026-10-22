@@ -19,7 +19,9 @@ export default defineConfig({
     host: '0.0.0.0',
     proxy: {
       '/api': { target: backendUrl },
-      '/term': { target: backendUrl, ws: true },
+      // Trailing slash: Vite matches proxy keys with `url.startsWith(context)`,
+      // so a bare '/term' would also capture '/terminal/<name>' (#75 boundary review).
+      '/term/': { target: backendUrl, ws: true },
     },
   },
 });
