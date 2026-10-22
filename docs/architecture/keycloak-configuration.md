@@ -90,7 +90,8 @@ Two clients, one per consumer:
   scope → Mappers → oidc-audience-mapper, access-token claim,
   included client audience = `agents-jukebox-gateway`; named
   `agents-jukebox-gateway-self-audience` on the dev realm), then
-  RESTART the backend pod — the SDK's `clientCredentials` provider
+  RESTART the console pod (Deployment `<release>-console` since #72) —
+  the SDK's `clientCredentials` provider
   caches the minted token, so the old pod keeps replaying the bad
   token within its TTL.
 - Its **name is the gateway's `oidc.audience`**: with the self-audience

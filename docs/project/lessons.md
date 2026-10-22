@@ -1,7 +1,8 @@
 # Lessons — verified facts from Phases 0–2
 
 What the first part of the project taught us about the gateway, the
-cluster and the images. Everything here was observed live, not assumed.
+cluster and the images. Everything here was observed live (or, for
+tooling facts, reproduced locally), not assumed.
 Phase 3 builds on these facts; the code that produced them was largely
 retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 [`spikes/`](spikes/) hold the full evidence; ADRs hold the decisions.
@@ -124,3 +125,15 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 - turbo 2 runs tasks in Strict env mode: an env var a task needs (e.g.
   `TEST_DATABASE_URL`) must be listed in `turbo.json` or it is silently
   filtered (installed turbo docs).
+- Helm renders `NOTES.txt` only from `templates/`; at the chart root it is
+  silently ignored (found in #72, confirmed with a local
+  `helm install --dry-run`).
+- A StatefulSet's `volumeClaimTemplates` are immutable: any label that
+  changes per release (chart version, `app.kubernetes.io/version`) placed
+  there makes every `helm upgrade` fail. Keep only stable selector labels
+  in them (#73 review).
+- A raw `http.Server` `'upgrade'` listener runs outside Fastify: it must
+  guard its own parsing (`new URL(req.url)` throws on a malformed target)
+  and attach an `'error'` listener to every socket it rejects, or a client
+  reset (`ECONNRESET`) crashes the process. Reproduced locally in the #74
+  security review (400/400); raw-socket tests (`resetAndDestroy()`) catch it.

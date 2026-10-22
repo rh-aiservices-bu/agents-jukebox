@@ -4,30 +4,71 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-10-22 — **Phase 3 (Agent portal) opened; redirection
-recorded.** Phases 0–2 are closed. The code on `dev` (0.3.3) is still
-the Phase 0–2 launcher; it is the starting point Phase 3 reshapes, not
-the target.
+Updated: 2026-10-22 — **M7 partly built on `milestone/m7-platform`:
+single image, PostgreSQL store and the network baselines are in; login
+stopped in review; UI shell and deployment docs blocked behind it.**
+Nothing from M7 is merged to `dev` or deployed yet. `dev` (0.3.3) is
+still the Phase 0–2 launcher.
 
 ## Current phase / milestone
 
-Phase 3 — plan drafted in [`plans/phase-3.md`](plans/phase-3.md),
-decisions in ADR-010 to ADR-013, GitHub milestones M6–M11 with one issue
-per plan item. **Next: M6 — Harness runs** (ccbox images usable by the
-sandbox uid, harness started at launch, first real LLM answer).
+Phase 3 — plan in [`plans/phase-3.md`](plans/phase-3.md), decisions in
+ADR-010 to ADR-013, GitHub milestones M6–M11 with one issue per plan
+item. **Current: M7 — Platform** on `milestone/m7-platform` (cut from
+`dev` @ 86dfbf30), plus M6 item 6.4 (#71). M6 items 6.1–6.3 (#68–#70:
+ccbox images usable by the sandbox uid, harness started at launch, first
+real LLM answer) are still open and need cluster work.
 
-M7 in progress on `milestone/m7-platform`: 7.1 single image (#72) — one
-Fastify image serves API, websocket and SPA; chart = one
-Deployment/Service/Route. 7.2 PostgreSQL store (#73) — `pg` pool,
-advisory-locked migrations, chart StatefulSet; live DB deploy verify on
-cluster.
+Done on the milestone branch (gate green: lint, typecheck, tests, build,
+helm lint/template; nothing exercised on a cluster):
+
+- **#71 (6.4) network baselines** — per-harness egress baselines from the
+  ccbox `firewall-domains*.txt` as data in `packages/shared`
+  (`HARNESS_NETWORK_BASELINE`, `HARNESS_NETWORK_BASELINE_COMMON`,
+  `harnessNetworkBaseline()`), refresh script
+  `packages/shared/scripts/refresh-network-baselines.mjs`. The per-harness
+  record excludes the common list; the helper is the entry point
+  (recorded on #86 for M9).
+- **#72 (7.1) single image** — Fastify serves `/api/*`, `/term` and the
+  built SPA (`src/static.ts`); one repo-root `Dockerfile` (registry token
+  as a BuildKit secret mount); chart = one `<release>-console`
+  Deployment, one Service, one Route; nginx and the frontend image
+  removed; health moved to `/api/health`; values `backend.*` →
+  `console.*`.
+- **#73 (7.2) PostgreSQL store** — `pg` pool from `DATABASE_URL` /
+  `DATABASE_URL_PATH` (+ `DATABASE_PASSWORD_PATH`), advisory-locked
+  numbered migrations at startup (startup fails loud when unreachable),
+  `postgresql.*` chart values (sclorg StatefulSet + PVC + Service from an
+  existing Secret, or `externalUrlSecret`), CI Postgres service container.
+
+Stopped:
+
+- **#74 (7.3) Keycloak login** — stopped after the 3-round review cap,
+  **not integrated**. Work kept on local branch
+  `feat/m7-74-keycloak-login` (not pushed). Open medium: the `/term`
+  upgrade handler ends rejected sockets without an `'error'` listener, so
+  an anonymous upgrade followed by a TCP reset crashes the process
+  (`ECONNRESET`); the fix is known (see the #74 issue comment). Plus lows
+  listed there.
+
+Blocked:
+
+- **#75 (7.4) UI shell** — consumes #74's `/api/auth/*`, auth types and
+  the term ticket.
+- **#76 (7.5) deployment docs** — documents the login/deployed result of
+  7.1–7.4.
+
+Next: fix the #74 medium on its branch, re-review security, integrate;
+then #75, #76; then the milestone PR into `dev` (its first CI run must
+show the integration suite executing, not skipped) and a live deploy.
 
 ## What works today (0.3.3 on `dev`, live-validated 2026-10-19/22)
 
 - Deployable with the Helm chart into the `openshell` namespace next to
   the gateway: backend + frontend images, Route, repos PVC, shared-env
   ConfigMap, mTLS client cert, OIDC service credential wiring for the
-  gateway (`backend.openshell.oidc` in 0.3.3; `console.openshell.oidc` since #72).
+  gateway (`backend.openshell.oidc` in 0.3.3; `console.openshell.oidc` on
+  the milestone branch).
 - Sandbox create / list / status / logs / stop / start / delete through
   the backend facade over `@nvidia/openshell-sdk`, deterministic
   requestIds with the bump-once retry.
@@ -45,7 +86,14 @@ cluster.
   is a login shell and the ccbox `claude` binary is not executable by
   the sandbox uid (`lessons.md` § ccbox images). M6 closes this.
 - **The console API and websocket are unauthenticated** (invariant 4
-  only half met). M7 closes this.
+  only half met) — on `dev` and on the milestone branch; #74 closes this
+  once integrated.
+- The milestone branch's `/term` upgrade listener (`term/term.ts`) parses
+  `req.url` with an unguarded `new URL()`: a malformed request target
+  throws in a raw listener outside Fastify. Pre-existing; fixed on the
+  #74 branch, so it lands with #74.
+- The backend now refuses to start without a reachable PostgreSQL
+  (`DATABASE_URL`; local recipe in `CONTRIBUTING.md` § Quality gate).
 - Repo list, clone flow and sweeper, `<harness>-<repo>` naming, second
   worker warning, editor Select, central `.config/AGENTS.md` symlink:
   retired by ADR-010; removed in M8 item 8.7.
@@ -56,22 +104,69 @@ cluster.
 - PR #33 (spike S10, Omnigent gap analysis): docs-only; merge or close
   is the user's call.
 
+## Notable changes on the milestone branch
+
+- **Chart break for existing releases:** values `backend.*` →
+  `console.*`, `frontend.*` removed (a stale overlay fails the render);
+  the backend and frontend Deployments/Services are replaced by
+  `<release>-console`; probes and any external checks move to
+  `/api/health`.
+- **New install prerequisite:** the PostgreSQL password Secret
+  (`postgresql.existingSecret`) must exist before `helm install` /
+  `upgrade` ([`deployment.md`](../architecture/deployment.md)
+  § PostgreSQL). Its PVC is retained on uninstall.
+- **One image** `quay.io/rh-aiservices-bu/agents-jukebox:<version>` built
+  from the repo-root `Dockerfile` with
+  `--secret id=npm_token,env=NPM_TOKEN` (`CONTRIBUTING.md`
+  § Versioning). Versions not bumped yet (0.3.3).
+- `turbo.json` passes `TEST_DATABASE_URL` to `test` (Strict env mode).
+
+## Verify on cluster / host (pending)
+
+- Host: build the image with `podman build --secret …`; `pnpm dedupe
+  --check` (blocked in the container: no registry token for
+  `@nvidia/openshell-sdk`).
+- CI: the milestone PR's first run shows the DB integration tests
+  executing (5 passed), not skipped.
+- Cluster (#72): live deploy of the single release; `curl /` returns the
+  SPA and `/api/health` the JSON; the `/term` websocket upgrade through
+  the edge Route.
+- Cluster (#73): `registry.redhat.io` pull for the sclorg image in the
+  release namespace; first console pod restarts until PostgreSQL is
+  ready, then migrates; two console replicas migrate once (advisory
+  lock); PVC retained on uninstall.
+- Cluster (#74, once integrated): Keycloak reachable from the browser at
+  the issuer URL (Phase 3 risk); login round-trip; client Basic-auth
+  encoding (RFC 6749) against RHBK.
+
 ## Dev cluster state
 
 Rebuilt from scratch 2026-10-19 (`lessons.md` § Stack). Gateway in
 `openshell` with `allow_driver_config=true`, resource admission on,
-unauthenticated (mTLS registration) until the OIDC enable (#52, carried
-into M7). Six profiles imported `--global`; providers `github-clone` and
+unauthenticated (mTLS registration) until the OIDC enable (#52, not in
+this run). Six profiles imported `--global`; providers `github-clone` and
 five `m8-*` exist. `repos-pvc` created by the chart; `.config/AGENTS.md`
-seeded. Console release rev at backend 0.3.3 / frontend 0.3.3.
+seeded. Console release rev at backend 0.3.3 / frontend 0.3.3 — no M7
+build deployed.
 
 ## Known limitations / debt
 
+- Follow-ups from the M7 reviews:
+  [#99](https://github.com/rh-aiservices-bu/agents-jukebox/issues/99)
+  hardening lows from #72/#73 (static serving, image build context, DB
+  URL);
+  [#100](https://github.com/rh-aiservices-bu/agents-jukebox/issues/100)
+  NetworkPolicy restricting PostgreSQL ingress to the console pod;
+  [#101](https://github.com/rh-aiservices-bu/agents-jukebox/issues/101)
+  shared websocket ticket store before more than one console replica.
+- No store modules yet under `apps/backend/src/db/stores/`; the only
+  migration is `001-schema-migrations.sql`. First stores arrive with #74.
 - Shared agents will share storage, credentials and session (ADR-011).
 - `sub_path` mount variant untested (not needed by ADR-010).
 - S3 residuals unobserved: 4 MiB pending-stdin and 60 s idle bounds.
-- Harness Select renders bare text (cosmetic; the shell is replaced in
-  M7 anyway).
+- Harness Select renders bare text (cosmetic; the shell is replaced by
+  #75).
 - `.omp/` orchestration skills and `docs/development/agent-profile.md`
   describe the Phase 0–2 layout (repos PVC, templates); refresh when
-  the Phase 3 code lands.
+  the Phase 3 code lands. M7 showed raw `'upgrade'` socket handling needs
+  its own review rule/exemplar (`lessons.md` § Process).
