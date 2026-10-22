@@ -2,17 +2,32 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { HARNESS_NAMES } from '@agents-jukebox/shared';
+import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   type BackendConfig,
+  DEFAULT_CLONE_TEMPLATE,
   DEFAULT_HARNESS_TEMPLATES,
   DEFAULT_PROVIDERS,
   DEFAULT_STATIC_DIR,
   loadConfig,
   resolveStaticDir,
 } from '../config.js';
+
+// Invariant 5 (AGENTS.md): one image per harness, pinned by digest.
+const PINNED_IMAGE_PATTERN = /^quay\.io\/guimou\/(cc|oc|qc|cx|omp)box:[\w.-]+@sha256:[0-9a-f]{64}$/;
+
+describe('DEFAULT_HARNESS_TEMPLATES / DEFAULT_CLONE_TEMPLATE images (invariant 5)', () => {
+  it.each(HARNESS_NAMES)('pins %s by tag@digest', (harness: Harness) => {
+    expect(DEFAULT_HARNESS_TEMPLATES[harness].image).toMatch(PINNED_IMAGE_PATTERN);
+  });
+
+  it('pins the clone template by tag@digest, reusing the ccbox row', () => {
+    expect(DEFAULT_CLONE_TEMPLATE.image).toMatch(PINNED_IMAGE_PATTERN);
+    expect(DEFAULT_CLONE_TEMPLATE.image).toBe(DEFAULT_HARNESS_TEMPLATES.ccbox.image);
+  });
+});
 
 const tempRoots: string[] = [];
 
