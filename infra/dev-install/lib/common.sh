@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+# lib/common.sh — shared helpers for the dev-install recipe (#118): logging,
+# the params-file loader (allowlist, no `source`), the repo-relative path
+# helpers that replace any durable file under `~` (User decisions,
+# m6-118-blueprint.md), secret-safe primitives (rand_secret, secret_apply)
+# and the generic helm-converge comparator. Sourced by install.sh; never
+# run standalone.
+#
+# Secret rules (contracts §3): nothing in here ever echoes a secret value,
+# passes one through argv, or writes one outside the two gitignored
+# logs/ paths this file defines (params file path is NOT secret; the
+# test-user password path is).
+
+log() {
+  printf '%s\n' "$*" >&2
+}
+
+die() {
+  printf 'install.sh: error: %s\n' "$*" >&2
+  exit 1
+}
+
+need_tool() {
+  local tool
+  for tool in "$@"; do
+    command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool"
+  done
+}
+
+# --- repo-relative paths (User decisions #2: no durable file under ~) ------
+
+# Resolves <repo> without ever touching $HOME: prefer `git rev-parse
+# --show-toplevel` from this file's own directory, fall back to walking up
+# from this file's known position (lib/common.sh -> lib -> dev-install ->
+# infra -> repo root) if git is unavailable.
+repo_root() {
+  local script_dir root
+  script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+  if root=$(cd -- "$script_dir" && git rev-parse --show-toplevel 2>/dev/null); then
+    printf '%s\n' "$root"
+    return 0
+  fi
+  (cd -- "$script_dir/../../.." && pwd)
+}
+
+# Refuses (dies) unless the given path is covered by .gitignore. Call this
+# before writing any file under logs/ — fails closed if the convention
+# drifts out from under the script.
+require_gitignored() {
+  local path="$1"
+  git -C "$(repo_root)" check-ignore -q -- "$path" ||
+    die "refusing to write $path: not gitignored (see .gitignore)"
+}
+
+# Default params file: <repo>/logs/dev-install/<ns>.env (gitignored; NOT
+# secret — it holds no credentials by design, but it lives next to the
+# generated values files for one install-local scratch area).
+params_file_path() {
+  local ns="$1"
+  printf '%s/logs/dev-install/%s.env' "$(repo_root)" "$ns"
+}
+
+# Generated test-user password: <repo>/logs/credentials/dev-install/<ns>-test-user.password
+# (gitignored via /logs/credentials; dir 0700, file 0600, value never printed).
+test_user_password_path() {
+  local ns="$1"
+  printf '%s/logs/credentials/dev-install/%s-test-user.password' "$(repo_root)" "$ns"
+}
+
+# Generated Helm values files live under <repo>/logs/dev-install/.
+values_file_path() {
+  local name="$1"
+  printf '%s/logs/dev-install/%s' "$(repo_root)" "$name"
+}
+
+# Writes stdin to a generated (non-secret) file under logs/dev-install/,
+# after verifying it is gitignored. Overwrites any previous content.
+write_values_file() {
+  local path="$1"
+  require_gitignored "$path"
+  mkdir -p -- "$(dirname -- "$path")"
+  cat >"$path"
+}
+
+# Writes stdin (a secret, e.g. the generated test-user password) to a 0600
+# file under a 0700 dir, after verifying the path is gitignored. Dies if the
+# file already exists — this function never overwrites a password.
+write_secret_file() {
+  local path="$1" dir
+  require_gitignored "$path"
+  dir=$(dirname -- "$path")
+  [ -e "$path" ] && die "refusing to overwrite existing credential file: $path"
+  (umask 077 && mkdir -p -- "$dir")
+  chmod 0700 -- "$dir"
+  (umask 077 && cat >"$path")
+  chmod 0600 -- "$path"
+}
+
+# --- params file (never `source`d) -----------------------------------------
+
+# Allowlisted keys. Order here is the canonical order params.env.example
+# documents them in.
+PARAM_KEYS=(
+  NS APPS_DOMAIN KEYCLOAK_URL KEYCLOAK_NAMESPACE REALM PUBLIC_URL
+  STORAGE_CLASS_RWX STORAGE_CLASS_RWO CONSOLE_TAG CONSOLE_DIGEST
+  MAAS_HOST TEST_USER
+)
+PARAM_REQUIRED=(
+  NS KEYCLOAK_URL KEYCLOAK_NAMESPACE STORAGE_CLASS_RWX STORAGE_CLASS_RWO
+  CONSOLE_TAG MAAS_HOST
+)
+
+_param_is_allowlisted() {
+  local key="$1" k
+  for k in "${PARAM_KEYS[@]}"; do
+    [ "$k" = "$key" ] && return 0
+  done
+  return 1
+}
+
+# Per-key value validation. Intentionally conservative — anything that does
+# not look like the expected shape dies rather than being passed through.
+_param_validate() {
+  local key="$1" value="$2"
+  case "$key" in
+    NS | KEYCLOAK_NAMESPACE)
+      [[ "$value" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] ||
+        die "invalid $key (expected a DNS-1123 namespace name): $value"
+      ;;
+    APPS_DOMAIN | MAAS_HOST)
+      [[ "$value" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]] ||
+        die "invalid $key (expected a bare hostname, no scheme/path): $value"
+      ;;
+    KEYCLOAK_URL | PUBLIC_URL)
+      [[ "$value" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] ||
+        die "invalid $key (expected https://host[:port], no trailing slash or path): $value"
+      ;;
+    REALM)
+      [[ "$value" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || die "invalid REALM: $value"
+      ;;
+    STORAGE_CLASS_RWX | STORAGE_CLASS_RWO)
+      [[ "$value" =~ ^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$ ]] ||
+        die "invalid $key (expected a Kubernetes storage class name): $value"
+      ;;
+    CONSOLE_TAG)
+      [[ "$value" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || die "invalid CONSOLE_TAG: $value"
+      ;;
+    CONSOLE_DIGEST)
+      [ -z "$value" ] || [[ "$value" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+        die "invalid CONSOLE_DIGEST (expected sha256:<64 hex> or empty): $value"
+      ;;
+    TEST_USER)
+      [ -z "$value" ] || [[ "$value" =~ ^[a-z0-9._-]{1,64}$ ]] ||
+        die "invalid TEST_USER: $value"
+      ;;
+    *)
+      die "no validator registered for params key: $key"
+      ;;
+  esac
+}
+
+# Reads FILE line by line. Never `source`s it. Accepts only lines matching
+# `^[A-Z_]+=...$` (a trailing `[^\n]*` is implicit — read already strips the
+# newline), only allowlisted keys, and rejects any value containing `$` or a
+# backtick (a secret-injection guard: no params value is ever eval'd, but a
+# `$(...)`/backtick in a value that later lands inside a heredoc or template
+# would be a trap for the next person who changes this file).
+load_params() {
+  local file="$1" line key value
+  [ -f "$file" ] || die "params file not found: $file"
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -z "$line" ] && continue
+    case "$line" in
+      '#'*) continue ;;
+    esac
+    [[ "$line" =~ ^([A-Z_]+)=(.*)$ ]] || die "malformed params line (expected KEY=value): $line"
+    key="${BASH_REMATCH[1]}"
+    value="${BASH_REMATCH[2]}"
+    _param_is_allowlisted "$key" || die "unknown params key: $key"
+    case "$value" in
+      *'$'* | *'`'*) die "params value for $key contains \$ or \` — refused" ;;
+    esac
+    _param_validate "$key" "$value"
+    printf -v "$key" '%s' "$value"
+  done <"$file"
+
+  for key in "${PARAM_REQUIRED[@]}"; do
+    [ -n "${!key:-}" ] || die "missing required param: $key (set it in $file)"
+  done
+
+  : "${REALM:=agents-jukebox}"
+  : "${CONSOLE_DIGEST:=}"
+  : "${TEST_USER:=}"
+}
+
+# APPS_DOMAIN / PUBLIC_URL have cluster-dependent defaults (`oc get
+# ingresses.config/cluster`). Resolved lazily so offline validation
+# (`install.sh check` against a params file that sets them explicitly, or
+# `install.sh list`) never needs a cluster.
+resolve_apps_domain() {
+  if [ -z "${APPS_DOMAIN:-}" ]; then
+    need_tool oc
+    APPS_DOMAIN=$(oc get ingresses.config/cluster -o jsonpath='{.spec.domain}') &&
+      [ -n "$APPS_DOMAIN" ] ||
+      die "cannot resolve APPS_DOMAIN via oc; set it explicitly in the params file"
+  fi
+}
+
+resolve_public_url() {
+  if [ -z "${PUBLIC_URL:-}" ]; then
+    resolve_apps_domain
+    PUBLIC_URL="https://agents-jukebox-${NS}.${APPS_DOMAIN}"
+  fi
+}
+
+# --- pins (Facts, m6-118-blueprint.md) --------------------------------------
+
+# shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
+readonly GATEWAY_CHART_REF="oci://ghcr.io/nvidia/openshell/helm-chart"
+# shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
+readonly GATEWAY_CHART_VERSION="0.1.5"
+# shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
+readonly GATEWAY_CHART_TGZ_SHA256="c163ea6a906934def4c18ea6ca47ef4f6d2d4e7f94ffea60a505144699d6592b"
+# shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
+readonly SANDBOX_URL="https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.6/sandbox.yaml"
+# shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
+readonly SANDBOX_SHA256="b995db5839f2bdca3a24b8bbefdec405df662d6dd223eec8f5dc74098c974231"
+
+# --- cache / scratch (download cache only — never secret material) ---------
+
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agents-jukebox"
+mkdir -p -- "$CACHE_DIR"
+
+TMPD=$(mktemp -d -p "$CACHE_DIR")
+# shellcheck disable=SC2064 # intentional: expand TMPD now, not at trap time.
+trap "rm -rf -- '$TMPD'" EXIT
+
+# --- secret-safe primitives --------------------------------------------------
+
+# Prints N random alphanumeric characters with NO trailing newline — use
+# only in a pipe or command substitution, never bare (bare would put the
+# value on stdout as a terminal line, which contracts §3 forbids for
+# anything but the test-user password path's own write). openssl is not
+# installed on the operator's host (Facts), so this uses /dev/urandom.
+rand_secret() {
+  local n="$1"
+  head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c "$n"
+}
+
+# Creates/updates a single-key Secret from this function's own stdin.
+# `oc create ... --dry-run=client -o yaml | oc apply -f -` means the value
+# only ever exists as pipe bytes between two `oc` processes: never a shell
+# variable, never argv, never a file. For multi-key secrets, do not use this
+# helper — build the `oc create secret generic ... --from-file=k=<(...)`
+# command directly with one process substitution per key (contracts §3).
+secret_apply() {
+  local name="$1" key="$2"
+  oc -n "$NS" create secret generic "$name" \
+    --from-file="${key}=/dev/stdin" \
+    --dry-run=client -o yaml |
+    oc -n "$NS" apply -f -
+}
+
+# --- helm converge ------------------------------------------------------------
+
+# name-version string ("<chart>.name-<chart>.version") of a chart directory
+# or a pulled/OCI chart ref, used to compare against `helm list -o json`'s
+# `.chart` field without a second helm pull.
+_chart_name_version() {
+  local chart="$1" meta
+  if [ -d "$chart" ]; then
+    meta=$(cat -- "$chart/Chart.yaml")
+  else
+    meta=$(helm show chart "$chart")
+  fi
+  printf '%s-%s' "$(printf '%s' "$meta" | yq -r '.name')" "$(printf '%s' "$meta" | yq -r '.version')"
+}
+
+# helm_converge RELEASE CHART VALUES_FILE [extra helm flags...]
+#
+# Compares the live release's values (`helm get values -o json`, jq -S
+# normalized) and chart name+version against VALUES_FILE and CHART. Equal
+# on both → prints "unchanged" and performs no helm call (idempotency,
+# contracts §3). Otherwise runs `helm upgrade --install --reset-values`.
+helm_converge() {
+  local release="$1" chart="$2" values_file="$3"
+  shift 3
+  local extra=("$@")
+  local want_json have_json live_chart want_chart
+
+  want_json=$(yq -o=json "$values_file" | jq -S .)
+  want_chart=$(_chart_name_version "$chart")
+
+  if have_json=$(helm get values "$release" -n "$NS" -o json 2>/dev/null); then
+    have_json=$(printf '%s' "$have_json" | jq -S .)
+    live_chart=$(helm list -n "$NS" -o json | jq -r --arg r "$release" '.[] | select(.name==$r) | .chart')
+  else
+    have_json=""
+    live_chart=""
+  fi
+
+  if [ -n "$have_json" ] && [ "$have_json" = "$want_json" ] && [ "$live_chart" = "$want_chart" ]; then
+    log "unchanged"
+    return 0
+  fi
+
+  helm upgrade --install --reset-values -n "$NS" -f "$values_file" "${extra[@]}" "$release" "$chart"
+}
