@@ -15,7 +15,7 @@ export interface DatabaseConfig {
 /** Copy of the config.ts `readPemFile` shape, generalized to any secret file:
  * the content is trimmed and returned; the PATH may appear in error
  * messages, the CONTENT never does. Callers check presence before calling. */
-function readSecretFile(env: Record<string, string | undefined>, name: string): string {
+export function readSecretFile(env: Record<string, string | undefined>, name: string): string {
   // Callers only invoke this once they have confirmed the env var is set
   // (non-empty after trim), so `path` here is always defined.
   const path = env[name] as string;

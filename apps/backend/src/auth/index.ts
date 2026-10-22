@@ -1,0 +1,15 @@
+export { type AuthConfig, loadAuthConfig } from './config.js';
+export { createOidcClient, type IdentityClaims, type OidcClient, OidcError } from './oidc.js';
+export { type AuthDeps, PUBLIC_API_ROUTES, registerAuth } from './plugin.js';
+export { registerAuthRoutes } from './routes.js';
+export {
+  isAdmin,
+  rolesOf,
+  SESSION_AUDIENCE,
+  SESSION_COOKIE,
+  SESSION_ISSUER,
+  type SessionClaims,
+  STATE_COOKIE,
+} from './session.js';
+export { type AuthStores, bindAuthStores } from './stores.js';
+export { createTicketStore, type TermTicket, type TicketStore } from './tickets.js';

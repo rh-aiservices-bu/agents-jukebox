@@ -55,18 +55,29 @@ Two clients, one per consumer:
   first login mints `aud: "account"` and the gateway rejects
   `invalid token: InvalidAudience` (S1 §4).
 - **Groups mapper**: add a group-membership mapper writing the
-  top-level claim `groups` with Full group path **off**, so tokens
-  carry `groups: ["agents-jukebox-users"]` — the group→role path
-  below consumes group names (S1 §6).
+  top-level claim `groups` with Full group path **off** and
+  **Add to ID token** ON (issue #74: the console's OIDC relying party
+  reads `groups` off the verified ID token, never the access token),
+  so tokens carry `groups: ["agents-jukebox-users"]` — the group→role
+  path below consumes group names (S1 §6). The admin group is
+  `agents-jukebox-admins` (`AUTH_ADMIN_GROUP` default, issue #74) —
+  membership grants the console's `admin` role.
 - **Redirect URI**: Valid redirect URIs =
-  `https://agents-jukebox-<namespace>.apps.<cluster>/callback` — the
-  console Route auto-assigns the host `<route-name>-<namespace>.<apps-domain>`
-  from the pinned route name `agents-jukebox` (edge termination,
+  `https://<route-host>/api/auth/callback` — the console Route
+  auto-assigns the host `<route-name>-<namespace>.<apps-domain>` from
+  the pinned route name `agents-jukebox` (edge termination,
   `spec.host` omitted; M5 wave-1 Route template, decision 6 of the
   M5 plan). Substitute the dev-cluster actual namespace + apps domain
-  at enable time. Note: the console's in-app login flow is a later
-  milestone (M5 plan scope decision); the client is configured now so
-  later milestones inherit it.
+  at enable time.
+- **Post-logout redirect URI**: `https://<route-host>/` — the
+  console's `POST /api/auth/logout` (issue #74) returns the IdP's
+  end-session URL with this as `post_logout_redirect_uri`; it must be
+  in the client's Valid post-logout redirect URIs or Keycloak rejects
+  the redirect.
+- **Web origin**: `https://<route-host>` — required for the
+  browser-side authorization-code + PKCE request (issue #74); without
+  it Keycloak's CORS check rejects the authorization request from the
+  console's own origin.
 - **CLI browser flow needs localhost redirect URIs (observed live,
   2026-10-21)**: `openshell gateway add` opens Keycloak's
   authorization-code + PKCE flow with an EPHEMERAL localhost callback

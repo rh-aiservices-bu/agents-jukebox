@@ -16,6 +16,7 @@ import {
 } from '../gateway/client.js';
 import { composeLaunchCreateRequest, deterministicLaunchRequestId } from '../launch/launch.js';
 import { composePolicy } from '../policy.js';
+import { testAuthDeps, withSession } from './helpers/auth.js';
 
 const tempRoots: string[] = [];
 
@@ -115,6 +116,7 @@ async function makeApp(
   };
   return createApp({
     launch: { gateway, config: makeConfig(reposRoot, providerOverrides) },
+    auth: await testAuthDeps(),
   });
 }
 
@@ -232,7 +234,7 @@ describe('POST /api/sandboxes/launch', () => {
   it('returns 202 and calls createLaunch with the configured template and full spec', async () => {
     const { app, fakes } = await primedApp();
 
-    const res = await app.inject({
+    const res = await withSession(app)({
       method: 'POST',
       url: '/api/sandboxes/launch',
       payload: {
@@ -283,7 +285,7 @@ describe('POST /api/sandboxes/launch', () => {
   it('defaults command to [] and composes the harness provider when omitted', async () => {
     const { app, fakes } = await primedApp();
 
-    const res = await app.inject({
+    const res = await withSession(app)({
       method: 'POST',
       url: '/api/sandboxes/launch',
       payload: { repo: 'myrepo', harness: 'ccbox' },
@@ -304,7 +306,7 @@ describe('POST /api/sandboxes/launch', () => {
     await mkdir(join(tree, 'myrepo'));
     const app = await makeApp(fakes, tree, { ccbox: '' });
 
-    const res = await app.inject({
+    const res = await withSession(app)({
       method: 'POST',
       url: '/api/sandboxes/launch',
       payload: { repo: 'myrepo', harness: 'ccbox' },
@@ -318,7 +320,7 @@ describe('POST /api/sandboxes/launch', () => {
   it('the body providers array replaces the composed default (full replacement, not merge)', async () => {
     const { app, fakes } = await primedApp();
 
-    const res = await app.inject({
+    const res = await withSession(app)({
       method: 'POST',
       url: '/api/sandboxes/launch',
       payload: { repo: 'myrepo', harness: 'ccbox', providers: ['custom-name'] },
@@ -333,7 +335,7 @@ describe('POST /api/sandboxes/launch', () => {
   it('an explicit body providers: [] is a no-provider override', async () => {
     const { app, fakes } = await primedApp();
 
-    const res = await app.inject({
+    const res = await withSession(app)({
       method: 'POST',
       url: '/api/sandboxes/launch',
       payload: { repo: 'myrepo', harness: 'ccbox', providers: [] },
@@ -344,12 +346,28 @@ describe('POST /api/sandboxes/launch', () => {
     expect(arg.spec.providers).toEqual([]);
   });
 
+  it('401s anonymously', async () => {
+    const { app } = await primedApp();
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sandboxes/launch',
+      payload: { repo: 'myrepo', harness: 'ccbox', command: ['claude'] },
+    });
+
+    expect(res.statusCode).toBe(401);
+  });
+
   it('reuses one requestId through the route for two identical posts', async () => {
     const { app, fakes } = await primedApp();
 
     const payload = { repo: 'myrepo', harness: 'ccbox', command: ['claude'] };
-    const first = await app.inject({ method: 'POST', url: '/api/sandboxes/launch', payload });
-    const second = await app.inject({ method: 'POST', url: '/api/sandboxes/launch', payload });
+    const first = await withSession(app)({ method: 'POST', url: '/api/sandboxes/launch', payload });
+    const second = await withSession(app)({
+      method: 'POST',
+      url: '/api/sandboxes/launch',
+      payload,
+    });
 
     expect(first.statusCode).toBe(202);
     expect(second.statusCode).toBe(202);
@@ -368,7 +386,7 @@ describe('POST /api/sandboxes/launch', () => {
     await mkdir(join(tree, 'myrepo'));
     const app = await makeApp(fakes, tree);
 
-    const res = await app.inject({
+    const res = await withSession(app)({
       method: 'POST',
       url: '/api/sandboxes/launch',
       payload: { repo: 'myrepo', harness },
@@ -391,7 +409,7 @@ describe('POST /api/sandboxes/launch', () => {
   it('returns 400 invalid_harness for unknown and non-string harness', async () => {
     const { app, fakes } = await primedApp();
     for (const harness of ['gptbox', 42, null]) {
-      const res = await app.inject({
+      const res = await withSession(app)({
         method: 'POST',
         url: '/api/sandboxes/launch',
         payload: { repo: 'myrepo', harness },
@@ -406,7 +424,7 @@ describe('POST /api/sandboxes/launch', () => {
     const { app, fakes } = await primedApp();
     const cases = ['MyRepo', 'a'.repeat(64), '-repo', '', 'has space', 42];
     for (const repo of cases) {
-      const res = await app.inject({
+      const res = await withSession(app)({
         method: 'POST',
         url: '/api/sandboxes/launch',
         payload: { repo, harness: 'ccbox' },
@@ -422,7 +440,7 @@ describe('POST /api/sandboxes/launch', () => {
     fakes.createLaunch.mockResolvedValue({ sandboxId: 'sb-1' });
     const app = await makeApp(fakes, await emptyTree());
 
-    const res = await app.inject({
+    const res = await withSession(app)({
       method: 'POST',
       url: '/api/sandboxes/launch',
       payload: { repo: 'myrepo', harness: 'ccbox' },
@@ -443,7 +461,7 @@ describe('POST /api/sandboxes/launch', () => {
       [''],
     ];
     for (const command of cases) {
-      const res = await app.inject({
+      const res = await withSession(app)({
         method: 'POST',
         url: '/api/sandboxes/launch',
         payload: { repo: 'myrepo', harness: 'ccbox', command },
@@ -458,7 +476,7 @@ describe('POST /api/sandboxes/launch', () => {
     const { app, fakes } = await primedApp();
     const cases = [['-flag'], ['/bin/sh'], ['has space']];
     for (const command of cases) {
-      const res = await app.inject({
+      const res = await withSession(app)({
         method: 'POST',
         url: '/api/sandboxes/launch',
         payload: { repo: 'myrepo', harness: 'ccbox', command },
@@ -473,7 +491,7 @@ describe('POST /api/sandboxes/launch', () => {
     const { app, fakes } = await primedApp();
     const cases = ['Git Provider', [''], [''], ['a'.repeat(129)], 42, 'git-provider'];
     for (const providers of cases) {
-      const res = await app.inject({
+      const res = await withSession(app)({
         method: 'POST',
         url: '/api/sandboxes/launch',
         payload: { repo: 'myrepo', harness: 'ccbox', providers },
@@ -490,7 +508,7 @@ describe('POST /api/sandboxes/launch', () => {
       new SdkError('already_exists', 'sandbox ccbox-myrepo exists'),
     );
 
-    const res = await app.inject({
+    const res = await withSession(app)({
       method: 'POST',
       url: '/api/sandboxes/launch',
       payload: { repo: 'myrepo', harness: 'ccbox' },
@@ -504,7 +522,7 @@ describe('POST /api/sandboxes/launch', () => {
     const { app, fakes } = await primedApp();
     fakes.createLaunch.mockRejectedValue(new SdkError('invalid_config', 'secret internal detail'));
 
-    const res = await app.inject({
+    const res = await withSession(app)({
       method: 'POST',
       url: '/api/sandboxes/launch',
       payload: { repo: 'myrepo', harness: 'ccbox' },
@@ -526,7 +544,7 @@ describe('POST /api/sandboxes/launch', () => {
       fakes.createLaunch.mockRejectedValue(new SdkError(code, message));
       fakes.deleteAndWait.mockResolvedValue(undefined);
 
-      const res = await app.inject({
+      const res = await withSession(app)({
         method: 'POST',
         url: '/api/sandboxes/launch',
         payload: { repo: 'myrepo', harness: 'ccbox' },
@@ -544,7 +562,7 @@ describe('POST /api/sandboxes/launch', () => {
     const { app, fakes } = await primedApp();
     fakes.createLaunch.mockRejectedValue(new Error('gateway at https://secret-host'));
 
-    const res = await app.inject({
+    const res = await withSession(app)({
       method: 'POST',
       url: '/api/sandboxes/launch',
       payload: { repo: 'myrepo', harness: 'ccbox' },
@@ -566,7 +584,7 @@ describe('POST /api/sandboxes/launch', () => {
       )
       .mockResolvedValueOnce({ requestId: 'bumped' });
 
-    const res = await app.inject({
+    const res = await withSession(app)({
       method: 'POST',
       url: '/api/sandboxes/launch',
       payload: { repo: 'myrepo', harness: 'ccbox' },
@@ -598,7 +616,7 @@ describe('POST /api/sandboxes/launch', () => {
     fakes.createLaunch.mockRejectedValue(new SdkError('rpc', '[rpc] some other gateway failure'));
     fakes.deleteAndWait.mockResolvedValue(undefined);
 
-    const res = await app.inject({
+    const res = await withSession(app)({
       method: 'POST',
       url: '/api/sandboxes/launch',
       payload: { repo: 'myrepo', harness: 'ccbox' },
@@ -620,7 +638,7 @@ describe('GET /api/sandboxes/:name/status', () => {
   it('returns 404 sandbox_not_found for a name no launch could produce', async () => {
     const { app, fakes } = await statusApp();
     for (const name of ['notadash', 'ccbox', 'gptbox-myrepo', 'ccbox-']) {
-      const res = await app.inject({ method: 'GET', url: `/api/sandboxes/${name}/status` });
+      const res = await withSession(app)({ method: 'GET', url: `/api/sandboxes/${name}/status` });
       expect(res.statusCode).toBe(404);
       expect((await res.json()).error.code).toBe('sandbox_not_found');
     }
@@ -631,7 +649,10 @@ describe('GET /api/sandboxes/:name/status', () => {
     const { app, fakes } = await statusApp();
     fakes.getStatus.mockResolvedValue({ phase: 'ready' });
 
-    const res = await app.inject({ method: 'GET', url: '/api/sandboxes/ccbox-myrepo/status' });
+    const res = await withSession(app)({
+      method: 'GET',
+      url: '/api/sandboxes/ccbox-myrepo/status',
+    });
     expect(res.statusCode).toBe(200);
     expect(await res.json()).toEqual({ name: 'ccbox-myrepo', phase: 'ready' });
   });
@@ -640,7 +661,10 @@ describe('GET /api/sandboxes/:name/status', () => {
     const { app, fakes } = await statusApp();
     fakes.getStatus.mockResolvedValue({ phase: 'stopped', exitCode: 3 });
 
-    const res = await app.inject({ method: 'GET', url: '/api/sandboxes/ccbox-myrepo/status' });
+    const res = await withSession(app)({
+      method: 'GET',
+      url: '/api/sandboxes/ccbox-myrepo/status',
+    });
     expect(res.statusCode).toBe(200);
     expect(await res.json()).toEqual({ name: 'ccbox-myrepo', phase: 'stopped', exitCode: 3 });
   });
@@ -649,7 +673,10 @@ describe('GET /api/sandboxes/:name/status', () => {
     const { app, fakes } = await statusApp();
     fakes.getStatus.mockRejectedValue(new SdkError('not_found', 'no such sandbox'));
 
-    const res = await app.inject({ method: 'GET', url: '/api/sandboxes/ccbox-myrepo/status' });
+    const res = await withSession(app)({
+      method: 'GET',
+      url: '/api/sandboxes/ccbox-myrepo/status',
+    });
     expect(res.statusCode).toBe(200);
     expect(await res.json()).toEqual({ name: 'ccbox-myrepo', phase: 'deleted' });
     expect(fakes.deleteAndWait).not.toHaveBeenCalled();
@@ -659,7 +686,10 @@ describe('GET /api/sandboxes/:name/status', () => {
     const { app, fakes } = await statusApp();
     fakes.getStatus.mockRejectedValue(new SdkError('invalid_config', 'bad config'));
 
-    const res = await app.inject({ method: 'GET', url: '/api/sandboxes/ccbox-myrepo/status' });
+    const res = await withSession(app)({
+      method: 'GET',
+      url: '/api/sandboxes/ccbox-myrepo/status',
+    });
     expect(res.statusCode).toBe(500);
     expect((await res.json()).error.code).toBe('internal');
   });
@@ -671,7 +701,10 @@ describe('GET /api/sandboxes/:name/status', () => {
     const { app, fakes } = await statusApp();
     fakes.getStatus.mockRejectedValue(new SdkError(code, message));
 
-    const res = await app.inject({ method: 'GET', url: '/api/sandboxes/ccbox-myrepo/status' });
+    const res = await withSession(app)({
+      method: 'GET',
+      url: '/api/sandboxes/ccbox-myrepo/status',
+    });
     expect(res.statusCode).toBe(502);
     expect(await res.json()).toEqual({ error: { code, message: `[${code}] ${message}` } });
   });
@@ -680,7 +713,10 @@ describe('GET /api/sandboxes/:name/status', () => {
     const { app, fakes } = await statusApp();
     fakes.getStatus.mockRejectedValue(new Error('gateway at https://secret-host'));
 
-    const res = await app.inject({ method: 'GET', url: '/api/sandboxes/ccbox-myrepo/status' });
+    const res = await withSession(app)({
+      method: 'GET',
+      url: '/api/sandboxes/ccbox-myrepo/status',
+    });
     expect(res.statusCode).toBe(500);
     expect((await res.json()).error.code).toBe('internal');
     expect(res.body).not.toContain('secret-host');

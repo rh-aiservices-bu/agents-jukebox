@@ -3,8 +3,10 @@ import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { createApp } from '../app.js';
+import type { TicketStore } from '../auth/tickets.js';
 import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES, DEFAULT_PROVIDERS } from '../config.js';
 import type { GatewayClient, TermSessionControl, TermStreamEvent } from '../gateway/client.js';
+import { TEST_PUBLIC_URL, TEST_USER, testAuthDeps, withSession } from './helpers/auth.js';
 
 const SANDBOX = 'sb-1';
 
@@ -314,20 +316,48 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function startApp(fake: FakeGateway): Promise<{ app: FastifyInstance; port: number }> {
+const ticketStoreByPort = new Map<number, TicketStore>();
+
+async function startApp(
+  fake: FakeGateway,
+): Promise<{ app: FastifyInstance; port: number; tickets: TicketStore }> {
+  const auth = await testAuthDeps();
   const app = await createApp({
     term: { gateway: toGatewayClient(fake), config: makeConfig() },
+    auth,
   });
   apps.push(app);
   const address = await app.listen({ port: 0, host: '127.0.0.1' });
   const port = Number(address.split(':').pop());
-  return { app, port };
+  ticketStoreByPort.set(port, auth.tickets);
+  return { app, port, tickets: auth.tickets };
 }
 
-function connect(port: number, path = `/term/${SANDBOX}`): Promise<WebSocket> {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`);
-  return new Promise((resolve) => {
+/** Auto-mints a ticket for the sandbox named in `path` via the app's ticket
+ * store (blueprint §4 term.test.ts update), unless `ticketOverride` is
+ * given: `null` connects with no ticket query param at all, a string uses
+ * it verbatim (e.g. a stale/foreign/reused ticket). */
+function connect(
+  port: number,
+  path = `/term/${SANDBOX}`,
+  ticketOverride?: string | null,
+): Promise<WebSocket> {
+  let url = `ws://127.0.0.1:${port}${path}`;
+  if (ticketOverride !== null) {
+    let ticket = ticketOverride;
+    if (ticket === undefined) {
+      const sandboxName = path.slice('/term/'.length);
+      const tickets = ticketStoreByPort.get(port);
+      ticket = tickets?.issue({ sandbox: sandboxName, sub: TEST_USER.sub }).ticket;
+    }
+    if (ticket !== undefined) {
+      url += `?ticket=${encodeURIComponent(ticket)}`;
+    }
+  }
+  const ws = new WebSocket(url, { headers: { origin: TEST_PUBLIC_URL } });
+  return new Promise((resolve, reject) => {
     ws.on('open', () => resolve(ws));
+    ws.on('error', (err) => reject(err));
   });
 }
 
@@ -360,7 +390,14 @@ function captureFirstFrameAndClose(
   frame: Promise<Record<string, unknown>>;
   closeCode: Promise<number>;
 } {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`);
+  const sandboxName = path.slice('/term/'.length);
+  const tickets = ticketStoreByPort.get(port);
+  const ticket = tickets?.issue({ sandbox: sandboxName, sub: TEST_USER.sub }).ticket;
+  const url =
+    ticket === undefined
+      ? `ws://127.0.0.1:${port}${path}`
+      : `ws://127.0.0.1:${port}${path}?ticket=${encodeURIComponent(ticket)}`;
+  const ws = new WebSocket(url, { headers: { origin: TEST_PUBLIC_URL } });
   let frameResolve: (f: Record<string, unknown>) => void = () => {};
   let closeResolve: (c: number) => void = () => {};
   const frame = new Promise<Record<string, unknown>>((resolve) => {
@@ -649,5 +686,85 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
     expect(fake.lsCalls.length).toBe(1);
     expect(fake.recipeCalls.length).toBe(0);
     await expect(session.done).rejects.toMatchObject({ code: 'canceled' });
+  });
+
+  it('case 13: upgrade without a ticket is rejected (no 101)', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port } = await startApp(fake);
+    await expect(connect(port, `/term/${SANDBOX}`, null)).rejects.toBeDefined();
+    expect(fake.attachCalls.length).toBe(0);
+  });
+
+  it('case 14: a ticket minted for another sandbox is rejected', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port, tickets } = await startApp(fake);
+    const foreign = tickets.issue({ sandbox: 'other-sandbox', sub: TEST_USER.sub }).ticket;
+    await expect(connect(port, `/term/${SANDBOX}`, foreign)).rejects.toBeDefined();
+    expect(fake.attachCalls.length).toBe(0);
+  });
+
+  it('case 15: a reused ticket is rejected on the second upgrade', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port, tickets } = await startApp(fake);
+    const ticket = tickets.issue({ sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
+    const ws1 = await connect(port, `/term/${SANDBOX}`, ticket);
+    ws1.close();
+    await waitForClose(ws1);
+    await expect(connect(port, `/term/${SANDBOX}`, ticket)).rejects.toBeDefined();
+  });
+
+  it('case 16: a foreign Origin header is rejected before the ticket is consumed', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port, tickets } = await startApp(fake);
+    const ticket = tickets.issue({ sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/term/${SANDBOX}?ticket=${encodeURIComponent(ticket)}`,
+      { headers: { origin: 'https://evil.test' } },
+    );
+    await new Promise<void>((resolve) => {
+      ws.on('error', () => resolve());
+    });
+    expect(fake.attachCalls.length).toBe(0);
+    // The ticket was never consumed — origin is checked first. consume()
+    // deletes on lookup, so a second consume() call on an un-consumed
+    // ticket still returns it.
+    expect(tickets.consume(ticket)).toEqual({
+      sandbox: SANDBOX,
+      sub: TEST_USER.sub,
+      expiresAt: expect.any(Number),
+    });
+  });
+
+  it('case 17: POST /api/term/ticket — 200 authenticated, 401 anonymous, 400 bad name', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const auth = await testAuthDeps();
+    const app = await createApp({
+      term: { gateway: toGatewayClient(fake), config: makeConfig() },
+      auth,
+    });
+    apps.push(app);
+
+    const ok = await withSession(app)({
+      method: 'POST',
+      url: '/api/term/ticket',
+      payload: { sandbox: SANDBOX },
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json().ticket).toBeTypeOf('string');
+
+    const anon = await app.inject({
+      method: 'POST',
+      url: '/api/term/ticket',
+      payload: { sandbox: SANDBOX },
+    });
+    expect(anon.statusCode).toBe(401);
+
+    const bad = await withSession(app)({
+      method: 'POST',
+      url: '/api/term/ticket',
+      payload: { sandbox: 'BAD NAME' },
+    });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.json().error.code).toBe('invalid_name');
   });
 });

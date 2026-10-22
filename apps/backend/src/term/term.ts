@@ -21,8 +21,12 @@
  * 'upgrade' key), so the upgrade is handled on the underlying http.Server via
  * `app.server.on('upgrade', ...)` with a noServer-mode `WebSocketServer`.
  */
+
+import type { Duplex } from 'node:stream';
+import type { TermTicketResponse } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { type WebSocket, WebSocketServer } from 'ws';
+import type { TicketStore } from '../auth/tickets.js';
 import type { BackendConfig } from '../config.js';
 import {
   errorCode,
@@ -35,6 +39,8 @@ export interface TermDeps {
   gateway: GatewayClient;
   config: BackendConfig;
   app: FastifyInstance;
+  tickets?: TicketStore;
+  allowedOrigin?: string;
 }
 
 const SOCKET_PREFIX = 'jukebox-';
@@ -145,8 +151,47 @@ function toFrameBuffer(data: Buffer | ArrayBuffer | Buffer[]): Buffer {
   return Buffer.from(data);
 }
 
+/** Raw HTTP rejection before the ws handshake completes — mirrors the `ws`
+ * library's own `abortHandshake` pattern. Used for 401/403 so the browser
+ * never gets a switched-protocol response for a request we are refusing;
+ * the ticket (and any other auth detail) is never included in the body. */
+function rejectUpgrade(socket: Duplex, status: number, code: string): void {
+  const body = JSON.stringify({ error: { code } });
+  const reason = status === 401 ? 'Unauthorized' : 'Forbidden';
+  const response =
+    `HTTP/1.1 ${status} ${reason}\r\n` +
+    'Connection: close\r\n' +
+    'Content-Type: application/json\r\n' +
+    `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
+  socket.once('finish', () => socket.destroy());
+  socket.end(response);
+}
+
 export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
-  const { config } = deps;
+  const { config, tickets, allowedOrigin } = deps;
+
+  app.post<{ Body: { sandbox?: unknown } }>('/api/term/ticket', async (request, reply) => {
+    const sandbox = request.body?.sandbox;
+    if (
+      typeof sandbox !== 'string' ||
+      sandbox.length === 0 ||
+      sandbox.includes('/') ||
+      sandbox.length > NAME_MAX_LENGTH ||
+      !NAME_PATTERN.test(sandbox)
+    ) {
+      return reply
+        .code(400)
+        .send({ error: { code: 'invalid_name', message: 'invalid sandbox name' } });
+    }
+    if (tickets === undefined) {
+      return reply
+        .code(503)
+        .send({ error: { code: 'auth_unavailable', message: 'ticket issuance unavailable' } });
+    }
+    const { ticket, expiresAt } = tickets.issue({ sandbox, sub: request.user.sub });
+    const response: TermTicketResponse = { ticket, expiresAt: new Date(expiresAt).toISOString() };
+    return response;
+  });
 
   const wss = new WebSocketServer({
     noServer: true,
@@ -171,6 +216,20 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
       socket.destroy();
       return;
     }
+
+    const origin = req.headers.origin;
+    if (origin !== undefined && origin !== allowedOrigin) {
+      rejectUpgrade(socket, 403, 'origin_mismatch');
+      return;
+    }
+
+    const ticket = url.searchParams.get('ticket');
+    const consumed = ticket === null || tickets === undefined ? undefined : tickets.consume(ticket);
+    if (consumed === undefined) {
+      rejectUpgrade(socket, 401, 'unauthenticated');
+      return;
+    }
+
     const name = url.pathname.slice('/term/'.length);
     if (
       name.length === 0 ||
@@ -185,6 +244,12 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
       });
       return;
     }
+
+    if (consumed.sandbox !== name) {
+      rejectUpgrade(socket, 401, 'unauthenticated');
+      return;
+    }
+
     wss.handleUpgrade(req, socket, head, (ws) => {
       void handleSocket(ws, name, url.searchParams, deps);
     });

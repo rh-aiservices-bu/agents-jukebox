@@ -77,6 +77,21 @@ The gate is the contract for every change. Run it locally before pushing and it 
 - Helm: `helm lint infra/helm/agents-jukebox` and `helm template agents-jukebox infra/helm/agents-jukebox` (must render 1 Deployment + 1 StatefulSet (`<release>-postgresql`, volumeClaimTemplate `data`) + 2 Services (console, postgresql) + the `route.name` Route — edge TLS, no `spec.host` — + the `reposPvc.name` PersistentVolumeClaim + the shared-env ConfigMap + ServiceAccount/Role/RoleBinding; `templates/NOTES.txt` renders on `helm install`/`upgrade`, e.g. `helm install agents-jukebox infra/helm/agents-jukebox --dry-run=client`). `--set postgresql.enabled=false,postgresql.externalUrlSecret.name=x` renders no PostgreSQL objects (external database); setting both or neither fails the render.
 - Dev servers: `pnpm dev` (turbo, persistent) — frontend on 5173, backend on 3000, both bound `0.0.0.0` (reachable from the host at `host.containers.internal`). Output is teed to `logs/frontend.log` and `logs/backend.log` (gitignored) — tail them for live logs.
 - **Local PostgreSQL**: `podman run -d --name aj-postgres -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=agents_jukebox -p 127.0.0.1:5432:5432 docker.io/library/postgres:16`; then `export DATABASE_URL=postgresql://postgres@127.0.0.1:5432/agents_jukebox` before `pnpm dev` (the backend refuses to start without it). Integration tests: create a second database (`podman exec aj-postgres createdb -U postgres agents_jukebox_test`) and run `TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/agents_jukebox_test pnpm -C apps/backend test`.
+- **Local Keycloak login** (#74): the backend also refuses to start without
+  `AUTH_*` env. Minimum for local dev against a real realm:
+  `AUTH_ISSUER` (the realm's issuer URL — `http://` only accepted for a
+  loopback host), `AUTH_PUBLIC_URL` (the backend's own externally-reachable
+  base URL, no path — e.g. `http://localhost:3000`), `AUTH_CLIENT_ID`
+  (default `agents-jukebox-console`), and `AUTH_SESSION_SECRET_PATH`
+  pointing at a local file holding a random secret at least 32 characters
+  long, e.g. `openssl rand -base64 48 > .auth-session-secret &&
+  export AUTH_SESSION_SECRET_PATH=$PWD/.auth-session-secret` (gitignored;
+  never commit it). Optional: `AUTH_CLIENT_SECRET_PATH` (confidential
+  client only — omit for a public client), `AUTH_ADMIN_GROUP` (default
+  `agents-jukebox-admins`), `AUTH_SESSION_HOURS` (default 8, range 1..24).
+  See `docs/architecture/keycloak-configuration.md` for setting up the
+  realm/client and `docs/architecture/deployment.md` § Console login for
+  the production chart-value equivalents.
 
 ## Versioning
 

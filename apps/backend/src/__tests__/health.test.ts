@@ -4,7 +4,7 @@ import { createApp } from '../app.js';
 
 describe('GET /api/health', () => {
   it('returns 200 and { status: "ok" }', async () => {
-    const app = createApp();
+    const app = await createApp();
     const res = await app.inject({ method: 'GET', url: '/api/health' });
 
     expect(res.statusCode).toBe(200);
@@ -12,7 +12,7 @@ describe('GET /api/health', () => {
   });
 
   it('GET /health is no longer a route', async () => {
-    const app = createApp();
+    const app = await createApp();
     const res = await app.inject({ method: 'GET', url: '/health' });
 
     expect(res.statusCode).toBe(404);
@@ -20,7 +20,7 @@ describe('GET /api/health', () => {
   });
 
   it('returns the unified JSON 404 for unknown routes', async () => {
-    const app = createApp();
+    const app = await createApp();
     const res = await app.inject({ method: 'GET', url: '/unknown' });
 
     expect(res.statusCode).toBe(404);

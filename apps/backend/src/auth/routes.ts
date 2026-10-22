@@ -1,0 +1,218 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import type {
+  AuthErrorCode,
+  AuthInfoResponse,
+  CurrentUserResponse,
+  LogoutResponse,
+} from '@agents-jukebox/shared';
+import type { FastifyInstance } from 'fastify';
+import { sha256CodeChallenge } from './oidc.js';
+import type { AuthDeps } from './plugin.js';
+import {
+  MAX_SESSION_TOKEN_BYTES,
+  rolesOf,
+  SESSION_COOKIE,
+  STATE_COOKIE,
+  STATE_TTL_SECONDS,
+} from './session.js';
+
+function redirectToError(
+  reply: { redirect: (url: string) => unknown },
+  publicUrl: string,
+  code: AuthErrorCode,
+): unknown {
+  return reply.redirect(`${publicUrl}/?auth_error=${code}`);
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return timingSafeEqual(bufA, bufB);
+}
+
+export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
+  const { config, oidc, stores } = deps;
+
+  app.get(
+    '/api/auth/info',
+    async (): Promise<AuthInfoResponse> => ({
+      mode: 'oauth',
+      oauthLoginUrl: '/api/auth/login',
+    }),
+  );
+
+  app.get('/api/auth/login', async (request, reply) => {
+    void stores.deleteExpiredOAuthStates().catch((err) => {
+      request.log.warn({ err }, 'failed to delete expired oauth states');
+    });
+
+    const state = randomBytes(32).toString('base64url');
+    const codeVerifier = randomBytes(32).toString('base64url');
+    const nonce = randomBytes(32).toString('base64url');
+    const codeChallenge = sha256CodeChallenge(codeVerifier);
+    const redirectUri = `${config.publicUrl}/api/auth/callback`;
+
+    let authorizationUrl: string;
+    try {
+      await stores.saveOAuthState({ state, codeVerifier, nonce, ttlSeconds: STATE_TTL_SECONDS });
+      authorizationUrl = await oidc.authorizationUrl({ state, codeChallenge, nonce, redirectUri });
+    } catch (err) {
+      request.log.warn({ err }, 'oidc discovery failed on login');
+      return redirectToError(reply, config.publicUrl, 'idp_unavailable');
+    }
+
+    reply.setCookie(STATE_COOKIE, state, {
+      httpOnly: true,
+      secure: config.secureCookies,
+      sameSite: 'lax',
+      path: '/api/auth/callback',
+      maxAge: STATE_TTL_SECONDS,
+    });
+    return reply.redirect(authorizationUrl);
+  });
+
+  app.get<{ Querystring: { code?: string; state?: string; error?: string } }>(
+    '/api/auth/callback',
+    {
+      schema: {
+        querystring: {
+          type: 'object',
+          properties: {
+            code: { type: 'string' },
+            state: { type: 'string' },
+            error: { type: 'string' },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const clearStateCookie = (): void => {
+        reply.clearCookie(STATE_COOKIE, { path: '/api/auth/callback' });
+      };
+      const fail = (code: AuthErrorCode): unknown => {
+        clearStateCookie();
+        return redirectToError(reply, config.publicUrl, code);
+      };
+
+      const { code, state, error } = request.query;
+      if (error !== undefined) {
+        return fail('provider_error');
+      }
+      if (code === undefined || state === undefined) {
+        return fail('invalid_callback');
+      }
+
+      const cookieState = request.cookies[STATE_COOKIE];
+      if (cookieState === undefined || !timingSafeStringEqual(cookieState, state)) {
+        // Do NOT consume on mismatch — the real state (if any) remains
+        // single-use for a legitimate retry.
+        return fail('state_mismatch');
+      }
+
+      let consumed: { codeVerifier: string; nonce: string; live: boolean } | undefined;
+      try {
+        consumed = await stores.consumeOAuthState(state);
+      } catch (err) {
+        request.log.error({ err }, 'failed to consume oauth state');
+        return fail('login_failed');
+      }
+      if (consumed === undefined) {
+        return fail('state_mismatch');
+      }
+      if (!consumed.live) {
+        return fail('state_expired');
+      }
+
+      const redirectUri = `${config.publicUrl}/api/auth/callback`;
+      let idToken: string;
+      try {
+        const exchanged = await oidc.exchangeCode({
+          code,
+          codeVerifier: consumed.codeVerifier,
+          redirectUri,
+        });
+        idToken = exchanged.idToken;
+      } catch (err) {
+        request.log.warn({ code: (err as { code?: string }).code }, 'oidc token exchange failed');
+        return fail('login_failed');
+      }
+
+      let claims: Awaited<ReturnType<typeof oidc.verifyIdToken>>;
+      try {
+        claims = await oidc.verifyIdToken(idToken, consumed.nonce);
+      } catch (err) {
+        request.log.warn(
+          { code: (err as { code?: string }).code },
+          'oidc id token verification failed',
+        );
+        return fail('login_failed');
+      }
+
+      try {
+        await stores.upsertUser({
+          sub: claims.sub,
+          username: claims.username,
+          email: claims.email,
+          groups: claims.groups,
+        });
+      } catch (err) {
+        request.log.error({ err }, 'failed to upsert user');
+        return fail('login_failed');
+      }
+
+      const sessionClaims = {
+        sub: claims.sub,
+        username: claims.username,
+        email: claims.email,
+        groups: claims.groups,
+      };
+      const token = app.jwt.sign(sessionClaims);
+      if (Buffer.byteLength(token) > MAX_SESSION_TOKEN_BYTES) {
+        return fail('session_too_large');
+      }
+
+      reply.setCookie(SESSION_COOKIE, token, {
+        httpOnly: true,
+        secure: config.secureCookies,
+        sameSite: 'lax',
+        path: '/',
+        maxAge: config.sessionHours * 3600,
+      });
+      clearStateCookie();
+      return reply.redirect(`${config.publicUrl}/`);
+    },
+  );
+
+  app.get(
+    '/api/auth/me',
+    { preHandler: app.authenticate },
+    async (request): Promise<CurrentUserResponse> => {
+      const user = request.user;
+      const response: CurrentUserResponse = {
+        sub: user.sub,
+        username: user.username,
+        groups: user.groups,
+        roles: rolesOf(user, config),
+        authMode: 'oauth',
+        expiresAt: new Date(user.exp * 1000).toISOString(),
+      };
+      if (user.email !== undefined) {
+        response.email = user.email;
+      }
+      return response;
+    },
+  );
+
+  app.post('/api/auth/logout', async (_request, reply): Promise<LogoutResponse> => {
+    reply.clearCookie(SESSION_COOKIE, { path: '/' });
+    const endSessionUrl = await oidc.endSessionUrl(`${config.publicUrl}/`);
+    const response: LogoutResponse = { status: 'success' };
+    if (endSessionUrl !== undefined) {
+      response.endSessionUrl = endSessionUrl;
+    }
+    return response;
+  });
+}

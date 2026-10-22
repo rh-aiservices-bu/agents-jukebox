@@ -20,7 +20,13 @@ M7 in progress on `milestone/m7-platform`: 7.1 single image (#72) — one
 Fastify image serves API, websocket and SPA; chart = one
 Deployment/Service/Route. 7.2 PostgreSQL store (#73) — `pg` pool,
 advisory-locked migrations, chart StatefulSet; live DB deploy verify on
-cluster.
+cluster. 7.3 Keycloak login on the console (#74) — OIDC Authorization
+Code + PKCE flow, HttpOnly session cookie, a single global `/api/*` auth
+gate with CSRF Origin check, admin role from the groups claim,
+single-use `/term` tickets; `console.auth.*` chart values; live gateway
+login verify still pending (not yet exercised against a real Keycloak
+realm from the console — tracked before this item is marked done end to
+end).
 
 ## What works today (0.3.3 on `dev`, live-validated 2026-10-19/22)
 
@@ -38,14 +44,17 @@ cluster.
   substitution verified end to end with `curl`.
 - Keycloak realm, clients and group mapper documented
   (`docs/architecture/keycloak-configuration.md`).
+- Console login (#74) implemented and unit/integration-tested against a
+  fake IdP: OIDC code+PKCE flow, session cookie, auth gate, admin role,
+  `/term` tickets — not yet exercised against a real Keycloak realm from
+  the console (no login page yet either; reachable via
+  `/api/auth/login` until the UI shell lands, #75).
 
 ## What does not work or is not kept
 
 - **No harness has ever run through the console**: the default command
   is a login shell and the ccbox `claude` binary is not executable by
   the sandbox uid (`lessons.md` § ccbox images). M6 closes this.
-- **The console API and websocket are unauthenticated** (invariant 4
-  only half met). M7 closes this.
 - Repo list, clone flow and sweeper, `<harness>-<repo>` naming, second
   worker warning, editor Select, central `.config/AGENTS.md` symlink:
   retired by ADR-010; removed in M8 item 8.7.

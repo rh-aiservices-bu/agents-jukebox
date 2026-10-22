@@ -1,0 +1,294 @@
+import type { LightMyRequestResponse } from 'fastify';
+import { describe, expect, it } from 'vitest';
+
+import { createApp } from '../app.js';
+import { SESSION_COOKIE, STATE_COOKIE } from '../auth/session.js';
+import {
+  sessionHeaders,
+  TEST_ADMIN_GROUP,
+  TEST_PUBLIC_URL,
+  testAuthDeps,
+  withSession,
+} from './helpers/auth.js';
+
+function cookie(res: LightMyRequestResponse, name: string) {
+  return res.cookies.find((c) => c.name === name);
+}
+
+/** Drives a full login → authorize → callback round trip and returns the
+ * app, idp and the callback response (cookies, redirect). */
+async function fullLogin(overrides?: { claims?: Record<string, unknown> }) {
+  const auth = await testAuthDeps();
+  if (overrides?.claims) {
+    auth.idp.overrides.claims = overrides.claims;
+  }
+  const app = await createApp({ auth });
+
+  const loginRes = await app.inject({
+    method: 'GET',
+    url: '/api/auth/login',
+    headers: { origin: TEST_PUBLIC_URL },
+  });
+  const stateCookie = cookie(loginRes, STATE_COOKIE);
+  if (stateCookie === undefined) throw new Error('no state cookie set by login');
+  const location = loginRes.headers.location as string;
+
+  const code = await auth.idp.authorize(location);
+  const callbackUrl = new URL(location);
+  const state = callbackUrl.searchParams.get('state') ?? '';
+
+  const callbackRes = await app.inject({
+    method: 'GET',
+    url: `/api/auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+    headers: { cookie: `${STATE_COOKIE}=${stateCookie.value}`, origin: TEST_PUBLIC_URL },
+  });
+
+  return { app, auth, loginRes, callbackRes, state, code, stateCookieValue: stateCookie.value };
+}
+
+describe('GET /api/auth/info', () => {
+  it('is public and returns oauth mode', async () => {
+    const app = await createApp({ auth: await testAuthDeps() });
+    const res = await app.inject({ method: 'GET', url: '/api/auth/info' });
+    expect(res.statusCode).toBe(200);
+    expect(await res.json()).toEqual({ mode: 'oauth', oauthLoginUrl: '/api/auth/login' });
+    await app.close();
+  });
+});
+
+describe('GET /api/auth/login', () => {
+  it('sets an HttpOnly state cookie scoped to the callback path and 302s to the IdP', async () => {
+    const app = await createApp({ auth: await testAuthDeps() });
+    const res = await app.inject({ method: 'GET', url: '/api/auth/login' });
+    expect(res.statusCode).toBe(302);
+    const state = cookie(res, STATE_COOKIE);
+    expect(state?.httpOnly).toBe(true);
+    expect(state?.path).toBe('/api/auth/callback');
+    expect(res.headers.location).toContain('/protocol/openid-connect/auth');
+    await app.close();
+  });
+
+  it('redirects to ?auth_error=idp_unavailable when the IdP is down', async () => {
+    const auth = await testAuthDeps();
+    auth.idp.discoveryDown = true;
+    const app = await createApp({ auth });
+    const res = await app.inject({ method: 'GET', url: '/api/auth/login' });
+    expect(res.statusCode).toBe(302);
+    expect(res.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=idp_unavailable`);
+    await app.close();
+  });
+});
+
+describe('GET /api/auth/callback', () => {
+  it('full flow sets aj_session (HttpOnly, Secure, SameSite=Lax) and upserts the user', async () => {
+    const { app, callbackRes } = await fullLogin();
+    expect(callbackRes.statusCode).toBe(302);
+    expect(callbackRes.headers.location).toBe(`${TEST_PUBLIC_URL}/`);
+    const session = cookie(callbackRes, SESSION_COOKIE);
+    expect(session?.httpOnly).toBe(true);
+    expect(session?.secure).toBe(true);
+    expect(session?.sameSite).toBe('Lax');
+
+    const me = await app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: `${SESSION_COOKIE}=${session?.value}` },
+    });
+    expect(me.statusCode).toBe(200);
+    expect((await me.json()).sub).toBe('user-sub');
+    await app.close();
+  });
+
+  it('a state-cookie mismatch fails with state_mismatch and does not consume the real state', async () => {
+    const auth = await testAuthDeps();
+    const app = await createApp({ auth });
+    const loginRes = await app.inject({ method: 'GET', url: '/api/auth/login' });
+    const location = loginRes.headers.location as string;
+    const code = await auth.idp.authorize(location);
+    const state = new URL(location).searchParams.get('state') ?? '';
+
+    const bad = await app.inject({
+      method: 'GET',
+      url: `/api/auth/callback?code=${code}&state=${state}`,
+      headers: { cookie: `${STATE_COOKIE}=not-the-real-state-cookie` },
+    });
+    expect(bad.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=state_mismatch`);
+
+    // The real state must still be live for a legitimate retry.
+    const stateCookie = cookie(loginRes, STATE_COOKIE);
+    const good = await app.inject({
+      method: 'GET',
+      url: `/api/auth/callback?code=${code}&state=${state}`,
+      headers: { cookie: `${STATE_COOKIE}=${stateCookie?.value}` },
+    });
+    expect(good.statusCode).toBe(302);
+    expect(good.headers.location).toBe(`${TEST_PUBLIC_URL}/`);
+    await app.close();
+  });
+
+  it('replaying the same callback fails with state_mismatch', async () => {
+    const { app, state, code, stateCookieValue } = await fullLogin();
+    const replay = await app.inject({
+      method: 'GET',
+      url: `/api/auth/callback?code=${code}&state=${state}`,
+      headers: { cookie: `${STATE_COOKIE}=${stateCookieValue}` },
+    });
+    expect(replay.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=state_mismatch`);
+    await app.close();
+  });
+
+  it('an expired state fails with state_expired', async () => {
+    let now = Date.now();
+    const auth = await testAuthDeps({ now: () => now });
+    const app = await createApp({ auth });
+    const loginRes = await app.inject({ method: 'GET', url: '/api/auth/login' });
+    const location = loginRes.headers.location as string;
+    const code = await auth.idp.authorize(location);
+    const state = new URL(location).searchParams.get('state') ?? '';
+    const stateCookie = cookie(loginRes, STATE_COOKIE);
+
+    now += 700_000; // past STATE_TTL_SECONDS (600s)
+
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/auth/callback?code=${code}&state=${state}`,
+      headers: { cookie: `${STATE_COOKIE}=${stateCookie?.value}` },
+    });
+    expect(res.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=state_expired`);
+    await app.close();
+  });
+
+  it('an IdP error query param fails with provider_error', async () => {
+    const app = await createApp({ auth: await testAuthDeps() });
+    const res = await app.inject({ method: 'GET', url: '/api/auth/callback?error=access_denied' });
+    expect(res.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=provider_error`);
+    await app.close();
+  });
+
+  it('a missing code fails with invalid_callback', async () => {
+    const app = await createApp({ auth: await testAuthDeps() });
+    const res = await app.inject({ method: 'GET', url: '/api/auth/callback?state=whatever' });
+    expect(res.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=invalid_callback`);
+    await app.close();
+  });
+
+  it('a bad id token fails with login_failed', async () => {
+    const auth = await testAuthDeps();
+    auth.idp.overrides.wrongKey = true;
+    const app = await createApp({ auth });
+    const loginRes = await app.inject({ method: 'GET', url: '/api/auth/login' });
+    const location = loginRes.headers.location as string;
+    const code = await auth.idp.authorize(location);
+    const state = new URL(location).searchParams.get('state') ?? '';
+    const stateCookie = cookie(loginRes, STATE_COOKIE);
+
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/auth/callback?code=${code}&state=${state}`,
+      headers: { cookie: `${STATE_COOKIE}=${stateCookie?.value}` },
+    });
+    expect(res.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=login_failed`);
+    await app.close();
+  });
+
+  it('oversized groups fail with session_too_large', async () => {
+    const hugeGroups = Array.from({ length: 400 }, (_, i) => `group-with-a-long-name-${i}`);
+    const { callbackRes } = await fullLogin({ claims: { groups: hugeGroups } });
+    expect(callbackRes.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=session_too_large`);
+  });
+});
+
+describe('GET /api/auth/me', () => {
+  it('returns CurrentUserResponse with roles: ["admin"] for the admin group', async () => {
+    const { callbackRes: _unused, app } = await fullLogin({
+      claims: { groups: [TEST_ADMIN_GROUP] },
+    });
+    void _unused;
+    const { cookie: sessionCookie } = sessionHeaders(app, {
+      sub: 'admin-sub-2',
+      username: 'bob',
+      groups: [TEST_ADMIN_GROUP],
+    });
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: sessionCookie },
+    });
+    expect(res.statusCode).toBe(200);
+    expect((await res.json()).roles).toEqual(['admin']);
+    await app.close();
+  });
+
+  it('401s without a cookie', async () => {
+    const app = await createApp({ auth: await testAuthDeps() });
+    const res = await app.inject({ method: 'GET', url: '/api/auth/me' });
+    expect(res.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it('401s with a tampered token', async () => {
+    const app = await createApp({ auth: await testAuthDeps() });
+    const { cookie: good } = sessionHeaders(app);
+    const tampered = `${good.slice(0, -2)}xx`;
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: tampered },
+    });
+    expect(res.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it('401s with an expired token', async () => {
+    const now = Date.now();
+    const auth = await testAuthDeps({ config: { sessionHours: 1 } });
+    const app = await createApp({ auth });
+    const token = app.jwt.sign({ sub: 'u', username: 'u', groups: [] }, { expiresIn: '1s' });
+    await new Promise((r) => setTimeout(r, 1100));
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: `${SESSION_COOKIE}=${token}` },
+    });
+    expect(res.statusCode).toBe(401);
+    void now;
+    await app.close();
+  });
+
+  it('401s with a wrong-audience token', async () => {
+    const app = await createApp({ auth: await testAuthDeps() });
+    const token = app.jwt.sign({ sub: 'u', username: 'u', groups: [] }, { aud: 'someone-else' });
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: `aj_session=${token}` },
+    });
+    expect(res.statusCode).toBe(401);
+    await app.close();
+  });
+});
+
+describe('POST /api/auth/logout', () => {
+  it('clears the cookie and returns the end-session URL', async () => {
+    const app = await createApp({ auth: await testAuthDeps() });
+    const res = await withSession(app)({ method: 'POST', url: '/api/auth/logout' });
+    expect(res.statusCode).toBe(200);
+    const body = await res.json();
+    expect(body.status).toBe('success');
+    expect(body.endSessionUrl).toContain('/protocol/openid-connect/logout');
+    const cleared = cookie(res, SESSION_COOKIE);
+    expect(cleared?.value).toBe('');
+    await app.close();
+  });
+
+  it('403s without a matching Origin', async () => {
+    const app = await createApp({ auth: await testAuthDeps() });
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/auth/logout',
+      headers: { origin: 'https://evil.example.com' },
+    });
+    expect(res.statusCode).toBe(403);
+    await app.close();
+  });
+});

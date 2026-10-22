@@ -16,3 +16,4 @@ export {
   type RunMigrationsOptions,
   runMigrations,
 } from './migrate.js';
+export * from './stores/index.js';

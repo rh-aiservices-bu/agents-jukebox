@@ -37,3 +37,20 @@ Database:
   URL from Secret {{ .Values.postgresql.externalUrlSecret.name }} (key {{ .Values.postgresql.externalUrlSecret.key }}).
 {{- end }}
   The console pod may restart until PostgreSQL is ready — it refuses to start without a reachable DB.
+
+Console login (issue #74):
+{{- if or (not .Values.console.auth.issuer) (not .Values.console.auth.publicUrl) }}
+  WARNING: console.auth.issuer and/or console.auth.publicUrl is empty —
+  the console will refuse to start (loadAuthConfig requires both). Set
+  both, and create the session secret before install:
+    oc create secret generic {{ .Values.console.auth.sessionSecret.secretName }} \
+      --from-literal={{ .Values.console.auth.sessionSecret.secretKey }}="$(openssl rand -base64 48)"
+{{- else }}
+  Keycloak issuer: {{ .Values.console.auth.issuer }}
+  Session secret from Secret {{ .Values.console.auth.sessionSecret.secretName }} (key {{ .Values.console.auth.sessionSecret.secretKey }}) — must exist before install.
+{{- if .Values.console.auth.clientSecret.secretName }}
+  Confidential client secret from Secret {{ .Values.console.auth.clientSecret.secretName }} (key {{ .Values.console.auth.clientSecret.secretKey }}).
+{{- else }}
+  Public client (no client secret configured).
+{{- end }}
+{{- end }}

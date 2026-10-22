@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { type BackendConfig, DEFAULT_PROVIDERS } from '../config.js';
 import { deterministicStopRequestId, type GatewayClient, type LogLine } from '../gateway/client.js';
+import { testAuthDeps, withSession } from './helpers/auth.js';
 
 // The lifecycle panel proxies are tested over `fastify.inject` with a fake
 // GatewayClient — the route's contract is its status/shape mapping; the
@@ -135,7 +136,10 @@ async function makeApp(fakes: SandboxFakes) {
     deleteSandbox: fakes.deleteSandbox,
     listCloneSweepCandidates: vi.fn(),
   };
-  const app = createApp({ sandboxes: { gateway, config: makeConfig() } });
+  const app = await createApp({
+    sandboxes: { gateway, config: makeConfig() },
+    auth: await testAuthDeps(),
+  });
   apps.push(app);
   return app;
 }
@@ -150,7 +154,7 @@ describe('GET /api/sandboxes', () => {
     const fakes = makeFakes();
     fakes.listSandboxes.mockResolvedValue([SUMMARY]);
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'GET', url: '/api/sandboxes' });
+    const res = await withSession(app)({ method: 'GET', url: '/api/sandboxes' });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual([SUMMARY]);
   });
@@ -159,7 +163,7 @@ describe('GET /api/sandboxes', () => {
     const fakes = makeFakes();
     fakes.listSandboxes.mockRejectedValue(new SdkError('rpc', 'boom'));
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'GET', url: '/api/sandboxes' });
+    const res = await withSession(app)({ method: 'GET', url: '/api/sandboxes' });
     expect(res.statusCode).toBe(502);
     expect(res.json()).toEqual({ error: { code: 'rpc', message: '[rpc] boom' } });
   });
@@ -168,7 +172,7 @@ describe('GET /api/sandboxes', () => {
     const fakes = makeFakes();
     fakes.listSandboxes.mockRejectedValue(new Error('gateway URL https://secret.internal leaked'));
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'GET', url: '/api/sandboxes' });
+    const res = await withSession(app)({ method: 'GET', url: '/api/sandboxes' });
     expect(res.statusCode).toBe(500);
     const body = res.json();
     expect(body.error.code).toBe('internal');
@@ -181,7 +185,7 @@ describe('GET /api/sandboxes/:name', () => {
     const fakes = makeFakes();
     fakes.getSandbox.mockResolvedValue(DETAIL);
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'GET', url: `/api/sandboxes/${SANDBOX}` });
+    const res = await withSession(app)({ method: 'GET', url: `/api/sandboxes/${SANDBOX}` });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual(DETAIL);
   });
@@ -190,7 +194,7 @@ describe('GET /api/sandboxes/:name', () => {
     const fakes = makeFakes();
     fakes.getSandbox.mockRejectedValue(new SdkError('not_found', 'gone'));
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'GET', url: `/api/sandboxes/${SANDBOX}` });
+    const res = await withSession(app)({ method: 'GET', url: `/api/sandboxes/${SANDBOX}` });
     expect(res.statusCode).toBe(404);
     expect(res.json()).toEqual(NOT_FOUND_BODY);
   });
@@ -198,7 +202,7 @@ describe('GET /api/sandboxes/:name', () => {
   it('rejects an invalid name with 400 before any gateway call', async () => {
     const fakes = makeFakes();
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'GET', url: '/api/sandboxes/-bad' });
+    const res = await withSession(app)({ method: 'GET', url: '/api/sandboxes/-bad' });
     expect(res.statusCode).toBe(400);
     expect(res.json().error.code).toBe('invalid_name');
     expect(fakes.getSandbox).not.toHaveBeenCalled();
@@ -210,7 +214,7 @@ describe('GET /api/sandboxes/:name/logs', () => {
     const fakes = makeFakes();
     fakes.getSandboxLogs.mockResolvedValue({ lines: LOG_LINES, bufferTotal: 42 });
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'GET', url: `/api/sandboxes/${SANDBOX}/logs` });
+    const res = await withSession(app)({ method: 'GET', url: `/api/sandboxes/${SANDBOX}/logs` });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ lines: LOG_LINES, bufferTotal: 42 });
   });
@@ -218,7 +222,7 @@ describe('GET /api/sandboxes/:name/logs', () => {
   it('rejects a non-integer lines param with 400', async () => {
     const fakes = makeFakes();
     const app = await makeApp(fakes);
-    const res = await app.inject({
+    const res = await withSession(app)({
       method: 'GET',
       url: `/api/sandboxes/${SANDBOX}/logs?lines=abc`,
     });
@@ -231,7 +235,7 @@ describe('GET /api/sandboxes/:name/logs', () => {
     const fakes = makeFakes();
     fakes.getSandboxLogs.mockResolvedValue({ lines: [], bufferTotal: 0 });
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'GET', url: `/api/sandboxes/${SANDBOX}/logs` });
+    const res = await withSession(app)({ method: 'GET', url: `/api/sandboxes/${SANDBOX}/logs` });
     expect(res.statusCode).toBe(200);
     expect(fakes.getSandboxLogs).toHaveBeenCalledWith(SANDBOX, undefined);
   });
@@ -242,7 +246,7 @@ describe('DELETE /api/sandboxes/:name', () => {
     const fakes = makeFakes();
     fakes.deleteSandbox.mockResolvedValue(undefined);
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
+    const res = await withSession(app)({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
     expect(res.statusCode).toBe(204);
     expect(res.body).toBe('');
   });
@@ -251,7 +255,7 @@ describe('DELETE /api/sandboxes/:name', () => {
     const fakes = makeFakes();
     fakes.deleteSandbox.mockRejectedValue(new SdkError('not_found', 'gone'));
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
+    const res = await withSession(app)({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
     expect(res.statusCode).toBe(204);
   });
 
@@ -259,7 +263,7 @@ describe('DELETE /api/sandboxes/:name', () => {
     const fakes = makeFakes();
     fakes.deleteSandbox.mockRejectedValue(new SdkError('rpc', 'boom'));
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
+    const res = await withSession(app)({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
     expect(res.statusCode).toBe(502);
     expect(res.json()).toEqual({ error: { code: 'rpc', message: '[rpc] boom' } });
   });
@@ -268,7 +272,7 @@ describe('DELETE /api/sandboxes/:name', () => {
     const fakes = makeFakes();
     fakes.deleteSandbox.mockRejectedValue(new Error('gateway URL https://secret.internal leaked'));
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
+    const res = await withSession(app)({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
     expect(res.statusCode).toBe(500);
     expect(res.json().error.code).toBe('internal');
     expect(JSON.stringify(res.body)).not.toContain('secret.internal');
@@ -280,7 +284,7 @@ describe('POST /api/sandboxes/:name/stop', () => {
     const fakes = makeFakes();
     fakes.stopSandbox.mockResolvedValue(undefined);
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
+    const res = await withSession(app)({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
     expect(res.statusCode).toBe(202);
     expect(fakes.stopSandbox).toHaveBeenCalledWith(SANDBOX);
   });
@@ -292,8 +296,11 @@ describe('POST /api/sandboxes/:name/stop', () => {
     const fakes = makeFakes();
     fakes.stopSandbox.mockResolvedValue(undefined);
     const app = await makeApp(fakes);
-    const first = await app.inject({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
-    const second = await app.inject({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
+    const first = await withSession(app)({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
+    const second = await withSession(app)({
+      method: 'POST',
+      url: `/api/sandboxes/${SANDBOX}/stop`,
+    });
     expect(first.statusCode).toBe(202);
     expect(second.statusCode).toBe(202);
     expect(fakes.stopSandbox).toHaveBeenCalledTimes(2);
@@ -305,7 +312,7 @@ describe('POST /api/sandboxes/:name/stop', () => {
     const fakes = makeFakes();
     fakes.stopSandbox.mockRejectedValue(new SdkError('not_found', 'gone'));
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
+    const res = await withSession(app)({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
     expect(res.statusCode).toBe(404);
     expect(res.json()).toEqual(NOT_FOUND_BODY);
   });
@@ -316,7 +323,7 @@ describe('POST /api/sandboxes/:name/start', () => {
     const fakes = makeFakes();
     fakes.startSandbox.mockResolvedValue(undefined);
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/start` });
+    const res = await withSession(app)({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/start` });
     expect(res.statusCode).toBe(202);
     expect(fakes.startSandbox).toHaveBeenCalledWith(SANDBOX);
   });
@@ -325,7 +332,7 @@ describe('POST /api/sandboxes/:name/start', () => {
     const fakes = makeFakes();
     fakes.startSandbox.mockRejectedValue(new SdkError('not_found', 'gone'));
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/start` });
+    const res = await withSession(app)({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/start` });
     expect(res.statusCode).toBe(404);
     expect(res.json()).toEqual(NOT_FOUND_BODY);
   });
@@ -333,9 +340,19 @@ describe('POST /api/sandboxes/:name/start', () => {
   it('rejects an invalid name with 400', async () => {
     const fakes = makeFakes();
     const app = await makeApp(fakes);
-    const res = await app.inject({ method: 'POST', url: '/api/sandboxes/BAD_NAME/start' });
+    const res = await withSession(app)({ method: 'POST', url: '/api/sandboxes/BAD_NAME/start' });
     expect(res.statusCode).toBe(400);
     expect(fakes.startSandbox).not.toHaveBeenCalled();
+  });
+});
+
+describe('authentication', () => {
+  it('GET /api/sandboxes 401s anonymously', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await app.inject({ method: 'GET', url: '/api/sandboxes' });
+    expect(res.statusCode).toBe(401);
+    expect(fakes.listSandboxes).not.toHaveBeenCalled();
   });
 });
 
