@@ -8,6 +8,7 @@ import {
   DEFAULT_PROVIDERS,
 } from '../config.js';
 import type { GatewayClient, TemplateDetail } from '../gateway/client.js';
+import { INFERENCE_BASE_URL_KEY, INFERENCE_MODEL_KEY } from './inference-env.js';
 import {
   checkHarnessTemplates,
   composeHarnessTemplateSpec,
@@ -195,6 +196,61 @@ describe('ensureHarnessTemplates — shared env', () => {
     // A caller that dropped the shared env would see all six drift.
     const check = await checkHarnessTemplates(makeGateway(fakes), makeConfig(), {});
     expect(check.drifted).toHaveLength(6);
+  });
+});
+
+describe('ensureHarnessTemplates / checkHarnessTemplates — inference env (#70)', () => {
+  const sharedEnv = {
+    [INFERENCE_BASE_URL_KEY]: 'https://maas.example.invalid/v1',
+    [INFERENCE_MODEL_KEY]: 'publishers/prelude-maas/models/gemma4',
+  };
+
+  it('reports drifted for a live harness template baked with the shared env alone, once the inference keys are set', async () => {
+    const fakes = makeFakes();
+    fakes.getTemplate.mockImplementation((name: string) =>
+      Promise.resolve(liveDetailFor(name, sharedEnv)),
+    );
+
+    const check = await checkHarnessTemplates(makeGateway(fakes), makeConfig(), sharedEnv);
+    // Four harnesses derive non-empty env and so drift; cxbox derives no
+    // template env (its wiring is the term wrapper shim) and so matches,
+    // same as the clone template (shared alone).
+    expect(check.drifted.sort()).toEqual(
+      HARNESS_NAMES.filter((h) => h !== 'cxbox')
+        .map((h) => DEFAULT_HARNESS_TEMPLATES[h].templateName)
+        .sort(),
+    );
+    expect(check.inSync.sort()).toEqual(['cxbox-worker', 'repos-clone'].sort());
+  });
+
+  it('becomes in sync after ensure recreates the drifted harness templates', async () => {
+    const live = new Map<string, ReturnType<typeof liveDetailFor>>();
+    for (const name of ALL_SIX_NAMES) {
+      live.set(name, liveDetailFor(name, sharedEnv));
+    }
+    const fakes = makeFakes();
+    fakes.getTemplate.mockImplementation((name: string) => Promise.resolve(live.get(name)));
+    fakes.createTemplate.mockImplementation((spec) => {
+      live.set(spec.metadata.name, {
+        name: spec.metadata.name,
+        image: spec.spec.workload.image,
+        environment: { ...(spec.spec.workload.environment ?? {}) },
+        resources: { ...spec.spec.workload.resources },
+        driverConfig: { ...spec.spec.driverConfig },
+      });
+      return Promise.resolve(undefined);
+    });
+
+    const first = await ensureHarnessTemplates(makeGateway(fakes), makeConfig(), sharedEnv);
+    expect(first.recreated.sort()).toEqual(
+      HARNESS_NAMES.filter((h) => h !== 'cxbox')
+        .map((h) => DEFAULT_HARNESS_TEMPLATES[h].templateName)
+        .sort(),
+    );
+
+    const recheck = await checkHarnessTemplates(makeGateway(fakes), makeConfig(), sharedEnv);
+    expect(recheck.inSync.sort()).toEqual([...ALL_SIX_NAMES].sort());
+    expect(recheck.drifted).toEqual([]);
   });
 });
 

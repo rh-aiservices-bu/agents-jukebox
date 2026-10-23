@@ -41,6 +41,24 @@
  * - The repo and sandbox name only ever appear as standalone argv elements
  *   (`-L`, `-s`, `-c`); the `bash -lc` script is built only from the fixed
  *   `HARNESS_CLI` literal for the parsed harness, never from user input.
+ *
+ * #70 D4 — MaaS inference CLI shims: cxbox (codex) ignores
+ * `OPENAI_BASE_URL`/env entirely and needs `-c model_provider…` flags;
+ * qcbox (qwen) needs `--auth-type openai`; ompbox (omp) needs `--model`.
+ * `HARNESS_CLI_SHIM` holds a **compile-time literal** shell function
+ * definition per CLI, `export -f`'d ahead of the bare CLI invocation in
+ * `harnessWrapperScript`. Every flag value is a double-quoted reference to
+ * an env var the sandbox's template env sets (`JUKEBOX_LLM_BASE_URL`,
+ * `JUKEBOX_LLM_MODEL`) or to the harness's own derived var — expanded by
+ * the sandbox's shell at run time, never pasted into the script by this
+ * module. The script element itself is therefore still built only from
+ * fixed literals (the injection argument above holds unchanged). A guard
+ * (`if [ -n "${<var>:-}" ]`) falls back to the bare CLI when the sandbox
+ * has no inference env, so an install that never sets the two shared-env
+ * keys sees today's behaviour. `export -f` means the post-exit
+ * `exec bash -l` login shell inherits the function too (so re-running the
+ * CLI by name after exit still carries the flags); a *new* tmux window
+ * does not inherit it, since it is not a child of this shell.
  */
 
 import {
@@ -61,6 +79,44 @@ export function nameSocket(sandboxName: string): string {
 const HARNESS_CLI_PATTERN = /^[a-z]+$/;
 
 /**
+ * #70 D4 — per-CLI shell function shim, `export -f`'d so it shadows the
+ * bare command for the rest of this shell (and `exec bash -l` after it).
+ * Every value here is a fixed literal; the only run-time inputs are the
+ * double-quoted env expansions, resolved by the sandbox's shell, never by
+ * this module. A CLI with no entry (ccbox's `claude`, ocbox's `opencode`)
+ * reads its MaaS config from plain env vars already, so it needs none.
+ */
+// biome's noTemplateCurlyInString flags `${...}` inside a plain string as a
+// likely-forgotten template literal. Every occurrence below is bash
+// parameter-expansion syntax (`${VAR:-}`), not JS — split across the `+`
+// concatenation so the literal `${` never appears whole in one string.
+const HARNESS_CLI_SHIM: Readonly<Record<string, string>> = {
+  qwen:
+    'qwen() { if [ -n "$' +
+    '{OPENAI_BASE_URL:-}" ]; then command qwen --auth-type openai "$@"; ' +
+    'else command qwen "$@"; fi; }; export -f qwen; ',
+  codex:
+    'codex() { if [ -n "$' +
+    '{JUKEBOX_LLM_MODEL:-}" ]; then command codex ' +
+    '-c model_provider=maas -c model_providers.maas.name=MaaS ' +
+    '-c "model_providers.maas.base_url=$JUKEBOX_LLM_BASE_URL" ' +
+    '-c model_providers.maas.env_key=CODEX_API_KEY ' +
+    '-c model_providers.maas.wire_api=responses -c "model=$JUKEBOX_LLM_MODEL" "$@"; ' +
+    'else command codex "$@"; fi; }; export -f codex; ',
+  omp:
+    'omp() { if [ -n "$' +
+    '{JUKEBOX_LLM_MODEL:-}" ]; then ' +
+    'command omp --model "aiand/$JUKEBOX_LLM_MODEL" "$@"; else command omp "$@"; fi; }; ' +
+    'export -f omp; ',
+};
+
+/** `''` for a CLI word with no shim (defined, not thrown — every
+ * `HARNESS_CLI` value is a legitimate lookup here). */
+export function harnessCliShim(cli: string): string {
+  return HARNESS_CLI_SHIM[cli] ?? '';
+}
+
+/**
  * The fixed wrapper script run as `bash -lc <script>` inside the tmux pane.
  * Asserts the CLI is a bare lowercase word (defense in depth: this must
  * only ever be called with a `HARNESS_CLI` value) and throws otherwise —
@@ -70,8 +126,9 @@ export function harnessWrapperScript(cli: string): string {
   if (!HARNESS_CLI_PATTERN.test(cli)) {
     throw new Error(`harnessWrapperScript: invalid cli ${JSON.stringify(cli)}`);
   }
+  const shim = harnessCliShim(cli);
   return (
-    `trap : INT; ${cli}; rc=$?; ` +
+    `trap : INT; ${shim}${cli}; rc=$?; ` +
     `printf "\\n[%s exited with status %s; run %s to start it again]\\n" ${cli} "$rc" ${cli}; ` +
     'exec bash -l'
   );

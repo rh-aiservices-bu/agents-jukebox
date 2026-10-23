@@ -103,7 +103,7 @@ write_secret_file() {
 PARAM_KEYS=(
   NS APPS_DOMAIN KEYCLOAK_URL KEYCLOAK_NAMESPACE REALM PUBLIC_URL
   STORAGE_CLASS_RWX STORAGE_CLASS_RWO CONSOLE_TAG CONSOLE_DIGEST
-  MAAS_HOST TEST_USER
+  MAAS_HOST MAAS_MODEL TEST_USER
 )
 PARAM_REQUIRED=(
   NS KEYCLOAK_URL KEYCLOAK_NAMESPACE STORAGE_CLASS_RWX STORAGE_CLASS_RWO
@@ -153,6 +153,12 @@ _param_validate() {
       [ -z "$value" ] || [[ "$value" =~ ^[a-z0-9._-]{1,64}$ ]] ||
         die "invalid TEST_USER: $value"
       ;;
+    MAAS_MODEL)
+      # #70 — the full MaaS-served model id, e.g.
+      # publishers/prelude-maas/models/gemma4 (inference-env.ts's pattern).
+      [ -z "$value" ] || [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$ ]] ||
+        die "invalid MAAS_MODEL: $value"
+      ;;
     *)
       die "no validator registered for params key: $key"
       ;;
@@ -191,6 +197,9 @@ load_params() {
   : "${REALM:=agents-jukebox}"
   : "${CONSOLE_DIGEST:=}"
   : "${TEST_USER:=}"
+  # #70 — the default model is the one the S-C spike verified made tool
+  # calls under omp, opencode and qwen.
+  : "${MAAS_MODEL:=publishers/prelude-maas/models/gemma4}"
 }
 
 # APPS_DOMAIN / PUBLIC_URL have cluster-dependent defaults (`oc get

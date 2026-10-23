@@ -15,6 +15,11 @@ import {
 } from '../config.js';
 import { composeReposMount } from '../driver-config.js';
 import type { GatewayClient } from '../gateway/client.js';
+import {
+  harnessTemplateEnv,
+  INFERENCE_BASE_URL_KEY,
+  INFERENCE_MODEL_KEY,
+} from '../launch/inference-env.js';
 import { composeHarnessTemplateSpec, seedHarnessTemplates } from '../launch/templates.js';
 
 const tempRoots: string[] = [];
@@ -278,6 +283,40 @@ describe('seedHarnessTemplates', () => {
         SHARED_ENV,
       ),
     ).rejects.toThrow('template create failed');
+  });
+});
+
+// #70 — the two inference shared-env keys, read through seedHarnessTemplates.
+const INFERENCE_SHARED_ENV = {
+  ...SHARED_ENV,
+  [INFERENCE_BASE_URL_KEY]: 'https://maas.example.invalid/v1',
+  [INFERENCE_MODEL_KEY]: 'publishers/prelude-maas/models/gemma4',
+};
+
+describe('seedHarnessTemplates — inference env (#70)', () => {
+  it('bakes shared ∪ derived env into each harness template, and shared alone into the clone template', async () => {
+    const fakes = makeTemplateFakes();
+    fakes.deleteTemplate.mockResolvedValue(undefined);
+    fakes.createTemplate.mockResolvedValue(undefined);
+
+    await seedHarnessTemplates(
+      makeGateway(fakes),
+      makeSeedConfig(await makeTempDir('seed-')),
+      INFERENCE_SHARED_ENV,
+    );
+
+    const createsByName = new Map(
+      fakes.createTemplate.mock.calls.map((c) => [c[0].metadata.name as string, c[0]]),
+    );
+    for (const harness of HARNESS_NAMES) {
+      const spec = createsByName.get(`${harness}-worker`);
+      expect(spec?.spec.workload.environment).toEqual(
+        harnessTemplateEnv(harness, INFERENCE_SHARED_ENV),
+      );
+    }
+    // The clone template carries the shared env alone, no derived keys.
+    const cloneSpec = createsByName.get('repos-clone');
+    expect(cloneSpec?.spec.workload.environment).toEqual(INFERENCE_SHARED_ENV);
   });
 });
 

@@ -102,6 +102,21 @@ It exits 1 and lists everything outstanding if anything is off.
 - Confirm a sandbox can reach `github.com` (clone) and the MaaS host
   for its own harness, and nothing else (filesystem/network policy —
   invariant 2).
+- One prompt per harness (`.omp/plans/m6-70-live.md` is the live
+  acceptance log) — run them one harness at a time, not concurrently
+  (DiskPressure on a single dev node with five ~5 GB images,
+  `docs/project/lessons.md`). **ccbox is expected to hang**: MaaS's
+  `/v1/messages` stream never sends its terminating chunk, so Claude
+  Code waits past any reasonable timeout (#70, spike S-C). This is a
+  known limitation, not an install failure — see
+  `docs/project/lessons.md`; follow-up #124,
+  linked from the phase-3 plan.
+- The spike (S-C) exercised the shims' flags by hand against a curl/raw
+  call, never through the sandbox's actual CLI invocation — these are
+  **not yet verified live** and should be confirmed during this
+  checklist's run: cxbox's `-c model=<id>` flag, ompbox's `--model`
+  flag, and qcbox's interactive `qwen --auth-type openai` prompt (does
+  it actually reach the MaaS model, not just start without erroring).
 
 ## Re-running
 

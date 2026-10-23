@@ -288,3 +288,27 @@ behaviors deny closed; neither forwarded the placeholder.
 blobs and extracted trees removed; the adapted profile file and the
 manifest/config JSONs remain as untracked worktree (`probe/`) spike
 artifacts, never committed.
+
+### Follow-up: spike S-C (2026-10-22, #70)
+
+Gotcha 2 ("empty model catalog") is closed: `GET /v1/models` now
+returns six `ready: true` models, all served as the full
+`publishers/<pub>/models/<name>` path — a bare or short-form name
+404s. Gotcha 1 (claude path not executable by an arbitrary uid) is
+closed by #68 (already noted above, `claude` moved to
+`/usr/local/bin`).
+
+Per-harness MaaS wiring verdicts (values omitted — see
+`.omp/plans/m6-spike-sc.md` for the exact flags and template env):
+
+| Harness | Works? | Wiring shape |
+|---|---|---|
+| ompbox | yes | derived template env (`AIAND_BASE_URL`) + `--model` CLI shim |
+| ocbox | yes | a single JSON config blob in template env |
+| cxbox | yes | no template env; CLI needs `-c model_provider=…` flags (shim) |
+| qcbox | yes, once the profile's `binaries` lists the node executable | derived template env (`OPENAI_BASE_URL`/`OPENAI_MODEL`) + `--auth-type openai` CLI shim |
+| ccbox | blocked | derived template env, but MaaS's `/v1/messages` stream never terminates and Claude Code hangs on it (see `docs/project/lessons.md`) |
+
+Auth is header-scoped by `auth_style`: `bearer` substitutes only into
+`Authorization`, so a profile presenting the key as `x-api-key` gets
+401 regardless of which env var name it uses.

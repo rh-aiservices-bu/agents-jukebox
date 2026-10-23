@@ -105,6 +105,18 @@ console:
 # Operator fill-ins (cluster-specific, NOT baked): HTTPS_PROXY / HTTP_PROXY /
 # NO_PROXY, and any harness tool defaults — values here land in the six
 # templates at the next re-seed.
+# Two optional keys drive the MaaS inference wiring (#70,
+# docs/architecture/overview.md § Inference wiring):
+#   JUKEBOX_LLM_BASE_URL — the MaaS OpenAI-compatible base, ending in /v1
+#     (e.g. https://maas.apps.example.invalid/v1).
+#   JUKEBOX_LLM_MODEL — the full served model id (e.g.
+#     publishers/prelude-maas/models/gemma4), NOT a bare model name.
+# Either both are set or neither is (the backend fails loud on a single
+# key, apps/backend/src/launch/inference-env.ts D3). Neither set = today's
+# behaviour (no inference env baked). The backend derives each harness's
+# native env var names from these two generic keys at seed/ensure time —
+# dev-install's `cluster.sh step_console` fills them in from
+# MAAS_HOST/MAAS_MODEL.
 sharedEnv:
   configMapName: agents-jukebox-shared-env
   # Optional namespace override; empty = the console pod's own ServiceAccount

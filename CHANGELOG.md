@@ -10,6 +10,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- MaaS inference wiring per harness (#70): two optional shared-env keys
+  (`JUKEBOX_LLM_BASE_URL`, `JUKEBOX_LLM_MODEL`, `MAAS_MODEL` in
+  dev-install) drive a backend-derived per-harness template env
+  (`apps/backend/src/launch/inference-env.ts`) and fixed CLI shims in
+  the term bootstrap's wrapper script for qwen, codex and omp
+  (`apps/backend/src/term/bootstrap.ts`). ccbox is wired but blocked on
+  MaaS's `/v1/messages` stream never terminating (`docs/project/lessons.md`).
 - Dev-environment install recipe (#118): `infra/dev-install/install.sh`
   converges a namespace through `check`/`namespace`/`controller`/
   `gateway`/`realm`/`oidc-secret`/`oidc-enable`/`console-secrets`/
@@ -65,6 +72,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- The `m8-ccbox-claude-maas` and `m8-qcbox-qwen-maas` provider profiles'
+  credential env var renamed to `ANTHROPIC_AUTH_TOKEN` and
+  `OPENAI_API_KEY` (#70), matching what Claude Code and qwen read
+  natively. This **requires re-creating those two providers** on any
+  install that already has them (`infra/dev-install/providers.md` §4b);
+  the qcbox profile also now allows `/usr/bin/node-24` (qwen is a node
+  script, so that is the executable that actually opens the egress
+  connection).
 - Helm chart `console.image.tag` is now required (#118): no default —
   rendering or upgrading without it fails loudly instead of resolving
   to the stale, nonexistent `"0.3.3"` placeholder. Added an optional
