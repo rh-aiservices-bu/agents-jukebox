@@ -5,8 +5,8 @@ History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
 Updated: 2026-10-23 — **M6 — Harness runs is integrated on
-`milestone/m6-harness-runs`** (PRs #114, #120 and #123, plus #115 via
-PR #116 on `dev`). The milestone PR into `dev` is not opened yet. M7 is
+`milestone/m6-harness-runs`** (PRs #114, #120, #123 and #127, plus
+issue #115 via PR #116 on `dev`). The milestone PR into `dev` is not opened yet. M7 is
 on `dev` (PR #104) and was deployed and browser-validated on the dev
 cluster during M6. **The dev cluster (`cluster-7cvpm`) is torn down the
 night of 2026-10-23**; a new one comes the week of 2026-10-26, installed
@@ -16,8 +16,8 @@ with the #118 recipe.
 
 Phase 3 — plan in [`plans/phase-3.md`](plans/phase-3.md), decisions in
 ADR-010 to ADR-013, GitHub milestones M6–M11 with one issue per plan
-item. **M6 is done except for two live items** (qcbox's first answer,
-the #118 trial below). **Next: M8 — Agents** (8.1 schema → 8.2 API →
+item. **M6 is done except for qcbox's first answer** (a provider
+recreation, see below). **Next: M8 — Agents** (8.1 schema → 8.2 API →
 8.3/8.4 volume and lifecycle → 8.5 terminal → 8.6 UI; 8.7 last), on the
 new cluster.
 
@@ -66,13 +66,30 @@ shellcheck, helm lint/template):
   `apps/backend/src/ops/`, provider credentials user-only in
   `providers.md`). Chart: `console.image.tag` required, optional
   `console.image.digest`, repos PVC kept on uninstall.
-  **#118 trial: TODO(wrap-up) — the scratch-namespace trial was still
-  running when this was written; fold in `.omp/plans/m6-118-trial.md`.**
+  **Trial (2026-10-22, namespace `aj-trial`, realm
+  `agents-jukebox-trial`):** the first run found 5 defects and its
+  re-verify found 3 more (PR #127, merged at `bb5cd25c`). The fixes:
+  the SCC uid-range jsonpath, `grep -q` under `pipefail`, absent-resource
+  lookups under `set -e`, a server-side diff gate for `controller`, a
+  named test user so Keycloak's required-action page doesn't block the
+  first login, helm 4 `pull` stdout, and `diff` as a required tool. As
+  of `bb5cd25c`, `all` runs end to end on a fresh namespace with an
+  empty chart cache, and run 2 prints `unchanged` at every step,
+  `controller` included. `verify` is green (profiles 6/6, templates
+  6/6), an SSO login as the new test user returns `roles: ["admin"]`,
+  and no secret appeared in output. Not exercised: providers and
+  sandboxes (they need the user's MaaS key), and the fresh-cluster
+  `controller` path (no `agent-sandbox-system` yet), which is covered
+  by `controller-diff.test.sh` only.
+- **CI and milestone branches:** `ci.yml` runs only on PRs into `dev`
+  and `main`, so PRs into a milestone branch get no CI run. #127 was
+  validated through a `workflow_dispatch` run instead; PRs #114, #120
+  and #123 relied on the local gate.
 
 Next, in order: (1) the user opens the M6 PR into `dev`; (2) on the new
-cluster: install with `infra/dev-install` (that run is #118's real
-acceptance), create the providers with the renamed credentials, rerun
-the qcbox prompt; (3) **M8 — Agents**.
+cluster: install with `infra/dev-install`, create the providers with
+the renamed credentials (`providers.md`), launch one sandbox per
+harness and rerun the qcbox prompt; (3) **M8 — Agents**.
 
 ## What works today (dev cluster, console helm rev 15, image `milestone-m6-harness-runs-1349521`)
 
@@ -132,20 +149,17 @@ the qcbox prompt; (3) **M8 — Agents**.
 
 ## Verify on cluster / host (pending)
 
-- **#118:** a full install on the new cluster, following only the repo
-  (SSO login, admin role, six profiles and six templates, a sandbox at
-  `ready`; re-runs are no-ops; no secret in output or history). Not
-  verifiable offline: `helm get values -o json` echoing `fsGroup: null`
-  / `runAsUser: null` (otherwise the gateway step never reports
-  `unchanged`), the template `driverConfig` deep-equality against what
-  the SDK returns, `openshell provider get/update` in CLI 0.1.5, and
-  the platform profile import under the service credential.
+- **#118 on the new cluster:** the `controller` install path on a
+  cluster without `agent-sandbox-system` (unit-tested only), the
+  providers, and a sandbox at `ready` per harness. The trial answered
+  the four offline questions with yes: `helm get values` keeps the
+  `null`s, templates come back `unchanged 6`, CLI 0.1.5 has `provider
+  get/update`, and the service credential can import profiles.
 - **#70:** the qcbox answer after the provider rename; the ccbox and
   cxbox stream fixes (#124, #125).
 - **#69:** a browser screenshot of the harness prompt (the live check
   drove `/term` over a WebSocket the way `Terminal.tsx` does).
-- **M7 leftovers:** the `deployment.md` fresh-namespace walk-through
-  (superseded in practice by the #118 trial), Keycloak logout
+- **M7 leftovers:** Keycloak logout
   confirmation, PKCE S256 versus the `openshell` CLI login flows,
   `client_secret_basic` with a confidential client, `pnpm dedupe
   --check` with registry auth.
@@ -167,8 +181,14 @@ Keycloak realm `agents-jukebox`: `/api/auth/callback` and the legacy
 `/callback` redirect URIs, `agents-jukebox-admins` group, test user
 `console-user` (password in `logs/credentials/dev-install/`).
 
-- #118 trial namespace: TODO(wrap-up) — record the trial result here
-  with the template in `deployment.md` § Record the run.
+- #118 trial namespace `aj-trial`, left for cleanup: gateway release
+  `openshell` rev 2 (0.1.5, OIDC on), console release `agents-jukebox`
+  rev 1, ClusterRole/Binding `openshell-node-reader-aj-trial`, realm
+  `agents-jukebox-trial` (users `trial-user`, `trial-user2`), six
+  profiles and six templates, no providers or sandboxes. The trial's
+  `controller` run re-owned the managedFields of the shared controller
+  Deployment and CRDs (`agents-jukebox-dev-install`); spec and pod were
+  unchanged.
 
 ## Known limitations / debt
 

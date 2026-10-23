@@ -29,7 +29,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   profiles/templates through a new backend ops CLI
   (`apps/backend/src/ops/`), run inside the console pod. No secret
   value is ever an argument, printed, or written under the repo.
-  `shellcheck -x` on the recipe scripts joins the quality gate.
+  `shellcheck -x` on the recipe scripts joins the quality gate, and CI
+  runs the recipe's unit tests (`infra/dev-install/lib/*.test.sh`).
 - Console image CI (#115): `console-image.yml` builds and pushes
   `quay.io/rh-aiservices-bu/agents-jukebox` on `vX.Y.Z` tags and on branch
   dispatch (`<branch-slug>-<shortsha>`), registry token as BuildKit
