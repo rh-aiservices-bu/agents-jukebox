@@ -35,9 +35,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   states and status-transition toasts; create, edit and delete modals (the
   delete data switch maps to `deleteData`). Agent page `/agents/:id` with a
   Terminal tab (empty until 8.5) and a Sharing tab for owner/admin (user
-  `sub` or group). Start/Stop/Open are disabled until 8.4. Any mid-session
-  401 from the agent API now returns to the login page (`auth:unauthorized`,
-  #106 item 1).
+  `sub` or group). Start/Stop/Open were disabled pending #80, which wires
+  them up (see above). Any mid-session 401 from the agent API now returns
+  to the login page (`auth:unauthorized`, #106 item 1).
 - Private volume per agent (#79): the backend creates one RWX PVC
   `agent-<id>` through the Kubernetes API on `POST /api/agents` (waits
   for `Bound`, rolls back the PVC and the agent row on failure), mounted

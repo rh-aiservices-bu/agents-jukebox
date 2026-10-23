@@ -170,14 +170,13 @@ confirms harness state lands entirely under `HOME`.
 is a ceiling, not a floor: it can only permit what the filesystem's own
 Unix permissions also allow, and `/sandbox` the directory is root-owned
 `0:0 755` (verified live) while only `/sandbox/home` is group-writable
-(`0:<fsGroup> 2775`, #79). So a
-non-root harness process can write under `/sandbox/home` and
-`/sandbox/shared/<name>` (its own mount points, each with group-write
-perms) but gets `EACCES` writing into the `/sandbox` root directly —
-`touch /sandbox/x` fails live even though the policy's `read_write` list
-covers it. The policy-level grant on `/sandbox` only matters for
-anything that *does* have Unix write permission under it (the mount
-points above); it does not open up the bare directory.
+(`0:<fsGroup> 2775`, #79). So a non-root harness process can write under
+`/sandbox/home` and `/sandbox/shared/<name>` (its own mount points, each
+with group-write perms) but gets `EACCES` writing into the `/sandbox`
+root directly — `touch /sandbox/x` fails live even though the policy's
+`read_write` list covers it. The policy-level grant on `/sandbox` only
+matters for anything that *does* have Unix write permission under it
+(the mount points above); it does not open up the bare directory.
 
 ## Backend modules (target)
 

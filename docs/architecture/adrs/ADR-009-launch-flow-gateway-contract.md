@@ -9,7 +9,7 @@
 > `command` bullet and §2's hash formula below are superseded by this
 > note; every launch requestId changed once at the #69 deploy.
 >
-> **Amended by #80 (2026-10-2x): per-transition requestId discriminator.**
+> **Amended by #80 (2026-10-23): per-transition requestId discriminator.**
 > §2's deterministic-id-per-(workspace, sandboxName) formula is not
 > enough for agent start/stop: the gateway's replay layer
 > (`crates/openshell-server/src/grpc/mutation_replay.rs`) replays a

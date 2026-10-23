@@ -137,7 +137,7 @@ settles both:
 The options and the decision above are unchanged; this records the
 response contract the decision left open.
 
-## Amendment (2026-10-2x, #80 — agent lifecycle routes and legacy admin-only)
+## Amendment (2026-10-23, #80 — agent lifecycle routes and legacy admin-only)
 
 `POST /api/agents/:id/start`, `.../stop` and `.../recreate` (8.4) join
 the "operable" set from the amendment above: all three call

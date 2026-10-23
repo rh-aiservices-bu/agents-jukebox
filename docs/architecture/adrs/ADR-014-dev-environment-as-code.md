@@ -44,7 +44,7 @@ Option 3.
   managed: a hand-added profile survives a run, and `status` does not
   flag it. User providers (the credentials) stay out of scope: they are
   created by the user (ADR-012, `infra/dev-install/providers.md`).
-  **Amended (2026-10-2x, #80): sandbox templates no longer exist** —
+  **Amended (2026-10-23, #80): sandbox templates no longer exist** —
   every agent sandbox is created from the inline create spec at
   create/recreate time (`agents/runtime.ts`, ADR-010 #80 amendment, D7),
   so the `templates` ops CLI command and the recipe's `templates` step

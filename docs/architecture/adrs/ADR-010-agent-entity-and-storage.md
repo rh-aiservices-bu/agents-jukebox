@@ -1,9 +1,9 @@
 # ADR-010 — The agent is the unit: persistent record, private volume, optional shared volume
 
 Status: decided (2026-10-22, Phase 3 redirection) · supersedes ADR-002 and
-ADR-003 · to be live-verified in M8 (plan item 8.4)
+ADR-003 · live-verified in M8 (plan item 8.4, 2026-10-23)
 · amended 2026-10-23 (#79): volume at /sandbox/home
-· amended 2026-10-2x (#80): runtime lifecycle, open verification narrowed
+· amended 2026-10-23 (#80): runtime lifecycle, live-verified
 
 ## Context
 
@@ -200,7 +200,7 @@ taxonomy (`docs/architecture/api.md`); neither reuses or replaces
 `502 volume_provision_failed`, which still covers every other PVC
 provisioning failure.
 
-**Amendment (2026-10-2x, #80): runtime lifecycle.** `agents/runtime.ts` is
+**Amendment (2026-10-23, #80): runtime lifecycle.** `agents/runtime.ts` is
 now the only path that calls the gateway's sandbox RPCs for agents (the
 gateway facade stays the SDK import boundary, ADR-009).
 
@@ -218,8 +218,11 @@ gateway facade stays the SDK import boundary, ADR-009).
   `environment` (shared env, then `HOME=/sandbox/home` forced last) +
   the per-sandbox filesystem policy (8.3) + providers; `workloadTemplate`
   is never set. Verified live in #79 for the general shape; 8.4's own
-  live run (not part of this implementation task, see the report) is
-  what confirms it end to end for an agent record.
+  live runs (`verify-80-r1.md`, `verify-80-r3.md`, rev 22/23 on
+  `cluster-7cvpm`, 2026-10-23) confirmed it end to end for an agent
+  record: the full inline shape (image, resources, forced `HOME`,
+  per-sandbox policy, providers) was accepted by the gateway, and the
+  pod carried no `workspace` volume, only `agent-home`.
 - **Status is projected, never stored**: `projectAgentStatus` derives
   `off|starting|running|stopping|error` from the gateway's own
   `listSandboxes`/`getSandbox` phase plus a label check
@@ -237,12 +240,27 @@ gateway facade stays the SDK import boundary, ADR-009).
 - **State under HOME** (F3): with `environment.HOME=/sandbox/home` set
   by the inline spec, every harness (ccbox, opencode, qwen, codex, omp)
   writes its state under the agent volume with no image change, because
-  each already follows `$HOME`/XDG defaults; this still wants a live
-  confirmation per harness (deferred to 8.4's live verification pass,
-  not this implementation task).
-- **Open verification** (closes the line above): the full inline create
-  spec for an agent record, and the per-harness HOME behavior, are
-  confirmed by code review and by unit/route tests in this change, but
-  not yet exercised against a real gateway — that is 8.4's live
-  verification plan (§9 of the blueprint), run separately from the code
-  change recorded here.
+  each already follows `$HOME`/XDG defaults. Live-confirmed for one
+  harness (`ompbox`, `verify-80-r1.md` §5 step 4: `HOME=/sandbox/home`,
+  a marker file survived stop/start and recreate); the other four were
+  not separately run live, consistent with F3's design (no per-harness
+  code path difference) rather than left open.
+- **Live-verified (closes the line above, 2026-10-23).** The full inline
+  create spec and the HOME-based state behavior were exercised against
+  a real gateway twice (`verify-80-r1.md` rev 22, `verify-80-r3.md`
+  rev 23, `cluster-7cvpm`): create → start → running → stop → off →
+  start again (HOME data persisted) → recreate (new gateway sandbox id,
+  HOME data survived) → delete, plus the no-op double-start leaving the
+  CR `resourceVersion` unchanged. Two observations from the same runs,
+  not defects in this change: the Sandbox CR's own Kubernetes
+  `metadata.labels` carry only `openshell.ai/*` keys — the
+  `agents-jukebox.io/*` labels sent on create are not mirrored onto the
+  CR object, though the gateway still honors them internally for
+  `listSandboxes`' label-selector filtering, so `GET /api/agents`
+  status projection is unaffected; and `/sandbox` itself is root-owned
+  `0:0 755` and not writable by the non-root harness uid, only
+  `/sandbox/home` (`0:<fsGroup> 2775`) is, matching the pre-existing #79
+  finding. Non-admin authorization paths and the forced
+  `REQUEST_OUTCOME_UNCERTAIN` retry were not independently forced live
+  (route/unit-tested only, per both verification reports); that is a
+  scope limit of the available test user, not an open item in this ADR.

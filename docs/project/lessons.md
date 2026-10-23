@@ -33,6 +33,13 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   is no TTL on a `REQUEST_OUTCOME_UNCERTAIN` admission, so treating it
   as a permanent 409 would wedge the caller forever on that id — it
   joined the bump-once trigger instead (ADR-009 amendment).
+- **Per-caller admission ceiling is 1000 (issue #145).** The gateway
+  source (`mutation_replay.rs`, `MAX_ADMISSIONS_PER_CALLER`) caps
+  tracked admissions per caller at 1000 before the oldest unresolved
+  ones are evicted; since unresolved admissions never expire on their
+  own (above), a caller that bumps once per uncertain outcome adds one
+  admission per bump against this ceiling. Not hit in practice during
+  #80's live runs; tracked as a follow-up in #145 rather than fixed now.
 - **Providers must exist before the create that references them.** A
   create naming a missing provider fails, and its requestId is consumed
   (see above).
@@ -460,8 +467,12 @@ facade, run inside the backend pod):
   `v79b-<short-id>` as a workaround. **Resolved in 8.4 (#80):** the
   `sandbox_name` generated DB column derives `agent-<13 hex>` (19 chars
   exactly) from the agent id (`agentSandboxName`,
-  `packages/shared/src/agents.ts`); not yet live-verified against a
-  real gateway (pending the next live run).
+  `packages/shared/src/agents.ts`); live-verified against a real
+  gateway (`verify-80-r1.md` rev 22, `verify-80-r3.md` rev 23,
+  `cluster-7cvpm`, 2026-10-23): created agents got `sandboxName`
+  `agent-82ebb396a8754` and `agent-599fa72b84ba4`, both 19 chars,
+  matching `^agent-[0-9a-f]{13}$`, accepted by the gateway with no
+  length error.
 - **Agent-volume denial matrix, verified live (#79, 2026-10-23,
   cluster-7cvpm, cephfs Immediate RWX, `restricted-v2`).** Inline create
   with `composeAgentDriverConfig` + `composeAgentPolicy` and
@@ -490,6 +501,36 @@ facade, run inside the backend pod):
     against the orphaned claim fails
     `failed_precondition: external resource not admitted by required
     labels`.
+- **`/sandbox` root stays non-writable for the sandbox uid even though
+  the policy's `read_write` list covers it (#80 live run, 2026-10-23,
+  `verify-80-r1.md` §5 step 4).** `touch /sandbox/x` → `Permission
+  denied`; only the mount points under it (`/sandbox/home`,
+  `/sandbox/shared/<name>`, both `0:<fsGroup> 2775`) are writable. A
+  Landlock grant can only extend what the filesystem's own Unix
+  permissions already allow, and `/sandbox` itself is `0:0 755` (the
+  #79 finding above) — the policy's reach does not open the bare
+  directory. See `docs/architecture/overview.md`.
+- **Sandbox CR Kubernetes labels carry only `openshell.ai/*` keys (#80
+  live run, 2026-10-23, `verify-80-r1.md` §5 step 3).** The
+  `agents-jukebox.io/agent=<id>` / `agents-jukebox.io/kind=agent`
+  labels sent in the create request's `labels` field are **not**
+  mirrored onto the Sandbox CR's own `metadata.labels` (confirmed via
+  `kubectl get -o yaml`) — only gateway-internal `openshell.ai/*` keys
+  show up there. Despite that, the gateway's own `listSandboxes`
+  label-selector filtering on these labels still works: `GET
+  /api/agents` correctly projected `status: "running"` for the agent via
+  `listSandboxes({labelSelector: 'agents-jukebox.io/kind=agent'})`, so
+  the gateway tracks "user labels" internally for its own list
+  filtering without writing them onto the CR object. Not a defect in
+  #80's code; it means a reader using `kubectl` alone to spot-check
+  agent sandboxes will not see these labels on the CR.
+- **Postgres 16 accepts a `GENERATED ALWAYS ... STORED` column whose
+  expression casts a UUID with `id::text` (#80, migration
+  `005-agent-sandbox-name.sql`, confirmed both in CI's
+  `db-migrate.integration.test.ts` and live on the dev cluster
+  (2026-10-23 pod log: "migrations up to date (1 applied, 5 known)").**
+  No PG version restriction applies to casting the generated column's own
+  table's `id` inside its own generation expression.
 
 From the 0.1.4 / 0.1.5 release notes, documented, not yet observed
 here: restricted-PSS install with `pkiInitJob.securityContext`;

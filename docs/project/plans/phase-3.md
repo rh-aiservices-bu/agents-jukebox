@@ -181,14 +181,16 @@ harness to test against. M7 landed before M6's live items (PR #104);
 
 ## Risks and open questions
 
-- **Inline create path and per-agent env (8.4, 9.5).** S6 verified the
-  inline path equivalent to the template path, including resources and
-  mounts. `composeAgentCreateRequest` (8.4, `agents/runtime.ts`) now
-  composes the full shape (`environment` + providers + the 8.3 policy)
-  in one request and is unit/route tested, but it has not yet been
-  exercised against a real gateway — this implementation pass had no
-  cluster access; the first live test of 8.4 (blueprint §9, run
-  separately) should send the full shape and close this risk.
+- **Inline create path and per-agent env (8.4, 9.5) — closed, risk no
+  longer open (verified live 2026-10-23).** S6 verified the inline path
+  equivalent to the template path, including resources and mounts.
+  `composeAgentCreateRequest` (8.4, `agents/runtime.ts`) composes the
+  full shape (`environment` + providers + the 8.3 policy) in one
+  request and is unit/route tested; the first live tests of 8.4
+  (`verify-80-r1.md` rev 22, `verify-80-r3.md` rev 23, `cluster-7cvpm`)
+  sent the full shape end to end — create, start, stop, start again
+  (HOME data persisted) and recreate (new gateway sandbox id) all
+  passed against the real gateway.
 - **PVC creation by the backend (8.3).** Needs RBAC on
   `persistentvolumeclaims` in the sandbox namespace and the admission
   labels; CephFS RWX is what the cluster offers. RWO would also do for a
