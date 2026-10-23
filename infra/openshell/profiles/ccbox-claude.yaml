@@ -3,9 +3,10 @@
 # #70/spike S-C: calling RHOAI MaaS's Anthropic Messages route
 # (`/v1/messages`) — the route exists and returns a valid Anthropic
 # Messages response, but the chunked stream never sends the terminating
-# zero-length chunk, so Claude Code hangs waiting for it (confirmed with
-# this exact profile, `ANTHROPIC_LOG=debug`: 200 in ~0.5s, then "Slow
-# first byte", no further output). Wired and blocked pending a follow-up
+# zero-length chunk, so Claude Code hangs waiting for it (verified with
+# the rv 2 live profile and the same env via shell aliasing,
+# `ANTHROPIC_LOG=debug`: 200 in ~0.5s, then "Slow first byte", no
+# further output). Wired and blocked pending a follow-up
 # issue (translating proxy, or an upstream fix) — see
 # docs/project/lessons.md and .omp/plans/m6-spike-sc.md.
 id: m8-ccbox-claude-maas

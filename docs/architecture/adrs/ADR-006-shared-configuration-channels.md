@@ -127,7 +127,7 @@ take effect on *new* sandboxes only; running sandboxes keep their env.
 Secrets never ride this channel — credential-looking keys warn+include
 but the channel 2 boundary (providers only) is unchanged.
 
-**Addendum (2026-10-2x, #70 — derived inference env):** two channel 1
+**Addendum (2026-10-22, #70 — derived inference env):** two channel 1
 keys, `JUKEBOX_LLM_BASE_URL` and `JUKEBOX_LLM_MODEL`, drive a backend-
 derived per-harness env (`apps/backend/src/launch/inference-env.ts`,
 spike S-C): each harness's native MaaS env var names are harness

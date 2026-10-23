@@ -39,9 +39,13 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 - **Provider substitution is `auth_style`-scoped (#70, spike S-C).** A
   profile's credential is substituted into exactly the header `auth_style`
   names: `bearer` → `Authorization: Bearer <value>`, never `x-api-key`.
-  Claude Code's SDK accepts either header name but MaaS requires bearer,
-  so Claude Code must read the key as `ANTHROPIC_AUTH_TOKEN`
-  (`ANTHROPIC_API_KEY` sends `x-api-key` and gets 401).
+  A profile set to `auth_style: bearer` therefore leaves any
+  `x-api-key` header carrying the unresolved placeholder, not the key —
+  MaaS rejects that request with 401. (Whether MaaS itself requires
+  bearer auth was never tested; this is a fact about OpenShell's
+  substitution, not about MaaS.) Claude Code must read the key as
+  `ANTHROPIC_AUTH_TOKEN` to match the profile's `bearer` auth_style
+  (`ANTHROPIC_API_KEY` drives the `x-api-key` header and gets 401).
 - **A provider keeps the env-var name it was created with (#70,
   unverified — mark it confirmed once the live acceptance's step 5
   checks it).** A profile `env_vars` rename does not migrate an existing

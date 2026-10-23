@@ -100,9 +100,9 @@ coupling in `term.ts`.
 ccbox is wired (derived env, profile credential, binary) but excluded
 from live acceptance: MaaS's `/v1/messages` stream never sends its
 terminating chunk, so Claude Code hangs waiting for it
-(`docs/project/lessons.md`, `.omp/plans/m6-spike-sc.md`). Tracked as a
-follow-up (translating proxy, or an upstream fix) linked from
-`docs/project/plans/phase-3.md` row 6.3.
+(`docs/project/lessons.md`, `.omp/plans/m6-spike-sc.md`). Follow-up
+issue to be filed (#TBD) for the fix (translating proxy, or an
+upstream fix); linked from `docs/project/plans/phase-3.md` row 6.3.
 
 Credentials (ADR-012 [M9]) never rest in the console: the user enters a
 value in the agent's configuration, the backend creates an OpenShell
