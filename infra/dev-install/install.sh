@@ -2,8 +2,10 @@
 # install.sh — reproducible dev-environment install recipe (#118): one
 # namespace holding a Keycloak realm (reconciled through the admin API,
 # never `partialImport` — that regenerates client UUIDs/secrets), a gateway
-# release, a console release, six platform provider profiles and six
-# sandbox templates. Every step converges (GET/merge/PUT, or `helm upgrade
+# release, a console release and six platform provider profiles. Every
+# agent sandbox is created inline at runtime (#80, ADR-014 amended) — there
+# is no sandbox template step anymore. Every step converges (GET/merge/PUT,
+# or `helm upgrade
 # --install`) and prints "unchanged" when a second run finds nothing to
 # do — `./install.sh all` twice in a row with no diffs is the idempotency
 # test (ADR-014).
@@ -17,9 +19,9 @@
 #   STEP…  — run one or more named steps directly, in the order given.
 #
 # Steps, in order: check, namespace, controller, gateway, realm,
-# oidc-secret, oidc-enable, console-secrets, console, profiles, templates,
-# verify. 'seed-repos' is optional — it only runs when named explicitly,
-# never as part of 'all'.
+# oidc-secret, oidc-enable, console-secrets, console, profiles, verify.
+# 'seed-repos' is optional — it only runs when named explicitly, never as
+# part of 'all'.
 #
 # Params file: allowlisted KEY=value pairs, never `source`d (lib/common.sh
 # parses it line by line). Default path: <repo>/logs/dev-install/${AJ_NS}.env
@@ -58,8 +60,8 @@ source "$SCRIPT_DIR/lib/keycloak.sh"
 # shellcheck source=infra/dev-install/lib/ops.sh disable=SC1091
 source "$SCRIPT_DIR/lib/ops.sh"
 
-ALL_STEPS=(check namespace controller gateway realm oidc-secret oidc-enable console-secrets console profiles templates verify)
-VALID_STEPS=(check namespace controller gateway realm oidc-secret oidc-enable console-secrets console profiles templates seed-repos verify)
+ALL_STEPS=(check namespace controller gateway realm oidc-secret oidc-enable console-secrets console profiles verify)
+VALID_STEPS=(check namespace controller gateway realm oidc-secret oidc-enable console-secrets console profiles seed-repos verify)
 
 usage() {
   cat <<EOF
@@ -109,10 +111,10 @@ run_all() {
   # console_available is true on any successful run — the old "stop and
   # print the pointer only if NOT yet Available" branch never actually
   # fired, and the operator never saw where to go set up providers
-  # (review finding S1). Run profiles/templates/verify regardless (they
-  # don't need providers to exist), then print the pointer unconditionally
-  # at the end, every time, as a plain reminder of where providers live.
-  for s in profiles templates verify; do
+  # (review finding S1). Run profiles/verify regardless (they don't need
+  # providers to exist), then print the pointer unconditionally at the
+  # end, every time, as a plain reminder of where providers live.
+  for s in profiles verify; do
     run_step "$s"
   done
   print_provider_pointer

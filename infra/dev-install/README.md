@@ -1,8 +1,8 @@
 # infra/dev-install — reproducible dev-environment install recipe
 
 Brings up one namespace holding a Keycloak realm, an OpenShell gateway
-release, the agents-jukebox console release, six platform provider
-profiles and six sandbox templates — the full stack behind
+release, the agents-jukebox console release and six platform provider
+profiles — the full stack behind
 `docs/architecture/overview.md`, reproducibly, on a fresh OpenShift
 cluster or a fresh namespace on an existing one.
 
@@ -81,11 +81,11 @@ entirely; re-running `install.sh console` after lowering it, disabling
 it, or rolling back the release removes or shrinks the quota object
 (it is chart-owned, so `helm uninstall` removes it too).
 
-It then continues straight through `profiles`, `templates` and
-`verify` — none of those need provider credentials to exist — and
-always prints a pointer to `providers.md` at the end, as a reminder of
-where to add providers if you haven't yet. This script never touches a
-provider credential itself (invariant 3, ADR-012).
+It then continues straight through `profiles` and `verify` — neither
+needs provider credentials to exist — and always prints a pointer to
+`providers.md` at the end, as a reminder of where to add providers if
+you haven't yet. This script never touches a provider credential
+itself (invariant 3, ADR-012).
 
 ## 4. Providers (user-only)
 
@@ -97,14 +97,14 @@ This script never creates, reads or relays a provider credential.
 ```bash
 ./infra/dev-install/install.sh all
 # or, equivalently once providers exist:
-./infra/dev-install/install.sh profiles templates verify
+./infra/dev-install/install.sh profiles verify
 ```
 
 `verify` checks pods are Ready, the console Route is Admitted, the
 gateway log shows OIDC enabled, `/api/health` is 200, `/api/auth/me` is
 401 unauthenticated, `/api/auth/login` redirects to Keycloak, and
-`profiles`/`templates` are reported 6/6 in sync (via the console's own
-ops CLI — `./install.sh` never talks to the gateway's SDK directly).
+`profiles` are reported 6/6 in sync (via the console's own ops CLI —
+`./install.sh` never talks to the gateway's SDK directly).
 It exits 1 and lists everything outstanding if anything is off.
 
 ### Manual acceptance (not automated)
