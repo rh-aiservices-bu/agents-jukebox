@@ -10,6 +10,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- M6 decision records: ADR-014, the dev environment is code — platform
+  profiles and templates change only through `infra/dev-install` and the
+  backend ops CLI, the Keycloak realm is reconciled per resource (never
+  `partialImport`), secrets move by pipe only, and the ops CLI prints ids
+  and counts only.
 - MaaS inference wiring per harness (#70): two optional shared-env keys
   (`JUKEBOX_LLM_BASE_URL`, `JUKEBOX_LLM_MODEL`, `MAAS_MODEL` in
   dev-install) drive a backend-derived per-harness template env
