@@ -11,3 +11,12 @@ rules:
     resources: ["configmaps"]
     resourceNames: [{{ .Values.sharedEnv.configMapName | quote }}]
     verbs: ["get"]
+  # #79: per-agent PVCs `agent-<id>` in the release namespace (= the
+  # gateway's sandbox namespace). create cannot be scoped by
+  # resourceNames; patch relabels an orphan on deleteData=false. No
+  # `list`: nothing in the backend lists PVCs, and granting it would let
+  # a compromised console enumerate every PVC in the namespace
+  # (least privilege, round-1 security/boundary review).
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "create", "delete", "patch"]

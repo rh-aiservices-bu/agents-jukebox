@@ -36,7 +36,9 @@ Traffic:
 - console → gateway gRPC with the mTLS client cert **and** the OIDC
   bearer (client credentials of `agents-jukebox-gateway`);
 - console → PostgreSQL 5432;
-- console → Kubernetes API (`get` on the shared-env ConfigMap only,
+- console → Kubernetes API (`get` on the shared-env ConfigMap;
+  `get`/`create`/`delete`/`patch` on `persistentvolumeclaims` in the
+  release namespace for the per-agent volumes, #79 — see
   `console-role.yaml`).
 
 Mounted Secrets (file paths, invariant 3 — never a value):
@@ -104,7 +106,20 @@ breach node etiquette (see S9 §1).
 
 | Class | Provisioner | Required for |
 | --- | --- | --- |
-| `ocs-external-storagecluster-cephfs` | ODF (CephFS) | The shared repos PVC — the RWX class both the S4 repos-PVC mount and the chart's `reposPvc.storageClass` require (`infra/helm/agents-jukebox/values.yaml`) |
+| `ocs-external-storagecluster-cephfs` | ODF (CephFS) | The shared repos PVC (`reposPvc.storageClass`) AND the per-agent volumes (`agentVolumes.storageClass`, #79) — both need an RWX class that binds **Immediately**: the backend waits for `Bound` before answering `POST /api/agents`, and a `WaitForFirstConsumer` class never binds without a pod attached (`infra/dev-install` fails its `check` step if the configured RWX class is not `Immediate`) |
+
+### `agentVolumes.*` (#79)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `agentVolumes.storageClass` | `AGENT_VOLUME_STORAGE_CLASS` | `ocs-external-storagecluster-cephfs` | Must be an RWX class with `volumeBindingMode: Immediate` (above). The backend code default is `''` (omit `storageClassName`, i.e. the cluster's own default class) — a footgun on a cluster whose default class is `WaitForFirstConsumer`; the chart and dev-install both always set this explicitly. |
+| `agentVolumes.size` | `AGENT_VOLUME_SIZE` | `10Gi` | Per-harness sizing is M10 (#90). |
+| `agentVolumes.bindTimeoutMs` | `AGENT_VOLUME_BIND_TIMEOUT_MS` | `60000` | How long `POST /api/agents` waits for the PVC to reach `Bound` before rolling back and answering `502 volume_provision_failed`. The Route's `route.timeoutSeconds` (`haproxy.router.openshift.io/timeout`) must exceed this plus margin, or a slow bind can return a client-visible timeout for a create that actually succeeded. |
+
+There is also an `AGENT_VOLUME_NAMESPACE` env var with no chart value: it
+must equal the gateway's sandbox namespace (both the RBAC Role and the
+gateway's admission check assume it), which in practice is always the
+console's own ServiceAccount namespace — leave it unset.
 
 ## Prerequisites
 

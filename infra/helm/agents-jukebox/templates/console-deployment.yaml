@@ -65,6 +65,12 @@ spec:
             - name: SHARED_ENV_NAMESPACE
               value: {{ .Values.sharedEnv.namespace | quote }}
             {{- end }}
+            - name: AGENT_VOLUME_STORAGE_CLASS
+              value: {{ .Values.agentVolumes.storageClass | quote }}
+            - name: AGENT_VOLUME_SIZE
+              value: {{ .Values.agentVolumes.size | quote }}
+            - name: AGENT_VOLUME_BIND_TIMEOUT_MS
+              value: {{ .Values.agentVolumes.bindTimeoutMs | int | quote }}
             # File PATHS only — the console reads each path to a Buffer;
             # secret material never transits env (invariant 6).
             - name: OPENSHELL_CLIENT_CERT
@@ -157,6 +163,7 @@ spec:
               mountPath: {{ .Values.console.openshell.oidc.mountPath }}
               readOnly: true
             {{- end }}
+            # TODO(#83): remove with the repos PVC mount (8.7)
             # Shared repos PVC — the console's REPOS_ROOT and the same root
             # the clone flow writes into (invariant 2).
             - name: repos
@@ -195,6 +202,7 @@ spec:
           secret:
             secretName: {{ .Values.console.openshell.oidc.secretName }}
         {{- end }}
+        # TODO(#83): remove with the repos PVC mount (8.7)
         - name: repos
           persistentVolumeClaim:
             # The release namespace's claim. Since M3-a the release deploys

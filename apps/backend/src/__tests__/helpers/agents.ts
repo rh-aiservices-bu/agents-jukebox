@@ -5,6 +5,7 @@
 import type { Agent, AgentShare } from '@agents-jukebox/shared';
 import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
 import type { AgentStore } from '../../agents/store.js';
+import { AgentVolumeError, type AgentVolumes } from '../../agents/volumes.js';
 import type { SessionClaims } from '../../auth/session.js';
 import {
   AgentNameTakenError,
@@ -189,6 +190,52 @@ export function createMemoryAgentStore(opts?: { knownOwners?: readonly string[] 
       }
       stored.shares = sortShares(kept);
       return stored.shares.map((s) => ({ ...s }));
+    },
+  };
+}
+
+/** #79 fake `AgentVolumes` for route tests: records every call and
+ *  optionally throws `AgentVolumeError` for the named operations, so
+ *  tests can assert on rollback/orphan behavior without a cluster. */
+export function createFakeAgentVolumes(opts?: {
+  failProvision?: boolean;
+  // #79 round-1: lets a test provoke the "409 on create" rollback-skip
+  // path (quality/security L1, boundary F3) without a real Kubernetes
+  // 409 response.
+  failProvisionStatus?: number;
+  failRemove?: boolean;
+  failOrphan?: boolean;
+}): AgentVolumes & {
+  calls: Array<{ op: 'provision' | 'remove' | 'orphan'; volumeName: string; agentId?: string }>;
+} {
+  const calls: Array<{
+    op: 'provision' | 'remove' | 'orphan';
+    volumeName: string;
+    agentId?: string;
+  }> = [];
+  return {
+    calls,
+    async provision(input) {
+      calls.push({ op: 'provision', volumeName: input.volumeName, agentId: input.agentId });
+      if (opts?.failProvision) {
+        throw new AgentVolumeError(
+          'create_failed',
+          'fake provision failure',
+          opts.failProvisionStatus,
+        );
+      }
+    },
+    async remove(volumeName) {
+      calls.push({ op: 'remove', volumeName });
+      if (opts?.failRemove) {
+        throw new AgentVolumeError('delete_failed', 'fake remove failure');
+      }
+    },
+    async orphan(volumeName) {
+      calls.push({ op: 'orphan', volumeName });
+      if (opts?.failOrphan) {
+        throw new AgentVolumeError('orphan_failed', 'fake orphan failure');
+      }
     },
   };
 }

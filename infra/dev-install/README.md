@@ -48,9 +48,10 @@ export AJ_NS=my-ns   # so install.sh finds logs/dev-install/my-ns.env by default
 ./infra/dev-install/install.sh check
 ```
 
-Lists every failure it finds (tools, cluster access, storage classes,
-disk pressure, the console image tag, Keycloak reachability) and exits
-1 if there's anything to fix. Fully read-only.
+Lists every failure it finds (tools, cluster access, storage classes —
+including that the RWX class binds Immediately, required by the #79
+per-agent volumes — disk pressure, the console image tag, Keycloak
+reachability) and exits 1 if there's anything to fix. Fully read-only.
 
 ## 3. Bring up the stack
 

@@ -1,4 +1,4 @@
-import { bindAgentStore } from './agents/index.js';
+import { bindAgentStore, createAgentVolumes, loadAgentVolumeConfig } from './agents/index.js';
 import { createApp } from './app.js';
 import {
   bindAuthStores,
@@ -16,6 +16,7 @@ async function run(): Promise<void> {
   // Load the auth config BEFORE connecting the pool so a misconfigured
   // AUTH_* leg fails fast, before any network I/O.
   const authConfig = loadAuthConfig(process.env);
+  const agentVolumeConfig = loadAgentVolumeConfig(process.env);
   const dbConfig = loadDatabaseConfig(process.env);
   const db = createPool(dbConfig);
   await verifyConnection(db, dbConfig.target);
@@ -26,7 +27,10 @@ async function run(): Promise<void> {
     launch: { gateway, config },
     term: { gateway, config },
     sandboxes: { gateway, config },
-    agents: { store: bindAgentStore(db) },
+    agents: {
+      store: bindAgentStore(db),
+      volumes: createAgentVolumes({ config: agentVolumeConfig, workspace: config.workspace }),
+    },
     staticDir: resolveStaticDir(process.env),
     db,
     logger: buildLoggerOptions(resolveLogLevel(process.env)),

@@ -56,6 +56,14 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   and the PVC labels `openshell.ai/sandbox-attachable=true` plus the
   workspace label; unlabeled PVCs are rejected when resource admission is
   on.
+- **A caller PVC cannot be mounted at `/sandbox` itself (0.1.5, #79).**
+  `validate_workspace_mount_target` (`crates/openshell-core/src/driver_mounts.rs:200-208`,
+  v0.1.5) rejects any mount target that is or contains the workspace
+  root with `mount target '/sandbox' is reserved for the OpenShell
+  workspace`; mounts strictly below it are accepted (and disable the
+  default workspace PVC). Agent volumes mount at `/sandbox/home`; spec
+  `environment.HOME` overrides the supervisor's HOME
+  (`process.rs:232-247`).
 - **Driver `HOME` is `/sandbox`** on the Kubernetes path (S2); `HOME`
   itself is not listable under Landlock (#68 L0, 2026-10-22). The agent
   container runs as an arbitrary uid with `supplementalGroups: []` and no
@@ -203,6 +211,23 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   pre-pull or launch harnesses one at a time, and prune old images.
   Sandbox state (e.g. codex's ~414 MB `~/.codex`) is ephemeral storage
   too.
+
+- **`helm upgrade --reuse-values` can drop a new chart default for a key
+  nested under an existing map, instead of falling back to it.** Adding
+  `route.timeoutSeconds` under the existing `route:` map (#79 round 2)
+  rendered `haproxy.router.openshift.io/timeout: "0s"` after `--reuse-values`
+  against a release whose stored values predated the key, even though
+  `helm template` against the same chart directory renders the correct
+  default on its own. `dev-install`'s own `console` release already
+  avoids this by always using `--reset-values` (see
+  `infra/dev-install/README.md` § Upgrading), but a manual `helm upgrade
+  --reuse-values` does not get that protection — pass the previous
+  release's values explicitly with `-f <captured values.yaml>` instead
+  of `--reuse-values` when the chart has grown a new key, or `--set` the
+  new key explicitly. The template itself should still guard with
+  `| default <value>` so a missing/zero value never renders as `0s`
+  (or an equivalently broken render) regardless of how the values were
+  assembled.
 
 ## ccbox images
 
@@ -418,6 +443,42 @@ facade, run inside the backend pod):
   gateway login`.
 - **`requestId` must be a hyphenated non-zero UUID** — anything else is
   `INVALID_ARGUMENT` (`request_id must be a nonzero hyphenated UUID`).
+- **Sandbox `name` is capped at 19 characters (#79 verification,
+  2026-10-23).** `SdkError [invalid_config] name exceeds maximum length
+  (42 > 19)` when creating with `name: agent-<uuid>` (42 chars). **8.4
+  (#80) cannot use `agent-<uuid>` as the sandbox name** — the PVC claim
+  name (also `agent-<uuid>`, a DNS-1123 subdomain, 253-char limit) is
+  unaffected and stays as-is. The live run used `v79a-<short-id>` /
+  `v79b-<short-id>` as a workaround; 8.4 needs its own naming scheme
+  within the 19-char limit.
+- **Agent-volume denial matrix, verified live (#79, 2026-10-23,
+  cluster-7cvpm, cephfs Immediate RWX, `restricted-v2`).** Inline create
+  with `composeAgentDriverConfig` + `composeAgentPolicy` and
+  `environment.HOME=/sandbox/home`:
+  - uid/gid = the SCC range uid (`1000790000` here), single group; pod
+    `fsGroup` = the same uid, `fsGroupChangePolicy: OnRootMismatch`,
+    `supplementalGroupsPolicy: Strict`.
+  - PVC mount roots (`/sandbox/home`, `/sandbox/shared/<name>`):
+    `0:<fsGroup> 2775` (root-owned, setgid fsGroup, group read-write) —
+    **the sandbox uid writes the PVC root** with no init container doing
+    a chown (the workspace init container is skipped once any mount
+    sits under `/sandbox`, so this relies entirely on kubelet's
+    `fsGroup` on CephFS, same as the S4 `/sandbox/repos` finding).
+    `/sandbox` itself stays `0:0 755` (the image dir, ephemeral).
+  - `HOME=/sandbox/home` confirmed from spec `environment.HOME`; cwd
+    stays `/sandbox`.
+  - `/proc/mounts` shows exactly the caller's own PVCs; nothing of
+    another agent's volume; no `workspace` volume mounted.
+  - Denied: `ls /`, `touch /etc/x`, `touch /usr/x`, reading the SA
+    token file (absent from the sandbox). Allowed: `/etc/os-release`.
+  - Persists across stop/start and delete/recreate; two agents' private
+    volumes are isolated from each other; a shared PVC is read-write for
+    both, both directions.
+  - `deleteData=false` orphan (`agents-jukebox.io/orphaned=true`,
+    `openshell.ai/sandbox-attachable` removed) is unattachable: creating
+    against the orphaned claim fails
+    `failed_precondition: external resource not admitted by required
+    labels`.
 
 From the 0.1.4 / 0.1.5 release notes, documented, not yet observed
 here: restricted-PSS install with `pkiInitJob.securityContext`;
