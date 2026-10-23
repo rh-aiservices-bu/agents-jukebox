@@ -1,7 +1,9 @@
 # ADR-013 — Platform: one image serving the SPA from Fastify, PostgreSQL for state, the sardeenz UI pattern
 
 Status: decided (2026-10-22, Phase 3 redirection) · supersedes the stack
-and UI parts of ADR-005 (PatternFly + TypeScript are kept)
+and UI parts of ADR-005 (PatternFly + TypeScript are kept) · **amended
+2026-10-23** (§ Amendment: the image is built by CI, every deploy names
+a tag)
 
 ## Context
 
@@ -77,3 +79,34 @@ other console, `rh-aiservices-bu/sardeenz`.
   single redirect to `/api/auth/login`, with the Keycloak callback
   handled entirely server-side (ADR-011), so there is no SPA-side OAuth
   callback route.
+
+## Amendment 2026-10-23 — the image is built by CI, every deploy names a tag
+
+Context: during M6 every dev-cluster deploy used an image from
+`console-image.yml` (#115). The chart has no image that is safe to fall
+back to: a default tag would deploy an unpullable or stale image without
+anyone noticing, and a host-built image cannot be traced to a commit.
+
+Decision:
+
+- **The console image is built and pushed by CI only**
+  (`.github/workflows/console-image.yml`): a `vX.Y.Z` tag push gives
+  image tag `X.Y.Z`, a `workflow_dispatch` on a branch gives
+  `<branch-slug>-<shortsha>`, and `latest` is never pushed. A host
+  `podman build` stays a local fallback for when CI is unavailable,
+  never the source of a cluster image (`CONTRIBUTING.md` § Versioning).
+- **The registry token is a BuildKit secret.** The GitHub Packages
+  token for `@nvidia/openshell-sdk` reaches the build only as the
+  secret mount `npm_token`, never as a build arg or env var, which
+  would land in the image history (invariant 3's rule applied to the
+  build).
+- **`console.image.tag` has no default.** The chart renders `""` and
+  fails with `console.image.tag is required`, so every deploy names a
+  tag; `console.image.digest` optionally pins it
+  (`repository:tag@digest`), and the dev-install recipe sets both from
+  its params file.
+
+Consequences: a deploy is traceable to a commit through the tag and to
+exact bytes through the digest; the CI run summary prints the digest to
+copy into the values. Changing the chart version never changes the
+image that runs.

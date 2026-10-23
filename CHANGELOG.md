@@ -20,6 +20,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   named what the CLI reads natively, profile `binaries` list the real
   egress executable (`/usr/bin/node-24` for qwen), and a rename needs
   the provider deleted and re-created after the profile update.
+  ADR-013 amended: the console image is built by CI only (#115), the
+  registry token is a BuildKit secret, and `console.image.tag` has no
+  default.
 - MaaS inference wiring per harness (#70): two optional shared-env keys
   (`JUKEBOX_LLM_BASE_URL`, `JUKEBOX_LLM_MODEL`, `MAAS_MODEL` in
   dev-install) drive a backend-derived per-harness template env
