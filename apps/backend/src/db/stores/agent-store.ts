@@ -19,6 +19,7 @@ interface AgentRow {
   volume_name: string;
   shared_volume_name: string | null;
   generation: number;
+  sandbox_name: string;
   created_at: Date;
   updated_at: Date;
 }
@@ -42,6 +43,7 @@ function toAgent(row: AgentRow): Agent {
     volumeName: row.volume_name,
     sharedVolumeName: row.shared_volume_name,
     generation: row.generation,
+    sandboxName: row.sandbox_name,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
@@ -119,6 +121,16 @@ export class AgentNotFoundError extends Error {
   }
 }
 
+// #80: thrown when the generated sandbox_name column collides (two ids
+// sharing the first 13 hex digits) — caught before any PVC exists; the
+// route regenerates the id and retries the insert once (D1).
+export class AgentSandboxNameTakenError extends Error {
+  constructor() {
+    super('agent sandbox name already exists');
+    this.name = 'AgentSandboxNameTakenError';
+  }
+}
+
 function isConstraintViolation(err: unknown, code: string, constraint: string): boolean {
   const e = err as { code?: unknown; constraint?: unknown };
   return e?.code === code && e?.constraint === constraint;
@@ -148,6 +160,9 @@ export async function createAgent(db: Queryable, input: CreateAgentInput): Promi
     }
     if (isConstraintViolation(err, '23503', 'agents_owner_fk')) {
       throw new AgentOwnerUnknownError();
+    }
+    if (isConstraintViolation(err, '23505', 'agents_sandbox_name_unique')) {
+      throw new AgentSandboxNameTakenError();
     }
     throw err;
   }
@@ -317,6 +332,20 @@ export async function updateAgent(
     }
     throw err;
   }
+  const row = result.rows[0];
+  return row === undefined ? undefined : toAgent(row);
+}
+
+// #80 D6: recreate bumps the generation before the create call, so the
+// new sandbox's requestId (agentRequestId) differs from the prior one.
+export async function bumpAgentGeneration(db: Queryable, id: string): Promise<Agent | undefined> {
+  if (!AGENT_ID_PATTERN.test(id)) {
+    return undefined;
+  }
+  const result = await db.query<AgentRow>(
+    `UPDATE agents SET generation = generation + 1, updated_at = now() WHERE id = $1 RETURNING *`,
+    [id],
+  );
   const row = result.rows[0];
   return row === undefined ? undefined : toAgent(row);
 }

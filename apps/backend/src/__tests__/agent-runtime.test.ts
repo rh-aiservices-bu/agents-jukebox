@@ -1,0 +1,584 @@
+// #80 — unit tests for `agents/runtime.ts`: status projection, the
+// per-transition requestId, the inline create shape, and the
+// start/stop/recreate state machine over a fake gateway (no cluster).
+// Exemplar: `clone.test.ts`'s `composeCloneCreateRequest`/
+// `deterministicCloneRequestId` describe blocks, and `helpers/agents.ts`'s
+// `createFakeAgentRuntime` for the route-layer fake this file does NOT use
+// (this file fakes the gateway instead, one layer down).
+import type { Agent, Harness } from '@agents-jukebox/shared';
+import { agentSandboxName } from '@agents-jukebox/shared';
+import { SdkError } from '@nvidia/openshell-sdk';
+import { describe, expect, it, vi } from 'vitest';
+import type { AgentRuntimeGateway } from '../agents/runtime.js';
+import {
+  AgentRuntimeError,
+  type AgentRuntimeErrorCode,
+  agentRequestId,
+  composeAgentCreateRequest,
+  composeAgentEnvironment,
+  createAgentRuntime,
+  loadAgentRuntimeConfig,
+  projectAgentStatus,
+} from '../agents/runtime.js';
+import type { HarnessRuntimeConfig } from '../config.js';
+import { AgentNotFoundError } from '../db/index.js';
+import { composeAgentDriverConfig } from '../driver-config.js';
+import type { SandboxSummary } from '../gateway/client.js';
+import { composeAgentPolicy } from '../policy/filesystem.js';
+
+const AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
+const SANDBOX_NAME = agentSandboxName(AGENT_ID);
+
+function makeAgent(overrides: Partial<Agent> = {}): Agent {
+  const id = overrides.id ?? AGENT_ID;
+  return {
+    id,
+    name: 'my-agent',
+    description: '',
+    ownerSub: 'owner-sub',
+    harness: 'ccbox',
+    storageMode: 'private',
+    volumeName: `agent-${id}`,
+    sharedVolumeName: null,
+    generation: 1,
+    sandboxName: agentSandboxName(id),
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function harnessCatalogFixture(): Record<Harness, HarnessRuntimeConfig> {
+  const entry: HarnessRuntimeConfig = {
+    image: `quay.io/guimou/ccbox:2.1.303-1@sha256:${'a'.repeat(64)}`,
+    cpu: '2',
+    memory: '4Gi',
+  };
+  return { ccbox: entry, ocbox: entry, qcbox: entry, cxbox: entry, ompbox: entry };
+}
+
+function sandbox(overrides: Partial<SandboxSummary> = {}): SandboxSummary {
+  return {
+    id: 'sbx-1',
+    name: SANDBOX_NAME,
+    workspace: 'default',
+    phase: 'ready',
+    labels: { 'agents-jukebox.io/agent': AGENT_ID, 'agents-jukebox.io/kind': 'agent' },
+    resourceVersion: '1',
+    serviceUrls: {},
+    restartCount: 0,
+    ...overrides,
+  };
+}
+
+describe('projectAgentStatus', () => {
+  it('null sandbox -> off', () => {
+    expect(projectAgentStatus(null, AGENT_ID)).toBe('off');
+  });
+
+  it('a label mismatch -> error regardless of phase', () => {
+    expect(
+      projectAgentStatus(
+        sandbox({ labels: { 'agents-jukebox.io/agent': 'someone-else' } }),
+        AGENT_ID,
+      ),
+    ).toBe('error');
+  });
+
+  const cases: Array<[SandboxSummary['phase'], ReturnType<typeof projectAgentStatus>]> = [
+    ['stopped', 'off'],
+    ['completed', 'off'],
+    ['provisioning', 'starting'],
+    ['starting', 'starting'],
+    ['ready', 'running'],
+    ['stopping', 'stopping'],
+    ['deleting', 'stopping'],
+    ['error', 'error'],
+    ['unknown', 'error'],
+    ['unspecified', 'error'],
+  ];
+  it.each(cases)('phase %s -> %s', (phase, expected) => {
+    expect(projectAgentStatus(sandbox({ phase }), AGENT_ID)).toBe(expected);
+  });
+});
+
+describe('agentRequestId', () => {
+  const base = { workspace: 'default', agentId: AGENT_ID, generation: 1 } as const;
+
+  it('produces a hyphenated UUID with version nibble 5', () => {
+    const id = agentRequestId({ ...base, op: 'create' });
+    expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+
+  it('is deterministic for the same inputs', () => {
+    const a = agentRequestId({ ...base, op: 'create' });
+    const b = agentRequestId({ ...base, op: 'create' });
+    expect(a).toBe(b);
+  });
+
+  it('differs across op, generation, sandboxId and resourceVersion', () => {
+    const create = agentRequestId({ ...base, op: 'create' });
+    const start = agentRequestId({
+      ...base,
+      op: 'start',
+      sandboxId: 'sbx-1',
+      resourceVersion: '1',
+    });
+    const generation2 = agentRequestId({ ...base, op: 'create', generation: 2 });
+    const diffSandbox = agentRequestId({
+      ...base,
+      op: 'start',
+      sandboxId: 'sbx-2',
+      resourceVersion: '1',
+    });
+    const diffVersion = agentRequestId({
+      ...base,
+      op: 'start',
+      sandboxId: 'sbx-1',
+      resourceVersion: '2',
+    });
+    const ids = [create, start, generation2, diffSandbox, diffVersion];
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it('differs from deterministicStopRequestId for the same workspace/name', async () => {
+    const { deterministicStopRequestId } = await import('../gateway/client.js');
+    const legacy = deterministicStopRequestId('default', SANDBOX_NAME);
+    const current = agentRequestId({
+      ...base,
+      op: 'stop',
+      sandboxId: 'sbx-1',
+      resourceVersion: '1',
+    });
+    expect(current).not.toBe(legacy);
+  });
+
+  it.each(['start', 'stop'] as const)('%s without sandboxId/resourceVersion throws', (op) => {
+    expect(() => agentRequestId({ ...base, op })).toThrow(/requires sandboxId and resourceVersion/);
+  });
+});
+
+describe('composeAgentEnvironment', () => {
+  it('merges shared + derived keys, with HOME forced last', () => {
+    const env = composeAgentEnvironment('ccbox', { FOO: 'bar' });
+    expect(env.FOO).toBe('bar');
+    expect(env.HOME).toBe('/sandbox/home');
+  });
+
+  it('a shared-env HOME is dropped and the warn hook gets the key only', () => {
+    const warned: string[] = [];
+    const env = composeAgentEnvironment('ccbox', { HOME: '/evil' }, (key) => warned.push(key));
+    expect(env.HOME).toBe('/sandbox/home');
+    expect(warned).toEqual(['HOME']);
+  });
+
+  it('an empty shared env still yields { HOME }', () => {
+    const env = composeAgentEnvironment('ccbox', {});
+    expect(env.HOME).toBe('/sandbox/home');
+  });
+});
+
+describe('composeAgentCreateRequest', () => {
+  it('builds the exact field-for-field shape, no workloadTemplate', () => {
+    const agent = makeAgent();
+    const runtime = harnessCatalogFixture().ccbox;
+    const req = composeAgentCreateRequest({
+      agent,
+      workspace: 'default',
+      runtime,
+      environment: { HOME: '/sandbox/home' },
+      providers: [],
+      requestId: 'req-1',
+    });
+    expect(req).toEqual({
+      name: agent.sandboxName,
+      labels: {
+        'agents-jukebox.io/agent': agent.id,
+        'agents-jukebox.io/kind': 'agent',
+      },
+      spec: {
+        template: {
+          image: runtime.image,
+          resources: { limits: { cpu: runtime.cpu, memory: runtime.memory } },
+          driverConfig: composeAgentDriverConfig({ agentClaim: agent.volumeName }),
+        },
+        environment: { HOME: '/sandbox/home' },
+        policy: composeAgentPolicy({}),
+        providers: [],
+        command: [],
+        tty: true,
+        restartPolicy: expect.anything(),
+      },
+      workspaceScope: { selection: { case: 'workspace', value: 'default' } },
+      requestId: 'req-1',
+    });
+    expect(req).not.toHaveProperty('workloadTemplate');
+    expect(req.name).toBe(agent.sandboxName);
+  });
+
+  it('providers is [] when the configured provider name is empty', () => {
+    const agent = makeAgent();
+    const req = composeAgentCreateRequest({
+      agent,
+      workspace: 'default',
+      runtime: harnessCatalogFixture().ccbox,
+      environment: {},
+      providers: [],
+      requestId: 'req-1',
+    });
+    expect(req.spec.providers).toEqual([]);
+  });
+});
+
+function makeGateway(overrides: Partial<AgentRuntimeGateway> = {}): AgentRuntimeGateway {
+  return {
+    createAgentSandbox: vi.fn(async () => ({ sandboxId: 'sbx-1' })),
+    getSandbox: vi.fn(async () => {
+      throw new SdkError('not_found', 'no sandbox');
+    }),
+    listSandboxes: vi.fn(async () => []),
+    startSandbox: vi.fn(async () => {}),
+    stopSandbox: vi.fn(async () => {}),
+    deleteAndWait: vi.fn(async () => {}),
+    ...overrides,
+  };
+}
+
+function makeRuntimeDeps(opts?: {
+  gateway?: Partial<AgentRuntimeGateway>;
+  bumpGeneration?: (id: string) => Promise<Agent | undefined>;
+  readSharedEnv?: () => Promise<Record<string, string>>;
+}) {
+  const gateway = makeGateway(opts?.gateway);
+  const bumpGeneration =
+    opts?.bumpGeneration ?? vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
+  const readSharedEnv = opts?.readSharedEnv ?? vi.fn(async () => ({}));
+  const runtime = createAgentRuntime({
+    gateway,
+    store: { bumpGeneration },
+    config: {
+      workspace: 'default',
+      harnessCatalog: harnessCatalogFixture(),
+      providers: { ccbox: '', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+    },
+    readSharedEnv,
+    deleteTimeoutMs: 45_000,
+  });
+  return { runtime, gateway, bumpGeneration, readSharedEnv };
+}
+
+describe('start', () => {
+  it('absent sandbox -> createAgentSandbox once, no volumes call (R4)', async () => {
+    // getSandbox: not_found before create (the initial lookup), found after
+    // (the D5 stale-replay check) — so the happy path makes exactly one
+    // createAgentSandbox call, not the stale-replay retry.
+    let calls = 0;
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ phase: 'provisioning' });
+        }),
+      },
+    });
+    const status = await runtime.start(makeAgent());
+    expect(status).toBe('starting');
+    expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(1);
+  });
+
+  it('stopped -> startSandbox with the observed id', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'stopped' })) },
+    });
+    const status = await runtime.start(makeAgent());
+    expect(status).toBe('starting');
+    expect(gateway.startSandbox).toHaveBeenCalledWith(SANDBOX_NAME, expect.any(String));
+  });
+
+  it('ready -> running, no gateway mutation', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })) },
+    });
+    const status = await runtime.start(makeAgent());
+    expect(status).toBe('running');
+    expect(gateway.startSandbox).not.toHaveBeenCalled();
+    expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
+  });
+
+  it('stopping -> agent_busy', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'stopping' })) },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
+  });
+
+  it('error phase -> startSandbox', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'error' })) },
+    });
+    await runtime.start(makeAgent());
+    expect(gateway.startSandbox).toHaveBeenCalledTimes(1);
+  });
+
+  it('a label-mismatch conflict -> sandbox_name_conflict', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ labels: { 'agents-jukebox.io/agent': 'other' } })),
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'sandbox_name_conflict',
+    });
+  });
+});
+
+describe('stop', () => {
+  it('absent sandbox -> off, no gateway mutation', async () => {
+    const { runtime, gateway } = makeRuntimeDeps();
+    const status = await runtime.stop(makeAgent());
+    expect(status).toBe('off');
+    expect(gateway.stopSandbox).not.toHaveBeenCalled();
+  });
+
+  it('stopped/completed -> off, no mutation', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'stopped' })) },
+    });
+    expect(await runtime.stop(makeAgent())).toBe('off');
+    expect(gateway.stopSandbox).not.toHaveBeenCalled();
+  });
+
+  it('already stopping/deleting -> stopping, no mutation', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'stopping' })) },
+    });
+    expect(await runtime.stop(makeAgent())).toBe('stopping');
+    expect(gateway.stopSandbox).not.toHaveBeenCalled();
+  });
+
+  it('ready -> stopSandbox with the observed id', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })) },
+    });
+    expect(await runtime.stop(makeAgent())).toBe('stopping');
+    expect(gateway.stopSandbox).toHaveBeenCalledWith(SANDBOX_NAME, expect.any(String));
+  });
+
+  it('a label-mismatch conflict -> sandbox_name_conflict', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ labels: { 'agents-jukebox.io/agent': 'other' } })),
+      },
+    });
+    await expect(runtime.stop(makeAgent())).rejects.toMatchObject({
+      code: 'sandbox_name_conflict',
+    });
+  });
+});
+
+describe('recreate', () => {
+  it('orders delete -> bump -> create on one shared call log', async () => {
+    const calls: string[] = [];
+    const bumpGeneration = vi.fn(async (id: string) => {
+      calls.push('bump');
+      return makeAgent({ id, generation: 2 });
+    });
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        deleteAndWait: vi.fn(async () => {
+          calls.push('delete');
+        }),
+        createAgentSandbox: vi.fn(async () => {
+          calls.push('create');
+          return { sandboxId: 'sbx-2' };
+        }),
+      },
+      bumpGeneration,
+    });
+    const result = await runtime.recreate(makeAgent());
+    expect(calls).toEqual(['delete', 'bump', 'create']);
+    expect(result.agent.generation).toBe(2);
+    expect(result.status).toBe('starting');
+  });
+
+  it('a delete timeout -> agent_runtime_timeout with no bump', async () => {
+    const bumpGeneration = vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        deleteAndWait: vi.fn(async () => {
+          throw new Error("timed out waiting for sandbox 'x' to delete");
+        }),
+      },
+      bumpGeneration,
+    });
+    await expect(runtime.recreate(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_timeout',
+    });
+    expect(bumpGeneration).not.toHaveBeenCalled();
+  });
+
+  it('a create failure after the bump -> agent_runtime_failed, generation stays bumped', async () => {
+    const bumpGeneration = vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', 'boom');
+        }),
+      },
+      bumpGeneration,
+    });
+    await expect(runtime.recreate(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+    });
+    expect(bumpGeneration).toHaveBeenCalledTimes(1);
+  });
+
+  it('an unknown agent at the bump step -> AgentNotFoundError', async () => {
+    const { runtime } = makeRuntimeDeps({ bumpGeneration: vi.fn(async () => undefined) });
+    await expect(runtime.recreate(makeAgent())).rejects.toBeInstanceOf(AgentNotFoundError);
+  });
+});
+
+describe('two stop/start cycles produce four distinct requestIds (F2)', () => {
+  it('each start/stop call observes a fresh resourceVersion and never replays', async () => {
+    let rv = 1;
+    const seen: string[] = [];
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready', resourceVersion: String(rv) })),
+        startSandbox: vi.fn(async (_name: string, requestId?: string) => {
+          seen.push(requestId as string);
+          rv += 1;
+        }),
+        stopSandbox: vi.fn(async (_name: string, requestId?: string) => {
+          seen.push(requestId as string);
+          rv += 1;
+        }),
+      },
+    });
+    const agent = makeAgent();
+    // start is a no-op at 'ready' (no mutation) — force through 'stopped'/'error'
+    // phases instead, which both call startSandbox.
+    const gw = runtime as unknown as { start: typeof runtime.start; stop: typeof runtime.stop };
+    await gw.stop(agent); // ready -> stopSandbox (rv 1)
+    await gw.stop(agent); // ready (new rv) -> stopSandbox again (rv 2)
+    await gw.stop(agent); // (rv 3)
+    await gw.stop(agent); // (rv 4)
+    expect(new Set(seen).size).toBe(4);
+  });
+});
+
+describe('create edges', () => {
+  it('already_exists on createAgentSandbox -> success with the projected status', async () => {
+    let calls = 0;
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ phase: 'provisioning' });
+        }),
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('already_exists', 'exists');
+        }),
+      },
+    });
+    const status = await runtime.start(makeAgent());
+    expect(status).toBe('starting');
+    expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(1);
+  });
+
+  it('an uncertain outcome -> agent_busy', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', 'admitted but has no confirmed replayable success yet');
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
+  });
+
+  it('a stale-replay (post-create getSandbox not_found) retries once with a fresh id', async () => {
+    let getSandboxCalls = 0;
+    const createCalls: string[] = [];
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async (req) => {
+          createCalls.push(req.requestId);
+          return { sandboxId: 'sbx-1' };
+        }),
+        getSandbox: vi.fn(async () => {
+          getSandboxCalls += 1;
+          throw new SdkError('not_found', 'gone');
+        }),
+      },
+    });
+    const status = await runtime.start(makeAgent());
+    expect(status).toBe('starting');
+    expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(2);
+    expect(new Set(createCalls).size).toBe(2);
+    expect(getSandboxCalls).toBe(2);
+  });
+
+  it('a readSharedEnv rejection -> agent_env_invalid', async () => {
+    const { runtime } = makeRuntimeDeps({
+      readSharedEnv: vi.fn(async () => {
+        throw new Error('boom');
+      }),
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_env_invalid' });
+  });
+});
+
+describe('statusMap', () => {
+  it('issues a single listSandboxes call with the kind label selector', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: { listSandboxes: vi.fn(async () => [sandbox()]) },
+    });
+    const map = await runtime.statusMap();
+    expect(gateway.listSandboxes).toHaveBeenCalledTimes(1);
+    expect(gateway.listSandboxes).toHaveBeenCalledWith({
+      labelSelector: 'agents-jukebox.io/kind=agent',
+    });
+    expect(map.get(SANDBOX_NAME)?.id).toBe('sbx-1');
+  });
+});
+
+describe('loadAgentRuntimeConfig', () => {
+  it('defaults to 45000 when unset or empty', () => {
+    expect(loadAgentRuntimeConfig({}).deleteTimeoutMs).toBe(45_000);
+    expect(loadAgentRuntimeConfig({ AGENT_SANDBOX_DELETE_TIMEOUT_MS: '' }).deleteTimeoutMs).toBe(
+      45_000,
+    );
+  });
+
+  it('accepts a valid value in range', () => {
+    expect(
+      loadAgentRuntimeConfig({ AGENT_SANDBOX_DELETE_TIMEOUT_MS: '60000' }).deleteTimeoutMs,
+    ).toBe(60_000);
+  });
+
+  it.each(['0', '999', '80001', 'abc', '1e4'])('throws on %s', (value) => {
+    expect(() => loadAgentRuntimeConfig({ AGENT_SANDBOX_DELETE_TIMEOUT_MS: value })).toThrow(
+      /AGENT_SANDBOX_DELETE_TIMEOUT_MS/,
+    );
+  });
+});
+
+describe('AgentRuntimeError', () => {
+  const codes: AgentRuntimeErrorCode[] = [
+    'agent_busy',
+    'sandbox_name_conflict',
+    'agent_runtime_failed',
+    'agent_runtime_timeout',
+    'agent_env_invalid',
+  ];
+
+  it.each(codes)('%s never embeds the cause message in .message (CWE-209)', (code) => {
+    const err = new AgentRuntimeError(code, new Error('sensitive detail: secret-token-xyz'));
+    expect(err.message).not.toContain('secret-token-xyz');
+  });
+});

@@ -3,6 +3,7 @@ import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastif
 import type { Pool } from 'pg';
 import {
   type AgentLimits,
+  type AgentRuntime,
   type AgentStore,
   type AgentVolumes,
   createAgentAccess,
@@ -12,7 +13,6 @@ import type { AuthDeps } from './auth/index.js';
 import { registerAuth } from './auth/index.js';
 import type { BackendConfig } from './config.js';
 import type { GatewayClient } from './gateway/client.js';
-import { registerLaunchRoutes } from './launch/launch.js';
 import { registerCloneRoutes } from './repos/clone.js';
 import { startCloneSweeper } from './repos/sweeper.js';
 import { listRepos } from './repos.js';
@@ -22,13 +22,13 @@ import { registerTermRoutes } from './term/term.js';
 
 export interface CreateAppOptions {
   clone?: { gateway: GatewayClient; config: BackendConfig };
-  launch?: { gateway: GatewayClient; config: BackendConfig };
   term?: { gateway: GatewayClient; config: BackendConfig };
   sandboxes?: { gateway: GatewayClient; config: BackendConfig };
-  // #78/#79/#139 — agent API; absent = no /api/agents routes. `limits` is
-  // required (not optional within the block) so a forgotten wiring is a
-  // compile error, not a silently uncapped deployment.
-  agents?: { store: AgentStore; volumes: AgentVolumes; limits: AgentLimits };
+  // #78/#79/#80/#139 — agent API; absent = no /api/agents routes. `limits`
+  // and `runtime` are required (not optional within the block) so a
+  // forgotten wiring is a compile error, not a silently uncapped/sandbox-
+  // less deployment.
+  agents?: { store: AgentStore; volumes: AgentVolumes; limits: AgentLimits; runtime: AgentRuntime };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
   auth?: AuthDeps; // #74 — Keycloak OIDC login; absent = every non-public /api/* route 401s (fail-closed)
@@ -75,10 +75,6 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
     });
   }
 
-  if (options?.launch) {
-    registerLaunchRoutes(app, options.launch);
-  }
-
   if (options?.term) {
     registerTermRoutes(app, {
       ...options.term,
@@ -94,11 +90,12 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
 
   if (options?.agents) {
     const adminGroup = options.auth?.config.adminGroup;
-    const { store, volumes, limits } = options.agents;
+    const { store, volumes, limits, runtime } = options.agents;
     registerAgentRoutes(app, {
       store,
       volumes,
       limits,
+      runtime,
       adminGroup,
       loadAgentForUser: createAgentAccess({ store, adminGroup }),
     });

@@ -42,6 +42,27 @@ export const STORAGE_QUOTA_EXCEEDED: AgentErrorBody = agentError(
   'storage_quota_exceeded',
   'the platform storage quota is full; ask an administrator',
 );
+// #80 — agent runtime lifecycle error bodies (AgentRuntimeError.code).
+export const AGENT_BUSY: AgentErrorBody = agentError(
+  'agent_busy',
+  'a lifecycle operation is in progress; try again shortly',
+);
+export const SANDBOX_NAME_CONFLICT: AgentErrorBody = agentError(
+  'sandbox_name_conflict',
+  'the agent sandbox name is owned by another resource',
+);
+export const AGENT_RUNTIME_FAILED: AgentErrorBody = agentError(
+  'agent_runtime_failed',
+  'the agent runtime operation failed',
+);
+export const AGENT_RUNTIME_TIMEOUT: AgentErrorBody = agentError(
+  'agent_runtime_timeout',
+  'the agent runtime operation timed out',
+);
+export const AGENT_ENV_INVALID: AgentErrorBody = agentError(
+  'agent_env_invalid',
+  'the agent environment could not be composed',
+);
 
 export interface AgentCaller extends AgentPrincipal {
   admin: boolean;
