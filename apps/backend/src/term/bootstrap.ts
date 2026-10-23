@@ -42,6 +42,14 @@
  *   (`-L`, `-s`, `-c`); the `bash -lc` script is built only from the fixed
  *   `HARNESS_CLI` literal for the parsed harness, never from user input.
  *
+ * #81 — agent sandboxes: `agentBootstrapRecipe` starts the harness CLI
+ * named on the agent row (`agent.harness`, never parsed from the sandbox
+ * name — agent sandboxes do not match `<harness>-<repo>`), cwd'd into the
+ * agent's home mount (`AGENT_HOME_MOUNT_PATH`, not a repo). The session
+ * name is always the agent's stored `sandboxName` column, stable across
+ * recreate, so every authorized principal (owner, shared, admin) attaches
+ * the same tmux session.
+ *
  * #70 D4 — MaaS inference CLI shims: cxbox (codex) ignores
  * `OPENAI_BASE_URL`/env entirely and needs `-c model_provider…` flags;
  * qcbox (qwen) needs `--auth-type openai`; ompbox (omp) needs `--model`.
@@ -62,6 +70,7 @@
  */
 
 import {
+  AGENT_SANDBOX_NAME_PATTERN,
   HARNESS_CLI,
   type Harness,
   NAME_MAX_LENGTH,
@@ -69,6 +78,7 @@ import {
   parseWorkerSandboxName,
   REPOS_MOUNT_PATH,
 } from '@agents-jukebox/shared';
+import { AGENT_HOME_MOUNT_PATH } from '../driver-config.js';
 
 const SOCKET_PREFIX = 'jukebox-';
 
@@ -140,9 +150,9 @@ function assertName(label: string, name: string): void {
   }
 }
 
-function assertHarness(harness: string): asserts harness is Harness {
+function assertHarness(label: string, harness: string): asserts harness is Harness {
   if (!Object.hasOwn(HARNESS_CLI, harness)) {
-    throw new Error(`bootstrapRecipe: invalid harness ${JSON.stringify(harness)}`);
+    throw new Error(`${label}: invalid harness ${JSON.stringify(harness)}`);
   }
 }
 
@@ -172,7 +182,7 @@ export function bootstrapRecipe(sandboxName: string): string[] {
     ];
   }
   const { harness, repo } = parsed;
-  assertHarness(harness);
+  assertHarness('bootstrapRecipe', harness);
   assertName('repo', repo);
   const cli = HARNESS_CLI[harness];
   return [
@@ -188,6 +198,42 @@ export function bootstrapRecipe(sandboxName: string): string[] {
     sandboxName,
     '-c',
     `${REPOS_MOUNT_PATH}/${repo}`,
+    '--',
+    'bash',
+    '-lc',
+    harnessWrapperScript(cli),
+  ];
+}
+
+/**
+ * #81 (D7, F3) — the bootstrap recipe for an agent sandbox: starts the
+ * agent's harness CLI inside the tmux pane, cwd'd into the agent's home
+ * mount (never a repo — agent sandboxes have no `REPOS_MOUNT_PATH`). The
+ * sandbox name is always the agent row's own `sandboxName` column
+ * (`agent-<13hex>`), never derived here. Re-asserts shape (name, harness)
+ * and throws on violation — same contract as `bootstrapRecipe`.
+ */
+export function agentBootstrapRecipe(sandboxName: string, harness: string): string[] {
+  if (!AGENT_SANDBOX_NAME_PATTERN.test(sandboxName)) {
+    throw new Error(
+      `agentBootstrapRecipe: invalid sandbox name ${JSON.stringify(sandboxName)}`,
+    );
+  }
+  assertHarness('agentBootstrapRecipe', harness);
+  const cli = HARNESS_CLI[harness];
+  return [
+    'setsid',
+    'tmux',
+    '-L',
+    nameSocket(sandboxName),
+    '-f',
+    '/dev/null',
+    'new-session',
+    '-d',
+    '-s',
+    sandboxName,
+    '-c',
+    AGENT_HOME_MOUNT_PATH,
     '--',
     'bash',
     '-lc',

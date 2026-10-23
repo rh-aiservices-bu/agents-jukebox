@@ -81,6 +81,12 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       app,
       tickets: options.auth?.tickets,
       allowedOrigin: options.auth?.config.publicOrigin,
+      // #81 — the agent-aware upgrade dispatch (F2/D4) needs a store lookup
+      // and a status projection; absent when no agent API is wired (tests
+      // that only exercise the legacy name-based path).
+      agents: options.agents
+        ? { store: options.agents.store, runtime: options.agents.runtime }
+        : undefined,
     });
   }
 
@@ -98,6 +104,7 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       runtime,
       adminGroup,
       loadAgentForUser: createAgentAccess({ store, adminGroup }),
+      tickets: options.auth?.tickets,
     });
   }
 
