@@ -39,3 +39,6 @@ tsconfig.tsbuildinfo
 
 # user-supplied LLM credential source (S8/Q13) — never commit
 /logs/credentials
+
+# Claude Code per-user local settings
+.claude/settings.local.json
