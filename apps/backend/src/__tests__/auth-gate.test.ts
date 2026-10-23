@@ -8,6 +8,7 @@ import { registerAuth } from '../auth/index.js';
 import { PUBLIC_API_ROUTES } from '../auth/plugin.js';
 import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES, DEFAULT_PROVIDERS } from '../config.js';
 import type { GatewayClient } from '../gateway/client.js';
+import { createMemoryAgentStore } from './helpers/agents.js';
 import {
   sessionHeaders,
   TEST_ADMIN,
@@ -63,6 +64,7 @@ async function createEnumerationApp(): Promise<FastifyInstance> {
     launch: { gateway, config },
     term: { gateway, config },
     sandboxes: { gateway, config },
+    agents: { store: createMemoryAgentStore() },
   });
 }
 
@@ -79,6 +81,9 @@ const KNOWN_NON_PUBLIC_ROUTES = [
   '/api/term/ticket',
   '/api/repos/clone',
   '/api/repos/clone/:name/status',
+  '/api/agents',
+  '/api/agents/:id',
+  '/api/agents/:id/shares',
 ];
 
 describe('auth gate', () => {

@@ -104,6 +104,13 @@
 - Every route module is covered by the route-enumeration test
   (`auth-gate.test.ts` over `app.authRouteTable`); wire a new module into
   that app.
+- Agent routes (`src/agents/`): every by-id route calls
+  `loadAgentForUser(req, id, { requireOwner })` first and sends its
+  404 `agent_not_found` / 403 `agent_owner_required` unchanged (ADR-011
+  amendment, #78); never call a by-id store function from a route
+  without it. Each agent route gets the six-principal matrix in
+  `src/__tests__/agent-routes.test.ts` (memory store:
+  `src/__tests__/helpers/agents.ts`).
 - Never log a token, cookie, code or secret: log `OidcError.code` and claim
   names only (invariant 3).
 - The raw `http.Server 'upgrade'` listener in `term/term.ts` runs outside

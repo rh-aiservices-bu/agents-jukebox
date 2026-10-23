@@ -1,6 +1,7 @@
 import { REPOS_MOUNT_PATH } from '@agents-jukebox/shared';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import type { Pool } from 'pg';
+import { type AgentStore, createAgentAccess, registerAgentRoutes } from './agents/index.js';
 import type { AuthDeps } from './auth/index.js';
 import { registerAuth } from './auth/index.js';
 import type { BackendConfig } from './config.js';
@@ -18,6 +19,7 @@ export interface CreateAppOptions {
   launch?: { gateway: GatewayClient; config: BackendConfig };
   term?: { gateway: GatewayClient; config: BackendConfig };
   sandboxes?: { gateway: GatewayClient; config: BackendConfig };
+  agents?: { store: AgentStore }; // #78 — agent API; absent = no /api/agents routes
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
   auth?: AuthDeps; // #74 — Keycloak OIDC login; absent = every non-public /api/* route 401s (fail-closed)
@@ -79,6 +81,16 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
 
   if (options?.sandboxes) {
     registerSandboxRoutes(app, options.sandboxes);
+  }
+
+  if (options?.agents) {
+    const adminGroup = options.auth?.config.adminGroup;
+    const { store } = options.agents;
+    registerAgentRoutes(app, {
+      store,
+      adminGroup,
+      loadAgentForUser: createAgentAccess({ store, adminGroup }),
+    });
   }
 
   registerStatic(app, options?.staticDir);

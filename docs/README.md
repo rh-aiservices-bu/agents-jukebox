@@ -7,6 +7,7 @@ harmful — prune it.
 | Artifact | Question it answers | Where |
 |---|---|---|
 | Architecture overview | How does the system work? | [`architecture/overview.md`](architecture/overview.md) |
+| Console API | Which agent routes exist, who may call them, what they answer? | [`architecture/api.md`](architecture/api.md) |
 | Decision records | Why is it this way? | [`architecture/adrs/`](architecture/adrs/) |
 | Roadmap | What are we building, in what order? | [`project/overall-plan.md`](project/overall-plan.md) |
 | Detailed phase plan | What exactly does the current phase build, in what order? | [`project/plans/phase-<N>.md`](project/plans/phase-3.md) — one per phase, created after the previous phase finishes, revised with the user before execution, then mirrored as GitHub milestones and issues |

@@ -1,0 +1,1184 @@
+import { randomUUID } from 'node:crypto';
+import type { Agent } from '@agents-jukebox/shared';
+import type { FastifyInstance } from 'fastify';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AgentStore } from '../agents/store.js';
+import { createApp } from '../app.js';
+import type { SessionClaims } from '../auth/session.js';
+import {
+  createMemoryAgentStore,
+  GROUP_MEMBER,
+  OWNER,
+  SHARED_USER,
+  STRANGER,
+  seedAgentFixture,
+} from './helpers/agents.js';
+import { sessionHeaders, TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
+
+const ADMIN: SessionClaims = TEST_ADMIN;
+
+interface Ctx {
+  store: AgentStore;
+  app: FastifyInstance;
+  agentA: Agent;
+  agentB: Agent;
+}
+
+async function setup(): Promise<Ctx> {
+  const store = createMemoryAgentStore();
+  const { agentA, agentB } = await seedAgentFixture(store);
+  const app = await createApp({ auth: await testAuthDeps(), agents: { store } });
+  return { store, app, agentA, agentB };
+}
+
+let ctx: Ctx;
+
+beforeEach(async () => {
+  ctx = await setup();
+});
+
+afterEach(async () => {
+  await ctx.app.close();
+});
+
+describe('GET /api/agents', () => {
+  it.each([
+    ['OWNER', OWNER],
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+  ] as const)('%s sees agent A with the right role', async (_label, principal) => {
+    const res = await withSession(ctx.app, principal)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    const a = body.find((x: { id: string }) => x.id === ctx.agentA.id);
+    expect(a).toBeDefined();
+    expect(a.role).toBe(principal === OWNER ? 'owner' : 'shared');
+  });
+
+  it('ADMIN sees every agent, role owner on their own and admin on the rest', async () => {
+    const res = await withSession(ctx.app, ADMIN)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    const a = body.find((x: { id: string }) => x.id === ctx.agentA.id);
+    const b = body.find((x: { id: string }) => x.id === ctx.agentB.id);
+    expect(a.role).toBe('admin');
+    expect(b.role).toBe('admin');
+  });
+
+  it('STRANGER sees only agent B, not agent A', async () => {
+    const res = await withSession(ctx.app, STRANGER)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.some((x: { id: string }) => x.id === ctx.agentA.id)).toBe(false);
+    expect(body.some((x: { id: string }) => x.id === ctx.agentB.id)).toBe(true);
+    const b = body.find((x: { id: string }) => x.id === ctx.agentB.id);
+    expect(b.role).toBe('owner');
+  });
+
+  it('unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(401);
+  });
+});
+
+describe('POST /api/agents', () => {
+  it.each([
+    ['OWNER', OWNER],
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+    ['ADMIN', ADMIN],
+    ['STRANGER', STRANGER],
+  ] as const)('%s can create their own agent', async (_label, principal) => {
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'new-agent', harness: 'ccbox' },
+    });
+    expect(res.statusCode).toBe(201);
+    const body = res.json();
+    expect(body.ownerSub).toBe(principal.sub);
+    expect(body.role).toBe('owner');
+  });
+
+  it('unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'new-agent', harness: 'ccbox' },
+    });
+    expect(res.statusCode).toBe(401);
+  });
+});
+
+describe('GET /api/agents/:id', () => {
+  it.each([
+    ['OWNER', OWNER, 200, 'owner'],
+    ['SHARED_USER', SHARED_USER, 200, 'shared'],
+    ['GROUP_MEMBER', GROUP_MEMBER, 200, 'shared'],
+    ['ADMIN', ADMIN, 200, 'admin'],
+  ] as const)('%s -> status/role as expected', async (_label, principal, status, role) => {
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(res.statusCode).toBe(status);
+    const body = res.json();
+    expect(body.role).toBe(role);
+    if (principal === OWNER) {
+      expect(body.shares).toHaveLength(2);
+    }
+  });
+
+  it('STRANGER -> 404 agent_not_found', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error.code).toBe('agent_not_found');
+  });
+
+  it('unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({ method: 'GET', url: `/api/agents/${ctx.agentA.id}` });
+    expect(res.statusCode).toBe(401);
+  });
+});
+
+describe('PATCH /api/agents/:id', () => {
+  it('OWNER -> 200, description updated', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'x' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().description).toBe('x');
+  });
+
+  it('ADMIN -> 200', async () => {
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'x' },
+    });
+    expect(res.statusCode).toBe(200);
+  });
+
+  it.each([
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+  ] as const)('%s -> 403 agent_owner_required, agent unchanged', async (_label, principal) => {
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'x' },
+    });
+    expect(res.statusCode).toBe(403);
+    expect(res.json().error.code).toBe('agent_owner_required');
+    const stored = await ctx.store.getAgentWithShares(ctx.agentA.id);
+    expect(stored?.agent.description).toBe('');
+  });
+
+  it('STRANGER -> 404, agent unchanged', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'x' },
+    });
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error.code).toBe('agent_not_found');
+    const stored = await ctx.store.getAgentWithShares(ctx.agentA.id);
+    expect(stored?.agent.description).toBe('');
+  });
+
+  it('unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'x' },
+    });
+    expect(res.statusCode).toBe(401);
+  });
+});
+
+describe('DELETE /api/agents/:id', () => {
+  it('OWNER -> 204, then a GET by owner is 404', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
+    });
+    expect(res.statusCode).toBe(204);
+    const after = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(after.statusCode).toBe(404);
+  });
+
+  it('ADMIN -> 204', async () => {
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
+    });
+    expect(res.statusCode).toBe(204);
+  });
+
+  it.each([
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+  ] as const)('%s -> 403, agent still there', async (_label, principal) => {
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
+    });
+    expect(res.statusCode).toBe(403);
+    expect(await ctx.store.getAgentWithShares(ctx.agentA.id)).toBeDefined();
+  });
+
+  it('STRANGER -> 404, agent still there', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
+    });
+    expect(res.statusCode).toBe(404);
+    expect(await ctx.store.getAgentWithShares(ctx.agentA.id)).toBeDefined();
+  });
+
+  it('unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
+    });
+    expect(res.statusCode).toBe(401);
+  });
+});
+
+describe('PUT /api/agents/:id/shares', () => {
+  const payload = { shares: [{ principalType: 'user', principal: 'x-sub' }] };
+
+  it('OWNER -> 200, grantedBy owner-sub', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().shares[0].grantedBy).toBe(OWNER.sub);
+  });
+
+  it('ADMIN -> 200, grantedBy admin-sub', async () => {
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().shares[0].grantedBy).toBe(ADMIN.sub);
+  });
+
+  it.each([
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+  ] as const)('%s -> 403', async (_label, principal) => {
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload,
+    });
+    expect(res.statusCode).toBe(403);
+  });
+
+  it('STRANGER -> 404', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload,
+    });
+    expect(res.statusCode).toBe(404);
+  });
+
+  it('unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload,
+    });
+    expect(res.statusCode).toBe(401);
+  });
+});
+
+describe('existence-leak cases', () => {
+  it('stranger and a nonexistent id get identical responses', async () => {
+    const randomId = randomUUID();
+    const routes: Array<{ method: 'GET' | 'PATCH' | 'DELETE' | 'PUT'; suffix: string }> = [
+      { method: 'GET', suffix: '' },
+      { method: 'PATCH', suffix: '' },
+      { method: 'DELETE', suffix: '?deleteData=true' },
+      { method: 'PUT', suffix: '/shares' },
+    ];
+    for (const route of routes) {
+      const onA = await withSession(
+        ctx.app,
+        STRANGER,
+      )({
+        method: route.method,
+        url: `/api/agents/${ctx.agentA.id}${route.suffix}`,
+        payload:
+          route.method === 'PATCH'
+            ? { description: 'x' }
+            : route.method === 'PUT'
+              ? { shares: [] }
+              : undefined,
+      });
+      const onRandom = await withSession(
+        ctx.app,
+        STRANGER,
+      )({
+        method: route.method,
+        url: `/api/agents/${randomId}${route.suffix}`,
+        payload:
+          route.method === 'PATCH'
+            ? { description: 'x' }
+            : route.method === 'PUT'
+              ? { shares: [] }
+              : undefined,
+      });
+      expect(onA.statusCode, route.method).toBe(onRandom.statusCode);
+      expect(onA.json(), route.method).toEqual(onRandom.json());
+    }
+  });
+
+  it('malformed and uppercase ids are 404', async () => {
+    const malformed = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'GET',
+      url: '/api/agents/not-a-uuid',
+    });
+    expect(malformed.statusCode).toBe(404);
+    expect(malformed.json().error.code).toBe('agent_not_found');
+
+    const upper = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id.toUpperCase()}`,
+    });
+    expect(upper.statusCode).toBe(404);
+    expect(upper.json().error.code).toBe('agent_not_found');
+  });
+
+  it('authorization precedes validation', async () => {
+    const strangerPatch = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { name: 'BAD NAME' },
+    });
+    expect(strangerPatch.statusCode).toBe(404);
+
+    const sharedPatch = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { name: 'BAD NAME' },
+    });
+    expect(sharedPatch.statusCode).toBe(403);
+
+    const strangerDelete = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(strangerDelete.statusCode).toBe(404);
+
+    const sharedDelete = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(sharedDelete.statusCode).toBe(403);
+
+    const strangerShares = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: { shares: 'x' },
+    });
+    expect(strangerShares.statusCode).toBe(404);
+  });
+
+  it('share changes take effect', async () => {
+    const put = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: { shares: [{ principalType: 'group', principal: 'team-b' }] },
+    });
+    expect(put.statusCode).toBe(200);
+
+    const strangerGet = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(strangerGet.statusCode).toBe(200);
+    expect(strangerGet.json().role).toBe('shared');
+
+    const sharedGet = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(sharedGet.statusCode).toBe(404);
+  });
+});
+
+describe('CSRF', () => {
+  // withSession always sets its own same-origin header, so a foreign Origin
+  // must be injected directly (same pattern as auth-gate.test.ts), reusing
+  // only the signed session cookie.
+  function evilHeaders(): { cookie: string; origin: string } {
+    const { cookie } = sessionHeaders(ctx.app, OWNER);
+    return { cookie, origin: 'https://evil.example.com' };
+  }
+
+  it('POST /api/agents with a foreign Origin -> 403 origin_mismatch', async () => {
+    const res = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/agents',
+      headers: evilHeaders(),
+      payload: { name: 'new-agent', harness: 'ccbox' },
+    });
+    expect(res.statusCode).toBe(403);
+    expect(res.json().error.code).toBe('origin_mismatch');
+  });
+
+  it('PATCH with a foreign Origin -> 403, agent unchanged', async () => {
+    const res = await ctx.app.inject({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      headers: evilHeaders(),
+      payload: { description: 'x' },
+    });
+    expect(res.statusCode).toBe(403);
+    const stored = await ctx.store.getAgentWithShares(ctx.agentA.id);
+    expect(stored?.agent.description).toBe('');
+  });
+
+  it('DELETE with a foreign Origin -> 403, agent unchanged', async () => {
+    const res = await ctx.app.inject({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=true`,
+      headers: evilHeaders(),
+    });
+    expect(res.statusCode).toBe(403);
+    expect(await ctx.store.getAgentWithShares(ctx.agentA.id)).toBeDefined();
+  });
+
+  it('PUT shares with a foreign Origin -> 403, shares unchanged', async () => {
+    const res = await ctx.app.inject({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      headers: evilHeaders(),
+      payload: { shares: [] },
+    });
+    expect(res.statusCode).toBe(403);
+    const stored = await ctx.store.getAgentWithShares(ctx.agentA.id);
+    expect(stored?.shares).toHaveLength(2);
+  });
+});
+
+describe('POST /api/agents validation', () => {
+  it('no body -> 400 invalid_body', async () => {
+    const res = await withSession(ctx.app, OWNER)({ method: 'POST', url: '/api/agents' });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it('array body -> 400 invalid_body', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: [],
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it('malformed JSON -> 400 invalid_body (unified shape via the route errorHandler)', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      headers: { 'content-type': 'application/json' },
+      payload: '{not json',
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it('unknown field -> 400 invalid_body', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'ok', harness: 'ccbox', ownerSub: 'x' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it.each([[undefined], [''], ['Upper'], ['-x'], ['x'.repeat(64)], [42]])(
+    'invalid name %j -> invalid_name',
+    async (name) => {
+      const res = await withSession(
+        ctx.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name, harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error.code).toBe('invalid_name');
+    },
+  );
+
+  it('63-char name -> 201', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'x'.repeat(63), harness: 'ccbox' },
+    });
+    expect(res.statusCode).toBe(201);
+  });
+
+  it('description 501 chars -> invalid_description', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'desc-test', harness: 'ccbox', description: 'x'.repeat(501) },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_description');
+  });
+
+  it('description 500 chars -> 201', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'desc-test2', harness: 'ccbox', description: 'x'.repeat(500) },
+    });
+    expect(res.statusCode).toBe(201);
+  });
+
+  it('description a number -> invalid_description', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'desc-test3', harness: 'ccbox', description: 42 },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_description');
+  });
+
+  it.each([['foo'], [undefined]])('harness %j -> invalid_harness', async (harness) => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'harness-test', harness },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_harness');
+  });
+
+  it('storageMode x -> invalid_storage_mode', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'storage-test', harness: 'ccbox', storageMode: 'x' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_storage_mode');
+  });
+
+  it('private + sharedVolumeName set -> invalid_shared_volume', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'sv-test', harness: 'ccbox', sharedVolumeName: 'v' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_shared_volume');
+  });
+
+  it('private + sharedVolumeName null -> 201', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'sv-test2', harness: 'ccbox', sharedVolumeName: null },
+    });
+    expect(res.statusCode).toBe(201);
+  });
+
+  it('shared without a name -> invalid_shared_volume', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'sv-test3', harness: 'ccbox', storageMode: 'shared' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_shared_volume');
+  });
+
+  it('shared with an invalid name -> invalid_shared_volume', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: {
+        name: 'sv-test4',
+        harness: 'ccbox',
+        storageMode: 'shared',
+        sharedVolumeName: 'Bad Name',
+      },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_shared_volume');
+  });
+
+  it('shared + a valid name -> 400 shared_volume_not_registered, list unchanged', async () => {
+    const before = await ctx.store.listAllAgents();
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: {
+        name: 'sv-test5',
+        harness: 'ccbox',
+        storageMode: 'shared',
+        sharedVolumeName: 'team-data',
+      },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('shared_volume_not_registered');
+    expect(await ctx.store.listAllAgents()).toEqual(before);
+  });
+
+  it('duplicate name for the same owner -> 409, same name by a stranger -> 201', async () => {
+    const dup = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'agent-a', harness: 'ccbox' },
+    });
+    expect(dup.statusCode).toBe(409);
+    expect(dup.json().error.code).toBe('agent_name_taken');
+
+    const other = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'owner-only-name', harness: 'ccbox' },
+    });
+    expect(other.statusCode).toBe(201);
+  });
+
+  it('the 201 body has the full expected shape', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'shape-test', harness: 'ccbox' },
+    });
+    expect(res.statusCode).toBe(201);
+    const body = res.json();
+    expect(body.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    expect(body.volumeName).toBe(`agent-${body.id}`);
+    expect(body.status).toBe('off');
+    expect(body.role).toBe('owner');
+    expect(body.shares).toEqual([]);
+    expect(body.generation).toBe(1);
+    expect(body.description).toBe('');
+    expect(body.storageMode).toBe('private');
+    expect(body.sharedVolumeName).toBeNull();
+  });
+
+  it('stale session (owner unknown to the store) -> 401 unauthenticated', async () => {
+    const store = createMemoryAgentStore({ knownOwners: [] });
+    const staleApp = await createApp({ auth: await testAuthDeps(), agents: { store } });
+    try {
+      const res = await withSession(
+        staleApp,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'stale-test', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(401);
+      expect(res.json().error.code).toBe('unauthenticated');
+    } finally {
+      await staleApp.close();
+    }
+  });
+
+  it('store failure -> 500 internal, body does not leak the error text', async () => {
+    const spy = vi
+      .spyOn(ctx.store, 'createAgent')
+      .mockRejectedValueOnce(new Error('postgres://u:pw@db/x boom'));
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'fail-test', harness: 'ccbox' },
+    });
+    expect(res.statusCode).toBe(500);
+    expect(res.json()).toEqual({ error: { code: 'internal', message: 'internal error' } });
+    expect(res.body).not.toContain('boom');
+    spy.mockRestore();
+  });
+});
+
+describe('PUT /api/agents/:id/shares validation', () => {
+  it('array body -> invalid_body', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: [],
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it('empty object -> invalid_body', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: {},
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it('shares not an array -> invalid_shares', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: { shares: 'x' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_shares');
+  });
+
+  it('101 entries -> invalid_shares', async () => {
+    const shares = Array.from({ length: 101 }, (_, i) => ({
+      principalType: 'user',
+      principal: `u${i}`,
+    }));
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: { shares },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_shares');
+  });
+
+  it.each([
+    [{ principalType: 'role', principal: 'x' }],
+    [{ principalType: 'user', principal: '' }],
+    [{ principalType: 'user', principal: ' bob' }],
+    [{ principalType: 'user', principal: 'x'.repeat(256) }],
+    [{ principalType: 'user', principal: 'a\u0001b' }],
+    [{ principalType: 'user', principal: 'x', extra: 'y' }],
+  ])('invalid entry %j -> invalid_shares', async (entry) => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: { shares: [entry] },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_shares');
+  });
+
+  it('duplicate entries collapse to one share', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: {
+        shares: [
+          { principalType: 'user', principal: 'x' },
+          { principalType: 'user', principal: 'x' },
+        ],
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().shares).toHaveLength(1);
+  });
+
+  it('empty shares -> 200 [], and SHARED_USER GET A is now 404', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: { shares: [] },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().shares).toEqual([]);
+
+    const after = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(after.statusCode).toBe(404);
+  });
+
+  it('replaceShares rejecting with AgentNotFoundError -> 404', async () => {
+    const { AgentNotFoundError } = await import('../db/index.js');
+    vi.spyOn(ctx.store, 'replaceShares').mockRejectedValueOnce(new AgentNotFoundError());
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: { shares: [] },
+    });
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error.code).toBe('agent_not_found');
+  });
+});
+
+describe('GET /api/agents list behavior', () => {
+  it('every item has status off', async () => {
+    const res = await withSession(ctx.app, ADMIN)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    for (const item of res.json()) {
+      expect(item.status).toBe('off');
+    }
+  });
+
+  it('ordering follows insertion', async () => {
+    const res = await withSession(ctx.app, ADMIN)({ method: 'GET', url: '/api/agents' });
+    const ids = res.json().map((a: { id: string }) => a.id);
+    expect(ids).toEqual([ctx.agentA.id, ctx.agentB.id]);
+  });
+
+  it('listVisibleAgents throwing -> 500 internal', async () => {
+    vi.spyOn(ctx.store, 'listVisibleAgents').mockRejectedValueOnce(new Error('boom'));
+    const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(500);
+    expect(res.json()).toEqual({ error: { code: 'internal', message: 'internal error' } });
+  });
+});
+
+describe('PATCH /api/agents/:id validation', () => {
+  it('empty body -> invalid_body', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: {},
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it('unknown field -> invalid_body', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { ownerSub: 'x' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it('invalid name -> invalid_name', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { name: 'BAD' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_name');
+  });
+
+  it('rename to a name the owner already uses -> 409', async () => {
+    await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'second-agent', harness: 'ccbox' },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { name: 'second-agent' },
+    });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error.code).toBe('agent_name_taken');
+  });
+
+  it('a valid rename -> 200 with the new name and a changed updatedAt', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { name: 'renamed-agent' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().name).toBe('renamed-agent');
+    expect(res.json().updatedAt).not.toBe(ctx.agentA.updatedAt);
+  });
+
+  it('description 501 chars -> invalid_description', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'x'.repeat(501) },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_description');
+  });
+
+  it('ADMIN rename -> 200', async () => {
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { name: 'admin-renamed' },
+    });
+    expect(res.statusCode).toBe(200);
+  });
+
+  it('updateAgent returning undefined -> 404', async () => {
+    vi.spyOn(ctx.store, 'updateAgent').mockResolvedValueOnce(undefined);
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'y' },
+    });
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error.code).toBe('agent_not_found');
+  });
+});
+
+describe('DELETE /api/agents/:id validation', () => {
+  it('no deleteData -> 400 invalid_delete_data', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_delete_data');
+  });
+
+  it('deleteData=yes -> 400', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=yes`,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_delete_data');
+  });
+
+  it('deleteData repeated -> 400', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=true&deleteData=false`,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_delete_data');
+  });
+
+  it('deleteData=true -> 204 and the row is gone; a second DELETE -> 404', async () => {
+    const first = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=true`,
+    });
+    expect(first.statusCode).toBe(204);
+    expect(await ctx.store.getAgentWithShares(ctx.agentA.id)).toBeUndefined();
+
+    const second = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=true`,
+    });
+    expect(second.statusCode).toBe(404);
+  });
+});

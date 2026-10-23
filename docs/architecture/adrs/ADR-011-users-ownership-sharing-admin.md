@@ -100,3 +100,39 @@ the three choices this decision deferred:
 
 No option considered above changes; this records the transport/storage
 details the original decision left to the implementation.
+
+## Amendment (2026-10-23, issue #78 — agent authorization responses)
+
+The decision makes an agent "visible and operable" to its owner, its
+shared-with principals and admins, but did not say what everyone else
+sees or which actions sharing leaves to the owner. The agent API (#78)
+settles both:
+
+- **One resolution point.** Every agent route resolves the agent and the
+  caller's role through `loadAgentForUser(req, id, { requireOwner })`
+  (`apps/backend/src/agents/access.ts`) before it reads the request
+  body. Roles, in precedence order: `owner` (the agent's `owner_sub`),
+  `admin` (member of `AUTH_ADMIN_GROUP`, computed per request), `shared`
+  (a `user` share on the caller's `sub` or a `group` share on one of the
+  session's groups). Admins may do everything.
+- **Strangers get 404.** A caller with no role receives
+  `404 agent_not_found` on every agent route, with the same body as an
+  unknown or malformed id: the API never confirms that an agent exists.
+  403 for strangers was rejected because it turns any leaked id (URL,
+  log, screenshot) into an existence oracle. The list returns only the
+  agents the caller may see; for an admin that is every agent.
+- **Owner-only actions get 403 for shared principals.** Renaming or
+  re-describing (`PATCH`), deleting and replacing the shares of an agent
+  answer `403 agent_owner_required` to a shared principal. "Operable"
+  means the runtime (start, stop, terminal, and the pending network
+  requests of 9.8), not the agent's identity. `PATCH` is owner-only also
+  because names are unique per owner: a shared user's rename could hit a
+  409 that reveals another of the owner's agents.
+- **Authorization before validation.** A stranger or shared user never
+  gets a 400 that depends on the agent.
+- Later agent routes (8.4 lifecycle, 8.5 terminal ticket, M9
+  configuration and network requests) call the same helper and state
+  `requireOwner` explicitly; a new owner-only action is listed here.
+
+The options and the decision above are unchanged; this records the
+response contract the decision left open.
