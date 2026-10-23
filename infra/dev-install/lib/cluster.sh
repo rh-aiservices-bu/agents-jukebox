@@ -210,7 +210,14 @@ _gateway_chart_tgz() {
   _ensure_cache_dir
   tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "helm-chart-${GATEWAY_CHART_VERSION}.tgz" -print -quit 2>/dev/null)
   if [ -z "$tgz" ]; then
-    helm pull "$GATEWAY_CHART_REF" --version "$GATEWAY_CHART_VERSION" -d "$CACHE_DIR"
+    # R3: this whole function's stdout is what the caller captures
+    # (`tgz="$(_gateway_chart_tgz)"`) — helm 4 prints "Pulled: …" /
+    # "Digest: …" on its OWN stdout, which without redirection becomes
+    # part of that capture too, so `$tgz` ends up as those two lines
+    # plus the real path and every later `helm upgrade -f values
+    # "$release" "$tgz"` dies with "invalid chart URL format: Pulled:
+    # …". Send it to stderr instead — still visible, never captured.
+    helm pull "$GATEWAY_CHART_REF" --version "$GATEWAY_CHART_VERSION" -d "$CACHE_DIR" >&2
     tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "helm-chart-${GATEWAY_CHART_VERSION}.tgz" -print -quit 2>/dev/null)
   fi
   [ -n "$tgz" ] || die "helm pull did not produce the expected gateway chart tgz"
