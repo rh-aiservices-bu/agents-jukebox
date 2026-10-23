@@ -284,6 +284,13 @@ export function createAgentVolumes(deps: {
 
       const deadline = now() + deps.config.bindTimeoutMs;
       const path = pvcPath(ns, input.volumeName);
+      // #79 round-2 quality L3: the status/message of the last transient
+      // GET (request-level error or 429/5xx) seen during the wait, so an
+      // all-transient timeout names its cause instead of just "did not
+      // reach Bound". Only ever a status code or an Error#message from
+      // our own request layer (never the response body), so it is safe
+      // to surface in an error message and log line (no CWE-209 concern).
+      let lastTransient: string | undefined;
       for (;;) {
         // #79 round-1 quality M1: a transient non-200 (429/5xx) or a
         // request-level error (socket timeout, ECONNREFUSED, …) during
@@ -293,8 +300,9 @@ export function createAgentVolumes(deps: {
         let getRes: { status: number; body: string } | undefined;
         try {
           getRes = await sendRequest({ method: 'GET', path });
-        } catch {
+        } catch (err) {
           getRes = undefined;
+          lastTransient = `GET ${path} failed: ${err instanceof Error ? err.message : String(err)}`;
         }
         if (getRes !== undefined) {
           if (getRes.status === 200) {
@@ -320,6 +328,7 @@ export function createAgentVolumes(deps: {
             // Pending (or no phase yet): fall through to the deadline/sleep below.
           } else if (getRes.status === 429 || getRes.status >= 500) {
             // Transient API-server response — keep polling within the deadline.
+            lastTransient = `GET ${path} returned HTTP ${getRes.status}`;
           } else {
             throw new AgentVolumeError(
               'bind_failed',
@@ -331,7 +340,8 @@ export function createAgentVolumes(deps: {
         if (now() >= deadline) {
           throw new AgentVolumeError(
             'bind_timeout',
-            `agent volume did not reach Bound within ${deps.config.bindTimeoutMs}ms: GET ${path}`,
+            `agent volume did not reach Bound within ${deps.config.bindTimeoutMs}ms: GET ${path}` +
+              (lastTransient ? ` (last transient response: ${lastTransient})` : ''),
           );
         }
         await sleep(BIND_POLL_MS);

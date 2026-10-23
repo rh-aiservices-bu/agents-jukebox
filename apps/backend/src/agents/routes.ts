@@ -54,9 +54,16 @@ function statusOf(err: unknown): number | undefined {
 // logging `message`/`name` for the non-`AgentVolumeError` case leaks
 // nothing and restores diagnosability — never log the raw `err` object,
 // which could carry request internals.
+//
+// #79 round-2 quality L3: `AgentVolumeError.message` is just as safe
+// (no raw body, ever) and for `bind_timeout` now carries the last
+// transient GET status/error seen during the Bound wait — without this,
+// an all-transient timeout logged only `code: 'bind_timeout'` with no
+// cause at all, since `httpStatus` is unset for that code. Include the
+// message for every `AgentVolumeError` rather than special-casing one code.
 function diagnosticOf(err: unknown): string | undefined {
   if (err instanceof AgentVolumeError) {
-    return undefined;
+    return err.message;
   }
   return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
 }

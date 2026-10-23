@@ -212,6 +212,23 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   Sandbox state (e.g. codex's ~414 MB `~/.codex`) is ephemeral storage
   too.
 
+- **`helm upgrade --reuse-values` can drop a new chart default for a key
+  nested under an existing map, instead of falling back to it.** Adding
+  `route.timeoutSeconds` under the existing `route:` map (#79 round 2)
+  rendered `haproxy.router.openshift.io/timeout: "0s"` after `--reuse-values`
+  against a release whose stored values predated the key, even though
+  `helm template` against the same chart directory renders the correct
+  default on its own. `dev-install`'s own `console` release already
+  avoids this by always using `--reset-values` (see
+  `infra/dev-install/README.md` § Upgrading), but a manual `helm upgrade
+  --reuse-values` does not get that protection — pass the previous
+  release's values explicitly with `-f <captured values.yaml>` instead
+  of `--reuse-values` when the chart has grown a new key, or `--set` the
+  new key explicitly. The template itself should still guard with
+  `| default <value>` so a missing/zero value never renders as `0s`
+  (or an equivalently broken render) regardless of how the values were
+  assembled.
+
 ## ccbox images
 
 - `/home/coder` ships `0700 coder:1000`; OpenShell execs as an arbitrary

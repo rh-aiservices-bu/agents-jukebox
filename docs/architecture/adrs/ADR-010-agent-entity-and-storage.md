@@ -130,7 +130,7 @@ Option 2.
 > was already decided.
 >
 > **Security note (round-1 review, #79):** the console Role grants
-> `get/list/create/delete/patch` on `persistentvolumeclaims`
+> `get/create/delete/patch` on `persistentvolumeclaims`
 > namespace-wide (`create` cannot be scoped by `resourceNames`); `remove`
 > and `orphan` guard against acting on anything other than an exact
 > `agent-<uuid>` name, but the namespace also holds the gateway's and

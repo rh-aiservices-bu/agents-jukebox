@@ -26,9 +26,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   /api/agents/:id` now acts on `deleteData`: `true` deletes the PVC,
   `false` labels it `agents-jukebox.io/orphaned=true` for a cluster
   admin to reclaim later. New errors `502 volume_provision_failed` /
-  `volume_delete_failed`. Chart: RBAC on `persistentvolumeclaims` for
-  the console Role, `agentVolumes.*` values, dev-install requires the
-  RWX storage class to bind Immediately.
+  `volume_delete_failed`. Chart: Role grants `get/create/delete/patch`
+  (no `list`) on `persistentvolumeclaims` for the console ServiceAccount,
+  `agentVolumes.*` values, a new Route `haproxy.router.openshift.io/timeout`
+  annotation (`route.timeoutSeconds`, default 90s) sized to the worst
+  case of create + Bound wait + one GET + rollback, dev-install requires
+  the RWX storage class to bind Immediately.
 - Agent API (#78): `GET`/`POST /api/agents`, `GET`/`PATCH`/`DELETE
   /api/agents/:id`, `PUT /api/agents/:id/shares` behind the session
   gate. Every by-id route goes through `loadAgentForUser` (owner, admin,

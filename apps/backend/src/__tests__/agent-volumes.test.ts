@@ -284,6 +284,58 @@ describe('createAgentVolumes.provision', () => {
     ).rejects.toMatchObject({ code: 'bind_timeout' });
   });
 
+  // #79 round-2 quality L3: an all-transient Bound wait must not report
+  // `bind_timeout` with no cause — the last transient GET status/error is
+  // carried into the thrown message (and from there into the log via
+  // `diagnosticOf`, see agent-routes.test.ts).
+  it('bind_timeout carries the last transient HTTP status when every GET was a transient 503', async () => {
+    const request: KubeRequest = async (req) => {
+      if (req.method === 'POST') return { status: 201, body: '' };
+      return { status: 503, body: 'apiserver busy' };
+    };
+    let t = 0;
+    const volumes = createAgentVolumes({
+      config: config({ bindTimeoutMs: 10 }),
+      workspace: 'default',
+      request,
+      sleep: async () => {
+        t += 20;
+      },
+      now: () => t,
+    });
+
+    await expect(
+      volumes.provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) }),
+    ).rejects.toMatchObject({
+      code: 'bind_timeout',
+      message: expect.stringContaining('HTTP 503'),
+    });
+  });
+
+  it('bind_timeout carries the last transient error message when every GET threw', async () => {
+    const request: KubeRequest = async (req) => {
+      if (req.method === 'POST') return { status: 201, body: '' };
+      throw new Error('socket hang up');
+    };
+    let t = 0;
+    const volumes = createAgentVolumes({
+      config: config({ bindTimeoutMs: 10 }),
+      workspace: 'default',
+      request,
+      sleep: async () => {
+        t += 20;
+      },
+      now: () => t,
+    });
+
+    await expect(
+      volumes.provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) }),
+    ).rejects.toMatchObject({
+      code: 'bind_timeout',
+      message: expect.stringContaining('socket hang up'),
+    });
+  });
+
   it('rejects a mismatched agentId/volumeName pair (quality/conformance L2)', async () => {
     const { request } = makeFakeRequest(() => ({ status: 201, body: '' }));
     const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
