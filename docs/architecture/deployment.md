@@ -20,7 +20,8 @@ One namespace `$NS` holds:
   `agents-jukebox-console` (3000) and `agents-jukebox-postgresql` (5432);
   Deployment `agents-jukebox-console` (container `console`, probes
   `/api/health`); StatefulSet `agents-jukebox-postgresql`; Route
-  `agents-jukebox`) — one image
+  `agents-jukebox`; ResourceQuota `agents-jukebox-storage` (optional,
+  on by default — `storageQuota.*`, #139) — one image
   `quay.io/rh-aiservices-bu/agents-jukebox:<tag>` serving `/api/*`, the
   `/term/<name>` websocket and the built SPA (SPA fallback for other GET
   paths, hashed `/assets/*` cached immutable, `index.html` `no-cache`).
@@ -120,6 +121,26 @@ There is also an `AGENT_VOLUME_NAMESPACE` env var with no chart value: it
 must equal the gateway's sandbox namespace (both the RBAC Role and the
 gateway's admission check assume it), which in practice is always the
 console's own ServiceAccount namespace — leave it unset.
+
+### `agentLimits.*` (#139)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `agentLimits.maxPerUser` | `AGENT_MAX_PER_USER` | `5` | `POST /api/agents` answers `409 agent_limit_reached` once a non-admin caller owns this many agents. `0` = no cap. Members of `console.auth.adminGroup` are exempt (the namespace storage quota below still bounds them). Runtime adjustment by a portal admin is #141 — until then this is deploy-time only (re-run `install.sh console` / `helm upgrade`). |
+
+### `storageQuota.*` (#139)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `storageQuota.enabled` | — (dev-install `STORAGE_QUOTA_ENABLED`) | `false` in the chart, `true` in dev-install | Renders a namespace `ResourceQuota` named `agents-jukebox-storage` capping PVC count and total requested storage. Off by default in the chart (a platform-admin opt-in — writing a `ResourceQuota` needs more than the namespace `admin` role; the console's own Role never requests `resourcequotas`, see `console-role.yaml`); dev-install turns it on by default. |
+| `storageQuota.persistentVolumeClaims` | — (dev-install `STORAGE_QUOTA_PVCS`) | `30` | Counts **every** PVC in the namespace, not just agent volumes — the PostgreSQL data PVC, the gateway's own data PVC, and the shared repos PVC count too (3 "infra" PVCs with the chart's current topology). Formula: `3 + maxPerUser × expected concurrent users + headroom`. Required when `storageQuota.enabled` is true — `helm template`/`install` fails loud if unset. |
+| `storageQuota.requestsStorage` | — (dev-install `STORAGE_QUOTA_STORAGE`) | `300Gi` | Same accounting, by requested storage: ~12Gi of infra PVCs (PostgreSQL 1Gi + gateway data 1Gi + repos-pvc 10Gi at their current sizes) plus `maxPerUser × expected concurrent users × agentVolumes.size`. Required when `storageQuota.enabled` is true. |
+
+This object is chart-owned: `helm upgrade` re-renders it (shrinking or
+growing the quota), setting `storageQuota.enabled: false` and
+upgrading removes it, and `helm uninstall` removes it along with the
+rest of the release — there is nothing here for an operator to clean
+up by hand.
 
 ## Prerequisites
 

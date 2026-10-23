@@ -113,6 +113,10 @@
   `src/__tests__/helpers/agents.ts`). Agent create/delete go through
   `agents/volumes.ts` (#79) for the per-agent PVC; its Kubernetes REST
   seam is `KubeRequest` (`node:https`, no `@kubernetes/client-node`).
+  Create goes through `store.createAgentWithinLimit` (row-locked count,
+  `AGENT_MAX_PER_USER` / `agents/limits.ts`, #139) unless the caller is
+  admin or the cap is 0; never count-then-insert outside that
+  transaction.
 - Never log a token, cookie, code or secret: log `OidcError.code` and claim
   names only (invariant 3).
 - The raw `http.Server 'upgrade'` listener in `term/term.ts` runs outside

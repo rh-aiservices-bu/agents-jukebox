@@ -12,14 +12,22 @@ import type {
   AgentSummary,
 } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { AgentNameTakenError, AgentNotFoundError, AgentOwnerUnknownError } from '../db/index.js';
 import {
+  AgentLimitReachedError,
+  AgentNameTakenError,
+  AgentNotFoundError,
+  AgentOwnerUnknownError,
+} from '../db/index.js';
+import {
+  AGENT_LIMIT_REACHED,
   AGENT_NAME_TAKEN,
   AGENT_NOT_FOUND,
   agentError,
   callerFromRequest,
   type LoadAgentForUser,
+  STORAGE_QUOTA_EXCEEDED,
 } from './access.js';
+import type { AgentLimits } from './limits.js';
 import type { AgentStore } from './store.js';
 import {
   parseCreateAgentBody,
@@ -34,6 +42,7 @@ export interface AgentRouteDeps {
   loadAgentForUser: LoadAgentForUser;
   adminGroup: string | undefined;
   volumes: AgentVolumes;
+  limits: AgentLimits;
 }
 
 // #79: AgentVolumeError carries a code + optional HTTP status; never log
@@ -91,7 +100,7 @@ function agentRouteErrorHandler(err: FastifyError, req: FastifyRequest, reply: F
 }
 
 export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps): void {
-  const { store, loadAgentForUser, adminGroup, volumes } = deps;
+  const { store, loadAgentForUser, adminGroup, volumes, limits } = deps;
 
   // 1. List
   app.get('/api/agents', { errorHandler: agentRouteErrorHandler }, async (req, reply) => {
@@ -132,19 +141,32 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       }
       const id = randomUUID();
       const volumeName = agentVolumeName(id);
+      // #139: admins are exempt from the per-user cap (ADR-011 amendment,
+      // "admins may do everything"); the namespace storage quota still
+      // bounds everyone. cap === 0 disables the cap entirely.
+      const caller = callerFromRequest(req, adminGroup);
+      const cap = caller.admin ? 0 : limits.maxAgentsPerUser;
+      const createInput = {
+        id,
+        name: fields.name,
+        description: fields.description,
+        ownerSub: req.user.sub,
+        harness: fields.harness,
+        storageMode: fields.storageMode,
+        volumeName,
+        sharedVolumeName: fields.sharedVolumeName,
+      };
       let agent: Agent;
       try {
-        agent = await store.createAgent({
-          id,
-          name: fields.name,
-          description: fields.description,
-          ownerSub: req.user.sub,
-          harness: fields.harness,
-          storageMode: fields.storageMode,
-          volumeName,
-          sharedVolumeName: fields.sharedVolumeName,
-        });
+        agent =
+          cap > 0
+            ? await store.createAgentWithinLimit(createInput, cap)
+            : await store.createAgent(createInput);
       } catch (err) {
+        if (err instanceof AgentLimitReachedError) {
+          req.log.info({ limit: err.limit }, 'agent create: per-user cap reached');
+          return reply.code(409).send(AGENT_LIMIT_REACHED(err.limit));
+        }
         if (err instanceof AgentNameTakenError) {
           return reply.code(409).send(AGENT_NAME_TAKEN);
         }
@@ -160,7 +182,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       try {
         await volumes.provision({ agentId: id, volumeName });
       } catch (err) {
-        req.log.error(
+        // #139: a quota rejection is expected capacity exhaustion, not an
+        // operational fault — log at warn, not error.
+        const quota = err instanceof AgentVolumeError && err.code === 'quota_exceeded';
+        req.log[quota ? 'warn' : 'error'](
           {
             agentId: id,
             volumeName,
@@ -178,8 +203,14 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         // for that one case; every other provision failure still rolls
         // back (a create that merely timed out may have succeeded
         // server-side, and bind_* failures mean a real PVC was created).
+        // #139: a quota rejection is likewise skipped — the ResourceQuota
+        // admission check rejected the object before it was created, so
+        // there is nothing to roll back either.
         const skipRollbackRemove =
-          err instanceof AgentVolumeError && err.code === 'create_failed' && err.httpStatus === 409;
+          (err instanceof AgentVolumeError &&
+            err.code === 'create_failed' &&
+            err.httpStatus === 409) ||
+          quota;
         if (!skipRollbackRemove) {
           await volumes
             .remove(volumeName)
@@ -193,6 +224,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         await store
           .deleteAgent(id)
           .catch((e) => req.log.error({ agentId: id, err: e }, 'agent row rollback failed'));
+        if (quota) {
+          return reply.code(507).send(STORAGE_QUOTA_EXCEEDED);
+        }
         return reply
           .code(502)
           .send(agentError('volume_provision_failed', 'the agent volume could not be provisioned'));

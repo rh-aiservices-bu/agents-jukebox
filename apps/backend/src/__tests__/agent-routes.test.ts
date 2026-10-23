@@ -11,6 +11,7 @@ import {
   createFakeAgentVolumes,
   createMemoryAgentStore,
   GROUP_MEMBER,
+  NO_AGENT_LIMIT,
   OWNER,
   SHARED_USER,
   STRANGER,
@@ -42,7 +43,7 @@ async function setup(): Promise<Ctx> {
   const volumes = createFakeAgentVolumes();
   const app = await createApp({
     auth: await testAuthDeps(),
-    agents: { store, volumes },
+    agents: { store, volumes, limits: NO_AGENT_LIMIT },
   });
   return { store, app, agentA, agentB, volumes };
 }
@@ -325,7 +326,10 @@ describe('DELETE /api/agents/:id', () => {
     const volumes = createFakeAgentVolumes();
     const store = createMemoryAgentStore();
     const { agentA, agentB } = await seedAgentFixture(store);
-    const app = await createApp({ auth: await testAuthDeps(), agents: { store, volumes } });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+    });
     try {
       const resTrue = await withSession(
         app,
@@ -352,7 +356,10 @@ describe('DELETE /api/agents/:id', () => {
     const volumes = createFakeAgentVolumes({ failRemove: true });
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
-    const app = await createApp({ auth: await testAuthDeps(), agents: { store, volumes } });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+    });
     try {
       const res = await withSession(
         app,
@@ -370,7 +377,10 @@ describe('DELETE /api/agents/:id', () => {
     const volumes = createFakeAgentVolumes({ failOrphan: true });
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
-    const app = await createApp({ auth: await testAuthDeps(), agents: { store, volumes } });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+    });
     try {
       const res = await withSession(
         app,
@@ -935,7 +945,10 @@ describe('POST /api/agents validation', () => {
   it('provisions the agent volume under the name the 201 body reports', async () => {
     const volumes = createFakeAgentVolumes();
     const store = createMemoryAgentStore();
-    const app = await createApp({ auth: await testAuthDeps(), agents: { store, volumes } });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+    });
     try {
       const res = await withSession(
         app,
@@ -958,7 +971,10 @@ describe('POST /api/agents validation', () => {
   it('volume provisioning failure -> 502, rolls back the volume and the agent row', async () => {
     const volumes = createFakeAgentVolumes({ failProvision: true });
     const store = createMemoryAgentStore();
-    const app = await createApp({ auth: await testAuthDeps(), agents: { store, volumes } });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+    });
     try {
       const res = await withSession(
         app,
@@ -981,7 +997,10 @@ describe('POST /api/agents validation', () => {
   it('volume provisioning failure, rollback remove ALSO fails -> still 502, agent absent', async () => {
     const volumes = createFakeAgentVolumes({ failProvision: true, failRemove: true });
     const store = createMemoryAgentStore();
-    const app = await createApp({ auth: await testAuthDeps(), agents: { store, volumes } });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+    });
     try {
       const res = await withSession(
         app,
@@ -1004,7 +1023,10 @@ describe('POST /api/agents validation', () => {
   it('volume create 409 -> 502, skips the rollback remove (quality/security L1, boundary F3)', async () => {
     const volumes = createFakeAgentVolumes({ failProvision: true, failProvisionStatus: 409 });
     const store = createMemoryAgentStore();
-    const app = await createApp({ auth: await testAuthDeps(), agents: { store, volumes } });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+    });
     try {
       const res = await withSession(
         app,
@@ -1031,7 +1053,7 @@ describe('POST /api/agents validation', () => {
     const volumes = createFakeAgentVolumes();
     const staleApp = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes },
+      agents: { store, volumes, limits: NO_AGENT_LIMIT },
     });
     try {
       const res = await withSession(
@@ -1066,6 +1088,372 @@ describe('POST /api/agents validation', () => {
     expect(res.json()).toEqual({ error: { code: 'internal', message: 'internal error' } });
     expect(res.body).not.toContain('boom');
     spy.mockRestore();
+  });
+});
+
+describe('POST /api/agents per-user cap (#139)', () => {
+  it('OWNER owns agentA, cap 1 -> 409 agent_limit_reached, zero volume calls', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    await seedAgentFixture(store);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: '/api/agents', payload: { name: 'over-cap', harness: 'ccbox' } });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'agent_limit_reached');
+      expect(volumes.calls).toEqual([]);
+      const all = await store.listAllAgents();
+      expect(all.find((a) => a.name === 'over-cap')).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('OWNER, cap 2 -> 201, 201, then 409; exactly two provision calls', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: { maxAgentsPerUser: 2 } },
+    });
+    try {
+      const sess = withSession(app, OWNER);
+      const r1 = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'c1', harness: 'ccbox' },
+      });
+      const r2 = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'c2', harness: 'ccbox' },
+      });
+      const r3 = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'c3', harness: 'ccbox' },
+      });
+      expect(r1.statusCode).toBe(201);
+      expect(r2.statusCode).toBe(201);
+      expect(r3.statusCode).toBe(409);
+      expectErrorBody(r3.json(), 'agent_limit_reached');
+      expect(volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('shared agents do not count toward the cap', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    await seedAgentFixture(store); // agentA shared with SHARED_USER, who owns 0
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+    });
+    try {
+      const res = await withSession(
+        app,
+        SHARED_USER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'shared-create', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(201);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('admin is exempt from the cap: two creates both 201, two provision calls', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+    });
+    try {
+      const sess = withSession(app, ADMIN);
+      const r1 = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'admin-c1', harness: 'ccbox' },
+      });
+      const r2 = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'admin-c2', harness: 'ccbox' },
+      });
+      expect(r1.statusCode).toBe(201);
+      expect(r2.statusCode).toBe(201);
+      expect(volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('cap 0 = unlimited: OWNER creates 3 agents, all 201', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: { maxAgentsPerUser: 0 } },
+    });
+    try {
+      const sess = withSession(app, OWNER);
+      for (const name of ['u1', 'u2', 'u3']) {
+        const res = await sess({
+          method: 'POST',
+          url: '/api/agents',
+          payload: { name, harness: 'ccbox' },
+        });
+        expect(res.statusCode).toBe(201);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('validation precedes the cap: invalid name -> 400 invalid_name, zero volume calls', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+    });
+    try {
+      const sess = withSession(app, OWNER);
+      await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'first', harness: 'ccbox' },
+      });
+      const res = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: '', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'invalid_name');
+      expect(volumes.calls).toHaveLength(1); // only the first, successful create
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('validation precedes the cap: shared storageMode -> 400 shared_volume_not_registered, zero volume calls', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+    });
+    try {
+      const sess = withSession(app, OWNER);
+      await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'first', harness: 'ccbox' },
+      });
+      const res = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: {
+          name: 'second',
+          harness: 'ccbox',
+          storageMode: 'shared',
+          sharedVolumeName: 'team-data',
+        },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_volume_not_registered');
+      expect(volumes.calls).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('at the cap, a taken name still answers agent_limit_reached (pins the check order)', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+    });
+    try {
+      const sess = withSession(app, OWNER);
+      await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'taken', harness: 'ccbox' },
+      });
+      const res = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'taken', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'agent_limit_reached');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('stale session (owner unknown), cap 1 -> 401 unauthenticated, zero volume calls', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore({ knownOwners: [] });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: '/api/agents', payload: { name: 'ghost', harness: 'ccbox' } });
+      expect(res.statusCode).toBe(401);
+      expect(res.json().error.code).toBe('unauthenticated');
+      expect(volumes.calls).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('delete frees a slot: at cap 1, DELETE then POST succeeds', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+    });
+    try {
+      const sess = withSession(app, OWNER);
+      const del = await sess({
+        method: 'DELETE',
+        url: `/api/agents/${agentA.id}?deleteData=true`,
+      });
+      expect(del.statusCode).toBe(204);
+      const res = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'after-delete', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(201);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('failed provision frees the slot: cap 1, second POST on a healthy store succeeds', async () => {
+    const failingVolumes = createFakeAgentVolumes({ failProvision: true });
+    const store = createMemoryAgentStore();
+    const limits = { maxAgentsPerUser: 1 };
+    const failingApp = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: failingVolumes, limits },
+    });
+    try {
+      const res = await withSession(
+        failingApp,
+        SHARED_USER,
+      )({ method: 'POST', url: '/api/agents', payload: { name: 'will-fail', harness: 'ccbox' } });
+      expect(res.statusCode).toBe(502);
+    } finally {
+      await failingApp.close();
+    }
+
+    const healthyVolumes = createFakeAgentVolumes();
+    const healthyApp = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: healthyVolumes, limits },
+    });
+    try {
+      const res = await withSession(
+        healthyApp,
+        SHARED_USER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'will-succeed', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(201);
+    } finally {
+      await healthyApp.close();
+    }
+  });
+
+  it('quota exceeded -> 507 storage_quota_exceeded, no rollback remove, agent absent', async () => {
+    const volumes = createFakeAgentVolumes({
+      failProvision: true,
+      failProvisionCode: 'quota_exceeded',
+      failProvisionStatus: 403,
+    });
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: '/api/agents', payload: { name: 'quota-test', harness: 'ccbox' } });
+      expect(res.statusCode).toBe(507);
+      expectErrorBody(res.json(), 'storage_quota_exceeded');
+      expect(volumes.calls.map((c) => c.op)).toEqual(['provision']);
+      const all = await store.listAllAgents();
+      expect(all.find((a) => a.name === 'quota-test')).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('plain 403 create_failed still -> 502 volume_provision_failed with rollback remove (regression guard)', async () => {
+    const volumes = createFakeAgentVolumes({ failProvision: true, failProvisionStatus: 403 });
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: '/api/agents', payload: { name: '403-test', harness: 'ccbox' } });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'volume_provision_failed');
+      expect(volumes.calls.map((c) => c.op)).toEqual(['provision', 'remove']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('unauthenticated with cap 1 -> 401, zero volume calls', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'unauthenticated-test', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(401);
+      expect(volumes.calls).toEqual([]);
+    } finally {
+      await app.close();
+    }
   });
 });
 

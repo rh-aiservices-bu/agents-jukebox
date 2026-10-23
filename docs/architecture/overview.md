@@ -169,7 +169,7 @@ confirms harness state lands entirely under `HOME`.
 | `gateway/` | The only place that imports the OpenShell SDK at runtime; facade with deterministic requestIds and the bump-once retry (ADR-009) |
 | `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog) |
 | `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts`) — see § Console authentication |
-| `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management |
+| `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent cap (`limits.ts`, #139) |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
 | `credentials/` | Relay to providers, profile generation per harness, log scrubbing |
 | `term/` | `POST /api/term/ticket` and the raw `'upgrade'` listener (Origin → ticket → name, rejected before the handshake), tmux + websocket bridge, starts the harness on first attach (#69) |
@@ -280,6 +280,9 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   `POST /api/agents`). Deleting an agent with `deleteData=false` labels
   its PVC `agents-jukebox.io/orphaned=true` and strips the attachable
   label instead of deleting it, for a cluster admin to reclaim later.
+  Bounded by a per-user agent cap (`agentLimits.maxPerUser`, default 5,
+  admins exempt) and, optionally, a namespace storage `ResourceQuota`
+  (`storageQuota.*`, on by default) — #139.
 - Harness images: `quay.io/guimou/<box>:<tag>@sha256:<digest>` adapted to
   run as an arbitrary uid [M6, #68]: per-harness state dirs pre-created
   0777 under `/sandbox` (manifest `/etc/codebox/sandbox-state-dirs`,

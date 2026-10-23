@@ -1,11 +1,12 @@
 import type { Agent, AgentShare } from '@agents-jukebox/shared';
-import type { Queryable } from '../db/connection.js';
+import type { TransactionalDb } from '../db/connection.js';
 import {
   type AgentPatch,
   type AgentPrincipal,
   type AgentWithShares,
   type CreateAgentInput,
   createAgent,
+  createAgentWithinLimit,
   deleteAgent,
   getAgentWithShares,
   listAllAgents,
@@ -22,6 +23,9 @@ export interface AgentStore {
   listAllAgents(): Promise<Agent[]>;
   getAgentWithShares(id: string): Promise<AgentWithShares | undefined>;
   createAgent(input: CreateAgentInput): Promise<Agent>;
+  // #139: the row-locked, capped create path — only called when a cap
+  // applies (non-admin, cap > 0).
+  createAgentWithinLimit(input: CreateAgentInput, maxOwnedAgents: number): Promise<Agent>;
   updateAgent(id: string, patch: AgentPatch): Promise<Agent | undefined>;
   deleteAgent(id: string): Promise<boolean>;
   replaceShares(
@@ -31,12 +35,14 @@ export interface AgentStore {
   ): Promise<AgentShare[]>;
 }
 
-export function bindAgentStore(db: Queryable): AgentStore {
+export function bindAgentStore(db: TransactionalDb): AgentStore {
   return {
     listVisibleAgents: (principal) => listVisibleAgents(db, principal),
     listAllAgents: () => listAllAgents(db),
     getAgentWithShares: (id) => getAgentWithShares(db, id),
     createAgent: (input) => createAgent(db, input),
+    createAgentWithinLimit: (input, maxOwnedAgents) =>
+      createAgentWithinLimit(db, input, maxOwnedAgents),
     updateAgent: (id, patch) => updateAgent(db, id, patch),
     deleteAgent: (id) => deleteAgent(db, id),
     replaceShares: (agentId, grants, grantedBy) => replaceShares(db, agentId, grants, grantedBy),

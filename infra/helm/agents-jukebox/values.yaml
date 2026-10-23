@@ -134,6 +134,27 @@ agentVolumes:
   size: 10Gi
   bindTimeoutMs: 60000
 
+# Per-user agent cap (#139, ADR-010 amendment): POST /api/agents answers
+# 409 agent_limit_reached once a non-admin user owns this many agents.
+# 0 = no cap. Admins (console.auth.adminGroup) are exempt. Adjustable at
+# runtime by the portal admin later (#141).
+agentLimits:
+  maxPerUser: 5
+
+# Namespace ResourceQuota on PVC count and requested storage (#139).
+# Counts EVERY PVC in the release namespace — the gateway's and
+# PostgreSQL's too. Off by default: writing resourcequotas needs more
+# than the namespace `admin` role. The console's Role never gets quota
+# access. Size:
+#   persistentVolumeClaims = 3 infra + maxPerUser × users + headroom
+#   requestsStorage = 12Gi infra + maxPerUser × users × agentVolumes.size + headroom
+# (infra = data-agents-jukebox-postgresql-0 1Gi, openshell-data-openshell-0
+#  1Gi, repos-pvc 10Gi). Defaults: 5 users × 5 agents × 10Gi + headroom.
+storageQuota:
+  enabled: false
+  persistentVolumeClaims: 30
+  requestsStorage: 300Gi
+
 # TODO(#83): remove with the repos PVC mount (8.7)
 # Shared repos PVC (ADR-002/ADR-003): one RWX claim in the gateway's
 # sandbox namespace, mounted by every worker sandbox AND the console

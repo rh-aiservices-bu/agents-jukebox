@@ -204,7 +204,27 @@ export type AgentVolumeErrorCode =
   | 'bind_failed'
   | 'bind_timeout'
   | 'delete_failed'
-  | 'orphan_failed';
+  | 'orphan_failed'
+  | 'quota_exceeded';
+
+// #139: distinguishes a namespace ResourceQuota admission rejection from
+// an RBAC 403 ("cannot create resource ...") or any other 403 body. Pure
+// and defensive — the body is Kubernetes API server text, inspected only,
+// never copied into a thrown message or a log line (CWE-209).
+export function isQuotaExceeded(body: string): boolean {
+  let parsed: { kind?: unknown; reason?: unknown; message?: unknown };
+  try {
+    parsed = JSON.parse(body) as typeof parsed;
+  } catch {
+    return false;
+  }
+  return (
+    parsed.kind === 'Status' &&
+    parsed.reason === 'Forbidden' &&
+    typeof parsed.message === 'string' &&
+    parsed.message.includes('exceeded quota')
+  );
+}
 
 export class AgentVolumeError extends Error {
   constructor(
@@ -273,6 +293,18 @@ export function createAgentVolumes(deps: {
         contentType: 'application/json',
       });
       if (createRes.status !== 201) {
+        // #139: a namespace ResourceQuota admission rejection is a
+        // distinct, non-retryable condition (507 storage_quota_exceeded,
+        // not the generic 502 volume_provision_failed). Checked before
+        // the generic create_failed throw; the body is only inspected
+        // (isQuotaExceeded), never copied into the message (CWE-209).
+        if (createRes.status === 403 && isQuotaExceeded(createRes.body)) {
+          throw new AgentVolumeError(
+            'quota_exceeded',
+            `agent volume create rejected by a namespace ResourceQuota: POST ${createPath} returned HTTP 403`,
+            403,
+          );
+        }
         // #79 round-1 quality L3: the message now names the path that was
         // actually requested (the collection path), not the item path.
         throw new AgentVolumeError(

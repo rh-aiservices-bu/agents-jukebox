@@ -71,6 +71,15 @@ spec:
               value: {{ .Values.agentVolumes.size | quote }}
             - name: AGENT_VOLUME_BIND_TIMEOUT_MS
               value: {{ .Values.agentVolumes.bindTimeoutMs | int | quote }}
+            # #139: nil-safe (not `default`, which would turn an explicit
+            # 0 into the backend's own default 5) so `--reuse-values`
+            # against a release that predates this key falls back to the
+            # backend's compiled-in default instead of rendering "0".
+            {{- $limits := .Values.agentLimits | default dict }}
+            {{- if not (kindIs "invalid" $limits.maxPerUser) }}
+            - name: AGENT_MAX_PER_USER
+              value: {{ $limits.maxPerUser | int | quote }}
+            {{- end }}
             # File PATHS only — the console reads each path to a Buffer;
             # secret material never transits env (invariant 6).
             - name: OPENSHELL_CLIENT_CERT

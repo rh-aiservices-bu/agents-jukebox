@@ -31,6 +31,17 @@ export const AGENT_NAME_TAKEN: AgentErrorBody = agentError(
   'agent_name_taken',
   'an agent with this name already exists',
 );
+// #139: per-user cap (409, the caller can resolve it by deleting an agent)
+// and namespace storage quota (507, the caller cannot fix it alone).
+export const AGENT_LIMIT_REACHED = (limit: number): AgentErrorBody =>
+  agentError(
+    'agent_limit_reached',
+    `you already own the maximum of ${limit} agents; delete one to create another`,
+  );
+export const STORAGE_QUOTA_EXCEEDED: AgentErrorBody = agentError(
+  'storage_quota_exceeded',
+  'the platform storage quota is full; ask an administrator',
+);
 
 export interface AgentCaller extends AgentPrincipal {
   admin: boolean;

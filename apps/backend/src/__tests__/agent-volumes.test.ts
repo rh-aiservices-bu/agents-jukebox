@@ -4,6 +4,7 @@ import {
   agentVolumeName,
   composeAgentPvc,
   createAgentVolumes,
+  isQuotaExceeded,
   type KubeRequest,
   loadAgentVolumeConfig,
 } from '../agents/volumes.js';
@@ -171,6 +172,58 @@ describe('createAgentVolumes.provision', () => {
       .catch((e) => e);
     expect(err).toMatchObject({ code: 'create_failed', httpStatus: 409 });
     expect((err as Error).message).not.toContain('super-secret-conflict-body');
+  });
+
+  it('quota_exceeded — 403 namespace ResourceQuota rejection, no body leak, no GET poll', async () => {
+    const quotaBody = JSON.stringify({
+      kind: 'Status',
+      apiVersion: 'v1',
+      status: 'Failure',
+      reason: 'Forbidden',
+      message:
+        'persistentvolumeclaims "agent-a0000000-0000-4000-8000-000000000001" is forbidden: ' +
+        'exceeded quota: agents-jukebox-storage, requested: requests.storage=10Gi, ' +
+        'used: requests.storage=290Gi, limited: requests.storage=300Gi',
+    });
+    const { request, calls } = makeFakeRequest(() => ({ status: 403, body: quotaBody }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    const err = await volumes
+      .provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) })
+      .catch((e) => e);
+    expect(err).toMatchObject({ code: 'quota_exceeded', httpStatus: 403 });
+    expect((err as Error).message).not.toContain('exceeded quota');
+    expect((err as Error).message).not.toContain('limited');
+    expect((err as Error).message).not.toContain('agents-jukebox-storage');
+    // One POST, no GET poll — the create itself was rejected.
+    expect(calls).toHaveLength(1);
+  });
+
+  it('403 RBAC Status (cannot create resource) stays create_failed', async () => {
+    const rbacBody = JSON.stringify({
+      kind: 'Status',
+      reason: 'Forbidden',
+      message:
+        'persistentvolumeclaims is forbidden: User "system:serviceaccount:openshell:agents-jukebox-console" ' +
+        'cannot create resource "persistentvolumeclaims" in API group ""',
+    });
+    const { request } = makeFakeRequest(() => ({ status: 403, body: rbacBody }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    const err = await volumes
+      .provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) })
+      .catch((e) => e);
+    expect(err).toMatchObject({ code: 'create_failed', httpStatus: 403 });
+  });
+
+  it('403 with a non-JSON body stays create_failed', async () => {
+    const { request } = makeFakeRequest(() => ({ status: 403, body: 'not json at all' }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    const err = await volumes
+      .provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) })
+      .catch((e) => e);
+    expect(err).toMatchObject({ code: 'create_failed', httpStatus: 403 });
   });
 
   it('bind_failed — phase Lost', async () => {
@@ -448,6 +501,44 @@ describe('createAgentVolumes namespace fallback', () => {
     expect(calls[0]?.path).toBe(
       `/api/v1/namespaces/from-sa-file/persistentvolumeclaims/${VOLUME_NAME}`,
     );
+  });
+});
+
+describe('isQuotaExceeded', () => {
+  it('valid quota Status -> true', () => {
+    expect(
+      isQuotaExceeded(
+        JSON.stringify({
+          kind: 'Status',
+          reason: 'Forbidden',
+          message: 'persistentvolumeclaims is forbidden: exceeded quota: agents-jukebox-storage',
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it("reason 'Forbidden' without the phrase -> false", () => {
+    expect(
+      isQuotaExceeded(
+        JSON.stringify({ kind: 'Status', reason: 'Forbidden', message: 'not permitted here' }),
+      ),
+    ).toBe(false);
+  });
+
+  it("phrase present but kind !== 'Status' -> false", () => {
+    expect(
+      isQuotaExceeded(
+        JSON.stringify({ kind: 'Other', reason: 'Forbidden', message: 'exceeded quota: x' }),
+      ),
+    ).toBe(false);
+  });
+
+  it('empty string -> false', () => {
+    expect(isQuotaExceeded('')).toBe(false);
+  });
+
+  it('garbage (non-JSON) -> false', () => {
+    expect(isQuotaExceeded('not json')).toBe(false);
   });
 });
 

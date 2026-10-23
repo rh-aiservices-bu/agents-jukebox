@@ -6,7 +6,7 @@ import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
 import { upsertUser } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
-import { createFakeAgentVolumes } from './helpers/agents.js';
+import { createFakeAgentVolumes, NO_AGENT_LIMIT } from './helpers/agents.js';
 import { testAuthDeps, withSession } from './helpers/auth.js';
 import { createTestSchema, describeWithDatabase } from './helpers/test-database.js';
 
@@ -15,22 +15,37 @@ const MEMBER: SessionClaims = { sub: 'member-sub', username: 'member', groups: [
 const STRANGER: SessionClaims = { sub: 'stranger-sub', username: 'stranger', groups: [] };
 const ADMIN_SUB = 'admin-sub';
 
-async function withApiDb(fn: (app: FastifyInstance, pool: Pool) => Promise<void>): Promise<void> {
+async function withApiDb(
+  fn: (
+    app: FastifyInstance,
+    pool: Pool,
+    volumes: ReturnType<typeof createFakeAgentVolumes>,
+  ) => Promise<void>,
+  opts?: { maxAgentsPerUser?: number; poolMax?: number },
+): Promise<void> {
   const s = await createTestSchema();
-  const pool = s.createPool();
+  const pool = s.createPool(opts?.poolMax);
   await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
   await upsertUser(pool, { sub: 'owner-sub', username: 'owner', groups: [] });
   await upsertUser(pool, { sub: 'shared-sub', username: 'shared', groups: [] });
   await upsertUser(pool, { sub: 'member-sub', username: 'member', groups: ['team-a'] });
   await upsertUser(pool, { sub: 'stranger-sub', username: 'stranger', groups: [] });
   await upsertUser(pool, { sub: ADMIN_SUB, username: 'admin', groups: ['agents-jukebox-admins'] });
+  const volumes = createFakeAgentVolumes();
   // createApp without { db: pool }: onClose would end the pool and s.drop() would end it again.
   const app = await createApp({
     auth: await testAuthDeps(),
-    agents: { store: bindAgentStore(pool), volumes: createFakeAgentVolumes() },
+    agents: {
+      store: bindAgentStore(pool),
+      volumes,
+      limits:
+        opts?.maxAgentsPerUser === undefined
+          ? NO_AGENT_LIMIT
+          : { maxAgentsPerUser: opts.maxAgentsPerUser },
+    },
   });
   try {
-    await fn(app, pool);
+    await fn(app, pool, volumes);
   } finally {
     await app.close();
     await s.drop();
@@ -175,5 +190,37 @@ describeWithDatabase('agent API (integration)', () => {
       });
       expect(put.statusCode).toBe(404);
     });
+  });
+
+  // #139 D6: route-level race against the real per-user-cap transaction —
+  // the row lock on the owner's users row must serialize concurrent
+  // creates so the cap is never exceeded, even under real PostgreSQL
+  // concurrency.
+  it('concurrent creates never exceed the per-user cap (#139 race)', async () => {
+    await withApiDb(
+      async (app, _pool, volumes) => {
+        const results = await Promise.all(
+          Array.from({ length: 5 }, (_, i) =>
+            withSession(
+              app,
+              OWNER,
+            )({
+              method: 'POST',
+              url: '/api/agents',
+              payload: { name: `race-${i}`, harness: 'ccbox' },
+            }),
+          ),
+        );
+        const statuses = results.map((r) => r.statusCode).sort();
+        expect(statuses).toEqual([201, 201, 409, 409, 409]);
+        for (const r of results) {
+          if (r.statusCode === 409) {
+            expect(r.json().error.code).toBe('agent_limit_reached');
+          }
+        }
+        expect(volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(2);
+      },
+      { maxAgentsPerUser: 2, poolMax: 8 },
+    );
   });
 });

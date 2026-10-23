@@ -5,6 +5,11 @@ import { positiveIntEnv } from '../config.js';
 /** What a store or the runner needs to issue a query — a Pool or a checked-out PoolClient. */
 export type Queryable = Pick<Pool, 'query'>;
 
+/** What a store function needs to run its own transaction (#139): a real
+ * `Pool` so it can `connect()` a dedicated client for BEGIN/COMMIT/ROLLBACK,
+ * never a single already-checked-out `PoolClient` (which has no `connect`). */
+export type TransactionalDb = Queryable & Pick<Pool, 'connect'>;
+
 export interface DatabaseConfig {
   connectionString: string; // full URL incl. password — NEVER logged
   target: string; // `host:port/database`, credential-free, safe to log
