@@ -164,7 +164,7 @@ flowchart LR
 | `term/` | `POST /api/term/ticket` and the raw `'upgrade'` listener (Origin → ticket → name, rejected before the handshake), tmux + websocket bridge, starts the harness on first attach (#69) |
 | `admin/` | Catalog, global network policy, shared providers and volumes, quotas |
 
-Implemented today (M7 + M6): `gateway/`, `db/` (stores `user-store`,
+Implemented today (M7 + M6, M8 in progress): `gateway/`, `db/` (stores `user-store`,
 `oauth-state-store`, `agent-store`; #77: `agents` + `agent_shares`,
 visibility query, share replacement; migrations `001`–`004`), `auth/`,
 `term/` (with the harness bootstrap in `term/bootstrap.ts`, #69), plus

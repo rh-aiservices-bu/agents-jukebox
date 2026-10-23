@@ -52,7 +52,9 @@ async function withAgentsDb(fn: (pool: Pool) => Promise<void>): Promise<void> {
 
 describeWithDatabase('agent store (integration)', () => {
   it('migration 004 applies and re-running the migrations is a no-op', async () => {
-    await withAgentsDb(async (pool) => {
+    const s = await createTestSchema();
+    try {
+      const pool = s.createPool();
       const first = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
       expect(first.applied).toContain('004-agents.sql');
 
@@ -61,7 +63,9 @@ describeWithDatabase('agent store (integration)', () => {
 
       const sql = readFileSync(join(MIGRATIONS_DIR, '004-agents.sql'), 'utf8');
       await expect(pool.query(sql)).resolves.toBeDefined();
-    });
+    } finally {
+      await s.drop();
+    }
   });
 
   it('createAgent returns the row with defaults', async () => {
@@ -81,6 +85,9 @@ describeWithDatabase('agent store (integration)', () => {
   it('visibility: owner sees own agents', async () => {
     await withAgentsDb(async (pool) => {
       const a1 = await createAgent(pool, newAgent({ name: 'a1', ownerSub: 'alice' }));
+      // A real gap between inserts so the ORDER BY created_at, id tie-break
+      // is not exercising the id half on a timestamp tie.
+      await new Promise((r) => setTimeout(r, 10));
       const a2 = await createAgent(pool, newAgent({ name: 'a2', ownerSub: 'alice' }));
 
       const visible = await listVisibleAgents(pool, { sub: 'alice', groups: [] });
@@ -110,9 +117,11 @@ describeWithDatabase('agent store (integration)', () => {
 
   it('visibility: stranger sees only own', async () => {
     await withAgentsDb(async (pool) => {
-      await createAgent(pool, newAgent({ name: 'a1', ownerSub: 'alice' }));
+      const a1 = await createAgent(pool, newAgent({ name: 'a1', ownerSub: 'alice' }));
+      await replaceShares(pool, a1.id, [{ principalType: 'group', principal: 'team-a' }], 'alice');
       const a3 = await createAgent(pool, newAgent({ name: 'a3', ownerSub: 'dave' }));
 
+      // dave is in team-b, not team-a, so a1's group share does not reach him either.
       const visible = await listVisibleAgents(pool, { sub: 'dave', groups: ['team-b'] });
       expect(visible.map((a) => a.id)).toEqual([a3.id]);
 
@@ -254,13 +263,13 @@ describeWithDatabase('agent store (integration)', () => {
           pool,
           newAgent({ name: 'bad1', storageMode: 'shared', sharedVolumeName: null }),
         ),
-      ).rejects.toThrow();
+      ).rejects.toMatchObject({ code: '23514', constraint: 'agents_shared_volume_ck' });
       await expect(
         createAgent(
           pool,
           newAgent({ name: 'bad2', storageMode: 'private', sharedVolumeName: 'team-data' }),
         ),
-      ).rejects.toThrow();
+      ).rejects.toMatchObject({ code: '23514', constraint: 'agents_shared_volume_ck' });
       await expect(
         createAgent(
           pool,
@@ -279,10 +288,10 @@ describeWithDatabase('agent store (integration)', () => {
            VALUES ($1, 'role', 'x', 'alice')`,
           [agent.id],
         ),
-      ).rejects.toThrow();
+      ).rejects.toMatchObject({ code: '23514' });
       await expect(
         pool.query('UPDATE agents SET generation = 0 WHERE id = $1', [agent.id]),
-      ).rejects.toThrow();
+      ).rejects.toMatchObject({ code: '23514', constraint: 'agents_generation_check' });
     });
   });
 
@@ -345,7 +354,7 @@ describeWithDatabase('agent store (integration)', () => {
     await withAgentsDb(async (pool) => {
       await expect(
         replaceShares(pool, randomUUID(), [{ principalType: 'user', principal: 'bob' }], 'alice'),
-      ).rejects.toThrow();
+      ).rejects.toMatchObject({ code: '23503', constraint: 'agent_shares_agent_fk' });
     });
   });
 });

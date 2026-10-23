@@ -219,6 +219,11 @@ export async function updateAgent(
   if (!AGENT_ID_PATTERN.test(id)) {
     return undefined;
   }
+  if (patch.name === undefined && patch.description === undefined) {
+    // Nothing to change: skip the write so an empty patch does not bump
+    // updated_at or touch a row it was never asked to modify.
+    return getAgent(db, id);
+  }
   let result: { rows: AgentRow[] };
   try {
     result = await db.query<AgentRow>(
@@ -230,7 +235,9 @@ export async function updateAgent(
     );
   } catch (err) {
     if (isConstraintViolation(err, '23505', 'agents_owner_name_unique')) {
-      throw new AgentNameTakenError(patch.name as string);
+      // Only a defined patch.name can collide with another of the owner's
+      // agents (an unchanged name can't conflict with its own row).
+      throw new AgentNameTakenError(patch.name ?? '');
     }
     throw err;
   }
