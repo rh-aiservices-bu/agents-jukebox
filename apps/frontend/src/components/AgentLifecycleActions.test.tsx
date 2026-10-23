@@ -95,6 +95,30 @@ describe('AgentLifecycleActions', () => {
     expect(tooltip).toHaveTextContent(NOT_RUNNING_TOOLTIP);
   });
 
+  it('an enabled Start shows no tooltip on hover or focus (review-80-r2 M1)', async () => {
+    stubApi({});
+    renderActions('off');
+    const start = screen.getByRole('button', { name: 'Start demo' });
+    fireEvent.mouseEnter(start);
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    expect(start).not.toHaveAttribute('aria-describedby');
+    fireEvent.mouseLeave(start);
+    start.focus();
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+  });
+
+  it('an enabled Stop shows no tooltip on hover (review-80-r2 M1)', async () => {
+    stubApi({});
+    renderActions('running');
+    const stop = screen.getByRole('button', { name: 'Stop demo' });
+    fireEvent.mouseEnter(stop);
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    expect(stop).not.toHaveAttribute('aria-describedby');
+  });
+
   it('both buttons say "Stopping…" while stopping', async () => {
     stubApi({});
     renderActions('stopping');

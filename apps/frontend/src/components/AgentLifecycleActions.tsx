@@ -84,14 +84,33 @@ export function AgentLifecycleActions({ agent, size }: AgentLifecycleActionsProp
   // one on every enabled/disabled transition remounts the Button (Tooltip
   // clones its child onto a different element), dropping keyboard focus
   // mid-click whenever a start/stop reply flips `enabled`.
-  function wrap(tooltip: string, button: ReactElement): ReactElement {
-    return <Tooltip content={tooltip}>{button}</Tooltip>;
+  //
+  // #80 round-2 fix (review-80-r2 M1): the round-1 fix left the Tooltip's
+  // default trigger ('mouseenter focus') active even when `enabled`, where
+  // `tooltip` is `''` — PF6's Tooltip has no empty-content guard, so hover
+  // or keyboard focus on an enabled button popped a visible, empty bubble
+  // and pointed `aria-describedby` at it. When enabled, switch the trigger
+  // to 'manual' and force `isVisible={false}`: the Tooltip never calls
+  // `show()` (no mouseenter/focus listeners are wired, and the `isVisible`
+  // effect stays off), so nothing renders and no aria attribute is added —
+  // while still being the same mounted element, so focus is preserved.
+  function wrap(tooltip: string, enabled: boolean, button: ReactElement): ReactElement {
+    return (
+      <Tooltip
+        content={tooltip}
+        trigger={enabled ? 'manual' : 'mouseenter focus'}
+        isVisible={enabled ? false : undefined}
+      >
+        {button}
+      </Tooltip>
+    );
   }
 
   return (
     <>
       {wrap(
         startTooltip(agent.status, pending, startEnabled),
+        startEnabled,
         <Button
           variant="secondary"
           size={size}
@@ -106,6 +125,7 @@ export function AgentLifecycleActions({ agent, size }: AgentLifecycleActionsProp
       )}
       {wrap(
         stopTooltip(agent.status, pending, stopEnabled),
+        stopEnabled,
         <Button
           variant="secondary"
           size={size}

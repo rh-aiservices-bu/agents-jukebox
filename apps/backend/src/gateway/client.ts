@@ -158,7 +158,8 @@ export function isRequestOutcomeUncertain(err: unknown): boolean {
  * (`mutation_replay.rs:351-352,434-461`: a failed admission never gets a
  * `success` and so is never pruned) never ages out on its own — a permanent
  * 409 `agent_busy` would wedge the agent forever with no way to unstick it
- * (no Recreate on the non-goal list), so it is treated the same as the two
+ * (Recreate ships as a route in this issue, Q4-A, but has no UI entry
+ * point yet), so it is treated the same as the two
  * replay-poisoning strings: one bounded retry with a fresh `randomUUID()`.
  * This is safe because create converges through `already_exists` plus the
  * stale-replay / label guards, and start/stop are idempotent by observed
@@ -1120,7 +1121,18 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       } catch (err) {
         const mapped = fromConnect(err);
         if (isReplayBumpTrigger(mapped)) {
-          await client.sandbox.raw.stopSandbox(buildReq(randomUUID()));
+          // review-80-r2 M2: the raw RPC is not normalized (same rationale
+          // as the first attempt above) — a failure on the bumped retry
+          // must go back through `fromConnect` too, or it propagates as an
+          // unmapped connect-es `ConnectError` (numeric code, `errorCode()`
+          // → null) and `mapError` falls through to a generic 502 instead
+          // of classifying it (e.g. a second uncertain outcome → 409
+          // `agent_busy`, a not_found on the retry → 404).
+          try {
+            await client.sandbox.raw.stopSandbox(buildReq(randomUUID()));
+          } catch (retryErr) {
+            throw fromConnect(retryErr);
+          }
         } else {
           throw mapped;
         }
@@ -1159,7 +1171,14 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       } catch (err) {
         const mapped = fromConnect(err);
         if (isReplayBumpTrigger(mapped)) {
-          await client.sandbox.raw.startSandbox(buildReq(randomUUID()));
+          // review-80-r2 M2: see the matching comment in `stopSandbox` —
+          // the bumped retry's failure must also go back through
+          // `fromConnect` so it stays string-coded and classifiable.
+          try {
+            await client.sandbox.raw.startSandbox(buildReq(randomUUID()));
+          } catch (retryErr) {
+            throw fromConnect(retryErr);
+          }
         } else {
           throw mapped;
         }

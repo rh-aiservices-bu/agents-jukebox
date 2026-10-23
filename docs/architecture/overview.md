@@ -156,7 +156,7 @@ flowchart LR
 | `/sandbox/home` | The agent volume's mount point AND `HOME` (inline spec `environment.HOME`); harness state (`.claude`, `.config/opencode`, ...) |
 | `/sandbox/home/work` (convention) | Repositories and files the agent works on; the agent clones here itself |
 | `/sandbox/shared/<name>` | Optional admin-registered shared volume, read-write |
-| `/sandbox` itself | The image's own directory (not a mount); ephemeral — anything a harness writes outside `HOME` here does not persist |
+| `/sandbox` itself | The image's own directory (not a mount); ephemeral — anything a harness writes outside `HOME` here does not persist, where it is even writable (see below) |
 
 The per-sandbox policy's `read_write` list has `/sandbox`, not just
 `/sandbox/home` (ADR-010 amendment): Landlock rules are hierarchical, so
@@ -165,6 +165,19 @@ shared mount, and the image's own (ephemeral) directories — not only
 "the agent's volumes". Deliberate for Phase 3 (the container is the
 agent's own); tightening to just the mounts is future work once 8.4
 confirms harness state lands entirely under `HOME`.
+
+**The policy grant does not make `/sandbox` itself writable.** Landlock
+is a ceiling, not a floor: it can only permit what the filesystem's own
+Unix permissions also allow, and `/sandbox` the directory is root-owned
+`0:0 755` (verified live, #80 round 2 / `verify-80-r1.md` §Step 4) while
+only `/sandbox/home` is group-writable (`0:<fsGroup> 2775`, #79). So a
+non-root harness process can write under `/sandbox/home` and
+`/sandbox/shared/<name>` (its own mount points, each with group-write
+perms) but gets `EACCES` writing into the `/sandbox` root directly —
+`touch /sandbox/x` fails live even though the policy's `read_write` list
+covers it. The policy-level grant on `/sandbox` only matters for
+anything that *does* have Unix write permission under it (the mount
+points above); it does not open up the bare directory.
 
 ## Backend modules (target)
 

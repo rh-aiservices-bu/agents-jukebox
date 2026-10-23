@@ -183,6 +183,80 @@ describe('stopSandbox / startSandbox bump-once (D5 as amended)', () => {
     await gateway.startSandbox('agent-0123456789abc', randomUUID());
     expect(startSandbox).toHaveBeenCalledTimes(2);
   });
+
+  // review-80-r2 M2: the bumped retry runs outside any `fromConnect`
+  // wrapper on the raw RPC call, so a failure of the retry itself must
+  // still come back out as a classifiable (string-coded) `SdkError`
+  // rather than an unmapped connect-es error. These two assert that by
+  // checking `isRequestOutcomeUncertain` on the rejection, which only
+  // returns true for a correctly re-mapped `SdkError`.
+  it('stopSandbox never bumps twice: a second uncertain outcome is still classifiable', async () => {
+    const stopSandbox = vi.fn().mockRejectedValue(new SdkError('rpc', UNCERTAIN_MESSAGE));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { stopSandbox } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await expect(gateway.stopSandbox('agent-0123456789abc', randomUUID())).rejects.toSatisfy(
+      (err: unknown) => isRequestOutcomeUncertain(err),
+    );
+    expect(stopSandbox).toHaveBeenCalledTimes(2);
+  });
+
+  it('startSandbox never bumps twice: a second uncertain outcome is still classifiable', async () => {
+    const startSandbox = vi.fn().mockRejectedValue(new SdkError('rpc', UNCERTAIN_MESSAGE));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { startSandbox } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await expect(gateway.startSandbox('agent-0123456789abc', randomUUID())).rejects.toSatisfy(
+      (err: unknown) => isRequestOutcomeUncertain(err),
+    );
+    expect(startSandbox).toHaveBeenCalledTimes(2);
+  });
+
+  it('stopSandbox does not bump on an unrelated rpc failure', async () => {
+    const stopSandbox = vi.fn().mockRejectedValue(new SdkError('rpc', 'spec rejected'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { stopSandbox } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await expect(gateway.stopSandbox('agent-0123456789abc', randomUUID())).rejects.toThrow(
+      'spec rejected',
+    );
+    expect(stopSandbox).toHaveBeenCalledTimes(1);
+  });
+
+  it('startSandbox does not bump on an unrelated rpc failure', async () => {
+    const startSandbox = vi.fn().mockRejectedValue(new SdkError('rpc', 'spec rejected'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { startSandbox } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await expect(gateway.startSandbox('agent-0123456789abc', randomUUID())).rejects.toThrow(
+      'spec rejected',
+    );
+    expect(startSandbox).toHaveBeenCalledTimes(1);
+  });
+
+  it('stopSandbox classifies a not_found on the bumped retry (sandbox deleted meanwhile)', async () => {
+    const stopSandbox = vi
+      .fn()
+      .mockRejectedValueOnce(new SdkError('rpc', UNCERTAIN_MESSAGE))
+      .mockRejectedValueOnce(new SdkError('not_found', 'sandbox gone'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { stopSandbox } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await expect(gateway.stopSandbox('agent-0123456789abc', randomUUID())).rejects.toMatchObject({
+      code: 'not_found',
+    });
+    expect(stopSandbox).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('listSandboxes', () => {

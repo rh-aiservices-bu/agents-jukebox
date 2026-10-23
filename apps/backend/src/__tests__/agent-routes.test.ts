@@ -2167,6 +2167,16 @@ describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {
     expect(res.statusCode).toBe(502);
     expect(volumes.calls).toEqual([]);
     expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+    // review-80-r2 Low: DELETE's 502 body is the *_ON_DELETE variant
+    // ("… the agent was not deleted"), not the generic RUNTIME_ERROR_BODY
+    // shared with start/stop/recreate — assert the body, not just the
+    // status, so a later edit that drops `forDelete` fails here.
+    expect(res.json()).toMatchObject({
+      error: {
+        code: 'agent_runtime_failed',
+        message: 'the agent runtime operation failed; the agent was not deleted',
+      },
+    });
     await app.close();
   });
 
@@ -2184,6 +2194,12 @@ describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {
       OWNER,
     )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
     expect(res.statusCode).toBe(504);
+    expect(res.json()).toMatchObject({
+      error: {
+        code: 'agent_runtime_timeout',
+        message: 'the agent runtime operation timed out; the agent was not deleted',
+      },
+    });
     await app.close();
   });
 });
