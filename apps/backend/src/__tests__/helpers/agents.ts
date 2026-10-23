@@ -324,6 +324,7 @@ export function createFakeAgentVolumes(opts?: {
 export function createFakeAgentRuntime(opts?: {
   statusOf?: AgentStatus;
   statusMap?: Map<string, never>;
+  statusOfThrows?: boolean;
   startStatus?: AgentStatus;
   stopStatus?: AgentStatus;
   recreateStatus?: AgentStatus;
@@ -331,6 +332,12 @@ export function createFakeAgentRuntime(opts?: {
   failStop?: AgentRuntimeErrorCode;
   failRecreate?: AgentRuntimeErrorCode;
   failRemove?: AgentRuntimeErrorCode;
+  // #80 round-1 sb-r1 L2 fix: the gateway-message-never-leaks test
+  // (`agent-routes.test.ts`) asserted a sentinel never appeared in the
+  // response body without ever injecting it anywhere, so it could not
+  // fail. Carried as `cause` on the thrown `AgentRuntimeError`, the same
+  // shape `mapError` (`runtime.ts`) produces for a real gateway error.
+  failCause?: unknown;
   recreateAgent?: Agent;
 }): AgentRuntime & {
   calls: Array<{
@@ -346,6 +353,9 @@ export function createFakeAgentRuntime(opts?: {
     calls,
     async statusOf(agent) {
       calls.push({ op: 'statusOf', agentId: agent.id });
+      if (opts?.statusOfThrows) {
+        throw new Error('fake statusOf failure');
+      }
       return opts?.statusOf ?? 'off';
     },
     async statusMap() {
@@ -355,21 +365,21 @@ export function createFakeAgentRuntime(opts?: {
     async start(agent) {
       calls.push({ op: 'start', agentId: agent.id });
       if (opts?.failStart !== undefined) {
-        throw new AgentRuntimeError(opts.failStart);
+        throw new AgentRuntimeError(opts.failStart, opts.failCause);
       }
       return opts?.startStatus ?? 'starting';
     },
     async stop(agent) {
       calls.push({ op: 'stop', agentId: agent.id });
       if (opts?.failStop !== undefined) {
-        throw new AgentRuntimeError(opts.failStop);
+        throw new AgentRuntimeError(opts.failStop, opts.failCause);
       }
       return opts?.stopStatus ?? 'stopping';
     },
     async recreate(agent) {
       calls.push({ op: 'recreate', agentId: agent.id });
       if (opts?.failRecreate !== undefined) {
-        throw new AgentRuntimeError(opts.failRecreate);
+        throw new AgentRuntimeError(opts.failRecreate, opts.failCause);
       }
       return {
         agent: opts?.recreateAgent ?? { ...agent, generation: agent.generation + 1 },
@@ -379,7 +389,7 @@ export function createFakeAgentRuntime(opts?: {
     async remove(agent) {
       calls.push({ op: 'remove', agentId: agent.id });
       if (opts?.failRemove !== undefined) {
-        throw new AgentRuntimeError(opts.failRemove);
+        throw new AgentRuntimeError(opts.failRemove, opts.failCause);
       }
     },
   };

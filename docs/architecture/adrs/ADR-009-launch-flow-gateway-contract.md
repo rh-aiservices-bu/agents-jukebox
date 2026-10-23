@@ -39,6 +39,25 @@
 > workspace and name only, §4 below) carry the same latent defect; left
 > as-is because those routes are admin-only or retired by #80, not
 > reused for agents.
+>
+> **Amended by #80 round-1 fix (2026-10-23): `REQUEST_OUTCOME_UNCERTAIN`
+> joins the bump-once trigger.** The paragraph above left an admitted-
+> but-not-succeeded id (`REQUEST_OUTCOME_UNCERTAIN`) mapped straight to
+> 409 `agent_busy`, on the reasoning that it is a transient in-flight
+> state. It is not: the gateway's replay layer never expires an
+> unresolved admission (there is no "pending" TTL, only the 24 h
+> `SUCCESS_TTL_MS` for a *resolved* one), so a requestId that lands in
+> this state would 409 forever — the caller can never get past it by
+> retrying the same call. `isReplayBumpTrigger` (`gateway/client.ts`)
+> now treats `REQUEST_OUTCOME_UNCERTAIN` the same as the two
+> replay-poisoned rpc messages: `createAgentSandbox`, `startSandbox`
+> and `stopSandbox` each retry once with a fresh `randomUUID()`
+> requestId before giving up. This is safe for the same reason the
+> existing bumps are: create is guarded by `already_exists` plus the
+> stale-replay/label checks above, and start/stop are idempotent by
+> observed state, so a bumped retry can only converge, never diverge.
+> The bump stays capped at one; a second uncertain outcome on the
+> bumped attempt is rethrown as-is (classified normally, not masked).
 
 Status: decided + live-verified (D7 stop leg, 2026-10-14 — direct-facade
 launch → panel `provisioning` → `ready` → stop 202 → `stopped` < 5 s;

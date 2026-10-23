@@ -414,6 +414,50 @@ describe('authentication', () => {
     expect(res.statusCode).toBe(403);
     expect(fakes.listSandboxes).not.toHaveBeenCalled();
   });
+
+  // #80 round-1 fix (sb-r1 L1): D9 says every /api/sandboxes* route is
+  // admin-only, but only the list route above had a non-admin regression
+  // case — the other five were gated correctly (verified below) with no
+  // test to catch a future regression.
+  it('GET /api/sandboxes/:name 403s a non-admin session', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await withSession(app)({ method: 'GET', url: `/api/sandboxes/${SANDBOX}` });
+    expect(res.statusCode).toBe(403);
+    expect(fakes.getSandbox).not.toHaveBeenCalled();
+  });
+
+  it('GET /api/sandboxes/:name/logs 403s a non-admin session', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await withSession(app)({ method: 'GET', url: `/api/sandboxes/${SANDBOX}/logs` });
+    expect(res.statusCode).toBe(403);
+    expect(fakes.getSandboxLogs).not.toHaveBeenCalled();
+  });
+
+  it('DELETE /api/sandboxes/:name 403s a non-admin session', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await withSession(app)({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
+    expect(res.statusCode).toBe(403);
+    expect(fakes.deleteSandbox).not.toHaveBeenCalled();
+  });
+
+  it('POST /api/sandboxes/:name/stop 403s a non-admin session', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await withSession(app)({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
+    expect(res.statusCode).toBe(403);
+    expect(fakes.stopSandbox).not.toHaveBeenCalled();
+  });
+
+  it('POST /api/sandboxes/:name/start 403s a non-admin session', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await withSession(app)({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/start` });
+    expect(res.statusCode).toBe(403);
+    expect(fakes.startSandbox).not.toHaveBeenCalled();
+  });
 });
 
 // #80 (D9): the legacy per-workspace launch routes are gone — agents are

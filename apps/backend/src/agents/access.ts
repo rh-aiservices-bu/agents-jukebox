@@ -59,6 +59,20 @@ export const AGENT_RUNTIME_TIMEOUT: AgentErrorBody = agentError(
   'agent_runtime_timeout',
   'the agent runtime operation timed out',
 );
+// #80 round-1 fix: D10/blueprint §3 wiring calls for "… the agent was not
+// deleted" on DELETE's 502/504 specifically (the row and volume are kept,
+// so the caller can retry) — the shared bodies above are generic across
+// start/stop/recreate/delete and never said so. Mirrors the
+// `volume_delete_failed` body's own "the agent was not deleted" phrasing
+// a few lines below in `routes.ts`.
+export const AGENT_RUNTIME_FAILED_ON_DELETE: AgentErrorBody = agentError(
+  'agent_runtime_failed',
+  'the agent runtime operation failed; the agent was not deleted',
+);
+export const AGENT_RUNTIME_TIMEOUT_ON_DELETE: AgentErrorBody = agentError(
+  'agent_runtime_timeout',
+  'the agent runtime operation timed out; the agent was not deleted',
+);
 export const AGENT_ENV_INVALID: AgentErrorBody = agentError(
   'agent_env_invalid',
   'the agent environment could not be composed',

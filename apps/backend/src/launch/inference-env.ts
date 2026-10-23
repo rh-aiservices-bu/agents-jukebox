@@ -115,7 +115,7 @@ function derivedKeysFor(harness: Harness): readonly string[] {
 }
 
 /**
- * Pure: the per-harness env `harnessTemplateEnv` adds on top of the plain
+ * Pure: the per-harness env `harnessEnvironment` adds on top of the plain
  * shared env for one harness, given the two generic shared-env keys. Both
  * keys unset (neither present in `sharedEnv`) returns `{}` — the
  * "inference wiring is off" case (D3). Exactly one set, an invalid base

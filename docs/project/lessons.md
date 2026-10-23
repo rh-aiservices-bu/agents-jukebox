@@ -21,12 +21,18 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 
 - **Deterministic requestIds are at-most-once for 24 h.** A create/stop/
   start whose requestId was admitted but never reached a replayable
-  success is poisoned for the window: `admitted but has no confirmed
-  replayable success`, `stale replay`, `no longer replayable` (all
-  surface as gRPC errors the backend maps to 502). Recovery is a fresh
-  requestId: the backend retries once with a non-deterministic id
-  ("bump-once", #60–#62). Derive requestIds from fields that change when
-  the intent changes (ADR-009 §2, amended for agents).
+  success is poisoned for the window: `stale replay`, `no longer
+  replayable` (surface as gRPC errors the backend maps to 502) or
+  `REQUEST_OUTCOME_UNCERTAIN` ("admitted but has no confirmed
+  replayable success" — surfaces as 409 `agent_busy` if it recurs).
+  Recovery is a fresh requestId: the backend retries once with a
+  non-deterministic id ("bump-once", #60–#62). Derive requestIds from
+  fields that change when the intent changes (ADR-009 §2, amended for
+  agents). **Unresolved admissions never expire** (#80 round-1 fix,
+  issue #145): unlike a *resolved* replay (24 h `SUCCESS_TTL_MS`), there
+  is no TTL on a `REQUEST_OUTCOME_UNCERTAIN` admission, so treating it
+  as a permanent 409 would wedge the caller forever on that id — it
+  joined the bump-once trigger instead (ADR-009 amendment).
 - **Providers must exist before the create that references them.** A
   create naming a missing provider fails, and its requestId is consumed
   (see above).

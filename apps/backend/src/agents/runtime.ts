@@ -13,7 +13,6 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import type { Agent, AgentStatus, Harness } from '@agents-jukebox/shared';
-import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
 import type { HarnessRuntimeConfig } from '../config.js';
 import { AgentNotFoundError } from '../db/index.js';
 import { AGENT_HOME_MOUNT_PATH, composeAgentDriverConfig } from '../driver-config.js';
@@ -439,8 +438,20 @@ export function createAgentRuntime(deps: {
   }
 
   async function remove(agent: Agent): Promise<void> {
+    // #80 round-1 security fix: `start`/`stop`/`recreate` all guard with
+    // `assertOwnedByAgent` before touching the sandbox (D1/D6 "defence in
+    // depth" against a label mismatch); `remove` skipped it and deleted by
+    // name alone. A sandbox named `agent-<13hex>` that collides with this
+    // agent's name but carries another agent's (or an out-of-band
+    // `openshell sandbox create`'s) label would otherwise be deleted by
+    // this agent's owner. `expectedSandboxId` additionally makes
+    // `waitDeleted` exact on name reuse.
+    const sandbox = await getSandboxOrNull(agent.sandboxName);
+    if (sandbox !== null) {
+      assertOwnedByAgent(sandbox, agent.id);
+    }
     try {
-      await gateway.deleteAndWait(agent.sandboxName, deleteTimeoutMs);
+      await gateway.deleteAndWait(agent.sandboxName, deleteTimeoutMs, sandbox?.id);
     } catch (err) {
       throw mapError(err);
     }
@@ -448,12 +459,13 @@ export function createAgentRuntime(deps: {
 
   return {
     async statusOf(agent) {
-      try {
-        const sandbox = await getSandboxOrNull(agent.sandboxName);
-        return projectAgentStatus(sandbox, agent.id);
-      } catch {
-        return 'error';
-      }
+      // #80 round-1 fix: no longer swallows the error here (it used to
+      // `catch { return 'error' }` with no signal at all) — the caller
+      // (the get/PATCH routes) logs a `warn` and degrades to `error`
+      // itself, the same pattern `statusMap`'s caller already uses
+      // (`routes.ts` list route).
+      const sandbox = await getSandboxOrNull(agent.sandboxName);
+      return projectAgentStatus(sandbox, agent.id);
     },
     async statusMap() {
       const list = await gateway.listSandboxes({
@@ -467,8 +479,3 @@ export function createAgentRuntime(deps: {
     remove,
   };
 }
-
-// Guard against an unused-import lint in case AGENT_ID_PATTERN stops being
-// referenced here in a later edit; kept re-exported-free intentionally —
-// nothing below imports it. (No-op marker; harmless if the linter ignores.)
-void AGENT_ID_PATTERN;

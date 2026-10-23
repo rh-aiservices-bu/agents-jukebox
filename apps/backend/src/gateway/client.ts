@@ -152,6 +152,33 @@ export function isRequestOutcomeUncertain(err: unknown): boolean {
 }
 
 /**
+ * #80 round 1 fix (D5 amended) — the bump-once trigger for
+ * `createAgentSandbox`/`startSandbox`/`stopSandbox`: the two poisoned-identity
+ * strings AND `REQUEST_OUTCOME_UNCERTAIN`. An unresolved gateway admission
+ * (`mutation_replay.rs:351-352,434-461`: a failed admission never gets a
+ * `success` and so is never pruned) never ages out on its own — a permanent
+ * 409 `agent_busy` would wedge the agent forever with no way to unstick it
+ * (no Recreate on the non-goal list), so it is treated the same as the two
+ * replay-poisoning strings: one bounded retry with a fresh `randomUUID()`.
+ * This is safe because create converges through `already_exists` plus the
+ * stale-replay / label guards, and start/stop are idempotent by observed
+ * phase — retrying an operation that actually succeeded is a no-op, not a
+ * duplicate side effect. If the bumped retry is ALSO uncertain (or replay
+ * poisoned), the caller does not bump again; the error propagates and the
+ * runtime's existing `isRequestOutcomeUncertain` check (`agents/runtime.ts`)
+ * still maps that rare case to 409 `agent_busy`.
+ */
+export function isReplayBumpTrigger(err: unknown): boolean {
+  return (
+    isRequestOutcomeUncertain(err) ||
+    (errorCode(err) === 'rpc' &&
+      err instanceof Error &&
+      (err.message.includes('no longer replayable') ||
+        err.message.includes('already used with a different payload')))
+  );
+}
+
+/**
  * Deterministic stop requestId (#28): sha256 over `<workspace>\n<name>`,
  * formatted as UUIDv5 (version nibble 5, variant bits from the digest) —
  * the same pattern as `deterministicCloneRequestId` (repos/clone.ts:68-77).
@@ -449,9 +476,9 @@ export interface GatewayClient {
   /**
    * Raw createSandbox for an agent sandbox (D7 inline shape — no
    * `workloadTemplate`). Bumps the `requestId` once with a fresh
-   * `randomUUID()` when the mapped error is `rpc` and the message
-   * contains "no longer replayable" or "already used with a different
-   * payload" (D5) — never twice.
+   * `randomUUID()` on any `isReplayBumpTrigger` match (the two poisoned-
+   * identity strings or `REQUEST_OUTCOME_UNCERTAIN`, D5 as amended in the
+   * #80 round-1 fix) — never twice.
    */
   createAgentSandbox(req: AgentCreateRequest): Promise<CreateCloneResult>;
   // --- #118 (dev-install ops CLI): platform provider profiles ------------
@@ -629,12 +656,12 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     /**
      * #80 — raw createSandbox for an agent sandbox (D7 inline shape). Same
      * raw-not-normalized rationale as `createClone`: the whole body runs
-     * inside `fromConnect`. The D5 bump-once: on a poisoned requestId
-     * (`no longer replayable` or `already used with a different payload`)
-     * retries exactly once with a fresh `randomUUID()`.
+     * inside `fromConnect`. The D5 bump-once (as amended, `isReplayBumpTrigger`):
+     * on a poisoned requestId OR an uncertain outcome, retries exactly once
+     * with a fresh `randomUUID()`.
      */
     async createAgentSandbox(req) {
-      const run = async (r: typeof req): Promise<{ sandboxId: string } | 'bump'> => {
+      const run = async (r: typeof req): Promise<{ sandboxId: string } | { bump: unknown }> => {
         try {
           const resp = await client.sandbox.raw.createSandbox(
             r as Parameters<typeof client.sandbox.raw.createSandbox>[0],
@@ -646,26 +673,24 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
           return { sandboxId: id };
         } catch (err) {
           const mapped = fromConnect(err);
-          if (
-            errorCode(mapped) === 'rpc' &&
-            mapped instanceof Error &&
-            (mapped.message.includes('no longer replayable') ||
-              mapped.message.includes('already used with a different payload'))
-          ) {
-            return 'bump';
+          if (isReplayBumpTrigger(mapped)) {
+            return { bump: mapped };
           }
           throw mapped;
         }
       };
       const first = await run(req);
-      if (first !== 'bump') {
+      if (!('bump' in first)) {
         return first;
       }
       const second = await run({ ...req, requestId: randomUUID() });
-      if (second === 'bump') {
-        // Should not happen with a fresh random id — surfaced as a plain
-        // rpc error rather than looping (D5: never bump twice).
-        throw new SdkError('rpc', 'createSandbox requestId was rejected twice');
+      if ('bump' in second) {
+        // The bumped retry hit the trigger again (e.g. two unresolved
+        // admissions in a row) — never bump twice; rethrow the retry's own
+        // mapped error so the caller still classifies it correctly
+        // (`isRequestOutcomeUncertain` → 409 `agent_busy`, replay-poisoned →
+        // plain `rpc` → 502) instead of masking it behind a synthetic error.
+        throw second.bump;
       }
       return second;
     },
@@ -1077,8 +1102,10 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      *
      * #80: an explicit `requestId` (the agent runtime's per-transition
      * discriminator, D4) replaces the name-derived one when given; the
-     * bump trigger now also covers `already used with a different
-     * payload` (D5), not only `no longer replayable`.
+     * bump trigger (`isReplayBumpTrigger`, D5 as amended) now also covers
+     * `already used with a different payload` and `REQUEST_OUTCOME_UNCERTAIN`
+     * — stop is idempotent by observed phase, so retrying one that already
+     * landed is a no-op, not a duplicate stop.
      */
     async stopSandbox(name, requestId) {
       const buildReq = (rid: string) => ({
@@ -1092,12 +1119,7 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         );
       } catch (err) {
         const mapped = fromConnect(err);
-        if (
-          errorCode(mapped) === 'rpc' &&
-          mapped instanceof Error &&
-          (mapped.message.includes('no longer replayable') ||
-            mapped.message.includes('already used with a different payload'))
-        ) {
+        if (isReplayBumpTrigger(mapped)) {
           await client.sandbox.raw.stopSandbox(buildReq(randomUUID()));
         } else {
           throw mapped;
@@ -1120,8 +1142,9 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * requestId.
      *
      * #80: an explicit `requestId` replaces the name-derived one when
-     * given; the bump trigger now also covers `already used with a
-     * different payload` (D5).
+     * given; the bump trigger (`isReplayBumpTrigger`, D5 as amended) now
+     * also covers `already used with a different payload` and
+     * `REQUEST_OUTCOME_UNCERTAIN` — start is idempotent by observed phase.
      */
     async startSandbox(name, requestId) {
       const buildReq = (rid: string) => ({
@@ -1135,12 +1158,7 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         );
       } catch (err) {
         const mapped = fromConnect(err);
-        if (
-          errorCode(mapped) === 'rpc' &&
-          mapped instanceof Error &&
-          (mapped.message.includes('no longer replayable') ||
-            mapped.message.includes('already used with a different payload'))
-        ) {
+        if (isReplayBumpTrigger(mapped)) {
           await client.sandbox.raw.startSandbox(buildReq(randomUUID()));
         } else {
           throw mapped;

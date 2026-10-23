@@ -26,7 +26,10 @@ import {
   AGENT_NAME_TAKEN,
   AGENT_NOT_FOUND,
   AGENT_RUNTIME_FAILED,
+  AGENT_RUNTIME_FAILED_ON_DELETE,
   AGENT_RUNTIME_TIMEOUT,
+  AGENT_RUNTIME_TIMEOUT_ON_DELETE,
+  type AgentErrorBody,
   agentError,
   callerFromRequest,
   type LoadAgentForUser,
@@ -64,9 +67,34 @@ const RUNTIME_ERROR_BODY: Record<AgentRuntimeError['code'], ReturnType<typeof ag
   agent_env_invalid: AGENT_ENV_INVALID,
 };
 
-function sendRuntimeError(reply: FastifyReply, err: unknown): FastifyReply {
+// D10/blueprint §3 wiring: DELETE's 502/504 specifically say "… the agent
+// was not deleted" (the row and volume are kept, so the caller can retry)
+// — every other code on DELETE (409s, 500) shares the generic body above.
+const DELETE_RUNTIME_ERROR_BODY: Partial<Record<AgentRuntimeError['code'], AgentErrorBody>> = {
+  agent_runtime_failed: AGENT_RUNTIME_FAILED_ON_DELETE,
+  agent_runtime_timeout: AGENT_RUNTIME_TIMEOUT_ON_DELETE,
+};
+
+// #80 round-1 fix: log the runtime failure before answering the fixed body
+// (blueprint §3 wiring, R7 — "gateway messages are logged and never
+// echoed"). `err.cause` is the underlying gateway/SDK error
+// (`runtime.ts:227-229`); pino's `err` serializer renders it (message +
+// stack), and the fixed `RUNTIME_ERROR_BODY` reply never carries any of it.
+// 409s (busy/conflict, routine contention) log at `warn`; everything else
+// (502/500/504) logs at `error`. `forDelete` swaps in the
+// "… the agent was not deleted" variant body for 502/504 (D10).
+function sendRuntimeError(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  err: unknown,
+  forDelete = false,
+): FastifyReply {
   if (err instanceof AgentRuntimeError) {
-    return reply.code(err.httpStatus).send(RUNTIME_ERROR_BODY[err.code]);
+    const level = err.httpStatus === 409 ? 'warn' : 'error';
+    req.log[level]({ code: err.code, err: err.cause }, `agent runtime: ${err.code}`);
+    const body =
+      (forDelete ? DELETE_RUNTIME_ERROR_BODY[err.code] : undefined) ?? RUNTIME_ERROR_BODY[err.code];
+    return reply.code(err.httpStatus).send(body);
   }
   throw err;
 }
@@ -118,6 +146,25 @@ function toAgentDetail(
   status: AgentStatus,
 ): AgentDetail {
   return { ...toAgentSummary(agent, role, status), shares };
+}
+
+// #80 round-1 fix: `runtime.statusOf` no longer swallows its own error —
+// the get/PATCH routes degrade to `error` and log a `warn` themselves,
+// the same pattern the list route already uses for `statusMap()`
+// (`req.log.warn` above). Previously the swallow inside `statusOf` left
+// no signal at all: the user saw "my agent is in error" and the log
+// showed nothing.
+async function statusOfOrDegraded(
+  req: FastifyRequest,
+  runtime: AgentRuntime,
+  agent: Agent,
+): Promise<AgentStatus> {
+  try {
+    return await runtime.statusOf(agent);
+  } catch (err) {
+    req.log.warn({ agentId: agent.id, err }, 'agent status: projection failed; reporting error');
+    return 'error';
+  }
 }
 
 function agentRouteErrorHandler(err: FastifyError, req: FastifyRequest, reply: FastifyReply): void {
@@ -308,7 +355,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      const status = await runtime.statusOf(lookup.agent);
+      const status = await statusOfOrDegraded(req, runtime, lookup.agent);
       return reply.code(200).send(toAgentDetail(lookup.agent, lookup.role, lookup.shares, status));
     },
   );
@@ -335,7 +382,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         if (agent === undefined) {
           return reply.code(404).send(AGENT_NOT_FOUND);
         }
-        const status = await runtime.statusOf(agent);
+        const status = await statusOfOrDegraded(req, runtime, agent);
         return reply.code(200).send(toAgentDetail(agent, lookup.role, lookup.shares, status));
       } catch (err) {
         if (err instanceof AgentNameTakenError) {
@@ -364,7 +411,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       try {
         await runtime.remove(lookup.agent);
       } catch (err) {
-        return sendRuntimeError(reply, err);
+        return sendRuntimeError(req, reply, err, true);
       }
       const volumeName = lookup.agent.volumeName;
       try {
@@ -448,7 +495,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           .code(202)
           .send(toAgentDetail(lookup.agent, lookup.role, lookup.shares, status));
       } catch (err) {
-        return sendRuntimeError(reply, err);
+        return sendRuntimeError(req, reply, err);
       }
     },
   );
@@ -468,13 +515,14 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           .code(202)
           .send(toAgentDetail(lookup.agent, lookup.role, lookup.shares, status));
       } catch (err) {
-        return sendRuntimeError(reply, err);
+        return sendRuntimeError(req, reply, err);
       }
     },
   );
 
   // 9. Recreate — owner / admin / shared (Q4-A: requireOwner: false). Bumps
-  // the agent's generation (a fresh sandbox name) — `AgentNotFoundError`
+  // the agent's generation (the sandbox name is stable, Q1-B; the
+  // generation only changes the create requestId) — `AgentNotFoundError`
   // can surface here if the row was deleted concurrently.
   app.post<{ Params: { id: string } }>(
     '/api/agents/:id/recreate',
@@ -491,7 +539,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         if (err instanceof AgentNotFoundError) {
           return reply.code(404).send(AGENT_NOT_FOUND);
         }
-        return sendRuntimeError(reply, err);
+        return sendRuntimeError(req, reply, err);
       }
     },
   );

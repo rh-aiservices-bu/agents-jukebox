@@ -107,11 +107,27 @@ gateway log shows OIDC enabled, `/api/health` is 200, `/api/auth/me` is
 `./install.sh` never talks to the gateway's SDK directly).
 It exits 1 and lists everything outstanding if anything is off.
 
+On an install from before #80, the gateway still holds the six retired
+sandbox templates (`ccbox-worker`, `ocbox-worker`, `qcbox-worker`,
+`cxbox-worker`, `ompbox-worker`, `repos-clone`) — agents now create
+their sandboxes inline, so nothing references them, but no automated
+step prunes them (ADR-014 amended, D8: the dev cluster this landed on
+was torn down the same week, so a prune step was not worth adding).
+On a long-lived install, delete them once by hand:
+
+```bash
+for t in ccbox-worker ocbox-worker qcbox-worker cxbox-worker ompbox-worker repos-clone; do
+  openshell sandbox template delete "$t"
+done
+```
+
 ### Manual acceptance (not automated)
 
 - Log in through the console's Route in a browser as the Keycloak test
   user (or your own admin-group user) and confirm the SSO round trip.
-- Create a sandbox from each of the five harnesses at least once.
+- Create an agent for each of the five harnesses, Start it, and confirm
+  it reaches `running` (#80 — agents replace the launch-flow sandboxes
+  this step used to create).
 - Confirm a sandbox can reach `github.com` (clone) and the MaaS host
   for its own harness, and nothing else (filesystem/network policy —
   invariant 2).

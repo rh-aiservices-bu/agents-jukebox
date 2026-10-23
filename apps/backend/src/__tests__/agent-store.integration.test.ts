@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { agentSandboxName } from '@agents-jukebox/shared';
 import type { Pool } from 'pg';
 import { describe, expect, it } from 'vitest';
 import {
@@ -9,6 +10,8 @@ import {
   AgentNameTakenError,
   AgentNotFoundError,
   AgentOwnerUnknownError,
+  AgentSandboxNameTakenError,
+  bumpAgentGeneration,
   type CreateAgentInput,
   createAgent,
   createAgentWithinLimit,
@@ -71,6 +74,100 @@ describeWithDatabase('agent store (integration)', () => {
     } finally {
       await s.drop();
     }
+  });
+
+  // #80 round-1 fix (cq-r1 HIGH): migration 005 (`sandbox_name`) had no
+  // integration coverage — it was never run against a real PostgreSQL
+  // anywhere, so a rejection of `GENERATED ALWAYS AS (… id::text …)` as
+  // non-immutable (42P17, the fallback the blueprint anticipated) would
+  // first surface as a crash-looping console pod on the first live
+  // deploy. Runs twice cleanly, matches the shared `agentSandboxName`
+  // mirror, and an old-image-shaped INSERT (no sandbox_name in the column
+  // list) backfills automatically (it is GENERATED, not app-written).
+  it('migration 005 applies 004-shaped rows, backfills sandbox_name, re-runs cleanly', async () => {
+    const s = await createTestSchema();
+    try {
+      const pool = s.createPool();
+      const first = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(first.applied).toContain('005-agent-sandbox-name.sql');
+
+      const second = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(second.applied).toEqual([]);
+
+      await upsertUser(pool, { sub: 'alice', username: 'alice', groups: [] });
+      const id = randomUUID();
+      // The old (pre-#80) image's column list — no `sandbox_name`, since
+      // that image does not know the column exists.
+      await pool.query(
+        `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name, shared_volume_name)
+         VALUES ($1, 'old-shape', '', 'alice', 'ccbox', 'private', $2, NULL)`,
+        [id, `agent-${id}`],
+      );
+      const row = await pool.query<{ sandbox_name: string }>(
+        'SELECT sandbox_name FROM agents WHERE id = $1',
+        [id],
+      );
+      expect(row.rows[0]?.sandbox_name).toBe(agentSandboxName(id));
+    } finally {
+      await s.drop();
+    }
+  });
+
+  // D1: two ids whose first 13 hex digits (after stripping hyphens)
+  // collide map to the SAME generated sandbox_name; the UNIQUE index
+  // must reject the second INSERT as 23505, mapped to
+  // `AgentSandboxNameTakenError` both directly (`createAgent`) and
+  // through the capped path (`createAgentWithinLimit`) — the route's
+  // one-time id-regeneration retry (routes.ts) depends on this mapping.
+  it('a sandbox-name collision -> AgentSandboxNameTakenError, direct and capped', async () => {
+    await withAgentsDb(async (pool) => {
+      // Both ids share hex digits 1-13 ('0123456789abc'): group 1+2 are
+      // identical (01234567-89ab) and group 3 both start with 'c'.
+      const idA = '01234567-89ab-cdef-8000-000000000001';
+      const idB = '01234567-89ab-cdff-8000-000000000002';
+      expect(agentSandboxName(idA)).toBe(agentSandboxName(idB));
+
+      await createAgent(pool, newAgent({ id: idA, name: 'first' }));
+      await expect(createAgent(pool, newAgent({ id: idB, name: 'second' }))).rejects.toThrow(
+        AgentSandboxNameTakenError,
+      );
+
+      const idC = '01234567-89ab-cdaa-8000-000000000003';
+      await expect(
+        createAgentWithinLimit(pool, newAgent({ id: idC, name: 'third' }), 10),
+      ).rejects.toThrow(AgentSandboxNameTakenError);
+    });
+  });
+
+  // cq-r1 HIGH: `bumpAgentGeneration` had no test anywhere (unit or
+  // integration) — the recreate path (D6) depends on it bumping by
+  // exactly one and returning `undefined` for an unknown/malformed id
+  // without throwing.
+  describe('bumpAgentGeneration', () => {
+    it('bumps the generation by one and returns the updated row', async () => {
+      await withAgentsDb(async (pool) => {
+        const created = await createAgent(pool, newAgent());
+        expect(created.generation).toBe(1);
+        const bumped = await bumpAgentGeneration(pool, created.id);
+        expect(bumped?.generation).toBe(2);
+        const bumpedAgain = await bumpAgentGeneration(pool, created.id);
+        expect(bumpedAgain?.generation).toBe(3);
+      });
+    });
+
+    it('an unknown id -> undefined, no row changed', async () => {
+      await withAgentsDb(async (pool) => {
+        const result = await bumpAgentGeneration(pool, randomUUID());
+        expect(result).toBeUndefined();
+      });
+    });
+
+    it('a malformed id -> undefined without issuing a query', async () => {
+      await withAgentsDb(async (pool) => {
+        const result = await bumpAgentGeneration(pool, 'not-a-uuid');
+        expect(result).toBeUndefined();
+      });
+    });
   });
 
   it('createAgent returns the row with defaults', async () => {

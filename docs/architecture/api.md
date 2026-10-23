@@ -150,11 +150,12 @@ Request body: none (empty JSON object).
 Success: 202 `AgentDetail` with the projected post-action `status`.
 
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 409
-`agent_busy` (a conflicting transition is in flight at the gateway);
-409 `sandbox_name_conflict`; 502 `agent_runtime_failed`; 504
-`agent_runtime_timeout`; 500 `agent_env_invalid` (the shared/derived
-env failed composition — the message never embeds the gateway's own
-cause text, CWE-209); 500.
+`agent_busy` (a conflicting transition is in flight at the gateway, or
+an admitted-but-unresolved requestId recurred after the bump-once
+retry — ADR-009 amendment); 409 `sandbox_name_conflict`; 502
+`agent_runtime_failed`; 504 `agent_runtime_timeout`; 500
+`agent_env_invalid` (the shared/derived env failed composition — the
+message never embeds the gateway's own cause text, CWE-209); 500.
 
 ### `POST /api/agents/:id/stop`
 

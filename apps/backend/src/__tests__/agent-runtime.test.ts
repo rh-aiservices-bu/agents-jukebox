@@ -441,13 +441,55 @@ describe('recreate', () => {
   });
 });
 
+// #80 round-1 security fix (sb-r1 M2): `remove` used to call
+// `deleteAndWait` by name alone, skipping the `assertOwnedByAgent`
+// defence-in-depth guard that `start`/`stop`/`recreate` all apply —
+// `start`/`stop` already cover the label-mismatch case above.
+describe('remove', () => {
+  it('a label-mismatch conflict -> sandbox_name_conflict, zero deletes', async () => {
+    const deleteAndWait = vi.fn(async () => {});
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ labels: { 'agents-jukebox.io/agent': 'other' } })),
+        deleteAndWait,
+      },
+    });
+    await expect(runtime.remove(makeAgent())).rejects.toMatchObject({
+      code: 'sandbox_name_conflict',
+    });
+    expect(deleteAndWait).not.toHaveBeenCalled();
+  });
+
+  it('an absent sandbox -> deleteAndWait with no expectedSandboxId', async () => {
+    const deleteAndWait = vi.fn(async () => {});
+    const { runtime } = makeRuntimeDeps({ gateway: { deleteAndWait } });
+    await runtime.remove(makeAgent());
+    expect(deleteAndWait).toHaveBeenCalledWith(SANDBOX_NAME, 45_000, undefined);
+  });
+
+  it('a label-matched sandbox -> deleteAndWait with the observed sandbox id', async () => {
+    const deleteAndWait = vi.fn(async () => {});
+    const { runtime } = makeRuntimeDeps({
+      gateway: { getSandbox: vi.fn(async () => sandbox({ id: 'sbx-9' })), deleteAndWait },
+    });
+    await runtime.remove(makeAgent());
+    expect(deleteAndWait).toHaveBeenCalledWith(SANDBOX_NAME, 45_000, 'sbx-9');
+  });
+});
+
 describe('two stop/start cycles produce four distinct requestIds (F2)', () => {
   it('each start/stop call observes a fresh resourceVersion and never replays', async () => {
+    // Alternates the observed phase so BOTH stop (mutates from 'ready')
+    // and start (mutates from 'stopped') actually call the gateway each
+    // time — the previous version of this test called `stop` four times
+    // and never `start` (the phase was pinned to 'ready', which makes
+    // `start` a no-op), so it never exercised `startSandbox` at all.
     let rv = 1;
+    let phase: 'ready' | 'stopped' = 'ready';
     const seen: string[] = [];
     const { runtime } = makeRuntimeDeps({
       gateway: {
-        getSandbox: vi.fn(async () => sandbox({ phase: 'ready', resourceVersion: String(rv) })),
+        getSandbox: vi.fn(async () => sandbox({ phase, resourceVersion: String(rv) })),
         startSandbox: vi.fn(async (_name: string, requestId?: string) => {
           seen.push(requestId as string);
           rv += 1;
@@ -459,13 +501,14 @@ describe('two stop/start cycles produce four distinct requestIds (F2)', () => {
       },
     });
     const agent = makeAgent();
-    // start is a no-op at 'ready' (no mutation) — force through 'stopped'/'error'
-    // phases instead, which both call startSandbox.
-    const gw = runtime as unknown as { start: typeof runtime.start; stop: typeof runtime.stop };
-    await gw.stop(agent); // ready -> stopSandbox (rv 1)
-    await gw.stop(agent); // ready (new rv) -> stopSandbox again (rv 2)
-    await gw.stop(agent); // (rv 3)
-    await gw.stop(agent); // (rv 4)
+    phase = 'ready';
+    await runtime.stop(agent); // ready -> stopSandbox (rv 1)
+    phase = 'stopped';
+    await runtime.start(agent); // stopped -> startSandbox (rv 2)
+    phase = 'ready';
+    await runtime.stop(agent); // ready (new rv) -> stopSandbox again (rv 3)
+    phase = 'stopped';
+    await runtime.start(agent); // stopped (new rv) -> startSandbox again (rv 4)
     expect(new Set(seen).size).toBe(4);
   });
 });

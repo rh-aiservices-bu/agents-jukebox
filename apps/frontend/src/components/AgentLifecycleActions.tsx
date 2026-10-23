@@ -32,14 +32,24 @@ export interface AgentLifecycleActionsProps {
 
 type PendingAction = 'start' | 'stop' | null;
 
-function startDisabledTooltip(status: AgentStatus, pending: PendingAction): string {
+// Empty when enabled: PF6's Tooltip only surfaces on hover/focus of its
+// child, so an enabled Start/Stop button never shows a "why disabled"
+// string — see the `wrap` comment below for why the Tooltip still stays
+// mounted in that case.
+function startTooltip(status: AgentStatus, pending: PendingAction, enabled: boolean): string {
+  if (enabled) {
+    return '';
+  }
   if (pending !== null) {
     return ACTION_IN_PROGRESS_TOOLTIP;
   }
   return status === 'stopping' ? STOPPING_TOOLTIP : ALREADY_RUNNING_TOOLTIP;
 }
 
-function stopDisabledTooltip(status: AgentStatus, pending: PendingAction): string {
+function stopTooltip(status: AgentStatus, pending: PendingAction, enabled: boolean): string {
+  if (enabled) {
+    return '';
+  }
   if (pending !== null) {
     return ACTION_IN_PROGRESS_TOOLTIP;
   }
@@ -69,15 +79,19 @@ export function AgentLifecycleActions({ agent, size }: AgentLifecycleActionsProp
     }
   }
 
-  function wrap(enabled: boolean, tooltip: string, button: ReactElement): ReactElement {
-    return enabled ? button : <Tooltip content={tooltip}>{button}</Tooltip>;
+  // #80 round-1 fix (sb-r1 LOW): always mount the Tooltip, same as the Open
+  // button below — switching between the bare button and a Tooltip-wrapped
+  // one on every enabled/disabled transition remounts the Button (Tooltip
+  // clones its child onto a different element), dropping keyboard focus
+  // mid-click whenever a start/stop reply flips `enabled`.
+  function wrap(tooltip: string, button: ReactElement): ReactElement {
+    return <Tooltip content={tooltip}>{button}</Tooltip>;
   }
 
   return (
     <>
       {wrap(
-        startEnabled,
-        startDisabledTooltip(agent.status, pending),
+        startTooltip(agent.status, pending, startEnabled),
         <Button
           variant="secondary"
           size={size}
@@ -91,8 +105,7 @@ export function AgentLifecycleActions({ agent, size }: AgentLifecycleActionsProp
         </Button>,
       )}
       {wrap(
-        stopEnabled,
-        stopDisabledTooltip(agent.status, pending),
+        stopTooltip(agent.status, pending, stopEnabled),
         <Button
           variant="secondary"
           size={size}
