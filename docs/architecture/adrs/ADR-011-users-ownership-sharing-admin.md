@@ -156,3 +156,38 @@ was latent). Making them admin-only (`AUTH_ADMIN_GROUP`, 403
 ownership model for a surface the product no longer calls (no frontend
 code reaches these routes since the #75 shell change). This is a
 ratified decision, not a known bug.
+
+## Amendment (2026-10-23, #81 — per-agent terminal)
+
+`POST /api/agents/:id/term/ticket` joins the "operable" set too
+(`requireOwner: false`): owner, shared and admin callers may all open a
+terminal. The ticket it mints is a discriminated `kind: 'agent'`
+binding — the agent id plus a snapshot of the caller's principal
+(`sub`, groups, admin flag) at mint time — distinct from the legacy
+`kind: 'sandbox'` ticket the #80 amendment above made admin-only. A
+stranger or an unknown/malformed agent id gets `404 agent_not_found` at
+mint, same as every other agent route; an agent that is not `running`
+gets `409 agent_not_running`.
+
+Unlike every other agent route, this one has a second enforcement
+point: the `/term` websocket upgrade re-runs `decideAgentAccess`
+against the agent's *current* row before attaching, using the
+principal snapshot recorded in the ticket. This supersedes the #74
+amendment's "the upgrade handler does not re-verify it against
+anything" for the agent path specifically — that gap is closed here: a
+stranger whose access was revoked between mint and connect, or an
+agent deleted in that window, gets 404 at upgrade too, not just at
+mint; an agent that stopped running in that window gets `4409` after
+the handshake instead of a bootstrap failure against a sandbox that no
+longer exists. The legacy sandbox-name ticket is unchanged by this —
+it still has no per-agent model to re-check against, which is exactly
+why it stays admin-only until 8.7 (#83) retires it.
+
+**Known gap, tracked as a follow-up (D12):** revoking a share (`PUT
+/api/agents/:id/shares`) does not cut a terminal connection already
+open under the old grant — the re-authorization above only runs at
+*connect* time (ticket mint, and the upgrade), not continuously against
+a live socket. A principal removed from an agent's shares keeps any
+terminal session they already attached until they disconnect or the
+agent restarts. This is a deliberate scope cut for #81, not an
+oversight; closing it is a separate issue (link in the #81 PR body).

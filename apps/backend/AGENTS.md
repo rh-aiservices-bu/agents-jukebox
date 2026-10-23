@@ -119,7 +119,10 @@
   Create goes through `store.createAgentWithinLimit` (row-locked count,
   `AGENT_MAX_PER_USER` / `agents/limits.ts`, #139) unless the caller is
   admin or the cap is 0; never count-then-insert outside that
-  transaction.
+  transaction. `POST /api/agents/:id/term/ticket` (#81) is one of these
+  by-id routes too (`requireOwner: false`): it calls
+  `loadAgentForUser` like every other, then mints the agent ticket only
+  once that resolves and the agent is `running`.
 - Never log a token, cookie, code or secret: log `OidcError.code` and claim
   names only (invariant 3).
 - The raw `http.Server 'upgrade'` listener in `term/term.ts` runs outside
@@ -129,9 +132,14 @@
      statement, before any write;
   2. guard every parse (`new URL`, `decodeURIComponent`) and destroy on
      failure;
-  3. authenticate before `handleUpgrade` (Origin, then ticket, then name)
-     and reject with a raw HTTP 401/403 via `rejectUpgrade`, which destroys
-     instead of writing when the socket is no longer writable;
+  3. authenticate before `handleUpgrade` (Origin, then ticket, then the
+     ticket's `kind` dispatching to the agent or legacy name path) and
+     reject with a raw HTTP 401/403 via `rejectUpgrade`, which destroys
+     instead of writing when the socket is no longer writable; for an
+     agent ticket, re-run the access decision against the current agent
+     row before attaching (#81 — closes the #74 TOCTOU gap for this
+     path), closing 4409 after the handshake if it is no longer
+     `running`;
   4. destroy sockets for paths the listener does not own (Node stops doing
      it once any upgrade listener exists);
   5. attach an `'error'` listener on every accepted `ws`;
@@ -139,6 +147,11 @@
      ticket, wrong Origin, `resetAndDestroy()` mid-handshake.
 - Tickets are in memory per pod (`auth/tickets.ts`, 30 s, single use,
   deleted before the expiry check); more than one replica needs #101.
+  Two kinds share the store (a discriminated `TermTicketBinding`,
+  `#81`): `kind: 'agent'` carries the agent id plus a snapshot of the
+  minting principal (`sub`, groups, admin flag) for the upgrade's
+  re-authorization; `kind: 'sandbox'` (legacy, admin-only until 8.7)
+  carries only the sandbox name and `sub`, with no re-check at upgrade.
 
 ## Ops CLI, term bootstrap, harness wiring
 

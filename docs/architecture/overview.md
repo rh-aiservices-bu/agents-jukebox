@@ -55,13 +55,18 @@ changes.
 
 Inside the sandbox the harness runs in a tmux session [M6]: the term
 bootstrap starts the harness CLI in the session on first attach, cwd'd
-into the repo, through a fixed wrapper script keyed by harness (ADR-004
-as amended by #69); on harness exit the pane drops to a login shell,
-with no auto-restart. The backend bridges the gRPC interactive exec
-stream to a browser websocket (`/term/<agentId>`, xterm.js, resize
-forwarding, reconnect replays history; ADR-004). Stop/Start gives a
-fresh harness session (no continuity across Stop/Start until the agent
-volume, 8.3).
+into the agent's `HOME` (`/sandbox/home`), through a fixed wrapper
+script keyed by harness (ADR-004 as amended by #69, #81); the tmux
+session is named from the agent's stored sandbox name, so it is stable
+across Stop/Start and recreate, and on harness exit the pane drops to a
+login shell, with no auto-restart. The backend bridges the gRPC
+interactive exec stream to a browser websocket (`/term/<agentId>`,
+xterm.js, resize forwarding, reconnect replays history; ADR-004); the
+owner, every shared principal and an admin attach to the same session
+(one `tmux attach`, `window-size latest`). Stop/Start gives a fresh
+harness session — `HOME` persists across it, so the CLI's own state
+(history, config) survives even though the tmux session itself does
+not.
 
 ### Inference wiring (#70)
 
@@ -184,11 +189,11 @@ matters for anything that *does* have Unix write permission under it
 |---|---|
 | `gateway/` | The only place that imports the OpenShell SDK at runtime; facade with deterministic requestIds and the bump-once retry (ADR-009) |
 | `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog) |
-| `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts`) — see § Console authentication |
+| `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts`) — a discriminated `kind: 'agent' \| 'sandbox'` binding, minted at `POST /api/agents/:id/term/ticket` (agent) or the legacy `POST /api/term/ticket` (sandbox name, admin-only until 8.7) — see § Console authentication |
 | `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent cap (`limits.ts`, #139) |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
 | `credentials/` | Relay to providers, profile generation per harness, log scrubbing |
-| `term/` | `POST /api/term/ticket` and the raw `'upgrade'` listener (Origin → ticket → name, rejected before the handshake), tmux + websocket bridge, starts the harness on first attach (#69) |
+| `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake), dispatching on the ticket's `kind` to `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81) or the legacy `/term/<name>` path; tmux + websocket bridge, starts the harness on first attach (#69, in the agent's `HOME` for `/term/:agentId`, #81) |
 | `admin/` | Catalog, global network policy, shared providers and volumes, quotas |
 
 Implemented today (M7 + M6, M8 in progress): `gateway/`, `db/` (stores `user-store`,
@@ -246,15 +251,86 @@ amendment; realm setup in
   `AUTH_*` block). Unsafe methods additionally need an `Origin` equal to
   `AUTH_PUBLIC_URL` (or `Sec-Fetch-Site: same-origin`), else 403
   `origin_mismatch`.
-- **Websocket** — the SPA mints a single-use ticket (`POST
-  /api/term/ticket`, 30 s, bound to the sandbox name and `sub`) and
-  opens `/term/<name>?ticket=…`. The `/term` upgrade runs on the raw
+- **Websocket** — two ticket kinds share one in-memory, single-use,
+  30 s store (`auth/tickets.ts`, a discriminated `TermTicketBinding`):
+  `kind: 'agent'` from `POST /api/agents/:id/term/ticket`
+  (`requireOwner: false` — owner, shared principal or admin; 404 for a
+  stranger or a missing agent, 409 `agent_not_running` unless the agent
+  is `running`, both at mint time) opens `/term/<agentId>?ticket=…`
+  (#81); `kind: 'sandbox'` from the legacy `POST /api/term/ticket`
+  (bound to a sandbox name and `sub`, admin-only until 8.7, #83) opens
+  `/term/<name>?ticket=…`. The `/term` upgrade runs on the raw
   `http.Server 'upgrade'` event, outside Fastify's gate: it checks
   Origin and consumes the ticket before `handleUpgrade`, answering a raw
   401/403 on a bad Origin or a missing/expired/reused ticket; a
-  shape-invalid name (ticket otherwise valid) instead completes the
-  handshake and closes with 4404. Tickets live in
-  memory per pod, so the console runs one replica until #101.
+  shape-invalid legacy name (ticket otherwise valid) instead completes
+  the handshake and closes with 4404. For an agent ticket, the upgrade
+  re-runs the access decision against the current agent row
+  (`decideAgentAccess`) before attaching — closing the #74 TOCTOU gap
+  between mint and connect for this path: a stranger or a deleted agent
+  now gets 404 at upgrade too, and an agent that stopped running between
+  mint and connect gets 4409 after the handshake instead of a bootstrap
+  failure. Tickets live in memory per pod, so the console runs one
+  replica until #101.
+
+### Terminal frame protocol
+
+Once the ticket is consumed and the handshake completes, both bridge
+targets (`/term/<agentId>` and the legacy `/term/<name>`) speak the same
+JSON-over-websocket frame protocol. The `ticket` query param is the only
+one read; everything else needed for routing comes from the path and the
+consumed ticket's binding.
+
+Client → server frames:
+
+- `{ type: 'input', data }` — `data` is a UTF-8 string written to the
+  harness's stdin; the supervisor enforces a pending-stdin watermark
+  (`TERM_STDIN_WATERMARK_BYTES`, default 4 MiB) — breaching it is an
+  in-band protocol error, closed 4400.
+- `{ type: 'resize', cols, rows }` — both integers in `1..500`; anything
+  outside that range is 4400.
+- `{ type: 'detach' }` — closes the socket (1000) without touching the
+  tmux session.
+- `{ type: 'session', name }` — `name` equal to the target's own name is
+  a no-op; any other value answers an in-band `{ type: 'error', code:
+  'session_unsupported' }` frame (one session per target, #81: one
+  session per agent, shared by every authorized principal).
+
+Server → client frames:
+
+- `{ type: 'output', data }` — `data` is base64-encoded bytes from the
+  harness's stdout/stderr.
+- `{ type: 'exit', code, reason? }` — the harness process exited;
+  `reason: 'stdin-overflow'` when the exit was the supervisor's
+  watermark kill. Followed by a close with code 1000.
+- `{ type: 'closed', reason: 'idle' }` — no peer activity for
+  `TERM_IDLE_CLOSE_MS` (default 55 s, under the supervisor's 60 s idle
+  bound). Followed by a close with code 1000.
+- `{ type: 'error', code, message }` — an unrecoverable bridge error.
+  Followed by a close with code 1011.
+
+Close codes: `1000` normal (detach, exit, idle); `1009` a frame exceeded
+`TERM_MAX_FRAME_BYTES` (default 64 KiB); `1011` an in-band `error` frame
+preceded it; `4400` `TERM_CLOSE_INVALID_FRAME` — malformed JSON, an
+unknown `type`, or a value out of range; `4404` `TERM_CLOSE_NOT_FOUND` —
+legacy path only, a shape-invalid sandbox name; `4409`
+`TERM_CLOSE_AGENT_NOT_RUNNING` — agent path only, the agent was
+authorized at mint but is not `running` at upgrade (#81). Pre-upgrade
+HTTP-level rejections (bad Origin, missing/expired/reused ticket, a
+stranger or a deleted/not-running agent re-checked at upgrade) answer a
+raw 401/403/404/409 and never complete the handshake.
+
+The frontend's retry rule (`term/Terminal.tsx`, D9, condensed): a 1000
+close with reason `idle` or a client-initiated detach shows a banner
+with no automatic retry; `4409` shows a "not running" banner with no
+retry; `4404` (legacy) or an unexpected close (1006, 1011, or any other
+code) schedules a reconnect with exponential backoff (1 s base, doubling,
+capped at 15 s, up to 5 attempts) before giving up with a manual
+Reconnect button; a fresh `output` frame resets the attempt counter.
+
+The close codes live in `packages/shared/src/term.ts`; the server side
+of the protocol lives in `term/term.ts`, the client side in
+`term/Terminal.tsx` — change both sides together.
 
 ## Frontend modules
 
@@ -265,11 +341,13 @@ amendment; realm setup in
 | `contexts/AuthContext.tsx` | Fetches `/api/auth/info` + `/api/auth/me`, tracks session expiry, exposes `login`/`logout`/`hasRole`; also listens for the `auth:unauthorized` window event (any `lib/api.ts` 401) and ends the session with a `session_expired` notice |
 | `contexts/NotificationContext.tsx` | In-memory notification list and toast queue, deduped |
 | `pages/Login.tsx`, `AccessDenied.tsx`, `Agents.tsx`, `Administration.tsx`, `NotFound.tsx`, `TerminalPage.tsx` | Routed pages; `routes.tsx` holds the route table. `pages/AgentPage.tsx` (`/agents/:id`) is registered directly in `App.tsx` inside the shell but outside the route table, so it has no nav entry (the sidebar's "Agents" link stays highlighted by prefix match) |
-| `pages/Agents.tsx` + `components/AgentCard.tsx`, `AgentStatusLabel.tsx`, `AgentLifecycleActions.tsx` | Agent list as a PF `Gallery` of cards, not a table: no `@patternfly/react-table` dependency (ADR-013), each card carries multi-line content and several actions, and a user has a handful of agents, not hundreds, so a table's sorting/density benefits do not apply (sardeenz card pattern). Start/Stop reflect the live projected status (8.4: off/starting/running/stopping/error); Open stays disabled until 8.5, and the Terminal tab is an empty state until then |
+| `pages/Agents.tsx` + `components/AgentCard.tsx`, `AgentStatusLabel.tsx`, `AgentLifecycleActions.tsx` | Agent list as a PF `Gallery` of cards, not a table: no `@patternfly/react-table` dependency (ADR-013), each card carries multi-line content and several actions, and a user has a handful of agents, not hundreds, so a table's sorting/density benefits do not apply (sardeenz card pattern). Start/Stop reflect the live projected status (8.4: off/starting/running/stopping/error); Open is enabled only while `running` and navigates to `pages/AgentPage.tsx`, which hosts the terminal (#81) |
+| `pages/AgentPage.tsx` | `/agents/:id`. Terminal tab: the live per-agent terminal (`term/Terminal.tsx`) while the store reports `running`, a status-matched `EmptyState` otherwise (off/starting/stopping/error, #81 D10) — shared users get the terminal too, no role gate (ADR-011: the UI is never the only gate, the backend already enforced it at mint and at upgrade). Sharing tab stays owner/admin only |
 | `components/CreateAgentModal.tsx`, `EditAgentModal.tsx`, `DeleteAgentModal.tsx`, `AgentSharingTab.tsx`, `AgentIdentityFields.tsx` | Create/edit/delete and sharing UI for `pages/Agents.tsx` and `pages/AgentPage.tsx`. Role gating (owner/admin vs. shared) only hides these actions in `AgentCard.tsx`/`AgentPage.tsx`; the backend enforces authorization on every request (ADR-011) |
-| `lib/api.ts` | Fetch wrapper (`apiFetch`/`apiJson`) used by every agent API call; any 401 dispatches the `auth:unauthorized` window event, which `AuthContext` listens for to end the session |
-| `lib/agentApi.ts`, `lib/agentStore.ts`, `lib/agentValidation.ts`, `lib/agentNotifications.ts` | `agentApi.ts` wraps the agent REST endpoints; `agentStore.ts` polls `GET /api/agents` every 5 s with no overlapping requests and resets on teardown; `agentValidation.ts` mirrors the backend's name/description/principal limits client-side; `agentNotifications.ts` toasts on agent status transitions detected by the store |
-| `components/SandboxPanel.tsx`, `components/SandboxDetail.tsx`, `lib/sandboxStore.ts`, `lib/workers.ts` | Not mounted by `App.tsx` since the #75 shell replaced `ConsoleShell.tsx`. No frontend code calls the legacy `/api/sandboxes*` routes or `POST /api/term/ticket` any more; those routes are admin-only in the backend as of #80 (ADR-011 amendment), not reachable by a regular user even if re-mounted. 8.7 (#83) retires these modules |
+| `lib/api.ts` | Fetch wrapper (`apiFetch`/`apiJson`) used by every agent API call, including the per-agent terminal ticket mint (#81); any 401 dispatches the `auth:unauthorized` window event, which `AuthContext` listens for to end the session |
+| `lib/agentApi.ts`, `lib/agentStore.ts`, `lib/agentValidation.ts`, `lib/agentNotifications.ts` | `agentApi.ts` wraps the agent REST endpoints, including `getAgentTermTicket` (#81); `agentStore.ts` polls `GET /api/agents` every 5 s with no overlapping requests and resets on teardown; `agentValidation.ts` mirrors the backend's name/description/principal limits client-side; `agentNotifications.ts` toasts on agent status transitions detected by the store |
+| `term/Terminal.tsx` | xterm.js host for both bridge targets via a discriminated `TerminalProps` (`agentId`/`label` for the agent path, `sandboxName` for the legacy path, #81): mints the matching ticket, opens the websocket, forwards keystrokes/resize, and runs an exponential-backoff reconnect state machine on an unexpected close (1 s base, doubling, capped at 15 s, 5 attempts — see § Terminal frame protocol) |
+| `components/SandboxPanel.tsx`, `components/SandboxDetail.tsx`, `lib/sandboxStore.ts`, `lib/workers.ts` | Not mounted by `App.tsx` since the #75 shell replaced `ConsoleShell.tsx`. `pages/TerminalPage.tsx` (`/terminal/:name`) is the one surviving caller of the legacy `POST /api/term/ticket` + `/term/<name>` path, both admin-only in the backend as of #80 (ADR-011 amendment); no regular-user code calls them. 8.7 (#83) retires these modules and the legacy path with them |
 
 Login is a single redirect to `/api/auth/login`; the Keycloak code-flow
 callback is handled entirely by the backend (ADR-011), so there is no

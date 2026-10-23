@@ -1,8 +1,28 @@
 # ADR-004 — Sessions: tmux inside the sandbox, xterm.js in the browser
 
 Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
-· amended by #69 (2026-10-22) and #70 (2026-10-23)
+· amended by #69 (2026-10-22), #70 (2026-10-23) and #81 (2026-10-23)
 
+> **Amended by #81 (2026-10-23) — agent sessions.** For the per-agent
+> terminal (`/term/:agentId`), `agentBootstrapRecipe` starts the
+> harness named by the agent row, cwd'd into the agent's `HOME`
+> (`/sandbox/home`), through the same `HARNESS_CLI`/`HARNESS_CLI_SHIM`
+> wrapper as the #69/#70 amendments describe. The tmux socket/session
+> name is the agent's stored `sandboxName`, not a value derived from the
+> connecting principal — stable across Stop/Start and recreate (same
+> generation bump, same name), so every owner, shared principal and
+> admin who attaches shares the exact same session (`tmux attach`,
+> `window-size latest`: the pane follows whichever client last
+> resized). A reconnect (the frontend's backoff retry, or a second tab)
+> re-attaches to the live session and xterm.js redraws the current pane
+> from tmux's own buffer — there is no separate backend-side replay
+> buffer for this path. The bootstrap race from #69 (a client racing the
+> first `tmux new-session` before it is visible to `tmux ls`) gets one
+> `tmux ls` re-check on a non-zero bootstrap exit, rather than failing
+> straight to an error, before the upgrade gives up. The legacy
+> name-based path (`/term/<name>`) is unchanged and stays admin-only
+> until 8.7 (#83) — this amendment only covers the agent path.
+>
 > **Amended by #69 (2026-10-22).** The tmux bootstrap now starts the
 > harness CLI for worker sandboxes, through a fixed backend wrapper
 > (`apps/backend/src/term/bootstrap.ts`): cwd'd into the repo, and on

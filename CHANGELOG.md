@@ -31,6 +31,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   (`agent-<13 hex>`, ≤ 19 chars — the gateway's own routable-name cap)
   and chart value `agentRuntime.deleteTimeoutMs` /
   `AGENT_SANDBOX_DELETE_TIMEOUT_MS` (default 45000 ms).
+- Per-agent terminal (#81): `POST /api/agents/:id/term/ticket`
+  (`requireOwner: false`) mints a single-use, 30 s ticket bound to the
+  agent id and the caller's principal snapshot; opens
+  `/term/:agentId?ticket=…`, which re-authorizes against the agent's
+  current row at upgrade (closing the #74 TOCTOU gap for this path) and
+  closes `4409` if the agent is no longer `running`. The harness
+  bootstraps in the agent's `HOME`, in a tmux session named from the
+  agent's stored `sandboxName` and shared by every authorized principal
+  (ADR-004 amended). Frontend: the Open action on an agent card/page
+  navigates to `/agents/:id` (enabled only while `running`) instead of
+  staying permanently disabled; the Terminal tab there hosts the live
+  terminal, with a status-matched empty state otherwise; `Terminal.tsx`
+  gained an exponential-backoff reconnect state machine (1 s base,
+  doubling, capped at 15 s, 5 attempts, reset on the next output frame)
+  shared by both the agent and the legacy sandbox-name bridge.
 - Agents UI (#82): agent list as cards with 5 s polling, empty/loading/error
   states and status-transition toasts; create, edit and delete modals (the
   delete data switch maps to `deleteData`). Agent page `/agents/:id` with a
@@ -174,6 +189,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   name with only a session check, harmless while no agent sandbox
   existed, but an authorization gap (invariant 8) once #80 creates them.
   No frontend code calls these routes.
+- The legacy name-based terminal (`POST /api/term/ticket` +
+  `/term/<name>`) stays admin-only until 8.7 (#83) retires it; the
+  per-agent terminal (#81, above) is the one regular users reach now.
+  `Terminal.tsx`'s props are now a discriminated union (`agentId` +
+  `label` for the agent path, `sandboxName` for the legacy path — the
+  `wsUrl` prop is gone, the component builds the URL itself from the
+  target).
 - ADR-010 amended (#79): the agent volume mounts at `/sandbox/home`,
   not `/sandbox` itself — OpenShell 0.1.5 rejects a caller mount at the
   workspace root; the inline create spec (8.4) sets

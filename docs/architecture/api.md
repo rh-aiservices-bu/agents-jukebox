@@ -44,7 +44,9 @@ principals may `GET /api/agents/:id` and see the agent in `GET
 /api/agents`; they may never rename, delete, or re-share it.
 `POST /api/agents/:id/{start,stop,recreate}` are `requireOwner: false`
 ("operable" per the ADR-011 amendment below): owner, shared and admin
-callers may all trigger them, recreate included. See the
+callers may all trigger them, recreate included.
+`POST /api/agents/:id/term/ticket` is also `requireOwner: false` (#81):
+opening a terminal is an operable action, not a management one. See the
 [ADR-011 amendment](adrs/ADR-011-users-ownership-sharing-admin.md) for
 why.
 
@@ -192,6 +194,33 @@ Errors: same set as `start` above (plus 404 `agent_not_found` if the
 agent row was deleted out-of-band between resolution and the runtime
 call).
 
+### `POST /api/agents/:id/term/ticket`
+
+Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`
+(#81) — opening a terminal is an operable action, not a management one.
+
+Mints a single-use, 30 s ticket bound to this agent id and the caller's
+principal snapshot (`sub`, groups, admin flag at mint time), for the
+SPA to open `/term/:agentId?ticket=…` (see
+[`overview.md`](overview.md#console-authentication) and its § Terminal
+frame protocol). Authorization resolves before anything agent-dependent
+(D2): a stranger or malformed id never reaches the runtime status call.
+The request body is ignored (the SPA sends `{}`).
+
+Request body: none (empty JSON object).
+
+Success: 200 `TermTicketResponse` — `{ ticket, expiresAt }`
+(`expiresAt` an ISO timestamp).
+
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (malformed id,
+unknown agent, or a stranger); 409 `agent_not_running` (resolved and
+authorized, but `status !== 'running'` at mint time); 502
+`agent_runtime_failed` (the live status projection itself threw); 503
+`auth_unavailable` (tickets not configured for this deployment). A
+successful mint does not guarantee the agent is still `running` by the
+time the websocket upgrades — the upgrade re-checks and answers 4409
+after the handshake if it is not (overview.md § Websocket).
+
 ### `PUT /api/agents/:id/shares`
 
 Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
@@ -203,6 +232,13 @@ Success: 200 `{ shares }` (`ReplaceSharesResponse`).
 
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
 `agent_owner_required`; 400 `invalid_body` / `invalid_shares`; 500.
+
+### Websocket `/term/:agentId`
+
+Not a Fastify route — the raw `http.Server 'upgrade'` listener, outside
+the session gate. Takes the ticket minted above in the `ticket` query
+param. Full protocol (frames, close codes, the frontend's retry rule):
+[`overview.md`](overview.md#terminal-frame-protocol).
 
 ## Status projection (#80)
 
