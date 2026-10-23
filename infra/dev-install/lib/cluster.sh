@@ -152,23 +152,41 @@ step_controller() {
     die "sha256 mismatch for sandbox.yaml (pin: $SANDBOX_SHA256)"
   fi
 
-  local out status=0
-  out=$(oc apply --server-side --field-manager=agents-jukebox-dev-install -f "$file" 2>&1) || status=$?
-  if [ "$status" -ne 0 ]; then
-    if printf '%s' "$out" | grep -qi 'conflict' && printf '%s' "$out" | grep -qi 'mozilla'; then
-      log "warning: Mozilla field-manager conflict on apply (lessons.md G6) — retrying with --force-conflicts"
-      out=$(oc apply --server-side --field-manager=agents-jukebox-dev-install --force-conflicts -f "$file" 2>&1) ||
-        die "oc apply --force-conflicts failed:${out:+$'\n'}$out"
-    else
-      die "oc apply failed:${out:+$'\n'}$out"
-    fi
-  fi
+  # Decide with a read-only diff first (F4): `oc apply --server-side`
+  # always reports `serverside-applied`, never `unchanged` — every run
+  # re-owns the same fields it already owns, even with no spec change —
+  # which broke this step's idempotency contract and re-wrote
+  # managedFields (dropping any prior field manager, e.g.
+  # kubectl-client-side-apply) on every `all` run. `oc diff
+  # --server-side` follows `diff(1)`'s own convention: exit 0 = no diff,
+  # 1 = a diff, anything else = an error evaluating the diff. This also
+  # means a controller someone else installed is never re-owned when its
+  # spec already matches ours.
+  local diff_out diff_status=0
+  diff_out=$(oc diff --server-side --field-manager=agents-jukebox-dev-install -f "$file" 2>&1) || diff_status=$?
 
-  if printf '%s\n' "$out" | grep -qv ' unchanged$'; then
-    printf '%s\n' "$out"
-  else
-    log "unchanged"
-  fi
+  case "$diff_status" in
+    0)
+      log "unchanged"
+      ;;
+    1)
+      local out status=0
+      out=$(oc apply --server-side --field-manager=agents-jukebox-dev-install -f "$file" 2>&1) || status=$?
+      if [ "$status" -ne 0 ]; then
+        if printf '%s' "$out" | grep -qi 'conflict' && printf '%s' "$out" | grep -qi 'mozilla'; then
+          log "warning: Mozilla field-manager conflict on apply (lessons.md G6) — retrying with --force-conflicts"
+          out=$(oc apply --server-side --field-manager=agents-jukebox-dev-install --force-conflicts -f "$file" 2>&1) ||
+            die "oc apply --force-conflicts failed:${out:+$'\n'}$out"
+        else
+          die "oc apply failed:${out:+$'\n'}$out"
+        fi
+      fi
+      printf '%s\n' "$out"
+      ;;
+    *)
+      die "oc diff --server-side failed (exit $diff_status):${diff_out:+$'\n'}$diff_out"
+      ;;
+  esac
 
   oc -n agent-sandbox-system rollout status deploy/agent-sandbox-controller --timeout=5m
 }

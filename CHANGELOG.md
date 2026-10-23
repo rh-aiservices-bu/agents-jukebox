@@ -176,6 +176,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - Vite dev proxy key is `/term/` (trailing slash) instead of `/term`:
   Vite matches proxy keys by prefix, so the bare key also sent the SPA
   route `/terminal/<name>` to the backend in `pnpm dev` (#75).
+- Dev-install trial findings (#118), from a fresh-namespace run on a live
+  cluster: the SCC uid-range jsonpath never matched on oc 4.22.18
+  (escaped-dot form), `grep -q` on the gateway log died under
+  `set -o pipefail` on SIGPIPE from a still-writing `oc logs` even when
+  the match was found, `_ensure_console_secret` (and three similar
+  lookups) died under `set -e` the moment the looked-up resource
+  legitimately didn't exist yet, `controller` never reported `unchanged`
+  and re-wrote the live controller's managedFields on every run (now
+  gated on a read-only `oc diff --server-side`), and the Keycloak test
+  user was created without a name, forcing Keycloak's "Update Account
+  Information" prompt at first login.
 
 ### Known issues
 
