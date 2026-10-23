@@ -17,18 +17,51 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 import { DEFAULT_PROVIDERS } from '../config.js';
+import { deriveInferenceEnv } from '../launch/inference-env.js';
+import { harnessCliShim } from '../term/bootstrap.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROFILES_DIR = join(__dirname, '..', '..', '..', '..', 'infra', 'openshell', 'profiles');
 
+// Placeholder base URL/model pair satisfying deriveInferenceEnv's patterns —
+// values are never asserted on, only the derived env-var *name*.
+const SAMPLE_BASE_URL = 'https://maas.example.invalid/v1';
+const SAMPLE_MODEL = 'publishers/prelude-maas/models/placeholder';
+
+/** The credential env var codex's own CLI shim names via `-c
+ * model_providers.maas.env_key=<NAME>` — read from the shim string itself,
+ * not duplicated as a literal here, so a code-side rename fails this test
+ * instead of silently drifting from the profile. */
+function codexEnvKeyFromShim(): string {
+  const shim = harnessCliShim('codex');
+  const match = shim.match(/model_providers\.maas\.env_key=(\S+?)\s/);
+  if (!match) throw new Error('profiles-consistency: no env_key found in codex shim');
+  return match[1] as string;
+}
+
+/** The credential env var ocbox's derived OPENCODE_CONFIG_CONTENT names via
+ * its `{env:<NAME>}` apiKey template — read from the derived config itself,
+ * not duplicated as a literal here. */
+function ocboxApiKeyEnvName(): string {
+  const env = deriveInferenceEnv('ocbox', {
+    JUKEBOX_LLM_BASE_URL: SAMPLE_BASE_URL,
+    JUKEBOX_LLM_MODEL: SAMPLE_MODEL,
+  });
+  const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT as string);
+  const apiKey = config.provider.maas.options.apiKey as string;
+  const match = apiKey.match(/^\{env:(\S+)\}$/);
+  if (!match) throw new Error('profiles-consistency: ocbox apiKey is not an {env:NAME} template');
+  return match[1] as string;
+}
+
 // The credential env var each harness's wiring reads natively (spike S-C /
-// inference-env.ts for ccbox, ocbox, qcbox, ompbox; the codex shim's
-// `env_key=CODEX_API_KEY` for cxbox).
+// inference-env.ts for ccbox, qcbox, ompbox; ocbox and cxbox are derived
+// from the code above so a rename on either side fails here).
 const EXPECTED_CREDENTIAL_ENV: Record<string, string> = {
   'ccbox-claude.yaml': 'ANTHROPIC_AUTH_TOKEN',
-  'ocbox-opencode.yaml': 'OPENCODE_API_KEY',
+  'ocbox-opencode.yaml': ocboxApiKeyEnvName(),
   'qcbox-qwen.yaml': 'OPENAI_API_KEY',
-  'cxbox-codex.yaml': 'CODEX_API_KEY',
+  'cxbox-codex.yaml': codexEnvKeyFromShim(),
   'ompbox-omp.yaml': 'AIAND_API_KEY',
 };
 
@@ -89,5 +122,25 @@ describe('provider profile / inference wiring consistency (#70)', () => {
 
   it('qcbox-qwen.yaml lists /usr/bin/node-24', () => {
     expect(extractBinaries(readProfile('qcbox-qwen.yaml'))).toContain('/usr/bin/node-24');
+  });
+
+  // Direct assertions against the code's own derivation (not just the
+  // profile-vs-derived-name comparison above), so a future reader sees the
+  // literal shape each side produces.
+  it("codex shim's -c model_providers.maas.env_key matches the derived name", () => {
+    expect(harnessCliShim('codex')).toContain(
+      `model_providers.maas.env_key=${EXPECTED_CREDENTIAL_ENV['cxbox-codex.yaml']}`,
+    );
+  });
+
+  it("ocbox's derived OPENCODE_CONFIG_CONTENT apiKey matches the derived name", () => {
+    const env = deriveInferenceEnv('ocbox', {
+      JUKEBOX_LLM_BASE_URL: SAMPLE_BASE_URL,
+      JUKEBOX_LLM_MODEL: SAMPLE_MODEL,
+    });
+    const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT as string);
+    expect(config.provider.maas.options.apiKey).toBe(
+      `{env:${EXPECTED_CREDENTIAL_ENV['ocbox-opencode.yaml']}}`,
+    );
   });
 });

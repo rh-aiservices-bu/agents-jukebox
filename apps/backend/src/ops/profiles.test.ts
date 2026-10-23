@@ -103,7 +103,7 @@ const CCBOX_MAAS_YAML = {
     {
       name: 'api_key',
       description: 'MaaS API key for m8-ccbox-claude-maas (user-supplied)',
-      env_vars: ['MAAS_API_KEY'],
+      env_vars: ['SAMPLE_API_KEY'],
       required: true,
       auth_style: 'bearer',
       header_name: 'authorization',
@@ -124,7 +124,7 @@ const CCBOX_MAAS_YAML = {
     '/usr/bin/curl',
     '/usr/local/bin/curl',
     '/usr/local/bin/claude',
-    '/home/coder/.local/share/claude/versions/**',
+    '/usr/bin/sample-bin',
   ],
 };
 
@@ -138,7 +138,7 @@ const CCBOX_MAAS_EXPECTED = {
     {
       name: 'api_key',
       description: 'MaaS API key for m8-ccbox-claude-maas (user-supplied)',
-      envVars: ['MAAS_API_KEY'],
+      envVars: ['SAMPLE_API_KEY'],
       required: true,
       authStyle: 'bearer',
       headerName: 'authorization',
@@ -162,7 +162,7 @@ const CCBOX_MAAS_EXPECTED = {
     { path: '/usr/bin/curl' },
     { path: '/usr/local/bin/curl' },
     { path: '/usr/local/bin/claude' },
-    { path: '/home/coder/.local/share/claude/versions/**' },
+    { path: '/usr/bin/sample-bin' },
   ],
   inferenceCapable: true,
   discovery: { credentials: ['api_key'] },
