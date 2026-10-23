@@ -186,7 +186,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   and re-wrote the live controller's managedFields on every run (now
   gated on a read-only `oc diff --server-side`), and the Keycloak test
   user was created without a name, forcing Keycloak's "Update Account
-  Information" prompt at first login.
+  Information" prompt at first login. A re-verify on the fix branch
+  found four more: the test user's name still tripped Keycloak's
+  person-name validator on a stray `(`/`)`, the new `oc diff
+  --server-side` gate died instead of skipping on a fresh cluster
+  where `agent-sandbox-system` doesn't exist yet, `helm pull`'s own
+  "Pulled:"/"Digest:" stdout (helm 4) corrupted the captured gateway
+  chart path and broke `gateway` with "invalid chart URL format", and
+  `check` didn't require `diff`, which `oc diff` now needs.
 
 ### Known issues
 

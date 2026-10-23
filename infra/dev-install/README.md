@@ -21,10 +21,10 @@ else changed is the idempotency check — the second run should print
   enough), and a Keycloak instance already running somewhere reachable
   from your shell and from the cluster (this recipe never deploys
   Keycloak — ADR-007, amended).
-- `oc`, `helm` (>=3.14), `jq`, `yq` (v4), `curl`, `base64`, `sha256sum`
-  — `install.sh check` verifies these are present and fails closed if
-  any are missing. `shellcheck` is a CI-only requirement (quality gate),
-  not something `install.sh` itself needs.
+- `oc`, `helm` (>=3.14), `jq`, `yq` (v4), `curl`, `base64`, `sha256sum`,
+  `diff` — `install.sh check` verifies these are present and fails
+  closed if any are missing. `shellcheck` is a CI-only requirement
+  (quality gate), not something `install.sh` itself needs.
 - The `openshell` CLI, for the one step this script cannot do itself
   (see Providers below).
 
@@ -140,7 +140,12 @@ recipe doesn't set.
 ## What this never does
 
 - Never prints, logs, or writes a secret value anywhere but the one
-  gitignored 0600 test-user password file (contracts §3).
+  gitignored 0600 test-user password file (contracts §3). That file is
+  keyed on the namespace, not on `TEST_USER` — one test user per
+  namespace per checkout. Changing `TEST_USER` and re-running `realm`
+  against the same namespace creates the new Keycloak user but then
+  dies writing the password, because the old namespace's password file
+  is still there; see the `TEST_USER` comment in `params.env.example`.
 - Never deploys or manages Keycloak itself (ADR-007, amended) — only
   configures the one realm, through its admin API.
 - Never creates provider credentials (invariant 3, ADR-012) — see
