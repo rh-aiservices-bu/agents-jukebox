@@ -13,7 +13,13 @@ import type {
 } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { AgentNameTakenError, AgentNotFoundError, AgentOwnerUnknownError } from '../db/index.js';
-import { agentError, callerFromRequest, type LoadAgentForUser } from './access.js';
+import {
+  AGENT_NAME_TAKEN,
+  AGENT_NOT_FOUND,
+  agentError,
+  callerFromRequest,
+  type LoadAgentForUser,
+} from './access.js';
 import type { AgentStore } from './store.js';
 import {
   parseCreateAgentBody,
@@ -56,22 +62,15 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   // 1. List
   app.get('/api/agents', { errorHandler: agentRouteErrorHandler }, async (req, reply) => {
     const caller = callerFromRequest(req, adminGroup);
-    if (caller.admin) {
-      const agents = await store.listAllAgents();
-      return reply
-        .code(200)
-        .send(
-          agents.map((agent) =>
-            toAgentSummary(agent, agent.ownerSub === caller.sub ? 'owner' : 'admin'),
-          ),
-        );
-    }
-    const agents = await store.listVisibleAgents(caller);
+    const agents = caller.admin
+      ? await store.listAllAgents()
+      : await store.listVisibleAgents(caller);
+    const otherRole: AgentRole = caller.admin ? 'admin' : 'shared';
     return reply
       .code(200)
       .send(
         agents.map((agent) =>
-          toAgentSummary(agent, agent.ownerSub === caller.sub ? 'owner' : 'shared'),
+          toAgentSummary(agent, agent.ownerSub === caller.sub ? 'owner' : otherRole),
         ),
       );
   });
@@ -113,9 +112,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         return reply.code(201).send(toAgentDetail(agent, 'owner', []));
       } catch (err) {
         if (err instanceof AgentNameTakenError) {
-          return reply
-            .code(409)
-            .send(agentError('agent_name_taken', 'an agent with this name already exists'));
+          return reply.code(409).send(AGENT_NAME_TAKEN);
         }
         if (err instanceof AgentOwnerUnknownError) {
           req.log.warn('agent create: session user has no users row');
@@ -155,16 +152,18 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         return reply.code(400).send(v.body);
       }
       try {
+        // TOCTOU note: the row is looked up again by id only (no owner_sub
+        // in the WHERE). Safe today because ids are server-generated UUIDs
+        // (no reuse) and ownership never transfers between the lookup above
+        // and this write; revisit if either changes (#78 security review).
         const agent = await store.updateAgent(req.params.id, v.value);
         if (agent === undefined) {
-          return reply.code(404).send(agentError('agent_not_found', 'agent not found'));
+          return reply.code(404).send(AGENT_NOT_FOUND);
         }
         return reply.code(200).send(toAgentDetail(agent, lookup.role, lookup.shares));
       } catch (err) {
         if (err instanceof AgentNameTakenError) {
-          return reply
-            .code(409)
-            .send(agentError('agent_name_taken', 'an agent with this name already exists'));
+          return reply.code(409).send(AGENT_NAME_TAKEN);
         }
         throw err;
       }
@@ -186,9 +185,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (!v.ok) {
         return reply.code(400).send(v.body);
       }
+      // TOCTOU note: deleted by id only — same assumption as the PATCH
+      // handler above (server-generated UUIDs, no ownership transfer).
       const deleted = await store.deleteAgent(req.params.id);
       if (!deleted) {
-        return reply.code(404).send(agentError('agent_not_found', 'agent not found'));
+        return reply.code(404).send(AGENT_NOT_FOUND);
       }
       return reply.code(204).send();
     },
@@ -208,11 +209,12 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         return reply.code(400).send(v.body);
       }
       try {
+        // TOCTOU note: same assumption as the PATCH/DELETE handlers above.
         const shares = await store.replaceShares(req.params.id, v.value, req.user.sub);
         return reply.code(200).send({ shares });
       } catch (err) {
         if (err instanceof AgentNotFoundError) {
-          return reply.code(404).send(agentError('agent_not_found', 'agent not found'));
+          return reply.code(404).send(AGENT_NOT_FOUND);
         }
         throw err;
       }

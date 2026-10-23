@@ -11,7 +11,12 @@ when no `Origin` header is sent (403 `origin_mismatch` otherwise).
 Every non-2xx response has the body `{ "error": { "code": "...",
 "message": "..." } }`. Agent ids are lowercase UUIDs
 (`AGENT_ID_PATTERN`); a malformed id behaves exactly like an unknown
-one. Wire types live in `packages/shared/src/agents.ts`.
+one. Wire types live in `packages/shared/src/agents.ts`. A 413 (body
+too large) or 415 (wrong content type) from Fastify's body parser —
+which runs before any route handler — also answers with `invalid_body`
+at its own status code; it never depends on the agent (a stranger and
+an owner get the same 413/415 on the same oversized or mistyped
+request).
 
 ## Roles
 
@@ -66,7 +71,16 @@ session after a DB rebuild); 500.
 
 Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner: false })`.
 
-Success: 200 `AgentDetail`.
+Success: 200 `AgentDetail`. The `shares` list is returned in full
+(every principal's `sub`/group name and `grantedBy`) to every role
+that can read it, owner and admin and shared alike — a shared
+principal sees who else the agent is shared with, not just their own
+grant. Accepted for now (collaborators already share the volume,
+credentials and live session; subs and group names are opaque or
+already Keycloak-visible); a future consumer that resolves subs to
+display names should only resolve subs already present in a share
+list the caller can read, so this does not turn into a lookup of
+arbitrary users by UUID.
 
 Errors: 401; 404 `agent_not_found`; 500.
 

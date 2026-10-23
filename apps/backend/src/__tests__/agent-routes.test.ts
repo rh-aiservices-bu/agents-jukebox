@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentStore } from '../agents/store.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
+import { AgentNotFoundError } from '../db/index.js';
 import {
   createMemoryAgentStore,
   GROUP_MEMBER,
@@ -16,6 +17,11 @@ import {
 import { sessionHeaders, TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
 
 const ADMIN: SessionClaims = TEST_ADMIN;
+
+/** Pins the unified error shape and the expected code in one call. */
+function expectErrorBody(body: unknown, code: string): void {
+  expect(body).toEqual({ error: { code, message: expect.any(String) } });
+}
 
 interface Ctx {
   store: AgentStore;
@@ -130,9 +136,9 @@ describe('GET /api/agents/:id', () => {
     expect(res.statusCode).toBe(status);
     const body = res.json();
     expect(body.role).toBe(role);
-    if (principal === OWNER) {
-      expect(body.shares).toHaveLength(2);
-    }
+    // D13: every role that can GET /:id sees the full shares list, not
+    // just the owner — pin it so #82 doesn't silently narrow it per role.
+    expect(body.shares).toHaveLength(2);
   });
 
   it('STRANGER -> 404 agent_not_found', async () => {
@@ -265,6 +271,7 @@ describe('DELETE /api/agents/:id', () => {
       url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
     });
     expect(res.statusCode).toBe(403);
+    expectErrorBody(res.json(), 'agent_owner_required');
     expect(await ctx.store.getAgentWithShares(ctx.agentA.id)).toBeDefined();
   });
 
@@ -277,6 +284,7 @@ describe('DELETE /api/agents/:id', () => {
       url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
     });
     expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
     expect(await ctx.store.getAgentWithShares(ctx.agentA.id)).toBeDefined();
   });
 
@@ -331,6 +339,7 @@ describe('PUT /api/agents/:id/shares', () => {
       payload,
     });
     expect(res.statusCode).toBe(403);
+    expectErrorBody(res.json(), 'agent_owner_required');
   });
 
   it('STRANGER -> 404', async () => {
@@ -343,6 +352,7 @@ describe('PUT /api/agents/:id/shares', () => {
       payload,
     });
     expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
   });
 
   it('unauthenticated -> 401', async () => {
@@ -509,7 +519,8 @@ describe('CSRF', () => {
     return { cookie, origin: 'https://evil.example.com' };
   }
 
-  it('POST /api/agents with a foreign Origin -> 403 origin_mismatch', async () => {
+  it('POST /api/agents with a foreign Origin -> 403 origin_mismatch, store unchanged', async () => {
+    const before = await ctx.store.listAllAgents();
     const res = await ctx.app.inject({
       method: 'POST',
       url: '/api/agents',
@@ -518,6 +529,9 @@ describe('CSRF', () => {
     });
     expect(res.statusCode).toBe(403);
     expect(res.json().error.code).toBe('origin_mismatch');
+    const after = await ctx.store.listAllAgents();
+    expect(after).toHaveLength(before.length);
+    expect(after.some((a) => a.name === 'new-agent')).toBe(false);
   });
 
   it('PATCH with a foreign Origin -> 403, agent unchanged', async () => {
@@ -663,6 +677,19 @@ describe('POST /api/agents validation', () => {
       method: 'POST',
       url: '/api/agents',
       payload: { name: 'desc-test3', harness: 'ccbox', description: 42 },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_description');
+  });
+
+  it('description with a NUL byte -> invalid_description', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'desc-test4', harness: 'ccbox', description: 'x\u0000y' },
     });
     expect(res.statusCode).toBe(400);
     expect(res.json().error.code).toBe('invalid_description');
@@ -971,7 +998,6 @@ describe('PUT /api/agents/:id/shares validation', () => {
   });
 
   it('replaceShares rejecting with AgentNotFoundError -> 404', async () => {
-    const { AgentNotFoundError } = await import('../db/index.js');
     vi.spyOn(ctx.store, 'replaceShares').mockRejectedValueOnce(new AgentNotFoundError());
     const res = await withSession(
       ctx.app,
@@ -1092,6 +1118,19 @@ describe('PATCH /api/agents/:id validation', () => {
       method: 'PATCH',
       url: `/api/agents/${ctx.agentA.id}`,
       payload: { description: 'x'.repeat(501) },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_description');
+  });
+
+  it('description with a control char -> invalid_description', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'x\x1by' },
     });
     expect(res.statusCode).toBe(400);
     expect(res.json().error.code).toBe('invalid_description');

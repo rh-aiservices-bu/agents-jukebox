@@ -2,8 +2,9 @@
 // 8.5, M9) resolves the agent and the caller's role through
 // `loadAgentForUser(req, id, { requireOwner })` before it reads the request
 // body, and sends `lookup.body` with `lookup.status` unchanged on a
-// not-ok result. See the behavior table in blueprint-78.md §1.5 and the
-// ADR-011 amendment (docs/architecture/adrs/ADR-011-users-ownership-sharing-admin.md).
+// not-ok result. See the behavior table in docs/architecture/api.md §
+// Roles and the ADR-011 amendment
+// (docs/architecture/adrs/ADR-011-users-ownership-sharing-admin.md).
 import type { Agent, AgentRole, AgentShare } from '@agents-jukebox/shared';
 import type { FastifyRequest } from 'fastify';
 import { isAdmin } from '../auth/session.js';
@@ -24,6 +25,11 @@ export const AGENT_NOT_FOUND: AgentErrorBody = agentError('agent_not_found', 'ag
 export const AGENT_OWNER_REQUIRED: AgentErrorBody = agentError(
   'agent_owner_required',
   'only the agent owner or an administrator can do this',
+);
+// One constant body for both name-collision sites (create, rename): #78.
+export const AGENT_NAME_TAKEN: AgentErrorBody = agentError(
+  'agent_name_taken',
+  'an agent with this name already exists',
 );
 
 export interface AgentCaller extends AgentPrincipal {

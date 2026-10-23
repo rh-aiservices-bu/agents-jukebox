@@ -152,6 +152,9 @@ export function createMemoryAgentStore(opts?: { knownOwners?: readonly string[] 
     },
 
     async replaceShares(agentId, grants, grantedBy) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        throw new Error('replaceShares: invalid agent id');
+      }
       const stored = byId.get(agentId);
       if (stored === undefined) {
         if (grants.length === 0) {

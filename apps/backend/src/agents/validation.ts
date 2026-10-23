@@ -64,6 +64,15 @@ function hasControlChar(s: string): boolean {
 const INVALID_NAME_MESSAGE =
   'name must be 1-63 chars of [a-z0-9._-], not starting or ending with punctuation';
 
+/** Same control-char rule as `principal`: no C0/DEL (PostgreSQL rejects NUL
+ * in `text` with 22021, and raw control chars render badly wherever the
+ * description is later shown, e.g. the 8.6 UI or an operator terminal). */
+function isValidDescription(v: unknown): v is string {
+  return typeof v === 'string' && v.length <= AGENT_DESCRIPTION_MAX_LENGTH && !hasControlChar(v);
+}
+
+const INVALID_DESCRIPTION_MESSAGE = `description must be a string of at most ${AGENT_DESCRIPTION_MAX_LENGTH} characters without control characters`;
+
 export function parseCreateAgentBody(body: unknown): Validated<CreateAgentFields> {
   if (!isPlainObject(body)) {
     return fail('invalid_body', 'request body must be a JSON object');
@@ -78,14 +87,8 @@ export function parseCreateAgentBody(body: unknown): Validated<CreateAgentFields
 
   let description = '';
   if (body.description !== undefined) {
-    if (
-      typeof body.description !== 'string' ||
-      body.description.length > AGENT_DESCRIPTION_MAX_LENGTH
-    ) {
-      return fail(
-        'invalid_description',
-        `description must be a string of at most ${AGENT_DESCRIPTION_MAX_LENGTH} characters`,
-      );
+    if (!isValidDescription(body.description)) {
+      return fail('invalid_description', INVALID_DESCRIPTION_MESSAGE);
     }
     description = body.description;
   }
@@ -142,14 +145,8 @@ export function parseUpdateAgentBody(body: unknown): Validated<AgentPatch> {
     patch.name = body.name;
   }
   if (body.description !== undefined) {
-    if (
-      typeof body.description !== 'string' ||
-      body.description.length > AGENT_DESCRIPTION_MAX_LENGTH
-    ) {
-      return fail(
-        'invalid_description',
-        `description must be a string of at most ${AGENT_DESCRIPTION_MAX_LENGTH} characters`,
-      );
+    if (!isValidDescription(body.description)) {
+      return fail('invalid_description', INVALID_DESCRIPTION_MESSAGE);
     }
     patch.description = body.description;
   }
