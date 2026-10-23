@@ -235,9 +235,14 @@ _realm_ensure_test_user() {
     # login — a form the curl-based and browser login flows both hit
     # before a session is ever issued. requiredActions: [] (explicit,
     # not just omitted) so a fresh user never starts with that action
-    # pending in the first place.
+    # pending in the first place. lastName is plain "dev-install", no
+    # parentheses (R1): Keycloak's default user-profile validator
+    # (person-name-prohibited-characters) rejects
+    # <>&"$%!#?§;*~/\|^=[]{}() in firstName/lastName with a 400
+    # error-person-name-invalid-character, which died on both the
+    # create and the reconcile path below.
     jq -n --arg u "$TEST_USER" --arg e "$email" \
-      '{username:$u, email:$e, firstName:$u, lastName:"(dev-install)", enabled:true, emailVerified:true, requiredActions:[]}' |
+      '{username:$u, email:$e, firstName:$u, lastName:"dev-install", enabled:true, emailVerified:true, requiredActions:[]}' |
       kc_api POST '/users' --data-binary @- ||
       die "failed to create test user $TEST_USER"
     existing=$(kc_api GET "/users?username=${TEST_USER}&exact=true" | jq -c '.[0] // empty') ||
@@ -281,7 +286,7 @@ existing user (by design)."
   # touches the password.
   local wanted merged
   wanted=$(jq -n --arg e "$email" --arg u "$TEST_USER" \
-    '{email:$e, firstName:$u, lastName:"(dev-install)", enabled:true, emailVerified:true, requiredActions:[]}')
+    '{email:$e, firstName:$u, lastName:"dev-install", enabled:true, emailVerified:true, requiredActions:[]}')
   merged=$(jq -S -c -n --argjson live "$existing" --argjson want "$wanted" '$live * $want')
   if [ "$(jq -S -c . <<<"$existing")" != "$merged" ]; then
     printf '%s' "$merged" | kc_api PUT "/users/${user_id}" --data-binary @- ||
