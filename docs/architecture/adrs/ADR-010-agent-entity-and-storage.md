@@ -218,7 +218,7 @@ gateway facade stays the SDK import boundary, ADR-009).
   `environment` (shared env, then `HOME=/sandbox/home` forced last) +
   the per-sandbox filesystem policy (8.3) + providers; `workloadTemplate`
   is never set. Verified live in #79 for the general shape; 8.4's own
-  live runs (`verify-80-r1.md`, `verify-80-r3.md`, rev 22/23 on
+  live runs (console rev 22 and 23 on
   `cluster-7cvpm`, 2026-10-23) confirmed it end to end for an agent
   record: the full inline shape (image, resources, forced `HOME`,
   per-sandbox policy, providers) was accepted by the gateway, and the
@@ -241,14 +241,14 @@ gateway facade stays the SDK import boundary, ADR-009).
   by the inline spec, every harness (ccbox, opencode, qwen, codex, omp)
   writes its state under the agent volume with no image change, because
   each already follows `$HOME`/XDG defaults. Live-confirmed for one
-  harness (`ompbox`, `verify-80-r1.md` §5 step 4: `HOME=/sandbox/home`,
+  harness (`ompbox`, rev 22 live run: `HOME=/sandbox/home`,
   a marker file survived stop/start and recreate); the other four were
   not separately run live, consistent with F3's design (no per-harness
   code path difference) rather than left open.
 - **Live-verified (closes the line above, 2026-10-23).** The full inline
   create spec and the HOME-based state behavior were exercised against
-  a real gateway twice (`verify-80-r1.md` rev 22, `verify-80-r3.md`
-  rev 23, `cluster-7cvpm`): create → start → running → stop → off →
+  a real gateway twice (console rev 22 and rev 23,
+  `cluster-7cvpm`): create → start → running → stop → off →
   start again (HOME data persisted) → recreate (new gateway sandbox id,
   HOME data survived) → delete, plus the no-op double-start leaving the
   CR `resourceVersion` unchanged. Two observations from the same runs,

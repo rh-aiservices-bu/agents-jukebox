@@ -34,11 +34,12 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   as a permanent 409 would wedge the caller forever on that id — it
   joined the bump-once trigger instead (ADR-009 amendment).
 - **Per-caller admission ceiling is 1000 (issue #145).** The gateway
-  source (`mutation_replay.rs`, `MAX_ADMISSIONS_PER_CALLER`) caps
-  tracked admissions per caller at 1000 before the oldest unresolved
-  ones are evicted; since unresolved admissions never expire on their
-  own (above), a caller that bumps once per uncertain outcome adds one
-  admission per bump against this ceiling. Not hit in practice during
+  source (`mutation_replay.rs:42`, `:326-345`,
+  `MAX_ADMISSIONS_PER_CALLER`) caps admissions per caller at 1000 per
+  rolling 24 h and rejects further requestIds with `resource_exhausted`
+  (nothing is evicted); since unresolved admissions never expire on
+  their own (above), each bump on an uncertain outcome adds one
+  admission against this ceiling. Not hit in practice during
   #80's live runs; tracked as a follow-up in #145 rather than fixed now.
 - **Providers must exist before the create that references them.** A
   create naming a missing provider fails, and its requestId is consumed
