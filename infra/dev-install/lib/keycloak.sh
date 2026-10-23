@@ -389,11 +389,16 @@ step_realm() {
   fi
 
   if [ -n "${TEST_USERS_NONADMIN:-}" ]; then
-    local nonadmin_user
-    # Unquoted word-split is safe here: load_params's TEST_USERS_NONADMIN
-    # validator only ever lets through tokens matching
-    # ^[a-z0-9._-]{1,64}$ — no glob or IFS-special characters.
-    for nonadmin_user in $TEST_USERS_NONADMIN; do
+    local nonadmin_user nonadmin_users
+    # load_params's TEST_USERS_NONADMIN validator checks the whole raw
+    # string against an anchored regex before anything splits it, so by
+    # the time we get here the value is known to be single-space
+    # separated tokens matching ^[a-z0-9._-]{1,64}$ — no glob or
+    # IFS-special characters. We still split with `read -ra` (no
+    # pathname expansion, unlike an unquoted `for x in $value`) rather
+    # than lean on that guarantee a second time.
+    read -ra nonadmin_users <<<"$TEST_USERS_NONADMIN"
+    for nonadmin_user in "${nonadmin_users[@]}"; do
       if _realm_ensure_nonadmin_test_user "$nonadmin_user"; then
         changed=1
       fi

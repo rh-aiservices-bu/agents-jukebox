@@ -131,10 +131,10 @@ kc_api() {
 STATE_DIR=$(mktemp -d)
 _realm_ensure_test_user >/dev/null
 if jq -e '.firstName == "trial-user" and .lastName == "dev-install" and .emailVerified == true and (.requiredActions == [])' \
-  "$STATE_DIR/create-body.json" >/dev/null 2>&1; then
-  echo "ok: create body carries firstName/lastName/emailVerified/requiredActions"
+  "$STATE_DIR/create-body.json" >/dev/null 2>&1 && [ -f "$STATE_DIR/admin-group-add-called" ]; then
+  echo "ok: create body carries firstName/lastName/emailVerified/requiredActions, joins agents-jukebox-admins (#147 regression check)"
 else
-  echo "FAIL: create body missing expected profile fields" >&2
+  echo "FAIL: create body missing expected profile fields, or admin TEST_USER did not join agents-jukebox-admins" >&2
   cat "$STATE_DIR/create-body.json" >&2
   fail=1
 fi
@@ -146,13 +146,18 @@ STATE_DIR=$(mktemp -d)
 jq -n --arg e "${TEST_USER}@agents-jukebox.local" \
   '[{id:"u1", username:"trial-user", email:$e, enabled:true, emailVerified:true}]' \
   >"$STATE_DIR/user.json"
+# Also missing agents-jukebox-admins membership, so the admin-add-on-
+# reconcile branch (keycloak.sh:312-317) runs too — not just the create
+# path case A already covers. Exercises "admin TEST_USER behavior
+# unchanged" at reconcile time as well (#147 regression check).
+jq -n '[{id:"g-agents-jukebox-users"}]' >"$STATE_DIR/groups.json"
 status=0
 _realm_ensure_test_user >/dev/null || status=$?
-if [ "$status" -eq 0 ] && [ -f "$STATE_DIR/update-called" ] &&
+if [ "$status" -eq 0 ] && [ -f "$STATE_DIR/update-called" ] && [ -f "$STATE_DIR/admin-group-add-called" ] &&
   jq -e '.firstName == "trial-user" and .lastName == "dev-install"' "$STATE_DIR/update-body.json" >/dev/null 2>&1; then
-  echo "ok: existing user missing firstName/lastName is reconciled (reports changed)"
+  echo "ok: existing user missing firstName/lastName and agents-jukebox-admins is reconciled (reports changed)"
 else
-  echo "FAIL: existing user without a name was not reconciled as expected (status=$status)" >&2
+  echo "FAIL: existing user without a name/admin-group membership was not reconciled as expected (status=$status)" >&2
   fail=1
 fi
 rm -rf "$STATE_DIR"

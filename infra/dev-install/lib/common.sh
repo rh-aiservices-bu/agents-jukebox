@@ -165,14 +165,20 @@ _param_validate() {
       ;;
     TEST_USERS_NONADMIN)
       # #147 — space-separated usernames, each validated like TEST_USER;
-      # empty means skip. Rejects a duplicate token within the list here
-      # (a value-vs-TEST_USER cross-check runs later in load_params,
-      # once TEST_USER's own default has been applied).
+      # empty means skip. The whole raw string is checked against this
+      # anchored regex (single-space separator only, no tabs/runs of
+      # spaces) *before* anything splits it, so a glob or other
+      # IFS-special character never reaches a `for tok in $value` loop
+      # anywhere downstream (install.sh, keycloak.sh). Rejects a
+      # duplicate token within the list here (a value-vs-TEST_USER
+      # cross-check runs later in load_params, once TEST_USER's own
+      # default has been applied).
       if [ -n "$value" ]; then
-        local _tu_tok _tu_seen=""
-        for _tu_tok in $value; do
-          [[ "$_tu_tok" =~ ^[a-z0-9._-]{1,64}$ ]] ||
-            die "invalid TEST_USERS_NONADMIN (each username like TEST_USER): $_tu_tok"
+        [[ "$value" =~ ^[a-z0-9._-]{1,64}(\ [a-z0-9._-]{1,64})*$ ]] ||
+          die "invalid TEST_USERS_NONADMIN (expected space-separated usernames, each like TEST_USER): $value"
+        local _tu_tok _tu_toks _tu_seen=""
+        read -ra _tu_toks <<<"$value"
+        for _tu_tok in "${_tu_toks[@]}"; do
           case " $_tu_seen " in
             *" $_tu_tok "*) die "duplicate username in TEST_USERS_NONADMIN: $_tu_tok" ;;
           esac
@@ -259,12 +265,15 @@ load_params() {
   # membership (one adds it, the other strips it). Defaults are applied
   # above, so this catches the case either side left blank too.
   if [ -n "${TEST_USERS_NONADMIN:-}" ] && [ -n "${TEST_USER:-}" ]; then
-    local _tu_tok
-    for _tu_tok in $TEST_USERS_NONADMIN; do
-      [ "$_tu_tok" = "$TEST_USER" ] &&
+    local _tu_tok _tu_toks
+    read -ra _tu_toks <<<"$TEST_USERS_NONADMIN"
+    for _tu_tok in "${_tu_toks[@]}"; do
+      if [ "$_tu_tok" = "$TEST_USER" ]; then
         die "TEST_USERS_NONADMIN cannot include TEST_USER ($TEST_USER)"
+      fi
     done
   fi
+  return 0
 }
 
 # APPS_DOMAIN / PUBLIC_URL have cluster-dependent defaults (`oc get

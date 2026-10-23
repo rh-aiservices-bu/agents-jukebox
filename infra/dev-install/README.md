@@ -184,13 +184,15 @@ recipe doesn't set.
 
 ## What this never does
 
-- Never prints, logs, or writes a secret value anywhere but the one
-  gitignored 0600 test-user password file (ADR-014). That file is
-  keyed on the namespace, not on `TEST_USER` — one test user per
-  namespace per checkout. Changing `TEST_USER` and re-running `realm`
-  against the same namespace creates the new Keycloak user but then
-  dies writing the password, because the old namespace's password file
-  is still there; see the `TEST_USER` comment in `params.env.example`.
+- Never prints, logs, or writes a secret value anywhere but the
+  gitignored 0600 test-user password files (ADR-014): one for
+  `TEST_USER`, keyed on the namespace (one admin test user per
+  namespace per checkout), plus one per `TEST_USERS_NONADMIN` username,
+  keyed on namespace and username (#147). Changing `TEST_USER` and
+  re-running `realm` against the same namespace creates the new
+  Keycloak user but then dies writing the password, because the old
+  namespace's password file is still there; see the `TEST_USER` and
+  `TEST_USERS_NONADMIN` comments in `params.env.example`.
 - Never deploys or manages Keycloak itself (ADR-007, amended) — only
   configures the one realm, through its admin API.
 - Never creates provider credentials (invariant 3, ADR-012) — see

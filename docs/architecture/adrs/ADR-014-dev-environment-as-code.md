@@ -58,9 +58,10 @@ Option 3.
   argument, never echoed or printed (no `echo "$SECRET"`, no `set -x`
   around it, no command whose stdout carries it), never written to a
   tracked file. It moves by pipe, `/dev/stdin` or process substitution
-  (`-H @<(printf …)`). The one persisted secret, the generated test-user
-  password, goes to a `0600` file under the gitignored
-  `logs/credentials/`; only its path is printed.
+  (`-H @<(printf …)`). The persisted secrets — the generated test-user
+  password (one per `TEST_USER`/`TEST_USERS_NONADMIN` username, amended
+  by #147) — go to `0600` files under the gitignored
+  `logs/credentials/`; only their paths are printed.
 - **The ops CLI prints ids and counts only.** Never a profile body, a
   config value or an env value. Errors print the message and exit 2,
   with no stack and no config dump. A config error names the key, never
