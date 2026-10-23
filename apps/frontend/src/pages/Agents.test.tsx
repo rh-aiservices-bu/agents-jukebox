@@ -47,7 +47,7 @@ describe('Agents page', () => {
     expect(buttons[0]).toBeEnabled();
   });
 
-  it('populated, mixed roles: cards, owner text, shared badge, delete gating, disabled lifecycle actions', async () => {
+  it('populated, mixed roles: cards, owner text, shared badge, delete gating, lifecycle actions', async () => {
     const owned = { ...toSummary(AGENT_OWNED), status: 'off' as const };
     const shared = { ...toSummary(AGENT_SHARED), status: 'running' as const };
     const admin = { ...toSummary(AGENT_ADMIN_VIEW), status: 'error' as const };
@@ -71,15 +71,27 @@ describe('Agents page', () => {
     expect(screen.getByRole('button', { name: 'Delete ops-agent' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Delete team-bot' })).not.toBeInTheDocument();
 
+    // #80: Start/Stop reflect each card's live status (demo=off,
+    // team-bot=running, ops-agent=error); Open stays disabled until 8.5.
+    expect(screen.getByRole('button', { name: 'Start demo' })).not.toHaveAttribute('aria-disabled');
+    expect(screen.getByRole('button', { name: 'Stop demo' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(screen.getByRole('button', { name: 'Start team-bot' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(screen.getByRole('button', { name: 'Stop team-bot' })).not.toHaveAttribute(
+      'aria-disabled',
+    );
+    expect(screen.getByRole('button', { name: 'Start ops-agent' })).not.toHaveAttribute(
+      'aria-disabled',
+    );
+    expect(screen.getByRole('button', { name: 'Stop ops-agent' })).not.toHaveAttribute(
+      'aria-disabled',
+    );
     for (const name of ['demo', 'team-bot', 'ops-agent']) {
-      expect(screen.getByRole('button', { name: `Start ${name}` })).toHaveAttribute(
-        'aria-disabled',
-        'true',
-      );
-      expect(screen.getByRole('button', { name: `Stop ${name}` })).toHaveAttribute(
-        'aria-disabled',
-        'true',
-      );
       expect(screen.getByRole('button', { name: `Open terminal of ${name}` })).toHaveAttribute(
         'aria-disabled',
         'true',

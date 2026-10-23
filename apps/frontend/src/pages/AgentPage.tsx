@@ -192,7 +192,7 @@ export function AgentPage() {
             </Content>
           </div>
           <Flex gap={{ default: 'gapSm' }}>
-            <AgentLifecycleActions agentName={agent.name} />
+            <AgentLifecycleActions agent={{ ...agent, status }} />
             {canManage && (
               <>
                 <Button
@@ -229,8 +229,7 @@ export function AgentPage() {
               icon={TerminalIcon}
             >
               <EmptyStateBody>
-                The terminal opens here once the agent runtime (8.4) and the per-agent terminal
-                (8.5) are in place.
+                The terminal opens here once the per-agent terminal (8.5) is in place.
               </EmptyStateBody>
             </EmptyState>
           </Tab>

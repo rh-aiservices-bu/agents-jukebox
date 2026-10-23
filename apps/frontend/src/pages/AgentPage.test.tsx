@@ -84,7 +84,7 @@ describe('AgentPage', () => {
     await vi.waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/agents$/));
   });
 
-  it('shared: no Edit, no Delete, no Sharing tab; lifecycle actions present and disabled', async () => {
+  it('shared: no Edit, no Delete, no Sharing tab; lifecycle actions present, Open disabled', async () => {
     stubApi(
       authenticatedApi(undefined, {
         [`GET /api/agents/${AGENT_SHARED.id}`]: { status: 200, body: AGENT_SHARED },
@@ -95,9 +95,9 @@ describe('AgentPage', () => {
     expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: 'Sharing' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Start team-bot' })).toHaveAttribute(
+    // AGENT_SHARED is 'off' (#80): Start is enabled, Stop is disabled.
+    expect(screen.getByRole('button', { name: 'Start team-bot' })).not.toHaveAttribute(
       'aria-disabled',
-      'true',
     );
     expect(screen.getByRole('button', { name: 'Stop team-bot' })).toHaveAttribute(
       'aria-disabled',
