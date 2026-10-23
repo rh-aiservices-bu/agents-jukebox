@@ -24,7 +24,7 @@ import {
 import CubesIcon from '@patternfly/react-icons/dist/esm/icons/cubes-icon';
 import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
 import PlusCircleIcon from '@patternfly/react-icons/dist/esm/icons/plus-circle-icon';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { AgentCard } from '../components/AgentCard';
 import { CreateAgentModal } from '../components/CreateAgentModal';
 import { DeleteAgentModal } from '../components/DeleteAgentModal';
@@ -40,6 +40,11 @@ export function Agents() {
   const { addNotification } = useNotifications();
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<AgentSummary | null>(null);
+  // The deleted card's own "Delete <name>" button (the modal's opener) is
+  // gone once `refresh()` drops it, so PF's FocusTrap has nothing of its
+  // own to restore focus to and it falls back to `document.body`
+  // (verify-82-r2 L2). Send focus somewhere sensible instead.
+  const createButtonRef = useRef<HTMLButtonElement>(null);
 
   const sorted = [...agents].sort(
     (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
@@ -56,6 +61,7 @@ export function Agents() {
           <Title headingLevel="h2">Agents</Title>
           {!isEmpty && (
             <Button
+              ref={createButtonRef}
               variant="primary"
               icon={<PlusCircleIcon />}
               onClick={() => setIsCreateOpen(true)}
@@ -144,6 +150,10 @@ export function Agents() {
             );
             setPendingDelete(null);
             void refresh();
+            // Deferred past this render: the modal (and its FocusTrap) is
+            // still mounted here and would steal focus straight back the
+            // moment it unmounts if this ran synchronously.
+            setTimeout(() => createButtonRef.current?.focus(), 0);
           }}
         />
       )}

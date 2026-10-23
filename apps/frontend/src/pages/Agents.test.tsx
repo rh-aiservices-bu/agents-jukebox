@@ -162,6 +162,26 @@ describe('Agents page', () => {
     expect(screen.queryByText('demo')).not.toBeInTheDocument();
   });
 
+  it('delete flow: with another agent still on the page, focus lands on Create agent, not body (verify-82-r2 L2)', async () => {
+    const owned = toSummary(AGENT_OWNED);
+    const shared = toSummary(AGENT_SHARED);
+    const handlers = authenticatedApi(undefined, {
+      'GET /api/agents': { status: 200, body: [owned, shared] },
+    });
+    stubApi(handlers);
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('demo');
+    fireEvent.click(screen.getByRole('button', { name: 'Delete demo' }));
+    handlers[`DELETE /api/agents/${owned.id}?deleteData=false`] = { status: 204 };
+    handlers['GET /api/agents'] = { status: 200, body: [shared] };
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await screen.findByText('demo deleted');
+    expect(screen.queryByText('demo')).not.toBeInTheDocument();
+    await vi.waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Create agent' })),
+    );
+  });
+
   it('transition toast: a status change on refresh shows the running toast', async () => {
     const owned = toSummary(AGENT_OWNED);
     const handlers = authenticatedApi(undefined, {

@@ -1,6 +1,8 @@
 import type { AgentDetail } from '@agents-jukebox/shared';
-import { fireEvent, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { NotificationProvider } from '../contexts/NotificationContext';
 import { stubApi } from '../test/api';
 import { AGENT_OWNED, ME_USER } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
@@ -145,6 +147,37 @@ describe('AgentSharingTab', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
     expect(screen.getByText('user-9')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Save sharing' })).toBeDisabled();
+  });
+
+  it('a re-render with the same shares but a new agent object (e.g. a rename) keeps an unsaved draft (review r2 N2)', () => {
+    const agent = agentWithShares([
+      { principalType: 'user', principal: 'user-9', grantedBy: ME_USER.sub, createdAt: 'now' },
+    ]);
+    // `rerender` replaces the whole render root, so each call wraps the
+    // component in the same provider stack `renderWithProviders` would.
+    const tab = (a: AgentDetail) => (
+      <NotificationProvider>
+        <MemoryRouter>
+          <AgentSharingTab agent={a} currentSub={ME_USER.sub} onSaved={vi.fn()} />
+        </MemoryRouter>
+      </NotificationProvider>
+    );
+    const { rerender } = render(tab(agent));
+    fireEvent.change(screen.getByLabelText('Share with: user sub'), {
+      target: { value: 'pending-user' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    expect(screen.getByText('pending-user')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save sharing' })).toBeEnabled();
+
+    // Same shares content, new object identity and a later `updatedAt` —
+    // what a rename via the Edit modal produces.
+    const renamed = { ...agent, name: 'renamed', updatedAt: 'later', shares: [...agent.shares] };
+    rerender(tab(renamed));
+
+    expect(screen.getByText('pending-user')).toBeInTheDocument();
+    expect(screen.getByText('user-9')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save sharing' })).toBeEnabled();
   });
 
   it('Save PUTs the exact shares body and calls onSaved', async () => {

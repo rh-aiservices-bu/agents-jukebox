@@ -80,6 +80,19 @@ export function CreateAgentModal({ onClose, onCreated }: CreateAgentModalProps) 
       onClose={onClose}
       aria-labelledby="create-agent-title"
       elementToFocus="#create-agent-name"
+      // PF6 Modal listens for Escape on the document and, when
+      // `onEscapePress` is given, calls ONLY that handler (never
+      // `onClose` too) — see Modal.js `handleEscKeyClick`. Without this,
+      // Escape pressed to dismiss the open harness listbox also closed
+      // the whole modal and discarded the typed name/description
+      // (verify-82-r2 D4), because the Select's own Escape handling (it
+      // closes the menu via `onOpenChangeKeys`) and the Modal's
+      // document-level listener both fire on the same keydown.
+      onEscapePress={() => {
+        if (!isHarnessOpen) {
+          onClose();
+        }
+      }}
     >
       <ModalHeader title="Create agent" labelId="create-agent-title" />
       <ModalBody>

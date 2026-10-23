@@ -79,6 +79,29 @@ describe('CreateAgentModal', () => {
     );
   });
 
+  it('Escape with the harness listbox open closes the listbox, not the modal (verify-82-r2 D4)', async () => {
+    const onClose = vi.fn();
+    render(<CreateAgentModal onClose={onClose} onCreated={vi.fn()} />);
+    const toggle = screen.getByRole('button', { name: 'Harness' });
+    fireEvent.click(toggle);
+    await screen.findByRole('listbox', { name: 'Harnesses' });
+    fireEvent.keyDown(toggle, { key: 'Escape' });
+    // The Select's own Escape handling (`onOpenChangeKeys`) closes
+    // immediately (`aria-expanded` flips synchronously), but the Popper
+    // unmounts the listbox only after its exit "animation" — two chained
+    // zero-delay `setTimeout`s even with `animationDuration: 0` — so the
+    // DOM removal needs a real wait, not a synchronous assertion.
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await vi.waitFor(() =>
+      expect(screen.queryByRole('listbox', { name: 'Harnesses' })).not.toBeInTheDocument(),
+    );
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    // A second Escape, with the listbox already closed, closes the modal.
+    fireEvent.keyDown(toggle, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('initial focus lands on the Name field, not the Close button (verify-82-r1 D3)', async () => {
     render(<CreateAgentModal onClose={vi.fn()} onCreated={vi.fn()} />);
     await vi.waitFor(() =>

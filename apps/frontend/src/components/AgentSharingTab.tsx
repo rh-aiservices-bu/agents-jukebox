@@ -34,7 +34,7 @@ import {
 } from '@patternfly/react-core';
 import PlusCircleIcon from '@patternfly/react-icons/dist/esm/icons/plus-circle-icon';
 import TimesIcon from '@patternfly/react-icons/dist/esm/icons/times-icon';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNotifications } from '../contexts/NotificationContext';
 import { mapAgentFormError, replaceShares } from '../lib/agentApi';
 import { validatePrincipal } from '../lib/agentValidation';
@@ -77,6 +77,22 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
   // parent to re-render with a fresh `agent` prop.
   const [savedGrants, setSavedGrants] = useState<ShareGrantRequest[]>(() => toGrants(agent.shares));
   const dirty = isDirty(draft, savedGrants);
+
+  // Re-seed `savedGrants` whenever `agent.shares` actually changes content
+  // (e.g. the owner renamed the agent via the Edit modal, which hands this
+  // component a new `agent` object with a fresh `updatedAt` but usually the
+  // same shares) without remounting the component — a `key`-driven remount
+  // would also wipe out an unsaved `draft` (review r2 N2). Compared by
+  // content, not by the `agent` object's identity, so a save's own
+  // `onSaved` round-trip (which already matches `savedGrants`) is a no-op.
+  const sharesSignature = agent.shares.map(key).sort().join('|');
+  const lastSharesSignature = useRef(sharesSignature);
+  useEffect(() => {
+    if (sharesSignature !== lastSharesSignature.current) {
+      lastSharesSignature.current = sharesSignature;
+      setSavedGrants(toGrants(agent.shares));
+    }
+  }, [sharesSignature, agent.shares]);
 
   const add = (): void => {
     const p = value.trim();
