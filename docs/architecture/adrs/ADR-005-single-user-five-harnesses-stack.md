@@ -1,6 +1,8 @@
 # ADR-005 — Single-user v1, all five harnesses, PatternFly TypeScript stack
 
 > **Superseded (2026-10-22):** the single-user scope by [ADR-011](ADR-011-users-ownership-sharing-admin.md); the stack/UI parts and the frontend mirror rule by [ADR-013](ADR-013-single-image-postgresql-ui-pattern.md). Kept: PatternFly + TypeScript, all five harnesses, Keycloak as issuer (ADR-007).
+>
+> **Amended (2026-10-22, #68):** the "claude under `/home/coder/.local`" consequence below is stale. The M6 6.1 image rework relocates `claude` to `/usr/local/bin` (Landlock needs `/home` ungranted for the arbitrary sandbox uid) and bakes a per-harness `/etc/codebox/sandbox-state-dirs` manifest; see `docs/project/lessons.md` § ccbox images and the [ADR-010](ADR-010-agent-entity-and-storage.md) note.
 
 Status: decided (2026-10-09) · IdP decision spike-verified (spike S1
 **go**, 2026-10-10; record: ADR-007) · S8 consequence spike-verified

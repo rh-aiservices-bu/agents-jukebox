@@ -2,6 +2,17 @@
 
 Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 
+> **Amended by #69 (2026-10-22).** The tmux bootstrap now starts the
+> harness CLI for worker sandboxes, through a fixed backend wrapper
+> (`apps/backend/src/term/bootstrap.ts`): cwd'd into the repo, and on
+> harness exit it drops to a login shell — no auto-restart. On gateway
+> 0.1.5, Stop deletes the pod, so a tmux session survives disconnects
+> but not Stop/Start; the next attach after Start re-bootstraps a fresh
+> harness session (continuity across Stop/Start is deferred to 8.3).
+> The attach target is `=<name>:` (exact match, session only) — `-t
+> <name>` breaks for a repo name containing `.` (tmux 3.7c parses it as
+> a pane reference).
+
 ## Context
 
 Coding harnesses are terminal applications. The browser needs a way to

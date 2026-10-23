@@ -3,8 +3,8 @@
 Status: done (2026-10-10) · verdict: **go — per-harness OpenShell provider
 profiles verified end-to-end; placeholder-only env in the sandbox, real
 credential substituted only at the profile-authorized endpoint,
-deny-closed elsewhere** · gates: ADR-005 (per-harness launch), invariant
-#3 (credentials never in sandbox), M3 launch path
+deny-closed elsewhere** · gates: ADR-005 (per-harness launch),
+invariant #3 (credentials never in sandbox), M3 launch path
 
 ## Question
 
@@ -101,7 +101,7 @@ layers 19+.
 
 | Harness image | Harness CLI (real path) | Install form | Credential env (harness side) | API hosts the CLI dials (from the image `firewall-domains-*.txt` layer + binary strings) |
 | --- | --- | --- | --- | --- |
-| `quay.io/guimou/ccbox` | **claude** → `/home/coder/.local/bin/claude` (symlink → `…/versions/2.1.289`, ELF/Bun) | Anthropic native installer under `/home/coder/.local` | `ANTHROPIC_API_KEY` (`.claude/.credentials.json` empty in image) | `api.anthropic.com` (+ telemetry `sentry.io`, `statsig.anthropic.com`, `statsig.com`) |
+| `quay.io/guimou/ccbox` | **claude** → `/usr/local/bin/claude` (relocated #68; was `/home/coder/.local/bin/claude`, symlink → `…/versions/2.1.289`, ELF/Bun) | Anthropic native installer, root-installed under `/usr/local` since #68 | `ANTHROPIC_API_KEY` (`.claude/.credentials.json` empty in image) | `api.anthropic.com` (+ telemetry `sentry.io`, `statsig.anthropic.com`, `statsig.com`) |
 | `quay.io/guimou/ocbox` | **opencode** → `/usr/local/bin/opencode` (+ `…/node_modules/opencode-linux-x64/bin/opencode`) | npm global | opencode `auth.json` (`~/.local/share/opencode/auth.json`, empty in image) | `opencode.ai`, `api.opencode.ai`, `models.dev`, `api.anthropic.com`, `api.openai.com`, `openrouter.ai`, `generativelanguage.googleapis.com` |
 | `quay.io/guimou/qcbox` | **qwen** → `/usr/local/bin/qwen` (+ `…/node_modules/@qwen-code/`) | npm global | `~/.qwen/oauth_creds.json` (empty in image) | `chat.qwen.ai`, `portal.qwen.ai`, `dashscope.aliyuncs.com`, `dashscope-intl.aliyuncs.com`, `coding.dashscope.aliyuncs.com`, `coding-intl.dashscope.aliyuncs.com`, `api-inference.modelscope.cn`, `openrouter.ai` |
 | `quay.io/guimou/cxbox` | **codex** → `/usr/local/bin/codex` (+ `…/node_modules/@openai/codex/.../bin/codex`) | npm global | `CODEX_AUTH_*` OAuth tokens | `api.openai.com`, `auth.openai.com`, `chatgpt.com`, `openrouter.ai`, `api.anthropic.com`, `generativelanguage.googleapis.com` |
@@ -143,7 +143,7 @@ endpoints:
 binaries:
   - /usr/bin/curl
   - /usr/local/bin/curl
-  - /home/coder/.local/bin/claude
+  - /usr/local/bin/claude  # relocated #68; was /home/coder/.local/bin/claude
   - /home/coder/.local/share/claude/versions/**
 ```
 
@@ -163,7 +163,7 @@ _provider_m8_claude_maas:
   binaries:
     - path: /usr/bin/curl
     - path: /usr/local/bin/curl
-    - path: /home/coder/.local/bin/claude
+    - path: /usr/local/bin/claude  # relocated #68; was /home/coder/.local/bin/claude
     - path: /home/coder/.local/share/claude/versions/**
 ```
 
@@ -206,7 +206,7 @@ persisted in the repo). Host-side baseline first:
 
 In-sandbox (success criterion: real authenticated call, key invisible):
 
-```
+```sh
 $ printenv MAAS_API_KEY
 openshell:resolve:env:v1522…   ← opaque placeholder, NOT the real key
 $ curl -sS -w "\nHTTP %{http_code}\n" \
@@ -288,3 +288,27 @@ behaviors deny closed; neither forwarded the placeholder.
 blobs and extracted trees removed; the adapted profile file and the
 manifest/config JSONs remain as untracked worktree (`probe/`) spike
 artifacts, never committed.
+
+### Follow-up: spike S-C (2026-10-22, #70)
+
+Gotcha 2 ("empty model catalog") is closed: `GET /v1/models` now
+returns six `ready: true` models, all served as the full
+`publishers/<pub>/models/<name>` path — a bare or short-form name
+404s. Gotcha 1 (claude path not executable by an arbitrary uid) is
+closed by #68 (already noted above, `claude` moved to
+`/usr/local/bin`).
+
+Per-harness MaaS wiring verdicts (values omitted — see
+`.omp/plans/m6-spike-sc.md` for the exact flags and template env):
+
+| Harness | Works? | Wiring shape |
+|---|---|---|
+| ompbox | yes | derived template env (`AIAND_BASE_URL`) + `--model` CLI shim |
+| ocbox | yes | a single JSON config blob in template env |
+| cxbox | yes in the spike; live (#70): a prompt answers, a tool-call turn hangs on `/v1/responses` (#125) | no template env; CLI needs `-c model_provider=…` flags (shim) |
+| qcbox | yes, once the profile's `binaries` lists the node executable | derived template env (`OPENAI_BASE_URL`/`OPENAI_MODEL`) + `--auth-type openai` CLI shim |
+| ccbox | blocked, deferred to #124 | derived template env, but MaaS's `/v1/messages` stream never terminates and Claude Code hangs on it (see `docs/project/lessons.md`) |
+
+Auth is header-scoped by `auth_style`: `bearer` substitutes only into
+`Authorization`, so a profile presenting the key as `x-api-key` gets
+401 regardless of which env var name it uses.

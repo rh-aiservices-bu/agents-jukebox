@@ -17,12 +17,8 @@ Try it:
 
 Repos PVC:
   {{ .Values.reposPvc.name }} is rendered into the release namespace — the gateway's
-  sandbox namespace, so it is the claim sandbox pods mount. On a fresh namespace
-  the chart creates it. If a bound claim with that name already exists (the dev
-  openshell namespace), adopt it with helm upgrade --install --take-ownership;
-  PVC specs are immutable except size, so first diff
-  `helm template {{ .Release.Name }} <this chart dir> -n {{ .Release.Namespace }} -s templates/repos-pvc.yaml`
-  against `kubectl -n {{ .Release.Namespace }} get pvc {{ .Values.reposPvc.name }} -o yaml`.
+  sandbox namespace, so it is the claim sandbox pods mount. Carries
+  helm.sh/resource-policy: keep, so it survives `helm uninstall`.
 
 Image: built from the repo-root Dockerfile (build context = repo root) and
 pushed to {{ .Values.console.image.repository }}:{{ .Values.console.image.tag }} before deploying.

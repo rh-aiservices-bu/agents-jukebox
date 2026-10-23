@@ -126,3 +126,17 @@ template is set (Decision above). Consequences unchanged: env changes
 take effect on *new* sandboxes only; running sandboxes keep their env.
 Secrets never ride this channel — credential-looking keys warn+include
 but the channel 2 boundary (providers only) is unchanged.
+
+**Addendum (2026-10-22, #70 — derived inference env):** two channel 1
+keys, `JUKEBOX_LLM_BASE_URL` and `JUKEBOX_LLM_MODEL`, drive a backend-
+derived per-harness env (`apps/backend/src/launch/inference-env.ts`,
+spike S-C): each harness's native MaaS env var names are harness
+knowledge in code, and only the two generic keys' values are deploy
+config. `harnessTemplateEnv` reserves the derived keys per harness —
+a shared env that already defines one of them fails the seed loud
+(the key name only, never its value, invariant 3). Setting neither key
+is the "inference wiring off" state, so an install that never sets them
+keeps today's behaviour exactly. The derivation follows channel 1 to
+the inline create spec when ADR-012 lands (M8); only the call site
+changes. No change to channel 2 (providers remain the only secret
+channel).

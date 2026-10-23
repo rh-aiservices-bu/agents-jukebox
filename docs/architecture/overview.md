@@ -47,10 +47,67 @@ providers by name. The sandbox is stopped and resumed without losing
 state and recreated (generation bump) when a startup-only setting
 changes.
 
-Inside the sandbox the harness runs in a tmux session [M6]; the backend
-bridges the gRPC interactive exec stream to a browser websocket
-(`/term/<agentId>`, xterm.js, resize forwarding, reconnect replays
-history; ADR-004).
+Inside the sandbox the harness runs in a tmux session [M6]: the term
+bootstrap starts the harness CLI in the session on first attach, cwd'd
+into the repo, through a fixed wrapper script keyed by harness (ADR-004
+as amended by #69); on harness exit the pane drops to a login shell,
+with no auto-restart. The backend bridges the gRPC interactive exec
+stream to a browser websocket (`/term/<agentId>`, xterm.js, resize
+forwarding, reconnect replays history; ADR-004). Stop/Start gives a
+fresh harness session (no continuity across Stop/Start until the agent
+volume, 8.3).
+
+### Inference wiring (#70)
+
+Two non-secret ADR-006 channel 1 shared-env keys, `JUKEBOX_LLM_BASE_URL`
+(the MaaS OpenAI-compatible base, ending `/v1`) and `JUKEBOX_LLM_MODEL`
+(the full served model id, e.g. `publishers/prelude-maas/models/gemma4`),
+drive the LLM wiring for every harness. The backend derives each
+harness's own native env var names from these two generic keys
+(`apps/backend/src/launch/inference-env.ts`), because template env
+cannot alias one variable to another (spike S-C) and every CLI reads a
+different name:
+
+- ccbox, qcbox, ompbox: derived template env
+  (`ANTHROPIC_BASE_URL`/`ANTHROPIC_MODEL`/…, `OPENAI_BASE_URL`/
+  `OPENAI_MODEL`, `AIAND_BASE_URL`).
+- ocbox: a single `OPENCODE_CONFIG_CONTENT` JSON blob (non-secret; its
+  API key field is opencode's own `{env:…}` runtime reference, resolved
+  by opencode itself, not baked by the backend).
+- cxbox: codex ignores base-URL env entirely, so its wiring is a fixed
+  CLI shim in the term bootstrap's wrapper script
+  (`apps/backend/src/term/bootstrap.ts`), not template env — see below.
+
+Neither key set is the "inference wiring off" state (today's behaviour,
+unchanged); setting exactly one, or a value that fails validation, or a
+shared env that collides with a key the derivation would set, fails the
+template seed loud, naming the offending key only (never its value,
+invariant 3).
+
+The MaaS credential rides channel 2 (an OpenShell provider), named per
+profile to match the env var the CLI reads natively: `ANTHROPIC_AUTH_TOKEN`
+(ccbox), `OPENCODE_API_KEY`, `OPENAI_API_KEY` (qcbox), `CODEX_API_KEY`,
+`AIAND_API_KEY` (ompbox) — `infra/openshell/profiles/*.yaml`.
+
+For qcbox, cxbox and ompbox, the CLI also needs flags the template env
+alone cannot provide (`qwen --auth-type openai`, codex's `-c
+model_provider=…`, `omp --model`). `harnessWrapperScript` prepends a
+compile-time-literal shell function of the CLI's own name
+(`export -f`'d) that reads the sandbox's actual inference env at run
+time and falls back to the bare CLI when it is unset — never a config
+coupling in `term.ts`.
+
+ccbox is wired (derived env, profile credential, binary) but excluded
+from live acceptance: MaaS's `/v1/messages` stream never sends its
+terminating chunk, so Claude Code hangs waiting for it
+([`lessons.md`](../project/lessons.md) § ccbox images, spike S-C in
+[`S8-provider-profiles.md`](../project/spikes/S8-provider-profiles.md)).
+Follow-up issue #124 for the fix (translating proxy, or an upstream
+fix); linked from `docs/project/plans/phase-3.md` row 6.3. cxbox has
+the same family of problem on `/v1/responses`: a plain prompt answers,
+but a tool-call turn never returns (#125). ompbox and ocbox, which use
+`/v1/chat/completions`, answer and run tool calls; qcbox is wired the
+same way and waits only on its provider carrying `OPENAI_API_KEY`.
 
 Credentials (ADR-012 [M9]) never rest in the console: the user enters a
 value in the agent's configuration, the backend creates an OpenShell
@@ -104,12 +161,19 @@ flowchart LR
 | `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
 | `credentials/` | Relay to providers, profile generation per harness, log scrubbing |
-| `term/` | `POST /api/term/ticket` and the raw `'upgrade'` listener (Origin → ticket → name, rejected before the handshake), tmux + websocket bridge |
+| `term/` | `POST /api/term/ticket` and the raw `'upgrade'` listener (Origin → ticket → name, rejected before the handshake), tmux + websocket bridge, starts the harness on first attach (#69) |
 | `admin/` | Catalog, global network policy, shared providers and volumes, quotas |
 
-Implemented today (M7): `gateway/`, `db/` (stores `user-store`,
-`oauth-state-store`; migrations `001`–`003`), `auth/`, `term/`, plus the
-Phase 0–2 modules (`repos`, `launch/`, `sandboxes/`) that M8 retires.
+Implemented today (M7 + M6): `gateway/`, `db/` (stores `user-store`,
+`oauth-state-store`; migrations `001`–`003`), `auth/`, `term/` (with
+the harness bootstrap in `term/bootstrap.ts`, #69), plus the Phase 0–2
+modules (`repos`, `launch/`, `sandboxes/`) that M8 retires;
+`launch/inference-env.ts` (#70) derives the per-harness MaaS env until
+the derivation moves to the inline create spec (M8). `ops/` (#118) is
+not a server module: `node dist/ops/cli.js <profiles|templates|status>`
+is a one-shot operator tool run inside the console pod by
+`infra/dev-install`, converging the platform provider profiles and the
+sandbox templates through the same `gateway/` facade.
 
 ## Console authentication
 
@@ -173,8 +237,7 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
 
 ## Deployment topology
 
-- OpenShell gateway via Helm (0.1.3 live; 0.1.5 target, plan item
-  6.0): `compute_driver = "kubernetes"`, `allow_driver_config = true`,
+- OpenShell gateway via Helm (0.1.5): `compute_driver = "kubernetes"`, `allow_driver_config = true`,
   resource admission on, policy advisor on in manual mode [M10], OIDC
   mode with Keycloak as issuer (ADR-007); the console talks to it with a
   service credential (client credentials) over mTLS gRPC on 8080.
@@ -188,8 +251,12 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   ConfigMap, RBAC for PVC management [M8].
 - Per-agent PVCs created by the console with the admission labels
   (`openshell.ai/sandbox-attachable=true` + workspace label), CephFS RWX.
-- Harness images: `quay.io/guimou/<box>:<tag>` adapted to run as an
-  arbitrary uid [M6], pinned by digest in the catalog.
+- Harness images: `quay.io/guimou/<box>:<tag>@sha256:<digest>` adapted to
+  run as an arbitrary uid [M6, #68]: per-harness state dirs pre-created
+  0777 under `/sandbox` (manifest `/etc/codebox/sandbox-state-dirs`,
+  matching `HARNESS_STATE_DIRS`), `claude` and omp natives relocated
+  under `/usr/local` (Landlock needs `/home` ungranted), pinned by
+  manifest-list digest in `config.ts`.
 
 Install runbook (prerequisites, install order, fresh-namespace walk-through): [`deployment.md`](deployment.md).
 Keycloak realm and clients: [`keycloak-configuration.md`](keycloak-configuration.md).
@@ -198,8 +265,12 @@ Keycloak realm and clients: [`keycloak-configuration.md`](keycloak-configuration
 
 `guimou/ccbox` is owned by the same author and adapted for this project:
 the images stay usable from the workstation launchers and gain
-arbitrary-uid friendliness for OpenShell. Its per-harness firewall
-domain lists are the egress baseline per harness. Egress control moves
+arbitrary-uid friendliness for OpenShell (#68: pre-created 0777 state
+dirs under `/sandbox`, binaries and natives relocated under
+`/usr/local`, a `profile.d` script restoring the env exec sessions
+drop). It is only a base/example image; a later project-owned catalog
+will replace it, so the recipe is kept portable. Its per-harness
+firewall domain lists are the egress baseline per harness. Egress control moves
 from namespace `EgressFirewall` scripts to the OpenShell per-sandbox
 network policy. The baseline itself is data in `packages/shared`
 (`HARNESS_NETWORK_BASELINE`, `HARNESS_NETWORK_BASELINE_COMMON`,

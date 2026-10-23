@@ -79,3 +79,13 @@ Option 2.
 - Open verification: the full inline spec (image + mounts + env +
   providers + network policy) in one create request has not been sent
   live yet; item 8.4 does it first.
+
+> **Note (2026-10-22, #68):** M6 6.1 bridges state ephemerally ahead of
+> this ADR's agent volume: each harness image now pre-creates its exact
+> state dirs under `/sandbox` at 0777 (manifest
+> `/etc/codebox/sandbox-state-dirs`, matching `HARNESS_STATE_DIRS`), plus
+> relocates `claude` and omp natives under `/usr/local`. When M8 mounts
+> the per-agent volume at `/sandbox` (above), that mount hides the
+> image's baked-in dirs — harmless, since by then `/sandbox` is granted
+> read-write wholesale. The binary relocations and the `profile.d` env
+> restoration stay regardless of the storage model.

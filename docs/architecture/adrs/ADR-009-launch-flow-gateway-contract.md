@@ -1,6 +1,13 @@
 # ADR-009 — Launch-flow gateway contract: raw createSandbox, S6 overlay-only spec, deterministic requestId, stateless launch
 
 > **Amended by [ADR-010](ADR-010-agent-entity-and-storage.md) (2026-10-22).** Launch is no longer stateless: the sandbox is an agent's runtime (`agent-<id>`), created from the inline spec (not `createFromTemplate`), with the requestId derived from (workspace, agent id, generation). Unchanged and still binding: deterministic requestIds, the at-most-once replay states, the bump-once retry (#60–#62), stop/start/delete semantics (§4), refresh-before-POST freshness. The `<harness>-<repo>` naming and label contract in §1–§3 is retired.
+>
+> **Amended by #69 (2026-10-22).** The launch body no longer accepts a
+> `command` field — the harness starts in the term bootstrap, not as the
+> sandbox's main process (ADR-004). A body carrying a `command` key at
+> all (including `null` or `[]`) gets 400 `invalid_command`. §1's
+> `command` bullet and §2's hash formula below are superseded by this
+> note; every launch requestId changed once at the #69 deploy.
 
 Status: decided + live-verified (D7 stop leg, 2026-10-14 — direct-facade
 launch → panel `provisioning` → `ready` → stop 202 → `stopped` < 5 s;
@@ -35,16 +42,16 @@ lifecycle, and the D7 stop behavior nothing in the spikes proved.
    - `providers` is the per-harness inference provider **by reference**
      (names only, composed from `config.providers`, #38) — invariant 3
      by construction; the body field is a full-replacement override.
-   - `command` is optional (default empty = the gateway login shell +
-     TTY is the worker's main process); the first entry must be a bare
-     command name (no path, whitespace, or leading `-` — the
-     option-injection guard; the argv array has no shell parsing).
+   - `command` is always empty — superseded by the #69 amendment above:
+     the body no longer accepts a `command` field, and the gateway
+     login shell + TTY is the worker's main process; the harness CLI
+     starts in the term bootstrap instead.
 2. **Deterministic launch requestId**: sha256 over
-   `<workspace>\n<sandboxName>\n<harness>\n<repo>\n<JSON.stringify(command)>`,
-   UUIDv5-formatted. `JSON.stringify` is the injective command-join (a
-   raw `join('\n')` would alias `['a\nb']` with `['a','b']`).
-   Providers are deliberately NOT hashed: a per-deploy provider
-   rotation (`LAUNCH_PROVIDER_<HARNESS>`) must not fork replay
+   `<workspace>\n<sandboxName>\n<harness>\n<repo>`, UUIDv5-formatted —
+   superseded by the #69 amendment above (the formula dropped
+   `\n<JSON.stringify(command)>`; every launch requestId changed once
+   at that deploy). Providers are deliberately NOT hashed: a per-deploy
+   provider rotation (`LAUNCH_PROVIDER_<HARNESS>`) must not fork replay
    identities inside the 24 h window.
 3. **Stateless launch.** No in-memory registry — the
    `agents-jukebox.io/launch` label (value = `<harness>-<repo>`) is the
@@ -91,11 +98,13 @@ lifecycle, and the D7 stop behavior nothing in the spikes proved.
 
 ## Consequences
 
-- Re-launching the same `(harness, repo, command)` inside the gateway's
-  24 h replay window after the sandbox is deleted replays the stale
-  202 — M2-accepted documented edge (`already_exists` 409 fires first
-  in the normal flow). Changing the command forks the identity; rotating
-  the provider does not.
+- Re-launching the same `(harness, repo)` inside the gateway's 24 h
+  replay window after the sandbox is deleted replays the stale 202 —
+  M2-accepted documented edge (`already_exists` 409 fires first in the
+  normal flow). Rotating the provider does not fork the identity. The
+  #69 amendment removed the `command` field, so there is no longer a
+  manual "change the command" fork — the bump-once retry (#60, below)
+  is the only recovery for a poisoned identity.
 - Launched workers hold cluster resources until stopped — the lifecycle
   panel is the operator surface; the orphan-sandbox sweeper (#31)
   covers clone-labeled sandboxes only, not launch-labeled ones.
@@ -121,15 +130,17 @@ gateway resolves the conflict through a two-phase behavior:
    `the original scope, protected payload, or result is no longer
    replayable; this request was not executed again`.
 2. **A new requestId launches immediately**: changing any hashed field
-   (the `command` is the practical fork — §2) produces a fresh
-   identity that 202s and reaches `ready` in ~45–60 s.
+   produces a fresh identity that 202s and reaches `ready` in ~45–60 s.
+   Pre-#69, the `command` was the practical fork; post-#69 (no
+   `command` field) the bump-once retry (#60, below) is the fork
+   mechanism instead.
 
 The operator recovery path (all four legs verified 2026-10-21 on
 ompbox/ocbox/cxbox/ccbox pairs): `stop` 202 (works on a
 suspended-CR/`stopped` sandbox) → `DELETE` 204 (drains the CR; the
 first delete can 504 while the drain holds — retry once after ~10 s) →
 re-launch. A same-payload re-launch after the delete still rides the
-poisoned requestId until the window expires; a changed command
+poisoned requestId until the window expires; the bump-once retry (#60)
 bypasses it. There is intentionally NO start/resume control (D7:
 `stopped` is terminal, "no resume — delete to clear" — AMENDED
 2026-10-21, #64: the console surfaces a Start control that resumes the

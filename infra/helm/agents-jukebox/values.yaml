@@ -8,7 +8,11 @@ console:
     # CONTRIBUTING § Versioning) — the one image serving API, websocket and
     # SPA.
     repository: quay.io/rh-aiservices-bu/agents-jukebox
-    tag: "0.3.3"
+    # required; set the CI-built tag (CONTRIBUTING § Versioning)
+    tag: ""
+    # Optional: pin the exact digest alongside the tag (repo:tag@digest).
+    # Empty = tag-only reference.
+    digest: ""
   port: 3000
   resources: {}
   # OpenShell gateway connection (ADR-008 live facts: gRPC on 8080 h2+TLS,
@@ -21,6 +25,8 @@ console:
     # Service `openshell` of the gateway release in the release namespace: https://openshell.<namespace>.svc.cluster.local:8080.
     gatewayUrl: https://openshell.openshell.svc.cluster.local:8080
     workspace: default
+    # Chart default kept as-is (a chart-consumer contract); the dev-install
+    # recipe sets this explicitly to `github-clone`.
     gitProviderName: git-provider
     clientTlsSecretName: openshell-client-tls
     clientTlsCrtPath: tls.crt
@@ -99,6 +105,18 @@ console:
 # Operator fill-ins (cluster-specific, NOT baked): HTTPS_PROXY / HTTP_PROXY /
 # NO_PROXY, and any harness tool defaults — values here land in the six
 # templates at the next re-seed.
+# Two optional keys drive the MaaS inference wiring (#70,
+# docs/architecture/overview.md § Inference wiring):
+#   JUKEBOX_LLM_BASE_URL — the MaaS OpenAI-compatible base, ending in /v1
+#     (e.g. https://maas.apps.example.invalid/v1).
+#   JUKEBOX_LLM_MODEL — the full served model id (e.g.
+#     publishers/prelude-maas/models/gemma4), NOT a bare model name.
+# Either both are set or neither is (the backend fails loud on a single
+# key, apps/backend/src/launch/inference-env.ts D3). Neither set = today's
+# behaviour (no inference env baked). The backend derives each harness's
+# native env var names from these two generic keys at seed/ensure time —
+# dev-install's `cluster.sh step_console` fills them in from
+# MAAS_HOST/MAAS_MODEL.
 sharedEnv:
   configMapName: agents-jukebox-shared-env
   # Optional namespace override; empty = the console pod's own ServiceAccount
@@ -109,12 +127,9 @@ sharedEnv:
 # Shared repos PVC (ADR-002/ADR-003): one RWX claim in the gateway's
 # sandbox namespace, mounted by every worker sandbox AND the console
 # — the release deploys into that namespace, so the release-namespace
-# claim and the sandbox pods' claim are the same filesystem. On a fresh
-# namespace the chart creates the claim; an existing bound claim with
-# that name (the dev `openshell` namespace) is adopted via
-# `helm upgrade --install --take-ownership`, and its rendered spec
-# (class/modes/size) must match the live claim — PVC specs are
-# immutable except size.
+# claim and the sandbox pods' claim are the same filesystem. Carries
+# `helm.sh/resource-policy: keep`, so the claim (and its data) survives
+# `helm uninstall`.
 reposPvc:
   name: repos-pvc
   storageClass: ocs-external-storagecluster-cephfs

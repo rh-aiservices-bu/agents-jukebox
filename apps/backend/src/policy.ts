@@ -19,8 +19,10 @@ const MAX_TOTAL_PATHS = 256;
  *  `readOnly` gains `${reposRoot}/.config` (the central per-harness
  *  AGENTS.md dir — prover-unverifiable, S2:233-240; its enforcement
  *  evidence is the live denial matrix, not the prover) and `readWrite`
- *  gains the per-harness state dirs (S2:136-153 — the dirs do not
- *  pre-exist on the k8s path; listing them is what allows creation).
+ *  gains the per-harness state dirs (#68 — each dir is pre-created by the
+ *  image; Landlock (landlock.rs) silently skips any policy path missing at
+ *  sandbox start, so the image's `/etc/codebox/sandbox-state-dirs`
+ *  manifest and `HARNESS_STATE_DIRS` must match exactly).
  *  `includeWorkdir` stays ABSENT: the proto default false is exactly the
  *  S2-verified behavior (S2:85-87) — never emit the key. */
 export interface LaunchPolicy {
@@ -48,7 +50,8 @@ export interface LaunchPolicy {
  *  `repoName` — the working repo. The launch route already validated it
  *  against the same name pattern/length; compose re-asserts it.
  *  `stateDirs` — the per-harness absolute dirs under `/sandbox` from
- *  `HARNESS_STATE_DIRS` (S2:136-153); deduped here, order-preserving.
+ *  `HARNESS_STATE_DIRS` (#68 — pre-created by the image); deduped here,
+ *  order-preserving.
  *  `reposRoot` — defaults to `REPOS_MOUNT_PATH` so tests can inject a
  *  tree root without the cluster; the launch route never passes it.
  */

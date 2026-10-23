@@ -10,6 +10,14 @@ on a throwaway realm in [spike S1](../project/spikes/S1-oidc-source.md);
 the realm and clients below are created fresh (the spike's throwaway
 realm was deleted on revert).
 
+The `infra/dev-install/` recipe (#118) configures this realm
+reproducibly through the Keycloak admin API
+(`infra/dev-install/keycloak/`, reconciled per resource — see
+`install.sh realm`) rather than through these UI steps every time.
+That stays configuration, same as the manual path below: deploying,
+upgrading or operating Keycloak itself remains out of scope for this
+repo (ADR-007, amended).
+
 Consumers: the console (authorization code + PKCE run by the backend,
 ADR-011) and the OpenShell gateway (OIDC mode,
 [ADR-007](adrs/ADR-007-oidc-source-keycloak.md)).
@@ -25,6 +33,7 @@ requirement:
 | Realm name | `agents-jukebox` | the issuer URL embeds it; the gateway's `oidc.issuer` points here |
 | Access token lifespan | `900` seconds | verified `exp − iat` in spike S1 §1; short-lived access + refresh flow |
 | Refresh token max reuse / SSO session idle | refresh tokens last **1800 s** | settled by spike S1 §2 — do not invent other values |
+| SSO session max (`ssoSessionMaxLifespan`) | `36000` seconds | the realm's hard cap on a session's total lifetime regardless of idle refreshes (captured value, `infra/dev-install/keycloak/realm-agents-jukebox.json`) |
 | SSL Required | `external` | external HTTPS via the RHBK route; internal calls stay plain |
 
 The realm is created fresh — the spike's throwaway realm was deleted on
@@ -125,10 +134,11 @@ Two clients, one per consumer:
 
   Host = `<route.name>-<namespace>.<apps-domain>` (`route.name` default
   `agents-jukebox`; edge termination, `spec.host` omitted). One client
-  serves every namespace — add a row's entries per install. The legacy
-  `https://<host>/callback` entry (pre-Phase 3 SPA callback) is
-  obsolete — remove it. Web origin is defensive, not load-bearing for
-  the current flow: the authorization request is a top-level browser
+  serves every namespace — add a row's entries per install (the
+  `realm` step's reconcile unions them in, never prunes an existing
+  install's rows — see `install.sh` § `realm`). Web origin is
+  defensive, not load-bearing for the current flow: the authorization
+  request is a top-level browser
   redirect and the code exchange happens server-to-server from the
   backend, so Keycloak's Web Origins CORS check (which only gates
   direct browser XHR to Keycloak, e.g. a JS adapter's silent-SSO iframe
@@ -244,7 +254,7 @@ The enable must pass **explicit `--set-string` empties**:
 ```sh
 helm upgrade openshell \
   oci://ghcr.io/nvidia/openshell/helm-chart \
-  --version 0.1.3 \
+  --version 0.1.5 \
   --namespace "$NS" \
   --reuse-values \
   --set "gatewayConfig.openshell\.gateway\.oidc.issuer=$ISSUER" \
@@ -268,7 +278,7 @@ was enabled this way on 2026-10-20 (#52).
   only when a client CA was configured at install.
 - **Preflight**: run `helm get values -n "$NS" openshell` on the
   live release first (confirm the live chart version before relying on
-  `--version 0.1.3` and `--reuse-values`).
+  `--version 0.1.5` and `--reuse-values`).
 
 ## Operational gotchas
 
@@ -283,7 +293,11 @@ was enabled this way on 2026-10-20 (#52).
   either — § Console client) before setting the console client's PKCE
   Code Challenge Method = `S256`, then the console origin's
   redirect/post-logout URIs, the `agents-jukebox-oidc` Secret in the
-  namespace — then the enable (the enable is the last step).
+  namespace — then the enable (the enable is the last step). Or run
+  `infra/dev-install/install.sh realm` (#118), which reconciles the
+  realm, both clients, their mappers and both groups in one step
+  instead of walking the UI — the PKCE Code Challenge Method setting
+  above is not part of that reconcile and still needs the UI step.
 - The revert path (disable OIDC, export the previous values, delete
   the clients/realm) is recorded in spike S1 §8; execute it only to
   undo an enable.

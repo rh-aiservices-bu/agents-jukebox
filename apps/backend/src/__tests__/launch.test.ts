@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -104,6 +105,10 @@ async function makeApp(
     deleteAndWait: fakes.deleteAndWait,
     deleteTemplate: fakes.deleteTemplate,
     listTemplates: fakes.listTemplates,
+    getTemplate: vi.fn(),
+    listPlatformProfiles: vi.fn(),
+    importPlatformProfiles: vi.fn(),
+    updatePlatformProfile: vi.fn(),
     execInteractive: vi.fn(),
     execStream: vi.fn(),
     listSandboxes: vi.fn(),
@@ -130,7 +135,6 @@ describe('composeLaunchCreateRequest', () => {
     const req = composeLaunchCreateRequest({
       harness: 'ccbox',
       repo: 'myrepo',
-      command: ['claude'],
       providers: ['git-provider'],
       requestId: 'request-1',
       templateName: 'ccbox-worker',
@@ -143,7 +147,7 @@ describe('composeLaunchCreateRequest', () => {
       labels: { 'agents-jukebox.io/launch': 'ccbox-myrepo' },
       spec: {
         providers: ['git-provider'],
-        command: ['claude'],
+        command: [],
         tty: true,
         restartPolicy: expect.anything(),
         policy,
@@ -159,7 +163,6 @@ describe('composeLaunchCreateRequest', () => {
     const req = composeLaunchCreateRequest({
       harness: 'ccbox',
       repo: 'myrepo',
-      command: [],
       providers: [],
       requestId: 'request-1',
       templateName: 'ccbox-worker',
@@ -183,41 +186,48 @@ describe('composeLaunchCreateRequest', () => {
 
 describe('deterministicLaunchRequestId', () => {
   it('is deterministic for the same inputs and UUIDv5-shaped', () => {
-    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', [
-      'claude',
-    ]);
-    const b = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', [
-      'claude',
-    ]);
+    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo');
+    const b = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo');
     expect(a).toBe(b);
     expect(a).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   });
 
   it('differs when the harness differs', () => {
-    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', [
-      'claude',
-    ]);
-    const b = deterministicLaunchRequestId('default', 'ocbox-myrepo', 'ocbox', 'myrepo', [
-      'claude',
-    ]);
+    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo');
+    const b = deterministicLaunchRequestId('default', 'ocbox-myrepo', 'ocbox', 'myrepo');
     expect(b).not.toBe(a);
   });
 
   it('differs when the repo differs', () => {
-    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', [
-      'claude',
-    ]);
-    const b = deterministicLaunchRequestId('default', 'ccbox-other', 'ccbox', 'other', ['claude']);
+    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo');
+    const b = deterministicLaunchRequestId('default', 'ccbox-other', 'ccbox', 'other');
     expect(b).not.toBe(a);
   });
 
-  it('differs when the command differs, including injective aliasing', () => {
-    const a = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', ['a\nb']);
-    const b = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo', [
-      'a',
-      'b',
-    ]);
-    expect(b).not.toBe(a);
+  // Golden value: documents that the #69 formula drop of `\n<JSON.stringify
+  // (command)>` changes every launch requestId once at the #69 deploy
+  // (D6). Computed independently via createHash so the test fails if the
+  // formula or the UUIDv5 bit-twiddling ever drifts.
+  it('matches the golden hash for the new 4-field formula and differs from the old formula', () => {
+    const uuidv5Like = (digestHex: string): string => {
+      const bytes = Buffer.from(digestHex, 'hex').subarray(0, 16);
+      bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50;
+      bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+      const hex = bytes.toString('hex');
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+    };
+    const id = deterministicLaunchRequestId('default', 'ccbox-myrepo', 'ccbox', 'myrepo');
+    const expected = uuidv5Like(
+      createHash('sha256').update('default\nccbox-myrepo\nccbox\nmyrepo').digest('hex'),
+    );
+    expect(id).toBe(expected);
+
+    const oldFormulaValue = uuidv5Like(
+      createHash('sha256')
+        .update(`default\nccbox-myrepo\nccbox\nmyrepo\n${JSON.stringify([])}`)
+        .digest('hex'),
+    );
+    expect(id).not.toBe(oldFormulaValue);
   });
 });
 
@@ -240,7 +250,6 @@ describe('POST /api/sandboxes/launch', () => {
       payload: {
         repo: 'myrepo',
         harness: 'ccbox',
-        command: ['claude'],
         providers: ['git-provider'],
       },
     });
@@ -258,7 +267,6 @@ describe('POST /api/sandboxes/launch', () => {
       'ccbox-myrepo',
       'ccbox',
       'myrepo',
-      ['claude'],
     );
     expect(body.requestId).toBe(expectedRequestId);
 
@@ -269,7 +277,7 @@ describe('POST /api/sandboxes/launch', () => {
       labels: { 'agents-jukebox.io/launch': 'ccbox-myrepo' },
       spec: {
         providers: ['git-provider'],
-        command: ['claude'],
+        command: [],
         tty: true,
       },
       workloadTemplate: DEFAULT_HARNESS_TEMPLATES.ccbox.templateName,
@@ -352,7 +360,7 @@ describe('POST /api/sandboxes/launch', () => {
     const res = await app.inject({
       method: 'POST',
       url: '/api/sandboxes/launch',
-      payload: { repo: 'myrepo', harness: 'ccbox', command: ['claude'] },
+      payload: { repo: 'myrepo', harness: 'ccbox' },
     });
 
     expect(res.statusCode).toBe(401);
@@ -361,7 +369,7 @@ describe('POST /api/sandboxes/launch', () => {
   it('reuses one requestId through the route for two identical posts', async () => {
     const { app, fakes } = await primedApp();
 
-    const payload = { repo: 'myrepo', harness: 'ccbox', command: ['claude'] };
+    const payload = { repo: 'myrepo', harness: 'ccbox' };
     const first = await withSession(app)({ method: 'POST', url: '/api/sandboxes/launch', payload });
     const second = await withSession(app)({
       method: 'POST',
@@ -396,11 +404,13 @@ describe('POST /api/sandboxes/launch', () => {
     // The workloadTemplate is the configured template for that harness.
     const arg = fakes.createLaunch.mock.calls[0]?.[0];
     expect(arg.workloadTemplate).toBe(DEFAULT_HARNESS_TEMPLATES[harness].templateName);
-    // #26: each harness's state dir is exactly once in the composed policy.
-    const stateDir = HARNESS_STATE_DIRS[harness][0];
-    expect(arg.spec.policy.filesystem.readWrite.filter((p: string) => p === stateDir)).toHaveLength(
-      1,
-    );
+    // #26/#68: every one of the harness's state dirs is exactly once in the
+    // composed policy.
+    for (const stateDir of HARNESS_STATE_DIRS[harness]) {
+      expect(
+        arg.spec.policy.filesystem.readWrite.filter((p: string) => p === stateDir),
+      ).toHaveLength(1);
+    }
 
     // M3-b: the composed provider rides by reference when the body omits providers.
     expect(arg.spec.providers).toEqual([DEFAULT_PROVIDERS[harness]]);
@@ -450,35 +460,15 @@ describe('POST /api/sandboxes/launch', () => {
     expect(fakes.createLaunch).not.toHaveBeenCalled();
   });
 
-  it('returns 400 invalid_command for malformed command arrays', async () => {
+  it('returns 400 invalid_command whenever the body has a command key, checked before harness/repo (#69)', async () => {
     const { app, fakes } = await primedApp();
-    const cases = [
-      'not-an-array',
-      [],
-      Array(33).fill('a'),
-      ['ok', 42],
-      ['ok', 'x'.repeat(4097)],
-      [''],
-    ];
+    const cases: unknown[] = [['claude'], [], null, 'x'];
     for (const command of cases) {
       const res = await withSession(app)({
         method: 'POST',
         url: '/api/sandboxes/launch',
-        payload: { repo: 'myrepo', harness: 'ccbox', command },
-      });
-      expect(res.statusCode).toBe(400);
-      expect((await res.json()).error.code).toBe('invalid_command');
-    }
-    expect(fakes.createLaunch).not.toHaveBeenCalled();
-  });
-
-  it('returns 400 invalid_command for a bad first entry', async () => {
-    const { app, fakes } = await primedApp();
-    const cases = [['-flag'], ['/bin/sh'], ['has space']];
-    for (const command of cases) {
-      const res = await withSession(app)({
-        method: 'POST',
-        url: '/api/sandboxes/launch',
+        // A harness/repo that would otherwise be valid — the command check
+        // fires first regardless.
         payload: { repo: 'myrepo', harness: 'ccbox', command },
       });
       expect(res.statusCode).toBe(400);
@@ -752,7 +742,6 @@ describe('createGatewayClient (real transport)', () => {
         composeLaunchCreateRequest({
           harness: 'ccbox',
           repo: 'myrepo',
-          command: [],
           providers: [],
           requestId: 'r-1',
           templateName: config.harnessTemplates.ccbox.templateName,

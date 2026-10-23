@@ -10,6 +10,27 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- MaaS inference wiring per harness (#70): two optional shared-env keys
+  (`JUKEBOX_LLM_BASE_URL`, `JUKEBOX_LLM_MODEL`, `MAAS_MODEL` in
+  dev-install) drive a backend-derived per-harness template env
+  (`apps/backend/src/launch/inference-env.ts`) and fixed CLI shims in
+  the term bootstrap's wrapper script for qwen, codex and omp
+  (`apps/backend/src/term/bootstrap.ts`). The six provider profiles are
+  committed under `infra/openshell/profiles/` (no secret values).
+  Verified live with gemma4: ompbox and ocbox answer and run tool
+  calls; cxbox answers but its tool-call turn hangs (#125); ccbox is
+  wired but deferred to #124 (MaaS's `/v1/messages` stream never
+  terminates, `docs/project/lessons.md`).
+- Dev-environment install recipe (#118): `infra/dev-install/install.sh`
+  converges a namespace through `check`/`namespace`/`controller`/
+  `gateway`/`realm`/`oidc-secret`/`oidc-enable`/`console-secrets`/
+  `console`/`profiles`/`templates`/`verify`, reconciling the Keycloak
+  realm per resource (never `partialImport`) and the six provider
+  profiles/templates through a new backend ops CLI
+  (`apps/backend/src/ops/`), run inside the console pod. No secret
+  value is ever an argument, printed, or written under the repo.
+  `shellcheck -x` on the recipe scripts joins the quality gate, and CI
+  runs the recipe's unit tests (`infra/dev-install/lib/*.test.sh`).
 - Console image CI (#115): `console-image.yml` builds and pushes
   `quay.io/rh-aiservices-bu/agents-jukebox` on `vX.Y.Z` tags and on branch
   dispatch (`<branch-slug>-<shortsha>`), registry token as BuildKit
@@ -57,6 +78,48 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- The `m8-ccbox-claude-maas` and `m8-qcbox-qwen-maas` provider profiles'
+  credential env var renamed to `ANTHROPIC_AUTH_TOKEN` and
+  `OPENAI_API_KEY` (#70), matching what Claude Code and qwen read
+  natively. This **requires re-creating those two providers** on any
+  install that already has them (`infra/dev-install/providers.md` §4b);
+  the qcbox profile also now allows `/usr/bin/node-24` (qwen is a node
+  script, so that is the executable that actually opens the egress
+  connection).
+- Helm chart `console.image.tag` is now required (#118): no default —
+  rendering or upgrading without it fails loudly instead of resolving
+  to the stale, nonexistent `"0.3.3"` placeholder. Added an optional
+  `console.image.digest` pin (renders `repo:tag@digest`), and the repos
+  PVC now carries `helm.sh/resource-policy: keep` so it survives a
+  `helm uninstall`.
+- Launch starts the harness in the terminal's tmux session (#69). The
+  term bootstrap starts a worker sandbox's harness CLI (via a fixed
+  per-harness wrapper script, cwd'd into the repo) instead of a bare
+  login shell; on harness exit the pane drops to a login shell, with no
+  auto-restart. The attach target becomes `=<name>:`, fixing terminal
+  attach for a repo name containing `.`. Non-worker sandbox names are
+  unaffected.
+- Harness images usable by the arbitrary sandbox uid (#68, M6 6.1).
+  `guimou/ccbox#86` pre-creates each harness's exact state dirs under
+  `/sandbox` at 0777 (manifest `/etc/codebox/sandbox-state-dirs`,
+  matching `HARNESS_STATE_DIRS`, now ocbox's full four-dir XDG set and
+  ompbox's whole `~/.omp`), relocates `claude` and omp natives under
+  `/usr/local` (Landlock needs `/home` ungranted), and restores
+  sandbox-only env via `/etc/profile.d` (`CLAUDE_CONFIG_DIR`,
+  `PI_NATIVES_DIR`, the autoupdater opt-outs) behind the
+  `OPENSHELL_SANDBOX` guard. `DEFAULT_HARNESS_TEMPLATES` and
+  `DEFAULT_CLONE_TEMPLATE` (`config.ts`) now pin all five images by
+  `tag@sha256` digest (invariant 5, regex-tested): ccbox 2.1.303-1,
+  ocbox 1.19.3-1, qcbox 0.25.3-1, cxbox 0.163.0-1, ompbox 18.12.2-1.
+  `deployment.md` documents the re-seed one-liner for bumping a pin on
+  an already-deployed console. omp's tree-sitter grammar downloads now
+  soft-fail against the read-only natives dir (tracked follow-up, #117).
+- OpenShell upgraded to 0.1.5 (#109): `@nvidia/openshell-sdk` `^0.1.5`;
+  `deployment.md` step 3 installs chart 0.1.5 with the gateway's
+  `fsGroup`/`runAsUser` nulled so `restricted-v2` assigns the namespace
+  uid; deployment, Keycloak, overview and lessons docs pinned to 0.1.5.
+  No console code change: the console sets no template pod labels or
+  annotations, which 0.1.5 now rejects unless allowlisted.
 - **Project redirection to the agent portal (Phase 3).** The product is
   an organizational portal where users log in, create, share and work
   with persistent agents, not a stateless `<harness>-<repo>` launcher.
@@ -77,7 +140,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   (`<release>-console`) and the Route pointing at it; values `backend.*` renamed
   `console.*` (a stale `backend:`/`frontend:` overlay fails the render); `NOTES.txt`
   moved under `templates/` so Helm renders it.
-
 - **Deployment docs for the single release (#76).** `deployment.md` =
   fresh-namespace runbook (one namespace = gateway + console, install
   order as copy-paste steps, console topology, gateway service
@@ -93,6 +155,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Removed
 
+- The `command` launch body field (#69, ADR-009 as amended): a body
+  carrying a `command` key at all (including `null` or `[]`) now gets
+  400 `invalid_command`. `deterministicLaunchRequestId` drops to 4
+  hashed fields (workspace, sandboxName, harness, repo) — every launch
+  requestId changed once at this deploy.
 - nginx frontend image (`apps/frontend/Dockerfile`, `apps/frontend/nginx.conf.template`),
   `apps/backend/Dockerfile`, the `frontend-*` chart templates and `frontend.*` values.
 - `components/ConsoleShell.tsx` (#75): replaced by the sardeenz-pattern
@@ -102,6 +169,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- Terminal attach for a repo name containing `.` (#69): the attach
+  target was `-t <name>`, which tmux 3.7c parses as a pane reference for
+  a dotted name and fails; it is now `-t '=<name>:'` (exact match,
+  session only). Such a repo still cannot be launched: the gateway
+  rejects `.` in sandbox names (#121).
 - `/term` upgrade listener no longer crashes the console (#102, fixed by
   #74): request-target parsing is guarded, every upgrade socket gets an
   `'error'` listener before any write, a rejected socket is destroyed
@@ -110,14 +182,32 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - Vite dev proxy key is `/term/` (trailing slash) instead of `/term`:
   Vite matches proxy keys by prefix, so the bare key also sent the SPA
   route `/terminal/<name>` to the backend in `pnpm dev` (#75).
+- Dev-install trial findings (#118), from a fresh-namespace run on a live
+  cluster: the SCC uid-range jsonpath never matched on oc 4.22.18
+  (escaped-dot form), `grep -q` on the gateway log died under
+  `set -o pipefail` on SIGPIPE from a still-writing `oc logs` even when
+  the match was found, `_ensure_console_secret` (and three similar
+  lookups) died under `set -e` the moment the looked-up resource
+  legitimately didn't exist yet, `controller` never reported `unchanged`
+  and re-wrote the live controller's managedFields on every run (now
+  gated on a read-only `oc diff --server-side`), and the Keycloak test
+  user was created without a name, forcing Keycloak's "Update Account
+  Information" prompt at first login. A re-verify on the fix branch
+  found four more: the test user's name still tripped Keycloak's
+  person-name validator on a stray `(`/`)`, the new `oc diff
+  --server-side` gate died instead of skipping on a fresh cluster
+  where `agent-sandbox-system` doesn't exist yet, `helm pull`'s own
+  "Pulled:"/"Digest:" stdout (helm 4) corrupted the captured gateway
+  chart path and broke `gateway` with "invalid chart URL format", and
+  `check` didn't require `diff`, which `oc diff` now needs.
 
 ### Known issues
 
-- Nothing in this section has run on a cluster yet: the single-release
-  deploy, the live Keycloak login round-trip, admin detection (needs the
-  `agents-jukebox-admins` group and the groups mapper's *Add to ID token*
-  on the dev realm) and the fresh-namespace walk-through (#76) are
-  pending (`docs/project/status.md` § Verify on cluster / host).
+- The single-release deploy, the Keycloak login round-trip and admin
+  detection ran on the dev cluster during M6. Still pending: the #118
+  install on a new cluster (which replaces the #76 fresh-namespace
+  walk-through) and the remaining checks in `docs/project/status.md`
+  § Verify on cluster / host.
 - `pnpm dev` does not pass `DATABASE_URL` to the backend under turbo strict
   env mode (#103); start the backend outside the root dev task.
 - `/term` tickets live in memory per pod: the console must run one replica
@@ -130,7 +220,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   returns to login) and responses carry no CSP header (#106).
 - A PostgreSQL server with a private CA cannot be verified: the chart has
   no CA bundle mount (#107).
-- No harness runs through the console yet (M6 6.1–6.3).
+- ccbox cannot get an answer from MaaS: `/v1/messages` never ends its
+  stream and Claude Code hangs (#124).
+- cxbox tool-call turns hang on MaaS `/v1/responses` (#125); codex's
+  bubblewrap sandbox cannot run under OpenShell and it copies ~430 MB
+  per start (#119).
+- qcbox's MaaS answer is unverified until its provider is recreated with
+  `OPENAI_API_KEY`.
+- omp's tree-sitter grammar downloads fail against the read-only natives
+  dir (#117).
+- Launch returns 500 for a repo name with `.` or `_` (#121); a sandbox
+  delete through the Route can return 504 although it completes, and
+  each terminal detach logs an error-level `exec cancelled` (#122).
+- Harness state and the tmux session do not survive Stop/Start (agent
+  volume, M8 8.3).
 - M7 hardening and doc lows from the #72/#73 reviews and the drift checks
   (#99): items 1–29, partly fixed (14 and 17–23 fixed, by #74–#76 and
   later doc fixes; the rest open).

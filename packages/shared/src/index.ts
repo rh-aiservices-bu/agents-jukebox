@@ -29,15 +29,48 @@ export function cloneSandboxName(name: string): string {
   return `clone-${name}`;
 }
 
-// Per-harness state dirs each harness needs in `read_write` (S2:136-149 — dirs
-// do not pre-exist on the k8s path; #26 also needs the pinned repo + /tmp for
-// tmux sockets + /dev/null + the .config read-only entry, S2:233-237).
+// The CLI each harness image puts on PATH (/usr/local/bin, #68 L2). The term
+// bridge starts it inside the tmux session (#69).
+export const HARNESS_CLI: Record<Harness, string> = {
+  ccbox: 'claude',
+  ocbox: 'opencode',
+  qcbox: 'qwen',
+  cxbox: 'codex',
+  ompbox: 'omp',
+};
+
+/**
+ * Inverse of `workerSandboxName`: `<harness>-<repo>` → parts, else `null`.
+ * Harness names contain no `-` (HARNESS_NAMES), so the first `-` splits
+ * unambiguously. Returns `null` for anything a launch could not have
+ * produced (clone-* sandboxes, ad hoc test names, malformed repo segments) —
+ * callers fall back to the legacy behaviour for those names (#69).
+ */
+export function parseWorkerSandboxName(name: string): { harness: Harness; repo: string } | null {
+  const dashIndex = name.indexOf('-');
+  if (dashIndex === -1) return null;
+  const harness = name.slice(0, dashIndex);
+  const repo = name.slice(dashIndex + 1);
+  if (!HARNESS_NAMES.includes(harness as Harness)) return null;
+  if (repo.length === 0 || repo.length > NAME_MAX_LENGTH || !NAME_PATTERN.test(repo)) return null;
+  return { harness: harness as Harness, repo };
+}
+
+// Per-harness state dirs each harness needs in `read_write` (#68). Each dir
+// is pre-created 0777 in the image and listed in
+// `/etc/codebox/sandbox-state-dirs`. Landlock skips any path that does not
+// exist at start, so the two lists must match exactly.
 export const HARNESS_STATE_DIRS: Record<Harness, readonly string[]> = {
-  ccbox: ['/sandbox/.claude'], // S8:104 — ANTHROPIC_API_KEY, ~/.claude
-  ocbox: ['/sandbox/.local/share/opencode'], // S8:105 — auth.json at ~/.local/share/opencode
-  qcbox: ['/sandbox/.qwen'], // S8:106 — oauth_creds.json at ~/.qwen
-  cxbox: ['/sandbox/.codex'], // S8:107 — CODEX_AUTH_* env; dir inferred [INFERENCE]
-  ompbox: ['/sandbox/.omp/agent'], // S8:108 — ~/.omp/agent/.env
+  ccbox: ['/sandbox/.claude'],
+  ocbox: [
+    '/sandbox/.config/opencode',
+    '/sandbox/.local/share/opencode',
+    '/sandbox/.local/state/opencode',
+    '/sandbox/.cache/opencode',
+  ],
+  qcbox: ['/sandbox/.qwen'],
+  cxbox: ['/sandbox/.codex'],
+  ompbox: ['/sandbox/.omp'],
 };
 
 export * from './auth.js';
