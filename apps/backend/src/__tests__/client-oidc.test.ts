@@ -73,7 +73,6 @@ describe('createGatewayClient with oidc config (real transport)', () => {
         composeLaunchCreateRequest({
           harness: 'ccbox',
           repo: 'myrepo',
-          command: [],
           providers: [],
           requestId: 'r-1',
           templateName: config.harnessTemplates.ccbox.templateName,

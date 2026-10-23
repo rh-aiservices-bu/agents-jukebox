@@ -47,10 +47,15 @@ providers by name. The sandbox is stopped and resumed without losing
 state and recreated (generation bump) when a startup-only setting
 changes.
 
-Inside the sandbox the harness runs in a tmux session [M6]; the backend
-bridges the gRPC interactive exec stream to a browser websocket
-(`/term/<agentId>`, xterm.js, resize forwarding, reconnect replays
-history; ADR-004).
+Inside the sandbox the harness runs in a tmux session [M6]: the term
+bootstrap starts the harness CLI in the session on first attach, cwd'd
+into the repo, through a fixed wrapper script keyed by harness (ADR-004
+as amended by #69); on harness exit the pane drops to a login shell,
+with no auto-restart. The backend bridges the gRPC interactive exec
+stream to a browser websocket (`/term/<agentId>`, xterm.js, resize
+forwarding, reconnect replays history; ADR-004). Stop/Start gives a
+fresh harness session (no continuity across Stop/Start until the agent
+volume, 8.3).
 
 Credentials (ADR-012 [M9]) never rest in the console: the user enters a
 value in the agent's configuration, the backend creates an OpenShell
@@ -104,7 +109,7 @@ flowchart LR
 | `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
 | `credentials/` | Relay to providers, profile generation per harness, log scrubbing |
-| `term/` | `POST /api/term/ticket` and the raw `'upgrade'` listener (Origin → ticket → name, rejected before the handshake), tmux + websocket bridge |
+| `term/` | `POST /api/term/ticket` and the raw `'upgrade'` listener (Origin → ticket → name, rejected before the handshake), tmux + websocket bridge, starts the harness on first attach (#69) |
 | `admin/` | Catalog, global network policy, shared providers and volumes, quotas |
 
 Implemented today (M7): `gateway/`, `db/` (stores `user-store`,

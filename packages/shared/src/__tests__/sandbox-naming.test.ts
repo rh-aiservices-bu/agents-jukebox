@@ -3,8 +3,12 @@ import { describe, expect, it } from 'vitest';
 import {
   CLONE_LABEL_KEY,
   cloneSandboxName,
+  HARNESS_CLI,
+  HARNESS_NAMES,
+  type Harness,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
+  parseWorkerSandboxName,
   WORKER_LABEL_KEY,
   workerSandboxName,
 } from '../index.js';
@@ -71,5 +75,44 @@ describe('NAME_PATTERN', () => {
   it("length is NAME_MAX_LENGTH's job, not the pattern's", () => {
     expect(NAME_PATTERN.test('a'.repeat(64))).toBe(true);
     expect('a'.repeat(64).length > NAME_MAX_LENGTH).toBe(true);
+  });
+});
+
+describe('HARNESS_CLI', () => {
+  it('has exactly the HARNESS_NAMES keys', () => {
+    expect(Object.keys(HARNESS_CLI).sort()).toEqual([...HARNESS_NAMES].sort());
+  });
+
+  it('every value is a bare lowercase command name', () => {
+    for (const cli of Object.values(HARNESS_CLI)) {
+      expect(/^[a-z]+$/.test(cli)).toBe(true);
+    }
+  });
+});
+
+describe('parseWorkerSandboxName', () => {
+  const repos = ['myrepo', 'my.repo', 'a', 'a-b--c', 'r'.repeat(63)];
+
+  it.each(HARNESS_NAMES)('round-trips workerSandboxName for %s across tricky repo names', (h) => {
+    const harness = h as Harness;
+    for (const repo of repos) {
+      expect(parseWorkerSandboxName(workerSandboxName(harness, repo))).toEqual({
+        harness,
+        repo,
+      });
+    }
+  });
+
+  it.each([
+    'sb-1',
+    'clone-x',
+    'ccbox',
+    'ccbox-',
+    'ccbox-A',
+    'cc-box-x',
+    `ccbox-${'a'.repeat(64)}`,
+    'ccbox-#x',
+  ])('returns null for %s', (name) => {
+    expect(parseWorkerSandboxName(name)).toBeNull();
   });
 });

@@ -29,6 +29,33 @@ export function cloneSandboxName(name: string): string {
   return `clone-${name}`;
 }
 
+// The CLI each harness image puts on PATH (/usr/local/bin, #68 L2). The term
+// bridge starts it inside the tmux session (#69).
+export const HARNESS_CLI: Record<Harness, string> = {
+  ccbox: 'claude',
+  ocbox: 'opencode',
+  qcbox: 'qwen',
+  cxbox: 'codex',
+  ompbox: 'omp',
+};
+
+/**
+ * Inverse of `workerSandboxName`: `<harness>-<repo>` → parts, else `null`.
+ * Harness names contain no `-` (HARNESS_NAMES), so the first `-` splits
+ * unambiguously. Returns `null` for anything a launch could not have
+ * produced (clone-* sandboxes, ad hoc test names, malformed repo segments) —
+ * callers fall back to the legacy behaviour for those names (#69).
+ */
+export function parseWorkerSandboxName(name: string): { harness: Harness; repo: string } | null {
+  const dashIndex = name.indexOf('-');
+  if (dashIndex === -1) return null;
+  const harness = name.slice(0, dashIndex);
+  const repo = name.slice(dashIndex + 1);
+  if (!HARNESS_NAMES.includes(harness as Harness)) return null;
+  if (repo.length === 0 || repo.length > NAME_MAX_LENGTH || !NAME_PATTERN.test(repo)) return null;
+  return { harness: harness as Harness, repo };
+}
+
 // Per-harness state dirs each harness needs in `read_write` (#68). Each dir
 // is pre-created 0777 in the image and listed in
 // `/etc/codebox/sandbox-state-dirs`. Landlock skips any path that does not
