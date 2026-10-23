@@ -36,7 +36,7 @@ step_check() {
   if command -v helm >/dev/null 2>&1 && ! _check_tool_version_ok; then
     failures+=("helm >= 3.14 required ($(helm version --short 2>/dev/null))")
   fi
-  if command -v yq >/dev/null 2>&1 && ! yq --version 2>&1 | grep -q ' v4\.'; then
+  if command -v yq >/dev/null 2>&1 && ! yq --version 2>&1 | grep ' v4\.' >/dev/null; then
     failures+=("yq v4 required ($(yq --version 2>&1))")
   fi
 
@@ -267,7 +267,14 @@ step_oidc_enable() {
   _write_gateway_values "$values" 1
   helm_converge openshell "$tgz" "$values"
   oc -n "$NS" rollout status statefulset/openshell --timeout=10m
-  oc -n "$NS" logs statefulset/openshell 2>/dev/null | grep -q 'OIDC authentication enabled' ||
+  # Not `grep -q`: under `set -o pipefail`, `-q` exits the moment it finds
+  # the match, so `oc logs` (which can be thousands of lines on a
+  # long-running gateway) gets SIGPIPE on the rest of its output, and
+  # pipefail reports that SIGPIPE (141) as the pipeline's status even
+  # though the match WAS found — dying on a perfectly healthy gateway.
+  # Dropping `-q` makes grep drain the whole pipe before exiting, so `oc
+  # logs` always exits 0 and the pipeline status is grep's alone.
+  oc -n "$NS" logs statefulset/openshell 2>/dev/null | grep 'OIDC authentication enabled' >/dev/null ||
     die "gateway log does not show 'OIDC authentication enabled' after the OIDC-mode upgrade"
 }
 
@@ -389,7 +396,8 @@ step_verify() {
   route_admitted=$(oc -n "$NS" get route agents-jukebox -o jsonpath='{.status.ingress[0].conditions[?(@.type=="Admitted")].status}' 2>/dev/null)
   [ "$route_admitted" = "True" ] || failures+=("route agents-jukebox not Admitted")
 
-  oc -n "$NS" logs statefulset/openshell 2>/dev/null | grep -q 'OIDC authentication enabled' ||
+  # Same SIGPIPE-under-pipefail hazard as oidc-enable above — no `-q`.
+  oc -n "$NS" logs statefulset/openshell 2>/dev/null | grep 'OIDC authentication enabled' >/dev/null ||
     failures+=("gateway log missing 'OIDC authentication enabled'")
 
   # A curl TLS failure (self-signed/untrusted Route cert) produces the
