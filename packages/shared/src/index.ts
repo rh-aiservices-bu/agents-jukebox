@@ -73,6 +73,8 @@ export const HARNESS_STATE_DIRS: Record<Harness, readonly string[]> = {
   ompbox: ['/sandbox/.omp'],
 };
 
+// Agent entity and shares (ADR-010, ADR-011, #77).
+export * from './agents.js';
 export * from './auth.js';
 // Per-harness network egress baselines (#71), derived from ccbox's
 // firewall-domains*.txt. See network-baselines.ts for provenance and the
