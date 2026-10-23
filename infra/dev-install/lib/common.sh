@@ -209,9 +209,9 @@ load_params() {
 resolve_apps_domain() {
   if [ -z "${APPS_DOMAIN:-}" ]; then
     need_tool oc
-    APPS_DOMAIN=$(oc get ingresses.config/cluster -o jsonpath='{.spec.domain}') &&
-      [ -n "$APPS_DOMAIN" ] ||
+    if ! APPS_DOMAIN=$(oc get ingresses.config/cluster -o jsonpath='{.spec.domain}') || [ -z "$APPS_DOMAIN" ]; then
       die "cannot resolve APPS_DOMAIN via oc; set it explicitly in the params file"
+    fi
   fi
 }
 
