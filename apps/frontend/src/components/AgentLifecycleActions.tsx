@@ -11,7 +11,7 @@ import { Button, Tooltip } from '@patternfly/react-core';
 import PlayIcon from '@patternfly/react-icons/dist/esm/icons/play-icon';
 import StopIcon from '@patternfly/react-icons/dist/esm/icons/stop-icon';
 import TerminalIcon from '@patternfly/react-icons/dist/esm/icons/terminal-icon';
-import { type ReactElement, useState } from 'react';
+import { useRef, useState } from 'react';
 import { useNotifications } from '../contexts/NotificationContext';
 import { mapLifecycleError, startAgent, stopAgent } from '../lib/agentApi';
 import { refresh } from '../lib/agentStore';
@@ -32,24 +32,17 @@ export interface AgentLifecycleActionsProps {
 
 type PendingAction = 'start' | 'stop' | null;
 
-// Empty when enabled: PF6's Tooltip only surfaces on hover/focus of its
-// child, so an enabled Start/Stop button never shows a "why disabled"
-// string — see the `wrap` comment below for why the Tooltip still stays
-// mounted in that case.
-function startTooltip(status: AgentStatus, pending: PendingAction, enabled: boolean): string {
-  if (enabled) {
-    return '';
-  }
+// Tooltips are only ever rendered while the matching button is disabled
+// (see the per-button `!xEnabled && <Tooltip .../>` below) — these only
+// need to cover the disabled reasons.
+function startTooltip(status: AgentStatus, pending: PendingAction): string {
   if (pending !== null) {
     return ACTION_IN_PROGRESS_TOOLTIP;
   }
   return status === 'stopping' ? STOPPING_TOOLTIP : ALREADY_RUNNING_TOOLTIP;
 }
 
-function stopTooltip(status: AgentStatus, pending: PendingAction, enabled: boolean): string {
-  if (enabled) {
-    return '';
-  }
+function stopTooltip(status: AgentStatus, pending: PendingAction): string {
   if (pending !== null) {
     return ACTION_IN_PROGRESS_TOOLTIP;
   }
@@ -59,6 +52,8 @@ function stopTooltip(status: AgentStatus, pending: PendingAction, enabled: boole
 export function AgentLifecycleActions({ agent, size }: AgentLifecycleActionsProps) {
   const { addNotification } = useNotifications();
   const [pending, setPending] = useState<PendingAction>(null);
+  const startRef = useRef<HTMLButtonElement>(null);
+  const stopRef = useRef<HTMLButtonElement>(null);
 
   const startEnabled = pending === null && START_ENABLED_STATUSES.includes(agent.status);
   const stopEnabled = pending === null && STOP_ENABLED_STATUSES.includes(agent.status);
@@ -79,64 +74,55 @@ export function AgentLifecycleActions({ agent, size }: AgentLifecycleActionsProp
     }
   }
 
-  // #80 round-1 fix (sb-r1 LOW): always mount the Tooltip, same as the Open
-  // button below — switching between the bare button and a Tooltip-wrapped
-  // one on every enabled/disabled transition remounts the Button (Tooltip
-  // clones its child onto a different element), dropping keyboard focus
-  // mid-click whenever a start/stop reply flips `enabled`.
+  // #80 round-1 fix (sb-r1 LOW): keep the Button itself mounted across every
+  // enabled/disabled transition — wrapping/unwrapping it in a Tooltip on
+  // every transition remounts the Button (Tooltip used to clone its child
+  // onto a different element), dropping keyboard focus mid-click whenever a
+  // start/stop reply flips `enabled`.
   //
-  // #80 round-2 fix (review-80-r2 M1): the round-1 fix left the Tooltip's
-  // default trigger ('mouseenter focus') active even when `enabled`, where
-  // `tooltip` is `''` — PF6's Tooltip has no empty-content guard, so hover
-  // or keyboard focus on an enabled button popped a visible, empty bubble
-  // and pointed `aria-describedby` at it. When enabled, switch the trigger
-  // to 'manual' and force `isVisible={false}`: the Tooltip never calls
-  // `show()` (no mouseenter/focus listeners are wired, and the `isVisible`
-  // effect stays off), so nothing renders and no aria attribute is added —
-  // while still being the same mounted element, so focus is preserved.
-  function wrap(tooltip: string, enabled: boolean, button: ReactElement): ReactElement {
-    return (
-      <Tooltip
-        content={tooltip}
-        trigger={enabled ? 'manual' : 'mouseenter focus'}
-        isVisible={enabled ? false : undefined}
-      >
-        {button}
-      </Tooltip>
-    );
-  }
-
+  // #80 round-3 fix (review-80-r3 M1): a child-cloning Tooltip has no way to
+  // be told to hide once mounted, so a bubble open at the moment a button
+  // flips disabled → enabled (e.g. `stopping` → `off`, poll-driven) got
+  // stuck visible with `bodyContent === ''` and `aria-describedby` still
+  // set — round 2's `isVisible={false}`/`trigger='manual'` toggle never ran
+  // the `[isVisible]` effect because both branches already resolved to
+  // `false`. Fixed with the ref form instead: the Tooltip is a *sibling* of
+  // the Button, targeting it via `triggerRef`, and is only rendered at all
+  // while disabled. The Button node itself never moves (the round-1 fix
+  // above still holds); only the Tooltip mounts/unmounts, and unmounting it
+  // tears down its listeners, its popper and the `aria-describedby` it
+  // added — nothing is left dangling when a reply flips `enabled`.
   return (
     <>
-      {wrap(
-        startTooltip(agent.status, pending, startEnabled),
-        startEnabled,
-        <Button
-          variant="secondary"
-          size={size}
-          isAriaDisabled={!startEnabled}
-          isLoading={pending === 'start'}
-          icon={<PlayIcon />}
-          aria-label={`Start ${agent.name}`}
-          onClick={() => void run('start')}
-        >
-          Start
-        </Button>,
+      <Button
+        ref={startRef}
+        variant="secondary"
+        size={size}
+        isAriaDisabled={!startEnabled}
+        isLoading={pending === 'start'}
+        icon={<PlayIcon />}
+        aria-label={`Start ${agent.name}`}
+        onClick={() => void run('start')}
+      >
+        Start
+      </Button>
+      {!startEnabled && (
+        <Tooltip triggerRef={startRef} content={startTooltip(agent.status, pending)} />
       )}
-      {wrap(
-        stopTooltip(agent.status, pending, stopEnabled),
-        stopEnabled,
-        <Button
-          variant="secondary"
-          size={size}
-          isAriaDisabled={!stopEnabled}
-          isLoading={pending === 'stop'}
-          icon={<StopIcon />}
-          aria-label={`Stop ${agent.name}`}
-          onClick={() => void run('stop')}
-        >
-          Stop
-        </Button>,
+      <Button
+        ref={stopRef}
+        variant="secondary"
+        size={size}
+        isAriaDisabled={!stopEnabled}
+        isLoading={pending === 'stop'}
+        icon={<StopIcon />}
+        aria-label={`Stop ${agent.name}`}
+        onClick={() => void run('stop')}
+      >
+        Stop
+      </Button>
+      {!stopEnabled && (
+        <Tooltip triggerRef={stopRef} content={stopTooltip(agent.status, pending)} />
       )}
       <Tooltip content={TERMINAL_PENDING_TOOLTIP}>
         <Button

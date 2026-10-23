@@ -131,9 +131,9 @@ timeout here leaves the agent row and its volume untouched.
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
 `agent_owner_required`; 400 `invalid_delete_data`; 409
 `sandbox_name_conflict` (the sandbox's labels do not match this agent —
-`remove()`'s label guard, #80 round 2: an out-of-band sandbox reused the
-name; the owner cannot delete the agent until an admin removes the
-foreign sandbox via the admin-only `/api/sandboxes/:name`); 502
+`remove()`'s label guard: an out-of-band sandbox reused the name; the
+owner cannot delete the agent until an admin removes the foreign
+sandbox via the admin-only `/api/sandboxes/:name`); 502
 `agent_runtime_failed` (the sandbox could not be removed — #80); 504
 `agent_runtime_timeout` (the removal did not finish inside
 `agentRuntime.deleteTimeoutMs` — #80); 502 `volume_delete_failed`

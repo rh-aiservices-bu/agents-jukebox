@@ -169,8 +169,8 @@ confirms harness state lands entirely under `HOME`.
 **The policy grant does not make `/sandbox` itself writable.** Landlock
 is a ceiling, not a floor: it can only permit what the filesystem's own
 Unix permissions also allow, and `/sandbox` the directory is root-owned
-`0:0 755` (verified live, #80 round 2 / `verify-80-r1.md` §Step 4) while
-only `/sandbox/home` is group-writable (`0:<fsGroup> 2775`, #79). So a
+`0:0 755` (verified live) while only `/sandbox/home` is group-writable
+(`0:<fsGroup> 2775`, #79). So a
 non-root harness process can write under `/sandbox/home` and
 `/sandbox/shared/<name>` (its own mount points, each with group-write
 perms) but gets `EACCES` writing into the `/sandbox` root directly —

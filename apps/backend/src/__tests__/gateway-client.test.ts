@@ -184,14 +184,19 @@ describe('stopSandbox / startSandbox bump-once (D5 as amended)', () => {
     expect(startSandbox).toHaveBeenCalledTimes(2);
   });
 
-  // review-80-r2 M2: the bumped retry runs outside any `fromConnect`
-  // wrapper on the raw RPC call, so a failure of the retry itself must
-  // still come back out as a classifiable (string-coded) `SdkError`
-  // rather than an unmapped connect-es error. These two assert that by
-  // checking `isRequestOutcomeUncertain` on the rejection, which only
-  // returns true for a correctly re-mapped `SdkError`.
+  // review-80-r2 M2 / review-80-r3 M2: the bumped retry runs outside any
+  // `fromConnect` wrapper on the raw RPC call, so a failure of the retry
+  // itself must still come back out as a classifiable (string-coded)
+  // `SdkError` rather than an unmapped connect-es error. The retry rejects
+  // with a plain `Error`, not an `SdkError`, so this discriminates the fix:
+  // pre-fix, the un-wrapped plain `Error` propagates with `errorCode()
+  // === null` and `isRequestOutcomeUncertain` false; post-fix, `fromConnect`
+  // maps it through `ConnectError.from()` (Code.Unknown, rawMessage = the
+  // message) to `SdkError('rpc', UNCERTAIN_MESSAGE)`, so
+  // `isRequestOutcomeUncertain` is true. (Reverting the `fromConnect(retryErr)`
+  // wrap in `client.ts` makes both tests fail — verified for this fix.)
   it('stopSandbox never bumps twice: a second uncertain outcome is still classifiable', async () => {
-    const stopSandbox = vi.fn().mockRejectedValue(new SdkError('rpc', UNCERTAIN_MESSAGE));
+    const stopSandbox = vi.fn().mockRejectedValue(new Error(UNCERTAIN_MESSAGE));
     vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
       sandbox: { raw: { stopSandbox } },
     } as never);
@@ -204,7 +209,7 @@ describe('stopSandbox / startSandbox bump-once (D5 as amended)', () => {
   });
 
   it('startSandbox never bumps twice: a second uncertain outcome is still classifiable', async () => {
-    const startSandbox = vi.fn().mockRejectedValue(new SdkError('rpc', UNCERTAIN_MESSAGE));
+    const startSandbox = vi.fn().mockRejectedValue(new Error(UNCERTAIN_MESSAGE));
     vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
       sandbox: { raw: { startSandbox } },
     } as never);
@@ -242,6 +247,13 @@ describe('stopSandbox / startSandbox bump-once (D5 as amended)', () => {
     expect(startSandbox).toHaveBeenCalledTimes(1);
   });
 
+  // review-80-r3 M2: this one does not discriminate the `fromConnect(retryErr)`
+  // wrap (an `SdkError` retry rejection is already left unchanged by
+  // `fromConnect`, both pre- and post-fix) — a real `ConnectError(Code.NotFound)`
+  // would be needed for that, and `@connectrpc/connect` is only a transitive
+  // backend dependency (not in `apps/backend/package.json`), so it stays a
+  // bump-count + result-shape check: at most two RPCs, and the second
+  // attempt's result (not_found) is what callers see.
   it('stopSandbox classifies a not_found on the bumped retry (sandbox deleted meanwhile)', async () => {
     const stopSandbox = vi
       .fn()

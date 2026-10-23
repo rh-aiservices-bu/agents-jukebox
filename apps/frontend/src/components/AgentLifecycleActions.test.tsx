@@ -119,6 +119,31 @@ describe('AgentLifecycleActions', () => {
     expect(stop).not.toHaveAttribute('aria-describedby');
   });
 
+  // review-80-r3 M1: a tooltip open at the moment Start flips disabled ->
+  // enabled (poll-driven, e.g. `stopping` -> `off`) must not stick open
+  // empty. This fails on the round-2 code: the child-cloning Tooltip's
+  // `isVisible={false}`/`trigger='manual'` toggle never runs its
+  // `[isVisible]` effect (both branches already resolve to `false`), so
+  // `visible` stays `true` from the hover before the transition and the
+  // popper keeps rendering with empty content and `aria-describedby` set.
+  it('a tooltip open when Start flips disabled -> enabled does not stick (review-80-r3 M1)', async () => {
+    stubApi({});
+    const { rerender } = renderActions('stopping');
+    const start = screen.getByRole('button', { name: 'Start demo' });
+    fireEvent.mouseEnter(start);
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(STOPPING_TOOLTIP);
+    rerender(
+      <NotificationProvider>
+        <AgentLifecycleActions agent={{ id: AGENT_ID, name: 'demo', status: 'off' }} />
+        <ToastProbe />
+      </NotificationProvider>,
+    );
+    await waitFor(() => expect(screen.queryByRole('tooltip')).not.toBeInTheDocument());
+    expect(screen.getByRole('button', { name: 'Start demo' })).not.toHaveAttribute(
+      'aria-describedby',
+    );
+  });
+
   it('both buttons say "Stopping…" while stopping', async () => {
     stubApi({});
     renderActions('stopping');
