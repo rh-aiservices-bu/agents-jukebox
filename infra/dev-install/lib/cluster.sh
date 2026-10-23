@@ -163,7 +163,19 @@ step_controller() {
   # means a controller someone else installed is never re-owned when its
   # spec already matches ours.
   local diff_out diff_status=0
-  diff_out=$(oc diff --server-side --field-manager=agents-jukebox-dev-install -f "$file" 2>&1) || diff_status=$?
+  if oc get namespace agent-sandbox-system >/dev/null 2>&1; then
+    diff_out=$(oc diff --server-side --field-manager=agents-jukebox-dev-install -f "$file" 2>&1) || diff_status=$?
+  else
+    # R2: on a fresh cluster, agent-sandbox-system doesn't exist yet.
+    # `oc diff --server-side` tries to fetch live state for every
+    # namespaced object sandbox.yaml creates INSIDE that namespace to
+    # compute the diff, and that GET 404s the moment the namespace
+    # itself is missing — "Error from server (NotFound): namespaces
+    # ... not found", exit 2, not a clean "no live object" per item.
+    # There is nothing to diff against before anything has ever been
+    # applied, so skip the diff and go straight to the apply.
+    diff_status=1
+  fi
 
   case "$diff_status" in
     0)
