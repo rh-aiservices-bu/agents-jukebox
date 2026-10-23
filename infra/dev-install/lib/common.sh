@@ -67,6 +67,15 @@ test_user_password_path() {
   printf '%s/logs/credentials/dev-install/%s-test-user.password' "$(repo_root)" "$ns"
 }
 
+# Generated non-admin test-user password (#147):
+# <repo>/logs/credentials/dev-install/<ns>-test-user-<username>.password
+# — same gitignore/perms/never-printed rules as test_user_password_path,
+# keyed on username too since TEST_USERS_NONADMIN can hold several.
+nonadmin_test_user_password_path() {
+  local ns="$1" username="$2"
+  printf '%s/logs/credentials/dev-install/%s-test-user-%s.password' "$(repo_root)" "$ns" "$username"
+}
+
 # Generated Helm values files live under <repo>/logs/dev-install/.
 values_file_path() {
   local name="$1"
@@ -103,7 +112,7 @@ write_secret_file() {
 PARAM_KEYS=(
   NS APPS_DOMAIN KEYCLOAK_URL KEYCLOAK_NAMESPACE REALM PUBLIC_URL
   STORAGE_CLASS_RWX STORAGE_CLASS_RWO CONSOLE_TAG CONSOLE_DIGEST
-  MAAS_HOST MAAS_MODEL TEST_USER
+  MAAS_HOST MAAS_MODEL TEST_USER TEST_USERS_NONADMIN
   AGENT_MAX_PER_USER STORAGE_QUOTA_ENABLED STORAGE_QUOTA_PVCS STORAGE_QUOTA_STORAGE
 )
 PARAM_REQUIRED=(
@@ -153,6 +162,23 @@ _param_validate() {
     TEST_USER)
       [ -z "$value" ] || [[ "$value" =~ ^[a-z0-9._-]{1,64}$ ]] ||
         die "invalid TEST_USER: $value"
+      ;;
+    TEST_USERS_NONADMIN)
+      # #147 — space-separated usernames, each validated like TEST_USER;
+      # empty means skip. Rejects a duplicate token within the list here
+      # (a value-vs-TEST_USER cross-check runs later in load_params,
+      # once TEST_USER's own default has been applied).
+      if [ -n "$value" ]; then
+        local _tu_tok _tu_seen=""
+        for _tu_tok in $value; do
+          [[ "$_tu_tok" =~ ^[a-z0-9._-]{1,64}$ ]] ||
+            die "invalid TEST_USERS_NONADMIN (each username like TEST_USER): $_tu_tok"
+          case " $_tu_seen " in
+            *" $_tu_tok "*) die "duplicate username in TEST_USERS_NONADMIN: $_tu_tok" ;;
+          esac
+          _tu_seen="$_tu_seen $_tu_tok"
+        done
+      fi
       ;;
     MAAS_MODEL)
       # #70 — the full MaaS-served model id, e.g.
@@ -216,6 +242,7 @@ load_params() {
   : "${REALM:=agents-jukebox}"
   : "${CONSOLE_DIGEST:=}"
   : "${TEST_USER:=}"
+  : "${TEST_USERS_NONADMIN:=}"
   # #70 — the default model is the one the S-C spike verified made tool
   # calls under omp, opencode and qwen.
   : "${MAAS_MODEL:=publishers/prelude-maas/models/gemma4}"
@@ -225,6 +252,19 @@ load_params() {
   : "${STORAGE_QUOTA_ENABLED:=true}"
   : "${STORAGE_QUOTA_PVCS:=30}"
   : "${STORAGE_QUOTA_STORAGE:=300Gi}"
+
+  # #147 — a non-admin test user sharing a username with the admin
+  # TEST_USER would make _realm_ensure_test_user and
+  # _realm_ensure_nonadmin_test_user fight over that user's admins-group
+  # membership (one adds it, the other strips it). Defaults are applied
+  # above, so this catches the case either side left blank too.
+  if [ -n "${TEST_USERS_NONADMIN:-}" ] && [ -n "${TEST_USER:-}" ]; then
+    local _tu_tok
+    for _tu_tok in $TEST_USERS_NONADMIN; do
+      [ "$_tu_tok" = "$TEST_USER" ] &&
+        die "TEST_USERS_NONADMIN cannot include TEST_USER ($TEST_USER)"
+    done
+  fi
 }
 
 # APPS_DOMAIN / PUBLIC_URL have cluster-dependent defaults (`oc get

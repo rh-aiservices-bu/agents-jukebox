@@ -208,20 +208,30 @@ _group_id() {
     die "failed to look up group $1"
 }
 
-# --- optional test user ----------------------------------------------------
+# --- optional test user(s) --------------------------------------------------
 
+# Shared helper behind both the admin test user (_realm_ensure_test_user)
+# and the non-admin test users (_realm_ensure_nonadmin_test_user, #147).
+# USERNAME: the Keycloak username. PWFILE: the password file for this
+# specific user. IS_ADMIN: "1" to also add/keep the user in
+# agents-jukebox-admins; "" to keep it out of agents-jukebox-admins,
+# removing that membership if the user already has it (so re-running
+# `realm` after moving a username between TEST_USER and
+# TEST_USERS_NONADMIN converges instead of leaving stale admin access).
+#
 # Returns 0 (changed) on create, a profile-field fix (F5:
 # firstName/lastName/email/emailVerified/requiredActions) or a
-# group-membership fix, 1 (unchanged) when the user already exists with
-# both group memberships and an up-to-date profile. Never resets the
-# password on an existing user (spec). Called from inside step_realm's
-# own `if`, so (review finding B4) every mutating/relied-upon call here
-# needs its own `|| die`.
-_realm_ensure_test_user() {
+# group-membership fix (join or leave), 1 (unchanged) when the user
+# already exists with the right group memberships and an up-to-date
+# profile. Never resets the password on an existing user (spec). Called
+# from inside step_realm's own `if`, so (review finding B4) every
+# mutating/relied-upon call here needs its own `|| die`.
+_realm_ensure_single_test_user() {
+  local username="$1" pwfile="$2" is_admin="$3"
   local email existing user_id changed=0
-  email="${TEST_USER}@agents-jukebox.local"
-  existing=$(kc_api GET "/users?username=${TEST_USER}&exact=true" | jq -c '.[0] // empty') ||
-    die "failed to look up test user $TEST_USER"
+  email="${username}@agents-jukebox.local"
+  existing=$(kc_api GET "/users?username=${username}&exact=true" | jq -c '.[0] // empty') ||
+    die "failed to look up test user $username"
 
   local admins_id users_id
   admins_id=$(_group_id agents-jukebox-admins)
@@ -241,24 +251,25 @@ _realm_ensure_test_user() {
     # <>&"$%!#?§;*~/\|^=[]{}() in firstName/lastName with a 400
     # error-person-name-invalid-character, which died on both the
     # create and the reconcile path below.
-    jq -n --arg u "$TEST_USER" --arg e "$email" \
+    jq -n --arg u "$username" --arg e "$email" \
       '{username:$u, email:$e, firstName:$u, lastName:"dev-install", enabled:true, emailVerified:true, requiredActions:[]}' |
       kc_api POST '/users' --data-binary @- ||
-      die "failed to create test user $TEST_USER"
-    existing=$(kc_api GET "/users?username=${TEST_USER}&exact=true" | jq -c '.[0] // empty') ||
-      die "failed to re-fetch test user $TEST_USER after creating it"
+      die "failed to create test user $username"
+    existing=$(kc_api GET "/users?username=${username}&exact=true" | jq -c '.[0] // empty') ||
+      die "failed to re-fetch test user $username after creating it"
     user_id=$(jq -r '.id' <<<"$existing")
     if [ -z "$user_id" ] || [ "$user_id" = "null" ]; then
-      die "test user $TEST_USER not found immediately after creating it"
+      die "test user $username not found immediately after creating it"
     fi
 
-    kc_api PUT "/users/${user_id}/groups/${admins_id}" --data-binary '{}' ||
-      die "failed to add test user $TEST_USER to agents-jukebox-admins"
+    if [ "$is_admin" = "1" ]; then
+      kc_api PUT "/users/${user_id}/groups/${admins_id}" --data-binary '{}' ||
+        die "failed to add test user $username to agents-jukebox-admins"
+    fi
     kc_api PUT "/users/${user_id}/groups/${users_id}" --data-binary '{}' ||
-      die "failed to add test user $TEST_USER to agents-jukebox-users"
+      die "failed to add test user $username to agents-jukebox-users"
 
-    local pwfile pass
-    pwfile="$(test_user_password_path "$NS")"
+    local pass
     pass=$(rand_secret 24)
     printf '%s' "$pass" | write_secret_file "$pwfile"
     # Read the password back from the 0600 file we just wrote, via
@@ -268,11 +279,11 @@ _realm_ensure_test_user() {
     jq -n --rawfile v "$pwfile" '{type:"password", value:$v, temporary:false}' |
       kc_api PUT "/users/${user_id}/reset-password" --data-binary @- ||
       die "failed to set the test user's initial password after creating the user and writing $pwfile. \
-To recover: either set the password by hand in the Keycloak admin console for user '${TEST_USER}', \
+To recover: either set the password by hand in the Keycloak admin console for user '${username}', \
 or delete both the Keycloak user and $pwfile and re-run 'realm' — re-running as-is will NOT retry this \
-step, since the user now already exists and _realm_ensure_test_user never resets a password on an \
+step, since the user now already exists and _realm_ensure_single_test_user never resets a password on an \
 existing user (by design)."
-    log "test user '${TEST_USER}' created; password written to $pwfile"
+    log "test user '${username}' created; password written to $pwfile"
     return 0
   fi
 
@@ -286,29 +297,49 @@ existing user (by design)."
   # convention as every other reconcile in this file), and this never
   # touches the password.
   local wanted merged
-  wanted=$(jq -n --arg e "$email" --arg u "$TEST_USER" \
+  wanted=$(jq -n --arg e "$email" --arg u "$username" \
     '{email:$e, firstName:$u, lastName:"dev-install", enabled:true, emailVerified:true, requiredActions:[]}')
   merged=$(jq -S -c -n --argjson live "$existing" --argjson want "$wanted" '$live * $want')
   if [ "$(jq -S -c . <<<"$existing")" != "$merged" ]; then
     printf '%s' "$merged" | kc_api PUT "/users/${user_id}" --data-binary @- ||
-      die "failed to reconcile profile fields for test user $TEST_USER"
+      die "failed to reconcile profile fields for test user $username"
     changed=1
   fi
 
   local member_ids
   member_ids=$(kc_api GET "/users/${user_id}/groups" | jq -r '.[].id') ||
-    die "failed to list group memberships for test user $TEST_USER"
-  if ! grep -qx "$admins_id" <<<"$member_ids"; then
-    kc_api PUT "/users/${user_id}/groups/${admins_id}" --data-binary '{}' ||
-      die "failed to add test user $TEST_USER to agents-jukebox-admins"
+    die "failed to list group memberships for test user $username"
+  if [ "$is_admin" = "1" ]; then
+    if ! grep -qx "$admins_id" <<<"$member_ids"; then
+      kc_api PUT "/users/${user_id}/groups/${admins_id}" --data-binary '{}' ||
+        die "failed to add test user $username to agents-jukebox-admins"
+      changed=1
+    fi
+  elif grep -qx "$admins_id" <<<"$member_ids"; then
+    kc_api DELETE "/users/${user_id}/groups/${admins_id}" ||
+      die "failed to remove test user $username from agents-jukebox-admins"
     changed=1
   fi
   if ! grep -qx "$users_id" <<<"$member_ids"; then
     kc_api PUT "/users/${user_id}/groups/${users_id}" --data-binary '{}' ||
-      die "failed to add test user $TEST_USER to agents-jukebox-users"
+      die "failed to add test user $username to agents-jukebox-users"
     changed=1
   fi
   [ "$changed" = "1" ]
+}
+
+# The admin test user (TEST_USER) — byte-identical behavior to before the
+# #147 refactor: same Keycloak calls, same log/die wording, since
+# username == $TEST_USER throughout _realm_ensure_single_test_user.
+_realm_ensure_test_user() {
+  _realm_ensure_single_test_user "$TEST_USER" "$(test_user_password_path "$NS")" 1
+}
+
+# A single non-admin test user from TEST_USERS_NONADMIN (#147) — stays in
+# agents-jukebox-users only, never agents-jukebox-admins.
+_realm_ensure_nonadmin_test_user() {
+  local username="$1"
+  _realm_ensure_single_test_user "$username" "$(nonadmin_test_user_password_path "$NS" "$username")" ""
 }
 
 # --- the `realm` step ------------------------------------------------------
@@ -355,6 +386,18 @@ step_realm() {
     if _realm_ensure_test_user; then
       changed=1
     fi
+  fi
+
+  if [ -n "${TEST_USERS_NONADMIN:-}" ]; then
+    local nonadmin_user
+    # Unquoted word-split is safe here: load_params's TEST_USERS_NONADMIN
+    # validator only ever lets through tokens matching
+    # ^[a-z0-9._-]{1,64}$ — no glob or IFS-special characters.
+    for nonadmin_user in $TEST_USERS_NONADMIN; do
+      if _realm_ensure_nonadmin_test_user "$nonadmin_user"; then
+        changed=1
+      fi
+    done
   fi
 
   if [ "$changed" = "1" ]; then

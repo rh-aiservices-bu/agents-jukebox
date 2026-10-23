@@ -125,6 +125,11 @@ done
 
 - Log in through the console's Route in a browser as the Keycloak test
   user (or your own admin-group user) and confirm the SSO round trip.
+- To live-verify owner/shared-user/stranger paths (admin-only legacy
+  routes, runtime-action 403s, stranger 404s — 8.5/#81), set
+  `TEST_USERS_NONADMIN` and log in as one of those usernames too: it is
+  a non-admin member of `agents-jukebox-users` only, so it exercises
+  the 403/404 paths a `TEST_USER` admin never hits.
 - Create an agent for each of the five harnesses, Start it, and confirm
   it reaches `running` (#80 — agents replace the launch-flow sandboxes
   this step used to create).
