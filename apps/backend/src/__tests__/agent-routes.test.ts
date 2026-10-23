@@ -7,6 +7,7 @@ import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
 import { AgentNotFoundError } from '../db/index.js';
 import {
+  createFakeAgentVolumes,
   createMemoryAgentStore,
   GROUP_MEMBER,
   OWNER,
@@ -33,7 +34,10 @@ interface Ctx {
 async function setup(): Promise<Ctx> {
   const store = createMemoryAgentStore();
   const { agentA, agentB } = await seedAgentFixture(store);
-  const app = await createApp({ auth: await testAuthDeps(), agents: { store } });
+  const app = await createApp({
+    auth: await testAuthDeps(),
+    agents: { store, volumes: createFakeAgentVolumes() },
+  });
   return { store, app, agentA, agentB };
 }
 
@@ -294,6 +298,69 @@ describe('DELETE /api/agents/:id', () => {
       url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
     });
     expect(res.statusCode).toBe(401);
+  });
+
+  it('deleteData=true -> removes the volume; deleteData=false -> orphans it', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const app = await createApp({ auth: await testAuthDeps(), agents: { store, volumes } });
+    try {
+      const resTrue = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(resTrue.statusCode).toBe(204);
+
+      const resFalse = await withSession(
+        app,
+        STRANGER,
+      )({ method: 'DELETE', url: `/api/agents/${agentB.id}?deleteData=false` });
+      expect(resFalse.statusCode).toBe(204);
+
+      expect(volumes.calls).toEqual([
+        { op: 'remove', volumeName: agentA.volumeName },
+        { op: 'orphan', volumeName: agentB.volumeName },
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('volume delete failure -> 502, agent row kept', async () => {
+    const volumes = createFakeAgentVolumes({ failRemove: true });
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const app = await createApp({ auth: await testAuthDeps(), agents: { store, volumes } });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'volume_delete_failed');
+      expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('volume orphan failure -> 502, agent row kept', async () => {
+    const volumes = createFakeAgentVolumes({ failOrphan: true });
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const app = await createApp({ auth: await testAuthDeps(), agents: { store, volumes } });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=false` });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'volume_delete_failed');
+      expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+    } finally {
+      await app.close();
+    }
   });
 });
 
@@ -842,9 +909,58 @@ describe('POST /api/agents validation', () => {
     expect(body.sharedVolumeName).toBeNull();
   });
 
+  it('provisions the agent volume under the name the 201 body reports', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const app = await createApp({ auth: await testAuthDeps(), agents: { store, volumes } });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'volume-test', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(201);
+      const body = res.json();
+      expect(volumes.calls).toEqual([
+        { op: 'provision', volumeName: body.volumeName, agentId: body.id },
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('volume provisioning failure -> 502, rolls back the volume and the agent row', async () => {
+    const volumes = createFakeAgentVolumes({ failProvision: true });
+    const store = createMemoryAgentStore();
+    const app = await createApp({ auth: await testAuthDeps(), agents: { store, volumes } });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'volume-fail-test', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'volume_provision_failed');
+      expect(volumes.calls.map((c) => c.op)).toEqual(['provision', 'remove']);
+      const agents = await store.listAllAgents();
+      expect(agents.find((a) => a.name === 'volume-fail-test')).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
   it('stale session (owner unknown to the store) -> 401 unauthenticated', async () => {
     const store = createMemoryAgentStore({ knownOwners: [] });
-    const staleApp = await createApp({ auth: await testAuthDeps(), agents: { store } });
+    const staleApp = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes() },
+    });
     try {
       const res = await withSession(
         staleApp,

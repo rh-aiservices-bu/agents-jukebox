@@ -2,6 +2,7 @@
 
 Status: decided (2026-10-22, Phase 3 redirection) · supersedes ADR-002 and
 ADR-003 · to be live-verified in M8 (plan items 8.3, 8.4)
+· amended 2026-10-23 (#79): volume at /sandbox/home
 
 ## Context
 
@@ -89,3 +90,36 @@ Option 2.
 > image's baked-in dirs — harmless, since by then `/sandbox` is granted
 > read-write wholesale. The binary relocations and the `profile.d` env
 > restoration stay regardless of the storage model.
+>
+> **Amendment (2026-10-23, #79):** The agent volume cannot mount at
+> `/sandbox` itself. OpenShell 0.1.5's `validate_workspace_mount_target`
+> (`crates/openshell-core/src/driver_mounts.rs:200-208`; upstream test
+> `driver.rs:9590`) rejects any caller mount that is or contains the
+> workspace root (`/sandbox`, `DEFAULT_WORKSPACE_ROOT`) with "mount
+> target '/sandbox' is reserved for the OpenShell workspace"; a mount
+> strictly below it is accepted and disables the default workspace PVC.
+>
+> Chosen path: the PVC `agent-<id>` mounts at `/sandbox/home` instead;
+> 8.4's inline create spec sets `environment.HOME=/sandbox/home` — the
+> supervisor lets spec env override `HOME` for the main process and exec
+> sessions (`crates/openshell-sandbox/src/process.rs:182-202,232-247`;
+> `boundary_exec.rs:155-173`) — so no image change is needed (every
+> harness image derives its state paths from `$HOME`,
+> `CLAUDE_CONFIG_DIR:=${HOME}/.claude` and similar). The per-sandbox
+> filesystem policy keeps `/sandbox` (not just `/sandbox/home`) in
+> `read_write`, so it still covers the agent-home mount and the shared
+> mount at `/sandbox/shared/<name>`.
+>
+> What persists: `HOME` on the agent volume. Any harness state written
+> to an absolute `/sandbox/...` path outside `HOME` (the image-baked
+> `/sandbox/.<harness>` dirs from #68's `HARNESS_STATE_DIRS`) stays on
+> the image's ephemeral filesystem, not the volume; 8.4 owns making each
+> harness's state land under `HOME` instead.
+>
+> Volume lifecycle (unchanged from the Decision above, now implemented
+> by #79): created on `POST /api/agents` (the backend waits for Bound
+> before answering, rolling back the PVC and the agent row on failure),
+> deleted on `deleteData=true`, otherwise labeled
+> `agents-jukebox.io/orphaned=true` and stripped of
+> `openshell.ai/sandbox-attachable` for a cluster admin to reclaim later
+> (`kubectl delete pvc -l agents-jukebox.io/orphaned=true`).

@@ -67,7 +67,9 @@ Errors (check order): 401; 403 `origin_mismatch`; 400 `invalid_body` /
 `invalid_storage_mode` / `invalid_shared_volume`; 400
 `shared_volume_not_registered`; 409 `agent_name_taken`; 401
 `unauthenticated` ("session user is unknown; sign in again" — a stale
-session after a DB rebuild); 500.
+session after a DB rebuild); 502 `volume_provision_failed` (the agent
+volume could not be created or did not reach `Bound`; the agent row is
+rolled back — #79); 500.
 
 ### `GET /api/agents/:id`
 
@@ -102,12 +104,17 @@ Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
 ### `DELETE /api/agents/:id?deleteData=true|false`
 
 Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
-`deleteData` is required, exactly `true` or `false`.
+`deleteData` is required, exactly `true` or `false`: `true` deletes the
+agent's PVC; `false` keeps it, labeled `agents-jukebox.io/orphaned=true`
+and stripped of the attachable label, for a cluster admin to reclaim
+later (#79).
 
 Success: 204, empty body.
 
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
-`agent_owner_required`; 400 `invalid_delete_data`; 500.
+`agent_owner_required`; 400 `invalid_delete_data`; 502
+`volume_delete_failed` (the volume could not be deleted or relabeled;
+the agent is not deleted — #79); 500.
 
 ### `PUT /api/agents/:id/shares`
 
@@ -125,8 +132,6 @@ Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
 
 - `status` is always `off` until #80 (8.4) projects the gateway's
   sandbox state.
-- `deleteData` is validated but unacted on: no PVC exists for any agent
-  until #79 (8.3) creates one.
 - `storageMode: 'shared'` always answers `shared_volume_not_registered`
   until the admin shared-volume registry (#92, 10.3).
 - The accepted harness set is the fixed `HARNESS_NAMES` (all five)

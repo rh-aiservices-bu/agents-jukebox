@@ -46,6 +46,7 @@ console:
       secretName: "" # existing Secret in the release namespace (agents-jukebox-oidc, created per install namespace); secretName empty = no OIDC env and no Secret mount (mTLS-only gateway calls, which a gateway in OIDC mode rejects)
       secretKey: "" # key inside that Secret holding the client secret
       mountPath: /etc/openshell-oidc
+  # TODO(#83): remove with the repos PVC mount (8.7)
   # Shared repos PVC mounted into the console pod at /sandbox/repos
   # (invariant 2). The claim is single-sourced from reposPvc.name (below).
   repos:
@@ -124,6 +125,16 @@ sharedEnv:
   namespace: ""
   data:
     TZ: "UTC"
+# Per-agent volumes (#79, ADR-010 as amended): one RWX PVC `agent-<id>`
+# per agent, created by the backend. The class must bind Immediately —
+# the backend waits for Bound before answering POST /api/agents, and a
+# WaitForFirstConsumer class never binds without a pod.
+agentVolumes:
+  storageClass: ocs-external-storagecluster-cephfs
+  size: 10Gi
+  bindTimeoutMs: 60000
+
+# TODO(#83): remove with the repos PVC mount (8.7)
 # Shared repos PVC (ADR-002/ADR-003): one RWX claim in the gateway's
 # sandbox namespace, mounted by every worker sandbox AND the console
 # — the release deploys into that namespace, so the release-namespace

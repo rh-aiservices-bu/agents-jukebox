@@ -6,6 +6,7 @@ import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
 import { upsertUser } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
+import { createFakeAgentVolumes } from './helpers/agents.js';
 import { testAuthDeps, withSession } from './helpers/auth.js';
 import { createTestSchema, describeWithDatabase } from './helpers/test-database.js';
 
@@ -26,7 +27,7 @@ async function withApiDb(fn: (app: FastifyInstance, pool: Pool) => Promise<void>
   // createApp without { db: pool }: onClose would end the pool and s.drop() would end it again.
   const app = await createApp({
     auth: await testAuthDeps(),
-    agents: { store: bindAgentStore(pool) },
+    agents: { store: bindAgentStore(pool), volumes: createFakeAgentVolumes() },
   });
   try {
     await fn(app, pool);

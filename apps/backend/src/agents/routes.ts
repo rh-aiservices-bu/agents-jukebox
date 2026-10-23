@@ -27,11 +27,23 @@ import {
   parseReplaceSharesBody,
   parseUpdateAgentBody,
 } from './validation.js';
+import { AgentVolumeError, type AgentVolumes, agentVolumeName } from './volumes.js';
 
 export interface AgentRouteDeps {
   store: AgentStore;
   loadAgentForUser: LoadAgentForUser;
   adminGroup: string | undefined;
+  volumes: AgentVolumes;
+}
+
+// #79: AgentVolumeError carries a code + optional HTTP status; never log
+// the raw Kubernetes response body (CWE-209), only these two fields.
+function codeOf(err: unknown): string | undefined {
+  return err instanceof AgentVolumeError ? err.code : undefined;
+}
+
+function statusOf(err: unknown): number | undefined {
+  return err instanceof AgentVolumeError ? err.httpStatus : undefined;
 }
 
 // No sandbox exists for any agent until 8.4 (#80) creates `agent-<id>`;
@@ -57,7 +69,7 @@ function agentRouteErrorHandler(err: FastifyError, req: FastifyRequest, reply: F
 }
 
 export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps): void {
-  const { store, loadAgentForUser, adminGroup } = deps;
+  const { store, loadAgentForUser, adminGroup, volumes } = deps;
 
   // 1. List
   app.get('/api/agents', { errorHandler: agentRouteErrorHandler }, async (req, reply) => {
@@ -97,19 +109,19 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           );
       }
       const id = randomUUID();
+      const volumeName = agentVolumeName(id);
+      let agent: Agent;
       try {
-        // #79 creates the PVC under this name.
-        const agent = await store.createAgent({
+        agent = await store.createAgent({
           id,
           name: fields.name,
           description: fields.description,
           ownerSub: req.user.sub,
           harness: fields.harness,
           storageMode: fields.storageMode,
-          volumeName: `agent-${id}`,
+          volumeName,
           sharedVolumeName: fields.sharedVolumeName,
         });
-        return reply.code(201).send(toAgentDetail(agent, 'owner', []));
       } catch (err) {
         if (err instanceof AgentNameTakenError) {
           return reply.code(409).send(AGENT_NAME_TAKEN);
@@ -122,6 +134,27 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         }
         throw err;
       }
+
+      try {
+        await volumes.provision({ agentId: id, volumeName });
+      } catch (err) {
+        req.log.error(
+          { agentId: id, volumeName, code: codeOf(err), httpStatus: statusOf(err) },
+          'agent volume provisioning failed',
+        );
+        await volumes
+          .remove(volumeName)
+          .catch((e) =>
+            req.log.error({ agentId: id, code: codeOf(e) }, 'agent volume rollback failed'),
+          );
+        await store
+          .deleteAgent(id)
+          .catch((e) => req.log.error({ agentId: id, err: e }, 'agent row rollback failed'));
+        return reply
+          .code(502)
+          .send(agentError('volume_provision_failed', 'the agent volume could not be provisioned'));
+      }
+      return reply.code(201).send(toAgentDetail(agent, 'owner', []));
     },
   );
 
@@ -179,11 +212,36 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      // D6: the value is unused today (no PVC exists yet); #79 acts on it
-      // for the PVC and #80 for deleting the sandbox before the row.
+      // #80 deletes the sandbox before this volume step (no sandbox
+      // exists yet today).
       const v = parseDeleteData(req.query);
       if (!v.ok) {
         return reply.code(400).send(v.body);
+      }
+      const volumeName = lookup.agent.volumeName;
+      try {
+        if (v.value) {
+          await volumes.remove(volumeName);
+        } else {
+          await volumes.orphan(volumeName);
+          req.log.info(
+            { agentId: req.params.id, volumeName },
+            'agent deleted with deleteData=false: volume kept and labeled orphaned',
+          );
+        }
+      } catch (err) {
+        req.log.error(
+          { agentId: req.params.id, volumeName, code: codeOf(err), httpStatus: statusOf(err) },
+          'agent volume delete failed',
+        );
+        return reply
+          .code(502)
+          .send(
+            agentError(
+              'volume_delete_failed',
+              'the agent volume could not be released; the agent was not deleted',
+            ),
+          );
       }
       // TOCTOU note: deleted by id only — same assumption as the PATCH
       // handler above (server-generated UUIDs, no ownership transfer).

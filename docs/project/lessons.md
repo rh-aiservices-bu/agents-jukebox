@@ -56,6 +56,14 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   and the PVC labels `openshell.ai/sandbox-attachable=true` plus the
   workspace label; unlabeled PVCs are rejected when resource admission is
   on.
+- **A caller PVC cannot be mounted at `/sandbox` itself (0.1.5, #79).**
+  `validate_workspace_mount_target` (`crates/openshell-core/src/driver_mounts.rs:200-208`,
+  v0.1.5) rejects any mount target that is or contains the workspace
+  root with `mount target '/sandbox' is reserved for the OpenShell
+  workspace`; mounts strictly below it are accepted (and disable the
+  default workspace PVC). Agent volumes mount at `/sandbox/home`; spec
+  `environment.HOME` overrides the supervisor's HOME
+  (`process.rs:232-247`).
 - **Driver `HOME` is `/sandbox`** on the Kubernetes path (S2); `HOME`
   itself is not listable under Landlock (#68 L0, 2026-10-22). The agent
   container runs as an arbitrary uid with `supplementalGroups: []` and no

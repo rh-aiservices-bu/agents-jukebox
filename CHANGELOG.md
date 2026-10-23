@@ -17,6 +17,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `sub` or group). Start/Stop/Open are disabled until 8.4. Any mid-session
   401 from the agent API now returns to the login page (`auth:unauthorized`,
   #106 item 1).
+- Private volume per agent (#79): the backend creates one RWX PVC
+  `agent-<id>` through the Kubernetes API on `POST /api/agents` (waits
+  for `Bound`, rolls back the PVC and the agent row on failure), mounted
+  at `/sandbox/home` by `composeAgentDriverConfig` (OpenShell 0.1.5
+  rejects a mount at `/sandbox` itself — ADR-010 amended), with a
+  per-agent filesystem policy from `composeAgentPolicy`. `DELETE
+  /api/agents/:id` now acts on `deleteData`: `true` deletes the PVC,
+  `false` labels it `agents-jukebox.io/orphaned=true` for a cluster
+  admin to reclaim later. New errors `502 volume_provision_failed` /
+  `volume_delete_failed`. Chart: RBAC on `persistentvolumeclaims` for
+  the console Role, `agentVolumes.*` values, dev-install requires the
+  RWX storage class to bind Immediately.
 - Agent API (#78): `GET`/`POST /api/agents`, `GET`/`PATCH`/`DELETE
   /api/agents/:id`, `PUT /api/agents/:id/shares` behind the session
   gate. Every by-id route goes through `loadAgentForUser` (owner, admin,
@@ -119,6 +131,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- ADR-010 amended (#79): the agent volume mounts at `/sandbox/home`,
+  not `/sandbox` itself — OpenShell 0.1.5 rejects a caller mount at the
+  workspace root; the inline create spec (8.4) sets
+  `environment.HOME=/sandbox/home` instead.
 - CI runs on PRs into `milestone/**` branches too (`ci.yml`); until now
   only PRs into `dev` and `main` were gated, and milestone PRs relied on
   the local gate or a manual `workflow_dispatch`.

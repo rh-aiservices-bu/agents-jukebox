@@ -36,8 +36,10 @@ An **agent** (ADR-010 [M8]) is a PostgreSQL row owned by a user: name,
 harness, storage, configuration, shares. Its runtime is one OpenShell
 sandbox named `agent-<id>`, created through `@nvidia/openshell-sdk` from
 the inline spec: image and resources from the harness catalog [M10],
-the agent's PVC mounted at `/sandbox` (HOME, state and workspace in
-one), an optional admin-registered shared PVC at `/sandbox/shared/<name>`,
+the agent's PVC mounted at `/sandbox/home` (OpenShell 0.1.5 rejects a
+mount at `/sandbox` itself, ADR-010 amendment [#79]) with the inline
+spec pointing `environment.HOME` there, an optional admin-registered
+shared PVC at `/sandbox/shared/<name>`,
 a filesystem policy granting exactly those paths under `hard_requirement`
 (invariant 2), a network policy composed from the harness baseline, the
 agent's allowed websites, the pending rules its owner or an admin
@@ -136,8 +138,8 @@ flowchart LR
     G --> AS["Agent Sandbox controller"]
     AS --> A1["agent-1 · ccbox<br/>tmux + claude"]
     AS --> A2["agent-2 · ompbox<br/>tmux + omp"]
-    A1 -.-> V1[("agent-1 PVC<br/>/sandbox")]
-    A2 -.-> V2[("agent-2 PVC<br/>/sandbox")]
+    A1 -.-> V1[("agent-1 PVC<br/>/sandbox/home")]
+    A2 -.-> V2[("agent-2 PVC<br/>/sandbox/home")]
     A2 -.-> VS[("shared PVC<br/>/sandbox/shared/team")]
     KC["Keycloak (RHBK)"] -.-> U
     KC -.-> C
@@ -147,9 +149,10 @@ flowchart LR
 
 | Path | Purpose |
 |---|---|
-| `/sandbox` | `HOME` of the sandbox user; harness state (`.claude`, `.config/opencode`, ...) |
-| `/sandbox/work` (convention) | Repositories and files the agent works on; the agent clones here itself |
+| `/sandbox/home` | The agent volume's mount point AND `HOME` (inline spec `environment.HOME`); harness state (`.claude`, `.config/opencode`, ...) |
+| `/sandbox/home/work` (convention) | Repositories and files the agent works on; the agent clones here itself |
 | `/sandbox/shared/<name>` | Optional admin-registered shared volume, read-write |
+| `/sandbox` itself | The image's own directory (not a mount); ephemeral — anything a harness writes outside `HOME` here does not persist |
 
 ## Backend modules (target)
 
@@ -169,7 +172,9 @@ Implemented today (M7 + M6, M8 in progress): `gateway/`, `db/` (stores `user-sto
 visibility query, share replacement, admin listing `listAllAgents`;
 migrations `001`–`004`), `auth/`, `agents/` (#78: the agent API and its
 authorization helper `loadAgentForUser`, routes in
-[`api.md`](api.md)), `term/` (with the harness bootstrap in
+[`api.md`](api.md); #79: `agents/volumes.ts` — the per-agent PVC
+lifecycle over a `node:https` Kubernetes REST seam), `policy/filesystem.ts`
+(#79: the per-agent filesystem policy composer), `term/` (with the harness bootstrap in
 `term/bootstrap.ts`, #69), plus
 the Phase 0–2 modules (`repos`, `launch/`, `sandboxes/`) that M8
 retires; `launch/inference-env.ts` (#70) derives the per-harness MaaS
@@ -262,7 +267,11 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   PostgreSQL (in-cluster StatefulSet or external URL), the shared-env
   ConfigMap, RBAC for PVC management [M8].
 - Per-agent PVCs created by the console with the admission labels
-  (`openshell.ai/sandbox-attachable=true` + workspace label), CephFS RWX.
+  (`openshell.ai/sandbox-attachable=true` + workspace label), CephFS RWX,
+  must bind Immediately (the backend waits for Bound before answering
+  `POST /api/agents`). Deleting an agent with `deleteData=false` labels
+  its PVC `agents-jukebox.io/orphaned=true` and strips the attachable
+  label instead of deleting it, for a cluster admin to reclaim later.
 - Harness images: `quay.io/guimou/<box>:<tag>@sha256:<digest>` adapted to
   run as an arbitrary uid [M6, #68]: per-harness state dirs pre-created
   0777 under `/sandbox` (manifest `/etc/codebox/sandbox-state-dirs`,

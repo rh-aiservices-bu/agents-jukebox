@@ -52,6 +52,14 @@ step_check() {
     oc get storageclass "$STORAGE_CLASS_RWO" >/dev/null 2>&1 ||
       failures+=("storage class not found: $STORAGE_CLASS_RWO")
 
+    # #79: the per-agent PVCs wait for Bound before POST /api/agents
+    # answers — a WaitForFirstConsumer class never binds without a pod.
+    local rwx_binding_mode
+    rwx_binding_mode=$(oc get storageclass "$STORAGE_CLASS_RWX" -o jsonpath='{.volumeBindingMode}' 2>/dev/null) || true
+    if [ -n "$rwx_binding_mode" ] && [ "$rwx_binding_mode" != "Immediate" ]; then
+      failures+=("storage class $STORAGE_CLASS_RWX must use volumeBindingMode Immediate (agent volumes wait for Bound)")
+    fi
+
     local node pressure allocatable bytes
     while IFS= read -r node; do
       [ -z "$node" ] && continue
@@ -379,6 +387,8 @@ console:
     clientId: agents-jukebox-console
     publicUrl: "${PUBLIC_URL}"
 reposPvc:
+  storageClass: "${STORAGE_CLASS_RWX}"
+agentVolumes:
   storageClass: "${STORAGE_CLASS_RWX}"
 postgresql:
   persistence:
