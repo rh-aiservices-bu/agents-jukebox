@@ -55,11 +55,15 @@ step_check() {
     local node pressure allocatable bytes
     while IFS= read -r node; do
       [ -z "$node" ] && continue
-      pressure=$(oc get node "$node" -o jsonpath='{range .status.conditions[?(@.type=="DiskPressure")]}{.status}{end}' 2>/dev/null)
+      # `|| true`: a transient per-node query failure (RBAC hiccup, node
+      # gone since the enumeration above) must not abort the whole `check`
+      # step under `set -e` — it's one line of diagnostics among many,
+      # same reasoning as F3 below.
+      pressure=$(oc get node "$node" -o jsonpath='{range .status.conditions[?(@.type=="DiskPressure")]}{.status}{end}' 2>/dev/null) || true
       if [ "$pressure" = "True" ]; then
         warnings+=("node $node reports DiskPressure=True — pre-pull harness images one at a time (lessons.md)")
       fi
-      allocatable=$(oc get node "$node" -o jsonpath='{.status.allocatable.ephemeral-storage}' 2>/dev/null)
+      allocatable=$(oc get node "$node" -o jsonpath='{.status.allocatable.ephemeral-storage}' 2>/dev/null) || true
       if [ -n "$allocatable" ] && command -v numfmt >/dev/null 2>&1; then
         bytes=$(numfmt --from=iec "$allocatable" 2>/dev/null || echo 0)
         if [ "${bytes:-0}" -gt 0 ] && [ "$bytes" -lt $((60 * 1024 * 1024 * 1024)) ]; then
@@ -283,7 +287,12 @@ step_oidc_enable() {
 _ensure_console_secret() {
   local name="$1" key="$2" len="$3"
   local existing
-  existing=$(oc -n "$NS" get secret "$name" -o jsonpath="{.data.${key}}" 2>/dev/null)
+  # `|| true`: on a fresh namespace the secret legitimately doesn't exist
+  # yet, so `oc get secret` exits non-zero (the whole point of this
+  # step); without `|| true` the assignment itself fails and `set -e`
+  # kills the script right here, with no message — the `2>/dev/null`
+  # above means not even oc's own stderr survives to explain why.
+  existing=$(oc -n "$NS" get secret "$name" -o jsonpath="{.data.${key}}" 2>/dev/null) || true
   if [ -n "$existing" ]; then
     local trailing length
     trailing=$(printf '%s' "$existing" | base64 -d | tail -c1 | wc -l)
@@ -360,7 +369,12 @@ EOF
 step_seed_repos() {
   log "==> step: seed-repos"
   local pod
-  pod=$(oc -n "$NS" get pod -l app.kubernetes.io/component=console -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+  # `|| true`: an empty match list makes oc's jsonpath error on the
+  # out-of-range `.items[0]` index (exit non-zero); without `|| true`
+  # that kills the script under `set -e` before the explicit `die`
+  # below ever gets to say why (same pattern as F3 in
+  # _ensure_console_secret).
+  pod=$(oc -n "$NS" get pod -l app.kubernetes.io/component=console -o jsonpath='{.items[0].metadata.name}' 2>/dev/null) || true
   [ -n "$pod" ] || die "no console pod found in namespace $NS"
 
   if oc -n "$NS" exec "$pod" -c console -- sh -c 'test -f /sandbox/repos/.config/AGENTS.md' >/dev/null 2>&1; then
@@ -393,7 +407,11 @@ step_verify() {
   _pods_ready agent-sandbox-system || failures+=("not all pods Ready in namespace agent-sandbox-system")
 
   local route_admitted
-  route_admitted=$(oc -n "$NS" get route agents-jukebox -o jsonpath='{.status.ingress[0].conditions[?(@.type=="Admitted")].status}' 2>/dev/null)
+  # `|| true`: if the route doesn't exist at all, `oc get route` exits
+  # non-zero (NotFound); without `|| true` that kills `verify` under
+  # `set -e` instead of letting it collect and report the failure below
+  # (same pattern as F3).
+  route_admitted=$(oc -n "$NS" get route agents-jukebox -o jsonpath='{.status.ingress[0].conditions[?(@.type=="Admitted")].status}' 2>/dev/null) || true
   [ "$route_admitted" = "True" ] || failures+=("route agents-jukebox not Admitted")
 
   # Same SIGPIPE-under-pipefail hazard as oidc-enable above — no `-q`.
