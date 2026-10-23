@@ -69,6 +69,14 @@ export function AgentPage() {
   useEffect(() => {
     let cancelled = false;
     setView({ kind: 'loading' });
+    // `/agents/:id` renders the same `AgentPage` instance across ids (only
+    // the param changes); reset per-agent UI state here so a tab or modal
+    // left open for one agent cannot leak into the next (quality review
+    // M2) — e.g. landing on `activeTab: 'sharing'` for an id whose role
+    // turns out to be `shared`, which has no Sharing tab.
+    setActiveTab('terminal');
+    setIsEditOpen(false);
+    setIsDeleteOpen(false);
 
     if (!AGENT_ID_PATTERN.test(id)) {
       setView({ kind: 'not-found' });
@@ -228,7 +236,13 @@ export function AgentPage() {
           </Tab>
           {canManage && (
             <Tab eventKey="sharing" title={<TabTitleText>Sharing</TabTitleText>}>
+              {/* Remount on a new `updatedAt` so `savedGrants` (the tab's own
+                  save baseline) re-seeds from a server-side change to
+                  `agent.shares` instead of staying stale (quality review
+                  L6) — harmless on the tab's own save too, since the new
+                  `agent.shares` already matches what it just saved. */}
               <AgentSharingTab
+                key={agent.updatedAt}
                 agent={agent}
                 currentSub={user?.sub}
                 onSaved={(shares) => setView({ kind: 'ready', agent: { ...agent, shares } })}

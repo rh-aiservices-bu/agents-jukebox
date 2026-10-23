@@ -1,6 +1,6 @@
 /**
  * Edit (rename) agent modal (#82) — owner/admin only. Reuses
- * `AgentIdentityFields`; name and harness/storage stay immutable in the API.
+ * `AgentIdentityFields`; harness and storage stay immutable in the API.
  */
 import type { AgentDetail, UpdateAgentRequest } from '@agents-jukebox/shared';
 import {
@@ -65,10 +65,16 @@ export function EditAgentModal({ agent, onClose, onSaved }: EditAgentModalProps)
   };
 
   return (
-    <Modal variant="medium" isOpen onClose={onClose} aria-labelledby="edit-agent-title">
+    <Modal
+      variant="medium"
+      isOpen
+      onClose={onClose}
+      aria-labelledby="edit-agent-title"
+      elementToFocus="#edit-agent-name"
+    >
       <ModalHeader title="Edit agent" labelId="edit-agent-title" />
       <ModalBody>
-        {errors.form && <Alert variant="danger" isInline title={errors.form} />}
+        {errors.form && <Alert variant="danger" isInline isLiveRegion title={errors.form} />}
         <Form
           id="edit-agent-form"
           onSubmit={(e) => {

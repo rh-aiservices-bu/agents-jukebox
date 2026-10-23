@@ -156,6 +156,10 @@ describe('Agents page', () => {
     handlers['GET /api/agents'] = { status: 200, body: [] };
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
     expect(await screen.findByText('demo deleted')).toBeInTheDocument();
+    // Proves `refresh()` actually re-renders the list, not just the toast
+    // (quality review L9).
+    await screen.findByText('No agents yet');
+    expect(screen.queryByText('demo')).not.toBeInTheDocument();
   });
 
   it('transition toast: a status change on refresh shows the running toast', async () => {

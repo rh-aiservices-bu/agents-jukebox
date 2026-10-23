@@ -246,4 +246,38 @@ describe('AuthProvider', () => {
     expect(screen.getByTestId('notice')).toHaveTextContent(/^session_expired$/);
     expect(screen.getByTestId('username')).toHaveTextContent(/^$/);
   });
+
+  it('an auth:unauthorized event while already unauthenticated leaves the notice alone (quality review M1)', async () => {
+    stubApi(anonymousApi());
+    renderWithProviders(<AuthProbe />);
+    await waitFor(() =>
+      expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/),
+    );
+    act(() => {
+      window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+    });
+    expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/);
+    expect(screen.getByTestId('notice')).toHaveTextContent(/^$/);
+  });
+
+  it('a 401 that arrives just after a deliberate logout does not resurrect "session expired" (quality review M1)', async () => {
+    stubApi(
+      authenticatedApi(ME_USER, {
+        'POST /api/auth/logout': { status: 200, body: { status: 'success' } },
+      }),
+    );
+    renderWithProviders(<AuthProbe />);
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^authenticated$/));
+    fireEvent.click(screen.getByRole('button', { name: 'Logout' }));
+    await waitFor(() =>
+      expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/),
+    );
+    expect(screen.getByTestId('notice')).toHaveTextContent(/^$/);
+    // A GET that was in flight when Log out was clicked settles 401 after
+    // `logout()` already cleared the notice.
+    act(() => {
+      window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+    });
+    expect(screen.getByTestId('notice')).toHaveTextContent(/^$/);
+  });
 });

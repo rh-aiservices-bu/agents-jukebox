@@ -102,7 +102,12 @@ export function Agents() {
         ) : (
           <>
             {error !== undefined && (
-              <Alert variant="warning" isInline title="Could not refresh the agent list">
+              <Alert
+                variant="warning"
+                isInline
+                isLiveRegion
+                title="Could not refresh the agent list"
+              >
                 {error}
               </Alert>
             )}

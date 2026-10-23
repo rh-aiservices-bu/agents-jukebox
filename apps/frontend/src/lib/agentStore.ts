@@ -104,10 +104,10 @@ function startPolling(): void {
     return;
   }
   void load();
+  // `load()` dedupes on `inFlight` itself (see above), so the interval can
+  // call it unconditionally without overlapping requests (quality review L7).
   timer = window.setInterval(() => {
-    if (inFlight === null) {
-      void load();
-    }
+    void load();
   }, POLL_INTERVAL_MS);
 }
 
@@ -146,8 +146,10 @@ export function useAgents(): AgentStoreState {
 // Manual / post-action refresh: wait for any in-flight request, then issue
 // exactly one more (never overlapping).
 export async function refresh(): Promise<void> {
+  // `run()` (inside `load()`) catches everything itself, so `inFlight` never
+  // rejects — nothing to `.catch` here (quality review L7).
   if (inFlight) {
-    await inFlight.catch(() => {});
+    await inFlight;
   }
   await load();
 }

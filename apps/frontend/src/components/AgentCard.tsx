@@ -28,7 +28,7 @@ export interface AgentCardProps {
 
 export function AgentCard({ agent, currentSub, onDelete }: AgentCardProps) {
   return (
-    <Card isCompact id={`agent-card-${agent.id}`} data-testid={`agent-card-${agent.id}`}>
+    <Card isCompact>
       <CardHeader>
         <CardTitle>
           <Link to={`/agents/${agent.id}`}>{agent.name}</Link>

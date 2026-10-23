@@ -39,4 +39,15 @@ describe('AgentLifecycleActions', () => {
     const tooltip = await screen.findByRole('tooltip');
     expect(tooltip).toHaveTextContent(LIFECYCLE_PENDING_TOOLTIP);
   });
+
+  it('is keyboard-focusable and shows the tooltip on focus (quality review L9)', async () => {
+    render(<AgentLifecycleActions agentName="demo" />);
+    const button = screen.getByRole('button', { name: 'Start demo' });
+    // `isAriaDisabled`, not `isDisabled`: the control stays in the tab
+    // order (the whole reason it was chosen over `isDisabled`).
+    expect(button).not.toHaveAttribute('disabled');
+    fireEvent.focus(button);
+    const tooltip = await screen.findByRole('tooltip');
+    expect(tooltip).toHaveTextContent(LIFECYCLE_PENDING_TOOLTIP);
+  });
 });

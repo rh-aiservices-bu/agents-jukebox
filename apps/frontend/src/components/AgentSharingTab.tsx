@@ -20,6 +20,7 @@ import {
   DataListCell,
   DataListItem,
   DataListItemCells,
+  DataListItemRow,
   Form,
   FormGroup,
   FormHelperText,
@@ -143,7 +144,10 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
           <TextInput
             id="share-principal"
             value={value}
-            aria-label={principalType === 'user' ? 'User sub' : 'Group name'}
+            aria-label={
+              principalType === 'user' ? 'Share with: user sub' : 'Share with: group name'
+            }
+            aria-describedby="share-principal-helper"
             placeholder={
               principalType === 'user' ? 'Keycloak user sub (UUID)' : 'Keycloak group name'
             }
@@ -158,7 +162,10 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
           </Button>
           <FormHelperText>
             <HelperText>
-              <HelperTextItem variant={inputError ? 'error' : undefined}>
+              <HelperTextItem
+                id="share-principal-helper"
+                variant={inputError ? 'error' : undefined}
+              >
                 {inputError ?? "Enter the user's Keycloak sub or the exact group name."}
               </HelperTextItem>
             </HelperText>
@@ -169,31 +176,39 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
         <Content component={ContentVariants.p}>Not shared with anyone.</Content>
       ) : (
         <DataList aria-label="Shares" isCompact>
-          {draft.map((g) => {
+          {draft.map((g, index) => {
             const display =
               g.principalType === 'user' && g.principal === currentSub ? 'you' : g.principal;
+            // Index-based, not derived from `principal` (free text up to 255
+            // chars, may contain spaces): a principal-derived id can produce
+            // an invalid HTML id token (conformance review L1, security
+            // review L2).
+            const principalCellId = `share-${index}-principal`;
+            const actionsId = `share-${index}-actions`;
             return (
-              <DataListItem key={key(g)}>
-                <DataListItemCells
-                  dataListCells={[
-                    <DataListCell key="principal">
-                      <Label isCompact>{g.principalType === 'user' ? 'User' : 'Group'}</Label>{' '}
-                      {display}
-                    </DataListCell>,
-                  ]}
-                />
-                <DataListAction
-                  id={`share-${key(g)}-actions`}
-                  aria-labelledby={`share-${key(g)}-actions-label`}
-                  aria-label={`${g.principalType} ${display} actions`}
-                >
-                  <Button
-                    variant="plain"
-                    icon={<TimesIcon />}
-                    aria-label={`Remove ${g.principalType} ${display}`}
-                    onClick={() => remove(g)}
+              <DataListItem key={key(g)} aria-labelledby={principalCellId}>
+                <DataListItemRow>
+                  <DataListItemCells
+                    dataListCells={[
+                      <DataListCell key="principal" id={principalCellId}>
+                        <Label isCompact>{g.principalType === 'user' ? 'User' : 'Group'}</Label>{' '}
+                        {display}
+                      </DataListCell>,
+                    ]}
                   />
-                </DataListAction>
+                  <DataListAction
+                    id={actionsId}
+                    aria-labelledby={principalCellId}
+                    aria-label={`${g.principalType} ${display} actions`}
+                  >
+                    <Button
+                      variant="plain"
+                      icon={<TimesIcon />}
+                      aria-label={`Remove ${g.principalType} ${display}`}
+                      onClick={() => remove(g)}
+                    />
+                  </DataListAction>
+                </DataListItemRow>
               </DataListItem>
             );
           })}
@@ -202,7 +217,7 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
       <Content component={ContentVariants.small}>
         {draft.length} of {AGENT_SHARES_MAX}
       </Content>
-      {saveError && <Alert variant="danger" isInline title={saveError} />}
+      {saveError && <Alert variant="danger" isInline isLiveRegion title={saveError} />}
       <div>
         <Button
           variant="primary"

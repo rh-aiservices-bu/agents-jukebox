@@ -42,7 +42,9 @@ describe('AgentSharingTab', () => {
     renderWithProviders(
       <AgentSharingTab agent={agentWithShares([])} currentSub={ME_USER.sub} onSaved={vi.fn()} />,
     );
-    fireEvent.change(screen.getByLabelText('User sub'), { target: { value: 'user-9' } });
+    fireEvent.change(screen.getByLabelText('Share with: user sub'), {
+      target: { value: 'user-9' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
     expect(screen.getByText('user-9')).toBeInTheDocument();
     expect(screen.getByText('1 of 100')).toBeInTheDocument();
@@ -54,9 +56,13 @@ describe('AgentSharingTab', () => {
       <AgentSharingTab agent={agentWithShares([])} currentSub={ME_USER.sub} onSaved={vi.fn()} />,
     );
     fireEvent.click(screen.getByRole('button', { name: 'Group' }));
-    expect(screen.getByLabelText('Group name')).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText('Group name'), { target: { value: 'team-b' } });
-    fireEvent.submit(screen.getByLabelText('Group name').closest('form') as HTMLFormElement);
+    expect(screen.getByLabelText('Share with: group name')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Share with: group name'), {
+      target: { value: 'team-b' },
+    });
+    fireEvent.submit(
+      screen.getByLabelText('Share with: group name').closest('form') as HTMLFormElement,
+    );
     expect(screen.getByText('team-b')).toBeInTheDocument();
   });
 
@@ -64,7 +70,9 @@ describe('AgentSharingTab', () => {
     renderWithProviders(
       <AgentSharingTab agent={agentWithShares([])} currentSub={ME_USER.sub} onSaved={vi.fn()} />,
     );
-    fireEvent.change(screen.getByLabelText('User sub'), { target: { value: '  user-9  ' } });
+    fireEvent.change(screen.getByLabelText('Share with: user sub'), {
+      target: { value: '  user-9  ' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
     expect(screen.getByText('user-9')).toBeInTheDocument();
   });
@@ -76,7 +84,9 @@ describe('AgentSharingTab', () => {
     renderWithProviders(
       <AgentSharingTab agent={agent} currentSub={ME_USER.sub} onSaved={vi.fn()} />,
     );
-    fireEvent.change(screen.getByLabelText('User sub'), { target: { value: 'user-9' } });
+    fireEvent.change(screen.getByLabelText('Share with: user sub'), {
+      target: { value: 'user-9' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
     expect(screen.getByText('This user is already in the list.')).toBeInTheDocument();
     expect(screen.getAllByText('user-9')).toHaveLength(1);
@@ -94,7 +104,9 @@ describe('AgentSharingTab', () => {
     renderWithProviders(
       <AgentSharingTab agent={agentWithShares([])} currentSub={ME_USER.sub} onSaved={vi.fn()} />,
     );
-    fireEvent.change(screen.getByLabelText('User sub'), { target: { value: 'a'.repeat(256) } });
+    fireEvent.change(screen.getByLabelText('Share with: user sub'), {
+      target: { value: 'a'.repeat(256) },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
     expect(screen.getByText('Use at most 255 characters.')).toBeInTheDocument();
   });
@@ -113,7 +125,7 @@ describe('AgentSharingTab', () => {
         onSaved={vi.fn()}
       />,
     );
-    fireEvent.change(screen.getByLabelText('User sub'), { target: { value: 'extra' } });
+    fireEvent.change(screen.getByLabelText('Share with: user sub'), { target: { value: 'extra' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
     expect(
       screen.getByText('An agent can be shared with at most 100 users and groups.'),
@@ -156,7 +168,9 @@ describe('AgentSharingTab', () => {
     renderWithProviders(
       <AgentSharingTab agent={agent} currentSub={ME_USER.sub} onSaved={onSaved} />,
     );
-    fireEvent.change(screen.getByLabelText('User sub'), { target: { value: 'user-9' } });
+    fireEvent.change(screen.getByLabelText('Share with: user sub'), {
+      target: { value: 'user-9' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save sharing' }));
     await vi.waitFor(() => expect(onSaved).toHaveBeenCalled());
@@ -178,7 +192,9 @@ describe('AgentSharingTab', () => {
     renderWithProviders(
       <AgentSharingTab agent={agent} currentSub={ME_USER.sub} onSaved={vi.fn()} />,
     );
-    fireEvent.change(screen.getByLabelText('User sub'), { target: { value: 'user-9' } });
+    fireEvent.change(screen.getByLabelText('Share with: user sub'), {
+      target: { value: 'user-9' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save sharing' }));
     expect(await screen.findByText('too many')).toBeInTheDocument();
@@ -195,7 +211,9 @@ describe('AgentSharingTab', () => {
     renderWithProviders(
       <AgentSharingTab agent={agent} currentSub={ME_USER.sub} onSaved={vi.fn()} />,
     );
-    fireEvent.change(screen.getByLabelText('User sub'), { target: { value: 'user-9' } });
+    fireEvent.change(screen.getByLabelText('Share with: user sub'), {
+      target: { value: 'user-9' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save sharing' }));
     expect(

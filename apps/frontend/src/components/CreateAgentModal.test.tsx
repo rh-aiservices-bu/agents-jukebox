@@ -48,11 +48,42 @@ describe('CreateAgentModal', () => {
   it('lists exactly the five HARNESS_NAMES and updates the toggle on selection', async () => {
     render(<CreateAgentModal onClose={vi.fn()} onCreated={vi.fn()} />);
     fireEvent.click(screen.getByRole('button', { name: 'Harness' }));
-    const listbox = await screen.findByRole('listbox', { name: 'Harnesses', hidden: true });
-    const options = within(listbox).getAllByRole('option', { hidden: true });
+    const listbox = await screen.findByRole('listbox', { name: 'Harnesses' });
+    const options = within(listbox).getAllByRole('option');
     expect(options).toHaveLength(HARNESS_NAMES.length);
     fireEvent.click(within(listbox).getByText('ompbox'));
     expect(screen.getByRole('button', { name: 'Harness' })).toHaveTextContent('ompbox');
+  });
+
+  it('harness is keyboard-selectable: ArrowDown moves focus into the listbox, not back to the toggle (verify-82-r1 D1/D2)', async () => {
+    render(<CreateAgentModal onClose={vi.fn()} onCreated={vi.fn()} />);
+    const toggle = screen.getByRole('button', { name: 'Harness' });
+    fireEvent.click(toggle);
+    // No `{ hidden: true }` needed (D2): `appendTo: 'inline'` keeps the
+    // listbox inside the modal's own subtree, so the Modal's sibling-hiding
+    // never marks it `aria-hidden`.
+    const listbox = await screen.findByRole('listbox', { name: 'Harnesses' });
+    fireEvent.keyDown(toggle, { key: 'ArrowDown' });
+    const [firstOption] = within(listbox).getAllByRole('option');
+    if (!firstOption) {
+      throw new Error('expected at least one harness option');
+    }
+    // D1: previously the Modal's FocusTrap bounced focus straight back to
+    // the toggle because the listbox was portaled to `document.body`,
+    // outside the trapped subtree.
+    expect(document.activeElement).toBe(firstOption);
+    fireEvent.click(firstOption);
+    const [firstHarness] = HARNESS_NAMES;
+    expect(screen.getByRole('button', { name: 'Harness' })).toHaveTextContent(
+      firstHarness as string,
+    );
+  });
+
+  it('initial focus lands on the Name field, not the Close button (verify-82-r1 D3)', async () => {
+    render(<CreateAgentModal onClose={vi.fn()} onCreated={vi.fn()} />);
+    await vi.waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByLabelText('Name', { exact: false })),
+    );
   });
 
   it('shows private checked, shared disabled with the M10 helper text', () => {
@@ -78,9 +109,7 @@ describe('CreateAgentModal', () => {
     fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'first' } });
     fireEvent.click(screen.getByRole('button', { name: 'Harness' }));
     fireEvent.click(
-      within(await screen.findByRole('listbox', { name: 'Harnesses', hidden: true })).getByText(
-        'ompbox',
-      ),
+      within(await screen.findByRole('listbox', { name: 'Harnesses' })).getByText('ompbox'),
     );
     fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     await vi.waitFor(() => expect(onCreated).toHaveBeenCalledWith(created));
@@ -103,9 +132,7 @@ describe('CreateAgentModal', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Harness' }));
     fireEvent.click(
-      within(await screen.findByRole('listbox', { name: 'Harnesses', hidden: true })).getByText(
-        'ompbox',
-      ),
+      within(await screen.findByRole('listbox', { name: 'Harnesses' })).getByText('ompbox'),
     );
     const form = document.getElementById('create-agent-form');
     expect(form).not.toBeNull();
@@ -127,9 +154,7 @@ describe('CreateAgentModal', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Harness' }));
     fireEvent.click(
-      within(await screen.findByRole('listbox', { name: 'Harnesses', hidden: true })).getByText(
-        'ompbox',
-      ),
+      within(await screen.findByRole('listbox', { name: 'Harnesses' })).getByText('ompbox'),
     );
     fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(
@@ -148,9 +173,7 @@ describe('CreateAgentModal', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Harness' }));
     fireEvent.click(
-      within(await screen.findByRole('listbox', { name: 'Harnesses', hidden: true })).getByText(
-        'ompbox',
-      ),
+      within(await screen.findByRole('listbox', { name: 'Harnesses' })).getByText('ompbox'),
     );
     fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(await screen.findByText('boom')).toBeInTheDocument();

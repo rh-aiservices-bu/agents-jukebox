@@ -1,24 +1,12 @@
 import type { AgentSummary } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
+import { makeAgent as makeAgentDetail, toSummary } from '../test/fixtures';
 import { transitionNotification } from './agentNotifications';
 
+// Reuses `test/fixtures.ts`'s `makeAgent`/`toSummary` (added in this PR) —
+// quality review L9.
 function makeAgent(over: Partial<AgentSummary> = {}): AgentSummary {
-  return {
-    id: '1',
-    name: 'demo',
-    description: '',
-    ownerSub: 'user-1',
-    harness: 'ompbox',
-    storageMode: 'private',
-    volumeName: 'agent-1',
-    sharedVolumeName: null,
-    generation: 1,
-    createdAt: '2026-10-23T00:00:00.000Z',
-    updatedAt: '2026-10-23T00:00:00.000Z',
-    status: 'off',
-    role: 'owner',
-    ...over,
-  };
+  return toSummary(makeAgentDetail({ id: '1', volumeName: 'agent-1', ...over }));
 }
 
 describe('transitionNotification', () => {

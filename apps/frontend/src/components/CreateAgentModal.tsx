@@ -74,10 +74,16 @@ export function CreateAgentModal({ onClose, onCreated }: CreateAgentModalProps) 
   };
 
   return (
-    <Modal variant="medium" isOpen onClose={onClose} aria-labelledby="create-agent-title">
+    <Modal
+      variant="medium"
+      isOpen
+      onClose={onClose}
+      aria-labelledby="create-agent-title"
+      elementToFocus="#create-agent-name"
+    >
       <ModalHeader title="Create agent" labelId="create-agent-title" />
       <ModalBody>
-        {errors.form && <Alert variant="danger" isInline title={errors.form} />}
+        {errors.form && <Alert variant="danger" isInline isLiveRegion title={errors.form} />}
         <Form
           id="create-agent-form"
           onSubmit={(e) => {
@@ -111,6 +117,14 @@ export function CreateAgentModal({ onClose, onCreated }: CreateAgentModalProps) 
               }}
               onOpenChange={setIsHarnessOpen}
               shouldFocusToggleOnSelect
+              // The modal's FocusTrap only traps its own subtree; the default
+              // `appendTo: document.body` portal renders the listbox as a
+              // sibling of the trapped box, so the trap bounces focus back to
+              // the toggle on ArrowDown and the Modal's sibling-hiding marks
+              // the portaled listbox `aria-hidden` (verify-82-r1 D1/D2).
+              // `appendTo: 'inline'` keeps the menu inside the modal's own
+              // subtree instead of portaling it to `document.body`.
+              popperProps={{ appendTo: 'inline' }}
               toggle={(ref) => (
                 <MenuToggle
                   ref={ref}

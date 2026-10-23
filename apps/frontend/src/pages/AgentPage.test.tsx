@@ -1,4 +1,5 @@
 import { fireEvent, screen, within } from '@testing-library/react';
+import { useNavigate } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { stubApi } from '../test/api';
@@ -162,7 +163,38 @@ describe('AgentPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
     handlers[`DELETE /api/agents/${AGENT_OWNED.id}?deleteData=false`] = { status: 204 };
     handlers['GET /api/agents'] = { status: 200, body: [] };
-    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    // Scoped to the dialog (quality review L9): relies on the modal's own
+    // "Delete" button, not on the header one being hidden behind it.
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     await vi.waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/agents$/));
+  });
+
+  it('switching :id from an owned agent to a shared one resets the active tab (quality review M2)', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+        [`GET /api/agents/${AGENT_SHARED.id}`]: { status: 200, body: AGENT_SHARED },
+      }),
+    );
+    function Harness() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" onClick={() => navigate(`/agents/${AGENT_SHARED.id}`)}>
+            go-to-shared
+          </button>
+          <App />
+        </>
+      );
+    }
+    renderWithProviders(<Harness />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByRole('heading', { name: 'demo', level: 2 });
+    fireEvent.click(screen.getByRole('tab', { name: 'Sharing' }));
+    expect(screen.getByRole('tab', { name: 'Sharing', selected: true })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'go-to-shared' }));
+    await screen.findByRole('heading', { name: 'team-bot', level: 2 });
+    expect(screen.queryByRole('tab', { name: 'Sharing' })).not.toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Terminal', selected: true })).toBeInTheDocument();
+    expect(screen.getByText('Terminal not available yet')).toBeInTheDocument();
   });
 });

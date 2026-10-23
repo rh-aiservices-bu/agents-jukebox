@@ -23,6 +23,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import { useLocation, useNavigate } from 'react-router';
@@ -98,6 +99,11 @@ export function AuthProvider({ children, redirect = defaultRedirect }: AuthProvi
   const [user, setUser] = useState<CurrentUserResponse | null>(null);
   const [authInfo, setAuthInfo] = useState<AuthInfoResponse | null>(null);
   const [notice, setNotice] = useState<AuthNotice | null>(() => parseAuthError(location.search));
+  // Read inside the `auth:unauthorized` listener below, which has `[]`
+  // deps so it never misses a late event: a ref (not `status` itself)
+  // keeps the listener subscribed exactly once for the component's life.
+  const statusRef = useRef(status);
+  statusRef.current = status;
 
   // Strip `?auth_error=` from the URL once read (replace, no history entry).
   // A pathname starting with `//` resolves as a cross-origin URL in
@@ -219,9 +225,17 @@ export function AuthProvider({ children, redirect = defaultRedirect }: AuthProvi
   }, [user]);
 
   // Any mid-session 401 from an API call (lib/api.ts) ends the session in
-  // the SPA, same as the expiry timer (#82, #106 item 1).
+  // the SPA, same as the expiry timer (#82, #106 item 1). Ignore the event
+  // unless the session is currently `authenticated`: a request in flight
+  // when the user clicks Log out (or a stale request from a prior,
+  // already-ended session) can still answer 401 after `logout()` has
+  // already cleared `notice`, which would otherwise overwrite a
+  // deliberate logout with "Your session expired." (quality review M1).
   useEffect(() => {
     const onUnauthorized = (): void => {
+      if (statusRef.current !== 'authenticated') {
+        return;
+      }
       setUser(null);
       setStatus('unauthenticated');
       setNotice('session_expired');

@@ -13,6 +13,8 @@ describe('AgentStatusLabel', () => {
     render(<AgentStatusLabel status={status} />);
     const { color, text } = AGENT_STATUS_PRESENTATION[status];
     const label = screen.getByText(text);
+    // PF6's grey is the Label's unmodified default — no `pf-m-grey` class
+    // exists to assert against (quality review L9).
     if (color !== 'grey') {
       expect(label.closest('.pf-v6-c-label')).toHaveClass(`pf-m-${color}`);
     }

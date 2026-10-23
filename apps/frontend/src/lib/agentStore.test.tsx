@@ -2,24 +2,13 @@ import type { AgentSummary } from '@agents-jukebox/shared';
 import { act, cleanup, render, screen } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { makeAgent, toSummary } from '../test/fixtures';
 import { detectStatusTransitions } from './agentStore';
 
+// Reuses `test/fixtures.ts`'s `makeAgent`/`toSummary` (added in this PR) —
+// quality review L9.
 function makeSummary(over: Partial<AgentSummary> & { id: string }): AgentSummary {
-  return {
-    name: 'demo',
-    description: '',
-    ownerSub: 'user-1',
-    harness: 'ompbox',
-    storageMode: 'private',
-    volumeName: `agent-${over.id}`,
-    sharedVolumeName: null,
-    generation: 1,
-    createdAt: '2026-10-23T00:00:00.000Z',
-    updatedAt: '2026-10-23T00:00:00.000Z',
-    status: 'off',
-    role: 'owner',
-    ...over,
-  };
+  return toSummary(makeAgent({ volumeName: `agent-${over.id}`, ...over }));
 }
 
 function json(status: number, body: unknown): Response {

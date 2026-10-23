@@ -60,10 +60,11 @@ export interface AgentFormErrors {
 export const NAME_TAKEN_MESSAGE = 'An agent with this name already exists for this owner.';
 export const OWNER_REQUIRED_MESSAGE = 'Only the owner or an administrator can change this agent.';
 export const AGENT_GONE_MESSAGE = 'This agent no longer exists.';
+export const UNEXPECTED_ERROR_MESSAGE = 'Unexpected error. Try again.';
 
 export function mapAgentFormError(err: unknown): AgentFormErrors {
   if (!(err instanceof ApiError)) {
-    return { form: 'Unexpected error. Try again.' };
+    return { form: UNEXPECTED_ERROR_MESSAGE };
   }
   switch (err.code) {
     case 'agent_name_taken':

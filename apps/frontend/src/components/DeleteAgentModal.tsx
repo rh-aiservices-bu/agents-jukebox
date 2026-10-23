@@ -17,7 +17,7 @@ import {
   Switch,
 } from '@patternfly/react-core';
 import { useState } from 'react';
-import { deleteAgent, mapAgentFormError } from '../lib/agentApi';
+import { deleteAgent, mapAgentFormError, UNEXPECTED_ERROR_MESSAGE } from '../lib/agentApi';
 import { ApiError } from '../lib/api';
 
 export interface DeleteAgentModalProps {
@@ -41,7 +41,7 @@ export function DeleteAgentModal({ agent, onClose, onDeleted }: DeleteAgentModal
         onDeleted(true);
         return;
       }
-      setError(mapAgentFormError(err).form ?? 'Unexpected error. Try again.');
+      setError(mapAgentFormError(err).form ?? UNEXPECTED_ERROR_MESSAGE);
     } finally {
       setIsDeleting(false);
     }
@@ -63,7 +63,7 @@ export function DeleteAgentModal({ agent, onClose, onDeleted }: DeleteAgentModal
         <HelperText>
           <HelperTextItem>No data volume exists yet: private volumes arrive in 8.3.</HelperTextItem>
         </HelperText>
-        {error && <Alert variant="danger" isInline title={error} />}
+        {error && <Alert variant="danger" isInline isLiveRegion title={error} />}
       </ModalBody>
       <ModalFooter>
         <Button
