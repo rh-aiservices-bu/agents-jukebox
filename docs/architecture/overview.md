@@ -306,27 +306,40 @@ Server → client frames:
 - `{ type: 'closed', reason: 'idle' }` — no peer activity for
   `TERM_IDLE_CLOSE_MS` (default 55 s, under the supervisor's 60 s idle
   bound). Followed by a close with code 1000.
-- `{ type: 'error', code, message }` — an unrecoverable bridge error.
-  Followed by a close with code 1011.
+- `{ type: 'error', code, message }` — an unrecoverable bridge error,
+  followed by a close with code 1011 — except `code:
+  'session_unsupported'` (the `session` frame's reply above), which is
+  purely informational and does not close the socket.
 
 Close codes: `1000` normal (detach, exit, idle); `1009` a frame exceeded
 `TERM_MAX_FRAME_BYTES` (default 64 KiB); `1011` an in-band `error` frame
-preceded it; `4400` `TERM_CLOSE_INVALID_FRAME` — malformed JSON, an
-unknown `type`, or a value out of range; `4404` `TERM_CLOSE_NOT_FOUND` —
-legacy path only, a shape-invalid sandbox name; `4409`
-`TERM_CLOSE_AGENT_NOT_RUNNING` — agent path only, the agent was
-authorized at mint but is not `running` at upgrade (#81). Pre-upgrade
-HTTP-level rejections (bad Origin, missing/expired/reused ticket, a
-stranger or a deleted/not-running agent re-checked at upgrade) answer a
-raw 401/403/404/409 and never complete the handshake.
+(other than `session_unsupported`) preceded it; `4400`
+`TERM_CLOSE_INVALID_FRAME` — malformed JSON, an unknown `type`, or a
+value out of range; `4404` `TERM_CLOSE_NOT_FOUND` — legacy path only, a
+shape-invalid sandbox name; `4409` `TERM_CLOSE_AGENT_NOT_RUNNING` —
+agent path only, authorized at mint but not `running` when the upgrade
+re-checks after the handshake completes (#81). Pre-upgrade HTTP-level
+rejections never complete the handshake, carry no close code, and never
+include a raw 409 (there is no raw "not running" — that case is only
+ever the post-handshake `4409` above, per F1: the browser cannot read a
+failed handshake's status, so the mint route, which does answer a plain
+409, is the only HTTP-readable gate for it): a bad Origin or a
+missing/expired/reused/mismatched ticket answer a raw 401/403; a
+stranger, an unknown id, or an agent deleted or unshared since the mint
+(re-checked against a fresh row at upgrade) answer a raw 404; an
+unexpected failure during that re-check answers a raw 500.
 
 The frontend's retry rule (`term/Terminal.tsx`, D9, condensed): a 1000
 close with reason `idle` or a client-initiated detach shows a banner
 with no automatic retry; `4409` shows a "not running" banner with no
-retry; `4404` (legacy) or an unexpected close (1006, 1011, or any other
-code) schedules a reconnect with exponential backoff (1 s base, doubling,
-capped at 15 s, up to 5 attempts) before giving up with a manual
-Reconnect button; a fresh `output` frame resets the attempt counter.
+retry; `4404`, `4400` and `1009` show a terminal error banner with no
+automatic retry (manual Reconnect only); any other close without an
+in-band frame first (1006, 1011, or any other abnormal code — covering
+every raw pre-upgrade rejection above, which the browser only ever sees
+as 1006) schedules a reconnect with exponential backoff (1 s base,
+doubling, capped at 15 s, up to 5 attempts) before giving up with a
+manual Reconnect button; a fresh `output` frame resets the attempt
+counter, and a manual Reconnect click resets it too.
 
 The close codes live in `packages/shared/src/term.ts`; the server side
 of the protocol lives in `term/term.ts`, the client side in

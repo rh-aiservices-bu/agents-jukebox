@@ -2235,7 +2235,11 @@ describe('POST /api/agents/:id/term/ticket', () => {
     )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket` });
     expect(res.statusCode).toBe(200);
     expect(res.json().ticket).toBeTypeOf('string');
-    expect(Date.parse(res.json().expiresAt)).toBeGreaterThan(Date.now());
+    // ~30 s ahead, not just "sometime in the future" — would miss a TTL
+    // typo (quality review L7).
+    const expiresAt = Date.parse(res.json().expiresAt);
+    expect(expiresAt).toBeGreaterThan(Date.now() + 25_000);
+    expect(expiresAt).toBeLessThanOrEqual(Date.now() + 31_000);
     await c.app.close();
   });
 

@@ -21,7 +21,16 @@ Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 > `tmux ls` re-check on a non-zero bootstrap exit, rather than failing
 > straight to an error, before the upgrade gives up. The legacy
 > name-based path (`/term/<name>`) is unchanged and stays admin-only
-> until 8.7 (#83) — this amendment only covers the agent path.
+> until 8.7 (#83) — this amendment only covers the agent path. Accepted
+> edge until 8.7 (D11): the legacy path's bootstrap does not parse
+> `agent-<13hex>` as `<harness>-<repo>` (it is not a `<harness>-`
+> prefix), so it falls through to a bare login shell instead of the
+> harness CLI. An admin who opens an agent's sandbox through
+> `/terminal/<name>` *before* any agent-path attach therefore bootstraps
+> that bare shell for the session; the agent page's own Terminal tab
+> then attaches to it too (same tmux session, same name) and shows the
+> shell, not the harness — not a D7 regression, just whichever side
+> attached first. Gone with the legacy path in 8.7.
 >
 > **Amended by #69 (2026-10-22).** The tmux bootstrap now starts the
 > harness CLI for worker sandboxes, through a fixed backend wrapper

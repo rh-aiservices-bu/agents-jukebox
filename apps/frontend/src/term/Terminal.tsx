@@ -17,7 +17,10 @@
  * at `RECONNECT_MAX_ATTEMPTS`); the attempt counter resets on the first
  * `output` frame of a socket — proof the attach actually worked, not just
  * that the handshake completed (a post-handshake 4409 loop would pass
- * `onopen` every time). Every retry mints a fresh ticket.
+ * `onopen` every time) — and on a manual Reconnect click, so a fresh
+ * abnormal drop right after one does not inherit the exhausted budget of
+ * the automatic retries that preceded it. Every retry mints a fresh
+ * ticket.
  *
  * Lifecycle hygiene: every `ws` handler starts with `isCurrent()` (a
  * per-`openSocket()` generation guard, needed because the ticket mint is
@@ -41,7 +44,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { Terminal as XtermTerminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'react';
-import { getAgentTermTicket } from '../lib/agentApi';
+import { AGENT_NOT_RUNNING_MESSAGE, getAgentTermTicket } from '../lib/agentApi';
 import { ApiError } from '../lib/api';
 
 // The `sandboxName` arm (and every reference to it below) is deleted in
@@ -72,13 +75,19 @@ function bannerTextFor(status: TerminalStatus): string {
     case 'reconnecting':
       return `Connection lost — reconnecting (attempt ${status.attempt} of ${RECONNECT_MAX_ATTEMPTS})…`;
     case 'not-running':
-      return 'The agent is not running.';
+      return AGENT_NOT_RUNNING_MESSAGE;
     case 'exit': {
       const overflow = status.reason === 'stdin-overflow' ? ' (stdin overflow)' : '';
       return `Terminal exited with code ${status.code}${overflow}`;
     }
     case 'closed':
-      return `Connection closed (${status.reason}) — session preserved in tmux`;
+      // The give-up case ("connection lost" after the retry budget runs
+      // out) gets its own text: after five failed attempts the session's
+      // survival in tmux is unverifiable (the pod may be gone), unlike a
+      // deliberate idle/detach close, where it is.
+      return status.reason === 'connection lost'
+        ? 'Connection lost after repeated reconnect attempts.'
+        : `Connection closed (${status.reason}) — session preserved in tmux`;
     case 'error':
       return `Terminal error: ${status.message}`;
   }
@@ -90,18 +99,22 @@ function alertVariantFor(status: TerminalStatus): 'info' | 'warning' | 'danger' 
   return 'info';
 }
 
-// Every variant except `reconnecting` (still retrying automatically) and
-// `not-running` (no action helps until the agent is started elsewhere)
-// offers a manual Reconnect.
+// Every variant except `reconnecting` (still retrying automatically)
+// offers a manual Reconnect — including `not-running`: the bridge's own
+// `statusOf` can see a transient non-`running` projection while the
+// page's 5 s poll still reports `running` and keeps the tab mounted, so
+// a manual retry is the only recovery short of a page reload (security
+// review, STREAM/UI low).
 function showsReconnect(status: TerminalStatus): boolean {
-  return status.kind !== 'reconnecting' && status.kind !== 'not-running';
+  return status.kind !== 'reconnecting';
 }
 
 export function Terminal(props: TerminalProps) {
   const { agentId, label, sandboxName } = props;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const openSocketRef = useRef<(() => void) | null>(null);
+  const openSocketRef = useRef<((opts?: { resetAttempts?: boolean }) => void) | null>(null);
+  const detachAndCloseRef = useRef<((ws: WebSocket) => void) | null>(null);
   const [status, setStatus] = useState<TerminalStatus | null>(null);
 
   useEffect(() => {
@@ -137,6 +150,7 @@ export function Terminal(props: TerminalProps) {
       ws.onclose = null;
       ws.close();
     };
+    detachAndCloseRef.current = detachAndClose;
 
     const fitAndSendGeometry = (): void => {
       fit.fit();
@@ -241,7 +255,14 @@ export function Terminal(props: TerminalProps) {
       }
     };
 
-    const openSocket = (): void => {
+    const openSocket = (opts?: { resetAttempts?: boolean }): void => {
+      if (opts?.resetAttempts) {
+        // Manual Reconnect (D9): start the backoff schedule over, so a
+        // fresh abnormal drop right after the click gets a 1 s retry
+        // instead of immediately exhausting the attempt budget the five
+        // earlier automatic retries already spent (security review M1).
+        attempt = 0;
+      }
       clearRetryTimer();
       const myGeneration = ++socketGeneration;
       const isCurrent = (): boolean => !disposed && myGeneration === socketGeneration;
@@ -343,7 +364,11 @@ export function Terminal(props: TerminalProps) {
             return;
           }
           if (code === TERM_CLOSE_NOT_FOUND) {
-            setStatus({ kind: 'error', message: 'The agent sandbox was not found.' });
+            // Legacy path only (D1): the per-agent path never closes 4404
+            // (an agent that no longer exists or is no longer shared is a
+            // raw 404 at upgrade instead, surfaced through the mint retry
+            // path above).
+            setStatus({ kind: 'error', message: 'The sandbox was not found.' });
             return;
           }
           // 1009 = ws maxPayload (oversized frame) — same fixed message as
@@ -399,14 +424,11 @@ export function Terminal(props: TerminalProps) {
   const handleReconnect = (): void => {
     const previous = wsRef.current;
     if (previous !== null) {
-      previous.onopen = null;
-      previous.onmessage = null;
-      previous.onclose = null;
-      previous.close();
+      detachAndCloseRef.current?.(previous);
     }
     wsRef.current = null;
     setStatus(null);
-    openSocketRef.current?.();
+    openSocketRef.current?.({ resetAttempts: true });
   };
 
   const terminalLabel = agentId !== undefined ? `agent ${label}` : `sandbox ${sandboxName}`;

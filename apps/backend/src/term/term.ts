@@ -183,6 +183,10 @@ interface TermTarget {
   sandboxName: string;
   recipe: () => string[];
   precheck?: () => Promise<'ok' | 'not_running'>;
+  // Present on the agent path only (quality review L3) — lets the 4409
+  // precheck close log which agent a "not running" report belongs to
+  // without a DB lookup; the legacy path has no agent to name.
+  agentId?: string;
 }
 
 function legacyTarget(sandboxName: string): TermTarget {
@@ -192,6 +196,7 @@ function legacyTarget(sandboxName: string): TermTarget {
 function agentTarget(agent: Agent, runtime: Pick<AgentRuntime, 'statusOf'>): TermTarget {
   return {
     sandboxName: agent.sandboxName,
+    agentId: agent.id,
     recipe: () => agentBootstrapRecipe(agent.sandboxName, agent.harness),
     precheck: async () => {
       const status = await runtime.statusOf(agent);
@@ -299,7 +304,7 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
         void handleSocket(ws, target, params, deps);
       });
     } catch (err) {
-      app.log.error({ err }, 'term agent upgrade: authorization failed');
+      app.log.error({ agentId: consumed.agentId, err }, 'term agent upgrade: authorization failed');
       rejectUpgrade(socket, 500, 'internal');
     }
   }
@@ -363,8 +368,9 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
       // Ticket bound elsewhere (another agent id, or a sandbox-name path):
       // 401, never a shape check — the mint only ever binds ids that
       // passed AGENT_ID_PATTERN via the store, so equality implies the
-      // same shape (D4).
-      if (name !== consumed.agentId || agents === undefined) {
+      // same shape (D4). A missing `agents` dep is checked once, inside
+      // `upgradeAgent` (quality review L4) — it also answers 401.
+      if (name !== consumed.agentId) {
         rejectUpgrade(socket, 401, 'unauthenticated');
         return;
       }
@@ -410,6 +416,7 @@ async function handleSocket(
   const { sandboxName } = target;
   try {
     if (target.precheck !== undefined && (await target.precheck()) === 'not_running') {
+      app.log.debug({ agentId: target.agentId }, 'term attach: agent not running, closing 4409');
       ws.close(TERM_CLOSE_AGENT_NOT_RUNNING);
       return;
     }
