@@ -32,8 +32,11 @@
 - Target module layout (Phase 3, `docs/architecture/overview.md`
   § Backend modules): `gateway/`, `db/` (pool, `migrations/*.sql`,
   stores), `auth/`, `agents/`, `policy/`, `credentials/`, `term/`,
-  `admin/`, plus `ops/` (the dev-install operator CLI, below). Phase 0–2 modules (`repos.ts`, `repos/`, `launch/templates.ts`,
-  `shared-env.ts` template baking) are retired in M8.
+  `admin/`, plus `ops/` (the dev-install operator CLI, below). Phase 0–2 modules (`repos.ts`, `repos/`,
+  `shared-env.ts` template baking) are retired in M8; `launch/templates.ts`
+  itself went in #80 (ADR-014 amended: there is no gateway workload
+  template anymore — every agent sandbox is created inline,
+  `agents/runtime.ts`).
 - Patterns to lift from `rh-aiservices-bu/sardeenz`
   (`apps/backend/src/`): `db/migrate.ts` (advisory lock, numbered SQL),
   `plugins/auth.ts` (`authenticate` / `requireRole` decorators, public
@@ -139,11 +142,12 @@
 
 ## Ops CLI, term bootstrap, harness wiring
 
-- `src/ops/` (`cli.ts profiles|templates|status`) is a one-shot operator
-  CLI run inside the console pod by `infra/dev-install`. It never starts
-  the HTTP server, opens the database pool or runs migrations, and it
-  prints ids and counts only: never a profile body, config value or env
-  value; errors are message-only, exit 2 (ADR-014).
+- `src/ops/` (`cli.ts profiles|status`) is a one-shot operator CLI run
+  inside the console pod by `infra/dev-install`. It never starts the HTTP
+  server, opens the database pool or runs migrations, and it prints ids
+  and counts only: never a profile body, config value or env value;
+  errors are message-only, exit 2 (ADR-014). The `templates` command
+  went with the gateway workload template (#80).
 - `src/term/bootstrap.ts` builds the tmux bootstrap and the harness
   wrapper script from fixed literals only: names travel as separate argv
   elements, and the per-CLI shims (`HARNESS_CLI_SHIM`) read config

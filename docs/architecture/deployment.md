@@ -123,6 +123,12 @@ must equal the gateway's sandbox namespace (both the RBAC Role and the
 gateway's admission check assume it), which in practice is always the
 console's own ServiceAccount namespace — leave it unset.
 
+### `agentRuntime.*` (#80)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `agentRuntime.deleteTimeoutMs` | `AGENT_SANDBOX_DELETE_TIMEOUT_MS` | `45000` | How long `DELETE /api/agents/:id` and `recreate` wait for the gateway to confirm the sandbox is gone before answering `504 agent_runtime_timeout`. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. `agentRuntime: null` (the chart's nil-safe default) renders nothing, falling back to the backend's compiled-in `45000`. Raising it past roughly 70 s needs `route.timeoutSeconds` raised too (below) — the worst case is one delete wait plus margin. |
+
 ### `agentLimits.*` (#139)
 
 | Value | Env var | Default | Notes |
@@ -316,10 +322,10 @@ Provider credentials are never created, read or relayed by
 `install.sh` (invariant 3, ADR-012) — only a human, in their own shell,
 runs [`infra/dev-install/providers.md`](../../infra/dev-install/providers.md):
 add the gateway via device-code login, then create the `github-clone`
-provider and the five MaaS providers. None of the remaining steps
-(`profiles`/`templates`/`verify`) need a provider to exist, so
-`install.sh all` runs straight through them and prints this pointer
-only at the very end, as a reminder.
+provider and the five MaaS providers. Neither of the remaining steps
+(`profiles`/`verify`) needs a provider to exist, so `install.sh all`
+runs straight through them and prints this pointer only at the very
+end, as a reminder.
 
 ### 10. Provider profiles — `profiles`
 
@@ -328,14 +334,9 @@ Converges the six platform provider profiles
 `MAAS_HOST`) against the gateway, through the console pod's own ops CLI
 — the recipe never talks to the gateway's SDK directly, since only the
 console pod holds the service credential (invariant 4). See
-[§ Re-seeding profiles and templates](#re-seeding-profiles-and-templates-after-an-image-bump).
+[§ Re-seeding profiles](#re-seeding-profiles-after-an-image-bump).
 
-### 11. Sandbox templates — `templates`
-
-Converges the six sandbox templates the same way, through the same ops
-CLI call inside the console pod.
-
-### 12. Verify — `verify`
+### 11. Verify — `verify`
 
 Automated checks; the browser login and the checks
 [§ Fresh-namespace walk-through](#fresh-namespace-walk-through) lists
@@ -441,42 +442,43 @@ a Postgres advisory lock, so the first console pod to reach
 migrations. The first console pod may restart a few times until
 PostgreSQL's readiness probe passes — this is expected, not a failure.
 
-## Re-seeding profiles and templates after an image bump
+## Re-seeding profiles after an image bump
 
-The six sandbox templates and the six platform provider profiles are
-baked at install time and do not pick up a later pin change
-(`config.ts`'s `DEFAULT_HARNESS_TEMPLATES`/`DEFAULT_CLONE_TEMPLATE`, or
-a profile YAML edit) on their own. Re-converge an already-deployed
-console to the repo's current desired state with the backend's own ops
-CLI (`apps/backend/src/ops/`, #118), run inside the console pod exactly
-as `install.sh` runs it:
+The six platform provider profiles are baked at install time and do not
+pick up a later profile YAML edit on their own. Re-converge an
+already-deployed console to the repo's current desired state with the
+backend's own ops CLI (`apps/backend/src/ops/`, #118), run inside the
+console pod exactly as `install.sh` runs it:
 
 ```sh
-./infra/dev-install/install.sh -p logs/dev-install/<ns>.env profiles templates
+./infra/dev-install/install.sh -p logs/dev-install/<ns>.env profiles
 ```
 
 or, equivalently, `oc -n "$NS" exec -i deploy/agents-jukebox-console -c
-console -- node apps/backend/dist/ops/cli.js templates` (and `profiles`,
-fed the six repo YAMLs as a JSON array on stdin — see
-`infra/dev-install/lib/ops.sh`) if you'd rather not touch the params
-file. Both are safe to re-run any number of times: each converges
-per-resource (create/update/leave alone) rather than deleting and
-re-creating everything on every call.
+console -- node apps/backend/dist/ops/cli.js profiles`, fed the six
+repo YAMLs as a JSON array on stdin (see `infra/dev-install/lib/ops.sh`)
+if you'd rather not touch the params file. It is safe to re-run any
+number of times: it converges per-resource (create/update/leave alone)
+rather than deleting and re-creating everything on every call.
 
 This is deliberately **operator-invoked, never wired into console
 startup** — `apps/backend/src/index.ts` seeds nothing on boot. An
-automatic reseed on every pod start would mean a template/profile edit
+automatic reseed on every pod start would mean a profile edit
 mid-rollout silently changes what's live for in-flight sandboxes with
 no operator in the loop; re-seeding stays a decision someone makes, not
 a side effect of a deploy.
 
-The shared-env ConfigMap carries two optional MaaS inference keys,
-`JUKEBOX_LLM_BASE_URL` and `JUKEBOX_LLM_MODEL` (#70; `overview.md` §
-Inference wiring); dev-install's `cluster.sh step_console` fills them
-in from `MAAS_HOST`/`MAAS_MODEL`. Changing either takes the same
-`install.sh templates` (or `ops templates`) re-seed as any other
-shared-env change, and only affects *new* sandboxes — ADR-006's
-existing consequence, unchanged.
+There is no equivalent step for agent sandboxes (#80, ADR-010
+amendment): an agent's create request is composed inline, from the
+harness catalog and the shared-env ConfigMap, at the moment the sandbox
+is created or recreated (`agents/runtime.ts`'s `createSandbox`) — never
+from a baked template. A harness-catalog image pin or a shared-env
+change (the two optional MaaS inference keys, `JUKEBOX_LLM_BASE_URL`
+and `JUKEBOX_LLM_MODEL` — #70; `overview.md` § Inference wiring; filled
+in by dev-install's `cluster.sh step_console` from
+`MAAS_HOST`/`MAAS_MODEL`) takes effect on the next console rollout with
+no re-seed step at all, and only affects *new* or *recreated* sandboxes
+— ADR-006's existing consequence, unchanged.
 
 ## Console login (Keycloak)
 
@@ -582,8 +584,8 @@ Follow [`infra/dev-install/README.md`](../../infra/dev-install/README.md):
 `./infra/dev-install/install.sh all`, then the providers (step 9), then
 its § Manual acceptance. `install.sh verify` covers the automated checks
 (pods Ready, Route admitted, gateway OIDC log line, `/api/health` 200,
-`/api/auth/me` 401, `/api/auth/login` 302 to the realm, profiles and
-templates 6/6). The recipe was trialled end to end on a fresh namespace
+`/api/auth/me` 401, `/api/auth/login` 302 to the realm, profiles
+6/6). The recipe was trialled end to end on a fresh namespace
 in 2026-10 (#118, PR #127; `docs/project/status.md`).
 
 Checks the README does not list, worth doing on a new cluster:

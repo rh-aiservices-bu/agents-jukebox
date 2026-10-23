@@ -10,6 +10,27 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Agent runtime lifecycle (#80): `POST /api/agents/:id/{start,stop,recreate}`,
+  all three `requireOwner: false` (owner, shared or admin may trigger
+  them). `agents/runtime.ts` is the only path that creates an agent's
+  gateway sandbox, from the inline create spec (`composeAgentCreateRequest`
+  — image/resources from the harness catalog, merged shared+derived env
+  with `HOME=/sandbox/home` forced last, the 8.3 filesystem policy,
+  providers by reference; `workloadTemplate` is never set). `status`
+  (`off`/`starting`/`running`/`stopping`/`error`) is now projected live
+  from the gateway on every read (`projectAgentStatus`), never stored.
+  `recreate` bumps `generation`, deletes the sandbox, then creates a
+  fresh one — never the reverse order. Agent requestIds add a
+  per-transition discriminator on top of (workspace, agent id,
+  generation) so a repeated stop/start is not silently replayed stale
+  from the gateway's 24 h success cache (ADR-009 amended); a bump-once
+  retry and a stale-replay guard cover a poisoned or stale-replayed
+  create. `DELETE /api/agents/:id` now removes the sandbox first (new
+  `502 agent_runtime_failed` / `504 agent_runtime_timeout`, row and
+  volume left untouched on either). New generated column `sandbox_name`
+  (`agent-<13 hex>`, ≤ 19 chars — the gateway's own routable-name cap)
+  and chart value `agentRuntime.deleteTimeoutMs` /
+  `AGENT_SANDBOX_DELETE_TIMEOUT_MS` (default 45000 ms).
 - Agents UI (#82): agent list as cards with 5 s polling, empty/loading/error
   states and status-transition toasts; create, edit and delete modals (the
   delete data switch maps to `deleteData`). Agent page `/agents/:id` with a
@@ -146,6 +167,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- Legacy sandbox routes are admin-only (#80, ADR-011 amended):
+  `/api/sandboxes*` (list, get, logs, stop, start, delete) and `POST
+  /api/term/ticket` now require `AUTH_ADMIN_GROUP` membership (403
+  `forbidden` otherwise) — before #80 these operated on any sandbox
+  name with only a session check, harmless while no agent sandbox
+  existed, but an authorization gap (invariant 8) once #80 creates them.
+  No frontend code calls these routes.
 - ADR-010 amended (#79): the agent volume mounts at `/sandbox/home`,
   not `/sandbox` itself — OpenShell 0.1.5 rejects a caller mount at the
   workspace root; the inline create spec (8.4) sets
@@ -236,6 +264,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Removed
 
+- Sandbox templates (#80, ADR-014 amended): `seedHarnessTemplates` and
+  the six console-owned templates (five harnesses + `repos-clone`) are
+  gone — every agent sandbox is now created inline. `POST
+  /api/sandboxes/launch` and `GET /api/sandboxes/:name/status`
+  (`launch/launch.ts`) are deleted (404). The ops CLI drops its
+  `templates` subcommand (`<profiles|status>` only) and the dev-install
+  `templates` install step is removed (`ALL_STEPS`/`VALID_STEPS`/
+  `verify` no longer mention it). Note: the clone flow
+  (`repos/clone.ts`) still references the removed `repos-clone`
+  template and is broken on a fresh install until 8.7 removes it; not
+  reachable from the current UI.
 - The `command` launch body field (#69, ADR-009 as amended): a body
   carrying a `command` key at all (including `null` or `[]`) now gets
   400 `invalid_command`. `deterministicLaunchRequestId` drops to 4

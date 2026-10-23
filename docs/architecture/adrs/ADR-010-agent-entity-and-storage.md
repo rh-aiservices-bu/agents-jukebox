@@ -1,8 +1,9 @@
 # ADR-010 — The agent is the unit: persistent record, private volume, optional shared volume
 
 Status: decided (2026-10-22, Phase 3 redirection) · supersedes ADR-002 and
-ADR-003 · to be live-verified in M8 (plan items 8.3, 8.4)
+ADR-003 · to be live-verified in M8 (plan item 8.4)
 · amended 2026-10-23 (#79): volume at /sandbox/home
+· amended 2026-10-2x (#80): runtime lifecycle, open verification narrowed
 
 ## Context
 
@@ -198,3 +199,50 @@ Both codes are new entries in the existing agent-creation error
 taxonomy (`docs/architecture/api.md`); neither reuses or replaces
 `502 volume_provision_failed`, which still covers every other PVC
 provisioning failure.
+
+**Amendment (2026-10-2x, #80): runtime lifecycle.** `agents/runtime.ts` is
+now the only path that calls the gateway's sandbox RPCs for agents (the
+gateway facade stays the SDK import boundary, ADR-009).
+
+- **Name and cap source.** The sandbox name is `agent-<13 hex>` (the
+  `sandbox_name` generated column), not `agent-<id>` — the gateway's
+  own 19-character routable-name cap (`MAX_ROUTABLE_NAME_LEN`,
+  `crates/openshell-server/src/grpc/mod.rs:149`, enforced on both the
+  inline and template create paths by
+  `grpc/validation.rs:241-251`) forces a short id segment, not a UUID.
+  The earlier status.md "69-char /term rejects" note was the console's
+  own `/term` length check (`term/term.ts`), not a gateway fact, and is
+  superseded.
+- **Inline create spec is the only create path** (D7, `composeAgentCreateRequest`):
+  `spec.template` (image + resources from the harness catalog) +
+  `environment` (shared env, then `HOME=/sandbox/home` forced last) +
+  the per-sandbox filesystem policy (8.3) + providers; `workloadTemplate`
+  is never set. Verified live in #79 for the general shape; 8.4's own
+  live run (not part of this implementation task, see the report) is
+  what confirms it end to end for an agent record.
+- **Status is projected, never stored**: `projectAgentStatus` derives
+  `off|starting|running|stopping|error` from the gateway's own
+  `listSandboxes`/`getSandbox` phase plus a label check
+  (`agents-jukebox.io/agent=<id>`), each time it is read. No status
+  column exists on the `agents` table.
+- **Recreate** bumps `generation`, deletes the existing sandbox (waiting
+  on the configured timeout, `agentRuntime.deleteTimeoutMs`), then
+  creates a new one at the bumped generation — never the reverse order,
+  so a stuck delete cannot leave two sandboxes answering to one agent.
+- **Delete order**: `DELETE /api/agents/:id` removes the sandbox first,
+  via `runtime.remove`, before touching the agent row or its volume;
+  a runtime failure answers `502 agent_runtime_failed`, a timeout
+  `504 agent_runtime_timeout`, and the row/volume are left untouched in
+  either case.
+- **State under HOME** (F3): with `environment.HOME=/sandbox/home` set
+  by the inline spec, every harness (ccbox, opencode, qwen, codex, omp)
+  writes its state under the agent volume with no image change, because
+  each already follows `$HOME`/XDG defaults; this still wants a live
+  confirmation per harness (deferred to 8.4's live verification pass,
+  not this implementation task).
+- **Open verification** (closes the line above): the full inline create
+  spec for an agent record, and the per-harness HOME behavior, are
+  confirmed by code review and by unit/route tests in this change, but
+  not yet exercised against a real gateway — that is 8.4's live
+  verification plan (§9 of the blueprint), run separately from the code
+  change recorded here.

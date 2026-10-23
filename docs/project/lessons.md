@@ -445,12 +445,17 @@ facade, run inside the backend pod):
   `INVALID_ARGUMENT` (`request_id must be a nonzero hyphenated UUID`).
 - **Sandbox `name` is capped at 19 characters (#79 verification,
   2026-10-23).** `SdkError [invalid_config] name exceeds maximum length
-  (42 > 19)` when creating with `name: agent-<uuid>` (42 chars). **8.4
-  (#80) cannot use `agent-<uuid>` as the sandbox name** — the PVC claim
-  name (also `agent-<uuid>`, a DNS-1123 subdomain, 253-char limit) is
-  unaffected and stays as-is. The live run used `v79a-<short-id>` /
-  `v79b-<short-id>` as a workaround; 8.4 needs its own naming scheme
-  within the 19-char limit.
+  (42 > 19)` when creating with `name: agent-<uuid>` (42 chars) — the
+  gateway's own routable-name cap (`MAX_ROUTABLE_NAME_LEN`,
+  `crates/openshell-server/src/grpc/mod.rs:149`), enforced on both the
+  inline and template create paths. The PVC claim name (also
+  `agent-<uuid>`, a DNS-1123 subdomain, 253-char limit) is unaffected
+  and stays as-is. The live run used `v79a-<short-id>` /
+  `v79b-<short-id>` as a workaround. **Resolved in 8.4 (#80):** the
+  `sandbox_name` generated DB column derives `agent-<13 hex>` (19 chars
+  exactly) from the agent id (`agentSandboxName`,
+  `packages/shared/src/agents.ts`); not yet live-verified against a
+  real gateway (pending the next live run).
 - **Agent-volume denial matrix, verified live (#79, 2026-10-23,
   cluster-7cvpm, cephfs Immediate RWX, `restricted-v2`).** Inline create
   with `composeAgentDriverConfig` + `composeAgentPolicy` and
