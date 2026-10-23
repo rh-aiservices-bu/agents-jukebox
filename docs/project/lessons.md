@@ -481,3 +481,23 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   on `@nvidia/openshell-sdk` without a GitHub Packages token, but `pnpm
   install --frozen-lockfile --prefer-offline` validates the committed
   lockfile without it (#75).
+- A PatternFly 6.6.1 `Select` (or any `Popper`-based popup) opened inside
+  a `Modal` is keyboard-dead and invisible to assistive tech by default:
+  `Select`'s `Popper` defaults to `appendTo: () => document.body`, which
+  portals the listbox out as a sibling of the modal's own box; the
+  Modal's `FocusTrap` only traps its own subtree, so ArrowDown/Enter in
+  the listbox never keeps focus there — reproduced in Chromium only,
+  since happy-dom has no tabbable-layout information for the focus trap
+  to bounce off of — and the Modal's sibling-hiding marks that portaled
+  sibling `aria-hidden="true"` on every update, reproduced in both
+  Chromium and happy-dom (verify-82-r1 D1/D2, `#82`). Fix:
+  `popperProps={{ appendTo: 'inline' }}` on the `Select`, which renders
+  the listbox inside the modal's own subtree instead of portaling it —
+  verified fixed in both happy-dom and Chromium (verify-82-r2). Also: a
+  `FormGroup`'s `label` is the toggle/input's
+  accessible name, so a selected value's own text (e.g. a harness name)
+  is not queryable by role name — assert `toHaveTextContent` on the
+  field's accessible name instead, and an `isRequired` `FormGroup`
+  label's accessible name includes the trailing " *" even though the
+  asterisk span is `aria-hidden`, so `getByLabelText` needs
+  `{ exact: false }`.

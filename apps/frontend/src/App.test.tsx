@@ -68,7 +68,7 @@ describe('App', () => {
       await screen.findByRole('heading', { name: 'agents-jukebox', level: 1 }),
     ).toBeInTheDocument();
     expect(await screen.findByText('No agents yet')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Create agent' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Create agent' })).toBeEnabled();
     expect(screen.getByText(`Version ${__APP_VERSION__}`)).toBeInTheDocument();
     const link = screen.getByRole('link', { name: 'Source on GitHub' });
     expect(link).toHaveAttribute('href', 'https://github.com/rh-aiservices-bu/agents-jukebox');
@@ -199,5 +199,21 @@ describe('App', () => {
     expect(
       await screen.findByRole('heading', { name: 'Log in to agents-jukebox' }),
     ).toBeInTheDocument();
+  });
+
+  it('a mid-session 401 on the agent list returns to the login page', async () => {
+    stubApi(authenticatedApi(undefined, { 'GET /api/agents': { status: 401 } }));
+    renderWithProviders(<App />);
+    expect(
+      await screen.findByRole('heading', { name: 'Log in to agents-jukebox' }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText('Your session expired. Log in again.')).toBeInTheDocument();
+  });
+
+  it('highlights the Agents nav link while on an agent detail page', async () => {
+    stubApi(authenticatedApi(undefined, { 'GET /api/agents/not-a-uuid': { status: 404 } }));
+    renderWithProviders(<App />, { route: '/agents/not-a-uuid' });
+    await screen.findByText('Agent not found');
+    expect(screen.getByRole('link', { name: 'Agents' })).toHaveAttribute('aria-current', 'page');
   });
 });

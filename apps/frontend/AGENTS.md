@@ -23,15 +23,24 @@
 - Routes (`src/routes.tsx`): `/agents` → `Agents`, `/administration` →
   `Administration` (`requiredRole: 'admin'`); `/login` and
   `/terminal/:name` are outside the route table (handled directly in
-  `App.tsx`); unmatched paths render `NotFound`.
+  `App.tsx`); unmatched paths render `NotFound`. `/agents/:id` →
+  `AgentPage` is also registered directly in `App.tsx`, inside the shell
+  but outside the route table, so it has no nav entry (the sidebar's
+  "Agents" link stays highlighted by prefix match).
+- Every `/api/*` call except the auth bootstrap (`/api/auth/*`,
+  `/api/health`) and the terminal ticket goes through `lib/api.ts`
+  (`apiFetch`/`apiJson`), which dispatches the `auth:unauthorized` window
+  event on a 401; `AuthContext` listens for it and ends the session.
 - `@agents-jukebox/shared` is consumed through its built `dist/` output
   — run `pnpm -C packages/shared build` (or the root build) before
   relying on fresh shared-type changes in the frontend; a stale `dist/`
   silently serves old types.
 - Test helpers live in `src/test/`: `api.ts` (`stubApi`), `fixtures.ts`
   (`ME_USER`, `ME_ADMIN`, `AUTH_INFO`, `authenticatedApi()`,
-  `anonymousApi()`), `renderWithProviders.tsx` (wraps a component in the
-  full provider stack plus a location probe for route assertions).
+  `anonymousApi()`, `makeAgent()`, `AGENT_OWNED`, `AGENT_SHARED`,
+  `AGENT_ADMIN_VIEW` — `authenticatedApi()` defaults `GET /api/agents` to
+  `[]`), `renderWithProviders.tsx` (wraps a component in the full
+  provider stack plus a location probe for route assertions).
 - PatternFly 6 rules: `pf-v6-` class prefix only, semantic `--pf-t--`
   tokens only, never hardcoded colors or spacing, test both themes
   (`pf-v6-theme-dark` on `<html>`), ARIA labels on every control. For

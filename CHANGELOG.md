@@ -10,6 +10,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Agents UI (#82): agent list as cards with 5 s polling, empty/loading/error
+  states and status-transition toasts; create, edit and delete modals (the
+  delete data switch maps to `deleteData`). Agent page `/agents/:id` with a
+  Terminal tab (empty until 8.5) and a Sharing tab for owner/admin (user
+  `sub` or group). Start/Stop/Open are disabled until 8.4. Any mid-session
+  401 from the agent API now returns to the login page (`auth:unauthorized`,
+  #106 item 1).
 - Agent API (#78): `GET`/`POST /api/agents`, `GET`/`PATCH`/`DELETE
   /api/agents/:id`, `PUT /api/agents/:id/shares` behind the session
   gate. Every by-id route goes through `loadAgentForUser` (owner, admin,
