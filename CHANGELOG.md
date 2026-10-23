@@ -15,8 +15,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   dev-install) drive a backend-derived per-harness template env
   (`apps/backend/src/launch/inference-env.ts`) and fixed CLI shims in
   the term bootstrap's wrapper script for qwen, codex and omp
-  (`apps/backend/src/term/bootstrap.ts`). ccbox is wired but blocked on
-  MaaS's `/v1/messages` stream never terminating (`docs/project/lessons.md`).
+  (`apps/backend/src/term/bootstrap.ts`). The six provider profiles are
+  committed under `infra/openshell/profiles/` (no secret values).
+  Verified live with gemma4: ompbox and ocbox answer and run tool
+  calls; cxbox answers but its tool-call turn hangs (#125); ccbox is
+  wired but deferred to #124 (MaaS's `/v1/messages` stream never
+  terminates, `docs/project/lessons.md`).
 - Dev-environment install recipe (#118): `infra/dev-install/install.sh`
   converges a namespace through `check`/`namespace`/`controller`/
   `gateway`/`realm`/`oidc-secret`/`oidc-enable`/`console-secrets`/
@@ -25,6 +29,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   profiles/templates through a new backend ops CLI
   (`apps/backend/src/ops/`), run inside the console pod. No secret
   value is ever an argument, printed, or written under the repo.
+  `shellcheck -x` on the recipe scripts joins the quality gate, and CI
+  runs the recipe's unit tests (`infra/dev-install/lib/*.test.sh`).
 - Console image CI (#115): `console-image.yml` builds and pushes
   `quay.io/rh-aiservices-bu/agents-jukebox` on `vX.Y.Z` tags and on branch
   dispatch (`<branch-slug>-<shortsha>`), registry token as BuildKit
@@ -134,7 +140,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   (`<release>-console`) and the Route pointing at it; values `backend.*` renamed
   `console.*` (a stale `backend:`/`frontend:` overlay fails the render); `NOTES.txt`
   moved under `templates/` so Helm renders it.
-
 - **Deployment docs for the single release (#76).** `deployment.md` =
   fresh-namespace runbook (one namespace = gateway + console, install
   order as copy-paste steps, console topology, gateway service
@@ -167,7 +172,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - Terminal attach for a repo name containing `.` (#69): the attach
   target was `-t <name>`, which tmux 3.7c parses as a pane reference for
   a dotted name and fails; it is now `-t '=<name>:'` (exact match,
-  session only).
+  session only). Such a repo still cannot be launched: the gateway
+  rejects `.` in sandbox names (#121).
 - `/term` upgrade listener no longer crashes the console (#102, fixed by
   #74): request-target parsing is guarded, every upgrade socket gets an
   `'error'` listener before any write, a rejected socket is destroyed
@@ -197,11 +203,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Known issues
 
-- Nothing in this section has run on a cluster yet: the single-release
-  deploy, the live Keycloak login round-trip, admin detection (needs the
-  `agents-jukebox-admins` group and the groups mapper's *Add to ID token*
-  on the dev realm) and the fresh-namespace walk-through (#76) are
-  pending (`docs/project/status.md` § Verify on cluster / host).
+- The single-release deploy, the Keycloak login round-trip and admin
+  detection ran on the dev cluster during M6. Still pending: the #118
+  install on a new cluster (which replaces the #76 fresh-namespace
+  walk-through) and the remaining checks in `docs/project/status.md`
+  § Verify on cluster / host.
 - `pnpm dev` does not pass `DATABASE_URL` to the backend under turbo strict
   env mode (#103); start the backend outside the root dev task.
 - `/term` tickets live in memory per pod: the console must run one replica
@@ -214,7 +220,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   returns to login) and responses carry no CSP header (#106).
 - A PostgreSQL server with a private CA cannot be verified: the chart has
   no CA bundle mount (#107).
-- No harness runs through the console yet (M6 6.1–6.3).
+- ccbox cannot get an answer from MaaS: `/v1/messages` never ends its
+  stream and Claude Code hangs (#124).
+- cxbox tool-call turns hang on MaaS `/v1/responses` (#125); codex's
+  bubblewrap sandbox cannot run under OpenShell and it copies ~430 MB
+  per start (#119).
+- qcbox's MaaS answer is unverified until its provider is recreated with
+  `OPENAI_API_KEY`.
+- omp's tree-sitter grammar downloads fail against the read-only natives
+  dir (#117).
+- Launch returns 500 for a repo name with `.` or `_` (#121); a sandbox
+  delete through the Route can return 504 although it completes, and
+  each terminal detach logs an error-level `exec cancelled` (#122).
+- Harness state and the tmux session do not survive Stop/Start (agent
+  volume, M8 8.3).
 - M7 hardening and doc lows from the #72/#73 reviews and the drift checks
   (#99): items 1–29, partly fixed (14 and 17–23 fixed, by #74–#76 and
   later doc fixes; the rest open).

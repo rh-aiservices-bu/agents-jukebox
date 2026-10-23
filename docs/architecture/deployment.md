@@ -150,7 +150,7 @@ compatible version, that the current `oc` session has cluster-admin,
 that both storage classes exist, that the `keycloak-initial-admin`
 Secret exists in `KEYCLOAK_NAMESPACE` (checked for presence only, never
 read here), that `CONSOLE_TAG` actually exists in the image repository
-(replaces a past silent failure when the tag didn't exist — G1), and
+(replaces a past silent failure when the tag didn't exist), and
 warns on node disk pressure before a cold multi-image pull. Lists every
 failure it finds and exits non-zero rather than letting a later step
 fail confusingly.
@@ -212,7 +212,7 @@ never pruned.
 Reads the `agents-jukebox-gateway` client's current secret from the
 admin API and relays it straight into the `agents-jukebox-oidc` Secret
 — the value only ever exists as pipe bytes between two processes, never
-a shell variable or an argument (contracts, `.omp/plans/m6-118-blueprint.md`).
+a shell variable or an argument (`infra/dev-install/lib/keycloak.sh`).
 Restarts the console Deployment on an actual change only, since its
 OIDC token cache would otherwise keep replaying the old credential.
 
@@ -278,9 +278,9 @@ CLI call inside the console pod.
 
 ### 12. Verify — `verify`
 
-See [§ Fresh-namespace walk-through](#fresh-namespace-walk-through) —
-`install.sh verify` automates everything in that section except the
-browser login itself.
+Automated checks; the browser login and the checks
+[§ Fresh-namespace walk-through](#fresh-namespace-walk-through) lists
+stay manual.
 
 ### Optional: seed repos — `seed-repos`
 
@@ -297,12 +297,12 @@ clones anything.
 have been relying on now need to be explicit in the params file rather
 than inherited from a previous release:
 
-- **`console.image.tag` has no chart default any more** (G1) — a
+- **`console.image.tag` has no chart default any more** — a
   render or upgrade with no tag set fails loudly instead of resolving
   to the stale `"0.3.3"` default that pointed at an image that doesn't
   exist. Set `CONSOLE_TAG` in the params file.
-- **`gitProviderName` is set explicitly by the recipe** (`github-clone`,
-  G3) — the chart's own default is still `git-provider` for chart
+- **`gitProviderName` is set explicitly by the recipe** (`github-clone`)
+  — the chart's own default is still `git-provider` for chart
   consumers who don't use this recipe; a hand-run `helm upgrade
   --reuse-values` from before #118 would have kept whatever value was
   already live, but `install.sh console`'s `--reset-values` does not
@@ -519,46 +519,33 @@ An OIDC-mode gateway rejects mTLS-only calls (see the keycloak doc
 
 ## Fresh-namespace walk-through
 
-Run `./infra/dev-install/install.sh all` (every step, `check` through
-`verify` — see [§ Install order](#install-order)), add the providers
-from [step 9](#9-providers-user-only-never-scripted) yourself (not
-needed for `all` itself to succeed, only for sandboxes to actually
-run), or `./infra/dev-install/install.sh verify` on its own once
-everything above is already up, then confirm the same things by hand:
+Follow [`infra/dev-install/README.md`](../../infra/dev-install/README.md):
+`./infra/dev-install/install.sh all`, then the providers (step 9), then
+its § Manual acceptance. `install.sh verify` covers the automated checks
+(pods Ready, Route admitted, gateway OIDC log line, `/api/health` 200,
+`/api/auth/me` 401, `/api/auth/login` 302 to the realm, profiles and
+templates 6/6). The recipe was trialled end to end on a fresh namespace
+in 2026-10 (#118, PR #127; `docs/project/status.md`).
 
-```sh
-oc -n "$NS" get pods   # openshell-0, agents-jukebox-console-…, agents-jukebox-postgresql-0: Running, Ready
-test "$(oc -n "$NS" get route agents-jukebox -o jsonpath='{.spec.host}')" = "${PUBLIC_URL#https://}" && echo route-host-ok
-oc -n "$NS" logs statefulset/openshell | grep 'OIDC authentication enabled'
-oc -n "$NS" exec deploy/agents-jukebox-console -- node -e "fetch(process.env.AUTH_ISSUER + '/.well-known/openid-configuration').then((r) => console.log(r.status))"   # 200
-curl -fsS "$PUBLIC_URL/api/health"      # {"status":"ok"}
-curl -fsS "$PUBLIC_URL/api/auth/info"   # {"mode":"oauth","oauthLoginUrl":"/api/auth/login"}
-curl -s -o /dev/null -w '%{http_code}\n' "$PUBLIC_URL/api/auth/me"   # 401
-curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' "$PUBLIC_URL/api/auth/login"   # 302 $ISSUER/protocol/openid-connect/auth?…
-```
+Checks the README does not list, worth doing on a new cluster:
 
-Then in the browser:
-
-1. open `$PUBLIC_URL/` → login page "Log in to agents-jukebox";
-2. "Log in with SSO" → Keycloak realm login → sign in as a user in
-   `agents-jukebox-users` and `agents-jukebox-admins`;
-3. back on the Agents page, username in the masthead, Administration
-   page opens;
-4. open `$PUBLIC_URL/api/auth/me` → JSON with `username`, `groups`
-   containing `agents-jukebox-admins`, `roles: ["admin"]`;
-5. open `$PUBLIC_URL/api/sandboxes` → HTTP 200 JSON (console → gateway
-   over mTLS + bearer);
-6. user menu → Log out → Keycloak confirmation → login page.
-
-Fix every doc gap found in this file before recording.
+- the console reaches the issuer from inside the pod:
+  `oc -n "$NS" exec deploy/agents-jukebox-console -- node -e
+  "fetch(process.env.AUTH_ISSUER + '/.well-known/openid-configuration').then((r) => console.log(r.status))"`
+  → 200;
+- `curl -fsS "$PUBLIC_URL/api/auth/info"` →
+  `{"mode":"oauth","oauthLoginUrl":"/api/auth/login"}`;
+- in the browser, after the SSO login: the username is in the masthead,
+  the Administration page opens, `$PUBLIC_URL/api/sandboxes` returns
+  200 JSON (console → gateway over mTLS + bearer), and user menu → Log
+  out passes through Keycloak's logout confirmation page back to the
+  login page.
 
 ### Record the run
 
-Paste into `docs/project/status.md` § Dev cluster state:
-
-```text
-- Fresh-namespace walk-through (#76), <YYYY-MM-DD>: namespace `<ns>`, image `<tag>`, gateway 0.1.5 OIDC on; login as `<user>` → `/api/auth/me` roles `["admin"]`; logout via the Keycloak confirmation page; doc gaps: <none | each fixed here or filed as #N>.
-```
+Record the result in `docs/project/status.md` § Dev cluster state (date,
+namespace, image, gateway version, login user and roles, doc gaps fixed
+or filed), and fix every doc gap found in the README or this file.
 
 ### Teardown
 

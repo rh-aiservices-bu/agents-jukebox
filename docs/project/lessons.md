@@ -127,6 +127,17 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   release in a fresh namespace does not collide. Its
   `checksum/gateway-config` annotation rolls the gateway on a
   `gatewayConfig` change (rendered locally with `helm template`, #76).
+- **Sandbox names: lowercase alphanumerics and `-` only (#69 live
+  check).** The gateway rejects a name containing `.` or `_` (`name
+  must contain only lowercase alphanumeric characters or hyphens`),
+  although the console's `NAME_PATTERN` accepts both for repos; the
+  launch then fails with a bare 500
+  ([#121](https://github.com/rh-aiservices-bu/agents-jukebox/issues/121)).
+- **A sandbox delete outlasts the OpenShift router's 30 s timeout (#69
+  and #70 live checks).** `DELETE /api/sandboxes/:name` through the
+  Route often returns 504 after 30 s while the backend still waits for
+  the drain; the sandbox reaches `deleted` about 10–40 s later anyway
+  ([#122](https://github.com/rh-aiservices-bu/agents-jukebox/issues/122)).
 
 ## tmux 3.7c (#69, reproduced locally against the version the images ship)
 
@@ -259,15 +270,25 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   Both endpoints return a valid, complete event sequence through
   `message_stop`/`response.completed` in well under a second, but the
   HTTP chunked-transfer connection then stays open until the client's
-  own timeout. codex survives because its Responses client stops
-  reading at `response.completed`; Claude Code's Bun HTTP client never
+  own timeout. codex survives a plain prompt because its Responses
+  client stops reading at `response.completed`, but its tool-call turn
+  (the request carrying the tool definitions) never completes: no
+  `function_call`, no assistant item, until the user interrupts (#70
+  live acceptance, filed as
+  [#125](https://github.com/rh-aiservices-bu/agents-jukebox/issues/125)).
+  Claude Code's Bun HTTP client never
   yields the chunks to its SSE reader and hangs indefinitely
   (`timeout 240` → rc 124, `ANTHROPIC_LOG=debug` shows "Slow first byte"
   after the 200). `curl --raw` shows the missing `0\r\n` directly on the
   wire. Not root-caused between MaaS/vLLM and the OpenShell L7 relay — a
   direct call from outside the sandbox with the real key is needed to
-  tell them apart (`.omp/plans/m6-spike-sc.md` §6 step 9). ccbox is wired
-  but blocked on this until a translating proxy or an upstream fix lands.
+  tell them apart (spike S-C, summarized in
+  [`spikes/S8-provider-profiles.md`](spikes/S8-provider-profiles.md)
+  § Follow-up: spike S-C). ccbox is wired but blocked on this until a
+  translating proxy or an upstream fix lands
+  ([#124](https://github.com/rh-aiservices-bu/agents-jukebox/issues/124)).
+  `/v1/chat/completions` is the only MaaS route every harness can rely
+  on today (ompbox and ocbox use it and pass prompt + tool call).
 - **Template env cannot alias one variable to another (#70, spike
   S-C).** `OPENAI_API_KEY="$QWEN_API_KEY"`-style aliasing inside a
   template's env map does not expand — the credential env var must be
@@ -283,6 +304,17 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   pointed at MaaS via `-c model_provider=…` flags (or a seeded
   `$CODEX_HOME/config.toml`), which is why codex's MaaS wiring is a term
   wrapper shim (`term/bootstrap.ts`) rather than template env.
+- **codex's `-c` flags force embedded mode (#70 live acceptance).**
+  With the term shim's `-c model_provider=…` overrides, codex warns
+  `Running without the shared background server` and spawns no `codex
+  app-server` daemon at all, so the lingering-daemon half of #119 does
+  not occur on the MaaS-wired path; the bubblewrap warning remains.
+- **omp opens a first-run setup wizard before the prompt (#69, #70
+  live checks).** On a fresh sandbox, omp shows `Setup step 1 of 5 —
+  Sign in to your providers` first. One Ctrl-C (or Esc) exits the
+  wizard into the normal prompt, with the MaaS model already selected
+  by the term shim's `--model`. Text typed while the wizard is up lands
+  in its provider search box, not in a prompt.
 - **qwen's `--allowed-tools` swallows a following positional argument
   (#70, spike S-C).** It is an array-valued flag; the prompt must be
   given before `--allowed-tools`, not after.
