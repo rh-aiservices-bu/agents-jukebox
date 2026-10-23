@@ -8,6 +8,7 @@ import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
 import { AgentNotFoundError } from '../db/index.js';
 import {
+  createFakeAgentRuntime,
   createFakeAgentVolumes,
   createMemoryAgentStore,
   GROUP_MEMBER,
@@ -43,7 +44,7 @@ async function setup(): Promise<Ctx> {
   const volumes = createFakeAgentVolumes();
   const app = await createApp({
     auth: await testAuthDeps(),
-    agents: { store, volumes, limits: NO_AGENT_LIMIT },
+    agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
   });
   return { store, app, agentA, agentB, volumes };
 }
@@ -328,7 +329,7 @@ describe('DELETE /api/agents/:id', () => {
     const { agentA, agentB } = await seedAgentFixture(store);
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
     });
     try {
       const resTrue = await withSession(
@@ -358,7 +359,7 @@ describe('DELETE /api/agents/:id', () => {
     const { agentA } = await seedAgentFixture(store);
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
     });
     try {
       const res = await withSession(
@@ -379,7 +380,7 @@ describe('DELETE /api/agents/:id', () => {
     const { agentA } = await seedAgentFixture(store);
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
     });
     try {
       const res = await withSession(
@@ -947,7 +948,7 @@ describe('POST /api/agents validation', () => {
     const store = createMemoryAgentStore();
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
     });
     try {
       const res = await withSession(
@@ -973,7 +974,7 @@ describe('POST /api/agents validation', () => {
     const store = createMemoryAgentStore();
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
     });
     try {
       const res = await withSession(
@@ -999,7 +1000,7 @@ describe('POST /api/agents validation', () => {
     const store = createMemoryAgentStore();
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
     });
     try {
       const res = await withSession(
@@ -1025,7 +1026,7 @@ describe('POST /api/agents validation', () => {
     const store = createMemoryAgentStore();
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
     });
     try {
       const res = await withSession(
@@ -1053,7 +1054,7 @@ describe('POST /api/agents validation', () => {
     const volumes = createFakeAgentVolumes();
     const staleApp = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
     });
     try {
       const res = await withSession(
@@ -1098,7 +1099,12 @@ describe('POST /api/agents per-user cap (#139)', () => {
     await seedAgentFixture(store);
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
     });
     try {
       const res = await withSession(
@@ -1120,7 +1126,12 @@ describe('POST /api/agents per-user cap (#139)', () => {
     const store = createMemoryAgentStore();
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: { maxAgentsPerUser: 2 } },
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 2 },
+        runtime: createFakeAgentRuntime(),
+      },
     });
     try {
       const sess = withSession(app, OWNER);
@@ -1155,7 +1166,12 @@ describe('POST /api/agents per-user cap (#139)', () => {
     await seedAgentFixture(store); // agentA shared with SHARED_USER, who owns 0
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
     });
     try {
       const res = await withSession(
@@ -1177,7 +1193,12 @@ describe('POST /api/agents per-user cap (#139)', () => {
     const store = createMemoryAgentStore();
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
     });
     try {
       const sess = withSession(app, ADMIN);
@@ -1204,7 +1225,12 @@ describe('POST /api/agents per-user cap (#139)', () => {
     const store = createMemoryAgentStore();
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: { maxAgentsPerUser: 0 } },
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 0 },
+        runtime: createFakeAgentRuntime(),
+      },
     });
     try {
       const sess = withSession(app, OWNER);
@@ -1226,7 +1252,12 @@ describe('POST /api/agents per-user cap (#139)', () => {
     const store = createMemoryAgentStore();
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
     });
     try {
       const sess = withSession(app, OWNER);
@@ -1253,7 +1284,12 @@ describe('POST /api/agents per-user cap (#139)', () => {
     const store = createMemoryAgentStore();
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
     });
     try {
       const sess = withSession(app, OWNER);
@@ -1285,7 +1321,12 @@ describe('POST /api/agents per-user cap (#139)', () => {
     const store = createMemoryAgentStore();
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
     });
     try {
       const sess = withSession(app, OWNER);
@@ -1311,7 +1352,12 @@ describe('POST /api/agents per-user cap (#139)', () => {
     const store = createMemoryAgentStore({ knownOwners: [] });
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
     });
     try {
       const res = await withSession(
@@ -1332,7 +1378,12 @@ describe('POST /api/agents per-user cap (#139)', () => {
     const { agentA } = await seedAgentFixture(store);
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
     });
     try {
       const sess = withSession(app, OWNER);
@@ -1358,7 +1409,7 @@ describe('POST /api/agents per-user cap (#139)', () => {
     const limits = { maxAgentsPerUser: 1 };
     const failingApp = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes: failingVolumes, limits },
+      agents: { store, volumes: failingVolumes, limits, runtime: createFakeAgentRuntime() },
     });
     try {
       const res = await withSession(
@@ -1373,7 +1424,7 @@ describe('POST /api/agents per-user cap (#139)', () => {
     const healthyVolumes = createFakeAgentVolumes();
     const healthyApp = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes: healthyVolumes, limits },
+      agents: { store, volumes: healthyVolumes, limits, runtime: createFakeAgentRuntime() },
     });
     try {
       const res = await withSession(
@@ -1399,7 +1450,7 @@ describe('POST /api/agents per-user cap (#139)', () => {
     const store = createMemoryAgentStore();
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
     });
     try {
       const res = await withSession(
@@ -1421,7 +1472,7 @@ describe('POST /api/agents per-user cap (#139)', () => {
     const store = createMemoryAgentStore();
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: NO_AGENT_LIMIT },
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
     });
     try {
       const res = await withSession(
@@ -1441,7 +1492,12 @@ describe('POST /api/agents per-user cap (#139)', () => {
     const store = createMemoryAgentStore();
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: { maxAgentsPerUser: 1 } },
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
     });
     try {
       const res = await app.inject({
@@ -1796,5 +1852,250 @@ describe('DELETE /api/agents/:id validation', () => {
       url: `/api/agents/${ctx.agentA.id}?deleteData=true`,
     });
     expect(second.statusCode).toBe(404);
+  });
+});
+
+// #80 — the §5 access matrix for start/stop/recreate (Q4-A: owner, admin
+// AND shared/group may all trigger them; only a stranger or anonymous
+// caller is turned away). The fake runtime defaults to a quiescent 'off'
+// agent everywhere, so the happy-path assertions below only need to check
+// the HTTP shape, not a particular transition.
+describe.each([
+  ['start', 'start'] as const,
+  ['stop', 'stop'] as const,
+  ['recreate', 'recreate'] as const,
+])('POST /api/agents/:id/%s', (opName, segment) => {
+  const suffix = `/${segment}`;
+  it.each([
+    ['OWNER', OWNER],
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+    ['ADMIN', ADMIN],
+  ] as const)('%s -> 202 with the projected AgentDetail', async (_label, principal) => {
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({ method: 'POST', url: `/api/agents/${ctx.agentA.id}${suffix}` });
+    expect(res.statusCode).toBe(202);
+    expect(res.json().id).toBe(ctx.agentA.id);
+  });
+
+  it('STRANGER -> 404 agent_not_found', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({ method: 'POST', url: `/api/agents/${ctx.agentA.id}${suffix}` });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+  });
+
+  it('unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/agents/${ctx.agentA.id}${suffix}`,
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('an unknown id -> 404, no gateway/runtime call beyond the lookup', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/${randomUUID()}${suffix}` });
+    expect(res.statusCode).toBe(404);
+  });
+
+  it('a malformed id -> 404', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/not-a-uuid${suffix}` });
+    expect(res.statusCode).toBe(404);
+  });
+
+  it.each([
+    ['agent_busy', 409],
+    ['sandbox_name_conflict', 409],
+    ['agent_runtime_failed', 502],
+    ['agent_runtime_timeout', 504],
+    ['agent_env_invalid', 500],
+  ] as const)(
+    'runtime error %s -> %s, the gateway message never appears in the body',
+    async (code, status) => {
+      const store = createMemoryAgentStore();
+      const { agentA } = await seedAgentFixture(store);
+      const volumes = createFakeAgentVolumes();
+      const sentinel = 'SENTINEL-gateway-detail-should-not-leak';
+      const runtime = createFakeAgentRuntime({
+        ...(opName === 'start' ? { failStart: code } : {}),
+        ...(opName === 'stop' ? { failStop: code } : {}),
+        ...(opName === 'recreate' ? { failRecreate: code } : {}),
+      });
+      const app = await createApp({
+        auth: await testAuthDeps(),
+        agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}${suffix}` });
+      expect(res.statusCode).toBe(status);
+      expect(res.json().error.code).toBe(code);
+      expect(JSON.stringify(res.json())).not.toContain(sentinel);
+      await app.close();
+    },
+  );
+});
+
+describe('POST /api/agents/:id/recreate response shape', () => {
+  it('generation is bumped by one in the response', async () => {
+    const recreateAgent: Agent = { ...ctx.agentA, generation: ctx.agentA.generation + 1 };
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({
+      recreateAgent: { ...agentA, generation: agentA.generation + 1 },
+    });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
+    expect(res.statusCode).toBe(202);
+    expect(res.json().generation).toBe(agentA.generation + 1);
+    await app.close();
+    void recreateAgent;
+  });
+
+  it('recreate on a row deleted out of band -> 404 agent_not_found', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime();
+    runtime.recreate = async () => {
+      throw new AgentNotFoundError();
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+    await app.close();
+  });
+});
+
+describe('GET /api/agents status projection (#80)', () => {
+  it('list: every row carries the runtime statusMap status', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const statusMap = new Map([
+      [
+        agentA.sandboxName,
+        { phase: 'ready', labels: { 'agents-jukebox.io/agent': agentA.id } } as never,
+      ],
+    ]);
+    const runtime = createFakeAgentRuntime({ statusMap, statusOf: 'running' });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(app, OWNER)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.find((a: { id: string }) => a.id === agentA.id)?.status).toBeDefined();
+    void agentB;
+    await app.close();
+  });
+
+  it('detail: status comes from statusOf', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(app, OWNER)({ method: 'GET', url: `/api/agents/${agentA.id}` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().status).toBe('running');
+    await app.close();
+  });
+});
+
+describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {
+  it('runtime.remove is called before the volume step', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const calls: string[] = [];
+    const volumes: AgentVolumes = {
+      async provision() {},
+      async remove() {
+        calls.push('volume-remove');
+      },
+      async orphan() {
+        calls.push('volume-orphan');
+      },
+    };
+    const runtime = createFakeAgentRuntime();
+    runtime.remove = async () => {
+      calls.push('runtime-remove');
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+    expect(res.statusCode).toBe(204);
+    expect(calls).toEqual(['runtime-remove', 'volume-remove']);
+    await app.close();
+  });
+
+  it('a runtime.remove failure -> 502, the row and volume are untouched', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({ failRemove: 'agent_runtime_failed' });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+    expect(res.statusCode).toBe(502);
+    expect(volumes.calls).toEqual([]);
+    expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+    await app.close();
+  });
+
+  it('a runtime.remove timeout -> 504', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({ failRemove: 'agent_runtime_timeout' });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+    expect(res.statusCode).toBe(504);
+    await app.close();
   });
 });

@@ -5,9 +5,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { createApp } from '../app.js';
 import type { TicketStore } from '../auth/tickets.js';
-import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES, DEFAULT_PROVIDERS } from '../config.js';
+import { type BackendConfig, DEFAULT_HARNESS_CATALOG, DEFAULT_PROVIDERS } from '../config.js';
 import type { GatewayClient, TermSessionControl, TermStreamEvent } from '../gateway/client.js';
-import { TEST_PUBLIC_URL, TEST_USER, testAuthDeps, withSession } from './helpers/auth.js';
+import {
+  TEST_ADMIN,
+  TEST_PUBLIC_URL,
+  TEST_USER,
+  testAuthDeps,
+  withSession,
+} from './helpers/auth.js';
 
 const SANDBOX = 'sb-1';
 
@@ -289,10 +295,7 @@ const toGatewayClient = (fake: FakeGateway): GatewayClient =>
     createClone: vi.fn(),
     getStatus: vi.fn(),
     deleteAndWait: vi.fn(),
-    createLaunch: vi.fn(),
-    createTemplate: vi.fn(),
-    deleteTemplate: vi.fn(),
-    listTemplates: vi.fn(),
+    createAgentSandbox: vi.fn(),
     listCloneSweepCandidates: vi.fn(),
     listSandboxes: vi.fn(),
     getSandbox: vi.fn(),
@@ -317,7 +320,7 @@ function makeConfig(): BackendConfig {
     sharedEnvConfigMap: 'agents-jukebox-shared-env',
     gitProviderName: 'git-provider',
     reposRoot: '/tmp/term-test-repos',
-    harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
+    harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },
     reposPvcClaim: 'repos-pvc',
     port: 3000,
@@ -809,7 +812,7 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
     });
   });
 
-  it('case 17: POST /api/term/ticket — 200 authenticated, 401 anonymous, 400 bad name', async () => {
+  it('case 17: POST /api/term/ticket — 200 admin, 403 non-admin, 401 anonymous, 400 bad name', async () => {
     const fake = new FakeGateway({ lsExit: 0 });
     const auth = await testAuthDeps();
     const app = await createApp({
@@ -818,13 +821,25 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
     });
     apps.push(app);
 
-    const ok = await withSession(app)({
+    const ok = await withSession(
+      app,
+      TEST_ADMIN,
+    )({
       method: 'POST',
       url: '/api/term/ticket',
       payload: { sandbox: SANDBOX },
     });
     expect(ok.statusCode).toBe(200);
     expect(ok.json().ticket).toBeTypeOf('string');
+
+    // D9: /api/term/ticket is admin-only (no per-sandbox ownership check
+    // exists today — the F5 gap).
+    const forbidden = await withSession(app)({
+      method: 'POST',
+      url: '/api/term/ticket',
+      payload: { sandbox: SANDBOX },
+    });
+    expect(forbidden.statusCode).toBe(403);
 
     const anon = await app.inject({
       method: 'POST',
@@ -833,7 +848,10 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
     });
     expect(anon.statusCode).toBe(401);
 
-    const bad = await withSession(app)({
+    const bad = await withSession(
+      app,
+      TEST_ADMIN,
+    )({
       method: 'POST',
       url: '/api/term/ticket',
       payload: { sandbox: 'BAD NAME' },

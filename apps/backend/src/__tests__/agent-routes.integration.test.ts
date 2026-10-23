@@ -6,7 +6,11 @@ import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
 import { upsertUser } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
-import { createFakeAgentVolumes, NO_AGENT_LIMIT } from './helpers/agents.js';
+import {
+  createFakeAgentRuntime,
+  createFakeAgentVolumes,
+  NO_AGENT_LIMIT,
+} from './helpers/agents.js';
 import { testAuthDeps, withSession } from './helpers/auth.js';
 import { createTestSchema, describeWithDatabase } from './helpers/test-database.js';
 
@@ -42,6 +46,7 @@ async function withApiDb(
         opts?.maxAgentsPerUser === undefined
           ? NO_AGENT_LIMIT
           : { maxAgentsPerUser: opts.maxAgentsPerUser },
+      runtime: createFakeAgentRuntime(),
     },
   });
   try {

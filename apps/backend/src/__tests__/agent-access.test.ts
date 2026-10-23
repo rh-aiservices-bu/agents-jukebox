@@ -1,4 +1,5 @@
 import type { Agent, AgentShare } from '@agents-jukebox/shared';
+import { agentSandboxName } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 import {
   AGENT_NOT_FOUND,
@@ -9,8 +10,9 @@ import {
 } from '../agents/access.js';
 
 function makeAgent(overrides: Partial<Agent> = {}): Agent {
+  const id = overrides.id ?? 'a0000000-0000-4000-8000-000000000001';
   return {
-    id: 'a0000000-0000-4000-8000-000000000001',
+    id,
     name: 'my-agent',
     description: '',
     ownerSub: 'owner-sub',
@@ -19,6 +21,7 @@ function makeAgent(overrides: Partial<Agent> = {}): Agent {
     volumeName: 'agent-a0000000-0000-4000-8000-000000000001',
     sharedVolumeName: null,
     generation: 1,
+    sandboxName: agentSandboxName(id),
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-01T00:00:00.000Z',
     ...overrides,

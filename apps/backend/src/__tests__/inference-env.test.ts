@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   deriveInferenceEnv,
-  harnessTemplateEnv,
+  harnessEnvironment,
   INFERENCE_BASE_URL_KEY,
   INFERENCE_MODEL_KEY,
 } from '../launch/inference-env.js';
@@ -72,13 +72,13 @@ describe('deriveInferenceEnv', () => {
   it('returns {} for every harness when neither key is set', () => {
     for (const harness of ['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox'] as const) {
       expect(deriveInferenceEnv(harness, {})).toStrictEqual({});
-      expect(harnessTemplateEnv(harness, {})).toStrictEqual({});
+      expect(harnessEnvironment(harness, {})).toStrictEqual({});
     }
   });
 
-  it('harnessTemplateEnv merges sharedEnv with the derived env', () => {
+  it('harnessEnvironment merges sharedEnv with the derived env', () => {
     const sharedEnv = { ...SHARED_ENV, TZ: 'UTC' };
-    expect(harnessTemplateEnv('qcbox', sharedEnv)).toStrictEqual({
+    expect(harnessEnvironment('qcbox', sharedEnv)).toStrictEqual({
       ...sharedEnv,
       OPENAI_BASE_URL: B,
       OPENAI_MODEL: M,

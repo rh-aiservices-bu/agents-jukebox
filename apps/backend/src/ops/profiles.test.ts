@@ -216,13 +216,9 @@ function makeFakes(): ProfilesGatewayFakes {
 function makeGateway(fakes: ProfilesGatewayFakes): GatewayClient {
   return {
     createClone: vi.fn(),
-    createLaunch: vi.fn(),
+    createAgentSandbox: vi.fn(),
     getStatus: vi.fn(),
     deleteAndWait: vi.fn(),
-    createTemplate: vi.fn(),
-    deleteTemplate: vi.fn(),
-    listTemplates: vi.fn(),
-    getTemplate: vi.fn(),
     listSandboxes: vi.fn(),
     getSandbox: vi.fn(),
     execInteractive: vi.fn(),
