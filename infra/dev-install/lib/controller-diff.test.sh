@@ -41,7 +41,7 @@ _ensure_cache_dir() { :; } # each scenario sets CACHE_DIR/TMPD itself
 oc() {
   case "$1 $2" in
     "get namespace")
-      [ "$NS_EXISTS" = "1" ] && return 0 || return 1
+      if [ "$NS_EXISTS" = "1" ]; then return 0; else return 1; fi
       ;;
     "diff --server-side")
       echo "diff" >>"$CALL_LOG"

@@ -31,7 +31,7 @@ TEST_USER="aj-test"
 # Stub kc_api to always fail, as if every Keycloak admin-API call were
 # hitting a dead server — this is exactly the scenario B4 was about:
 # does a failing call inside an `if`-called function still abort?
-# shellcheck disable=SC2329 # invoked indirectly: shadows keycloak.sh's own kc_api for every call below
+# shellcheck disable=SC2329,SC2317 # invoked indirectly: shadows keycloak.sh's own kc_api for every call below (SC2329 on shellcheck >=0.9, SC2317 on older versions — the CI runner's shellcheck flags this one as SC2317)
 kc_api() { return 22; }
 
 fail=0

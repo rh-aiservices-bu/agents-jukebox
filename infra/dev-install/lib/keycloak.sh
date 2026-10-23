@@ -248,8 +248,9 @@ _realm_ensure_test_user() {
     existing=$(kc_api GET "/users?username=${TEST_USER}&exact=true" | jq -c '.[0] // empty') ||
       die "failed to re-fetch test user $TEST_USER after creating it"
     user_id=$(jq -r '.id' <<<"$existing")
-    [ -n "$user_id" ] && [ "$user_id" != "null" ] ||
+    if [ -z "$user_id" ] || [ "$user_id" = "null" ]; then
       die "test user $TEST_USER not found immediately after creating it"
+    fi
 
     kc_api PUT "/users/${user_id}/groups/${admins_id}" --data-binary '{}' ||
       die "failed to add test user $TEST_USER to agents-jukebox-admins"
