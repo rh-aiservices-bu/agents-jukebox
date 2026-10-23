@@ -32,10 +32,11 @@
 # ever printed to stdout/stderr, ever written to a file this repo tracks,
 # and never lands in $TMPD or shell history. The Keycloak admin password,
 # the gateway client secret, and the generated console/PG secrets all flow
-# by pipe, /dev/stdin or process substitution only. The one secret this
-# recipe persists to disk — the generated test-user password — goes to a
-# 0600 file under logs/credentials/dev-install/ (gitignored); only its PATH
-# is ever printed. This script never takes a secret as an argument or an
+# by pipe, /dev/stdin or process substitution only. The secrets this
+# recipe persists to disk — the generated test-user passwords, one per
+# TEST_USER/TEST_USERS_NONADMIN username — go to 0600 files under
+# logs/credentials/dev-install/ (gitignored); only their paths are ever
+# printed. This script never takes a secret as an argument or an
 # env var, and provider credentials are never its concern at all — see
 # providers.md, run by the user in their own shell.
 set -euo pipefail

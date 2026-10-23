@@ -125,6 +125,11 @@ done
 
 - Log in through the console's Route in a browser as the Keycloak test
   user (or your own admin-group user) and confirm the SSO round trip.
+- To live-verify owner/shared-user/stranger paths (admin-only legacy
+  routes, runtime-action 403s, stranger 404s — 8.5/#81), set
+  `TEST_USERS_NONADMIN` and log in as one of those usernames too: it is
+  a non-admin member of `agents-jukebox-users` only, so it exercises
+  the 403/404 paths a `TEST_USER` admin never hits.
 - Create an agent for each of the five harnesses, Start it, and confirm
   it reaches `running` (#80 — agents replace the launch-flow sandboxes
   this step used to create).
@@ -179,13 +184,15 @@ recipe doesn't set.
 
 ## What this never does
 
-- Never prints, logs, or writes a secret value anywhere but the one
-  gitignored 0600 test-user password file (ADR-014). That file is
-  keyed on the namespace, not on `TEST_USER` — one test user per
-  namespace per checkout. Changing `TEST_USER` and re-running `realm`
-  against the same namespace creates the new Keycloak user but then
-  dies writing the password, because the old namespace's password file
-  is still there; see the `TEST_USER` comment in `params.env.example`.
+- Never prints, logs, or writes a secret value anywhere but the
+  gitignored 0600 test-user password files (ADR-014): one for
+  `TEST_USER`, keyed on the namespace (one admin test user per
+  namespace per checkout), plus one per `TEST_USERS_NONADMIN` username,
+  keyed on namespace and username (#147). Changing `TEST_USER` and
+  re-running `realm` against the same namespace creates the new
+  Keycloak user but then dies writing the password, because the old
+  namespace's password file is still there; see the `TEST_USER` and
+  `TEST_USERS_NONADMIN` comments in `params.env.example`.
 - Never deploys or manages Keycloak itself (ADR-007, amended) — only
   configures the one realm, through its admin API.
 - Never creates provider credentials (invariant 3, ADR-012) — see
