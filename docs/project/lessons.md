@@ -11,7 +11,7 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 
 | Component | Version |
 |---|---|
-| OpenShift | 4.21.35 (single node, OVN-Kubernetes, ODF CephFS RWX) |
+| OpenShift | 4.21.36 (single node, OVN-Kubernetes, ODF CephFS RWX) |
 | Agent Sandbox controller | v1.0.6 |
 | OpenShell gateway / supervisor / runtime / CLI | 0.1.5 (since 2026-10-22, #109) |
 | `openshell` namespace SCC uid range | 1000790000/10000 |
@@ -150,6 +150,22 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   level and governs above it. DNS is metadata, not egress.
 - OpenShift OAuth issues opaque tokens with no JWKS; unusable as the
   gateway's OIDC source. Keycloak (RHBK) is the issuer (ADR-007).
+- **`oc apply --server-side` can conflict with a prior web-console
+  edit's field manager** (observed name "Mozilla" — the browser-based
+  admin console's own SSA client identifies itself that way). A
+  server-side apply with a different, named field manager then fails
+  with a conflict rather than silently overwriting; `--force-conflicts`
+  resolves it by taking ownership of the contested fields, so use it
+  only once the conflict is understood, not as a default (#118's
+  `install.sh controller` step takes this path only after a plain apply
+  fails on that specific conflict, and logs when it does).
+- **`partialImport` with `ifResourceExists=OVERWRITE` deletes and
+  re-creates clients** — this regenerates the gateway client's UUID
+  and its secret on every import, which breaks whatever Secret already
+  carries that secret and fails a "re-run is a no-op" requirement. This
+  is why the dev-install recipe (#118, `install.sh realm`) reconciles
+  the realm per resource (GET → merge → PUT) against the Keycloak admin
+  API instead of ever calling `partialImport`.
 - Kata runtime class: plumbing works, runtime unavailable on this cluster
   (S9 no-go).
 - Image pulls of the ccbox images take ~2 min cold; a sandbox is `ready`

@@ -69,6 +69,7 @@ The gate is the contract for every change. Run it locally before pushing and it 
 - Toolchain: Node 22 (version in `.nvmrc`); pnpm 9.15.9 pinned by the `packageManager` field (CI installs it via `pnpm/action-setup`; host shells install pnpm 9 directly — no Corepack). On a fresh clone run `pnpm install` (host side — the dev container does not install packages).
 - Full gate (CI `quality` job runs `lint → typecheck → build → dedupe`; tests run in the separate CI `test` job):
   - `pnpm lint` (Biome, `--error-on-warnings` — raw: `biome check --error-on-warnings .`)
+  - `shellcheck -x infra/dev-install/*.sh infra/dev-install/lib/*.sh .github/scripts/*.sh`
   - `pnpm typecheck`
   - `pnpm build`
   - `pnpm test`
@@ -134,10 +135,14 @@ The gate is the contract for every change. Run it locally before pushing and it 
 
 Semantic versioning (`X.Y.Z`) on the release tag. `0.x` while pre-1.0.
 
-Version surfaces (bump together): Chart `version` and `appVersion`, the
-`version` of `apps/backend`, `apps/frontend` and `packages/shared`
-`package.json`, and `console.image.tag` in the chart values. One image,
-`quay.io/rh-aiservices-bu/agents-jukebox`, built and pushed by
+Version surfaces (bump together): Chart `version` and `appVersion`, and
+the `version` of `apps/backend`, `apps/frontend` and `packages/shared`
+`package.json`. `console.image.tag` is NOT one of these — the chart
+ships it as a required `""` (no default) specifically so every deploy
+must name an explicit image tag; `infra/dev-install` sets it from the
+params file's `CONSOLE_TAG`, independently of the chart's own version.
+One image, `quay.io/rh-aiservices-bu/agents-jukebox`, built and pushed
+by
 `.github/workflows/console-image.yml` from the repo-root `Dockerfile` —
 never built on the host for a real push:
 

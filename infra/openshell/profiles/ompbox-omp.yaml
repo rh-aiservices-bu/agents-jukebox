@@ -1,0 +1,29 @@
+# MaaS host is substituted at install; see infra/dev-install/README.md
+id: m8-ompbox-omp-maas
+display_name: ompbox omp via RHOAI MaaS
+description: "omp CLI inside quay.io/guimou/ompbox calling the RHOAI MaaS OpenAI-compatible gateway — launch with AIAND_BASE_URL=https://maas.invalid/v1 (omp's aiand provider discovery)\
+  \ and AIAND_API_KEY as the provider env"
+category: inference
+inference_capable: true
+credentials:
+- name: api_key
+  description: MaaS API key for m8-ompbox-omp-maas (user-supplied)
+  env_vars:
+  - AIAND_API_KEY
+  required: true
+  auth_style: bearer
+  header_name: authorization
+discovery:
+  credentials:
+  - api_key
+endpoints:
+- host: maas.invalid
+  port: 443
+  path: /v1/**
+  protocol: rest
+  access: read-write
+  enforcement: enforce
+binaries:
+- /usr/bin/curl
+- /usr/local/bin/curl
+- /usr/local/bin/omp

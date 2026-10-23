@@ -80,7 +80,7 @@ on 2026-10-22 (#109):
 
 | Component | Version (observed) | Install method |
 | --- | --- | --- |
-| Agent Sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller:v1.0.6` (CRD `sandboxes.agents.x-k8s.io/v1beta1`) | `kubectl apply -f sandbox.yaml` from the release — the one-time install spike #1 (S5) does. **Alternative, not validated here:** on OpenShift AI 3.5 the Red Hat build of Agent Sandbox is an OLM Subscription (`agent-sandbox-operator`, channel `preview-0.9`, same CRD group); the AgentOps workshop runs the gateway on it. Install one or the other, never both |
+| Agent Sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller:v1.0.6` (CRD `sandboxes.agents.x-k8s.io/v1beta1`) | `oc apply --server-side -f sandbox.yaml` from the release — `install.sh controller` (#118) downloads and verifies [`sandbox.yaml`](https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.6/sandbox.yaml) (sha256 `b995db5839f2bdca3a24b8bbefdec405df662d6dd223eec8f5dc74098c974231`) before applying it. **Alternative, not validated here:** on OpenShift AI 3.5 the Red Hat build of Agent Sandbox is an OLM Subscription (`agent-sandbox-operator`, channel `preview-0.9`, same CRD group); the AgentOps workshop runs the gateway on it. Install one or the other, never both |
 | OpenShell gateway | `helm-chart-0.1.5` (OCI `ghcr.io/nvidia/openshell/helm-chart`; gateway/supervisor/sandbox-runtime images 0.1.5) | Helm chart, one release per namespace — § Install order step 3 |
 | `openshell` CLI | 0.1.5 | Linux musl tarball from the GitHub release |
 
@@ -109,209 +109,214 @@ breach node etiquette (see S9 §1).
 ## Prerequisites
 
 - **Access**: cluster-admin (or an equivalent cluster-scoped grant) on
-  the target cluster. Step 0 reads the cluster-scoped
-  `ingresses.config.openshift.io`; step 1 reads CRDs/StorageClasses;
-  step 3's gateway chart creates a ClusterRole/ClusterRoleBinding
+  the target cluster — `install.sh check` verifies this
+  (`oc auth can-i '*' '*' --all-namespaces`) before anything else runs.
+  The gateway chart creates a ClusterRole/ClusterRoleBinding
   (`openshell-node-reader-$NS`, see
-  [§ Fresh-cluster gotchas](#fresh-cluster-gotchas)). A project-admin
-  alone fails at steps 0, 1 and 3 with `Forbidden`.
-- **CLI tools**, on whichever machine runs each step: `oc`, `helm`
-  ≥ 3.8 (OCI registry support, needed by steps 3 and 5), `podman`
-  (only for the step-6 host fallback), `jq`, `openssl`, `curl`.
-- **Not every step is the same shell.** Steps 0, 1, 2, 3, 5, 7 and 8
-  are `sh` blocks meant to run top to bottom in one shell, with the
-  variables exported in step 0 still in scope. **Step 4 is a Keycloak
-  admin-console (UI) task** — there is no shell block to paste. **Step
-  6 (image build/push) is a GitHub Actions dispatch** (or a release
-  tag push), not a shell block; only its host fallback needs `podman`
-  and registry credentials on a machine, and even that fallback needs
-  nothing from step 0 beyond `$TAG`. **Step 9 is a link** to
-  [§ Fresh-namespace walk-through](#fresh-namespace-walk-through), not
-  a shell block.
+  [§ Fresh-cluster gotchas](#fresh-cluster-gotchas)); a project-admin
+  alone fails that step with `Forbidden`.
+- **CLI tools**, on whichever machine runs `install.sh`: `oc`, `helm`
+  ≥ 3.14, `jq`, `yq` (v4), `curl`, `base64`, `sha256sum`.
+  `install.sh check` lists anything missing. `shellcheck` is a CI-only
+  requirement (the quality gate lints `install.sh` itself) — the
+  operator running the recipe doesn't need it installed.
+- **One recipe, one script.** `infra/dev-install/install.sh` (#118) now
+  owns every step below — see
+  [`infra/dev-install/README.md`](../../infra/dev-install/README.md)
+  for the params file and the full walk-through. This section states,
+  per step, *what* it does and *why*; it does not reproduce the
+  mechanics the script already owns. Two steps stay outside the
+  script by design: building/pushing the console image (`CONTRIBUTING.md`
+  § Versioning — a GitHub Actions dispatch or a release tag, never a
+  step `install.sh` runs) and supplying provider credentials
+  ([`infra/dev-install/providers.md`](../../infra/dev-install/providers.md),
+  invariant 3/ADR-012) — the script never takes a secret as an
+  argument or creates one on the operator's behalf, and `all` always
+  prints a pointer to `providers.md` at the end to say so.
 
 ## Install order
 
-### 0. Variables
+Each step below names the `install.sh` step that performs it
+(`./install.sh <step>`, or `./install.sh all` to run every step in
+order, top to bottom, with a provider-credentials reminder printed at
+the end). Every step converges: re-running it with nothing changed
+prints `unchanged` and makes no API call that would show up as a new
+Helm revision or a Keycloak write.
 
-Fill in `ISSUER` (the Keycloak realm issuer; `oc -n keycloak get
-routes`) and `TAG` (the image tag from step 6) before running this
-block — the `${VAR:?…}` guards fail loudly instead of running with an
-empty or literal placeholder value:
+### 0. Preflight — `check`
 
-```sh
-export NS=aj-fresh   # change me: the namespace to create; gateway and console share it
-export APPS="$(oc get ingresses.config.openshift.io cluster -o jsonpath='{.spec.domain}')"
-export ISSUER="${ISSUER:?export ISSUER=https://<keycloak-route-host>/realms/agents-jukebox first}"
-export TAG="${TAG:?export TAG=<pushed image tag, see step 6> first}"
-export PUBLIC_URL="https://agents-jukebox-$NS.$APPS"   # <route.name>-<namespace>.<apps-domain>
-curl -fsS "$ISSUER/.well-known/openid-configuration" | jq -r .issuer   # must print $ISSUER exactly
-```
+Read-only. Confirms the CLI tools above are present and at a
+compatible version, that the current `oc` session has cluster-admin,
+that both storage classes exist, that the `keycloak-initial-admin`
+Secret exists in `KEYCLOAK_NAMESPACE` (checked for presence only, never
+read here), that `CONSOLE_TAG` actually exists in the image repository
+(replaces a past silent failure when the tag didn't exist — G1), and
+warns on node disk pressure before a cold multi-image pull. Lists every
+failure it finds and exits non-zero rather than letting a later step
+fail confusingly.
 
-The console rejects a discovery `issuer` that differs from
-`AUTH_ISSUER`.
+### 1. Namespace — `namespace`
 
-### 1. Cluster prerequisites (once per cluster)
+Creates `$NS` if it doesn't exist yet and reads back its
+`openshift.io/sa.scc.uid-range` annotation — every later step that
+needs the namespace's first uid (the console's `podSecurityContext.fsGroup`)
+depends on this having run.
 
-Check only — these are cluster-wide, not per namespace:
+### 2. Agent Sandbox controller — `controller`
 
-```sh
-oc get storageclass ocs-external-storagecluster-cephfs
-oc get crd sandboxes.agents.x-k8s.io
-```
+Downloads and sha256-verifies the pinned `sandbox.yaml` release (see
+[§ Not OLM operators](#not-olm-operators) for the URL/hash) and applies
+it server-side with a named field manager, then waits for the
+controller Deployment to roll out. This is cluster-scoped, not
+per-namespace — a second install on the same cluster finds it already
+reconciled and converges to `unchanged`. A server-side apply over
+objects a previous web-console edit touched can conflict with that
+edit's "Mozilla" field manager (`docs/project/lessons.md`); the step
+retries once with `--force-conflicts` only on that specific conflict.
 
-Plus the RHBK realm per [§ Keycloak](#4-keycloak-ui-step) below. See
-[§ OLM operators](#olm-operators), [§ Not OLM operators](#not-olm-operators)
-and [§ Storage classes](#storage-classes) for what each check depends on.
+### 3. OpenShell gateway — `gateway`
 
-### 2. Namespace and SCC uid
+Installs/upgrades the `openshell` release with no OIDC block yet (mTLS
+only), `podSecurityContext.fsGroup`/`securityContext.runAsUser` nulled
+so `restricted-v2` assigns the namespace's own uid range (see
+[§ Fresh-cluster gotchas](#fresh-cluster-gotchas)), `allowDriverConfig`
+on, and `resourceAdmission.enabled` explicit (the chart's own default is
+already `true`; the recipe sets it explicitly rather than relying on
+the default holding). OIDC is deliberately a separate step — see
+below — so that a gateway with a typo'd issuer never comes up
+auth-enabled on the first try: `gateway` only converges to the no-OIDC
+block on a release that hasn't had `oidc-enable` run against it yet.
+Once it has, re-running `gateway` (directly, or every time `all` runs)
+converges to the SAME OIDC-enabled values already live, so it prints
+`unchanged` instead of reverting the gateway and restarting it, then
+having `oidc-enable` immediately re-apply OIDC and restart it a second
+time.
 
-```sh
-oc new-project "$NS"
-export UID0="$(oc get namespace "$NS" -o jsonpath='{.metadata.annotations.openshift\.io/sa\.scc\.uid-range}' | cut -d/ -f1)"
-echo "$UID0"   # first uid of the namespace range, e.g. 1000790000 for openshell
-```
+### 4. Realm — `realm`
 
-### 3. OpenShell gateway
+`install.sh realm` reconciles the Keycloak realm, both clients, their
+mappers, the two groups and the optional test user against
+`infra/dev-install/keycloak/realm-agents-jukebox.json`, per resource
+(GET → merge → PUT) through the Keycloak admin API — never
+`partialImport`, which regenerates client UUIDs and secrets on every
+run (`docs/project/lessons.md`). See
+[`keycloak-configuration.md`](keycloak-configuration.md) for what the
+realm and clients actually contain; that document stays the UI
+reference, the recipe is just another way to reach the same end state.
+Redirect URIs, web origins and the post-logout URI attribute are
+unioned with whatever another install on the same realm already added,
+never pruned.
 
-```sh
-helm install openshell oci://ghcr.io/nvidia/openshell/helm-chart \
-  --version 0.1.5 \
-  --namespace "$NS" \
-  --set server.drivers.kubernetes.allowDriverConfig=true \
-  --set podSecurityContext.fsGroup=null \
-  --set securityContext.runAsUser=null
-oc -n "$NS" rollout status statefulset/openshell --timeout=5m
-oc -n "$NS" get secret openshell-client-tls   # created by the chart's certgen hook
-```
+### 5. Gateway service credential — `oidc-secret`
 
-See [§ Fresh-cluster gotchas](#fresh-cluster-gotchas) for why the SCC
-values are nulled. This step needs a cluster-scoped grant (see
-[§ Prerequisites](#prerequisites)): the chart creates a
-ClusterRole/ClusterRoleBinding (`openshell-node-reader-$NS`), so run it
-as cluster-admin, or have one pre-create those objects.
+Reads the `agents-jukebox-gateway` client's current secret from the
+admin API and relays it straight into the `agents-jukebox-oidc` Secret
+— the value only ever exists as pipe bytes between two processes, never
+a shell variable or an argument (contracts, `.omp/plans/m6-118-blueprint.md`).
+Restarts the console Deployment on an actual change only, since its
+OIDC token cache would otherwise keep replaying the old credential.
 
-### 4. Keycloak (UI step)
+### 6. Enable gateway OIDC — `oidc-enable`
 
-Follow [`keycloak-configuration.md`](keycloak-configuration.md) for the
-realm and both clients. For this namespace, add to the console client:
+Re-converges the same gateway release with the OIDC block added
+(issuer, audience `agents-jukebox-gateway`, and all three role keys set
+to an explicit empty string — the chart's TOML serializer drops a bare
+empty value entirely, which would silently re-enable the compiled
+`openshell-admin`/`openshell-user` role defaults; see
+[`keycloak-configuration.md` § Enabling the gateway's OIDC mode](keycloak-configuration.md#enabling-the-gateways-oidc-mode)).
+Confirms the gateway's own log line announcing OIDC is on before
+returning.
 
-- Valid redirect URI `$PUBLIC_URL/api/auth/callback`
-- Valid post-logout redirect URI `$PUBLIC_URL/`
-- Web origin `$PUBLIC_URL`
-- Advanced → Proof Key for Code Exchange Code Challenge Method = `S256`
-  (once per client, not per namespace — see
-  [`keycloak-configuration.md` § Console client](keycloak-configuration.md#console-client-agents-jukebox-console):
-  the impact on the `openshell` CLI's headless device grant and its
-  optional interactive browser login is unverified for both — verify
-  on cluster before enforcing this in a namespace used for CLI login)
+### 7. Console secrets — `console-secrets`
 
-and make sure the `agents-jukebox-admins` group exists and the groups
-mapper has *Add to ID token* on.
+Generates the PostgreSQL password and the session-signing secret only
+if they don't already exist, from `/dev/urandom` (not `openssl`, which
+the operator's host doesn't have). An existing secret is left alone and
+checked only by byte length and the absence of a trailing newline
+(`tail -c1 | wc -l` = 0) — never decoded and printed (`od -c`, used by
+older hand-run installs, prints the value and is no longer used
+anywhere in this repo).
 
-```sh
-printf '%s\n' "$PUBLIC_URL/api/auth/callback" "$PUBLIC_URL/" "$PUBLIC_URL"
-```
+### 8. Console release — `console`
 
-### 5. Gateway service credential + OIDC enable
+Installs/upgrades the `agents-jukebox` release: the image tag (and
+digest, when pinned), `gitProviderName: github-clone` (the dev-install
+recipe's explicit choice — the chart's own default stays
+`git-provider` unchanged, see
+[§ Upgrading from a 0.3.x install](#upgrading-from-a-03x-install)),
+`console.openshell.gatewayUrl` pointed at the in-cluster
+`openshell.$NS.svc.cluster.local:8080` Service (the chart's own default
+hardcodes the `openshell` namespace, which is wrong whenever `$NS`
+isn't literally `openshell`), the namespace's uid for
+`podSecurityContext.fsGroup`, both storage classes, and the Keycloak
+issuer/client id/public URL. Waits for the Deployment to roll out.
 
-```sh
-read -rsp 'agents-jukebox-gateway client secret: ' GW_SECRET; echo
-printf '%s' "$GW_SECRET" | oc -n "$NS" create secret generic agents-jukebox-oidc \
-  --from-literal=client-id=agents-jukebox-gateway \
-  --from-file=client-secret=/dev/stdin
-unset GW_SECRET
-```
+### 9. Providers (user-only, never scripted)
 
-The value is the gateway client's secret (Keycloak: Clients →
-`agents-jukebox-gateway` → Credentials). Then run
-[`keycloak-configuration.md` § Enabling the gateway's OIDC mode](keycloak-configuration.md#enabling-the-gateways-oidc-mode)
-(the console can be installed before or after — it always sends the
-bearer once `console.openshell.oidc.*` is set).
+Provider credentials are never created, read or relayed by
+`install.sh` (invariant 3, ADR-012) — only a human, in their own shell,
+runs [`infra/dev-install/providers.md`](../../infra/dev-install/providers.md):
+add the gateway via device-code login, then create the `github-clone`
+provider and the five MaaS providers. None of the remaining steps
+(`profiles`/`templates`/`verify`) need a provider to exist, so
+`install.sh all` runs straight through them and prints this pointer
+only at the very end, as a reminder.
 
-### 6. Image (CI)
+### 10. Provider profiles — `profiles`
 
-Dispatch the "Console image" workflow (Actions → Console image → Run
-workflow) on the branch under test, or use a release tag's `X.Y.Z` — see
-`CONTRIBUTING.md` § Versioning for the trigger/tag rules. Take `TAG`
-from the run's job summary.
+Converges the six platform provider profiles
+(`infra/openshell/profiles/*.yaml`, MaaS host substituted from
+`MAAS_HOST`) against the gateway, through the console pod's own ops CLI
+— the recipe never talks to the gateway's SDK directly, since only the
+console pod holds the service credential (invariant 4). See
+[§ Re-seeding profiles and templates](#re-seeding-profiles-and-templates-after-an-image-bump).
 
-Fallback (host build, e.g. when CI is unavailable):
+### 11. Sandbox templates — `templates`
 
-```sh
-podman build --secret id=npm_token,env=NPM_TOKEN -t "quay.io/rh-aiservices-bu/agents-jukebox:$TAG" .
-podman push "quay.io/rh-aiservices-bu/agents-jukebox:$TAG"
-```
+Converges the six sandbox templates the same way, through the same ops
+CLI call inside the console pod.
 
-Host side, repo root, `NPM_TOKEN` = GitHub Packages read token; the
-chart sets no `imagePullSecrets`, so the repository must be pullable
-without one. Skip when `$TAG` is already pushed.
+### 12. Verify — `verify`
 
-### 7. Console Secrets
+See [§ Fresh-namespace walk-through](#fresh-namespace-walk-through) —
+`install.sh verify` automates everything in that section except the
+browser login itself.
 
-Public client + in-cluster PostgreSQL (the default):
+### Optional: seed repos — `seed-repos`
 
-```sh
-openssl rand -hex 24 | tr -d '\n' | oc -n "$NS" create secret generic agents-jukebox-postgresql \
-  --from-file=password=/dev/stdin
-openssl rand -base64 48 | tr -d '\n' | oc -n "$NS" create secret generic agents-jukebox-session \
-  --from-file=session-secret=/dev/stdin
-oc -n "$NS" get secret agents-jukebox-postgresql -o jsonpath='{.data.password}' | base64 -d | od -c | tail -2
-# must not end in \n — a trailing newline here means the password Secret
-# will not match what the console reads (readSecretFile trims, the
-# PostgreSQL pod does not)
-```
+Not part of `install.sh all`'s default run — only when named explicitly
+(`install.sh seed-repos`). Copies
+[`infra/dev-install/repos/AGENTS.md`](../../infra/dev-install/repos/AGENTS.md)
+onto the repos PVC if `.config/AGENTS.md` is absent there; it never
+clones anything.
 
-Variants: external database → [§ PostgreSQL](#postgresql); confidential
-client → [§ Console login (Keycloak)](#console-login-keycloak).
+## Upgrading from a 0.3.x install
 
-### 8. Console release
+`install.sh console` always runs `helm upgrade --install --reset-values`
+(never `--reuse-values`), so two things that a pre-#118 install may
+have been relying on now need to be explicit in the params file rather
+than inherited from a previous release:
 
-Run from the repo root (the values file itself is written outside the
-repo, so it never shows up in `git status`):
-
-```sh
-export CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agents-jukebox"
-mkdir -p "$CONFIG_DIR"
-export VALUES_FILE="$CONFIG_DIR/values-$NS.yaml"
-cat > "$VALUES_FILE" <<EOF
-console:
-  image:
-    tag: "$TAG"
-  podSecurityContext:
-    fsGroup: $UID0
-  openshell:
-    gatewayUrl: https://openshell.$NS.svc.cluster.local:8080
-    oidc:
-      issuer: $ISSUER
-      clientId: agents-jukebox-gateway
-      audience: agents-jukebox-gateway
-      secretName: agents-jukebox-oidc
-      secretKey: client-secret
-  auth:
-    issuer: $ISSUER
-    publicUrl: $PUBLIC_URL
-EOF
-helm upgrade --install agents-jukebox infra/helm/agents-jukebox -n "$NS" -f "$VALUES_FILE"
-oc -n "$NS" rollout status deployment/agents-jukebox-console --timeout=10m
-```
-
-Keep `$VALUES_FILE` for later upgrades (no secret in it — invariant 3);
-the console pod may restart until PostgreSQL is Ready (expected);
-`NOTES.txt` prints a WARNING when issuer/publicUrl is empty.
-
-Variant flags (same command, appended):
-
-- external DB: `--set postgresql.enabled=false --set postgresql.externalUrlSecret.name=agents-jukebox-db-url`
-- confidential client: `--set console.auth.clientSecret.secretName=agents-jukebox-console-client`
-
-### 9. Verify
-
-See [§ Fresh-namespace walk-through](#fresh-namespace-walk-through).
+- **`console.image.tag` has no chart default any more** (G1) — a
+  render or upgrade with no tag set fails loudly instead of resolving
+  to the stale `"0.3.3"` default that pointed at an image that doesn't
+  exist. Set `CONSOLE_TAG` in the params file.
+- **`gitProviderName` is set explicitly by the recipe** (`github-clone`,
+  G3) — the chart's own default is still `git-provider` for chart
+  consumers who don't use this recipe; a hand-run `helm upgrade
+  --reuse-values` from before #118 would have kept whatever value was
+  already live, but `install.sh console`'s `--reset-values` does not
+  carry anything forward silently.
 
 ## PostgreSQL
 
-Pre-create the password Secret before `helm install`/`upgrade` — the
-chart never templates a password value (invariant 3):
+For the default in-cluster database, `install.sh console-secrets`
+(#118) generates and applies the password Secret for you (see
+[§ Install order step 7](#7-console-secrets--console-secrets)) — the
+manual form below is only needed for a database outside this recipe's
+scope, or when installing by hand. Pre-create the password Secret
+before `helm install`/`upgrade` either way — the chart never templates
+a password value (invariant 3):
 
 ```sh
 openssl rand -hex 24 | tr -d '\n' | oc -n "$NS" create secret generic agents-jukebox-postgresql \
@@ -377,35 +382,34 @@ a Postgres advisory lock, so the first console pod to reach
 migrations. The first console pod may restart a few times until
 PostgreSQL's readiness probe passes — this is expected, not a failure.
 
-## Re-seed harness templates after an image bump
+## Re-seeding profiles and templates after an image bump
 
-The six sandbox templates (five harness templates + the clone template,
-`seedHarnessTemplates` in `launch/templates.ts`) are baked at deploy
-time from `DEFAULT_HARNESS_TEMPLATES`/`DEFAULT_CLONE_TEMPLATE`
-(`config.ts`) and the shared env (`readSharedEnv`); the gateway does not
-pick up a `config.ts` pin change on its own. After bumping an image pin
-(#68: a ccbox release, or any future harness-catalog release), re-seed
-the already-deployed console's templates without a redeploy by running
-the backend's own built modules inside the console pod:
+The six sandbox templates and the six platform provider profiles are
+baked at install time and do not pick up a later pin change
+(`config.ts`'s `DEFAULT_HARNESS_TEMPLATES`/`DEFAULT_CLONE_TEMPLATE`, or
+a profile YAML edit) on their own. Re-converge an already-deployed
+console to the repo's current desired state with the backend's own ops
+CLI (`apps/backend/src/ops/`, #118), run inside the console pod exactly
+as `install.sh` runs it:
 
 ```sh
-kubectl exec -n "$NS" deploy/<release>-console -- node --input-type=module -e "import{loadConfig}from'/app/apps/backend/dist/config.js';import{createGatewayClient}from'/app/apps/backend/dist/gateway/client.js';import{readSharedEnv}from'/app/apps/backend/dist/shared-env.js';import{seedHarnessTemplates}from'/app/apps/backend/dist/launch/templates.js';const c=loadConfig(process.env);await seedHarnessTemplates(await createGatewayClient(c),c,await readSharedEnv(c));"
+./infra/dev-install/install.sh -p logs/dev-install/<ns>.env profiles templates
 ```
 
-`seedHarnessTemplates` deletes and re-creates all six templates, so this
-is safe to re-run after every bump; it reads `OPENSHELL_*`/env already
-present in the pod, so it needs no extra credentials. `loadConfig` takes
-the env map explicitly (`config.ts`) and `createGatewayClient` is async
-(`gateway/client.ts`) — both must be called exactly as shown, mirroring
-`apps/backend/src/index.ts`. Verified (#68) by re-running this exact
-import chain and call shape against the existing, unmodified
-`apps/backend/dist/{config,gateway/client,shared-env,launch/templates}.js`
-with a minimal fake env (a dummy cert/key pair, no real gateway, outside
-a pod): it passes `loadConfig` and `createGatewayClient` without error,
-then fails inside `readSharedEnv` because
-`/var/run/secrets/kubernetes.io/serviceaccount/namespace` does not
-exist on this host — expected outside a real pod, and past the two
-points this fix corrects.
+or, equivalently, `oc -n "$NS" exec -i deploy/agents-jukebox-console -c
+console -- node apps/backend/dist/ops/cli.js templates` (and `profiles`,
+fed the six repo YAMLs as a JSON array on stdin — see
+`infra/dev-install/lib/ops.sh`) if you'd rather not touch the params
+file. Both are safe to re-run any number of times: each converges
+per-resource (create/update/leave alone) rather than deleting and
+re-creating everything on every call.
+
+This is deliberately **operator-invoked, never wired into console
+startup** — `apps/backend/src/index.ts` seeds nothing on boot. An
+automatic reseed on every pod start would mean a template/profile edit
+mid-rollout silently changes what's live for in-flight sandboxes with
+no operator in the loop; re-seeding stays a decision someone makes, not
+a side effect of a deploy.
 
 ## Console login (Keycloak)
 
@@ -507,7 +511,12 @@ An OIDC-mode gateway rejects mTLS-only calls (see the keycloak doc
 
 ## Fresh-namespace walk-through
 
-Run [§ Install order](#install-order) steps 0–8 in one shell, then:
+Run `./infra/dev-install/install.sh all` (every step, `check` through
+`verify` — see [§ Install order](#install-order)), add the providers
+from [step 9](#9-providers-user-only-never-scripted) yourself (not
+needed for `all` itself to succeed, only for sandboxes to actually
+run), or `./infra/dev-install/install.sh verify` on its own once
+everything above is already up, then confirm the same things by hand:
 
 ```sh
 oc -n "$NS" get pods   # openshell-0, agents-jukebox-console-…, agents-jukebox-postgresql-0: Running, Ready
@@ -551,20 +560,29 @@ helm -n "$NS" uninstall openshell   # removes its cluster-scoped openshell-node-
 oc delete project "$NS"             # also deletes the retained data-agents-jukebox-postgresql-0 PVC
 ```
 
+The repos PVC (`reposPvc.name`) carries a `helm.sh/resource-policy:
+keep` annotation (#118), so `helm -n "$NS" uninstall agents-jukebox`
+leaves it behind on purpose — a redeploy into the same namespace finds
+its cloned repos still there. `oc delete project "$NS"` still removes
+it along with everything else, since the keep policy only protects
+against a Helm uninstall, not a namespace delete. To drop it without
+deleting the whole namespace: `oc -n "$NS" delete pvc <reposPvc.name>`
+explicitly.
+
 Also remove the three `$PUBLIC_URL` entries from the console client.
 
 ## Fresh-cluster gotchas
 
 **SCC uid range is per namespace.** The OpenShell chart's default uid
 1000 is rejected by `restricted-v2` (`unable to validate against any
-security context constraint`). Step 3 sets the gateway's
+security context constraint`). Step 3 (`gateway`) sets the gateway's
 `podSecurityContext.fsGroup` and `securityContext.runAsUser` to `null`
 so `restricted-v2` assigns the namespace's first uid (0.1.5 OpenShift
 doc; verified in a fresh namespace 2026-10-22, #109). Pinning that uid
 explicitly also works — the dev `openshell` release still does. The
-console's `console.podSecurityContext.fsGroup` takes the first uid from
-step 2; its values default `1000790000` is the dev `openshell` range
-only. Sandbox pods and PostgreSQL need no override.
+console's `console.podSecurityContext.fsGroup` takes the first uid
+step 1 (`namespace`) reads; its values default `1000790000` is the dev
+`openshell` range only. Sandbox pods and PostgreSQL need no override.
 
 **fsGroup makes CephFS RWX shareable** across pods without per-file
 chmod; `/sandbox/repos` showed `0:1000790000`. `kubectl cp` cannot write

@@ -39,14 +39,12 @@ spec:
       serviceAccountName: {{ include "agents-jukebox.fullname" . }}-console
       containers:
         - name: console
-          # Fail loud on an empty tag: a stale user overlay that strips or
-          # nulls the tag renders an unpullable `repo:` reference — the
-          # chart's tag default is the single source, so an empty rendered
-          # tag is a deploy-recipe error, not a silent bad deploy.
-          {{- if not .Values.console.image.tag }}
-          {{- fail "console.image.tag rendered empty — the user-supplied overlay overrode the chart default; upgrade WITHOUT carrying the old image tag forward" }}
-          {{- end }}
-          image: "{{ .Values.console.image.repository }}:{{ .Values.console.image.tag }}"
+          # console.image.tag has no default (G1): the chart has no safe
+          # image to fall back to, so a missing tag fails the render
+          # loudly instead of deploying an unpullable or stale image.
+          # console.image.digest is optional (G5): when set, it pins the
+          # exact digest alongside the tag.
+          image: "{{ .Values.console.image.repository }}:{{ required "console.image.tag is required" .Values.console.image.tag }}{{- if .Values.console.image.digest }}@{{ .Values.console.image.digest }}{{- end }}"
           imagePullPolicy: Always
           securityContext:
             {{- toYaml .Values.console.containerSecurityContext | nindent 12 }}
@@ -203,9 +201,8 @@ spec:
             # into the gateway's sandbox namespace (`openshell` — M3-a
             # topology), so this claim IS the one the sandbox pods mount:
             # the console reads the same repos tree the clones write into.
-            # The live claim pre-existed bound and data-bearing and was
-            # adopted into the release via `helm --take-ownership` (it
-            # carried no helm ownership annotations).
+            # Carries `helm.sh/resource-policy: keep` (G4), so the claim
+            # survives a `helm uninstall`.
             claimName: {{ .Values.reposPvc.name }}
         - name: database
           secret:

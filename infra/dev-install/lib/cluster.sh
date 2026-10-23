@@ -1,0 +1,440 @@
+#!/usr/bin/env bash
+# lib/cluster.sh — the cluster-facing steps (#118): check, namespace,
+# controller, gateway, oidc-enable, console-secrets, console, seed-repos,
+# verify. Every mutating step has an explicit "unchanged" path (contracts
+# §3 idempotency) and never writes a secret value anywhere but a pipe,
+# `/dev/stdin` or the two gitignored logs/ paths `lib/common.sh` defines.
+
+# --- check -------------------------------------------------------------------
+
+_check_tool_version_ok() {
+  # helm >= 3.14
+  local hv
+  hv=$(helm version --short 2>/dev/null | sed -E 's/^v//; s/\+.*//')
+  awk -F. -v v="$hv" 'BEGIN {
+    split(v, p, ".");
+    exit !((p[1] > 3) || (p[1] == 3 && p[2] >= 14))
+  }'
+}
+
+step_check() {
+  log "==> step: check"
+  # `"${failures[@]}"`/`"${warnings[@]}"` on a still-empty array is only
+  # safe under `set -u` on bash >= 4.4 (pre-4.4 raises "unbound variable"
+  # even for an explicitly `local x=()`-declared array). This repo's CI
+  # and the dev-install operator image are both bash 5.x, but the `for w
+  # in "${warnings[@]:-}"` below keeps the `:-` fallback anyway, belt and
+  # suspenders, since it costs nothing; the `failures` loops further down
+  # are always behind an explicit `${#failures[@]} -gt 0` count check
+  # first, which sidesteps the question entirely.
+  local failures=() warnings=() tool
+
+  for tool in oc helm jq yq curl base64 sha256sum; do
+    command -v "$tool" >/dev/null 2>&1 || failures+=("missing tool: $tool")
+  done
+
+  if command -v helm >/dev/null 2>&1 && ! _check_tool_version_ok; then
+    failures+=("helm >= 3.14 required ($(helm version --short 2>/dev/null))")
+  fi
+  if command -v yq >/dev/null 2>&1 && ! yq --version 2>&1 | grep -q ' v4\.'; then
+    failures+=("yq v4 required ($(yq --version 2>&1))")
+  fi
+
+  if command -v oc >/dev/null 2>&1; then
+    oc auth can-i '*' '*' --all-namespaces >/dev/null 2>&1 ||
+      failures+=("current oc session lacks cluster-admin ('oc auth can-i * * --all-namespaces' failed)")
+
+    oc -n "$KEYCLOAK_NAMESPACE" get secret keycloak-initial-admin >/dev/null 2>&1 ||
+      failures+=("secret keycloak-initial-admin not found in namespace $KEYCLOAK_NAMESPACE")
+
+    oc get storageclass "$STORAGE_CLASS_RWX" >/dev/null 2>&1 ||
+      failures+=("storage class not found: $STORAGE_CLASS_RWX")
+    oc get storageclass "$STORAGE_CLASS_RWO" >/dev/null 2>&1 ||
+      failures+=("storage class not found: $STORAGE_CLASS_RWO")
+
+    local node pressure allocatable bytes
+    while IFS= read -r node; do
+      [ -z "$node" ] && continue
+      pressure=$(oc get node "$node" -o jsonpath='{range .status.conditions[?(@.type=="DiskPressure")]}{.status}{end}' 2>/dev/null)
+      if [ "$pressure" = "True" ]; then
+        warnings+=("node $node reports DiskPressure=True — pre-pull harness images one at a time (lessons.md)")
+      fi
+      allocatable=$(oc get node "$node" -o jsonpath='{.status.allocatable.ephemeral-storage}' 2>/dev/null)
+      if [ -n "$allocatable" ] && command -v numfmt >/dev/null 2>&1; then
+        bytes=$(numfmt --from=iec "$allocatable" 2>/dev/null || echo 0)
+        if [ "${bytes:-0}" -gt 0 ] && [ "$bytes" -lt $((60 * 1024 * 1024 * 1024)) ]; then
+          warnings+=("node $node ephemeral-storage allocatable < 60Gi ($allocatable) — pre-pull harness images one at a time (lessons.md)")
+        fi
+      fi
+    done < <(oc get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)
+  fi
+
+  if command -v curl >/dev/null 2>&1; then
+    local disco issuer want_issuer
+    if disco=$(curl -sf "${KEYCLOAK_URL}/realms/${REALM}/.well-known/openid-configuration" 2>/dev/null); then
+      issuer=$(printf '%s' "$disco" | jq -r '.issuer // empty')
+      want_issuer="${KEYCLOAK_URL}/realms/${REALM}"
+      [ "$issuer" = "$want_issuer" ] ||
+        failures+=("realm $REALM issuer mismatch: got '$issuer', want '$want_issuer'")
+    else
+      warnings+=("realm $REALM not reachable yet at ${KEYCLOAK_URL} (expected before the 'realm' step runs)")
+    fi
+
+    # Replaces G1's silent failure: confirm the console tag actually
+    # exists before any helm upgrade references it.
+    curl -sfI -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+      "https://quay.io/v2/rh-aiservices-bu/agents-jukebox/manifests/${CONSOLE_TAG}" >/dev/null 2>&1 ||
+      failures+=("CONSOLE_TAG not found in quay.io/rh-aiservices-bu/agents-jukebox: $CONSOLE_TAG")
+  fi
+
+  local w f
+  for w in "${warnings[@]:-}"; do
+    [ -n "$w" ] && log "warning: $w"
+  done
+
+  if [ "${#failures[@]}" -gt 0 ]; then
+    for f in "${failures[@]}"; do
+      log "check failed: $f"
+    done
+    exit 1
+  fi
+  log "unchanged"
+}
+
+# --- namespace ---------------------------------------------------------------
+
+# Sets the global NS_UID from the namespace's SCC uid-range annotation.
+# Idempotent: callable from any step that needs NS_UID without re-running
+# `namespace` first.
+ensure_ns_uid() {
+  if [ -z "${NS_UID:-}" ]; then
+    local range
+    range=$(oc get namespace "$NS" -o jsonpath="{.metadata.annotations['openshift.io/sa.scc.uid-range']}" 2>/dev/null)
+    [ -n "$range" ] || die "namespace $NS has no openshift.io/sa.scc.uid-range annotation yet; run 'namespace' first"
+    NS_UID="${range%%/*}"
+  fi
+}
+
+step_namespace() {
+  log "==> step: namespace"
+  if oc get namespace "$NS" >/dev/null 2>&1; then
+    log "unchanged"
+  else
+    oc create namespace "$NS"
+    log "created namespace $NS"
+  fi
+  ensure_ns_uid
+}
+
+# --- controller --------------------------------------------------------------
+
+step_controller() {
+  log "==> step: controller"
+  _ensure_cache_dir
+  local file="$CACHE_DIR/sandbox.yaml"
+  if [ ! -f "$file" ]; then
+    curl -sfL -o "$file" "$SANDBOX_URL" || {
+      rm -f "$file"
+      die "download failed: $SANDBOX_URL"
+    }
+  fi
+  if ! echo "${SANDBOX_SHA256}  ${file}" | sha256sum -c - >/dev/null 2>&1; then
+    rm -f "$file"
+    die "sha256 mismatch for sandbox.yaml (pin: $SANDBOX_SHA256)"
+  fi
+
+  local out status=0
+  out=$(oc apply --server-side --field-manager=agents-jukebox-dev-install -f "$file" 2>&1) || status=$?
+  if [ "$status" -ne 0 ]; then
+    if printf '%s' "$out" | grep -qi 'conflict' && printf '%s' "$out" | grep -qi 'mozilla'; then
+      log "warning: Mozilla field-manager conflict on apply (lessons.md G6) — retrying with --force-conflicts"
+      out=$(oc apply --server-side --field-manager=agents-jukebox-dev-install --force-conflicts -f "$file" 2>&1) ||
+        die "oc apply --force-conflicts failed:${out:+$'\n'}$out"
+    else
+      die "oc apply failed:${out:+$'\n'}$out"
+    fi
+  fi
+
+  if printf '%s\n' "$out" | grep -qv ' unchanged$'; then
+    printf '%s\n' "$out"
+  else
+    log "unchanged"
+  fi
+
+  oc -n agent-sandbox-system rollout status deploy/agent-sandbox-controller --timeout=5m
+}
+
+# --- gateway / oidc-enable ---------------------------------------------------
+
+_gateway_chart_tgz() {
+  local tgz
+  _ensure_cache_dir
+  tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "helm-chart-${GATEWAY_CHART_VERSION}.tgz" -print -quit 2>/dev/null)
+  if [ -z "$tgz" ]; then
+    helm pull "$GATEWAY_CHART_REF" --version "$GATEWAY_CHART_VERSION" -d "$CACHE_DIR"
+    tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "helm-chart-${GATEWAY_CHART_VERSION}.tgz" -print -quit 2>/dev/null)
+  fi
+  [ -n "$tgz" ] || die "helm pull did not produce the expected gateway chart tgz"
+  if ! echo "${GATEWAY_CHART_TGZ_SHA256}  ${tgz}" | sha256sum -c - >/dev/null 2>&1; then
+    rm -f "$tgz"
+    die "sha256 mismatch for the gateway chart tgz (pin: $GATEWAY_CHART_TGZ_SHA256)"
+  fi
+  printf '%s\n' "$tgz"
+}
+
+# Gateway values. `with_oidc=0` is the base, mTLS-only block `gateway`
+# converges to on a fresh release (so a typo'd issuer never comes up
+# auth-enabled on the first try); `with_oidc=1` is what `oidc-enable`
+# converges to afterward. fsGroup/runAsUser are null: under helm 4.2.2 a
+# `roles_claim: ""` value renders empty TOML keys, and nulling
+# fsGroup/runAsUser removes those keys entirely rather than rendering them
+# empty (Facts).
+_write_gateway_values() {
+  local path="$1" with_oidc="$2" issuer
+  if [ "$with_oidc" = "1" ]; then
+    issuer="${KEYCLOAK_URL}/realms/${REALM}"
+    write_values_file "$path" <<EOF
+podSecurityContext:
+  fsGroup: null
+securityContext:
+  runAsUser: null
+server:
+  drivers:
+    kubernetes:
+      allowDriverConfig: true
+      resourceAdmission:
+        enabled: true
+gatewayConfig:
+  openshell.gateway.oidc:
+    issuer: "${issuer}"
+    audience: agents-jukebox-gateway
+    roles_claim: ""
+    admin_role: ""
+    user_role: ""
+EOF
+  else
+    write_values_file "$path" <<EOF
+podSecurityContext:
+  fsGroup: null
+securityContext:
+  runAsUser: null
+server:
+  drivers:
+    kubernetes:
+      allowDriverConfig: true
+      resourceAdmission:
+        enabled: true
+EOF
+  fi
+}
+
+# True if the live `openshell` release's values already carry our OIDC
+# config block — i.e. `oidc-enable` has already converged it once before.
+_gateway_oidc_enabled_live() {
+  helm get values openshell -n "$NS" -o json 2>/dev/null |
+    jq -e '(."gatewayConfig"."openshell.gateway.oidc".issuer // "") | length > 0' >/dev/null 2>&1
+}
+
+# `gateway` and `oidc-enable` used to converge the SAME release to two
+# DIFFERENT values files (one without the OIDC block, one with it), so
+# every `all` run cost two helm revisions and two pod restarts even when
+# nothing had actually changed (review finding B2). The fix: `gateway`
+# only writes the no-OIDC values on a release that isn't already
+# OIDC-enabled; once `oidc-enable` has run, re-running `gateway` (directly
+# or via `all`) converges to the SAME with-OIDC values already live, so
+# `helm_converge` finds it unchanged instead of reverting and re-applying.
+step_gateway() {
+  log "==> step: gateway"
+  local tgz values with_oidc=0
+  tgz="$(_gateway_chart_tgz)"
+  values="$(values_file_path gateway-values.yaml)"
+  _gateway_oidc_enabled_live && with_oidc=1
+  _write_gateway_values "$values" "$with_oidc"
+  helm_converge openshell "$tgz" "$values"
+  oc -n "$NS" rollout status statefulset/openshell --timeout=10m
+}
+
+step_oidc_enable() {
+  log "==> step: oidc-enable"
+  local tgz values
+  tgz="$(_gateway_chart_tgz)"
+  values="$(values_file_path gateway-values.yaml)"
+  _write_gateway_values "$values" 1
+  helm_converge openshell "$tgz" "$values"
+  oc -n "$NS" rollout status statefulset/openshell --timeout=10m
+  oc -n "$NS" logs statefulset/openshell 2>/dev/null | grep -q 'OIDC authentication enabled' ||
+    die "gateway log does not show 'OIDC authentication enabled' after the OIDC-mode upgrade"
+}
+
+# --- console-secrets ----------------------------------------------------------
+
+_ensure_console_secret() {
+  local name="$1" key="$2" len="$3"
+  local existing
+  existing=$(oc -n "$NS" get secret "$name" -o jsonpath="{.data.${key}}" 2>/dev/null)
+  if [ -n "$existing" ]; then
+    local trailing length
+    trailing=$(printf '%s' "$existing" | base64 -d | tail -c1 | wc -l)
+    length=$(printf '%s' "$existing" | base64 -d | wc -c)
+    log "unchanged ($name/$key: length=$length trailing-newline=$trailing)"
+    return 0
+  fi
+  rand_secret "$len" | secret_apply "$name" "$key"
+  log "created $name ($key, length $len)"
+}
+
+step_console_secrets() {
+  log "==> step: console-secrets"
+  _ensure_console_secret agents-jukebox-postgresql password 48
+  _ensure_console_secret agents-jukebox-session session-secret 64
+}
+
+# --- console -------------------------------------------------------------------
+
+step_console() {
+  log "==> step: console"
+  resolve_public_url
+  ensure_ns_uid
+
+  local chart_dir issuer values
+  chart_dir="$(repo_root)/infra/helm/agents-jukebox"
+  issuer="${KEYCLOAK_URL}/realms/${REALM}"
+  values="$(values_file_path console-values.yaml)"
+
+  write_values_file "$values" <<EOF
+console:
+  image:
+    tag: "${CONSOLE_TAG}"
+  openshell:
+    gatewayUrl: "https://openshell.${NS}.svc.cluster.local:8080"
+    gitProviderName: github-clone
+    oidc:
+      issuer: "${issuer}"
+      clientId: agents-jukebox-gateway
+      audience: agents-jukebox-gateway
+      secretName: agents-jukebox-oidc
+      secretKey: client-secret
+  podSecurityContext:
+    fsGroup: ${NS_UID}
+  auth:
+    issuer: "${issuer}"
+    clientId: agents-jukebox-console
+    publicUrl: "${PUBLIC_URL}"
+reposPvc:
+  storageClass: "${STORAGE_CLASS_RWX}"
+postgresql:
+  persistence:
+    storageClass: "${STORAGE_CLASS_RWO}"
+EOF
+
+  if [ -n "${CONSOLE_DIGEST:-}" ]; then
+    yq -i ".console.image.digest = \"${CONSOLE_DIGEST}\"" "$values"
+  fi
+
+  helm_converge agents-jukebox "$chart_dir" "$values"
+  oc -n "$NS" rollout status deploy/agents-jukebox-console --timeout=10m
+}
+
+# --- seed-repos (optional) ----------------------------------------------------
+
+step_seed_repos() {
+  log "==> step: seed-repos"
+  local pod
+  pod=$(oc -n "$NS" get pod -l app.kubernetes.io/component=console -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+  [ -n "$pod" ] || die "no console pod found in namespace $NS"
+
+  if oc -n "$NS" exec "$pod" -c console -- sh -c 'test -f /sandbox/repos/.config/AGENTS.md' >/dev/null 2>&1; then
+    log "unchanged"
+    return 0
+  fi
+
+  local src
+  src="$(repo_root)/infra/dev-install/repos/AGENTS.md"
+  [ -f "$src" ] || die "missing $src"
+  oc -n "$NS" exec -i "$pod" -c console -- sh -c 'mkdir -p /sandbox/repos/.config && cat > /sandbox/repos/.config/AGENTS.md' <"$src"
+  log "seeded /sandbox/repos/.config/AGENTS.md"
+}
+
+# --- verify --------------------------------------------------------------------
+
+_pods_ready() {
+  local ns="$1" not_ready
+  not_ready=$(oc -n "$ns" get pods -o json 2>/dev/null |
+    jq -r '[.items[] | select(.status.phase != "Succeeded") | select(([.status.conditions[]? | select(.type=="Ready" and .status=="True")] | length) == 0)] | length')
+  [ "${not_ready:-1}" = "0" ]
+}
+
+step_verify() {
+  log "==> step: verify"
+  resolve_public_url
+  local failures=()
+
+  _pods_ready "$NS" || failures+=("not all pods Ready in namespace $NS")
+  _pods_ready agent-sandbox-system || failures+=("not all pods Ready in namespace agent-sandbox-system")
+
+  local route_admitted
+  route_admitted=$(oc -n "$NS" get route agents-jukebox -o jsonpath='{.status.ingress[0].conditions[?(@.type=="Admitted")].status}' 2>/dev/null)
+  [ "$route_admitted" = "True" ] || failures+=("route agents-jukebox not Admitted")
+
+  oc -n "$NS" logs statefulset/openshell 2>/dev/null | grep -q 'OIDC authentication enabled' ||
+    failures+=("gateway log missing 'OIDC authentication enabled'")
+
+  # A curl TLS failure (self-signed/untrusted Route cert) produces the
+  # exact same symptom as a dead host — %{http_code} comes back empty —
+  # so the three checks below would otherwise report a bare "<no
+  # response>" either way, leaving the operator to guess. Check once,
+  # explicitly, and give the real reason (review finding N4).
+  _ensure_cache_dir
+  local tls_err_file
+  tls_err_file=$(mktemp -p "$TMPD")
+  if ! curl -sS -o /dev/null "${PUBLIC_URL}/api/health" 2>"$tls_err_file"; then
+    if grep -qi 'certificate\|SSL\|TLS' "$tls_err_file"; then
+      failures+=("TLS to ${PUBLIC_URL} is not trusted by this host's CA bundle: $(cat "$tls_err_file")")
+    fi
+  fi
+
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' "${PUBLIC_URL}/api/health" 2>/dev/null)
+  [ "$code" = "200" ] || failures+=("GET /api/health = ${code:-<no response>}, want 200")
+
+  code=$(curl -s -o /dev/null -w '%{http_code}' "${PUBLIC_URL}/api/auth/me" 2>/dev/null)
+  [ "$code" = "401" ] || failures+=("GET /api/auth/me = ${code:-<no response>}, want 401")
+
+  code=$(curl -s -o /dev/null -w '%{http_code}' "${PUBLIC_URL}/api/auth/login" 2>/dev/null)
+  local location
+  location=$(curl -s -D - -o /dev/null "${PUBLIC_URL}/api/auth/login" 2>/dev/null |
+    tr -d '\r' | awk -F': ' 'tolower($1)=="location"{print $2; exit}')
+  [ "$code" = "302" ] || failures+=("GET /api/auth/login = ${code:-<no response>}, want 302")
+  case "$location" in
+    "${KEYCLOAK_URL}/realms/${REALM}/"*) ;;
+    *) failures+=("GET /api/auth/login Location does not start with ${KEYCLOAK_URL}/realms/${REALM}/: ${location:-<empty>}") ;;
+  esac
+
+  # The blueprint's /api/info 401 check has no matching route in the
+  # current backend contract: apps/backend/src/auth/routes.ts exposes only
+  # the unauthenticated /api/auth/info (mode + login URL, no session
+  # data) — there is no /api/info route at all. Recorded rather than
+  # silently dropped.
+  log "note: skipping /api/info check — apps/backend has no such route (only the unauthenticated /api/auth/info)"
+
+  if ! ops_status; then
+    failures+=("ops status: not 6/6 profiles and/or templates in sync")
+  fi
+
+  if [ "${#failures[@]}" -gt 0 ]; then
+    local f
+    for f in "${failures[@]}"; do
+      log "verify failed: $f"
+    done
+    exit 1
+  fi
+
+  log "unchanged"
+  cat <<'BANNER'
+
+Manual acceptance (browser):
+  1. Open the console Route and sign in via Keycloak SSO.
+  2. Confirm GET /api/auth/me shows the admin role.
+  3. Create a sandbox from any harness template and watch it reach Ready.
+BANNER
+}
