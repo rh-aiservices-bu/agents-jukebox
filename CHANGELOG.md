@@ -10,6 +10,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Spike records S13, S14 and S15 (`docs/project/spikes/`), the M6
+  spikes S-A (harness images under the launch path), S-B (Stop/Start
+  continuity) and S-C (first MaaS call per harness), copied from the
+  gitignored plans with their verdicts; code comments and S8 now point
+  at them, and the dev-install scripts cite ADR-014 instead of a
+  gitignored blueprint.
 - M6 decision records: ADR-014, the dev environment is code — platform
   profiles and templates change only through `infra/dev-install` and the
   backend ops CLI, the Keycloak realm is reconciled per resource (never

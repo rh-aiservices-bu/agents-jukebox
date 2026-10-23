@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # lib/common.sh — shared helpers for the dev-install recipe (#118): logging,
 # the params-file loader (allowlist, no `source`), the repo-relative path
-# helpers that replace any durable file under `~` (User decisions,
-# m6-118-blueprint.md), secret-safe primitives (rand_secret, secret_apply)
+# helpers that replace any durable file under `~` (user decision, #118;
+# `~` is wiped on container restart), secret-safe primitives (rand_secret, secret_apply)
 # and the generic helm-converge comparator. Sourced by install.sh; never
 # run standalone.
 #
-# Secret rules (contracts §3): nothing in here ever echoes a secret value,
+# Secret rules (ADR-014): nothing in here ever echoes a secret value,
 # passes one through argv, or writes one outside the two gitignored
 # logs/ paths this file defines (params file path is NOT secret; the
 # test-user password path is).
@@ -222,7 +222,7 @@ resolve_public_url() {
   fi
 }
 
-# --- pins (Facts, m6-118-blueprint.md) --------------------------------------
+# --- pins (#118) ------------------------------------------------------------
 
 # shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
 readonly GATEWAY_CHART_REF="oci://ghcr.io/nvidia/openshell/helm-chart"
@@ -266,7 +266,7 @@ _ensure_cache_dir() {
 
 # Prints exactly N random alphanumeric characters with NO trailing
 # newline — use only in a pipe or command substitution, never bare (bare
-# would put the value on stdout as a terminal line, which contracts §3
+# would put the value on stdout as a terminal line, which ADR-014
 # forbids for anything but the test-user password path's own write).
 # openssl is not installed on the operator's host (Facts), so this uses
 # /dev/urandom. base64's alphabet is 64 symbols wide but only 62 are
@@ -287,7 +287,7 @@ rand_secret() {
 # only ever exists as pipe bytes between two `oc` processes: never a shell
 # variable, never argv, never a file. For multi-key secrets, do not use this
 # helper — build the `oc create secret generic ... --from-file=k=<(...)`
-# command directly with one process substitution per key (contracts §3).
+# command directly with one process substitution per key (ADR-014).
 secret_apply() {
   local name="$1" key="$2"
   oc -n "$NS" create secret generic "$name" \
@@ -316,7 +316,7 @@ _chart_name_version() {
 # Compares the live release's values (`helm get values -o json`, jq -S
 # normalized) and chart name+version against VALUES_FILE and CHART. Equal
 # on both → prints "unchanged" and performs no helm call (idempotency,
-# contracts §3). Otherwise runs `helm upgrade --install --reset-values`.
+# ADR-014). Otherwise runs `helm upgrade --install --reset-values`.
 helm_converge() {
   local release="$1" chart="$2" values_file="$3"
   shift 3

@@ -101,7 +101,7 @@ ccbox is wired (derived env, profile credential, binary) but excluded
 from live acceptance: MaaS's `/v1/messages` stream never sends its
 terminating chunk, so Claude Code hangs waiting for it
 ([`lessons.md`](../project/lessons.md) § ccbox images, spike S-C in
-[`S8-provider-profiles.md`](../project/spikes/S8-provider-profiles.md)).
+[`S15-maas-first-call.md`](../project/spikes/S15-maas-first-call.md)).
 Follow-up issue #124 for the fix (translating proxy, or an upstream
 fix); linked from `docs/project/plans/phase-3.md` row 6.3. cxbox has
 the same family of problem on `/v1/responses`: a plain prompt answers,

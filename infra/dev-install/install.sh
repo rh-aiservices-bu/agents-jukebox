@@ -6,7 +6,7 @@
 # sandbox templates. Every step converges (GET/merge/PUT, or `helm upgrade
 # --install`) and prints "unchanged" when a second run finds nothing to
 # do — `./install.sh all` twice in a row with no diffs is the idempotency
-# test (contracts §3, .omp/plans/m6-118-blueprint.md).
+# test (ADR-014).
 #
 # Usage: install.sh [-p PARAMS_FILE] <check|list|all|STEP...>
 #   list   — print the ordered steps and exit; needs no params file or cluster.
@@ -26,7 +26,7 @@
 # — gitignored; set AJ_NS, or pass -p PARAMS_FILE. See params.env.example
 # for every key.
 #
-# Secret rules (contracts §3): no secret value is ever a script argument,
+# Secret rules (ADR-014): no secret value is ever a script argument,
 # ever printed to stdout/stderr, ever written to a file this repo tracks,
 # and never lands in $TMPD or shell history. The Keycloak admin password,
 # the gateway client secret, and the generated console/PG secrets all flow

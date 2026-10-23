@@ -12,9 +12,9 @@ import {
 } from '../gateway/client.js';
 import { checkPlatformProfiles, ensurePlatformProfiles, toProfileInit } from './profiles.js';
 
-// Expected init objects below are hand-derived from the live capture
-// (`.omp/plans/dev-cluster-capture-2026-10-22/gateway/gateway-state.json`
-// `profilesPlatform`), field by field, ignoring server-only fields
+// Expected init objects below are hand-derived from the live dev-cluster
+// capture of 2026-10-22 (#118; the gateway state's platform profiles, kept
+// out of the repo), field by field, ignoring server-only fields
 // (`resourceVersion`, `annotations`, `source`, `scope`, `files`) — the #118
 // blueprint's instruction. One fixture per profile CATEGORY: `github-https`
 // (SOURCE_CONTROL, category 4) carries `allow_uninspected_credentials: true`

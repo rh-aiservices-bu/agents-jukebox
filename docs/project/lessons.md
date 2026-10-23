@@ -282,9 +282,8 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   after the 200). `curl --raw` shows the missing `0\r\n` directly on the
   wire. Not root-caused between MaaS/vLLM and the OpenShell L7 relay — a
   direct call from outside the sandbox with the real key is needed to
-  tell them apart (spike S-C, summarized in
-  [`spikes/S8-provider-profiles.md`](spikes/S8-provider-profiles.md)
-  § Follow-up: spike S-C). ccbox is wired but blocked on this until a
+  tell them apart (spike S-C,
+  [`spikes/S15-maas-first-call.md`](spikes/S15-maas-first-call.md)). ccbox is wired but blocked on this until a
   translating proxy or an upstream fix lands
   ([#124](https://github.com/rh-aiservices-bu/agents-jukebox/issues/124)).
   `/v1/chat/completions` is the only MaaS route every harness can rely

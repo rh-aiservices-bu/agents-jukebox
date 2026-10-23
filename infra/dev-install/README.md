@@ -151,7 +151,7 @@ recipe doesn't set.
 ## What this never does
 
 - Never prints, logs, or writes a secret value anywhere but the one
-  gitignored 0600 test-user password file (contracts §3). That file is
+  gitignored 0600 test-user password file (ADR-014). That file is
   keyed on the namespace, not on `TEST_USER` — one test user per
   namespace per checkout. Changing `TEST_USER` and re-running `realm`
   against the same namespace creates the new Keycloak user but then

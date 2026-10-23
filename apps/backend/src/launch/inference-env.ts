@@ -2,10 +2,10 @@
  * Per-harness MaaS inference env, derived from the two ADR-006 channel 1
  * shared-env keys (#70, spike S-C).
  *
- * Provenance: `.omp/plans/m6-spike-sc.md` proved, per harness, which native
- * env var (or CLI flag, handled by the term bootstrap's wrapper shim
- * instead — `term/bootstrap.ts`) each CLI reads for the MaaS base URL and
- * model. Template env cannot alias one variable to another (S-C Q3), so
+ * Provenance: spike S-C (`docs/project/spikes/S15-maas-first-call.md`)
+ * proved, per harness, which native env var (or CLI flag, handled by the
+ * term bootstrap's wrapper shim instead — `term/bootstrap.ts`) each CLI
+ * reads for the MaaS base URL and model. Template env cannot alias one variable to another (S-C Q3), so
  * this module maps the two generic keys onto each harness's own variable
  * names. The env-var *names* are harness knowledge and live in code, next
  * to `HARNESS_STATE_DIRS`; only the *values* (the base URL and model) are

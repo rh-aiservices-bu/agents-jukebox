@@ -133,8 +133,8 @@ formula in § Decision reads with "∪ approved chunks" inserted.
 
 ## Amendment 2026-10-23 — credential env var names and profile binaries (#70)
 
-Context: wiring the five harnesses to MaaS (#70, spike S-C)
-showed three
+Context: wiring the five harnesses to MaaS (#70, spike
+[S15](../../project/spikes/S15-maas-first-call.md), "S-C") showed three
 constraints on the per-harness profile that § Decision's "adaptation
 table" did not spell out. Each one fails closed and silently: the CLI
 gets no key, or its connection is denied.
