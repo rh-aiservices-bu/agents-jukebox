@@ -7,11 +7,12 @@
  * to a stop/delete RPC — never an Update RPC (none exists,
  * S6-template-composition.md:79-81).
  *
- * Route-collision note: launch/launch.ts registers POST
- * /api/sandboxes/launch and GET /api/sandboxes/:name/status — no conflict
- * (find-my-way prioritizes static over parametric; methods and suffixes
- * differ). A stray GET /api/sandboxes/launch resolves to the detail route
- * with name `launch` (pattern-valid) → gateway 404 → 404; acceptable.
+ * #80 (D9, closing the F5 authorization gap, invariant 8/ADR-011): every
+ * route here is admin-only (`preHandler: app.requireAdmin`) — this is the
+ * raw-workspace sandbox surface, not the per-agent one (`agents/routes.ts`
+ * is the authorized path for everyone else). A non-admin session gets 403
+ * `forbidden`; an anonymous one still 401s first (auth runs before the
+ * admin check).
  */
 import { NAME_MAX_LENGTH, NAME_PATTERN } from '@agents-jukebox/shared';
 import type { FastifyInstance, FastifyReply } from 'fastify';
@@ -98,7 +99,7 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
 
   // 1. List — bare array (the GET /api/repos list convention; the bare
   // { error: string } arm there is #32's, NOT copied — D5 shape on errors).
-  app.get('/api/sandboxes', async (_req, reply) => {
+  app.get('/api/sandboxes', { preHandler: app.requireAdmin }, async (_req, reply) => {
     try {
       return reply.code(200).send(await gateway.listSandboxes());
     } catch (err) {
@@ -109,25 +110,30 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
   });
 
   // 2. Detail — :name validated before any gateway call.
-  app.get<{ Params: { name: string } }>('/api/sandboxes/:name', async (req, reply) => {
-    const { name } = req.params;
-    if (!isValidName(name)) {
-      const e = invalidNameError();
-      return reply.code(e.code).send(e.body);
-    }
-    try {
-      return reply.code(200).send(await gateway.getSandbox(name));
-    } catch (err) {
-      sendSandboxError(app, reply, err, `get ${name}`, {
-        fixedInternal: 'internal error while querying the sandbox',
-      });
-    }
-  });
+  app.get<{ Params: { name: string } }>(
+    '/api/sandboxes/:name',
+    { preHandler: app.requireAdmin },
+    async (req, reply) => {
+      const { name } = req.params;
+      if (!isValidName(name)) {
+        const e = invalidNameError();
+        return reply.code(e.code).send(e.body);
+      }
+      try {
+        return reply.code(200).send(await gateway.getSandbox(name));
+      } catch (err) {
+        sendSandboxError(app, reply, err, `get ${name}`, {
+          fixedInternal: 'internal error while querying the sandbox',
+        });
+      }
+    },
+  );
 
   // 3. Logs — :name validated; `lines` optional, integer 0..LOG_LINES_MAX,
   // absent → facade called with undefined (it sends 0 = gateway default).
   app.get<{ Params: { name: string }; Querystring: { lines?: string } }>(
     '/api/sandboxes/:name/logs',
+    { preHandler: app.requireAdmin },
     async (req, reply) => {
       const { name } = req.params;
       if (!isValidName(name)) {
@@ -160,58 +166,70 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
   // 4. Delete — idempotent: not_found → 204 (the facade's allowMissing makes
   // an absent target success-shaped; the defensive arm covers a gateway that
   // ignores allowMissing). S6 drain ~30-60 s (S6:337-338), 120 s bound.
-  app.delete<{ Params: { name: string } }>('/api/sandboxes/:name', async (req, reply) => {
-    const { name } = req.params;
-    if (!isValidName(name)) {
-      const e = invalidNameError();
-      return reply.code(e.code).send(e.body);
-    }
-    try {
-      await gateway.deleteSandbox(name);
-      return reply.code(204).send();
-    } catch (err) {
-      sendSandboxError(app, reply, err, `delete ${name}`, {
-        notFoundStatus: 204,
-        fixedInternal: 'internal error while deleting the sandbox',
-      });
-    }
-  });
+  app.delete<{ Params: { name: string } }>(
+    '/api/sandboxes/:name',
+    { preHandler: app.requireAdmin },
+    async (req, reply) => {
+      const { name } = req.params;
+      if (!isValidName(name)) {
+        const e = invalidNameError();
+        return reply.code(e.code).send(e.body);
+      }
+      try {
+        await gateway.deleteSandbox(name);
+        return reply.code(204).send();
+      } catch (err) {
+        sendSandboxError(app, reply, err, `delete ${name}`, {
+          notFoundStatus: 204,
+          fixedInternal: 'internal error while deleting the sandbox',
+        });
+      }
+    },
+  );
 
   // 5. Stop — async: the phase moves stopping → stopped, the panel polls.
   // D7: the raw stopSandbox surface is exercised live post-merge; a failed
   // leg removes this route + the facade member (blueprint §3.5).
-  app.post<{ Params: { name: string } }>('/api/sandboxes/:name/stop', async (req, reply) => {
-    const { name } = req.params;
-    if (!isValidName(name)) {
-      const e = invalidNameError();
-      return reply.code(e.code).send(e.body);
-    }
-    try {
-      await gateway.stopSandbox(name);
-      return reply.code(202).send();
-    } catch (err) {
-      sendSandboxError(app, reply, err, `stop ${name}`, {
-        fixedInternal: 'internal error while stopping the sandbox',
-      });
-    }
-  });
+  app.post<{ Params: { name: string } }>(
+    '/api/sandboxes/:name/stop',
+    { preHandler: app.requireAdmin },
+    async (req, reply) => {
+      const { name } = req.params;
+      if (!isValidName(name)) {
+        const e = invalidNameError();
+        return reply.code(e.code).send(e.body);
+      }
+      try {
+        await gateway.stopSandbox(name);
+        return reply.code(202).send();
+      } catch (err) {
+        sendSandboxError(app, reply, err, `stop ${name}`, {
+          fixedInternal: 'internal error while stopping the sandbox',
+        });
+      }
+    },
+  );
 
   // 6. Start (resume) — a stopped sandbox's CR persists (`SandboxSuspended`);
   // the gateway's startSandbox RPC returns it to ready without a re-launch.
   // #64: supersedes the D7 no-resume line (amended in ADR-009).
-  app.post<{ Params: { name: string } }>('/api/sandboxes/:name/start', async (req, reply) => {
-    const { name } = req.params;
-    if (!isValidName(name)) {
-      const e = invalidNameError();
-      return reply.code(e.code).send(e.body);
-    }
-    try {
-      await gateway.startSandbox(name);
-      return reply.code(202).send();
-    } catch (err) {
-      sendSandboxError(app, reply, err, `start ${name}`, {
-        fixedInternal: 'internal error while starting the sandbox',
-      });
-    }
-  });
+  app.post<{ Params: { name: string } }>(
+    '/api/sandboxes/:name/start',
+    { preHandler: app.requireAdmin },
+    async (req, reply) => {
+      const { name } = req.params;
+      if (!isValidName(name)) {
+        const e = invalidNameError();
+        return reply.code(e.code).send(e.body);
+      }
+      try {
+        await gateway.startSandbox(name);
+        return reply.code(202).send();
+      } catch (err) {
+        sendSandboxError(app, reply, err, `start ${name}`, {
+          fixedInternal: 'internal error while starting the sandbox',
+        });
+      }
+    },
+  );
 }

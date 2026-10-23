@@ -1,12 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  AGENT_BUSY_MESSAGE,
   AGENT_GONE_MESSAGE,
   createAgent,
   deleteAgent,
   mapAgentFormError,
+  mapLifecycleError,
   NAME_TAKEN_MESSAGE,
   OWNER_REQUIRED_MESSAGE,
+  recreateAgent,
   replaceShares,
+  startAgent,
+  stopAgent,
+  UNEXPECTED_ERROR_MESSAGE,
 } from './agentApi';
 import { ApiError } from './api';
 
@@ -65,6 +71,41 @@ describe('agentApi', () => {
     expect(url).toBe('/api/agents');
     expect(init.method).toBe('POST');
     expect(result).toEqual(agent);
+  });
+
+  // #80 — start/stop/recreate share the same shape: POST, empty JSON body,
+  // the projected `AgentDetail` on success.
+  it.each([
+    ['startAgent', startAgent, 'start'],
+    ['stopAgent', stopAgent, 'stop'],
+    ['recreateAgent', recreateAgent, 'recreate'],
+  ] as const)('%s POSTs /api/agents/<id>/%s with an empty body', async (_label, fn, segment) => {
+    const detail = { id: 'a1', status: 'starting' };
+    const mock = vi.fn(async (_url: string, _init?: RequestInit) => json(202, detail));
+    vi.stubGlobal('fetch', mock);
+    const result = await fn('agent-1');
+    const [url, init] = mock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe(`/api/agents/agent-1/${segment}`);
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(String(init.body))).toEqual({});
+    expect(result).toEqual(detail);
+  });
+});
+
+describe('mapLifecycleError', () => {
+  it('maps a 404 to AGENT_GONE_MESSAGE', () => {
+    expect(mapLifecycleError(new ApiError(404, 'agent_not_found', 'gone'))).toBe(
+      AGENT_GONE_MESSAGE,
+    );
+  });
+  it('maps a 409 agent_busy to AGENT_BUSY_MESSAGE', () => {
+    expect(mapLifecycleError(new ApiError(409, 'agent_busy', 'busy'))).toBe(AGENT_BUSY_MESSAGE);
+  });
+  it('maps any other ApiError to the generic message', () => {
+    expect(mapLifecycleError(new ApiError(500, 'internal', 'boom'))).toBe(UNEXPECTED_ERROR_MESSAGE);
+  });
+  it('maps a non-ApiError to the generic message', () => {
+    expect(mapLifecycleError(new Error('boom'))).toBe(UNEXPECTED_ERROR_MESSAGE);
   });
 });
 

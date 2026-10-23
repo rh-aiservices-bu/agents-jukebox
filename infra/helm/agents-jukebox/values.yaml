@@ -97,15 +97,18 @@ console:
   # Backend pino log level; redaction of cookie/authorization headers is
   # unconditional regardless of level (src/logging.ts).
   logLevel: info
-# Shared NON-SECRET env (ADR-006 channel 1): the console reads this ConfigMap
-# via its own ServiceAccount and bakes the entries into all six workload
-# templates at create time — new sandboxes only (each env change re-creates
-# six templates; delete + re-create, no Update RPC). Secrets NEVER ride this
-# channel (invariant 6; ADR-006 channel 2 = providers, issue #38).
+# Shared NON-SECRET env (ADR-006 channel 1): the console reads this
+# ConfigMap via its own ServiceAccount and composes the entries into
+# every new agent sandbox's inline create spec at the moment the
+# sandbox is created or recreated (#80: `agents/runtime.ts`'s
+# `createSandbox`, never a baked workload template) — new or recreated
+# sandboxes only; an already-running sandbox keeps whatever env it was
+# created with. Secrets NEVER ride this channel (invariant 6; ADR-006
+# channel 2 = providers, issue #38).
 # Baked defaults: TZ (deterministic, non-secret, needed by every harness).
 # Operator fill-ins (cluster-specific, NOT baked): HTTPS_PROXY / HTTP_PROXY /
-# NO_PROXY, and any harness tool defaults — values here land in the six
-# templates at the next re-seed.
+# NO_PROXY, and any harness tool defaults — values here take effect for the
+# next agent sandbox created or recreated, with no separate re-seed step.
 # Two optional keys drive the MaaS inference wiring (#70,
 # docs/architecture/overview.md § Inference wiring):
 #   JUKEBOX_LLM_BASE_URL — the MaaS OpenAI-compatible base, ending in /v1
@@ -115,7 +118,7 @@ console:
 # Either both are set or neither is (the backend fails loud on a single
 # key, apps/backend/src/launch/inference-env.ts D3). Neither set = today's
 # behaviour (no inference env baked). The backend derives each harness's
-# native env var names from these two generic keys at seed/ensure time —
+# native env var names from these two generic keys at create time —
 # dev-install's `cluster.sh step_console` fills them in from
 # MAAS_HOST/MAAS_MODEL.
 sharedEnv:
@@ -133,6 +136,18 @@ agentVolumes:
   storageClass: ocs-external-storagecluster-cephfs
   size: 10Gi
   bindTimeoutMs: 60000
+
+# Agent sandbox runtime (#80, ADR-010 amendment): how long DELETE
+# /api/agents/:id and recreate wait for the gateway's `deleteAndWait`
+# before answering 504 agent_runtime_timeout
+# (apps/backend/src/agents/runtime.ts's `loadAgentRuntimeConfig`,
+# AGENT_SANDBOX_DELETE_TIMEOUT_MS). Accepted range 1000-80000; the
+# backend fails loud on a value outside it or a non-integer. Raising
+# this past ~70000 also means raising route.timeoutSeconds above (the
+# DELETE/recreate worst case is this value plus a fast volume/create
+# step).
+agentRuntime:
+  deleteTimeoutMs: 45000
 
 # Per-user agent cap (#139, ADR-010 amendment): POST /api/agents answers
 # 409 agent_limit_reached once a non-admin user owns this many agents.
@@ -244,4 +259,13 @@ route:
   # succeeds server-side (the user's retry then sees 409 agent_name_taken
   # for an agent that already exists). Keep this at or above the formula
   # above; it is not scaled automatically from agentVolumes.bindTimeoutMs.
+  #
+  # #80: the agent lifecycle routes (DELETE /api/agents/:id, and
+  # start/stop/recreate) are bounded the same way by
+  # agentRuntime.deleteTimeoutMs (default 45s) — DELETE's worst case is
+  # that wait plus the volume-removal step (<= 10s) = ~55s; recreate's
+  # worst case is the same delete wait plus a fast create call. Both stay
+  # under the 90s above without needing their own bump, but if
+  # agentRuntime.deleteTimeoutMs is ever raised past ~70s this value must
+  # grow with it (same rationale as the POST /api/agents formula).
   timeoutSeconds: 90

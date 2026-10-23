@@ -4,6 +4,7 @@ import type {
   AuthInfoResponse,
   CurrentUserResponse,
 } from '@agents-jukebox/shared';
+import { AGENT_ID_PATTERN, agentSandboxName } from '@agents-jukebox/shared';
 import { vi } from 'vitest';
 import type { AuthContextValue } from '../contexts/AuthContext';
 import type { StubReply } from './api';
@@ -53,8 +54,9 @@ export function anonymousApi(extra: Record<string, StubReply> = {}): Record<stri
 }
 
 export function makeAgent(over: Partial<AgentDetail> = {}): AgentDetail {
+  const id = over.id ?? '11111111-1111-4111-8111-111111111111';
   return {
-    id: '11111111-1111-4111-8111-111111111111',
+    id,
     name: 'demo',
     description: '',
     ownerSub: ME_USER.sub,
@@ -63,6 +65,11 @@ export function makeAgent(over: Partial<AgentDetail> = {}): AgentDetail {
     volumeName: 'agent-11111111-1111-4111-8111-111111111111',
     sharedVolumeName: null,
     generation: 1,
+    // Most callers pass a canonical UUID, but some pre-#80 tests (e.g.
+    // `agentStore.test.tsx`) use short synthetic ids like `'1'` — fall back
+    // to a simple derived name rather than making every such test produce a
+    // real UUID just to satisfy this invariant-checked helper.
+    sandboxName: AGENT_ID_PATTERN.test(id) ? agentSandboxName(id) : `agent-${id}`,
     createdAt: '2026-10-23T00:00:00.000Z',
     updatedAt: '2026-10-23T00:00:00.000Z',
     status: 'off',

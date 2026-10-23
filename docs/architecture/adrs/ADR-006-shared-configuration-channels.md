@@ -140,3 +140,9 @@ keeps today's behaviour exactly. The derivation follows channel 1 to
 the inline create spec when ADR-012 lands (M8); only the call site
 changes. No change to channel 2 (providers remain the only secret
 channel).
+
+**Done in #80:** the call-site move landed — `composeAgentEnvironment`
+(`apps/backend/src/agents/runtime.ts`) merges the shared env (and the
+derived inference env) into the inline create spec's `environment`,
+with `HOME=/sandbox/home` forced last (ADR-010 #79/#80 amendments). No
+further change to this ADR's channels or mechanism.

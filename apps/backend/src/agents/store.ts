@@ -4,6 +4,7 @@ import {
   type AgentPatch,
   type AgentPrincipal,
   type AgentWithShares,
+  bumpAgentGeneration,
   type CreateAgentInput,
   createAgent,
   createAgentWithinLimit,
@@ -27,6 +28,8 @@ export interface AgentStore {
   // applies (non-admin, cap > 0).
   createAgentWithinLimit(input: CreateAgentInput, maxOwnedAgents: number): Promise<Agent>;
   updateAgent(id: string, patch: AgentPatch): Promise<Agent | undefined>;
+  // #80 D6: recreate's generation bump.
+  bumpGeneration(id: string): Promise<Agent | undefined>;
   deleteAgent(id: string): Promise<boolean>;
   replaceShares(
     agentId: string,
@@ -44,6 +47,7 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     createAgentWithinLimit: (input, maxOwnedAgents) =>
       createAgentWithinLimit(db, input, maxOwnedAgents),
     updateAgent: (id, patch) => updateAgent(db, id, patch),
+    bumpGeneration: (id) => bumpAgentGeneration(db, id),
     deleteAgent: (id) => deleteAgent(db, id),
     replaceShares: (agentId, grants, grantedBy) => replaceShares(db, agentId, grants, grantedBy),
   };

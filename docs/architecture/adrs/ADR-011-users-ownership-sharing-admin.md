@@ -136,3 +136,23 @@ settles both:
 
 The options and the decision above are unchanged; this records the
 response contract the decision left open.
+
+## Amendment (2026-10-23, #80 — agent lifecycle routes and legacy admin-only)
+
+`POST /api/agents/:id/start`, `.../stop` and `.../recreate` (8.4) join
+the "operable" set from the amendment above: all three call
+`loadAgentForUser(req, id, { requireOwner: false })`, so owner, shared
+(`user` or `group`) and admin callers may all trigger them — recreate
+included, since it replaces the runtime without changing the agent's
+identity, shares or configuration. A stranger gets `404 agent_not_found`
+like every other agent route.
+
+The legacy `/api/sandboxes*` routes (list, get, logs, stop, start,
+delete) and `POST /api/term/ticket` are the opposite case: they operate
+on a raw sandbox name with no agent-level ownership or share model
+behind them at all (F5 — before #80 no agent sandbox existed, so this
+was latent). Making them admin-only (`AUTH_ADMIN_GROUP`, 403
+`forbidden` otherwise) closes that gap without building a second
+ownership model for a surface the product no longer calls (no frontend
+code reaches these routes since the #75 shell change). This is a
+ratified decision, not a known bug.

@@ -8,7 +8,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 
 import { createApp } from '../app.js';
-import { type BackendConfig, DEFAULT_PROVIDERS, type HarnessTemplateConfig } from '../config.js';
+import { type BackendConfig, DEFAULT_PROVIDERS, type HarnessRuntimeConfig } from '../config.js';
 import { createGatewayClient, type GatewayClient } from '../gateway/client.js';
 import { composeCloneCreateRequest, deterministicCloneRequestId } from '../repos/clone.js';
 import { testAuthDeps, withSession } from './helpers/auth.js';
@@ -34,10 +34,7 @@ interface GatewayFakes {
   createClone: Mock;
   getStatus: Mock;
   deleteAndWait: Mock;
-  createLaunch: Mock;
-  createTemplate: Mock;
-  deleteTemplate: Mock;
-  listTemplates: Mock;
+  createAgentSandbox: Mock;
   execInteractive: Mock;
   execStream: Mock;
   listSandboxes: Mock;
@@ -54,10 +51,7 @@ function makeFakes(): GatewayFakes {
     createClone: vi.fn(),
     getStatus: vi.fn(),
     deleteAndWait: vi.fn(),
-    createLaunch: vi.fn(),
-    createTemplate: vi.fn(),
-    deleteTemplate: vi.fn(),
-    listTemplates: vi.fn(),
+    createAgentSandbox: vi.fn(),
     execInteractive: vi.fn(),
     execStream: vi.fn(),
     listSandboxes: vi.fn(),
@@ -73,38 +67,33 @@ function makeFakes(): GatewayFakes {
 // The five-row harness template record the extended BackendConfig requires
 // (full shape, deterministic template names, any image strings — the clone
 // flow never reads them).
-function harnessTemplatesFixture(): Record<Harness, HarnessTemplateConfig> {
+function harnessCatalogFixture(): Record<Harness, HarnessRuntimeConfig> {
   return {
     ccbox: {
-      templateName: 'ccbox-worker',
       image:
         'quay.io/guimou/ccbox:2.1.303-1@sha256:ece8da7e84dac5c2a91941633ae2c78de56d2a03a5f86c6602b054c56fa51b34',
       cpu: '2',
       memory: '4Gi',
     },
     ocbox: {
-      templateName: 'ocbox-worker',
       image:
         'quay.io/guimou/ocbox:1.19.3-1@sha256:da104761057380af557dd4c36b8bac52045b07486e8adf012d1cfe1a01583e95',
       cpu: '2',
       memory: '4Gi',
     },
     qcbox: {
-      templateName: 'qcbox-worker',
       image:
         'quay.io/guimou/qcbox:0.25.3-1@sha256:fd20e896b2b4e2904bc190825670b68cbfff58652f4a6f0611956fe191762319',
       cpu: '2',
       memory: '4Gi',
     },
     cxbox: {
-      templateName: 'cxbox-worker',
       image:
         'quay.io/guimou/cxbox:0.163.0-1@sha256:ccb605df68cc76f0edfb6fe2e28ff33e81f7083ba32aab9e824eabb4c7c3101b',
       cpu: '2',
       memory: '4Gi',
     },
     ompbox: {
-      templateName: 'ompbox-worker',
       image:
         'quay.io/guimou/ompbox:18.12.2-1@sha256:d7b245c93a57ae67a9415e83f47a4a99c5be991e999387fc22d8f327a7692f60',
       cpu: '2',
@@ -123,7 +112,7 @@ function makeConfig(reposRoot: string): BackendConfig {
     sharedEnvConfigMap: 'agents-jukebox-shared-env',
     gitProviderName: 'git-provider',
     reposRoot,
-    harnessTemplates: harnessTemplatesFixture(),
+    harnessCatalog: harnessCatalogFixture(),
     providers: { ...DEFAULT_PROVIDERS },
     reposPvcClaim: 'repos-pvc',
     port: 3000,
@@ -140,11 +129,7 @@ async function makeApp(fakes: GatewayFakes, reposRoot: string) {
     createClone: fakes.createClone,
     getStatus: fakes.getStatus,
     deleteAndWait: fakes.deleteAndWait,
-    createLaunch: fakes.createLaunch,
-    createTemplate: fakes.createTemplate,
-    deleteTemplate: fakes.deleteTemplate,
-    listTemplates: fakes.listTemplates,
-    getTemplate: vi.fn(),
+    createAgentSandbox: fakes.createAgentSandbox,
     listPlatformProfiles: vi.fn(),
     importPlatformProfiles: vi.fn(),
     updatePlatformProfile: vi.fn(),
@@ -551,7 +536,7 @@ describe('createGatewayClient (real transport)', () => {
       sharedEnvConfigMap: 'agents-jukebox-shared-env',
       gitProviderName: 'git-provider',
       reposRoot: await emptyTree(),
-      harnessTemplates: harnessTemplatesFixture(),
+      harnessCatalog: harnessCatalogFixture(),
       providers: { ...DEFAULT_PROVIDERS },
       reposPvcClaim: 'repos-pvc',
       port: 3000,
@@ -599,7 +584,7 @@ describe('createGatewayClient (real transport)', () => {
       sharedEnvConfigMap: 'agents-jukebox-shared-env',
       gitProviderName: 'git-provider',
       reposRoot: await emptyTree(),
-      harnessTemplates: harnessTemplatesFixture(),
+      harnessCatalog: harnessCatalogFixture(),
       providers: { ...DEFAULT_PROVIDERS },
       reposPvcClaim: 'repos-pvc',
       port: 3000,

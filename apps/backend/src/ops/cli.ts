@@ -1,11 +1,9 @@
-import { type BackendConfig, loadConfig } from '../config.js';
+import { loadConfig } from '../config.js';
 import { createGatewayClient, type GatewayClient, type ProfileInit } from '../gateway/client.js';
-import { checkHarnessTemplates, ensureHarnessTemplates } from '../launch/templates.js';
-import { readSharedEnv } from '../shared-env.js';
 import { checkPlatformProfiles, ensurePlatformProfiles, toProfileInit } from './profiles.js';
 
 /**
- * #118 (dev-install ops CLI) — `node dist/ops/cli.js <profiles|templates|status>`.
+ * #118 (dev-install ops CLI) — `node dist/ops/cli.js <profiles|status>`.
  *
  * Runs inside the console pod (`infra/dev-install/lib/ops.sh` execs this via
  * `oc exec -i deploy/agents-jukebox-console`), reusing the exact
@@ -20,13 +18,10 @@ import { checkPlatformProfiles, ensurePlatformProfiles, toProfileInit } from './
  * env value. Errors print the message only — no stack, no config dump —
  * and exit 2; a successful run exits 0.
  *
- * #70: `templates` and `status` read the shared env (`readSharedEnv`) and
- * pass it through `checkHarnessTemplates`/`ensureHarnessTemplates`, which
- * derive the per-harness MaaS inference env (`launch/inference-env.ts`).
- * A D3 config error (one of the two `JUKEBOX_LLM_*` keys set without the
- * other, an invalid URL/model, or a key collision) is just another thrown
- * `Error` here — it surfaces through the same message-only, exit-2 path,
- * naming the offending key and never its value.
+ * #80 (ADR-014 amended): the `templates` command is gone — there is no
+ * gateway workload template to seed anymore, every agent sandbox is
+ * created inline (`agents/runtime.ts`). `status` now reports on provider
+ * profiles only.
  */
 
 async function readStdin(): Promise<string> {
@@ -73,51 +68,31 @@ async function runProfiles(gateway: GatewayClient): Promise<void> {
   printIds('unchanged', result.unchanged);
 }
 
-async function runTemplates(gateway: GatewayClient, config: BackendConfig): Promise<void> {
-  // The shared env is baked into every template (ADR-006 channel 1) —
-  // read it exactly as the `seedHarnessTemplates` re-seed one-liner does.
-  const result = await ensureHarnessTemplates(gateway, config, await readSharedEnv(config));
-  console.log(
-    `templates: created ${result.created.length}, recreated ${result.recreated.length}, unchanged ${result.unchanged.length}`,
-  );
-  printIds('created', result.created);
-  printIds('recreated', result.recreated);
-  printIds('unchanged', result.unchanged);
-}
-
 /**
  * `status` is read-only (no create/import/update/delete calls) and compares
  * CONTENT, not presence: it takes the same profile bundle on stdin as
- * `profiles` and runs the same comparisons `profiles`/`templates` use to
- * decide their writes, so "6/6 in sync" proves a re-run would be a no-op.
- * Prints the missing/drifted ids; exits 1 unless everything is in sync.
+ * `profiles` and runs the same comparison `profiles` uses to decide its
+ * writes, so "6/6 in sync" proves a re-run would be a no-op. Prints the
+ * missing/drifted ids; exits 1 unless everything is in sync.
  */
-async function runStatus(gateway: GatewayClient, config: BackendConfig): Promise<void> {
+async function runStatus(gateway: GatewayClient): Promise<void> {
   const desiredProfiles = await readProfileBundle();
   const profiles = await checkPlatformProfiles(gateway, desiredProfiles);
-  const templates = await checkHarnessTemplates(gateway, config, await readSharedEnv(config));
 
   const profilesTotal = desiredProfiles.length;
-  const templatesTotal =
-    templates.inSync.length + templates.missing.length + templates.drifted.length;
   console.log(`profiles ${profiles.inSync.length}/${profilesTotal} in sync`);
   printIds('missing', profiles.missing);
   printIds('drifted', profiles.drifted);
-  console.log(`templates ${templates.inSync.length}/${templatesTotal} in sync`);
-  printIds('missing', templates.missing);
-  printIds('drifted', templates.drifted);
 
-  if (profiles.inSync.length !== profilesTotal || templates.inSync.length !== templatesTotal) {
+  if (profiles.inSync.length !== profilesTotal) {
     process.exitCode = 1;
   }
 }
 
 async function main(): Promise<void> {
   const command = process.argv[2];
-  if (command !== 'profiles' && command !== 'templates' && command !== 'status') {
-    throw new Error(
-      'usage: cli.js <profiles|templates|status>  (profiles/status read the profile bundle on stdin)',
-    );
+  if (command !== 'profiles' && command !== 'status') {
+    throw new Error('usage: cli.js <profiles|status>  (both read the profile bundle on stdin)');
   }
 
   const config = loadConfig(process.env);
@@ -127,11 +102,7 @@ async function main(): Promise<void> {
     await runProfiles(gateway);
     return;
   }
-  if (command === 'templates') {
-    await runTemplates(gateway, config);
-    return;
-  }
-  await runStatus(gateway, config);
+  await runStatus(gateway);
 }
 
 main()

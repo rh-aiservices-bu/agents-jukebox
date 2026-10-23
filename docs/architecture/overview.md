@@ -34,8 +34,12 @@ shared-with principals and the admin group.
 
 An **agent** (ADR-010 [M8]) is a PostgreSQL row owned by a user: name,
 harness, storage, configuration, shares. Its runtime is one OpenShell
-sandbox named `agent-<id>`, created through `@nvidia/openshell-sdk` from
-the inline spec: image and resources from the harness catalog [M10],
+sandbox named `agent-<13 hex>` (the generated `sandbox_name` column —
+short, not the agent's own id, because the gateway caps a routable
+sandbox name at 19 characters, ADR-010 #80 amendment), created through
+`@nvidia/openshell-sdk` from the inline spec — never a template, which
+the gateway rejects for a per-create `environment` — image and
+resources from the harness catalog [M10],
 the agent's PVC mounted at `/sandbox/home` (OpenShell 0.1.5 rejects a
 mount at `/sandbox` itself, ADR-010 amendment [#79]) with the inline
 spec pointing `environment.HOME` there, an optional admin-registered
@@ -66,11 +70,11 @@ Two non-secret ADR-006 channel 1 shared-env keys, `JUKEBOX_LLM_BASE_URL`
 (the full served model id, e.g. `publishers/prelude-maas/models/gemma4`),
 drive the LLM wiring for every harness. The backend derives each
 harness's own native env var names from these two generic keys
-(`apps/backend/src/launch/inference-env.ts`), because template env
+(`apps/backend/src/launch/inference-env.ts`), because inline spec env
 cannot alias one variable to another (spike S-C) and every CLI reads a
 different name:
 
-- ccbox, qcbox, ompbox: derived template env
+- ccbox, qcbox, ompbox: derived inline spec env
   (`ANTHROPIC_BASE_URL`/`ANTHROPIC_MODEL`/…, `OPENAI_BASE_URL`/
   `OPENAI_MODEL`, `AIAND_BASE_URL`).
 - ocbox: a single `OPENCODE_CONFIG_CONTENT` JSON blob (non-secret; its
@@ -78,12 +82,12 @@ different name:
   by opencode itself, not baked by the backend).
 - cxbox: codex ignores base-URL env entirely, so its wiring is a fixed
   CLI shim in the term bootstrap's wrapper script
-  (`apps/backend/src/term/bootstrap.ts`), not template env — see below.
+  (`apps/backend/src/term/bootstrap.ts`), not inline spec env — see below.
 
 Neither key set is the "inference wiring off" state (today's behaviour,
 unchanged); setting exactly one, or a value that fails validation, or a
 shared env that collides with a key the derivation would set, fails the
-template seed loud, naming the offending key only (never its value,
+inline spec composition loud, naming the offending key only (never its value,
 invariant 3).
 
 The MaaS credential rides channel 2 (an OpenShell provider), named per
@@ -91,7 +95,7 @@ profile to match the env var the CLI reads natively: `ANTHROPIC_AUTH_TOKEN`
 (ccbox), `OPENCODE_API_KEY`, `OPENAI_API_KEY` (qcbox), `CODEX_API_KEY`,
 `AIAND_API_KEY` (ompbox) — `infra/openshell/profiles/*.yaml`.
 
-For qcbox, cxbox and ompbox, the CLI also needs flags the template env
+For qcbox, cxbox and ompbox, the CLI also needs flags the inline spec env
 alone cannot provide (`qwen --auth-type openai`, codex's `-c
 model_provider=…`, `omp --model`). `harnessWrapperScript` prepends a
 compile-time-literal shell function of the CLI's own name
@@ -152,7 +156,7 @@ flowchart LR
 | `/sandbox/home` | The agent volume's mount point AND `HOME` (inline spec `environment.HOME`); harness state (`.claude`, `.config/opencode`, ...) |
 | `/sandbox/home/work` (convention) | Repositories and files the agent works on; the agent clones here itself |
 | `/sandbox/shared/<name>` | Optional admin-registered shared volume, read-write |
-| `/sandbox` itself | The image's own directory (not a mount); ephemeral — anything a harness writes outside `HOME` here does not persist |
+| `/sandbox` itself | The image's own directory (not a mount); ephemeral — anything a harness writes outside `HOME` here does not persist, where it is even writable (see below) |
 
 The per-sandbox policy's `read_write` list has `/sandbox`, not just
 `/sandbox/home` (ADR-010 amendment): Landlock rules are hierarchical, so
@@ -161,6 +165,18 @@ shared mount, and the image's own (ephemeral) directories — not only
 "the agent's volumes". Deliberate for Phase 3 (the container is the
 agent's own); tightening to just the mounts is future work once 8.4
 confirms harness state lands entirely under `HOME`.
+
+**The policy grant does not make `/sandbox` itself writable.** Landlock
+is a ceiling, not a floor: it can only permit what the filesystem's own
+Unix permissions also allow, and `/sandbox` the directory is root-owned
+`0:0 755` (verified live) while only `/sandbox/home` is group-writable
+(`0:<fsGroup> 2775`, #79). So a non-root harness process can write under
+`/sandbox/home` and `/sandbox/shared/<name>` (its own mount points, each
+with group-write perms) but gets `EACCES` writing into the `/sandbox`
+root directly — `touch /sandbox/x` fails live even though the policy's
+`read_write` list covers it. The policy-level grant on `/sandbox` only
+matters for anything that *does* have Unix write permission under it
+(the mount points above); it does not open up the bare directory.
 
 ## Backend modules (target)
 
@@ -186,15 +202,16 @@ lifecycle over a `node:https` Kubernetes REST seam), `policy/filesystem.ts`
 `term/bootstrap.ts`, #69), plus
 the Phase 0–2 modules (`repos`, `launch/`, `sandboxes/`) that M8
 retires; `launch/inference-env.ts` (#70) derives the per-harness MaaS
-env until the derivation moves to the inline create spec (M8). Agent
-ids are caller-generated UUIDs, names unique per owner, strangers'
+env, composed into the inline create spec by `agents/runtime.ts` (#80).
+Agent ids are caller-generated UUIDs, names unique per owner, strangers'
 visibility resolved by `listVisibleAgents` / `resolveAgentAccess`
 (owner / shared; the API overlays admin and answers strangers 404,
 ADR-011 amendment of 2026-10-23). `ops/` (#118) is
-not a server module: `node dist/ops/cli.js <profiles|templates|status>`
-is a one-shot operator tool run inside the console pod by
-`infra/dev-install`, converging the platform provider profiles and the
-sandbox templates through the same `gateway/` facade.
+not a server module: `node dist/ops/cli.js <profiles|status>` is a
+one-shot operator tool run inside the console pod by
+`infra/dev-install`, converging the platform provider profiles through
+the same `gateway/` facade — sandbox templates no longer exist (#80,
+ADR-014 amended); `templates` is not a CLI subcommand.
 
 ## Console authentication
 
@@ -248,11 +265,11 @@ amendment; realm setup in
 | `contexts/AuthContext.tsx` | Fetches `/api/auth/info` + `/api/auth/me`, tracks session expiry, exposes `login`/`logout`/`hasRole`; also listens for the `auth:unauthorized` window event (any `lib/api.ts` 401) and ends the session with a `session_expired` notice |
 | `contexts/NotificationContext.tsx` | In-memory notification list and toast queue, deduped |
 | `pages/Login.tsx`, `AccessDenied.tsx`, `Agents.tsx`, `Administration.tsx`, `NotFound.tsx`, `TerminalPage.tsx` | Routed pages; `routes.tsx` holds the route table. `pages/AgentPage.tsx` (`/agents/:id`) is registered directly in `App.tsx` inside the shell but outside the route table, so it has no nav entry (the sidebar's "Agents" link stays highlighted by prefix match) |
-| `pages/Agents.tsx` + `components/AgentCard.tsx`, `AgentStatusLabel.tsx`, `AgentLifecycleActions.tsx` | Agent list as a PF `Gallery` of cards, not a table: no `@patternfly/react-table` dependency (ADR-013), each card carries multi-line content and several actions, and a user has a handful of agents, not hundreds, so a table's sorting/density benefits do not apply (sardeenz card pattern). Start/Stop/Open stay disabled (tooltip: "Arrives with the agent runtime (8.4)") until 8.4, and the Terminal tab is an empty state until 8.5 |
+| `pages/Agents.tsx` + `components/AgentCard.tsx`, `AgentStatusLabel.tsx`, `AgentLifecycleActions.tsx` | Agent list as a PF `Gallery` of cards, not a table: no `@patternfly/react-table` dependency (ADR-013), each card carries multi-line content and several actions, and a user has a handful of agents, not hundreds, so a table's sorting/density benefits do not apply (sardeenz card pattern). Start/Stop reflect the live projected status (8.4: off/starting/running/stopping/error); Open stays disabled until 8.5, and the Terminal tab is an empty state until then |
 | `components/CreateAgentModal.tsx`, `EditAgentModal.tsx`, `DeleteAgentModal.tsx`, `AgentSharingTab.tsx`, `AgentIdentityFields.tsx` | Create/edit/delete and sharing UI for `pages/Agents.tsx` and `pages/AgentPage.tsx`. Role gating (owner/admin vs. shared) only hides these actions in `AgentCard.tsx`/`AgentPage.tsx`; the backend enforces authorization on every request (ADR-011) |
 | `lib/api.ts` | Fetch wrapper (`apiFetch`/`apiJson`) used by every agent API call; any 401 dispatches the `auth:unauthorized` window event, which `AuthContext` listens for to end the session |
 | `lib/agentApi.ts`, `lib/agentStore.ts`, `lib/agentValidation.ts`, `lib/agentNotifications.ts` | `agentApi.ts` wraps the agent REST endpoints; `agentStore.ts` polls `GET /api/agents` every 5 s with no overlapping requests and resets on teardown; `agentValidation.ts` mirrors the backend's name/description/principal limits client-side; `agentNotifications.ts` toasts on agent status transitions detected by the store |
-| `components/SandboxPanel.tsx`, `components/SandboxDetail.tsx`, `lib/sandboxStore.ts`, `lib/workers.ts` | Not mounted by `App.tsx` since the #75 shell replaced `ConsoleShell.tsx`. 8.6 did not re-host them: no agent sandbox exists before 8.4. 8.4/8.5 reuse them or 8.7 (#83) retires them |
+| `components/SandboxPanel.tsx`, `components/SandboxDetail.tsx`, `lib/sandboxStore.ts`, `lib/workers.ts` | Not mounted by `App.tsx` since the #75 shell replaced `ConsoleShell.tsx`. No frontend code calls the legacy `/api/sandboxes*` routes or `POST /api/term/ticket` any more; those routes are admin-only in the backend as of #80 (ADR-011 amendment), not reachable by a regular user even if re-mounted. 8.7 (#83) retires these modules |
 
 Login is a single redirect to `/api/auth/login`; the Keycloak code-flow
 callback is handled entirely by the backend (ADR-011), so there is no

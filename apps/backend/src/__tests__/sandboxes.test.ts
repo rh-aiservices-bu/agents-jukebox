@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { type BackendConfig, DEFAULT_PROVIDERS } from '../config.js';
 import { deterministicStopRequestId, type GatewayClient, type LogLine } from '../gateway/client.js';
-import { testAuthDeps, withSession } from './helpers/auth.js';
+import { TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
 
 // The lifecycle panel proxies are tested over `fastify.inject` with a fake
 // GatewayClient — the route's contract is its status/shape mapping; the
@@ -40,37 +40,32 @@ function makeConfig(): BackendConfig {
     cloneTemplate: 'repos-clone',
     gitProviderName: 'git-provider',
     reposRoot: '/sandbox/repos',
-    harnessTemplates: {
+    harnessCatalog: {
       ccbox: {
-        templateName: 'ccbox-worker',
         image:
           'quay.io/guimou/ccbox:2.1.303-1@sha256:ece8da7e84dac5c2a91941633ae2c78de56d2a03a5f86c6602b054c56fa51b34',
         cpu: '2',
         memory: '4Gi',
       },
       ocbox: {
-        templateName: 'ocbox-worker',
         image:
           'quay.io/guimou/ocbox:1.19.3-1@sha256:da104761057380af557dd4c36b8bac52045b07486e8adf012d1cfe1a01583e95',
         cpu: '2',
         memory: '4Gi',
       },
       qcbox: {
-        templateName: 'qcbox-worker',
         image:
           'quay.io/guimou/qcbox:0.25.3-1@sha256:fd20e896b2b4e2904bc190825670b68cbfff58652f4a6f0611956fe191762319',
         cpu: '2',
         memory: '4Gi',
       },
       cxbox: {
-        templateName: 'cxbox-worker',
         image:
           'quay.io/guimou/cxbox:0.163.0-1@sha256:ccb605df68cc76f0edfb6fe2e28ff33e81f7083ba32aab9e824eabb4c7c3101b',
         cpu: '2',
         memory: '4Gi',
       },
       ompbox: {
-        templateName: 'ompbox-worker',
         image:
           'quay.io/guimou/ompbox:18.12.2-1@sha256:d7b245c93a57ae67a9415e83f47a4a99c5be991e999387fc22d8f327a7692f60',
         cpu: '2',
@@ -99,6 +94,7 @@ const SUMMARY = {
   labels: { 'agents-jukebox.io/launch': SANDBOX },
   serviceUrls: {},
   restartCount: 0,
+  resourceVersion: '1',
 };
 
 const DETAIL = {
@@ -125,13 +121,9 @@ const apps: FastifyInstance[] = [];
 async function makeApp(fakes: SandboxFakes) {
   const gateway: GatewayClient = {
     createClone: vi.fn(),
-    createLaunch: vi.fn(),
+    createAgentSandbox: vi.fn(),
     getStatus: vi.fn(),
     deleteAndWait: vi.fn(),
-    createTemplate: vi.fn(),
-    deleteTemplate: vi.fn(),
-    listTemplates: vi.fn(),
-    getTemplate: vi.fn(),
     listPlatformProfiles: vi.fn(),
     importPlatformProfiles: vi.fn(),
     updatePlatformProfile: vi.fn(),
@@ -163,7 +155,7 @@ describe('GET /api/sandboxes', () => {
     const fakes = makeFakes();
     fakes.listSandboxes.mockResolvedValue([SUMMARY]);
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'GET', url: '/api/sandboxes' });
+    const res = await withSession(app, TEST_ADMIN)({ method: 'GET', url: '/api/sandboxes' });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual([SUMMARY]);
   });
@@ -172,7 +164,7 @@ describe('GET /api/sandboxes', () => {
     const fakes = makeFakes();
     fakes.listSandboxes.mockRejectedValue(new SdkError('rpc', 'boom'));
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'GET', url: '/api/sandboxes' });
+    const res = await withSession(app, TEST_ADMIN)({ method: 'GET', url: '/api/sandboxes' });
     expect(res.statusCode).toBe(502);
     expect(res.json()).toEqual({ error: { code: 'rpc', message: '[rpc] boom' } });
   });
@@ -181,7 +173,7 @@ describe('GET /api/sandboxes', () => {
     const fakes = makeFakes();
     fakes.listSandboxes.mockRejectedValue(new Error('gateway URL https://secret.internal leaked'));
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'GET', url: '/api/sandboxes' });
+    const res = await withSession(app, TEST_ADMIN)({ method: 'GET', url: '/api/sandboxes' });
     expect(res.statusCode).toBe(500);
     const body = res.json();
     expect(body.error.code).toBe('internal');
@@ -194,7 +186,10 @@ describe('GET /api/sandboxes/:name', () => {
     const fakes = makeFakes();
     fakes.getSandbox.mockResolvedValue(DETAIL);
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'GET', url: `/api/sandboxes/${SANDBOX}` });
+    const res = await withSession(
+      app,
+      TEST_ADMIN,
+    )({ method: 'GET', url: `/api/sandboxes/${SANDBOX}` });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual(DETAIL);
   });
@@ -203,7 +198,10 @@ describe('GET /api/sandboxes/:name', () => {
     const fakes = makeFakes();
     fakes.getSandbox.mockRejectedValue(new SdkError('not_found', 'gone'));
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'GET', url: `/api/sandboxes/${SANDBOX}` });
+    const res = await withSession(
+      app,
+      TEST_ADMIN,
+    )({ method: 'GET', url: `/api/sandboxes/${SANDBOX}` });
     expect(res.statusCode).toBe(404);
     expect(res.json()).toEqual(NOT_FOUND_BODY);
   });
@@ -211,7 +209,7 @@ describe('GET /api/sandboxes/:name', () => {
   it('rejects an invalid name with 400 before any gateway call', async () => {
     const fakes = makeFakes();
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'GET', url: '/api/sandboxes/-bad' });
+    const res = await withSession(app, TEST_ADMIN)({ method: 'GET', url: '/api/sandboxes/-bad' });
     expect(res.statusCode).toBe(400);
     expect(res.json().error.code).toBe('invalid_name');
     expect(fakes.getSandbox).not.toHaveBeenCalled();
@@ -223,7 +221,10 @@ describe('GET /api/sandboxes/:name/logs', () => {
     const fakes = makeFakes();
     fakes.getSandboxLogs.mockResolvedValue({ lines: LOG_LINES, bufferTotal: 42 });
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'GET', url: `/api/sandboxes/${SANDBOX}/logs` });
+    const res = await withSession(
+      app,
+      TEST_ADMIN,
+    )({ method: 'GET', url: `/api/sandboxes/${SANDBOX}/logs` });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ lines: LOG_LINES, bufferTotal: 42 });
   });
@@ -231,7 +232,10 @@ describe('GET /api/sandboxes/:name/logs', () => {
   it('rejects a non-integer lines param with 400', async () => {
     const fakes = makeFakes();
     const app = await makeApp(fakes);
-    const res = await withSession(app)({
+    const res = await withSession(
+      app,
+      TEST_ADMIN,
+    )({
       method: 'GET',
       url: `/api/sandboxes/${SANDBOX}/logs?lines=abc`,
     });
@@ -244,7 +248,10 @@ describe('GET /api/sandboxes/:name/logs', () => {
     const fakes = makeFakes();
     fakes.getSandboxLogs.mockResolvedValue({ lines: [], bufferTotal: 0 });
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'GET', url: `/api/sandboxes/${SANDBOX}/logs` });
+    const res = await withSession(
+      app,
+      TEST_ADMIN,
+    )({ method: 'GET', url: `/api/sandboxes/${SANDBOX}/logs` });
     expect(res.statusCode).toBe(200);
     expect(fakes.getSandboxLogs).toHaveBeenCalledWith(SANDBOX, undefined);
   });
@@ -255,7 +262,10 @@ describe('DELETE /api/sandboxes/:name', () => {
     const fakes = makeFakes();
     fakes.deleteSandbox.mockResolvedValue(undefined);
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
+    const res = await withSession(
+      app,
+      TEST_ADMIN,
+    )({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
     expect(res.statusCode).toBe(204);
     expect(res.body).toBe('');
   });
@@ -264,7 +274,10 @@ describe('DELETE /api/sandboxes/:name', () => {
     const fakes = makeFakes();
     fakes.deleteSandbox.mockRejectedValue(new SdkError('not_found', 'gone'));
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
+    const res = await withSession(
+      app,
+      TEST_ADMIN,
+    )({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
     expect(res.statusCode).toBe(204);
   });
 
@@ -272,7 +285,10 @@ describe('DELETE /api/sandboxes/:name', () => {
     const fakes = makeFakes();
     fakes.deleteSandbox.mockRejectedValue(new SdkError('rpc', 'boom'));
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
+    const res = await withSession(
+      app,
+      TEST_ADMIN,
+    )({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
     expect(res.statusCode).toBe(502);
     expect(res.json()).toEqual({ error: { code: 'rpc', message: '[rpc] boom' } });
   });
@@ -281,7 +297,10 @@ describe('DELETE /api/sandboxes/:name', () => {
     const fakes = makeFakes();
     fakes.deleteSandbox.mockRejectedValue(new Error('gateway URL https://secret.internal leaked'));
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
+    const res = await withSession(
+      app,
+      TEST_ADMIN,
+    )({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
     expect(res.statusCode).toBe(500);
     expect(res.json().error.code).toBe('internal');
     expect(JSON.stringify(res.body)).not.toContain('secret.internal');
@@ -293,7 +312,10 @@ describe('POST /api/sandboxes/:name/stop', () => {
     const fakes = makeFakes();
     fakes.stopSandbox.mockResolvedValue(undefined);
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
+    const res = await withSession(
+      app,
+      TEST_ADMIN,
+    )({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
     expect(res.statusCode).toBe(202);
     expect(fakes.stopSandbox).toHaveBeenCalledWith(SANDBOX);
   });
@@ -305,8 +327,14 @@ describe('POST /api/sandboxes/:name/stop', () => {
     const fakes = makeFakes();
     fakes.stopSandbox.mockResolvedValue(undefined);
     const app = await makeApp(fakes);
-    const first = await withSession(app)({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
-    const second = await withSession(app)({
+    const first = await withSession(
+      app,
+      TEST_ADMIN,
+    )({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
+    const second = await withSession(
+      app,
+      TEST_ADMIN,
+    )({
       method: 'POST',
       url: `/api/sandboxes/${SANDBOX}/stop`,
     });
@@ -321,7 +349,10 @@ describe('POST /api/sandboxes/:name/stop', () => {
     const fakes = makeFakes();
     fakes.stopSandbox.mockRejectedValue(new SdkError('not_found', 'gone'));
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
+    const res = await withSession(
+      app,
+      TEST_ADMIN,
+    )({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
     expect(res.statusCode).toBe(404);
     expect(res.json()).toEqual(NOT_FOUND_BODY);
   });
@@ -332,7 +363,10 @@ describe('POST /api/sandboxes/:name/start', () => {
     const fakes = makeFakes();
     fakes.startSandbox.mockResolvedValue(undefined);
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/start` });
+    const res = await withSession(
+      app,
+      TEST_ADMIN,
+    )({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/start` });
     expect(res.statusCode).toBe(202);
     expect(fakes.startSandbox).toHaveBeenCalledWith(SANDBOX);
   });
@@ -341,7 +375,10 @@ describe('POST /api/sandboxes/:name/start', () => {
     const fakes = makeFakes();
     fakes.startSandbox.mockRejectedValue(new SdkError('not_found', 'gone'));
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/start` });
+    const res = await withSession(
+      app,
+      TEST_ADMIN,
+    )({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/start` });
     expect(res.statusCode).toBe(404);
     expect(res.json()).toEqual(NOT_FOUND_BODY);
   });
@@ -349,7 +386,10 @@ describe('POST /api/sandboxes/:name/start', () => {
   it('rejects an invalid name with 400', async () => {
     const fakes = makeFakes();
     const app = await makeApp(fakes);
-    const res = await withSession(app)({ method: 'POST', url: '/api/sandboxes/BAD_NAME/start' });
+    const res = await withSession(
+      app,
+      TEST_ADMIN,
+    )({ method: 'POST', url: '/api/sandboxes/BAD_NAME/start' });
     expect(res.statusCode).toBe(400);
     expect(fakes.startSandbox).not.toHaveBeenCalled();
   });
@@ -362,6 +402,85 @@ describe('authentication', () => {
     const res = await app.inject({ method: 'GET', url: '/api/sandboxes' });
     expect(res.statusCode).toBe(401);
     expect(fakes.listSandboxes).not.toHaveBeenCalled();
+  });
+
+  // D9: every /api/sandboxes* route is admin-only — a non-admin session
+  // 403s (the legacy launch routes these replace had no per-sandbox
+  // ownership check, F5).
+  it('GET /api/sandboxes 403s a non-admin session', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await withSession(app)({ method: 'GET', url: '/api/sandboxes' });
+    expect(res.statusCode).toBe(403);
+    expect(fakes.listSandboxes).not.toHaveBeenCalled();
+  });
+
+  // #80 round-1 fix (sb-r1 L1): D9 says every /api/sandboxes* route is
+  // admin-only, but only the list route above had a non-admin regression
+  // case — the other five were gated correctly (verified below) with no
+  // test to catch a future regression.
+  it('GET /api/sandboxes/:name 403s a non-admin session', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await withSession(app)({ method: 'GET', url: `/api/sandboxes/${SANDBOX}` });
+    expect(res.statusCode).toBe(403);
+    expect(fakes.getSandbox).not.toHaveBeenCalled();
+  });
+
+  it('GET /api/sandboxes/:name/logs 403s a non-admin session', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await withSession(app)({ method: 'GET', url: `/api/sandboxes/${SANDBOX}/logs` });
+    expect(res.statusCode).toBe(403);
+    expect(fakes.getSandboxLogs).not.toHaveBeenCalled();
+  });
+
+  it('DELETE /api/sandboxes/:name 403s a non-admin session', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await withSession(app)({ method: 'DELETE', url: `/api/sandboxes/${SANDBOX}` });
+    expect(res.statusCode).toBe(403);
+    expect(fakes.deleteSandbox).not.toHaveBeenCalled();
+  });
+
+  it('POST /api/sandboxes/:name/stop 403s a non-admin session', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await withSession(app)({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/stop` });
+    expect(res.statusCode).toBe(403);
+    expect(fakes.stopSandbox).not.toHaveBeenCalled();
+  });
+
+  it('POST /api/sandboxes/:name/start 403s a non-admin session', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await withSession(app)({ method: 'POST', url: `/api/sandboxes/${SANDBOX}/start` });
+    expect(res.statusCode).toBe(403);
+    expect(fakes.startSandbox).not.toHaveBeenCalled();
+  });
+});
+
+// #80 (D9): the legacy per-workspace launch routes are gone — agents are
+// created through POST /api/agents (D7, an inline create spec) instead.
+describe('removed legacy launch routes', () => {
+  it('POST /api/sandboxes/launch -> 404', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await withSession(
+      app,
+      TEST_ADMIN,
+    )({ method: 'POST', url: '/api/sandboxes/launch' });
+    expect(res.statusCode).toBe(404);
+  });
+
+  it('GET /api/sandboxes/:name/status -> 404', async () => {
+    const fakes = makeFakes();
+    const app = await makeApp(fakes);
+    const res = await withSession(
+      app,
+      TEST_ADMIN,
+    )({ method: 'GET', url: `/api/sandboxes/${SANDBOX}/status` });
+    expect(res.statusCode).toBe(404);
   });
 });
 

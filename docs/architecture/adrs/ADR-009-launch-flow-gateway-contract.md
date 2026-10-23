@@ -8,6 +8,56 @@
 > all (including `null` or `[]`) gets 400 `invalid_command`. §1's
 > `command` bullet and §2's hash formula below are superseded by this
 > note; every launch requestId changed once at the #69 deploy.
+>
+> **Amended by #80 (2026-10-23): per-transition requestId discriminator.**
+> §2's deterministic-id-per-(workspace, sandboxName) formula is not
+> enough for agent start/stop: the gateway's replay layer
+> (`crates/openshell-server/src/grpc/mutation_replay.rs`) replays a
+> **recorded success** for 24 h without re-running the RPC
+> (`SUCCESS_TTL_MS`, `:40`, `:265-317`); a requestId keyed only on
+> (workspace, agent id, generation) would silently no-op the *second*
+> stop (or start) of the same generation within that window, because it
+> replays the first one's success instead of acting again. Agent
+> runtime requestIds (`agentRequestId` in `agents/runtime.ts`) therefore
+> add a **per-transition discriminator** taken from the sandbox state
+> observed just before the call (its `resourceVersion`/phase for
+> stop/start, since those always act on an existing sandbox) — a fresh
+> discriminator each time the same generation is stopped or started
+> again, so repeated transitions are each admitted instead of replayed
+> stale. Also carried over from F2: a different workspace or target
+> fails `REQUEST_REPLAY_UNAVAILABLE` (`:305-309`); an admitted-but-not-
+> succeeded id fails `REQUEST_OUTCOME_UNCERTAIN` (`:566-571`) — this is
+> the **stale-replay guard**: on create, if `getSandbox` right after a
+> success returns `not_found` (the success was itself a stale replay of
+> a since-deleted sandbox), the runtime retries exactly once with a
+> fresh random requestId rather than trusting the replayed 202. Each
+> caller is additionally capped at **1000 admissions per rolling 24 h**
+> (`MAX_ADMISSIONS_PER_CALLER`, `:42`, `:326-345`) — every requestId-
+> carrying create, start or stop spends one; tracked in
+> `docs/project/lessons.md` as a scale risk, not fixed here. The legacy
+> `deterministicStopRequestId`/`deterministicStartRequestId` (keyed by
+> workspace and name only, §4 below) carry the same latent defect; left
+> as-is because those routes are admin-only or retired by #80, not
+> reused for agents.
+>
+> **Amended by #80 round-1 fix (2026-10-23): `REQUEST_OUTCOME_UNCERTAIN`
+> joins the bump-once trigger.** The paragraph above left an admitted-
+> but-not-succeeded id (`REQUEST_OUTCOME_UNCERTAIN`) mapped straight to
+> 409 `agent_busy`, on the reasoning that it is a transient in-flight
+> state. It is not: the gateway's replay layer never expires an
+> unresolved admission (there is no "pending" TTL, only the 24 h
+> `SUCCESS_TTL_MS` for a *resolved* one), so a requestId that lands in
+> this state would 409 forever — the caller can never get past it by
+> retrying the same call. `isReplayBumpTrigger` (`gateway/client.ts`)
+> now treats `REQUEST_OUTCOME_UNCERTAIN` the same as the two
+> replay-poisoned rpc messages: `createAgentSandbox`, `startSandbox`
+> and `stopSandbox` each retry once with a fresh `randomUUID()`
+> requestId before giving up. This is safe for the same reason the
+> existing bumps are: create is guarded by `already_exists` plus the
+> stale-replay/label checks above, and start/stop are idempotent by
+> observed state, so a bumped retry can only converge, never diverge.
+> The bump stays capped at one; a second uncertain outcome on the
+> bumped attempt is rethrown as-is (classified normally, not masked).
 
 Status: decided + live-verified (D7 stop leg, 2026-10-14 — direct-facade
 launch → panel `provisioning` → `ready` → stop 202 → `stopped` < 5 s;
@@ -111,7 +161,10 @@ lifecycle, and the D7 stop behavior nothing in the spikes proved.
 - The launch contract rides the template set: the five harness
   templates must exist before the first real launch
   (`seedHarnessTemplates`, one-time cluster fixtures — no template
-  Update RPC, delete + re-create per ADR-006).
+  Update RPC, delete + re-create per ADR-006). **Superseded by #80**:
+  the templates and `seedHarnessTemplates` are removed (ADR-014
+  amended); agent sandboxes are created from the inline spec only
+  (ADR-010 #80 amendment, D7).
 
 ## Addendum (2026-10-21, live-validated): replay-conflict recovery
 

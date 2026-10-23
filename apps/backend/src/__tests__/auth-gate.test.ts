@@ -6,9 +6,10 @@ import { describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { registerAuth } from '../auth/index.js';
 import { PUBLIC_API_ROUTES } from '../auth/plugin.js';
-import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES, DEFAULT_PROVIDERS } from '../config.js';
+import { type BackendConfig, DEFAULT_HARNESS_CATALOG, DEFAULT_PROVIDERS } from '../config.js';
 import type { GatewayClient } from '../gateway/client.js';
 import {
+  createFakeAgentRuntime,
   createFakeAgentVolumes,
   createMemoryAgentStore,
   NO_AGENT_LIMIT,
@@ -41,7 +42,7 @@ function stubConfig(): BackendConfig {
     sharedEnvConfigMap: 'agents-jukebox-shared-env',
     gitProviderName: 'git-provider',
     reposRoot: '/tmp/auth-gate-test-repos',
-    harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
+    harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },
     reposPvcClaim: 'repos-pvc',
     port: 3000,
@@ -65,13 +66,13 @@ async function createEnumerationApp(): Promise<FastifyInstance> {
   return createApp({
     auth,
     clone: { gateway, config },
-    launch: { gateway, config },
     term: { gateway, config },
     sandboxes: { gateway, config },
     agents: {
       store: createMemoryAgentStore(),
       volumes: createFakeAgentVolumes(),
       limits: NO_AGENT_LIMIT,
+      runtime: createFakeAgentRuntime(),
     },
   });
 }
@@ -84,14 +85,15 @@ const KNOWN_NON_PUBLIC_ROUTES = [
   '/api/sandboxes/:name/logs',
   '/api/sandboxes/:name/stop',
   '/api/sandboxes/:name/start',
-  '/api/sandboxes/launch',
-  '/api/sandboxes/:name/status',
   '/api/term/ticket',
   '/api/repos/clone',
   '/api/repos/clone/:name/status',
   '/api/agents',
   '/api/agents/:id',
   '/api/agents/:id/shares',
+  '/api/agents/:id/start',
+  '/api/agents/:id/stop',
+  '/api/agents/:id/recreate',
 ];
 
 describe('auth gate', () => {

@@ -21,12 +21,26 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 
 - **Deterministic requestIds are at-most-once for 24 h.** A create/stop/
   start whose requestId was admitted but never reached a replayable
-  success is poisoned for the window: `admitted but has no confirmed
-  replayable success`, `stale replay`, `no longer replayable` (all
-  surface as gRPC errors the backend maps to 502). Recovery is a fresh
-  requestId: the backend retries once with a non-deterministic id
-  ("bump-once", #60–#62). Derive requestIds from fields that change when
-  the intent changes (ADR-009 §2, amended for agents).
+  success is poisoned for the window: `stale replay`, `no longer
+  replayable` (surface as gRPC errors the backend maps to 502) or
+  `REQUEST_OUTCOME_UNCERTAIN` ("admitted but has no confirmed
+  replayable success" — surfaces as 409 `agent_busy` if it recurs).
+  Recovery is a fresh requestId: the backend retries once with a
+  non-deterministic id ("bump-once", #60–#62). Derive requestIds from
+  fields that change when the intent changes (ADR-009 §2, amended for
+  agents). **Unresolved admissions never expire** (#80 round-1 fix,
+  issue #145): unlike a *resolved* replay (24 h `SUCCESS_TTL_MS`), there
+  is no TTL on a `REQUEST_OUTCOME_UNCERTAIN` admission, so treating it
+  as a permanent 409 would wedge the caller forever on that id — it
+  joined the bump-once trigger instead (ADR-009 amendment).
+- **Per-caller admission ceiling is 1000 (issue #145).** The gateway
+  source (`mutation_replay.rs:42`, `:326-345`,
+  `MAX_ADMISSIONS_PER_CALLER`) caps admissions per caller at 1000 per
+  rolling 24 h and rejects further requestIds with `resource_exhausted`
+  (nothing is evicted); since unresolved admissions never expire on
+  their own (above), each bump on an uncertain outcome adds one
+  admission against this ceiling. Not hit in practice during
+  #80's live runs; tracked as a follow-up in #145 rather than fixed now.
 - **Providers must exist before the create that references them.** A
   create naming a missing provider fails, and its requestId is consumed
   (see above).
@@ -445,12 +459,21 @@ facade, run inside the backend pod):
   `INVALID_ARGUMENT` (`request_id must be a nonzero hyphenated UUID`).
 - **Sandbox `name` is capped at 19 characters (#79 verification,
   2026-10-23).** `SdkError [invalid_config] name exceeds maximum length
-  (42 > 19)` when creating with `name: agent-<uuid>` (42 chars). **8.4
-  (#80) cannot use `agent-<uuid>` as the sandbox name** — the PVC claim
-  name (also `agent-<uuid>`, a DNS-1123 subdomain, 253-char limit) is
-  unaffected and stays as-is. The live run used `v79a-<short-id>` /
-  `v79b-<short-id>` as a workaround; 8.4 needs its own naming scheme
-  within the 19-char limit.
+  (42 > 19)` when creating with `name: agent-<uuid>` (42 chars) — the
+  gateway's own routable-name cap (`MAX_ROUTABLE_NAME_LEN`,
+  `crates/openshell-server/src/grpc/mod.rs:149`), enforced on both the
+  inline and template create paths. The PVC claim name (also
+  `agent-<uuid>`, a DNS-1123 subdomain, 253-char limit) is unaffected
+  and stays as-is. The live run used `v79a-<short-id>` /
+  `v79b-<short-id>` as a workaround. **Resolved in 8.4 (#80):** the
+  `sandbox_name` generated DB column derives `agent-<13 hex>` (19 chars
+  exactly) from the agent id (`agentSandboxName`,
+  `packages/shared/src/agents.ts`); live-verified against a real
+  gateway (`verify-80-r1.md` rev 22, `verify-80-r3.md` rev 23,
+  `cluster-7cvpm`, 2026-10-23): created agents got `sandboxName`
+  `agent-82ebb396a8754` and `agent-599fa72b84ba4`, both 19 chars,
+  matching `^agent-[0-9a-f]{13}$`, accepted by the gateway with no
+  length error.
 - **Agent-volume denial matrix, verified live (#79, 2026-10-23,
   cluster-7cvpm, cephfs Immediate RWX, `restricted-v2`).** Inline create
   with `composeAgentDriverConfig` + `composeAgentPolicy` and
@@ -479,6 +502,36 @@ facade, run inside the backend pod):
     against the orphaned claim fails
     `failed_precondition: external resource not admitted by required
     labels`.
+- **`/sandbox` root stays non-writable for the sandbox uid even though
+  the policy's `read_write` list covers it (#80 live run, 2026-10-23,
+  `verify-80-r1.md` §5 step 4).** `touch /sandbox/x` → `Permission
+  denied`; only the mount points under it (`/sandbox/home`,
+  `/sandbox/shared/<name>`, both `0:<fsGroup> 2775`) are writable. A
+  Landlock grant can only extend what the filesystem's own Unix
+  permissions already allow, and `/sandbox` itself is `0:0 755` (the
+  #79 finding above) — the policy's reach does not open the bare
+  directory. See `docs/architecture/overview.md`.
+- **Sandbox CR Kubernetes labels carry only `openshell.ai/*` keys (#80
+  live run, 2026-10-23, `verify-80-r1.md` §5 step 3).** The
+  `agents-jukebox.io/agent=<id>` / `agents-jukebox.io/kind=agent`
+  labels sent in the create request's `labels` field are **not**
+  mirrored onto the Sandbox CR's own `metadata.labels` (confirmed via
+  `kubectl get -o yaml`) — only gateway-internal `openshell.ai/*` keys
+  show up there. Despite that, the gateway's own `listSandboxes`
+  label-selector filtering on these labels still works: `GET
+  /api/agents` correctly projected `status: "running"` for the agent via
+  `listSandboxes({labelSelector: 'agents-jukebox.io/kind=agent'})`, so
+  the gateway tracks "user labels" internally for its own list
+  filtering without writing them onto the CR object. Not a defect in
+  #80's code; it means a reader using `kubectl` alone to spot-check
+  agent sandboxes will not see these labels on the CR.
+- **Postgres 16 accepts a `GENERATED ALWAYS ... STORED` column whose
+  expression casts a UUID with `id::text` (#80, migration
+  `005-agent-sandbox-name.sql`, confirmed both in CI's
+  `db-migrate.integration.test.ts` and live on the dev cluster
+  (2026-10-23 pod log: "migrations up to date (1 applied, 5 known)").**
+  No PG version restriction applies to casting the generated column's own
+  table's `id` inside its own generation expression.
 
 From the 0.1.4 / 0.1.5 release notes, documented, not yet observed
 here: restricted-PSS install with `pkiInitJob.securityContext`;

@@ -18,6 +18,12 @@ at its own status code; it never depends on the agent (a stranger and
 an owner get the same 413/415 on the same oversized or mistyped
 request).
 
+Every `Agent` (and so every `AgentSummary`/`AgentDetail`) carries
+`sandboxName`: the gateway sandbox name (`agent-<13 hex>`,
+`AGENT_SANDBOX_NAME_PATTERN`, ≤ 19 characters — the gateway's own
+routable-name cap, ADR-010 #80 amendment), a generated DB column, never
+written by the app.
+
 ## Roles
 
 Every by-id route resolves the caller's role on the agent before doing
@@ -35,7 +41,10 @@ anything else, in this order:
 Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
 `DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`. Shared
 principals may `GET /api/agents/:id` and see the agent in `GET
-/api/agents`; they may never rename, delete, or re-share it. See the
+/api/agents`; they may never rename, delete, or re-share it.
+`POST /api/agents/:id/{start,stop,recreate}` are `requireOwner: false`
+("operable" per the ADR-011 amendment below): owner, shared and admin
+callers may all trigger them, recreate included. See the
 [ADR-011 amendment](adrs/ADR-011-users-ownership-sharing-admin.md) for
 why.
 
@@ -115,10 +124,73 @@ later (#79).
 
 Success: 204, empty body.
 
+The sandbox is removed first, via `agents/runtime.ts`'s `remove`,
+before the row or the volume is touched (D10, #80): a failure or
+timeout here leaves the agent row and its volume untouched.
+
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
-`agent_owner_required`; 400 `invalid_delete_data`; 502
-`volume_delete_failed` (the volume could not be deleted or relabeled;
-the agent is not deleted — #79); 500.
+`agent_owner_required`; 400 `invalid_delete_data`; 409
+`sandbox_name_conflict` (the sandbox's labels do not match this agent —
+`remove()`'s label guard: an out-of-band sandbox reused the name; the
+owner cannot delete the agent until an admin removes the foreign
+sandbox via the admin-only `/api/sandboxes/:name`); 502
+`agent_runtime_failed` (the sandbox could not be removed — #80); 504
+`agent_runtime_timeout` (the removal did not finish inside
+`agentRuntime.deleteTimeoutMs` — #80); 502 `volume_delete_failed`
+(issue #79: the volume could not be deleted or relabeled; the agent is
+not deleted); 500.
+
+### `POST /api/agents/:id/start`
+
+Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`.
+
+Starts the agent's sandbox from the state machine keyed by its observed
+gateway phase (absent → create; stopped → `startSandbox`; already
+running → no-op success; `error`/conflict → mapped per the table
+below).
+
+Request body: none (empty JSON object).
+
+Success: 202 `AgentDetail` with the projected post-action `status`.
+
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 409
+`agent_busy` (a conflicting transition is in flight at the gateway, or
+an admitted-but-unresolved requestId recurred after the bump-once
+retry — ADR-009 amendment); 409 `sandbox_name_conflict`; 502
+`agent_runtime_failed`; 504 `agent_runtime_timeout`; 500
+`agent_env_invalid` (the shared/derived env failed composition — the
+message never embeds the gateway's own cause text, CWE-209); 500.
+
+### `POST /api/agents/:id/stop`
+
+Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`.
+
+Stops the agent's sandbox (`stopSandbox`) if it is running; a no-op
+success if already stopped or absent.
+
+Request body: none (empty JSON object).
+
+Success: 202 `AgentDetail` with the projected post-action `status`.
+
+Errors: same set as `start` above.
+
+### `POST /api/agents/:id/recreate`
+
+Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`.
+
+Bumps `generation`, deletes the existing sandbox (waiting up to
+`agentRuntime.deleteTimeoutMs`), then creates a fresh one at the bumped
+generation — never the reverse order. Used when a startup-only setting
+changed and a stop/start cannot pick it up.
+
+Request body: none (empty JSON object).
+
+Success: 202 `AgentDetail` with `generation` incremented and the
+projected post-action `status`.
+
+Errors: same set as `start` above (plus 404 `agent_not_found` if the
+agent row was deleted out-of-band between resolution and the runtime
+call).
 
 ### `PUT /api/agents/:id/shares`
 
@@ -132,10 +204,25 @@ Success: 200 `{ shares }` (`ReplaceSharesResponse`).
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
 `agent_owner_required`; 400 `invalid_body` / `invalid_shares`; 500.
 
+## Status projection (#80)
+
+`status` on every `AgentSummary`/`AgentDetail` is read live from the
+gateway (`projectAgentStatus`, `agents/runtime.ts`) each time the
+agent is returned; it is never a stored column.
+
+| Gateway-observed sandbox | `status` |
+|---|---|
+| no sandbox (never created, or removed) | `off` |
+| exists, labels don't match this agent's id | `error` |
+| exists, phase `stopped` or `completed` | `off` |
+| exists, phase `provisioning` or `starting` | `starting` |
+| exists, phase `ready` | `running` |
+| exists, phase `stopping` or `deleting` | `stopping` |
+| exists, any other phase (e.g. `failed`) | `error` |
+| the status read itself throws | `error` |
+
 ## Not yet wired
 
-- `status` is always `off` until #80 (8.4) projects the gateway's
-  sandbox state.
 - `storageMode: 'shared'` always answers `shared_volume_not_registered`
   until the admin shared-volume registry (#92, 10.3).
 - The accepted harness set is the fixed `HARNESS_NAMES` (all five)

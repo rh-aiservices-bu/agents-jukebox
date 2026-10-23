@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   type BackendConfig,
   DEFAULT_CLONE_TEMPLATE,
-  DEFAULT_HARNESS_TEMPLATES,
+  DEFAULT_HARNESS_CATALOG,
   DEFAULT_PROVIDERS,
   DEFAULT_STATIC_DIR,
   loadConfig,
@@ -18,14 +18,14 @@ import {
 // Invariant 5 (AGENTS.md): one image per harness, pinned by digest.
 const PINNED_IMAGE_PATTERN = /^quay\.io\/guimou\/(cc|oc|qc|cx|omp)box:[\w.-]+@sha256:[0-9a-f]{64}$/;
 
-describe('DEFAULT_HARNESS_TEMPLATES / DEFAULT_CLONE_TEMPLATE images (invariant 5)', () => {
+describe('DEFAULT_HARNESS_CATALOG / DEFAULT_CLONE_TEMPLATE images (invariant 5)', () => {
   it.each(HARNESS_NAMES)('pins %s by tag@digest', (harness: Harness) => {
-    expect(DEFAULT_HARNESS_TEMPLATES[harness].image).toMatch(PINNED_IMAGE_PATTERN);
+    expect(DEFAULT_HARNESS_CATALOG[harness].image).toMatch(PINNED_IMAGE_PATTERN);
   });
 
   it('pins the clone template by tag@digest, reusing the ccbox row', () => {
     expect(DEFAULT_CLONE_TEMPLATE.image).toMatch(PINNED_IMAGE_PATTERN);
-    expect(DEFAULT_CLONE_TEMPLATE.image).toBe(DEFAULT_HARNESS_TEMPLATES.ccbox.image);
+    expect(DEFAULT_CLONE_TEMPLATE.image).toBe(DEFAULT_HARNESS_CATALOG.ccbox.image);
   });
 });
 
@@ -81,9 +81,7 @@ describe('loadConfig (providers + shared env keys)', () => {
         continue;
       }
       expect(config.providers[harness]).toBe(DEFAULT_PROVIDERS[harness]);
-      expect(config.harnessTemplates[harness].templateName).toBe(
-        DEFAULT_HARNESS_TEMPLATES[harness].templateName,
-      );
+      expect(config.harnessCatalog[harness].image).toBe(DEFAULT_HARNESS_CATALOG[harness].image);
     }
   });
 

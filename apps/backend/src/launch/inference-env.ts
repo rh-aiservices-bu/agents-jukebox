@@ -16,12 +16,12 @@
  * one of the keys this module would derive, gets a thrown `Error` naming
  * the offending key — never the value (the ops CLI output contract,
  * invariant 3). Setting neither key is the "inference wiring is off"
- * state: `harnessTemplateEnv` then returns `sharedEnv` unchanged, so
+ * state: `harnessEnvironment` then returns `sharedEnv` unchanged, so
  * existing installs that never set the keys keep today's behaviour.
  *
- * M8 note: ADR-006 channel 1 (the shared-env ConfigMap) moves to the
- * inline create spec under ADR-012. This function's inputs and contract
- * move with it; only the call site changes.
+ * #80 (ADR-012 as landed): the shared-env ConfigMap is read per CREATE
+ * call and merged here, then `agents/runtime.ts`'s
+ * `composeAgentEnvironment` applies `HOME` last on top.
  */
 
 import type { Harness } from '@agents-jukebox/shared';
@@ -115,7 +115,7 @@ function derivedKeysFor(harness: Harness): readonly string[] {
 }
 
 /**
- * Pure: the per-harness env `harnessTemplateEnv` adds on top of the plain
+ * Pure: the per-harness env `harnessEnvironment` adds on top of the plain
  * shared env for one harness, given the two generic shared-env keys. Both
  * keys unset (neither present in `sharedEnv`) returns `{}` — the
  * "inference wiring is off" case (D3). Exactly one set, an invalid base
@@ -158,12 +158,14 @@ export function deriveInferenceEnv(
 }
 
 /**
- * `{...sharedEnv, ...derived}` for one harness — the env `templates.ts`
- * bakes into that harness's template. Throws (via `deriveInferenceEnv`)
- * on a key collision: `shared env key <K> is reserved for the inference
- * wiring of <harness>` (key name only, never a value).
+ * `{...sharedEnv, ...derived}` for one harness — the env
+ * `agents/runtime.ts`'s `composeAgentCreateRequest` sends on the inline
+ * create spec (#80; there is no template to bake it into anymore).
+ * Throws (via `deriveInferenceEnv`) on a key collision: `shared env key
+ * <K> is reserved for the inference wiring of <harness>` (key name only,
+ * never a value).
  */
-export function harnessTemplateEnv(
+export function harnessEnvironment(
   harness: Harness,
   sharedEnv: Record<string, string>,
 ): Record<string, string> {

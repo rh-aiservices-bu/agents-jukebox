@@ -400,9 +400,10 @@ postgresql:
   persistence:
     storageClass: "${STORAGE_CLASS_RWO}"
 # #70 — the two MaaS inference shared-env keys (ADR-006 channel 1); the
-# backend derives each harness's native env from them at 'ops templates'
-# time (apps/backend/src/launch/inference-env.ts). Helm deep-merges maps,
-# so the chart's sharedEnv.data.TZ default is kept alongside these.
+# backend derives each harness's native env from them inline, at agent
+# sandbox create time (#80, apps/backend/src/launch/inference-env.ts via
+# agents/runtime.ts). Helm deep-merges maps, so the chart's
+# sharedEnv.data.TZ default is kept alongside these.
 sharedEnv:
   data:
     JUKEBOX_LLM_BASE_URL: "https://${MAAS_HOST}/v1"
@@ -510,7 +511,7 @@ step_verify() {
   log "note: skipping /api/info check — apps/backend has no such route (only the unauthenticated /api/auth/info)"
 
   if ! ops_status; then
-    failures+=("ops status: not 6/6 profiles and/or templates in sync")
+    failures+=("ops status: not 6/6 profiles in sync")
   fi
 
   if [ "${#failures[@]}" -gt 0 ]; then

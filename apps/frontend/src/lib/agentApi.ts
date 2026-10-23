@@ -39,6 +39,29 @@ export async function deleteAgent(id: string, deleteData: boolean): Promise<void
   );
 }
 
+// #80 — agent runtime lifecycle. All three answer 202 with the projected
+// post-action `AgentDetail` (D12); the body is always `{}` (no payload).
+export function startAgent(id: string): Promise<AgentDetail> {
+  return apiJson<AgentDetail>(
+    `/api/agents/${encodeURIComponent(id)}/start`,
+    jsonRequest('POST', {}),
+  );
+}
+
+export function stopAgent(id: string): Promise<AgentDetail> {
+  return apiJson<AgentDetail>(
+    `/api/agents/${encodeURIComponent(id)}/stop`,
+    jsonRequest('POST', {}),
+  );
+}
+
+export function recreateAgent(id: string): Promise<AgentDetail> {
+  return apiJson<AgentDetail>(
+    `/api/agents/${encodeURIComponent(id)}/recreate`,
+    jsonRequest('POST', {}),
+  );
+}
+
 export async function replaceShares(
   id: string,
   shares: ShareGrantRequest[],
@@ -61,6 +84,20 @@ export const NAME_TAKEN_MESSAGE = 'An agent with this name already exists for th
 export const OWNER_REQUIRED_MESSAGE = 'Only the owner or an administrator can change this agent.';
 export const AGENT_GONE_MESSAGE = 'This agent no longer exists.';
 export const UNEXPECTED_ERROR_MESSAGE = 'Unexpected error. Try again.';
+// #80 — start/stop lifecycle error mapping (AgentLifecycleActions).
+export const AGENT_BUSY_MESSAGE = 'The agent is busy. Try again in a moment.';
+
+export function mapLifecycleError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 404) {
+      return AGENT_GONE_MESSAGE;
+    }
+    if (err.status === 409 && err.code === 'agent_busy') {
+      return AGENT_BUSY_MESSAGE;
+    }
+  }
+  return UNEXPECTED_ERROR_MESSAGE;
+}
 
 export function mapAgentFormError(err: unknown): AgentFormErrors {
   if (!(err instanceof ApiError)) {

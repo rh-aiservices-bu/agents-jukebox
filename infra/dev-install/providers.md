@@ -6,7 +6,7 @@ run everything below yourself, in your own shell, against the namespace
 you installed into (`$NS`).
 
 These steps assume `./install.sh all` has already brought up the
-namespace, gateway, realm, console, profiles and templates — it runs
+namespace, gateway, realm, console and profiles — it runs
 all the way through `verify` and always prints a pointer to this file
 at the end, as a reminder, since none of those steps need a provider
 credential to exist.
@@ -149,9 +149,9 @@ delete + create, if the CLI build lacks `update`).
 
 ## 5. Next
 
-Nothing else to re-run on the `install.sh` side — `profiles`,
-`templates` and `verify` already ran as part of `all` and don't depend
-on providers existing. With the gateway added and all six providers
+Nothing else to re-run on the `install.sh` side — `profiles` and
+`verify` already ran as part of `all` and don't depend on providers
+existing. With the gateway added and all six providers
 created, you're ready for the manual acceptance pass in the main
 `README.md` (sign in through the console, create a sandbox from each
 harness).

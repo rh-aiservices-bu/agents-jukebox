@@ -46,7 +46,7 @@ export {
 };
 
 import type { BackendConfig } from '../config.js';
-import type { LaunchPolicy } from '../policy.js';
+import type { AgentPolicy } from '../policy/filesystem.js';
 import { DELETE_TIMEOUT_MS } from '../repos/clone.js';
 
 /**
@@ -138,6 +138,48 @@ function mapProfileDiagnostic(diagnostic: ProviderProfileDiagnostic): ProfileDia
 }
 
 /**
+ * #80 — `REQUEST_OUTCOME_UNCERTAIN` ("admitted but has no confirmed
+ * replayable success …", mutation_replay.rs:566-571): the agent runtime
+ * maps this to 409 `agent_busy` rather than 502, so it needs a decider
+ * that does no string matching of its own.
+ */
+export function isRequestOutcomeUncertain(err: unknown): boolean {
+  return (
+    errorCode(err) === 'rpc' &&
+    err instanceof Error &&
+    err.message.includes('admitted but has no confirmed replayable success')
+  );
+}
+
+/**
+ * #80 round 1 fix (D5 amended) — the bump-once trigger for
+ * `createAgentSandbox`/`startSandbox`/`stopSandbox`: the two poisoned-identity
+ * strings AND `REQUEST_OUTCOME_UNCERTAIN`. An unresolved gateway admission
+ * (`mutation_replay.rs:351-352,434-461`: a failed admission never gets a
+ * `success` and so is never pruned) never ages out on its own — a permanent
+ * 409 `agent_busy` would wedge the agent forever with no way to unstick it
+ * (Recreate ships as a route in this issue, Q4-A, but has no UI entry
+ * point yet), so it is treated the same as the two
+ * replay-poisoning strings: one bounded retry with a fresh `randomUUID()`.
+ * This is safe because create converges through `already_exists` plus the
+ * stale-replay / label guards, and start/stop are idempotent by observed
+ * phase — retrying an operation that actually succeeded is a no-op, not a
+ * duplicate side effect. If the bumped retry is ALSO uncertain (or replay
+ * poisoned), the caller does not bump again; the error propagates and the
+ * runtime's existing `isRequestOutcomeUncertain` check (`agents/runtime.ts`)
+ * still maps that rare case to 409 `agent_busy`.
+ */
+export function isReplayBumpTrigger(err: unknown): boolean {
+  return (
+    isRequestOutcomeUncertain(err) ||
+    (errorCode(err) === 'rpc' &&
+      err instanceof Error &&
+      (err.message.includes('no longer replayable') ||
+        err.message.includes('already used with a different payload')))
+  );
+}
+
+/**
  * Deterministic stop requestId (#28): sha256 over `<workspace>\n<name>`,
  * formatted as UUIDv5 (version nibble 5, variant bits from the digest) —
  * the same pattern as `deterministicCloneRequestId` (repos/clone.ts:68-77).
@@ -193,28 +235,28 @@ export interface CloneCreateRequest {
 }
 
 /**
- * Structural request shape for the launch raw createSandbox RPC — the S6
- * overlay-only spec (providers/command/tty/restart_policy + the per-sandbox
- * filesystem policy; S6-template-composition.md:126-132: the gateway
- * hard-rejects template+inline composition of anything else; the policy is
- * part of the S2-settled per-create overlay, #26). Same TS2322 structural
- * rationale as `CloneCreateRequest`; `restartPolicy` is the numeric proto
- * enum on the raw path (drift §0.1).
+ * Structural request shape for the agent raw createSandbox RPC (#80, D7):
+ * the inline (non-template) compute shape — `spec.template` carries the
+ * image/resources/driverConfig, never `workloadTemplate`. Same TS2322
+ * structural rationale as `CloneCreateRequest`; `restartPolicy` is the
+ * numeric proto enum on the raw path (drift §0.1).
  */
-export interface LaunchCreateRequest {
+export interface AgentCreateRequest {
   name: string;
   labels: Record<string, string>;
   spec: {
+    template: {
+      image: string;
+      resources: { limits: { cpu: string; memory: string } };
+      driverConfig: Record<string, unknown>;
+    };
+    environment: Record<string, string>;
+    policy: AgentPolicy;
     providers: string[];
     command: string[];
     tty: boolean;
     restartPolicy: SandboxRestartPolicy;
-    /** The per-sandbox filesystem policy (#26) — composed by
-     *  `composePolicy` (src/policy.ts); the launch route composes and the
-     *  raw createSandbox init shape accepts the plain structural literal. */
-    policy: LaunchPolicy;
   };
-  workloadTemplate: string;
   workspaceScope: { selection: { case: 'workspace'; value: string } };
   requestId: string;
 }
@@ -239,6 +281,9 @@ export interface SandboxSummary {
   workspace: string;
   phase: SandboxPhaseName;
   labels: Record<string, string>;
+  // #80: the SDK's `resourceVersion` (u64 rendered as a string) — the
+  // per-transition requestId discriminator (agentRequestId, D4).
+  resourceVersion: string;
   exitCode?: number;
   createdFromWorkloadTemplate?: { name: string; resourceVersion: string };
   serviceUrls: Record<string, string>;
@@ -287,41 +332,9 @@ export interface LogLine {
   fields: Record<string, string>;
 }
 
-/**
- * Structural template-create shape (mirrors the `repos-clone` fixture shape,
- * status.md:150-160). `driverConfig` stays loose (`Record<string, unknown>`)
- * and is cast once at the SDK boundary in `createTemplate`. `environment`
- * is the template-owned shared env (ADR-006 channel 1), baked at template
- * create; per-launch `spec.environment` is hard-rejected on the template
- * path (S6:126-132) and `composeLaunchCreateRequest` stays untouched.
- */
-export interface TemplateCreateRequest {
-  metadata: { name: string };
-  spec: {
-    workload: {
-      image: string;
-      environment?: Record<string, string>;
-      resources: { cpu: string; memory: string };
-    };
-    driverConfig: Record<string, unknown>;
-  };
-}
-
-/**
- * #118 (dev-install ops CLI) — structural read projection of
- * `SandboxWorkloadTemplate` (`gen/openshell_pb.d.ts:711-730`), the fields
- * `ensureHarnessTemplates` (`launch/templates.ts`) compares against the
- * composed `TemplateCreateRequest` to decide unchanged/drifted. Mirrors the
- * `TemplateCreateRequest` field names exactly (no `environment`/`driverConfig`
- * optionality on read — the gateway always returns the map, empty or not).
- */
-export interface TemplateDetail {
-  name: string;
-  image: string;
-  environment: Record<string, string>;
-  resources: { cpu: string; memory: string };
-  driverConfig: Record<string, unknown>;
-}
+// #80 (ADR-014 amended): templates removed — `TemplateCreateRequest`/
+// `TemplateDetail` and the facade's template methods went with
+// `launch/templates.ts`.
 
 /**
  * #118 (dev-install ops CLI) — structural init shape for
@@ -458,19 +471,17 @@ export interface TermSessionControl {
 export interface GatewayClient {
   // --- #25 (this issue) ---------------------------------------------------
   createClone(req: CloneCreateRequest): Promise<CreateCloneResult>;
-  createLaunch(req: LaunchCreateRequest): Promise<CreateCloneResult>;
   getStatus(sandboxName: string): Promise<SandboxStatus>;
   deleteAndWait(sandboxName: string, timeoutMs: number, expectedSandboxId?: string): Promise<void>;
-  createTemplate(tpl: TemplateCreateRequest, workspace: string): Promise<void>;
-  deleteTemplate(name: string, workspace: string): Promise<void>;
-  listTemplates(workspace: string): Promise<string[]>;
+  // --- #80 (agent runtime) -------------------------------------------------
   /**
-   * #118 (dev-install ops CLI) — curated get, projected to `TemplateDetail`.
-   * Re-throws `SdkError` (incl. `not_found`) as-is, the `getStatus` pattern:
-   * this facade stays a thin transport, `ensureHarnessTemplates` decides
-   * missing-vs-drifted via `errorCode`.
+   * Raw createSandbox for an agent sandbox (D7 inline shape — no
+   * `workloadTemplate`). Bumps the `requestId` once with a fresh
+   * `randomUUID()` on any `isReplayBumpTrigger` match (the two poisoned-
+   * identity strings or `REQUEST_OUTCOME_UNCERTAIN`, D5 as amended in the
+   * #80 round-1 fix) — never twice.
    */
-  getTemplate(name: string, workspace: string): Promise<TemplateDetail>;
+  createAgentSandbox(req: AgentCreateRequest): Promise<CreateCloneResult>;
   // --- #118 (dev-install ops CLI): platform provider profiles ------------
   /**
    * Platform-scoped `listProviderProfiles` (no `workspaceScope` — platform
@@ -497,8 +508,11 @@ export interface GatewayClient {
     resourceVersion: bigint,
   ): Promise<ProfileUpdateResult>;
   // --- #28 (lifecycle panel): pre-declared by #25, filled + tightened here --
-  /** #28 (lifecycle panel) — all worker sandboxes in the workspace. */
-  listSandboxes(): Promise<SandboxSummary[]>;
+  /** #28 (lifecycle panel) — all worker sandboxes in the workspace.
+   *  #80: `opts.labelSelector` forwards a server-side `key=value` selector
+   *  (the agent runtime's `statusMap` passes the kind selector so one call
+   *  covers every agent sandbox); the legacy caller passes nothing. */
+  listSandboxes(opts?: { labelSelector?: string }): Promise<SandboxSummary[]>;
   /** #28 (lifecycle panel) — full ref projection for the detail view. */
   getSandbox(name: string): Promise<SandboxDetail>;
   /**
@@ -530,18 +544,21 @@ export interface GatewayClient {
    * `StopSandboxRequest` carries the required at-most-once `requestId`,
    * openshell_pb.d.ts:1600-1627). The facade injects `workspace` and the
    * deterministic UUIDv5 `requestId` (re-click within the 24 h replay
-   * window replays the original result).
+   * window replays the original result). #80: an explicit `requestId`
+   * (the agent runtime's per-transition discriminator, D4) replaces the
+   * name-derived one when given.
    */
-  stopSandbox(name: string): Promise<void>;
+  stopSandbox(name: string, requestId?: string): Promise<void>;
   /**
    * #64 (sandbox resume) — raw `startSandbox` (client.d.ts:448/878; the
    * `StartSandboxRequest` carries the required at-most-once `requestId`,
    * openshell_pb.d.ts:1629-1651). The facade injects `workspace` and the
    * deterministic UUIDv5 `requestId` (re-click within the 24 h replay
    * window replays the original result; the #60 bump-once pattern covers
-   * a poisoned identity).
+   * a poisoned identity). #80: an explicit `requestId` replaces the
+   * name-derived one when given.
    */
-  startSandbox(name: string): Promise<void>;
+  startSandbox(name: string, requestId?: string): Promise<void>;
   /**
    * #28 (lifecycle panel) — raw `getSandboxLogs` (client.d.ts:628-632);
    * `lines` 0 = gateway default 2000 (openshell_pb.d.ts:5426-5430).
@@ -638,28 +655,45 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     },
 
     /**
-     * Raw createSandbox RPC for the launch flow — byte-for-byte the
-     * `createClone` pattern. The S6 overlay (providers/command/tty/
-     * restartPolicy) rides on the raw request; `awaitMainProcessAttachment`
-     * exists on `CreateSandboxRequest` (`gen/openshell_pb.d.ts:1105-1110`)
-     * but stays unset here — terminal attach is #27's concern (the hook is
-     * noted so #27 knows it exists). Same raw-not-normalized rationale as
-     * `createClone`: the whole body runs inside `fromConnect`.
+     * #80 — raw createSandbox for an agent sandbox (D7 inline shape). Same
+     * raw-not-normalized rationale as `createClone`: the whole body runs
+     * inside `fromConnect`. The D5 bump-once (as amended, `isReplayBumpTrigger`):
+     * on a poisoned requestId OR an uncertain outcome, retries exactly once
+     * with a fresh `randomUUID()`.
      */
-    async createLaunch(req) {
-      try {
-        const resp = await client.sandbox.raw.createSandbox(req);
-        const id = resp.sandbox?.metadata?.id;
-        if (id === undefined || id.length === 0) {
-          // Success-shaped response without a sandbox id — treat as an RPC
-          // failure so the route maps it to 502. `fromConnect` passes an
-          // SdkError through unchanged, so this stays string-coded.
-          throw new SdkError('rpc', 'createSandbox response did not contain a sandbox id');
+    async createAgentSandbox(req) {
+      const run = async (r: typeof req): Promise<{ sandboxId: string } | { bump: unknown }> => {
+        try {
+          const resp = await client.sandbox.raw.createSandbox(
+            r as Parameters<typeof client.sandbox.raw.createSandbox>[0],
+          );
+          const id = resp.sandbox?.metadata?.id;
+          if (id === undefined || id.length === 0) {
+            throw new SdkError('rpc', 'createSandbox response did not contain a sandbox id');
+          }
+          return { sandboxId: id };
+        } catch (err) {
+          const mapped = fromConnect(err);
+          if (isReplayBumpTrigger(mapped)) {
+            return { bump: mapped };
+          }
+          throw mapped;
         }
-        return { sandboxId: id };
-      } catch (err) {
-        throw fromConnect(err);
+      };
+      const first = await run(req);
+      if (!('bump' in first)) {
+        return first;
       }
+      const second = await run({ ...req, requestId: randomUUID() });
+      if ('bump' in second) {
+        // The bumped retry hit the trigger again (e.g. two unresolved
+        // admissions in a row) — never bump twice; rethrow the retry's own
+        // mapped error so the caller still classifies it correctly
+        // (`isRequestOutcomeUncertain` → 409 `agent_busy`, replay-poisoned →
+        // plain `rpc` → 502) instead of masking it behind a synthetic error.
+        throw second.bump;
+      }
+      return second;
     },
 
     /**
@@ -696,60 +730,6 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         workspace,
         expectedSandboxId,
       });
-    },
-
-    /**
-     * Template create. The single cast exists because `TemplateCreateRequest`'s
-     * `driverConfig: Record<string, unknown>` is not assignable to the SDK init
-     * type's `JsonObject` field, and importing `MessageInitShape`/`JsonObject`
-     * from `@bufbuild/protobuf` directly is off-limits (not a declared
-     * dependency of `@agents-jukebox/backend`); `Parameters<>` indexes the SDK
-     * method's own parameter type, zero new imports.
-     */
-    async createTemplate(tpl, workspace) {
-      // `tpl` is structurally the SDK init shape; the cast to the method's
-      // own parameter type is the one boundary cast (see the doc comment).
-      const template = tpl as Parameters<typeof client.sandboxTemplates.create>[0];
-      await client.sandboxTemplates.create(template, { workspace });
-    },
-
-    /**
-     * Template delete — `allowMissing: true` (same pattern as
-     * `deleteAndWait`) turns a missing template into `already_absent`
-     * instead of a `not_found` SdkError: the "tolerate not_found on
-     * delete" requirement without try/catch.
-     */
-    async deleteTemplate(name, workspace) {
-      await client.sandboxTemplates.delete(name, { workspace, allowMissing: true });
-    },
-
-    /**
-     * Template list — returns template names for seed idempotence.
-     */
-    async listTemplates(workspace) {
-      const all = await client.sandboxTemplates.listAll({ workspace });
-      return all
-        .map((t) => t.metadata?.name)
-        .filter((n): n is string => typeof n === 'string' && n.length > 0);
-    },
-
-    /**
-     * #118 (dev-install ops CLI) — curated get, mapped to the structural
-     * `TemplateDetail` field-for-field (the `getStatus`/`getSandbox`
-     * curated-mapped style). `SdkError` (incl. `not_found`) is re-thrown
-     * as-is — `ensureHarnessTemplates` decides missing-vs-drifted.
-     */
-    async getTemplate(name, workspace) {
-      const tpl = await client.sandboxTemplates.get(name, { workspace });
-      const workload = tpl.spec?.workload;
-      const resources = workload?.resources;
-      return {
-        name: tpl.metadata?.name ?? name,
-        image: workload?.image ?? '',
-        environment: { ...(workload?.environment ?? {}) },
-        resources: { cpu: resources?.cpu ?? '', memory: resources?.memory ?? '' },
-        driverConfig: { ...(tpl.spec?.driverConfig ?? {}) } as Record<string, unknown>,
-      };
     },
 
     /**
@@ -927,8 +907,8 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * `getStatus` above): the panel displays exactly the summary's fields,
      * nothing more. `SdkError` re-thrown as-is — the route normalizes.
      */
-    async listSandboxes() {
-      const refs = await client.sandbox.listAll({ workspace });
+    async listSandboxes(opts) {
+      const refs = await client.sandbox.listAll({ workspace, labelSelector: opts?.labelSelector });
       return refs.map((ref) => {
         const summary: SandboxSummary = {
           id: ref.id,
@@ -936,6 +916,7 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
           workspace: ref.workspace,
           phase: ref.phase,
           labels: { ...ref.labels },
+          resourceVersion: ref.resourceVersion,
           serviceUrls: { ...ref.serviceUrls },
           restartCount: ref.restartCount,
         };
@@ -1038,6 +1019,7 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         workspace: ref.workspace,
         phase: ref.phase,
         labels: { ...ref.labels },
+        resourceVersion: ref.resourceVersion,
         serviceUrls: { ...ref.serviceUrls },
         restartCount: ref.restartCount,
       };
@@ -1118,23 +1100,39 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * one bumped non-deterministic requestId lets the gateway execute
      * the stop, while the deterministic identity stays for the normal
      * replay window (a re-stop inside the window still replays).
+     *
+     * #80: an explicit `requestId` (the agent runtime's per-transition
+     * discriminator, D4) replaces the name-derived one when given; the
+     * bump trigger (`isReplayBumpTrigger`, D5 as amended) now also covers
+     * `already used with a different payload` and `REQUEST_OUTCOME_UNCERTAIN`
+     * — stop is idempotent by observed phase, so retrying one that already
+     * landed is a no-op, not a duplicate stop.
      */
-    async stopSandbox(name) {
+    async stopSandbox(name, requestId) {
       const buildReq = (rid: string) => ({
         name,
         workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
         requestId: rid,
       });
       try {
-        await client.sandbox.raw.stopSandbox(buildReq(deterministicStopRequestId(workspace, name)));
+        await client.sandbox.raw.stopSandbox(
+          buildReq(requestId ?? deterministicStopRequestId(workspace, name)),
+        );
       } catch (err) {
         const mapped = fromConnect(err);
-        if (
-          errorCode(mapped) === 'rpc' &&
-          mapped instanceof Error &&
-          mapped.message.includes('no longer replayable')
-        ) {
-          await client.sandbox.raw.stopSandbox(buildReq(randomUUID()));
+        if (isReplayBumpTrigger(mapped)) {
+          // review-80-r2 M2: the raw RPC is not normalized (same rationale
+          // as the first attempt above) — a failure on the bumped retry
+          // must go back through `fromConnect` too, or it propagates as an
+          // unmapped connect-es `ConnectError` (numeric code, `errorCode()`
+          // → null) and `mapError` falls through to a generic 502 instead
+          // of classifying it (e.g. a second uncertain outcome → 409
+          // `agent_busy`, a not_found on the retry → 404).
+          try {
+            await client.sandbox.raw.stopSandbox(buildReq(randomUUID()));
+          } catch (retryErr) {
+            throw fromConnect(retryErr);
+          }
         } else {
           throw mapped;
         }
@@ -1154,8 +1152,13 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * start identity is permanently consumed for the 24 h TTL; the retry
      * below forks ONLY the poisoned case with a fresh non-deterministic
      * requestId.
+     *
+     * #80: an explicit `requestId` replaces the name-derived one when
+     * given; the bump trigger (`isReplayBumpTrigger`, D5 as amended) now
+     * also covers `already used with a different payload` and
+     * `REQUEST_OUTCOME_UNCERTAIN` — start is idempotent by observed phase.
      */
-    async startSandbox(name) {
+    async startSandbox(name, requestId) {
       const buildReq = (rid: string) => ({
         name,
         workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
@@ -1163,16 +1166,19 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       });
       try {
         await client.sandbox.raw.startSandbox(
-          buildReq(deterministicStartRequestId(workspace, name)),
+          buildReq(requestId ?? deterministicStartRequestId(workspace, name)),
         );
       } catch (err) {
         const mapped = fromConnect(err);
-        if (
-          errorCode(mapped) === 'rpc' &&
-          mapped instanceof Error &&
-          mapped.message.includes('no longer replayable')
-        ) {
-          await client.sandbox.raw.startSandbox(buildReq(randomUUID()));
+        if (isReplayBumpTrigger(mapped)) {
+          // review-80-r2 M2: see the matching comment in `stopSandbox` —
+          // the bumped retry's failure must also go back through
+          // `fromConnect` so it stays string-coded and classifiable.
+          try {
+            await client.sandbox.raw.startSandbox(buildReq(randomUUID()));
+          } catch (retryErr) {
+            throw fromConnect(retryErr);
+          }
         } else {
           throw mapped;
         }

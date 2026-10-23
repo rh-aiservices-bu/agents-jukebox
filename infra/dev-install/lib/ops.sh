@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# lib/ops.sh — the `profiles`/`templates` steps and the `status` check used
-# by `verify` (#118). All three shell out to the backend's own ops CLI
-# inside the console pod (`node apps/backend/dist/ops/cli.js <profiles|
-# templates|status>`, built in parallel by #115's workflow) — this script
-# never talks to the gateway directly and never prints a profile body,
-# config value or env (the CLI's own contract; we only relay its stdout).
+# lib/ops.sh — the `profiles` step and the `status` check used by
+# `verify` (#118). Both shell out to the backend's own ops CLI inside the
+# console pod (`node apps/backend/dist/ops/cli.js <profiles|status>`,
+# built in parallel by #115's workflow) — this script never talks to the
+# gateway directly and never prints a profile body, config value or env
+# (the CLI's own contract; we only relay its stdout). #80 (ADR-014
+# amended): the `templates` step is gone — every agent sandbox is created
+# inline (`agents/runtime.ts`), so there is nothing left to seed.
 
 ops_exec() {
   oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
@@ -29,11 +31,6 @@ profile_bundle() {
 step_profiles() {
   log "==> step: profiles"
   profile_bundle | ops_exec profiles
-}
-
-step_templates() {
-  log "==> step: templates"
-  ops_exec templates
 }
 
 # Used by `verify`. Feeds the same desired profile bundle `step_profiles`

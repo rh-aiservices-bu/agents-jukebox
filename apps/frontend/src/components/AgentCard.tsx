@@ -55,7 +55,7 @@ export function AgentCard({ agent, currentSub, onDelete }: AgentCardProps) {
       </CardBody>
       <CardFooter>
         <Flex gap={{ default: 'gapSm' }}>
-          <AgentLifecycleActions agentName={agent.name} size="sm" />
+          <AgentLifecycleActions agent={agent} size="sm" />
           {agent.role !== 'shared' && (
             <Button
               variant="secondary"

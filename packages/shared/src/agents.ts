@@ -28,8 +28,29 @@ export interface Agent {
   volumeName: string;
   sharedVolumeName: string | null;
   generation: number;
+  // The gateway sandbox name (#80, ADR-010 amendment), <= 19 chars — a
+  // generated DB column (migration 005), never written by the app.
+  sandboxName: string;
   createdAt: string; // ISO
   updatedAt: string; // ISO
+}
+
+// #80: `agent-` + the first 13 hex digits of the uuid (no hyphens) = 19
+// chars, matching the gateway's DNS-1123 sandbox-name cap
+// (openshell-server grpc/mod.rs:149, v0.1.5: 19 + 2 + 19 + 2 + 19 = 61 for
+// `<workspace>--<sandbox>--<service>`, under the 63-char DNS label limit).
+export const AGENT_SANDBOX_NAME_PATTERN = /^agent-[0-9a-f]{13}$/;
+export const SANDBOX_NAME_MAX_LENGTH = 19;
+
+/** Mirrors the SQL generated column (migration 005) for the in-memory
+ *  store and tests — SQL is authoritative, this is a pinned duplicate. */
+export function agentSandboxName(agentId: string): string {
+  if (!AGENT_ID_PATTERN.test(agentId)) {
+    throw new Error(
+      `agentSandboxName: agentId is not a canonical UUID: ${JSON.stringify(agentId)}`,
+    );
+  }
+  return `agent-${agentId.replaceAll('-', '').slice(0, 13)}`;
 }
 
 export interface AgentShare {

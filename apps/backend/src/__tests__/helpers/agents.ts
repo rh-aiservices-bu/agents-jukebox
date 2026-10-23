@@ -2,9 +2,14 @@
 // db/stores/agent-store.ts closely enough for route tests to run without a
 // database. Access resolution reuses the real `resolveAgentAccess`, so the
 // matching logic under test is the production one, not a reimplementation.
-import type { Agent, AgentShare } from '@agents-jukebox/shared';
-import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
+import type { Agent, AgentShare, AgentStatus } from '@agents-jukebox/shared';
+import { AGENT_ID_PATTERN, agentSandboxName } from '@agents-jukebox/shared';
 import type { AgentLimits } from '../../agents/limits.js';
+import {
+  type AgentRuntime,
+  AgentRuntimeError,
+  type AgentRuntimeErrorCode,
+} from '../../agents/runtime.js';
 import type { AgentStore } from '../../agents/store.js';
 import {
   AgentVolumeError,
@@ -17,6 +22,7 @@ import {
   AgentNameTakenError,
   AgentNotFoundError,
   AgentOwnerUnknownError,
+  AgentSandboxNameTakenError,
   type CreateAgentInput,
   resolveAgentAccess,
 } from '../../db/index.js';
@@ -51,10 +57,18 @@ function sortShares(shares: AgentShare[]): AgentShare[] {
   return [...shares].sort((a, b) => (shareSortKey(a) < shareSortKey(b) ? -1 : 1));
 }
 
-export function createMemoryAgentStore(opts?: { knownOwners?: readonly string[] }): AgentStore {
+export function createMemoryAgentStore(opts?: {
+  knownOwners?: readonly string[];
+  // #80: the next createAgent/createAgentWithinLimit call throws
+  // AgentSandboxNameTakenError once (then resets), so the route's one-time
+  // id-regeneration retry can be exercised without a real UUID collision.
+  collideSandboxNameOnce?: boolean;
+}): AgentStore {
   const byId = new Map<string, StoredAgent>();
+  const bySandboxName = new Set<string>();
   const insertionOrder: string[] = [];
   let now = Date.parse('2026-01-01T00:00:00.000Z');
+  let collideOnce = opts?.collideSandboxNameOnce ?? false;
 
   function nextTimestamp(): string {
     now += 1000;
@@ -76,6 +90,14 @@ export function createMemoryAgentStore(opts?: { knownOwners?: readonly string[] 
     if (nameTaken(input.ownerSub, input.name)) {
       throw new AgentNameTakenError(input.name);
     }
+    if (collideOnce) {
+      collideOnce = false;
+      throw new AgentSandboxNameTakenError();
+    }
+    const sandboxName = agentSandboxName(input.id);
+    if (bySandboxName.has(sandboxName)) {
+      throw new AgentSandboxNameTakenError();
+    }
     const createdAt = nextTimestamp();
     const agent: Agent = {
       id: input.id,
@@ -87,10 +109,12 @@ export function createMemoryAgentStore(opts?: { knownOwners?: readonly string[] 
       volumeName: input.volumeName,
       sharedVolumeName: input.sharedVolumeName,
       generation: 1,
+      sandboxName,
       createdAt,
       updatedAt: createdAt,
     };
     byId.set(agent.id, { agent, shares: [] });
+    bySandboxName.add(sandboxName);
     insertionOrder.push(agent.id);
     return { ...agent };
   }
@@ -169,6 +193,22 @@ export function createMemoryAgentStore(opts?: { knownOwners?: readonly string[] 
         ...stored.agent,
         name: patch.name ?? stored.agent.name,
         description: patch.description ?? stored.agent.description,
+        updatedAt: nextTimestamp(),
+      };
+      return { ...stored.agent };
+    },
+
+    async bumpGeneration(id) {
+      if (!AGENT_ID_PATTERN.test(id)) {
+        return undefined;
+      }
+      const stored = byId.get(id);
+      if (stored === undefined) {
+        return undefined;
+      }
+      stored.agent = {
+        ...stored.agent,
+        generation: stored.agent.generation + 1,
         updatedAt: nextTimestamp(),
       };
       return { ...stored.agent };
@@ -272,6 +312,84 @@ export function createFakeAgentVolumes(opts?: {
       calls.push({ op: 'orphan', volumeName });
       if (opts?.failOrphan) {
         throw new AgentVolumeError('orphan_failed', 'fake orphan failure');
+      }
+    },
+  };
+}
+
+/** #80 fake `AgentRuntime` for route tests: records every call and
+ *  returns fixed/configurable statuses without a gateway. Defaults
+ *  project a quiescent 'off' agent everywhere so most route tests never
+ *  need to configure it at all. */
+export function createFakeAgentRuntime(opts?: {
+  statusOf?: AgentStatus;
+  statusMap?: Map<string, never>;
+  statusOfThrows?: boolean;
+  startStatus?: AgentStatus;
+  stopStatus?: AgentStatus;
+  recreateStatus?: AgentStatus;
+  failStart?: AgentRuntimeErrorCode;
+  failStop?: AgentRuntimeErrorCode;
+  failRecreate?: AgentRuntimeErrorCode;
+  failRemove?: AgentRuntimeErrorCode;
+  // #80 round-1 sb-r1 L2 fix: the gateway-message-never-leaks test
+  // (`agent-routes.test.ts`) asserted a sentinel never appeared in the
+  // response body without ever injecting it anywhere, so it could not
+  // fail. Carried as `cause` on the thrown `AgentRuntimeError`, the same
+  // shape `mapError` (`runtime.ts`) produces for a real gateway error.
+  failCause?: unknown;
+  recreateAgent?: Agent;
+}): AgentRuntime & {
+  calls: Array<{
+    op: 'statusOf' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'remove';
+    agentId?: string;
+  }>;
+} {
+  const calls: Array<{
+    op: 'statusOf' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'remove';
+    agentId?: string;
+  }> = [];
+  return {
+    calls,
+    async statusOf(agent) {
+      calls.push({ op: 'statusOf', agentId: agent.id });
+      if (opts?.statusOfThrows) {
+        throw new Error('fake statusOf failure');
+      }
+      return opts?.statusOf ?? 'off';
+    },
+    async statusMap() {
+      calls.push({ op: 'statusMap' });
+      return (opts?.statusMap ?? new Map()) as Map<string, never>;
+    },
+    async start(agent) {
+      calls.push({ op: 'start', agentId: agent.id });
+      if (opts?.failStart !== undefined) {
+        throw new AgentRuntimeError(opts.failStart, opts.failCause);
+      }
+      return opts?.startStatus ?? 'starting';
+    },
+    async stop(agent) {
+      calls.push({ op: 'stop', agentId: agent.id });
+      if (opts?.failStop !== undefined) {
+        throw new AgentRuntimeError(opts.failStop, opts.failCause);
+      }
+      return opts?.stopStatus ?? 'stopping';
+    },
+    async recreate(agent) {
+      calls.push({ op: 'recreate', agentId: agent.id });
+      if (opts?.failRecreate !== undefined) {
+        throw new AgentRuntimeError(opts.failRecreate, opts.failCause);
+      }
+      return {
+        agent: opts?.recreateAgent ?? { ...agent, generation: agent.generation + 1 },
+        status: opts?.recreateStatus ?? 'starting',
+      };
+    },
+    async remove(agent) {
+      calls.push({ op: 'remove', agentId: agent.id });
+      if (opts?.failRemove !== undefined) {
+        throw new AgentRuntimeError(opts.failRemove, opts.failCause);
       }
     },
   };

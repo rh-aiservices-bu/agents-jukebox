@@ -147,28 +147,37 @@ function rejectUpgrade(socket: Duplex, status: number, code: string): void {
 export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
   const { config, tickets, allowedOrigin } = deps;
 
-  app.post<{ Body: { sandbox?: unknown } }>('/api/term/ticket', async (request, reply) => {
-    const sandbox = request.body?.sandbox;
-    if (
-      typeof sandbox !== 'string' ||
-      sandbox.length === 0 ||
-      sandbox.includes('/') ||
-      sandbox.length > NAME_MAX_LENGTH ||
-      !NAME_PATTERN.test(sandbox)
-    ) {
-      return reply
-        .code(400)
-        .send({ error: { code: 'invalid_name', message: 'invalid sandbox name' } });
-    }
-    if (tickets === undefined) {
-      return reply
-        .code(503)
-        .send({ error: { code: 'auth_unavailable', message: 'ticket issuance unavailable' } });
-    }
-    const { ticket, expiresAt } = tickets.issue({ sandbox, sub: request.user.sub });
-    const response: TermTicketResponse = { ticket, expiresAt: new Date(expiresAt).toISOString() };
-    return response;
-  });
+  // #80 (D9, closing the F5 authorization gap, invariant 8/ADR-011):
+  // ticket issuance has no per-sandbox ownership check (any authenticated
+  // caller could name any sandbox) — admin-only until a scoped,
+  // agent-aware ticket path exists. A non-admin session gets 403
+  // `forbidden`.
+  app.post<{ Body: { sandbox?: unknown } }>(
+    '/api/term/ticket',
+    { preHandler: app.requireAdmin },
+    async (request, reply) => {
+      const sandbox = request.body?.sandbox;
+      if (
+        typeof sandbox !== 'string' ||
+        sandbox.length === 0 ||
+        sandbox.includes('/') ||
+        sandbox.length > NAME_MAX_LENGTH ||
+        !NAME_PATTERN.test(sandbox)
+      ) {
+        return reply
+          .code(400)
+          .send({ error: { code: 'invalid_name', message: 'invalid sandbox name' } });
+      }
+      if (tickets === undefined) {
+        return reply
+          .code(503)
+          .send({ error: { code: 'auth_unavailable', message: 'ticket issuance unavailable' } });
+      }
+      const { ticket, expiresAt } = tickets.issue({ sandbox, sub: request.user.sub });
+      const response: TermTicketResponse = { ticket, expiresAt: new Date(expiresAt).toISOString() };
+      return response;
+    },
+  );
 
   const wss = new WebSocketServer({
     noServer: true,
