@@ -109,7 +109,7 @@ It exits 1 and lists everything outstanding if anything is off.
   `/v1/messages` stream never sends its terminating chunk, so Claude
   Code waits past any reasonable timeout (#70, spike S-C). This is a
   known limitation, not an install failure — see
-  `docs/project/lessons.md`; follow-up issue to be filed (#TBD),
+  `docs/project/lessons.md`; follow-up #124,
   linked from the phase-3 plan.
 - The spike (S-C) exercised the shims' flags by hand against a curl/raw
   call, never through the sandbox's actual CLI invocation — these are
