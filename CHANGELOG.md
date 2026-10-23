@@ -32,6 +32,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   annotation (`route.timeoutSeconds`, default 90s) sized to the worst
   case of create + Bound wait + one GET + rollback, dev-install requires
   the RWX storage class to bind Immediately.
+- Per-user agent cap and namespace storage quota (#139): `POST
+  /api/agents` now answers `409 agent_limit_reached` once a non-admin
+  caller owns `agentLimits.maxPerUser`/`AGENT_MAX_PER_USER` agents
+  (default 5, 0 = no cap, admins exempt), enforced by a row-locked
+  count-then-create inside the same database transaction
+  (`createAgentWithinLimit`). An optional, chart-owned namespace
+  `ResourceQuota` (`storageQuota.*`, on by default in dev-install)
+  backstops the cap across all users and the infra PVCs sharing the
+  namespace; a create a quota rejects now answers `507
+  storage_quota_exceeded` instead of the generic `502
+  volume_provision_failed`. Runtime adjustment of the cap by a portal
+  admin is tracked separately as #141.
 - Agent API (#78): `GET`/`POST /api/agents`, `GET`/`PATCH`/`DELETE
   /api/agents/:id`, `PUT /api/agents/:id/shares` behind the session
   gate. Every by-id route goes through `loadAgentForUser` (owner, admin,

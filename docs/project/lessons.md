@@ -562,3 +562,11 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   label's accessible name includes the trailing " *" even though the
   asterisk span is `aria-hidden`, so `getByLabelText` needs
   `{ exact: false }`.
+- A newly created namespace `ResourceQuota` counts pre-existing PVCs
+  immediately — `status.used` showed `persistentvolumeclaims: "3"` /
+  `requests.storage: 12Gi` right after the first `helm upgrade` that
+  enabled `storageQuota.enabled`, before any agent volume was created
+  (verify-139-r1, cluster `cluster-7cvpm`, ns `openshell`). A quota
+  rejection at PVC create is `HTTP 403` with `reason: "Forbidden"` and a
+  message containing `exceeded quota` — confirmed live, matching
+  `isQuotaExceeded` (#139).

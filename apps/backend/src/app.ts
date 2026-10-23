@@ -2,6 +2,7 @@ import { REPOS_MOUNT_PATH } from '@agents-jukebox/shared';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import type { Pool } from 'pg';
 import {
+  type AgentLimits,
   type AgentStore,
   type AgentVolumes,
   createAgentAccess,
@@ -24,7 +25,10 @@ export interface CreateAppOptions {
   launch?: { gateway: GatewayClient; config: BackendConfig };
   term?: { gateway: GatewayClient; config: BackendConfig };
   sandboxes?: { gateway: GatewayClient; config: BackendConfig };
-  agents?: { store: AgentStore; volumes: AgentVolumes }; // #78/#79 — agent API; absent = no /api/agents routes
+  // #78/#79/#139 — agent API; absent = no /api/agents routes. `limits` is
+  // required (not optional within the block) so a forgotten wiring is a
+  // compile error, not a silently uncapped deployment.
+  agents?: { store: AgentStore; volumes: AgentVolumes; limits: AgentLimits };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
   auth?: AuthDeps; // #74 — Keycloak OIDC login; absent = every non-public /api/* route 401s (fail-closed)
@@ -90,10 +94,11 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
 
   if (options?.agents) {
     const adminGroup = options.auth?.config.adminGroup;
-    const { store, volumes } = options.agents;
+    const { store, volumes, limits } = options.agents;
     registerAgentRoutes(app, {
       store,
       volumes,
+      limits,
       adminGroup,
       loadAgentForUser: createAgentAccess({ store, adminGroup }),
     });

@@ -4,15 +4,26 @@
 // matching logic under test is the production one, not a reimplementation.
 import type { Agent, AgentShare } from '@agents-jukebox/shared';
 import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
+import type { AgentLimits } from '../../agents/limits.js';
 import type { AgentStore } from '../../agents/store.js';
-import { AgentVolumeError, type AgentVolumes } from '../../agents/volumes.js';
+import {
+  AgentVolumeError,
+  type AgentVolumeErrorCode,
+  type AgentVolumes,
+} from '../../agents/volumes.js';
 import type { SessionClaims } from '../../auth/session.js';
 import {
+  AgentLimitReachedError,
   AgentNameTakenError,
   AgentNotFoundError,
   AgentOwnerUnknownError,
+  type CreateAgentInput,
   resolveAgentAccess,
 } from '../../db/index.js';
+
+// #139: a cap of 0 disables the per-user limit; most existing tests do
+// not exercise the cap and pass this explicitly.
+export const NO_AGENT_LIMIT: AgentLimits = { maxAgentsPerUser: 0 };
 
 export const OWNER: SessionClaims = { sub: 'owner-sub', username: 'owner', groups: [] };
 export const SHARED_USER: SessionClaims = { sub: 'shared-sub', username: 'shared', groups: [] };
@@ -58,6 +69,32 @@ export function createMemoryAgentStore(opts?: { knownOwners?: readonly string[] 
     return false;
   }
 
+  async function createAgentImpl(input: CreateAgentInput): Promise<Agent> {
+    if (opts?.knownOwners !== undefined && !opts.knownOwners.includes(input.ownerSub)) {
+      throw new AgentOwnerUnknownError();
+    }
+    if (nameTaken(input.ownerSub, input.name)) {
+      throw new AgentNameTakenError(input.name);
+    }
+    const createdAt = nextTimestamp();
+    const agent: Agent = {
+      id: input.id,
+      name: input.name,
+      description: input.description,
+      ownerSub: input.ownerSub,
+      harness: input.harness,
+      storageMode: input.storageMode,
+      volumeName: input.volumeName,
+      sharedVolumeName: input.sharedVolumeName,
+      generation: 1,
+      createdAt,
+      updatedAt: createdAt,
+    };
+    byId.set(agent.id, { agent, shares: [] });
+    insertionOrder.push(agent.id);
+    return { ...agent };
+  }
+
   return {
     async listVisibleAgents(principal) {
       const result: Agent[] = [];
@@ -92,29 +129,26 @@ export function createMemoryAgentStore(opts?: { knownOwners?: readonly string[] 
     },
 
     async createAgent(input) {
+      return createAgentImpl(input);
+    },
+
+    // #139: mirrors createAgentWithinLimit's SQL semantics — owner check
+    // first, then count owned rows, then delegate to createAgentImpl. No
+    // `await` happens between the count and the insert (atomic in the
+    // event loop), so this is race-free the same way the real row lock
+    // is, for the purposes of route-level unit tests.
+    async createAgentWithinLimit(input, max) {
       if (opts?.knownOwners !== undefined && !opts.knownOwners.includes(input.ownerSub)) {
         throw new AgentOwnerUnknownError();
       }
-      if (nameTaken(input.ownerSub, input.name)) {
-        throw new AgentNameTakenError(input.name);
+      let owned = 0;
+      for (const stored of byId.values()) {
+        if (stored.agent.ownerSub === input.ownerSub) owned += 1;
       }
-      const createdAt = nextTimestamp();
-      const agent: Agent = {
-        id: input.id,
-        name: input.name,
-        description: input.description,
-        ownerSub: input.ownerSub,
-        harness: input.harness,
-        storageMode: input.storageMode,
-        volumeName: input.volumeName,
-        sharedVolumeName: input.sharedVolumeName,
-        generation: 1,
-        createdAt,
-        updatedAt: createdAt,
-      };
-      byId.set(agent.id, { agent, shares: [] });
-      insertionOrder.push(agent.id);
-      return { ...agent };
+      if (owned >= max) {
+        throw new AgentLimitReachedError(max);
+      }
+      return createAgentImpl(input);
     },
 
     async updateAgent(id, patch) {
@@ -203,6 +237,9 @@ export function createFakeAgentVolumes(opts?: {
   // path (quality/security L1, boundary F3) without a real Kubernetes
   // 409 response.
   failProvisionStatus?: number;
+  // #139: lets a test provoke the quota_exceeded path without a real
+  // Kubernetes ResourceQuota rejection.
+  failProvisionCode?: AgentVolumeErrorCode;
   failRemove?: boolean;
   failOrphan?: boolean;
 }): AgentVolumes & {
@@ -219,7 +256,7 @@ export function createFakeAgentVolumes(opts?: {
       calls.push({ op: 'provision', volumeName: input.volumeName, agentId: input.agentId });
       if (opts?.failProvision) {
         throw new AgentVolumeError(
-          'create_failed',
+          opts.failProvisionCode ?? 'create_failed',
           'fake provision failure',
           opts.failProvisionStatus,
         );

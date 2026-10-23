@@ -69,6 +69,18 @@ the gateway chart with OIDC turned on), `console-secrets` (generates
 the PostgreSQL and session secrets if absent), `console` (the
 agents-jukebox console chart).
 
+The `console` step also renders a per-user agent cap and, by default,
+a namespace storage `ResourceQuota` named `agents-jukebox-storage`
+(#139): `AGENT_MAX_PER_USER` (default 5, 0 = no cap; admins are
+exempt) and `STORAGE_QUOTA_ENABLED`/`STORAGE_QUOTA_PVCS`/
+`STORAGE_QUOTA_STORAGE` (default enabled, 30 PVCs, 300Gi) in your
+params file — see `params.env.example` for the sizing formula, which
+must account for the PostgreSQL, gateway and repos PVCs as well as
+agent volumes. Set `STORAGE_QUOTA_ENABLED=false` to skip the quota
+entirely; re-running `install.sh console` after lowering it, disabling
+it, or rolling back the release removes or shrinks the quota object
+(it is chart-owned, so `helm uninstall` removes it too).
+
 It then continues straight through `profiles`, `templates` and
 `verify` — none of those need provider credentials to exist — and
 always prints a pointer to `providers.md` at the end, as a reminder of

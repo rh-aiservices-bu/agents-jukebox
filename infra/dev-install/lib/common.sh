@@ -104,6 +104,7 @@ PARAM_KEYS=(
   NS APPS_DOMAIN KEYCLOAK_URL KEYCLOAK_NAMESPACE REALM PUBLIC_URL
   STORAGE_CLASS_RWX STORAGE_CLASS_RWO CONSOLE_TAG CONSOLE_DIGEST
   MAAS_HOST MAAS_MODEL TEST_USER
+  AGENT_MAX_PER_USER STORAGE_QUOTA_ENABLED STORAGE_QUOTA_PVCS STORAGE_QUOTA_STORAGE
 )
 PARAM_REQUIRED=(
   NS KEYCLOAK_URL KEYCLOAK_NAMESPACE STORAGE_CLASS_RWX STORAGE_CLASS_RWO
@@ -159,6 +160,24 @@ _param_validate() {
       [ -z "$value" ] || [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$ ]] ||
         die "invalid MAAS_MODEL: $value"
       ;;
+    AGENT_MAX_PER_USER)
+      # #139 — same range as the backend's AGENT_MAX_PER_USER validator
+      # (agents/limits.ts): integer 0-10000, 0 = no cap.
+      [ -z "$value" ] || [[ "$value" =~ ^(0|[1-9][0-9]{0,3}|10000)$ ]] ||
+        die "invalid AGENT_MAX_PER_USER (expected 0-10000): $value"
+      ;;
+    STORAGE_QUOTA_ENABLED)
+      [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
+        die "invalid STORAGE_QUOTA_ENABLED (expected true or false): $value"
+      ;;
+    STORAGE_QUOTA_PVCS)
+      [ -z "$value" ] || [[ "$value" =~ ^[1-9][0-9]{0,3}$ ]] ||
+        die "invalid STORAGE_QUOTA_PVCS (expected a positive integer): $value"
+      ;;
+    STORAGE_QUOTA_STORAGE)
+      [ -z "$value" ] || [[ "$value" =~ ^[1-9][0-9]*(Mi|Gi|Ti)$ ]] ||
+        die "invalid STORAGE_QUOTA_STORAGE (expected e.g. 300Gi): $value"
+      ;;
     *)
       die "no validator registered for params key: $key"
       ;;
@@ -200,6 +219,12 @@ load_params() {
   # #70 — the default model is the one the S-C spike verified made tool
   # calls under omp, opencode and qwen.
   : "${MAAS_MODEL:=publishers/prelude-maas/models/gemma4}"
+  # #139 — per-user agent cap and namespace storage quota; see
+  # params.env.example for the sizing formula.
+  : "${AGENT_MAX_PER_USER:=5}"
+  : "${STORAGE_QUOTA_ENABLED:=true}"
+  : "${STORAGE_QUOTA_PVCS:=30}"
+  : "${STORAGE_QUOTA_STORAGE:=300Gi}"
 }
 
 # APPS_DOMAIN / PUBLIC_URL have cluster-dependent defaults (`oc get

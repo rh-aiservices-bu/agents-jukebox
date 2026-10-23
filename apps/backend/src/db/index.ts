@@ -5,6 +5,7 @@ export {
   describeTarget,
   loadDatabaseConfig,
   type Queryable,
+  type TransactionalDb,
   verifyConnection,
 } from './connection.js';
 export {

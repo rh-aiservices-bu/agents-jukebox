@@ -1,5 +1,6 @@
 export {
   type AgentAccess,
+  AgentLimitReachedError,
   AgentNameTakenError,
   AgentNotFoundError,
   AgentOwnerUnknownError,
@@ -8,6 +9,7 @@ export {
   type AgentWithShares,
   type CreateAgentInput,
   createAgent,
+  createAgentWithinLimit,
   deleteAgent,
   getAgent,
   getAgentWithShares,

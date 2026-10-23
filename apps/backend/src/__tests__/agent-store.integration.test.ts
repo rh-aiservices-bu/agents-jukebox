@@ -3,13 +3,15 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { Pool } from 'pg';
-import { expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
+  AgentLimitReachedError,
   AgentNameTakenError,
   AgentNotFoundError,
   AgentOwnerUnknownError,
   type CreateAgentInput,
   createAgent,
+  createAgentWithinLimit,
   deleteAgent,
   getAgent,
   getAgentWithShares,
@@ -371,6 +373,117 @@ describeWithDatabase('agent store (integration)', () => {
 
       const all = await listAllAgents(pool);
       expect(all.map((a) => a.id)).toEqual([a1.id, a2.id, a3.id]);
+    });
+  });
+
+  // #139 D6
+  describe('createAgentWithinLimit', () => {
+    it('creates under the limit', async () => {
+      await withAgentsDb(async (pool) => {
+        const created = await createAgentWithinLimit(pool, newAgent({ ownerSub: 'alice' }), 5);
+        expect(created.ownerSub).toBe('alice');
+        const all = await listAllAgents(pool);
+        expect(all).toHaveLength(1);
+      });
+    });
+
+    it('throws AgentLimitReachedError at the limit', async () => {
+      await withAgentsDb(async (pool) => {
+        await createAgentWithinLimit(pool, newAgent({ name: 'a1', ownerSub: 'alice' }), 1);
+        await expect(
+          createAgentWithinLimit(pool, newAgent({ name: 'a2', ownerSub: 'alice' }), 1),
+        ).rejects.toThrow(AgentLimitReachedError);
+        const all = await listAllAgents(pool);
+        expect(all).toHaveLength(1);
+      });
+    });
+
+    it('counts only owned rows — other users and shares to the caller are ignored', async () => {
+      await withAgentsDb(async (pool) => {
+        // bob owns one agent and shares it with alice; alice owns none.
+        const bobAgent = await createAgent(pool, newAgent({ name: 'bob-a', ownerSub: 'bob' }));
+        await replaceShares(
+          pool,
+          bobAgent.id,
+          [{ principalType: 'user', principal: 'alice' }],
+          'bob',
+        );
+
+        const created = await createAgentWithinLimit(
+          pool,
+          newAgent({ name: 'alice-a', ownerSub: 'alice' }),
+          1,
+        );
+        expect(created.ownerSub).toBe('alice');
+
+        await expect(
+          createAgentWithinLimit(pool, newAgent({ name: 'alice-b', ownerSub: 'alice' }), 1),
+        ).rejects.toThrow(AgentLimitReachedError);
+      });
+    });
+
+    it('owner has no users row -> AgentOwnerUnknownError, pool stays usable', async () => {
+      await withAgentsDb(async (pool) => {
+        await expect(
+          createAgentWithinLimit(pool, newAgent({ ownerSub: 'nobody' }), 5),
+        ).rejects.toThrow(AgentOwnerUnknownError);
+        // The client was released (not destroyed) — a fresh query on the
+        // same pool must still succeed.
+        await expect(pool.query('SELECT 1')).resolves.toBeDefined();
+      });
+    });
+
+    it('name collision -> AgentNameTakenError, pool stays usable', async () => {
+      await withAgentsDb(async (pool) => {
+        await createAgentWithinLimit(pool, newAgent({ name: 'dup', ownerSub: 'alice' }), 5);
+        await expect(
+          createAgentWithinLimit(pool, newAgent({ name: 'dup', ownerSub: 'alice' }), 5),
+        ).rejects.toThrow(AgentNameTakenError);
+        await expect(pool.query('SELECT 1')).resolves.toBeDefined();
+      });
+    });
+
+    it('throws a plain Error when maxOwnedAgents < 1 (route never calls it with 0)', async () => {
+      await withAgentsDb(async (pool) => {
+        await expect(
+          createAgentWithinLimit(pool, newAgent({ ownerSub: 'alice' }), 0),
+        ).rejects.toThrow(/maxOwnedAgents/);
+      });
+    });
+
+    // Race: a row lock on the owner's `users` row must serialize concurrent
+    // creates by the same user so the limit is never exceeded, even under
+    // real PostgreSQL concurrency. Repeated several times to make a
+    // regression (e.g. dropping the lock) fail reliably.
+    it.each([1, 2, 3, 4, 5])('concurrent creates never exceed the limit (run %i/5)', async () => {
+      const s = await createTestSchema();
+      try {
+        const pool = s.createPool(8);
+        await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+        await upsertUser(pool, { sub: 'alice', username: 'alice', groups: [] });
+        await createAgentWithinLimit(pool, newAgent({ name: 'seed', ownerSub: 'alice' }), 2);
+
+        const results = await Promise.allSettled(
+          Array.from({ length: 6 }, (_, i) =>
+            createAgentWithinLimit(pool, newAgent({ name: `race-${i}`, ownerSub: 'alice' }), 2),
+          ),
+        );
+        const fulfilled = results.filter((r) => r.status === 'fulfilled');
+        const rejected = results.filter((r) => r.status === 'rejected');
+        expect(fulfilled).toHaveLength(1);
+        expect(rejected).toHaveLength(5);
+        for (const r of rejected) {
+          expect((r as PromiseRejectedResult).reason).toBeInstanceOf(AgentLimitReachedError);
+        }
+
+        const countResult = await pool.query(
+          'SELECT count(*)::int AS n FROM agents WHERE owner_sub = $1',
+          ['alice'],
+        );
+        expect(countResult.rows[0].n).toBe(2);
+      } finally {
+        await s.drop();
+      }
     });
   });
 });

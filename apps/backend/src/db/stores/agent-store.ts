@@ -6,6 +6,7 @@ import {
   type PrincipalType,
   type StorageMode,
 } from '@agents-jukebox/shared';
+import type { Pool } from 'pg';
 import type { Queryable } from '../connection.js';
 
 interface AgentRow {
@@ -102,6 +103,15 @@ export class AgentOwnerUnknownError extends Error {
   }
 }
 
+// #139: thrown by createAgentWithinLimit when the caller already owns
+// `limit` agents. Copies AgentNameTakenError's shape.
+export class AgentLimitReachedError extends Error {
+  constructor(readonly limit: number) {
+    super(`caller already owns the maximum of ${limit} agents`);
+    this.name = 'AgentLimitReachedError';
+  }
+}
+
 export class AgentNotFoundError extends Error {
   constructor() {
     super('agent not found');
@@ -146,6 +156,59 @@ export async function createAgent(db: Queryable, input: CreateAgentInput): Promi
     throw new Error('createAgent: no row returned');
   }
   return toAgent(row);
+}
+
+// #139 D6: one transaction per capped create. A row lock on the caller's
+// `users` row serializes concurrent creates by the SAME user (count-then-
+// insert under READ COMMITTED is otherwise racy); concurrent deletes only
+// lower the count (safe direction). No Kubernetes I/O happens inside this
+// transaction — the PVC is provisioned by the route after COMMIT — so the
+// lock is held for milliseconds. `FOR NO KEY UPDATE` (not `FOR UPDATE`):
+// two NO KEY UPDATE locks conflict (the serialization we need) without
+// blocking other transactions' FK `KEY SHARE` checks on the same users row
+// (e.g. a concurrent login upsert).
+export async function createAgentWithinLimit(
+  db: Pick<Pool, 'connect'>,
+  input: CreateAgentInput,
+  maxOwnedAgents: number,
+): Promise<Agent> {
+  if (maxOwnedAgents < 1) {
+    throw new Error('createAgentWithinLimit: maxOwnedAgents must be >= 1');
+  }
+  const client = await db.connect();
+  let destroy = false;
+  try {
+    await client.query('BEGIN');
+    try {
+      const ownerResult = await client.query(
+        'SELECT 1 FROM users WHERE sub = $1 FOR NO KEY UPDATE',
+        [input.ownerSub],
+      );
+      if (ownerResult.rowCount === 0) {
+        throw new AgentOwnerUnknownError();
+      }
+      const countResult = await client.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM agents WHERE owner_sub = $1',
+        [input.ownerSub],
+      );
+      const n = countResult.rows[0]?.n ?? 0;
+      if (n >= maxOwnedAgents) {
+        throw new AgentLimitReachedError(maxOwnedAgents);
+      }
+      const agent = await createAgent(client, input);
+      await client.query('COMMIT');
+      return agent;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        destroy = true;
+      }
+      throw err;
+    }
+  } finally {
+    client.release(destroy ? true : undefined);
+  }
 }
 
 export async function getAgent(db: Queryable, id: string): Promise<Agent | undefined> {

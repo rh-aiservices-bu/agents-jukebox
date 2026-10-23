@@ -134,9 +134,8 @@ Option 2.
 > namespace-wide (`create` cannot be scoped by `resourceNames`); `remove`
 > and `orphan` guard against acting on anything other than an exact
 > `agent-<uuid>` name, but the namespace also holds the gateway's and
-> the database's own PVCs, and nothing yet caps how many volumes one
-> user can create (tracked as #139, needs a user decision before it is
-> built — see also the Risks note in `docs/project/plans/phase-3.md`).
+> the database's own PVCs. Volume creation is now bounded (#139, see
+> the amendment below).
 > Separately: `read_write: ['/sandbox']` in the per-sandbox policy grants
 > the whole image tree under `/sandbox`, not just the agent-home and
 > shared mounts — deliberate for Phase 3 (the container is the agent's
@@ -147,3 +146,55 @@ Option 2.
 > sufficient to make the orphan unattachable (live-verified, #79 round
 > 1), but a gateway configured with only the workspace label as its
 > required-labels set would still admit it.
+
+**Amendment (2026-10-23, #139): Bounding volume creation.** The round-1
+security note above flagged that nothing capped how many PVCs one user
+could create. Two independent bounds now apply, both deploy-time
+values (chart `values.yaml` / dev-install `params.env`, not yet
+runtime-adjustable — that is #141):
+
+- **Per-user agent cap** (`AGENT_MAX_PER_USER`, default 5, 0 = no cap).
+  Enforced in the same database transaction that counts and creates
+  the agent row (`agent-store.ts`'s `createAgentWithinLimit`, a
+  row-locked `SELECT ... FOR NO KEY UPDATE` on the user row followed by
+  a `count(*)` of owned agents, not an advisory lock or a trigger
+  counter — chosen so the invariant lives in one transaction instead of
+  being spread across a lock manager and a counter column). Counts only
+  *owned* agents; agents shared with the caller never count against
+  their own cap. Admins (`console.auth.adminGroup`) are exempt from
+  this cap — an application of the existing "admins may do everything"
+  rule (ADR-011), not a new authorization rule. Exceeding it answers
+  `409 agent_limit_reached` before any PVC is touched.
+- **Namespace storage `ResourceQuota`** (`storageQuota.*`, off by
+  default in the chart, turned on by dev-install, chart-owned via
+  `storage-quota.yaml`). A backstop below the
+  per-user cap: it bounds the namespace's total PVC count and requested
+  storage regardless of per-user caps, and also catches the
+  infrastructure PVCs (PostgreSQL, the gateway's own data PVC, the
+  shared repos PVC) sharing the same namespace. The console's Role
+  never gains `resourcequotas` access (writing one needs more than the
+  namespace `admin` role the console's ServiceAccount holds); the quota
+  object's lifecycle is Helm's, not the backend's. A create that the
+  per-user cap allows but the namespace quota rejects (Kubernetes
+  returns `403 Forbidden` with a `.status.message` containing "exceeded
+  quota" on the PVC `create`) answers `507 storage_quota_exceeded` —
+  distinct from `409 agent_limit_reached` because the caller cannot
+  self-resolve a full quota by deleting their own agent (someone else's
+  PVCs may be what filled it), unlike their own per-user cap.
+
+The per-user cap bounds *rows*, not PVCs: deleting an agent with
+`deleteData=false` removes its row (freeing a cap slot) but only
+relabels the PVC orphaned (see above) — it keeps counting against the
+namespace quota until a cluster admin reclaims it. A user can loop
+create/orphan-delete to accumulate orphaned PVCs forever without ever
+exceeding their own cap. `storageQuota.enabled: true` is therefore the
+only bound on that storage; any install that relies on the per-user
+cap alone, with the quota left at its chart default of `false`, is not
+actually bounded. Tracked for a code fix (counting orphaned PVCs
+toward their owner, or disabling `deleteData=false` for non-admins) as
+issue #143.
+
+Both codes are new entries in the existing agent-creation error
+taxonomy (`docs/architecture/api.md`); neither reuses or replaces
+`502 volume_provision_failed`, which still covers every other PVC
+provisioning failure.

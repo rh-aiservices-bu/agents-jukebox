@@ -65,11 +65,15 @@ Success: 201 `AgentDetail` (`role: 'owner'`, `shares: []`, `status: 'off'`).
 Errors (check order): 401; 403 `origin_mismatch`; 400 `invalid_body` /
 `invalid_name` / `invalid_description` / `invalid_harness` /
 `invalid_storage_mode` / `invalid_shared_volume`; 400
-`shared_volume_not_registered`; 409 `agent_name_taken`; 401
+`shared_volume_not_registered`; 409 `agent_limit_reached` (caller
+already owns `AGENT_MAX_PER_USER` agents — a deploy-time value until
+issue #141; admins are exempt); 409 `agent_name_taken`; 401
 `unauthenticated` ("session user is unknown; sign in again" — a stale
 session after a DB rebuild); 502 `volume_provision_failed` (the agent
 volume could not be created or did not reach `Bound`; the agent row is
-rolled back — #79); 500.
+rolled back — #79); 507 `storage_quota_exceeded` (the namespace
+storage `ResourceQuota` is full; the agent row is rolled back — #139);
+500.
 
 ### `GET /api/agents/:id`
 

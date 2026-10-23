@@ -22,7 +22,7 @@ S11/S12 are new (issues #109–#113); 9.1, 9.3, 9.6 and 10.4 changed
 | 6.0 | #109 | 9.2 | #85 | 10.6 | #112 |
 | 9.7 | #110 | 9.8 | #111 | 10.7 | #113 |
 | 6.5 | #115 | 6.6 | #118 | | |
-| | | | | 11.1–11.3 | #95–#97 |
+| 8.3a | #139 | | | 11.1–11.3 | #95–#97 |
 
 Read with: [`../overall-plan.md`](../overall-plan.md) (why this phase
 exists and what we keep from Phases 0–2),
@@ -115,6 +115,7 @@ retired.
 | 8.1 | **Agent schema + store.** Migrations: `agents` (id, name, description, owner_sub, harness, storage_mode `private`/`shared`, volume_name, shared_volume_name, generation, created_at, updated_at), `agent_shares` (agent_id, principal_type `user`/`group`, principal, granted_by, created_at). Store module with typed queries; access query "agents visible to (sub, groups)". | Store tests against the real DB; unique (owner, name). | Integration tests. |
 | 8.2 | **Agent API with authorization.** `GET/POST /api/agents`, `GET/PATCH/DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`. Every handler resolves the agent then checks owner / shared / admin in the backend; the UI is never the only gate (invariant 8). Error shape stays the unified `{error:{code,message}}`. | 403 for a non-shared user, 404 never leaks existence to strangers (use 403 consistently or 404 consistently — decide and document). | Gate + route tests. |
 | 8.3 | **Private volume per agent.** Backend creates a PVC per agent through the Kubernetes API with its ServiceAccount (admission labels `openshell.ai/sandbox-attachable=true` + workspace label; size from harness defaults); mounted at `/sandbox/home` (OpenShell 0.1.5 rejects a mount at `/sandbox`), `HOME` pointed there by 8.4's inline env; what persists is `HOME`; deleted with the agent (confirmation + explicit "delete data" switch). Optional shared volume (admin-registered PVC name, M10) mounted at `/sandbox/shared/<name>`. Policy: `read_write` keeps `/sandbox` and the shared mount; `hard_requirement`; `/dev/pts` and `/tmp` as before. | Two agents on the same harness never see each other's files; stop/start keeps data; recreate (generation bump) keeps data. | Real gateway denial matrix (S2 method) recorded in `lessons.md`. |
+| 8.3a | **Bound agent volume creation.** Per-user agent cap (`agentLimits.maxPerUser` / `AGENT_MAX_PER_USER`, default 5, 0 = no cap) enforced in the same transaction that counts and creates the agent row (row-locked `SELECT ... FOR NO KEY UPDATE`, not an advisory lock or a counter column); admins exempt. Optional namespace storage `ResourceQuota` (`storageQuota.*`, on by default in dev-install, off by default in the chart) backstops the per-user cap and also covers the infra PVCs sharing the namespace. New error codes `409 agent_limit_reached` and `507 storage_quota_exceeded`, distinct because only the first is self-resolvable by the caller. | Cap and quota enforced server-side regardless of UI; a caller at their cap gets 409 before any PVC call; a quota-full namespace gets 507 and the agent row is rolled back; admin create still succeeds past the per-user cap. | Route + store unit tests; real-Postgres concurrency test (row lock holds under concurrent creates); `helm template` quota render checks; real gateway/PVC quota-rejection check deferred to live verification. |
 | 8.4 | **Agent runtime lifecycle.** Sandbox name `agent-<id>`; create through the **inline** spec path (S6-verified; the template path rejects per-create env and M9 needs env) with image/resources from the harness catalog; inline spec sets `environment.HOME=/sandbox/home` and mounts the 8.3 driver config/policy; makes each harness's state land under `HOME`; requestId derived from (workspace, agent id, generation) with the bump-once retry on poisoned ids; `start`, `stop`, `recreate` (generation+1, used when config requires it), `status` projected onto the agent (`off`, `starting`, `running`, `stopping`, `error`). Remove `seedHarnessTemplates` and the six templates. | State machine tests; live start/stop/resume/recreate on the dev cluster. | Real gateway. |
 | 8.5 | **Terminal per agent.** `/term/:agentId` reuses the tmux + xterm bridge with the M7 ticket auth and the 8.2 authorization; reconnect replays tmux history. | Owner and a shared user both reach the same session; a stranger gets 403 before the upgrade. | Real gateway + browser. |
 | 8.6 | **Agents UI.** Agents page: cards or table with harness, status, owner, shared badge, Start/Stop/Open/Delete; Create-agent modal (name, harness from the catalog, storage private or shared volume); Agent page with a Terminal tab and a Sharing tab (add user or group principal). Notifications for lifecycle transitions. | Browser-verified in both themes; empty, loading, error states; confirmation on delete. | Vitest + browser screenshots. |
@@ -198,11 +199,13 @@ harness to test against. M7 landed before M6's live items (PR #104);
   `/sandbox/home` and 8.4's inline spec sets `environment.HOME` there
   instead of relying on the driver's default `/sandbox` HOME.
 - **Unbounded per-user PVC creation (8.3 round-1 security review,
-  #139).** Any authenticated session can `POST /api/agents` in a loop;
-  there is no per-user agent/volume cap, no rate limit, and no
-  `ResourceQuota`/`LimitRange` on `persistentvolumeclaims` in the
-  sandbox namespace. Deferred as #139 pending a user decision on the
-  cap/quota shape; not built in #79.
+  #139). RESOLVED by #139 (8.3a):** a deploy-time per-user agent cap
+  (`agentLimits.maxPerUser`, default 5, 0 = no cap, admins exempt) plus
+  an optional namespace storage `ResourceQuota` (`storageQuota.*`, off
+  by default in the chart, turned on by dev-install) now bound
+  creation. No rate limit beyond the cap itself.
+  Runtime adjustment of the cap by a portal admin (rather than a
+  redeploy) is tracked separately as #141.
 - **Live network-policy update (9.1).** If `policy update` does not
   apply host changes live, every allowlist edit means a recreate; the
   UI already models "restart required", so the product still works.

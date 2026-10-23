@@ -390,6 +390,12 @@ reposPvc:
   storageClass: "${STORAGE_CLASS_RWX}"
 agentVolumes:
   storageClass: "${STORAGE_CLASS_RWX}"
+agentLimits:
+  maxPerUser: ${AGENT_MAX_PER_USER}
+storageQuota:
+  enabled: ${STORAGE_QUOTA_ENABLED}
+  persistentVolumeClaims: ${STORAGE_QUOTA_PVCS}
+  requestsStorage: "${STORAGE_QUOTA_STORAGE}"
 postgresql:
   persistence:
     storageClass: "${STORAGE_CLASS_RWO}"
