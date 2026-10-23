@@ -6,7 +6,8 @@ History lives in git and `CHANGELOG.md`; durable facts in
 
 Updated: 2026-10-23 — **M6 — Harness runs is integrated on
 `milestone/m6-harness-runs`** (PRs #114, #120, #123 and #127, plus
-issue #115 via PR #116 on `dev`). The milestone PR into `dev` is not opened yet. M7 is
+issue #115 via PR #116 on `dev`). The milestone PR into `dev` is #129,
+open until qcbox answers. M7 is
 on `dev` (PR #104) and was deployed and browser-validated on the dev
 cluster during M6. **The dev cluster (`cluster-7cvpm`) is torn down the
 night of 2026-10-23**; a new one comes the week of 2026-10-26, installed
@@ -15,7 +16,7 @@ with the #118 recipe.
 ## Current phase / milestone
 
 Phase 3 — plan in [`plans/phase-3.md`](plans/phase-3.md), decisions in
-ADR-010 to ADR-013, GitHub milestones M6–M11 with one issue per plan
+ADR-010 to ADR-014, GitHub milestones M6–M11 with one issue per plan
 item. **M6 is done except for qcbox's first answer** (a provider
 recreation, see below). **Next: M8 — Agents** (8.1 schema → 8.2 API →
 8.3/8.4 volume and lifecycle → 8.5 terminal → 8.6 UI; 8.7 last), on the
@@ -82,7 +83,19 @@ shellcheck, helm lint/template):
   `controller` path (no `agent-sandbox-system` yet), which is covered
   by `controller-diff.test.sh` only.
 
-Next, in order: (1) the user opens the M6 PR into `dev`; (2) on the new
+- **Wrap-up proposals accepted and written (2026-10-23):** ADR-014 (the
+  dev environment as code); amendments to ADR-004 (the #70 CLI shims),
+  ADR-012 (credential env var names, profile binaries, rename =
+  recreate the provider) and ADR-013 (CI-built image, required tag);
+  root `AGENTS.md` (invariants 5 and 6, dev-install index row, the
+  live-check method) and `apps/backend/AGENTS.md` (`ops/`, the
+  bootstrap literal rule, the add-a-harness checklist); CI on PRs into
+  `milestone/**`; spikes S-A, S-B and S-C recorded as
+  [S13](spikes/S13-harness-images-launch-path.md),
+  [S14](spikes/S14-stop-start-continuity.md) and
+  [S15](spikes/S15-maas-first-call.md).
+
+Next, in order: (1) merge #129 into `dev` once qcbox answers; (2) on the new
 cluster: install with `infra/dev-install`, create the providers with
 the renamed credentials (`providers.md`), launch one sandbox per
 harness and rerun the qcbox prompt; (3) **M8 — Agents**.
@@ -133,13 +146,15 @@ harness and rerun the qcbox prompt; (3) **M8 — Agents**.
   `helm.sh/resource-policy: keep`.
 - **Providers:** the ccbox and qcbox profiles' credential env vars are
   `ANTHROPIC_AUTH_TOKEN` and `OPENAI_API_KEY`; an install created before
-  #70 must recreate those two providers (`providers.md` §4b). The live
-  dev profiles are still at the old names (rv 2).
+  #70 must recreate those two providers (`providers.md` §4b, with a
+  device-code `gateway login`). The live dev profiles were converged to
+  the committed ones on 2026-10-23 (`ops profiles`: updated 5).
 - **Shared env:** `JUKEBOX_LLM_BASE_URL` + `JUKEBOX_LLM_MODEL` (both or
   neither; dev-install's `MAAS_MODEL`), then re-seed the templates
   (`install.sh templates`).
 - **Gate:** `shellcheck -x` on the dev-install scripts
-  (`CONTRIBUTING.md` § Quality gate).
+  (`CONTRIBUTING.md` § Quality gate); CI now also runs on PRs into
+  `milestone/**` branches.
 - **OpenShell 0.1.5:** template pod labels/annotations are rejected
   unless allowlisted (the console sets none).
 
@@ -169,10 +184,11 @@ release `agents-jukebox` **rev 15**, image
 `logs/dev-install/values-openshell.yaml` plus a session-scratchpad
 overlay setting `JUKEBOX_LLM_BASE_URL` / `JUKEBOX_LLM_MODEL` (gemma4);
 rollback `helm rollback agents-jukebox 14`. Templates re-seeded with the
-derived env (`unchanged 6` on re-run). Profiles at rv 2: the live
-`m8-ccbox-claude-maas` and `m8-qcbox-qwen-maas` gained the
-`/usr/local/bin/claude` and `/usr/bin/node-24` binaries but keep the
-old credential names. Sandboxes: only `ccbox-hello-world2` (stopped).
+derived env (`unchanged 6` on re-run). Profiles converged to the
+committed YAML on 2026-10-23 (`updated 5`), so `m8-ccbox-claude-maas`
+and `m8-qcbox-qwen-maas` now carry the new credential names; the
+providers created before #70 must be recreated (`providers.md` §4b).
+Sandboxes: only `ccbox-hello-world2` (stopped).
 Keycloak realm `agents-jukebox`: `/api/auth/callback` and the legacy
 `/callback` redirect URIs, `agents-jukebox-admins` group, test user
 `console-user` (password in `logs/credentials/dev-install/`).
