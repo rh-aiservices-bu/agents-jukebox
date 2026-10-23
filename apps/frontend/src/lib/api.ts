@@ -4,10 +4,13 @@
  * session ended mid-use (expiry, logout elsewhere, a DB rebuild); dispatching
  * `auth:unauthorized` lets `AuthContext` end the SPA session the same way its
  * own expiry timer does (sardeenz `services/api.ts:380-386`, ported from
- * axios interceptors to `fetch`). The auth bootstrap (`AuthContext.tsx`) and
- * the terminal ticket fetch (`term/Terminal.tsx`) keep plain `fetch`: an
- * anonymous `/api/auth/me` 401 is the normal unauthenticated path, and the
- * terminal has its own 401 banner.
+ * axios interceptors to `fetch`). The auth bootstrap (`AuthContext.tsx`) keeps
+ * plain `fetch`: an anonymous `/api/auth/me` 401 is the normal unauthenticated
+ * path. The per-agent terminal ticket (`lib/agentApi.ts`'s
+ * `getAgentTermTicket`, #81) goes through `apiJson` like every other agent
+ * route — a 401 there also ends the SPA session. Only the legacy name-based
+ * ticket (`term/Terminal.tsx`'s plain `fetch(TERM_TICKET_PATH, …)`,
+ * admin-only until 8.7, #83) keeps its own 401 banner instead.
  */
 export const AUTH_UNAUTHORIZED_EVENT = 'auth:unauthorized';
 

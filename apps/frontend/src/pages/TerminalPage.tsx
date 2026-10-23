@@ -1,7 +1,9 @@
 /**
  * Terminal page (#75) — moved from `App.tsx`'s `/terminal/<name>` host
- * route (name validation `App.tsx:21-22`, wsUrl `App.tsx:102-106`, both
- * pre-#75). Bare full-page terminal, now wrapped in `ProtectedRoute`.
+ * route (name validation `App.tsx:21-22`, pre-#75). Bare full-page
+ * terminal, now wrapped in `ProtectedRoute`. Admin-only legacy surface
+ * until 8.7 (#83, #81 D11) — `Terminal` builds the websocket URL itself
+ * from `sandboxName`.
  */
 import { NAME_MAX_LENGTH, NAME_PATTERN } from '@agents-jukebox/shared';
 import { useParams } from 'react-router';
@@ -15,7 +17,5 @@ export function TerminalPage() {
     return <NotFound />;
   }
 
-  const wsProtocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-  const wsUrl = `${wsProtocol}://${window.location.host}/term/${name}`;
-  return <Terminal sandboxName={name} wsUrl={wsUrl} />;
+  return <Terminal sandboxName={name} />;
 }
