@@ -5,7 +5,7 @@ Decisions and their rationale live in [`adrs/`](adrs/); verified facts
 about the platform in [`../project/lessons.md`](../project/lessons.md);
 open verification work in [`../project/spikes/`](../project/spikes/).
 
-This describes the **Phase 3 target** (ADR-010 to ADR-013). Where the
+This describes the **Phase 3 target** (ADR-010 to ADR-014). Where the
 code on `dev` still has the Phase 0–2 shape, the milestone that changes
 it is named in brackets; [`../project/status.md`](../project/status.md)
 says what is live.

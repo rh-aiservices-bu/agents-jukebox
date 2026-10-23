@@ -40,8 +40,10 @@ Option 3.
   (`install.sh profiles` / `templates`), which runs the backend ops CLI
   (`apps/backend/src/ops/cli.ts`) inside the console pod. The committed
   profiles under `infra/openshell/profiles/` and the template derivation
-  in the backend are the source of truth; a hand edit on the gateway is
-  drift, and the next run reverts it. User providers (the credentials)
+  in the backend are the source of truth; a hand edit to a committed
+  profile or template is drift, and the next run reverts it. Resources
+  outside the committed set are not managed: a hand-added profile or
+  template survives a run, and `status` does not flag it. User providers (the credentials)
   stay out of scope: they are created by the user (ADR-012,
   `infra/dev-install/providers.md`).
 - **The realm is reconciled one resource at a time.** The realm itself,

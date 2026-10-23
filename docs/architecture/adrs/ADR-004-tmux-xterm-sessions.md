@@ -1,6 +1,7 @@
 # ADR-004 — Sessions: tmux inside the sandbox, xterm.js in the browser
 
 Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
+· amended by #69 (2026-10-22) and #70 (2026-10-23)
 
 > **Amended by #69 (2026-10-22).** The tmux bootstrap now starts the
 > harness CLI for worker sandboxes, through a fixed backend wrapper

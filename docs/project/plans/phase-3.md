@@ -29,7 +29,7 @@ exists and what we keep from Phases 0–2),
 [`../lessons.md`](../lessons.md) (verified facts about the gateway and
 the cluster that every item below relies on),
 [`../../architecture/overview.md`](../../architecture/overview.md)
-(target architecture), ADR-010 to ADR-013 (the decisions this phase
+(target architecture), ADR-010 to ADR-014 (the decisions this phase
 implements).
 
 ## Goal

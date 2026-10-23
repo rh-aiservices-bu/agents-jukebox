@@ -10,7 +10,7 @@ These are the non-negotiable rules for this repository. Every change must
 comply. Violations break the product's integrity.
 
 > **See also:** the `AGENTS.md` invariants (numbered 1–8) and the ADRs in
-> `docs/architecture/adrs/` (ADR-010 to ADR-013 are the Phase 3
+> `docs/architecture/adrs/` (ADR-010 to ADR-014 are the Phase 3
 > decisions) — these rules restate them as review checks. Verified
 > platform facts are in `docs/project/lessons.md`.
 

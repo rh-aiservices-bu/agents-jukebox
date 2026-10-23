@@ -266,7 +266,7 @@ Map to the generic list in `implement-milestone`:
   sweep rewrote them for this repo and created this profile
   (`chore/adaptation-sweep`).
 - 2026-10-22: Phase 0–2 had drifted into a repo-centric launcher; the
-  project was redirected to the agent portal (Phase 3, ADR-010..013,
+  project was redirected to the agent portal (Phase 3, ADR-010..014,
   milestones M6–M11). Skills, agents and this profile were refreshed in
   content only; the omp format stayed. Keep them in step with
   `docs/architecture/overview.md` — a stale profile sends every fresh

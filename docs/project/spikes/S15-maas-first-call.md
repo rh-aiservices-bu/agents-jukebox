@@ -28,7 +28,8 @@ Anthropic-hosted models; user decision 2026-10-22)? Four sub-questions:
 ## Method
 
 On the dev cluster (OpenShell 0.1.5, console release `agents-jukebox`
-rev 13, namespace `openshell`), one probe sandbox `sc-<harness>` at a
+rev 13 for the first run and rev 14 for the second, namespace
+`openshell`), one probe sandbox `sc-<harness>` at a
 time, created from `<harness>-worker` with the matching `m8-*-maas`
 provider and the composed launch policy, through the console's gateway
 facade. A prompt ("reply with exactly the word pong"), then a tool call

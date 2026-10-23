@@ -70,6 +70,7 @@ The gate is the contract for every change. Run it locally before pushing and it 
 - Full gate (CI `quality` job runs `lint → typecheck → build → dedupe`; tests run in the separate CI `test` job):
   - `pnpm lint` (Biome, `--error-on-warnings` — raw: `biome check --error-on-warnings .`)
   - `shellcheck -x infra/dev-install/*.sh infra/dev-install/lib/*.sh .github/scripts/*.sh`
+  - `for t in infra/dev-install/lib/*.test.sh; do bash "$t"; done` (the dev-install recipe's unit tests; CI runs them in the `quality` job)
   - `pnpm typecheck`
   - `pnpm build`
   - `pnpm test`
