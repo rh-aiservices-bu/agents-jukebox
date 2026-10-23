@@ -323,7 +323,13 @@ describe('agentBootstrapRecipe (#81, D7)', () => {
     });
   }
 
-  for (const name of ['ccbox-repo', 'agent-XYZ0000000000', 'agent-0123', 'agent-#(id)0000000', '']) {
+  for (const name of [
+    'ccbox-repo',
+    'agent-XYZ0000000000',
+    'agent-0123',
+    'agent-#(id)0000000',
+    '',
+  ]) {
     it(`throws for an invalid sandbox name ${JSON.stringify(name)}`, () => {
       expect(() => agentBootstrapRecipe(name, 'ccbox')).toThrow();
     });

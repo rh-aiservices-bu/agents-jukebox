@@ -438,7 +438,9 @@ async function handleSocket(
           'ls',
         ]);
         if (recheck.exitCode !== 0) {
-          throw new Error(`tmux bootstrap recipe exited ${recipe.exitCode}: ${recipe.stdout.trim()}`);
+          throw new Error(
+            `tmux bootstrap recipe exited ${recipe.exitCode}: ${recipe.stdout.trim()}`,
+          );
         }
       }
     } else if (ls.exitCode !== 0) {

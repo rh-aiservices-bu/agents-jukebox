@@ -20,7 +20,6 @@ import {
 } from './helpers/agents.js';
 import { sessionHeaders, TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
 
-
 const ADMIN: SessionClaims = TEST_ADMIN;
 
 /** Pins the unified error shape and the expected code in one call. */
@@ -2210,7 +2209,9 @@ describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {
 // failure. The upgrade's own re-authorization is exercised in term.test.ts
 // (a real http+ws server is needed there, not fastify.inject).
 describe('POST /api/agents/:id/term/ticket', () => {
-  async function setupRunning(): Promise<Ctx & { runtime: ReturnType<typeof createFakeAgentRuntime> }> {
+  async function setupRunning(): Promise<
+    Ctx & { runtime: ReturnType<typeof createFakeAgentRuntime> }
+  > {
     const store = createMemoryAgentStore();
     const { agentA, agentB } = await seedAgentFixture(store);
     const volumes = createFakeAgentVolumes();
@@ -2344,7 +2345,10 @@ describe('POST /api/agents/:id/term/ticket', () => {
     const volumes = createFakeAgentVolumes();
     const runtime = createFakeAgentRuntime({ statusOf: 'running' });
     const auth = await testAuthDeps();
-    const app = await createApp({ auth, agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime } });
+    const app = await createApp({
+      auth,
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
 
     const sharedRes = await withSession(
       app,

@@ -566,9 +566,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         return reply.code(lookup.status).send(lookup.body);
       }
       if (tickets === undefined) {
-        return reply
-          .code(503)
-          .send(agentError('auth_unavailable', 'ticket issuance unavailable'));
+        return reply.code(503).send(agentError('auth_unavailable', 'ticket issuance unavailable'));
       }
       let status: AgentStatus;
       try {

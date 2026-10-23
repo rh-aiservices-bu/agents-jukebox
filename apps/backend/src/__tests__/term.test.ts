@@ -16,9 +16,8 @@ import {
   GROUP_MEMBER,
   NO_AGENT_LIMIT,
   OWNER,
-  seedAgentFixture,
   SHARED_USER,
-  STRANGER,
+  seedAgentFixture,
 } from './helpers/agents.js';
 import {
   TEST_ADMIN,
@@ -475,7 +474,11 @@ function captureFirstFrameAndClose(
 } {
   const sandboxName = path.slice('/term/'.length);
   const tickets = ticketStoreByPort.get(port);
-  const ticket = tickets?.issue({ kind: 'sandbox', sandbox: sandboxName, sub: TEST_USER.sub }).ticket;
+  const ticket = tickets?.issue({
+    kind: 'sandbox',
+    sandbox: sandboxName,
+    sub: TEST_USER.sub,
+  }).ticket;
   const url =
     ticket === undefined
       ? `ws://127.0.0.1:${port}${path}`
@@ -829,7 +832,11 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
   it('case 14: a ticket minted for another sandbox is rejected', async () => {
     const fake = new FakeGateway({ lsExit: 0 });
     const { port, tickets } = await startApp(fake);
-    const foreign = tickets.issue({ kind: 'sandbox', sandbox: 'other-sandbox', sub: TEST_USER.sub }).ticket;
+    const foreign = tickets.issue({
+      kind: 'sandbox',
+      sandbox: 'other-sandbox',
+      sub: TEST_USER.sub,
+    }).ticket;
     await expect(connect(port, `/term/${SANDBOX}`, foreign)).rejects.toThrow(
       /Unexpected server response: 401/,
     );
@@ -999,7 +1006,11 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
       // server WebSocket emit 'error' before runSession attaches handlers.
       // Also the shape-invalid-name path (101 then close 4404).
       for (const name of [SANDBOX, 'BAD!']) {
-        const ticket = tickets.issue({ kind: 'sandbox', sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
+        const ticket = tickets.issue({
+          kind: 'sandbox',
+          sandbox: SANDBOX,
+          sub: TEST_USER.sub,
+        }).ticket;
         const reply = await upgradeThenSend(
           port,
           `/term/${name}?ticket=${encodeURIComponent(ticket)}`,
@@ -1200,7 +1211,11 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
       /Unexpected server response: 401/,
     );
 
-    const legacyTicket = tickets.issue({ kind: 'sandbox', sandbox: 'sb-1', sub: TEST_USER.sub }).ticket;
+    const legacyTicket = tickets.issue({
+      kind: 'sandbox',
+      sandbox: 'sb-1',
+      sub: TEST_USER.sub,
+    }).ticket;
     await expect(connect(port, `/term/${agentA.id}`, legacyTicket)).rejects.toThrow(
       /Unexpected server response: 401/,
     );

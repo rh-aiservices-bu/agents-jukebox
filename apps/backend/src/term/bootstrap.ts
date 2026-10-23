@@ -215,9 +215,7 @@ export function bootstrapRecipe(sandboxName: string): string[] {
  */
 export function agentBootstrapRecipe(sandboxName: string, harness: string): string[] {
   if (!AGENT_SANDBOX_NAME_PATTERN.test(sandboxName)) {
-    throw new Error(
-      `agentBootstrapRecipe: invalid sandbox name ${JSON.stringify(sandboxName)}`,
-    );
+    throw new Error(`agentBootstrapRecipe: invalid sandbox name ${JSON.stringify(sandboxName)}`);
   }
   assertHarness('agentBootstrapRecipe', harness);
   const cli = HARNESS_CLI[harness];
