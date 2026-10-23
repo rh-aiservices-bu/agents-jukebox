@@ -3,7 +3,9 @@ import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { AGENT_HOME_MOUNT_PATH } from '../driver-config.js';
 import {
+  agentBootstrapRecipe,
   attachCommand,
   bootstrapRecipe,
   harnessCliShim,
@@ -296,6 +298,42 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
   });
 });
 
+describe('agentBootstrapRecipe (#81, D7)', () => {
+  for (const [harness, cli] of Object.entries(HARNESS_CLI_TABLE)) {
+    it(`builds the exact argv for ${harness}, cwd'd into the agent home mount`, () => {
+      const name = 'agent-0123456789abc';
+      expect(agentBootstrapRecipe(name, harness)).toEqual([
+        'setsid',
+        'tmux',
+        '-L',
+        nameSocket(name),
+        '-f',
+        '/dev/null',
+        'new-session',
+        '-d',
+        '-s',
+        name,
+        '-c',
+        AGENT_HOME_MOUNT_PATH,
+        '--',
+        'bash',
+        '-lc',
+        wrapperFor(cli),
+      ]);
+    });
+  }
+
+  for (const name of ['ccbox-repo', 'agent-XYZ0000000000', 'agent-0123', 'agent-#(id)0000000', '']) {
+    it(`throws for an invalid sandbox name ${JSON.stringify(name)}`, () => {
+      expect(() => agentBootstrapRecipe(name, 'ccbox')).toThrow();
+    });
+  }
+
+  it('throws for an unknown harness', () => {
+    expect(() => agentBootstrapRecipe('agent-0123456789abc', 'nope')).toThrow();
+  });
+});
+
 describe('attachCommand', () => {
   it('uses the exact-match session-only target', () => {
     const name = 'ccbox-my.repo';
@@ -308,6 +346,20 @@ describe('attachCommand', () => {
       'attach-session',
       '-t',
       '=ccbox-my.repo:',
+    ]);
+  });
+
+  it('uses the exact-match session-only target for an agent sandbox name (#81)', () => {
+    const name = 'agent-0123456789abc';
+    expect(attachCommand(name)).toEqual([
+      'tmux',
+      '-L',
+      nameSocket(name),
+      '-f',
+      '/dev/null',
+      'attach-session',
+      '-t',
+      '=agent-0123456789abc:',
     ]);
   });
 });

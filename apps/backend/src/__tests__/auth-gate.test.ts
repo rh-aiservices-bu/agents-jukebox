@@ -94,6 +94,7 @@ const KNOWN_NON_PUBLIC_ROUTES = [
   '/api/agents/:id/start',
   '/api/agents/:id/stop',
   '/api/agents/:id/recreate',
+  '/api/agents/:id/term/ticket',
 ];
 
 describe('auth gate', () => {

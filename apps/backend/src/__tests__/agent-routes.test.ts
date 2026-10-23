@@ -20,6 +20,7 @@ import {
 } from './helpers/agents.js';
 import { sessionHeaders, TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
 
+
 const ADMIN: SessionClaims = TEST_ADMIN;
 
 /** Pins the unified error shape and the expected code in one call. */
@@ -2199,6 +2200,174 @@ describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {
         code: 'agent_runtime_timeout',
         message: 'the agent runtime operation timed out; the agent was not deleted',
       },
+    });
+    await app.close();
+  });
+});
+
+// #81 — the terminal ticket mint: authorization before anything agent-
+// dependent (D2), 409 when not running, 502 on a status projection
+// failure. The upgrade's own re-authorization is exercised in term.test.ts
+// (a real http+ws server is needed there, not fastify.inject).
+describe('POST /api/agents/:id/term/ticket', () => {
+  async function setupRunning(): Promise<Ctx & { runtime: ReturnType<typeof createFakeAgentRuntime> }> {
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    return { store, app, agentA, agentB, volumes, runtime };
+  }
+
+  it.each([
+    ['OWNER', OWNER],
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+  ] as const)('%s mints a ticket for a running agent', async (_label, principal) => {
+    const c = await setupRunning();
+    const res = await withSession(
+      c.app,
+      principal,
+    )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().ticket).toBeTypeOf('string');
+    expect(Date.parse(res.json().expiresAt)).toBeGreaterThan(Date.now());
+    await c.app.close();
+  });
+
+  it('ADMIN (non-owner) mints a ticket on agent B', async () => {
+    const c = await setupRunning();
+    const res = await withSession(
+      c.app,
+      ADMIN,
+    )({ method: 'POST', url: `/api/agents/${c.agentB.id}/term/ticket` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().ticket).toBeTypeOf('string');
+    await c.app.close();
+  });
+
+  it('a stranger gets 404 agent_not_found, never reaching the runtime', async () => {
+    const c = await setupRunning();
+    const res = await withSession(
+      c.app,
+      STRANGER,
+    )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket` });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+    expect(c.runtime.calls.filter((call) => call.op === 'statusOf')).toEqual([]);
+    await c.app.close();
+  });
+
+  it('a malformed id gets 404, never reaching the runtime', async () => {
+    const c = await setupRunning();
+    const res = await withSession(
+      c.app,
+      OWNER,
+    )({ method: 'POST', url: '/api/agents/not-a-uuid/term/ticket' });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+    expect(c.runtime.calls.filter((call) => call.op === 'statusOf')).toEqual([]);
+    await c.app.close();
+  });
+
+  it('an unauthenticated caller gets 401', async () => {
+    const c = await setupRunning();
+    const res = await c.app.inject({
+      method: 'POST',
+      url: `/api/agents/${c.agentA.id}/term/ticket`,
+    });
+    expect(res.statusCode).toBe(401);
+    await c.app.close();
+  });
+
+  it.each(['off', 'starting', 'stopping', 'error'] as const)(
+    'status %s -> 409 agent_not_running, no ticket issued',
+    async (status) => {
+      const store = createMemoryAgentStore();
+      const { agentA } = await seedAgentFixture(store);
+      const volumes = createFakeAgentVolumes();
+      const runtime = createFakeAgentRuntime({ statusOf: status });
+      const auth = await testAuthDeps();
+      const issueSpy = vi.spyOn(auth.tickets, 'issue');
+      const app = await createApp({
+        auth,
+        agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/term/ticket` });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'agent_not_running');
+      expect(issueSpy).not.toHaveBeenCalled();
+      await app.close();
+    },
+  );
+
+  it('a status projection failure -> 502 agent_runtime_failed, message never leaked', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({ statusOfThrows: true });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/term/ticket` });
+    expect(res.statusCode).toBe(502);
+    expectErrorBody(res.json(), 'agent_runtime_failed');
+    expect(JSON.stringify(res.json())).not.toContain('fake statusOf failure');
+    await app.close();
+  });
+
+  it('no Origin header -> 403 origin_mismatch (the global gate)', async () => {
+    const c = await setupRunning();
+    const { cookie } = sessionHeaders(c.app, OWNER);
+    const res = await c.app.inject({
+      method: 'POST',
+      url: `/api/agents/${c.agentA.id}/term/ticket`,
+      headers: { cookie },
+    });
+    expect(res.statusCode).toBe(403);
+    await c.app.close();
+  });
+
+  it('the minted ticket binds the agent id and the caller principal', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const auth = await testAuthDeps();
+    const app = await createApp({ auth, agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime } });
+
+    const sharedRes = await withSession(
+      app,
+      SHARED_USER,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/term/ticket` });
+    expect(sharedRes.statusCode).toBe(200);
+    expect(auth.tickets.consume(sharedRes.json().ticket)).toEqual({
+      kind: 'agent',
+      agentId: agentA.id,
+      principal: { sub: SHARED_USER.sub, groups: [], admin: false },
+      expiresAt: expect.any(Number),
+    });
+
+    const adminRes = await withSession(
+      app,
+      ADMIN,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/term/ticket` });
+    expect(adminRes.statusCode).toBe(200);
+    expect(auth.tickets.consume(adminRes.json().ticket)).toEqual({
+      kind: 'agent',
+      agentId: agentA.id,
+      principal: { sub: ADMIN.sub, groups: ADMIN.groups, admin: true },
+      expiresAt: expect.any(Number),
     });
     await app.close();
   });
