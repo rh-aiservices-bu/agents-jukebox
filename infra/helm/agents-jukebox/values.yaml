@@ -197,3 +197,11 @@ postgresql:
 route:
   enabled: true
   name: agents-jukebox
+  # #79 round-1 boundary F1: HAProxy's own default client timeout (30s)
+  # is shorter than agentVolumes.bindTimeoutMs (60s default). A slow
+  # CephFS bind would otherwise return the browser a 504 for a
+  # POST /api/agents that the backend keeps processing and that still
+  # succeeds server-side (the user's retry then sees 409 agent_name_taken
+  # for an agent that already exists). Keep this comfortably above
+  # agentVolumes.bindTimeoutMs/1000 + margin.
+  timeoutSeconds: 75

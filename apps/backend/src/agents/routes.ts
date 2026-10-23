@@ -46,6 +46,21 @@ function statusOf(err: unknown): number | undefined {
   return err instanceof AgentVolumeError ? err.httpStatus : undefined;
 }
 
+// #79 round-1 quality/conformance M2: `codeOf`/`statusOf` are undefined
+// for anything that is not an `AgentVolumeError` (socket timeout,
+// ECONNREFUSED/ENOTFOUND, an unreadable SA token/namespace file,
+// `agentVolumeName` throwing). `AgentVolumeError.message` already
+// excludes the Kubernetes response body by construction (CWE-209), so
+// logging `message`/`name` for the non-`AgentVolumeError` case leaks
+// nothing and restores diagnosability — never log the raw `err` object,
+// which could carry request internals.
+function diagnosticOf(err: unknown): string | undefined {
+  if (err instanceof AgentVolumeError) {
+    return undefined;
+  }
+  return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+}
+
 // No sandbox exists for any agent until 8.4 (#80) creates `agent-<id>`;
 // #80 replaces this with the gateway projection (`off` = no sandbox / stopped).
 function toAgentSummary(agent: Agent, role: AgentRole): AgentSummary {
@@ -139,14 +154,35 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         await volumes.provision({ agentId: id, volumeName });
       } catch (err) {
         req.log.error(
-          { agentId: id, volumeName, code: codeOf(err), httpStatus: statusOf(err) },
+          {
+            agentId: id,
+            volumeName,
+            code: codeOf(err),
+            httpStatus: statusOf(err),
+            diagnostic: diagnosticOf(err),
+          },
           'agent volume provisioning failed',
         );
-        await volumes
-          .remove(volumeName)
-          .catch((e) =>
-            req.log.error({ agentId: id, code: codeOf(e) }, 'agent volume rollback failed'),
-          );
+        // #79 round-1 quality/security L1, boundary F3: a 409 on create
+        // means the API server already answered that the name exists —
+        // nothing was created by this request, so a rollback DELETE
+        // would either 403/404 pointlessly or, in the UUID-collision
+        // case, delete a PVC this request did not create. Skip it only
+        // for that one case; every other provision failure still rolls
+        // back (a create that merely timed out may have succeeded
+        // server-side, and bind_* failures mean a real PVC was created).
+        const skipRollbackRemove =
+          err instanceof AgentVolumeError && err.code === 'create_failed' && err.httpStatus === 409;
+        if (!skipRollbackRemove) {
+          await volumes
+            .remove(volumeName)
+            .catch((e) =>
+              req.log.error(
+                { agentId: id, code: codeOf(e), diagnostic: diagnosticOf(e) },
+                'agent volume rollback failed',
+              ),
+            );
+        }
         await store
           .deleteAgent(id)
           .catch((e) => req.log.error({ agentId: id, err: e }, 'agent row rollback failed'));
@@ -231,7 +267,13 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         }
       } catch (err) {
         req.log.error(
-          { agentId: req.params.id, volumeName, code: codeOf(err), httpStatus: statusOf(err) },
+          {
+            agentId: req.params.id,
+            volumeName,
+            code: codeOf(err),
+            httpStatus: statusOf(err),
+            diagnostic: diagnosticOf(err),
+          },
           'agent volume delete failed',
         );
         return reply

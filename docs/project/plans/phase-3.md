@@ -197,6 +197,12 @@ harness to test against. M7 landed before M6's live items (PR #104);
   `driver_mounts.rs:200-208`), so the agent PVC mounts at
   `/sandbox/home` and 8.4's inline spec sets `environment.HOME` there
   instead of relying on the driver's default `/sandbox` HOME.
+- **Unbounded per-user PVC creation (8.3 round-1 security review,
+  #139).** Any authenticated session can `POST /api/agents` in a loop;
+  there is no per-user agent/volume cap, no rate limit, and no
+  `ResourceQuota`/`LimitRange` on `persistentvolumeclaims` in the
+  sandbox namespace. Deferred as #139 pending a user decision on the
+  cap/quota shape; not built in #79.
 - **Live network-policy update (9.1).** If `policy update` does not
   apply host changes live, every allowlist edit means a recreate; the
   UI already models "restart required", so the product still works.

@@ -9,6 +9,7 @@ import {
 } from '../agents/volumes.js';
 
 const AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
+const VOLUME_NAME = `agent-${AGENT_ID}`;
 
 function makeFakeRequest(
   handler: (req: Parameters<KubeRequest>[0]) => { status: number; body: string },
@@ -105,6 +106,16 @@ describe('loadAgentVolumeConfig', () => {
   it('throws on a malformed size', () => {
     expect(() => loadAgentVolumeConfig({ AGENT_VOLUME_SIZE: '10gb' })).toThrow();
   });
+
+  it('AGENT_VOLUME_NAMESPACE="" is treated as unset', () => {
+    expect(loadAgentVolumeConfig({ AGENT_VOLUME_NAMESPACE: '' }).namespace).toBeUndefined();
+  });
+
+  it('throws on a non-integer AGENT_VOLUME_BIND_TIMEOUT_MS', () => {
+    expect(() => loadAgentVolumeConfig({ AGENT_VOLUME_BIND_TIMEOUT_MS: 'soon' })).toThrow(
+      /not a valid positive integer/,
+    );
+  });
 });
 
 describe('createAgentVolumes.provision', () => {
@@ -131,16 +142,35 @@ describe('createAgentVolumes.provision', () => {
 
     expect(calls[0]?.method).toBe('POST');
     expect(calls[0]?.path).toBe('/api/v1/namespaces/openshell/persistentvolumeclaims');
+    // #79 round-1 quality L6: the manifest and content-type reaching the
+    // wire were previously untested.
+    expect(calls[0]?.contentType).toBe('application/json');
+    expect(calls[0]?.body).toEqual(
+      composeAgentPvc({
+        agentId: AGENT_ID,
+        workspace: 'default',
+        storageClass: 'ocs-external-storagecluster-cephfs',
+        size: '10Gi',
+      }),
+    );
     expect(calls.filter((c) => c.method === 'GET')).toHaveLength(2);
+    expect(calls[1]?.path).toBe(
+      `/api/v1/namespaces/openshell/persistentvolumeclaims/${volumeName}`,
+    );
   });
 
-  it('create_failed — non-201 on create', async () => {
-    const { request } = makeFakeRequest(() => ({ status: 409, body: 'conflict' }));
+  it('create_failed — non-201 on create, message carries no response body', async () => {
+    const { request } = makeFakeRequest(() => ({
+      status: 409,
+      body: 'super-secret-conflict-body',
+    }));
     const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
 
-    await expect(
-      volumes.provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) }),
-    ).rejects.toMatchObject({ code: 'create_failed', httpStatus: 409 });
+    const err = await volumes
+      .provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) })
+      .catch((e) => e);
+    expect(err).toMatchObject({ code: 'create_failed', httpStatus: 409 });
+    expect((err as Error).message).not.toContain('super-secret-conflict-body');
   });
 
   it('bind_failed — phase Lost', async () => {
@@ -153,6 +183,20 @@ describe('createAgentVolumes.provision', () => {
     await expect(
       volumes.provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) }),
     ).rejects.toMatchObject({ code: 'bind_failed' });
+  });
+
+  it('bind_failed — a definite non-transient GET status (404) aborts immediately', async () => {
+    const { request, calls } = makeFakeRequest((req) => {
+      if (req.method === 'POST') return { status: 201, body: '' };
+      return { status: 404, body: 'not found' };
+    });
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    await expect(
+      volumes.provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) }),
+    ).rejects.toMatchObject({ code: 'bind_failed', httpStatus: 404 });
+    // One POST + exactly one GET — no retry for a non-transient status.
+    expect(calls.filter((c) => c.method === 'GET')).toHaveLength(1);
   });
 
   it('bind_timeout — never reaches Bound before the deadline', async () => {
@@ -175,6 +219,79 @@ describe('createAgentVolumes.provision', () => {
       volumes.provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) }),
     ).rejects.toMatchObject({ code: 'bind_timeout' });
   });
+
+  // #79 round-1 quality M1: a transient non-200 GET (429/5xx) or a
+  // request-level error must not abort the Bound wait — only Lost/a
+  // definite 4xx does.
+  it('tolerates a transient 503 during the Bound wait, then resolves once Bound', async () => {
+    let getCount = 0;
+    const { request } = makeFakeRequest((req) => {
+      if (req.method === 'POST') return { status: 201, body: '' };
+      getCount += 1;
+      if (getCount === 1) return { status: 503, body: 'apiserver busy' };
+      return { status: 200, body: JSON.stringify({ status: { phase: 'Bound' } }) };
+    });
+    const volumes = createAgentVolumes({
+      config: config(),
+      workspace: 'default',
+      request,
+      sleep: async () => {},
+    });
+
+    await expect(
+      volumes.provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('tolerates a request-level error (socket timeout) during the Bound wait', async () => {
+    let getCount = 0;
+    const request: KubeRequest = async (req) => {
+      if (req.method === 'POST') return { status: 201, body: '' };
+      getCount += 1;
+      if (getCount === 1) throw new Error('agent volume GET … timed out');
+      return { status: 200, body: JSON.stringify({ status: { phase: 'Bound' } }) };
+    };
+    const volumes = createAgentVolumes({
+      config: config(),
+      workspace: 'default',
+      request,
+      sleep: async () => {},
+    });
+
+    await expect(
+      volumes.provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('a transient error that never clears still times out at the deadline', async () => {
+    const request: KubeRequest = async (req) => {
+      if (req.method === 'POST') return { status: 201, body: '' };
+      return { status: 503, body: 'still busy' };
+    };
+    let t = 0;
+    const volumes = createAgentVolumes({
+      config: config({ bindTimeoutMs: 10 }),
+      workspace: 'default',
+      request,
+      sleep: async () => {
+        t += 20;
+      },
+      now: () => t,
+    });
+
+    await expect(
+      volumes.provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) }),
+    ).rejects.toMatchObject({ code: 'bind_timeout' });
+  });
+
+  it('rejects a mismatched agentId/volumeName pair (quality/conformance L2)', async () => {
+    const { request } = makeFakeRequest(() => ({ status: 201, body: '' }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    await expect(
+      volumes.provision({ agentId: AGENT_ID, volumeName: 'agent-not-the-right-one' }),
+    ).rejects.toThrow(/does not match/);
+  });
 });
 
 describe('createAgentVolumes.remove', () => {
@@ -182,11 +299,11 @@ describe('createAgentVolumes.remove', () => {
     const { request, calls } = makeFakeRequest(() => ({ status, body: '' }));
     const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
 
-    await volumes.remove('agent-x');
+    await volumes.remove(VOLUME_NAME);
 
     expect(calls[0]).toMatchObject({
       method: 'DELETE',
-      path: '/api/v1/namespaces/openshell/persistentvolumeclaims/agent-x',
+      path: `/api/v1/namespaces/openshell/persistentvolumeclaims/${VOLUME_NAME}`,
     });
   });
 
@@ -194,10 +311,35 @@ describe('createAgentVolumes.remove', () => {
     const { request } = makeFakeRequest(() => ({ status: 500, body: 'boom' }));
     const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
 
-    await expect(volumes.remove('agent-x')).rejects.toMatchObject({
+    await expect(volumes.remove(VOLUME_NAME)).rejects.toMatchObject({
       code: 'delete_failed',
       httpStatus: 500,
     });
+  });
+
+  // #79 round-1 security M1: refuse any name that is not exactly
+  // `agent-<uuid>`, thrown before any Kubernetes call.
+  it.each([
+    'agent-x',
+    'repos-pvc',
+    'openshell-data-openshell-0',
+    'data-agents-jukebox-postgresql-0',
+    `AGENT-${AGENT_ID}`,
+    `agent-${AGENT_ID}x`,
+    '',
+  ])('rejects a non-canonical volumeName (%s) before any Kubernetes call', async (name) => {
+    const { request, calls } = makeFakeRequest(() => ({ status: 404, body: '' }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    await expect(volumes.remove(name)).rejects.toThrow(/not a canonical agent-<uuid> name/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('accepts the canonical agent-<uuid> name', async () => {
+    const { request } = makeFakeRequest(() => ({ status: 404, body: '' }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    await expect(volumes.remove(agentVolumeName(AGENT_ID))).resolves.toBeUndefined();
   });
 });
 
@@ -206,11 +348,11 @@ describe('createAgentVolumes.orphan', () => {
     const { request, calls } = makeFakeRequest(() => ({ status, body: '' }));
     const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
 
-    await volumes.orphan('agent-x');
+    await volumes.orphan(VOLUME_NAME);
 
     expect(calls[0]).toMatchObject({
       method: 'PATCH',
-      path: '/api/v1/namespaces/openshell/persistentvolumeclaims/agent-x',
+      path: `/api/v1/namespaces/openshell/persistentvolumeclaims/${VOLUME_NAME}`,
       contentType: 'application/merge-patch+json',
       body: {
         metadata: {
@@ -224,7 +366,18 @@ describe('createAgentVolumes.orphan', () => {
     const { request } = makeFakeRequest(() => ({ status: 500, body: 'boom' }));
     const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
 
-    await expect(volumes.orphan('agent-x')).rejects.toMatchObject({ code: 'orphan_failed' });
+    await expect(volumes.orphan(VOLUME_NAME)).rejects.toMatchObject({ code: 'orphan_failed' });
+  });
+
+  // #79 round-1 security M1: same guard as `remove`.
+  it('rejects a non-canonical volumeName before any Kubernetes call', async () => {
+    const { request, calls } = makeFakeRequest(() => ({ status: 404, body: '' }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    await expect(volumes.orphan('openshell-data-openshell-0')).rejects.toThrow(
+      /not a canonical agent-<uuid> name/,
+    );
+    expect(calls).toHaveLength(0);
   });
 });
 
@@ -238,9 +391,11 @@ describe('createAgentVolumes namespace fallback', () => {
       readNamespace: () => 'from-sa-file',
     });
 
-    await volumes.remove('agent-x');
+    await volumes.remove(VOLUME_NAME);
 
-    expect(calls[0]?.path).toBe('/api/v1/namespaces/from-sa-file/persistentvolumeclaims/agent-x');
+    expect(calls[0]?.path).toBe(
+      `/api/v1/namespaces/from-sa-file/persistentvolumeclaims/${VOLUME_NAME}`,
+    );
   });
 });
 

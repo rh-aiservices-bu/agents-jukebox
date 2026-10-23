@@ -111,4 +111,36 @@ describe('composeAgentDriverConfig', () => {
       }),
     ).toThrow();
   });
+
+  // #79 round-1 conformance L3: pin the two blueprint-named guards that
+  // were implemented but never directly exercised by a test.
+  it('never mounts at /sandbox itself — every mount_path is strictly below /sandbox', () => {
+    const out = composeAgentDriverConfig({
+      agentClaim: 'agent-abc',
+      shared: { name: 'team-a', claimName: 'shared-team-a' },
+    });
+    const mounts = (
+      (out.kubernetes as Record<string, unknown>).containers as Record<string, unknown>
+    ).agent as Record<string, unknown>;
+    for (const mount of mounts.volume_mounts as Array<Record<string, unknown>>) {
+      const path = mount.mount_path as string;
+      expect(path).not.toBe('/sandbox');
+      expect(path.startsWith('/sandbox/')).toBe(true);
+    }
+  });
+
+  it('volume names are DNS-1123 labels and never the reserved "workspace"', () => {
+    const out = composeAgentDriverConfig({
+      agentClaim: 'agent-abc',
+      shared: { name: 'team-a', claimName: 'shared-team-a' },
+    });
+    const DNS_LABEL_PATTERN = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+    for (const volume of (out.kubernetes as Record<string, unknown>).volumes as Array<
+      Record<string, unknown>
+    >) {
+      const name = volume.name as string;
+      expect(name).not.toBe('workspace');
+      expect(DNS_LABEL_PATTERN.test(name)).toBe(true);
+    }
+  });
 });

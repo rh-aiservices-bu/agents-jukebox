@@ -70,7 +70,7 @@ spec:
             - name: AGENT_VOLUME_SIZE
               value: {{ .Values.agentVolumes.size | quote }}
             - name: AGENT_VOLUME_BIND_TIMEOUT_MS
-              value: {{ .Values.agentVolumes.bindTimeoutMs | quote }}
+              value: {{ .Values.agentVolumes.bindTimeoutMs | int | quote }}
             # File PATHS only — the console reads each path to a Buffer;
             # secret material never transits env (invariant 6).
             - name: OPENSHELL_CLIENT_CERT

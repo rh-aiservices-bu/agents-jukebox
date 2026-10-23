@@ -3,6 +3,7 @@ import type { Agent } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentStore } from '../agents/store.js';
+import type { AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
 import { AgentNotFoundError } from '../db/index.js';
@@ -29,16 +30,21 @@ interface Ctx {
   app: FastifyInstance;
   agentA: Agent;
   agentB: Agent;
+  // #79 round-1: exposed so negative-path tests can assert zero volume
+  // side effects (invariant 4/8 tripwire — blueprint-79 §4, review
+  // findings conformance M1 / quality M3 / security L3).
+  volumes: AgentVolumes & { calls: Array<{ op: string; volumeName: string; agentId?: string }> };
 }
 
 async function setup(): Promise<Ctx> {
   const store = createMemoryAgentStore();
   const { agentA, agentB } = await seedAgentFixture(store);
+  const volumes = createFakeAgentVolumes();
   const app = await createApp({
     auth: await testAuthDeps(),
-    agents: { store, volumes: createFakeAgentVolumes() },
+    agents: { store, volumes },
   });
-  return { store, app, agentA, agentB };
+  return { store, app, agentA, agentB, volumes };
 }
 
 let ctx: Ctx;
@@ -277,6 +283,7 @@ describe('DELETE /api/agents/:id', () => {
     expect(res.statusCode).toBe(403);
     expectErrorBody(res.json(), 'agent_owner_required');
     expect(await ctx.store.getAgentWithShares(ctx.agentA.id)).toBeDefined();
+    expect(ctx.volumes.calls).toEqual([]);
   });
 
   it('STRANGER -> 404, agent still there', async () => {
@@ -290,14 +297,28 @@ describe('DELETE /api/agents/:id', () => {
     expect(res.statusCode).toBe(404);
     expectErrorBody(res.json(), 'agent_not_found');
     expect(await ctx.store.getAgentWithShares(ctx.agentA.id)).toBeDefined();
+    expect(ctx.volumes.calls).toEqual([]);
   });
 
-  it('unauthenticated -> 401', async () => {
+  it('unauthenticated -> 401, zero volume calls', async () => {
     const res = await ctx.app.inject({
       method: 'DELETE',
       url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
     });
     expect(res.statusCode).toBe(401);
+    expect(ctx.volumes.calls).toEqual([]);
+  });
+
+  it('OWNER, invalid deleteData -> 400, zero volume calls', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=maybe`,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(ctx.volumes.calls).toEqual([]);
   });
 
   it('deleteData=true -> removes the volume; deleteData=false -> orphans it', async () => {
@@ -862,6 +883,7 @@ describe('POST /api/agents validation', () => {
     expect(res.statusCode).toBe(400);
     expect(res.json().error.code).toBe('shared_volume_not_registered');
     expect(await ctx.store.listAllAgents()).toEqual(before);
+    expect(ctx.volumes.calls).toEqual([]);
   });
 
   it('duplicate name for the same owner -> 409, same name by a stranger -> 201', async () => {
@@ -875,6 +897,7 @@ describe('POST /api/agents validation', () => {
     });
     expect(dup.statusCode).toBe(409);
     expect(dup.json().error.code).toBe('agent_name_taken');
+    expect(ctx.volumes.calls).toEqual([]);
 
     const other = await withSession(
       ctx.app,
@@ -955,11 +978,60 @@ describe('POST /api/agents validation', () => {
     }
   });
 
-  it('stale session (owner unknown to the store) -> 401 unauthenticated', async () => {
+  it('volume provisioning failure, rollback remove ALSO fails -> still 502, agent absent', async () => {
+    const volumes = createFakeAgentVolumes({ failProvision: true, failRemove: true });
+    const store = createMemoryAgentStore();
+    const app = await createApp({ auth: await testAuthDeps(), agents: { store, volumes } });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'volume-fail-rollback-fail-test', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'volume_provision_failed');
+      expect(volumes.calls.map((c) => c.op)).toEqual(['provision', 'remove']);
+      const agents = await store.listAllAgents();
+      expect(agents.find((a) => a.name === 'volume-fail-rollback-fail-test')).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('volume create 409 -> 502, skips the rollback remove (quality/security L1, boundary F3)', async () => {
+    const volumes = createFakeAgentVolumes({ failProvision: true, failProvisionStatus: 409 });
+    const store = createMemoryAgentStore();
+    const app = await createApp({ auth: await testAuthDeps(), agents: { store, volumes } });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'volume-409-test', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'volume_provision_failed');
+      // Only the provision call — no rollback remove for a 409 (nothing
+      // was created by this request).
+      expect(volumes.calls.map((c) => c.op)).toEqual(['provision']);
+      const agents = await store.listAllAgents();
+      expect(agents.find((a) => a.name === 'volume-409-test')).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('stale session (owner unknown to the store) -> 401 unauthenticated, zero volume calls', async () => {
     const store = createMemoryAgentStore({ knownOwners: [] });
+    const volumes = createFakeAgentVolumes();
     const staleApp = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes: createFakeAgentVolumes() },
+      agents: { store, volumes },
     });
     try {
       const res = await withSession(
@@ -972,6 +1044,7 @@ describe('POST /api/agents validation', () => {
       });
       expect(res.statusCode).toBe(401);
       expect(res.json().error.code).toBe('unauthenticated');
+      expect(volumes.calls).toEqual([]);
     } finally {
       await staleApp.close();
     }

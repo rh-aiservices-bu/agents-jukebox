@@ -154,6 +154,14 @@ flowchart LR
 | `/sandbox/shared/<name>` | Optional admin-registered shared volume, read-write |
 | `/sandbox` itself | The image's own directory (not a mount); ephemeral — anything a harness writes outside `HOME` here does not persist |
 
+The per-sandbox policy's `read_write` list has `/sandbox`, not just
+`/sandbox/home` (ADR-010 amendment): Landlock rules are hierarchical, so
+this grants the whole tree under `/sandbox` — the agent-home mount, the
+shared mount, and the image's own (ephemeral) directories — not only
+"the agent's volumes". Deliberate for Phase 3 (the container is the
+agent's own); tightening to just the mounts is future work once 8.4
+confirms harness state lands entirely under `HOME`.
+
 ## Backend modules (target)
 
 | Module | Role |

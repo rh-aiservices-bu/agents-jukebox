@@ -29,10 +29,27 @@ const SA_NAMESPACE_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/namespa
 const VOLUME_SIZE_PATTERN = /^[1-9][0-9]*(Mi|Gi|Ti)$/;
 
 export interface AgentVolumeConfig {
-  storageClass: string; // AGENT_VOLUME_STORAGE_CLASS, default '' = omit storageClassName (cluster default)
+  // AGENT_VOLUME_STORAGE_CLASS, default '' = omit storageClassName (the
+  // cluster's own default class). #79 round-1 boundary F2: on this
+  // cluster the cluster-default class is WaitForFirstConsumer/RWO, which
+  // never binds without a pod — every POST would wait the full
+  // `bindTimeoutMs` and then 502. The chart (`agentVolumes.storageClass`)
+  // and dev-install both always set this to the Immediate RWX class, so
+  // the trap only bites a backend run started outside the chart (e.g.
+  // `pnpm dev` against a real cluster without the env set). Left as a
+  // non-required env (not a boot-time failure) because unit tests and
+  // most local runs use a fake `KubeRequest` and never reach a real
+  // storage class at all.
+  storageClass: string;
   size: string; // AGENT_VOLUME_SIZE, default '10Gi', must match VOLUME_SIZE_PATTERN
   bindTimeoutMs: number; // AGENT_VOLUME_BIND_TIMEOUT_MS, default 60000
-  namespace?: string; // AGENT_VOLUME_NAMESPACE, optional; unset/'' = SA namespace file, read lazily at first call
+  // AGENT_VOLUME_NAMESPACE, optional; unset/'' = SA namespace file, read
+  // lazily at first call. #79 round-1 boundary F5: this MUST equal the
+  // gateway's sandbox namespace (the admission check and the RBAC Role
+  // both assume it) — the chart never sets it, so in practice it is
+  // always the console's own ServiceAccount namespace. Documented, not
+  // wired to a chart value, until a multi-namespace need exists.
+  namespace?: string;
 }
 
 export function loadAgentVolumeConfig(env: Record<string, string | undefined>): AgentVolumeConfig {
@@ -137,6 +154,23 @@ export function agentVolumeName(agentId: string): string {
   return `agent-${agentId}`;
 }
 
+// #79 round-1 security M1: `remove`/`orphan` take a bare `volumeName`
+// string (no `agentId` to re-derive it from), so this is the only guard
+// between a corrupted/mismatched caller value and a DELETE/PATCH against
+// an arbitrary PVC name in the namespace the console's Role covers
+// (which also holds the gateway's and the database's own PVCs). Built
+// from `AGENT_ID_PATTERN` so it accepts exactly what `agentVolumeName`
+// produces and nothing else.
+const AGENT_VOLUME_NAME_PATTERN = new RegExp(`^agent-${AGENT_ID_PATTERN.source.slice(1)}`);
+
+function assertAgentVolumeName(volumeName: string): void {
+  if (!AGENT_VOLUME_NAME_PATTERN.test(volumeName)) {
+    throw new Error(
+      `volumeName is not a canonical agent-<uuid> name: ${JSON.stringify(volumeName)}`,
+    );
+  }
+}
+
 /** Pure PVC manifest (#79). `workspace` is the gateway's sandbox-attach
  *  workspace (`BackendConfig.workspace`, OPENSHELL_WORKSPACE) — the
  *  attachable-workspace label the gateway's admission matches against. */
@@ -214,10 +248,22 @@ export function createAgentVolumes(deps: {
 
   return {
     async provision(input) {
+      // #79 round-1 quality/conformance L2: `agentId` and `volumeName`
+      // are a redundant pair (the route always derives both the same
+      // way); assert they agree rather than trust a mismatched caller —
+      // a mismatch would otherwise create a PVC under one name and poll
+      // Bound on another, timing out while the real PVC leaks.
+      const expectedVolumeName = agentVolumeName(input.agentId);
+      if (input.volumeName !== expectedVolumeName) {
+        throw new Error(
+          `provision: volumeName ${JSON.stringify(input.volumeName)} does not match the name derived from agentId (${JSON.stringify(expectedVolumeName)})`,
+        );
+      }
       const ns = namespace();
+      const createPath = `/api/v1/namespaces/${encodeURIComponent(ns)}/persistentvolumeclaims`;
       const createRes = await sendRequest({
         method: 'POST',
-        path: `/api/v1/namespaces/${encodeURIComponent(ns)}/persistentvolumeclaims`,
+        path: createPath,
         body: composeAgentPvc({
           agentId: input.agentId,
           workspace: deps.workspace,
@@ -227,9 +273,11 @@ export function createAgentVolumes(deps: {
         contentType: 'application/json',
       });
       if (createRes.status !== 201) {
+        // #79 round-1 quality L3: the message now names the path that was
+        // actually requested (the collection path), not the item path.
         throw new AgentVolumeError(
           'create_failed',
-          `agent volume create failed: POST ${pvcPath(ns, input.volumeName)} returned HTTP ${createRes.status}`,
+          `agent volume create failed: POST ${createPath} returned HTTP ${createRes.status}`,
           createRes.status,
         );
       }
@@ -237,33 +285,48 @@ export function createAgentVolumes(deps: {
       const deadline = now() + deps.config.bindTimeoutMs;
       const path = pvcPath(ns, input.volumeName);
       for (;;) {
-        const getRes = await sendRequest({ method: 'GET', path });
-        if (getRes.status === 200) {
-          let parsed: { status?: { phase?: string } };
-          try {
-            parsed = JSON.parse(getRes.body) as { status?: { phase?: string } };
-          } catch {
+        // #79 round-1 quality M1: a transient non-200 (429/5xx) or a
+        // request-level error (socket timeout, ECONNREFUSED, …) during
+        // the Bound wait must not abort provisioning — only a definite
+        // Lost/4xx does. Both are tolerated until the deadline, same as
+        // a plain "still Pending" poll.
+        let getRes: { status: number; body: string } | undefined;
+        try {
+          getRes = await sendRequest({ method: 'GET', path });
+        } catch {
+          getRes = undefined;
+        }
+        if (getRes !== undefined) {
+          if (getRes.status === 200) {
+            let parsed: { status?: { phase?: string } };
+            try {
+              parsed = JSON.parse(getRes.body) as { status?: { phase?: string } };
+            } catch {
+              throw new AgentVolumeError(
+                'bind_failed',
+                `agent volume bind check failed: GET ${path} returned an unparseable body`,
+              );
+            }
+            const phase = parsed.status?.phase;
+            if (phase === 'Bound') {
+              return;
+            }
+            if (phase === 'Lost') {
+              throw new AgentVolumeError(
+                'bind_failed',
+                `agent volume bind failed: GET ${path} reported phase Lost`,
+              );
+            }
+            // Pending (or no phase yet): fall through to the deadline/sleep below.
+          } else if (getRes.status === 429 || getRes.status >= 500) {
+            // Transient API-server response — keep polling within the deadline.
+          } else {
             throw new AgentVolumeError(
               'bind_failed',
-              `agent volume bind check failed: GET ${path} returned an unparseable body`,
+              `agent volume bind check failed: GET ${path} returned HTTP ${getRes.status}`,
+              getRes.status,
             );
           }
-          const phase = parsed.status?.phase;
-          if (phase === 'Bound') {
-            return;
-          }
-          if (phase === 'Lost') {
-            throw new AgentVolumeError(
-              'bind_failed',
-              `agent volume bind failed: GET ${path} reported phase Lost`,
-            );
-          }
-        } else {
-          throw new AgentVolumeError(
-            'bind_failed',
-            `agent volume bind check failed: GET ${path} returned HTTP ${getRes.status}`,
-            getRes.status,
-          );
         }
         if (now() >= deadline) {
           throw new AgentVolumeError(
@@ -276,6 +339,10 @@ export function createAgentVolumes(deps: {
     },
 
     async remove(volumeName) {
+      // #79 round-1 security M1: refuse any name that is not exactly
+      // `agent-<uuid>` before any Kubernetes call — see
+      // `assertAgentVolumeName`.
+      assertAgentVolumeName(volumeName);
       const ns = namespace();
       const path = pvcPath(ns, volumeName);
       const res = await sendRequest({ method: 'DELETE', path });
@@ -290,6 +357,8 @@ export function createAgentVolumes(deps: {
     },
 
     async orphan(volumeName) {
+      // #79 round-1 security M1: same guard as `remove`.
+      assertAgentVolumeName(volumeName);
       const ns = namespace();
       const path = pvcPath(ns, volumeName);
       const res = await sendRequest({

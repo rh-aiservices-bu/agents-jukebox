@@ -199,6 +199,10 @@ export function createMemoryAgentStore(opts?: { knownOwners?: readonly string[] 
  *  tests can assert on rollback/orphan behavior without a cluster. */
 export function createFakeAgentVolumes(opts?: {
   failProvision?: boolean;
+  // #79 round-1: lets a test provoke the "409 on create" rollback-skip
+  // path (quality/security L1, boundary F3) without a real Kubernetes
+  // 409 response.
+  failProvisionStatus?: number;
   failRemove?: boolean;
   failOrphan?: boolean;
 }): AgentVolumes & {
@@ -214,7 +218,11 @@ export function createFakeAgentVolumes(opts?: {
     async provision(input) {
       calls.push({ op: 'provision', volumeName: input.volumeName, agentId: input.agentId });
       if (opts?.failProvision) {
-        throw new AgentVolumeError('create_failed', 'fake provision failure');
+        throw new AgentVolumeError(
+          'create_failed',
+          'fake provision failure',
+          opts.failProvisionStatus,
+        );
       }
     },
     async remove(volumeName) {

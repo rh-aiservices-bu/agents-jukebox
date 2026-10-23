@@ -5,6 +5,10 @@ metadata:
   name: {{ .Values.route.name }}
   labels:
     {{- include "agents-jukebox.labels" . | nindent 4 }}
+  annotations:
+    # #79 round-1 boundary F1: must stay above agentVolumes.bindTimeoutMs
+    # (the backend's PVC-bind wait on POST /api/agents).
+    haproxy.router.openshift.io/timeout: {{ printf "%ds" (.Values.route.timeoutSeconds | int) | quote }}
 spec:
   to:
     kind: Service

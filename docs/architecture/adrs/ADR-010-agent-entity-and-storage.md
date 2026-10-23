@@ -116,10 +116,34 @@ Option 2.
 > the image's ephemeral filesystem, not the volume; 8.4 owns making each
 > harness's state land under `HOME` instead.
 >
-> Volume lifecycle (unchanged from the Decision above, now implemented
-> by #79): created on `POST /api/agents` (the backend waits for Bound
-> before answering, rolling back the PVC and the agent row on failure),
-> deleted on `deleteData=true`, otherwise labeled
+> Volume lifecycle (refines the Decision above, now implemented by #79):
+> created on `POST /api/agents` (the backend waits for Bound before
+> answering, rolling back the PVC and the agent row on failure — except
+> a 409 on create, which means nothing was created by this request and
+> is left alone), deleted on `deleteData=true`, otherwise labeled
 > `agents-jukebox.io/orphaned=true` and stripped of
 > `openshell.ai/sandbox-attachable` for a cluster admin to reclaim later
-> (`kubectl delete pvc -l agents-jukebox.io/orphaned=true`).
+> (`kubectl delete pvc -l agents-jukebox.io/orphaned=true`). The Decision
+> above only said "deleting the agent deletes it after explicit
+> confirmation" — the `deleteData=false` orphan branch, the Bound wait
+> and the rollback are new in #79, not merely an implementation of what
+> was already decided.
+>
+> **Security note (round-1 review, #79):** the console Role grants
+> `get/list/create/delete/patch` on `persistentvolumeclaims`
+> namespace-wide (`create` cannot be scoped by `resourceNames`); `remove`
+> and `orphan` guard against acting on anything other than an exact
+> `agent-<uuid>` name, but the namespace also holds the gateway's and
+> the database's own PVCs, and nothing yet caps how many volumes one
+> user can create (tracked as #139, needs a user decision before it is
+> built — see also the Risks note in `docs/project/plans/phase-3.md`).
+> Separately: `read_write: ['/sandbox']` in the per-sandbox policy grants
+> the whole image tree under `/sandbox`, not just the agent-home and
+> shared mounts — deliberate for Phase 3 (the container is the agent's
+> own), but worth tightening to `/sandbox/home` + the shared mount once
+> 8.4 confirms harness state lands under `HOME`. The orphan relabel
+> removes `openshell.ai/sandbox-attachable` but keeps the workspace
+> label; under the gateway's default `required_labels` config that is
+> sufficient to make the orphan unattachable (live-verified, #79 round
+> 1), but a gateway configured with only the workspace label as its
+> required-labels set would still admit it.
