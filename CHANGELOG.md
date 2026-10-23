@@ -16,7 +16,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `partialImport`), secrets move by pipe only, and the ops CLI prints ids
   and counts only. ADR-004 amended: the #70 CLI shims are compile-time
   literal shell functions that read the inference env at run time and
-  fall back to the bare CLI.
+  fall back to the bare CLI. ADR-012 amended: a credential env var is
+  named what the CLI reads natively, profile `binaries` list the real
+  egress executable (`/usr/bin/node-24` for qwen), and a rename needs
+  the provider deleted and re-created after the profile update.
 - MaaS inference wiring per harness (#70): two optional shared-env keys
   (`JUKEBOX_LLM_BASE_URL`, `JUKEBOX_LLM_MODEL`, `MAAS_MODEL` in
   dev-install) drive a backend-derived per-harness template env

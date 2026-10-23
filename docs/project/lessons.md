@@ -411,9 +411,12 @@ facade, run inside the backend pod):
   --oidc-issuer … --oidc-client-id agents-jukebox-console
   --oidc-audience agents-jukebox-gateway` and `status
   --gateway-insecure` (`127.0.0.1` is not in the server cert SANs) is
-  enough for a version check. `gateway login` always opens a browser
-  with a `127.0.0.1` callback, so it cannot complete inside the dev
-  container.
+  enough for a version check. `gateway login` without
+  `OPENSHELL_NO_BROWSER=1` opens a browser with a `127.0.0.1` callback,
+  which the `agents-jukebox-console` client rejects (hit again by the
+  user on 2026-10-23, re-logging in to recreate a provider). Always log
+  in with the device-code flow: `OPENSHELL_NO_BROWSER=1 openshell
+  gateway login`.
 - **`requestId` must be a hyphenated non-zero UUID** — anything else is
   `INVALID_ARGUMENT` (`request_id must be a nonzero hyphenated UUID`).
 

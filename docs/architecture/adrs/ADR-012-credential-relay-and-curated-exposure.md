@@ -2,7 +2,8 @@
 
 Status: decided (2026-10-22, Phase 3 redirection) · amends ADR-006
 (channels) · **amended 2026-10-22** (§ Amendment: pending-rule review,
-policy advisor, exposed services) · to be live-verified in M9 (plan
+policy advisor, exposed services) · **amended 2026-10-23** (§ Amendment:
+credential env var names and profile binaries, #70) · to be live-verified in M9 (plan
 items 9.3–9.5, 9.8) and M10 (10.6, 10.7)
 
 ## Context
@@ -129,3 +130,38 @@ Consequences: items 9.8, 10.6 and 10.7 in the Phase 3 plan; spikes S11
 (questions 4–5) and S12; the credential profile's authorized hosts
 remain distinct from all three allowlist sources. The composition
 formula in § Decision reads with "∪ approved chunks" inserted.
+
+## Amendment 2026-10-23 — credential env var names and profile binaries (#70)
+
+Context: wiring the five harnesses to MaaS (#70, spike S-C)
+showed three
+constraints on the per-harness profile that § Decision's "adaptation
+table" did not spell out. Each one fails closed and silently: the CLI
+gets no key, or its connection is denied.
+
+Decision:
+
+- **The credential env var is named exactly what the CLI reads
+  natively** (`ANTHROPIC_AUTH_TOKEN` for Claude Code, `OPENAI_API_KEY`
+  for qwen, `CODEX_API_KEY`, `OPENCODE_API_KEY`, `AIAND_API_KEY`).
+  Template env cannot alias one variable to another
+  (`OPENAI_API_KEY="$QWEN_API_KEY"` stays a literal string), so the
+  provider must inject the placeholder under the CLI's own name. The
+  name must also match the profile's `auth_style`: `bearer` substitutes
+  only into the `Authorization` header.
+- **The profile's `binaries` list the real egress executable**, the
+  process that opens the connection, not the CLI's entry point. qwen is
+  a node script, so its profile lists `/usr/bin/node-24`; a glob on
+  `/usr/local/bin/qwen` never matches. This widens the grant to any
+  node process in that sandbox, bounded by the profile's endpoint.
+- **A rename is profile update, then provider delete and re-create.**
+  A provider keeps the env var name it was created with; updating the
+  profile does not migrate it. Run `install.sh profiles` first, then
+  delete and re-create the provider (by the user,
+  `infra/dev-install/providers.md` §4b); sandboxes created before that
+  keep the old binding until they are recreated.
+
+Consequences: `profiles-consistency.test.ts` checks that each committed
+profile's credential env var is the one the harness wiring reads; a
+new harness adds its profile and its row there (`apps/backend/AGENTS.md`).
+The relay (§ Decision) generates profiles from the same rules.
