@@ -299,7 +299,7 @@ closed by #68 (already noted above, `claude` moved to
 `/usr/local/bin`).
 
 Per-harness MaaS wiring verdicts (values omitted — see
-`.omp/plans/m6-spike-sc.md` for the exact flags and template env):
+[S15](S15-maas-first-call.md) for the exact flags and template env):
 
 | Harness | Works? | Wiring shape |
 |---|---|---|

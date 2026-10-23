@@ -282,9 +282,8 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   after the 200). `curl --raw` shows the missing `0\r\n` directly on the
   wire. Not root-caused between MaaS/vLLM and the OpenShell L7 relay — a
   direct call from outside the sandbox with the real key is needed to
-  tell them apart (spike S-C, summarized in
-  [`spikes/S8-provider-profiles.md`](spikes/S8-provider-profiles.md)
-  § Follow-up: spike S-C). ccbox is wired but blocked on this until a
+  tell them apart (spike S-C,
+  [`spikes/S15-maas-first-call.md`](spikes/S15-maas-first-call.md)). ccbox is wired but blocked on this until a
   translating proxy or an upstream fix lands
   ([#124](https://github.com/rh-aiservices-bu/agents-jukebox/issues/124)).
   `/v1/chat/completions` is the only MaaS route every harness can rely
@@ -411,9 +410,12 @@ facade, run inside the backend pod):
   --oidc-issuer … --oidc-client-id agents-jukebox-console
   --oidc-audience agents-jukebox-gateway` and `status
   --gateway-insecure` (`127.0.0.1` is not in the server cert SANs) is
-  enough for a version check. `gateway login` always opens a browser
-  with a `127.0.0.1` callback, so it cannot complete inside the dev
-  container.
+  enough for a version check. `gateway login` without
+  `OPENSHELL_NO_BROWSER=1` opens a browser with a `127.0.0.1` callback,
+  which the `agents-jukebox-console` client rejects (hit again by the
+  user on 2026-10-23, re-logging in to recreate a provider). Always log
+  in with the device-code flow: `OPENSHELL_NO_BROWSER=1 openshell
+  gateway login`.
 - **`requestId` must be a hyphenated non-zero UUID** — anything else is
   `INVALID_ARGUMENT` (`request_id must be a nonzero hyphenated UUID`).
 

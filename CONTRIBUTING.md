@@ -6,7 +6,7 @@
 |---|---|
 | `main` | **Release branch.** Always shippable. Only release PRs from `dev` land here; every merge is followed by a release version tag. |
 | `dev` | **Default branch and integration branch.** All development flows through it. CI runs the quality gate on every PR into `dev`; a merge push whose content is byte-identical to the validated PR head skips the duplicated re-run (the CI `gate` job). |
-| `milestone/<name>` | One branch per milestone, cut from `dev`. All milestone work lands here; merged back to `dev` via PR. |
+| `milestone/<name>` | One branch per milestone, cut from `dev`. All milestone work lands here through PRs, which CI gates like PRs into `dev`; merged back to `dev` via PR. |
 | `fix/<name>`, `spike/<name>` | Ad-hoc branches from `dev` for bug fixes and spikes; same PR path into `dev`. |
 
 - `main` and `dev` are protected: no direct pushes. Everything goes through PRs.
@@ -62,7 +62,7 @@
 
 ## Quality gate
 
-The gate is the contract for every change. Run it locally before pushing and it runs in CI on every PR.
+The gate is the contract for every change. Run it locally before pushing and it runs in CI on every PR into `dev`, `main` or a `milestone/**` branch (`.github/workflows/ci.yml`; pushes to milestone branches do not trigger it).
 
 **Markdown lint hook (one-time per clone):** `git config core.hooksPath .githooks` — every commit then lints its staged `.md` files (`.githooks/pre-commit`, `markdownlint-cli2`). Failures block the commit; `--no-verify` skips it, the CI docs gate remains the backstop. `core.hooksPath` is not versioned — set it once per clone.
 
@@ -70,6 +70,7 @@ The gate is the contract for every change. Run it locally before pushing and it 
 - Full gate (CI `quality` job runs `lint → typecheck → build → dedupe`; tests run in the separate CI `test` job):
   - `pnpm lint` (Biome, `--error-on-warnings` — raw: `biome check --error-on-warnings .`)
   - `shellcheck -x infra/dev-install/*.sh infra/dev-install/lib/*.sh .github/scripts/*.sh`
+  - `for t in infra/dev-install/lib/*.test.sh; do bash "$t"; done` (the dev-install recipe's unit tests; CI runs them in the `quality` job)
   - `pnpm typecheck`
   - `pnpm build`
   - `pnpm test`

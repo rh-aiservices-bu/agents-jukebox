@@ -8,7 +8,7 @@
 # `ANTHROPIC_LOG=debug`: 200 in ~0.5s, then "Slow first byte", no
 # further output). Wired and blocked pending a follow-up
 # issue (translating proxy, or an upstream fix) — see
-# docs/project/lessons.md and .omp/plans/m6-spike-sc.md.
+# docs/project/lessons.md and docs/project/spikes/S15-maas-first-call.md.
 id: m8-ccbox-claude-maas
 display_name: ccbox Claude Code via RHOAI MaaS
 description: Claude Code CLI inside quay.io/guimou/ccbox calling RHOAI MaaS's Anthropic Messages route (`/v1/messages`)

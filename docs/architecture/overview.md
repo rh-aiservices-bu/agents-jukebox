@@ -5,7 +5,7 @@ Decisions and their rationale live in [`adrs/`](adrs/); verified facts
 about the platform in [`../project/lessons.md`](../project/lessons.md);
 open verification work in [`../project/spikes/`](../project/spikes/).
 
-This describes the **Phase 3 target** (ADR-010 to ADR-013). Where the
+This describes the **Phase 3 target** (ADR-010 to ADR-014). Where the
 code on `dev` still has the Phase 0–2 shape, the milestone that changes
 it is named in brackets; [`../project/status.md`](../project/status.md)
 says what is live.
@@ -101,13 +101,13 @@ ccbox is wired (derived env, profile credential, binary) but excluded
 from live acceptance: MaaS's `/v1/messages` stream never sends its
 terminating chunk, so Claude Code hangs waiting for it
 ([`lessons.md`](../project/lessons.md) § ccbox images, spike S-C in
-[`S8-provider-profiles.md`](../project/spikes/S8-provider-profiles.md)).
+[`S15-maas-first-call.md`](../project/spikes/S15-maas-first-call.md)).
 Follow-up issue #124 for the fix (translating proxy, or an upstream
 fix); linked from `docs/project/plans/phase-3.md` row 6.3. cxbox has
 the same family of problem on `/v1/responses`: a plain prompt answers,
 but a tool-call turn never returns (#125). ompbox and ocbox, which use
-`/v1/chat/completions`, answer and run tool calls; qcbox is wired the
-same way and waits only on its provider carrying `OPENAI_API_KEY`.
+`/v1/chat/completions`, answer and run tool calls, and so does qcbox
+once its provider carries `OPENAI_API_KEY`.
 
 Credentials (ADR-012 [M9]) never rest in the console: the user enters a
 value in the agent's configuration, the backend creates an OpenShell

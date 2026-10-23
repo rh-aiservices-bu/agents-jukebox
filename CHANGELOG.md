@@ -10,6 +10,25 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Spike records S13, S14 and S15 (`docs/project/spikes/`), the M6
+  spikes S-A (harness images under the launch path), S-B (Stop/Start
+  continuity) and S-C (first MaaS call per harness), copied from the
+  gitignored plans with their verdicts; code comments and S8 now point
+  at them, and the dev-install scripts cite ADR-014 instead of a
+  gitignored blueprint.
+- M6 decision records: ADR-014, the dev environment is code — platform
+  profiles and templates change only through `infra/dev-install` and the
+  backend ops CLI, the Keycloak realm is reconciled per resource (never
+  `partialImport`), secrets move by pipe only, and the ops CLI prints ids
+  and counts only. ADR-004 amended: the #70 CLI shims are compile-time
+  literal shell functions that read the inference env at run time and
+  fall back to the bare CLI. ADR-012 amended: a credential env var is
+  named what the CLI reads natively, profile `binaries` list the real
+  egress executable (`/usr/bin/node-24` for qwen), and a rename needs
+  the provider deleted and re-created after the profile update.
+  ADR-013 amended: the console image is built by CI only (#115), the
+  registry token is a BuildKit secret, and `console.image.tag` has no
+  default.
 - MaaS inference wiring per harness (#70): two optional shared-env keys
   (`JUKEBOX_LLM_BASE_URL`, `JUKEBOX_LLM_MODEL`, `MAAS_MODEL` in
   dev-install) drive a backend-derived per-harness template env
@@ -17,8 +36,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   the term bootstrap's wrapper script for qwen, codex and omp
   (`apps/backend/src/term/bootstrap.ts`). The six provider profiles are
   committed under `infra/openshell/profiles/` (no secret values).
-  Verified live with gemma4: ompbox and ocbox answer and run tool
-  calls; cxbox answers but its tool-call turn hangs (#125); ccbox is
+  Verified live with gemma4: ompbox, ocbox and qcbox answer and run
+  tool calls (qcbox after its provider was recreated with
+  `OPENAI_API_KEY`); cxbox answers but its tool-call turn hangs (#125); ccbox is
   wired but deferred to #124 (MaaS's `/v1/messages` stream never
   terminates, `docs/project/lessons.md`).
 - Dev-environment install recipe (#118): `infra/dev-install/install.sh`
@@ -78,6 +98,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- CI runs on PRs into `milestone/**` branches too (`ci.yml`); until now
+  only PRs into `dev` and `main` were gated, and milestone PRs relied on
+  the local gate or a manual `workflow_dispatch`.
+- Root `AGENTS.md` (M6 wrap-up): invariant 5 pins harness images as
+  `<box>:<tag>@sha256:<digest>`, invariant 6 covers the derived inference
+  env and its template baking until M8, the index lists
+  `infra/dev-install/README.md`, and the instructions name the live-check
+  method (Keycloak login, API launch, `/term` over a WebSocket; one
+  sandbox at a time, no deletes in unattended runs).
 - The `m8-ccbox-claude-maas` and `m8-qcbox-qwen-maas` provider profiles'
   credential env var renamed to `ANTHROPIC_AUTH_TOKEN` and
   `OPENAI_API_KEY` (#70), matching what Claude Code and qwen read
@@ -225,8 +254,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - cxbox tool-call turns hang on MaaS `/v1/responses` (#125); codex's
   bubblewrap sandbox cannot run under OpenShell and it copies ~430 MB
   per start (#119).
-- qcbox's MaaS answer is unverified until its provider is recreated with
-  `OPENAI_API_KEY`.
 - omp's tree-sitter grammar downloads fail against the read-only natives
   dir (#117).
 - Launch returns 500 for a repo name with `.` or `_` (#121); a sandbox

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # lib/keycloak.sh — the `realm` and `oidc-secret` steps (#118). Reconciles
 # the realm per resource (never `partialImport`, which regenerates client
-# UUIDs/secrets — Facts, m6-118-blueprint.md) via GET → merge → PUT against
+# UUIDs/secrets — ADR-014) via GET → merge → PUT against
 # the admin API, using the admin-initial-password Secret for a one-shot
-# token. The bearer token never touches curl argv (contracts §3): it rides
+# token. The bearer token never touches curl argv (ADR-014): it rides
 # `-H @<(printf 'Authorization: Bearer %s\n' "$KC_TOKEN")`, a process
 # substitution (an fd path, not argv content).
 
@@ -369,7 +369,7 @@ step_realm() {
 # Pipes the gateway client's current secret straight from the admin API
 # into a Secret manifest (`/dev/stdin`), and only compares it against the
 # live Secret's decoded value — the plaintext never lands in a shell
-# variable, argv, or a file (contracts §3). A rollout restart follows only
+# variable, argv, or a file (ADR-014). A rollout restart follows only
 # on an actual change (the console's token cache holds the old credential).
 step_oidc_secret() {
   log "==> step: oidc-secret"

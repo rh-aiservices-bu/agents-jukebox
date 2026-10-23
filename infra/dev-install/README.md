@@ -120,9 +120,9 @@ It exits 1 and lists everything outstanding if anything is off.
     press Esc to interrupt.
   - **qcbox:** its provider must expose `OPENAI_API_KEY`
     ([`providers.md`](providers.md) §4; §4b when upgrading a pre-#70
-    install, where it was `QWEN_API_KEY`). The interactive `qwen
-    --auth-type openai` path reaching the model is **not yet verified
-    live**.
+    install, where it was `QWEN_API_KEY`). Verified live on
+    2026-10-23: the interactive `qwen --auth-type openai` path answers
+    a prompt and runs a tool call.
   - **ccbox is expected to hang**: MaaS's `/v1/messages` stream never
     sends its terminating chunk, so Claude Code waits past any
     reasonable timeout (#70, spike S-C). This is a known limitation,
@@ -151,7 +151,7 @@ recipe doesn't set.
 ## What this never does
 
 - Never prints, logs, or writes a secret value anywhere but the one
-  gitignored 0600 test-user password file (contracts §3). That file is
+  gitignored 0600 test-user password file (ADR-014). That file is
   keyed on the namespace, not on `TEST_USER` — one test user per
   namespace per checkout. Changing `TEST_USER` and re-running `realm`
   against the same namespace creates the new Keycloak user but then

@@ -118,7 +118,11 @@ checking the `env | grep -E 'KEY|TOKEN|SECRET|AUTH|CRED'` output in a
 launched sandbox, as the #70 live-acceptance plan does).
 
 Recovery is delete and re-create, by the user only, one provider at a
-time:
+time. If the CLI's token has expired since §2, log in again with the
+device-code flow first: `OPENSHELL_NO_BROWSER=1 openshell gateway
+login`. Without `OPENSHELL_NO_BROWSER=1` the CLI opens a browser on a
+`127.0.0.1` callback, which the `agents-jukebox-console` client
+rejects.
 
 ```bash
 read -rsp 'MaaS key: ' MAAS_KEY; echo
