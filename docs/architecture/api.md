@@ -56,7 +56,9 @@ Errors: 401 (gate); 500 `internal`.
 Who: any session (creates an agent they own).
 
 Request JSON: `{ name, description?, harness, storageMode?, sharedVolumeName? }`
-(`CreateAgentRequest`).
+(`CreateAgentRequest`). `description` is a single line: at most 500
+characters, and any control character (including newline and tab)
+gives `invalid_description`. The same rule applies to PATCH.
 
 Success: 201 `AgentDetail` (`role: 'owner'`, `shares: []`, `status: 'off'`).
 
