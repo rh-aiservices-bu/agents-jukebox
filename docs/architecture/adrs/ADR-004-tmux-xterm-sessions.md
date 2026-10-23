@@ -12,6 +12,20 @@ Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 > The attach target is `=<name>:` (exact match, session only) — `-t
 > <name>` breaks for a repo name containing `.` (tmux 3.7c parses it as
 > a pane reference).
+>
+> **Amended by #70 (2026-10-23).** Some harness CLIs need flags that env
+> alone cannot set (codex `-c model_provider=…`, qwen `--auth-type
+> openai`, omp `--model`). The wrapper therefore defines, per CLI, a
+> shell function of the same name and `export -f`s it ahead of the
+> CLI call (`HARNESS_CLI_SHIM` in `term/bootstrap.ts`). Each shim is a
+> **compile-time literal**: its flag values are double-quoted
+> references to the inference env (`JUKEBOX_LLM_*` or the harness's
+> derived variable), expanded by the sandbox shell at run time, and a
+> guard falls back to the bare CLI (`command <cli> "$@"`) when that env
+> is absent. No config value is ever interpolated into the script, so
+> the wrapper stays built from fixed literals only and the argv
+> injection argument above still holds. The post-exit login shell
+> inherits the function; a new tmux window does not.
 
 ## Context
 

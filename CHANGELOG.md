@@ -14,7 +14,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   profiles and templates change only through `infra/dev-install` and the
   backend ops CLI, the Keycloak realm is reconciled per resource (never
   `partialImport`), secrets move by pipe only, and the ops CLI prints ids
-  and counts only.
+  and counts only. ADR-004 amended: the #70 CLI shims are compile-time
+  literal shell functions that read the inference env at run time and
+  fall back to the bare CLI.
 - MaaS inference wiring per harness (#70): two optional shared-env keys
   (`JUKEBOX_LLM_BASE_URL`, `JUKEBOX_LLM_MODEL`, `MAAS_MODEL` in
   dev-install) drive a backend-derived per-harness template env
