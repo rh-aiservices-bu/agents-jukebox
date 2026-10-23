@@ -29,7 +29,7 @@ step_check() {
   # first, which sidesteps the question entirely.
   local failures=() warnings=() tool
 
-  for tool in oc helm jq yq curl base64 sha256sum; do
+  for tool in oc helm jq yq curl base64 sha256sum diff; do
     command -v "$tool" >/dev/null 2>&1 || failures+=("missing tool: $tool")
   done
 
