@@ -32,7 +32,7 @@
 - Target module layout (Phase 3, `docs/architecture/overview.md`
   § Backend modules): `gateway/`, `db/` (pool, `migrations/*.sql`,
   stores), `auth/`, `agents/`, `policy/`, `credentials/`, `term/`,
-  `admin/`. Phase 0–2 modules (`repos.ts`, `repos/`, `launch/templates.ts`,
+  `admin/`, plus `ops/` (the dev-install operator CLI, below). Phase 0–2 modules (`repos.ts`, `repos/`, `launch/templates.ts`,
   `shared-env.ts` template baking) are retired in M8.
 - Patterns to lift from `rh-aiservices-bu/sardeenz`
   (`apps/backend/src/`): `db/migrate.ts` (advisory lock, numbered SQL),
@@ -123,6 +123,31 @@
      ticket, wrong Origin, `resetAndDestroy()` mid-handshake.
 - Tickets are in memory per pod (`auth/tickets.ts`, 30 s, single use,
   deleted before the expiry check); more than one replica needs #101.
+
+## Ops CLI, term bootstrap, harness wiring
+
+- `src/ops/` (`cli.ts profiles|templates|status`) is a one-shot operator
+  CLI run inside the console pod by `infra/dev-install`. It never starts
+  the HTTP server, opens the database pool or runs migrations, and it
+  prints ids and counts only: never a profile body, config value or env
+  value; errors are message-only, exit 2 (ADR-014).
+- `src/term/bootstrap.ts` builds the tmux bootstrap and the harness
+  wrapper script from fixed literals only: names travel as separate argv
+  elements, and the per-CLI shims (`HARNESS_CLI_SHIM`) read config
+  through double-quoted env expansions at run time, never by pasting a
+  value into the script (ADR-004 as amended).
+- Adding a harness, or wiring one to a new inference endpoint:
+  1. its inference env: derived template env in
+     `src/launch/inference-env.ts`, or a shim in `term/bootstrap.ts` when
+     the CLI needs flags;
+  2. its derived keys are reserved (`derivedKeysFor`): a shared env that
+     sets one fails loud, naming the key only; keep it that way and test
+     the collision;
+  3. a committed profile under `infra/openshell/profiles/` whose
+     credential env var is the one the CLI reads natively and whose
+     `binaries` list the real egress executable (ADR-012 as amended);
+  4. its rows in `src/__tests__/profiles-consistency.test.ts`
+     (`EXPECTED_CREDENTIAL_ENV`, `EXPECTED_PROFILE_ID`).
 
 ## Commands
 
