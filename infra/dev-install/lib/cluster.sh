@@ -109,7 +109,12 @@ step_check() {
 ensure_ns_uid() {
   if [ -z "${NS_UID:-}" ]; then
     local range
-    range=$(oc get namespace "$NS" -o jsonpath="{.metadata.annotations['openshift.io/sa.scc.uid-range']}" 2>/dev/null)
+    # The bracket-quoted form (`annotations['openshift.io/sa.scc.uid-range']`)
+    # reads as valid Go-template jsonpath syntax but returns empty against
+    # oc 4.22.18 — verified: it only ever matched by accident on older oc
+    # versions. The escaped-dot form is the one that actually resolves a
+    # dotted annotation key on 4.22.18.
+    range=$(oc get namespace "$NS" -o jsonpath='{.metadata.annotations.openshift\.io/sa\.scc\.uid-range}' 2>/dev/null)
     [ -n "$range" ] || die "namespace $NS has no openshift.io/sa.scc.uid-range annotation yet; run 'namespace' first"
     NS_UID="${range%%/*}"
   fi
