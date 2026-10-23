@@ -315,8 +315,10 @@ Close codes: `1000` normal (detach, exit, idle); `1009` a frame exceeded
 `TERM_MAX_FRAME_BYTES` (default 64 KiB); `1011` an in-band `error` frame
 (other than `session_unsupported`) preceded it; `4400`
 `TERM_CLOSE_INVALID_FRAME` — malformed JSON, an unknown `type`, or a
-value out of range; `4404` `TERM_CLOSE_NOT_FOUND` — legacy path only, a
-shape-invalid sandbox name; `4409` `TERM_CLOSE_AGENT_NOT_RUNNING` —
+value out of range; `4404` `TERM_CLOSE_NOT_FOUND` — a shape-invalid
+sandbox name on the legacy path, or either path when the gateway
+reports the sandbox missing after the handshake (the shared
+`handleSocket` catch, `term/term.ts`); `4409` `TERM_CLOSE_AGENT_NOT_RUNNING` —
 agent path only, authorized at mint but not `running` when the upgrade
 re-checks after the handshake completes (#81). Pre-upgrade HTTP-level
 rejections never complete the handshake, carry no close code, and never
@@ -332,8 +334,8 @@ unexpected failure during that re-check answers a raw 500.
 The frontend's retry rule (`term/Terminal.tsx`, D9, condensed): a 1000
 close with reason `idle` or a client-initiated detach shows a banner
 with no automatic retry; `4409` shows a "not running" banner with no
-retry; `4404`, `4400` and `1009` show a terminal error banner with no
-automatic retry (manual Reconnect only); any other close without an
+automatic retry (manual Reconnect only); `4404`, `4400` and `1009` show
+a terminal error banner, same rule (manual Reconnect only); any other close without an
 in-band frame first (1006, 1011, or any other abnormal code — covering
 every raw pre-upgrade rejection above, which the browser only ever sees
 as 1006) schedules a reconnect with exponential backoff (1 s base,

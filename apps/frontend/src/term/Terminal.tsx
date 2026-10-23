@@ -364,10 +364,13 @@ export function Terminal(props: TerminalProps) {
             return;
           }
           if (code === TERM_CLOSE_NOT_FOUND) {
-            // Legacy path only (D1): the per-agent path never closes 4404
-            // (an agent that no longer exists or is no longer shared is a
-            // raw 404 at upgrade instead, surfaced through the mint retry
-            // path above).
+            // Legacy path (D1): a shape-invalid sandbox name. The
+            // per-agent path can also land here — the shared backend
+            // catch closes 4404 whenever the gateway reports the sandbox
+            // missing after the handshake (e.g. stop/remove racing the
+            // attach); an agent that no longer exists or is no longer
+            // shared is instead a raw 404 at upgrade, surfaced through
+            // the mint retry path above.
             setStatus({ kind: 'error', message: 'The sandbox was not found.' });
             return;
           }
