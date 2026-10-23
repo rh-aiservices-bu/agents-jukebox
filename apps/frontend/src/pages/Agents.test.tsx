@@ -91,7 +91,12 @@ describe('Agents page', () => {
     expect(screen.getByRole('button', { name: 'Stop ops-agent' })).not.toHaveAttribute(
       'aria-disabled',
     );
-    for (const name of ['demo', 'team-bot', 'ops-agent']) {
+    // #81: Open is enabled only for the running card (team-bot); the
+    // off/error cards (demo, ops-agent) keep it aria-disabled.
+    expect(screen.getByRole('button', { name: 'Open terminal of team-bot' })).not.toHaveAttribute(
+      'aria-disabled',
+    );
+    for (const name of ['demo', 'ops-agent']) {
       expect(screen.getByRole('button', { name: `Open terminal of ${name}` })).toHaveAttribute(
         'aria-disabled',
         'true',

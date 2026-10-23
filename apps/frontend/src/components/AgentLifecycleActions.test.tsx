@@ -1,15 +1,16 @@
 import type { AgentStatus } from '@agents-jukebox/shared';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, useLocation } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider, useNotifications } from '../contexts/NotificationContext';
 import { stubApi } from '../test/api';
 import {
   ACTION_IN_PROGRESS_TOOLTIP,
   AgentLifecycleActions,
+  type AgentLifecycleActionsProps,
   ALREADY_RUNNING_TOOLTIP,
   NOT_RUNNING_TOOLTIP,
   STOPPING_TOOLTIP,
-  TERMINAL_PENDING_TOOLTIP,
 } from './AgentLifecycleActions';
 import { AlertToastGroup } from './AlertToastGroup';
 
@@ -19,18 +20,28 @@ afterEach(() => {
 
 const AGENT_ID = '11111111-1111-4111-8111-111111111111';
 
+function LocationProbe() {
+  const location = useLocation();
+  return <output data-testid="location">{location.pathname}</output>;
+}
+
 // `AgentLifecycleActions` calls `addNotification` on a failed action and
 // `useAgentStore`'s `refresh()` on success — both need a real
 // `NotificationProvider`; the toast itself needs `AlertToastGroup` mounted
 // to assert its text (sardeenz pattern, same as `agentNotifications.test.tsx`
 // defers to `Agents.test.tsx`'s full-`<App/>` toast assertion — this one
-// stays a unit test by mounting just the toast group alongside it).
-function renderActions(status: AgentStatus) {
+// stays a unit test by mounting just the toast group alongside it). The Open
+// button (#81) navigates with `useNavigate`, so a `MemoryRouter` + a
+// location probe are needed too.
+function renderActions(status: AgentStatus, props: Partial<AgentLifecycleActionsProps> = {}) {
   return render(
-    <NotificationProvider>
-      <AgentLifecycleActions agent={{ id: AGENT_ID, name: 'demo', status }} />
-      <ToastProbe />
-    </NotificationProvider>,
+    <MemoryRouter>
+      <NotificationProvider>
+        <AgentLifecycleActions agent={{ id: AGENT_ID, name: 'demo', status }} {...props} />
+        <ToastProbe />
+        <LocationProbe />
+      </NotificationProvider>
+    </MemoryRouter>,
   );
 }
 
@@ -69,14 +80,34 @@ describe('AgentLifecycleActions', () => {
     },
   );
 
-  it('Open is always aria-disabled with the terminal-pending tooltip', async () => {
+  it('Open is enabled for a running agent and navigates to the agent page', async () => {
     stubApi({});
     renderActions('running');
     const open = screen.getByRole('button', { name: 'Open terminal of demo' });
-    expect(open).toHaveAttribute('aria-disabled', 'true');
-    fireEvent.mouseEnter(open);
-    const tooltip = await screen.findByRole('tooltip');
-    expect(tooltip).toHaveTextContent(TERMINAL_PENDING_TOOLTIP);
+    expect(open).not.toHaveAttribute('aria-disabled');
+    fireEvent.click(open);
+    await waitFor(() =>
+      expect(screen.getByTestId('location')).toHaveTextContent(`/agents/${AGENT_ID}`),
+    );
+  });
+
+  it.each(['off', 'starting', 'stopping', 'error'] as const)(
+    'Open is aria-disabled with the not-running tooltip when status is %s',
+    async (status) => {
+      stubApi({});
+      renderActions(status);
+      const open = screen.getByRole('button', { name: 'Open terminal of demo' });
+      expect(open).toHaveAttribute('aria-disabled', 'true');
+      fireEvent.mouseEnter(open);
+      const tooltip = await screen.findByRole('tooltip');
+      expect(tooltip).toHaveTextContent(NOT_RUNNING_TOOLTIP);
+    },
+  );
+
+  it('showOpen={false} renders no Open button', () => {
+    stubApi({});
+    renderActions('running', { showOpen: false });
+    expect(screen.queryByRole('button', { name: 'Open terminal of demo' })).not.toBeInTheDocument();
   });
 
   it('the tooltip on a disabled Start (running) says "Already running."', async () => {
@@ -133,10 +164,13 @@ describe('AgentLifecycleActions', () => {
     fireEvent.mouseEnter(start);
     expect(await screen.findByRole('tooltip')).toHaveTextContent(STOPPING_TOOLTIP);
     rerender(
-      <NotificationProvider>
-        <AgentLifecycleActions agent={{ id: AGENT_ID, name: 'demo', status: 'off' }} />
-        <ToastProbe />
-      </NotificationProvider>,
+      <MemoryRouter>
+        <NotificationProvider>
+          <AgentLifecycleActions agent={{ id: AGENT_ID, name: 'demo', status: 'off' }} />
+          <ToastProbe />
+          <LocationProbe />
+        </NotificationProvider>
+      </MemoryRouter>,
     );
     await waitFor(() => expect(screen.queryByRole('tooltip')).not.toBeInTheDocument());
     expect(screen.getByRole('button', { name: 'Start demo' })).not.toHaveAttribute(

@@ -6,8 +6,8 @@ import { anonymousApi, authenticatedApi, ME_ADMIN } from './test/fixtures';
 import { renderWithProviders } from './test/renderWithProviders';
 
 vi.mock('./term/Terminal', () => {
-  function Terminal(props: { sandboxName: string; wsUrl: string }): string {
-    return `${props.sandboxName}@${props.wsUrl}`;
+  function Terminal(props: { sandboxName?: string; agentId?: string }): string {
+    return `${props.sandboxName ?? props.agentId}`;
   }
   return { Terminal };
 });
@@ -183,7 +183,7 @@ describe('App', () => {
   it('renders the terminal for an authenticated valid name and NotFound for a bad one', async () => {
     stubApi(authenticatedApi());
     renderWithProviders(<App />, { route: '/terminal/sb-1' });
-    expect(await screen.findByText(/^sb-1@ws:\/\/.+\/term\/sb-1$/)).toBeInTheDocument();
+    expect(await screen.findByText('sb-1')).toBeInTheDocument();
     expect(screen.queryByRole('navigation')).not.toBeInTheDocument();
   });
 

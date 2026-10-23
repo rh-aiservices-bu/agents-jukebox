@@ -49,7 +49,7 @@ vi.mock('../lib/sandboxStore', () => {
 
 // Keep the (uninstalled in-container) @xterm import out of the module graph.
 vi.mock('../term/Terminal', () => {
-  function Terminal(props: { sandboxName: string; wsUrl: string }): string {
+  function Terminal(props: { sandboxName: string }): string {
     return `terminal:${props.sandboxName}`;
   }
   return { Terminal };
