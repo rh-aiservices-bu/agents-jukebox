@@ -21,7 +21,8 @@ One namespace `$NS` holds:
   Deployment `agents-jukebox-console` (container `console`, probes
   `/api/health`); StatefulSet `agents-jukebox-postgresql`; Route
   `agents-jukebox`; ResourceQuota `agents-jukebox-storage` (optional,
-  on by default — `storageQuota.*`, #139) — one image
+  off by default in the chart, turned on by dev-install —
+  `storageQuota.*`, #139) — one image
   `quay.io/rh-aiservices-bu/agents-jukebox:<tag>` serving `/api/*`, the
   `/term/<name>` websocket and the built SPA (SPA fallback for other GET
   paths, hashed `/assets/*` cached immutable, `index.html` `no-cache`).
@@ -133,14 +134,36 @@ console's own ServiceAccount namespace — leave it unset.
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `storageQuota.enabled` | — (dev-install `STORAGE_QUOTA_ENABLED`) | `false` in the chart, `true` in dev-install | Renders a namespace `ResourceQuota` named `agents-jukebox-storage` capping PVC count and total requested storage. Off by default in the chart (a platform-admin opt-in — writing a `ResourceQuota` needs more than the namespace `admin` role; the console's own Role never requests `resourcequotas`, see `console-role.yaml`); dev-install turns it on by default. |
-| `storageQuota.persistentVolumeClaims` | — (dev-install `STORAGE_QUOTA_PVCS`) | `30` | Counts **every** PVC in the namespace, not just agent volumes — the PostgreSQL data PVC, the gateway's own data PVC, and the shared repos PVC count too (3 "infra" PVCs with the chart's current topology). Formula: `3 + maxPerUser × expected concurrent users + headroom`. Required when `storageQuota.enabled` is true — `helm template`/`install` fails loud if unset. |
-| `storageQuota.requestsStorage` | — (dev-install `STORAGE_QUOTA_STORAGE`) | `300Gi` | Same accounting, by requested storage: ~12Gi of infra PVCs (PostgreSQL 1Gi + gateway data 1Gi + repos-pvc 10Gi at their current sizes) plus `maxPerUser × expected concurrent users × agentVolumes.size`. Required when `storageQuota.enabled` is true. |
+| `storageQuota.persistentVolumeClaims` | — (dev-install `STORAGE_QUOTA_PVCS`) | `30` | Counts **every** PVC in the namespace, not just agent volumes — the PostgreSQL data PVC, the gateway's own data PVC, and the shared repos PVC count too (3 "infra" PVCs with the chart's current topology), plus any PVC orphaned by `deleteData=false` (its row — and cap slot — is gone, but the PVC and its quota usage remain until a cluster admin reclaims it; see `agentLimits.*` above and ADR-010's amendment). Formula: `3 + maxPerUser × expected concurrent users + headroom`. Required when `storageQuota.enabled` is true — `helm template`/`install` fails loud if unset. |
+| `storageQuota.requestsStorage` | — (dev-install `STORAGE_QUOTA_STORAGE`) | `300Gi` | Same accounting, by requested storage: ~12Gi of infra PVCs (PostgreSQL 1Gi + gateway data 1Gi + repos-pvc 10Gi at their current sizes) plus `maxPerUser × expected concurrent users × agentVolumes.size`. Required when `storageQuota.enabled` is true. Must include a Kubernetes quantity suffix (`Mi`/`Gi`/`Ti`) — a bare number such as `300` is bytes, not gigabytes, and every subsequent agent-volume create would then fail; the chart's `storage-quota.yaml` `fail`s the render if the suffix is missing (dev-install's own validator checks the same shape). |
 
 This object is chart-owned: `helm upgrade` re-renders it (shrinking or
 growing the quota), setting `storageQuota.enabled: false` and
 upgrading removes it, and `helm uninstall` removes it along with the
 rest of the release — there is nothing here for an operator to clean
 up by hand.
+
+A newly created `ResourceQuota` counts PVCs that already exist in the
+namespace immediately — `status.used` includes the PostgreSQL, gateway
+and repos PVCs from the first `helm upgrade` that enables it, before any
+agent is created (verified live, `verify-139-r1`). If usage already
+meets or exceeds `hard` — a quota sized too small, or infra PVCs alone
+filling it — nothing already bound is evicted, but **every** new PVC
+create is denied, including a legitimate re-creation of
+`data-agents-jukebox-postgresql-0` or `openshell-data-openshell-0` after
+a manual delete (their `persistentVolumeClaimRetentionPolicy` is
+`Retain`, so this only happens by hand or on a same-name re-install).
+Size the quota generously, or disable it while reclaiming space.
+
+For a short window right after the quota is created, the Kubernetes API
+server may not yet have computed `status.used`; a PVC `create` in that
+window is denied with a `403 Forbidden` whose message says `status
+unknown for quota` instead of `exceeded quota`. `isQuotaExceeded`
+(`apps/backend/src/agents/volumes.ts`) does not match that phrase, so
+the console answers its usual `502 volume_provision_failed` (with a
+harmless rollback `DELETE`) rather than `507 storage_quota_exceeded`
+for this specific transient case; it clears itself within a few seconds
+and a retry succeeds.
 
 ## Prerequisites
 

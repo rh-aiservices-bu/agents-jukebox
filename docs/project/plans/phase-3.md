@@ -201,8 +201,9 @@ harness to test against. M7 landed before M6's live items (PR #104);
 - **Unbounded per-user PVC creation (8.3 round-1 security review,
   #139). RESOLVED by #139 (8.3a):** a deploy-time per-user agent cap
   (`agentLimits.maxPerUser`, default 5, 0 = no cap, admins exempt) plus
-  an optional namespace storage `ResourceQuota` (`storageQuota.*`, on
-  by default) now bound creation. No rate limit beyond the cap itself.
+  an optional namespace storage `ResourceQuota` (`storageQuota.*`, off
+  by default in the chart, turned on by dev-install) now bound
+  creation. No rate limit beyond the cap itself.
   Runtime adjustment of the cap by a portal admin (rather than a
   redeploy) is tracked separately as #141.
 - **Live network-policy update (9.1).** If `policy update` does not

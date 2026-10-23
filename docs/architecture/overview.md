@@ -282,7 +282,8 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   label instead of deleting it, for a cluster admin to reclaim later.
   Bounded by a per-user agent cap (`agentLimits.maxPerUser`, default 5,
   admins exempt) and, optionally, a namespace storage `ResourceQuota`
-  (`storageQuota.*`, on by default) — #139.
+  (`storageQuota.*`, off by default in the chart, turned on by
+  dev-install) — #139.
 - Harness images: `quay.io/guimou/<box>:<tag>@sha256:<digest>` adapted to
   run as an arbitrary uid [M6, #68]: per-harness state dirs pre-created
   0777 under `/sandbox` (manifest `/etc/codebox/sandbox-state-dirs`,

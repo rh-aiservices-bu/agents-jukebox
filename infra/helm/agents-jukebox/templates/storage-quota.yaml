@@ -1,5 +1,10 @@
 {{- $q := .Values.storageQuota | default dict }}
 {{- if $q.enabled }}
+{{- $pvcCount := required "storageQuota.persistentVolumeClaims is required when storageQuota.enabled" $q.persistentVolumeClaims }}
+{{- $storage := required "storageQuota.requestsStorage is required when storageQuota.enabled" $q.requestsStorage | toString }}
+{{- if not (regexMatch "^[0-9]+(\\.[0-9]+)?(Ei|Pi|Ti|Gi|Mi|Ki|E|P|T|G|M|k)$" $storage) }}
+{{- fail (printf "storageQuota.requestsStorage must carry a Kubernetes quantity suffix (Mi/Gi/Ti/...) — %q would be parsed as bytes, not a human size" $storage) }}
+{{- end }}
 # Namespace ResourceQuota on PVC count and requested storage (#139,
 # ADR-010 amendment). Off by default — a platform-admin opt-in, since
 # writing resourcequotas needs more than the namespace `admin` role the
@@ -15,6 +20,6 @@ metadata:
     {{- include "agents-jukebox.labels" . | nindent 4 }}
 spec:
   hard:
-    persistentvolumeclaims: {{ required "storageQuota.persistentVolumeClaims is required when storageQuota.enabled" $q.persistentVolumeClaims | quote }}
-    requests.storage: {{ required "storageQuota.requestsStorage is required when storageQuota.enabled" $q.requestsStorage | quote }}
+    persistentvolumeclaims: {{ $pvcCount | quote }}
+    requests.storage: {{ $storage | quote }}
 {{- end }}

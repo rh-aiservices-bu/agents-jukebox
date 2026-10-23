@@ -161,10 +161,10 @@ _param_validate() {
         die "invalid MAAS_MODEL: $value"
       ;;
     AGENT_MAX_PER_USER)
-      # #139 — matches the backend's AGENT_MAX_PER_USER validator
-      # (agents/limits.ts): 0 = no cap, else up to 4 digits.
-      [ -z "$value" ] || [[ "$value" =~ ^(0|[1-9][0-9]{0,3})$ ]] ||
-        die "invalid AGENT_MAX_PER_USER (expected 0-9999): $value"
+      # #139 — same range as the backend's AGENT_MAX_PER_USER validator
+      # (agents/limits.ts): integer 0-10000, 0 = no cap.
+      [ -z "$value" ] || [[ "$value" =~ ^(0|[1-9][0-9]{0,3}|10000)$ ]] ||
+        die "invalid AGENT_MAX_PER_USER (expected 0-10000): $value"
       ;;
     STORAGE_QUOTA_ENABLED)
       [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||

@@ -143,13 +143,24 @@ agentLimits:
 
 # Namespace ResourceQuota on PVC count and requested storage (#139).
 # Counts EVERY PVC in the release namespace — the gateway's and
-# PostgreSQL's too. Off by default: writing resourcequotas needs more
-# than the namespace `admin` role. The console's Role never gets quota
-# access. Size:
+# PostgreSQL's too, and immediately (a freshly created quota counts
+# pre-existing PVCs on its first render). Off by default: writing
+# resourcequotas needs more than the namespace `admin` role. The
+# console's Role never gets quota access. Size:
 #   persistentVolumeClaims = 3 infra + maxPerUser × users + headroom
 #   requestsStorage = 12Gi infra + maxPerUser × users × agentVolumes.size + headroom
 # (infra = data-agents-jukebox-postgresql-0 1Gi, openshell-data-openshell-0
 #  1Gi, repos-pvc 10Gi). Defaults: 5 users × 5 agents × 10Gi + headroom.
+# requestsStorage MUST carry a quantity suffix (Mi/Gi/Ti) — a bare
+# number like `300` is bytes, not gigabytes; the template below fails
+# the render rather than silently accepting one.
+#
+# The per-user cap above bounds agent ROWS, not PVCs: deleting an agent
+# with deleteData=false frees the owner's cap slot but only orphans the
+# PVC (it keeps counting here until a cluster admin reclaims it) — see
+# ADR-010's #139 amendment and issue #143. Any multi-user install that
+# relies on the cap for storage safety should keep storageQuota.enabled
+# true; the cap alone does not bound total storage.
 storageQuota:
   enabled: false
   persistentVolumeClaims: 30

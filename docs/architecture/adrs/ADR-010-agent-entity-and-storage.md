@@ -165,8 +165,9 @@ runtime-adjustable — that is #141):
   this cap — an application of the existing "admins may do everything"
   rule (ADR-011), not a new authorization rule. Exceeding it answers
   `409 agent_limit_reached` before any PVC is touched.
-- **Namespace storage `ResourceQuota`** (`storageQuota.*`, on by
-  default, chart-owned via `storage-quota.yaml`). A backstop below the
+- **Namespace storage `ResourceQuota`** (`storageQuota.*`, off by
+  default in the chart, turned on by dev-install, chart-owned via
+  `storage-quota.yaml`). A backstop below the
   per-user cap: it bounds the namespace's total PVC count and requested
   storage regardless of per-user caps, and also catches the
   infrastructure PVCs (PostgreSQL, the gateway's own data PVC, the
@@ -180,6 +181,18 @@ runtime-adjustable — that is #141):
   distinct from `409 agent_limit_reached` because the caller cannot
   self-resolve a full quota by deleting their own agent (someone else's
   PVCs may be what filled it), unlike their own per-user cap.
+
+The per-user cap bounds *rows*, not PVCs: deleting an agent with
+`deleteData=false` removes its row (freeing a cap slot) but only
+relabels the PVC orphaned (see above) — it keeps counting against the
+namespace quota until a cluster admin reclaims it. A user can loop
+create/orphan-delete to accumulate orphaned PVCs forever without ever
+exceeding their own cap. `storageQuota.enabled: true` is therefore the
+only bound on that storage; any install that relies on the per-user
+cap alone, with the quota left at its chart default of `false`, is not
+actually bounded. Tracked for a code fix (counting orphaned PVCs
+toward their owner, or disabling `deleteData=false` for non-admins) as
+issue #143.
 
 Both codes are new entries in the existing agent-creation error
 taxonomy (`docs/architecture/api.md`); neither reuses or replaces
