@@ -91,6 +91,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- CI runs on PRs into `milestone/**` branches too (`ci.yml`); until now
+  only PRs into `dev` and `main` were gated, and milestone PRs relied on
+  the local gate or a manual `workflow_dispatch`.
 - Root `AGENTS.md` (M6 wrap-up): invariant 5 pins harness images as
   `<box>:<tag>@sha256:<digest>`, invariant 6 covers the derived inference
   env and its template baking until M8, the index lists

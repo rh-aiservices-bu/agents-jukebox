@@ -81,10 +81,6 @@ shellcheck, helm lint/template):
   sandboxes (they need the user's MaaS key), and the fresh-cluster
   `controller` path (no `agent-sandbox-system` yet), which is covered
   by `controller-diff.test.sh` only.
-- **CI and milestone branches:** `ci.yml` runs only on PRs into `dev`
-  and `main`, so PRs into a milestone branch get no CI run. #127 was
-  validated through a `workflow_dispatch` run instead; PRs #114, #120
-  and #123 relied on the local gate.
 
 Next, in order: (1) the user opens the M6 PR into `dev`; (2) on the new
 cluster: install with `infra/dev-install`, create the providers with
