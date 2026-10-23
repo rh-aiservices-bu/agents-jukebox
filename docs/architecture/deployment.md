@@ -150,7 +150,7 @@ compatible version, that the current `oc` session has cluster-admin,
 that both storage classes exist, that the `keycloak-initial-admin`
 Secret exists in `KEYCLOAK_NAMESPACE` (checked for presence only, never
 read here), that `CONSOLE_TAG` actually exists in the image repository
-(replaces a past silent failure when the tag didn't exist — G1), and
+(replaces a past silent failure when the tag didn't exist), and
 warns on node disk pressure before a cold multi-image pull. Lists every
 failure it finds and exits non-zero rather than letting a later step
 fail confusingly.
@@ -212,7 +212,7 @@ never pruned.
 Reads the `agents-jukebox-gateway` client's current secret from the
 admin API and relays it straight into the `agents-jukebox-oidc` Secret
 — the value only ever exists as pipe bytes between two processes, never
-a shell variable or an argument (contracts, `.omp/plans/m6-118-blueprint.md`).
+a shell variable or an argument (`infra/dev-install/lib/keycloak.sh`).
 Restarts the console Deployment on an actual change only, since its
 OIDC token cache would otherwise keep replaying the old credential.
 
@@ -297,12 +297,12 @@ clones anything.
 have been relying on now need to be explicit in the params file rather
 than inherited from a previous release:
 
-- **`console.image.tag` has no chart default any more** (G1) — a
+- **`console.image.tag` has no chart default any more** — a
   render or upgrade with no tag set fails loudly instead of resolving
   to the stale `"0.3.3"` default that pointed at an image that doesn't
   exist. Set `CONSOLE_TAG` in the params file.
-- **`gitProviderName` is set explicitly by the recipe** (`github-clone`,
-  G3) — the chart's own default is still `git-provider` for chart
+- **`gitProviderName` is set explicitly by the recipe** (`github-clone`)
+  — the chart's own default is still `git-provider` for chart
   consumers who don't use this recipe; a hand-run `helm upgrade
   --reuse-values` from before #118 would have kept whatever value was
   already live, but `install.sh console`'s `--reset-values` does not

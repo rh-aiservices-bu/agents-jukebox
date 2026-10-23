@@ -100,9 +100,14 @@ coupling in `term.ts`.
 ccbox is wired (derived env, profile credential, binary) but excluded
 from live acceptance: MaaS's `/v1/messages` stream never sends its
 terminating chunk, so Claude Code hangs waiting for it
-(`docs/project/lessons.md`, `.omp/plans/m6-spike-sc.md`). Follow-up
-issue #124 for the fix (translating proxy, or an
-upstream fix); linked from `docs/project/plans/phase-3.md` row 6.3.
+([`lessons.md`](../project/lessons.md) § ccbox images, spike S-C in
+[`S8-provider-profiles.md`](../project/spikes/S8-provider-profiles.md)).
+Follow-up issue #124 for the fix (translating proxy, or an upstream
+fix); linked from `docs/project/plans/phase-3.md` row 6.3. cxbox has
+the same family of problem on `/v1/responses`: a plain prompt answers,
+but a tool-call turn never returns (#125). ompbox and ocbox, which use
+`/v1/chat/completions`, answer and run tool calls; qcbox is wired the
+same way and waits only on its provider carrying `OPENAI_API_KEY`.
 
 Credentials (ADR-012 [M9]) never rest in the console: the user enters a
 value in the agent's configuration, the backend creates an OpenShell
@@ -159,9 +164,16 @@ flowchart LR
 | `term/` | `POST /api/term/ticket` and the raw `'upgrade'` listener (Origin → ticket → name, rejected before the handshake), tmux + websocket bridge, starts the harness on first attach (#69) |
 | `admin/` | Catalog, global network policy, shared providers and volumes, quotas |
 
-Implemented today (M7): `gateway/`, `db/` (stores `user-store`,
-`oauth-state-store`; migrations `001`–`003`), `auth/`, `term/`, plus the
-Phase 0–2 modules (`repos`, `launch/`, `sandboxes/`) that M8 retires.
+Implemented today (M7 + M6): `gateway/`, `db/` (stores `user-store`,
+`oauth-state-store`; migrations `001`–`003`), `auth/`, `term/` (with
+the harness bootstrap in `term/bootstrap.ts`, #69), plus the Phase 0–2
+modules (`repos`, `launch/`, `sandboxes/`) that M8 retires;
+`launch/inference-env.ts` (#70) derives the per-harness MaaS env until
+the derivation moves to the inline create spec (M8). `ops/` (#118) is
+not a server module: `node dist/ops/cli.js <profiles|templates|status>`
+is a one-shot operator tool run inside the console pod by
+`infra/dev-install`, converging the platform provider profiles and the
+sandbox templates through the same `gateway/` facade.
 
 ## Console authentication
 

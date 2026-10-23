@@ -21,6 +21,7 @@ S11/S12 are new (issues #109–#113); 9.1, 9.3, 9.6 and 10.4 changed
 | (gateway OIDC enable) | #52 → M7 | 9.1 | #84 | 10.5 | #94 |
 | 6.0 | #109 | 9.2 | #85 | 10.6 | #112 |
 | 9.7 | #110 | 9.8 | #111 | 10.7 | #113 |
+| 6.5 | #115 | 6.6 | #118 | | |
 | | | | | 11.1–11.3 | #95–#97 |
 
 Read with: [`../overall-plan.md`](../overall-plan.md) (why this phase
@@ -84,6 +85,8 @@ without this; it is also the smallest milestone.
 | 6.2 | **Launch starts the harness.** Default sandbox command becomes the harness CLI inside the tmux session (not a login shell); `HOME` and harness state dirs live on the agent volume (M8) — for M6, on the sandbox's own workspace. Remove the free-text command and editor Select from the launch form. | Opening the terminal shows the harness prompt, not a shell; Start gives a fresh harness session on terminal attach (continuity: 8.3). | Real gateway, browser terminal, screenshot in the PR. |
 | 6.3 | **First end-to-end LLM call.** With the `m8-*` providers attached, a prompt typed in the harness returns a model answer through the MaaS endpoint; the real key never appears in the pod env. | One recorded transcript per harness that has a working provider profile (minimum: ompbox, plus an ompbox browser run). ccbox deferred to #124 (user decision 2026-10-23). | Real gateway; S8 spike record updated with the result, `lessons.md` gotcha 1 closed. **Note (#70):** ccbox is wired (derived env, profile, binary) but deferred: MaaS's `/v1/messages` stream never terminates and Claude Code hangs on it, tracked in #124 (translating proxy, or an upstream fix). Evidence covers the other four harnesses plus an ompbox browser run. |
 | 6.4 | **Harness network baselines.** Import `firewall-domains-<harness>.txt` from ccbox into `packages/shared` as the per-harness minimum egress allowlist (the hosts a harness needs to function at all). Data only; consumed by M9. | Shared constant per harness with a provenance comment and a test that it is non-empty and well-formed. | Unit tests. |
+| 6.5 | **CI builds and pushes the console image** (added 2026-10-22, user decision Q9 of the M6 planning). `console-image.yml` on `vX.Y.Z` tags and `workflow_dispatch`, registry token as a BuildKit secret only, digest in the job summary. | A dispatched run pushes `quay.io/rh-aiservices-bu/agents-jukebox:<branch-slug>-<shortsha>` and reports its digest; no token in any layer or build arg; the image runs on the dev cluster through `helm upgrade`. | CI run on the milestone branch plus a dev-cluster deploy; landed on `dev` directly (PR #116). |
+| 6.6 | **Reproducible dev-environment install recipe** (added 2026-10-22, dev cluster teardown). `infra/dev-install/install.sh`: idempotent steps from namespace to verify, Keycloak realm reconciled as code, provider profiles and templates through the backend ops CLI; provider credentials stay user-only. | On a new cluster, following only the repo: SSO login, `/api/auth/me` admin, six profiles and six templates, a sandbox at `ready`; re-runs are no-ops; no secret in the repo, output or history. | A fresh-namespace trial on a real cluster. |
 
 ### M7 — Platform: one image, PostgreSQL, login, UI shell
 

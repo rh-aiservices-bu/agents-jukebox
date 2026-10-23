@@ -305,9 +305,9 @@ Per-harness MaaS wiring verdicts (values omitted — see
 |---|---|---|
 | ompbox | yes | derived template env (`AIAND_BASE_URL`) + `--model` CLI shim |
 | ocbox | yes | a single JSON config blob in template env |
-| cxbox | yes | no template env; CLI needs `-c model_provider=…` flags (shim) |
+| cxbox | yes in the spike; live (#70): a prompt answers, a tool-call turn hangs on `/v1/responses` (#125) | no template env; CLI needs `-c model_provider=…` flags (shim) |
 | qcbox | yes, once the profile's `binaries` lists the node executable | derived template env (`OPENAI_BASE_URL`/`OPENAI_MODEL`) + `--auth-type openai` CLI shim |
-| ccbox | blocked | derived template env, but MaaS's `/v1/messages` stream never terminates and Claude Code hangs on it (see `docs/project/lessons.md`) |
+| ccbox | blocked, deferred to #124 | derived template env, but MaaS's `/v1/messages` stream never terminates and Claude Code hangs on it (see `docs/project/lessons.md`) |
 
 Auth is header-scoped by `auth_style`: `bearer` substitutes only into
 `Authorization`, so a profile presenting the key as `x-api-key` gets
