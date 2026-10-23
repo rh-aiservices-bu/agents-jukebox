@@ -9,7 +9,7 @@
 # Secret rules (ADR-014): nothing in here ever echoes a secret value,
 # passes one through argv, or writes one outside the two gitignored
 # logs/ paths this file defines (params file path is NOT secret; the
-# test-user password path is).
+# test-user password paths are).
 
 log() {
   printf '%s\n' "$*" >&2

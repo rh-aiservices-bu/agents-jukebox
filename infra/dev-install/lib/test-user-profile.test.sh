@@ -104,14 +104,14 @@ kc_api() {
       touch "$STATE_DIR/update-called"
       ;;
     "PUT /users/u1/groups/g-agents-jukebox-admins")
-      cat >/dev/null
+      cat >/dev/null </dev/null
       touch "$STATE_DIR/admin-group-add-called"
       ;;
     "DELETE /users/u1/groups/g-agents-jukebox-admins")
       touch "$STATE_DIR/admin-group-remove-called"
       ;;
-    "PUT /users/u1/groups/g-agents-jukebox-users") cat >/dev/null ;;
-    "PUT /users/u1/reset-password") cat >/dev/null ;;
+    "PUT /users/u1/groups/g-agents-jukebox-users") cat >/dev/null </dev/null ;;
+    "PUT /users/u1/reset-password") cat >/dev/null ;; # @- carries the real password; must read real stdin
     "GET /users/u1/groups")
       if [ -f "$STATE_DIR/groups.json" ]; then
         cat "$STATE_DIR/groups.json"
