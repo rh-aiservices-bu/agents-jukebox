@@ -91,6 +91,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- Root `AGENTS.md` (M6 wrap-up): invariant 5 pins harness images as
+  `<box>:<tag>@sha256:<digest>`, invariant 6 covers the derived inference
+  env and its template baking until M8, the index lists
+  `infra/dev-install/README.md`, and the instructions name the live-check
+  method (Keycloak login, API launch, `/term` over a WebSocket; one
+  sandbox at a time, no deletes in unattended runs).
 - The `m8-ccbox-claude-maas` and `m8-qcbox-qwen-maas` provider profiles'
   credential env var renamed to `ANTHROPIC_AUTH_TOKEN` and
   `OPENAI_API_KEY` (#70), matching what Claude Code and qwen read
