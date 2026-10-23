@@ -1,3 +1,4 @@
+import { bindAgentStore } from './agents/index.js';
 import { createApp } from './app.js';
 import {
   bindAuthStores,
@@ -25,6 +26,7 @@ async function run(): Promise<void> {
     launch: { gateway, config },
     term: { gateway, config },
     sandboxes: { gateway, config },
+    agents: { store: bindAgentStore(db) },
     staticDir: resolveStaticDir(process.env),
     db,
     logger: buildLoggerOptions(resolveLogLevel(process.env)),

@@ -38,3 +38,47 @@ export interface AgentShare {
   grantedBy: string; // sub of the owner or admin who granted it
   createdAt: string; // ISO
 }
+
+// Agent API (#78). Role of the caller on one agent; precedence owner > admin
+// > shared. A caller with no role never sees the agent (404, ADR-011 amendment).
+export type AgentRole = 'owner' | 'admin' | 'shared';
+
+// Input bounds enforced by the API (the DB columns are unbounded text).
+export const AGENT_DESCRIPTION_MAX_LENGTH = 500;
+export const AGENT_PRINCIPAL_MAX_LENGTH = 255;
+export const AGENT_SHARES_MAX = 100;
+
+export interface AgentSummary extends Agent {
+  status: AgentStatus;
+  role: AgentRole;
+}
+
+export interface AgentDetail extends AgentSummary {
+  shares: AgentShare[];
+}
+
+export interface CreateAgentRequest {
+  name: string;
+  description?: string; // default ''
+  harness: Harness;
+  storageMode?: StorageMode; // default 'private'
+  sharedVolumeName?: string | null; // only with storageMode 'shared'
+}
+
+export interface UpdateAgentRequest {
+  name?: string;
+  description?: string;
+}
+
+export interface ShareGrantRequest {
+  principalType: PrincipalType;
+  principal: string; // a user `sub` or a Keycloak group name
+}
+
+export interface ReplaceSharesRequest {
+  shares: ShareGrantRequest[];
+}
+
+export interface ReplaceSharesResponse {
+  shares: AgentShare[];
+}

@@ -166,14 +166,18 @@ flowchart LR
 
 Implemented today (M7 + M6, M8 in progress): `gateway/`, `db/` (stores `user-store`,
 `oauth-state-store`, `agent-store`; #77: `agents` + `agent_shares`,
-visibility query, share replacement; migrations `001`–`004`), `auth/`,
-`term/` (with the harness bootstrap in `term/bootstrap.ts`, #69), plus
+visibility query, share replacement, admin listing `listAllAgents`;
+migrations `001`–`004`), `auth/`, `agents/` (#78: the agent API and its
+authorization helper `loadAgentForUser`, routes in
+[`api.md`](api.md)), `term/` (with the harness bootstrap in
+`term/bootstrap.ts`, #69), plus
 the Phase 0–2 modules (`repos`, `launch/`, `sandboxes/`) that M8
 retires; `launch/inference-env.ts` (#70) derives the per-harness MaaS
 env until the derivation moves to the inline create spec (M8). Agent
 ids are caller-generated UUIDs, names unique per owner, strangers'
 visibility resolved by `listVisibleAgents` / `resolveAgentAccess`
-(owner / shared; admin overlaid by the API, 8.2). `ops/` (#118) is
+(owner / shared; the API overlays admin and answers strangers 404,
+ADR-011 amendment of 2026-10-23). `ops/` (#118) is
 not a server module: `node dist/ops/cli.js <profiles|templates|status>`
 is a one-shot operator tool run inside the console pod by
 `infra/dev-install`, converging the platform provider profiles and the

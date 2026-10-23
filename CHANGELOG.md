@@ -10,6 +10,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Agent API (#78): `GET`/`POST /api/agents`, `GET`/`PATCH`/`DELETE
+  /api/agents/:id`, `PUT /api/agents/:id/shares` behind the session
+  gate. Every by-id route goes through `loadAgentForUser` (owner, admin,
+  shared): strangers and malformed ids get 404, and shared principals
+  get 403 on rename/description, delete and shares. `status` is `off`
+  until 8.4; `deleteData` is required and acted on by 8.3;
+  `storageMode: shared` answers `shared_volume_not_registered` until the
+  registry (#92). Store: `listAllAgents`, `AgentNotFoundError`. Routes
+  in `docs/architecture/api.md`; ADR-011 amended.
 - Migration `004-agents.sql` (`agents`, `agent_shares`), `agent-store`
   (create/get/update/delete, single-query visibility for owner ∪ user
   share ∪ group share, atomic `replaceShares`), shared types `Agent`,

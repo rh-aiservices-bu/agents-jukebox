@@ -1,6 +1,7 @@
 export {
   type AgentAccess,
   AgentNameTakenError,
+  AgentNotFoundError,
   AgentOwnerUnknownError,
   type AgentPatch,
   type AgentPrincipal,
@@ -11,6 +12,7 @@ export {
   getAgent,
   getAgentWithShares,
   listAgentShares,
+  listAllAgents,
   listVisibleAgents,
   replaceShares,
   resolveAgentAccess,

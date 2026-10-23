@@ -102,6 +102,13 @@ export class AgentOwnerUnknownError extends Error {
   }
 }
 
+export class AgentNotFoundError extends Error {
+  constructor() {
+    super('agent not found');
+    this.name = 'AgentNotFoundError';
+  }
+}
+
 function isConstraintViolation(err: unknown, code: string, constraint: string): boolean {
   const e = err as { code?: unknown; constraint?: unknown };
   return e?.code === code && e?.constraint === constraint;
@@ -211,6 +218,12 @@ export async function listVisibleAgents(
   return result.rows.map(toAgent);
 }
 
+// Admin listing (#78): every agent, same order as listVisibleAgents.
+export async function listAllAgents(db: Queryable): Promise<Agent[]> {
+  const result = await db.query<AgentRow>('SELECT * FROM agents ORDER BY created_at, id');
+  return result.rows.map(toAgent);
+}
+
 export async function updateAgent(
   db: Queryable,
   id: string,
@@ -264,22 +277,29 @@ export async function replaceShares(
   }
   const principalTypes = grants.map((g) => g.principalType);
   const principals = grants.map((g) => g.principal);
-  await db.query(
-    `WITH wanted AS (
-       SELECT DISTINCT u.principal_type, u.principal
-       FROM unnest($2::text[], $3::text[]) AS u(principal_type, principal)
-     ), removed AS (
-       DELETE FROM agent_shares s
-       WHERE s.agent_id = $1
-         AND NOT EXISTS (
-           SELECT 1 FROM wanted w
-           WHERE w.principal_type = s.principal_type AND w.principal = s.principal
-         )
-     )
-     INSERT INTO agent_shares (agent_id, principal_type, principal, granted_by)
-     SELECT $1, w.principal_type, w.principal, $4 FROM wanted w
-     ON CONFLICT (agent_id, principal_type, principal) DO NOTHING`,
-    [agentId, principalTypes, principals, grantedBy],
-  );
+  try {
+    await db.query(
+      `WITH wanted AS (
+         SELECT DISTINCT u.principal_type, u.principal
+         FROM unnest($2::text[], $3::text[]) AS u(principal_type, principal)
+       ), removed AS (
+         DELETE FROM agent_shares s
+         WHERE s.agent_id = $1
+           AND NOT EXISTS (
+             SELECT 1 FROM wanted w
+             WHERE w.principal_type = s.principal_type AND w.principal = s.principal
+           )
+       )
+       INSERT INTO agent_shares (agent_id, principal_type, principal, granted_by)
+       SELECT $1, w.principal_type, w.principal, $4 FROM wanted w
+       ON CONFLICT (agent_id, principal_type, principal) DO NOTHING`,
+      [agentId, principalTypes, principals, grantedBy],
+    );
+  } catch (err) {
+    if (isConstraintViolation(err, '23503', 'agent_shares_agent_fk')) {
+      throw new AgentNotFoundError();
+    }
+    throw err;
+  }
   return listAgentShares(db, agentId);
 }

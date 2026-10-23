@@ -5,11 +5,15 @@ import { join } from 'node:path';
 import type { Pool } from 'pg';
 import { expect, it } from 'vitest';
 import {
+  AgentNameTakenError,
+  AgentNotFoundError,
+  AgentOwnerUnknownError,
   type CreateAgentInput,
   createAgent,
   deleteAgent,
   getAgent,
   getAgentWithShares,
+  listAllAgents,
   listVisibleAgents,
   replaceShares,
   resolveAgentAccess,
@@ -17,7 +21,6 @@ import {
   upsertUser,
 } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
-import { AgentNameTakenError, AgentOwnerUnknownError } from '../db/stores/agent-store.js';
 import { createTestSchema, describeWithDatabase } from './helpers/test-database.js';
 
 function newAgent(overrides: Partial<CreateAgentInput> = {}): CreateAgentInput {
@@ -354,7 +357,20 @@ describeWithDatabase('agent store (integration)', () => {
     await withAgentsDb(async (pool) => {
       await expect(
         replaceShares(pool, randomUUID(), [{ principalType: 'user', principal: 'bob' }], 'alice'),
-      ).rejects.toMatchObject({ code: '23503', constraint: 'agent_shares_agent_fk' });
+      ).rejects.toThrow(AgentNotFoundError);
+    });
+  });
+
+  it('listAllAgents returns every agent in creation order', async () => {
+    await withAgentsDb(async (pool) => {
+      const a1 = await createAgent(pool, newAgent({ name: 'a1', ownerSub: 'alice' }));
+      await new Promise((r) => setTimeout(r, 10));
+      const a2 = await createAgent(pool, newAgent({ name: 'a2', ownerSub: 'alice' }));
+      await new Promise((r) => setTimeout(r, 10));
+      const a3 = await createAgent(pool, newAgent({ name: 'a3', ownerSub: 'dave' }));
+
+      const all = await listAllAgents(pool);
+      expect(all.map((a) => a.id)).toEqual([a1.id, a2.id, a3.id]);
     });
   });
 });

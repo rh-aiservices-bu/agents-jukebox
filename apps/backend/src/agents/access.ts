@@ -1,0 +1,95 @@
+// Agent authorization helper (#78). Every agent route (now and later: 8.4,
+// 8.5, M9) resolves the agent and the caller's role through
+// `loadAgentForUser(req, id, { requireOwner })` before it reads the request
+// body, and sends `lookup.body` with `lookup.status` unchanged on a
+// not-ok result. See the behavior table in docs/architecture/api.md §
+// Roles and the ADR-011 amendment
+// (docs/architecture/adrs/ADR-011-users-ownership-sharing-admin.md).
+import type { Agent, AgentRole, AgentShare } from '@agents-jukebox/shared';
+import type { FastifyRequest } from 'fastify';
+import { isAdmin } from '../auth/session.js';
+import { type AgentPrincipal, type AgentWithShares, resolveAgentAccess } from '../db/index.js';
+import type { AgentStore } from './store.js';
+
+export interface AgentErrorBody {
+  error: { code: string; message: string };
+}
+
+export function agentError(code: string, message: string): AgentErrorBody {
+  return { error: { code, message } };
+}
+
+// One constant body for "no such agent" and "not yours": a stranger can't
+// tell the two apart (ADR-011 amendment, #78).
+export const AGENT_NOT_FOUND: AgentErrorBody = agentError('agent_not_found', 'agent not found');
+export const AGENT_OWNER_REQUIRED: AgentErrorBody = agentError(
+  'agent_owner_required',
+  'only the agent owner or an administrator can do this',
+);
+// One constant body for both name-collision sites (create, rename): #78.
+export const AGENT_NAME_TAKEN: AgentErrorBody = agentError(
+  'agent_name_taken',
+  'an agent with this name already exists',
+);
+
+export interface AgentCaller extends AgentPrincipal {
+  admin: boolean;
+}
+
+export interface AgentAccessOptions {
+  requireOwner: boolean;
+}
+
+export type AgentLookup =
+  | { ok: true; agent: Agent; shares: AgentShare[]; role: AgentRole }
+  | { ok: false; status: 403 | 404; body: AgentErrorBody };
+
+/** Pure decision table (unit-tested in agent-access.test.ts). */
+export function decideAgentAccess(
+  found: AgentWithShares | undefined,
+  caller: AgentCaller,
+  opts: AgentAccessOptions,
+): AgentLookup {
+  if (found === undefined) {
+    return { ok: false, status: 404, body: AGENT_NOT_FOUND };
+  }
+  const access = resolveAgentAccess(found.agent, found.shares, caller);
+  const role: AgentRole | 'none' =
+    access === 'owner' ? 'owner' : caller.admin ? 'admin' : access === 'shared' ? 'shared' : 'none';
+  if (role === 'none') {
+    return { ok: false, status: 404, body: AGENT_NOT_FOUND };
+  }
+  if (role === 'shared' && opts.requireOwner) {
+    return { ok: false, status: 403, body: AGENT_OWNER_REQUIRED };
+  }
+  return { ok: true, agent: found.agent, shares: found.shares, role };
+}
+
+export function callerFromRequest(
+  req: FastifyRequest,
+  adminGroup: string | undefined,
+): AgentCaller {
+  return {
+    sub: req.user.sub,
+    groups: req.user.groups,
+    admin: adminGroup !== undefined && isAdmin(req.user, { adminGroup }),
+  };
+}
+
+export type LoadAgentForUser = (
+  req: FastifyRequest,
+  id: string,
+  opts: AgentAccessOptions,
+) => Promise<AgentLookup>;
+
+export function createAgentAccess(deps: {
+  store: AgentStore;
+  adminGroup: string | undefined;
+}): LoadAgentForUser {
+  return async (req, id, opts) =>
+    decideAgentAccess(
+      await deps.store.getAgentWithShares(id),
+      callerFromRequest(req, deps.adminGroup),
+      opts,
+    );
+}
