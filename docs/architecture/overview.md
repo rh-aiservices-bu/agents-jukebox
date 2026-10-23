@@ -106,8 +106,8 @@ Follow-up issue #124 for the fix (translating proxy, or an upstream
 fix); linked from `docs/project/plans/phase-3.md` row 6.3. cxbox has
 the same family of problem on `/v1/responses`: a plain prompt answers,
 but a tool-call turn never returns (#125). ompbox and ocbox, which use
-`/v1/chat/completions`, answer and run tool calls; qcbox is wired the
-same way and waits only on its provider carrying `OPENAI_API_KEY`.
+`/v1/chat/completions`, answer and run tool calls, and so does qcbox
+once its provider carries `OPENAI_API_KEY`.
 
 Credentials (ADR-012 [M9]) never rest in the console: the user enters a
 value in the agent's configuration, the backend creates an OpenShell

@@ -82,7 +82,8 @@ instruction), and a codex tool call with
 - Live after #70 (console rev 15): ompbox and ocbox pass prompt and tool
   call; cxbox answers but its tool-call turn hangs on `/v1/responses`
   (#125); ccbox is deferred to #124 (a translating proxy to
-  `/v1/chat/completions`, or an upstream fix); qcbox awaits its provider
-  recreated under the new name.
+  `/v1/chat/completions`, or an upstream fix); qcbox passes prompt and
+  tool call (2026-10-23), after its provider was recreated under the new
+  name.
 - Facts kept in [`lessons.md`](../lessons.md) (MaaS model ids,
   unterminated streams, aliasing, the qwen wrapper path, codex env).

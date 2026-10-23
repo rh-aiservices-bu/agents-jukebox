@@ -4,10 +4,9 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-10-23 — **M6 — Harness runs is integrated on
-`milestone/m6-harness-runs`** (PRs #114, #120, #123 and #127, plus
-issue #115 via PR #116 on `dev`). The milestone PR into `dev` is #129,
-open until qcbox answers. M7 is
+Updated: 2026-10-23 — **M6 — Harness runs is merged into `dev`**
+(PR #129, `7c41f8ea`; milestone PRs #114, #120, #123 and #127, plus
+issue #115 via PR #116 on `dev`); #70 and #118 are closed. M7 is
 on `dev` (PR #104) and was deployed and browser-validated on the dev
 cluster during M6. **The dev cluster (`cluster-7cvpm`) is torn down the
 night of 2026-10-23**; a new one comes the week of 2026-10-26, installed
@@ -17,8 +16,7 @@ with the #118 recipe.
 
 Phase 3 — plan in [`plans/phase-3.md`](plans/phase-3.md), decisions in
 ADR-010 to ADR-014, GitHub milestones M6–M11 with one issue per plan
-item. **M6 is done except for qcbox's first answer** (a provider
-recreation, see below). **Next: M8 — Agents** (8.1 schema → 8.2 API →
+item. **M6 is done.** **Next: M8 — Agents** (8.1 schema → 8.2 API →
 8.3/8.4 volume and lifecycle → 8.5 terminal → 8.6 UI; 8.7 last), on the
 new cluster.
 
@@ -54,8 +52,11 @@ shellcheck, helm lint/template):
   `ANTHROPIC_AUTH_TOKEN` / `OPENAI_API_KEY`. Live (console rev 15,
   gemma4): **ompbox** prompt + tool call PASS (6.3 minimum), **ocbox**
   PASS, **cxbox** prompt PASS but the tool call hangs (#125), **qcbox**
-  postponed (provider still on `QWEN_API_KEY`), **ccbox** deferred
-  (#124). The key is the `openshell:resolve:env:` placeholder in every
+  PASS on 2026-10-23 after the user recreated its provider with
+  `OPENAI_API_KEY` (no missing-key dialog, `pong` answered, the
+  `uname -a` tool call ran;
+  [#70 comment](https://github.com/rh-aiservices-bu/agents-jukebox/issues/70#issuecomment-6362848086)),
+  **ccbox** deferred (#124). The key is the `openshell:resolve:env:` placeholder in every
   sandbox.
 - **#71 (6.4) network baselines** — done in M7 (data in
   `packages/shared`).
@@ -95,10 +96,9 @@ shellcheck, helm lint/template):
   [S14](spikes/S14-stop-start-continuity.md) and
   [S15](spikes/S15-maas-first-call.md).
 
-Next, in order: (1) merge #129 into `dev` once qcbox answers; (2) on the new
-cluster: install with `infra/dev-install`, create the providers with
-the renamed credentials (`providers.md`), launch one sandbox per
-harness and rerun the qcbox prompt; (3) **M8 — Agents**.
+Next, in order: (1) on the new cluster: install with
+`infra/dev-install`, create the providers (`providers.md`) and launch
+one sandbox per harness; (2) **M8 — Agents**.
 
 ## What works today (dev cluster, console helm rev 15, image `milestone-m6-harness-runs-1349521`)
 
@@ -107,8 +107,8 @@ harness and rerun the qcbox prompt; (3) **M8 — Agents**.
 - Launch from the API, the harness CLI starting in tmux in the repo dir,
   attach / re-attach through `/term`, exit to a login shell, Stop/Start,
   delete.
-- A model answer through MaaS for ompbox and ocbox (prompt and tool
-  call) and cxbox (prompt only), with the key held by the provider.
+- A model answer through MaaS for ompbox, ocbox and qcbox (prompt and
+  tool call) and cxbox (prompt only), with the key held by the provider.
 - Sandbox create / list / status / logs / stop / start / delete through
   the facade; the per-sandbox filesystem policy on every launch.
 
@@ -119,9 +119,6 @@ harness and rerun the qcbox prompt; (3) **M8 — Agents**.
   fix).
 - **cxbox tool calls hang** on MaaS `/v1/responses` (#125); bubblewrap
   cannot run under OpenShell (#119).
-- **qcbox** needs its provider recreated with `OPENAI_API_KEY`
-  (`infra/dev-install/providers.md` §4b); its interactive answer is
-  unverified.
 - Repo names with `.` or `_` fail launch with a 500: the gateway only
   accepts lowercase alphanumerics and `-` in sandbox names (#121).
 - Sandbox delete through the Route often returns 504, though the delete
@@ -166,8 +163,7 @@ harness and rerun the qcbox prompt; (3) **M8 — Agents**.
   the four offline questions with yes: `helm get values` keeps the
   `null`s, templates come back `unchanged 6`, CLI 0.1.5 has `provider
   get/update`, and the service credential can import profiles.
-- **#70:** the qcbox answer after the provider rename; the ccbox and
-  cxbox stream fixes (#124, #125).
+- **#70:** the ccbox and cxbox stream fixes (#124, #125).
 - **#69:** a browser screenshot of the harness prompt (the live check
   drove `/term` over a WebSocket the way `Terminal.tsx` does).
 - **M7 leftovers:** Keycloak logout
@@ -185,10 +181,11 @@ release `agents-jukebox` **rev 15**, image
 overlay setting `JUKEBOX_LLM_BASE_URL` / `JUKEBOX_LLM_MODEL` (gemma4);
 rollback `helm rollback agents-jukebox 14`. Templates re-seeded with the
 derived env (`unchanged 6` on re-run). Profiles converged to the
-committed YAML on 2026-10-23 (`updated 5`), so `m8-ccbox-claude-maas`
-and `m8-qcbox-qwen-maas` now carry the new credential names; the
-providers created before #70 must be recreated (`providers.md` §4b).
-Sandboxes: only `ccbox-hello-world2` (stopped).
+committed YAML on 2026-10-23 (`updated 5`, status 6/6 and 6/6), so
+`m8-ccbox-claude-maas` and `m8-qcbox-qwen-maas` carry the new
+credential names; the user recreated the qcbox provider with
+`OPENAI_API_KEY`. Sandboxes: `ccbox-hello-world2` (stopped) and
+`qcbox-hello-world3` (left running).
 Keycloak realm `agents-jukebox`: `/api/auth/callback` and the legacy
 `/callback` redirect URIs, `agents-jukebox-admins` group, test user
 `console-user` (password in `logs/credentials/dev-install/`).

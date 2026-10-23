@@ -36,8 +36,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   the term bootstrap's wrapper script for qwen, codex and omp
   (`apps/backend/src/term/bootstrap.ts`). The six provider profiles are
   committed under `infra/openshell/profiles/` (no secret values).
-  Verified live with gemma4: ompbox and ocbox answer and run tool
-  calls; cxbox answers but its tool-call turn hangs (#125); ccbox is
+  Verified live with gemma4: ompbox, ocbox and qcbox answer and run
+  tool calls (qcbox after its provider was recreated with
+  `OPENAI_API_KEY`); cxbox answers but its tool-call turn hangs (#125); ccbox is
   wired but deferred to #124 (MaaS's `/v1/messages` stream never
   terminates, `docs/project/lessons.md`).
 - Dev-environment install recipe (#118): `infra/dev-install/install.sh`
@@ -253,8 +254,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - cxbox tool-call turns hang on MaaS `/v1/responses` (#125); codex's
   bubblewrap sandbox cannot run under OpenShell and it copies ~430 MB
   per start (#119).
-- qcbox's MaaS answer is unverified until its provider is recreated with
-  `OPENAI_API_KEY`.
 - omp's tree-sitter grammar downloads fail against the read-only natives
   dir (#117).
 - Launch returns 500 for a repo name with `.` or `_` (#121); a sandbox
