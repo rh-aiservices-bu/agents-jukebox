@@ -210,9 +210,11 @@ _group_id() {
 
 # --- optional test user ----------------------------------------------------
 
-# Returns 0 (changed) on create or a group-membership fix, 1 (unchanged)
-# when the user already exists with both group memberships. Never resets
-# the password on an existing user (spec). Called from inside step_realm's
+# Returns 0 (changed) on create, a profile-field fix (F5:
+# firstName/lastName/email/emailVerified/requiredActions) or a
+# group-membership fix, 1 (unchanged) when the user already exists with
+# both group memberships and an up-to-date profile. Never resets the
+# password on an existing user (spec). Called from inside step_realm's
 # own `if`, so (review finding B4) every mutating/relied-upon call here
 # needs its own `|| die`.
 _realm_ensure_test_user() {
@@ -228,14 +230,27 @@ _realm_ensure_test_user() {
   [ -n "$users_id" ] || die "group agents-jukebox-users missing; run the groups reconcile first"
 
   if [ -z "$existing" ]; then
-    jq -n --arg u "$TEST_USER" --arg e "$email" '{username:$u, email:$e, enabled:true, emailVerified:true}' |
+    # firstName/lastName (F5): without them, Keycloak forces its
+    # "Update Account Information" required action at the user's first
+    # login — a form the curl-based and browser login flows both hit
+    # before a session is ever issued. requiredActions: [] (explicit,
+    # not just omitted) so a fresh user never starts with that action
+    # pending in the first place. lastName is plain "dev-install", no
+    # parentheses (R1): Keycloak's default user-profile validator
+    # (person-name-prohibited-characters) rejects
+    # <>&"$%!#?§;*~/\|^=[]{}() in firstName/lastName with a 400
+    # error-person-name-invalid-character, which died on both the
+    # create and the reconcile path below.
+    jq -n --arg u "$TEST_USER" --arg e "$email" \
+      '{username:$u, email:$e, firstName:$u, lastName:"dev-install", enabled:true, emailVerified:true, requiredActions:[]}' |
       kc_api POST '/users' --data-binary @- ||
       die "failed to create test user $TEST_USER"
     existing=$(kc_api GET "/users?username=${TEST_USER}&exact=true" | jq -c '.[0] // empty') ||
       die "failed to re-fetch test user $TEST_USER after creating it"
     user_id=$(jq -r '.id' <<<"$existing")
-    [ -n "$user_id" ] && [ "$user_id" != "null" ] ||
+    if [ -z "$user_id" ] || [ "$user_id" = "null" ]; then
       die "test user $TEST_USER not found immediately after creating it"
+    fi
 
     kc_api PUT "/users/${user_id}/groups/${admins_id}" --data-binary '{}' ||
       die "failed to add test user $TEST_USER to agents-jukebox-admins"
@@ -262,6 +277,24 @@ existing user (by design)."
   fi
 
   user_id=$(jq -r '.id' <<<"$existing")
+
+  # Reconcile the profile fields idempotently (F5): a user created
+  # before this fix (or by hand) is missing firstName/lastName and
+  # still has Keycloak's "Update Account Information" required action
+  # pending, which blocks login the same way a fresh unfixed create
+  # would. Per-resource GET/merge/PUT, never `partialImport` (same
+  # convention as every other reconcile in this file), and this never
+  # touches the password.
+  local wanted merged
+  wanted=$(jq -n --arg e "$email" --arg u "$TEST_USER" \
+    '{email:$e, firstName:$u, lastName:"dev-install", enabled:true, emailVerified:true, requiredActions:[]}')
+  merged=$(jq -S -c -n --argjson live "$existing" --argjson want "$wanted" '$live * $want')
+  if [ "$(jq -S -c . <<<"$existing")" != "$merged" ]; then
+    printf '%s' "$merged" | kc_api PUT "/users/${user_id}" --data-binary @- ||
+      die "failed to reconcile profile fields for test user $TEST_USER"
+    changed=1
+  fi
+
   local member_ids
   member_ids=$(kc_api GET "/users/${user_id}/groups" | jq -r '.[].id') ||
     die "failed to list group memberships for test user $TEST_USER"

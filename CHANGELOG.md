@@ -176,6 +176,24 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - Vite dev proxy key is `/term/` (trailing slash) instead of `/term`:
   Vite matches proxy keys by prefix, so the bare key also sent the SPA
   route `/terminal/<name>` to the backend in `pnpm dev` (#75).
+- Dev-install trial findings (#118), from a fresh-namespace run on a live
+  cluster: the SCC uid-range jsonpath never matched on oc 4.22.18
+  (escaped-dot form), `grep -q` on the gateway log died under
+  `set -o pipefail` on SIGPIPE from a still-writing `oc logs` even when
+  the match was found, `_ensure_console_secret` (and three similar
+  lookups) died under `set -e` the moment the looked-up resource
+  legitimately didn't exist yet, `controller` never reported `unchanged`
+  and re-wrote the live controller's managedFields on every run (now
+  gated on a read-only `oc diff --server-side`), and the Keycloak test
+  user was created without a name, forcing Keycloak's "Update Account
+  Information" prompt at first login. A re-verify on the fix branch
+  found four more: the test user's name still tripped Keycloak's
+  person-name validator on a stray `(`/`)`, the new `oc diff
+  --server-side` gate died instead of skipping on a fresh cluster
+  where `agent-sandbox-system` doesn't exist yet, `helm pull`'s own
+  "Pulled:"/"Digest:" stdout (helm 4) corrupted the captured gateway
+  chart path and broke `gateway` with "invalid chart URL format", and
+  `check` didn't require `diff`, which `oc diff` now needs.
 
 ### Known issues
 

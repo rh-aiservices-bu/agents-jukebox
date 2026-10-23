@@ -183,6 +183,15 @@ jobs:
         run: pnpm lint
       - name: Shellcheck
         run: shellcheck -x infra/dev-install/*.sh infra/dev-install/lib/*.sh .github/scripts/*.sh
+      - name: Dev-install unit tests
+        run: |
+          status=0
+          for t in infra/dev-install/lib/*.test.sh; do
+            echo "::group::$t"
+            bash "$t" || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
       - name: Typecheck
         run: pnpm typecheck
       - name: Build

@@ -29,14 +29,14 @@ step_check() {
   # first, which sidesteps the question entirely.
   local failures=() warnings=() tool
 
-  for tool in oc helm jq yq curl base64 sha256sum; do
+  for tool in oc helm jq yq curl base64 sha256sum diff; do
     command -v "$tool" >/dev/null 2>&1 || failures+=("missing tool: $tool")
   done
 
   if command -v helm >/dev/null 2>&1 && ! _check_tool_version_ok; then
     failures+=("helm >= 3.14 required ($(helm version --short 2>/dev/null))")
   fi
-  if command -v yq >/dev/null 2>&1 && ! yq --version 2>&1 | grep -q ' v4\.'; then
+  if command -v yq >/dev/null 2>&1 && ! yq --version 2>&1 | grep ' v4\.' >/dev/null; then
     failures+=("yq v4 required ($(yq --version 2>&1))")
   fi
 
@@ -55,11 +55,15 @@ step_check() {
     local node pressure allocatable bytes
     while IFS= read -r node; do
       [ -z "$node" ] && continue
-      pressure=$(oc get node "$node" -o jsonpath='{range .status.conditions[?(@.type=="DiskPressure")]}{.status}{end}' 2>/dev/null)
+      # `|| true`: a transient per-node query failure (RBAC hiccup, node
+      # gone since the enumeration above) must not abort the whole `check`
+      # step under `set -e` — it's one line of diagnostics among many,
+      # same reasoning as F3 below.
+      pressure=$(oc get node "$node" -o jsonpath='{range .status.conditions[?(@.type=="DiskPressure")]}{.status}{end}' 2>/dev/null) || true
       if [ "$pressure" = "True" ]; then
         warnings+=("node $node reports DiskPressure=True — pre-pull harness images one at a time (lessons.md)")
       fi
-      allocatable=$(oc get node "$node" -o jsonpath='{.status.allocatable.ephemeral-storage}' 2>/dev/null)
+      allocatable=$(oc get node "$node" -o jsonpath='{.status.allocatable.ephemeral-storage}' 2>/dev/null) || true
       if [ -n "$allocatable" ] && command -v numfmt >/dev/null 2>&1; then
         bytes=$(numfmt --from=iec "$allocatable" 2>/dev/null || echo 0)
         if [ "${bytes:-0}" -gt 0 ] && [ "$bytes" -lt $((60 * 1024 * 1024 * 1024)) ]; then
@@ -109,7 +113,12 @@ step_check() {
 ensure_ns_uid() {
   if [ -z "${NS_UID:-}" ]; then
     local range
-    range=$(oc get namespace "$NS" -o jsonpath="{.metadata.annotations['openshift.io/sa.scc.uid-range']}" 2>/dev/null)
+    # The bracket-quoted form (`annotations['openshift.io/sa.scc.uid-range']`)
+    # reads as valid Go-template jsonpath syntax but returns empty against
+    # oc 4.22.18 — verified: it only ever matched by accident on older oc
+    # versions. The escaped-dot form is the one that actually resolves a
+    # dotted annotation key on 4.22.18.
+    range=$(oc get namespace "$NS" -o jsonpath='{.metadata.annotations.openshift\.io/sa\.scc\.uid-range}' 2>/dev/null)
     [ -n "$range" ] || die "namespace $NS has no openshift.io/sa.scc.uid-range annotation yet; run 'namespace' first"
     NS_UID="${range%%/*}"
   fi
@@ -143,23 +152,53 @@ step_controller() {
     die "sha256 mismatch for sandbox.yaml (pin: $SANDBOX_SHA256)"
   fi
 
-  local out status=0
-  out=$(oc apply --server-side --field-manager=agents-jukebox-dev-install -f "$file" 2>&1) || status=$?
-  if [ "$status" -ne 0 ]; then
-    if printf '%s' "$out" | grep -qi 'conflict' && printf '%s' "$out" | grep -qi 'mozilla'; then
-      log "warning: Mozilla field-manager conflict on apply (lessons.md G6) — retrying with --force-conflicts"
-      out=$(oc apply --server-side --field-manager=agents-jukebox-dev-install --force-conflicts -f "$file" 2>&1) ||
-        die "oc apply --force-conflicts failed:${out:+$'\n'}$out"
-    else
-      die "oc apply failed:${out:+$'\n'}$out"
-    fi
+  # Decide with a read-only diff first (F4): `oc apply --server-side`
+  # always reports `serverside-applied`, never `unchanged` — every run
+  # re-owns the same fields it already owns, even with no spec change —
+  # which broke this step's idempotency contract and re-wrote
+  # managedFields (dropping any prior field manager, e.g.
+  # kubectl-client-side-apply) on every `all` run. `oc diff
+  # --server-side` follows `diff(1)`'s own convention: exit 0 = no diff,
+  # 1 = a diff, anything else = an error evaluating the diff. This also
+  # means a controller someone else installed is never re-owned when its
+  # spec already matches ours.
+  local diff_out diff_status=0
+  if oc get namespace agent-sandbox-system >/dev/null 2>&1; then
+    diff_out=$(oc diff --server-side --field-manager=agents-jukebox-dev-install -f "$file" 2>&1) || diff_status=$?
+  else
+    # R2: on a fresh cluster, agent-sandbox-system doesn't exist yet.
+    # `oc diff --server-side` tries to fetch live state for every
+    # namespaced object sandbox.yaml creates INSIDE that namespace to
+    # compute the diff, and that GET 404s the moment the namespace
+    # itself is missing — "Error from server (NotFound): namespaces
+    # ... not found", exit 2, not a clean "no live object" per item.
+    # There is nothing to diff against before anything has ever been
+    # applied, so skip the diff and go straight to the apply.
+    diff_status=1
   fi
 
-  if printf '%s\n' "$out" | grep -qv ' unchanged$'; then
-    printf '%s\n' "$out"
-  else
-    log "unchanged"
-  fi
+  case "$diff_status" in
+    0)
+      log "unchanged"
+      ;;
+    1)
+      local out status=0
+      out=$(oc apply --server-side --field-manager=agents-jukebox-dev-install -f "$file" 2>&1) || status=$?
+      if [ "$status" -ne 0 ]; then
+        if printf '%s' "$out" | grep -qi 'conflict' && printf '%s' "$out" | grep -qi 'mozilla'; then
+          log "warning: Mozilla field-manager conflict on apply (lessons.md G6) — retrying with --force-conflicts"
+          out=$(oc apply --server-side --field-manager=agents-jukebox-dev-install --force-conflicts -f "$file" 2>&1) ||
+            die "oc apply --force-conflicts failed:${out:+$'\n'}$out"
+        else
+          die "oc apply failed:${out:+$'\n'}$out"
+        fi
+      fi
+      printf '%s\n' "$out"
+      ;;
+    *)
+      die "oc diff --server-side failed (exit $diff_status):${diff_out:+$'\n'}$diff_out"
+      ;;
+  esac
 
   oc -n agent-sandbox-system rollout status deploy/agent-sandbox-controller --timeout=5m
 }
@@ -171,7 +210,14 @@ _gateway_chart_tgz() {
   _ensure_cache_dir
   tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "helm-chart-${GATEWAY_CHART_VERSION}.tgz" -print -quit 2>/dev/null)
   if [ -z "$tgz" ]; then
-    helm pull "$GATEWAY_CHART_REF" --version "$GATEWAY_CHART_VERSION" -d "$CACHE_DIR"
+    # R3: this whole function's stdout is what the caller captures
+    # (`tgz="$(_gateway_chart_tgz)"`) — helm 4 prints "Pulled: …" /
+    # "Digest: …" on its OWN stdout, which without redirection becomes
+    # part of that capture too, so `$tgz` ends up as those two lines
+    # plus the real path and every later `helm upgrade -f values
+    # "$release" "$tgz"` dies with "invalid chart URL format: Pulled:
+    # …". Send it to stderr instead — still visible, never captured.
+    helm pull "$GATEWAY_CHART_REF" --version "$GATEWAY_CHART_VERSION" -d "$CACHE_DIR" >&2
     tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "helm-chart-${GATEWAY_CHART_VERSION}.tgz" -print -quit 2>/dev/null)
   fi
   [ -n "$tgz" ] || die "helm pull did not produce the expected gateway chart tgz"
@@ -262,7 +308,14 @@ step_oidc_enable() {
   _write_gateway_values "$values" 1
   helm_converge openshell "$tgz" "$values"
   oc -n "$NS" rollout status statefulset/openshell --timeout=10m
-  oc -n "$NS" logs statefulset/openshell 2>/dev/null | grep -q 'OIDC authentication enabled' ||
+  # Not `grep -q`: under `set -o pipefail`, `-q` exits the moment it finds
+  # the match, so `oc logs` (which can be thousands of lines on a
+  # long-running gateway) gets SIGPIPE on the rest of its output, and
+  # pipefail reports that SIGPIPE (141) as the pipeline's status even
+  # though the match WAS found — dying on a perfectly healthy gateway.
+  # Dropping `-q` makes grep drain the whole pipe before exiting, so `oc
+  # logs` always exits 0 and the pipeline status is grep's alone.
+  oc -n "$NS" logs statefulset/openshell 2>/dev/null | grep 'OIDC authentication enabled' >/dev/null ||
     die "gateway log does not show 'OIDC authentication enabled' after the OIDC-mode upgrade"
 }
 
@@ -271,7 +324,12 @@ step_oidc_enable() {
 _ensure_console_secret() {
   local name="$1" key="$2" len="$3"
   local existing
-  existing=$(oc -n "$NS" get secret "$name" -o jsonpath="{.data.${key}}" 2>/dev/null)
+  # `|| true`: on a fresh namespace the secret legitimately doesn't exist
+  # yet, so `oc get secret` exits non-zero (the whole point of this
+  # step); without `|| true` the assignment itself fails and `set -e`
+  # kills the script right here, with no message — the `2>/dev/null`
+  # above means not even oc's own stderr survives to explain why.
+  existing=$(oc -n "$NS" get secret "$name" -o jsonpath="{.data.${key}}" 2>/dev/null) || true
   if [ -n "$existing" ]; then
     local trailing length
     trailing=$(printf '%s' "$existing" | base64 -d | tail -c1 | wc -l)
@@ -348,7 +406,12 @@ EOF
 step_seed_repos() {
   log "==> step: seed-repos"
   local pod
-  pod=$(oc -n "$NS" get pod -l app.kubernetes.io/component=console -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+  # `|| true`: an empty match list makes oc's jsonpath error on the
+  # out-of-range `.items[0]` index (exit non-zero); without `|| true`
+  # that kills the script under `set -e` before the explicit `die`
+  # below ever gets to say why (same pattern as F3 in
+  # _ensure_console_secret).
+  pod=$(oc -n "$NS" get pod -l app.kubernetes.io/component=console -o jsonpath='{.items[0].metadata.name}' 2>/dev/null) || true
   [ -n "$pod" ] || die "no console pod found in namespace $NS"
 
   if oc -n "$NS" exec "$pod" -c console -- sh -c 'test -f /sandbox/repos/.config/AGENTS.md' >/dev/null 2>&1; then
@@ -381,10 +444,15 @@ step_verify() {
   _pods_ready agent-sandbox-system || failures+=("not all pods Ready in namespace agent-sandbox-system")
 
   local route_admitted
-  route_admitted=$(oc -n "$NS" get route agents-jukebox -o jsonpath='{.status.ingress[0].conditions[?(@.type=="Admitted")].status}' 2>/dev/null)
+  # `|| true`: if the route doesn't exist at all, `oc get route` exits
+  # non-zero (NotFound); without `|| true` that kills `verify` under
+  # `set -e` instead of letting it collect and report the failure below
+  # (same pattern as F3).
+  route_admitted=$(oc -n "$NS" get route agents-jukebox -o jsonpath='{.status.ingress[0].conditions[?(@.type=="Admitted")].status}' 2>/dev/null) || true
   [ "$route_admitted" = "True" ] || failures+=("route agents-jukebox not Admitted")
 
-  oc -n "$NS" logs statefulset/openshell 2>/dev/null | grep -q 'OIDC authentication enabled' ||
+  # Same SIGPIPE-under-pipefail hazard as oidc-enable above — no `-q`.
+  oc -n "$NS" logs statefulset/openshell 2>/dev/null | grep 'OIDC authentication enabled' >/dev/null ||
     failures+=("gateway log missing 'OIDC authentication enabled'")
 
   # A curl TLS failure (self-signed/untrusted Route cert) produces the
