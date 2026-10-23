@@ -26,6 +26,7 @@ export interface LogoutResponse {
   endSessionUrl?: string;
 }
 
+// Legacy admin-only name-based ticket; removed in 8.7 (#83).
 export interface TermTicketRequest {
   sandbox: string;
 }
@@ -53,4 +54,5 @@ export type AuthErrorCode = (typeof AUTH_ERROR_CODES)[number];
 // hardcoding the string.
 export const AUTH_ERROR_QUERY_PARAM = 'auth_error';
 
+// Legacy admin-only name-based ticket route; removed in 8.7 (#83).
 export const TERM_TICKET_PATH = '/api/term/ticket';

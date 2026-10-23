@@ -80,3 +80,5 @@ export * from './auth.js';
 // firewall-domains*.txt. See network-baselines.ts for provenance and the
 // refresh procedure.
 export * from './network-baselines.js';
+// Terminal bridge protocol constants (#81).
+export * from './term.js';
