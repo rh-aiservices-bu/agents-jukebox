@@ -1,0 +1,278 @@
+import {
+  AGENT_ID_PATTERN,
+  type Agent,
+  type AgentShare,
+  type Harness,
+  type PrincipalType,
+  type StorageMode,
+} from '@agents-jukebox/shared';
+import type { Queryable } from '../connection.js';
+
+interface AgentRow {
+  id: string;
+  name: string;
+  description: string;
+  owner_sub: string;
+  harness: string;
+  storage_mode: StorageMode;
+  volume_name: string;
+  shared_volume_name: string | null;
+  generation: number;
+  created_at: Date;
+  updated_at: Date;
+}
+
+interface AgentShareRow {
+  principal_type: PrincipalType;
+  principal: string;
+  granted_by: string;
+  created_at: Date;
+}
+
+function toAgent(row: AgentRow): Agent {
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description,
+    ownerSub: row.owner_sub,
+    // Only createAgent writes this column and it takes a Harness.
+    harness: row.harness as Harness,
+    storageMode: row.storage_mode,
+    volumeName: row.volume_name,
+    sharedVolumeName: row.shared_volume_name,
+    generation: row.generation,
+    createdAt: row.created_at.toISOString(),
+    updatedAt: row.updated_at.toISOString(),
+  };
+}
+
+function toAgentShare(row: AgentShareRow): AgentShare {
+  return {
+    principalType: row.principal_type,
+    principal: row.principal,
+    grantedBy: row.granted_by,
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+export interface AgentPrincipal {
+  sub: string;
+  groups: readonly string[];
+}
+
+export type AgentAccess = 'owner' | 'shared' | 'none';
+
+export interface AgentWithShares {
+  agent: Agent;
+  shares: AgentShare[];
+}
+
+export interface CreateAgentInput {
+  id: string; // caller-generated randomUUID()
+  name: string;
+  description: string;
+  ownerSub: string;
+  harness: Harness;
+  storageMode: StorageMode;
+  volumeName: string;
+  sharedVolumeName: string | null;
+}
+
+export interface AgentPatch {
+  name?: string;
+  description?: string;
+}
+
+export interface ShareGrant {
+  principalType: PrincipalType;
+  principal: string;
+}
+
+export class AgentNameTakenError extends Error {
+  constructor(name: string) {
+    super(`an agent named ${name} already exists for this owner`);
+    this.name = 'AgentNameTakenError';
+  }
+}
+
+export class AgentOwnerUnknownError extends Error {
+  constructor() {
+    super('agent owner has no users row');
+    this.name = 'AgentOwnerUnknownError';
+  }
+}
+
+function isConstraintViolation(err: unknown, code: string, constraint: string): boolean {
+  const e = err as { code?: unknown; constraint?: unknown };
+  return e?.code === code && e?.constraint === constraint;
+}
+
+export async function createAgent(db: Queryable, input: CreateAgentInput): Promise<Agent> {
+  let result: { rows: AgentRow[] };
+  try {
+    result = await db.query<AgentRow>(
+      `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name, shared_volume_name)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING *`,
+      [
+        input.id,
+        input.name,
+        input.description,
+        input.ownerSub,
+        input.harness,
+        input.storageMode,
+        input.volumeName,
+        input.sharedVolumeName,
+      ],
+    );
+  } catch (err) {
+    if (isConstraintViolation(err, '23505', 'agents_owner_name_unique')) {
+      throw new AgentNameTakenError(input.name);
+    }
+    if (isConstraintViolation(err, '23503', 'agents_owner_fk')) {
+      throw new AgentOwnerUnknownError();
+    }
+    throw err;
+  }
+  const row = result.rows[0];
+  if (row === undefined) {
+    throw new Error('createAgent: no row returned');
+  }
+  return toAgent(row);
+}
+
+export async function getAgent(db: Queryable, id: string): Promise<Agent | undefined> {
+  if (!AGENT_ID_PATTERN.test(id)) {
+    return undefined;
+  }
+  const result = await db.query<AgentRow>('SELECT * FROM agents WHERE id = $1', [id]);
+  const row = result.rows[0];
+  return row === undefined ? undefined : toAgent(row);
+}
+
+export async function listAgentShares(db: Queryable, agentId: string): Promise<AgentShare[]> {
+  if (!AGENT_ID_PATTERN.test(agentId)) {
+    return [];
+  }
+  const result = await db.query<AgentShareRow>(
+    `SELECT principal_type, principal, granted_by, created_at
+     FROM agent_shares WHERE agent_id = $1 ORDER BY principal_type, principal`,
+    [agentId],
+  );
+  return result.rows.map(toAgentShare);
+}
+
+export async function getAgentWithShares(
+  db: Queryable,
+  id: string,
+): Promise<AgentWithShares | undefined> {
+  const agent = await getAgent(db, id);
+  if (agent === undefined) {
+    return undefined;
+  }
+  return { agent, shares: await listAgentShares(db, id) };
+}
+
+export function resolveAgentAccess(
+  agent: Agent,
+  shares: readonly AgentShare[],
+  principal: AgentPrincipal,
+): AgentAccess {
+  if (agent.ownerSub === principal.sub) {
+    return 'owner';
+  }
+  for (const share of shares) {
+    if (share.principalType === 'user' && share.principal === principal.sub) {
+      return 'shared';
+    }
+    if (share.principalType === 'group' && principal.groups.includes(share.principal)) {
+      return 'shared';
+    }
+  }
+  return 'none';
+}
+
+export async function listVisibleAgents(
+  db: Queryable,
+  principal: AgentPrincipal,
+): Promise<Agent[]> {
+  const result = await db.query<AgentRow>(
+    `SELECT a.* FROM agents a
+     WHERE a.owner_sub = $1
+        OR EXISTS (
+          SELECT 1 FROM agent_shares s
+          WHERE s.agent_id = a.id
+            AND ((s.principal_type = 'user' AND s.principal = $1)
+              OR (s.principal_type = 'group' AND s.principal = ANY($2::text[])))
+        )
+     ORDER BY a.created_at, a.id`,
+    [principal.sub, [...principal.groups]],
+  );
+  return result.rows.map(toAgent);
+}
+
+export async function updateAgent(
+  db: Queryable,
+  id: string,
+  patch: AgentPatch,
+): Promise<Agent | undefined> {
+  if (!AGENT_ID_PATTERN.test(id)) {
+    return undefined;
+  }
+  let result: { rows: AgentRow[] };
+  try {
+    result = await db.query<AgentRow>(
+      `UPDATE agents
+       SET name = COALESCE($2, name), description = COALESCE($3, description), updated_at = now()
+       WHERE id = $1
+       RETURNING *`,
+      [id, patch.name ?? null, patch.description ?? null],
+    );
+  } catch (err) {
+    if (isConstraintViolation(err, '23505', 'agents_owner_name_unique')) {
+      throw new AgentNameTakenError(patch.name as string);
+    }
+    throw err;
+  }
+  const row = result.rows[0];
+  return row === undefined ? undefined : toAgent(row);
+}
+
+export async function deleteAgent(db: Queryable, id: string): Promise<boolean> {
+  if (!AGENT_ID_PATTERN.test(id)) {
+    return false;
+  }
+  const result = await db.query('DELETE FROM agents WHERE id = $1', [id]);
+  return (result.rowCount ?? 0) > 0;
+}
+
+export async function replaceShares(
+  db: Queryable,
+  agentId: string,
+  grants: readonly ShareGrant[],
+  grantedBy: string,
+): Promise<AgentShare[]> {
+  if (!AGENT_ID_PATTERN.test(agentId)) {
+    throw new Error('replaceShares: invalid agent id');
+  }
+  const principalTypes = grants.map((g) => g.principalType);
+  const principals = grants.map((g) => g.principal);
+  await db.query(
+    `WITH wanted AS (
+       SELECT DISTINCT u.principal_type, u.principal
+       FROM unnest($2::text[], $3::text[]) AS u(principal_type, principal)
+     ), removed AS (
+       DELETE FROM agent_shares s
+       WHERE s.agent_id = $1
+         AND NOT EXISTS (
+           SELECT 1 FROM wanted w
+           WHERE w.principal_type = s.principal_type AND w.principal = s.principal
+         )
+     )
+     INSERT INTO agent_shares (agent_id, principal_type, principal, granted_by)
+     SELECT $1, w.principal_type, w.principal, $4 FROM wanted w
+     ON CONFLICT (agent_id, principal_type, principal) DO NOTHING`,
+    [agentId, principalTypes, principals, grantedBy],
+  );
+  return listAgentShares(db, agentId);
+}

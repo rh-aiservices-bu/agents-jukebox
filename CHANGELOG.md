@@ -10,6 +10,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Migration `004-agents.sql` (`agents`, `agent_shares`), `agent-store`
+  (create/get/update/delete, single-query visibility for owner ∪ user
+  share ∪ group share, atomic `replaceShares`), shared types `Agent`,
+  `AgentShare`, `StorageMode`, `PrincipalType`, `AgentStatus`,
+  `AGENT_ID_PATTERN` (#77).
 - Spike records S13, S14 and S15 (`docs/project/spikes/`), the M6
   spikes S-A (harness images under the launch path), S-B (Stop/Start
   continuity) and S-C (first MaaS call per harness), copied from the

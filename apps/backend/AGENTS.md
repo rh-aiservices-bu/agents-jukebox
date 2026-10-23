@@ -50,7 +50,7 @@
   `verifyConnection`), `migrate.ts` (advisory-locked runner),
   `migrations/NNN-name.sql` (numbered SQL files), `stores/` (one module per
   aggregate; first stores `user-store.ts` and `oauth-state-store.ts`
-  arrived with #74).
+  arrived with #74; `agent-store.ts` (agents + shares) with #77).
 - Env (loaded by `loadDatabaseConfig`, never `loadConfig`):
 
   | Var | Required | Default |
