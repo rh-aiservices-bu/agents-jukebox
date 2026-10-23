@@ -481,3 +481,17 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   on `@nvidia/openshell-sdk` without a GitHub Packages token, but `pnpm
   install --frozen-lockfile --prefer-offline` validates the committed
   lockfile without it (#75).
+- PatternFly 6.6.1 `Select`'s popper wrapper never clears
+  `aria-hidden="true"` in happy-dom: it waits on a real layout
+  measurement (`getBoundingClientRect`) that happy-dom (and jsdom) never
+  produce, so the open listbox stays outside the accessibility tree
+  indefinitely — no amount of `findByRole`/`waitFor` helps. Testing an
+  open `Select`/`MenuToggle` popup therefore needs `{ hidden: true }` on
+  the Testing Library role queries for the listbox and its options
+  (reproduced locally; `CreateAgentModal.test.tsx`, #82). Also: a
+  `FormGroup`'s `label` is the toggle/input's accessible name, so a
+  selected value's own text (e.g. a harness name) is not queryable by
+  role name — assert `toHaveTextContent` on the field's accessible name
+  instead, and an `isRequired` `FormGroup` label's accessible name
+  includes the trailing " *" even though the asterisk span is
+  `aria-hidden`, so `getByLabelText` needs `{ exact: false }`.

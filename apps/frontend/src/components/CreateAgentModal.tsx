@@ -1,0 +1,185 @@
+/**
+ * Create-agent modal (#82). The parent mounts it conditionally
+ * (`{isCreateOpen && <CreateAgentModal …/>}`), so state resets on every open.
+ * Exemplars: sardeenz `LoadModelDialog.tsx` (fields, footer order), `App.tsx`
+ * (MenuToggle-driven popup).
+ */
+
+import type { AgentDetail } from '@agents-jukebox/shared';
+import { HARNESS_CLI, HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
+import {
+  Alert,
+  Button,
+  Form,
+  FormGroup,
+  FormHelperText,
+  HelperText,
+  HelperTextItem,
+  MenuToggle,
+  Modal,
+  ModalBody,
+  ModalFooter,
+  ModalHeader,
+  Radio,
+  Select,
+  SelectList,
+  SelectOption,
+} from '@patternfly/react-core';
+import { useState } from 'react';
+import { type AgentFormErrors, createAgent, mapAgentFormError } from '../lib/agentApi';
+import {
+  HARNESS_REQUIRED,
+  validateAgentDescription,
+  validateAgentName,
+} from '../lib/agentValidation';
+import { AgentIdentityFields } from './AgentIdentityFields';
+
+export interface CreateAgentModalProps {
+  onClose: () => void;
+  onCreated: (agent: AgentDetail) => void;
+}
+
+export function CreateAgentModal({ onClose, onCreated }: CreateAgentModalProps) {
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [harness, setHarness] = useState<Harness | undefined>(undefined);
+  const [isHarnessOpen, setIsHarnessOpen] = useState(false);
+  const [errors, setErrors] = useState<AgentFormErrors>({});
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const submit = async (): Promise<void> => {
+    const next: AgentFormErrors = {
+      name: validateAgentName(name),
+      description: validateAgentDescription(description),
+      harness: harness ? undefined : HARNESS_REQUIRED,
+    };
+    if (next.name || next.description || next.harness) {
+      setErrors(next);
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      const agent = await createAgent({
+        name,
+        description,
+        harness: harness as Harness,
+        storageMode: 'private',
+      });
+      onCreated(agent);
+    } catch (err) {
+      setErrors(mapAgentFormError(err));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <Modal variant="medium" isOpen onClose={onClose} aria-labelledby="create-agent-title">
+      <ModalHeader title="Create agent" labelId="create-agent-title" />
+      <ModalBody>
+        {errors.form && <Alert variant="danger" isInline title={errors.form} />}
+        <Form
+          id="create-agent-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submit();
+          }}
+        >
+          <AgentIdentityFields
+            idPrefix="create-agent"
+            name={name}
+            description={description}
+            nameError={errors.name}
+            descriptionError={errors.description}
+            onNameChange={(v) => {
+              setName(v);
+              setErrors((prev) => ({ ...prev, name: undefined, form: undefined }));
+            }}
+            onDescriptionChange={(v) => {
+              setDescription(v);
+              setErrors((prev) => ({ ...prev, description: undefined, form: undefined }));
+            }}
+          />
+          <FormGroup label="Harness" isRequired fieldId="create-agent-harness">
+            <Select
+              isOpen={isHarnessOpen}
+              selected={harness}
+              onSelect={(_e, v) => {
+                setHarness(v as Harness);
+                setIsHarnessOpen(false);
+                setErrors((prev) => ({ ...prev, harness: undefined, form: undefined }));
+              }}
+              onOpenChange={setIsHarnessOpen}
+              shouldFocusToggleOnSelect
+              toggle={(ref) => (
+                <MenuToggle
+                  ref={ref}
+                  id="create-agent-harness"
+                  isFullWidth
+                  isExpanded={isHarnessOpen}
+                  status={errors.harness ? 'danger' : undefined}
+                  onClick={() => setIsHarnessOpen((o) => !o)}
+                  aria-describedby="create-agent-harness-helper"
+                >
+                  {harness ?? 'Select a harness'}
+                </MenuToggle>
+              )}
+            >
+              {/* Enabled catalog = HARNESS_NAMES until #90 adds the DB catalog's `enabled` flag. */}
+              <SelectList aria-label="Harnesses">
+                {HARNESS_NAMES.map((h) => (
+                  <SelectOption key={h} value={h} description={`CLI: ${HARNESS_CLI[h]}`}>
+                    {h}
+                  </SelectOption>
+                ))}
+              </SelectList>
+            </Select>
+            <FormHelperText>
+              <HelperText>
+                <HelperTextItem
+                  id="create-agent-harness-helper"
+                  variant={errors.harness ? 'error' : undefined}
+                >
+                  {errors.harness ?? 'Every harness in the catalog is available.'}
+                </HelperTextItem>
+              </HelperText>
+            </FormHelperText>
+          </FormGroup>
+          <FormGroup role="radiogroup" isInline label="Storage" fieldId="create-agent-storage">
+            <Radio
+              id="create-agent-storage-private"
+              name="create-agent-storage"
+              label="Private volume"
+              isChecked
+              onChange={() => {}}
+              description="A volume only this agent uses."
+            />
+            <Radio
+              id="create-agent-storage-shared"
+              name="create-agent-storage"
+              label="Shared volume"
+              isDisabled
+              isChecked={false}
+              onChange={() => {}}
+              description="Shared volumes arrive with the administrator's volume list (M10)."
+            />
+          </FormGroup>
+        </Form>
+      </ModalBody>
+      <ModalFooter>
+        <Button
+          type="submit"
+          form="create-agent-form"
+          variant="primary"
+          isLoading={isSubmitting}
+          isDisabled={isSubmitting}
+        >
+          Create
+        </Button>
+        <Button variant="link" onClick={onClose}>
+          Cancel
+        </Button>
+      </ModalFooter>
+    </Modal>
+  );
+}

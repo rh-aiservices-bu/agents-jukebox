@@ -56,6 +56,7 @@ import { useConnection } from './contexts/ConnectionContext';
 import { useNotifications } from './contexts/NotificationContext';
 import { type Theme, useTheme } from './lib/theme';
 import { AccessDenied } from './pages/AccessDenied';
+import { AgentPage } from './pages/AgentPage';
 import { Login } from './pages/Login';
 import { NotFound } from './pages/NotFound';
 import { TerminalPage } from './pages/TerminalPage';
@@ -309,6 +310,7 @@ export function App() {
               }
             />
           ))}
+          <Route path="/agents/:id" element={<AgentPage />} />
           <Route path="*" element={<NotFound />} />
         </Route>
       </Routes>

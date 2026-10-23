@@ -3,7 +3,9 @@
  * every token/sessionStorage branch, the username/password mode and
  * `authMode === 'none'`. The session lives in the HttpOnly `aj_session`
  * cookie (`apps/backend/src/auth/session.ts`); the SPA never reads or
- * writes it — every auth fetch relies on `credentials: 'same-origin'`.
+ * writes it — every auth fetch relies on `credentials: 'same-origin'`. A
+ * mid-session `auth:unauthorized` event (any `lib/api.ts` 401, #82, #106
+ * item 1) ends the session the same way the expiry timer below does.
  */
 import {
   AUTH_ERROR_CODES,
@@ -24,6 +26,7 @@ import {
   useState,
 } from 'react';
 import { useLocation, useNavigate } from 'react-router';
+import { AUTH_UNAUTHORIZED_EVENT } from '../lib/api';
 import { useConnection } from './ConnectionContext';
 import { useNotifications } from './NotificationContext';
 
@@ -214,6 +217,18 @@ export function AuthProvider({ children, redirect = defaultRedirect }: AuthProvi
     );
     return () => clearTimeout(timer);
   }, [user]);
+
+  // Any mid-session 401 from an API call (lib/api.ts) ends the session in
+  // the SPA, same as the expiry timer (#82, #106 item 1).
+  useEffect(() => {
+    const onUnauthorized = (): void => {
+      setUser(null);
+      setStatus('unauthenticated');
+      setNotice('session_expired');
+    };
+    window.addEventListener(AUTH_UNAUTHORIZED_EVENT, onUnauthorized);
+    return () => window.removeEventListener(AUTH_UNAUTHORIZED_EVENT, onUnauthorized);
+  }, []);
 
   const login = useCallback(() => {
     if (authInfo) {

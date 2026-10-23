@@ -234,4 +234,16 @@ describe('AuthProvider', () => {
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
   });
+
+  it('a mid-session auth:unauthorized event ends the session', async () => {
+    stubApi(authenticatedApi());
+    renderWithProviders(<AuthProbe />);
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^authenticated$/));
+    act(() => {
+      window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+    });
+    expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/);
+    expect(screen.getByTestId('notice')).toHaveTextContent(/^session_expired$/);
+    expect(screen.getByTestId('username')).toHaveTextContent(/^$/);
+  });
 });

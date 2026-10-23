@@ -1,0 +1,221 @@
+/**
+ * Sharing tab (#82) — owner/admin only. ADR-011: the UI says so when
+ * sharing. Exemplar for the row list: `src/components/SandboxPanel.tsx`
+ * (`DataList`); `src/App.tsx` (`ToggleGroup`).
+ */
+import {
+  AGENT_SHARES_MAX,
+  type AgentDetail,
+  type AgentShare,
+  type PrincipalType,
+  type ShareGrantRequest,
+} from '@agents-jukebox/shared';
+import {
+  Alert,
+  Button,
+  Content,
+  ContentVariants,
+  DataList,
+  DataListAction,
+  DataListCell,
+  DataListItem,
+  DataListItemCells,
+  Form,
+  FormGroup,
+  FormHelperText,
+  HelperText,
+  HelperTextItem,
+  Label,
+  Stack,
+  TextInput,
+  ToggleGroup,
+  ToggleGroupItem,
+} from '@patternfly/react-core';
+import PlusCircleIcon from '@patternfly/react-icons/dist/esm/icons/plus-circle-icon';
+import TimesIcon from '@patternfly/react-icons/dist/esm/icons/times-icon';
+import { useState } from 'react';
+import { useNotifications } from '../contexts/NotificationContext';
+import { mapAgentFormError, replaceShares } from '../lib/agentApi';
+import { validatePrincipal } from '../lib/agentValidation';
+
+export interface AgentSharingTabProps {
+  agent: AgentDetail;
+  currentSub: string | undefined;
+  onSaved: (shares: AgentShare[]) => void;
+}
+
+function toGrants(shares: readonly AgentShare[]): ShareGrantRequest[] {
+  return shares.map((s) => ({ principalType: s.principalType, principal: s.principal }));
+}
+
+function key(g: { principalType: PrincipalType; principal: string }): string {
+  return `${g.principalType}:${g.principal}`;
+}
+
+function isDirty(
+  draft: readonly ShareGrantRequest[],
+  saved: readonly ShareGrantRequest[],
+): boolean {
+  if (draft.length !== saved.length) {
+    return true;
+  }
+  const savedKeys = new Set(saved.map(key));
+  return draft.some((g) => !savedKeys.has(key(g)));
+}
+
+export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabProps) {
+  const { addNotification } = useNotifications();
+  const [draft, setDraft] = useState<ShareGrantRequest[]>(() => toGrants(agent.shares));
+  const [principalType, setPrincipalType] = useState<PrincipalType>('user');
+  const [value, setValue] = useState('');
+  const [inputError, setInputError] = useState<string | undefined>(undefined);
+  const [saveError, setSaveError] = useState<string | undefined>(undefined);
+  const [isSaving, setIsSaving] = useState(false);
+  // Tracked locally (not derived from `agent.shares` on every render) so Save
+  // becomes disabled right after a successful save, without waiting for the
+  // parent to re-render with a fresh `agent` prop.
+  const [savedGrants, setSavedGrants] = useState<ShareGrantRequest[]>(() => toGrants(agent.shares));
+  const dirty = isDirty(draft, savedGrants);
+
+  const add = (): void => {
+    const p = value.trim();
+    const err = validatePrincipal(principalType, p, draft);
+    if (err) {
+      setInputError(err);
+      return;
+    }
+    setDraft((prev) => [...prev, { principalType, principal: p }]);
+    setValue('');
+  };
+
+  const remove = (g: ShareGrantRequest): void => {
+    setDraft((prev) => prev.filter((d) => key(d) !== key(g)));
+  };
+
+  const reset = (): void => {
+    setDraft(savedGrants);
+    setInputError(undefined);
+    setSaveError(undefined);
+  };
+
+  const save = async (): Promise<void> => {
+    setIsSaving(true);
+    try {
+      const shares = await replaceShares(agent.id, draft);
+      setDraft(toGrants(shares));
+      setSavedGrants(toGrants(shares));
+      onSaved(shares);
+      addNotification({ variant: 'success', title: `Sharing updated for ${agent.name}` });
+    } catch (err) {
+      setSaveError(mapAgentFormError(err).form);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  return (
+    <Stack hasGutter>
+      <Alert variant="info" isInline isPlain title="Sharing shares everything">
+        People you share this agent with use its storage, its credentials and its live terminal
+        session. They can use the agent but cannot rename, delete or re-share it.
+      </Alert>
+      <Form
+        onSubmit={(e) => {
+          e.preventDefault();
+          add();
+        }}
+      >
+        <FormGroup label="Share with" fieldId="share-principal">
+          <ToggleGroup aria-label="Principal type">
+            <ToggleGroupItem
+              text="User"
+              buttonId="share-type-user"
+              isSelected={principalType === 'user'}
+              onChange={() => setPrincipalType('user')}
+            />
+            <ToggleGroupItem
+              text="Group"
+              buttonId="share-type-group"
+              isSelected={principalType === 'group'}
+              onChange={() => setPrincipalType('group')}
+            />
+          </ToggleGroup>
+          <TextInput
+            id="share-principal"
+            value={value}
+            aria-label={principalType === 'user' ? 'User sub' : 'Group name'}
+            placeholder={
+              principalType === 'user' ? 'Keycloak user sub (UUID)' : 'Keycloak group name'
+            }
+            validated={inputError ? 'error' : 'default'}
+            onChange={(_e, v) => {
+              setValue(v);
+              setInputError(undefined);
+            }}
+          />
+          <Button type="submit" variant="secondary" icon={<PlusCircleIcon />}>
+            Add
+          </Button>
+          <FormHelperText>
+            <HelperText>
+              <HelperTextItem variant={inputError ? 'error' : undefined}>
+                {inputError ?? "Enter the user's Keycloak sub or the exact group name."}
+              </HelperTextItem>
+            </HelperText>
+          </FormHelperText>
+        </FormGroup>
+      </Form>
+      {draft.length === 0 ? (
+        <Content component={ContentVariants.p}>Not shared with anyone.</Content>
+      ) : (
+        <DataList aria-label="Shares" isCompact>
+          {draft.map((g) => {
+            const display =
+              g.principalType === 'user' && g.principal === currentSub ? 'you' : g.principal;
+            return (
+              <DataListItem key={key(g)}>
+                <DataListItemCells
+                  dataListCells={[
+                    <DataListCell key="principal">
+                      <Label isCompact>{g.principalType === 'user' ? 'User' : 'Group'}</Label>{' '}
+                      {display}
+                    </DataListCell>,
+                  ]}
+                />
+                <DataListAction
+                  id={`share-${key(g)}-actions`}
+                  aria-labelledby={`share-${key(g)}-actions-label`}
+                  aria-label={`${g.principalType} ${display} actions`}
+                >
+                  <Button
+                    variant="plain"
+                    icon={<TimesIcon />}
+                    aria-label={`Remove ${g.principalType} ${display}`}
+                    onClick={() => remove(g)}
+                  />
+                </DataListAction>
+              </DataListItem>
+            );
+          })}
+        </DataList>
+      )}
+      <Content component={ContentVariants.small}>
+        {draft.length} of {AGENT_SHARES_MAX}
+      </Content>
+      {saveError && <Alert variant="danger" isInline title={saveError} />}
+      <div>
+        <Button
+          variant="primary"
+          onClick={() => void save()}
+          isLoading={isSaving}
+          isDisabled={!dirty || isSaving}
+        >
+          Save sharing
+        </Button>
+        <Button variant="link" onClick={reset} isDisabled={!dirty || isSaving}>
+          Reset
+        </Button>
+      </div>
+    </Stack>
+  );
+}
