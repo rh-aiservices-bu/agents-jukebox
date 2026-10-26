@@ -21,13 +21,15 @@ Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 > `window-size` option and the behaviour was not observed live). A reconnect (the frontend's backoff retry, or a second tab)
 > re-attaches to the live session and xterm.js redraws the current pane
 > from tmux's own buffer — there is no separate backend-side replay
-> buffer for this path. A bootstrap race introduced in #81 (two clients
+> buffer for this path. A bootstrap race (two clients
 > attaching at once both see `tmux ls` exit 1 and both run
-> `new-session`; the loser fails with "duplicate session") gets one
-> `tmux ls` re-check after a non-zero recipe exit, rather than failing
-> straight to an error; the re-check runs inside the socket handler
-> before the attach, i.e. after the WebSocket upgrade, and if it also
-> fails the socket closes with the generic `internal` code. The legacy
+> `new-session`; the loser fails with "duplicate session") pre-existed
+> in the shared socket handler; #81's shared sessions made it likely, and
+> #81 added one `tmux ls` re-check after a non-zero recipe exit, rather
+> than failing straight to an error. The re-check runs inside the socket
+> handler before the attach, i.e. after the WebSocket upgrade; if it
+> also fails the client receives an in-band `error` frame with code
+> `internal`, and the socket then closes with WebSocket code 1011. The legacy
 > name-based path (`/term/<name>`) is unchanged and stays admin-only
 > until 8.7 (#83) — this amendment only covers the agent path. Accepted
 > edge until 8.7 (D11): the legacy path's bootstrap does not parse
@@ -63,7 +65,9 @@ Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 > is absent. No config value is ever interpolated into the script, so
 > the wrapper stays built from fixed literals only and the argv
 > injection argument above still holds. The post-exit login shell
-> inherits the function; a new tmux window does not.
+> inherits the function; a new tmux window does not, so an `omp` started
+> by hand in a new window (`C-b c`) lacks `--allow-home` and would switch
+> to `/tmp`, outside the agent volume.
 
 ## Context
 

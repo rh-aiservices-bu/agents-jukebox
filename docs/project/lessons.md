@@ -556,12 +556,26 @@ facade, run inside the backend pod):
   `/sandbox/home/proj`; `-c /sandbox/home` → `/tmp`; `-c /sandbox/home`
   with `omp --allow-home` → title `π > home`, pane path `/sandbox/home`.
   `omp --help`: "`--allow-home` Allow starting in ~ without auto-switching
-  to a temp dir". `readlink /proc/<omp pid>/cwd` is "Permission denied"
-  for the sandbox user, so the status line and title are the evidence.
-  The omp shim in `term/bootstrap.ts` now always passes `--allow-home`
-  (a no-op for repo sandboxes, whose cwd is the repo dir, not `$HOME`).
-  Other harnesses (ccbox, ocbox, qcbox, cxbox) were not probed for the
-  same behaviour.
+  to a temp dir". The omp shim in `term/bootstrap.ts` now always passes
+  `--allow-home` (a no-op for repo sandboxes, whose cwd is the repo dir,
+  not `$HOME`). tmux `pane_current_path` shows the wrapper bash's cwd,
+  not omp's, so it is no evidence for omp's cwd.
+  **Fix observed through the real bootstrap** (console rev 28, image
+  `feat-m8-81-agent-terminal-8d967bc`, agent created and attached over
+  `/term/<agentId>`, `verify-81-r3.md`): omp status line `📁 ~`, tmux
+  title `π > home`; `readlink /proc/<omp pid>/cwd` → `/sandbox/home`
+  (readable when exec'd with `kubectl exec` as the sandbox uid; the
+  earlier gateway-exec probe got "Permission denied"); `ps` shows `omp
+  --allow-home --model …`; `!pwd > cwd-probe.txt` typed at omp's prompt
+  created the file in `/sandbox/home`, not `/tmp`. After `/quit` the
+  login shell's `pwd` is `/sandbox/home` and `type omp` shows the
+  `--allow-home` function. Re-attach with a fresh ticket reached the same
+  tmux session. Other harnesses: opencode (ocbox) observed in
+  `/sandbox/home` (footer, `/proc` cwd, probe file); qwen (qcbox), codex
+  (cxbox) and claude (ccbox) were **not probed**.
+  Gap: a new tmux window (`C-b c`) does not inherit the shim, so a
+  hand-started `omp` there lacks `--allow-home` and moves to `/tmp`,
+  outside the agent volume.
 - **A share revoked between ticket mint and WS upgrade is caught at
   upgrade, not just at mint (#81, live, 2026-10-23, `verify-81-r1.md`
   §5).** Shared user mints a valid ticket, owner revokes the share
