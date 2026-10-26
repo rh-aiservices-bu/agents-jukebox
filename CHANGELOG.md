@@ -363,7 +363,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   is gone, but the live claim carries `helm.sh/resource-policy: keep`, so
   it stays in the namespace, untracked and still counted by
   `storageQuota`. Delete it by hand once no legacy sandbox mounts it (see
-  `docs/architecture/deployment.md`, "Upgrading from chart <=0.3.x").
+  `docs/architecture/deployment.md`, "Upgrading a release that rendered
+  `repos-pvc`"). Verified live: the upgrade kept the claim's UID, and a
+  `helm rollback` re-adopted the same claim.
   Old overlays still carrying `reposPvc`, `console.repos` or
   `gitProviderName` are ignored. The `github-clone` provider on an
   existing gateway is harmless and may be deleted.

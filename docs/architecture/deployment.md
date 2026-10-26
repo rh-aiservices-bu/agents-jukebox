@@ -623,9 +623,13 @@ oc -n "$NS" get pods -o json | jq -r '.items[] | select(any(.spec.volumes[]?; .p
 oc -n "$NS" delete pvc repos-pvc
 ```
 
-`helm rollback` to a revision that still rendered it is expected to re-adopt the same
-claim (not yet verified live). `oc delete project "$NS"` removes it with
-everything else.
+`helm rollback` to a revision that still rendered it re-adopts the same
+claim: verified live on 2026-10-26 (rev 29 upgrade, rev 30 rollback to 28),
+the UID and creationTimestamp were unchanged and Helm logged
+`resource exists on cluster but not in original release, using cluster state as baseline`
+(see `docs/project/lessons.md`, "A chart upgrade that drops a PVC template
+carrying `helm.sh/resource-policy: keep`"). `oc delete project "$NS"` removes
+it with everything else.
 
 ## Fresh-cluster gotchas
 
