@@ -54,16 +54,21 @@ Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 > with its cwd in `/tmp`, outside the agent volume (`lessons.md`). The
 > bootstrap recipe now sets the per-agent server's `default-command`
 > (`set-option -g`, chained ahead of `new-session` in the same tmux
-> invocation, so a failed option aborts the bootstrap) to
+> invocation, so a failed option leaves no session and the attach cannot
+> succeed; the recipe's exit status does not show it, see `lessons.md`) to
 > `exec bash -c '<shim>exec bash -l'` for each CLI with a shim
 > (`harnessNewWindowCommand`). claude and opencode keep tmux's default
 > login shell. The value is built only from the same
 > compile-time-literal shim (it may not contain a single quote,
 > asserted), tmux does not format-expand it, and it carries no env value
 > or secret. The first window still runs the explicit wrapper. A later
-> window starts in the session's start directory (`/sandbox/home`). The
-> option lives on the tmux server, so a session bootstrapped before the
-> change keeps the gap until its next Stop/Start.
+> window starts in the session's start directory (`/sandbox/home`).
+> Scope: tmux runs `default-command` only for a window or pane created
+> without a command of its own; `tmux new-window omp`,
+> `split-window '<cmd>'` or a harness's own tmux integration runs
+> `<default-shell> -c <cmd>` without the shim. The option lives on the
+> tmux server, so a session bootstrapped before the change keeps the gap
+> until its next Stop/Start.
 >
 > **Amended by #69 (2026-10-22).** The tmux bootstrap now starts the
 > harness CLI for worker sandboxes, through a fixed backend wrapper
@@ -88,8 +93,9 @@ Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 > is absent. No config value is ever interpolated into the script, so
 > the wrapper stays built from fixed literals only and the argv
 > injection argument above still holds. The post-exit login shell
-> inherits the function, and every window or pane opened later gets it
-> through tmux's `default-command` (#154 amendment).
+> inherits the function, and every window or pane opened later without
+> its own command gets it through tmux's `default-command` (#154
+> amendment).
 
 ## Context
 

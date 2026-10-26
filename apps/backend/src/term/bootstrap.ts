@@ -70,9 +70,12 @@
  * inherit the function. #154: `agentBootstrapRecipe` therefore sets the
  * server's `default-command` to `harnessNewWindowCommand(cli)`, which
  * defines the same literal shim and then execs a login shell. `set-option`
- * runs before `new-session` in the same invocation, so a failure aborts the
- * bootstrap loudly instead of being masked by term.ts's duplicate-session
- * re-check.
+ * runs before `new-session` in the same tmux invocation, so a failed option
+ * leaves no session behind: no window can exist without the shim, and the
+ * attach that follows cannot succeed. (The recipe's exit status is no
+ * evidence: the OpenShell v0.1.5 supervisor starts a non-PTY exec in its
+ * own process group, and `setsid` run as a group leader forks and exits 0
+ * before tmux finishes.)
  */
 
 import { AGENT_SANDBOX_NAME_PATTERN, HARNESS_CLI, type Harness } from '@agents-jukebox/shared';
@@ -152,9 +155,10 @@ export function harnessWrapperScript(cli: string): string {
 
 /**
  * #154 — tmux `default-command` for every window or pane opened later
- * (`C-b c`, `C-b %`/`"`): defines the CLI's literal shim, then execs a
- * login shell, so a harness started there by hand gets the same flags as
- * the first window (omp: `--allow-home`, else it leaves $HOME for /tmp).
+ * without a command of its own (`C-b c`, `C-b %`/`"`): defines the CLI's
+ * literal shim, then execs a login shell, so a harness started there by
+ * hand gets the same flags as the first window (omp: `--allow-home`, else
+ * it leaves $HOME for /tmp).
  * Execs `bash` itself because tmux runs this through `default-shell -c`,
  * which need not be bash (`export -f` is bash-only). `''` for a CLI
  * without a shim — tmux's default login shell is left as is.
@@ -188,7 +192,7 @@ function assertHarness(label: string, harness: string): asserts harness is Harne
  * close code, never leaking detail to the client. For a CLI with a shim it
  * first sets the server's `default-command` (`-g`: the server is
  * per-agent, so global means this agent only), chained ahead of
- * `new-session` so a failed option aborts the bootstrap.
+ * `new-session` so a failed option leaves no session (see the header).
  */
 export function agentBootstrapRecipe(sandboxName: string, harness: string): string[] {
   if (!AGENT_SANDBOX_NAME_PATTERN.test(sandboxName)) {

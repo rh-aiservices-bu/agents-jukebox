@@ -203,6 +203,15 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   new-session …` on a live server exits 1 (`duplicate session`) and keeps
   the option (local 3.8). A standalone `;` argv element is tmux's command
   separator and survives the gateway's `shell_escape` as one word.
+- **`setsid` hides the bootstrap's exit status.** The OpenShell v0.1.5
+  supervisor starts every non-PTY exec in its own process group
+  (`boundary_exec.rs` → `setpgid(0,0)`, source-read for #154), and
+  `setsid` run as a group leader forks and exits 0 at once (local probe:
+  `setsid sh -c 'exit 3'` → 0 as group leader, 3 otherwise). So a failed
+  `set-option` in the recipe shows only as no session; inferred, not run
+  live: the attach then fails with an `exit` frame and tmux's error text,
+  not the `internal` frame, and term.ts's duplicate-session re-check is
+  skipped.
 
 ## OpenShift and cluster
 

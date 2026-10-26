@@ -235,6 +235,34 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
     expect(result.status).toBe(0);
     expect(result.stdout.trim()).toBe('function');
   });
+
+  // #154 — the new-window value as tmux runs it (`<default-shell> -c`,
+  // here a POSIX sh): the exec'd login bash must see the shim, so a
+  // command typed there gets the flags. omp's value runs in real tmux below.
+  for (const [cli, env, flags] of [
+    ['qwen', { OPENAI_BASE_URL: 'https://maas.example.invalid/v1' }, ['--auth-type', 'openai']],
+    [
+      'codex',
+      { JUKEBOX_LLM_BASE_URL: 'https://maas.example.invalid/v1', JUKEBOX_LLM_MODEL: 'm' },
+      ['-c', 'model_provider=maas'],
+    ],
+  ] as const) {
+    it(`${cli}: harnessNewWindowCommand under sh -c gives the login shell the shim`, async () => {
+      const bin = await makeStubBin();
+      // The login shell may rebuild PATH from /etc/profile; put the stubs back.
+      await writeFile(join(bin, '.bash_profile'), `PATH=${bin}:$PATH\n`);
+      const result = spawnSync('sh', ['-c', harnessNewWindowCommand(cli)], {
+        env: { PATH: `${bin}:${process.env.PATH}`, HOME: bin, ...env },
+        input: `type -t ${cli}\n${cli} a "b c"\n`,
+        encoding: 'utf8',
+      });
+      expect(result.status).toBe(0);
+      const lines = result.stdout.split('\n').filter(Boolean);
+      expect(lines[0]).toBe('function');
+      expect(lines.slice(1, 1 + flags.length)).toEqual(flags);
+      expect(lines.slice(-2)).toEqual(['a', 'b c']);
+    });
+  }
 });
 
 describe('agentBootstrapRecipe (#81, D7)', () => {

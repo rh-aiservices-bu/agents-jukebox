@@ -59,9 +59,9 @@ into the agent's `HOME` (`/sandbox/home`), through a fixed wrapper
 script keyed by harness (ADR-004 as amended by #69, #81); the tmux
 session is named from the agent's stored sandbox name, so it is stable
 across Stop/Start and recreate, and on harness exit the pane drops to a
-login shell, with no auto-restart. A window or pane opened later starts
-through the same CLI shim (tmux `default-command`, #154). The backend
-bridges the gRPC
+login shell, with no auto-restart. A window or pane opened later without
+a command of its own starts through the same CLI shim (tmux
+`default-command`, #154). The backend bridges the gRPC
 interactive exec stream to a browser websocket (`/term/<agentId>`,
 xterm.js, resize forwarding, reconnect replays history; ADR-004); the
 owner, every shared principal and an admin attach to the same session

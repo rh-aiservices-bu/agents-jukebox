@@ -188,7 +188,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 ### Changed
 
 - CI's Test job installs tmux for the term-bootstrap tmux test (#154).
-
 - Legacy sandbox routes are admin-only (#80, ADR-011 amended):
   `/api/sandboxes*` (list, get, logs, stop, start, delete) and `POST
   /api/term/ticket` now require `AUTH_ADMIN_GROUP` membership (403
