@@ -121,9 +121,10 @@ for t in ccbox-worker ocbox-worker qcbox-worker cxbox-worker ompbox-worker repos
 done
 ```
 
-A namespace upgraded from chart 0.3.x or earlier also keeps the orphaned
-`repos-pvc` claim; its cleanup is in `docs/architecture/deployment.md`
-(Upgrading from chart <=0.3.x).
+A namespace upgraded from a release that still rendered `repos-pvc` also
+keeps that orphaned claim; its cleanup is in
+`docs/architecture/deployment.md` (Upgrading a release that rendered
+`repos-pvc`).
 
 ### Manual acceptance (not automated)
 

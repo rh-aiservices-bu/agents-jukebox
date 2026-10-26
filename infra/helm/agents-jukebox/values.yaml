@@ -157,8 +157,9 @@ agentLimits:
 #   requestsStorage = 2Gi infra + maxPerUser × users × agentVolumes.size + headroom
 # (infra = data-agents-jukebox-postgresql-0 1Gi, openshell-data-openshell-0
 #  1Gi). Defaults: 5 users × 5 agents × 10Gi + headroom.
-# An install upgraded from chart <=0.3.3 keeps the orphaned `repos-pvc`
-# claim (10Gi), which still counts until an operator deletes it.
+# An install upgraded from a release that still rendered `repos-pvc`
+# (charts before #83) keeps that orphaned claim (10Gi), which still
+# counts until an operator deletes it.
 # requestsStorage MUST carry a quantity suffix (Mi/Gi/Ti) — a bare
 # number like `300` is bytes, not gigabytes; the template below fails
 # the render rather than silently accepting one.

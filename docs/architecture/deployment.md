@@ -62,7 +62,7 @@ ticket store (#101); not built here.
 `repos-pvc`: the Phase 0–2 shared claim is no longer rendered (removed in
 M8 item 8.7, #83); an upgraded install keeps it orphaned until an
 operator deletes it, see
-[§ Upgrading from chart <=0.3.x](#upgrading-from-chart-03x-the-orphaned-repos-pvc).
+[§ Upgrading a release that rendered `repos-pvc`](#upgrading-a-release-that-rendered-repos-pvc).
 
 ## OLM operators
 
@@ -142,7 +142,7 @@ console's own ServiceAccount namespace — leave it unset.
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `storageQuota.enabled` | — (dev-install `STORAGE_QUOTA_ENABLED`) | `false` in the chart, `true` in dev-install | Renders a namespace `ResourceQuota` named `agents-jukebox-storage` capping PVC count and total requested storage. Off by default in the chart (a platform-admin opt-in — writing a `ResourceQuota` needs more than the namespace `admin` role; the console's own Role never requests `resourcequotas`, see `console-role.yaml`); dev-install turns it on by default. |
-| `storageQuota.persistentVolumeClaims` | — (dev-install `STORAGE_QUOTA_PVCS`) | `30` | Counts **every** PVC in the namespace, not just agent volumes — the PostgreSQL data PVC, the gateway's own data PVC, count too (2 "infra" PVCs with the chart's current topology; an install upgraded from chart <=0.3.3 also counts the orphaned `repos-pvc`), plus any PVC orphaned by `deleteData=false` (its row — and cap slot — is gone, but the PVC and its quota usage remain until a cluster admin reclaims it; see `agentLimits.*` above and ADR-010's amendment). Formula: `2 + maxPerUser × expected concurrent users + headroom`. Required when `storageQuota.enabled` is true — `helm template`/`install` fails loud if unset. |
+| `storageQuota.persistentVolumeClaims` | — (dev-install `STORAGE_QUOTA_PVCS`) | `30` | Counts **every** PVC in the namespace, not just agent volumes — the PostgreSQL data PVC and the gateway's own data PVC count too (2 "infra" PVCs with the chart's current topology; an install upgraded from a release that still rendered `repos-pvc` also counts the orphaned claim), plus any PVC orphaned by `deleteData=false` (its row — and cap slot — is gone, but the PVC and its quota usage remain until a cluster admin reclaims it; see `agentLimits.*` above and ADR-010's amendment). Formula: `2 + maxPerUser × expected concurrent users + headroom`. Required when `storageQuota.enabled` is true — `helm template`/`install` fails loud if unset. |
 | `storageQuota.requestsStorage` | — (dev-install `STORAGE_QUOTA_STORAGE`) | `300Gi` | Same accounting, by requested storage: ~2Gi of infra PVCs (PostgreSQL 1Gi + gateway data 1Gi at their current sizes; an upgraded install also counts the orphaned `repos-pvc` 10Gi until it is deleted) plus `maxPerUser × expected concurrent users × agentVolumes.size`. Required when `storageQuota.enabled` is true. Must include a Kubernetes quantity suffix (`Mi`/`Gi`/`Ti`) — a bare number such as `300` is bytes, not gigabytes, and every subsequent agent-volume create would then fail; the chart's `storage-quota.yaml` `fail`s the render if the suffix is missing (dev-install's own validator checks the same shape). |
 
 This object is chart-owned: `helm upgrade` re-renders it (shrinking or
@@ -605,12 +605,12 @@ oc delete project "$NS"             # also deletes the retained data-agents-juke
 ```
 
 Also see
-[§ Upgrading from chart <=0.3.x](#upgrading-from-chart-03x-the-orphaned-repos-pvc)
+[§ Upgrading a release that rendered `repos-pvc`](#upgrading-a-release-that-rendered-repos-pvc)
 for the `repos-pvc` claim an upgraded namespace still holds.
 
 Also remove the three `$PUBLIC_URL` entries from the console client.
 
-## Upgrading from chart <=0.3.x: the orphaned `repos-pvc`
+## Upgrading a release that rendered `repos-pvc`
 
 The `repos-pvc` template is gone (#83). The live claim carries
 `helm.sh/resource-policy: keep`, so `helm upgrade` does not delete it:
@@ -623,7 +623,7 @@ oc -n "$NS" get pods -o json | jq -r '.items[] | select(any(.spec.volumes[]?; .p
 oc -n "$NS" delete pvc repos-pvc
 ```
 
-`helm rollback` to a <=0.3.3 revision is expected to re-adopt the same
+`helm rollback` to a revision that still rendered it is expected to re-adopt the same
 claim (not yet verified live). `oc delete project "$NS"` removes it with
 everything else.
 

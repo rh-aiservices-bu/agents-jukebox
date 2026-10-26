@@ -204,8 +204,8 @@ authorization helper `loadAgentForUser`, routes in
 [`api.md`](api.md); #79: `agents/volumes.ts` — the per-agent PVC
 lifecycle over a `node:https` Kubernetes REST seam), `policy/filesystem.ts`
 (#79: the per-agent filesystem policy composer), `term/` (with the harness bootstrap in
-`term/bootstrap.ts`, #69), plus
-`launch/inference-env.ts` (#70) derives the per-harness MaaS
+`term/bootstrap.ts`, #69), and
+`launch/inference-env.ts` (#70), which derives the per-harness MaaS
 env, composed into the inline create spec by `agents/runtime.ts` (#80).
 Agent ids are caller-generated UUIDs, names unique per owner, strangers'
 visibility resolved by `listVisibleAgents` / `resolveAgentAccess`

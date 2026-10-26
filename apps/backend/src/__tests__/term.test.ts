@@ -1159,7 +1159,12 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
     });
     expect(err.message).toMatch(/Unexpected server response: 403/);
     expect(fake.attachCalls.length).toBe(0);
-    expect(tickets.consume(ticket)).toMatchObject({ kind: 'agent', agentId: agentA.id });
+    expect(tickets.consume(ticket)).toEqual({
+      kind: 'agent',
+      agentId: agentA.id,
+      principal: { sub: OWNER.sub, groups: expect.any(Array), admin: false },
+      expiresAt: expect.any(Number),
+    });
   });
 
   it('case 14: resize frames propagate over the agent path; an invalid frame closes 4400', async () => {

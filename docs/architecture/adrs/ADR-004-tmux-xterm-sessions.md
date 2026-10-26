@@ -30,8 +30,8 @@ Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 > handler before the attach, i.e. after the WebSocket upgrade; if it
 > also fails the client receives an in-band `error` frame with code
 > `internal`, and the socket then closes with WebSocket code 1011. The legacy
-> name-based path (`/term/<name>`) was unchanged and admin-only until
-> 8.7 (#83), which removed it — this amendment only covers the agent path. Accepted
+> name-based path (`/term/<name>`) is unchanged and stays admin-only
+> until 8.7 (#83) — this amendment only covers the agent path. Accepted
 > edge until 8.7 (D11): the legacy path's bootstrap does not parse
 > `agent-<13hex>` as `<harness>-<repo>` (it is not a `<harness>-`
 > prefix), so it falls through to a bare login shell instead of the
@@ -41,6 +41,9 @@ Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 > then attaches to it too (same tmux session, same name) and shows the
 > shell, not the harness — not a D7 regression, just whichever side
 > attached first. Gone with the legacy path in 8.7.
+>
+> **#83 (2026-10-26).** The legacy name-based path and the D11 edge no
+> longer exist: 8.7 removed `/term/<name>`, so only the agent path remains.
 >
 > **Amended by #69 (2026-10-22).** The tmux bootstrap now starts the
 > harness CLI for worker sandboxes, through a fixed backend wrapper

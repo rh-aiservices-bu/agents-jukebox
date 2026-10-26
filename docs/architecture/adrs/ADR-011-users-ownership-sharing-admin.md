@@ -201,8 +201,8 @@ the agent restarts. This is a deliberate scope cut for #81, not an
 oversight; closing it is issue #150 ("Cut live terminals on share
 revocation"), labelled `security`, milestone M9 or later.
 
-> **Closing note (2026-10-26, #83).** The admin-only legacy routes this
-> ADR kept alive until M8 item 8.7 are gone: `/api/repos*`,
-> `/api/sandboxes*`, `POST /api/term/ticket` and the `/term/<name>`
+> **Closing note (2026-10-26, #83).** The legacy routes this
+> ADR kept alive until M8 item 8.7 are gone: `/api/repos*`, and the
+> admin-only `/api/sandboxes*`, `POST /api/term/ticket` and the `/term/<name>`
 > upgrade no longer exist, so the only terminal path is the per-agent
 > ticket and `/term/:agentId`, authorized by the owner/shared/admin rule.

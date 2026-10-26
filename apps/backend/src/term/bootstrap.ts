@@ -15,7 +15,7 @@
  *
  * tmux 3.7c facts (reproduced locally, not from the gateway):
  * - `-c`/`-s` arguments are format-expanded (`#{...}`, `#(...)`); a `#` in
- *   a name would let it run a shell command. `NAME_PATTERN` excludes `#`,
+ *   a name would let it run a shell command. `AGENT_SANDBOX_NAME_PATTERN` excludes `#`,
  *   so a valid sandbox name can never trigger this.
  * - A session name containing `.` breaks `-t <name>` (`attach -t
  *   agent-my.name` parses as a pane reference and fails); `-t '=<name>:'`

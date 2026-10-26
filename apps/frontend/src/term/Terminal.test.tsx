@@ -209,7 +209,8 @@ describe('Terminal — per-agent', () => {
   it('case 1: mints the agent ticket and opens the websocket with it', async () => {
     const { unmount } = await renderAgent();
     const ws = FakeWebSocket.instances[0];
-    if (ws === undefined) {
+    const term = xtermInstances()[0];
+    if (ws === undefined || term === undefined) {
       throw new Error('terminal did not mount');
     }
     expect(fetchCalls[0]?.url).toBe(AGENT_TICKET_PATH);
@@ -219,6 +220,8 @@ describe('Terminal — per-agent', () => {
     expect(new URL(ws.url).searchParams.get('ticket')).toBe('agent-ticket-abc');
     expect(screen.getByRole('application', { name: 'Terminal for agent demo' })).toBeTruthy();
     unmount();
+    expect(ws.closed).toBe(true);
+    expect(term.dispose).toHaveBeenCalled();
   });
 
   it('case 2: a close with no frame schedules a reconnect at 1000ms with a fresh ticket', async () => {

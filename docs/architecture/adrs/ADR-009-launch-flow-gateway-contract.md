@@ -1,6 +1,11 @@
 # ADR-009 — Launch-flow gateway contract: raw createSandbox, S6 overlay-only spec, deterministic requestId, stateless launch
 
-> **Amended by #83 (2026-10-26).** The launch and clone flows, the `<harness>-<repo>` naming and the `repos-clone` template are gone from the code (M8 item 8.7); the requestId and replay rules above are carried on only by `agents/runtime.ts`.
+> **Amended by #83 (2026-10-26).** The launch and clone flows, the `<harness>-<repo>` naming, the `/api/sandboxes*` route names and the `repos-clone` template are gone from the code (M8 item 8.7); §1-§3 and those route names below are historical. The requestId and replay rules below are carried on only by `agents/runtime.ts`. Replay-state facts folded in from the superseded ADR-008 (live-verified 2026-10-12, relied on by the bump-once logic, `isReplayBumpTrigger` in `gateway/client.ts`):
+>
+> - `request_id` replay covers a **lost response** only.
+> - A consumed id retried with a different payload fails `REQUEST_ID_PAYLOAD_MISMATCH` (`failed_precondition`).
+> - A request re-issued past the gateway's replay record fails with "the original scope, protected payload, or result is no longer replayable; this request was not executed again".
+> - Real gateway failures surface as connect-es `ConnectError` with a **numeric** code; without the `fromConnect` rethrow (`gateway/client.ts`) the string-code classification silently turns every rejection into a 500.
 >
 > **Amended by [ADR-010](ADR-010-agent-entity-and-storage.md) (2026-10-22).** Launch is no longer stateless: the sandbox is an agent's runtime (`agent-<id>`), created from the inline spec (not `createFromTemplate`), with the requestId derived from (workspace, agent id, generation). Unchanged and still binding: deterministic requestIds, the at-most-once replay states, the bump-once retry (#60–#62), stop/start/delete semantics (§4), refresh-before-POST freshness. The `<harness>-<repo>` naming and label contract in §1–§3 is retired.
 >

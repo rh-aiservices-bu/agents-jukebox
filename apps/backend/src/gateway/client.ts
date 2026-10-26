@@ -158,8 +158,8 @@ export function isReplayBumpTrigger(err: unknown): boolean {
 
 /**
  * Deterministic stop requestId (#28): sha256 over `<workspace>\n<name>`,
- * formatted as UUIDv5 (version nibble 5, variant bits from the digest) —
- * the 16 leading digest bytes with the version nibble set to 5 and the
+ * formatted as UUIDv5 (version nibble 5) — the 16 leading digest
+ * bytes with the version nibble set to 5 and the
  * variant bits forced to 10xx. The payload domain is distinct from the start
  * id's (`deterministicStartRequestId`), so a stop id and a start id for the
  * same workspace+name never collide in the 24 h replay window. A re-stop
@@ -249,10 +249,10 @@ export interface SandboxSummary {
 }
 
 /**
- * Full ref projection for the agent detail view:
- * `SandboxSummary` plus the restart/provenance timestamps the detail
- * tab shows (`SandboxRef.nextRestartAtMs` /
- * `mainProcessStartedAtMs`, client.d.ts:101-119).
+ * Full ref projection returned by `getSandbox`:
+ * `SandboxSummary` plus the restart/provenance timestamps
+ * (`SandboxRef.nextRestartAtMs` / `mainProcessStartedAtMs`,
+ * client.d.ts:101-119). No UI consumes the extra fields today.
  */
 export interface SandboxDetail extends SandboxSummary {
   nextRestartAtMs?: number;
@@ -433,10 +433,10 @@ export interface GatewayClient {
   ): Promise<ProfileUpdateResult>;
   // --- sandbox reads + lifecycle ------------------------------------------
   /** All sandboxes in the workspace. `opts.labelSelector` forwards a
-   *  server-side `key=value` selector (the agent runtime's `statusMap`
-   *  passes the kind selector so one call covers every agent sandbox). */
+   *  server-side `key=value` selector (`statusMap` in the agent runtime
+   *  passes the kind selector: one call covers every agent sandbox). */
   listSandboxes(opts?: { labelSelector?: string }): Promise<SandboxSummary[]>;
-  /** Full ref projection for the agent detail view. */
+  /** Full ref projection of one sandbox (`SandboxDetail`). */
   getSandbox(name: string): Promise<SandboxDetail>;
   /**
    * #27 (terminal bridge) — interactive exec session over the gateway's

@@ -136,7 +136,7 @@ describe('auth gate', () => {
       { method: 'GET', url: '/api/sandboxes/sb-1' },
       { method: 'POST', url: '/api/sandboxes/sb-1/stop' },
       { method: 'POST', url: '/api/term/ticket' },
-      { method: 'POST', url: '/api/repos/example' },
+      { method: 'POST', url: '/api/repos' },
     ];
     for (const { method, url } of retired) {
       const res =
@@ -145,6 +145,8 @@ describe('auth gate', () => {
           : await admin({ method, url });
       expect(res.statusCode, `${method} ${url}`).toBe(404);
     }
+    expect(app.printRoutes()).not.toContain('/api/repos');
+    expect(app.printRoutes()).not.toContain('/api/sandboxes');
     await app.close();
   });
 

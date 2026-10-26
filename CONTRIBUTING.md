@@ -64,9 +64,9 @@
 
 The gate is the contract for every change. Run it locally before pushing and it runs in CI on every PR into `dev`, `main` or a `milestone/**` branch (`.github/workflows/ci.yml`; pushes to milestone branches do not trigger it).
 
-**Markdown lint hook (one-time per checkout):** `git config core.hooksPath .githooks` — every commit then lints its staged `.md` files (`.githooks/pre-commit`, `markdownlint-cli2`). Failures block the commit; `--no-verify` skips it, the CI docs gate remains the backstop. `core.hooksPath` is not versioned — set it once per checkout.
+**Markdown lint hook (one-time per working copy):** `git config core.hooksPath .githooks` — every commit then lints its staged `.md` files (`.githooks/pre-commit`, `markdownlint-cli2`). Failures block the commit; `--no-verify` skips it, the CI docs gate remains the backstop. `core.hooksPath` is not versioned — set it once per working copy.
 
-- Toolchain: Node 22 (version in `.nvmrc`); pnpm 9.15.9 pinned by the `packageManager` field (CI installs it via `pnpm/action-setup`; host shells install pnpm 9 directly — no Corepack). On a fresh checkout run `pnpm install` (host side — the dev container does not install packages).
+- Toolchain: Node 22 (version in `.nvmrc`); pnpm 9.15.9 pinned by the `packageManager` field (CI installs it via `pnpm/action-setup`; host shells install pnpm 9 directly — no Corepack). On a fresh working copy run `pnpm install` (host side — the dev container does not install packages).
 - Full gate (CI `quality` job runs `lint → typecheck → build → dedupe`; tests run in the separate CI `test` job):
   - `pnpm lint` (Biome, `--error-on-warnings` — raw: `biome check --error-on-warnings .`)
   - `shellcheck -x infra/dev-install/*.sh infra/dev-install/lib/*.sh .github/scripts/*.sh`
@@ -108,7 +108,8 @@ The gate is the contract for every change. Run it locally before pushing and it 
   `apps/backend/src/auth/plugin.ts` (the gate compares it against the
   browser-sent `Origin` header on every unsafe method —
   `/api/agents/:id/term/ticket`, `/api/auth/logout`,
-  sandbox start/stop — so `AUTH_PUBLIC_URL=…:3000`
+  agent create/start/stop/recreate/update/delete and share writes
+  (`/api/agents/*`) — so `AUTH_PUBLIC_URL=…:3000`
   makes every one of those fail `403 origin_mismatch` under `pnpm dev`,
   since the browser's `Origin` is always `:5173`); and the post-login
   redirect target `${AUTH_PUBLIC_URL}/`, which must be an origin that

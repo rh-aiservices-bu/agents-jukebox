@@ -64,9 +64,8 @@ export function recreateAgent(id: string): Promise<AgentDetail> {
   );
 }
 
-// #81 — mints the per-agent terminal ticket through `apiJson` (unlike the
-// legacy name-based ticket, which keeps a plain `fetch` in Terminal.tsx):
-// a 401 here also ends the SPA session via `auth:unauthorized`.
+// #81 — mints the per-agent terminal ticket through `apiJson`: a 401 here
+// also ends the SPA session via `auth:unauthorized`.
 export function getAgentTermTicket(id: string): Promise<TermTicketResponse> {
   return apiJson<TermTicketResponse>(agentTermTicketPath(id), jsonRequest('POST', {}));
 }
