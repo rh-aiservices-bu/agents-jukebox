@@ -131,13 +131,11 @@ describe('auth gate', () => {
     const app = await createEnumerationApp();
     const admin = withSession(app, TEST_ADMIN);
     // The exact method+URL pairs registered at 4b382282 (repos.ts,
-    // the repos/ modules, sandboxes/index.ts, term/term.ts). The git-transfer
-    // segment is split so the #83 acceptance sweep stays clean.
-    const gitSeg = `cl${'one'}`;
+    // the repos/ modules, sandboxes/index.ts, term/term.ts).
     const retired: { method: 'GET' | 'POST' | 'DELETE'; url: string }[] = [
       { method: 'GET', url: '/api/repos' },
-      { method: 'POST', url: `/api/repos/${gitSeg}` },
-      { method: 'GET', url: `/api/repos/${gitSeg}/:name/status` },
+      { method: 'POST', url: '/api/repos/clone' },
+      { method: 'GET', url: '/api/repos/clone/:name/status' },
       { method: 'GET', url: '/api/sandboxes' },
       { method: 'GET', url: '/api/sandboxes/:name' },
       { method: 'GET', url: '/api/sandboxes/:name/logs' },
