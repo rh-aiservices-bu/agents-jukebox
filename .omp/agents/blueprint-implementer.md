@@ -1,7 +1,7 @@
 ---
 name: blueprint-implementer
 description: Light-pipeline builder — reads a self-sufficient issue spec, writes its own short construction blueprint, then implements it in one pass inside its own worktree. Use for Light issues in implement-milestone and for single well-scoped tasks in implement; not for Full issues, which keep a separate blueprint agent and implementer.
-model: tmm/publishers/prelude-maas/models/glm-53-flash
+model: enmaas-glm-5-3/rits/zai-org/glm-5-3:medium
 tools: read, edit, write, glob, grep, bash, task, wait
 autoloadSkills: domain-rules
 ---

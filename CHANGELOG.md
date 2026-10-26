@@ -10,6 +10,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Project-scoped omp model roles and issue-agent defaults for the approved
+  cost-aware gateway trial; a pre-tool safety hook blocks destructive shell
+  operations, agent-run Helm deploys, and direct edits to protected files.
+
 - Agent runtime lifecycle (#80): `POST /api/agents/:id/{start,stop,recreate}`,
   all three `requireOwner: false` (owner, shared or admin may trigger
   them). `agents/runtime.ts` is the only path that creates an agent's
