@@ -3,14 +3,16 @@
  * only from `@agents-jukebox/shared` — see `docs/architecture/api.md` for
  * the route contracts this mirrors.
  */
-import type {
-  AgentDetail,
-  AgentShare,
-  AgentSummary,
-  CreateAgentRequest,
-  ReplaceSharesResponse,
-  ShareGrantRequest,
-  UpdateAgentRequest,
+import {
+  type AgentDetail,
+  type AgentShare,
+  type AgentSummary,
+  agentTermTicketPath,
+  type CreateAgentRequest,
+  type ReplaceSharesResponse,
+  type ShareGrantRequest,
+  type TermTicketResponse,
+  type UpdateAgentRequest,
 } from '@agents-jukebox/shared';
 import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
 
@@ -62,6 +64,13 @@ export function recreateAgent(id: string): Promise<AgentDetail> {
   );
 }
 
+// #81 — mints the per-agent terminal ticket through `apiJson` (unlike the
+// legacy name-based ticket, which keeps a plain `fetch` in Terminal.tsx):
+// a 401 here also ends the SPA session via `auth:unauthorized`.
+export function getAgentTermTicket(id: string): Promise<TermTicketResponse> {
+  return apiJson<TermTicketResponse>(agentTermTicketPath(id), jsonRequest('POST', {}));
+}
+
 export async function replaceShares(
   id: string,
   shares: ShareGrantRequest[],
@@ -86,6 +95,8 @@ export const AGENT_GONE_MESSAGE = 'This agent no longer exists.';
 export const UNEXPECTED_ERROR_MESSAGE = 'Unexpected error. Try again.';
 // #80 — start/stop lifecycle error mapping (AgentLifecycleActions).
 export const AGENT_BUSY_MESSAGE = 'The agent is busy. Try again in a moment.';
+// #81 — per-agent terminal status banners (term/Terminal.tsx).
+export const AGENT_NOT_RUNNING_MESSAGE = 'The agent is not running.';
 
 export function mapLifecycleError(err: unknown): string {
   if (err instanceof ApiError) {

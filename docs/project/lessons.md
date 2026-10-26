@@ -532,6 +532,84 @@ facade, run inside the backend pod):
   (2026-10-23 pod log: "migrations up to date (1 applied, 5 known)").**
   No PG version restriction applies to casting the generated column's own
   table's `id` inside its own generation expression.
+- **Owner and a shared principal attach to the same tmux session over
+  two independent WebSocket connections (#81, live, 2026-10-23,
+  `verify-81-r1.md` §5 and `verify-81-r2.md` §2).** A marker typed
+  (without Enter) into the pane by one connection appeared verbatim in
+  the other connection's buffer, confirmed via both a raw WS client and
+  the browser; re-run clean on a second image/digest in round 2 with a
+  fresh marker (`R2-MARKER-CLEAN2`). Confirms the session name is
+  derived from the agent's stored `sandbox_name`, not the connecting
+  principal (ADR-004 amendment).
+- **omp started with cwd = `$HOME` silently moves itself to `/tmp`
+  unless given `--allow-home` (#81 round 3, live, 2026-10-26,
+  `fix-81-r3.md`).** The round-1/2 claim that the harness runs in the
+  agent home rested only on `echo $HOME` (the spec's `environment.HOME`,
+  which says nothing about cwd) and was wrong in effect: omp's status
+  line showed `/tmp`. Probed on a real agent sandbox created through the
+  gateway with the exact `agentBootstrapRecipe` argv, exec'd as uid
+  1000790000: `tmux -L <sock> display -p '#{pane_current_path}'` →
+  `/sandbox/home` (tmux `-c` and `bash -lc` are fine, no profile script
+  `cd`s); the same session's omp status line → `🗑 /tmp`, title `π >
+  tmp`. Isolating runs, each `tmux new-session -d -c <dir> -- bash -lc
+  'omp'`: `-c /sandbox/home/proj` → status `📁 ~/proj`, pane path
+  `/sandbox/home/proj`; `-c /sandbox/home` → `/tmp`; `-c /sandbox/home`
+  with `omp --allow-home` → title `π > home`, pane path `/sandbox/home`.
+  `omp --help`: "`--allow-home` Allow starting in ~ without auto-switching
+  to a temp dir". The omp shim in `term/bootstrap.ts` now always passes
+  `--allow-home` (a no-op for repo sandboxes, whose cwd is the repo dir,
+  not `$HOME`). tmux `pane_current_path` shows the wrapper bash's cwd,
+  not omp's, so it is no evidence for omp's cwd.
+  **Fix observed through the real bootstrap** (console rev 28, image
+  `feat-m8-81-agent-terminal-8d967bc`, agent created and attached over
+  `/term/<agentId>`, `verify-81-r3.md`): omp status line `📁 ~`, tmux
+  title `π > home`; `readlink /proc/<omp pid>/cwd` → `/sandbox/home`
+  (readable when exec'd with `kubectl exec` as the sandbox uid; the
+  earlier gateway-exec probe got "Permission denied"); `ps` shows `omp
+  --allow-home --model …`; `!pwd > cwd-probe.txt` typed at omp's prompt
+  created the file in `/sandbox/home`, not `/tmp`. After `/quit` the
+  login shell's `pwd` is `/sandbox/home` and `type omp` shows the
+  `--allow-home` function. Re-attach with a fresh ticket reached the same
+  tmux session. Other harnesses: opencode (ocbox) observed in
+  `/sandbox/home` (footer, `/proc` cwd, probe file); qwen (qcbox), codex
+  (cxbox) and claude (ccbox) were **not probed**.
+  Gap (inferred from the shim design, not run live, #154): a new tmux
+  window (`C-b c`) is not a child of the wrapper shell, so it would not
+  inherit the shim, and a hand-started `omp` there would lack
+  `--allow-home` and would move to `/tmp`, outside the agent volume.
+  The qwen, codex and claude probe is tracked in #153.
+- **A share revoked between ticket mint and WS upgrade is caught at
+  upgrade, not just at mint (#81, live, 2026-10-23, `verify-81-r1.md`
+  §5).** Shared user mints a valid ticket, owner revokes the share
+  immediately after, shared user's upgrade attempt with that
+  still-unexpired ticket gets a raw 404 `agent_not_found` — confirms the
+  `/term` upgrade re-runs `decideAgentAccess` against the agent's
+  current row (closing the #74 TOCTOU gap for the agent path, ADR-011
+  amendment) instead of trusting the principal snapshot taken at mint.
+- **Headless Chromium's `Network.emulateNetworkConditions({offline:
+  true})` does not tear down an already-open WebSocket (#81, live,
+  2026-10-23, `verify-81-r1.md` §6, `verify-81-r2.md` §4a).** No
+  close/retry cycle was triggered this way, so the frontend's transient
+  "reconnecting" banner could not be observed in round 1. Round 2 closed
+  the gap non-destructively by installing a `window.WebSocket` function
+  wrapper before navigation (a `Proxy`-based wrapper captured 0
+  instances and was abandoned) to grab the Terminal component's own
+  socket object, then calling `.close()` on it directly from the page —
+  this produced the real close event and the banner rendered as
+  designed, in both themes. Verification technique, not a product
+  defect; useful for any future live check of this reconnect path.
+- **`AgentPage`'s own status-gating wins the race against the Terminal's
+  internal 4409 "not running" banner in every live path tried (#81,
+  2026-10-23, `verify-81-r2.md` §4b).** `AgentPage` unmounts `<Terminal/>`
+  in favor of a status-matched `EmptyState` as soon as its 5 s agent-store
+  poll observes a non-`running` status — both via the UI's own Stop
+  button (status flips straight to `Off` with no banner) and via an
+  out-of-band stop from a separate session (the poll still caught up
+  inside an 8 s rapid-poll window). The 4409-banner-with-manual-Reconnect
+  fix is real and unit-tested (`Terminal.test.tsx` case 5) but is only
+  reachable live in an edge case this harness could not safely reproduce
+  (the status-poll request itself stalling while the WS proxy still
+  delivers 4409) — not through a plain "stop while the tab is open."
 
 From the 0.1.4 / 0.1.5 release notes, documented, not yet observed
 here: restricted-PSS install with `pkiInitJob.securityContext`;

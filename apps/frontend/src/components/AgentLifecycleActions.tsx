@@ -1,10 +1,11 @@
 /**
- * Start/Stop/Open actions (#80) — Start/Stop are wired to the agent runtime
- * (8.4); Open stays `isAriaDisabled` until the per-agent terminal (8.5).
- * `isAriaDisabled`, not `isDisabled`: the button stays focusable, so
- * keyboard and hover users both get the tooltip (the PF6 pattern for a
- * disabled control with a tooltip). Exemplar: `src/components/SandboxPanel.tsx`;
- * sardeenz `ModelTable.tsx`.
+ * Start/Stop/Open actions (#80, #81) — Start/Stop are wired to the agent
+ * runtime (8.4); Open navigates to the agent page, where the per-agent
+ * terminal (8.5) lives (`AgentPage` passes `showOpen={false}` — the page
+ * already IS the terminal). `isAriaDisabled`, not `isDisabled`: the button
+ * stays focusable, so keyboard and hover users both get the tooltip (the
+ * PF6 pattern for a disabled control with a tooltip). Exemplar:
+ * `src/components/SandboxPanel.tsx`; sardeenz `ModelTable.tsx`.
  */
 import type { AgentStatus, AgentSummary } from '@agents-jukebox/shared';
 import { Button, Tooltip } from '@patternfly/react-core';
@@ -12,11 +13,11 @@ import PlayIcon from '@patternfly/react-icons/dist/esm/icons/play-icon';
 import StopIcon from '@patternfly/react-icons/dist/esm/icons/stop-icon';
 import TerminalIcon from '@patternfly/react-icons/dist/esm/icons/terminal-icon';
 import { useRef, useState } from 'react';
+import { useNavigate } from 'react-router';
 import { useNotifications } from '../contexts/NotificationContext';
 import { mapLifecycleError, startAgent, stopAgent } from '../lib/agentApi';
 import { refresh } from '../lib/agentStore';
 
-export const TERMINAL_PENDING_TOOLTIP = 'Arrives with the agent terminal (8.5).';
 export const ALREADY_RUNNING_TOOLTIP = 'Already running.';
 export const NOT_RUNNING_TOOLTIP = 'Not running.';
 export const STOPPING_TOOLTIP = 'Stopping…';
@@ -28,6 +29,9 @@ const STOP_ENABLED_STATUSES: readonly AgentStatus[] = ['starting', 'running', 'e
 export interface AgentLifecycleActionsProps {
   agent: Pick<AgentSummary, 'id' | 'name' | 'status'>;
   size?: 'sm' | 'default';
+  /** Default `true`. `AgentPage` passes `false`: the page itself already
+   *  is the terminal, so an Open button there would navigate to itself. */
+  showOpen?: boolean;
 }
 
 type PendingAction = 'start' | 'stop' | null;
@@ -49,14 +53,21 @@ function stopTooltip(status: AgentStatus, pending: PendingAction): string {
   return status === 'stopping' ? STOPPING_TOOLTIP : NOT_RUNNING_TOOLTIP;
 }
 
-export function AgentLifecycleActions({ agent, size }: AgentLifecycleActionsProps) {
+export function AgentLifecycleActions({
+  agent,
+  size,
+  showOpen = true,
+}: AgentLifecycleActionsProps) {
   const { addNotification } = useNotifications();
+  const navigate = useNavigate();
   const [pending, setPending] = useState<PendingAction>(null);
   const startRef = useRef<HTMLButtonElement>(null);
   const stopRef = useRef<HTMLButtonElement>(null);
+  const openRef = useRef<HTMLButtonElement>(null);
 
   const startEnabled = pending === null && START_ENABLED_STATUSES.includes(agent.status);
   const stopEnabled = pending === null && STOP_ENABLED_STATUSES.includes(agent.status);
+  const openEnabled = agent.status === 'running';
 
   async function run(action: 'start' | 'stop'): Promise<void> {
     setPending(action);
@@ -124,17 +135,22 @@ export function AgentLifecycleActions({ agent, size }: AgentLifecycleActionsProp
       {!stopEnabled && (
         <Tooltip triggerRef={stopRef} content={stopTooltip(agent.status, pending)} />
       )}
-      <Tooltip content={TERMINAL_PENDING_TOOLTIP}>
-        <Button
-          variant="secondary"
-          size={size}
-          isAriaDisabled
-          icon={<TerminalIcon />}
-          aria-label={`Open terminal of ${agent.name}`}
-        >
-          Open
-        </Button>
-      </Tooltip>
+      {showOpen && (
+        <>
+          <Button
+            ref={openRef}
+            variant="secondary"
+            size={size}
+            isAriaDisabled={!openEnabled}
+            icon={<TerminalIcon />}
+            aria-label={`Open terminal of ${agent.name}`}
+            onClick={() => navigate(`/agents/${agent.id}`)}
+          >
+            Open
+          </Button>
+          {!openEnabled && <Tooltip triggerRef={openRef} content={NOT_RUNNING_TOOLTIP} />}
+        </>
+      )}
     </>
   );
 }

@@ -77,6 +77,11 @@ export const AGENT_ENV_INVALID: AgentErrorBody = agentError(
   'agent_env_invalid',
   'the agent environment could not be composed',
 );
+// #81 — terminal ticket mint: the agent is authorized but not running.
+export const AGENT_NOT_RUNNING: AgentErrorBody = agentError(
+  'agent_not_running',
+  'the agent is not running; start it first',
+);
 
 export interface AgentCaller extends AgentPrincipal {
   admin: boolean;

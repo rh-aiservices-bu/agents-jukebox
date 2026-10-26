@@ -1,8 +1,47 @@
 # ADR-004 — Sessions: tmux inside the sandbox, xterm.js in the browser
 
 Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
-· amended by #69 (2026-10-22) and #70 (2026-10-23)
+· amended by #69 (2026-10-22), #70 (2026-10-23) and #81 (2026-10-23)
 
+> **Amended by #81 (2026-10-23) — agent sessions.** For the per-agent
+> terminal (`/term/:agentId`), `agentBootstrapRecipe` starts the
+> harness named by the agent row, cwd'd into the agent's `HOME`
+> (`/sandbox/home`), through the same `HARNESS_CLI`/`HARNESS_CLI_SHIM`
+> wrapper as the #69/#70 amendments describe. One harness-specific
+> catch, found live in #81 round 3: omp, started with its cwd equal to
+> `$HOME`, switches itself to `/tmp` unless given `--allow-home`, so the
+> omp shim always passes that flag (tmux's `-c /sandbox/home` itself
+> works; see `lessons.md`). The tmux socket/session
+> name is the agent's stored `sandboxName`, not a value derived from the
+> connecting principal — stable across Stop/Start and recreate (same
+> generation bump, same name), so every owner, shared principal and
+> admin who attaches shares the exact same session (`tmux attach`,
+> `window-size latest`: the pane follows whichever client last
+> resized — tmux's documented default policy; the code sets no
+> `window-size` option and the behaviour was not observed live). A reconnect (the frontend's backoff retry, or a second tab)
+> re-attaches to the live session and xterm.js redraws the current pane
+> from tmux's own buffer — there is no separate backend-side replay
+> buffer for this path. A bootstrap race (two clients
+> attaching at once both see `tmux ls` exit 1 and both run
+> `new-session`; the loser fails with "duplicate session") pre-existed
+> in the shared socket handler; #81's shared sessions made it likely, and
+> #81 added one `tmux ls` re-check after a non-zero recipe exit, rather
+> than failing straight to an error. The re-check runs inside the socket
+> handler before the attach, i.e. after the WebSocket upgrade; if it
+> also fails the client receives an in-band `error` frame with code
+> `internal`, and the socket then closes with WebSocket code 1011. The legacy
+> name-based path (`/term/<name>`) is unchanged and stays admin-only
+> until 8.7 (#83) — this amendment only covers the agent path. Accepted
+> edge until 8.7 (D11): the legacy path's bootstrap does not parse
+> `agent-<13hex>` as `<harness>-<repo>` (it is not a `<harness>-`
+> prefix), so it falls through to a bare login shell instead of the
+> harness CLI. An admin who opens an agent's sandbox through
+> `/terminal/<name>` *before* any agent-path attach therefore bootstraps
+> that bare shell for the session; the agent page's own Terminal tab
+> then attaches to it too (same tmux session, same name) and shows the
+> shell, not the harness — not a D7 regression, just whichever side
+> attached first. Gone with the legacy path in 8.7.
+>
 > **Amended by #69 (2026-10-22).** The tmux bootstrap now starts the
 > harness CLI for worker sandboxes, through a fixed backend wrapper
 > (`apps/backend/src/term/bootstrap.ts`): cwd'd into the repo, and on
@@ -26,7 +65,9 @@ Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 > is absent. No config value is ever interpolated into the script, so
 > the wrapper stays built from fixed literals only and the argv
 > injection argument above still holds. The post-exit login shell
-> inherits the function; a new tmux window does not.
+> inherits the function; a new tmux window does not, so an `omp` started
+> by hand in a new window (`C-b c`) lacks `--allow-home` and would switch
+> to `/tmp`, outside the agent volume.
 
 ## Context
 

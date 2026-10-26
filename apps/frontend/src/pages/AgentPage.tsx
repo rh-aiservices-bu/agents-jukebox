@@ -1,11 +1,15 @@
 /**
- * Agent detail page (#82) — `/agents/:id`, registered directly in `App.tsx`
- * inside the shell but outside the route table (no nav entry; the sidebar's
- * `isActive` prefix rule already highlights "Agents"). Terminal tab is an
- * empty state until 8.5; Sharing tab is owner/admin only (ADR-011 — role
- * gating comes from the API, never computed client-side).
+ * Agent detail page (#82, #81) — `/agents/:id`, registered directly in
+ * `App.tsx` inside the shell but outside the route table (no nav entry;
+ * the sidebar's `isActive` prefix rule already highlights "Agents"). The
+ * Terminal tab renders the live per-agent terminal while the store's 5 s
+ * poll reports `running`, and a status-matched `EmptyState` otherwise —
+ * the terminal mounts by itself after Start and unmounts (closing its
+ * socket; tmux is gone with the pod anyway) after Stop. Shared users get
+ * the terminal too (no role gate). Sharing tab is owner/admin only
+ * (ADR-011 — role gating comes from the API, never computed client-side).
  */
-import { AGENT_ID_PATTERN, type AgentDetail } from '@agents-jukebox/shared';
+import { AGENT_ID_PATTERN, type AgentDetail, type AgentStatus } from '@agents-jukebox/shared';
 import {
   Breadcrumb,
   BreadcrumbItem,
@@ -44,12 +48,37 @@ import { getAgent } from '../lib/agentApi';
 import { useAgentStatusNotifications } from '../lib/agentNotifications';
 import { refresh, useAgents } from '../lib/agentStore';
 import { ApiError } from '../lib/api';
+import { Terminal } from '../term/Terminal';
 
 type View =
   | { kind: 'loading' }
   | { kind: 'not-found' }
   | { kind: 'error'; message: string }
   | { kind: 'ready'; agent: AgentDetail };
+
+// #81 D10 — the Terminal tab's EmptyState for every non-`running` status
+// (the `running` case renders the live terminal instead, handled inline).
+const TERMINAL_EMPTY_STATE: Record<
+  Exclude<AgentStatus, 'running'>,
+  { titleText: string; body: string }
+> = {
+  off: {
+    titleText: 'The agent is not running',
+    body: 'Start the agent to open its terminal.',
+  },
+  starting: {
+    titleText: 'The agent is starting',
+    body: 'The terminal opens as soon as the agent is running.',
+  },
+  stopping: {
+    titleText: 'The agent is stopping',
+    body: 'Start it again once it is off to open its terminal.',
+  },
+  error: {
+    titleText: 'The agent is in an error state',
+    body: 'Stop and start it again; the terminal opens when it is running.',
+  },
+};
 
 export function AgentPage() {
   const { id = '' } = useParams();
@@ -192,7 +221,7 @@ export function AgentPage() {
             </Content>
           </div>
           <Flex gap={{ default: 'gapSm' }}>
-            <AgentLifecycleActions agent={{ ...agent, status }} />
+            <AgentLifecycleActions agent={{ ...agent, status }} showOpen={false} />
             {canManage && (
               <>
                 <Button
@@ -223,15 +252,19 @@ export function AgentPage() {
           mountOnEnter
         >
           <Tab eventKey="terminal" title={<TabTitleText>Terminal</TabTitleText>}>
-            <EmptyState
-              titleText="Terminal not available yet"
-              headingLevel="h3"
-              icon={TerminalIcon}
-            >
-              <EmptyStateBody>
-                The terminal opens here once the per-agent terminal (8.5) is in place.
-              </EmptyStateBody>
-            </EmptyState>
+            {status === 'running' ? (
+              <div className="pf-v6-u-pt-md" style={{ height: '60vh', minHeight: '20rem' }}>
+                <Terminal key={agent.id} agentId={agent.id} label={agent.name} />
+              </div>
+            ) : (
+              <EmptyState
+                titleText={TERMINAL_EMPTY_STATE[status].titleText}
+                headingLevel="h3"
+                icon={TerminalIcon}
+              >
+                <EmptyStateBody>{TERMINAL_EMPTY_STATE[status].body}</EmptyStateBody>
+              </EmptyState>
+            )}
           </Tab>
           {canManage && (
             <Tab eventKey="sharing" title={<TabTitleText>Sharing</TabTitleText>}>

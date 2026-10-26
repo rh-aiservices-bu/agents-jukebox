@@ -2,18 +2,31 @@
  * Terminal bridge: browser websocket → gRPC exec stream (S3 transport boundary).
  *
  * The backend proxies the OpenShell gateway's gRPC exec stream over a plain
- * websocket at /term/<sandbox>. There is no browser-facing RPC surface beyond
- * this one websocket; xterm.js on the frontend speaks the frame protocol
- * defined in the issue spec (Decision 2026-10-13, OQ-5).
+ * websocket. Two upgrade targets share this one raw listener:
+ *   - `/term/:agentId` (#81) — the per-agent terminal. A ticket is minted by
+ *     `POST /api/agents/:id/term/ticket` (agents/routes.ts, route 10),
+ *     bound to the agent id plus a principal snapshot taken at mint. The
+ *     upgrade re-authorizes against a fresh row (`decideAgentAccess`) before
+ *     attaching — defense in depth, closing the mint→upgrade TOCTOU
+ *     (overview.md § Terminal frame protocol).
+ *   - `/term/<sandboxName>` (legacy) — admin-only since #80, minted by
+ *     `POST /api/term/ticket`; stays unchanged until 8.7 removes it (#83).
+ *
+ * xterm.js on the frontend speaks the frame protocol defined in the issue
+ * spec (Decision 2026-10-13, OQ-5) and documented in overview.md.
  *
  * tmux layout: each sandbox gets a socket-named tmux server
  * (`tmux -L jukebox-<name> -f /dev/null`). The bridge idempotently bootstraps
  * a detached session on connect (durable setsid daemonization — S3) and then
  * attaches to it, so the PTY outlives any single websocket connection. For a
- * worker sandbox (`<harness>-<repo>`) the bootstrap starts the harness CLI
- * inside that session (#69, bootstrap.ts); on exit the pane drops to a login
- * shell. Stop deletes the pod, so the next attach after Start re-bootstraps
- * a fresh harness session (no cross-Stop continuity yet).
+ * legacy worker sandbox (`<harness>-<repo>`) the bootstrap starts the harness
+ * CLI inside that session cwd'd into the repo (#69, bootstrap.ts); for an
+ * agent sandbox it starts the agent's harness CLI cwd'd into its home mount
+ * (#81, D7). On exit the pane drops to a login shell. Stop deletes the pod,
+ * so the next attach after Start re-bootstraps a fresh harness session
+ * (`HOME` persists across Stop/Start, #83/#84 — no in-pane continuity).
+ * Every authorized principal (owner, shared user/group, admin) attaches the
+ * identical tmux session, so they are clients of one shared pane (#81, D6).
  *
  * NOTE (#26): the per-create filesystem policy MUST include `/dev/pts` for
  * tmux PTY allocation — Step-0 re-run root cause: under the default
@@ -26,11 +39,20 @@
  * `app.server.on('upgrade', ...)` with a noServer-mode `WebSocketServer`.
  */
 
+import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
-import type { TermTicketResponse } from '@agents-jukebox/shared';
+import type { Agent, TermTicketResponse } from '@agents-jukebox/shared';
+import {
+  TERM_CLOSE_AGENT_NOT_RUNNING,
+  TERM_CLOSE_INVALID_FRAME,
+  TERM_CLOSE_NOT_FOUND,
+} from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { type WebSocket, WebSocketServer } from 'ws';
-import type { TicketStore } from '../auth/tickets.js';
+import { decideAgentAccess } from '../agents/access.js';
+import type { AgentRuntime } from '../agents/runtime.js';
+import type { AgentStore } from '../agents/store.js';
+import type { TermTicket, TicketStore } from '../auth/tickets.js';
 import type { BackendConfig } from '../config.js';
 import {
   errorCode,
@@ -38,7 +60,7 @@ import {
   type TermSessionControl,
   type TermStreamEvent,
 } from '../gateway/client.js';
-import { attachCommand, bootstrapRecipe, nameSocket } from './bootstrap.js';
+import { agentBootstrapRecipe, attachCommand, bootstrapRecipe, nameSocket } from './bootstrap.js';
 
 export interface TermDeps {
   gateway: GatewayClient;
@@ -46,6 +68,12 @@ export interface TermDeps {
   app: FastifyInstance;
   tickets?: TicketStore;
   allowedOrigin?: string;
+  // #81 — needed to re-authorize and bootstrap an agent terminal; absent
+  // when no agent API is wired (legacy-only test apps).
+  agents?: {
+    store: Pick<AgentStore, 'getAgentWithShares'>;
+    runtime: Pick<AgentRuntime, 'statusOf'>;
+  };
 }
 
 const TMUX_NO_SERVER_EXIT = 1;
@@ -54,8 +82,6 @@ const OUTPUT_BACKPRESSURE_BYTES = 1_048_576;
 // Poll cadence while the socket is backpressured (bufferedAmount ≥ 1 MiB).
 const OUTPUT_BACKPRESSURE_INTERVAL_MS = 5;
 const GEOMETRY_MAX = 500;
-const CLOSE_INVALID_FRAME = 4400;
-const CLOSE_NOT_FOUND = 4404;
 const CLOSE_EXEC_ERROR = 1011;
 const CLOSE_NORMAL = 1000;
 
@@ -123,20 +149,26 @@ function toFrameBuffer(data: Buffer | ArrayBuffer | Buffer[]): Buffer {
   return Buffer.from(data);
 }
 
+const REASON_PHRASES: Record<401 | 403 | 404 | 500, string> = {
+  401: 'Unauthorized',
+  403: 'Forbidden',
+  404: 'Not Found',
+  500: 'Internal Server Error',
+};
+
 /** Raw HTTP rejection before the ws handshake completes — mirrors the `ws`
- * library's own `abortHandshake` pattern. Used for 401/403 so the browser
- * never gets a switched-protocol response for a request we are refusing;
- * the ticket (and any other auth detail) is never included in the body. */
-function rejectUpgrade(socket: Duplex, status: number, code: string): void {
+ * library's own `abortHandshake` pattern. Used so the browser never gets a
+ * switched-protocol response for a request we are refusing; the ticket (and
+ * any other auth detail) is never included in the body. */
+function rejectUpgrade(socket: Duplex, status: 401 | 403 | 404 | 500, code: string): void {
   // The peer may already be gone (FIN/RST); never write to a dead socket.
   if (!socket.writable) {
     socket.destroy();
     return;
   }
   const body = JSON.stringify({ error: { code } });
-  const reason = status === 401 ? 'Unauthorized' : 'Forbidden';
   const response =
-    `HTTP/1.1 ${status} ${reason}\r\n` +
+    `HTTP/1.1 ${status} ${REASON_PHRASES[status]}\r\n` +
     'Connection: close\r\n' +
     'Content-Type: application/json\r\n' +
     `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
@@ -144,14 +176,45 @@ function rejectUpgrade(socket: Duplex, status: number, code: string): void {
   socket.end(response);
 }
 
+/** The gateway sandbox name, bootstrap recipe and (for an agent) a
+ *  pre-attach running check — unifies the legacy name-based path and the
+ *  #81 per-agent path inside `handleSocket` (D5). */
+interface TermTarget {
+  sandboxName: string;
+  recipe: () => string[];
+  precheck?: () => Promise<'ok' | 'not_running'>;
+  // Present on the agent path only (quality review L3) — lets the 4409
+  // precheck close log which agent a "not running" report belongs to
+  // without a DB lookup; the legacy path has no agent to name.
+  agentId?: string;
+}
+
+function legacyTarget(sandboxName: string): TermTarget {
+  return { sandboxName, recipe: () => bootstrapRecipe(sandboxName) };
+}
+
+function agentTarget(agent: Agent, runtime: Pick<AgentRuntime, 'statusOf'>): TermTarget {
+  return {
+    sandboxName: agent.sandboxName,
+    agentId: agent.id,
+    recipe: () => agentBootstrapRecipe(agent.sandboxName, agent.harness),
+    precheck: async () => {
+      const status = await runtime.statusOf(agent);
+      return status === 'running' ? 'ok' : 'not_running';
+    },
+  };
+}
+
 export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
-  const { config, tickets, allowedOrigin } = deps;
+  const { config, tickets, allowedOrigin, agents } = deps;
 
   // #80 (D9, closing the F5 authorization gap, invariant 8/ADR-011):
   // ticket issuance has no per-sandbox ownership check (any authenticated
   // caller could name any sandbox) — admin-only until a scoped,
-  // agent-aware ticket path exists. A non-admin session gets 403
-  // `forbidden`.
+  // agent-aware ticket path exists (#81 adds that path:
+  // `POST /api/agents/:id/term/ticket`, agents/routes.ts). A non-admin
+  // session gets 403 `forbidden`. Replaced for agents by that route;
+  // removed in 8.7 (#83).
   app.post<{ Body: { sandbox?: unknown } }>(
     '/api/term/ticket',
     { preHandler: app.requireAdmin },
@@ -173,7 +236,11 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
           .code(503)
           .send({ error: { code: 'auth_unavailable', message: 'ticket issuance unavailable' } });
       }
-      const { ticket, expiresAt } = tickets.issue({ sandbox, sub: request.user.sub });
+      const { ticket, expiresAt } = tickets.issue({
+        kind: 'sandbox',
+        sandbox,
+        sub: request.user.sub,
+      });
       const response: TermTicketResponse = { ticket, expiresAt: new Date(expiresAt).toISOString() };
       return response;
     },
@@ -200,6 +267,46 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
   // the process, so one is attached the moment the socket is handed over.
   function onEarlyWsError(err: Error & { code?: string }): void {
     app.log.debug({ code: err.code }, 'term websocket error');
+  }
+
+  // #81 (D4) — authorizes a `kind: 'agent'` ticket against a fresh row
+  // (F2: the upgrade listener has no FastifyRequest, so it calls the pure
+  // `decideAgentAccess` directly instead of `loadAgentForUser`) and hands
+  // off to `handleSocket` with the agent's bootstrap target. Never throws
+  // out: any unexpected failure logs and answers a raw 500, same shape as
+  // every other pre-upgrade rejection.
+  async function upgradeAgent(
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    consumed: Extract<TermTicket, { kind: 'agent' }>,
+    params: URLSearchParams,
+  ): Promise<void> {
+    try {
+      if (agents === undefined) {
+        rejectUpgrade(socket, 401, 'unauthenticated');
+        return;
+      }
+      const found = await agents.store.getAgentWithShares(consumed.agentId);
+      const lookup = decideAgentAccess(found, consumed.principal, { requireOwner: false });
+      if (!lookup.ok) {
+        rejectUpgrade(socket, 404, 'agent_not_found');
+        return;
+      }
+      // The client may have reset during the await above.
+      if (socket.destroyed || !socket.writable) {
+        socket.destroy();
+        return;
+      }
+      const target = agentTarget(lookup.agent, agents.runtime);
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on('error', onEarlyWsError);
+        void handleSocket(ws, target, params, deps);
+      });
+    } catch (err) {
+      app.log.error({ agentId: consumed.agentId, err }, 'term agent upgrade: authorization failed');
+      rejectUpgrade(socket, 500, 'internal');
+    }
   }
 
   app.server.on('upgrade', (req, socket, head) => {
@@ -256,6 +363,22 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
     }
 
     const name = pathname.slice('/term/'.length);
+
+    if (consumed.kind === 'agent') {
+      // Ticket bound elsewhere (another agent id, or a sandbox-name path):
+      // 401, never a shape check — the mint only ever binds ids that
+      // passed AGENT_ID_PATTERN via the store, so equality implies the
+      // same shape (D4). A missing `agents` dep is checked once, inside
+      // `upgradeAgent` (quality review L4) — it also answers 401.
+      if (name !== consumed.agentId) {
+        rejectUpgrade(socket, 401, 'unauthenticated');
+        return;
+      }
+      void upgradeAgent(req, socket, head, consumed, url.searchParams);
+      return;
+    }
+
+    // Legacy `kind: 'sandbox'` path — exact order and codes unchanged.
     if (
       name.length === 0 ||
       name.includes('/') ||
@@ -266,7 +389,7 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
       // (4404) for a shape-invalid name, before any gateway interaction.
       wss.handleUpgrade(req, socket, head, (ws) => {
         ws.on('error', onEarlyWsError);
-        ws.close(CLOSE_NOT_FOUND);
+        ws.close(TERM_CLOSE_NOT_FOUND);
       });
       return;
     }
@@ -278,19 +401,26 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
 
     wss.handleUpgrade(req, socket, head, (ws) => {
       ws.on('error', onEarlyWsError);
-      void handleSocket(ws, name, url.searchParams, deps);
+      void handleSocket(ws, legacyTarget(name), url.searchParams, deps);
     });
   });
 }
 
 async function handleSocket(
   ws: WebSocket,
-  sandboxName: string,
+  target: TermTarget,
   params: URLSearchParams,
   deps: TermDeps,
 ): Promise<void> {
   const { gateway, app } = deps;
+  const { sandboxName } = target;
   try {
+    if (target.precheck !== undefined && (await target.precheck()) === 'not_running') {
+      app.log.debug({ agentId: target.agentId }, 'term attach: agent not running, closing 4409');
+      ws.close(TERM_CLOSE_AGENT_NOT_RUNNING);
+      return;
+    }
+
     const ls = await drainExecStream(gateway, sandboxName, [
       'tmux',
       '-L',
@@ -302,9 +432,23 @@ async function handleSocket(
     }
     if (ls.exitCode === TMUX_NO_SERVER_EXIT) {
       // Idempotent bootstrap: no tmux server on this socket yet.
-      const recipe = await drainExecStream(gateway, sandboxName, bootstrapRecipe(sandboxName));
+      const recipe = await drainExecStream(gateway, sandboxName, target.recipe());
       if (recipe.exitCode !== 0) {
-        throw new Error(`tmux bootstrap recipe exited ${recipe.exitCode}: ${recipe.stdout.trim()}`);
+        // #81 F5 — bootstrap race: two clients attaching at once both see
+        // `tmux ls` exit 1 and both run `new-session`; the loser's
+        // `new-session` fails with "duplicate session" (non-zero). Re-check
+        // once rather than treating that as a real failure.
+        const recheck = await drainExecStream(gateway, sandboxName, [
+          'tmux',
+          '-L',
+          nameSocket(sandboxName),
+          'ls',
+        ]);
+        if (recheck.exitCode !== 0) {
+          throw new Error(
+            `tmux bootstrap recipe exited ${recipe.exitCode}: ${recipe.stdout.trim()}`,
+          );
+        }
       }
     } else if (ls.exitCode !== 0) {
       throw new Error(`tmux ls exited ${ls.exitCode}: ${ls.stdout.trim()}`);
@@ -330,7 +474,7 @@ async function handleSocket(
     const code = errorCode(err);
     if (code === 'not_found') {
       app.log.warn(`term attach: sandbox ${sandboxName} not found`);
-      ws.close(CLOSE_NOT_FOUND);
+      ws.close(TERM_CLOSE_NOT_FOUND);
       return;
     }
     app.log.error(err, `term attach failed for sandbox ${sandboxName}`);
@@ -419,12 +563,12 @@ function runSession(
       parsed = JSON.parse(raw);
     } catch {
       app.log.warn(`term ${sandboxName}: malformed frame (not JSON)`);
-      ws.close(CLOSE_INVALID_FRAME);
+      ws.close(TERM_CLOSE_INVALID_FRAME);
       return;
     }
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
       app.log.warn(`term ${sandboxName}: malformed frame (not an object)`);
-      ws.close(CLOSE_INVALID_FRAME);
+      ws.close(TERM_CLOSE_INVALID_FRAME);
       return;
     }
     const frame = parsed as {
@@ -436,20 +580,20 @@ function runSession(
     };
     if (typeof frame.type !== 'string') {
       app.log.warn(`term ${sandboxName}: malformed frame (missing type)`);
-      ws.close(CLOSE_INVALID_FRAME);
+      ws.close(TERM_CLOSE_INVALID_FRAME);
       return;
     }
     switch (frame.type) {
       case 'input': {
         if (typeof frame.data !== 'string') {
           app.log.warn(`term ${sandboxName}: malformed input frame`);
-          ws.close(CLOSE_INVALID_FRAME);
+          ws.close(TERM_CLOSE_INVALID_FRAME);
           return;
         }
         const bytes = Buffer.byteLength(frame.data, 'utf8');
         if (pendingIn + bytes > config.termStdinWatermarkBytes) {
           app.log.warn(`term ${sandboxName}: stdin watermark breached (best-effort)`);
-          ws.close(CLOSE_INVALID_FRAME);
+          ws.close(TERM_CLOSE_INVALID_FRAME);
           return;
         }
         pendingIn += bytes;
@@ -474,7 +618,7 @@ function runSession(
           rows > GEOMETRY_MAX
         ) {
           app.log.warn(`term ${sandboxName}: invalid resize geometry`);
-          ws.close(CLOSE_INVALID_FRAME);
+          ws.close(TERM_CLOSE_INVALID_FRAME);
           return;
         }
         try {
@@ -502,7 +646,7 @@ function runSession(
           !NAME_PATTERN.test(name)
         ) {
           app.log.warn(`term ${sandboxName}: invalid session frame name`);
-          ws.close(CLOSE_INVALID_FRAME);
+          ws.close(TERM_CLOSE_INVALID_FRAME);
           return;
         }
         if (name === sandboxName) return;
@@ -517,7 +661,7 @@ function runSession(
       }
       default: {
         app.log.warn(`term ${sandboxName}: unknown frame type ${frame.type}`);
-        ws.close(CLOSE_INVALID_FRAME);
+        ws.close(TERM_CLOSE_INVALID_FRAME);
       }
     }
   }

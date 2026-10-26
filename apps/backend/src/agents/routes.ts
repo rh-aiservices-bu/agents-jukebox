@@ -1,7 +1,9 @@
 // Agent API routes (#78): GET/POST /api/agents, GET/PATCH/DELETE
-// /api/agents/:id, PUT /api/agents/:id/shares. Every by-id route calls
-// `loadAgentForUser` before reading its body (invariant 8, ADR-011
-// amendment); see docs/architecture/api.md for the route contract.
+// /api/agents/:id, PUT /api/agents/:id/shares, POST /api/agents/:id/start,
+// /stop, /recreate, /term/ticket (#81 — per-agent terminal ticket mint).
+// Every by-id route calls `loadAgentForUser` before reading its body
+// (invariant 8, ADR-011 amendment); see docs/architecture/api.md for the
+// route contract.
 
 import { randomUUID } from 'node:crypto';
 import type {
@@ -10,8 +12,10 @@ import type {
   AgentRole,
   AgentStatus,
   AgentSummary,
+  TermTicketResponse,
 } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { TicketStore } from '../auth/tickets.js';
 import {
   AgentLimitReachedError,
   AgentNameTakenError,
@@ -25,6 +29,7 @@ import {
   AGENT_LIMIT_REACHED,
   AGENT_NAME_TAKEN,
   AGENT_NOT_FOUND,
+  AGENT_NOT_RUNNING,
   AGENT_RUNTIME_FAILED,
   AGENT_RUNTIME_FAILED_ON_DELETE,
   AGENT_RUNTIME_TIMEOUT,
@@ -54,6 +59,10 @@ export interface AgentRouteDeps {
   volumes: AgentVolumes;
   limits: AgentLimits;
   runtime: AgentRuntime;
+  // #81 — possibly-undefined so a forgotten wiring is a compile error, not
+  // a silently ticket-less deployment (matches the legacy mint's own
+  // `tickets === undefined` → 503 fallback in term/term.ts).
+  tickets: TicketStore | undefined;
 }
 
 // #80 — maps every AgentRuntimeError code to its fixed {code, message, httpStatus}
@@ -179,7 +188,7 @@ function agentRouteErrorHandler(err: FastifyError, req: FastifyRequest, reply: F
 }
 
 export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps): void {
-  const { store, loadAgentForUser, adminGroup, volumes, limits, runtime } = deps;
+  const { store, loadAgentForUser, adminGroup, volumes, limits, runtime, tickets } = deps;
 
   // 1. List — one `statusMap()` call projects every agent's status (D3);
   // a failed projection degrades every agent to `error` rather than
@@ -541,6 +550,48 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         }
         return sendRuntimeError(req, reply, err);
       }
+    },
+  );
+
+  // 10. Terminal ticket — owner / admin / shared (requireOwner: false,
+  // ADR-011 #78 amendment). Authorization happens before anything
+  // agent-dependent (D2): a stranger or malformed id never reaches the
+  // runtime status call. The body is ignored (the SPA sends `{}`).
+  app.post<{ Params: { id: string } }>(
+    '/api/agents/:id/term/ticket',
+    { errorHandler: agentRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      if (tickets === undefined) {
+        return reply.code(503).send(agentError('auth_unavailable', 'ticket issuance unavailable'));
+      }
+      let status: AgentStatus;
+      try {
+        status = await runtime.statusOf(lookup.agent);
+      } catch (err) {
+        req.log.warn(
+          { agentId: lookup.agent.id, err },
+          'agent term ticket: status projection failed',
+        );
+        return reply.code(502).send(AGENT_RUNTIME_FAILED);
+      }
+      if (status !== 'running') {
+        return reply.code(409).send(AGENT_NOT_RUNNING);
+      }
+      const principal = callerFromRequest(req, adminGroup);
+      const { ticket, expiresAt } = tickets.issue({
+        kind: 'agent',
+        agentId: lookup.agent.id,
+        principal: { sub: principal.sub, groups: [...principal.groups], admin: principal.admin },
+      });
+      const response: TermTicketResponse = {
+        ticket,
+        expiresAt: new Date(expiresAt).toISOString(),
+      };
+      return reply.code(200).send(response);
     },
   );
 }

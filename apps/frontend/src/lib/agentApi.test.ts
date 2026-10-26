@@ -4,6 +4,7 @@ import {
   AGENT_GONE_MESSAGE,
   createAgent,
   deleteAgent,
+  getAgentTermTicket,
   mapAgentFormError,
   mapLifecycleError,
   NAME_TAKEN_MESSAGE,
@@ -89,6 +90,20 @@ describe('agentApi', () => {
     expect(init.method).toBe('POST');
     expect(JSON.parse(String(init.body))).toEqual({});
     expect(result).toEqual(detail);
+  });
+
+  // #81 — unlike the legacy name-based ticket, the per-agent ticket goes
+  // through `apiJson` like every other agent route.
+  it('getAgentTermTicket POSTs /api/agents/<id>/term/ticket with an empty body', async () => {
+    const ticket = { ticket: 'tk-1', expiresAt: Date.now() + 30_000 };
+    const mock = vi.fn(async (_url: string, _init?: RequestInit) => json(200, ticket));
+    vi.stubGlobal('fetch', mock);
+    const result = await getAgentTermTicket('agent-1');
+    const [url, init] = mock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/agents/agent-1/term/ticket');
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(String(init.body))).toEqual({});
+    expect(result).toEqual(ticket);
   });
 });
 

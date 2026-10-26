@@ -3,10 +3,22 @@ import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
+import type { AgentRuntime } from '../agents/runtime.js';
+import type { AgentStore } from '../agents/store.js';
 import { createApp } from '../app.js';
 import type { TicketStore } from '../auth/tickets.js';
 import { type BackendConfig, DEFAULT_HARNESS_CATALOG, DEFAULT_PROVIDERS } from '../config.js';
 import type { GatewayClient, TermSessionControl, TermStreamEvent } from '../gateway/client.js';
+import {
+  createFakeAgentRuntime,
+  createFakeAgentVolumes,
+  createMemoryAgentStore,
+  GROUP_MEMBER,
+  NO_AGENT_LIMIT,
+  OWNER,
+  SHARED_USER,
+  seedAgentFixture,
+} from './helpers/agents.js';
 import {
   TEST_ADMIN,
   TEST_PUBLIC_URL,
@@ -181,6 +193,10 @@ interface FakeGatewayOptions {
   lsExit: number;
   recipeExit?: number;
   execError?: unknown;
+  // #81 F5 — bootstrap-race cases consume one exit code per call, in
+  // order, falling back to lsExit/recipeExit once the sequence is spent.
+  lsExitSequence?: number[];
+  recipeExitSequence?: number[];
 }
 
 class FakeGateway {
@@ -191,12 +207,16 @@ class FakeGateway {
   private readonly lsExit: number;
   private readonly recipeExit: number;
   private readonly execError: unknown;
+  private readonly lsExitSequence: number[];
+  private readonly recipeExitSequence: number[];
   private readonly attachWaiters: Array<() => void> = [];
 
   constructor(options: FakeGatewayOptions) {
     this.lsExit = options.lsExit;
     this.recipeExit = options.recipeExit ?? 0;
     this.execError = options.execError;
+    this.lsExitSequence = options.lsExitSequence ?? [];
+    this.recipeExitSequence = options.recipeExitSequence ?? [];
   }
 
   private record(command: string[]): 'ls' | 'recipe' | 'other' {
@@ -213,7 +233,16 @@ class FakeGateway {
 
   async *execStream(_name: string, command: string[]): AsyncGenerator<TermStreamEvent> {
     const kind = this.record(command);
-    const exitCode = kind === 'ls' ? this.lsExit : kind === 'recipe' ? this.recipeExit : 0;
+    const exitCode =
+      kind === 'ls'
+        ? this.lsExitSequence.length > 0
+          ? (this.lsExitSequence.shift() as number)
+          : this.lsExit
+        : kind === 'recipe'
+          ? this.recipeExitSequence.length > 0
+            ? (this.recipeExitSequence.shift() as number)
+            : this.recipeExit
+          : 0;
     yield { type: 'exit', exitCode };
   }
 
@@ -344,17 +373,46 @@ const ticketStoreByPort = new Map<number, TicketStore>();
 async function startApp(
   fake: FakeGateway,
   configOverrides: Partial<BackendConfig> = {},
+  opts?: {
+    agents?: { store: AgentStore; runtime: AgentRuntime };
+    now?: () => number;
+  },
 ): Promise<{ app: FastifyInstance; port: number; tickets: TicketStore }> {
-  const auth = await testAuthDeps();
+  const auth = await testAuthDeps({ now: opts?.now });
   const app = await createApp({
     term: { gateway: toGatewayClient(fake), config: { ...makeConfig(), ...configOverrides } },
     auth,
+    agents: opts?.agents
+      ? {
+          store: opts.agents.store,
+          volumes: createFakeAgentVolumes(),
+          limits: NO_AGENT_LIMIT,
+          runtime: opts.agents.runtime,
+        }
+      : undefined,
   });
   apps.push(app);
   const address = await app.listen({ port: 0, host: '127.0.0.1' });
   const port = Number(address.split(':').pop());
   ticketStoreByPort.set(port, auth.tickets);
   return { app, port, tickets: auth.tickets };
+}
+
+/** Mints a per-agent ticket through the real route (blueprint §5 helper),
+ * asserting it minted — the agent must be `running` in the fake runtime. */
+async function mintAgentTicket(
+  app: FastifyInstance,
+  user: Parameters<typeof withSession>[1],
+  agentId: string,
+): Promise<string> {
+  const res = await withSession(
+    app,
+    user,
+  )({ method: 'POST', url: `/api/agents/${agentId}/term/ticket`, payload: {} });
+  if (res.statusCode !== 200) {
+    throw new Error(`mintAgentTicket: expected 200, got ${res.statusCode}: ${res.body}`);
+  }
+  return res.json().ticket as string;
 }
 
 /** Auto-mints a ticket for the sandbox named in `path` via the app's ticket
@@ -372,7 +430,7 @@ function connect(
     if (ticket === undefined) {
       const sandboxName = path.slice('/term/'.length);
       const tickets = ticketStoreByPort.get(port);
-      ticket = tickets?.issue({ sandbox: sandboxName, sub: TEST_USER.sub }).ticket;
+      ticket = tickets?.issue({ kind: 'sandbox', sandbox: sandboxName, sub: TEST_USER.sub }).ticket;
     }
     if (ticket !== undefined) {
       url += `?ticket=${encodeURIComponent(ticket)}`;
@@ -416,7 +474,11 @@ function captureFirstFrameAndClose(
 } {
   const sandboxName = path.slice('/term/'.length);
   const tickets = ticketStoreByPort.get(port);
-  const ticket = tickets?.issue({ sandbox: sandboxName, sub: TEST_USER.sub }).ticket;
+  const ticket = tickets?.issue({
+    kind: 'sandbox',
+    sandbox: sandboxName,
+    sub: TEST_USER.sub,
+  }).ticket;
   const url =
     ticket === undefined
       ? `ws://127.0.0.1:${port}${path}`
@@ -770,7 +832,11 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
   it('case 14: a ticket minted for another sandbox is rejected', async () => {
     const fake = new FakeGateway({ lsExit: 0 });
     const { port, tickets } = await startApp(fake);
-    const foreign = tickets.issue({ sandbox: 'other-sandbox', sub: TEST_USER.sub }).ticket;
+    const foreign = tickets.issue({
+      kind: 'sandbox',
+      sandbox: 'other-sandbox',
+      sub: TEST_USER.sub,
+    }).ticket;
     await expect(connect(port, `/term/${SANDBOX}`, foreign)).rejects.toThrow(
       /Unexpected server response: 401/,
     );
@@ -780,7 +846,7 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
   it('case 15: a reused ticket is rejected on the second upgrade', async () => {
     const fake = new FakeGateway({ lsExit: 0 });
     const { port, tickets } = await startApp(fake);
-    const ticket = tickets.issue({ sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
+    const ticket = tickets.issue({ kind: 'sandbox', sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
     const ws1 = await connect(port, `/term/${SANDBOX}`, ticket);
     ws1.close();
     await waitForClose(ws1);
@@ -792,7 +858,7 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
   it('case 16: a foreign Origin header is rejected before the ticket is consumed', async () => {
     const fake = new FakeGateway({ lsExit: 0 });
     const { port, tickets } = await startApp(fake);
-    const ticket = tickets.issue({ sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
+    const ticket = tickets.issue({ kind: 'sandbox', sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
     const ws = new WebSocket(
       `ws://127.0.0.1:${port}/term/${SANDBOX}?ticket=${encodeURIComponent(ticket)}`,
       { headers: { origin: 'https://evil.test' } },
@@ -806,6 +872,7 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
     // deletes on lookup, so a second consume() call on an un-consumed
     // ticket still returns it.
     expect(tickets.consume(ticket)).toEqual({
+      kind: 'sandbox',
       sandbox: SANDBOX,
       sub: TEST_USER.sub,
       expiresAt: expect.any(Number),
@@ -939,7 +1006,11 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
       // server WebSocket emit 'error' before runSession attaches handlers.
       // Also the shape-invalid-name path (101 then close 4404).
       for (const name of [SANDBOX, 'BAD!']) {
-        const ticket = tickets.issue({ sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
+        const ticket = tickets.issue({
+          kind: 'sandbox',
+          sandbox: SANDBOX,
+          sub: TEST_USER.sub,
+        }).ticket;
         const reply = await upgradeThenSend(
           port,
           `/term/${name}?ticket=${encodeURIComponent(ticket)}`,
@@ -967,7 +1038,7 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
     app.server.prependListener('upgrade', (_req, socket) => {
       socket.once('close', () => serverSocketClosed());
     });
-    const ticket = tickets.issue({ sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
+    const ticket = tickets.issue({ kind: 'sandbox', sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
     const reply = await upgradeThenReset(
       port,
       `/term/${SANDBOX}?ticket=${encodeURIComponent(ticket)}`,
@@ -986,6 +1057,332 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
     if (session === undefined) throw new Error('no session attached');
     await vi.waitFor(() => expect(session.cancelCalls).toBe(1));
     await expect(session.done).rejects.toMatchObject({ code: 'canceled' });
+  });
+});
+
+describe('term bridge /term/:agentId (per-agent, #81)', () => {
+  async function setupRunning(fake: FakeGateway): Promise<{
+    app: FastifyInstance;
+    port: number;
+    tickets: TicketStore;
+    store: AgentStore;
+    runtime: ReturnType<typeof createFakeAgentRuntime>;
+    agentA: Awaited<ReturnType<typeof seedAgentFixture>>['agentA'];
+    agentB: Awaited<ReturnType<typeof seedAgentFixture>>['agentB'];
+  }> {
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const { app, port, tickets } = await startApp(fake, {}, { agents: { store, runtime } });
+    return { app, port, tickets, store, runtime, agentA, agentB };
+  }
+
+  it('case 1: owner happy path — bootstraps the agent harness and relays frames', async () => {
+    const fake = new FakeGateway({ lsExit: 1, recipeExit: 0 });
+    const { app, port, agentA } = await setupRunning(fake);
+    const ticket = await mintAgentTicket(app, OWNER, agentA.id);
+    const ws = await connect(port, `/term/${agentA.id}`, ticket);
+    await fake.waitForAttach(1);
+
+    expect(fake.lsCalls[0]).toEqual(['tmux', '-L', `jukebox-${agentA.sandboxName}`, 'ls']);
+    expect(fake.recipeCalls[0]).toEqual([
+      'setsid',
+      'tmux',
+      '-L',
+      `jukebox-${agentA.sandboxName}`,
+      '-f',
+      '/dev/null',
+      'new-session',
+      '-d',
+      '-s',
+      agentA.sandboxName,
+      '-c',
+      '/sandbox/home',
+      '--',
+      'bash',
+      '-lc',
+      expect.stringContaining('claude'),
+    ]);
+    const attach = fake.attachCalls[0];
+    expect(attach?.name).toBe(agentA.sandboxName);
+    expect(attach?.command).toEqual([
+      'tmux',
+      '-L',
+      `jukebox-${agentA.sandboxName}`,
+      '-f',
+      '/dev/null',
+      'attach-session',
+      '-t',
+      `=${agentA.sandboxName}:`,
+    ]);
+    expect(attach?.options).toMatchObject({ tty: true });
+
+    const session = fake.sessions[0];
+    if (session === undefined) throw new Error('no session attached');
+    sendJson(ws, { type: 'input', data: 'ls\n' });
+    await session.waitForWrites(1);
+    expect(session.writes[0]?.toString('utf8')).toBe('ls\n');
+
+    const outputFrame = waitForFrame(ws, 'output');
+    session.push({ stream: 'stdout', data: Buffer.from('ok\n', 'utf8') });
+    const frame = await outputFrame;
+    expect(frame.data).toBe(Buffer.from('ok\n', 'utf8').toString('base64'));
+    ws.close();
+  });
+
+  it('case 2: shared user, group member and admin all reach the same session', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { app, port, agentA } = await setupRunning(fake);
+    for (const user of [OWNER, SHARED_USER, GROUP_MEMBER, TEST_ADMIN]) {
+      const ticket = await mintAgentTicket(app, user, agentA.id);
+      await connect(port, `/term/${agentA.id}`, ticket);
+    }
+    await fake.waitForAttach(4);
+    expect(fake.attachCalls.length).toBe(4);
+    for (const call of fake.attachCalls) {
+      expect(call.name).toBe(agentA.sandboxName);
+      expect(call.command).toEqual(fake.attachCalls[0]?.command);
+    }
+  });
+
+  it('case 3: bootstrap race — the recipe loser re-checks ls and attaches without an error frame', async () => {
+    const fake = new FakeGateway({
+      lsExit: 0,
+      lsExitSequence: [1, 1, 0],
+      recipeExitSequence: [0, 1],
+    });
+    const { app, port, agentA } = await setupRunning(fake);
+    const [ticket1, ticket2] = await Promise.all([
+      mintAgentTicket(app, OWNER, agentA.id),
+      mintAgentTicket(app, SHARED_USER, agentA.id),
+    ]);
+    const results = await Promise.all([
+      connect(port, `/term/${agentA.id}`, ticket1),
+      connect(port, `/term/${agentA.id}`, ticket2),
+    ]);
+    await fake.waitForAttach(2);
+    expect(fake.attachCalls.length).toBe(2);
+    for (const ws of results) {
+      expect(ws.readyState).toBe(WebSocket.OPEN);
+    }
+  });
+
+  it('case 4: no ticket is rejected (no 101), zero attach', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { port, agentA } = await setupRunning(fake);
+    await expect(connect(port, `/term/${agentA.id}`, null)).rejects.toThrow(
+      /Unexpected server response: 401/,
+    );
+    expect(fake.attachCalls.length).toBe(0);
+  });
+
+  it('case 5: an expired ticket is rejected', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    let now = 1_000_000;
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const { app, port } = await startApp(fake, {}, { agents: { store, runtime }, now: () => now });
+    const ticket = await mintAgentTicket(app, OWNER, agentA.id);
+    now += 30_001;
+    await expect(connect(port, `/term/${agentA.id}`, ticket)).rejects.toThrow(
+      /Unexpected server response: 401/,
+    );
+    expect(fake.attachCalls.length).toBe(0);
+  });
+
+  it('case 6: a reused agent ticket is rejected on the second upgrade', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { app, port, agentA } = await setupRunning(fake);
+    const ticket = await mintAgentTicket(app, OWNER, agentA.id);
+    const ws1 = await connect(port, `/term/${agentA.id}`, ticket);
+    ws1.close();
+    await waitForClose(ws1);
+    await expect(connect(port, `/term/${agentA.id}`, ticket)).rejects.toThrow(
+      /Unexpected server response: 401/,
+    );
+  });
+
+  it('case 7: a ticket bound elsewhere is rejected', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { app, port, tickets, agentA, agentB } = await setupRunning(fake);
+    const ticketForA = await mintAgentTicket(app, OWNER, agentA.id);
+    await expect(connect(port, `/term/${agentB.id}`, ticketForA)).rejects.toThrow(
+      /Unexpected server response: 401/,
+    );
+
+    const legacyTicket = tickets.issue({
+      kind: 'sandbox',
+      sandbox: 'sb-1',
+      sub: TEST_USER.sub,
+    }).ticket;
+    await expect(connect(port, `/term/${agentA.id}`, legacyTicket)).rejects.toThrow(
+      /Unexpected server response: 401/,
+    );
+
+    const ticketForB = await mintAgentTicket(app, TEST_ADMIN, agentB.id);
+    await expect(connect(port, '/term/sb-1', ticketForB)).rejects.toThrow(
+      /Unexpected server response: 401/,
+    );
+    expect(fake.attachCalls.length).toBe(0);
+  });
+
+  it('case 8: a share revoked (or the agent deleted) after mint gets 404 at upgrade', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { app, port, store, agentA } = await setupRunning(fake);
+    const ticket = await mintAgentTicket(app, SHARED_USER, agentA.id);
+    await store.replaceShares(agentA.id, [], OWNER.sub);
+    await expect(connect(port, `/term/${agentA.id}`, ticket)).rejects.toThrow(
+      /Unexpected server response: 404/,
+    );
+    expect(fake.attachCalls.length).toBe(0);
+
+    const ticket2 = await mintAgentTicket(app, OWNER, agentA.id);
+    await store.deleteAgent(agentA.id);
+    await expect(connect(port, `/term/${agentA.id}`, ticket2)).rejects.toThrow(
+      /Unexpected server response: 404/,
+    );
+    expect(fake.attachCalls.length).toBe(0);
+  });
+
+  it('case 9: stopped between mint and upgrade — opens then closes 4409, zero attach', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    runtime.statusOf = vi
+      .fn()
+      .mockResolvedValueOnce('running')
+      .mockResolvedValue('off') as typeof runtime.statusOf;
+    const { app, port } = await startApp(fake, {}, { agents: { store, runtime } });
+    const ticket = await mintAgentTicket(app, OWNER, agentA.id);
+    const ws = await connect(port, `/term/${agentA.id}`, ticket);
+    expect(await waitForClose(ws)).toBe(4409);
+    expect(fake.lsCalls.length).toBe(0);
+    expect(fake.attachCalls.length).toBe(0);
+  });
+
+  it('case 10: status projection throws at upgrade — in-band internal error, close 1011', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    runtime.statusOf = vi
+      .fn()
+      .mockResolvedValueOnce('running')
+      .mockRejectedValue(new Error('gateway unreachable')) as typeof runtime.statusOf;
+    const { app, port } = await startApp(fake, {}, { agents: { store, runtime } });
+    const ticket = await mintAgentTicket(app, OWNER, agentA.id);
+    // Listeners are attached BEFORE 'open': the server sends the error
+    // frame and closes as soon as the socket is handed over, with no
+    // client action to wait on first — attaching after `await connect()`
+    // races losing messages emitted before the listener existed.
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/term/${agentA.id}?ticket=${encodeURIComponent(ticket)}`,
+      { headers: { origin: TEST_PUBLIC_URL } },
+    );
+    const errFrame = waitForFrame(ws, 'error');
+    const closeCode = waitForClose(ws);
+    const frame = await errFrame;
+    expect(frame.code).toBe('internal');
+    expect(frame.message).toBe('terminal exec failed');
+    expect(await closeCode).toBe(1011);
+  });
+
+  it('case 11: a store failure at upgrade answers raw 500; the app stays alive', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const { app, port } = await startApp(fake, {}, { agents: { store, runtime } });
+    const ticket = await mintAgentTicket(app, OWNER, agentA.id);
+    // The upgrade listener's single getAgentWithShares call (the
+    // re-authorization read, F2) fails — never the mint-time read, which
+    // already happened above through the real route.
+    store.getAgentWithShares = (async () => {
+      throw new Error('db unreachable');
+    }) as typeof store.getAgentWithShares;
+    await expect(connect(port, `/term/${agentA.id}`, ticket)).rejects.toThrow(
+      /Unexpected server response: 500/,
+    );
+    expect(fake.attachCalls.length).toBe(0);
+    expect(await rawHealth(port)).toMatch(/^HTTP\/1\.1 200/);
+  });
+
+  it('case 12: a client reset during the async authorization lookup leaks nothing', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const { app, port } = await startApp(fake, {}, { agents: { store, runtime } });
+    const ticket = await mintAgentTicket(app, OWNER, agentA.id);
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const original = store.getAgentWithShares.bind(store);
+    store.getAgentWithShares = (async (id: string) => {
+      await gate;
+      return original(id);
+    }) as typeof store.getAgentWithShares;
+
+    // Destroy the server's own socket reference directly instead of
+    // racing a real TCP RST round-trip: deterministic, and exercises the
+    // exact `socket.destroyed` check upgradeAgent makes after the await.
+    let serverSocketClosed: () => void = () => {};
+    const closed = new Promise<void>((resolve) => {
+      serverSocketClosed = resolve;
+    });
+    app.server.prependListener('upgrade', (_req, socket) => {
+      socket.once('close', () => serverSocketClosed());
+      socket.destroy();
+    });
+
+    const client = new WebSocket(
+      `ws://127.0.0.1:${port}/term/${agentA.id}?ticket=${encodeURIComponent(ticket)}`,
+      { headers: { origin: TEST_PUBLIC_URL } },
+    );
+    client.on('error', () => {});
+    await closed;
+    release();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(fake.attachCalls.length).toBe(0);
+    expect(await rawHealth(port)).toMatch(/^HTTP\/1\.1 200/);
+  });
+
+  it('case 13: a foreign Origin is rejected before the agent ticket is consumed', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { app, port, tickets, agentA } = await setupRunning(fake);
+    const ticket = await mintAgentTicket(app, OWNER, agentA.id);
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/term/${agentA.id}?ticket=${encodeURIComponent(ticket)}`,
+      { headers: { origin: 'https://evil.test' } },
+    );
+    const err = await new Promise<Error>((resolve) => {
+      ws.on('error', (e: Error) => resolve(e));
+    });
+    expect(err.message).toMatch(/Unexpected server response: 403/);
+    expect(fake.attachCalls.length).toBe(0);
+    expect(tickets.consume(ticket)).toMatchObject({ kind: 'agent', agentId: agentA.id });
+  });
+
+  it('case 14: resize frames propagate over the agent path; an invalid frame closes 4400', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { app, port, agentA } = await setupRunning(fake);
+    const ticket = await mintAgentTicket(app, OWNER, agentA.id);
+    const ws = await connect(port, `/term/${agentA.id}`, ticket);
+    const session = fake.sessions[0];
+    if (session === undefined) throw new Error('no session attached');
+    sendJson(ws, { type: 'resize', cols: 100, rows: 30 });
+    await session.waitForResizes(1);
+    expect(session.resizes).toEqual([{ cols: 100, rows: 30 }]);
+    ws.close();
+
+    const ticket2 = await mintAgentTicket(app, OWNER, agentA.id);
+    const ws2 = await connect(port, `/term/${agentA.id}`, ticket2);
+    ws2.send('not json');
+    expect(await waitForClose(ws2)).toBe(4400);
   });
 });
 

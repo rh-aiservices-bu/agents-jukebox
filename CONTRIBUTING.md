@@ -106,8 +106,9 @@ The gate is the contract for every change. Run it locally before pushing and it 
   `http://localhost:3000` (the backend). It drives two things that both
   break if it names the wrong origin: the CSRF Origin check in
   `apps/backend/src/auth/plugin.ts` (the gate compares it against the
-  browser-sent `Origin` header on every unsafe method — `/api/term/ticket`,
-  `/api/auth/logout`, sandbox start/stop — so `AUTH_PUBLIC_URL=…:3000`
+  browser-sent `Origin` header on every unsafe method —
+  `/api/agents/:id/term/ticket`, `/api/term/ticket`, `/api/auth/logout`,
+  sandbox start/stop — so `AUTH_PUBLIC_URL=…:3000`
   makes every one of those fail `403 origin_mismatch` under `pnpm dev`,
   since the browser's `Origin` is always `:5173`); and the post-login
   redirect target `${AUTH_PUBLIC_URL}/`, which must be an origin that

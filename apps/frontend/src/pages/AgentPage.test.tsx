@@ -13,15 +13,18 @@ import {
 } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
 
+const terminalProps: Array<{ agentId: string; label: string }> = [];
 vi.mock('../term/Terminal', () => {
-  function Terminal(): string {
-    return 'terminal';
+  function Terminal(props: { agentId: string; label: string }) {
+    terminalProps.push(props);
+    return <div data-testid="mock-terminal">terminal for {props.agentId}</div>;
   }
   return { Terminal };
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  terminalProps.length = 0;
 });
 
 describe('AgentPage', () => {
@@ -76,7 +79,8 @@ describe('AgentPage', () => {
     expect(screen.getByRole('button', { name: 'Delete' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'Terminal' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'Sharing' })).toBeInTheDocument();
-    expect(screen.getByText('Terminal not available yet')).toBeInTheDocument();
+    expect(screen.getByText('The agent is not running')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Open terminal/ })).not.toBeInTheDocument();
     const breadcrumbLink = screen
       .getAllByRole('link', { name: 'Agents' })
       .find((el) => el.className.includes('breadcrumb'));
@@ -84,7 +88,7 @@ describe('AgentPage', () => {
     await vi.waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/agents$/));
   });
 
-  it('shared: no Edit, no Delete, no Sharing tab; lifecycle actions present, Open disabled', async () => {
+  it('shared: no Edit, no Delete, no Sharing tab, no Open button; lifecycle actions present', async () => {
     stubApi(
       authenticatedApi(undefined, {
         [`GET /api/agents/${AGENT_SHARED.id}`]: { status: 200, body: AGENT_SHARED },
@@ -103,10 +107,24 @@ describe('AgentPage', () => {
       'aria-disabled',
       'true',
     );
-    expect(screen.getByRole('button', { name: 'Open terminal of team-bot' })).toHaveAttribute(
-      'aria-disabled',
-      'true',
+    // `AgentPage` passes `showOpen={false}` — the page itself is the
+    // terminal (#81), so no Open button appears here for any role.
+    expect(screen.queryByRole('button', { name: /Open terminal/ })).not.toBeInTheDocument();
+  });
+
+  it('a shared user with a running agent sees the live terminal too (#81 — no role gate)', async () => {
+    const running = { ...AGENT_SHARED, status: 'running' as const };
+    const summary = { ...toSummary(running), status: 'running' as const };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': { status: 200, body: [summary] },
+        [`GET /api/agents/${AGENT_SHARED.id}`]: { status: 200, body: running },
+      }),
     );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_SHARED.id}` });
+    await screen.findByRole('heading', { name: 'team-bot', level: 2 });
+    await screen.findByTestId('mock-terminal');
+    expect(terminalProps).toEqual([{ agentId: AGENT_SHARED.id, label: 'team-bot' }]);
   });
 
   it('admin: Edit, Delete and the Sharing tab are present', async () => {
@@ -122,7 +140,7 @@ describe('AgentPage', () => {
     expect(screen.getByRole('tab', { name: 'Sharing' })).toBeInTheDocument();
   });
 
-  it('live status: the store returning running overrides the header label', async () => {
+  it('live status: the store returning running overrides the header label and mounts the terminal', async () => {
     const summary = { ...toSummary(AGENT_OWNED), status: 'running' as const };
     stubApi(
       authenticatedApi(undefined, {
@@ -133,6 +151,23 @@ describe('AgentPage', () => {
     renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
     await screen.findByRole('heading', { name: 'demo', level: 2 });
     expect(await screen.findByText('Running')).toBeInTheDocument();
+    await screen.findByTestId('mock-terminal');
+    expect(terminalProps).toEqual([{ agentId: AGENT_OWNED.id, label: 'demo' }]);
+    expect(screen.queryByText('The agent is not running')).not.toBeInTheDocument();
+  });
+
+  it('the Terminal tab EmptyState tracks the live status for starting/stopping/error', async () => {
+    const summary = { ...toSummary(AGENT_OWNED), status: 'starting' as const };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': { status: 200, body: [summary] },
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByRole('heading', { name: 'demo', level: 2 });
+    expect(await screen.findByText('The agent is starting')).toBeInTheDocument();
+    expect(screen.queryByTestId('mock-terminal')).not.toBeInTheDocument();
   });
 
   it('edit: changing the name updates the heading and shows a toast', async () => {
@@ -195,6 +230,6 @@ describe('AgentPage', () => {
     await screen.findByRole('heading', { name: 'team-bot', level: 2 });
     expect(screen.queryByRole('tab', { name: 'Sharing' })).not.toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'Terminal', selected: true })).toBeInTheDocument();
-    expect(screen.getByText('Terminal not available yet')).toBeInTheDocument();
+    expect(screen.getByText('The agent is not running')).toBeInTheDocument();
   });
 });

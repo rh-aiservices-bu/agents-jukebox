@@ -3,7 +3,9 @@ import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { AGENT_HOME_MOUNT_PATH } from '../driver-config.js';
 import {
+  agentBootstrapRecipe,
   attachCommand,
   bootstrapRecipe,
   harnessCliShim,
@@ -42,7 +44,8 @@ const SHIM_TABLE: Record<string, string> = {
   omp:
     'omp() { if [ -n "$' +
     '{JUKEBOX_LLM_MODEL:-}" ]; then ' +
-    'command omp --model "aiand/$JUKEBOX_LLM_MODEL" "$@"; else command omp "$@"; fi; }; ' +
+    'command omp --allow-home --model "aiand/$JUKEBOX_LLM_MODEL" "$@"; ' +
+    'else command omp --allow-home "$@"; fi; }; ' +
     'export -f omp; ',
 };
 
@@ -224,6 +227,7 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
     });
     expect(result.status).toBe(0);
     expect(result.stdout.split('\n').filter(Boolean)).toEqual([
+      '--allow-home',
       '--model',
       'aiand/publishers/prelude-maas/models/gemma4',
       'a',
@@ -231,11 +235,11 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
     ]);
   });
 
-  it('omp: env unset runs the bare CLI, argv unchanged', async () => {
+  it('omp: env unset still passes --allow-home (omp leaves $HOME for /tmp without it), rest of argv unchanged', async () => {
     const bin = await makeStubBin();
     const result = runShim(bin, 'omp', 'a "b c"', {});
     expect(result.status).toBe(0);
-    expect(result.stdout.split('\n').filter(Boolean)).toEqual(['a', 'b c']);
+    expect(result.stdout.split('\n').filter(Boolean)).toEqual(['--allow-home', 'a', 'b c']);
   });
 
   it('codex: inference env set adds the -c model_provider flags', async () => {
@@ -296,6 +300,53 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
   });
 });
 
+describe('agentBootstrapRecipe (#81, D7)', () => {
+  for (const [harness, cli] of Object.entries(HARNESS_CLI_TABLE)) {
+    it(`builds the exact argv for ${harness}, cwd'd into the agent home mount`, () => {
+      const name = 'agent-0123456789abc';
+      expect(agentBootstrapRecipe(name, harness)).toEqual([
+        'setsid',
+        'tmux',
+        '-L',
+        nameSocket(name),
+        '-f',
+        '/dev/null',
+        'new-session',
+        '-d',
+        '-s',
+        name,
+        '-c',
+        AGENT_HOME_MOUNT_PATH,
+        '--',
+        'bash',
+        '-lc',
+        wrapperFor(cli),
+      ]);
+    });
+  }
+
+  it('omp agent wrapper passes --allow-home on both shim branches (cwd is $HOME; #81 r3)', () => {
+    const script = agentBootstrapRecipe('agent-0123456789abc', 'ompbox').at(-1) ?? '';
+    expect(script.match(/command omp --allow-home /g)).toHaveLength(2);
+  });
+
+  for (const name of [
+    'ccbox-repo',
+    'agent-XYZ0000000000',
+    'agent-0123',
+    'agent-#(id)0000000',
+    '',
+  ]) {
+    it(`throws for an invalid sandbox name ${JSON.stringify(name)}`, () => {
+      expect(() => agentBootstrapRecipe(name, 'ccbox')).toThrow();
+    });
+  }
+
+  it('throws for an unknown harness', () => {
+    expect(() => agentBootstrapRecipe('agent-0123456789abc', 'nope')).toThrow();
+  });
+});
+
 describe('attachCommand', () => {
   it('uses the exact-match session-only target', () => {
     const name = 'ccbox-my.repo';
@@ -308,6 +359,20 @@ describe('attachCommand', () => {
       'attach-session',
       '-t',
       '=ccbox-my.repo:',
+    ]);
+  });
+
+  it('uses the exact-match session-only target for an agent sandbox name (#81)', () => {
+    const name = 'agent-0123456789abc';
+    expect(attachCommand(name)).toEqual([
+      'tmux',
+      '-L',
+      nameSocket(name),
+      '-f',
+      '/dev/null',
+      'attach-session',
+      '-t',
+      '=agent-0123456789abc:',
     ]);
   });
 });

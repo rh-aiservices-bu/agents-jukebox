@@ -28,9 +28,12 @@
   but outside the route table, so it has no nav entry (the sidebar's
   "Agents" link stays highlighted by prefix match).
 - Every `/api/*` call except the auth bootstrap (`/api/auth/*`,
-  `/api/health`) and the terminal ticket goes through `lib/api.ts`
+  `/api/health`) and the legacy name-based terminal ticket (admin-only
+  until 8.7, `POST /api/term/ticket`) goes through `lib/api.ts`
   (`apiFetch`/`apiJson`), which dispatches the `auth:unauthorized` window
-  event on a 401; `AuthContext` listens for it and ends the session.
+  event on a 401; `AuthContext` listens for it and ends the session. The
+  per-agent terminal ticket (`getAgentTermTicket`, #81) goes through
+  `apiJson` like every other agent route — it is not an exception.
 - `@agents-jukebox/shared` is consumed through its built `dist/` output
   — run `pnpm -C packages/shared build` (or the root build) before
   relying on fresh shared-type changes in the frontend; a stale `dist/`
@@ -65,10 +68,19 @@
   capture the SPA route `/terminal/<name>`. Logging in through the dev
   server needs the backend's `AUTH_PUBLIC_URL=http://localhost:5173`
   (`CONTRIBUTING.md`), or the logout Origin check answers 403.
-- Terminal: `term/Terminal.tsx` mints a ticket with `POST
-  /api/term/ticket` before each websocket open
-  (`/term/<name>?ticket=…`); a 401 shows a "not signed in" banner. In production the
-  backend serves the built SPA (single image, M7).
+- Terminal: `term/Terminal.tsx` takes a discriminated `TerminalProps`
+  (#81) — `agentId`/`label` for the live per-agent terminal
+  (`AgentPage.tsx`'s Terminal tab), or `sandboxName` for the legacy
+  name-based path (`TerminalPage.tsx`/`/terminal/:name`, admin-only
+  until 8.7). Either way it mints the matching ticket
+  (`getAgentTermTicket` or the legacy `POST /api/term/ticket`) before
+  each websocket open (`/term/<agentId>` or `/term/<name>`); a 401
+  shows a "not signed in" banner with no retry, and any other
+  unexpected close or mint failure runs the exponential-backoff
+  reconnect state machine (1 s base, doubling, capped at 15 s, 5
+  attempts, reset on the next `output` frame) before giving up with a
+  manual Reconnect button. In production the backend serves the built
+  SPA (single image, M7).
 
 ## Commands
 

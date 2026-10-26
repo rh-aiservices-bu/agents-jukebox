@@ -3,8 +3,10 @@
  * Mounted by `SandboxPanel` (no router library — the open detail is
  * component state there). Status fetches `GET /api/sandboxes/<name>`;
  * Logs fetches `GET /api/sandboxes/<name>/logs` on first tab entry;
- * Terminal mounts #27's `Terminal` with the same wsUrl the `/terminal/:name`
- * host route in `App.tsx` computes (ws proxy unchanged).
+ * Terminal mounts #27's `Terminal` the same way the `/terminal/:name` host
+ * route in `App.tsx` does (ws proxy unchanged) — `Terminal` builds its own
+ * websocket URL from `sandboxName` (#81 D11, admin-only legacy surface
+ * until 8.7, #83).
  */
 import {
   Alert,
@@ -234,11 +236,9 @@ function LogsTab({ name, active }: { name: string; active: boolean }) {
 }
 
 function TerminalTab({ name }: { name: string }) {
-  const wsProtocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-  const wsUrl = `${wsProtocol}://${window.location.host}/term/${name}`;
   return (
     <div style={{ height: '32rem' }}>
-      <Terminal sandboxName={name} wsUrl={wsUrl} />
+      <Terminal sandboxName={name} />
     </div>
   );
 }
