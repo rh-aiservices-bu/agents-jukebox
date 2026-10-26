@@ -573,9 +573,11 @@ facade, run inside the backend pod):
   tmux session. Other harnesses: opencode (ocbox) observed in
   `/sandbox/home` (footer, `/proc` cwd, probe file); qwen (qcbox), codex
   (cxbox) and claude (ccbox) were **not probed**.
-  Gap: a new tmux window (`C-b c`) does not inherit the shim, so a
-  hand-started `omp` there lacks `--allow-home` and moves to `/tmp`,
-  outside the agent volume.
+  Gap (inferred from the shim design, not run live, #154): a new tmux
+  window (`C-b c`) is not a child of the wrapper shell, so it would not
+  inherit the shim, and a hand-started `omp` there would lack
+  `--allow-home` and would move to `/tmp`, outside the agent volume.
+  The qwen, codex and claude probe is tracked in #153.
 - **A share revoked between ticket mint and WS upgrade is caught at
   upgrade, not just at mint (#81, live, 2026-10-23, `verify-81-r1.md`
   §5).** Shared user mints a valid ticket, owner revokes the share
