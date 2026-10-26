@@ -55,10 +55,6 @@ spec:
               value: {{ .Values.console.openshell.gatewayUrl | quote }}
             - name: OPENSHELL_WORKSPACE
               value: {{ .Values.console.openshell.workspace | quote }}
-            - name: GIT_PROVIDER_NAME
-              value: {{ .Values.console.openshell.gitProviderName | quote }}
-            - name: REPOS_ROOT
-              value: {{ .Values.console.repos.mountPath | quote }}
             - name: SHARED_ENV_CONFIGMAP
               value: {{ .Values.sharedEnv.configMapName | quote }}
             {{- if .Values.sharedEnv.namespace }}
@@ -181,11 +177,6 @@ spec:
               mountPath: {{ .Values.console.openshell.oidc.mountPath }}
               readOnly: true
             {{- end }}
-            # TODO(#83): remove with the repos PVC mount (8.7)
-            # Shared repos PVC — the console's REPOS_ROOT and the same root
-            # the clone flow writes into (invariant 2).
-            - name: repos
-              mountPath: {{ .Values.console.repos.mountPath }}
             # Database Secret — the password (in-cluster) or the full URL
             # (external), mounted by name only (no credential in the chart).
             - name: database
@@ -220,16 +211,6 @@ spec:
           secret:
             secretName: {{ .Values.console.openshell.oidc.secretName }}
         {{- end }}
-        # TODO(#83): remove with the repos PVC mount (8.7)
-        - name: repos
-          persistentVolumeClaim:
-            # The release namespace's claim. Since M3-a the release deploys
-            # into the gateway's sandbox namespace (`openshell` — M3-a
-            # topology), so this claim IS the one the sandbox pods mount:
-            # the console reads the same repos tree the clones write into.
-            # Carries `helm.sh/resource-policy: keep` (G4), so the claim
-            # survives a `helm uninstall`.
-            claimName: {{ .Values.reposPvc.name }}
         - name: database
           secret:
             {{- if .Values.postgresql.enabled }}
