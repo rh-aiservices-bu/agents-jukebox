@@ -64,9 +64,9 @@
 
 The gate is the contract for every change. Run it locally before pushing and it runs in CI on every PR into `dev`, `main` or a `milestone/**` branch (`.github/workflows/ci.yml`; pushes to milestone branches do not trigger it).
 
-**Markdown lint hook (one-time per clone):** `git config core.hooksPath .githooks` — every commit then lints its staged `.md` files (`.githooks/pre-commit`, `markdownlint-cli2`). Failures block the commit; `--no-verify` skips it, the CI docs gate remains the backstop. `core.hooksPath` is not versioned — set it once per clone.
+**Markdown lint hook (one-time per working copy):** `git config core.hooksPath .githooks` — every commit then lints its staged `.md` files (`.githooks/pre-commit`, `markdownlint-cli2`). Failures block the commit; `--no-verify` skips it, the CI docs gate remains the backstop. `core.hooksPath` is not versioned — set it once per working copy.
 
-- Toolchain: Node 22 (version in `.nvmrc`); pnpm 9.15.9 pinned by the `packageManager` field (CI installs it via `pnpm/action-setup`; host shells install pnpm 9 directly — no Corepack). On a fresh clone run `pnpm install` (host side — the dev container does not install packages).
+- Toolchain: Node 22 (version in `.nvmrc`); pnpm 9.15.9 pinned by the `packageManager` field (CI installs it via `pnpm/action-setup`; host shells install pnpm 9 directly — no Corepack). On a fresh working copy run `pnpm install` (host side — the dev container does not install packages).
 - Full gate (CI `quality` job runs `lint → typecheck → build → dedupe`; tests run in the separate CI `test` job):
   - `pnpm lint` (Biome, `--error-on-warnings` — raw: `biome check --error-on-warnings .`)
   - `shellcheck -x infra/dev-install/*.sh infra/dev-install/lib/*.sh .github/scripts/*.sh`
@@ -77,10 +77,10 @@ The gate is the contract for every change. Run it locally before pushing and it 
   - `pnpm dedupe --check`
 - Docs: `pnpm exec markdownlint-cli2 '**/*.md'` and keep all doc links resolving.
 - Scoped (iterate fast): `pnpm -C apps/frontend typecheck && pnpm -C apps/frontend test` (same for `apps/backend`); recursive: `pnpm -r typecheck && pnpm -r test`.
-- Helm: `helm lint infra/helm/agents-jukebox` and `helm template agents-jukebox infra/helm/agents-jukebox` (must render 1 Deployment + 1 StatefulSet (`<release>-postgresql`, volumeClaimTemplate `data`) + 2 Services (console, postgresql) + the `route.name` Route — edge TLS, no `spec.host` — + the `reposPvc.name` PersistentVolumeClaim + the shared-env ConfigMap + ServiceAccount/Role/RoleBinding; `templates/NOTES.txt` renders on `helm install`/`upgrade`, e.g. `helm install agents-jukebox infra/helm/agents-jukebox --dry-run=client`). `--set postgresql.enabled=false,postgresql.externalUrlSecret.name=x` renders no PostgreSQL objects (external database); setting both or neither fails the render.
+- Helm: `helm lint infra/helm/agents-jukebox` and `helm template agents-jukebox infra/helm/agents-jukebox` (must render 1 Deployment + 1 StatefulSet (`<release>-postgresql`, volumeClaimTemplate `data`) + 2 Services (console, postgresql) + the `route.name` Route — edge TLS, no `spec.host` — + the shared-env ConfigMap + ServiceAccount/Role/RoleBinding; `templates/NOTES.txt` renders on `helm install`/`upgrade`, e.g. `helm install agents-jukebox infra/helm/agents-jukebox --dry-run=client`). `--set postgresql.enabled=false,postgresql.externalUrlSecret.name=x` renders no PostgreSQL objects (external database); setting both or neither fails the render.
 - Dev servers: `pnpm dev` (turbo, persistent) — frontend on 5173, backend on 3000, both bound `0.0.0.0` (reachable from the host at `host.containers.internal`). Output is teed to `logs/frontend.log` and `logs/backend.log` (gitignored) — tail them for live logs. The Vite dev server proxies `/api` and `/term/` (websocket; the trailing
   slash matters — Vite matches proxy keys by prefix, so a bare `/term` key
-  also catches the SPA route `/terminal/<name>`) to `VITE_BACKEND_URL`
+  would also capture any `/term…` SPA route) to `VITE_BACKEND_URL`
   (default `http://localhost:3000`).
 - **Local PostgreSQL**: `podman run -d --name aj-postgres -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=agents_jukebox -p 127.0.0.1:5432:5432 docker.io/library/postgres:16`; then `export DATABASE_URL=postgresql://postgres@127.0.0.1:5432/agents_jukebox` in the backend's shell (see **Until #103 lands** below) — the backend refuses to start without it. Integration tests: create a second database (`podman exec aj-postgres createdb -U postgres agents_jukebox_test`) and run `TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/agents_jukebox_test pnpm -C apps/backend test`.
 - **Local Keycloak login** (#74): the backend also refuses to start without
@@ -107,8 +107,9 @@ The gate is the contract for every change. Run it locally before pushing and it 
   break if it names the wrong origin: the CSRF Origin check in
   `apps/backend/src/auth/plugin.ts` (the gate compares it against the
   browser-sent `Origin` header on every unsafe method —
-  `/api/agents/:id/term/ticket`, `/api/term/ticket`, `/api/auth/logout`,
-  sandbox start/stop — so `AUTH_PUBLIC_URL=…:3000`
+  `/api/agents/:id/term/ticket`, `/api/auth/logout`,
+  agent create/start/stop/recreate/update/delete and share writes
+  (`/api/agents/*`) — so `AUTH_PUBLIC_URL=…:3000`
   makes every one of those fail `403 origin_mismatch` under `pnpm dev`,
   since the browser's `Origin` is always `:5173`); and the post-login
   redirect target `${AUTH_PUBLIC_URL}/`, which must be an origin that

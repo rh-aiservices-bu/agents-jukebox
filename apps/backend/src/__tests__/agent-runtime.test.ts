@@ -1,10 +1,9 @@
 // #80 — unit tests for `agents/runtime.ts`: status projection, the
 // per-transition requestId, the inline create shape, and the
 // start/stop/recreate state machine over a fake gateway (no cluster).
-// Exemplar: `clone.test.ts`'s `composeCloneCreateRequest`/
-// `deterministicCloneRequestId` describe blocks, and `helpers/agents.ts`'s
-// `createFakeAgentRuntime` for the route-layer fake this file does NOT use
-// (this file fakes the gateway instead, one layer down).
+// Exemplar: `helpers/agents.ts`'s `createFakeAgentRuntime` is the
+// route-layer fake this file does NOT use (this file fakes the gateway
+// instead, one layer down).
 import type { Agent, Harness } from '@agents-jukebox/shared';
 import { agentSandboxName } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';

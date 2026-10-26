@@ -6,8 +6,8 @@ import { anonymousApi, authenticatedApi, ME_ADMIN } from './test/fixtures';
 import { renderWithProviders } from './test/renderWithProviders';
 
 vi.mock('./term/Terminal', () => {
-  function Terminal(props: { sandboxName?: string; agentId?: string }): string {
-    return `${props.sandboxName ?? props.agentId}`;
+  function Terminal(props: { agentId?: string }): string {
+    return `${props.agentId}`;
   }
   return { Terminal };
 });
@@ -180,25 +180,10 @@ describe('App', () => {
     expect(await screen.findByText('Log out failed')).toBeInTheDocument();
   });
 
-  it('renders the terminal for an authenticated valid name and NotFound for a bad one', async () => {
+  it('a retired /terminal/<name> URL renders NotFound', async () => {
     stubApi(authenticatedApi());
     renderWithProviders(<App />, { route: '/terminal/sb-1' });
-    expect(await screen.findByText('sb-1')).toBeInTheDocument();
-    expect(screen.queryByRole('navigation')).not.toBeInTheDocument();
-  });
-
-  it('renders NotFound for an invalid terminal name', async () => {
-    stubApi(authenticatedApi());
-    renderWithProviders(<App />, { route: '/terminal/BAD_NAME' });
     expect(await screen.findByText('Page not found')).toBeInTheDocument();
-  });
-
-  it('redirects an anonymous terminal visit to login', async () => {
-    stubApi(anonymousApi());
-    renderWithProviders(<App />, { route: '/terminal/sb-1' });
-    expect(
-      await screen.findByRole('heading', { name: 'Log in to agents-jukebox' }),
-    ).toBeInTheDocument();
   });
 
   it('a mid-session 401 on the agent list returns to the login page', async () => {

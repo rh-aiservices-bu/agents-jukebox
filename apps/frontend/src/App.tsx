@@ -59,7 +59,6 @@ import { AccessDenied } from './pages/AccessDenied';
 import { AgentPage } from './pages/AgentPage';
 import { Login } from './pages/Login';
 import { NotFound } from './pages/NotFound';
-import { TerminalPage } from './pages/TerminalPage';
 import { DEFAULT_ROUTE, LOGIN_ROUTE, routes } from './routes';
 
 function StatusPage({
@@ -280,14 +279,6 @@ export function App() {
         <Route
           path={LOGIN_ROUTE}
           element={auth.isAuthenticated ? <Navigate to={DEFAULT_ROUTE} replace /> : <Login />}
-        />
-        <Route
-          path="/terminal/:name"
-          element={
-            <ProtectedRoute>
-              <TerminalPage />
-            </ProtectedRoute>
-          }
         />
         <Route
           element={

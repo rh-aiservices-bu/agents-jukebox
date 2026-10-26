@@ -75,7 +75,7 @@ a namespace storage `ResourceQuota` named `agents-jukebox-storage`
 exempt) and `STORAGE_QUOTA_ENABLED`/`STORAGE_QUOTA_PVCS`/
 `STORAGE_QUOTA_STORAGE` (default enabled, 30 PVCs, 300Gi) in your
 params file — see `params.env.example` for the sizing formula, which
-must account for the PostgreSQL, gateway and repos PVCs as well as
+must account for the PostgreSQL and gateway PVCs as well as
 agent volumes. Set `STORAGE_QUOTA_ENABLED=false` to skip the quota
 entirely; re-running `install.sh console` after lowering it, disabling
 it, or rolling back the release removes or shrinks the quota object
@@ -121,19 +121,23 @@ for t in ccbox-worker ocbox-worker qcbox-worker cxbox-worker ompbox-worker repos
 done
 ```
 
+A namespace upgraded from a release that still rendered `repos-pvc` also
+keeps that orphaned claim; its cleanup is in
+`docs/architecture/deployment.md` (Upgrading a release that rendered
+`repos-pvc`).
+
 ### Manual acceptance (not automated)
 
 - Log in through the console's Route in a browser as the Keycloak test
   user (or your own admin-group user) and confirm the SSO round trip.
-- To live-verify owner/shared-user/stranger paths (admin-only legacy
-  routes, runtime-action 403s, stranger 404s — 8.5/#81), set
+- To live-verify owner/shared-user/stranger paths (runtime-action 403s, stranger 404s — 8.5/#81), set
   `TEST_USERS_NONADMIN` and log in as one of those usernames too: it is
   a non-admin member of `agents-jukebox-users` only, so it exercises
   the 403/404 paths a `TEST_USER` admin never hits.
 - Create an agent for each of the five harnesses, Start it, and confirm
   it reaches `running` (#80 — agents replace the launch-flow sandboxes
   this step used to create).
-- Confirm a sandbox can reach `github.com` (clone) and the MaaS host
+- Confirm a sandbox can reach `github.com` (git over HTTPS) and the MaaS host
   for its own harness, and nothing else (filesystem/network policy —
   invariant 2).
 - One prompt per harness, typed in the browser terminal. Run them one

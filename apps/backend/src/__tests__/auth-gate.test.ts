@@ -38,19 +38,13 @@ function stubConfig(): BackendConfig {
     clientCert: Buffer.alloc(0),
     clientKey: Buffer.alloc(0),
     workspace: 'default',
-    cloneTemplate: 'repos-clone',
     sharedEnvConfigMap: 'agents-jukebox-shared-env',
-    gitProviderName: 'git-provider',
-    reposRoot: '/tmp/auth-gate-test-repos',
     harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },
-    reposPvcClaim: 'repos-pvc',
     port: 3000,
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4_194_304,
     termIdleCloseMs: 55_000,
-    cloneSweepIntervalMs: 60_000,
-    cloneOrphanAgeMs: 600_000,
   };
 }
 
@@ -65,9 +59,7 @@ async function createEnumerationApp(): Promise<FastifyInstance> {
   const config = stubConfig();
   return createApp({
     auth,
-    clone: { gateway, config },
     term: { gateway, config },
-    sandboxes: { gateway, config },
     agents: {
       store: createMemoryAgentStore(),
       volumes: createFakeAgentVolumes(),
@@ -78,16 +70,7 @@ async function createEnumerationApp(): Promise<FastifyInstance> {
 }
 
 const KNOWN_NON_PUBLIC_ROUTES = [
-  '/api/repos',
   '/api/auth/me',
-  '/api/sandboxes',
-  '/api/sandboxes/:name',
-  '/api/sandboxes/:name/logs',
-  '/api/sandboxes/:name/stop',
-  '/api/sandboxes/:name/start',
-  '/api/term/ticket',
-  '/api/repos/clone',
-  '/api/repos/clone/:name/status',
   '/api/agents',
   '/api/agents/:id',
   '/api/agents/:id/shares',
@@ -144,37 +127,69 @@ describe('auth gate', () => {
     await app.close();
   });
 
+  it('retired repo-centric routes are gone: 404 for an authenticated admin, none registered', async () => {
+    const app = await createEnumerationApp();
+    const admin = withSession(app, TEST_ADMIN);
+    // The exact method+URL pairs registered at 4b382282 (repos.ts,
+    // the repos/ modules, sandboxes/index.ts, term/term.ts).
+    const retired: { method: 'GET' | 'POST' | 'DELETE'; url: string }[] = [
+      { method: 'GET', url: '/api/repos' },
+      { method: 'POST', url: '/api/repos/clone' },
+      { method: 'GET', url: '/api/repos/clone/:name/status' },
+      { method: 'GET', url: '/api/sandboxes' },
+      { method: 'GET', url: '/api/sandboxes/:name' },
+      { method: 'GET', url: '/api/sandboxes/:name/logs' },
+      { method: 'DELETE', url: '/api/sandboxes/:name' },
+      { method: 'POST', url: '/api/sandboxes/:name/stop' },
+      { method: 'POST', url: '/api/sandboxes/:name/start' },
+      { method: 'POST', url: '/api/term/ticket' },
+    ];
+    for (const { method, url } of retired) {
+      // hasRoute matches the registered pattern, so this fails if the
+      // route is re-registered, whatever its handler does.
+      expect(app.hasRoute({ method, url }), `${method} ${url} registered`).toBe(false);
+      const concrete = url.replace(/:name/, 'sb-1');
+      const res =
+        method === 'GET'
+          ? await admin({ method, url: concrete })
+          : await admin({
+              method,
+              url: concrete,
+              headers: { origin: TEST_PUBLIC_URL },
+              payload: {},
+            });
+      expect(res.statusCode, `${method} ${concrete}`).toBe(404);
+    }
+    await app.close();
+  });
+
   it('path tricks and a query string do not bypass the gate', async () => {
     const app = await createApp({ auth: await testAuthDeps() });
-    const tricky = await app.inject({ method: 'GET', url: '/api/health/../repos' });
+    const tricky = await app.inject({ method: 'GET', url: '/api/health/../auth/me' });
     expect(tricky.statusCode).toBe(401);
-    const withQuery = await app.inject({ method: 'GET', url: '/api/repos?x=1' });
+    const withQuery = await app.inject({ method: 'GET', url: '/api/auth/me?x=1' });
     expect(withQuery.statusCode).toBe(401);
     await app.close();
   });
 
   it('H1 regression: a percent-encoded path that still matches a protected route is gated', async () => {
     const app = await createApp({ auth: await testAuthDeps() });
-    // '/%61pi/repos' decodes to '/api/repos' and find-my-way matches it to
-    // the GET /api/repos route — the gate must see that, not bail out
+    // '/%61pi/auth/me' decodes to '/api/auth/me' and find-my-way matches it
+    // to the GET /api/auth/me route — the gate must see that, not bail out
     // early because the RAW path doesn't start with '/api/'.
-    const res = await app.inject({ method: 'GET', url: '/%61pi/repos' });
+    const res = await app.inject({ method: 'GET', url: '/%61pi/auth/me' });
     expect(res.statusCode).toBe(401);
     expect((await res.json()).error.code).toBe('unauthenticated');
     await app.close();
   });
 
-  it('H1 regression: POST /%61pi/term/ticket is gated (401, never reaches the Origin check bypassed)', async () => {
-    const auth = await testAuthDeps();
-    const app = await createApp({
-      auth,
-      term: { gateway: stubGatewayClient(), config: stubConfig() },
-    });
+  it('H1 regression: POST /%61pi/agents/:id/term/ticket is gated (401, never reaches the Origin check bypassed)', async () => {
+    const app = await createEnumerationApp();
     const res = await app.inject({
       method: 'POST',
-      url: '/%61pi/term/ticket',
+      url: '/%61pi/agents/a0000000-0000-4000-8000-000000000001/term/ticket',
       headers: { origin: 'https://evil.example.com' },
-      payload: { sandbox: 'sb-1' },
+      payload: {},
     });
     expect(res.statusCode).toBe(401);
     expect((await res.json()).error.code).toBe('unauthenticated');
@@ -183,7 +198,7 @@ describe('auth gate', () => {
 
   it('H1 regression: case, trailing-slash and double-slash variants never bypass the gate', async () => {
     const app = await createApp({ auth: await testAuthDeps() });
-    for (const url of ['/API/repos', '/api/repos/', '//api/repos', '/api//repos']) {
+    for (const url of ['/API/auth/me', '/api/auth/me/', '//api/auth/me', '/api//auth/me']) {
       const res = await app.inject({ method: 'GET', url });
       expect(res.statusCode, url).not.toBe(200);
     }
@@ -198,7 +213,7 @@ describe('auth gate', () => {
       const response = await new Promise<string>((resolve, reject) => {
         const socket = net.createConnection({ port, host: '127.0.0.1' }, () => {
           socket.write(
-            `GET ${TEST_PUBLIC_URL}/api/repos HTTP/1.1\r\n` +
+            `GET ${TEST_PUBLIC_URL}/api/auth/me HTTP/1.1\r\n` +
               `Host: ${new URL(TEST_PUBLIC_URL).host}\r\n` +
               'Connection: close\r\n\r\n',
           );
@@ -268,7 +283,7 @@ describe('auth gate', () => {
 
   it('no auth deps: non-public routes 401 (fail-closed)', async () => {
     const app = await createApp();
-    const res = await app.inject({ method: 'GET', url: '/api/repos' });
+    const res = await app.inject({ method: 'GET', url: '/api/auth/me' });
     expect(res.statusCode).toBe(401);
     const health = await app.inject({ method: 'GET', url: '/api/health' });
     expect(health.statusCode).toBe(200);

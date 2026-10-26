@@ -126,7 +126,7 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
   `src/credentials/` (relay, never at rest), `src/term/`, `src/admin/`;
   frontend `src/App.tsx` shell + `contexts/` + `pages/` ported from
   `rh-aiservices-bu/sardeenz` (ADR-013). Phase 0–2 modules that the plan
-  does not keep (repos PVC, clone flow, templates) are deleted as their
+  does not keep (the shared repositories volume, the git-fetch flow, templates) are deleted as their
   M6/M7 items land, not maintained.
 - **Single image:** the backend serves the built SPA; the Helm chart ships
   one Deployment plus PostgreSQL (ADR-013). The old frontend image and

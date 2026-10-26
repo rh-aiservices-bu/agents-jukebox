@@ -38,19 +38,13 @@ function configFixture(): BackendConfig {
     clientCert: Buffer.alloc(0),
     clientKey: Buffer.alloc(0),
     workspace: 'default',
-    cloneTemplate: 'repos-clone',
     sharedEnvConfigMap: 'agents-jukebox-shared-env',
-    gitProviderName: 'git-provider',
-    reposRoot: '/tmp/repos',
     harnessCatalog: harnessCatalogFixture() as BackendConfig['harnessCatalog'],
     providers: { ...DEFAULT_PROVIDERS },
-    reposPvcClaim: 'repos-pvc',
     port: 3000,
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,
     termIdleCloseMs: 55000,
-    cloneSweepIntervalMs: 60_000,
-    cloneOrphanAgeMs: 600_000,
   };
 }
 

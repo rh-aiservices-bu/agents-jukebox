@@ -92,8 +92,8 @@ describe('agentApi', () => {
     expect(result).toEqual(detail);
   });
 
-  // #81 — unlike the legacy name-based ticket, the per-agent ticket goes
-  // through `apiJson` like every other agent route.
+  // #81 — the per-agent ticket goes through `apiJson` like every other
+  // agent route.
   it('getAgentTermTicket POSTs /api/agents/<id>/term/ticket with an empty body', async () => {
     const ticket = { ticket: 'tk-1', expiresAt: Date.now() + 30_000 };
     const mock = vi.fn(async (_url: string, _init?: RequestInit) => json(200, ticket));

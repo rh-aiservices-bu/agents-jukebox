@@ -1,19 +1,16 @@
 import { randomBytes } from 'node:crypto';
 
-// #81 (D3): a ticket now binds either to a per-agent terminal (the caller's
+// #81 (D3): a ticket binds to one per-agent terminal — the caller's
 // principal snapshot taken at mint, re-checked at upgrade against a fresh
-// row — F2) or, legacy, to a bare sandbox name (admin-only until 8.7). The
-// discriminated union keeps the two kinds from being confused at the
-// upgrade listener (F4).
+// row (F2). The `kind` literal is kept so the ticket shape stays stable
+// should a future binding kind appear.
 export interface TermPrincipal {
   sub: string;
   groups: string[];
   admin: boolean;
 }
 
-export type TermTicketBinding =
-  | { kind: 'agent'; agentId: string; principal: TermPrincipal }
-  | { kind: 'sandbox'; sandbox: string; sub: string }; // legacy, admin-only, removed in 8.7
+export type TermTicketBinding = { kind: 'agent'; agentId: string; principal: TermPrincipal };
 
 export type TermTicket = TermTicketBinding & { expiresAt: number };
 

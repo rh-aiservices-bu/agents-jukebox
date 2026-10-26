@@ -1,6 +1,6 @@
 /**
- * Delete-agent confirmation modal (#82). Exemplars: sardeenz
- * `ModelTable.tsx`; local `SandboxPanel.tsx`.
+ * Delete-agent confirmation modal (#82). Exemplar: sardeenz
+ * `ModelTable.tsx`.
  */
 import type { AgentSummary } from '@agents-jukebox/shared';
 import {

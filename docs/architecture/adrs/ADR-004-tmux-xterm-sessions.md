@@ -1,7 +1,8 @@
 # ADR-004 — Sessions: tmux inside the sandbox, xterm.js in the browser
 
 Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
-· amended by #69 (2026-10-22), #70 (2026-10-23) and #81 (2026-10-23)
+· amended by #69 (2026-10-22), #70 (2026-10-23), #81 (2026-10-23)
+· and #83 (2026-10-26)
 
 > **Amended by #81 (2026-10-23) — agent sessions.** For the per-agent
 > terminal (`/term/:agentId`), `agentBootstrapRecipe` starts the
@@ -41,6 +42,9 @@ Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 > then attaches to it too (same tmux session, same name) and shows the
 > shell, not the harness — not a D7 regression, just whichever side
 > attached first. Gone with the legacy path in 8.7.
+>
+> **#83 (2026-10-26).** The legacy name-based path and the D11 edge no
+> longer exist: 8.7 removed `/term/<name>`, so only the agent path remains.
 >
 > **Amended by #69 (2026-10-22).** The tmux bootstrap now starts the
 > harness CLI for worker sandboxes, through a fixed backend wrapper

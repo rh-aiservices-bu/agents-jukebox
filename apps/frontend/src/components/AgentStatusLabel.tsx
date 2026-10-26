@@ -1,7 +1,6 @@
 /**
  * Agent status label (#82) — colored `Label` by runtime status. Exemplars:
- * sardeenz `components/ModelStatusBadge.tsx`; local
- * `src/lib/sandboxStore.ts` (`phaseBadge`) and `src/components/SandboxPanel.tsx`.
+ * sardeenz `components/ModelStatusBadge.tsx`.
  * No icon and no `Spinner` inside the label: a `progressbar` role inside a
  * label is screen-reader noise.
  */

@@ -25,9 +25,6 @@ console:
     # Service `openshell` of the gateway release in the release namespace: https://openshell.<namespace>.svc.cluster.local:8080.
     gatewayUrl: https://openshell.openshell.svc.cluster.local:8080
     workspace: default
-    # Chart default kept as-is (a chart-consumer contract); the dev-install
-    # recipe sets this explicitly to `github-clone`.
-    gitProviderName: git-provider
     clientTlsSecretName: openshell-client-tls
     clientTlsCrtPath: tls.crt
     clientTlsKeyPath: tls.key
@@ -46,16 +43,10 @@ console:
       secretName: "" # existing Secret in the release namespace (agents-jukebox-oidc, created per install namespace); secretName empty = no OIDC env and no Secret mount (mTLS-only gateway calls, which a gateway in OIDC mode rejects)
       secretKey: "" # key inside that Secret holding the client secret
       mountPath: /etc/openshell-oidc
-  # TODO(#83): remove with the repos PVC mount (8.7)
-  # Shared repos PVC mounted into the console pod at /sandbox/repos
-  # (invariant 2). The claim is single-sourced from reposPvc.name (below).
-  repos:
-    mountPath: /sandbox/repos
-  # Cross-pod file ownership on the shared CephFS PVC (M2 wave-1 runbook):
-  # fsGroup chowns the mount so sandbox pods and the console pod agree on
-  # ownership without per-file chmod. The RELEASE namespace's SCC range is
-  # the source, and since M3-a the release namespace is the gateway
-  # sandbox namespace `openshell` (M3-a topology): range 1000790000/10000
+  # fsGroup gives the console pod the namespace SCC range group for its
+  # projected Secret volumes (the group read bit on the mounted files).
+  # The RELEASE namespace's SCC range is the source: the release namespace
+  # is the gateway sandbox namespace `openshell`, range 1000790000/10000
   # (S5's SCC gotcha, docs/project/spikes/S5-openshift-admission.md:81-92).
   podSecurityContext:
     fsGroup: 1000790000
@@ -162,10 +153,13 @@ agentLimits:
 # pre-existing PVCs on its first render). Off by default: writing
 # resourcequotas needs more than the namespace `admin` role. The
 # console's Role never gets quota access. Size:
-#   persistentVolumeClaims = 3 infra + maxPerUser × users + headroom
-#   requestsStorage = 12Gi infra + maxPerUser × users × agentVolumes.size + headroom
+#   persistentVolumeClaims = 2 infra + maxPerUser × users + headroom
+#   requestsStorage = 2Gi infra + maxPerUser × users × agentVolumes.size + headroom
 # (infra = data-agents-jukebox-postgresql-0 1Gi, openshell-data-openshell-0
-#  1Gi, repos-pvc 10Gi). Defaults: 5 users × 5 agents × 10Gi + headroom.
+#  1Gi). Defaults: 5 users × 5 agents × 10Gi + headroom.
+# An install upgraded from a release that still rendered `repos-pvc`
+# (charts before #83) keeps that orphaned claim (10Gi), which still
+# counts until an operator deletes it.
 # requestsStorage MUST carry a quantity suffix (Mi/Gi/Ti) — a bare
 # number like `300` is bytes, not gigabytes; the template below fails
 # the render rather than silently accepting one.
@@ -180,21 +174,6 @@ storageQuota:
   enabled: false
   persistentVolumeClaims: 30
   requestsStorage: 300Gi
-
-# TODO(#83): remove with the repos PVC mount (8.7)
-# Shared repos PVC (ADR-002/ADR-003): one RWX claim in the gateway's
-# sandbox namespace, mounted by every worker sandbox AND the console
-# — the release deploys into that namespace, so the release-namespace
-# claim and the sandbox pods' claim are the same filesystem. Carries
-# `helm.sh/resource-policy: keep`, so the claim (and its data) survives
-# `helm uninstall`.
-reposPvc:
-  name: repos-pvc
-  storageClass: ocs-external-storagecluster-cephfs
-  size: 10Gi
-  accessModes:
-    - ReadWriteMany
-  workspace: default
 
 # PostgreSQL (ADR-013, issue #73). Exactly ONE of:
 #  - enabled: true — in-cluster StatefulSet + Service + PVC (volumeClaimTemplate

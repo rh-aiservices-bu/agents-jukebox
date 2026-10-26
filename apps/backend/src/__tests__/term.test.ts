@@ -1,4 +1,5 @@
 import net from 'node:net';
+import { agentSandboxName } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -19,15 +20,13 @@ import {
   SHARED_USER,
   seedAgentFixture,
 } from './helpers/agents.js';
-import {
-  TEST_ADMIN,
-  TEST_PUBLIC_URL,
-  TEST_USER,
-  testAuthDeps,
-  withSession,
-} from './helpers/auth.js';
+import { TEST_ADMIN, TEST_PUBLIC_URL, testAuthDeps, withSession } from './helpers/auth.js';
 
-const SANDBOX = 'sb-1';
+// The seeded agent A (`seedAgentFixture`): the path segment a ticket binds,
+// and the gateway sandbox name the FakeGateway sees / a session frame's
+// "own name".
+const AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
+const AGENT_SANDBOX = agentSandboxName(AGENT_ID);
 
 // FakeSession mirrors the facade TermSessionControl contract: an async-
 // iterable output queue plus the control operations. Test state is observed
@@ -203,6 +202,7 @@ class FakeGateway {
   readonly sessions: FakeSession[] = [];
   readonly lsCalls: string[][] = [];
   readonly recipeCalls: string[][] = [];
+  execStreamCalls = 0;
   readonly attachCalls: Array<{ name: string; command: string[]; options?: unknown }> = [];
   private readonly lsExit: number;
   private readonly recipeExit: number;
@@ -232,6 +232,7 @@ class FakeGateway {
   }
 
   async *execStream(_name: string, command: string[]): AsyncGenerator<TermStreamEvent> {
+    this.execStreamCalls += 1;
     const kind = this.record(command);
     const exitCode =
       kind === 'ls'
@@ -321,16 +322,11 @@ class GatedGateway extends FakeGateway {
 
 const toGatewayClient = (fake: FakeGateway): GatewayClient =>
   ({
-    createClone: vi.fn(),
-    getStatus: vi.fn(),
     deleteAndWait: vi.fn(),
     createAgentSandbox: vi.fn(),
-    listCloneSweepCandidates: vi.fn(),
     listSandboxes: vi.fn(),
     getSandbox: vi.fn(),
-    getSandboxLogs: vi.fn(),
     stopSandbox: vi.fn(),
-    deleteSandbox: vi.fn(),
     execInteractive: (
       name: string,
       command: string[],
@@ -345,19 +341,13 @@ function makeConfig(): BackendConfig {
     clientCert: Buffer.alloc(0),
     clientKey: Buffer.alloc(0),
     workspace: 'default',
-    cloneTemplate: 'repos-clone',
     sharedEnvConfigMap: 'agents-jukebox-shared-env',
-    gitProviderName: 'git-provider',
-    reposRoot: '/tmp/term-test-repos',
     harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },
-    reposPvcClaim: 'repos-pvc',
     port: 3000,
     termMaxFrameBytes: 512,
     termStdinWatermarkBytes: 64,
     termIdleCloseMs: 50,
-    cloneSweepIntervalMs: 60_000,
-    cloneOrphanAgeMs: 600_000,
   };
 }
 
@@ -379,17 +369,23 @@ async function startApp(
   },
 ): Promise<{ app: FastifyInstance; port: number; tickets: TicketStore }> {
   const auth = await testAuthDeps({ now: opts?.now });
+  // Default: the seeded agents with a `running` fake runtime, so a case that
+  // only exercises the session machinery needs no explicit agent wiring.
+  let agents = opts?.agents;
+  if (agents === undefined) {
+    const store = createMemoryAgentStore();
+    await seedAgentFixture(store);
+    agents = { store, runtime: createFakeAgentRuntime({ statusOf: 'running' }) };
+  }
   const app = await createApp({
     term: { gateway: toGatewayClient(fake), config: { ...makeConfig(), ...configOverrides } },
     auth,
-    agents: opts?.agents
-      ? {
-          store: opts.agents.store,
-          volumes: createFakeAgentVolumes(),
-          limits: NO_AGENT_LIMIT,
-          runtime: opts.agents.runtime,
-        }
-      : undefined,
+    agents: {
+      store: agents.store,
+      volumes: createFakeAgentVolumes(),
+      limits: NO_AGENT_LIMIT,
+      runtime: agents.runtime,
+    },
   });
   apps.push(app);
   const address = await app.listen({ port: 0, host: '127.0.0.1' });
@@ -415,22 +411,28 @@ async function mintAgentTicket(
   return res.json().ticket as string;
 }
 
-/** Auto-mints a ticket for the sandbox named in `path` via the app's ticket
- * store (blueprint §4 term.test.ts update), unless `ticketOverride` is
+function autoTicket(port: number, path: string): string | undefined {
+  return ticketStoreByPort.get(port)?.issue({
+    kind: 'agent',
+    agentId: path.slice('/term/'.length),
+    principal: { sub: OWNER.sub, groups: [], admin: false },
+  }).ticket;
+}
+
+/** Auto-mints an owner-bound agent ticket for the id in `path` via the app's
+ * ticket store (the minted principal owns agent A), unless `ticketOverride` is
  * given: `null` connects with no ticket query param at all, a string uses
  * it verbatim (e.g. a stale/foreign/reused ticket). */
 function connect(
   port: number,
-  path = `/term/${SANDBOX}`,
+  path = `/term/${AGENT_ID}`,
   ticketOverride?: string | null,
 ): Promise<WebSocket> {
   let url = `ws://127.0.0.1:${port}${path}`;
   if (ticketOverride !== null) {
     let ticket = ticketOverride;
     if (ticket === undefined) {
-      const sandboxName = path.slice('/term/'.length);
-      const tickets = ticketStoreByPort.get(port);
-      ticket = tickets?.issue({ kind: 'sandbox', sandbox: sandboxName, sub: TEST_USER.sub }).ticket;
+      ticket = autoTicket(port, path);
     }
     if (ticket !== undefined) {
       url += `?ticket=${encodeURIComponent(ticket)}`;
@@ -467,18 +469,12 @@ function waitForClose(ws: WebSocket): Promise<number> {
 
 function captureFirstFrameAndClose(
   port: number,
-  path = `/term/${SANDBOX}`,
+  path = `/term/${AGENT_ID}`,
 ): {
   frame: Promise<Record<string, unknown>>;
   closeCode: Promise<number>;
 } {
-  const sandboxName = path.slice('/term/'.length);
-  const tickets = ticketStoreByPort.get(port);
-  const ticket = tickets?.issue({
-    kind: 'sandbox',
-    sandbox: sandboxName,
-    sub: TEST_USER.sub,
-  }).ticket;
+  const ticket = autoTicket(port, path);
   const url =
     ticket === undefined
       ? `ws://127.0.0.1:${port}${path}`
@@ -503,127 +499,38 @@ function captureFirstFrameAndClose(
   return { frame, closeCode };
 }
 
-describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
-  it('case 1: relays output chunks as base64 frames and writes input to the exec', async () => {
-    const fake = new FakeGateway({ lsExit: 0 });
-    const { port } = await startApp(fake);
-    const ws = await connect(port);
-    const session = fake.sessions[0];
-    if (session === undefined) throw new Error('no session attached');
-
-    const outputFrame = waitForFrame(ws, 'output');
-    session.push({ stream: 'stdout', data: Buffer.from('ok\n', 'utf8') });
-    const frame = await outputFrame;
-    expect(frame.data).toBe(Buffer.from('ok\n', 'utf8').toString('base64'));
-
-    sendJson(ws, { type: 'input', data: 'ls\n' });
-    await session.waitForWrites(1);
-    expect(session.writes[0]?.toString('utf8')).toBe('ls\n');
-    ws.close();
-  });
-
-  it('case 2: bootstraps the exact tmux recipe on ls-exit-1 and attaches with tty; skips recipe on ls-exit-0', async () => {
-    const fresh = new FakeGateway({ lsExit: 1, recipeExit: 0 });
-    const a1 = await startApp(fresh);
-    await connect(a1.port);
-    await fresh.waitForAttach(1);
-    expect(fresh.lsCalls[0]).toEqual(['tmux', '-L', 'jukebox-sb-1', 'ls']);
-    expect(fresh.recipeCalls[0]).toEqual([
-      'setsid',
-      'tmux',
-      '-L',
-      'jukebox-sb-1',
-      '-f',
-      '/dev/null',
-      'new-session',
-      '-d',
-      '-s',
-      'sb-1',
-    ]);
-    const attach = fresh.attachCalls[0];
-    expect(attach?.name).toBe(SANDBOX);
+describe('term bridge session machinery over /term/:agentId (real http + ws transport)', () => {
+  it('case 2: skips the recipe on ls-exit-0 and attaches with tty', async () => {
+    const existing = new FakeGateway({ lsExit: 0 });
+    const { port } = await startApp(existing);
+    await connect(port);
+    await existing.waitForAttach(1);
+    expect(existing.recipeCalls.length).toBe(0);
+    expect(existing.lsCalls.length).toBe(1);
+    expect(existing.lsCalls[0]).toEqual(['tmux', '-L', `jukebox-${AGENT_SANDBOX}`, 'ls']);
+    const attach = existing.attachCalls[0];
+    expect(attach?.name).toBe(AGENT_SANDBOX);
     expect(attach?.command).toEqual([
       'tmux',
       '-L',
-      'jukebox-sb-1',
+      `jukebox-${AGENT_SANDBOX}`,
       '-f',
       '/dev/null',
       'attach-session',
       '-t',
-      '=sb-1:',
+      `=${AGENT_SANDBOX}:`,
     ]);
     expect(attach?.options).toEqual({ tty: true, cols: 0, rows: 0 });
-
-    const existing = new FakeGateway({ lsExit: 0 });
-    const a2 = await startApp(existing);
-    await connect(a2.port);
-    await existing.waitForAttach(1);
-    expect(existing.recipeCalls.length).toBe(0);
-    expect(existing.lsCalls.length).toBe(1);
   });
 
-  it('case 2b: a worker sandbox name starts the harness wrapper; re-attach never restarts it', async () => {
-    const workerName = 'ccbox-myrepo';
-    const fresh = new FakeGateway({ lsExit: 1, recipeExit: 0 });
-    const a1 = await startApp(fresh);
-    await connect(a1.port, `/term/${workerName}`);
-    await fresh.waitForAttach(1);
-    expect(fresh.lsCalls[0]).toEqual(['tmux', '-L', `jukebox-${workerName}`, 'ls']);
-    expect(fresh.recipeCalls[0]).toEqual([
-      'setsid',
-      'tmux',
-      '-L',
-      `jukebox-${workerName}`,
-      '-f',
-      '/dev/null',
-      'new-session',
-      '-d',
-      '-s',
-      workerName,
-      '-c',
-      '/sandbox/repos/myrepo',
-      '--',
-      'bash',
-      '-lc',
-      expect.stringContaining('claude'),
-    ]);
-    const attach = fresh.attachCalls[0];
-    expect(attach?.command).toEqual([
-      'tmux',
-      '-L',
-      `jukebox-${workerName}`,
-      '-f',
-      '/dev/null',
-      'attach-session',
-      '-t',
-      `=${workerName}:`,
-    ]);
-
-    // Re-attach (ls exits 0, a server already exists): no recipe runs again.
-    const existing = new FakeGateway({ lsExit: 0 });
-    const a2 = await startApp(existing);
-    await connect(a2.port, `/term/${workerName}`);
-    await existing.waitForAttach(1);
-    expect(existing.recipeCalls.length).toBe(0);
-    expect(existing.lsCalls.length).toBe(1);
-  });
-
-  it('case 3: unknown sandbox closes 4404; shape-invalid name closes 4404 before any gateway call', async () => {
+  it('case 3: a gateway not_found after the handshake closes 4404', async () => {
     const notFound = new FakeGateway({
       lsExit: 0,
       execError: new SdkError('not_found', 'nope'),
     });
-    const a1 = await startApp(notFound);
-    const ws = await connect(a1.port);
+    const { port } = await startApp(notFound);
+    const ws = await connect(port);
     expect(await waitForClose(ws)).toBe(4404);
-
-    const shape = new FakeGateway({ lsExit: 0 });
-    const a2 = await startApp(shape);
-    const ws2 = await connect(a2.port, '/term/BAD_NAME');
-    expect(await waitForClose(ws2)).toBe(4404);
-    expect(shape.lsCalls.length).toBe(0);
-    expect(shape.recipeCalls.length).toBe(0);
-    expect(shape.attachCalls.length).toBe(0);
   });
 
   it('case 4: malformed frames close 4400, oversized frames close 1009 (ws maxPayload), zero exec writes', async () => {
@@ -666,34 +573,6 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
     sendJson(ws, { type: 'input', data: 'x'.repeat(100) });
     expect(await waitForClose(ws)).toBe(4400);
     expect(session.writes.length).toBe(0);
-  });
-
-  it('case 6: resize frames propagate; invalid bounds close 4400', async () => {
-    const fake = new FakeGateway({ lsExit: 0 });
-    const { port } = await startApp(fake);
-    const ws = await connect(port);
-    const session = fake.sessions[0];
-    if (session === undefined) throw new Error('no session attached');
-    sendJson(ws, { type: 'resize', cols: 120, rows: 40 });
-    await session.waitForResizes(1);
-    expect(session.resizes).toEqual([{ cols: 120, rows: 40 }]);
-    ws.close();
-
-    const invalid = [
-      { type: 'resize', cols: 0, rows: 24 },
-      { type: 'resize', cols: 501, rows: 24 },
-      { type: 'resize', cols: 1.5, rows: 24 },
-    ];
-    for (const frame of invalid) {
-      const fake2 = new FakeGateway({ lsExit: 0 });
-      const a2 = await startApp(fake2);
-      const ws2 = await connect(a2.port);
-      const session2 = fake2.sessions[0];
-      if (session2 === undefined) throw new Error('no session attached');
-      ws2.send(JSON.stringify(frame));
-      expect(await waitForClose(ws2)).toBe(4400);
-      expect(session2.resizes.length).toBe(0);
-    }
   });
 
   it('case 7: exit 74 emits exit frame with stdin-overflow reason; exit 0 emits none', async () => {
@@ -762,7 +641,7 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
     const session2 = own.sessions[0];
     if (session2 === undefined) throw new Error('no session attached');
     // The no-op is proven by the socket still relaying input afterwards.
-    ws2.send(JSON.stringify({ type: 'session', name: SANDBOX }));
+    ws2.send(JSON.stringify({ type: 'session', name: AGENT_SANDBOX }));
     ws2.send(JSON.stringify({ type: 'input', data: 'ok' }));
     await session2.waitForWrites(1);
     ws2.close();
@@ -820,111 +699,35 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
     await expect(session.done).rejects.toMatchObject({ code: 'canceled' });
   });
 
-  it('case 13: upgrade without a ticket is rejected (no 101)', async () => {
+  it('case 13: a non-agent path never upgrades', async () => {
     const fake = new FakeGateway({ lsExit: 0 });
-    const { port } = await startApp(fake);
-    await expect(connect(port, `/term/${SANDBOX}`, null)).rejects.toThrow(
+    const { app, port } = await startApp(fake);
+    // No ticket at all.
+    await expect(connect(port, '/term/sb-1', null)).rejects.toThrow(
+      /Unexpected server response: 401/,
+    );
+    // A valid agent ticket for agent A, presented on a non-agent path.
+    const ticket = await mintAgentTicket(app, OWNER, AGENT_ID);
+    await expect(connect(port, '/term/sb-1', ticket)).rejects.toThrow(
       /Unexpected server response: 401/,
     );
     expect(fake.attachCalls.length).toBe(0);
+    expect(fake.execStreamCalls).toBe(0);
   });
 
-  it('case 14: a ticket minted for another sandbox is rejected', async () => {
+  it('case 17: POST /api/term/ticket is gone — 404 for an admin session with Origin', async () => {
     const fake = new FakeGateway({ lsExit: 0 });
-    const { port, tickets } = await startApp(fake);
-    const foreign = tickets.issue({
-      kind: 'sandbox',
-      sandbox: 'other-sandbox',
-      sub: TEST_USER.sub,
-    }).ticket;
-    await expect(connect(port, `/term/${SANDBOX}`, foreign)).rejects.toThrow(
-      /Unexpected server response: 401/,
-    );
-    expect(fake.attachCalls.length).toBe(0);
-  });
-
-  it('case 15: a reused ticket is rejected on the second upgrade', async () => {
-    const fake = new FakeGateway({ lsExit: 0 });
-    const { port, tickets } = await startApp(fake);
-    const ticket = tickets.issue({ kind: 'sandbox', sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
-    const ws1 = await connect(port, `/term/${SANDBOX}`, ticket);
-    ws1.close();
-    await waitForClose(ws1);
-    await expect(connect(port, `/term/${SANDBOX}`, ticket)).rejects.toThrow(
-      /Unexpected server response: 401/,
-    );
-  });
-
-  it('case 16: a foreign Origin header is rejected before the ticket is consumed', async () => {
-    const fake = new FakeGateway({ lsExit: 0 });
-    const { port, tickets } = await startApp(fake);
-    const ticket = tickets.issue({ kind: 'sandbox', sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
-    const ws = new WebSocket(
-      `ws://127.0.0.1:${port}/term/${SANDBOX}?ticket=${encodeURIComponent(ticket)}`,
-      { headers: { origin: 'https://evil.test' } },
-    );
-    const err = await new Promise<Error>((resolve) => {
-      ws.on('error', (e: Error) => resolve(e));
-    });
-    expect(err.message).toMatch(/Unexpected server response: 403/);
-    expect(fake.attachCalls.length).toBe(0);
-    // The ticket was never consumed — origin is checked first. consume()
-    // deletes on lookup, so a second consume() call on an un-consumed
-    // ticket still returns it.
-    expect(tickets.consume(ticket)).toEqual({
-      kind: 'sandbox',
-      sandbox: SANDBOX,
-      sub: TEST_USER.sub,
-      expiresAt: expect.any(Number),
-    });
-  });
-
-  it('case 17: POST /api/term/ticket — 200 admin, 403 non-admin, 401 anonymous, 400 bad name', async () => {
-    const fake = new FakeGateway({ lsExit: 0 });
-    const auth = await testAuthDeps();
-    const app = await createApp({
-      term: { gateway: toGatewayClient(fake), config: makeConfig() },
-      auth,
-    });
-    apps.push(app);
-
-    const ok = await withSession(
+    const { app } = await startApp(fake);
+    const res = await withSession(
       app,
       TEST_ADMIN,
     )({
       method: 'POST',
       url: '/api/term/ticket',
-      payload: { sandbox: SANDBOX },
+      headers: { origin: TEST_PUBLIC_URL },
+      payload: { sandbox: AGENT_SANDBOX },
     });
-    expect(ok.statusCode).toBe(200);
-    expect(ok.json().ticket).toBeTypeOf('string');
-
-    // D9: /api/term/ticket is admin-only (no per-sandbox ownership check
-    // exists today — the F5 gap).
-    const forbidden = await withSession(app)({
-      method: 'POST',
-      url: '/api/term/ticket',
-      payload: { sandbox: SANDBOX },
-    });
-    expect(forbidden.statusCode).toBe(403);
-
-    const anon = await app.inject({
-      method: 'POST',
-      url: '/api/term/ticket',
-      payload: { sandbox: SANDBOX },
-    });
-    expect(anon.statusCode).toBe(401);
-
-    const bad = await withSession(
-      app,
-      TEST_ADMIN,
-    )({
-      method: 'POST',
-      url: '/api/term/ticket',
-      payload: { sandbox: 'BAD NAME' },
-    });
-    expect(bad.statusCode).toBe(400);
-    expect(bad.json().error.code).toBe('invalid_name');
+    expect(res.statusCode).toBe(404);
   });
 
   it('M1 regression: an unparsable absolute-form upgrade target closes the socket instead of crashing the process', async () => {
@@ -979,12 +782,12 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
       // 'upgrade'; writing the rejection to a peer that has already reset
       // raised an unhandled ECONNRESET/EPIPE and killed the process.
       for (let i = 0; i < 50; i++) {
-        await upgradeThenReset(port, `/term/${SANDBOX}?ticket=bogus`);
+        await upgradeThenReset(port, `/term/${AGENT_ID}?ticket=bogus`);
       }
       for (let i = 0; i < 50; i++) {
         await upgradeThenReset(
           port,
-          `/term/${SANDBOX}?ticket=bogus`,
+          `/term/${AGENT_ID}?ticket=bogus`,
           'Origin: https://evil.test\r\n',
         );
       }
@@ -1004,21 +807,18 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
       // Valid ticket → 101, then the bridge awaits the (gated) tmux
       // bootstrap; a reserved-opcode frame sent in that window makes the
       // server WebSocket emit 'error' before runSession attaches handlers.
-      // Also the shape-invalid-name path (101 then close 4404).
-      for (const name of [SANDBOX, 'BAD!']) {
-        const ticket = tickets.issue({
-          kind: 'sandbox',
-          sandbox: SANDBOX,
-          sub: TEST_USER.sub,
-        }).ticket;
-        const reply = await upgradeThenSend(
-          port,
-          `/term/${name}?ticket=${encodeURIComponent(ticket)}`,
-          // FIN + reserved opcode 0x3, masked, empty payload.
-          Buffer.from([0x83, 0x80, 1, 2, 3, 4]),
-        );
-        expect(reply).toMatch(/^HTTP\/1\.1 101/);
-      }
+      const ticket = tickets.issue({
+        kind: 'agent',
+        agentId: AGENT_ID,
+        principal: { sub: OWNER.sub, groups: [], admin: false },
+      }).ticket;
+      const reply = await upgradeThenSend(
+        port,
+        `/term/${AGENT_ID}?ticket=${encodeURIComponent(ticket)}`,
+        // FIN + reserved opcode 0x3, masked, empty payload.
+        Buffer.from([0x83, 0x80, 1, 2, 3, 4]),
+      );
+      expect(reply).toMatch(/^HTTP\/1\.1 101/);
       fake.release();
       expect(await rawHealth(port)).toMatch(/^HTTP\/1\.1 200/);
       expect(uncaught.errors).toEqual([]);
@@ -1038,10 +838,14 @@ describe('term bridge /term/<sandbox> (real http + ws transport)', () => {
     app.server.prependListener('upgrade', (_req, socket) => {
       socket.once('close', () => serverSocketClosed());
     });
-    const ticket = tickets.issue({ kind: 'sandbox', sandbox: SANDBOX, sub: TEST_USER.sub }).ticket;
+    const ticket = tickets.issue({
+      kind: 'agent',
+      agentId: AGENT_ID,
+      principal: { sub: OWNER.sub, groups: [], admin: false },
+    }).ticket;
     const reply = await upgradeThenReset(
       port,
-      `/term/${SANDBOX}?ticket=${encodeURIComponent(ticket)}`,
+      `/term/${AGENT_ID}?ticket=${encodeURIComponent(ticket)}`,
       '',
       'after-101',
     );
@@ -1205,18 +1009,9 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
 
   it('case 7: a ticket bound elsewhere is rejected', async () => {
     const fake = new FakeGateway({ lsExit: 0 });
-    const { app, port, tickets, agentA, agentB } = await setupRunning(fake);
+    const { app, port, agentA, agentB } = await setupRunning(fake);
     const ticketForA = await mintAgentTicket(app, OWNER, agentA.id);
     await expect(connect(port, `/term/${agentB.id}`, ticketForA)).rejects.toThrow(
-      /Unexpected server response: 401/,
-    );
-
-    const legacyTicket = tickets.issue({
-      kind: 'sandbox',
-      sandbox: 'sb-1',
-      sub: TEST_USER.sub,
-    }).ticket;
-    await expect(connect(port, `/term/${agentA.id}`, legacyTicket)).rejects.toThrow(
       /Unexpected server response: 401/,
     );
 
@@ -1364,7 +1159,12 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
     });
     expect(err.message).toMatch(/Unexpected server response: 403/);
     expect(fake.attachCalls.length).toBe(0);
-    expect(tickets.consume(ticket)).toMatchObject({ kind: 'agent', agentId: agentA.id });
+    expect(tickets.consume(ticket)).toEqual({
+      kind: 'agent',
+      agentId: agentA.id,
+      principal: { sub: OWNER.sub, groups: expect.any(Array), admin: false },
+      expiresAt: expect.any(Number),
+    });
   });
 
   it('case 14: resize frames propagate over the agent path; an invalid frame closes 4400', async () => {
@@ -1383,6 +1183,24 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
     const ws2 = await connect(port, `/term/${agentA.id}`, ticket2);
     ws2.send('not json');
     expect(await waitForClose(ws2)).toBe(4400);
+
+    // Invalid resize bounds (zero, oversize, non-integer) never reach the exec.
+    const invalid = [
+      { type: 'resize', cols: 0, rows: 24 },
+      { type: 'resize', cols: 501, rows: 24 },
+      { type: 'resize', cols: 1.5, rows: 24 },
+    ];
+    for (const frame of invalid) {
+      const fake2 = new FakeGateway({ lsExit: 0 });
+      const a2 = await setupRunning(fake2);
+      const t = await mintAgentTicket(a2.app, OWNER, a2.agentA.id);
+      const ws3 = await connect(a2.port, `/term/${a2.agentA.id}`, t);
+      const session2 = fake2.sessions[0];
+      if (session2 === undefined) throw new Error('no session attached');
+      ws3.send(JSON.stringify(frame));
+      expect(await waitForClose(ws3)).toBe(4400);
+      expect(session2.resizes.length).toBe(0);
+    }
   });
 });
 

@@ -17,11 +17,11 @@ import type { HarnessRuntimeConfig } from '../config.js';
 import { AgentNotFoundError } from '../db/index.js';
 import { AGENT_HOME_MOUNT_PATH, composeAgentDriverConfig } from '../driver-config.js';
 import {
+  AGENT_RESTART_POLICY,
   type AgentCreateRequest,
   errorCode,
   type GatewayClient,
   isRequestOutcomeUncertain,
-  LAUNCH_RESTART_POLICY,
   type SandboxSummary,
 } from '../gateway/client.js';
 import { harnessEnvironment } from '../launch/inference-env.js';
@@ -180,7 +180,7 @@ export function composeAgentCreateRequest(input: {
       providers: input.providers,
       command: [],
       tty: true,
-      restartPolicy: LAUNCH_RESTART_POLICY,
+      restartPolicy: AGENT_RESTART_POLICY,
     },
     workspaceScope: { selection: { case: 'workspace', value: input.workspace } },
     requestId: input.requestId,

@@ -16,7 +16,7 @@ One namespace `$NS` holds:
   namespace; sandboxes run in the same namespace);
 - the console release `agents-jukebox` (ServiceAccount, Role,
   RoleBinding `agents-jukebox-console`; ConfigMap
-  `agents-jukebox-shared-env`; PVC `repos-pvc`; Services
+  `agents-jukebox-shared-env`; Services
   `agents-jukebox-console` (3000) and `agents-jukebox-postgresql` (5432);
   Deployment `agents-jukebox-console` (container `console`, probes
   `/api/health`); StatefulSet `agents-jukebox-postgresql`; Route
@@ -59,8 +59,10 @@ per-pod store — both are safe only because the console is ONE replica
 (`replicaCount: 1`). Scaling to more than one replica needs a shared
 ticket store (#101); not built here.
 
-`repos-pvc`: the Phase 0–2 shared claim is still rendered (retired by
-ADR-010, removed in M8 item 8.7).
+`repos-pvc`: the Phase 0–2 shared claim is no longer rendered (removed in
+M8 item 8.7, #83); an upgraded install keeps it orphaned until an
+operator deletes it, see
+[§ Upgrading a release that rendered `repos-pvc`](#upgrading-a-release-that-rendered-repos-pvc).
 
 ## OLM operators
 
@@ -71,7 +73,7 @@ OLM/package-server is listed for completeness):
 | --- | --- | --- |
 | cert-manager operator | `v1.20.1` | Installed on the dev cluster; not required by either chart's defaults (the console Route is edge TLS with the router certificate; the gateway's certgen hook issues its mTLS Secrets) |
 | Red Hat Build of Keycloak operator | `v26.4.16-opr.1` | The Keycloak IdP (namespace `keycloak`) — configuration companion: the [Keycloak configuration guide](keycloak-configuration.md) |
-| OpenShift Data Foundation operator suite | `v4.20.19-rhodf` | The RWX CephFS storage class the repos PVC requires (see [Storage classes](#storage-classes)) |
+| OpenShift Data Foundation operator suite | `v4.20.19-rhodf` | The RWX CephFS storage class the per-agent volumes require (see [Storage classes](#storage-classes)) |
 | OpenShift OLM/package-server | cluster built-in | Operator lifecycle for the above |
 
 ## Not OLM operators
@@ -108,7 +110,7 @@ breach node etiquette (see S9 §1).
 
 | Class | Provisioner | Required for |
 | --- | --- | --- |
-| `ocs-external-storagecluster-cephfs` | ODF (CephFS) | The shared repos PVC (`reposPvc.storageClass`) AND the per-agent volumes (`agentVolumes.storageClass`, #79) — both need an RWX class that binds **Immediately**: the backend waits for `Bound` before answering `POST /api/agents`, and a `WaitForFirstConsumer` class never binds without a pod attached (`infra/dev-install` fails its `check` step if the configured RWX class is not `Immediate`) |
+| `ocs-external-storagecluster-cephfs` | ODF (CephFS) | The per-agent volumes (`agentVolumes.storageClass`, #79) need an RWX class that binds **Immediately**: the backend waits for `Bound` before answering `POST /api/agents`, and a `WaitForFirstConsumer` class never binds without a pod attached (`infra/dev-install` fails its `check` step if the configured RWX class is not `Immediate`) |
 
 ### `agentVolumes.*` (#79)
 
@@ -140,8 +142,8 @@ console's own ServiceAccount namespace — leave it unset.
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `storageQuota.enabled` | — (dev-install `STORAGE_QUOTA_ENABLED`) | `false` in the chart, `true` in dev-install | Renders a namespace `ResourceQuota` named `agents-jukebox-storage` capping PVC count and total requested storage. Off by default in the chart (a platform-admin opt-in — writing a `ResourceQuota` needs more than the namespace `admin` role; the console's own Role never requests `resourcequotas`, see `console-role.yaml`); dev-install turns it on by default. |
-| `storageQuota.persistentVolumeClaims` | — (dev-install `STORAGE_QUOTA_PVCS`) | `30` | Counts **every** PVC in the namespace, not just agent volumes — the PostgreSQL data PVC, the gateway's own data PVC, and the shared repos PVC count too (3 "infra" PVCs with the chart's current topology), plus any PVC orphaned by `deleteData=false` (its row — and cap slot — is gone, but the PVC and its quota usage remain until a cluster admin reclaims it; see `agentLimits.*` above and ADR-010's amendment). Formula: `3 + maxPerUser × expected concurrent users + headroom`. Required when `storageQuota.enabled` is true — `helm template`/`install` fails loud if unset. |
-| `storageQuota.requestsStorage` | — (dev-install `STORAGE_QUOTA_STORAGE`) | `300Gi` | Same accounting, by requested storage: ~12Gi of infra PVCs (PostgreSQL 1Gi + gateway data 1Gi + repos-pvc 10Gi at their current sizes) plus `maxPerUser × expected concurrent users × agentVolumes.size`. Required when `storageQuota.enabled` is true. Must include a Kubernetes quantity suffix (`Mi`/`Gi`/`Ti`) — a bare number such as `300` is bytes, not gigabytes, and every subsequent agent-volume create would then fail; the chart's `storage-quota.yaml` `fail`s the render if the suffix is missing (dev-install's own validator checks the same shape). |
+| `storageQuota.persistentVolumeClaims` | — (dev-install `STORAGE_QUOTA_PVCS`) | `30` | Counts **every** PVC in the namespace, not just agent volumes — the PostgreSQL data PVC and the gateway's own data PVC count too (2 "infra" PVCs with the chart's current topology; an install upgraded from a release that still rendered `repos-pvc` also counts the orphaned claim), plus any PVC orphaned by `deleteData=false` (its row — and cap slot — is gone, but the PVC and its quota usage remain until a cluster admin reclaims it; see `agentLimits.*` above and ADR-010's amendment). Formula: `2 + maxPerUser × expected concurrent users + headroom`. Required when `storageQuota.enabled` is true — `helm template`/`install` fails loud if unset. |
+| `storageQuota.requestsStorage` | — (dev-install `STORAGE_QUOTA_STORAGE`) | `300Gi` | Same accounting, by requested storage: ~2Gi of infra PVCs (PostgreSQL 1Gi + gateway data 1Gi at their current sizes; an upgraded install also counts the orphaned `repos-pvc` 10Gi until it is deleted) plus `maxPerUser × expected concurrent users × agentVolumes.size`. Required when `storageQuota.enabled` is true. Must include a Kubernetes quantity suffix (`Mi`/`Gi`/`Ti`) — a bare number such as `300` is bytes, not gigabytes, and every subsequent agent-volume create would then fail; the chart's `storage-quota.yaml` `fail`s the render if the suffix is missing (dev-install's own validator checks the same shape). |
 
 This object is chart-owned: `helm upgrade` re-renders it (shrinking or
 growing the quota), setting `storageQuota.enabled: false` and
@@ -151,7 +153,7 @@ up by hand.
 
 A newly created `ResourceQuota` counts PVCs that already exist in the
 namespace immediately — `status.used` includes the PostgreSQL, gateway
-and repos PVCs from the first `helm upgrade` that enables it, before any
+PVCs from the first `helm upgrade` that enables it, before any
 agent is created (verified live, `verify-139-r1`). If usage already
 meets or exceeds `hard` — a quota sized too small, or infra PVCs alone
 filling it — nothing already bound is evicted, but **every** new PVC
@@ -305,10 +307,7 @@ anywhere in this repo).
 ### 8. Console release — `console`
 
 Installs/upgrades the `agents-jukebox` release: the image tag (and
-digest, when pinned), `gitProviderName: github-clone` (the dev-install
-recipe's explicit choice — the chart's own default stays
-`git-provider` unchanged, see
-[§ Upgrading from a 0.3.x install](#upgrading-from-a-03x-install)),
+digest, when pinned),
 `console.openshell.gatewayUrl` pointed at the in-cluster
 `openshell.$NS.svc.cluster.local:8080` Service (the chart's own default
 hardcodes the `openshell` namespace, which is wrong whenever `$NS`
@@ -321,7 +320,7 @@ issuer/client id/public URL. Waits for the Deployment to roll out.
 Provider credentials are never created, read or relayed by
 `install.sh` (invariant 3, ADR-012) — only a human, in their own shell,
 runs [`infra/dev-install/providers.md`](../../infra/dev-install/providers.md):
-add the gateway via device-code login, then create the `github-clone`
+add the gateway via device-code login, then create the `github`
 provider and the five MaaS providers. Neither of the remaining steps
 (`profiles`/`verify`) needs a provider to exist, so `install.sh all`
 runs straight through them and prints this pointer only at the very
@@ -342,14 +341,6 @@ Automated checks; the browser login and the checks
 [§ Fresh-namespace walk-through](#fresh-namespace-walk-through) lists
 stay manual.
 
-### Optional: seed repos — `seed-repos`
-
-Not part of `install.sh all`'s default run — only when named explicitly
-(`install.sh seed-repos`). Copies
-[`infra/dev-install/repos/AGENTS.md`](../../infra/dev-install/repos/AGENTS.md)
-onto the repos PVC if `.config/AGENTS.md` is absent there; it never
-clones anything.
-
 ## Upgrading from a 0.3.x install
 
 `install.sh console` always runs `helm upgrade --install --reset-values`
@@ -361,12 +352,9 @@ than inherited from a previous release:
   render or upgrade with no tag set fails loudly instead of resolving
   to the stale `"0.3.3"` default that pointed at an image that doesn't
   exist. Set `CONSOLE_TAG` in the params file.
-- **`gitProviderName` is set explicitly by the recipe** (`github-clone`)
-  — the chart's own default is still `git-provider` for chart
-  consumers who don't use this recipe; a hand-run `helm upgrade
-  --reuse-values` from before #118 would have kept whatever value was
-  already live, but `install.sh console`'s `--reset-values` does not
-  carry anything forward silently.
+- **The shared-claim values and the git provider name value are gone**
+  from the chart (#83); an old overlay still carrying them is ignored,
+  not rejected.
 
 ## PostgreSQL
 
@@ -597,7 +585,7 @@ Checks the README does not list, worth doing on a new cluster:
 - `curl -fsS "$PUBLIC_URL/api/auth/info"` →
   `{"mode":"oauth","oauthLoginUrl":"/api/auth/login"}`;
 - in the browser, after the SSO login: the username is in the masthead,
-  the Administration page opens, `$PUBLIC_URL/api/sandboxes` returns
+  the Administration page opens, `$PUBLIC_URL/api/agents` returns
   200 JSON (console → gateway over mTLS + bearer), and user menu → Log
   out passes through Keycloak's logout confirmation page back to the
   login page.
@@ -616,16 +604,32 @@ helm -n "$NS" uninstall openshell   # removes its cluster-scoped openshell-node-
 oc delete project "$NS"             # also deletes the retained data-agents-jukebox-postgresql-0 PVC
 ```
 
-The repos PVC (`reposPvc.name`) carries a `helm.sh/resource-policy:
-keep` annotation (#118), so `helm -n "$NS" uninstall agents-jukebox`
-leaves it behind on purpose — a redeploy into the same namespace finds
-its cloned repos still there. `oc delete project "$NS"` still removes
-it along with everything else, since the keep policy only protects
-against a Helm uninstall, not a namespace delete. To drop it without
-deleting the whole namespace: `oc -n "$NS" delete pvc <reposPvc.name>`
-explicitly.
+Also see
+[§ Upgrading a release that rendered `repos-pvc`](#upgrading-a-release-that-rendered-repos-pvc)
+for the `repos-pvc` claim an upgraded namespace still holds.
 
 Also remove the three `$PUBLIC_URL` entries from the console client.
+
+## Upgrading a release that rendered `repos-pvc`
+
+The `repos-pvc` template is gone (#83). The live claim carries
+`helm.sh/resource-policy: keep`, so `helm upgrade` does not delete it:
+Helm simply stops tracking it, and it keeps counting against
+`storageQuota`. An operator deletes it by hand once no legacy (pre-agent)
+sandbox pod still mounts it:
+
+```sh
+oc -n "$NS" get pods -o json | jq -r '.items[] | select(any(.spec.volumes[]?; .persistentVolumeClaim.claimName=="repos-pvc")) | .metadata.name'
+oc -n "$NS" delete pvc repos-pvc
+```
+
+`helm rollback` to a revision that still rendered it re-adopts the same
+claim: verified live on 2026-10-26 (rev 29 upgrade, rev 30 rollback to 28),
+the UID and creationTimestamp were unchanged and Helm logged
+`resource exists on cluster but not in original release, using cluster state as baseline`
+(see `docs/project/lessons.md`, "A chart upgrade that drops a PVC template
+carrying `helm.sh/resource-policy: keep`"). `oc delete project "$NS"` removes
+it with everything else.
 
 ## Fresh-cluster gotchas
 
@@ -641,7 +645,7 @@ step 1 (`namespace`) reads; its values default `1000790000` is the dev
 `openshell` range only. Sandbox pods and PostgreSQL need no override.
 
 **fsGroup makes CephFS RWX shareable** across pods without per-file
-chmod; `/sandbox/repos` showed `0:1000790000`. `kubectl cp` cannot write
+chmod; a shared mount showed `0:1000790000`. `kubectl cp` cannot write
 into a `restricted-v2` CephFS mount — write through a shell in a pod
 instead.
 

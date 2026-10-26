@@ -1,6 +1,6 @@
 /**
  * Sharing tab (#82) — owner/admin only. ADR-011: the UI says so when
- * sharing. Exemplar for the row list: `src/components/SandboxPanel.tsx`
+ * sharing. Exemplar for the row list: sardeenz `ModelTable.tsx`
  * (`DataList`); `src/App.tsx` (`ToggleGroup`).
  */
 import {

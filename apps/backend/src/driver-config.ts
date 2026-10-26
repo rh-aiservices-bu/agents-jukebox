@@ -1,34 +1,10 @@
-import { NAME_MAX_LENGTH, NAME_PATTERN, REPOS_MOUNT_PATH } from '@agents-jukebox/shared';
+import { NAME_MAX_LENGTH, NAME_PATTERN } from '@agents-jukebox/shared';
 
 // DNS-1123 subdomain: PVC claim names (driver.rs:520-560 — `claim_name` is
 // a subdomain, `name` a label; the two literal volume names below are
 // always labels, never user input).
 const DNS_SUBDOMAIN_PATTERN = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/;
 const DNS_SUBDOMAIN_MAX_LENGTH = 253;
-
-/** S4-verified Kubernetes driver config mounting the repos PVC.
- *  Output must deep-equal the shape at
- *  docs/project/spikes/S4-pvc-mounts-admission.md:53-58 (claim name
- *  substituted). M1 composes read-write and M2 keeps it so — the per-
- *  sandbox read-only pin the spike deferred here landed in #26 as a
- *  request-level filesystem policy (src/policy.ts), not as mount variants. */
-export function composeReposMount(claimName: string): Record<string, unknown> {
-  return {
-    kubernetes: {
-      volumes: [
-        {
-          name: 'repos',
-          persistent_volume_claim: { claim_name: claimName, read_only: false },
-        },
-      ],
-      containers: {
-        agent: {
-          volume_mounts: [{ name: 'repos', mount_path: REPOS_MOUNT_PATH, read_only: false }],
-        },
-      },
-    },
-  };
-}
 
 /** #79 (ADR-010 as amended 2026-10-23): OpenShell 0.1.5 rejects a caller
  *  mount at `/sandbox` itself (driver_mounts.rs:200-208), so the agent PVC
@@ -54,7 +30,7 @@ function assertDnsSubdomain(value: string, label: string): void {
 /** Compose the per-agent Kubernetes driver config (#79): mounts the
  *  agent's own PVC at `AGENT_HOME_MOUNT_PATH`, plus the registered shared
  *  volume (if any) at `SHARED_MOUNT_ROOT/<name>`. Pure: no I/O. Fails
- *  loud — a server-side composition bug, like `composeReposMount`. */
+ *  loud — an invalid claim or volume name is a server-side composition bug. */
 export function composeAgentDriverConfig(input: AgentMountInput): Record<string, unknown> {
   assertDnsSubdomain(input.agentClaim, 'agentClaim');
 

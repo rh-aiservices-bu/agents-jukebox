@@ -17,7 +17,6 @@ import {
   type ProviderProfile,
   ProviderProfileCategory,
   type ProviderProfileDiagnostic,
-  SandboxPhase,
   SandboxRestartPolicy,
 } from '@nvidia/openshell-sdk/raw';
 
@@ -47,43 +46,21 @@ export {
 
 import type { BackendConfig } from '../config.js';
 import type { AgentPolicy } from '../policy/filesystem.js';
-import { DELETE_TIMEOUT_MS } from '../repos/clone.js';
 
 /**
  * Raw-path restart policy. The raw createSandbox request field is the numeric
  * proto enum (`gen/openshell_pb.d.ts:575`); it is set explicitly so the gateway
- * never falls back to a default. Workers are not restarted — a launched worker
- * that exits is done (the lifecycle panel, #28, surfaces `exitCode`/`restartCount`).
+ * never falls back to a default. The gateway never restarts an agent sandbox:
+ * Start/Stop are explicit, user-driven transitions (`agents/runtime.ts`).
  */
-export const LAUNCH_RESTART_POLICY: SandboxRestartPolicy = SandboxRestartPolicy.NEVER;
+export const AGENT_RESTART_POLICY: SandboxRestartPolicy = SandboxRestartPolicy.NEVER;
 
-// Raw ListSandboxes returns the numeric proto enum (gen SandboxPhase,
-// openshell_pb.d.ts:7777-7821); the facade normalizes to the string union
-// route modules know. Mirrors the SDK's internal PHASE_NAMES
-// (client.js:54-65), which the package root does not re-export.
-const RAW_PHASE_NAMES: Record<SandboxPhase, SandboxPhaseName> = {
-  [SandboxPhase.UNSPECIFIED]: 'unspecified',
-  [SandboxPhase.PROVISIONING]: 'provisioning',
-  [SandboxPhase.READY]: 'ready',
-  [SandboxPhase.ERROR]: 'error',
-  [SandboxPhase.DELETING]: 'deleting',
-  [SandboxPhase.UNKNOWN]: 'unknown',
-  [SandboxPhase.STOPPING]: 'stopping',
-  [SandboxPhase.STOPPED]: 'stopped',
-  [SandboxPhase.STARTING]: 'starting',
-  [SandboxPhase.COMPLETED]: 'completed',
-};
-
-// #31 raw-pagination defense-in-depth cap: the `listCloneSweepCandidates`
-// loop is otherwise bounded only by the gateway's `nextPageToken`; a
-// non-conformant gateway could loop a sweep tick forever. The SDK's
-// curated Pager guards the same class with a continuation-token budget
-// (client.js:413-435); 100 pages × the gateway-default page size (100) =
-// 10 000 sandboxes — far beyond any realistic workspace.
-const SWEEP_MAX_PAGES = 100;
-
-// #118 (dev-install ops CLI) — same defense-in-depth cap as
-// `SWEEP_MAX_PAGES`, for `listPlatformProfiles`'s raw-pagination loop.
+// #118 (dev-install ops CLI) — raw-pagination defense-in-depth cap for
+// `listPlatformProfiles`'s loop: otherwise bounded only by the gateway's
+// `nextPageToken`, and a non-conformant gateway could loop forever. The
+// SDK's curated Pager guards the same class with a continuation-token
+// budget; 100 pages × the gateway-default page size (100) = 10 000
+// entries, far beyond any realistic profile set.
 const PROFILE_LIST_MAX_PAGES = 100;
 
 /**
@@ -181,13 +158,11 @@ export function isReplayBumpTrigger(err: unknown): boolean {
 
 /**
  * Deterministic stop requestId (#28): sha256 over `<workspace>\n<name>`,
- * formatted as UUIDv5 (version nibble 5, variant bits from the digest) —
- * the same pattern as `deterministicCloneRequestId` (repos/clone.ts:68-77).
- * A separate helper rather than a reuse of the clone function: the clone id's
- * payload is `<workspace>\n<name>\n<url>`; a stop has no url, and a sentinel
- * third argument would corrupt the payload domain (a stop id and a clone id
- * for the same workspace+name would collide in the 24 h replay window if the
- * gateway ever routed both). The replay semantics are identical: a re-stop
+ * formatted as UUIDv5 (version nibble 5) — the 16 leading digest
+ * bytes with the version nibble set to 5 and the
+ * variant bits forced to 10xx. The payload domain is distinct from the start
+ * id's (`deterministicStartRequestId`), so a stop id and a start id for the
+ * same workspace+name never collide in the 24 h replay window. A re-stop
  * inside the window replays the original result (openshell_pb.d.ts:1613-1619).
  */
 export function deterministicStopRequestId(workspace: string, name: string): string {
@@ -220,25 +195,13 @@ export function deterministicStartRequestId(workspace: string, name: string): st
 }
 
 /**
- * Structural request shape for the raw createSandbox RPC. Deliberately NOT
- * annotated as `CreateSandboxRequest` — the generated init type carries
- * `$typeName` on `workspaceScope`/`spec`, which a plain structural literal
- * cannot satisfy (TS2322). The raw method accepts the init shape.
- */
-export interface CloneCreateRequest {
-  name: string;
-  labels: Record<string, string>;
-  spec: { providers: string[]; command: string[]; tty: boolean };
-  workloadTemplate: string;
-  workspaceScope: { selection: { case: 'workspace'; value: string } };
-  requestId: string;
-}
-
-/**
  * Structural request shape for the agent raw createSandbox RPC (#80, D7):
  * the inline (non-template) compute shape — `spec.template` carries the
- * image/resources/driverConfig, never `workloadTemplate`. Same TS2322
- * structural rationale as `CloneCreateRequest`; `restartPolicy` is the
+ * image/resources/driverConfig, never `workloadTemplate`. Deliberately
+ * NOT annotated as `CreateSandboxRequest` — the generated init type carries
+ * `$typeName` on `workspaceScope`/`spec`, which a plain structural literal
+ * cannot satisfy (TS2322); the raw method accepts the init shape.
+ * `restartPolicy` is the
  * numeric proto enum on the raw path (drift §0.1).
  */
 export interface AgentCreateRequest {
@@ -261,18 +224,13 @@ export interface AgentCreateRequest {
   requestId: string;
 }
 
-export interface CreateCloneResult {
+export interface CreateSandboxResult {
   sandboxId: string;
-}
-
-export interface SandboxStatus {
-  phase: SandboxPhaseName;
-  exitCode?: number;
 }
 
 /**
  * Structural subset of the SDK `SandboxRef` (`client.d.ts:101-118`) — the
- * fields the lifecycle panel (#28) needs. Kept structural (no `$typeName`)
+ * fields the agent runtime projects. Kept structural (no `$typeName`)
  * so the facade stays the only SDK-shape import point.
  */
 export interface SandboxSummary {
@@ -291,45 +249,14 @@ export interface SandboxSummary {
 }
 
 /**
- * #28 (lifecycle panel) — full ref projection for the detail view:
- * `SandboxSummary` plus the restart/provenance timestamps the detail
- * tab shows (`SandboxRef.nextRestartAtMs` /
- * `mainProcessStartedAtMs`, client.d.ts:101-119).
+ * Full ref projection returned by `getSandbox`:
+ * `SandboxSummary` plus the restart/provenance timestamps
+ * (`SandboxRef.nextRestartAtMs` / `mainProcessStartedAtMs`,
+ * client.d.ts:101-119). No UI consumes the extra fields today.
  */
 export interface SandboxDetail extends SandboxSummary {
   nextRestartAtMs?: number;
   mainProcessStartedAtMs?: number;
-}
-
-/**
- * #31 (orphan sweeper) — one clone-labeled sandbox from the raw
- * ListSandboxes response, with the raw creation timestamp the curated
- * projection lacks (SandboxRef has no createdAt, client.d.ts:107-124;
- * ObjectMeta.createdTime does, datamodel_pb.d.ts:78-84). `sandboxId` is
- * `''` when the gateway omitted metadata.id — the sweeper passes it as
- * `undefined` then (waitDeleted polls until the name is absent, the
- * documented no-guard semantics, clone.ts:201-205).
- */
-export interface CloneSweepCandidate {
-  name: string;
-  sandboxId: string;
-  phase: SandboxPhaseName;
-  labels: Record<string, string>;
-  createdAtMs?: number;
-}
-
-/**
- * #28 (lifecycle panel) — structural log line: the raw `SandboxLogLine`
- * (openshell_pb.d.ts:3173-3209) with `eventTime` converted to ISO 8601
- * (the wire field is a `google.protobuf.Timestamp`, `seconds` bigint).
- */
-export interface LogLine {
-  eventTime?: string;
-  level: string;
-  target: string;
-  message: string;
-  source: string;
-  fields: Record<string, string>;
 }
 
 // #80 (ADR-014 amended): templates removed — `TemplateCreateRequest`/
@@ -448,7 +375,7 @@ export type TermStreamEvent = TermStreamChunk | TermExitEvent;
  * Mirrors SDK ExecInteractiveOptions (client.d.ts:194-211) — the fields the
  * bridge sets. SDK-only fields the bridge never sets (workdir/environment/
  * timeoutSecs) are omitted; `workspace` is injected by the facade like
- * getStatus below.
+ * getSandbox below.
  */
 export interface TermExecOptions {
   tty?: boolean;
@@ -469,9 +396,6 @@ export interface TermSessionControl {
 }
 
 export interface GatewayClient {
-  // --- #25 (this issue) ---------------------------------------------------
-  createClone(req: CloneCreateRequest): Promise<CreateCloneResult>;
-  getStatus(sandboxName: string): Promise<SandboxStatus>;
   deleteAndWait(sandboxName: string, timeoutMs: number, expectedSandboxId?: string): Promise<void>;
   // --- #80 (agent runtime) -------------------------------------------------
   /**
@@ -481,7 +405,7 @@ export interface GatewayClient {
    * identity strings or `REQUEST_OUTCOME_UNCERTAIN`, D5 as amended in the
    * #80 round-1 fix) — never twice.
    */
-  createAgentSandbox(req: AgentCreateRequest): Promise<CreateCloneResult>;
+  createAgentSandbox(req: AgentCreateRequest): Promise<CreateSandboxResult>;
   // --- #118 (dev-install ops CLI): platform provider profiles ------------
   /**
    * Platform-scoped `listProviderProfiles` (no `workspaceScope` — platform
@@ -507,13 +431,12 @@ export interface GatewayClient {
     profile: ProfileInit,
     resourceVersion: bigint,
   ): Promise<ProfileUpdateResult>;
-  // --- #28 (lifecycle panel): pre-declared by #25, filled + tightened here --
-  /** #28 (lifecycle panel) — all worker sandboxes in the workspace.
-   *  #80: `opts.labelSelector` forwards a server-side `key=value` selector
-   *  (the agent runtime's `statusMap` passes the kind selector so one call
-   *  covers every agent sandbox); the legacy caller passes nothing. */
+  // --- sandbox reads + lifecycle ------------------------------------------
+  /** All sandboxes in the workspace. `opts.labelSelector` forwards a
+   *  server-side `key=value` selector (`statusMap` in the agent runtime
+   *  passes the kind selector: one call covers every agent sandbox). */
   listSandboxes(opts?: { labelSelector?: string }): Promise<SandboxSummary[]>;
-  /** #28 (lifecycle panel) — full ref projection for the detail view. */
+  /** Full ref projection of one sandbox (`SandboxDetail`). */
   getSandbox(name: string): Promise<SandboxDetail>;
   /**
    * #27 (terminal bridge) — interactive exec session over the gateway's
@@ -534,13 +457,13 @@ export interface GatewayClient {
    * #27 — one-shot exec stream (drain-to-exit) for the bridge's
    * tmux-ensure bootstrap (`tmux -L <socket> ls`, the setsid recipe).
    * No options parameter: the bootstrap recipe needs none (additive later
-   * if ever required). The facade injects `workspace` like getStatus /
+   * if ever required). The facade injects `workspace` like getSandbox /
    * execInteractive — passing the SDK a null options object would scope
    * the preflight `get` to `default`, 404-ing non-default workspaces.
    */
   execStream(name: string, command: string[]): AsyncGenerator<TermStreamEvent, void, void>;
   /**
-   * #28 (lifecycle panel) — raw `stopSandbox` (client.d.ts:443-447; its
+   * Raw `stopSandbox` (client.d.ts:443-447; its
    * `StopSandboxRequest` carries the required at-most-once `requestId`,
    * openshell_pb.d.ts:1600-1627). The facade injects `workspace` and the
    * deterministic UUIDv5 `requestId` (re-click within the 24 h replay
@@ -559,27 +482,6 @@ export interface GatewayClient {
    * name-derived one when given.
    */
   startSandbox(name: string, requestId?: string): Promise<void>;
-  /**
-   * #28 (lifecycle panel) — raw `getSandboxLogs` (client.d.ts:628-632);
-   * `lines` 0 = gateway default 2000 (openshell_pb.d.ts:5426-5430).
-   * Response = chronological log lines + the gateway's buffered total.
-   */
-  getSandboxLogs(name: string, lines?: number): Promise<{ lines: LogLine[]; bufferTotal: number }>;
-  /**
-   * #28 (lifecycle panel) — curated delete + wait (the `deleteAndWait`
-   * body sans the clone's `expectedSandboxId` guard: the panel has no
-   * registry to guard against name reuse — without the id, `waitDeleted`
-   * polls until the name is absent, strictly stronger).
-   */
-  deleteSandbox(name: string): Promise<void>;
-
-  // --- #31 (orphan sweeper) -------------------------------------------------
-  /**
-   * #31 — clone-labeled sandboxes in the workspace, raw-path: the age filter
-   * needs a creation timestamp, which only the raw ListSandboxes response
-   * carries (`metadata.createdTime`). Server-side label-selector filtered.
-   */
-  listCloneSweepCandidates(): Promise<CloneSweepCandidate[]>;
 }
 
 /**
@@ -631,33 +533,13 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
 
   return {
     /**
-     * Raw createSandbox RPC — the curated `createFromTemplate` has no
-     * `requestId` in its spec, and at-most-once admission requires one.
-     * The raw RPC is NOT normalized by the SDK, so real gateway failures
-     * surface as connect-es `ConnectError` with a NUMERIC code; the whole
-     * body runs inside `fromConnect` (the SDK's own curated-method
-     * pattern), so the route always sees a `SdkError` with a string code.
-     */
-    async createClone(req) {
-      try {
-        const resp = await client.sandbox.raw.createSandbox(req);
-        const id = resp.sandbox?.metadata?.id;
-        if (id === undefined || id.length === 0) {
-          // Success-shaped response without a sandbox id — treat as an RPC
-          // failure so the route maps it to 502. `fromConnect` passes an
-          // SdkError through unchanged, so this stays string-coded.
-          throw new SdkError('rpc', 'createSandbox response did not contain a sandbox id');
-        }
-        return { sandboxId: id };
-      } catch (err) {
-        throw fromConnect(err);
-      }
-    },
-
-    /**
-     * #80 — raw createSandbox for an agent sandbox (D7 inline shape). Same
-     * raw-not-normalized rationale as `createClone`: the whole body runs
-     * inside `fromConnect`. The D5 bump-once (as amended, `isReplayBumpTrigger`):
+     * Raw createSandbox for an agent sandbox (D7 inline shape) — the
+     * curated `createFromTemplate` has no `requestId` in its spec, and
+     * at-most-once admission requires one. The raw RPC is NOT normalized
+     * by the SDK, so real gateway failures surface as connect-es
+     * `ConnectError` with a NUMERIC code; the whole body runs inside
+     * `fromConnect`, so the caller always sees a `SdkError` with a string
+     * code. The D5 bump-once (as amended, `isReplayBumpTrigger`):
      * on a poisoned requestId OR an uncertain outcome, retries exactly once
      * with a fresh `randomUUID()`.
      */
@@ -697,29 +579,14 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     },
 
     /**
-     * Curated get; `SdkError` (incl. `not_found`) is re-thrown as-is —
-     * the route normalizes, this facade stays a thin transport.
-     */
-    async getStatus(sandboxName) {
-      const ref = await client.sandbox.get(sandboxName, { workspace });
-      const status: SandboxStatus = { phase: ref.phase };
-      if (ref.exitCode !== undefined) {
-        status.exitCode = ref.exitCode;
-      }
-      return status;
-    },
-
-    /**
      * Curated delete, then wait if the delete was only accepted. Same
-     * workspace on both calls. Both callers are best-effort cleanup, so
-     * the delete uses `allowMissing: true` — a failed create may mean no
-     * sandbox was ever admitted (client.js:660 defaults it false, and
-     * waitDeleted errors on a missing sandbox unless this is set).
-     * `expectedSandboxId` is the name-reuse guard (README:46-65): the
-     * STATUS path passes the registry's true sandbox id; the POST error
-     * path omits it because create never returned one — without the
-     * guard, `waitDeleted` polls until the name is absent, which is
-     * strictly stronger.
+     * workspace on both calls. The delete uses `allowMissing: true` — a failed
+     * create may mean no sandbox was ever admitted (client.js:660 defaults
+     * it false, and waitDeleted errors on a missing sandbox unless this is
+     * set). `expectedSandboxId` is the name-reuse guard (README:46-65): a
+     * caller that knows the sandbox's true id passes it; without the guard,
+     * `waitDeleted` polls until the name is absent, which is strictly
+     * stronger.
      */
     async deleteAndWait(sandboxName, timeoutMs, expectedSandboxId) {
       const result = await client.sandbox.delete(sandboxName, { workspace, allowMissing: true });
@@ -734,8 +601,8 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
 
     /**
      * #118 — platform `listProviderProfiles`. The raw RPC does NOT
-     * auto-paginate (same rationale as `listCloneSweepCandidates` above);
-     * `PROFILE_LIST_MAX_PAGES` is defense-in-depth against a non-conformant
+     * auto-paginate (the curated `listAll` Pager does), hence the loop on
+     * `nextPageToken`; `PROFILE_LIST_MAX_PAGES` is defense-in-depth against a non-conformant
      * gateway looping the continuation token.
      */
     async listPlatformProfiles() {
@@ -820,7 +687,7 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * streaming form):
      *
      * CONNECT phase — the RPC `await` sits inside try/catch, byte-for-byte
-     * the raw-RPC pattern above; `workspace` is injected the way getStatus
+     * the raw-RPC pattern above; `workspace` is injected the way getSandbox
      * does. Gateway down → ConnectError numeric codes → string codes.
      *
      * STREAM phase — the promise resolves with a control object, not a
@@ -885,7 +752,7 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * (S3:58-60); the whole loop runs inside fromConnect so any stream
      * failure (ConnectError numeric, SDK SdkError) surfaces to the bridge
      * as a string-coded SdkError. `workspace` is injected the way
-     * getStatus does: a `null` options object would let the SDK's
+     * getSandbox does: a `null` options object would let the SDK's
      * `workspaceName` fall through to `default`, scoping the preflight
      * lookup (client.js:741-743) to the wrong workspace.
      */
@@ -902,10 +769,9 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     },
 
     /**
-     * #28 (lifecycle panel) — curated list, mapped to the structural
-     * `SandboxSummary` field-for-field (the curated-mapped style, exemplar
-     * `getStatus` above): the panel displays exactly the summary's fields,
-     * nothing more. `SdkError` re-thrown as-is — the route normalizes.
+     * Curated list, mapped to the structural `SandboxSummary`
+     * field-for-field (the curated-mapped style, exemplar `getSandbox`
+     * below): exactly the summary's fields, nothing more. `SdkError` re-thrown as-is — the route normalizes.
      */
     async listSandboxes(opts) {
       const refs = await client.sandbox.listAll({ workspace, labelSelector: opts?.labelSelector });
@@ -934,82 +800,10 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     },
 
     /**
-     * #31 (orphan sweeper) — raw `listSandboxes` with the clone-label
-     * selector, same raw-inside-`fromConnect` rationale as `getSandboxLogs`
-     * below. `pageSize: 0` = gateway default 100/call; the raw path does NOT
-     * auto-paginate (the curated `listAll` Pager does), hence the loop on
-     * `nextPageToken`.
-     */
-    async listCloneSweepCandidates() {
-      try {
-        const out: CloneSweepCandidate[] = [];
-        // Defense-in-depth against a non-conformant gateway: the loop is
-        // otherwise bounded only by `nextPageToken`, and a gateway
-        // pagination bug could loop a sweep tick forever. Ports the SDK
-        // Pager's repeated-token check (client.js:405-435) and adds the
-        // page-count cap above; the throws are safe because `sweepOnce`
-        // is catch-all (the next tick retries).
-        const consumedTokens = new Set<string>();
-        let pages = 0;
-        let pageToken = '';
-        do {
-          if (pages >= SWEEP_MAX_PAGES) {
-            throw new Error(`clone sweep list exceeded ${SWEEP_MAX_PAGES} pages`);
-          }
-          if (pageToken !== '') {
-            if (consumedTokens.has(pageToken)) {
-              throw new Error('clone sweep list received a repeated continuation token');
-            }
-            consumedTokens.add(pageToken);
-          }
-          pages += 1;
-          const resp = await client.sandbox.raw.listSandboxes({
-            workspaceScope: { selection: { case: 'workspace', value: workspace } },
-            pageSize: 0,
-            pageToken,
-            // The gateway's list RPC requires a `key=value` selector — a bare
-            // key is rejected `invalid_argument` (live finding, M3 end-of-wave
-            // validation). `key=` matches the literal-empty value only (the
-            // gateway has no existence-selector form — live: the aged orphan
-            // with a non-empty label value returned 0 candidates), so no
-            // selector expresses "any value". The sweep therefore lists with
-            // NO server-side selector and re-checks the label client-side
-            // (sweeper.ts) — the pagination cap still bounds the loop.
-            labelSelector: '',
-          });
-          for (const sandbox of resp.sandboxes) {
-            const meta = sandbox.metadata;
-            const phase = sandbox.status?.phase;
-            // Fail-safe (ADR-003's fail-closed spirit): a sandbox the gateway
-            // shipped without identity or status can never be sweep-judged.
-            if (meta === undefined || meta.name.length === 0 || phase === undefined) {
-              continue;
-            }
-            const candidate: CloneSweepCandidate = {
-              name: meta.name,
-              sandboxId: meta.id,
-              phase: RAW_PHASE_NAMES[phase] ?? 'unspecified',
-              labels: { ...meta.labels },
-            };
-            if (meta.createdTime !== undefined) {
-              candidate.createdAtMs =
-                Number(meta.createdTime.seconds) * 1000 + Math.floor(meta.createdTime.nanos / 1e6);
-            }
-            out.push(candidate);
-          }
-          pageToken = resp.nextPageToken;
-        } while (pageToken !== '');
-        return out;
-      } catch (err) {
-        throw fromConnect(err);
-      }
-    },
-
-    /**
-     * #28 (lifecycle panel) — curated get, mapped to `SandboxDetail`
-     * (the summary fields plus the two optional restart/provenance
-     * timestamps when present). Same call as `getStatus` (kept — the
-     * launch status route consumes it), projected wider.
+     * Curated get, mapped to `SandboxDetail` (the summary fields plus the
+     * two optional restart/provenance timestamps when present).
+     * `SdkError` (incl. `not_found`) is re-thrown as-is — callers
+     * normalize; this facade stays a thin transport.
      */
     async getSandbox(name) {
       const ref = await client.sandbox.get(name, { workspace });
@@ -1042,49 +836,9 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     },
 
     /**
-     * #28 (lifecycle panel) — raw `getSandboxLogs` RPC (NOT SDK-normalized:
-     * unwrapped, real gateway failures surface as connect-es `ConnectError`
-     * with a NUMERIC code that dead-codes the route's string-code mapping —
-     * ADR-008:49-54), so the whole body runs inside `fromConnect`, the
-     * `createClone` pattern above. `eventTime` is the wire Timestamp
-     * (`seconds` bigint) — converted to ISO 8601 via structural access,
-     * zero @bufbuild/protobuf imports.
-     */
-    async getSandboxLogs(name, lines) {
-      try {
-        const resp = await client.sandbox.raw.getSandboxLogs({
-          sandbox: name,
-          lines: lines ?? 0, // 0 = gateway default 2000 (openshell_pb.d.ts:5426-5430)
-          sinceTime: undefined,
-          sources: [],
-          minLevel: '',
-          workspaceScope: { selection: { case: 'workspace', value: workspace } },
-        });
-        return {
-          lines: resp.logs.map((l) => {
-            const line: LogLine = {
-              level: l.level,
-              target: l.target,
-              message: l.message,
-              source: l.source,
-              fields: { ...l.fields },
-            };
-            if (l.eventTime !== undefined) {
-              const ms = Number(l.eventTime.seconds) * 1000 + Math.floor(l.eventTime.nanos / 1e6);
-              line.eventTime = new Date(ms).toISOString();
-            }
-            return line;
-          }),
-          bufferTotal: resp.bufferTotal,
-        };
-      } catch (err) {
-        throw fromConnect(err);
-      }
-    },
-
-    /**
-     * #28 (lifecycle panel) — raw `stopSandbox` RPC, same
-     * raw-inside-fromConnect rationale as `getSandboxLogs` above. The
+     * Raw `stopSandbox` RPC (NOT SDK-normalized, so the whole body runs
+     * inside `fromConnect`: real gateway failures surface as connect-es
+     * `ConnectError` with a NUMERIC code). The
      * `requestId` is the deterministic UUIDv5 over `workspace\nname` —
      * at-most-once admission (24 h replay window, openshell_pb.d.ts:
      * 1613-1619): a re-stop inside the window replays the original
@@ -1095,8 +849,8 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * workspace\nname whose conflict aged past the gateway's resolution
      * window) is permanently consumed for the 24 h TTL — the gateway
      * rejects every retry with `no longer replayable` and derives the
-     * verdict at RPC time (verified live 2026-10-21, the launch-route
-     * twin of this fix). The retry below forks ONLY the poisoned case:
+     * verdict at RPC time (verified live 2026-10-21, the start twin
+     * of this fix). The retry below forks ONLY the poisoned case:
      * one bumped non-deterministic requestId lets the gateway execute
      * the stop, while the deterministic identity stays for the normal
      * replay window (a re-stop inside the window still replays).
@@ -1148,7 +902,7 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * id (a sentinel reuse would collide in the 24 h replay window), so a
      * re-start inside the window replays the original result.
      *
-     * #60: the bump-once pattern (the launch/stop twin) — a poisoned
+     * #60: the bump-once pattern (the stop twin) — a poisoned
      * start identity is permanently consumed for the 24 h TTL; the retry
      * below forks ONLY the poisoned case with a fresh non-deterministic
      * requestId.
@@ -1183,25 +937,6 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
           throw mapped;
         }
       }
-    },
-
-    /**
-     * #28 (lifecycle panel) — curated delete + wait, the `deleteAndWait`
-     * body inline sans the id guard (the `this`-forward is unavailable in
-     * an object literal; inline keeps the two calls co-located). NO
-     * `expectedSandboxId`: the panel has no registry to guard against name
-     * reuse — without the id, `waitDeleted` polls until the name is absent
-     * (strictly stronger, `deleteAndWait` doc above). `allowMissing: true`
-     * makes an absent target success-shaped (`already_absent`).
-     */
-    async deleteSandbox(name) {
-      const result = await client.sandbox.delete(name, { workspace, allowMissing: true });
-      if (result.outcome === 'completed' || result.outcome === 'already_absent') {
-        return;
-      }
-      await client.sandbox.waitDeleted(name, Math.ceil(DELETE_TIMEOUT_MS / 1000), {
-        workspace,
-      });
     },
   };
 }

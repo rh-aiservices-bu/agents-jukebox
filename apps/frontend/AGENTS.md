@@ -21,15 +21,14 @@
   `@patternfly/react-icons/dist/esm/icons/bell-icon`; never the
   `@patternfly/react-icons` barrel import.
 - Routes (`src/routes.tsx`): `/agents` → `Agents`, `/administration` →
-  `Administration` (`requiredRole: 'admin'`); `/login` and
-  `/terminal/:name` are outside the route table (handled directly in
-  `App.tsx`); unmatched paths render `NotFound`. `/agents/:id` →
+  `Administration` (`requiredRole: 'admin'`); `/login` is outside the
+  route table (handled directly in `App.tsx`); unmatched paths, including
+  the retired `/terminal/<name>`, render `NotFound`. `/agents/:id` →
   `AgentPage` is also registered directly in `App.tsx`, inside the shell
   but outside the route table, so it has no nav entry (the sidebar's
   "Agents" link stays highlighted by prefix match).
 - Every `/api/*` call except the auth bootstrap (`/api/auth/*`,
-  `/api/health`) and the legacy name-based terminal ticket (admin-only
-  until 8.7, `POST /api/term/ticket`) goes through `lib/api.ts`
+  `/api/health`) goes through `lib/api.ts`
   (`apiFetch`/`apiJson`), which dispatches the `auth:unauthorized` window
   event on a 401; `AuthContext` listens for it and ends the session. The
   per-agent terminal ticket (`getAgentTermTicket`, #81) goes through
@@ -65,17 +64,14 @@
 - Dev server: port 5173, bound `0.0.0.0`, proxies `/api` and `/term/` to
   the backend; logs teed to `logs/frontend.log`. Keep the trailing slash
   on `/term/`: Vite matches proxy keys by prefix, so `/term` would also
-  capture the SPA route `/terminal/<name>`. Logging in through the dev
-  server needs the backend's `AUTH_PUBLIC_URL=http://localhost:5173`
-  (`CONTRIBUTING.md`), or the logout Origin check answers 403.
-- Terminal: `term/Terminal.tsx` takes a discriminated `TerminalProps`
-  (#81) — `agentId`/`label` for the live per-agent terminal
-  (`AgentPage.tsx`'s Terminal tab), or `sandboxName` for the legacy
-  name-based path (`TerminalPage.tsx`/`/terminal/:name`, admin-only
-  until 8.7). Either way it mints the matching ticket
-  (`getAgentTermTicket` or the legacy `POST /api/term/ticket`) before
-  each websocket open (`/term/<agentId>` or `/term/<name>`); a 401
-  shows a "not signed in" banner with no retry, and any other
+  capture any SPA path starting with `/term`, e.g. the retired
+  `/terminal/<name>`. Logging in through the dev server needs the
+  backend's `AUTH_PUBLIC_URL=http://localhost:5173` (`CONTRIBUTING.md`),
+  or the logout Origin check answers 403.
+- Terminal: `term/Terminal.tsx` takes `agentId`/`label` (#81) for the
+  live per-agent terminal (`AgentPage.tsx`'s Terminal tab). It mints the
+  ticket (`getAgentTermTicket`) before each websocket open
+  (`/term/<agentId>`); a 401 shows a "not signed in" banner with no retry, and any other
   unexpected close or mint failure runs the exponential-backoff
   reconnect state machine (1 s base, doubling, capped at 15 s, 5
   attempts, reset on the next `output` frame) before giving up with a

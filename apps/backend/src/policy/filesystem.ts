@@ -3,10 +3,9 @@ import { SHARED_MOUNT_ROOT } from '../driver-config.js';
 
 const MAX_TOTAL_PATHS = 256;
 
-/** Local structural shape of the per-agent sandbox policy (#79). Mirrors
- *  `LaunchPolicy` (policy.ts:34-48) — same proto shape, different
- *  composer; declared locally rather than imported from `../policy.js`,
- *  which is retired by 8.7. */
+/** Local structural shape of the per-agent sandbox policy (#79): the
+ *  proto policy shape the raw create RPC accepts. `composeAgentPolicy`
+ *  below is the only policy composer. */
 export interface AgentPolicy {
   version: number; // 1 = the S2-verified revision
   filesystem: {

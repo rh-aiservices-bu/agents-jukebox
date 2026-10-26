@@ -128,8 +128,6 @@ function lastSentFrame(ws: FakeWebSocket): Record<string, unknown> {
   return JSON.parse(raw) as Record<string, unknown>;
 }
 
-const WS_URL = 'ws://localhost:3000/term/sb-1';
-const TERM_TICKET_PATH = '/api/term/ticket';
 const AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
 const AGENT_TICKET_PATH = `/api/agents/${AGENT_ID}/term/ticket`;
 
@@ -139,11 +137,7 @@ interface FetchCall {
 }
 
 let fetchCalls: FetchCall[] = [];
-// Legacy (`/api/term/ticket`) mint config — unchanged shape (#81 D11: the
-// legacy path keeps its own plain `fetch`, status/ticket only, no error body).
-let fetchStatus = 200;
-let fetchTicket = 'ticket-abc';
-// Agent (`/api/agents/:id/term/ticket`) mint config — goes through
+// Mint config for `/api/agents/:id/term/ticket` — goes through
 // `apiJson`/`apiFetch`, so a failure needs a `{error:{code,message}}` body.
 let agentFetchStatus = 200;
 let agentFetchTicket = 'agent-ticket-abc';
@@ -167,18 +161,13 @@ function fakeFetch(url: string, init?: RequestInit): Promise<Response> {
       Response.json({ ticket: agentFetchTicket, expiresAt: Date.now() + 30_000 }),
     );
   }
-  if (fetchStatus !== 200) {
-    return Promise.resolve(new Response(null, { status: fetchStatus }));
-  }
-  return Promise.resolve(Response.json({ ticket: fetchTicket, expiresAt: Date.now() + 30_000 }));
+  return Promise.resolve(new Response(null, { status: 404 }));
 }
 
 beforeEach(() => {
   globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
   globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
   fetchCalls = [];
-  fetchStatus = 200;
-  fetchTicket = 'ticket-abc';
   agentFetchStatus = 200;
   agentFetchTicket = 'agent-ticket-abc';
   agentFetchCode = 'agent_runtime_failed';
@@ -191,173 +180,6 @@ afterEach(() => {
   FakeWebSocket.instances.length = 0;
   FakeResizeObserver.instances.length = 0;
   xtermInstances().length = 0;
-});
-
-/** Renders and flushes the ticket fetch microtask so the WebSocket exists
- * by the time the test inspects it (#74: openSocket is now async). */
-async function renderAndConnect(sandboxName = 'sb-1') {
-  const result = render(<Terminal sandboxName={sandboxName} />);
-  await act(async () => {
-    await Promise.resolve();
-    await Promise.resolve();
-  });
-  return result;
-}
-
-describe('Terminal — xterm host over the /term/<name> bridge', () => {
-  it('fetches a ticket and opens the websocket with it in the query string', async () => {
-    const { unmount } = await renderAndConnect();
-    const ws = FakeWebSocket.instances[0];
-    const term = xtermInstances()[0];
-    if (ws === undefined || term === undefined) {
-      throw new Error('terminal did not mount');
-    }
-    expect(fetchCalls[0]?.url).toBe(TERM_TICKET_PATH);
-    expect(fetchCalls[0]?.init?.method).toBe('POST');
-    expect(fetchCalls[0]?.init?.credentials).toBe('same-origin');
-    expect(JSON.parse(String(fetchCalls[0]?.init?.body))).toEqual({ sandbox: 'sb-1' });
-    expect(ws.url.startsWith(WS_URL)).toBe(true);
-    expect(new URL(ws.url).searchParams.get('ticket')).toBe('ticket-abc');
-    expect(ws.readyState).toBe(0);
-    unmount();
-    expect(ws.closed).toBe(true);
-    expect(term.dispose).toHaveBeenCalled();
-  });
-
-  it('relays output frames to xterm as decoded bytes', async () => {
-    await renderAndConnect();
-    const ws = FakeWebSocket.instances[0];
-    const term = xtermInstances()[0];
-    if (ws === undefined || term === undefined) {
-      throw new Error('terminal did not mount');
-    }
-    ws.open();
-    ws.receive({ type: 'output', data: Buffer.from('ok\n', 'utf8').toString('base64') });
-    const lastCall = term.write.mock.calls.at(-1);
-    expect(lastCall?.length).toBe(1);
-    expect(Buffer.from(lastCall?.[0] as Uint8Array).toString('utf8')).toBe('ok\n');
-  });
-
-  it('sends keystrokes as input frames only after the socket is open', async () => {
-    await renderAndConnect();
-    const ws = FakeWebSocket.instances[0];
-    const term = xtermInstances()[0];
-    if (ws === undefined || term === undefined) {
-      throw new Error('terminal did not mount');
-    }
-    const handler = term.dataHandlers[0];
-    if (handler === undefined) {
-      throw new Error('no data handler registered');
-    }
-
-    // Socket still CONNECTING: keystrokes are dropped, not sent.
-    handler('ls\n');
-    expect(ws.sent.length).toBe(0);
-
-    ws.open();
-    handler('ls\n');
-    expect(lastSentFrame(ws)).toEqual({ type: 'input', data: 'ls\n' });
-  });
-
-  it('sends the fitted geometry on open and again when the container resizes', async () => {
-    await renderAndConnect();
-    const ws = FakeWebSocket.instances[0];
-    const term = xtermInstances()[0];
-    const observer = FakeResizeObserver.instances[0];
-    if (ws === undefined || term === undefined || observer === undefined) {
-      throw new Error('terminal did not mount');
-    }
-
-    ws.open();
-    expect(lastSentFrame(ws)).toEqual({ type: 'resize', cols: 80, rows: 24 });
-
-    term.cols = 100;
-    term.rows = 30;
-    observer.fire();
-    expect(lastSentFrame(ws)).toEqual({ type: 'resize', cols: 100, rows: 30 });
-  });
-
-  it('offers a reconnect control after an idle close and re-attaches a new socket (with a fresh ticket)', async () => {
-    const { unmount } = await renderAndConnect();
-    const ws = FakeWebSocket.instances[0];
-    if (ws === undefined) {
-      throw new Error('terminal did not mount');
-    }
-    ws.open();
-    // setStatus from the bridge frame is a React state update: outside act()
-    // it is scheduled, not flushed — getByText would race the re-render.
-    await act(async () => {
-      ws.receive({ type: 'closed', reason: 'idle' });
-    });
-
-    expect(screen.getByText(/idle/)).toBeInTheDocument();
-    fetchTicket = 'ticket-def';
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    expect(ws.closed).toBe(true);
-    expect(FakeWebSocket.instances.length).toBe(2);
-    const ws2 = FakeWebSocket.instances[1];
-    if (ws2 === undefined) {
-      throw new Error('no second socket');
-    }
-    expect(new URL(ws2.url).searchParams.get('ticket')).toBe('ticket-def');
-    ws2.open();
-    // The re-attach re-delivers the geometry (the new attach started at 0x0).
-    expect(lastSentFrame(ws2)).toEqual({ type: 'resize', cols: 80, rows: 24 });
-    unmount();
-  });
-
-  it('shows an exit banner with the code when the exec stream ends', async () => {
-    await renderAndConnect();
-    const ws = FakeWebSocket.instances[0];
-    if (ws === undefined) {
-      throw new Error('terminal did not mount');
-    }
-    ws.open();
-    await act(async () => {
-      ws.receive({ type: 'exit', code: 7 });
-    });
-    expect(screen.getByText(/exited with code 7/)).toBeInTheDocument();
-  });
-
-  it('a 401 ticket response shows a not-signed-in message and opens no socket', async () => {
-    fetchStatus = 401;
-    await renderAndConnect();
-    expect(screen.getByText(/not signed in/)).toBeInTheDocument();
-    expect(FakeWebSocket.instances.length).toBe(0);
-  });
-
-  it('a non-401 ticket failure schedules a reconnect instead of opening a socket', async () => {
-    // #81 D9 — the legacy path now shares the agent path's retry policy for
-    // any mint failure other than 401: a single non-401 failure is no
-    // longer immediately terminal, it is attempt 1 of the backoff.
-    fetchStatus = 503;
-    await renderAndConnect();
-    expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/)).toBeInTheDocument();
-    expect(FakeWebSocket.instances.length).toBe(0);
-  });
-
-  it('unmounting before the ticket fetch resolves never opens a socket', async () => {
-    let resolveFetch: (() => void) | undefined;
-    globalThis.fetch = (() =>
-      new Promise<Response>((resolve) => {
-        resolveFetch = () => resolve(Response.json({ ticket: 'late-ticket' }));
-      })) as unknown as typeof fetch;
-
-    const { unmount } = render(<Terminal sandboxName="sb-1" />);
-    unmount();
-    await act(async () => {
-      resolveFetch?.();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    expect(FakeWebSocket.instances.length).toBe(0);
-  });
 });
 
 describe('Terminal — per-agent', () => {
@@ -387,7 +209,8 @@ describe('Terminal — per-agent', () => {
   it('case 1: mints the agent ticket and opens the websocket with it', async () => {
     const { unmount } = await renderAgent();
     const ws = FakeWebSocket.instances[0];
-    if (ws === undefined) {
+    const term = xtermInstances()[0];
+    if (ws === undefined || term === undefined) {
       throw new Error('terminal did not mount');
     }
     expect(fetchCalls[0]?.url).toBe(AGENT_TICKET_PATH);
@@ -397,6 +220,8 @@ describe('Terminal — per-agent', () => {
     expect(new URL(ws.url).searchParams.get('ticket')).toBe('agent-ticket-abc');
     expect(screen.getByRole('application', { name: 'Terminal for agent demo' })).toBeTruthy();
     unmount();
+    expect(ws.closed).toBe(true);
+    expect(term.dispose).toHaveBeenCalled();
   });
 
   it('case 2: a close with no frame schedules a reconnect at 1000ms with a fresh ticket', async () => {
@@ -688,5 +513,72 @@ describe('Terminal — per-agent', () => {
     term.rows = 40;
     observer.fire();
     expect(lastSentFrame(ws)).toEqual({ type: 'resize', cols: 120, rows: 40 });
+  });
+
+  it('case 15: relays output frames to xterm as decoded bytes', async () => {
+    await renderAgent();
+    const ws = FakeWebSocket.instances[0];
+    const term = xtermInstances()[0];
+    if (ws === undefined || term === undefined) {
+      throw new Error('terminal did not mount');
+    }
+    ws.open();
+    ws.receive({ type: 'output', data: Buffer.from('ok\n', 'utf8').toString('base64') });
+    const lastCall = term.write.mock.calls.at(-1);
+    expect(lastCall?.length).toBe(1);
+    expect(Buffer.from(lastCall?.[0] as Uint8Array).toString('utf8')).toBe('ok\n');
+  });
+
+  it('case 16: sends keystrokes as input frames only after the socket is open', async () => {
+    await renderAgent();
+    const ws = FakeWebSocket.instances[0];
+    const term = xtermInstances()[0];
+    if (ws === undefined || term === undefined) {
+      throw new Error('terminal did not mount');
+    }
+    const handler = term.dataHandlers[0];
+    if (handler === undefined) {
+      throw new Error('no data handler registered');
+    }
+
+    // Socket still CONNECTING: keystrokes are dropped, not sent.
+    handler('ls\n');
+    expect(ws.sent.length).toBe(0);
+
+    ws.open();
+    handler('ls\n');
+    expect(lastSentFrame(ws)).toEqual({ type: 'input', data: 'ls\n' });
+  });
+
+  it('case 17: shows an exit banner with the code when the exec stream ends', async () => {
+    await renderAgent();
+    const ws = FakeWebSocket.instances[0];
+    if (ws === undefined) {
+      throw new Error('terminal did not mount');
+    }
+    ws.open();
+    await act(async () => {
+      ws.receive({ type: 'exit', code: 7 });
+    });
+    expect(screen.getByText(/exited with code 7/)).toBeInTheDocument();
+  });
+
+  it('case 18: unmounting before the ticket mint resolves never opens a socket', async () => {
+    let resolveFetch: (() => void) | undefined;
+    globalThis.fetch = (() =>
+      new Promise<Response>((resolve) => {
+        resolveFetch = () =>
+          resolve(Response.json({ ticket: 'late-ticket', expiresAt: Date.now() + 30_000 }));
+      })) as unknown as typeof fetch;
+
+    const { unmount } = render(<Terminal agentId={AGENT_ID} label="demo" />);
+    unmount();
+    await act(async () => {
+      resolveFetch?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(FakeWebSocket.instances.length).toBe(0);
   });
 });

@@ -32,9 +32,9 @@
 - Target module layout (Phase 3, `docs/architecture/overview.md`
   § Backend modules): `gateway/`, `db/` (pool, `migrations/*.sql`,
   stores), `auth/`, `agents/`, `policy/`, `credentials/`, `term/`,
-  `admin/`, plus `ops/` (the dev-install operator CLI, below). Phase 0–2 modules (`repos.ts`, `repos/`,
-  `shared-env.ts` template baking) are retired in M8; `launch/templates.ts`
-  itself went in #80 (ADR-014 amended: there is no gateway workload
+  `admin/`, plus `ops/` (the dev-install operator CLI, below). The Phase 0–2 modules
+  (repositories, git fetch flow, sandbox routes, legacy terminal) are retired as of
+  #83; `launch/templates.ts` itself went in #80 (ADR-014 amended: there is no gateway workload
   template anymore — every agent sandbox is created inline,
   `agents/runtime.ts`).
 - Patterns to lift from `rh-aiservices-bu/sardeenz`
@@ -133,7 +133,7 @@
   2. guard every parse (`new URL`, `decodeURIComponent`) and destroy on
      failure;
   3. authenticate before `handleUpgrade` (Origin, then ticket, then the
-     ticket's `kind` dispatching to the agent or legacy name path) and
+     agent ticket's binding; the path must match its agent id) and
      reject with a raw HTTP 401/403 via `rejectUpgrade`, which destroys
      instead of writing when the socket is no longer writable; for an
      agent ticket, re-run the access decision against the current agent
@@ -147,11 +147,9 @@
      ticket, wrong Origin, `resetAndDestroy()` mid-handshake.
 - Tickets are in memory per pod (`auth/tickets.ts`, 30 s, single use,
   deleted before the expiry check); more than one replica needs #101.
-  Two kinds share the store (a discriminated `TermTicketBinding`,
-  `#81`): `kind: 'agent'` carries the agent id plus a snapshot of the
-  minting principal (`sub`, groups, admin flag) for the upgrade's
-  re-authorization; `kind: 'sandbox'` (legacy, admin-only until 8.7)
-  carries only the sandbox name and `sub`, with no re-check at upgrade.
+  `TermTicketBinding` has the single variant `kind: 'agent'` (#81, #83):
+  the agent id plus a snapshot of the minting principal (`sub`, groups,
+  admin flag) for the upgrade's re-authorization.
 
 ## Ops CLI, term bootstrap, harness wiring
 

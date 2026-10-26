@@ -60,8 +60,7 @@ export interface AgentRouteDeps {
   limits: AgentLimits;
   runtime: AgentRuntime;
   // #81 — possibly-undefined so a forgotten wiring is a compile error, not
-  // a silently ticket-less deployment (matches the legacy mint's own
-  // `tickets === undefined` → 503 fallback in term/term.ts).
+  // a silently ticket-less deployment (the mint answers 503 when absent).
   tickets: TicketStore | undefined;
 }
 

@@ -34,9 +34,7 @@ async function run(): Promise<void> {
   const gateway = await createGatewayClient(config);
   const agentStore = bindAgentStore(db);
   const app = await createApp({
-    clone: { gateway, config },
     term: { gateway, config },
-    sandboxes: { gateway, config },
     agents: {
       store: agentStore,
       volumes: createAgentVolumes({ config: agentVolumeConfig, workspace: config.workspace }),

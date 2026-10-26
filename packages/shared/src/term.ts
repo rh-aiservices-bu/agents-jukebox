@@ -8,7 +8,7 @@
 /** Malformed/invalid in-band frame (bad JSON, unknown type, oversized
  *  stdin watermark breach). */
 export const TERM_CLOSE_INVALID_FRAME = 4400;
-/** The target (legacy sandbox name, shape-invalid) does not exist. */
+/** The gateway reports the sandbox missing after the handshake. */
 export const TERM_CLOSE_NOT_FOUND = 4404;
 /** #81: the agent is authorized but not `running` at upgrade time. */
 export const TERM_CLOSE_AGENT_NOT_RUNNING = 4409;
