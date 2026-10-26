@@ -20,8 +20,6 @@
 #
 # Steps, in order: check, namespace, controller, gateway, realm,
 # oidc-secret, oidc-enable, console-secrets, console, profiles, verify.
-# 'seed-repos' is optional — it only runs when named explicitly, never as
-# part of 'all'.
 #
 # Params file: allowlisted KEY=value pairs, never `source`d (lib/common.sh
 # parses it line by line). Default path: <repo>/logs/dev-install/${AJ_NS}.env
@@ -62,7 +60,7 @@ source "$SCRIPT_DIR/lib/keycloak.sh"
 source "$SCRIPT_DIR/lib/ops.sh"
 
 ALL_STEPS=(check namespace controller gateway realm oidc-secret oidc-enable console-secrets console profiles verify)
-VALID_STEPS=(check namespace controller gateway realm oidc-secret oidc-enable console-secrets console profiles seed-repos verify)
+VALID_STEPS=(check namespace controller gateway realm oidc-secret oidc-enable console-secrets console profiles verify)
 
 usage() {
   cat <<EOF
@@ -70,7 +68,6 @@ Usage: install.sh [-p PARAMS_FILE] <check|list|all|STEP...>
 
 Steps, in order:
 $(printf '  %s\n' "${ALL_STEPS[@]}")
-  seed-repos   (optional — only runs when named explicitly)
 
 Default params file: <repo>/logs/dev-install/\${AJ_NS}.env
 (set AJ_NS, or pass -p PARAMS_FILE). See params.env.example.
@@ -148,7 +145,6 @@ main() {
 
   if [ "$cmd" = "list" ]; then
     printf '%s\n' "${ALL_STEPS[@]}"
-    echo "seed-repos (optional)"
     exit 0
   fi
 

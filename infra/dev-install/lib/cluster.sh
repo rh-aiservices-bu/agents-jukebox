@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # lib/cluster.sh — the cluster-facing steps (#118): check, namespace,
-# controller, gateway, oidc-enable, console-secrets, console, seed-repos,
+# controller, gateway, oidc-enable, console-secrets, console,
 # verify. Every mutating step has an explicit "unchanged" path (contracts
 # §3 idempotency) and never writes a secret value anywhere but a pipe,
 # `/dev/stdin` or the two gitignored logs/ paths `lib/common.sh` defines.
@@ -373,7 +373,6 @@ console:
     tag: "${CONSOLE_TAG}"
   openshell:
     gatewayUrl: "https://openshell.${NS}.svc.cluster.local:8080"
-    gitProviderName: github-clone
     oidc:
       issuer: "${issuer}"
       clientId: agents-jukebox-gateway
@@ -386,8 +385,6 @@ console:
     issuer: "${issuer}"
     clientId: agents-jukebox-console
     publicUrl: "${PUBLIC_URL}"
-reposPvc:
-  storageClass: "${STORAGE_CLASS_RWX}"
 agentVolumes:
   storageClass: "${STORAGE_CLASS_RWX}"
 agentLimits:
@@ -416,31 +413,6 @@ EOF
 
   helm_converge agents-jukebox "$chart_dir" "$values"
   oc -n "$NS" rollout status deploy/agents-jukebox-console --timeout=10m
-}
-
-# --- seed-repos (optional) ----------------------------------------------------
-
-step_seed_repos() {
-  log "==> step: seed-repos"
-  local pod
-  # `|| true`: an empty match list makes oc's jsonpath error on the
-  # out-of-range `.items[0]` index (exit non-zero); without `|| true`
-  # that kills the script under `set -e` before the explicit `die`
-  # below ever gets to say why (same pattern as F3 in
-  # _ensure_console_secret).
-  pod=$(oc -n "$NS" get pod -l app.kubernetes.io/component=console -o jsonpath='{.items[0].metadata.name}' 2>/dev/null) || true
-  [ -n "$pod" ] || die "no console pod found in namespace $NS"
-
-  if oc -n "$NS" exec "$pod" -c console -- sh -c 'test -f /sandbox/repos/.config/AGENTS.md' >/dev/null 2>&1; then
-    log "unchanged"
-    return 0
-  fi
-
-  local src
-  src="$(repo_root)/infra/dev-install/repos/AGENTS.md"
-  [ -f "$src" ] || die "missing $src"
-  oc -n "$NS" exec -i "$pod" -c console -- sh -c 'mkdir -p /sandbox/repos/.config && cat > /sandbox/repos/.config/AGENTS.md' <"$src"
-  log "seeded /sandbox/repos/.config/AGENTS.md"
 }
 
 # --- verify --------------------------------------------------------------------
