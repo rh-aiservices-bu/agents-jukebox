@@ -1,5 +1,7 @@
 # ADR-009 — Launch-flow gateway contract: raw createSandbox, S6 overlay-only spec, deterministic requestId, stateless launch
 
+> **Amended by #83 (2026-10-26).** The launch and clone flows, the `<harness>-<repo>` naming and the `repos-clone` template are gone from the code (M8 item 8.7); the requestId and replay rules above are carried on only by `agents/runtime.ts`.
+>
 > **Amended by [ADR-010](ADR-010-agent-entity-and-storage.md) (2026-10-22).** Launch is no longer stateless: the sandbox is an agent's runtime (`agent-<id>`), created from the inline spec (not `createFromTemplate`), with the requestId derived from (workspace, agent id, generation). Unchanged and still binding: deterministic requestIds, the at-most-once replay states, the bump-once retry (#60–#62), stop/start/delete semantics (§4), refresh-before-POST freshness. The `<harness>-<repo>` naming and label contract in §1–§3 is retired.
 >
 > **Amended by #69 (2026-10-22).** The launch body no longer accepts a

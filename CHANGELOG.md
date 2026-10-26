@@ -287,6 +287,19 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Removed
 
+- The repo-centric code (#83, M8 item 8.7): `GET /api/repos`,
+  `POST /api/repos/clone` and its status route, the orphan-clone sweeper,
+  `/api/sandboxes*`, `POST /api/term/ticket` and the `/term/<name>`
+  upgrade (all 404 now; the ticket binding has the single `kind: 'agent'`
+  variant); the `repos-pvc` template, the console's repos mount, the
+  `GIT_PROVIDER_NAME`/`REPOS_ROOT` env and the `reposPvc`,
+  `console.repos` and `console.openshell.gitProviderName` values; the
+  dev-install `seed-repos` step; the frontend `TerminalPage`
+  (`/terminal/:name`), `SandboxPanel`/`SandboxDetail`, `sandboxStore`
+  and `workers.ts`; and the shared `REPOS_MOUNT_PATH`, `RepoSummary`,
+  `*_LABEL_KEY` and worker/clone naming exports. The console no longer
+  reaches legacy Phase 0-2 sandboxes; remove them with the `openshell`
+  CLI.
 - Sandbox templates (#80, ADR-014 amended): `seedHarnessTemplates` and
   the six console-owned templates (five harnesses + `repos-clone`) are
   gone — every agent sandbox is now created inline. `POST
@@ -343,6 +356,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   "Pulled:"/"Digest:" stdout (helm 4) corrupted the captured gateway
   chart path and broke `gateway` with "invalid chart URL format", and
   `check` didn't require `diff`, which `oc diff` now needs.
+
+### Upgrade notes
+
+- Upgrading from chart 0.3.x or earlier (#83): the `repos-pvc` template
+  is gone, but the live claim carries `helm.sh/resource-policy: keep`, so
+  it stays in the namespace, untracked and still counted by
+  `storageQuota`. Delete it by hand once no legacy sandbox mounts it (see
+  `docs/architecture/deployment.md`, "Upgrading from chart <=0.3.x").
+  Old overlays still carrying `reposPvc`, `console.repos` or
+  `gitProviderName` are ignored. The `github-clone` provider on an
+  existing gateway is harmless and may be deleted.
 
 ### Known issues
 
