@@ -662,6 +662,18 @@ facade, run inside the backend pod):
   `tmux list-panes -a` agreed (window 1 `omp` at `/tmp`). Fix: the
   bootstrap sets the tmux server's `default-command` (ADR-004, #154
   amendment).
+  **Post-fix rev 32 verified live (#154, 2026-10-26,
+  `verify-154-live-r1.md`; distinct from the pre-fix rev 31 above).**
+  On the retained ompbox test agent after Stop/Start, the new server's
+  `default-command` equalled the bootstrap's fixed literal (compared in
+  memory, not printed). A real `C-b c` sent over `/term/<agentId>`
+  opened window 1 at `/sandbox/home`, where `type -t omp` returned
+  `function`. A hand-started omp there had `--allow-home` and `--model`,
+  its model argument and all following argv equalled the original
+  window's omp, and both `readlink /proc/<pid>/cwd` were `/sandbox/home`.
+  Windows 0 and 1 survived a detach and a fresh-ticket reattach. Only
+  ompbox's `C-b c` window was exercised; `C-b %` panes rest on the
+  real-tmux unit test, other harnesses on #153.
   The qwen, codex and claude probe is tracked in #153.
 - **A share revoked between ticket mint and WS upgrade is caught at
   upgrade, not just at mint (#81, live, 2026-10-23, `verify-81-r1.md`
