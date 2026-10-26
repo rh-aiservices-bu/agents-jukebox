@@ -18,7 +18,9 @@
  * a detached session on connect (durable setsid daemonization — S3) and then
  * attaches to it, so the PTY outlives any single websocket connection. The
  * bootstrap starts the agent's harness CLI cwd'd into its home mount
- * (#81, D7). On exit the pane drops to a login shell. Stop deletes the pod,
+ * (#81, D7). It also sets the tmux server's `default-command` so a window
+ * or pane opened later carries the same CLI shim (#154). On exit the pane
+ * drops to a login shell. Stop deletes the pod,
  * so the next attach after Start re-bootstraps a fresh harness session
  * (`HOME` persists across Stop/Start, #83/#84 — no in-pane continuity).
  * Every authorized principal (owner, shared user/group, admin) attaches the

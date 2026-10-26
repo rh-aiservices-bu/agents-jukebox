@@ -29,6 +29,13 @@
  *   harness. A signal the child *catches* is reset to default across
  *   `exec`, so the harness and the final shell keep normal Ctrl-C
  *   behaviour.
+ * - `default-command` is the command for every window or pane created
+ *   without one (the `C-b c` binding is a bare `new-window`). It runs as
+ *   `<default-shell> -c <value>`, it is not format-expanded, and a key
+ *   binding's new window starts in the session's start dir (live 3.7c
+ *   binding and session path; expansion and cwd reproduced on local 3.8).
+ *   A standalone `;` argv element is tmux's command separator; the
+ *   gateway's `shell_escape` passes it through as one word.
  *
  * Decisions (#69 blueprint D1-D2, D4): the sandbox name only ever appears as a
  * standalone argv element (`-L`, `-s`); the `bash -lc` script is built only
@@ -58,8 +65,14 @@
  * has no inference env, so an install that never sets the two shared-env
  * keys sees today's behaviour. `export -f` means the post-exit
  * `exec bash -l` login shell inherits the function too (so re-running the
- * CLI by name after exit still carries the flags); a *new* tmux window
- * does not inherit it, since it is not a child of this shell.
+ * CLI by name after exit still carries the flags). A window or pane opened
+ * later is started by the tmux server, not by this shell, so it would not
+ * inherit the function. #154: `agentBootstrapRecipe` therefore sets the
+ * server's `default-command` to `harnessNewWindowCommand(cli)`, which
+ * defines the same literal shim and then execs a login shell. `set-option`
+ * runs before `new-session` in the same invocation, so a failure aborts the
+ * bootstrap loudly instead of being masked by term.ts's duplicate-session
+ * re-check.
  */
 
 import { AGENT_SANDBOX_NAME_PATTERN, HARNESS_CLI, type Harness } from '@agents-jukebox/shared';
@@ -75,7 +88,8 @@ const HARNESS_CLI_PATTERN = /^[a-z]+$/;
 
 /**
  * #70 D4 — per-CLI shell function shim, `export -f`'d so it shadows the
- * bare command for the rest of this shell (and `exec bash -l` after it).
+ * bare command for the rest of this shell, `exec bash -l` after it and —
+ * via `harnessNewWindowCommand` — every later tmux window or pane.
  * Every value here is a fixed literal; the only run-time inputs are the
  * double-quoted env expansions, resolved by the sandbox's shell, never by
  * this module. A CLI with no entry (ccbox's `claude`, ocbox's `opencode`)
@@ -136,6 +150,28 @@ export function harnessWrapperScript(cli: string): string {
   );
 }
 
+/**
+ * #154 — tmux `default-command` for every window or pane opened later
+ * (`C-b c`, `C-b %`/`"`): defines the CLI's literal shim, then execs a
+ * login shell, so a harness started there by hand gets the same flags as
+ * the first window (omp: `--allow-home`, else it leaves $HOME for /tmp).
+ * Execs `bash` itself because tmux runs this through `default-shell -c`,
+ * which need not be bash (`export -f` is bash-only). `''` for a CLI
+ * without a shim — tmux's default login shell is left as is.
+ */
+export function harnessNewWindowCommand(cli: string): string {
+  if (!HARNESS_CLI_PATTERN.test(cli)) {
+    throw new Error(`harnessNewWindowCommand: invalid cli ${JSON.stringify(cli)}`);
+  }
+  const shim = harnessCliShim(cli);
+  if (shim === '') return '';
+  // The shim is wrapped in single quotes below: it must never contain one.
+  if (shim.includes("'")) {
+    throw new Error(`harnessNewWindowCommand: shim for ${cli} contains a single quote`);
+  }
+  return `exec bash -c '${shim}exec bash -l'`;
+}
+
 function assertHarness(label: string, harness: string): asserts harness is Harness {
   if (!Object.hasOwn(HARNESS_CLI, harness)) {
     throw new Error(`${label}: invalid harness ${JSON.stringify(harness)}`);
@@ -149,7 +185,10 @@ function assertHarness(label: string, harness: string): asserts harness is Harne
  * row's own `sandboxName` column (`agent-<13hex>`), never derived here.
  * Re-asserts shape (sandbox name, harness) and throws on violation —
  * callers (term.ts's `handleSocket`) map a throw to the fixed `internal`
- * close code, never leaking detail to the client.
+ * close code, never leaking detail to the client. For a CLI with a shim it
+ * first sets the server's `default-command` (`-g`: the server is
+ * per-agent, so global means this agent only), chained ahead of
+ * `new-session` so a failed option aborts the bootstrap.
  */
 export function agentBootstrapRecipe(sandboxName: string, harness: string): string[] {
   if (!AGENT_SANDBOX_NAME_PATTERN.test(sandboxName)) {
@@ -157,6 +196,7 @@ export function agentBootstrapRecipe(sandboxName: string, harness: string): stri
   }
   assertHarness('agentBootstrapRecipe', harness);
   const cli = HARNESS_CLI[harness];
+  const newWindow = harnessNewWindowCommand(cli);
   return [
     'setsid',
     'tmux',
@@ -164,6 +204,7 @@ export function agentBootstrapRecipe(sandboxName: string, harness: string): stri
     nameSocket(sandboxName),
     '-f',
     '/dev/null',
+    ...(newWindow === '' ? [] : ['set-option', '-g', 'default-command', newWindow, ';']),
     'new-session',
     '-d',
     '-s',

@@ -184,6 +184,25 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   survive that Ctrl-C. A signal the child itself *catches* is reset to
   default across `exec`, so the harness and the final shell keep normal
   Ctrl-C behaviour either way.
+- **Later windows and panes run `default-command`, not the first
+  window's command.** Live 3.7c (#154, read-only on an ompbox agent):
+  `C-b c` is bound to a bare `new-window`; the agent server had
+  `default-shell /bin/bash` and `default-command ''`. An empty value
+  starts `default-shell` as a login shell; otherwise tmux runs
+  `<default-shell> -c <value>`. The value is stored verbatim and not
+  format-expanded (local 3.8: `#{session_name}` stayed literal).
+  `export -f` is bash-only, so a value that relies on it must exec `bash`
+  itself (local probe with default-shell `/bin/sh`).
+- **Where a later window starts.** From a key binding in an attached
+  client: the session's start dir (live 3.7c `session_path=/sandbox/home`).
+  From a command-line `tmux new-window` client: that client's own cwd
+  (local 3.8).
+- **A failing first command aborts the rest of the list.** `set-option -g
+  <bad> x ; new-session …` exits 1 (`invalid option`) and creates no
+  session (local 3.8). Re-running `set-option -g default-command … ;
+  new-session …` on a live server exits 1 (`duplicate session`) and keeps
+  the option (local 3.8). A standalone `;` argv element is tmux's command
+  separator and survives the gateway's `shell_escape` as one word.
 
 ## OpenShift and cluster
 
@@ -616,10 +635,15 @@ facade, run inside the backend pod):
   tmux session. Other harnesses: opencode (ocbox) observed in
   `/sandbox/home` (footer, `/proc` cwd, probe file); qwen (qcbox), codex
   (cxbox) and claude (ccbox) were **not probed**.
-  Gap (inferred from the shim design, not run live, #154): a new tmux
-  window (`C-b c`) is not a child of the wrapper shell, so it would not
-  inherit the shim, and a hand-started `omp` there would lack
-  `--allow-home` and would move to `/tmp`, outside the agent volume.
+  **New-window gap reproduced (#154, live, 2026-10-26, `repro-154.md`).**
+  Console rev 31 (`d628ae8`): in a window opened with `C-b c` over
+  `/term/<agentId>`, `type omp` resolved to the binary, not the shim
+  function. The hand-started omp's `/proc/<pid>/cmdline` had neither
+  `--allow-home` nor `--model`, and `readlink /proc/<pid>/cwd` → `/tmp`.
+  The first window's omp stayed in `/sandbox/home` with both flags, and
+  `tmux list-panes -a` agreed (window 1 `omp` at `/tmp`). Fix: the
+  bootstrap sets the tmux server's `default-command` (ADR-004, #154
+  amendment).
   The qwen, codex and claude probe is tracked in #153.
 - **A share revoked between ticket mint and WS upgrade is caught at
   upgrade, not just at mint (#81, live, 2026-10-23, `verify-81-r1.md`

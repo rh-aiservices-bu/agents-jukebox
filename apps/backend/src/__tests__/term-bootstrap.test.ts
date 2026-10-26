@@ -1,13 +1,15 @@
 import { spawnSync } from 'node:child_process';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_HOME_MOUNT_PATH } from '../driver-config.js';
 import {
   agentBootstrapRecipe,
   attachCommand,
   harnessCliShim,
+  harnessNewWindowCommand,
   harnessWrapperScript,
   nameSocket,
 } from '../term/bootstrap.js';
@@ -57,6 +59,13 @@ function wrapperFor(cli: string): string {
   );
 }
 
+function newWindowFor(cli: string): string[] {
+  const shim = SHIM_TABLE[cli];
+  return shim === undefined
+    ? []
+    : ['set-option', '-g', 'default-command', `exec bash -c '${shim}exec bash -l'`, ';'];
+}
+
 describe('harnessWrapperScript', () => {
   it('rejects a non-bare-word cli', () => {
     expect(() => harnessWrapperScript('claude; rm')).toThrow();
@@ -86,6 +95,16 @@ describe('harnessCliShim', () => {
     expect(harnessCliShim('claude')).toBe('');
     expect(harnessCliShim('opencode')).toBe('');
     expect(harnessCliShim('unknown')).toBe('');
+  });
+});
+
+describe('harnessNewWindowCommand', () => {
+  it('rejects a non-bare-word cli', () => {
+    expect(() => harnessNewWindowCommand('omp; rm')).toThrow();
+  });
+
+  it('rejects an empty cli', () => {
+    expect(() => harnessNewWindowCommand('')).toThrow();
   });
 });
 
@@ -229,6 +248,7 @@ describe('agentBootstrapRecipe (#81, D7)', () => {
         nameSocket(name),
         '-f',
         '/dev/null',
+        ...newWindowFor(cli),
         'new-session',
         '-d',
         '-s',
@@ -264,6 +284,114 @@ describe('agentBootstrapRecipe (#81, D7)', () => {
     expect(() => agentBootstrapRecipe('agent-0123456789abc', 'nope')).toThrow();
   });
 });
+
+// #154 — run the real recipe on a real tmux server (socket isolated by
+// TMUX_TMPDIR), open a window and a split pane with no command (what
+// C-b c / C-b % do, so tmux runs default-command), start omp by hand in
+// each and read the argv + physical cwd a stub omp records. The stub
+// reproduces omp's own rule: cwd == $HOME without --allow-home → /tmp
+// (lessons.md, #81 round 3). default-shell is /bin/sh on purpose
+// (dash on Ubuntu CI): the default-command must not rely on it being bash.
+const HAS_TMUX = spawnSync('tmux', ['-V']).status === 0;
+describe.skipIf(!HAS_TMUX && process.env.CI !== 'true')(
+  'later tmux windows carry the CLI shim (#154, real tmux)',
+  () => {
+    const name = 'agent-0154000000abc';
+    let root = '';
+    let env: Record<string, string> = {};
+
+    afterEach(async () => {
+      // Kills only this test's own server, on its isolated TMUX_TMPDIR socket.
+      spawnSync('tmux', ['-L', nameSocket(name), 'kill-server'], { env });
+      if (root) await rm(root, { recursive: true, force: true });
+    });
+
+    it('a window and a pane opened later resolve omp to the shim: same flags, cwd stays $HOME', async () => {
+      // realpath: a symlinked tmpdir must not make $PWD differ from $HOME.
+      root = realpathSync(await mkdtemp(join(tmpdir(), 'tmux154-')));
+      const home = join(root, 'home');
+      const bin = join(root, 'bin');
+      const out = join(root, 'out');
+      const sock = join(root, 'sock');
+      for (const dir of [home, bin, out, sock]) await mkdir(dir);
+      // Login shells read it after /etc/profile, so the stub stays first on
+      // PATH on Debian-style profiles too.
+      await writeFile(join(home, '.bash_profile'), `export PATH=${bin}:"$PATH"\n`);
+      const stub = join(bin, 'omp');
+      await writeFile(
+        stub,
+        '#!/bin/bash\n' +
+          'case " $* " in *" --allow-home "*) ;; *) [ "$PWD" = "$HOME" ] && cd /tmp ;; esac\n' +
+          'rec=$' +
+          `{OMP_RECORD:-${out}/first}\n` +
+          '{ pwd -P; printf \'%s\\n\' "$@"; } > "$rec.tmp" && mv "$rec.tmp" "$rec"\n',
+      );
+      await chmod(stub, 0o755);
+      // Built from scratch so TMUX / TMUX_PANE from a developer's own tmux are dropped.
+      env = {
+        PATH: `${bin}:${process.env.PATH}`,
+        HOME: home,
+        TMUX_TMPDIR: sock,
+        SHELL: '/bin/sh',
+        TERM: 'xterm',
+        JUKEBOX_LLM_MODEL: 'pub/models/m1',
+      };
+      const recorded = async (path: string) => {
+        await vi.waitFor(() => expect(existsSync(path)).toBe(true), {
+          timeout: 10_000,
+          interval: 50,
+        });
+        return readFileSync(path, 'utf8').split('\n').filter(Boolean);
+      };
+
+      const recipe = agentBootstrapRecipe(name, 'ompbox');
+      // drop setsid (Linux-only; pinned by the exact-argv test), run tmux itself
+      const [cmd = '', ...argv] = recipe.slice(1);
+      argv[argv.indexOf('-c') + 1] = home; // /sandbox/home does not exist here
+      expect(spawnSync(cmd, argv, { env, cwd: root }).status).toBe(0);
+
+      // First window: the explicit wrapper still wins over default-command.
+      expect(await recorded(join(out, 'first'))).toEqual([
+        realpathSync(home),
+        '--allow-home',
+        '--model',
+        'aiand/pub/models/m1',
+      ]);
+
+      // cwd: home — a command-line client's new window starts in the client's
+      // cwd; the live key binding uses the session start dir, and there
+      // /sandbox/home == $HOME.
+      const tmux = (...args: string[]) =>
+        spawnSync('tmux', ['-L', nameSocket(name), ...args], { env, cwd: home });
+      expect(tmux('new-window', '-t', `=${name}:`).status).toBe(0);
+      expect(tmux('split-window', '-t', `=${name}:1`).status).toBe(0);
+
+      const targets = { window: `=${name}:1.0`, pane: `=${name}:1.1` };
+      for (const [label, target] of Object.entries(targets)) {
+        const record = join(out, label);
+        const keys = `type -t omp > ${record}.type; export OMP_RECORD=${record}; omp x "b c"`;
+        expect(tmux('send-keys', '-t', target, keys, 'Enter').status).toBe(0);
+      }
+      for (const label of Object.keys(targets)) {
+        const record = join(out, label);
+        const argvAndCwd = await recorded(record);
+        // One comparison so a failure shows the label, `type` and argv/cwd together.
+        expect({ label, type: readFileSync(`${record}.type`, 'utf8').trim(), argvAndCwd }).toEqual({
+          label,
+          type: 'function',
+          argvAndCwd: [
+            realpathSync(home),
+            '--allow-home',
+            '--model',
+            'aiand/pub/models/m1',
+            'x',
+            'b c',
+          ],
+        });
+      }
+    }, 30_000);
+  },
+);
 
 describe('attachCommand', () => {
   it('uses the exact-match session-only target', () => {

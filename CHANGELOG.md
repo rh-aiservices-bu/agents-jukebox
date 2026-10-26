@@ -187,6 +187,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- CI's Test job installs tmux for the term-bootstrap tmux test (#154).
+
 - Legacy sandbox routes are admin-only (#80, ADR-011 amended):
   `/api/sandboxes*` (list, get, logs, stop, start, delete) and `POST
   /api/term/ticket` now require `AUTH_ADMIN_GROUP` membership (403
@@ -329,6 +331,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- A window or pane opened later in an agent terminal (`C-b c`, `C-b %`)
+  now gets the harness CLI shim (#154): the bootstrap sets the per-agent
+  tmux server's `default-command` to define the same compile-time-literal
+  function before the login shell. Before, a hand-started omp there
+  lacked `--allow-home`/`--model` and moved to `/tmp`, off the agent
+  volume. Sessions started before the upgrade get it at their next
+  Stop/Start.
 - Terminal attach for a repo name containing `.` (#69): the attach
   target was `-t <name>`, which tmux 3.7c parses as a pane reference for
   a dotted name and fails; it is now `-t '=<name>:'` (exact match,
