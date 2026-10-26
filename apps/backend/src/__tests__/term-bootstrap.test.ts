@@ -331,7 +331,12 @@ describe.skipIf(!HAS_TMUX && process.env.CI !== 'true')(
     afterEach(async () => {
       // Kills only this test's own server, on its isolated TMUX_TMPDIR socket.
       spawnSync('tmux', ['-L', nameSocket(name), 'kill-server'], { env });
-      if (root) await rm(root, { recursive: true, force: true });
+      // kill-server returns before the panes' interactive login bashes have
+      // exited: each saves $HOME/.bash_history on the SIGHUP, which can land
+      // mid-rm (ENOTEMPTY on home). rm's documented retry re-runs the whole
+      // removal on ENOTEMPTY with linear backoff (≤5.5 s total); a directory
+      // that stays non-empty still fails.
+      if (root) await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     });
 
     it('a window and a pane opened later resolve omp to the shim: same flags, cwd stays $HOME', async () => {
