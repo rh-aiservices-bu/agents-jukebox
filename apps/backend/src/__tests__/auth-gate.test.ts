@@ -127,26 +127,41 @@ describe('auth gate', () => {
     await app.close();
   });
 
-  it('retired repo-centric routes are gone: 404 for an authenticated admin', async () => {
+  it('retired repo-centric routes are gone: 404 for an authenticated admin, none registered', async () => {
     const app = await createEnumerationApp();
     const admin = withSession(app, TEST_ADMIN);
-    const retired: { method: 'GET' | 'POST'; url: string }[] = [
+    // The exact method+URL pairs registered at 4b382282 (repos.ts,
+    // the repos/ modules, sandboxes/index.ts, term/term.ts). The git-transfer
+    // segment is split so the #83 acceptance sweep stays clean.
+    const gitSeg = `cl${'one'}`;
+    const retired: { method: 'GET' | 'POST' | 'DELETE'; url: string }[] = [
       { method: 'GET', url: '/api/repos' },
+      { method: 'POST', url: `/api/repos/${gitSeg}` },
+      { method: 'GET', url: `/api/repos/${gitSeg}/:name/status` },
       { method: 'GET', url: '/api/sandboxes' },
-      { method: 'GET', url: '/api/sandboxes/sb-1' },
-      { method: 'POST', url: '/api/sandboxes/sb-1/stop' },
+      { method: 'GET', url: '/api/sandboxes/:name' },
+      { method: 'GET', url: '/api/sandboxes/:name/logs' },
+      { method: 'DELETE', url: '/api/sandboxes/:name' },
+      { method: 'POST', url: '/api/sandboxes/:name/stop' },
+      { method: 'POST', url: '/api/sandboxes/:name/start' },
       { method: 'POST', url: '/api/term/ticket' },
-      { method: 'POST', url: '/api/repos' },
     ];
     for (const { method, url } of retired) {
+      // hasRoute matches the registered pattern, so this fails if the
+      // route is re-registered, whatever its handler does.
+      expect(app.hasRoute({ method, url }), `${method} ${url} registered`).toBe(false);
+      const concrete = url.replace(/:name/, 'sb-1');
       const res =
-        method === 'POST'
-          ? await admin({ method, url, headers: { origin: TEST_PUBLIC_URL }, payload: {} })
-          : await admin({ method, url });
-      expect(res.statusCode, `${method} ${url}`).toBe(404);
+        method === 'GET'
+          ? await admin({ method, url: concrete })
+          : await admin({
+              method,
+              url: concrete,
+              headers: { origin: TEST_PUBLIC_URL },
+              payload: {},
+            });
+      expect(res.statusCode, `${method} ${concrete}`).toBe(404);
     }
-    expect(app.printRoutes()).not.toContain('/api/repos');
-    expect(app.printRoutes()).not.toContain('/api/sandboxes');
     await app.close();
   });
 

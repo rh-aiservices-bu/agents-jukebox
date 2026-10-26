@@ -1,7 +1,8 @@
 # ADR-004 — Sessions: tmux inside the sandbox, xterm.js in the browser
 
 Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
-· amended by #69 (2026-10-22), #70 (2026-10-23) and #81 (2026-10-23)
+· amended by #69 (2026-10-22), #70 (2026-10-23), #81 (2026-10-23)
+· and #83 (2026-10-26)
 
 > **Amended by #81 (2026-10-23) — agent sessions.** For the per-agent
 > terminal (`/term/:agentId`), `agentBootstrapRecipe` starts the

@@ -1,6 +1,6 @@
 # ADR-009 — Launch-flow gateway contract: raw createSandbox, S6 overlay-only spec, deterministic requestId, stateless launch
 
-> **Amended by #83 (2026-10-26).** The launch and clone flows, the `<harness>-<repo>` naming, the `/api/sandboxes*` route names and the `repos-clone` template are gone from the code (M8 item 8.7); §1-§3 and those route names below are historical. The requestId and replay rules below are carried on only by `agents/runtime.ts`. Replay-state facts folded in from the superseded ADR-008 (live-verified 2026-10-12, relied on by the bump-once logic, `isReplayBumpTrigger` in `gateway/client.ts`):
+> **Amended by #83 (2026-10-26).** The launch and clone flows, the `<harness>-<repo>` naming, the `/api/sandboxes*` route names and the `repos-clone` template are gone from the code (M8 item 8.7); §1-§3 and those route names below are historical. The requestId and replay rules below are carried on only by `agents/runtime.ts` and `gateway/client.ts`. Replay-state facts folded in from the superseded ADR-008 (live-verified 2026-10-12, relied on by the bump-once logic, `isReplayBumpTrigger` in `gateway/client.ts`):
 >
 > - `request_id` replay covers a **lost response** only.
 > - A consumed id retried with a different payload fails `REQUEST_ID_PAYLOAD_MISMATCH` (`failed_precondition`).
