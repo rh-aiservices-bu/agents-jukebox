@@ -17,20 +17,14 @@ export interface BackendConfig {
   oidcClientSecretPath?: string; // OIDC_CLIENT_SECRET_PATH — optional; mounted-Secret file PATH, never the material (invariant 6)
   oidcAudience?: string; // OIDC_AUDIENCE — optional; the gateway's resource-server client name (ADR-007)
   workspace: string; // OPENSHELL_WORKSPACE, default 'default'
-  cloneTemplate: string; // OPENSHELL_CLONE_TEMPLATE, default 'repos-clone'
-  gitProviderName: string; // GIT_PROVIDER_NAME, required — provider NAME only, never material
   sharedEnvConfigMap: string; // SHARED_ENV_CONFIGMAP, default 'agents-jukebox-shared-env' — ConfigMap NAME only, read by M3-c via the backend SA (ADR-006 channel 1)
   sharedEnvNamespace?: string; // SHARED_ENV_NAMESPACE, optional, no default — in-cluster consumer falls back to the SA namespace file; host-side operator flows set it explicitly
-  reposRoot: string; // REPOS_ROOT, default '/sandbox/repos' — same root #22's list route scans
   harnessCatalog: Record<Harness, HarnessRuntimeConfig>; // D8 defaults (image/resources only, #80: templates removed)
   providers: Record<Harness, string>; // D6 defaults (DEFAULT_PROVIDERS); LAUNCH_PROVIDER_<HARNESS> env-overridable per harness; '' = attach none
-  reposPvcClaim: string; // REPOS_PVC_CLAIM, default 'repos-pvc'
   port: number; // PORT, default 3000
   termMaxFrameBytes: number; // TERM_MAX_FRAME_BYTES, default 65536 — ws maxPayload + JSON-level frame bound
   termStdinWatermarkBytes: number; // TERM_STDIN_WATERMARK_BYTES, default 4194304 — supervisor's 4 MiB pending-stdin bound
   termIdleCloseMs: number; // TERM_IDLE_CLOSE_MS, default 55000 — peer-idle close under the supervisor's 60 s
-  cloneSweepIntervalMs: number; // CLONE_SWEEP_INTERVAL_MS, default 60000 — #31 orphan-sweeper tick period
-  cloneOrphanAgeMs: number; // CLONE_ORPHAN_AGE_MS, default 600000 — #31 terminal-phase age threshold (10 min)
 }
 
 /** Per-harness sandbox runtime shape (D8 as amended by #80/ADR-014: the
@@ -89,27 +83,6 @@ export const DEFAULT_PROVIDERS: Record<Harness, string> = {
   qcbox: 'm8-qcbox-qwen-maas',
   cxbox: 'm8-cxbox-codex-maas',
   ompbox: 'm8-ompbox-omp-maas',
-};
-
-/** #39 (M3-c) — the clone flow's sixth template; its own literal, not
- * derived from `HarnessRuntimeConfig` (#80/ADR-014 dropped that type's
- * `templateName` field along with every other gateway workload template —
- * `repos/clone.ts` is the one caller left using a template at all, until
- * #87/8.7). Image reuses the ccbox D8 row's tagged reference (one drifting
- * ccbox tag, not two — the M1 fixture's tagless image at status.md:416
- * predates D8); resources are the repos-clone precedent. The effective
- * template name is config.cloneTemplate (OPENSHELL_CLONE_TEMPLATE), not
- * this constant's templateName. */
-export const DEFAULT_CLONE_TEMPLATE: {
-  templateName: string;
-  image: string;
-  cpu: string;
-  memory: string;
-} = {
-  templateName: 'repos-clone',
-  image: DEFAULT_HARNESS_CATALOG.ccbox.image,
-  cpu: '2',
-  memory: '4Gi',
 };
 
 /** The built SPA, resolved relative to this module: apps/backend/{src,dist}/config.* → apps/frontend/dist
@@ -171,8 +144,6 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   const termMaxFrameBytes = positiveIntEnv(env, 'TERM_MAX_FRAME_BYTES', 65536);
   const termStdinWatermarkBytes = positiveIntEnv(env, 'TERM_STDIN_WATERMARK_BYTES', 4194304);
   const termIdleCloseMs = positiveIntEnv(env, 'TERM_IDLE_CLOSE_MS', 55000);
-  const cloneSweepIntervalMs = positiveIntEnv(env, 'CLONE_SWEEP_INTERVAL_MS', 60_000);
-  const cloneOrphanAgeMs = positiveIntEnv(env, 'CLONE_ORPHAN_AGE_MS', 600_000);
 
   const clientCert = readPemFile(env, 'OPENSHELL_CLIENT_CERT');
   const clientKey = readPemFile(env, 'OPENSHELL_CLIENT_KEY');
@@ -221,23 +192,17 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     clientKey,
     caCert: readPemFile(env, 'OPENSHELL_CA_CERT'),
     workspace: env.OPENSHELL_WORKSPACE ?? 'default',
-    cloneTemplate: env.OPENSHELL_CLONE_TEMPLATE ?? 'repos-clone',
     sharedEnvConfigMap: env.SHARED_ENV_CONFIGMAP ?? 'agents-jukebox-shared-env',
     sharedEnvNamespace: env.SHARED_ENV_NAMESPACE || undefined, // empty = unset — SA-namespace fallback still fires (fix r1)
     oidcIssuer: env.OIDC_ISSUER || undefined,
     oidcClientId: env.OIDC_CLIENT_ID || undefined,
     oidcClientSecretPath: env.OIDC_CLIENT_SECRET_PATH || undefined,
     oidcAudience: env.OIDC_AUDIENCE || undefined,
-    gitProviderName: requiredEnv(env, 'GIT_PROVIDER_NAME'),
-    reposRoot: env.REPOS_ROOT ?? '/sandbox/repos',
     harnessCatalog,
     providers,
-    reposPvcClaim: env.REPOS_PVC_CLAIM ?? 'repos-pvc',
     port,
     termMaxFrameBytes,
     termStdinWatermarkBytes,
     termIdleCloseMs,
-    cloneSweepIntervalMs,
-    cloneOrphanAgeMs,
   };
 }

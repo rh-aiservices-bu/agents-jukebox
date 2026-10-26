@@ -2,15 +2,13 @@
  * Terminal bridge: browser websocket → gRPC exec stream (S3 transport boundary).
  *
  * The backend proxies the OpenShell gateway's gRPC exec stream over a plain
- * websocket. Two upgrade targets share this one raw listener:
- *   - `/term/:agentId` (#81) — the per-agent terminal. A ticket is minted by
- *     `POST /api/agents/:id/term/ticket` (agents/routes.ts, route 10),
- *     bound to the agent id plus a principal snapshot taken at mint. The
- *     upgrade re-authorizes against a fresh row (`decideAgentAccess`) before
- *     attaching — defense in depth, closing the mint→upgrade TOCTOU
- *     (overview.md § Terminal frame protocol).
- *   - `/term/<sandboxName>` (legacy) — admin-only since #80, minted by
- *     `POST /api/term/ticket`; stays unchanged until 8.7 removes it (#83).
+ * websocket. The one upgrade target on this raw listener is
+ * `/term/:agentId` (#81), the per-agent terminal. A ticket is minted only by
+ * `POST /api/agents/:id/term/ticket` (agents/routes.ts), bound to the agent
+ * id plus a principal snapshot taken at mint. The upgrade re-authorizes
+ * against a fresh row (`decideAgentAccess`) before attaching — defense in
+ * depth, closing the mint→upgrade TOCTOU (overview.md § Terminal frame
+ * protocol).
  *
  * xterm.js on the frontend speaks the frame protocol defined in the issue
  * spec (Decision 2026-10-13, OQ-5) and documented in overview.md.
@@ -18,10 +16,8 @@
  * tmux layout: each sandbox gets a socket-named tmux server
  * (`tmux -L jukebox-<name> -f /dev/null`). The bridge idempotently bootstraps
  * a detached session on connect (durable setsid daemonization — S3) and then
- * attaches to it, so the PTY outlives any single websocket connection. For a
- * legacy worker sandbox (`<harness>-<repo>`) the bootstrap starts the harness
- * CLI inside that session cwd'd into the repo (#69, bootstrap.ts); for an
- * agent sandbox it starts the agent's harness CLI cwd'd into its home mount
+ * attaches to it, so the PTY outlives any single websocket connection. The
+ * bootstrap starts the agent's harness CLI cwd'd into its home mount
  * (#81, D7). On exit the pane drops to a login shell. Stop deletes the pod,
  * so the next attach after Start re-bootstraps a fresh harness session
  * (`HOME` persists across Stop/Start, #83/#84 — no in-pane continuity).
@@ -41,7 +37,7 @@
 
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
-import type { Agent, TermTicketResponse } from '@agents-jukebox/shared';
+import type { Agent } from '@agents-jukebox/shared';
 import {
   TERM_CLOSE_AGENT_NOT_RUNNING,
   TERM_CLOSE_INVALID_FRAME,
@@ -60,7 +56,7 @@ import {
   type TermSessionControl,
   type TermStreamEvent,
 } from '../gateway/client.js';
-import { agentBootstrapRecipe, attachCommand, bootstrapRecipe, nameSocket } from './bootstrap.js';
+import { agentBootstrapRecipe, attachCommand, nameSocket } from './bootstrap.js';
 
 export interface TermDeps {
   gateway: GatewayClient;
@@ -69,7 +65,7 @@ export interface TermDeps {
   tickets?: TicketStore;
   allowedOrigin?: string;
   // #81 — needed to re-authorize and bootstrap an agent terminal; absent
-  // when no agent API is wired (legacy-only test apps).
+  // when no agent API is wired (every upgrade is then refused 401).
   agents?: {
     store: Pick<AgentStore, 'getAgentWithShares'>;
     runtime: Pick<AgentRuntime, 'statusOf'>;
@@ -176,21 +172,15 @@ function rejectUpgrade(socket: Duplex, status: 401 | 403 | 404 | 500, code: stri
   socket.end(response);
 }
 
-/** The gateway sandbox name, bootstrap recipe and (for an agent) a
- *  pre-attach running check — unifies the legacy name-based path and the
- *  #81 per-agent path inside `handleSocket` (D5). */
+/** The gateway sandbox name, bootstrap recipe and a pre-attach running
+ *  check for an agent terminal, consumed by `handleSocket` (D5). */
 interface TermTarget {
   sandboxName: string;
   recipe: () => string[];
-  precheck?: () => Promise<'ok' | 'not_running'>;
-  // Present on the agent path only (quality review L3) — lets the 4409
-  // precheck close log which agent a "not running" report belongs to
-  // without a DB lookup; the legacy path has no agent to name.
-  agentId?: string;
-}
-
-function legacyTarget(sandboxName: string): TermTarget {
-  return { sandboxName, recipe: () => bootstrapRecipe(sandboxName) };
+  precheck: () => Promise<'ok' | 'not_running'>;
+  // Lets the 4409 precheck close log which agent a "not running" report
+  // belongs to without a DB lookup (quality review L3).
+  agentId: string;
 }
 
 function agentTarget(agent: Agent, runtime: Pick<AgentRuntime, 'statusOf'>): TermTarget {
@@ -207,44 +197,6 @@ function agentTarget(agent: Agent, runtime: Pick<AgentRuntime, 'statusOf'>): Ter
 
 export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
   const { config, tickets, allowedOrigin, agents } = deps;
-
-  // #80 (D9, closing the F5 authorization gap, invariant 8/ADR-011):
-  // ticket issuance has no per-sandbox ownership check (any authenticated
-  // caller could name any sandbox) — admin-only until a scoped,
-  // agent-aware ticket path exists (#81 adds that path:
-  // `POST /api/agents/:id/term/ticket`, agents/routes.ts). A non-admin
-  // session gets 403 `forbidden`. Replaced for agents by that route;
-  // removed in 8.7 (#83).
-  app.post<{ Body: { sandbox?: unknown } }>(
-    '/api/term/ticket',
-    { preHandler: app.requireAdmin },
-    async (request, reply) => {
-      const sandbox = request.body?.sandbox;
-      if (
-        typeof sandbox !== 'string' ||
-        sandbox.length === 0 ||
-        sandbox.includes('/') ||
-        sandbox.length > NAME_MAX_LENGTH ||
-        !NAME_PATTERN.test(sandbox)
-      ) {
-        return reply
-          .code(400)
-          .send({ error: { code: 'invalid_name', message: 'invalid sandbox name' } });
-      }
-      if (tickets === undefined) {
-        return reply
-          .code(503)
-          .send({ error: { code: 'auth_unavailable', message: 'ticket issuance unavailable' } });
-      }
-      const { ticket, expiresAt } = tickets.issue({
-        kind: 'sandbox',
-        sandbox,
-        sub: request.user.sub,
-      });
-      const response: TermTicketResponse = { ticket, expiresAt: new Date(expiresAt).toISOString() };
-      return response;
-    },
-  );
 
   const wss = new WebSocketServer({
     noServer: true,
@@ -279,7 +231,7 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
     req: IncomingMessage,
     socket: Duplex,
     head: Buffer,
-    consumed: Extract<TermTicket, { kind: 'agent' }>,
+    consumed: TermTicket,
     params: URLSearchParams,
   ): Promise<void> {
     try {
@@ -333,7 +285,7 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
     }
     // Percent-decode defensively (mirrors plugin.ts's gate normalisation):
     // an undecodable pathname is kept raw, which still fails the
-    // '/term/' prefix check or the NAME_PATTERN check below — never a
+    // '/term/' prefix check or the ticket-binding check below — never a
     // bypass, only fail-closed.
     let pathname = url.pathname;
     try {
@@ -364,45 +316,14 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
 
     const name = pathname.slice('/term/'.length);
 
-    if (consumed.kind === 'agent') {
-      // Ticket bound elsewhere (another agent id, or a sandbox-name path):
-      // 401, never a shape check — the mint only ever binds ids that
-      // passed AGENT_ID_PATTERN via the store, so equality implies the
-      // same shape (D4). A missing `agents` dep is checked once, inside
-      // `upgradeAgent` (quality review L4) — it also answers 401.
-      if (name !== consumed.agentId) {
-        rejectUpgrade(socket, 401, 'unauthenticated');
-        return;
-      }
-      void upgradeAgent(req, socket, head, consumed, url.searchParams);
-      return;
-    }
-
-    // Legacy `kind: 'sandbox'` path — exact order and codes unchanged.
-    if (
-      name.length === 0 ||
-      name.includes('/') ||
-      name.length > NAME_MAX_LENGTH ||
-      !NAME_PATTERN.test(name)
-    ) {
-      // Complete the handshake first so the client gets a real close code
-      // (4404) for a shape-invalid name, before any gateway interaction.
-      wss.handleUpgrade(req, socket, head, (ws) => {
-        ws.on('error', onEarlyWsError);
-        ws.close(TERM_CLOSE_NOT_FOUND);
-      });
-      return;
-    }
-
-    if (consumed.sandbox !== name) {
+    // A ticket bound to another agent id (or any other path): 401, never a
+    // shape check — the mint only ever binds ids that passed
+    // AGENT_ID_PATTERN via the store, so equality implies the same shape.
+    if (name !== consumed.agentId) {
       rejectUpgrade(socket, 401, 'unauthenticated');
       return;
     }
-
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      ws.on('error', onEarlyWsError);
-      void handleSocket(ws, legacyTarget(name), url.searchParams, deps);
-    });
+    void upgradeAgent(req, socket, head, consumed, url.searchParams);
   });
 }
 
@@ -415,7 +336,7 @@ async function handleSocket(
   const { gateway, app } = deps;
   const { sandboxName } = target;
   try {
-    if (target.precheck !== undefined && (await target.precheck()) === 'not_running') {
+    if ((await target.precheck()) === 'not_running') {
       app.log.debug({ agentId: target.agentId }, 'term attach: agent not running, closing 4409');
       ws.close(TERM_CLOSE_AGENT_NOT_RUNNING);
       return;

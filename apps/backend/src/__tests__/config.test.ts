@@ -7,7 +7,6 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   type BackendConfig,
-  DEFAULT_CLONE_TEMPLATE,
   DEFAULT_HARNESS_CATALOG,
   DEFAULT_PROVIDERS,
   DEFAULT_STATIC_DIR,
@@ -18,14 +17,9 @@ import {
 // Invariant 5 (AGENTS.md): one image per harness, pinned by digest.
 const PINNED_IMAGE_PATTERN = /^quay\.io\/guimou\/(cc|oc|qc|cx|omp)box:[\w.-]+@sha256:[0-9a-f]{64}$/;
 
-describe('DEFAULT_HARNESS_CATALOG / DEFAULT_CLONE_TEMPLATE images (invariant 5)', () => {
+describe('DEFAULT_HARNESS_CATALOG images (invariant 5)', () => {
   it.each(HARNESS_NAMES)('pins %s by tag@digest', (harness: Harness) => {
     expect(DEFAULT_HARNESS_CATALOG[harness].image).toMatch(PINNED_IMAGE_PATTERN);
-  });
-
-  it('pins the clone template by tag@digest, reusing the ccbox row', () => {
-    expect(DEFAULT_CLONE_TEMPLATE.image).toMatch(PINNED_IMAGE_PATTERN);
-    expect(DEFAULT_CLONE_TEMPLATE.image).toBe(DEFAULT_HARNESS_CATALOG.ccbox.image);
   });
 });
 
@@ -55,7 +49,6 @@ describe('loadConfig (providers + shared env keys)', () => {
       OPENSHELL_GATEWAY: 'https://127.0.0.1:18080',
       OPENSHELL_CLIENT_CERT: cert,
       OPENSHELL_CLIENT_KEY: key,
-      GIT_PROVIDER_NAME: 'git-provider',
       ...overrides,
     };
     return loadConfig(env);
@@ -118,35 +111,19 @@ describe('loadConfig (providers + shared env keys)', () => {
     }
   });
 
-  it('defaults the #31 orphan-sweeper knobs to the ratified values', async () => {
-    const config = await loadWith({});
-    expect(config.cloneSweepIntervalMs).toBe(60_000);
-    expect(config.cloneOrphanAgeMs).toBe(600_000);
-  });
-
-  it('CLONE_SWEEP_INTERVAL_MS / CLONE_ORPHAN_AGE_MS overrides are honored', async () => {
-    const config = await loadWith({
-      CLONE_SWEEP_INTERVAL_MS: '5000',
-      CLONE_ORPHAN_AGE_MS: '120000',
-    });
-    expect(config.cloneSweepIntervalMs).toBe(5000);
-    expect(config.cloneOrphanAgeMs).toBe(120000);
-  });
-
-  it('CLONE_SWEEP_INTERVAL_MS / CLONE_ORPHAN_AGE_MS fail loud on non-positive-integer values', async () => {
-    await expect(loadWith({ CLONE_SWEEP_INTERVAL_MS: 'abc' })).rejects.toThrow(
-      'CLONE_SWEEP_INTERVAL_MS',
-    );
-    await expect(loadWith({ CLONE_SWEEP_INTERVAL_MS: '0' })).rejects.toThrow(
-      'CLONE_SWEEP_INTERVAL_MS',
-    );
-    await expect(loadWith({ CLONE_SWEEP_INTERVAL_MS: '-1' })).rejects.toThrow(
-      'CLONE_SWEEP_INTERVAL_MS',
-    );
-    await expect(loadWith({ CLONE_SWEEP_INTERVAL_MS: '1.5' })).rejects.toThrow(
-      'CLONE_SWEEP_INTERVAL_MS',
-    );
-    await expect(loadWith({ CLONE_ORPHAN_AGE_MS: '0' })).rejects.toThrow('CLONE_ORPHAN_AGE_MS');
+  it('loadConfig no longer requires GIT_PROVIDER_NAME', async () => {
+    const dir = await makeTempDir('cfg-');
+    const cert = join(dir, 'client.crt');
+    const key = join(dir, 'client.key');
+    await writeFile(cert, 'CERT\n');
+    await writeFile(key, 'KEY\n');
+    const env: Record<string, string | undefined> = {
+      OPENSHELL_GATEWAY: 'https://127.0.0.1:18080',
+      OPENSHELL_CLIENT_CERT: cert,
+      OPENSHELL_CLIENT_KEY: key,
+    };
+    expect(env.GIT_PROVIDER_NAME).toBeUndefined();
+    expect(() => loadConfig(env)).not.toThrow();
   });
 
   it('leaves the oidc fields unset by default', async () => {
