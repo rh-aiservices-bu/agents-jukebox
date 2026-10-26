@@ -203,15 +203,24 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   new-session …` on a live server exits 1 (`duplicate session`) and keeps
   the option (local 3.8). A standalone `;` argv element is tmux's command
   separator and survives the gateway's `shell_escape` as one word.
-- **`setsid` hides the bootstrap's exit status.** The OpenShell v0.1.5
+- **`setsid` can hide the bootstrap's exit status.** The OpenShell v0.1.5
   supervisor starts every non-PTY exec in its own process group
-  (`boundary_exec.rs` → `setpgid(0,0)`, source-read for #154), and
-  `setsid` run as a group leader forks and exits 0 at once (local probe:
-  `setsid sh -c 'exit 3'` → 0 as group leader, 3 otherwise). So a failed
-  `set-option` in the recipe shows only as no session; inferred, not run
-  live: the attach then fails with an `exit` frame and tmux's error text,
-  not the `internal` frame, and term.ts's duplicate-session re-check is
-  skipped.
+  (`boundary_exec.rs` → `setpgid(0,0)`, source-read for #154), with the
+  login shell (`bash -lc "<recipe>"`) as the group leader. By default
+  bash execs a single simple command in place, so `setsid` inherits that
+  leadership, forks and exits 0 at once; a trap set while the profile is
+  sourced (`/etc/profile`, `/etc/profile.d/*` or the agent's
+  `~/.bash_profile`; e.g. on `EXIT`) stops the in-place exec and the real
+  status comes back (local probe, bash 5.3, not live:
+  `bash -lc "setsid sh -c 'exit 3'"` → 3 as a non-leader child, 0 as
+  group leader, 3 as group leader with `trap true EXIT;` or
+  `trap true INT;` first).
+  Inferred, not run live: a failed `set-option` leaves no session either
+  way; by default the attach then fails with an `exit` frame and tmux's
+  error text and term.ts's duplicate-session re-check is skipped, while
+  with such a trap the re-check runs, finds no server and sends the
+  `internal` frame. A live check must accept either frame and rely on
+  `show-options -gv default-command` and the session's presence.
 
 ## OpenShift and cluster
 

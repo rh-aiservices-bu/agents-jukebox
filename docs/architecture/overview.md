@@ -109,7 +109,7 @@ compile-time-literal shell function of the CLI's own name
 (`export -f`'d) that reads the sandbox's actual inference env at run
 time and falls back to the bare CLI when it is unset; the bootstrap also
 sets it as the tmux server's `default-command`, so a later window or pane
-gets it too (#154) — never a config
+opened without a command of its own gets it too (#154) — never a config
 coupling in `term.ts`.
 
 ccbox is wired (derived env, profile credential, binary) but excluded

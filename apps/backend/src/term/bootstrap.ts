@@ -92,7 +92,8 @@ const HARNESS_CLI_PATTERN = /^[a-z]+$/;
 /**
  * #70 D4 — per-CLI shell function shim, `export -f`'d so it shadows the
  * bare command for the rest of this shell, `exec bash -l` after it and —
- * via `harnessNewWindowCommand` — every later tmux window or pane.
+ * via `harnessNewWindowCommand` — every later tmux window or pane opened
+ * without a command of its own.
  * Every value here is a fixed literal; the only run-time inputs are the
  * double-quoted env expansions, resolved by the sandbox's shell, never by
  * this module. A CLI with no entry (ccbox's `claude`, ocbox's `opencode`)
