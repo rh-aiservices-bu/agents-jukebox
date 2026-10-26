@@ -1,13 +1,10 @@
 /**
- * Terminal bridge client (#27, #74, #81) — xterm host over the `/term/…`
- * websocket. Two targets, discriminated by props: an agent terminal
- * (`agentId`/`label`, ticket minted through `getAgentTermTicket` →
- * `apiJson`, so a 401 also ends the SPA session via `auth:unauthorized`,
- * #82) and the legacy name-based sandbox terminal (`sandboxName`, ticket
- * minted through the unchanged plain `fetch(TERM_TICKET_PATH, …)` —
- * admin-only until 8.7, #83). Frame protocol: `docs/architecture/overview.md`
- * § Terminal frame protocol; constants and path builders from
- * `@agents-jukebox/shared` (`src/term.ts`).
+ * Terminal bridge client (#27, #74, #81) — xterm host over the
+ * `/term/:agentId` websocket for one agent (`agentId`/`label`). The ticket
+ * is minted through `getAgentTermTicket` → `apiJson`, so a 401 also ends
+ * the SPA session via `auth:unauthorized` (#82). Frame protocol:
+ * `docs/architecture/overview.md` § Terminal frame protocol; constants and
+ * path builders from `@agents-jukebox/shared` (`src/term.ts`).
  *
  * Reconnect state machine (#81, D9): a close without an in-band frame is
  * either terminal (not-running, not-found, protocol error, normal close)
@@ -36,8 +33,6 @@ import {
   TERM_CLOSE_AGENT_NOT_RUNNING,
   TERM_CLOSE_INVALID_FRAME,
   TERM_CLOSE_NOT_FOUND,
-  TERM_TICKET_PATH,
-  type TermTicketResponse,
 } from '@agents-jukebox/shared';
 import { Alert, AlertActionLink } from '@patternfly/react-core';
 import { FitAddon } from '@xterm/addon-fit';
@@ -47,11 +42,7 @@ import { useEffect, useRef, useState } from 'react';
 import { AGENT_NOT_RUNNING_MESSAGE, getAgentTermTicket } from '../lib/agentApi';
 import { ApiError } from '../lib/api';
 
-// The `sandboxName` arm (and every reference to it below) is deleted in
-// 8.7 (#83) once the legacy name-based surface is removed.
-export type TerminalProps =
-  | { agentId: string; label: string; sandboxName?: never }
-  | { sandboxName: string; agentId?: never; label?: never };
+export type TerminalProps = { agentId: string; label: string };
 
 export const RECONNECT_BASE_MS = 1000;
 export const RECONNECT_MAX_MS = 15_000;
@@ -110,7 +101,7 @@ function showsReconnect(status: TerminalStatus): boolean {
 }
 
 export function Terminal(props: TerminalProps) {
-  const { agentId, label, sandboxName } = props;
+  const { agentId, label } = props;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const openSocketRef = useRef<((opts?: { resetAttempts?: boolean }) => void) | null>(null);
@@ -269,58 +260,32 @@ export function Terminal(props: TerminalProps) {
 
       void (async (): Promise<void> => {
         let ticket: string;
-        if (agentId !== undefined) {
-          try {
-            const body = await getAgentTermTicket(agentId);
-            ticket = body.ticket;
-          } catch (err) {
-            if (!isCurrent()) {
-              return;
-            }
-            if (err instanceof ApiError) {
-              if (err.status === 401) {
-                setStatus({ kind: 'error', message: 'not signed in — reload to sign in' });
-                return;
-              }
-              if (err.status === 404 && err.code === 'agent_not_found') {
-                setStatus({
-                  kind: 'error',
-                  message: 'This agent does not exist, or it is not shared with you.',
-                });
-                return;
-              }
-              if (err.status === 409 && err.code === 'agent_not_running') {
-                setStatus({ kind: 'not-running' });
-                return;
-              }
-            }
-            scheduleRetry(isCurrent);
+        try {
+          const body = await getAgentTermTicket(agentId);
+          ticket = body.ticket;
+        } catch (err) {
+          if (!isCurrent()) {
             return;
           }
-        } else {
-          try {
-            const res = await fetch(TERM_TICKET_PATH, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              credentials: 'same-origin',
-              body: JSON.stringify({ sandbox: sandboxName }),
-            });
-            if (res.status === 401) {
-              if (isCurrent()) {
-                setStatus({ kind: 'error', message: 'not signed in — reload to sign in' });
-              }
+          if (err instanceof ApiError) {
+            if (err.status === 401) {
+              setStatus({ kind: 'error', message: 'not signed in — reload to sign in' });
               return;
             }
-            if (!res.ok) {
-              scheduleRetry(isCurrent);
+            if (err.status === 404 && err.code === 'agent_not_found') {
+              setStatus({
+                kind: 'error',
+                message: 'This agent does not exist, or it is not shared with you.',
+              });
               return;
             }
-            const resBody = (await res.json()) as TermTicketResponse;
-            ticket = resBody.ticket;
-          } catch {
-            scheduleRetry(isCurrent);
-            return;
+            if (err.status === 409 && err.code === 'agent_not_running') {
+              setStatus({ kind: 'not-running' });
+              return;
+            }
           }
+          scheduleRetry(isCurrent);
+          return;
         }
         if (!isCurrent()) {
           return;
@@ -328,7 +293,7 @@ export function Terminal(props: TerminalProps) {
 
         let sawTerminalFrame = false;
         const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-        const path = agentId !== undefined ? agentTermPath(agentId) : `/term/${sandboxName}`;
+        const path = agentTermPath(agentId);
         const url = new URL(`${protocol}://${window.location.host}${path}`);
         url.searchParams.set('ticket', ticket);
         const ws = new WebSocket(url);
@@ -364,13 +329,11 @@ export function Terminal(props: TerminalProps) {
             return;
           }
           if (code === TERM_CLOSE_NOT_FOUND) {
-            // Legacy path (D1): a shape-invalid sandbox name. The
-            // per-agent path can also land here — the shared backend
-            // catch closes 4404 whenever the gateway reports the sandbox
-            // missing after the handshake (e.g. stop/remove racing the
-            // attach); an agent that no longer exists or is no longer
-            // shared is instead a raw 404 at upgrade, surfaced through
-            // the mint retry path above.
+            // The backend closes 4404 only when the gateway reports the
+            // sandbox missing after the handshake (e.g. stop/remove
+            // racing the attach); an agent that no longer exists or is no
+            // longer shared is instead a raw 404 at upgrade, surfaced
+            // through the mint retry path above.
             setStatus({ kind: 'error', message: 'The sandbox was not found.' });
             return;
           }
@@ -419,10 +382,8 @@ export function Terminal(props: TerminalProps) {
       wsRef.current = null;
       term.dispose();
     };
-    // Exactly one of agentId/sandboxName is defined for the lifetime of a
-    // mounted instance (the discriminated props never switch kind without
-    // a remount — callers key on id/name); either changing is a new target.
-  }, [agentId, sandboxName]);
+    // A different agent id is a new target.
+  }, [agentId]);
 
   const handleReconnect = (): void => {
     const previous = wsRef.current;
@@ -434,7 +395,7 @@ export function Terminal(props: TerminalProps) {
     openSocketRef.current?.({ resetAttempts: true });
   };
 
-  const terminalLabel = agentId !== undefined ? `agent ${label}` : `sandbox ${sandboxName}`;
+  const terminalLabel = `agent ${label}`;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', width: '100%' }}>

@@ -3,7 +3,7 @@
  * state/routing library (`apps/frontend/AGENTS.md`). Polls `GET /api/agents`
  * every 5 s while at least one component is subscribed; stops on the last
  * unsubscribe and resets so a later login never shows a previous session's
- * agents from memory. Exemplar: `src/lib/sandboxStore.ts`.
+ * agents from memory.
  */
 import type { AgentStatus, AgentSummary } from '@agents-jukebox/shared';
 import { useSyncExternalStore } from 'react';

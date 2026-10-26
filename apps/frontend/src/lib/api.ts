@@ -8,9 +8,7 @@
  * plain `fetch`: an anonymous `/api/auth/me` 401 is the normal unauthenticated
  * path. The per-agent terminal ticket (`lib/agentApi.ts`'s
  * `getAgentTermTicket`, #81) goes through `apiJson` like every other agent
- * route — a 401 there also ends the SPA session. Only the legacy name-based
- * ticket (`term/Terminal.tsx`'s plain `fetch(TERM_TICKET_PATH, …)`,
- * admin-only until 8.7, #83) keeps its own 401 banner instead.
+ * route — a 401 there also ends the SPA session.
  */
 export const AUTH_UNAUTHORIZED_EVENT = 'auth:unauthorized';
 
@@ -26,8 +24,9 @@ export class ApiError extends Error {
   }
 }
 
-// Same shape as `src/lib/sandboxStore.ts:156-170`'s `errorText`, but returns
-// the full `{ code, message }` pair instead of just the message.
+// Reads the backend's `{ error: { code, message } }` pair into an
+// `ApiError`; a non-JSON or malformed body falls back to a fixed
+// per-status message.
 async function toApiError(res: Response): Promise<ApiError> {
   try {
     const body = (await res.json()) as { error?: { code?: string; message?: string } | string };

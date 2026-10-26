@@ -5,7 +5,7 @@
  * already IS the terminal). `isAriaDisabled`, not `isDisabled`: the button
  * stays focusable, so keyboard and hover users both get the tooltip (the
  * PF6 pattern for a disabled control with a tooltip). Exemplar:
- * `src/components/SandboxPanel.tsx`; sardeenz `ModelTable.tsx`.
+ * sardeenz `ModelTable.tsx`.
  */
 import type { AgentStatus, AgentSummary } from '@agents-jukebox/shared';
 import { Button, Tooltip } from '@patternfly/react-core';
@@ -87,7 +87,7 @@ export function AgentLifecycleActions({
 
   // #80 round-1 fix (sb-r1 LOW): keep the Button itself mounted across every
   // enabled/disabled transition — wrapping/unwrapping it in a Tooltip on
-  // every transition remounts the Button (Tooltip used to clone its child
+  // every transition remounts the Button (Tooltip used to re-render its child
   // onto a different element), dropping keyboard focus mid-click whenever a
   // start/stop reply flips `enabled`.
   //
