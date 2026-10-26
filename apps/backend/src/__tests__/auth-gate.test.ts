@@ -136,7 +136,7 @@ describe('auth gate', () => {
       { method: 'GET', url: '/api/sandboxes/sb-1' },
       { method: 'POST', url: '/api/sandboxes/sb-1/stop' },
       { method: 'POST', url: '/api/term/ticket' },
-      { method: 'POST', url: '/api/repos/clone' },
+      { method: 'POST', url: '/api/repos/example' },
     ];
     for (const { method, url } of retired) {
       const res =

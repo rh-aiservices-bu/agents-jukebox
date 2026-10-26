@@ -352,8 +352,9 @@ than inherited from a previous release:
   render or upgrade with no tag set fails loudly instead of resolving
   to the stale `"0.3.3"` default that pointed at an image that doesn't
   exist. Set `CONSOLE_TAG` in the params file.
-- **`gitProviderName` and `reposPvc` are gone** from the chart (#83);
-  an old overlay still carrying them is ignored, not rejected.
+- **The shared-claim values and the git provider name value are gone**
+  from the chart (#83); an old overlay still carrying them is ignored,
+  not rejected.
 
 ## PostgreSQL
 

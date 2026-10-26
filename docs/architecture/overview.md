@@ -388,7 +388,7 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   (`storageQuota.*`, off by default in the chart, turned on by
   dev-install) — #139.
 - Legacy Phase 0–2 sandboxes: since #83 the console has no route to
-  them (no repos, clone, sandbox or legacy terminal endpoints, and no
+  them (no repository, git-fetch, sandbox or legacy terminal endpoints, and no
   shared `repos-pvc` mount). They are neither migrated nor deleted
   (ADR-010); an operator removes them with the `openshell` CLI.
 - Harness images: `quay.io/guimou/<box>:<tag>@sha256:<digest>` adapted to
