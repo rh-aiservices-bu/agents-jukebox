@@ -1,8 +1,8 @@
 # ADR-004 — Sessions: tmux inside the sandbox, xterm.js in the browser
 
 Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
-· amended by #69 (2026-10-22), #70 (2026-10-23), #81 (2026-10-23)
-· and #83 (2026-10-26)
+· amended by #69 (2026-10-22), #70 (2026-10-23), #81 (2026-10-23), #83
+(2026-10-26) · and #154 (2026-10-26)
 
 > **Amended by #81 (2026-10-23) — agent sessions.** For the per-agent
 > terminal (`/term/:agentId`), `agentBootstrapRecipe` starts the
@@ -46,6 +46,30 @@ Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 > **#83 (2026-10-26).** The legacy name-based path and the D11 edge no
 > longer exist: 8.7 removed `/term/<name>`, so only the agent path remains.
 >
+> **Amended by #154 (2026-10-26) — later windows.** A window or pane
+> opened later (`C-b c`, `C-b %`, `C-b "`) is started by the tmux
+> server, not by the wrapper shell. Before #154 it had no shim: live on
+> an ompbox agent, `type omp` in a `C-b c` window resolved to the
+> binary, and a hand-started omp ran without `--allow-home`/`--model`,
+> with its cwd in `/tmp`, outside the agent volume (`lessons.md`). The
+> bootstrap recipe now sets the per-agent server's `default-command`
+> (`set-option -g`, chained ahead of `new-session` in the same tmux
+> invocation, so a failed option leaves no session and the attach cannot
+> succeed; the recipe's exit status does not show it, see `lessons.md`) to
+> `exec bash -c '<shim>exec bash -l'` for each CLI with a shim
+> (`harnessNewWindowCommand`). claude and opencode keep tmux's default
+> login shell. The value is built only from the same
+> compile-time-literal shim (it may not contain a single quote,
+> asserted), tmux does not format-expand it, and it carries no env value
+> or secret. The first window still runs the explicit wrapper. A later
+> window starts in the session's start directory (`/sandbox/home`).
+> Scope: tmux runs `default-command` only for a window or pane created
+> without a command of its own; `tmux new-window omp`,
+> `split-window '<cmd>'` or a harness's own tmux integration runs
+> `<default-shell> -c <cmd>` without the shim. The option lives on the
+> tmux server, so a session bootstrapped before the change keeps the gap
+> until its next Stop/Start.
+>
 > **Amended by #69 (2026-10-22).** The tmux bootstrap now starts the
 > harness CLI for worker sandboxes, through a fixed backend wrapper
 > (`apps/backend/src/term/bootstrap.ts`): cwd'd into the repo, and on
@@ -69,9 +93,9 @@ Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 > is absent. No config value is ever interpolated into the script, so
 > the wrapper stays built from fixed literals only and the argv
 > injection argument above still holds. The post-exit login shell
-> inherits the function; a new tmux window does not, so an `omp` started
-> by hand in a new window (`C-b c`) lacks `--allow-home` and would switch
-> to `/tmp`, outside the agent volume.
+> inherits the function, and every window or pane opened later without
+> its own command gets it through tmux's `default-command` (#154
+> amendment).
 
 ## Context
 

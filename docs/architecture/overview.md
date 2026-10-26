@@ -59,7 +59,9 @@ into the agent's `HOME` (`/sandbox/home`), through a fixed wrapper
 script keyed by harness (ADR-004 as amended by #69, #81); the tmux
 session is named from the agent's stored sandbox name, so it is stable
 across Stop/Start and recreate, and on harness exit the pane drops to a
-login shell, with no auto-restart. The backend bridges the gRPC
+login shell, with no auto-restart. A window or pane opened later without
+a command of its own starts through the same CLI shim (tmux
+`default-command`, #154). The backend bridges the gRPC
 interactive exec stream to a browser websocket (`/term/<agentId>`,
 xterm.js, resize forwarding, reconnect replays history; ADR-004); the
 owner, every shared principal and an admin attach to the same session
@@ -105,7 +107,9 @@ alone cannot provide (`qwen --auth-type openai`, codex's `-c
 model_provider=…`, `omp --model`). `harnessWrapperScript` prepends a
 compile-time-literal shell function of the CLI's own name
 (`export -f`'d) that reads the sandbox's actual inference env at run
-time and falls back to the bare CLI when it is unset — never a config
+time and falls back to the bare CLI when it is unset; the bootstrap also
+sets it as the tmux server's `default-command`, so a later window or pane
+opened without a command of its own gets it too (#154) — never a config
 coupling in `term.ts`.
 
 ccbox is wired (derived env, profile credential, binary) but excluded

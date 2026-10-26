@@ -1,7 +1,7 @@
 ---
 name: boundary-reviewer
 description: Read-only reviewer for the service-boundary dimension of one issue's diff — inline create-spec composition, agent volume and policy coverage, credential relay boundary, auth and authorization enforcement, websocket/exec-stream contracts, gateway route and requestId/retry semantics, database schema boundary. Use as the boundary add-on seat of implement-milestone and implement when a diff crosses the console, the OpenShell gateway, the Kubernetes API, the database or the sandbox boundary; the orchestrator names the worktree, the diff range and the spec/blueprint paths in the prompt.
-model: tmm/publishers/prelude-maas/models/glm-53-flash
+model: anthropic/claude-opus-5-5:high
 tools: read, glob, grep, bash, write
 spawns: ""
 ---

@@ -35,44 +35,57 @@ and that decides what a model can do here:
   `gemini-3.6|3.7|3.8-flash`.
 - `claude-fable-5-1` is **not** served (404, re-checked 2026-10-26).
 
-The omp selector is `<provider>/<model id>`, where `<provider>` is the
-name the gateway was registered under in omp. The `.omp/agents/*.md`
-frontmatter still carries the Phase 0–2 selectors (`tmm/…`,
-`litemaas/…`) until the first omp session on this gateway rewrites them
-to the table below; keep both in sync.
+The omp selector is `<provider>/<model id>`. Gateway credentials stay in the
+harness's own config, never in this repo. The project-scoped `.omp/config.yml`
+sets chat roles and exposes per-task effort; `.omp/agents/*.md` sets default
+models for named agents. The gateway's Opus/Haiku endpoint rejects omp's
+experimental `thinking.adaptive.block_binding` parameter (400): launch omp with
+`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` for Claude roles. Do not put the
+gateway key in this variable or in the repo.
 
-- **Orchestrator (session):** `claude-opus-5-5`. If the session is not on
-  it, say so before starting a run.
+- **Orchestrator (session):** `openai/gpt-6.1-sol:high` on trial. Use
+  `anthropic/claude-opus-5-5:high` for hard-trigger judgment and Full blueprints
+  that cross auth, credentials, raw sockets, or `term/`. If the session runs on
+  another model, say so before starting a milestone run.
 - **Role agents** (`.omp/agents/`, spawned via the task item's `agent`):
 
-  | Role | Agent definition | Model | Effort |
+  | Role | Agent definition | Default model | Effort |
   |---|---|---|---|
-  | Builder (Light) | `blueprint-implementer` | `claude-sonnet-5-5` | medium |
-  | Implementer / fixer | `implementer` | `claude-sonnet-5-5`; `claude-opus-5-5` for auth, raw-socket, credential or `term/` work and for rounds beyond the cap | medium / high |
-  | Reviewer | `reviewer` | `claude-opus-5-5`, plus one cross-vendor seat on `gpt-6.1-sol` (or `codex-auto-review`) for Full issues | medium |
-  | Boundary reviewer | `boundary-reviewer` | `claude-opus-5-5` | high |
-  | Verifier | `verifier` | `claude-opus-5-5` | medium |
-  | Acceptance | `acceptance` | `claude-opus-5-5` (`gpt-6.1-sol` once it has proven itself as a reviewer) | high |
+  | Builder (Light) | `blueprint-implementer` | `enmaas-glm-5-3/rits/zai-org/glm-5-3` | medium |
+  | Implementer / fixer | `implementer` | `anthropic/claude-sonnet-5-5`; override with Opus for auth, raw sockets, credentials, `term/` and user-granted rounds beyond the cap | medium / high |
+  | Reviewer | `reviewer` | `openai/gpt-6.1-sol`; add a separate Opus seat for high-risk Full issues | medium / high |
+  | Boundary reviewer | `boundary-reviewer` | `anthropic/claude-opus-5-5` | high |
+  | Verifier | `verifier` | `openai/gpt-6-sol` | medium |
+  | Acceptance | `acceptance` | `anthropic/claude-opus-5-5` on Full/high-risk issues | high |
 
-- **Bare-model roles** (planner, plan reviewer, grouper, item author,
-  Full blueprint, spike, sync, drift check): `claude-opus-5-5` (high for
-  blueprints of hard-trigger issues). Mechanical text (commit messages,
-  changelog drafts): `claude-haiku-5-5`.
-- **Cross-vendor rule:** the writer never reviews and the reviewer never
-  accepts (implement-milestone). With Fable gone every Claude seat is the
-  same family as the blueprint, so the GPT reviewer seat is where the
-  independent blind spot comes from. It is on trial: compare its
-  findings against the Opus seats for the first issues before relying on
-  it, and record the result under *Lessons*.
+- **Bare-model roles:** ordinary planner, sync and drift check use
+  `openai/gpt-6.1-sol:high`; high-risk Full blueprint and judgment use
+  `anthropic/claude-opus-5-5:high`. Free GLM at low effort drafts commit
+  messages and changelog text; review those drafts before committing. A
+  per-spawn `model` or `effort` override is required for the high-risk seats:
+  the frontmatter is only the default, not a substitute for issue triage.
+- **Cross-vendor rule:** the writer never reviews and the reviewer agent
+  never accepts (`implement-milestone`). GPT review against a Sonnet/Opus
+  writer is on trial. Compare unique findings for the first 2–3 issues before
+  relying on it alone. The Opus boundary seat remains mandatory when the
+  cross-service trigger fires. Record token usage (input, cache read, output),
+  review rounds and defects missed by review under the milestone notes.
+- **Availability (2026-10-26):** omp tool calls succeeded on the three
+  Claude models, GPT-6.1 Sol / GPT-6 Sol, GLM 5.3 and the existing
+  `litemaas`/`tmm` selectors. Opus showed 29,732 cache-read tokens and Sonnet
+  14,756 in the tool probes. Gemini ids and `codex-auto-review` answered
+  direct gateway tool calls, but are absent from omp's current catalog; the
+  latter resolved to GPT-5.6 Luna. `claude-fable-5-1` still returns 404.
 - **Report channel:** reports go to `.omp/reports/` (gitignored), one file
   per report, e.g. `.omp/reports/review-<id>-<dimension>-r<R>.md`. Delivery:
   the agent writes the full report with `write`, then sends its ≤10-line
   summary as its final result (peer messaging `agent://all` is unavailable in
   this setup). The orchestrator waits on report files in `.omp/reports/`,
   capped at 10 minutes per phase.
-- **Known fallback behavior:** model-role probes can fail with a 404 when the
-  catalog row is stale — `omp models refresh` once, then re-probe. No
-  silent mid-run model switching is known in this runtime.
+- **Known fallback behavior:** selectors can be stale — re-check the exact
+  selector if a role 404s, and refresh the catalog once if necessary. The
+  project disables automatic request-failure model fallbacks so a cheaper
+  model cannot silently take over a security-sensitive seat.
 
 ## Tracker
 
@@ -272,6 +285,14 @@ to the table below; keep both in sync.
 - **Classifier or permission denials:** every agent STOPs and reports;
   it never splits, rephrases or reroutes the command, and the
   orchestrator never runs a denied subagent command itself.
+- **Tool guard:** `.omp/hooks/pre/safety.js` rejects the handover's
+  destructive bash patterns (including heredoc bodies), `kubectl delete`,
+  `helm uninstall`, and agent-run `helm upgrade`/`helm rollback`; it rejects
+  direct `edit`/`write` targets under `.git/`, `.env*`, and
+  `package-lock.json`. It applies in repo worktrees when native project
+  hooks load. It is a tool-call gate, **not a filesystem sandbox**:
+  arbitrary shell/eval code and direct helper calls can evade matching.
+  Human authorization for push/PR/merge/deletion remains mandatory.
 - **Round cap:** 3 review rounds. At the cap, stop that issue and ask; the
   user may grant extra rounds with `claude-opus-5-5` at high effort for
   fix and review. A NOT ACCEPTED or a drift finding goes to a fresh
@@ -336,12 +357,14 @@ Map to the generic list in `implement-milestone`:
 
 ## Instrumentation
 
-- Model fallbacks: `omp models refresh` before a run; if a role probe 404s,
-  re-check with the role's exact selector. After a run, spot-check one
-  subagent transcript if output contradicts its model's profile.
-- Orchestration cost: compare gateway usage (input, cache-read, output
-  tokens) per issue when trialing a role mapping; prompt caching must
-  show cache reads from the second turn of a session on.
+- Model routing: exact selector in every issue brief; if a role probe
+  fails, diagnose it rather than silently switching. The project disables
+  automatic request-failure fallback. Inspect a subagent transcript if its
+  output contradicts the model assignment.
+- Orchestration cost: for each issue record input, cache-read and output
+  tokens by seat, review rounds, defects that acceptance or CI found but
+  review missed, and user interventions in the milestone notes. Record a
+  zero cache read as zero; do not infer hits merely from a cache write.
 
 ## Sizing heuristics (used by plan-milestone)
 
