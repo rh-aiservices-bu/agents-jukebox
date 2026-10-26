@@ -250,16 +250,16 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   28 → 29 → 30, cluster-7cvpm, `verify-83-r1.md`).** Upgrading to the
   chart without `repos-pvc` (rev 29): the claim kept its UID
   `dbe11efb-0ae6-4360-aa8d-ac6b822b736a`, stayed `Bound`, kept its
-  annotations, and `helm get manifest` no longer listed it. Rolling back
-  to rev 28 (rev 30, "Rollback to 28") logged `level=WARN msg="resource
+  annotations, and `helm get manifest` no longer listed it. After the
+  rollback to rev 28 (rev 30, "Rollback to 28"), the claim had the same
+  UID and creationTimestamp (`2026-10-19T12:05:09Z`), was `Bound`, carried
+  the `managed-by: Helm` label and `meta.helm.sh/release-*` annotations,
+  was listed again by `helm get manifest --revision 30`, and the console
+  pod mounted it again. The Helm WARN line `level=WARN msg="resource
   exists on cluster but not in original release, using cluster state as
   baseline" namespace=openshell name=repos-pvc kind=PersistentVolumeClaim`
-  and adopted the existing claim in place: same UID and creationTimestamp
-  (`2026-10-19T12:05:09Z`), `managed-by: Helm` label and
-  `meta.helm.sh/release-*` annotations back, the rollback did not fail,
-  and the console pod mounted it again. The claim had kept its
-  `meta.helm.sh/release-*` annotations and `managed-by: Helm` label
-  while untracked. See `docs/architecture/deployment.md` § Upgrading a
+  is relayed from the user's rollback run output (2026-10-26, rev 30), not
+  observed directly. See `docs/architecture/deployment.md` § Upgrading a
   release that rendered `repos-pvc`.
 
 ## ccbox images

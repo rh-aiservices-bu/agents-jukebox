@@ -359,7 +359,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Upgrade notes
 
-- Upgrading from chart 0.3.x or earlier (#83): the `repos-pvc` template
+- Upgrading a release that still rendered `repos-pvc` (#83): the `repos-pvc` template
   is gone, but the live claim carries `helm.sh/resource-policy: keep`, so
   it stays in the namespace, untracked and still counted by
   `storageQuota`. Delete it by hand once no legacy sandbox mounts it (see

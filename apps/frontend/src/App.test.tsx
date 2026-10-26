@@ -6,8 +6,8 @@ import { anonymousApi, authenticatedApi, ME_ADMIN } from './test/fixtures';
 import { renderWithProviders } from './test/renderWithProviders';
 
 vi.mock('./term/Terminal', () => {
-  function Terminal(props: { sandboxName?: string; agentId?: string }): string {
-    return `${props.sandboxName ?? props.agentId}`;
+  function Terminal(props: { agentId?: string }): string {
+    return `${props.agentId}`;
   }
   return { Terminal };
 });
