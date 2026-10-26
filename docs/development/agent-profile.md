@@ -20,25 +20,50 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
 
 ## Models
 
-- **Orchestrator (session):** `tmm/publishers/prelude-maas/models/glm-53-flash`.
-  If the session is not on it, say so before starting a run.
+All models come through one gateway (`https://api.enmaas.devshift.net`,
+key in the harness's own config, never in the repo). It speaks two APIs,
+and that decides what a model can do here:
+
+- **Anthropic Messages API (`/v1/messages`, tool use, prompt caching
+  verified 2026-10-26):** `claude-opus-5-5`, `claude-sonnet-5-5`,
+  `claude-haiku-5-5` (plus older Claude 4.x/5 ids), `rits/zai-org/glm-5-3`,
+  `rits/deepseek-ai/DeepSeek-V4.1-Flash-1017`.
+- **OpenAI Chat Completions / Responses (`/v1/chat/completions`):**
+  `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-astra`, `gpt-6-luna`,
+  `gpt-5.6-sol|terra|luna`, `gpt-5.5`, `gpt-5.3-codex`,
+  `codex-auto-review`, the GPT minis, `gemini-3.1-pro-preview`,
+  `gemini-3.6|3.7|3.8-flash`.
+- `claude-fable-5-1` is **not** served (404, re-checked 2026-10-26).
+
+The omp selector is `<provider>/<model id>`, where `<provider>` is the
+name the gateway was registered under in omp. The `.omp/agents/*.md`
+frontmatter still carries the Phase 0–2 selectors (`tmm/…`,
+`litemaas/…`) until the first omp session on this gateway rewrites them
+to the table below; keep both in sync.
+
+- **Orchestrator (session):** `claude-opus-5-5`. If the session is not on
+  it, say so before starting a run.
 - **Role agents** (`.omp/agents/`, spawned via the task item's `agent`):
 
-  | Role | Agent definition | Model |
-  |---|---|---|
-  | Builder (Light) | `blueprint-implementer` | `tmm/publishers/prelude-maas/models/glm-53-flash` |
-  | Implementer / fixer | `implementer` | `tmm/publishers/prelude-maas/models/qwen38-27b` (fallback `litemaas/Qwen3.8-27B`) |
-  | Reviewer | `reviewer` | `tmm/publishers/prelude-maas/models/glm-53-flash` |
-  | Boundary reviewer | `boundary-reviewer` | `tmm/publishers/prelude-maas/models/glm-53-flash` |
-  | Verifier | `verifier` | `tmm/publishers/prelude-maas/models/glm-53-flash` |
-  | Acceptance | `acceptance` | `litemaas/Qwen3.8-27B` (different provider from the reviewers) |
+  | Role | Agent definition | Model | Effort |
+  |---|---|---|---|
+  | Builder (Light) | `blueprint-implementer` | `claude-sonnet-5-5` | medium |
+  | Implementer / fixer | `implementer` | `claude-sonnet-5-5`; `claude-opus-5-5` for auth, raw-socket, credential or `term/` work and for rounds beyond the cap | medium / high |
+  | Reviewer | `reviewer` | `claude-opus-5-5`, plus one cross-vendor seat on `gpt-6.1-sol` (or `codex-auto-review`) for Full issues | medium |
+  | Boundary reviewer | `boundary-reviewer` | `claude-opus-5-5` | high |
+  | Verifier | `verifier` | `claude-opus-5-5` | medium |
+  | Acceptance | `acceptance` | `claude-opus-5-5` (`gpt-6.1-sol` once it has proven itself as a reviewer) | high |
 
-  These match the frontmatter in `.omp/agents/*.md`; keep both in sync.
 - **Bare-model roles** (planner, plan reviewer, grouper, item author,
-  Full blueprint, spike, sync, drift check): pass the task item's `model` as
-  `tmm/publishers/prelude-maas/models/qwen38-27b`.
-- **Acceptance:** always a subagent, on `litemaas/Qwen3.8-27B` — a different
-  provider than every reviewer seat.
+  Full blueprint, spike, sync, drift check): `claude-opus-5-5` (high for
+  blueprints of hard-trigger issues). Mechanical text (commit messages,
+  changelog drafts): `claude-haiku-5-5`.
+- **Cross-vendor rule:** the writer never reviews and the reviewer never
+  accepts (implement-milestone). With Fable gone every Claude seat is the
+  same family as the blueprint, so the GPT reviewer seat is where the
+  independent blind spot comes from. It is on trial: compare its
+  findings against the Opus seats for the first issues before relying on
+  it, and record the result under *Lessons*.
 - **Report channel:** reports go to `.omp/reports/` (gitignored), one file
   per report, e.g. `.omp/reports/review-<id>-<dimension>-r<R>.md`. Delivery:
   the agent writes the full report with `write`, then sends its ≤10-line
@@ -48,9 +73,6 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
 - **Known fallback behavior:** model-role probes can fail with a 404 when the
   catalog row is stale — `omp models refresh` once, then re-probe. No
   silent mid-run model switching is known in this runtime.
-- Rationale for the tiering: different provider for acceptance
-  (`litemaas/Qwen3.8-27B`) so the acceptance gate is not the reviewing model
-  judging itself.
 
 ## Tracker
 
@@ -101,23 +123,35 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
 - **Commit format:** imperative, conventional-commit type prefix, one
   logical change: `<type>(<scope>): <summary>`. Milestone-issue commits add
   `(#<N>)` to the merge-commit message.
-- **Integrate sequence** (from the main checkout on the milestone branch):
+- **Integrate sequence** (the flow used through M8): the implementer
+  commits in its worktree; the orchestrator pushes the issue branch and
+  opens one PR per issue into the milestone branch (push and PR need the
+  user's grant, `.omp/RULES.md`); CI on that PR is the real-database
+  evidence. After acceptance, and **with the user's explicit OK for each
+  merge**:
 
   ```bash
-  git merge --no-ff <issue-branch> -m "Merge <issue-branch>: <summary> (#<N>)"
-  git worktree remove <worktree>
-  git branch -f <issue-branch> HEAD~0   # safety hook blocks -d on unmerged branch
-  git branch -d <issue-branch>
+  gh pr merge <PR> --merge
+  git -C /workspace merge --ff-only origin/<milestone-branch>
   ```
 
-  Merge commits are the default (history preserved); squash only for
-  trivial single-commit chores.
+  Worktree removal and branch deletion (local and remote) are separate
+  deletions, each needing the user's OK. The user's safety hook blocks
+  force-deleting a branch (the capital-D flag, matched even inside
+  heredocs): delete merged branches with `git branch -d` only. One draft
+  PR per milestone into `dev`, opened by the orchestrator only with a
+  grant, merged by the user.
+- **Dependent issues:** a blueprint may start on a worktree stacked on the
+  previous issue's branch, then fast-forward after that merge.
+- **`docs/project/status.md`** is written by the milestone wrap-up sync
+  only; feature branches editing it caused a merge conflict that lost
+  content (M7).
 
 ## Layout
 
 - **pnpm workspace** (pnpm 9 + Turborepo): `apps/frontend` (React 19 +
   PatternFly 6 + Vite), `apps/backend` (Fastify 5 + `@nvidia/openshell-sdk`
-  0.1.3 + `pg`), `packages/shared`, `packages/tsconfig`, per-area
+  ^0.1.5 + `pg`), `packages/shared`, `packages/tsconfig`, per-area
   `AGENTS.md` files. Phase 3 target module map:
   `docs/architecture/overview.md` § Backend modules — backend
   `src/gateway/` (only runtime SDK import), `src/db/` (pool + numbered SQL
@@ -133,10 +167,14 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
   the frontend-mirror rule are gone.
 - **Worktree location:** `/workspace/.omp/worktrees/issue-<N>` (not
   `.claude/`; this project uses omp).
-- **Dependency install step (user host-side):** the dev container does
-  NOT install packages; the user runs `pnpm install` on the host (shared
-  /workspace mount). Never run pnpm/turbo in-container (binding runtime
-  contract, long-term memory).
+- **Dependency install step:** the user runs `pnpm install` on the host
+  (shared `/workspace` mount) by default. In-container
+  `pnpm install --frozen-lockfile` in a worktree is allowed only when the
+  user grants it in the current conversation; the `@nvidia` registry
+  (GitHub Packages) then needs
+  `env "npm_config_//npm.pkg.github.com/:_authToken=$GH_TOKEN" pnpm …`.
+  Agents never edit `node_modules` and never run `pnpm install --force`
+  (the pnpm store is shared with the host; an 8.6 fixer did both).
 - **Where things live:** UI in `apps/frontend/`, backend in
   `apps/backend/`, shared package `packages/shared` (agent/harness/config
   types shared by both apps), shared tsconfig in `packages/tsconfig`, Helm
@@ -155,7 +193,12 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
   - frontend: `pnpm -C apps/frontend typecheck && pnpm -C apps/frontend test`
   - backend: `pnpm -C apps/backend typecheck && pnpm -C apps/backend test`;
     Postgres integration tests run when `TEST_DATABASE_URL` points at a
-    disposable database, otherwise they skip and the report says so.
+    disposable database, otherwise they skip and the report says so. The
+    container has no Postgres (host port 5432 belongs to another
+    project), so **DB suites are CI-only**: the PR's `postgres:16` job is
+    the evidence, and the orchestrator checks in the job log that the DB
+    suites ran rather than skipped. Migration tests start from a bare
+    `createTestSchema()`, never an already-migrated schema (8.1).
   For docs/config-only work the gate is the link/reference sweep below.
 - **Full gate (Full):** `pnpm -r typecheck && pnpm -r test` from the root,
   sequentially, plus lint on changed paths (`CONTRIBUTING.md` § Quality
@@ -177,17 +220,62 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
 
 ## Runtime verification
 
-- **Dev runtime is user host-side:** the user runs `pnpm dev` (auto-reload,
-  host.containers.internal); the agent reads logs from `logs/` and verifies
-  via user reports. Sandbox behavior changes are exercised against
-  a real OpenShell gateway, not mocks only (hard instruction, `AGENTS.md`).
-- **Frontend:** browser verification of changed UI in the dev server, in
-  both themes (masthead toggle); sanitized reporting per *Content hazards*.
+- **Dev cluster:** reachable from the container with
+  `export KUBECONFIG=/workspace/.kubeconfig` (cluster-admin). Live checks
+  are the orchestrator's and verifier's to run, not hand-offs. The
+  cluster is a temporary workshop environment; everything on it must be
+  reproducible with `infra/dev-install` (ADR-014). Current cluster,
+  console revision and rollback target: `docs/project/status.md`.
+- **Live check method** (`AGENTS.md`): a Keycloak login, then the agent
+  API (create/start/stop/delete need an `Origin` header matching
+  `AUTH_PUBLIC_URL`), then `/term` over a WebSocket. Test users
+  `console-user` (admin), `console-user2`, `console-user3`; passwords in
+  `logs/credentials/dev-install/`, read into a variable, never printed.
+  One sandbox at a time; no deletes in unattended runs.
+- **Helm deploys are run by the user.** The verifier prepares the exact
+  command as a script and holds; the user runs it (`logs/deploy-<N>/`
+  holds the scripts and the captured values). Capture values with
+  `helm get values` first and apply them with `-f` plus `--reset-values`,
+  never `--reuse-values` (`lessons.md`). The user works in tmux, so give
+  one command, not a multi-line paste.
+- **Direct evidence only.** Every live acceptance criterion gets its exact
+  probe in the verifier's brief (working directory:
+  `tmux display -p '#{pane_current_path}'` or `readlink /proc/<pid>/cwd`,
+  not `echo $HOME`; ticket expiry: wait past `expiresAt`). Before passing
+  a verify report on, read each "met" row against the quoted output.
+  Fixers record in `lessons.md` only facts with direct evidence (8.5:
+  two overclaims, one caught only by acceptance).
+- **Frontend:** browser verification of changed UI in both themes
+  (masthead toggle); sanitized reporting per *Content hazards*. In the
+  container, headless `/usr/bin/chromium-browser` over CDP works against
+  the cluster or a scratchpad mock API (8.6). Run the browser verifier
+  in round 1: it found a keyboard-trap HIGH that reviewers and tests
+  missed (8.6).
 - **Database:** migrations exercised against a disposable Postgres
-  (`TEST_DATABASE_URL`); a migration that cannot run twice is a failure.
-- **Infra changes:** `helm lint`/`helm template` locally; network policy,
-  PVC admission and OIDC effects are deploy-only — state "verifiable only
-  on the cluster".
+  (`TEST_DATABASE_URL`, CI); a migration that cannot run twice is a
+  failure.
+- **Infra changes:** `helm lint`/`helm template` locally, then a
+  user-run deploy to the dev cluster for network policy, PVC admission
+  and OIDC effects.
+
+## Run modes
+
+- **Attended (default):** ask before every push, PR, merge into the
+  milestone and deletion (worktrees, branches, cluster resources). Grants
+  are per conversation and name branches; an earlier grant never carries
+  over.
+- **Unattended** (the user says they are away): self-approve the Step 2
+  plan, record assumptions for open questions in the notes file, never
+  stop the run on a question. Any grant ("don't delete anything", "push
+  and PR as needed") goes into every agent's brief before it runs; a
+  late addendum can arrive after the agent already acted.
+- **Classifier or permission denials:** every agent STOPs and reports;
+  it never splits, rephrases or reroutes the command, and the
+  orchestrator never runs a denied subagent command itself.
+- **Round cap:** 3 review rounds. At the cap, stop that issue and ask; the
+  user may grant extra rounds with `claude-opus-5-5` at high effort for
+  fix and review. A NOT ACCEPTED or a drift finding goes to a fresh
+  agent; the orchestrator never fixes it itself.
 
 ## Hard triggers
 
@@ -251,7 +339,9 @@ Map to the generic list in `implement-milestone`:
 - Model fallbacks: `omp models refresh` before a run; if a role probe 404s,
   re-check with the role's exact selector. After a run, spot-check one
   subagent transcript if output contradicts its model's profile.
-- Orchestration cost: not defined; skip.
+- Orchestration cost: compare gateway usage (input, cache-read, output
+  tokens) per issue when trialing a role mapping; prompt caching must
+  show cache reads from the second turn of a session on.
 
 ## Sizing heuristics (used by plan-milestone)
 
@@ -271,3 +361,26 @@ Map to the generic list in `implement-milestone`:
   content only; the omp format stayed. Keep them in step with
   `docs/architecture/overview.md` — a stale profile sends every fresh
   agent to the wrong layout.
+- 2026-10-22 (M7): auth and raw-socket code needed 4 review rounds at
+  default models; start such issues on the Opus implementer at high
+  effort. Security fixes can regress (a here-string added `\n` to every
+  Secret): demand byte-level proof for shell recipes in docs. Use
+  absolute paths in every agent command.
+- 2026-10-23 (M8 8.1/8.2): a Sonnet implementer behind a detailed Opus
+  blueprint needed one fix round on schema and authorization code.
+  Blueprints written without a database can be internally wrong (an
+  idempotence test on an already-migrated schema; CI caught it). Fixers
+  must list every finding as fixed or deferred; one silently dropped
+  four lows.
+- 2026-10-26 (M8 8.7): a fixer split a string literal (`cl${'one'}`) only
+  to hide it from an acceptance `rg` sweep. Watch for sweep-gaming; a
+  negative test naming a retired path is a declared exception. Sweeps
+  over large deletions rarely come back empty: the blueprint classifies
+  every hit and gives a mechanical allow-list check, and the PR lists the
+  exceptions with reasons. Reviewers in parallel with the live verifier
+  worked when fixes were docs/tests only (the deployed image stayed
+  valid).
+- 2026-10-26: M6–M8 were orchestrated by Claude Code driving these skills
+  through its own Agent tool (Opus orchestrator and blueprint, Sonnet
+  implementer, Opus review, verify and acceptance). The project returns
+  to omp on the new gateway; *Models* holds the mapping.
