@@ -63,7 +63,7 @@ login shell, with no auto-restart. The backend bridges the gRPC
 interactive exec stream to a browser websocket (`/term/<agentId>`,
 xterm.js, resize forwarding, reconnect replays history; ADR-004); the
 owner, every shared principal and an admin attach to the same session
-(one `tmux attach`, `window-size latest`). Stop/Start gives a fresh
+(one `tmux attach`; tmux's default `window-size latest`, not observed live). Stop/Start gives a fresh
 harness session — `HOME` persists across it, so the CLI's own state
 (history, config) survives even though the tmux session itself does
 not.

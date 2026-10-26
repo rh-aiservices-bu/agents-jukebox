@@ -541,11 +541,27 @@ facade, run inside the backend pod):
   fresh marker (`R2-MARKER-CLEAN2`). Confirms the session name is
   derived from the agent's stored `sandbox_name`, not the connecting
   principal (ADR-004 amendment).
-- **The per-agent terminal bootstraps the harness with `HOME=/sandbox/home`
-  (#81, live, 2026-10-23, `verify-81-r1.md` §5).** `echo $HOME` run as an
-  omp tool-execution call inside the live pane returned `/sandbox/home`,
-  confirming the term bootstrap wiring (`agentBootstrapRecipe`) cds into
-  the agent's own home mount, not `/sandbox`.
+- **omp started with cwd = `$HOME` silently moves itself to `/tmp`
+  unless given `--allow-home` (#81 round 3, live, 2026-10-26,
+  `fix-81-r3.md`).** The round-1/2 claim that the harness runs in the
+  agent home rested only on `echo $HOME` (the spec's `environment.HOME`,
+  which says nothing about cwd) and was wrong in effect: omp's status
+  line showed `/tmp`. Probed on a real agent sandbox created through the
+  gateway with the exact `agentBootstrapRecipe` argv, exec'd as uid
+  1000790000: `tmux -L <sock> display -p '#{pane_current_path}'` →
+  `/sandbox/home` (tmux `-c` and `bash -lc` are fine, no profile script
+  `cd`s); the same session's omp status line → `🗑 /tmp`, title `π >
+  tmp`. Isolating runs, each `tmux new-session -d -c <dir> -- bash -lc
+  'omp'`: `-c /sandbox/home/proj` → status `📁 ~/proj`, pane path
+  `/sandbox/home/proj`; `-c /sandbox/home` → `/tmp`; `-c /sandbox/home`
+  with `omp --allow-home` → title `π > home`, pane path `/sandbox/home`.
+  `omp --help`: "`--allow-home` Allow starting in ~ without auto-switching
+  to a temp dir". `readlink /proc/<omp pid>/cwd` is "Permission denied"
+  for the sandbox user, so the status line and title are the evidence.
+  The omp shim in `term/bootstrap.ts` now always passes `--allow-home`
+  (a no-op for repo sandboxes, whose cwd is the repo dir, not `$HOME`).
+  Other harnesses (ccbox, ocbox, qcbox, cxbox) were not probed for the
+  same behaviour.
 - **A share revoked between ticket mint and WS upgrade is caught at
   upgrade, not just at mint (#81, live, 2026-10-23, `verify-81-r1.md`
   §5).** Shared user mints a valid ticket, owner revokes the share

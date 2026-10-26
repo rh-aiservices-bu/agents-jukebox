@@ -7,19 +7,27 @@ Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 > terminal (`/term/:agentId`), `agentBootstrapRecipe` starts the
 > harness named by the agent row, cwd'd into the agent's `HOME`
 > (`/sandbox/home`), through the same `HARNESS_CLI`/`HARNESS_CLI_SHIM`
-> wrapper as the #69/#70 amendments describe. The tmux socket/session
+> wrapper as the #69/#70 amendments describe. One harness-specific
+> catch, found live in #81 round 3: omp, started with its cwd equal to
+> `$HOME`, switches itself to `/tmp` unless given `--allow-home`, so the
+> omp shim always passes that flag (tmux's `-c /sandbox/home` itself
+> works; see `lessons.md`). The tmux socket/session
 > name is the agent's stored `sandboxName`, not a value derived from the
 > connecting principal — stable across Stop/Start and recreate (same
 > generation bump, same name), so every owner, shared principal and
 > admin who attaches shares the exact same session (`tmux attach`,
 > `window-size latest`: the pane follows whichever client last
-> resized). A reconnect (the frontend's backoff retry, or a second tab)
+> resized — tmux's documented default policy; the code sets no
+> `window-size` option and the behaviour was not observed live). A reconnect (the frontend's backoff retry, or a second tab)
 > re-attaches to the live session and xterm.js redraws the current pane
 > from tmux's own buffer — there is no separate backend-side replay
-> buffer for this path. The bootstrap race from #69 (a client racing the
-> first `tmux new-session` before it is visible to `tmux ls`) gets one
-> `tmux ls` re-check on a non-zero bootstrap exit, rather than failing
-> straight to an error, before the upgrade gives up. The legacy
+> buffer for this path. A bootstrap race introduced in #81 (two clients
+> attaching at once both see `tmux ls` exit 1 and both run
+> `new-session`; the loser fails with "duplicate session") gets one
+> `tmux ls` re-check after a non-zero recipe exit, rather than failing
+> straight to an error; the re-check runs inside the socket handler
+> before the attach, i.e. after the WebSocket upgrade, and if it also
+> fails the socket closes with the generic `internal` code. The legacy
 > name-based path (`/term/<name>`) is unchanged and stays admin-only
 > until 8.7 (#83) — this amendment only covers the agent path. Accepted
 > edge until 8.7 (D11): the legacy path's bootstrap does not parse

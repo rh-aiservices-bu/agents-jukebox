@@ -44,7 +44,8 @@ const SHIM_TABLE: Record<string, string> = {
   omp:
     'omp() { if [ -n "$' +
     '{JUKEBOX_LLM_MODEL:-}" ]; then ' +
-    'command omp --model "aiand/$JUKEBOX_LLM_MODEL" "$@"; else command omp "$@"; fi; }; ' +
+    'command omp --allow-home --model "aiand/$JUKEBOX_LLM_MODEL" "$@"; ' +
+    'else command omp --allow-home "$@"; fi; }; ' +
     'export -f omp; ',
 };
 
@@ -226,6 +227,7 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
     });
     expect(result.status).toBe(0);
     expect(result.stdout.split('\n').filter(Boolean)).toEqual([
+      '--allow-home',
       '--model',
       'aiand/publishers/prelude-maas/models/gemma4',
       'a',
@@ -233,11 +235,11 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
     ]);
   });
 
-  it('omp: env unset runs the bare CLI, argv unchanged', async () => {
+  it('omp: env unset still passes --allow-home (omp leaves $HOME for /tmp without it), rest of argv unchanged', async () => {
     const bin = await makeStubBin();
     const result = runShim(bin, 'omp', 'a "b c"', {});
     expect(result.status).toBe(0);
-    expect(result.stdout.split('\n').filter(Boolean)).toEqual(['a', 'b c']);
+    expect(result.stdout.split('\n').filter(Boolean)).toEqual(['--allow-home', 'a', 'b c']);
   });
 
   it('codex: inference env set adds the -c model_provider flags', async () => {
@@ -322,6 +324,11 @@ describe('agentBootstrapRecipe (#81, D7)', () => {
       ]);
     });
   }
+
+  it('omp agent wrapper passes --allow-home on both shim branches (cwd is $HOME; #81 r3)', () => {
+    const script = agentBootstrapRecipe('agent-0123456789abc', 'ompbox').at(-1) ?? '';
+    expect(script.match(/command omp --allow-home /g)).toHaveLength(2);
+  });
 
   for (const name of [
     'ccbox-repo',

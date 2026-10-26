@@ -100,6 +100,13 @@ const HARNESS_CLI_PATTERN = /^[a-z]+$/;
 // likely-forgotten template literal. Every occurrence below is bash
 // parameter-expansion syntax (`${VAR:-}`), not JS — split across the `+`
 // concatenation so the literal `${` never appears whole in one string.
+// omp: `--allow-home` is load-bearing for agent sandboxes. Started with its
+// cwd equal to $HOME (`/sandbox/home`, `AGENT_HOME_MOUNT_PATH`) omp
+// silently switches its working directory to a temp dir (`/tmp`) unless
+// told otherwise — tmux and the login shell are in `/sandbox/home`, omp is
+// not (observed live, #81 round 3), so harness work files would land
+// outside the persisted agent volume. In a repo sandbox (cwd = the repo
+// dir) the flag is a no-op.
 const HARNESS_CLI_SHIM: Readonly<Record<string, string>> = {
   qwen:
     'qwen() { if [ -n "$' +
@@ -116,7 +123,8 @@ const HARNESS_CLI_SHIM: Readonly<Record<string, string>> = {
   omp:
     'omp() { if [ -n "$' +
     '{JUKEBOX_LLM_MODEL:-}" ]; then ' +
-    'command omp --model "aiand/$JUKEBOX_LLM_MODEL" "$@"; else command omp "$@"; fi; }; ' +
+    'command omp --allow-home --model "aiand/$JUKEBOX_LLM_MODEL" "$@"; ' +
+    'else command omp --allow-home "$@"; fi; }; ' +
     'export -f omp; ',
 };
 

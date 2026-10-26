@@ -37,7 +37,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `/term/:agentId?ticket=…`, which re-authorizes against the agent's
   current row at upgrade (closing the #74 TOCTOU gap for this path) and
   closes `4409` if the agent is no longer `running`. The harness
-  bootstraps in the agent's `HOME`, in a tmux session named from the
+  bootstraps in the agent's `HOME` (omp is started with `--allow-home`,
+  otherwise it moves itself to `/tmp`), in a tmux session named from the
   agent's stored `sandboxName` and shared by every authorized principal
   (ADR-004 amended). Frontend: the Open action on an agent card/page
   navigates to `/agents/:id` (enabled only while `running`) instead of
