@@ -121,6 +121,9 @@ retired.
 | 8.6 | **Agents UI.** Agents page: cards or table with harness, status, owner, shared badge, Start/Stop/Open/Delete; Create-agent modal (name, harness from the catalog, storage private or shared volume); Agent page with a Terminal tab and a Sharing tab (add user or group principal). Notifications for lifecycle transitions. | Browser-verified in both themes; empty, loading, error states; confirmation on delete. | Vitest + browser screenshots. |
 | 8.7 | **Retire the repo-centric code.** Remove `repos.ts`, clone routes, the clone sweeper, `<harness>-<repo>` naming helpers, worker labels, the second-worker warning, `infra/repos/.config`, their tests and docs; mark ADR-008 superseded and fold its replay-state findings into ADR-009's amendment. | No reference to `repos`, `clone`, `WORKER_LABEL_KEY` remains outside `lessons.md` and superseded ADRs. | `rg` sweep + gate (the sweep passes with declared exceptions, see the PR); verified live 2026-10-26 on console rev 29 (upgrade) / rev 30 (rollback to 28), `lessons.md`: `repos-pvc` kept its UID through the upgrade and Helm stopped tracking it; the rollback re-adopted the same claim (same UID and creationTimestamp, WARN `using cluster state as baseline`); the retired routes answer 404 to an admin session; `/term/<non-agent-path>` gets 401 before the handshake even with a valid agent ticket; agent create/start/ticket/`/term/:agentId` tmux attach/stop/delete worked end to end, `/sandbox/repos` absent in the sandbox; sandbox labels are `agents-jukebox.io/kind` and `agents-jukebox.io/agent` only. Not verified live: `/terminal/<name>` NotFound in the browser (no browser tool in the run; unit-tested in `apps/frontend/src/App.test.tsx`). |
 
+**#153 update (2026-10-27):** Codex now has cwd/file proof. Qwen passed;
+Claude's fresh `ECONNREFUSED` exit still blocks its PID/file proof.
+
 ### M9 — Agent configuration
 
 Goal: the curated OpenShell exposure per agent, intersected with the

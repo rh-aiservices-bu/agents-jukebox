@@ -193,6 +193,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   cwd-only (file unproved), claude exited 1 (cwd and file unproved) —
   plus the bounded #119 Codex package observation, the #122 normal-detach
   ERROR baseline and the sandbox CR surviving Stop.
+- Record corrected Codex cwd/file proof; Claude remains blocked (#153).
 - Legacy sandbox routes are admin-only (#80, ADR-011 amended):
   `/api/sandboxes*` (list, get, logs, stop, start, delete) and `POST
   /api/term/ticket` now require `AUTH_ADMIN_GROUP` membership (403

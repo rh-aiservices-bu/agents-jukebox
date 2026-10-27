@@ -731,6 +731,12 @@ facade, run inside the backend pod):
     the exit cause is unknown.
   No workaround was applied (no shim, model, permission or sandbox-mode
   change); #124 and #125 are untouched.
+
+  **Corrected #153 probe (rev 32, 2026-10-27):** Codex's native cwd and
+  relative file passed after entering `Shell mode` with standalone `!`
+  then separate command/Enter frames. Claude's fresh original bootstrap
+  reported `ECONNREFUSED`, exited 1, and still lacks PID/file proof.
+
 - **Normal detach logs as an error (#122 baseline, console rev 32,
   2026-10-27, bounded to the three #153 agents' sandboxes).** Each of
   19 normal `/term` detaches (qwen 4, codex 12, claude 3) emitted the
