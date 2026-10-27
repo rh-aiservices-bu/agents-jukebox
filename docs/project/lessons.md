@@ -138,6 +138,16 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   every process are gone after Stop; only the agent's mounted volume
   (`/sandbox/repos` today) survives. Start creates a fresh pod in ~4 s —
   the first attach after Start always re-bootstraps.
+  The sandbox's own CR survives Stop too (console rev 32, #153 run,
+  2026-10-27; one new cxbox agent's CR only, not an exhaustive
+  namespace check): around a Stop the CR kept its UID, its own PVC claim
+  reference, at the CR path
+  `spec.podTemplate.spec.volumes[0].persistentVolumeClaim.claimName`,
+  and its `/sandbox/home` volumeMount, while the conditions
+  went `Suspended=False, Ready=True` → `Suspended=True, Ready=False`
+  (generation 4→5), the pod disappeared and the PVC stayed Bound. The
+  earlier Stop/Start in that run replaced the pod but was not
+  snapshotted before Stop, so no general rule is inferred from it.
 - The gateway's provider-refresh worker logs `watched_count=0` on this
   install (static-credential providers only); harmless.
 - **The OpenShell chart is namespace-portable** (0.1.3, re-checked on
@@ -353,6 +363,21 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   `CODEX_MANAGED_PACKAGE_ROOT`, `CODEX_INSTALL_DAEMON_ONLY`,
   `CODEX_SQLITE_HOME`, and codex's sandbox mode inside OpenShell — #119
   evaluates these alongside #70's provider work.
+  **Rev 32 re-check (#153 run, 2026-10-27, one new cxbox agent; bounded,
+  #119 stays open).** The native Codex engine executes an image-local
+  binary, at the path
+  `/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex`
+  (cxbox `0.163.0-1`), not one on the agent volume. The historical
+  `/sandbox/home/.codex/packages` directory was **absent** before the
+  first `/term`, after the first launch, before Stop, after Start and
+  after the fresh-terminal bootstrap, and no alternative managed-package
+  root or copy/install event was observed: the managed root and whether
+  a recopy happens on each Start are **still unknown** (not shown
+  eliminated). On the configured `-c` path no
+  `codex app-server --managed-daemon` or `pid-update-loop` process was seen while the TUI
+  ran, after its normal exit, on a shimmed relaunch or in the
+  replacement pod. Other launch modes and the acceptability of Codex's
+  sandbox mode inside OpenShell were not tested and stay undecided.
 - **MaaS model ids are the full served path (#70, spike S-C).** `GET
   /v1/models` returns ids like `publishers/prelude-maas/models/gemma4`;
   a bare name (`gemma4`) or a short form (`prelude-maas/gemma4`) 404s.
@@ -651,8 +676,8 @@ facade, run inside the backend pod):
   login shell's `pwd` is `/sandbox/home` and `type omp` shows the
   `--allow-home` function. Re-attach with a fresh ticket reached the same
   tmux session. Other harnesses: opencode (ocbox) observed in
-  `/sandbox/home` (footer, `/proc` cwd, probe file); qwen (qcbox), codex
-  (cxbox) and claude (ccbox) were **not probed**.
+  `/sandbox/home` (footer, `/proc` cwd, probe file). The qwen, codex and
+  claude first-run state is recorded below (#153, still open).
   **New-window gap reproduced (#154, live, 2026-10-26, `repro-154.md`).**
   Console rev 31 (`d628ae8`): in a window opened with `C-b c` over
   `/term/<agentId>`, `type omp` resolved to the binary, not the shim
@@ -674,7 +699,48 @@ facade, run inside the backend pod):
   Windows 0 and 1 survived a detach and a fresh-ticket reattach. Only
   ompbox's `C-b c` window was exercised; `C-b %` panes rest on the
   real-tmux unit test, other harnesses on #153.
-  The qwen, codex and claude probe is tracked in #153.
+  **First-run #153 probe (console rev 32, 2026-10-27, three new
+  private-volume agents started one at a time; the measured first-run
+  state, not a #153 pass).** The bar is the harness's own
+  `readlink /proc/<pid>/cwd` plus a file created by a *relative* command
+  typed in the harness's local-shell mode, both read as the sandbox uid
+  over `kubectl exec`.
+  - *qwen (qcbox `0.25.3-1`): PASS.* The Node `MainThread` (child of the
+    pane shell) carried `--auth-type`/`openai` and had cwd
+    `/sandbox/home` before and after; a relative `pwd -P > <file>` sent
+    from qwen's standalone `!` shell mode created `<file>` in
+    `/sandbox/home` containing `/sandbox/home`. A first one-shot `!`
+    attempt left no file (cause unknown); Escape, then a standalone `!`,
+    worked.
+  - *codex (cxbox `0.163.0-1`): cwd only, file UNPROVED.* The native
+    engine (pane shell → Node launcher → native engine; the launcher's
+    cwd is not the engine's) had cwd `/sandbox/home` in the initial pod,
+    after a shimmed relaunch in the same pod and in the replacement pod
+    after Stop/Start (PID 222 recurring there is PID reuse). Every
+    `!pwd -P > <file>` attempt left no file in `/sandbox/home` or
+    `/tmp`; the installed `/help` did not confirm `!` support and no
+    denial or other cause was observed. A real cwd is not file
+    provenance.
+  - *claude (ccbox `2.1.303-1`): exited 1; cwd and file UNPROVED.* The
+    configured wrapper exited with status 1 before a live Claude PID
+    could be inspected (no pane descendants in a 45 s search; the
+    replacement login shell was visible). A bare `claude` typed in that
+    login shell gave no captured PID in 18 s, so there is no
+    `/proc/<claude pid>/cwd` and no harness-owned file; the login
+    shell's cwd, a banner and the known #124 hang cannot substitute, and
+    the exit cause is unknown.
+  No workaround was applied (no shim, model, permission or sandbox-mode
+  change); #124 and #125 are untouched.
+- **Normal detach logs as an error (#122 baseline, console rev 32,
+  2026-10-27, bounded to the three #153 agents' sandboxes).** Each of
+  19 normal `/term` detaches (qwen 4, codex 12, claude 3) emitted the
+  `term session done (socket closed)` message at level ERROR (50) with
+  the error normalized to `canceled` and an 11-line stack, within
+  67–111 ms of its own detach. `apps/backend/src/term/term.ts:606-608`
+  logs a rejected `session.done` as an error even for an expected
+  cancellation. This is a baseline, not a fix and not an exhaustive log
+  review; [#122](https://github.com/rh-aiservices-bu/agents-jukebox/issues/122)
+  stays open.
 - **A share revoked between ticket mint and WS upgrade is caught at
   upgrade, not just at mint (#81, live, 2026-10-23, `verify-81-r1.md`
   §5).** Shared user mints a valid ticket, owner revokes the share
