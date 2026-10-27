@@ -188,6 +188,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 ### Changed
 
 - CI's Test job installs tmux for the term-bootstrap tmux test (#154).
+- Documentation (#156): operator CLI runbook in
+  `docs/architecture/deployment.md` for read-only discovery and the
+  manually approved single-name delete of foreign-name-conflicting and
+  pre-agent legacy gateway sandboxes, with a storage check of each
+  sandbox's `Sandbox` resource; deleting `repos-pvc` now also requires
+  every gateway sandbox's stored volumes to be readable and clear, not
+  only running pods, and the chart's `NOTES.txt` points to that
+  procedure instead of printing a pod-only recipe;
+  `docs/architecture/api.md` links the agent-delete 409
+  `sandbox_name_conflict` error to the runbook.
 - Legacy sandbox routes are admin-only (#80, ADR-011 amended):
   `/api/sandboxes*` (list, get, logs, stop, start, delete) and `POST
   /api/term/ticket` now require `AUTH_ADMIN_GROUP` membership (403

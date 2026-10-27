@@ -615,11 +615,35 @@ Also remove the three `$PUBLIC_URL` entries from the console client.
 The `repos-pvc` template is gone (#83). The live claim carries
 `helm.sh/resource-policy: keep`, so `helm upgrade` does not delete it:
 Helm simply stops tracking it, and it keeps counting against
-`storageQuota`. An operator deletes it by hand once no legacy (pre-agent)
-sandbox pod still mounts it:
+`storageQuota`. Deleting it destroys the shared repositories, so it is a
+separate data decision that needs the data owner's approval for the
+claim itself; no sandbox cleanup implies it.
+
+A pod listing cannot clear the claim: a stopped sandbox has no pod, but
+its `Sandbox` custom resource keeps its volumes and its next Start
+mounts them again. Keep the claim unless all three hold:
+
+1. [§ Storage check](#storage-check) reads both kinds successfully and
+   no row lists `repos-pvc` under `claims`;
+2. every sandbox the gateway lists in **every** workspace has exactly
+   one `Sandbox` row with its `id`, and that row has `selectable: true`.
+   The gateway must be the one the runbook's Prerequisites tie to
+   `$NS`; otherwise the inventory is **unknown**.
+   List them with the [§ Discovery](#discovery-read-only) command after
+   adding `--all-workspaces` to the `sandbox list` options (after
+   `sandbox list`, next to `--page-size`: it belongs to that subcommand,
+   not to the global options before it), and follow every page. It
+   overrides the `--workspace` that stays on the line and needs gateway
+   platform-admin rights (an operator principal or the gateway's admin
+   role): `PermissionDenied` or any other failed page leaves the
+   inventory **unknown**, never partial or empty. The CLI cannot show
+   what any other sandbox would mount, so it counts as still
+   referencing the claim: resolve it first (an agent's through the
+   console, anything else through
+   [§ Operator runbook](#operator-runbook-foreign-or-legacy-gateway-sandboxes));
+3. the data owner approves deleting the claim.
 
 ```sh
-oc -n "$NS" get pods -o json | jq -r '.items[] | select(any(.spec.volumes[]?; .persistentVolumeClaim.claimName=="repos-pvc")) | .metadata.name'
 oc -n "$NS" delete pvc repos-pvc
 ```
 
@@ -630,6 +654,293 @@ the UID and creationTimestamp were unchanged and Helm logged
 (see `docs/project/lessons.md`, "A chart upgrade that drops a PVC template
 carrying `helm.sh/resource-policy: keep`"). `oc delete project "$NS"` removes
 it with everything else.
+
+## Operator runbook: foreign or legacy gateway sandboxes
+
+The console reaches gateway sandboxes only through the agent routes;
+the #83 cutover retired every generic sandbox route. Two cases need the
+`openshell` CLI: a **foreign-name conflict** (an agent start, stop,
+recreate or delete answers 409 `sandbox_name_conflict`: another
+gateway resource holds the agent's stored sandbox name) and
+**pre-agent legacy sandboxes** (worker/clone sandboxes from before the
+agent console, invisible to it). Everything here is read-only except
+one manual, separately approved single-name delete. Contracts are
+pinned to OpenShell 0.1.5: the CLI's
+<https://docs.nvidia.com/openshell/v0.1.5/how-it-works/sandboxes/overview.md>
+and the Kubernetes driver's storage model,
+<https://github.com/NVIDIA/OpenShell/blob/v0.1.5/crates/openshell-driver-kubernetes/README.md#workspace-persistence>.
+
+### Prerequisites
+
+- An `openshell` CLI matching the gateway, and an explicitly chosen
+  **registered gateway name** and **workspace** (the console's
+  `console.openshell.workspace`, default `default`): every command
+  passes both, because `--workspace` otherwise silently defaults.
+- Proof that this registered gateway is the release in `$NS`: the
+  endpoint `openshell gateway list` shows for that name must reach
+  `svc/openshell` in `$NS`, through a port-forward to that service you
+  started yourself (dev install: the port-forward in providers.md
+  below) or a Route or other forwarding you have verified ends there.
+  Equal gateway ids prove nothing here: every default install uses the
+  id `openshell`. If you cannot confirm it, every result below is
+  **unknown** and every claim stays.
+- Normal operator/admin gateway credentials; for the dev install only,
+  the login and port-forward steps are in
+  [infra/dev-install/providers.md](../../infra/dev-install/providers.md).
+  Do not weaken TLS verification: never pass `--gateway-endpoint` or
+  `--gateway-insecure`.
+- A shell without the CLI's endpoint and TLS overrides: run
+  `unset OPENSHELL_GATEWAY_ENDPOINT OPENSHELL_GATEWAY_INSECURE` first
+  (do not print the environment to check). An exported endpoint
+  replaces the registered gateway's stored address while the CLI still
+  presents that gateway's credentials, and the second variable turns
+  certificate verification off.
+- `oc` read access to `$NS`, where the gateway keeps its `Sandbox`
+  custom resources, pods and non-secret config (§ Console topology).
+- A console admin session for the inventory below. The console cookie
+  authenticates `/api/*` on the console only; it is never a gateway
+  credential.
+- A maintenance window: no competing create, recreate or rename while
+  you work, because discovery pages and the delete are not one
+  transaction.
+
+### Discovery (read-only)
+
+List the chosen gateway and workspace one page at a time. The `jq`
+program projects inside the pipe, so the raw CLI JSON (annotations,
+diagnostics) never reaches a terminal or a file; it keeps `id`, `name`,
+`workspace`, `phase`, the two ownership labels (`kind` =
+`agents-jukebox.io/kind`, `agent` = `agents-jukebox.io/agent`, `null` =
+absent; gateway labels, not Kubernetes labels) and `next_page_token`.
+
+```sh
+GATEWAY='REPLACE-ME'     # registered gateway NAME, not its URL
+WORKSPACE='REPLACE-ME'   # the console's workspace
+PAGE_TOKEN=''            # empty for page 1, then the previous page's next_page_token
+openshell --gateway "$GATEWAY" --workspace "$WORKSPACE" sandbox list \
+  -o json --page-size 100 --page-token "$PAGE_TOKEN" \
+  | jq -en 'input
+      | if (.sandboxes | type) == "array" and (.next_page_token | type) == "string"
+           and all(.sandboxes[]; (.id | type) == "string" and (.name | type) == "string")
+        then {next_page_token, sandboxes: [.sandboxes[] | {id, name, workspace, phase,
+               kind: .labels["agents-jukebox.io/kind"], agent: .labels["agents-jukebox.io/agent"]}]}
+        else error("not a sandbox list response") end' \
+  || echo 'list FAILED or malformed: NOT an empty inventory' >&2
+```
+
+Repeat with `PAGE_TOKEN` set to the printed `next_page_token` until it
+is empty; the first page is not the inventory. Empty, invalid or
+wrongly shaped input makes `jq` exit non-zero, so a failed login or CLI
+error prints the warning, never an empty list. `"sandboxes": []` means
+an empty workspace only when `WORKSPACE` is the console's workspace and
+every row carries that `workspace`.
+
+Then read the console's complete inventory, signed in as an admin:
+`$PUBLIC_URL/api/auth/me` must list `admin` in `roles` (a non-admin
+session also gets a valid array, but only the agents it can see), then
+`$PUBLIC_URL/api/agents` returns a plain array (no pagination) of agent
+summaries with `id` and `sandboxName`. An error object, a login page or
+a non-admin session is not "no agents". Scripted, use an existing
+protected cookie jar (`curl -b`; never a token, cookie value or password
+on argv) and require `jq -e 'type == "array"'`.
+
+### Candidate rules (advisory, not authorization)
+
+A row carrying `agents-jukebox.io/kind=agent` or any
+`agents-jukebox.io/agent` binding is console-managed: normal agent
+lifecycle, never generic cleanup. Match rows to console rows: `agent`
+equal to a console `id` is that agent's own sandbox; a row named like a
+console `sandboxName` but with another or no `agent` binding is the
+conflict case; a row with neither label and a name no console row has
+is a legacy candidate. A missing label, a missing name prefix or
+absence from one list never proves a sandbox is orphaned. On ambiguous
+metadata, such as an ownership label matching no console row or `kind`
+without `agent`, stop and escalate to the owners.
+
+### Foreign-name conflict (409 `sandbox_name_conflict`)
+
+The console's label guard (`assertOwnedByAgent` in
+`apps/backend/src/agents/runtime.ts`) answers 409 when the resource
+holding the agent's stored name does not carry this agent's binding.
+Record the agent's `id` and `sandboxName` from the current console row,
+then read that exact resource with the same projection (the raw detail
+JSON also carries the full sandbox policy):
+
+```sh
+AGENT_SANDBOX='REPLACE-ME'   # sandboxName from the console row (agent-<13 hex>)
+openshell --gateway "$GATEWAY" --workspace "$WORKSPACE" sandbox get "$AGENT_SANDBOX" -o json \
+  | jq -en 'input
+      | if (.id | type) == "string" and (.name | type) == "string"
+        then {id, name, workspace, phase,
+              kind: .labels["agents-jukebox.io/kind"], agent: .labels["agents-jukebox.io/agent"]}
+        else error("not a sandbox response") end' \
+  || echo 'get FAILED or malformed: not proof the name is free' >&2
+```
+
+`agent` equal to the console row's `id` (the agent id, not the gateway
+`id` above) is this agent's own sandbox: normal lifecycle, not a
+foreign remedy. `agent` and `kind` both `null` is a
+foreign resource: run [§ Storage check](#storage-check) for it and
+propose it for § Remedy. Any other combination is ambiguous: stop and
+escalate. Once § Remedy confirms the resource is gone, retry the
+original console action.
+
+### Pre-agent legacy sandboxes
+
+Legacy candidates are discovery rows with neither ownership label whose
+name no console row has; they never appear in `GET /api/agents`.
+Record each one's `id`, `name`, `workspace` and `phase`, run
+[§ Storage check](#storage-check) for it, and confirm each exact
+candidate individually with its owner before § Remedy. Never select
+candidates by name prefix or selector.
+
+### Storage check
+
+The CLI cannot show a sandbox's volumes (0.1.5 `sandbox get -o json`
+has no volume list), and a stopped sandbox has no pod. Its `Sandbox`
+custom resource holds them: Start reuses that resource's saved pod
+volume list (and refuses a resource without one), and delete removes
+the resource together with the storage it owns (driver README above).
+
+First fix the gateway's own id and where its driver looks: the driver
+starts or deletes only a resource labelled with that id
+(`openshell.ai/gateway-id`), and in `shared` mode looks only in its
+configured namespace. Take both from the OpenShell release's
+non-secret config, never from a `Sandbox` resource, a token or a
+credential file:
+
+```sh
+oc -n "$NS" get configmap openshell-config -o json \
+  | jq -enr 'input
+      | if .kind == "ConfigMap" and (.data["gateway.toml"] | type) == "string"
+           and .data["gateway.toml"] != ""
+        then .data["gateway.toml"] else error("no gateway.toml") end' \
+  | grep -nE '^\[|^(gateway_id|namespace|workspace_mode) = ' \
+  || echo 'config read FAILED or malformed: every row unknown' >&2
+```
+
+`openshell-config` is `<release full name>-config`; the release
+`openshell` has the full name `openshell` through the 0.1.5 chart's
+default `nameOverride` (a renamed release finds nothing: unknown). The
+filter prints only TOML table headers and lines starting with those
+three keys: a line filter over the chart's rendered TOML, not a TOML
+parser, so read each key under the nearest header above it. Expect,
+under `[openshell.drivers.kubernetes]`, exactly one `gateway_id`, one
+`namespace` equal to `$NS` and `workspace_mode = "shared"`, and under
+`[openshell.gateway.gateway_jwt]` one `gateway_id` with the same value
+(the chart defaults both to the release's full name). Another mode or
+namespace, a missing or repeated key, a key you cannot place under its
+header, the warning, or an id you cannot confirm with the gateway's
+administrator leaves every row below **unknown**. The id pins the
+driver's labels, not the server the CLI reaches: that is the endpoint
+check in Prerequisites.
+
+Then read the resources (stopped ones included) and the pods in `$NS`.
+The program reports claims only from the fields the driver uses: the
+`persistentVolumeClaim.claimName` of each saved pod volume (a pod's own
+volumes for pods) and the names in `volumeClaimTemplates`. A resource
+whose `metadata` is not an object with a non-empty string `name`, a
+`Sandbox` without a saved volume list, or a malformed label,
+annotation, volume or template entry fails the read of that whole
+kind. Missing labels or annotations only make a row unselectable, and
+a pod without volumes is valid and lists none.
+
+```sh
+GATEWAY_ID='REPLACE-ME'   # the single value confirmed above
+for KIND in sandboxes.agents.x-k8s.io pods; do
+  oc -n "$NS" get "$KIND" -o json \
+    | jq -en --arg gw "$GATEWAY_ID" '
+        def obj: if . == null then {} elif type == "object" then . else error("bad metadata") end;
+        def meta: if type == "object" and (.name | type) == "string" and .name != ""
+            then . else error("no resource name") end;
+        def claims: map(if type != "object" then error("bad volume")
+            elif .persistentVolumeClaim == null then empty
+            elif (.persistentVolumeClaim | type) == "object"
+                 and (.persistentVolumeClaim.claimName | type) == "string"
+            then .persistentVolumeClaim.claimName
+            else error("bad volume claim") end) | unique;
+        input
+        | if (.items | type) == "array" then . else error("not a list") end
+        | [.items[] | (.metadata | meta) as $m
+           | if .kind == "Sandbox" then
+               ($m.labels | obj) as $l | ($m.annotations | obj) as $a
+               | {kind, name: $m.name, id: $l["openshell.ai/sandbox-id"],
+                  selectable: (($l["openshell.ai/sandbox-id"] | type) == "string"
+                    and $a["openshell.ai/sandbox-id"] == $l["openshell.ai/sandbox-id"]
+                    and $l["openshell.ai/managed-by"] == "openshell"
+                    and $l["openshell.ai/gateway-id"] == $gw),
+                  claims: (.spec.podTemplate.spec.volumes
+                    | if type == "array" then claims else error("no saved volume list") end),
+                  claim_templates: (.spec.volumeClaimTemplates
+                    | if . == null then []
+                      elif type == "array" then map(.metadata.name
+                        | if type == "string" then . else error("bad claim template") end)
+                      else error("bad claim templates") end)}
+             elif .kind == "Pod" then
+               {kind, name: $m.name, claims: (.spec.volumes
+                 | if . == null then [] elif type == "array" then claims
+                   else error("bad pod volumes") end)}
+             else error("unexpected kind") end]' \
+    || echo "$KIND read FAILED or malformed: references unknown" >&2
+done
+```
+
+The candidate's retained storage is the one `Sandbox` row whose `id`
+(its `openshell.ai/sandbox-id` label) equals the candidate's gateway
+`id`, and only if that row has `selectable: true`: the labels the
+driver's own lookup needs (`managed-by=openshell` and this gateway's
+`gateway-id`) plus a `sandbox-id` annotation equal to the label. Its
+`claims` are claims it mounts but does not own (the delete leaves
+them); each `claim_templates` entry is a claim it owns, which the
+delete removes (spike S5 saw `workspace-<workspace>--<name>`; match it
+in `oc -n "$NS" get pvc`). No such row, more than one row with that
+`id`, `selectable: false`, or a failed or malformed read means its
+references are **unknown**, never "no volumes". The driver also checks
+the resource's namespace and UID against the gateway's record, which
+the CLI does not show: one selectable row in `$NS` is the closest check
+available here. Put the row, or "unknown", in the approval record and
+take every owned or unknown claim to its data owner first. This
+runbook never deletes a PVC; `repos-pvc` has its own decision in
+[§ Upgrading a release that rendered `repos-pvc`](#upgrading-a-release-that-rendered-repos-pvc).
+
+### Remedy (manual, per-resource approval)
+
+One resource at a time, inside the maintenance window, only after the
+checks above and an explicit approval that names the resource's gateway,
+workspace, `name` and `id` and settles its storage question. The block
+starts from `unset`, which also drops the CLI's endpoint and TLS
+overrides, and takes all four from that approval record, never from
+earlier shell state, then re-reads the live resource: it deletes only
+if `id`, `name` and `workspace` still match **and** it carries neither
+ownership label (labels that are not an object stop it too), so a
+stale value fails the check instead of deleting. The CLI deletes by
+name alone: another actor could re-take the name between the check and
+the delete, so this narrows the race but never closes it.
+
+```sh
+unset GATEWAY WORKSPACE SANDBOX SANDBOX_ID OPENSHELL_GATEWAY_ENDPOINT OPENSHELL_GATEWAY_INSECURE
+GATEWAY='REPLACE-ME'      # all four from the approval record
+WORKSPACE='REPLACE-ME'
+SANDBOX='REPLACE-ME'      # exact sandbox name
+SANDBOX_ID='REPLACE-ME'   # its gateway id
+openshell --gateway "$GATEWAY" --workspace "$WORKSPACE" sandbox get "$SANDBOX" -o json \
+  | jq -en --arg id "$SANDBOX_ID" --arg name "$SANDBOX" --arg ws "$WORKSPACE" \
+      'input
+       | (.labels | if . == null then {} elif type == "object" then .
+                    else error("labels not an object") end) as $l
+       | .id == $id and .name == $name and .workspace == $ws
+         and ($l | has("agents-jukebox.io/agent") or has("agents-jukebox.io/kind") | not)' \
+  && openshell --gateway "$GATEWAY" --workspace "$WORKSPACE" sandbox delete "$SANDBOX"
+```
+
+Documenting this command does not grant or exercise it. Never use
+`--all`, several names, piped or looped deletes, `kubectl delete` as a
+bypass, quota changes or provider deletion. A returned delete is not
+completion (`deletion accepted; cleanup is pending`), and an
+already-absent name also reports success: confirm absence with an
+exact-name `sandbox get` until the CLI reports the sandbox as not found
+(a connection or authorization error is not absence), then repeat
+§ Storage check if a claim decision depends on it.
 
 ## Fresh-cluster gotchas
 
