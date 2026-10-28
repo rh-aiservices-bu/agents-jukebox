@@ -13,7 +13,7 @@ inline `--driver-config-json`?
 ## Method
 
 - Check the `@nvidia/openshell-sdk` create surface: does it accept template
-  + driver config + attachments in one request?
+  values, driver config and attachments in one request?
 - If not, verify that inlining template values (image, cpu, memory) plus
   driver config in one request behaves identically to create-from-template.
 

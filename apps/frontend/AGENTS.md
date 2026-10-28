@@ -74,9 +74,10 @@
   (`/term/<agentId>`); a 401 shows a "not signed in" banner with no retry, and any other
   unexpected close or mint failure runs the exponential-backoff
   reconnect state machine (1 s base, doubling, capped at 15 s, 5
-  attempts, reset on the next `output` frame) before giving up with a
-  manual Reconnect button. In production the backend serves the built
-  SPA (single image, M7).
+  attempts; the budget resets only after a socket stays open 15 s —
+  output, resizes and keystrokes never count, #152) before giving up
+  with a manual Reconnect button. In production the backend serves the
+  built SPA (single image, M7).
 
 ## Commands
 

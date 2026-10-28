@@ -238,7 +238,14 @@ Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
 
 Not a Fastify route — the raw `http.Server 'upgrade'` listener, outside
 the session gate. Takes the ticket minted above in the `ticket` query
-param. Full protocol (frames, close codes, the frontend's retry rule):
+param. Pre-upgrade HTTP rejections are raw responses with no 101:
+401/403 (Origin, ticket, path binding), 404 `agent_not_found` (fresh-row
+re-check), 500 `internal`, and 503 `agent_lookup_timeout` when the
+fresh-row re-check has not finished within 5 s (#152). The last is
+distinct from the mint route's 503 `auth_unavailable`. Malformed requests
+and a peer gone during the re-check are dropped without a response. A
+browser cannot read these statuses and sees an abnormal close. Full
+protocol (frames, close codes, the frontend's retry rule):
 [`overview.md`](overview.md#terminal-frame-protocol).
 
 ## Status projection (#80)

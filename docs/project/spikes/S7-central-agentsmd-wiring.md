@@ -91,7 +91,7 @@ legs were **observed live**:
 | --- | --- |
 | 1 | `.config/` created on the PVC by one sandbox, read/written identically from two independent sandboxes at the same path `/sandbox/repos` — this path stability is what makes absolute symlink targets and absolute `@imports` portable across sandboxes |
 | 2 | Absolute symlinks (`→ /sandbox/repos/.config/central-agents.md`) resolve and read correctly inside both sandboxes; a link created by one sandbox resolves in the other (links live on the PVC, targets absolute) |
-| 3 | Never-clobber guard: on a fixture repo pre-seeded with per-repo `CLAUDE.md`/`AGENTS.md`, a wiring pass **skipped both; sha256 byte-identical after wiring** (guard `[ -e f ] || [ -L f ] → SKIP`) |
+| 3 | Never-clobber guard: on a fixture repo pre-seeded with per-repo `CLAUDE.md`/`AGENTS.md`, a wiring pass **skipped both; sha256 byte-identical after wiring** (guard `[ -e f ] \|\| [ -L f ] → SKIP`) |
 | 4 | Fresh clone with no instruction files: both symlinks wired, resolve, and read the central content in-sandbox (`readlink` shows the absolute target) |
 | 5 | Default policy (no `--policy`): `include_workdir: true` grants `/sandbox` — the PVC mount lands inside it, so the PVC incl. `.config/` is **fully reachable with no custom policy**; confinement outside `/sandbox` still enforced (`/.openshell`, `/` root denied) |
 
@@ -113,7 +113,7 @@ that sees the PVC by construction.
 
 **`.config/` layout (ADR-006 channel 3, concretized):**
 
-```
+```text
 /sandbox/repos/.config/
   AGENTS.md                 # the shared worker instructions (canonical)
   CLAUDE.md                 # optional Claude-specific content; may @import or mirror AGENTS.md
