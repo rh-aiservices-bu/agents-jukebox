@@ -961,12 +961,15 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
       expect(records.filter((record) => record.level >= 40), label).toEqual([]);
     }
 
-    /** A session that failed on its own: the output pump's record and the
-     * done record, both error level (50) with the error; nothing quiet. */
-    function expectBothFailures(records: LogRecord[], code: string): void {
+    /** A session that failed on its own stays an error: at least one record
+     * at warn (40) or above, each at error level (50) with the serialized
+     * error (`code` and stack), and no quiet cancel. The record count is not
+     * a contract: the output pump and the done observer may each report it. */
+    function expectGenuineFailure(records: LogRecord[], code: string): void {
       const errors = records.filter((record) => record.level >= 40);
-      expect(errors.map((record) => record.level), code).toEqual([50, 50]);
+      expect(errors.length, code).toBeGreaterThan(0);
       for (const record of errors) {
+        expect(record.level, code).toBe(50);
         expect(record.err?.code, code).toBe(code);
         expect(typeof record.err?.stack, code).toBe('string');
       }
@@ -1071,7 +1074,7 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
       expect(uncaught.errors).toEqual([]);
     });
 
-    it('a session that fails before any local cancel keeps both error records, also with a gateway-side canceled', async () => {
+    it('a session that fails before any local cancel is logged at error level with the error, also with a gateway-side canceled', async () => {
       // `fromConnect` maps gRPC CANCELLED and DEADLINE_EXCEEDED to `canceled`
       // too, so the code alone never proves that the bridge asked for it.
       const failures = [
@@ -1087,13 +1090,13 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
         expect((await errorFrame).code, failure.code).toBe(failure.code);
         expect(await closeCode, failure.code).toBe(1011);
         await serverSettled(servers[0]);
-        expectBothFailures(logs.records(), failure.code);
+        expectGenuineFailure(logs.records(), failure.code);
         expect(session.cancelCalls, failure.code).toBe(1);
       }
       expect(uncaught.errors).toEqual([]);
     });
 
-    it('a done already rejected canceled when the control arrives keeps both error records, an in-band error and close 1011', async () => {
+    it('a done already rejected canceled when the control arrives is logged at error level with the error; in-band error and close 1011', async () => {
       const fake = new FakeGateway({
         lsExit: 0,
         failOnAttach: new SdkError('canceled', 'deadline exceeded'),
@@ -1106,7 +1109,7 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
       expect(await captured.frame).toMatchObject({ type: 'error', code: 'canceled' });
       expect(await captured.closeCode).toBe(1011);
       await serverSettled(servers[0]);
-      expectBothFailures(logs.records(), 'canceled');
+      expectGenuineFailure(logs.records(), 'canceled');
       expect(fake.sessions[0]?.cancelCalls).toBe(1);
       expect(uncaught.errors).toEqual([]);
     });

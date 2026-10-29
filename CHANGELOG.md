@@ -334,14 +334,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   bridge itself ends a running terminal session (a `detach` frame, the
   idle close, or the client closing or dropping the socket, also after a
   websocket error), the resulting `canceled` is logged at debug, with
-  the code and without the error object or stack. Every other session
-  outcome is still logged at error level with the error, also when it
-  arrives after the socket closed, and so is a `canceled` the bridge did
-  not ask for (a gateway-side cancel or deadline). The websocket error
-  itself stays at error level; frames, close codes and the tmux session
-  are unchanged. Not yet checked on a deployed console: the last live
-  measurement (2026-10-27, before this change) logged 19 of 19 normal
-  detaches at error level with a stack.
+  the code and without the error object or stack. Every other rejected
+  `done` the bridge observes on a running terminal session is still
+  logged at error level with the error, also when it arrives after the
+  socket closed, and so is a `canceled` the bridge did not ask for (a
+  gateway-side cancel or deadline). The websocket error itself stays at
+  error level; frames, close codes and the tmux session are unchanged.
+  Not yet checked on a deployed console: the last live measurement
+  (2026-10-27, before this change) logged 19 of 19 normal detaches at
+  error level with a stack.
 - Terminal reconnect and upgrade bounds (#152): an attach that redraws
   and then drops no longer refills the automatic reconnect budget. The
   attempt counter now resets only after a socket has stayed open for
