@@ -343,7 +343,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   before the client leaves, while the output pump has not read it yet
   and so cannot report it. The websocket error itself stays at
   error level; frames, close codes and the tmux session are unchanged.
-  Not yet checked on a deployed console: the last live measurement
+  At `b2efde5` (2026-10-29), host checks passed 46 terminal cases and an
+  isolated backend/WebSocket/Pino smoke with a fake gateway and IdP.
+  This is not deployed or PostgreSQL-CI proof: the last live measurement
   (2026-10-27, before this change) logged 19 of 19 normal detaches at
   error level with a stack.
 - Terminal reconnect and upgrade bounds (#152): an attach that redraws
