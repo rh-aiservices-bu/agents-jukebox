@@ -963,9 +963,15 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
      * nothing is logged at warn (40) or above. */
     function expectBridgeCancel(records: LogRecord[], label = ''): void {
       const cancels = records.filter(isCanceledRecord);
-      expect(cancels.map((record) => record.level), label).toEqual([20]);
+      expect(
+        cancels.map((record) => record.level),
+        label,
+      ).toEqual([20]);
       expect(cancels[0], label).not.toHaveProperty('err');
-      expect(records.filter((record) => record.level >= 40), label).toEqual([]);
+      expect(
+        records.filter((record) => record.level >= 40),
+        label,
+      ).toEqual([]);
     }
 
     /** A session that failed on its own stays an error: at least one record

@@ -338,7 +338,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `done` the bridge observes on a running terminal session is still
   logged at error level with the error, also when it arrives after the
   socket closed, and so is a `canceled` the bridge did not ask for (a
-  gateway-side cancel or deadline). A dedicated regression case covers
+  gateway-side cancel or deadline). A dedicated regression case preserves
   that error record on its own, for a failure only `done` reports
   before the client leaves, while the output pump has not read it yet
   and so cannot report it. The websocket error itself stays at
