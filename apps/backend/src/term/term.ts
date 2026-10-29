@@ -500,8 +500,30 @@ function runSession(
 ): void {
   const { config, app } = deps;
   let pendingIn = 0;
+  // Set immediately before every bridge-initiated session.cancel() (idle
+  // timer, detach frame, onTerminated on ws 'close'/'error') and nowhere
+  // else, so it also says whether the bridge had asked to end the exec when
+  // `done` settles (#122).
   let closing = false;
   let idleTimer: NodeJS.Timeout | null = null;
+
+  // #122 — `done` is observed once, from the start. Every bridge cancel runs
+  // in a later timer or ws-event callback, and Node runs all pending promise
+  // reactions between callbacks, so a session that settled on its own first
+  // is classified while `closing` is still false — any code, including a
+  // gateway-side cancel or deadline (the SDK reports both as `canceled`).
+  // Only the bridge's own cancellation is routine: debug, the code only.
+  // Every other outcome keeps the error record, also after the socket
+  // closed. A single observer also logs once when ws emits 'error' and then
+  // 'close', and keeps the rejection handled.
+  void session.done.catch((err: unknown) => {
+    const code = errorCode(err);
+    if (closing && code === 'canceled') {
+      app.log.debug({ code }, `term session canceled by the bridge for sandbox ${sandboxName}`);
+      return;
+    }
+    app.log.error(err, `term session done (socket closed) for sandbox ${sandboxName}`);
+  });
 
   function resetIdle(): void {
     if (idleTimer !== null) {
@@ -670,6 +692,8 @@ function runSession(
     handleInputFrame(toFrameBuffer(data).toString('utf8'));
   });
 
+  // Runs on 'close' and on 'error' (ws emits 'close' after 'error' too), so
+  // it must stay idempotent; the `done` observer above does the logging.
   function onTerminated(): void {
     if (idleTimer !== null) {
       clearTimeout(idleTimer);
@@ -679,9 +703,6 @@ function runSession(
       closing = true;
       session.cancel();
     }
-    void session.done.catch((err: unknown) => {
-      app.log.error(err, `term session done (socket closed) for sandbox ${sandboxName}`);
-    });
   }
 
   ws.on('close', onTerminated);
