@@ -88,7 +88,7 @@ pointing at the existing `runc` handler.
   takes precedence). It composes per-create with `allow_driver_config =
   true` — no driver-wide or gateway reconfiguration.
 - **Fail-closed validation confirmed live:** `openshell sandbox create
-  --driver-config-json '{"kubernetes":{"pod":{"runtime_class_name":"kata"}}}'
+  --driver-config-json '{"kubernetes":{"pod":{"runtime_class_name":"kata"}}}'`
   → `FAILED_PRECONDITION: RuntimeClass 'kata' does not exist`. The gateway
   validates the reference before allocating compute; no half-created
   sandbox state.

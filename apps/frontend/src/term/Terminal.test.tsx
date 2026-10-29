@@ -326,25 +326,176 @@ describe('Terminal — per-agent', () => {
     expect(screen.getByText(/attempt 1 of 5/)).toBeInTheDocument();
   });
 
-  it('case 4: an output frame resets the backoff counter', async () => {
+  it('case 4: a redraw-then-drop loop exhausts the retry budget — output and keystrokes do not count as stability', async () => {
     await renderAgent();
-    const ws1 = FakeWebSocket.instances[0];
-    if (ws1 === undefined) throw new Error('no socket');
-    ws1.open();
+    const term = xtermInstances()[0];
+    const keystroke = term?.dataHandlers[0];
+    if (term === undefined || keystroke === undefined) throw new Error('terminal did not mount');
+    const delays = [1000, 2000, 4000, 8000, 15_000];
+    const redraw = Buffer.from('redraw', 'utf8').toString('base64');
+
+    // #152: every socket in the reported loop opens, replays the tmux screen
+    // once, carries a keystroke, then drops ~1 s later — well short of a
+    // stable connection. None of that may refill the retry budget. The 8 s
+    // and 15 s waits before sockets #4 and #5 also show that time spent
+    // between sockets never counts as stability.
+    const redrawThenDrop = async (ws: FakeWebSocket): Promise<void> => {
+      ws.open();
+      ws.receive({ type: 'output', data: redraw });
+      keystroke('x');
+      expect(lastSentFrame(ws)).toEqual({ type: 'input', data: 'x' });
+      await advance(1_000);
+      await act(async () => {
+        ws.serverClose(1006);
+      });
+    };
+
+    for (let i = 0; i < 5; i += 1) {
+      const ws = FakeWebSocket.instances[i];
+      if (ws === undefined) throw new Error(`no socket #${i}`);
+      await redrawThenDrop(ws);
+      expect(screen.getByText(new RegExp(`attempt ${i + 1} of 5`))).toBeInTheDocument();
+      const delay = delays[i] as number;
+      const countBeforeDelay = FakeWebSocket.instances.length;
+      await advance(delay - 1);
+      expect(FakeWebSocket.instances.length).toBe(countBeforeDelay);
+      await advance(1);
+      expect(FakeWebSocket.instances.length).toBe(countBeforeDelay + 1);
+    }
+    const last = FakeWebSocket.instances[5];
+    if (last === undefined) throw new Error('no 6th socket');
+    await redrawThenDrop(last);
+    expect(
+      screen.getByText(/Connection lost after repeated reconnect attempts\./),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Reconnect' })).toBeInTheDocument();
+    expect(FakeWebSocket.instances.length).toBe(6);
+
+    await advance(60_000);
+    expect(FakeWebSocket.instances.length).toBe(6);
+    expect(fetchCalls.length).toBe(6);
+
+    // Output still reaches xterm on every socket.
+    expect(term.write).toHaveBeenCalledTimes(6);
+    const lastWrite = term.write.mock.calls.at(-1);
+    expect(Buffer.from(lastWrite?.[0] as Uint8Array).toString('utf8')).toBe('redraw');
+  });
+
+  it('case 4b: a socket held open 15 s replenishes the budget for a later outage; 14 999 ms does not', async () => {
+    await renderAgent();
+    const ws0 = FakeWebSocket.instances[0];
+    if (ws0 === undefined) throw new Error('no socket');
+    ws0.open();
     await act(async () => {
-      ws1.serverClose(1006);
+      ws0.serverClose(1006);
     });
     expect(screen.getByText(/attempt 1 of 5/)).toBeInTheDocument();
     await advance(1000);
 
-    const ws2 = FakeWebSocket.instances[1];
-    if (ws2 === undefined) throw new Error('no 2nd socket');
+    // One tick short of the stability window: the schedule continues.
+    const ws1 = FakeWebSocket.instances[1];
+    if (ws1 === undefined) throw new Error('no 2nd socket');
+    ws1.open();
+    await advance(14_999);
+    await act(async () => {
+      ws1.serverClose(1006);
+    });
+    expect(screen.getByText(/attempt 2 of 5/)).toBeInTheDocument();
+    await advance(2000);
+
+    // Open for the full window: the next outage starts over at attempt 1,
+    // retried at 1 s with a freshly minted ticket.
+    const ws2 = FakeWebSocket.instances[2];
+    if (ws2 === undefined) throw new Error('no 3rd socket');
     ws2.open();
-    ws2.receive({ type: 'output', data: Buffer.from('ok', 'utf8').toString('base64') });
+    await advance(15_000);
+    agentFetchTicket = 'agent-ticket-after-stable';
     await act(async () => {
       ws2.serverClose(1006);
     });
     expect(screen.getByText(/attempt 1 of 5/)).toBeInTheDocument();
+    await advance(999);
+    expect(FakeWebSocket.instances.length).toBe(3);
+    await advance(1);
+    const ws3 = FakeWebSocket.instances[3];
+    if (ws3 === undefined) throw new Error('no 4th socket');
+    expect(new URL(ws3.url).searchParams.get('ticket')).toBe('agent-ticket-after-stable');
+  });
+
+  it("case 4c: a dropped socket's stability window does not carry over to its replacement", async () => {
+    await renderAgent();
+    // t = 0: socket #0 opens, then drops at t = 5 000 (short of 15 s).
+    const ws0 = FakeWebSocket.instances[0];
+    if (ws0 === undefined) throw new Error('no socket');
+    ws0.open();
+    await advance(5_000);
+    await act(async () => {
+      ws0.serverClose(1006);
+    });
+    expect(screen.getByText(/attempt 1 of 5/)).toBeInTheDocument();
+
+    await advance(1000);
+    const ws1 = FakeWebSocket.instances[1];
+    if (ws1 === undefined) throw new Error('no 2nd socket');
+    ws1.open();
+    await act(async () => {
+      ws1.serverClose(1006);
+    });
+    expect(screen.getByText(/attempt 2 of 5/)).toBeInTheDocument();
+
+    // t = 8 000: socket #2 opens. At t = 16 000 socket #0's window would
+    // have elapsed, socket #2's own (t = 23 000) has not.
+    await advance(2000);
+    const ws2 = FakeWebSocket.instances[2];
+    if (ws2 === undefined) throw new Error('no 3rd socket');
+    ws2.open();
+    await advance(8_000);
+    await act(async () => {
+      ws2.serverClose(1006);
+    });
+    expect(screen.getByText(/attempt 3 of 5/)).toBeInTheDocument();
+  });
+
+  it("case 4d: manual Reconnect retires the previous socket's stability window", async () => {
+    await renderAgent();
+    // t = 0: socket #0 opens; an in-band `closed` frame offers Reconnect
+    // while the socket itself stays open (as in case 13).
+    const ws0 = FakeWebSocket.instances[0];
+    if (ws0 === undefined) throw new Error('no socket');
+    ws0.open();
+    await act(async () => {
+      ws0.receive({ type: 'closed', reason: 'idle' });
+    });
+    await advance(1_000);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // t = 1 000 … 8 000: three short-lived sockets spend attempts 1–3.
+    const delays = [1000, 2000, 4000];
+    for (let i = 0; i < 3; i += 1) {
+      const ws = FakeWebSocket.instances[i + 1];
+      if (ws === undefined) throw new Error(`no socket #${i + 1}`);
+      ws.open();
+      await act(async () => {
+        ws.serverClose(1006);
+      });
+      expect(screen.getByText(new RegExp(`attempt ${i + 1} of 5`))).toBeInTheDocument();
+      await advance(delays[i] as number);
+    }
+
+    // t = 8 000: socket #4 opens; it drops at t = 15 500, past socket #0's
+    // would-be window (t = 15 000) and short of its own (t = 23 000).
+    const ws4 = FakeWebSocket.instances[4];
+    if (ws4 === undefined) throw new Error('no 5th socket');
+    ws4.open();
+    await advance(7_500);
+    await act(async () => {
+      ws4.serverClose(1006);
+    });
+    expect(screen.getByText(/attempt 4 of 5/)).toBeInTheDocument();
   });
 
   it('case 5: close 4409 shows the not-running banner with a manual Reconnect and no automatic retry', async () => {

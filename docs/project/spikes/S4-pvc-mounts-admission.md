@@ -119,7 +119,7 @@ secrets (no credentials touch this spike), sandbox policy enforcement
 
 **Fixtures left in place (plan shared groundwork 4):** `spike-s4-repos`
 PVC with seeded `repo-a/` (README) and `repo-b/` (README) for #3 (S2) and
-#7 (S7). Spike sandboxes (`s4-seed`, `s4-w1`, `s4-w2`, `s4-ro`, a
+\#7 (S7). Spike sandboxes (`s4-seed`, `s4-w1`, `s4-w2`, `s4-ro`, a
 post-cleanup verify sandbox) were all deleted; only S5's `s5-probe`
 remains.
 

@@ -139,12 +139,20 @@
      agent ticket, re-run the access decision against the current agent
      row before attaching (#81 — closes the #74 TOCTOU gap for this
      path), closing 4409 after the handshake if it is no longer
-     `running`;
+     `running`. Bound that re-check (#152) with `AGENT_LOOKUP_TIMEOUT_MS`
+     (5 s): the first of lookup settlement, deadline or socket `'close'`
+     owns the socket. On the deadline answer a raw 503
+     `agent_lookup_timeout`; ignore any later result and absorb a late
+     rejection. Retire the timer and the lookup-only `'close'` listener
+     on every path, but never remove the step-1 `'error'` listener. The
+     deadline does not cancel the query;
   4. destroy sockets for paths the listener does not own (Node stops doing
      it once any upgrade listener exists);
   5. attach an `'error'` listener on every accepted `ws`;
   6. test with real sockets: malformed target, missing/expired/reused
-     ticket, wrong Origin, `resetAndDestroy()` mid-handshake.
+     ticket, wrong Origin, `resetAndDestroy()` mid-handshake, a hanging
+     authorization lookup (deadline, late result, reset racing the
+     rejection).
 - Tickets are in memory per pod (`auth/tickets.ts`, 30 s, single use,
   deleted before the expiry check); more than one replica needs #101.
   `TermTicketBinding` has the single variant `kind: 'agent'` (#81, #83):

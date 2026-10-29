@@ -267,10 +267,11 @@ amendment; realm setup in
   that does not match the ticket's agent. The upgrade re-runs the access decision against the current agent row
   (`decideAgentAccess`) before attaching — closing the #74 TOCTOU gap
   between mint and connect for this path: a stranger or a deleted agent
-  now gets 404 at upgrade too, and an agent that stopped running between
-  mint and connect gets 4409 after the handshake instead of a bootstrap
-  failure. Tickets live in memory per pod, so the console runs one
-  replica until #101.
+  now gets 404 at upgrade too, a re-check that has not finished within
+  5 s answers a raw 503 instead (§ Terminal frame protocol), and an
+  agent that stopped running between mint and connect gets 4409 after
+  the handshake instead of a bootstrap failure. Tickets live in memory
+  per pod, so the console runs one replica until #101.
 
 ### Terminal frame protocol
 
@@ -327,7 +328,17 @@ failed handshake's status, so the mint route, which does answer a plain
 missing/expired/reused/mismatched ticket answer a raw 401/403; a
 stranger, an unknown id, or an agent deleted or unshared since the mint
 (re-checked against a fresh row at upgrade) answer a raw 404; an
-unexpected failure during that re-check answers a raw 500.
+unexpected failure during that re-check answers a raw 500; a re-check
+still pending 5 s after the upgrade reached it (`AGENT_LOOKUP_TIMEOUT_MS`,
+`term/term.ts`, #152) answers a raw 503 `agent_lookup_timeout` and closes
+the socket. A socket that closes meanwhile is just destroyed, and a late
+lookup result is ignored. The deadline bounds only this socket's wait:
+it does not cancel the store call. A lookup still waiting for a pool
+client stays bounded only by the pool's own connection-acquire timeout
+(default 10 s), and a query that got a client keeps it until PostgreSQL
+answers (no query or statement timeout). A peer that only half-closes
+(FIN without RST) is not noticed before the deadline. The ticket stays
+consumed; the client's retry mints a fresh one.
 
 The frontend's retry rule (`term/Terminal.tsx`, D9, condensed): a 1000
 close with reason `idle` or a client-initiated detach shows a banner
@@ -338,8 +349,12 @@ in-band frame first (1006, 1011, or any other abnormal code — covering
 every raw pre-upgrade rejection above, which the browser only ever sees
 as 1006) schedules a reconnect with exponential backoff (1 s base,
 doubling, capped at 15 s, up to 5 attempts) before giving up with a
-manual Reconnect button; a fresh `output` frame resets the attempt
-counter, and a manual Reconnect click resets it too.
+manual Reconnect button; the attempt counter resets only once a socket
+has stayed open for 15 s (`RECONNECT_STABLE_MS`, measured from that
+socket's own `open`). Output, redraws, resizes and keystrokes do not
+count, so an attach that redraws and drops keeps spending the budget
+and gives up after five retries (#152). A manual Reconnect click also
+starts a fresh budget.
 
 The close codes live in `packages/shared/src/term.ts`; the server side
 of the protocol lives in `term/term.ts`, the client side in

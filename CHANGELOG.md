@@ -49,8 +49,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   staying permanently disabled; the Terminal tab there hosts the live
   terminal, with a status-matched empty state otherwise; `Terminal.tsx`
   gained an exponential-backoff reconnect state machine (1 s base,
-  doubling, capped at 15 s, 5 attempts, reset on the next output frame)
-  shared by both the agent and the legacy sandbox-name bridge.
+  doubling, capped at 15 s, 5 attempts; its reset rule is corrected
+  by #152, see Fixed).
 - Agents UI (#82): agent list as cards with 5 s polling, empty/loading/error
   states and status-transition toasts; create, edit and delete modals (the
   delete data switch maps to `deleteData`). Agent page `/agents/:id` with a
@@ -330,6 +330,19 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- Terminal reconnect and upgrade bounds (#152): an attach that redraws
+  and then drops no longer refills the automatic reconnect budget. The
+  attempt counter now resets only after a socket has stayed open for
+  15 s, and output, resizes and keystrokes do not count, so a flapping
+  bridge reaches the give-up banner after five retries. A manual
+  Reconnect still starts a fresh budget. The `/term/:agentId` upgrade now
+  waits at most 5 s for its fresh-row authorization read, then answers a
+  raw `503 agent_lookup_timeout` and closes the socket; a late result is
+  ignored and the ticket stays consumed. This bounds the socket only, not
+  the database work: the lookup is not cancelled, the pool sets no query
+  or statement timeout, and a lookup still waiting for a pool client is
+  bounded only by the pool's connection-acquire timeout. The legacy-page
+  item of #152 is obsolete: #83 removed that page and its mint route.
 - A window or pane opened later in an agent terminal (`C-b c`, `C-b %`)
   now gets the harness CLI shim (#154): the bootstrap sets the per-agent
   tmux server's `default-command` to define the same compile-time-literal
