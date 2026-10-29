@@ -104,6 +104,13 @@ class FakeSession {
     }
   }
 
+  // #122 — rejects only `done`; the output pull stays pending and unfailed,
+  // like a failure the output pump has not read yet (e.g. while it waits on
+  // backpressure) when the peer leaves.
+  failDone(error: unknown): void {
+    this.notifyDone({ error });
+  }
+
   write(data: Buffer): void {
     this.writes.push(data);
     for (const fn of this.writeWaiters.splice(0)) fn();
@@ -1111,6 +1118,34 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
       await serverSettled(servers[0]);
       expectGenuineFailure(logs.records(), 'canceled');
       expect(fake.sessions[0]?.cancelCalls).toBe(1);
+      expect(uncaught.errors).toEqual([]);
+    });
+
+    it('a done that fails before any local cancel, with the output pull still pending, is logged at error level with the error after the peer leaves, also with a gateway-side canceled', async () => {
+      // Only `done` fails (failDone), before any local cancel; the output pump
+      // has not read the failure. Once the peer leaves, the bridge cancels and
+      // the pump's catch stays silent, so only the done observer can keep this
+      // an error. When it logs is not pinned, only that it is neither lost nor
+      // logged quietly.
+      const failures = [
+        new SdkError('rpc', 'stream reset'),
+        new SdkError('canceled', 'deadline exceeded'),
+      ];
+      for (const failure of failures) {
+        const fake = new FakeGateway({ lsExit: 0 });
+        const { logs, servers, ws, session } = await openLoggedSession(fake);
+        const frames = framesOf(ws);
+        session.failDone(failure);
+        // One event-loop turn: every reaction to the settlement has run, and
+        // no local cancel came first.
+        await nextImmediate();
+        expect(session.cancelCalls, failure.code).toBe(0);
+        ws.close();
+        await serverSettled(servers[0]);
+        expectGenuineFailure(logs.records(), failure.code);
+        expect(frames, failure.code).toEqual([]);
+        expect(session.cancelCalls, failure.code).toBe(1);
+      }
       expect(uncaught.errors).toEqual([]);
     });
   });

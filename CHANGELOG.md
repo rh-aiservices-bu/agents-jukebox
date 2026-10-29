@@ -338,7 +338,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `done` the bridge observes on a running terminal session is still
   logged at error level with the error, also when it arrives after the
   socket closed, and so is a `canceled` the bridge did not ask for (a
-  gateway-side cancel or deadline). The websocket error itself stays at
+  gateway-side cancel or deadline). A dedicated regression case covers
+  that error record on its own, for a failure only `done` reports
+  before the client leaves, while the output pump has not read it yet
+  and so cannot report it. The websocket error itself stays at
   error level; frames, close codes and the tmux session are unchanged.
   Not yet checked on a deployed console: the last live measurement
   (2026-10-27, before this change) logged 19 of 19 normal detaches at
