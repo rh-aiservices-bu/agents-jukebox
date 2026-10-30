@@ -199,6 +199,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- M8 wrap-up triage (2026-10-30): #150 and #143 moved to the M9
+  milestone; #121 and #152 subitem 3 confirmed obsolete (closure
+  pending user instruction); #119/#133/#134/#135 stay on the backlog
+  per the 2026-10-27 decisions; #153 stays open (qwen and codex proven,
+  Claude blocked by #160). PR #161 merged: the #156 operator runbook is
+  now on `milestone/m8-agents`.
 - CI's Test job installs tmux for the term-bootstrap tmux test (#154).
 - Documentation (#156): operator CLI runbook in
   `docs/architecture/deployment.md` for read-only discovery and the

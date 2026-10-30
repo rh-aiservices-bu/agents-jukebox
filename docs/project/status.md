@@ -4,31 +4,32 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-10-26. **M8 — Agents: every plan item (8.1–8.7) is merged
-into `milestone/m8-agents`** (`d628ae81`). Follow-ups and the milestone
-wrap-up remain before the milestone → `dev` PR. M6 and M7 are on `dev`.
-The orchestration moves from Claude Code back to omp on the new model
-gateway (`docs/development/agent-profile.md` § Models).
+Updated: 2026-10-30. **M8 — Agents: wrap-up.** Every plan item (8.1–8.7)
+and all approved follow-up fixes are merged into `milestone/m8-agents`
+(`e786062b`, PRs #131–#163 including #161's operator runbook). Next: the
+milestone → `dev` PR (user approval), then M9. M6 and M7 are on `dev`.
 
 ## Current phase / milestone
 
 Phase 3: plan in [`plans/phase-3.md`](plans/phase-3.md), decisions in
 ADR-010 to ADR-014, GitHub milestones M6–M11 with one issue per plan
-item. **M8 is in progress, plan items done.** Next, in order:
+item. **M8 wrap-up: only the milestone → `dev` PR remains** (user
+approval). Follow-up state after the 2026-10-30 triage:
 
-1. **#154** (bug, data-loss risk): a second tmux window (`C-b c`) loses
-   the harness shim, so omp started by hand lands in `/tmp`. Reproduce
-   live first; it touches `term/bootstrap.ts`, so Full pipeline. #153
-   (qwen, codex and claude cwd) can be probed in the same live session.
-2. Triage the other open M8 follow-ups with the user (M8 or backlog):
-   #119, #121 (probably obsolete since 8.7 removed launch: check and
-   propose closing), #122, #133, #134, #135, #143, #150, #152, #153,
-   #156.
-3. Wrap-up: worktree cleanup, sync (this file included), drift check,
-   retrospective, `CHANGELOG.md`, then the milestone → `dev` PR (user
-   approval). Plan items' issues (#77–#83) stay open until that PR
-   merges.
-4. **M9 — Agent configuration.**
+- **Deployed + live-verified:** #122 (terminal cancel logging, rev 34,
+  `live-evidence-122-20261030.md`), #154 (tmux shim, live 2026-10-29),
+  #152 subitems 1+2 (PR #162).
+- **Merged, runtime pending:** #156's operator runbook (PR #161) —
+  first operator CLI check still to do.
+- **M9:** #150 (cut live terminals on share revocation), #143 (orphaned
+  PVCs escape the per-user cap; the namespace currently has **no**
+  ResourceQuota).
+- **Open, left as-is:** #119 (cxbox, backlog per 2026-10-27 decision),
+  #133/#134/#135 (backlog), #153 (qwen+codex PASS, Claude blocked by
+  #160), #160 (Claude ECONNREFUSED root cause).
+- **Obsolete, closure pending user instruction:** #121 (sandbox naming
+  decoupled by #80/#83), #152 subitem 3 (legacy page removed).
+  Plan items' issues (#77–#83) stay open until the milestone PR merges.
 
 Merged into `milestone/m8-agents` (one PR per issue, CI with
 PostgreSQL 16 on each):
@@ -62,7 +63,7 @@ PostgreSQL 16 on each):
 - **8.7 #83** (PR #155): the Phase 0–2 repository flow, its naming and
   the legacy name-based terminal and `/api/sandboxes*` routes retired.
 
-## What works today (dev cluster, console helm rev 31, image `milestone-m8-agents-d628ae8`)
+## What works today (dev cluster, console helm rev 34)
 
 - Keycloak SSO login and logout; admin role from the
   `agents-jukebox-admins` group.
@@ -87,8 +88,11 @@ PostgreSQL 16 on each):
   (#124). **cxbox tool calls hang** on `/v1/responses` (#125);
   bubblewrap cannot run under OpenShell (#119).
 - qwen, codex and claude working directory not probed (#153).
-- Sandbox delete through the Route often returns 504 although the delete
-  completes (#122).
+- **#122 fix deployed and live-verified 2026-10-30** (`logs/deploy-122/live-evidence-122-20261030.md`):
+  bridge-initiated cancel after a mid-conversation detach logged as
+  routine — no error-level record, no error object/stack. The old
+  symptom (sandbox delete through the Route returning 504 although the
+  delete completes) needs a delete check to confirm.
 - Sandboxes created outside the agent flow have no admin remedy since
   `/api/sandboxes*` was retired (#156).
 - omp's first-run setup wizard appears on every new sandbox; one Ctrl-C
@@ -106,11 +110,11 @@ PostgreSQL 16 on each):
 
 - Gateway release `openshell` (chart 0.1.5, OIDC on), namespace
   `openshell`.
-- Console release `agents-jukebox` **rev 31**,
-  `milestone-m8-agents-d628ae8@sha256:8f46de12…`. Rollback target rev 30
-  (the #81 image): `logs/deploy-83/rollback-milestone.sh`. Values:
-  `logs/deploy-83/values-rev30.yaml`; re-capture with `helm get values`
-  before any deploy and apply with `-f`, never `--reuse-values`.
+- Console release `agents-jukebox` **rev 34** (deployed 2026-10-30 via
+  `logs/deploy-122/upgrade-r1.sh`),
+  `fix-m8-122-terminal-cancel-logging-148a50e@sha256:11608c27…`. Rollback
+  target rev 33 (the #152 image): `logs/deploy-122/rollback-r1.sh`. The
+  `deploy-83` and `deploy-152` rollback scripts are stale.
 - The Phase 0–2 shared PVC `repos-pvc` is orphaned and kept on purpose
   (`helm.sh/resource-policy: keep`); delete it only with the user's OK.
 - Keycloak realm `agents-jukebox`, test users `console-user` (admin),
