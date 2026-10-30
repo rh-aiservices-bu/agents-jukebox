@@ -335,6 +335,24 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- A normal terminal detach no longer logs an error (#122). When the
+  bridge itself ends a running terminal session (a `detach` frame, the
+  idle close, or the client closing or dropping the socket, also after a
+  websocket error), the resulting `canceled` is logged at debug, with
+  the code and without the error object or stack. Every other rejected
+  `done` the bridge observes on a running terminal session is still
+  logged at error level with the error, also when it arrives after the
+  socket closed, and so is a `canceled` the bridge did not ask for (a
+  gateway-side cancel or deadline). A dedicated regression case preserves
+  that error record on its own, for a failure only `done` reports
+  before the client leaves, while the output pump has not read it yet
+  and so cannot report it. The websocket error itself stays at
+  error level; frames, close codes and the tmux session are unchanged.
+  At `b2efde5` (2026-10-29), host checks passed 46 terminal cases and an
+  isolated backend/WebSocket/Pino smoke with a fake gateway and IdP.
+  This is not deployed or PostgreSQL-CI proof: the last live measurement
+  (2026-10-27, before this change) logged 19 of 19 normal detaches at
+  error level with a stack.
 - Terminal reconnect and upgrade bounds (#152): an attach that redraws
   and then drops no longer refills the automatic reconnect budget. The
   attempt counter now resets only after a socket has stayed open for
@@ -427,8 +445,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - omp's tree-sitter grammar downloads fail against the read-only natives
   dir (#117).
 - Launch returns 500 for a repo name with `.` or `_` (#121); a sandbox
-  delete through the Route can return 504 although it completes, and
-  each terminal detach logs an error-level `exec cancelled` (#122).
+  delete through the Route can return 504 although it completes (#122).
 - Harness state and the tmux session do not survive Stop/Start (agent
   volume, M8 8.3).
 - M7 hardening and doc lows from the #72/#73 reviews and the drift checks

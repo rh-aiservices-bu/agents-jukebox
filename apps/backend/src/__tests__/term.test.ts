@@ -1,9 +1,9 @@
 import net from 'node:net';
-import type { Duplex } from 'node:stream';
+import { type Duplex, Writable } from 'node:stream';
 import { agentSandboxName } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import type { AgentRuntime } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
@@ -12,6 +12,7 @@ import type { TicketStore } from '../auth/tickets.js';
 import { type BackendConfig, DEFAULT_HARNESS_CATALOG, DEFAULT_PROVIDERS } from '../config.js';
 import type { AgentWithShares } from '../db/index.js';
 import type { GatewayClient, TermSessionControl, TermStreamEvent } from '../gateway/client.js';
+import { buildLoggerOptions } from '../logging.js';
 import {
   createFakeAgentRuntime,
   createFakeAgentVolumes,
@@ -40,6 +41,8 @@ class FakeSession {
   cancelCalls = 0;
   done: Promise<number>;
   lastExitCode: number | undefined;
+  // #122 — when set, cancel() only counts the call (see FakeGatewayOptions).
+  private readonly deferCancel: boolean;
   private readonly values: TermStreamEvent[] = [];
   private ended = false;
   private pendingReject: unknown;
@@ -49,7 +52,8 @@ class FakeSession {
   private readonly writeWaiters: Array<() => void> = [];
   private readonly resizeWaiters: Array<() => void> = [];
 
-  constructor() {
+  constructor(deferCancel = false) {
+    this.deferCancel = deferCancel;
     this.done = new Promise<number>((resolve, reject) => {
       const settle = (result: { code: number } | { error: unknown }): void => {
         if ('code' in result) resolve(result.code);
@@ -100,6 +104,13 @@ class FakeSession {
     }
   }
 
+  // #122 — rejects only `done`; the output pull stays pending and unfailed,
+  // like a failure the output pump has not read yet (e.g. while it waits on
+  // backpressure) when the peer leaves.
+  failDone(error: unknown): void {
+    this.notifyDone({ error });
+  }
+
   write(data: Buffer): void {
     this.writes.push(data);
     for (const fn of this.writeWaiters.splice(0)) fn();
@@ -117,6 +128,9 @@ class FakeSession {
 
   cancel(): void {
     this.cancelCalls += 1;
+    // #122 — a deferred cancel leaves `done` and the output pending, as an
+    // SDK whose cancel settles later would; the case settles them with endWith().
+    if (this.deferCancel) return;
     this.endWith(new SdkError('canceled', 'exec cancelled'));
   }
 
@@ -198,6 +212,13 @@ interface FakeGatewayOptions {
   // order, falling back to lsExit/recipeExit once the sequence is spent.
   lsExitSequence?: number[];
   recipeExitSequence?: number[];
+  // #122 — cancel() only counts the call and leaves `done` and the output
+  // pending until the case calls endWith(), like an SDK whose cancel
+  // settles later.
+  deferCancel?: boolean;
+  // #122 — each attached session is already ended with this when the control
+  // reaches the bridge: a `done` that failed before any local cancel.
+  failOnAttach?: unknown;
 }
 
 class FakeGateway {
@@ -211,6 +232,8 @@ class FakeGateway {
   private readonly execError: unknown;
   private readonly lsExitSequence: number[];
   private readonly recipeExitSequence: number[];
+  private readonly deferCancel: boolean;
+  private readonly failOnAttach: unknown;
   private readonly attachWaiters: Array<() => void> = [];
 
   constructor(options: FakeGatewayOptions) {
@@ -219,6 +242,8 @@ class FakeGateway {
     this.execError = options.execError;
     this.lsExitSequence = options.lsExitSequence ?? [];
     this.recipeExitSequence = options.recipeExitSequence ?? [];
+    this.deferCancel = options.deferCancel ?? false;
+    this.failOnAttach = options.failOnAttach;
   }
 
   private record(command: string[]): 'ls' | 'recipe' | 'other' {
@@ -257,7 +282,7 @@ class FakeGateway {
     if (this.execError !== undefined) throw this.execError;
     this.attachCalls.push({ name, command, options });
     for (const fn of this.attachWaiters.splice(0)) fn();
-    const session = new FakeSession();
+    const session = new FakeSession(this.deferCancel);
     this.sessions.push(session);
     void session.done.then(
       (code) => {
@@ -267,6 +292,7 @@ class FakeGateway {
         this.lastSettledError = error;
       },
     );
+    if (this.failOnAttach !== undefined) session.endWith(this.failOnAttach);
     return {
       output: session,
       write: (data: Buffer) => {
@@ -368,6 +394,9 @@ async function startApp(
   opts?: {
     agents?: { store: AgentStore; runtime: AgentRuntime };
     now?: () => number;
+    // #122 — capture stream for the app's logger (`captureLogs`); absent =
+    // logging off, as before.
+    logs?: Writable;
   },
 ): Promise<{ app: FastifyInstance; port: number; tickets: TicketStore }> {
   const auth = await testAuthDeps({ now: opts?.now });
@@ -388,6 +417,7 @@ async function startApp(
       limits: NO_AGENT_LIMIT,
       runtime: agents.runtime,
     },
+    logger: opts?.logs === undefined ? false : buildLoggerOptions('debug', opts.logs),
   });
   apps.push(app);
   const address = await app.listen({ port: 0, host: '127.0.0.1' });
@@ -863,6 +893,267 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
     if (session === undefined) throw new Error('no session attached');
     await vi.waitFor(() => expect(session.cancelCalls).toBe(1));
     await expect(session.done).rejects.toMatchObject({ code: 'canceled' });
+  });
+
+  // #122 — how the bridge logs the end of a running exec, through the real
+  // logger options (`captureLogs`). A case reads the records only at a
+  // deterministic settle point (the captured upgrade socket's 'close' plus
+  // two event-loop turns for ws's own 'close' handling, or an explicit
+  // endWith() plus one turn), so a late or duplicate record cannot slip past
+  // it. Records are matched by level and payload (`code`, `err.code`), never
+  // by message wording. The idle close is pushed out of reach unless the case
+  // is about it.
+  describe('session end logging (#122)', () => {
+    const LONG_IDLE: Partial<BackendConfig> = { termIdleCloseMs: 600_000 };
+    let uncaught: ReturnType<typeof recordUncaught>;
+
+    beforeEach(() => {
+      uncaught = recordUncaught();
+    });
+
+    afterEach(() => {
+      uncaught.stop();
+    });
+
+    const nextImmediate = (): Promise<void> =>
+      new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+
+    /** Resolves once the captured server socket has closed and the bridge's
+     * 'close' handling, which ws runs on a later tick, is done. */
+    async function serverSettled(socket: Duplex | undefined): Promise<void> {
+      if (socket === undefined) throw new Error('no server socket captured');
+      await whenClosed(socket);
+      await nextImmediate();
+      await nextImmediate();
+    }
+
+    /** An attached session on an app that logs into memory. */
+    async function openLoggedSession(
+      fake: FakeGateway,
+      configOverrides: Partial<BackendConfig> = LONG_IDLE,
+    ) {
+      const logs = captureLogs();
+      const { app, port } = await startApp(fake, configOverrides, { logs: logs.stream });
+      const servers = captureServerSockets(app);
+      const ws = await connect(port);
+      const session = fake.sessions[0];
+      if (session === undefined) throw new Error('no session attached');
+      return { logs, servers, ws, session };
+    }
+
+    /** Every frame the client receives from now on. */
+    function framesOf(ws: WebSocket): Array<Record<string, unknown>> {
+      const frames: Array<Record<string, unknown>> = [];
+      ws.on('message', (data: Buffer) => {
+        frames.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+      });
+      return frames;
+    }
+
+    /** A cancellation logged below warn: the downgrade #122 allows only for a
+     * cancel the bridge asked for before `done` settled. */
+    function isQuietCancel(record: LogRecord): boolean {
+      return record.level < 40 && isCanceledRecord(record);
+    }
+
+    /** #122's contract for a cancel the bridge asked for: exactly one record
+     * carries the canceled code, at debug (20) and without an error object;
+     * nothing is logged at warn (40) or above. */
+    function expectBridgeCancel(records: LogRecord[], label = ''): void {
+      const cancels = records.filter(isCanceledRecord);
+      expect(
+        cancels.map((record) => record.level),
+        label,
+      ).toEqual([20]);
+      expect(cancels[0], label).not.toHaveProperty('err');
+      expect(
+        records.filter((record) => record.level >= 40),
+        label,
+      ).toEqual([]);
+    }
+
+    /** A session that failed on its own stays an error: at least one record
+     * at warn (40) or above, each at error level (50) with the serialized
+     * error (`code` and stack), and no quiet cancel. The record count is not
+     * a contract: the output pump and the done observer may each report it. */
+    function expectGenuineFailure(records: LogRecord[], code: string): void {
+      const errors = records.filter((record) => record.level >= 40);
+      expect(errors.length, code).toBeGreaterThan(0);
+      for (const record of errors) {
+        expect(record.level, code).toBe(50);
+        expect(record.err?.code, code).toBe(code);
+        expect(typeof record.err?.stack, code).toBe('string');
+      }
+      expect(records.filter(isQuietCancel), code).toEqual([]);
+    }
+
+    it('detach: the bridge-requested cancel logs once at debug without an error object; close 1000, no frame, tmux untouched', async () => {
+      const fake = new FakeGateway({ lsExit: 0 });
+      const { logs, servers, ws, session } = await openLoggedSession(fake);
+      const frames = framesOf(ws);
+      sendJson(ws, { type: 'detach' });
+      expect(await waitForClose(ws)).toBe(1000);
+      await serverSettled(servers[0]);
+      expectBridgeCancel(logs.records());
+      expect(frames).toEqual([]);
+      expect(session.cancelCalls).toBe(1);
+      // Only the bootstrap's `tmux ls` ran: nothing targets tmux after the detach.
+      expect(fake.execStreamCalls).toBe(1);
+      expect(uncaught.errors).toEqual([]);
+    });
+
+    it('idle close: closed/idle frame and close 1000 as before; the cancel logs once at debug, nothing at warn or above', async () => {
+      const fake = new FakeGateway({ lsExit: 0 });
+      // The test config's 50 ms idle close (makeConfig) ends this session.
+      const { logs, servers, ws, session } = await openLoggedSession(fake, {});
+      const closedFrame = waitForFrame(ws, 'closed');
+      const closeCode = waitForClose(ws);
+      expect((await closedFrame).reason).toBe('idle');
+      expect(await closeCode).toBe(1000);
+      await serverSettled(servers[0]);
+      expectBridgeCancel(logs.records());
+      expect(session.cancelCalls).toBe(1);
+      expect(uncaught.errors).toEqual([]);
+    });
+
+    it('client close or drop: the cancel logs once at debug, nothing at warn or above', async () => {
+      for (const leave of ['close', 'terminate'] as const) {
+        const fake = new FakeGateway({ lsExit: 0 });
+        const { logs, servers, ws, session } = await openLoggedSession(fake);
+        if (leave === 'close') ws.close();
+        else ws.terminate();
+        await serverSettled(servers[0]);
+        expectBridgeCancel(logs.records(), leave);
+        expect(session.cancelCalls, leave).toBe(1);
+      }
+      expect(uncaught.errors).toEqual([]);
+    });
+
+    it('websocket error: the ws error stays one error record; the cancel it triggers logs once at debug, not twice', async () => {
+      const fake = new FakeGateway({ lsExit: 0 });
+      const { logs, servers, ws, session } = await openLoggedSession(fake);
+      // Oversized frame (termMaxFrameBytes = 512): the server WebSocket emits
+      // 'error' and then 'close', so the bridge's terminate path runs twice.
+      ws.send(JSON.stringify({ type: 'input', data: 'x'.repeat(600) }));
+      expect(await waitForClose(ws)).toBe(1009);
+      await serverSettled(servers[0]);
+      const records = logs.records();
+      const cancels = records.filter(isCanceledRecord);
+      expect(cancels.map((record) => record.level)).toEqual([20]);
+      expect(cancels[0]).not.toHaveProperty('err');
+      const errors = records.filter((record) => record.level >= 40);
+      expect(errors.map((record) => record.level)).toEqual([50]);
+      expect(typeof errors[0]?.err?.stack).toBe('string');
+      expect(errors.filter(isCanceledRecord)).toEqual([]);
+      expect(session.cancelCalls).toBe(1);
+      expect(uncaught.errors).toEqual([]);
+    });
+
+    it('a non-canceled done failure that settles only after the socket closed stays one error-level record', async () => {
+      const fake = new FakeGateway({ lsExit: 0, deferCancel: true });
+      const { logs, servers, ws, session } = await openLoggedSession(fake);
+      const frames = framesOf(ws);
+      sendJson(ws, { type: 'detach' });
+      expect(await waitForClose(ws)).toBe(1000);
+      await serverSettled(servers[0]);
+      // The detach asked for the cancel; `done` is still pending here.
+      expect(session.cancelCalls).toBe(1);
+      expect(logs.records().filter((record) => record.level >= 40)).toEqual([]);
+      session.endWith(new SdkError('rpc', 'transport failed after close'));
+      await nextImmediate();
+      const records = logs.records();
+      const errors = records.filter((record) => record.level >= 40);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatchObject({ level: 50, err: { code: 'rpc' } });
+      expect(typeof errors[0]?.err?.stack).toBe('string');
+      expect(records.filter(isQuietCancel)).toEqual([]);
+      // The guarded pump stays silent on the wire after a deliberate close.
+      expect(frames).toEqual([]);
+      expect(uncaught.errors).toEqual([]);
+    });
+
+    it('a canceled that settles only after the bridge cancel and the socket close is the bridge cancel: one debug record', async () => {
+      const fake = new FakeGateway({ lsExit: 0, deferCancel: true });
+      const { logs, servers, ws, session } = await openLoggedSession(fake);
+      sendJson(ws, { type: 'detach' });
+      expect(await waitForClose(ws)).toBe(1000);
+      await serverSettled(servers[0]);
+      expect(logs.records().filter(isCanceledRecord)).toEqual([]);
+      session.endWith(new SdkError('canceled', 'exec cancelled'));
+      await nextImmediate();
+      expectBridgeCancel(logs.records());
+      expect(uncaught.errors).toEqual([]);
+    });
+
+    it('a session that fails before any local cancel is logged at error level with the error, also with a gateway-side canceled', async () => {
+      // `fromConnect` maps gRPC CANCELLED and DEADLINE_EXCEEDED to `canceled`
+      // too, so the code alone never proves that the bridge asked for it.
+      const failures = [
+        new SdkError('rpc', 'stream reset'),
+        new SdkError('canceled', 'deadline exceeded'),
+      ];
+      for (const failure of failures) {
+        const fake = new FakeGateway({ lsExit: 0 });
+        const { logs, servers, ws, session } = await openLoggedSession(fake);
+        const errorFrame = waitForFrame(ws, 'error');
+        const closeCode = waitForClose(ws);
+        session.endWith(failure);
+        expect((await errorFrame).code, failure.code).toBe(failure.code);
+        expect(await closeCode, failure.code).toBe(1011);
+        await serverSettled(servers[0]);
+        expectGenuineFailure(logs.records(), failure.code);
+        expect(session.cancelCalls, failure.code).toBe(1);
+      }
+      expect(uncaught.errors).toEqual([]);
+    });
+
+    it('a done already rejected canceled when the control arrives is logged at error level with the error; in-band error and close 1011', async () => {
+      const fake = new FakeGateway({
+        lsExit: 0,
+        failOnAttach: new SdkError('canceled', 'deadline exceeded'),
+      });
+      const logs = captureLogs();
+      const { app, port } = await startApp(fake, LONG_IDLE, { logs: logs.stream });
+      const servers = captureServerSockets(app);
+      // The bridge answers during the handshake race: listen before it completes.
+      const captured = captureFirstFrameAndClose(port);
+      expect(await captured.frame).toMatchObject({ type: 'error', code: 'canceled' });
+      expect(await captured.closeCode).toBe(1011);
+      await serverSettled(servers[0]);
+      expectGenuineFailure(logs.records(), 'canceled');
+      expect(fake.sessions[0]?.cancelCalls).toBe(1);
+      expect(uncaught.errors).toEqual([]);
+    });
+
+    it('a done that fails before any local cancel, with the output pull still pending, is logged at error level with the error after the peer leaves, also with a gateway-side canceled', async () => {
+      // Only `done` fails (failDone), before any local cancel; the output pump
+      // has not read the failure. Once the peer leaves, the bridge cancels and
+      // the pump's catch stays silent, so only the done observer can keep this
+      // an error. When it logs is not pinned, only that it is neither lost nor
+      // logged quietly.
+      const failures = [
+        new SdkError('rpc', 'stream reset'),
+        new SdkError('canceled', 'deadline exceeded'),
+      ];
+      for (const failure of failures) {
+        const fake = new FakeGateway({ lsExit: 0 });
+        const { logs, servers, ws, session } = await openLoggedSession(fake);
+        const frames = framesOf(ws);
+        session.failDone(failure);
+        // One event-loop turn: every reaction to the settlement has run, and
+        // no local cancel came first.
+        await nextImmediate();
+        expect(session.cancelCalls, failure.code).toBe(0);
+        ws.close();
+        await serverSettled(servers[0]);
+        expectGenuineFailure(logs.records(), failure.code);
+        expect(frames, failure.code).toEqual([]);
+        expect(session.cancelCalls, failure.code).toBe(1);
+      }
+      expect(uncaught.errors).toEqual([]);
+    });
   });
 });
 
@@ -1620,6 +1911,38 @@ function recordUncaught(): { errors: unknown[]; stop: () => void } {
       process.off('unhandledRejection', onError);
     },
   };
+}
+
+/** The fields of a captured pino record the #122 cases read. */
+interface LogRecord {
+  level: number;
+  code?: unknown;
+  err?: { code?: unknown; stack?: unknown };
+}
+
+/** #122 — the app's real logger options (`buildLoggerOptions`, the
+ * production shape, at debug) writing into memory: one parsed record per
+ * JSON line. */
+function captureLogs(): { stream: Writable; records: () => LogRecord[] } {
+  const records: LogRecord[] = [];
+  let partial = '';
+  const stream = new Writable({
+    write(chunk, _enc, cb) {
+      const lines = `${partial}${chunk.toString('utf8')}`.split('\n');
+      partial = lines.pop() ?? '';
+      for (const line of lines) {
+        if (line.trim().length > 0) records.push(JSON.parse(line) as LogRecord);
+      }
+      cb();
+    },
+  });
+  return { stream, records: () => [...records] };
+}
+
+/** A record that reports the `canceled` code: the bridge's debug record
+ * (`code`) or an error-level record's serialized error (`err.code`). */
+function isCanceledRecord(record: LogRecord): boolean {
+  return record.code === 'canceled' || record.err?.code === 'canceled';
 }
 
 /** One held `getAgentWithShares` call: `resolve` answers with the real
