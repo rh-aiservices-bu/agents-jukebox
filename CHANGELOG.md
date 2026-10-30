@@ -10,6 +10,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Agent definitions reference role aliases instead of pinned models:
+  `.omp/agents/*` frontmatter now names `slow`, `plan` or `smol` roles
+  (implementer, boundary-reviewer and acceptance: `slow`; reviewer and
+  verifier: `plan`; blueprint-implementer: `smol`), resolved through the
+  active config or `--config` routing profile. Switching profiles re-points
+  every agent without editing agent definitions.
+
 - `EnMaaS-free` and `EnMaaS-standard` model-routing overlays: a
   provider-independent picker-free pool with explicit agent overrides and
   free-only recovery, plus a restorable original mixed free/paid lineup.

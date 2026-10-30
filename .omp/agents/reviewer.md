@@ -1,7 +1,7 @@
 ---
 name: reviewer
 description: Read-only code reviewer for one issue's diff — spec/blueprint conformance, code quality, project and domain rules, security when asked. Use for the review rounds of implement-milestone and implement; the orchestrator names the dimension(s), the worktree, the diff range, and the spec/blueprint paths in the prompt.
-model: openai/gpt-6.1-sol:medium
+model: plan
 tools: read, glob, grep, bash, write
 spawns: ""
 autoloadSkills: domain-rules

@@ -1,7 +1,7 @@
 ---
 name: acceptance
 description: Independent, fresh-context acceptance check for an integrated issue — did the implementer build what was asked, and did the reviewers and verifier actually do their jobs? Never assign the same agent instance to review and accept. Use for gates 1–2 of the Light (L6) and Full (F8) acceptance steps; the orchestrator keeps gate 3 (one spot re-run) for itself.
-model: anthropic/claude-opus-5-5:high
+model: slow
 tools: read, glob, grep, bash, write
 spawns: ""
 ---

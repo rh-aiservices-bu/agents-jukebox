@@ -37,39 +37,47 @@ and that decides what a model can do here:
 
 The omp selector is `<provider>/<model id>`. Gateway credentials stay in the
 harness's own config, never in this repo. The project-scoped `.omp/config.yml`
-sets chat roles and exposes per-task effort; `.omp/agents/*.md` sets default
-models for named agents. The gateway's Opus/Haiku endpoint rejects omp's
+sets chat roles and exposes per-task effort; `.omp/agents/*.md` sets each
+agent's default role (resolved through the active config — see the role-agent
+table below). The gateway's Opus/Haiku endpoint rejects omp's
 experimental `thinking.adaptive.block_binding` parameter (400): launch omp with
 `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` for Claude roles. Do not put the
 gateway key in this variable or in the repo.
 
-- **Orchestrator (session):** `openai/gpt-6.1-sol:high` on trial. Use
-  `anthropic/claude-opus-5-5:high` for hard-trigger judgment and Full blueprints
-  that cross auth, credentials, raw sockets, or `term/`. If the session runs on
-  another model, say so before starting a milestone run.
+- **Orchestrator (session):** the session's model comes from the launch
+  config/profile; verify it before starting a milestone run and say so if it
+  is not what the run assumes. Use the `slow` role for hard-trigger judgment
+  and Full blueprints that cross auth, credentials, raw sockets, or `term/`.
 - **Role agents** (`.omp/agents/`, spawned via the task item's `agent`):
 
-  | Role | Agent definition | Default model | Effort |
+  | Role | Agent definition | Frontmatter model | Effort |
   |---|---|---|---|
-  | Builder (Light) | `blueprint-implementer` | `enmaas-glm-5-3/rits/zai-org/glm-5-3` | medium |
-  | Implementer / fixer | `implementer` | `slow` role (normally Opus 5.5); preserve the user's role binding | medium / high |
-  | Reviewer | `reviewer` | `openai/gpt-6.1-sol`; add a separate Opus seat for high-risk Full issues | medium / high |
-  | Boundary reviewer | `boundary-reviewer` | `anthropic/claude-opus-5-5` | high |
-  | Verifier | `verifier` | `openai/gpt-6-sol` | medium |
-  | Acceptance | `acceptance` | `anthropic/claude-opus-5-5` on Full/high-risk issues | high |
+  | Builder (Light) | `blueprint-implementer` | `smol` role | medium |
+  | Implementer / fixer | `implementer` | `slow` role | medium / high |
+  | Reviewer | `reviewer` | `plan` role | medium / high |
+  | Boundary reviewer | `boundary-reviewer` | `slow` role | high |
+  | Verifier | `verifier` | `plan` role | medium |
+  | Acceptance | `acceptance` | `slow` role | high |
 
-- **Bare-model roles:** ordinary planner, sync and drift check use
-  `openai/gpt-6.1-sol:high`; high-risk Full blueprint and judgment use
-  `anthropic/claude-opus-5-5:high`. Free GLM at low effort drafts commit
-  messages and changelog text; review those drafts before committing. A
-  per-spawn `model` or `effort` override is required for the high-risk seats:
-  the frontmatter is only the default, not a substitute for issue triage.
+  Agent frontmatter references **role aliases** (`default`, `plan`, `slow`,
+  `smol`), never concrete model ids. The alias resolves through the active
+  configuration: `.omp/config.yml` normally, or the routing overlay passed
+  with `--config` (`.omp/profiles/EnMaaS-free.yml`, `EnMaaS-standard.yml`).
+  `task.agentModelOverrides` in the active config wins over the frontmatter.
+  Switching profiles therefore re-points every agent without editing any
+  agent definition.
+- **Bare-model roles:** ordinary planner, sync and drift check use the
+  `default` role; hard-trigger judgment and Full blueprints use `slow`. A
+  per-spawn `model` or `effort` override is still required for the high-risk
+  seats when the active lineup makes the default wrong: the frontmatter is
+  only the default, not a substitute for issue triage.
 - **Cross-vendor rule:** the writer never reviews and the reviewer agent
-  never accepts (`implement-milestone`). GPT review against a Sonnet/Opus
-  writer is on trial. Compare unique findings for the first 2–3 issues before
-  relying on it alone. The Opus boundary seat remains mandatory when the
-  cross-service trigger fires. Record token usage (input, cache read, output),
-  review rounds and defects missed by review under the milestone notes.
+  never accepts (`implement-milestone`). Review with a genuinely different
+  model than the writer where the active lineup offers one; compare unique
+  findings for the first 2–3 issues before relying on it alone. The boundary
+  seat remains mandatory when the cross-service trigger fires. Record token
+  usage (input, cache read, output), review rounds and defects missed by
+  review under the milestone notes.
 - **Availability (2026-10-26):** omp tool calls succeeded on the three
   Claude models, GPT-6.1 Sol / GPT-6 Sol, GLM 5.3 and the existing
   `litemaas`/`tmm` selectors. Opus showed 29,732 cache-read tokens and Sonnet
@@ -333,8 +341,8 @@ Creating this profile does not activate paid models in the current session.
   arbitrary shell/eval code and direct helper calls can evade matching.
   Human authorization for push/PR/merge/deletion remains mandatory.
 - **Round cap:** 3 review rounds. At the cap, stop that issue and ask; the
-  user may grant extra rounds with `claude-opus-5-5` at high effort for
-  fix and review. A NOT ACCEPTED or a drift finding goes to a fresh
+  user may grant extra rounds on the `slow` role at high effort for fix and
+  review. A NOT ACCEPTED or a drift finding goes to a fresh
   agent; the orchestrator never fixes it itself.
 
 ## Hard triggers
@@ -424,7 +432,7 @@ Map to the generic list in `implement-milestone`:
   `docs/architecture/overview.md` — a stale profile sends every fresh
   agent to the wrong layout.
 - 2026-10-22 (M7): auth and raw-socket code needed 4 review rounds at
-  default models; start such issues on the Opus implementer at high
+  default models; start such issues on the `slow`-role implementer at high
   effort. Security fixes can regress (a here-string added `\n` to every
   Secret): demand byte-level proof for shell recipes in docs. Use
   absolute paths in every agent command.

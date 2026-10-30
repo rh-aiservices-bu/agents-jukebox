@@ -1,7 +1,7 @@
 ---
 name: verifier
 description: Runs the project's quality gate and runtime checks after an issue is integrated, and judges the evidence — PASS/FAIL per gate with quoted output, sanitized for any browser or page content. Use for the post-merge verify step of implement-milestone and implement, and for Light-pipeline runtime checks the orchestrator must not perform itself.
-model: openai/gpt-6-sol:medium
+model: plan
 tools: read, glob, grep, bash, write
 spawns: ""
 autoloadSkills: domain-rules
