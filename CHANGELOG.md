@@ -206,6 +206,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   Claude blocked by #160). PR #161 merged: the #156 operator runbook is
   now on `milestone/m8-agents`.
 - CI's Test job installs tmux for the term-bootstrap tmux test (#154).
+- Docs only (#153, open): `lessons.md` and phase-3 row 8.5 record the
+  first-run harness-cwd probe on console rev 32 — qwen passed, codex
+  cwd-only (file unproved), claude exited 1 (cwd and file unproved) —
+  plus the bounded #119 Codex package observation, the #122 normal-detach
+  ERROR baseline and the sandbox CR surviving Stop.
+- Record corrected Codex cwd/file proof; Claude remains blocked (#153).
 - Documentation (#156): operator CLI runbook in
   `docs/architecture/deployment.md` for read-only discovery and the
   manually approved single-name delete of foreign-name-conflicting and
