@@ -4,9 +4,10 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-10-30. **M8 — Agents: CLOSED.** PR #164 merged into
-`dev` (`a2913f9f`): all 8 plan items and every approved follow-up are
-on `dev`. M6 and M7 are on `dev`. Next: M9 — Agent configuration.
+Updated: 2026-10-30. **M8 — Agents: CLOSED and merged.** PR #164 merged
+into `dev` (`a2913f9f`); PR #165 (M8-closure docs) merged (`8d912356`).
+All 8 plan items and every approved follow-up are on `dev`. Next: M9 —
+Agent configuration.
 
 ## Current phase / milestone
 
