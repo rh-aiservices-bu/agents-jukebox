@@ -11,13 +11,14 @@
  * or retryable (any other code — bridge restart, network death).
  * Retryable closes schedule an automatic reconnect with exponential
  * backoff (`RECONNECT_BASE_MS` doubling up to `RECONNECT_MAX_MS`, capped
- * at `RECONNECT_MAX_ATTEMPTS`); the attempt counter resets on the first
- * `output` frame of a socket — proof the attach actually worked, not just
- * that the handshake completed (a post-handshake 4409 loop would pass
- * `onopen` every time) — and on a manual Reconnect click, so a fresh
- * abnormal drop right after one does not inherit the exhausted budget of
- * the automatic retries that preceded it. Every retry mints a fresh
- * ticket.
+ * at `RECONNECT_MAX_ATTEMPTS`); the attempt counter resets only once a
+ * socket has stayed open `RECONNECT_STABLE_MS` (15 s) without
+ * interruption, measured from its own `open` — neither a completed
+ * handshake nor a redraw proves the bridge is healthy (#152: an attach
+ * that redraws and then drops would otherwise retry forever) — and on a
+ * manual Reconnect click, so a fresh abnormal drop right after one does
+ * not inherit the exhausted budget of the automatic retries that preceded
+ * it. Every retry mints a fresh ticket.
  *
  * Lifecycle hygiene: every `ws` handler starts with `isCurrent()` (a
  * per-`openSocket()` generation guard, needed because the ticket mint is
@@ -26,7 +27,9 @@
  * socket itself (unmount, Reconnect, a fresh retry attempt superseding an
  * old one) its handlers are detached first, so a late `onclose` for a
  * socket the component itself closed can never overwrite the status set
- * by whatever superseded it.
+ * by whatever superseded it. The stability timer (`stableTimer`) belongs
+ * to the current generation and is cleared on that socket's close, on a
+ * new `openSocket()` and on unmount.
  */
 import {
   agentTermPath,
@@ -47,6 +50,11 @@ export type TerminalProps = { agentId: string; label: string };
 export const RECONNECT_BASE_MS = 1000;
 export const RECONNECT_MAX_MS = 15_000;
 export const RECONNECT_MAX_ATTEMPTS = 5;
+// #152 — a socket must stay open this long (uninterrupted, from its own
+// `open`) before a later abnormal drop starts the schedule over; output,
+// redraws, resizes and keystrokes never count. Equal to the longest
+// backoff step: a bridge that cannot hold a connection that long is unstable.
+const RECONNECT_STABLE_MS = RECONNECT_MAX_MS;
 
 type TerminalStatus =
   | { kind: 'reconnecting'; attempt: number }
@@ -125,11 +133,19 @@ export function Terminal(props: TerminalProps) {
     let lastRows = 0;
     let attempt = 0;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let stableTimer: ReturnType<typeof setTimeout> | null = null;
 
     const clearRetryTimer = (): void => {
       if (retryTimer !== null) {
         clearTimeout(retryTimer);
         retryTimer = null;
+      }
+    };
+
+    const clearStableTimer = (): void => {
+      if (stableTimer !== null) {
+        clearTimeout(stableTimer);
+        stableTimer = null;
       }
     };
 
@@ -187,9 +203,6 @@ export function Terminal(props: TerminalProps) {
       }
       switch (frame.type) {
         case 'output': {
-          // Proof the attach worked — resets the backoff counter even
-          // across a socket that later drops abnormally.
-          attempt = 0;
           const binary = atob(frame.data);
           const bytes = new Uint8Array(binary.length);
           for (let i = 0; i < binary.length; i += 1) {
@@ -255,6 +268,7 @@ export function Terminal(props: TerminalProps) {
         attempt = 0;
       }
       clearRetryTimer();
+      clearStableTimer();
       const myGeneration = ++socketGeneration;
       const isCurrent = (): boolean => !disposed && myGeneration === socketGeneration;
 
@@ -308,6 +322,13 @@ export function Terminal(props: TerminalProps) {
           lastCols = 0;
           lastRows = 0;
           fitAndSendGeometry();
+          clearStableTimer();
+          stableTimer = setTimeout(() => {
+            stableTimer = null;
+            if (isCurrent() && wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
+              attempt = 0;
+            }
+          }, RECONNECT_STABLE_MS);
         };
         const onSocketMessage = (event: MessageEvent): void => {
           if (!isCurrent()) {
@@ -320,6 +341,7 @@ export function Terminal(props: TerminalProps) {
           if (!isCurrent()) {
             return;
           }
+          clearStableTimer();
           if (sawTerminalFrame) {
             return;
           }
@@ -374,6 +396,7 @@ export function Terminal(props: TerminalProps) {
     return () => {
       disposed = true;
       clearRetryTimer();
+      clearStableTimer();
       observer.disconnect();
       const ws = wsRef.current;
       if (ws !== null) {

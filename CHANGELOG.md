@@ -10,6 +10,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Agent definitions reference role aliases instead of pinned models:
+  `.omp/agents/*` frontmatter now names `slow`, `plan` or `smol` roles
+  (implementer, boundary-reviewer and acceptance: `slow`; reviewer and
+  verifier: `plan`; blueprint-implementer: `smol`), resolved through the
+  active config or `--config` routing profile. Switching profiles re-points
+  every agent without editing agent definitions.
+
+- `EnMaaS-free` and `EnMaaS-standard` model-routing overlays: a
+  provider-independent picker-free pool with explicit agent overrides and
+  free-only recovery, plus a restorable original mixed free/paid lineup.
+  Normal defaults and authentication stores remain unchanged.
+
 - Project-scoped omp model roles and issue-agent defaults for the approved
   cost-aware gateway trial; a pre-tool safety hook blocks destructive shell
   operations, agent-run Helm deploys, and direct edits to protected files.
@@ -49,8 +61,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   staying permanently disabled; the Terminal tab there hosts the live
   terminal, with a status-matched empty state otherwise; `Terminal.tsx`
   gained an exponential-backoff reconnect state machine (1 s base,
-  doubling, capped at 15 s, 5 attempts, reset on the next output frame)
-  shared by both the agent and the legacy sandbox-name bridge.
+  doubling, capped at 15 s, 5 attempts; its reset rule is corrected
+  by #152, see Fixed).
 - Agents UI (#82): agent list as cards with 5 s polling, empty/loading/error
   states and status-transition toasts; create, edit and delete modals (the
   delete data switch maps to `deleteData`). Agent page `/agents/:id` with a
@@ -187,6 +199,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- M8 wrap-up triage (2026-10-30): #150 and #143 moved to the M9
+  milestone; #121 and #152 subitem 3 confirmed obsolete (closure
+  pending user instruction); #119/#133/#134/#135 stay on the backlog
+  per the 2026-10-27 decisions; #153 stays open (qwen and codex proven,
+  Claude blocked by #160). PR #161 merged: the #156 operator runbook is
+  now on `milestone/m8-agents`.
 - CI's Test job installs tmux for the term-bootstrap tmux test (#154).
 - Docs only (#153, open): `lessons.md` and phase-3 row 8.5 record the
   first-run harness-cwd probe on console rev 32 — qwen passed, codex
@@ -194,6 +212,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   plus the bounded #119 Codex package observation, the #122 normal-detach
   ERROR baseline and the sandbox CR surviving Stop.
 - Record corrected Codex cwd/file proof; Claude remains blocked (#153).
+- Documentation (#156): operator CLI runbook in
+  `docs/architecture/deployment.md` for read-only discovery and the
+  manually approved single-name delete of foreign-name-conflicting and
+  pre-agent legacy gateway sandboxes, with a storage check of each
+  sandbox's `Sandbox` resource; deleting `repos-pvc` now also requires
+  every gateway sandbox's stored volumes to be readable and clear, not
+  only running pods, and the chart's `NOTES.txt` points to that
+  procedure instead of printing a pod-only recipe;
+  `docs/architecture/api.md` links the agent-delete 409
+  `sandbox_name_conflict` error to the runbook.
 - Legacy sandbox routes are admin-only (#80, ADR-011 amended):
   `/api/sandboxes*` (list, get, logs, stop, start, delete) and `POST
   /api/term/ticket` now require `AUTH_ADMIN_GROUP` membership (403
@@ -336,6 +364,37 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- A normal terminal detach no longer logs an error (#122). When the
+  bridge itself ends a running terminal session (a `detach` frame, the
+  idle close, or the client closing or dropping the socket, also after a
+  websocket error), the resulting `canceled` is logged at debug, with
+  the code and without the error object or stack. Every other rejected
+  `done` the bridge observes on a running terminal session is still
+  logged at error level with the error, also when it arrives after the
+  socket closed, and so is a `canceled` the bridge did not ask for (a
+  gateway-side cancel or deadline). A dedicated regression case preserves
+  that error record on its own, for a failure only `done` reports
+  before the client leaves, while the output pump has not read it yet
+  and so cannot report it. The websocket error itself stays at
+  error level; frames, close codes and the tmux session are unchanged.
+  At `b2efde5` (2026-10-29), host checks passed 46 terminal cases and an
+  isolated backend/WebSocket/Pino smoke with a fake gateway and IdP.
+  This is not deployed or PostgreSQL-CI proof: the last live measurement
+  (2026-10-27, before this change) logged 19 of 19 normal detaches at
+  error level with a stack.
+- Terminal reconnect and upgrade bounds (#152): an attach that redraws
+  and then drops no longer refills the automatic reconnect budget. The
+  attempt counter now resets only after a socket has stayed open for
+  15 s, and output, resizes and keystrokes do not count, so a flapping
+  bridge reaches the give-up banner after five retries. A manual
+  Reconnect still starts a fresh budget. The `/term/:agentId` upgrade now
+  waits at most 5 s for its fresh-row authorization read, then answers a
+  raw `503 agent_lookup_timeout` and closes the socket; a late result is
+  ignored and the ticket stays consumed. This bounds the socket only, not
+  the database work: the lookup is not cancelled, the pool sets no query
+  or statement timeout, and a lookup still waiting for a pool client is
+  bounded only by the pool's connection-acquire timeout. The legacy-page
+  item of #152 is obsolete: #83 removed that page and its mint route.
 - A window or pane opened later in an agent terminal (`C-b c`, `C-b %`)
   now gets the harness CLI shim (#154): the bootstrap sets the per-agent
   tmux server's `default-command` to define the same compile-time-literal
@@ -415,8 +474,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - omp's tree-sitter grammar downloads fail against the read-only natives
   dir (#117).
 - Launch returns 500 for a repo name with `.` or `_` (#121); a sandbox
-  delete through the Route can return 504 although it completes, and
-  each terminal detach logs an error-level `exec cancelled` (#122).
+  delete through the Route can return 504 although it completes (#122).
 - Harness state and the tmux session do not survive Stop/Start (agent
   volume, M8 8.3).
 - M7 hardening and doc lows from the #72/#73 reviews and the drift checks

@@ -52,6 +52,7 @@ import type { AgentRuntime } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import type { TermTicket, TicketStore } from '../auth/tickets.js';
 import type { BackendConfig } from '../config.js';
+import type { AgentWithShares } from '../db/index.js';
 import {
   errorCode,
   type GatewayClient,
@@ -82,6 +83,13 @@ const OUTPUT_BACKPRESSURE_INTERVAL_MS = 5;
 const GEOMETRY_MAX = 500;
 const CLOSE_EXEC_ERROR = 1011;
 const CLOSE_NORMAL = 1000;
+// #152 — an authenticated upgrade waits at most this long for its fresh-row
+// re-authorization read before answering a raw 503. Bounds this socket's
+// admission only: the store call is not cancelled. While it waits for a pool
+// client only the pool's own connection-acquire timeout (default 10 s)
+// bounds it, and a query that got a client keeps it until PostgreSQL
+// answers (no query or statement timeout — db/connection.ts).
+const AGENT_LOOKUP_TIMEOUT_MS = 5_000;
 
 const NAME_PATTERN = /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/;
 const NAME_MAX_LENGTH = 63;
@@ -147,18 +155,19 @@ function toFrameBuffer(data: Buffer | ArrayBuffer | Buffer[]): Buffer {
   return Buffer.from(data);
 }
 
-const REASON_PHRASES: Record<401 | 403 | 404 | 500, string> = {
+const REASON_PHRASES: Record<401 | 403 | 404 | 500 | 503, string> = {
   401: 'Unauthorized',
   403: 'Forbidden',
   404: 'Not Found',
   500: 'Internal Server Error',
+  503: 'Service Unavailable',
 };
 
 /** Raw HTTP rejection before the ws handshake completes — mirrors the `ws`
  * library's own `abortHandshake` pattern. Used so the browser never gets a
  * switched-protocol response for a request we are refusing; the ticket (and
  * any other auth detail) is never included in the body. */
-function rejectUpgrade(socket: Duplex, status: 401 | 403 | 404 | 500, code: string): void {
+function rejectUpgrade(socket: Duplex, status: 401 | 403 | 404 | 500 | 503, code: string): void {
   // The peer may already be gone (FIN/RST); never write to a dead socket.
   if (!socket.writable) {
     socket.destroy();
@@ -172,6 +181,59 @@ function rejectUpgrade(socket: Duplex, status: 401 | 403 | 404 | 500, code: stri
     `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
   socket.once('finish', () => socket.destroy());
   socket.end(response);
+}
+
+type UpgradeLookup =
+  | { kind: 'done'; found: AgentWithShares | undefined }
+  | { kind: 'timeout' }
+  | { kind: 'gone' };
+
+/** #152 — settles once with the first of: the agent lookup resolving, the
+ * AGENT_LOOKUP_TIMEOUT_MS deadline, or the raw socket closing. A lookup
+ * rejection that wins is re-thrown (the caller's error log and raw 500).
+ * Every losing settlement — including a late rejection — is observed and
+ * absorbed here without logging, so it can neither act on the socket nor
+ * surface as an unhandled rejection. The timer and the lookup-only
+ * 'close' listener are retired on every path; the upgrade's own 'error'
+ * listener is never touched. Does not cancel the store call. A peer FIN
+ * alone is not observed (the upgrade socket is half-open and not yet
+ * read), so a half-closed peer waits out the deadline. */
+function awaitUpgradeLookup(
+  socket: Duplex,
+  lookup: Promise<AgentWithShares | undefined>,
+): Promise<UpgradeLookup> {
+  return new Promise<UpgradeLookup>((resolve, reject) => {
+    let settled = false;
+    // `settle` and `onClose` are only ever invoked asynchronously or after
+    // every binding below is initialized.
+    const timer = setTimeout(() => {
+      settle(() => resolve({ kind: 'timeout' }));
+    }, AGENT_LOOKUP_TIMEOUT_MS);
+    const onClose = (): void => {
+      settle(() => resolve({ kind: 'gone' }));
+    };
+    const settle = (finish: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.off('close', onClose);
+      finish();
+    };
+    socket.once('close', onClose);
+    lookup.then(
+      (found) => {
+        settle(() => resolve({ kind: 'done', found }));
+      },
+      (err: unknown) => {
+        settle(() => reject(err));
+      },
+    );
+    // A socket destroyed before this ran may already have emitted 'close';
+    // the store promise stays observed through the handlers attached above.
+    if (socket.destroyed) {
+      settle(() => resolve({ kind: 'gone' }));
+    }
+  });
 }
 
 /** The gateway sandbox name, bootstrap recipe and a pre-attach running
@@ -228,7 +290,10 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
   // `decideAgentAccess` directly instead of `loadAgentForUser`) and hands
   // off to `handleSocket` with the agent's bootstrap target. Never throws
   // out: any unexpected failure logs and answers a raw 500, same shape as
-  // every other pre-upgrade rejection.
+  // every other pre-upgrade rejection. A lookup that has not settled within
+  // `AGENT_LOOKUP_TIMEOUT_MS` answers a raw 503 `agent_lookup_timeout`, a
+  // socket that closed meanwhile is just destroyed, and a late result is
+  // ignored (#152).
   async function upgradeAgent(
     req: IncomingMessage,
     socket: Duplex,
@@ -241,8 +306,19 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
         rejectUpgrade(socket, 401, 'unauthenticated');
         return;
       }
-      const found = await agents.store.getAgentWithShares(consumed.agentId);
-      const lookup = decideAgentAccess(found, consumed.principal, { requireOwner: false });
+      const outcome = await awaitUpgradeLookup(
+        socket,
+        agents.store.getAgentWithShares(consumed.agentId),
+      );
+      if (outcome.kind === 'gone') {
+        socket.destroy();
+        return;
+      }
+      if (outcome.kind === 'timeout') {
+        rejectUpgrade(socket, 503, 'agent_lookup_timeout');
+        return;
+      }
+      const lookup = decideAgentAccess(outcome.found, consumed.principal, { requireOwner: false });
       if (!lookup.ok) {
         rejectUpgrade(socket, 404, 'agent_not_found');
         return;
@@ -424,8 +500,30 @@ function runSession(
 ): void {
   const { config, app } = deps;
   let pendingIn = 0;
+  // Set immediately before every bridge-initiated session.cancel() (idle
+  // timer, detach frame, onTerminated on ws 'close'/'error') and nowhere
+  // else, so it also says whether the bridge had asked to end the exec when
+  // `done` settles (#122).
   let closing = false;
   let idleTimer: NodeJS.Timeout | null = null;
+
+  // #122 — `done` is observed once, from the start. Every bridge cancel runs
+  // in a later timer or ws-event callback, and Node runs all pending promise
+  // reactions between callbacks, so a session that settled on its own first
+  // is classified while `closing` is still false — any code, including a
+  // gateway-side cancel or deadline (the SDK reports both as `canceled`).
+  // Only the bridge's own cancellation is routine: debug, the code only.
+  // Every other outcome keeps the error record, also after the socket
+  // closed. A single observer also logs once when ws emits 'error' and then
+  // 'close', and keeps the rejection handled.
+  void session.done.catch((err: unknown) => {
+    const code = errorCode(err);
+    if (closing && code === 'canceled') {
+      app.log.debug({ code }, `term session canceled by the bridge for sandbox ${sandboxName}`);
+      return;
+    }
+    app.log.error(err, `term session done (socket closed) for sandbox ${sandboxName}`);
+  });
 
   function resetIdle(): void {
     if (idleTimer !== null) {
@@ -594,6 +692,8 @@ function runSession(
     handleInputFrame(toFrameBuffer(data).toString('utf8'));
   });
 
+  // Runs on 'close' and on 'error' (ws emits 'close' after 'error' too), so
+  // it must stay idempotent; the `done` observer above does the logging.
   function onTerminated(): void {
     if (idleTimer !== null) {
       clearTimeout(idleTimer);
@@ -603,9 +703,6 @@ function runSession(
       closing = true;
       session.cancel();
     }
-    void session.done.catch((err: unknown) => {
-      app.log.error(err, `term session done (socket closed) for sandbox ${sandboxName}`);
-    });
   }
 
   ws.on('close', onTerminated);

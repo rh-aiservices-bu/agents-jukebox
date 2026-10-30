@@ -131,7 +131,7 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
   function runShim(bin: string, cli: string, args: string, env: Record<string, string>) {
     const shim = harnessCliShim(cli);
     return spawnSync('bash', ['-c', `${shim}${cli} ${args}`], {
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ...env },
+      env: { PATH: `${bin}:${process.env.PATH}`, HOME: bin, ...env },
       encoding: 'utf8',
     });
   }
@@ -229,7 +229,7 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
     const bin = await makeStubBin();
     const shim = harnessCliShim('codex');
     const result = spawnSync('bash', ['-c', `${shim}exec bash -c "type -t codex"`], {
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      env: { PATH: `${bin}:${process.env.PATH}`, HOME: bin },
       encoding: 'utf8',
     });
     expect(result.status).toBe(0);

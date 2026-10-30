@@ -755,6 +755,18 @@ facade, run inside the backend pod):
   `/term` upgrade re-runs `decideAgentAccess` against the agent's
   current row (closing the #74 TOCTOU gap for the agent path, ADR-011
   amendment) instead of trusting the principal snapshot taken at mint.
+- **Terminal cancellation logging (#122): measured host correction,
+  2026-10-29; not yet deployed.** Pre-fix live evidence (2026-10-27,
+  `verify-153-live-r1.md`) recorded all 19 normal detaches at ERROR 50,
+  `canceled`, with stacks. At source `b2efde5`, the host's real backend,
+  authenticated ticket route, WebSocket and Pino smoke passed with an
+  in-memory IdP/gateway: info-level detaches emitted no cancellation/error
+  record; debug emitted one code-only cancellation record without `err` or
+  `stack`; unexpected cancellation retained ERROR plus 1011, and an `rpc`
+  failure settling after actual socket close retained ERROR. The 46-case
+  terminal suite passed too (`verify-122-host-after-r2.md`). This does **not**
+  prove real SDK exec timing, Keycloak login, tmux survival or deployed
+  logging; those still require a separately authorized live check.
 - **Headless Chromium's `Network.emulateNetworkConditions({offline:
   true})` does not tear down an already-open WebSocket (#81, live,
   2026-10-23, `verify-81-r1.md` §6, `verify-81-r2.md` §4a).** No

@@ -98,7 +98,7 @@ returned `within_boundary`.
 
 Created per-create (step 2):
 
-```
+```sh
 openshell sandbox create --name s2-policy --workspace default \
   --policy ./candidate.yaml --detach \
   --driver-config-json '{"kubernetes":{"volumes":[{"name":"repos",
@@ -178,7 +178,7 @@ work whenever a harness image carries tmux (ccbox does, per S3).
 
 Candidate vs identical boundary — verbatim result:
 
-```
+```text
 result: within_boundary
 coverage: domains=filesystem,network_l4,network_rest,process,landlock
 ```
@@ -203,6 +203,7 @@ only) or treat extra-path candidates as unproven. The "pin stays under
 `/sandbox`" property is established by construction (the console
 interpolates only validated repo names) plus the live denial test, not
 by the prover.
+
 - **Broken-candidate validation (spec item, re-executed 2026-10-10):**
   `read_write: /etc` and `read_write: /sandbox/repos` (whole shared root)
   both return **`unsupported`** (`unresolved_filesystem_path`) — NOT

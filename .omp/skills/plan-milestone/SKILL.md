@@ -97,7 +97,7 @@ For each milestone issue, one **item author** (bundled `task` agent,
 profile *Bare-model roles* selector; batch them — the issues are
 independent reads):
 
-> Write the spec comment for issue #<N>: first line `**Spec (YYYY-MM-DD)**`,
+> Write the spec comment for issue `#<N>`: first line `**Spec (YYYY-MM-DD)**`,
 > then the headings of the work-item template
 > (`.omp/skills/implement/references/work-item-template.md`)
 > verbatim — Summary, Why, Where, Constraints, Design, Dependencies,
