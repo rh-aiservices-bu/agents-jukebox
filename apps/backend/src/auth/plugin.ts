@@ -107,7 +107,7 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
     // form request targets (`GET http://host/api/x`) when matching, so a
     // raw-url-only check here could see a non-"/api" path while the
     // handler that is about to run is a protected /api/* route
-    // (`GET /%61pi/repos`, `GET http://host/api/repos`). Matching on the
+    // (`GET /%61pi/auth/me`, `GET http://host/api/auth/me`). Matching on the
     // raw path alone is still required for 404s, where no route (and so no
     // routeOptions.url) exists yet.
     let rawPath: string;

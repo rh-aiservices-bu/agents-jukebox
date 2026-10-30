@@ -1,13 +1,21 @@
 import { randomBytes } from 'node:crypto';
 
-export interface TermTicket {
-  sandbox: string;
+// #81 (D3): a ticket binds to one per-agent terminal — the caller's
+// principal snapshot taken at mint, re-checked at upgrade against a fresh
+// row (F2). The `kind` literal is kept so the ticket shape stays stable
+// should a future binding kind appear.
+export interface TermPrincipal {
   sub: string;
-  expiresAt: number;
+  groups: string[];
+  admin: boolean;
 }
 
+export type TermTicketBinding = { kind: 'agent'; agentId: string; principal: TermPrincipal };
+
+export type TermTicket = TermTicketBinding & { expiresAt: number };
+
 export interface TicketStore {
-  issue(p: { sandbox: string; sub: string }): { ticket: string; expiresAt: number };
+  issue(binding: TermTicketBinding): { ticket: string; expiresAt: number };
   consume(ticket: string): TermTicket | undefined;
 }
 
@@ -28,11 +36,11 @@ export function createTicketStore(opts?: { ttlMs?: number; now?: () => number })
   }
 
   return {
-    issue(p): { ticket: string; expiresAt: number } {
+    issue(binding): { ticket: string; expiresAt: number } {
       purgeExpired();
       const ticket = randomBytes(32).toString('base64url');
       const expiresAt = now() + ttlMs;
-      tickets.set(ticket, { sandbox: p.sandbox, sub: p.sub, expiresAt });
+      tickets.set(ticket, { ...binding, expiresAt });
       return { ticket, expiresAt };
     },
     consume(ticket): TermTicket | undefined {

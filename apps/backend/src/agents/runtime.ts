@@ -1,0 +1,481 @@
+// Agent runtime lifecycle (#80, ADR-010 amendment): start/stop/recreate/
+// remove/statusOf/statusMap over the gateway facade. The ONLY create path
+// for an agent sandbox (invariant 2: the agent volume + filesystem policy
+// always ride the inline spec, R1) — never a template.
+//
+// Status is projected live from the gateway, never stored (R5, D3). Every
+// mutating gateway call carries a per-transition requestId (agentRequestId,
+// D4) built from the observed sandbox's id + resourceVersion — a stop or
+// start id derived only from (workspace, agentId, generation) would replay
+// the PRIOR transition's success for 24 h (the gateway's at-most-once
+// admission window, F2) and silently no-op the second stop/start of the
+// same generation.
+
+import { createHash, randomUUID } from 'node:crypto';
+import type { Agent, AgentStatus, Harness } from '@agents-jukebox/shared';
+import type { HarnessRuntimeConfig } from '../config.js';
+import { AgentNotFoundError } from '../db/index.js';
+import { AGENT_HOME_MOUNT_PATH, composeAgentDriverConfig } from '../driver-config.js';
+import {
+  AGENT_RESTART_POLICY,
+  type AgentCreateRequest,
+  errorCode,
+  type GatewayClient,
+  isRequestOutcomeUncertain,
+  type SandboxSummary,
+} from '../gateway/client.js';
+import { harnessEnvironment } from '../launch/inference-env.js';
+import { composeAgentPolicy } from '../policy/filesystem.js';
+import type { AgentStore } from './store.js';
+import { AGENT_LABEL_KEY } from './volumes.js';
+
+export { AGENT_LABEL_KEY };
+export const AGENT_KIND_LABEL_KEY = 'agents-jukebox.io/kind';
+export const AGENT_KIND_LABEL_VALUE = 'agent';
+
+// --- loadAgentRuntimeConfig (AGENT_SANDBOX_DELETE_TIMEOUT_MS) --------------
+
+export interface AgentRuntimeConfig {
+  deleteTimeoutMs: number;
+}
+
+const DELETE_TIMEOUT_MS_DEFAULT = 45_000;
+const DELETE_TIMEOUT_MS_MIN = 1000;
+const DELETE_TIMEOUT_MS_MAX = 80_000;
+// Matches a plain decimal integer of 4-5 digits (1000-99999); the range
+// check below narrows it to the accepted 1000-80000 window. Exemplar:
+// agents/limits.ts's AGENT_MAX_PER_USER_PATTERN.
+const DELETE_TIMEOUT_MS_PATTERN = /^[1-9][0-9]{3,4}$/;
+
+export function loadAgentRuntimeConfig(
+  env: Record<string, string | undefined>,
+): AgentRuntimeConfig {
+  const raw = env.AGENT_SANDBOX_DELETE_TIMEOUT_MS;
+  if (raw === undefined || raw === '') {
+    return { deleteTimeoutMs: DELETE_TIMEOUT_MS_DEFAULT };
+  }
+  const value = Number(raw);
+  if (
+    !DELETE_TIMEOUT_MS_PATTERN.test(raw) ||
+    value < DELETE_TIMEOUT_MS_MIN ||
+    value > DELETE_TIMEOUT_MS_MAX
+  ) {
+    throw new Error(
+      `AGENT_SANDBOX_DELETE_TIMEOUT_MS value ${raw} is not an integer between ${DELETE_TIMEOUT_MS_MIN} and ${DELETE_TIMEOUT_MS_MAX}`,
+    );
+  }
+  return { deleteTimeoutMs: value };
+}
+
+// --- D3: status projection --------------------------------------------------
+
+export function projectAgentStatus(
+  sandbox: Pick<SandboxSummary, 'phase' | 'labels'> | null,
+  agentId: string,
+): AgentStatus {
+  if (sandbox === null) {
+    return 'off';
+  }
+  if (sandbox.labels[AGENT_LABEL_KEY] !== agentId) {
+    return 'error';
+  }
+  switch (sandbox.phase) {
+    case 'stopped':
+    case 'completed':
+      return 'off';
+    case 'provisioning':
+    case 'starting':
+      return 'starting';
+    case 'ready':
+      return 'running';
+    case 'stopping':
+    case 'deleting':
+      return 'stopping';
+    default:
+      return 'error';
+  }
+}
+
+// --- D4: per-transition requestId -------------------------------------------
+
+export type AgentRequestOp = 'create' | 'start' | 'stop';
+
+export interface AgentRequestIdInput {
+  workspace: string;
+  agentId: string;
+  generation: number;
+  op: AgentRequestOp;
+  sandboxId?: string;
+  resourceVersion?: string;
+}
+
+/**
+ * UUIDv5-formatted sha256 over the op's payload (the
+ * `deterministicStopRequestId` byte recipe, gateway/client.ts). The
+ * `agent\n` domain prefix keeps these apart from every legacy payload
+ * (deterministicStopRequestId/deterministicStartRequestId). `start`/`stop`
+ * fold in the observed sandbox's id + resourceVersion, so a retry of the
+ * SAME request in the SAME observed state keeps the id (replays), while a
+ * phase change (which bumps resourceVersion) gets a fresh identity — the
+ * F2 fix.
+ */
+export function agentRequestId(input: AgentRequestIdInput): string {
+  if (
+    (input.op === 'start' || input.op === 'stop') &&
+    (input.sandboxId === undefined || input.resourceVersion === undefined)
+  ) {
+    throw new Error(`agentRequestId: op ${input.op} requires sandboxId and resourceVersion`);
+  }
+  const parts = ['agent', input.workspace, input.agentId, String(input.generation), input.op];
+  if (input.op !== 'create') {
+    parts.push(input.sandboxId as string, input.resourceVersion as string);
+  }
+  const bytes = Array.from(createHash('sha256').update(parts.join('\n')).digest().subarray(0, 16));
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50; // version 5
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80; // variant 10xx
+  const hex = bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+// --- D7: inline create shape -------------------------------------------------
+
+/** `{...sharedEnv, ...derived}` with `HOME` applied LAST, so the shared
+ *  env can never override it (R2). A shared-env `HOME` key is dropped
+ *  with a warn naming the key only (never its value). */
+export function composeAgentEnvironment(
+  harness: Harness,
+  sharedEnv: Record<string, string>,
+  log?: (key: string) => void,
+): Record<string, string> {
+  const merged = harnessEnvironment(harness, sharedEnv);
+  if (Object.hasOwn(merged, 'HOME')) {
+    log?.('HOME');
+  }
+  merged.HOME = AGENT_HOME_MOUNT_PATH;
+  return merged;
+}
+
+export function composeAgentCreateRequest(input: {
+  agent: Agent;
+  workspace: string;
+  runtime: HarnessRuntimeConfig;
+  environment: Record<string, string>;
+  providers: string[];
+  requestId: string;
+}): AgentCreateRequest {
+  return {
+    name: input.agent.sandboxName,
+    labels: {
+      [AGENT_LABEL_KEY]: input.agent.id,
+      [AGENT_KIND_LABEL_KEY]: AGENT_KIND_LABEL_VALUE,
+    },
+    spec: {
+      template: {
+        image: input.runtime.image,
+        resources: { limits: { cpu: input.runtime.cpu, memory: input.runtime.memory } },
+        driverConfig: composeAgentDriverConfig({ agentClaim: input.agent.volumeName }),
+      },
+      environment: input.environment,
+      policy: composeAgentPolicy({}),
+      providers: input.providers,
+      command: [],
+      tty: true,
+      restartPolicy: AGENT_RESTART_POLICY,
+    },
+    workspaceScope: { selection: { case: 'workspace', value: input.workspace } },
+    requestId: input.requestId,
+  };
+}
+
+// --- Errors ------------------------------------------------------------------
+
+export type AgentRuntimeErrorCode =
+  | 'agent_busy'
+  | 'sandbox_name_conflict'
+  | 'agent_runtime_failed'
+  | 'agent_runtime_timeout'
+  | 'agent_env_invalid';
+
+const HTTP_STATUS_BY_CODE: Record<AgentRuntimeErrorCode, 409 | 500 | 502 | 504> = {
+  agent_busy: 409,
+  sandbox_name_conflict: 409,
+  agent_runtime_failed: 502,
+  agent_runtime_timeout: 504,
+  agent_env_invalid: 500,
+};
+
+// Fixed, never the gateway/Kubernetes message (CWE-209, as in #79) — the
+// route logs the cause via `req.log`, the body never carries it.
+const MESSAGE_BY_CODE: Record<AgentRuntimeErrorCode, string> = {
+  agent_busy: 'a lifecycle operation is in progress; try again shortly',
+  sandbox_name_conflict: 'the agent sandbox name is owned by another resource',
+  agent_runtime_failed: 'the agent runtime operation failed',
+  agent_runtime_timeout: 'the agent runtime operation timed out',
+  agent_env_invalid: 'the agent environment could not be composed',
+};
+
+export class AgentRuntimeError extends Error {
+  readonly code: AgentRuntimeErrorCode;
+  readonly httpStatus: 409 | 500 | 502 | 504;
+
+  constructor(code: AgentRuntimeErrorCode, cause?: unknown) {
+    super(MESSAGE_BY_CODE[code]);
+    this.name = 'AgentRuntimeError';
+    this.code = code;
+    this.httpStatus = HTTP_STATUS_BY_CODE[code];
+    if (cause !== undefined) {
+      this.cause = cause;
+    }
+  }
+}
+
+function isWaitDeletedTimeout(err: unknown): boolean {
+  return err instanceof Error && /timed out waiting for sandbox '.*' to delete/.test(err.message);
+}
+
+/** Maps any thrown SDK/gateway error to an `AgentRuntimeError`. */
+function mapError(err: unknown): AgentRuntimeError {
+  if (isRequestOutcomeUncertain(err)) {
+    return new AgentRuntimeError('agent_busy', err);
+  }
+  if (isWaitDeletedTimeout(err)) {
+    return new AgentRuntimeError('agent_runtime_timeout', err);
+  }
+  return new AgentRuntimeError('agent_runtime_failed', err);
+}
+
+// --- Runtime -----------------------------------------------------------------
+
+export type AgentRuntimeGateway = Pick<
+  GatewayClient,
+  | 'createAgentSandbox'
+  | 'getSandbox'
+  | 'listSandboxes'
+  | 'startSandbox'
+  | 'stopSandbox'
+  | 'deleteAndWait'
+>;
+
+export interface AgentRuntime {
+  statusOf(agent: Agent): Promise<AgentStatus>;
+  statusMap(): Promise<Map<string, SandboxSummary>>;
+  start(agent: Agent): Promise<AgentStatus>;
+  stop(agent: Agent): Promise<AgentStatus>;
+  recreate(agent: Agent): Promise<{ agent: Agent; status: AgentStatus }>;
+  remove(agent: Agent): Promise<void>;
+}
+
+export function createAgentRuntime(deps: {
+  gateway: AgentRuntimeGateway;
+  store: Pick<AgentStore, 'bumpGeneration'>;
+  config: {
+    workspace: string;
+    harnessCatalog: Record<Harness, HarnessRuntimeConfig>;
+    providers: Record<Harness, string>;
+  };
+  readSharedEnv: () => Promise<Record<string, string>>;
+  deleteTimeoutMs: number;
+}): AgentRuntime {
+  const { gateway, store, config, readSharedEnv, deleteTimeoutMs } = deps;
+
+  async function getSandboxOrNull(name: string): Promise<SandboxSummary | null> {
+    try {
+      return await gateway.getSandbox(name);
+    } catch (err) {
+      if (errorCode(err) === 'not_found') {
+        return null;
+      }
+      throw mapError(err);
+    }
+  }
+
+  function assertOwnedByAgent(sandbox: SandboxSummary, agentId: string): void {
+    if (sandbox.labels[AGENT_LABEL_KEY] !== agentId) {
+      throw new AgentRuntimeError('sandbox_name_conflict');
+    }
+  }
+
+  async function createSandbox(agent: Agent): Promise<AgentStatus> {
+    let environment: Record<string, string>;
+    try {
+      const sharedEnv = await readSharedEnv();
+      environment = composeAgentEnvironment(agent.harness, sharedEnv, () => {
+        // A shared-env HOME key is dropped — never override AGENT_HOME_MOUNT_PATH.
+        console.warn('agent create: shared env key HOME is reserved and was dropped');
+      });
+    } catch (err) {
+      throw new AgentRuntimeError('agent_env_invalid', err);
+    }
+    const runtime = config.harnessCatalog[agent.harness];
+    const providerName = config.providers[agent.harness];
+    const providers = providerName ? [providerName] : [];
+    const requestId = agentRequestId({
+      workspace: config.workspace,
+      agentId: agent.id,
+      generation: agent.generation,
+      op: 'create',
+    });
+    const req = composeAgentCreateRequest({
+      agent,
+      workspace: config.workspace,
+      runtime,
+      environment,
+      providers,
+      requestId,
+    });
+    try {
+      await gateway.createAgentSandbox(req);
+    } catch (err) {
+      if (errorCode(err) !== 'already_exists') {
+        throw mapError(err);
+      }
+    }
+    // D5 stale-replay guard: a replayed create "success" for a sandbox
+    // that was deleted out of band shows up as not_found right after.
+    const after = await getSandboxOrNull(agent.sandboxName);
+    if (after === null) {
+      try {
+        await gateway.createAgentSandbox({ ...req, requestId: randomUUID() });
+      } catch (err) {
+        if (errorCode(err) !== 'already_exists') {
+          throw mapError(err);
+        }
+      }
+    }
+    return 'starting';
+  }
+
+  async function start(agent: Agent): Promise<AgentStatus> {
+    const sandbox = await getSandboxOrNull(agent.sandboxName);
+    if (sandbox === null) {
+      return createSandbox(agent);
+    }
+    assertOwnedByAgent(sandbox, agent.id);
+    switch (sandbox.phase) {
+      case 'stopped':
+      case 'completed':
+      case 'error':
+      case 'unknown':
+      case 'unspecified': {
+        const requestId = agentRequestId({
+          workspace: config.workspace,
+          agentId: agent.id,
+          generation: agent.generation,
+          op: 'start',
+          sandboxId: sandbox.id,
+          resourceVersion: sandbox.resourceVersion,
+        });
+        try {
+          await gateway.startSandbox(agent.sandboxName, requestId);
+        } catch (err) {
+          throw mapError(err);
+        }
+        return 'starting';
+      }
+      case 'provisioning':
+      case 'starting':
+        return 'starting';
+      case 'ready':
+        return 'running';
+      case 'stopping':
+      case 'deleting':
+        throw new AgentRuntimeError('agent_busy');
+      default:
+        return 'error';
+    }
+  }
+
+  async function stop(agent: Agent): Promise<AgentStatus> {
+    const sandbox = await getSandboxOrNull(agent.sandboxName);
+    if (sandbox === null) {
+      return 'off';
+    }
+    assertOwnedByAgent(sandbox, agent.id);
+    switch (sandbox.phase) {
+      case 'stopped':
+      case 'completed':
+        return 'off';
+      case 'stopping':
+      case 'deleting':
+        return 'stopping';
+      default: {
+        const requestId = agentRequestId({
+          workspace: config.workspace,
+          agentId: agent.id,
+          generation: agent.generation,
+          op: 'stop',
+          sandboxId: sandbox.id,
+          resourceVersion: sandbox.resourceVersion,
+        });
+        try {
+          await gateway.stopSandbox(agent.sandboxName, requestId);
+        } catch (err) {
+          throw mapError(err);
+        }
+        return 'stopping';
+      }
+    }
+  }
+
+  async function recreate(agent: Agent): Promise<{ agent: Agent; status: AgentStatus }> {
+    const sandbox = await getSandboxOrNull(agent.sandboxName);
+    if (sandbox !== null) {
+      assertOwnedByAgent(sandbox, agent.id);
+    }
+    try {
+      await gateway.deleteAndWait(agent.sandboxName, deleteTimeoutMs, sandbox?.id);
+    } catch (err) {
+      // A delete timeout leaves the generation untouched (D6) — thrown
+      // before the bump below.
+      throw mapError(err);
+    }
+    const bumped = await store.bumpGeneration(agent.id);
+    if (bumped === undefined) {
+      throw new AgentNotFoundError();
+    }
+    const status = await createSandbox(bumped);
+    return { agent: bumped, status };
+  }
+
+  async function remove(agent: Agent): Promise<void> {
+    // #80 round-1 security fix: `start`/`stop`/`recreate` all guard with
+    // `assertOwnedByAgent` before touching the sandbox (D1/D6 "defence in
+    // depth" against a label mismatch); `remove` skipped it and deleted by
+    // name alone. A sandbox named `agent-<13hex>` that collides with this
+    // agent's name but carries another agent's (or an out-of-band
+    // `openshell sandbox create`'s) label would otherwise be deleted by
+    // this agent's owner. `expectedSandboxId` additionally makes
+    // `waitDeleted` exact on name reuse.
+    const sandbox = await getSandboxOrNull(agent.sandboxName);
+    if (sandbox !== null) {
+      assertOwnedByAgent(sandbox, agent.id);
+    }
+    try {
+      await gateway.deleteAndWait(agent.sandboxName, deleteTimeoutMs, sandbox?.id);
+    } catch (err) {
+      throw mapError(err);
+    }
+  }
+
+  return {
+    async statusOf(agent) {
+      // #80 round-1 fix: no longer swallows the error here (it used to
+      // `catch { return 'error' }` with no signal at all) — the caller
+      // (the get/PATCH routes) logs a `warn` and degrades to `error`
+      // itself, the same pattern `statusMap`'s caller already uses
+      // (`routes.ts` list route).
+      const sandbox = await getSandboxOrNull(agent.sandboxName);
+      return projectAgentStatus(sandbox, agent.id);
+    },
+    async statusMap() {
+      const list = await gateway.listSandboxes({
+        labelSelector: `${AGENT_KIND_LABEL_KEY}=${AGENT_KIND_LABEL_VALUE}`,
+      });
+      return new Map(list.map((s) => [s.name, s]));
+    },
+    start,
+    stop,
+    recreate,
+    remove,
+  };
+}

@@ -10,6 +10,107 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Agent definitions reference role aliases instead of pinned models:
+  `.omp/agents/*` frontmatter now names `slow`, `plan` or `smol` roles
+  (implementer, boundary-reviewer and acceptance: `slow`; reviewer and
+  verifier: `plan`; blueprint-implementer: `smol`), resolved through the
+  active config or `--config` routing profile. Switching profiles re-points
+  every agent without editing agent definitions.
+
+- `EnMaaS-free` and `EnMaaS-standard` model-routing overlays: a
+  provider-independent picker-free pool with explicit agent overrides and
+  free-only recovery, plus a restorable original mixed free/paid lineup.
+  Normal defaults and authentication stores remain unchanged.
+
+- Project-scoped omp model roles and issue-agent defaults for the approved
+  cost-aware gateway trial; a pre-tool safety hook blocks destructive shell
+  operations, agent-run Helm deploys, and direct edits to protected files.
+
+- Agent runtime lifecycle (#80): `POST /api/agents/:id/{start,stop,recreate}`,
+  all three `requireOwner: false` (owner, shared or admin may trigger
+  them). `agents/runtime.ts` is the only path that creates an agent's
+  gateway sandbox, from the inline create spec (`composeAgentCreateRequest`
+  — image/resources from the harness catalog, merged shared+derived env
+  with `HOME=/sandbox/home` forced last, the 8.3 filesystem policy,
+  providers by reference; `workloadTemplate` is never set). `status`
+  (`off`/`starting`/`running`/`stopping`/`error`) is now projected live
+  from the gateway on every read (`projectAgentStatus`), never stored.
+  `recreate` bumps `generation`, deletes the sandbox, then creates a
+  fresh one — never the reverse order. Agent requestIds add a
+  per-transition discriminator on top of (workspace, agent id,
+  generation) so a repeated stop/start is not silently replayed stale
+  from the gateway's 24 h success cache (ADR-009 amended); a bump-once
+  retry and a stale-replay guard cover a poisoned or stale-replayed
+  create. `DELETE /api/agents/:id` now removes the sandbox first (new
+  `502 agent_runtime_failed` / `504 agent_runtime_timeout`, row and
+  volume left untouched on either). New generated column `sandbox_name`
+  (`agent-<13 hex>`, ≤ 19 chars — the gateway's own routable-name cap)
+  and chart value `agentRuntime.deleteTimeoutMs` /
+  `AGENT_SANDBOX_DELETE_TIMEOUT_MS` (default 45000 ms).
+- Per-agent terminal (#81): `POST /api/agents/:id/term/ticket`
+  (`requireOwner: false`) mints a single-use, 30 s ticket bound to the
+  agent id and the caller's principal snapshot; opens
+  `/term/:agentId?ticket=…`, which re-authorizes against the agent's
+  current row at upgrade (closing the #74 TOCTOU gap for this path) and
+  closes `4409` if the agent is no longer `running`. The harness
+  bootstraps in the agent's `HOME` (omp is started with `--allow-home`,
+  otherwise it moves itself to `/tmp`), in a tmux session named from the
+  agent's stored `sandboxName` and shared by every authorized principal
+  (ADR-004 amended). Frontend: the Open action on an agent card/page
+  navigates to `/agents/:id` (enabled only while `running`) instead of
+  staying permanently disabled; the Terminal tab there hosts the live
+  terminal, with a status-matched empty state otherwise; `Terminal.tsx`
+  gained an exponential-backoff reconnect state machine (1 s base,
+  doubling, capped at 15 s, 5 attempts; its reset rule is corrected
+  by #152, see Fixed).
+- Agents UI (#82): agent list as cards with 5 s polling, empty/loading/error
+  states and status-transition toasts; create, edit and delete modals (the
+  delete data switch maps to `deleteData`). Agent page `/agents/:id` with a
+  Terminal tab (empty until 8.5) and a Sharing tab for owner/admin (user
+  `sub` or group). Start/Stop/Open were disabled pending #80, which wires
+  them up (see above). Any mid-session 401 from the agent API now returns
+  to the login page (`auth:unauthorized`, #106 item 1).
+- Private volume per agent (#79): the backend creates one RWX PVC
+  `agent-<id>` through the Kubernetes API on `POST /api/agents` (waits
+  for `Bound`, rolls back the PVC and the agent row on failure), mounted
+  at `/sandbox/home` by `composeAgentDriverConfig` (OpenShell 0.1.5
+  rejects a mount at `/sandbox` itself — ADR-010 amended), with a
+  per-agent filesystem policy from `composeAgentPolicy`. `DELETE
+  /api/agents/:id` now acts on `deleteData`: `true` deletes the PVC,
+  `false` labels it `agents-jukebox.io/orphaned=true` for a cluster
+  admin to reclaim later. New errors `502 volume_provision_failed` /
+  `volume_delete_failed`. Chart: Role grants `get/create/delete/patch`
+  (no `list`) on `persistentvolumeclaims` for the console ServiceAccount,
+  `agentVolumes.*` values, a new Route `haproxy.router.openshift.io/timeout`
+  annotation (`route.timeoutSeconds`, default 90s) sized to the worst
+  case of create + Bound wait + one GET + rollback, dev-install requires
+  the RWX storage class to bind Immediately.
+- Per-user agent cap and namespace storage quota (#139): `POST
+  /api/agents` now answers `409 agent_limit_reached` once a non-admin
+  caller owns `agentLimits.maxPerUser`/`AGENT_MAX_PER_USER` agents
+  (default 5, 0 = no cap, admins exempt), enforced by a row-locked
+  count-then-create inside the same database transaction
+  (`createAgentWithinLimit`). An optional, chart-owned namespace
+  `ResourceQuota` (`storageQuota.*`, on by default in dev-install)
+  backstops the cap across all users and the infra PVCs sharing the
+  namespace; a create a quota rejects now answers `507
+  storage_quota_exceeded` instead of the generic `502
+  volume_provision_failed`. Runtime adjustment of the cap by a portal
+  admin is tracked separately as #141.
+- Agent API (#78): `GET`/`POST /api/agents`, `GET`/`PATCH`/`DELETE
+  /api/agents/:id`, `PUT /api/agents/:id/shares` behind the session
+  gate. Every by-id route goes through `loadAgentForUser` (owner, admin,
+  shared): strangers and malformed ids get 404, and shared principals
+  get 403 on rename/description, delete and shares. `status` is `off`
+  until 8.4; `deleteData` is required and acted on by 8.3;
+  `storageMode: shared` answers `shared_volume_not_registered` until the
+  registry (#92). Store: `listAllAgents`, `AgentNotFoundError`. Routes
+  in `docs/architecture/api.md`; ADR-011 amended.
+- Migration `004-agents.sql` (`agents`, `agent_shares`), `agent-store`
+  (create/get/update/delete, single-query visibility for owner ∪ user
+  share ∪ group share, atomic `replaceShares`), shared types `Agent`,
+  `AgentShare`, `StorageMode`, `PrincipalType`, `AgentStatus`,
+  `AGENT_ID_PATTERN` (#77).
 - Spike records S13, S14 and S15 (`docs/project/spikes/`), the M6
   spikes S-A (harness images under the launch path), S-B (Stop/Start
   continuity) and S-C (first MaaS call per harness), copied from the
@@ -98,6 +199,41 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- M8 wrap-up triage (2026-10-30): #150 and #143 moved to the M9
+  milestone; #121 and #152 subitem 3 confirmed obsolete (closure
+  pending user instruction); #119/#133/#134/#135 stay on the backlog
+  per the 2026-10-27 decisions; #153 stays open (qwen and codex proven,
+  Claude blocked by #160). PR #161 merged: the #156 operator runbook is
+  now on `milestone/m8-agents`.
+- CI's Test job installs tmux for the term-bootstrap tmux test (#154).
+- Documentation (#156): operator CLI runbook in
+  `docs/architecture/deployment.md` for read-only discovery and the
+  manually approved single-name delete of foreign-name-conflicting and
+  pre-agent legacy gateway sandboxes, with a storage check of each
+  sandbox's `Sandbox` resource; deleting `repos-pvc` now also requires
+  every gateway sandbox's stored volumes to be readable and clear, not
+  only running pods, and the chart's `NOTES.txt` points to that
+  procedure instead of printing a pod-only recipe;
+  `docs/architecture/api.md` links the agent-delete 409
+  `sandbox_name_conflict` error to the runbook.
+- Legacy sandbox routes are admin-only (#80, ADR-011 amended):
+  `/api/sandboxes*` (list, get, logs, stop, start, delete) and `POST
+  /api/term/ticket` now require `AUTH_ADMIN_GROUP` membership (403
+  `forbidden` otherwise) — before #80 these operated on any sandbox
+  name with only a session check, harmless while no agent sandbox
+  existed, but an authorization gap (invariant 8) once #80 creates them.
+  No frontend code calls these routes.
+- The legacy name-based terminal (`POST /api/term/ticket` +
+  `/term/<name>`) stays admin-only until 8.7 (#83) retires it; the
+  per-agent terminal (#81, above) is the one regular users reach now.
+  `Terminal.tsx`'s props are now a discriminated union (`agentId` +
+  `label` for the agent path, `sandboxName` for the legacy path — the
+  `wsUrl` prop is gone, the component builds the URL itself from the
+  target).
+- ADR-010 amended (#79): the agent volume mounts at `/sandbox/home`,
+  not `/sandbox` itself — OpenShell 0.1.5 rejects a caller mount at the
+  workspace root; the inline create spec (8.4) sets
+  `environment.HOME=/sandbox/home` instead.
 - CI runs on PRs into `milestone/**` branches too (`ci.yml`); until now
   only PRs into `dev` and `main` were gated, and milestone PRs relied on
   the local gate or a manual `workflow_dispatch`.
@@ -184,6 +320,30 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Removed
 
+- The repo-centric code (#83, M8 item 8.7): `GET /api/repos`,
+  `POST /api/repos/clone` and its status route, the orphan-clone sweeper,
+  `/api/sandboxes*`, `POST /api/term/ticket` and the `/term/<name>`
+  upgrade (all 404 now; the ticket binding has the single `kind: 'agent'`
+  variant); the `repos-pvc` template, the console's repos mount, the
+  `GIT_PROVIDER_NAME`/`REPOS_ROOT` env and the `reposPvc`,
+  `console.repos` and `console.openshell.gitProviderName` values; the
+  dev-install `seed-repos` step; the frontend `TerminalPage`
+  (`/terminal/:name`), `SandboxPanel`/`SandboxDetail`, `sandboxStore`
+  and `workers.ts`; and the shared `REPOS_MOUNT_PATH`, `RepoSummary`,
+  `*_LABEL_KEY` and worker/clone naming exports. The console no longer
+  reaches legacy Phase 0-2 sandboxes; remove them with the `openshell`
+  CLI.
+- Sandbox templates (#80, ADR-014 amended): `seedHarnessTemplates` and
+  the six console-owned templates (five harnesses + `repos-clone`) are
+  gone — every agent sandbox is now created inline. `POST
+  /api/sandboxes/launch` and `GET /api/sandboxes/:name/status`
+  (`launch/launch.ts`) are deleted (404). The ops CLI drops its
+  `templates` subcommand (`<profiles|status>` only) and the dev-install
+  `templates` install step is removed (`ALL_STEPS`/`VALID_STEPS`/
+  `verify` no longer mention it). Note: the clone flow
+  (`repos/clone.ts`) still references the removed `repos-clone`
+  template and is broken on a fresh install until 8.7 removes it; not
+  reachable from the current UI.
 - The `command` launch body field (#69, ADR-009 as amended): a body
   carrying a `command` key at all (including `null` or `[]`) now gets
   400 `invalid_command`. `deterministicLaunchRequestId` drops to 4
@@ -198,6 +358,44 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- A normal terminal detach no longer logs an error (#122). When the
+  bridge itself ends a running terminal session (a `detach` frame, the
+  idle close, or the client closing or dropping the socket, also after a
+  websocket error), the resulting `canceled` is logged at debug, with
+  the code and without the error object or stack. Every other rejected
+  `done` the bridge observes on a running terminal session is still
+  logged at error level with the error, also when it arrives after the
+  socket closed, and so is a `canceled` the bridge did not ask for (a
+  gateway-side cancel or deadline). A dedicated regression case preserves
+  that error record on its own, for a failure only `done` reports
+  before the client leaves, while the output pump has not read it yet
+  and so cannot report it. The websocket error itself stays at
+  error level; frames, close codes and the tmux session are unchanged.
+  At `b2efde5` (2026-10-29), host checks passed 46 terminal cases and an
+  isolated backend/WebSocket/Pino smoke with a fake gateway and IdP.
+  This is not deployed or PostgreSQL-CI proof: the last live measurement
+  (2026-10-27, before this change) logged 19 of 19 normal detaches at
+  error level with a stack.
+- Terminal reconnect and upgrade bounds (#152): an attach that redraws
+  and then drops no longer refills the automatic reconnect budget. The
+  attempt counter now resets only after a socket has stayed open for
+  15 s, and output, resizes and keystrokes do not count, so a flapping
+  bridge reaches the give-up banner after five retries. A manual
+  Reconnect still starts a fresh budget. The `/term/:agentId` upgrade now
+  waits at most 5 s for its fresh-row authorization read, then answers a
+  raw `503 agent_lookup_timeout` and closes the socket; a late result is
+  ignored and the ticket stays consumed. This bounds the socket only, not
+  the database work: the lookup is not cancelled, the pool sets no query
+  or statement timeout, and a lookup still waiting for a pool client is
+  bounded only by the pool's connection-acquire timeout. The legacy-page
+  item of #152 is obsolete: #83 removed that page and its mint route.
+- A window or pane opened later in an agent terminal (`C-b c`, `C-b %`)
+  now gets the harness CLI shim (#154): the bootstrap sets the per-agent
+  tmux server's `default-command` to define the same compile-time-literal
+  function before the login shell. Before, a hand-started omp there
+  lacked `--allow-home`/`--model` and moved to `/tmp`, off the agent
+  volume. Sessions started before the upgrade get it at their next
+  Stop/Start.
 - Terminal attach for a repo name containing `.` (#69): the attach
   target was `-t <name>`, which tmux 3.7c parses as a pane reference for
   a dotted name and fails; it is now `-t '=<name>:'` (exact match,
@@ -230,6 +428,19 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   chart path and broke `gateway` with "invalid chart URL format", and
   `check` didn't require `diff`, which `oc diff` now needs.
 
+### Upgrade notes
+
+- Upgrading a release that still rendered `repos-pvc` (#83): the `repos-pvc` template
+  is gone, but the live claim carries `helm.sh/resource-policy: keep`, so
+  it stays in the namespace, untracked and still counted by
+  `storageQuota`. Delete it by hand once no legacy sandbox mounts it (see
+  `docs/architecture/deployment.md`, "Upgrading a release that rendered
+  `repos-pvc`"). Verified live: the upgrade kept the claim's UID, and a
+  `helm rollback` re-adopted the same claim.
+  Old overlays still carrying `reposPvc`, `console.repos` or
+  `gitProviderName` are ignored. The `github-clone` provider on an
+  existing gateway is harmless and may be deleted.
+
 ### Known issues
 
 - The single-release deploy, the Keycloak login round-trip and admin
@@ -257,8 +468,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - omp's tree-sitter grammar downloads fail against the read-only natives
   dir (#117).
 - Launch returns 500 for a repo name with `.` or `_` (#121); a sandbox
-  delete through the Route can return 504 although it completes, and
-  each terminal detach logs an error-level `exec cancelled` (#122).
+  delete through the Route can return 504 although it completes (#122).
 - Harness state and the tmux session do not survive Stop/Start (agent
   volume, M8 8.3).
 - M7 hardening and doc lows from the #72/#73 reviews and the drift checks

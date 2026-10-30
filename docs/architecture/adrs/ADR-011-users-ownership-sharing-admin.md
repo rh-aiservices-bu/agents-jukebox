@@ -100,3 +100,109 @@ the three choices this decision deferred:
 
 No option considered above changes; this records the transport/storage
 details the original decision left to the implementation.
+
+## Amendment (2026-10-23, issue #78 — agent authorization responses)
+
+The decision makes an agent "visible and operable" to its owner, its
+shared-with principals and admins, but did not say what everyone else
+sees or which actions sharing leaves to the owner. The agent API (#78)
+settles both:
+
+- **One resolution point.** Every agent route resolves the agent and the
+  caller's role through `loadAgentForUser(req, id, { requireOwner })`
+  (`apps/backend/src/agents/access.ts`) before it reads the request
+  body. Roles, in precedence order: `owner` (the agent's `owner_sub`),
+  `admin` (member of `AUTH_ADMIN_GROUP`, computed per request), `shared`
+  (a `user` share on the caller's `sub` or a `group` share on one of the
+  session's groups). Admins may do everything.
+- **Strangers get 404.** A caller with no role receives
+  `404 agent_not_found` on every agent route, with the same body as an
+  unknown or malformed id: the API never confirms that an agent exists.
+  403 for strangers was rejected because it turns any leaked id (URL,
+  log, screenshot) into an existence oracle. The list returns only the
+  agents the caller may see; for an admin that is every agent.
+- **Owner-only actions get 403 for shared principals.** Renaming or
+  re-describing (`PATCH`), deleting and replacing the shares of an agent
+  answer `403 agent_owner_required` to a shared principal. "Operable"
+  means the runtime (start, stop, terminal, and the pending network
+  requests of 9.8), not the agent's identity. `PATCH` is owner-only also
+  because names are unique per owner: a shared user's rename could hit a
+  409 that reveals another of the owner's agents.
+- **Authorization before validation.** A stranger or shared user never
+  gets a 400 that depends on the agent.
+- Later agent routes (8.4 lifecycle, 8.5 terminal ticket, M9
+  configuration and network requests) call the same helper and state
+  `requireOwner` explicitly; a new owner-only action is listed here.
+
+The options and the decision above are unchanged; this records the
+response contract the decision left open.
+
+## Amendment (2026-10-23, #80 — agent lifecycle routes and legacy admin-only)
+
+`POST /api/agents/:id/start`, `.../stop` and `.../recreate` (8.4) join
+the "operable" set from the amendment above: all three call
+`loadAgentForUser(req, id, { requireOwner: false })`, so owner, shared
+(`user` or `group`) and admin callers may all trigger them — recreate
+included, since it replaces the runtime without changing the agent's
+identity, shares or configuration. A stranger gets `404 agent_not_found`
+like every other agent route.
+
+The legacy `/api/sandboxes*` routes (list, get, logs, stop, start,
+delete) and `POST /api/term/ticket` are the opposite case: they operate
+on a raw sandbox name with no agent-level ownership or share model
+behind them at all (F5 — before #80 no agent sandbox existed, so this
+was latent). Making them admin-only (`AUTH_ADMIN_GROUP`, 403
+`forbidden` otherwise) closes that gap without building a second
+ownership model for a surface the product no longer calls (no frontend
+code reaches these routes since the #75 shell change). This is a
+ratified decision, not a known bug.
+
+## Amendment (2026-10-23, #81 — per-agent terminal)
+
+`POST /api/agents/:id/term/ticket` joins the "operable" set too
+(`requireOwner: false`): owner, shared and admin callers may all open a
+terminal. The ticket it mints is a discriminated `kind: 'agent'`
+binding — the agent id plus a snapshot of the caller's principal
+(`sub`, groups, admin flag) at mint time — distinct from the legacy
+`kind: 'sandbox'` ticket the #80 amendment above made admin-only. A
+stranger or an unknown/malformed agent id gets `404 agent_not_found` at
+mint, same as every other agent route; an agent that is not `running`
+gets `409 agent_not_running`.
+
+Unlike every other agent route, this one has a second enforcement
+point: the `/term` websocket upgrade re-runs `decideAgentAccess`
+against the agent's *current* row before attaching, using the
+principal snapshot recorded in the ticket. This supersedes the #74
+amendment's "the upgrade handler does not re-verify it against
+anything" for the agent path specifically — that gap is closed here: a
+shared principal whose share was revoked between mint and connect, or
+an agent deleted in that window, gets 404 at upgrade too, not just at
+mint; an agent that stopped running in that window gets `4409` after
+the handshake instead of a bootstrap failure against a sandbox that no
+longer exists. The legacy sandbox-name ticket is unchanged by this —
+it still has no per-agent model to re-check against, which is exactly
+why it stays admin-only until 8.7 (#83) retires it.
+
+The re-check above is against a fresh *agent* row (shares, owner), not
+a fresh *caller*: `principal.groups`/`principal.admin` are the snapshot
+taken at mint, not re-read from the session at upgrade, so a group or
+admin-flag change inside the ≤30 s mint→connect window is not reflected
+until the next ticket. This matches the Keycloak session token's own
+"group change takes effect at the next login" precedent above, and is
+bounded by the ticket TTL; recorded here, not as a separate gap.
+
+**Known gap, tracked as a follow-up (D12, #150):** revoking a share
+(`PUT /api/agents/:id/shares`) does not cut a terminal connection
+already open under the old grant — the re-authorization above only
+runs at *connect* time (ticket mint, and the upgrade), not continuously
+against a live socket. A principal removed from an agent's shares keeps
+any terminal session they already attached until they disconnect or
+the agent restarts. This is a deliberate scope cut for #81, not an
+oversight; closing it is issue #150 ("Cut live terminals on share
+revocation"), labelled `security`, milestone M9 or later.
+
+> **Closing note (2026-10-26, #83).** The legacy routes this
+> ADR kept alive until M8 item 8.7 are gone: `/api/repos*`, and the
+> admin-only `/api/sandboxes*`, `POST /api/term/ticket` and the `/term/<name>`
+> upgrade no longer exist, so the only terminal path is the per-agent
+> ticket and `/term/:agentId`, authorized by the owner/shared/admin rule.

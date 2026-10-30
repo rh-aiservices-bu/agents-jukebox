@@ -1,0 +1,164 @@
+/**
+ * Agent polling store (#82) — a plain `useSyncExternalStore` module, no
+ * state/routing library (`apps/frontend/AGENTS.md`). Polls `GET /api/agents`
+ * every 5 s while at least one component is subscribed; stops on the last
+ * unsubscribe and resets so a later login never shows a previous session's
+ * agents from memory.
+ */
+import type { AgentStatus, AgentSummary } from '@agents-jukebox/shared';
+import { useSyncExternalStore } from 'react';
+import { listAgents } from './agentApi';
+import { ApiError } from './api';
+
+export const POLL_INTERVAL_MS = 5_000;
+
+export interface AgentStoreState {
+  agents: AgentSummary[];
+  loading: boolean;
+  error?: string;
+}
+
+export interface AgentStatusTransition {
+  agent: AgentSummary;
+  from: AgentStatus;
+  to: AgentStatus;
+}
+
+const INITIAL_STATE: AgentStoreState = { agents: [], loading: true };
+
+const subscribers = new Set<() => void>();
+const transitionListeners = new Set<(transitions: AgentStatusTransition[]) => void>();
+
+let state: AgentStoreState = INITIAL_STATE;
+let timer: number | null = null;
+let inFlight: Promise<void> | null = null;
+let baseline: readonly AgentSummary[] | null = null;
+let epoch = 0;
+
+function emitChange(): void {
+  for (const listener of subscribers) {
+    listener();
+  }
+}
+
+function setState(next: AgentStoreState): void {
+  state = next;
+  emitChange();
+}
+
+export function detectStatusTransitions(
+  prev: readonly AgentSummary[],
+  next: readonly AgentSummary[],
+): AgentStatusTransition[] {
+  const prevById = new Map(prev.map((a) => [a.id, a]));
+  const transitions: AgentStatusTransition[] = [];
+  for (const agent of next) {
+    const before = prevById.get(agent.id);
+    if (before !== undefined && before.status !== agent.status) {
+      transitions.push({ agent, from: before.status, to: agent.status });
+    }
+  }
+  return transitions;
+}
+
+function load(): Promise<void> {
+  if (inFlight !== null) {
+    return inFlight;
+  }
+  const myEpoch = epoch;
+  const run = async (): Promise<void> => {
+    try {
+      const agents = await listAgents();
+      if (myEpoch !== epoch) {
+        return;
+      }
+      const transitions = baseline === null ? [] : detectStatusTransitions(baseline, agents);
+      baseline = agents;
+      setState({ agents, loading: false, error: undefined });
+      if (transitions.length > 0) {
+        for (const listener of transitionListeners) {
+          listener(transitions);
+        }
+      }
+    } catch (err) {
+      if (myEpoch !== epoch) {
+        return;
+      }
+      setState({
+        ...state,
+        loading: false,
+        error: err instanceof ApiError ? err.message : 'Failed to load agents.',
+      });
+    } finally {
+      if (myEpoch === epoch) {
+        inFlight = null;
+      }
+    }
+  };
+  inFlight = run();
+  return inFlight;
+}
+
+function startPolling(): void {
+  if (timer !== null) {
+    return;
+  }
+  void load();
+  // `load()` dedupes on `inFlight` itself (see above), so the interval can
+  // call it unconditionally without overlapping requests (quality review L7).
+  timer = window.setInterval(() => {
+    void load();
+  }, POLL_INTERVAL_MS);
+}
+
+function stopPolling(): void {
+  if (timer !== null) {
+    window.clearInterval(timer);
+    timer = null;
+  }
+}
+
+function subscribe(listener: () => void): () => void {
+  subscribers.add(listener);
+  if (subscribers.size === 1) {
+    startPolling();
+  }
+  return () => {
+    subscribers.delete(listener);
+    if (subscribers.size === 0) {
+      stopPolling();
+      epoch += 1;
+      inFlight = null;
+      baseline = null;
+      state = INITIAL_STATE;
+    }
+  };
+}
+
+function getSnapshot(): AgentStoreState {
+  return state;
+}
+
+export function useAgents(): AgentStoreState {
+  return useSyncExternalStore(subscribe, getSnapshot);
+}
+
+// Manual / post-action refresh: wait for any in-flight request, then issue
+// exactly one more (never overlapping).
+export async function refresh(): Promise<void> {
+  // `run()` (inside `load()`) catches everything itself, so `inFlight` never
+  // rejects — nothing to `.catch` here (quality review L7).
+  if (inFlight) {
+    await inFlight;
+  }
+  await load();
+}
+
+export function subscribeTransitions(
+  listener: (transitions: AgentStatusTransition[]) => void,
+): () => void {
+  transitionListeners.add(listener);
+  return () => {
+    transitionListeners.delete(listener);
+  };
+}

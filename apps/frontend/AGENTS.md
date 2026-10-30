@@ -21,17 +21,28 @@
   `@patternfly/react-icons/dist/esm/icons/bell-icon`; never the
   `@patternfly/react-icons` barrel import.
 - Routes (`src/routes.tsx`): `/agents` → `Agents`, `/administration` →
-  `Administration` (`requiredRole: 'admin'`); `/login` and
-  `/terminal/:name` are outside the route table (handled directly in
-  `App.tsx`); unmatched paths render `NotFound`.
+  `Administration` (`requiredRole: 'admin'`); `/login` is outside the
+  route table (handled directly in `App.tsx`); unmatched paths, including
+  the retired `/terminal/<name>`, render `NotFound`. `/agents/:id` →
+  `AgentPage` is also registered directly in `App.tsx`, inside the shell
+  but outside the route table, so it has no nav entry (the sidebar's
+  "Agents" link stays highlighted by prefix match).
+- Every `/api/*` call except the auth bootstrap (`/api/auth/*`,
+  `/api/health`) goes through `lib/api.ts`
+  (`apiFetch`/`apiJson`), which dispatches the `auth:unauthorized` window
+  event on a 401; `AuthContext` listens for it and ends the session. The
+  per-agent terminal ticket (`getAgentTermTicket`, #81) goes through
+  `apiJson` like every other agent route — it is not an exception.
 - `@agents-jukebox/shared` is consumed through its built `dist/` output
   — run `pnpm -C packages/shared build` (or the root build) before
   relying on fresh shared-type changes in the frontend; a stale `dist/`
   silently serves old types.
 - Test helpers live in `src/test/`: `api.ts` (`stubApi`), `fixtures.ts`
   (`ME_USER`, `ME_ADMIN`, `AUTH_INFO`, `authenticatedApi()`,
-  `anonymousApi()`), `renderWithProviders.tsx` (wraps a component in the
-  full provider stack plus a location probe for route assertions).
+  `anonymousApi()`, `makeAgent()`, `AGENT_OWNED`, `AGENT_SHARED`,
+  `AGENT_ADMIN_VIEW` — `authenticatedApi()` defaults `GET /api/agents` to
+  `[]`), `renderWithProviders.tsx` (wraps a component in the full
+  provider stack plus a location probe for route assertions).
 - PatternFly 6 rules: `pf-v6-` class prefix only, semantic `--pf-t--`
   tokens only, never hardcoded colors or spacing, test both themes
   (`pf-v6-theme-dark` on `<html>`), ARIA labels on every control. For
@@ -53,13 +64,20 @@
 - Dev server: port 5173, bound `0.0.0.0`, proxies `/api` and `/term/` to
   the backend; logs teed to `logs/frontend.log`. Keep the trailing slash
   on `/term/`: Vite matches proxy keys by prefix, so `/term` would also
-  capture the SPA route `/terminal/<name>`. Logging in through the dev
-  server needs the backend's `AUTH_PUBLIC_URL=http://localhost:5173`
-  (`CONTRIBUTING.md`), or the logout Origin check answers 403.
-- Terminal: `term/Terminal.tsx` mints a ticket with `POST
-  /api/term/ticket` before each websocket open
-  (`/term/<name>?ticket=…`); a 401 shows a "not signed in" banner. In production the
-  backend serves the built SPA (single image, M7).
+  capture any SPA path starting with `/term`, e.g. the retired
+  `/terminal/<name>`. Logging in through the dev server needs the
+  backend's `AUTH_PUBLIC_URL=http://localhost:5173` (`CONTRIBUTING.md`),
+  or the logout Origin check answers 403.
+- Terminal: `term/Terminal.tsx` takes `agentId`/`label` (#81) for the
+  live per-agent terminal (`AgentPage.tsx`'s Terminal tab). It mints the
+  ticket (`getAgentTermTicket`) before each websocket open
+  (`/term/<agentId>`); a 401 shows a "not signed in" banner with no retry, and any other
+  unexpected close or mint failure runs the exponential-backoff
+  reconnect state machine (1 s base, doubling, capped at 15 s, 5
+  attempts; the budget resets only after a socket stays open 15 s —
+  output, resizes and keystrokes never count, #152) before giving up
+  with a manual Reconnect button. In production the backend serves the
+  built SPA (single image, M7).
 
 ## Commands
 

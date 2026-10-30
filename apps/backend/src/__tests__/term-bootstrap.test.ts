@@ -1,12 +1,15 @@
 import { spawnSync } from 'node:child_process';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AGENT_HOME_MOUNT_PATH } from '../driver-config.js';
 import {
+  agentBootstrapRecipe,
   attachCommand,
-  bootstrapRecipe,
   harnessCliShim,
+  harnessNewWindowCommand,
   harnessWrapperScript,
   nameSocket,
 } from '../term/bootstrap.js';
@@ -42,7 +45,8 @@ const SHIM_TABLE: Record<string, string> = {
   omp:
     'omp() { if [ -n "$' +
     '{JUKEBOX_LLM_MODEL:-}" ]; then ' +
-    'command omp --model "aiand/$JUKEBOX_LLM_MODEL" "$@"; else command omp "$@"; fi; }; ' +
+    'command omp --allow-home --model "aiand/$JUKEBOX_LLM_MODEL" "$@"; ' +
+    'else command omp --allow-home "$@"; fi; }; ' +
     'export -f omp; ',
 };
 
@@ -55,86 +59,12 @@ function wrapperFor(cli: string): string {
   );
 }
 
-describe('bootstrapRecipe: worker sandboxes start the harness wrapper', () => {
-  for (const [harness, cli] of Object.entries(HARNESS_CLI_TABLE)) {
-    it(`builds the full D1 argv for ${harness}`, () => {
-      const name = `${harness}-my.repo`;
-      expect(bootstrapRecipe(name)).toEqual([
-        'setsid',
-        'tmux',
-        '-L',
-        nameSocket(name),
-        '-f',
-        '/dev/null',
-        'new-session',
-        '-d',
-        '-s',
-        name,
-        '-c',
-        '/sandbox/repos/my.repo',
-        '--',
-        'bash',
-        '-lc',
-        wrapperFor(cli),
-      ]);
-    });
-  }
-});
-
-describe('bootstrapRecipe: non-worker names keep the legacy bare login shell', () => {
-  for (const name of ['sb-1', 'clone-x', 'foo-bar']) {
-    it(`gives the legacy argv for ${name}`, () => {
-      expect(bootstrapRecipe(name)).toEqual([
-        'setsid',
-        'tmux',
-        '-L',
-        nameSocket(name),
-        '-f',
-        '/dev/null',
-        'new-session',
-        '-d',
-        '-s',
-        name,
-      ]);
-    });
-  }
-});
-
-describe('bootstrapRecipe: injection safety', () => {
-  for (const name of ['ccbox-my.repo', 'ompbox-a--b', 'qcbox-0']) {
-    it(`keeps the name out of the shell string for ${name}`, () => {
-      const recipe = bootstrapRecipe(name);
-      const repo = name.slice(name.indexOf('-') + 1);
-      // The name only ever appears as the -L, -s and -c elements.
-      const nameIndexes = [3, 9, 11];
-      for (let i = 0; i < recipe.length; i += 1) {
-        const el = recipe[i];
-        if (i === 3) {
-          expect(el).toBe(nameSocket(name));
-          continue;
-        }
-        if (i === 9) {
-          expect(el).toBe(name);
-          continue;
-        }
-        if (i === 11) {
-          expect(el).toBe(`/sandbox/repos/${repo}`);
-          continue;
-        }
-        if (nameIndexes.includes(i)) continue;
-        expect(el).not.toContain(name);
-      }
-      const scriptIndex = recipe.indexOf('-lc') + 1;
-      const parsed = (() => {
-        const dash = name.indexOf('-');
-        return name.slice(0, dash);
-      })();
-      const cli = HARNESS_CLI_TABLE[parsed];
-      if (cli === undefined) throw new Error('test setup error');
-      expect(recipe[scriptIndex]).toBe(harnessWrapperScript(cli));
-    });
-  }
-});
+function newWindowFor(cli: string): string[] {
+  const shim = SHIM_TABLE[cli];
+  return shim === undefined
+    ? []
+    : ['set-option', '-g', 'default-command', `exec bash -c '${shim}exec bash -l'`, ';'];
+}
 
 describe('harnessWrapperScript', () => {
   it('rejects a non-bare-word cli', () => {
@@ -168,6 +98,16 @@ describe('harnessCliShim', () => {
   });
 });
 
+describe('harnessNewWindowCommand', () => {
+  it('rejects a non-bare-word cli', () => {
+    expect(() => harnessNewWindowCommand('omp; rm')).toThrow();
+  });
+
+  it('rejects an empty cli', () => {
+    expect(() => harnessNewWindowCommand('')).toThrow();
+  });
+});
+
 // #70 D4 behaviour tests — run the real shim in a real bash against stub
 // executables, so the argv assertions are not just a string comparison of
 // the script.
@@ -191,7 +131,7 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
   function runShim(bin: string, cli: string, args: string, env: Record<string, string>) {
     const shim = harnessCliShim(cli);
     return spawnSync('bash', ['-c', `${shim}${cli} ${args}`], {
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ...env },
+      env: { PATH: `${bin}:${process.env.PATH}`, HOME: bin, ...env },
       encoding: 'utf8',
     });
   }
@@ -224,6 +164,7 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
     });
     expect(result.status).toBe(0);
     expect(result.stdout.split('\n').filter(Boolean)).toEqual([
+      '--allow-home',
       '--model',
       'aiand/publishers/prelude-maas/models/gemma4',
       'a',
@@ -231,11 +172,11 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
     ]);
   });
 
-  it('omp: env unset runs the bare CLI, argv unchanged', async () => {
+  it('omp: env unset still passes --allow-home (omp leaves $HOME for /tmp without it), rest of argv unchanged', async () => {
     const bin = await makeStubBin();
     const result = runShim(bin, 'omp', 'a "b c"', {});
     expect(result.status).toBe(0);
-    expect(result.stdout.split('\n').filter(Boolean)).toEqual(['a', 'b c']);
+    expect(result.stdout.split('\n').filter(Boolean)).toEqual(['--allow-home', 'a', 'b c']);
   });
 
   it('codex: inference env set adds the -c model_provider flags', async () => {
@@ -288,13 +229,202 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
     const bin = await makeStubBin();
     const shim = harnessCliShim('codex');
     const result = spawnSync('bash', ['-c', `${shim}exec bash -c "type -t codex"`], {
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      env: { PATH: `${bin}:${process.env.PATH}`, HOME: bin },
       encoding: 'utf8',
     });
     expect(result.status).toBe(0);
     expect(result.stdout.trim()).toBe('function');
   });
+
+  // #154 — the new-window value as tmux runs it (`<default-shell> -c`,
+  // here a POSIX sh): the exec'd login bash must see the shim, so a
+  // command typed there gets the flags. omp's value runs in real tmux below.
+  for (const [cli, env, flags] of [
+    ['qwen', { OPENAI_BASE_URL: 'https://maas.example.invalid/v1' }, ['--auth-type', 'openai']],
+    [
+      'codex',
+      { JUKEBOX_LLM_BASE_URL: 'https://maas.example.invalid/v1', JUKEBOX_LLM_MODEL: 'm' },
+      ['-c', 'model_provider=maas'],
+    ],
+  ] as const) {
+    it(`${cli}: harnessNewWindowCommand under sh -c gives the login shell the shim`, async () => {
+      const bin = await makeStubBin();
+      // The login shell may rebuild PATH from /etc/profile; put the stubs back.
+      await writeFile(join(bin, '.bash_profile'), `PATH=${bin}:$PATH\n`);
+      const result = spawnSync('sh', ['-c', harnessNewWindowCommand(cli)], {
+        env: { PATH: `${bin}:${process.env.PATH}`, HOME: bin, ...env },
+        input: `type -t ${cli}\n${cli} a "b c"\n`,
+        encoding: 'utf8',
+      });
+      expect(result.status).toBe(0);
+      const lines = result.stdout.split('\n').filter(Boolean);
+      expect(lines[0]).toBe('function');
+      expect(lines.slice(1, 1 + flags.length)).toEqual(flags);
+      expect(lines.slice(-2)).toEqual(['a', 'b c']);
+    });
+  }
 });
+
+describe('agentBootstrapRecipe (#81, D7)', () => {
+  for (const [harness, cli] of Object.entries(HARNESS_CLI_TABLE)) {
+    it(`builds the exact argv for ${harness}, cwd'd into the agent home mount`, () => {
+      const name = 'agent-0123456789abc';
+      expect(agentBootstrapRecipe(name, harness)).toEqual([
+        'setsid',
+        'tmux',
+        '-L',
+        nameSocket(name),
+        '-f',
+        '/dev/null',
+        ...newWindowFor(cli),
+        'new-session',
+        '-d',
+        '-s',
+        name,
+        '-c',
+        AGENT_HOME_MOUNT_PATH,
+        '--',
+        'bash',
+        '-lc',
+        wrapperFor(cli),
+      ]);
+    });
+  }
+
+  it('omp agent wrapper passes --allow-home on both shim branches (cwd is $HOME; #81 r3)', () => {
+    const script = agentBootstrapRecipe('agent-0123456789abc', 'ompbox').at(-1) ?? '';
+    expect(script.match(/command omp --allow-home /g)).toHaveLength(2);
+  });
+
+  for (const name of [
+    'ccbox-repo',
+    'agent-XYZ0000000000',
+    'agent-0123',
+    'agent-#(id)0000000',
+    '',
+  ]) {
+    it(`throws for an invalid sandbox name ${JSON.stringify(name)}`, () => {
+      expect(() => agentBootstrapRecipe(name, 'ccbox')).toThrow();
+    });
+  }
+
+  it('throws for an unknown harness', () => {
+    expect(() => agentBootstrapRecipe('agent-0123456789abc', 'nope')).toThrow();
+  });
+});
+
+// #154 — run the real recipe on a real tmux server (socket isolated by
+// TMUX_TMPDIR), open a window and a split pane with no command (what
+// C-b c / C-b % do, so tmux runs default-command), start omp by hand in
+// each and read the argv + physical cwd a stub omp records. The stub
+// reproduces omp's own rule: cwd == $HOME without --allow-home → /tmp
+// (lessons.md, #81 round 3). default-shell is /bin/sh on purpose
+// (dash on Ubuntu CI): the default-command must not rely on it being bash.
+const HAS_TMUX = spawnSync('tmux', ['-V']).status === 0;
+describe.skipIf(!HAS_TMUX && process.env.CI !== 'true')(
+  'later tmux windows carry the CLI shim (#154, real tmux)',
+  () => {
+    const name = 'agent-0154000000abc';
+    let root = '';
+    let env: Record<string, string> = {};
+
+    afterEach(async () => {
+      // Kills only this test's own server, on its isolated TMUX_TMPDIR socket.
+      spawnSync('tmux', ['-L', nameSocket(name), 'kill-server'], { env });
+      // kill-server returns before the panes' interactive login bashes have
+      // exited: each saves $HOME/.bash_history on the SIGHUP, which can land
+      // mid-rm (ENOTEMPTY on home). rm's documented retry re-runs the whole
+      // removal on ENOTEMPTY with linear backoff (≤5.5 s total); a directory
+      // that stays non-empty still fails.
+      if (root) await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    });
+
+    it('a window and a pane opened later resolve omp to the shim: same flags, cwd stays $HOME', async () => {
+      // realpath: a symlinked tmpdir must not make $PWD differ from $HOME.
+      root = realpathSync(await mkdtemp(join(tmpdir(), 'tmux154-')));
+      const home = join(root, 'home');
+      const bin = join(root, 'bin');
+      const out = join(root, 'out');
+      const sock = join(root, 'sock');
+      for (const dir of [home, bin, out, sock]) await mkdir(dir);
+      // Login shells read it after /etc/profile, so the stub stays first on
+      // PATH on Debian-style profiles too.
+      await writeFile(join(home, '.bash_profile'), `export PATH=${bin}:"$PATH"\n`);
+      const stub = join(bin, 'omp');
+      await writeFile(
+        stub,
+        '#!/bin/bash\n' +
+          'case " $* " in *" --allow-home "*) ;; *) [ "$PWD" = "$HOME" ] && cd /tmp ;; esac\n' +
+          'rec=$' +
+          `{OMP_RECORD:-${out}/first}\n` +
+          '{ pwd -P; printf \'%s\\n\' "$@"; } > "$rec.tmp" && mv "$rec.tmp" "$rec"\n',
+      );
+      await chmod(stub, 0o755);
+      // Built from scratch so TMUX / TMUX_PANE from a developer's own tmux are dropped.
+      env = {
+        PATH: `${bin}:${process.env.PATH}`,
+        HOME: home,
+        TMUX_TMPDIR: sock,
+        SHELL: '/bin/sh',
+        TERM: 'xterm',
+        JUKEBOX_LLM_MODEL: 'pub/models/m1',
+      };
+      const recorded = async (path: string) => {
+        await vi.waitFor(() => expect(existsSync(path)).toBe(true), {
+          timeout: 10_000,
+          interval: 50,
+        });
+        return readFileSync(path, 'utf8').split('\n').filter(Boolean);
+      };
+
+      const recipe = agentBootstrapRecipe(name, 'ompbox');
+      // drop setsid (Linux-only; pinned by the exact-argv test), run tmux itself
+      const [cmd = '', ...argv] = recipe.slice(1);
+      argv[argv.indexOf('-c') + 1] = home; // /sandbox/home does not exist here
+      expect(spawnSync(cmd, argv, { env, cwd: root }).status).toBe(0);
+
+      // First window: the explicit wrapper still wins over default-command.
+      expect(await recorded(join(out, 'first'))).toEqual([
+        realpathSync(home),
+        '--allow-home',
+        '--model',
+        'aiand/pub/models/m1',
+      ]);
+
+      // cwd: home — a command-line client's new window starts in the client's
+      // cwd; the live key binding uses the session start dir, and there
+      // /sandbox/home == $HOME.
+      const tmux = (...args: string[]) =>
+        spawnSync('tmux', ['-L', nameSocket(name), ...args], { env, cwd: home });
+      expect(tmux('new-window', '-t', `=${name}:`).status).toBe(0);
+      expect(tmux('split-window', '-t', `=${name}:1`).status).toBe(0);
+
+      const targets = { window: `=${name}:1.0`, pane: `=${name}:1.1` };
+      for (const [label, target] of Object.entries(targets)) {
+        const record = join(out, label);
+        const keys = `type -t omp > ${record}.type; export OMP_RECORD=${record}; omp x "b c"`;
+        expect(tmux('send-keys', '-t', target, keys, 'Enter').status).toBe(0);
+      }
+      for (const label of Object.keys(targets)) {
+        const record = join(out, label);
+        const argvAndCwd = await recorded(record);
+        // One comparison so a failure shows the label, `type` and argv/cwd together.
+        expect({ label, type: readFileSync(`${record}.type`, 'utf8').trim(), argvAndCwd }).toEqual({
+          label,
+          type: 'function',
+          argvAndCwd: [
+            realpathSync(home),
+            '--allow-home',
+            '--model',
+            'aiand/pub/models/m1',
+            'x',
+            'b c',
+          ],
+        });
+      }
+    }, 30_000);
+  },
+);
 
 describe('attachCommand', () => {
   it('uses the exact-match session-only target', () => {
@@ -308,6 +438,20 @@ describe('attachCommand', () => {
       'attach-session',
       '-t',
       '=ccbox-my.repo:',
+    ]);
+  });
+
+  it('uses the exact-match session-only target for an agent sandbox name (#81)', () => {
+    const name = 'agent-0123456789abc';
+    expect(attachCommand(name)).toEqual([
+      'tmux',
+      '-L',
+      nameSocket(name),
+      '-f',
+      '/dev/null',
+      'attach-session',
+      '-t',
+      '=agent-0123456789abc:',
     ]);
   });
 });

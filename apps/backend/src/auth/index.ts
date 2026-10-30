@@ -12,4 +12,10 @@ export {
   STATE_COOKIE,
 } from './session.js';
 export { type AuthStores, bindAuthStores } from './stores.js';
-export { createTicketStore, type TermTicket, type TicketStore } from './tickets.js';
+export {
+  createTicketStore,
+  type TermPrincipal,
+  type TermTicket,
+  type TermTicketBinding,
+  type TicketStore,
+} from './tickets.js';

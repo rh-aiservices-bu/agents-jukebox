@@ -21,12 +21,26 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 
 - **Deterministic requestIds are at-most-once for 24 h.** A create/stop/
   start whose requestId was admitted but never reached a replayable
-  success is poisoned for the window: `admitted but has no confirmed
-  replayable success`, `stale replay`, `no longer replayable` (all
-  surface as gRPC errors the backend maps to 502). Recovery is a fresh
-  requestId: the backend retries once with a non-deterministic id
-  ("bump-once", #60–#62). Derive requestIds from fields that change when
-  the intent changes (ADR-009 §2, amended for agents).
+  success is poisoned for the window: `stale replay`, `no longer
+  replayable` (surface as gRPC errors the backend maps to 502) or
+  `REQUEST_OUTCOME_UNCERTAIN` ("admitted but has no confirmed
+  replayable success" — surfaces as 409 `agent_busy` if it recurs).
+  Recovery is a fresh requestId: the backend retries once with a
+  non-deterministic id ("bump-once", #60–#62). Derive requestIds from
+  fields that change when the intent changes (ADR-009 §2, amended for
+  agents). **Unresolved admissions never expire** (#80 round-1 fix,
+  issue #145): unlike a *resolved* replay (24 h `SUCCESS_TTL_MS`), there
+  is no TTL on a `REQUEST_OUTCOME_UNCERTAIN` admission, so treating it
+  as a permanent 409 would wedge the caller forever on that id — it
+  joined the bump-once trigger instead (ADR-009 amendment).
+- **Per-caller admission ceiling is 1000 (issue #145).** The gateway
+  source (`mutation_replay.rs:42`, `:326-345`,
+  `MAX_ADMISSIONS_PER_CALLER`) caps admissions per caller at 1000 per
+  rolling 24 h and rejects further requestIds with `resource_exhausted`
+  (nothing is evicted); since unresolved admissions never expire on
+  their own (above), each bump on an uncertain outcome adds one
+  admission against this ceiling. Not hit in practice during
+  #80's live runs; tracked as a follow-up in #145 rather than fixed now.
 - **Providers must exist before the create that references them.** A
   create naming a missing provider fails, and its requestId is consumed
   (see above).
@@ -56,6 +70,14 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   and the PVC labels `openshell.ai/sandbox-attachable=true` plus the
   workspace label; unlabeled PVCs are rejected when resource admission is
   on.
+- **A caller PVC cannot be mounted at `/sandbox` itself (0.1.5, #79).**
+  `validate_workspace_mount_target` (`crates/openshell-core/src/driver_mounts.rs:200-208`,
+  v0.1.5) rejects any mount target that is or contains the workspace
+  root with `mount target '/sandbox' is reserved for the OpenShell
+  workspace`; mounts strictly below it are accepted (and disable the
+  default workspace PVC). Agent volumes mount at `/sandbox/home`; spec
+  `environment.HOME` overrides the supervisor's HOME
+  (`process.rs:232-247`).
 - **Driver `HOME` is `/sandbox`** on the Kubernetes path (S2); `HOME`
   itself is not listable under Landlock (#68 L0, 2026-10-22). The agent
   container runs as an arbitrary uid with `supplementalGroups: []` and no
@@ -138,6 +160,8 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   Route often returns 504 after 30 s while the backend still waits for
   the drain; the sandbox reaches `deleted` about 10–40 s later anyway
   ([#122](https://github.com/rh-aiservices-bu/agents-jukebox/issues/122)).
+  *Superseded by #83 (2026-10-26): `/api/sandboxes*` no longer exists
+  (404); the agent routes replaced it.*
 
 ## tmux 3.7c (#69, reproduced locally against the version the images ship)
 
@@ -160,6 +184,43 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   survive that Ctrl-C. A signal the child itself *catches* is reset to
   default across `exec`, so the harness and the final shell keep normal
   Ctrl-C behaviour either way.
+- **Later windows and panes run `default-command`, not the first
+  window's command.** Live 3.7c (#154, read-only on an ompbox agent):
+  `C-b c` is bound to a bare `new-window`; the agent server had
+  `default-shell /bin/bash` and `default-command ''`. An empty value
+  starts `default-shell` as a login shell; otherwise tmux runs
+  `<default-shell> -c <value>`. The value is stored verbatim and not
+  format-expanded (local 3.8: `#{session_name}` stayed literal).
+  `export -f` is bash-only, so a value that relies on it must exec `bash`
+  itself (local probe with default-shell `/bin/sh`).
+- **Where a later window starts.** From a key binding in an attached
+  client: the session's start dir (live 3.7c `session_path=/sandbox/home`).
+  From a command-line `tmux new-window` client: that client's own cwd
+  (local 3.8).
+- **A failing first command aborts the rest of the list.** `set-option -g
+  <bad> x ; new-session …` exits 1 (`invalid option`) and creates no
+  session (local 3.8). Re-running `set-option -g default-command … ;
+  new-session …` on a live server exits 1 (`duplicate session`) and keeps
+  the option (local 3.8). A standalone `;` argv element is tmux's command
+  separator and survives the gateway's `shell_escape` as one word.
+- **`setsid` can hide the bootstrap's exit status.** The OpenShell v0.1.5
+  supervisor starts every non-PTY exec in its own process group
+  (`boundary_exec.rs` → `setpgid(0,0)`, source-read for #154), with the
+  login shell (`bash -lc "<recipe>"`) as the group leader. By default
+  bash execs a single simple command in place, so `setsid` inherits that
+  leadership, forks and exits 0 at once; a trap set while the profile is
+  sourced (`/etc/profile`, `/etc/profile.d/*` or the agent's
+  `~/.bash_profile`; e.g. on `EXIT`) stops the in-place exec and the real
+  status comes back (local probe, bash 5.3, not live:
+  `bash -lc "setsid sh -c 'exit 3'"` → 3 as a non-leader child, 0 as
+  group leader, 3 as group leader with `trap true EXIT;` or
+  `trap true INT;` first).
+  Inferred, not run live: a failed `set-option` leaves no session either
+  way; by default the attach then fails with an `exit` frame and tmux's
+  error text and term.ts's duplicate-session re-check is skipped, while
+  with such a trap the re-check runs, finds no server and sends the
+  `internal` frame. A live check must accept either frame and rely on
+  `show-options -gv default-command` and the session's presence.
 
 ## OpenShift and cluster
 
@@ -203,6 +264,40 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   pre-pull or launch harnesses one at a time, and prune old images.
   Sandbox state (e.g. codex's ~414 MB `~/.codex`) is ephemeral storage
   too.
+
+- **`helm upgrade --reuse-values` can drop a new chart default for a key
+  nested under an existing map, instead of falling back to it.** Adding
+  `route.timeoutSeconds` under the existing `route:` map (#79 round 2)
+  rendered `haproxy.router.openshift.io/timeout: "0s"` after `--reuse-values`
+  against a release whose stored values predated the key, even though
+  `helm template` against the same chart directory renders the correct
+  default on its own. `dev-install`'s own `console` release already
+  avoids this by always using `--reset-values` (see
+  `infra/dev-install/README.md` § Upgrading), but a manual `helm upgrade
+  --reuse-values` does not get that protection — pass the previous
+  release's values explicitly with `-f <captured values.yaml>` instead
+  of `--reuse-values` when the chart has grown a new key, or `--set` the
+  new key explicitly. The template itself should still guard with
+  `| default <value>` so a missing/zero value never renders as `0s`
+  (or an equivalently broken render) regardless of how the values were
+  assembled.
+- **A chart upgrade that drops a PVC template carrying
+  `helm.sh/resource-policy: keep` leaves the PVC in place, and a
+  `helm rollback` re-adopts it (#83 live run, 2026-10-26, console rev
+  28 → 29 → 30, cluster-7cvpm, `verify-83-r1.md`).** Upgrading to the
+  chart without `repos-pvc` (rev 29): the claim kept its UID
+  `dbe11efb-0ae6-4360-aa8d-ac6b822b736a`, stayed `Bound`, kept its
+  annotations, and `helm get manifest` no longer listed it. After the
+  rollback to rev 28 (rev 30, "Rollback to 28"), the claim had the same
+  UID and creationTimestamp (`2026-10-19T12:05:09Z`), was `Bound`, carried
+  the `managed-by: Helm` label and `meta.helm.sh/release-*` annotations,
+  was listed again by `helm get manifest --revision 30`, and the console
+  pod mounted it again. The Helm WARN line `level=WARN msg="resource
+  exists on cluster but not in original release, using cluster state as
+  baseline" namespace=openshell name=repos-pvc kind=PersistentVolumeClaim`
+  is relayed from the user's rollback run output (2026-10-26, rev 30), not
+  observed directly. See `docs/architecture/deployment.md` § Upgrading a
+  release that rendered `repos-pvc`.
 
 ## ccbox images
 
@@ -394,7 +489,10 @@ facade, run inside the backend pod):
   top-level `labels` (our `agents-jukebox.io/launch` key) are accepted
   with no `allowed_pod_labels` setting; the 0.1.5 rejection applies to
   pod labels/annotations on the *template* (`SandboxTemplate.labels` /
-  `.annotations`), which the console never sets.
+  `.annotations`), which the console never sets. *Superseded by #83
+  (2026-10-26): the console no longer sends the `launch` label; agent
+  sandboxes carry `agents-jukebox.io/kind` and `agents-jukebox.io/agent`
+  only.*
 - **Create → exec → stop → start → exec → delete** works on a labeled
   launch sandbox: ready ~9 s after create, `stopped` right after stop,
   ready ~6 s after start, exec exit 0 both times, uid = the namespace
@@ -418,6 +516,209 @@ facade, run inside the backend pod):
   gateway login`.
 - **`requestId` must be a hyphenated non-zero UUID** — anything else is
   `INVALID_ARGUMENT` (`request_id must be a nonzero hyphenated UUID`).
+- **Sandbox `name` is capped at 19 characters (#79 verification,
+  2026-10-23).** `SdkError [invalid_config] name exceeds maximum length
+  (42 > 19)` when creating with `name: agent-<uuid>` (42 chars) — the
+  gateway's own routable-name cap (`MAX_ROUTABLE_NAME_LEN`,
+  `crates/openshell-server/src/grpc/mod.rs:149`), enforced on both the
+  inline and template create paths. The PVC claim name (also
+  `agent-<uuid>`, a DNS-1123 subdomain, 253-char limit) is unaffected
+  and stays as-is. The live run used `v79a-<short-id>` /
+  `v79b-<short-id>` as a workaround. **Resolved in 8.4 (#80):** the
+  `sandbox_name` generated DB column derives `agent-<13 hex>` (19 chars
+  exactly) from the agent id (`agentSandboxName`,
+  `packages/shared/src/agents.ts`); live-verified against a real
+  gateway (`verify-80-r1.md` rev 22, `verify-80-r3.md` rev 23,
+  `cluster-7cvpm`, 2026-10-23): created agents got `sandboxName`
+  `agent-82ebb396a8754` and `agent-599fa72b84ba4`, both 19 chars,
+  matching `^agent-[0-9a-f]{13}$`, accepted by the gateway with no
+  length error.
+- **Agent-volume denial matrix, verified live (#79, 2026-10-23,
+  cluster-7cvpm, cephfs Immediate RWX, `restricted-v2`).** Inline create
+  with `composeAgentDriverConfig` + `composeAgentPolicy` and
+  `environment.HOME=/sandbox/home`:
+  - uid/gid = the SCC range uid (`1000790000` here), single group; pod
+    `fsGroup` = the same uid, `fsGroupChangePolicy: OnRootMismatch`,
+    `supplementalGroupsPolicy: Strict`.
+  - PVC mount roots (`/sandbox/home`, `/sandbox/shared/<name>`):
+    `0:<fsGroup> 2775` (root-owned, setgid fsGroup, group read-write) —
+    **the sandbox uid writes the PVC root** with no init container doing
+    a chown (the workspace init container is skipped once any mount
+    sits under `/sandbox`, so this relies entirely on kubelet's
+    `fsGroup` on CephFS, same as the S4 `/sandbox/repos` finding).
+    `/sandbox` itself stays `0:0 755` (the image dir, ephemeral).
+  - `HOME=/sandbox/home` confirmed from spec `environment.HOME`; cwd
+    stays `/sandbox`.
+  - `/proc/mounts` shows exactly the caller's own PVCs; nothing of
+    another agent's volume; no `workspace` volume mounted.
+  - Denied: `ls /`, `touch /etc/x`, `touch /usr/x`, reading the SA
+    token file (absent from the sandbox). Allowed: `/etc/os-release`.
+  - Persists across stop/start and delete/recreate; two agents' private
+    volumes are isolated from each other; a shared PVC is read-write for
+    both, both directions.
+  - `deleteData=false` orphan (`agents-jukebox.io/orphaned=true`,
+    `openshell.ai/sandbox-attachable` removed) is unattachable: creating
+    against the orphaned claim fails
+    `failed_precondition: external resource not admitted by required
+    labels`.
+- **`/sandbox` root stays non-writable for the sandbox uid even though
+  the policy's `read_write` list covers it (#80 live run, 2026-10-23,
+  `verify-80-r1.md` §5 step 4).** `touch /sandbox/x` → `Permission
+  denied`; only the mount points under it (`/sandbox/home`,
+  `/sandbox/shared/<name>`, both `0:<fsGroup> 2775`) are writable. A
+  Landlock grant can only extend what the filesystem's own Unix
+  permissions already allow, and `/sandbox` itself is `0:0 755` (the
+  #79 finding above) — the policy's reach does not open the bare
+  directory. See `docs/architecture/overview.md`.
+- **Sandbox CR Kubernetes labels carry only `openshell.ai/*` keys (#80
+  live run, 2026-10-23, `verify-80-r1.md` §5 step 3).** The
+  `agents-jukebox.io/agent=<id>` / `agents-jukebox.io/kind=agent`
+  labels sent in the create request's `labels` field are **not**
+  mirrored onto the Sandbox CR's own `metadata.labels` (confirmed via
+  `kubectl get -o yaml`) — only gateway-internal `openshell.ai/*` keys
+  show up there. Despite that, the gateway's own `listSandboxes`
+  label-selector filtering on these labels still works: `GET
+  /api/agents` correctly projected `status: "running"` for the agent via
+  `listSandboxes({labelSelector: 'agents-jukebox.io/kind=agent'})`, so
+  the gateway tracks "user labels" internally for its own list
+  filtering without writing them onto the CR object. Not a defect in
+  #80's code; it means a reader using `kubectl` alone to spot-check
+  agent sandboxes will not see these labels on the CR.
+- **After 8.7 an agent sandbox carries only the `agents-jukebox.io/kind`
+  and `agents-jukebox.io/agent` gateway labels (#83 live run,
+  2026-10-26, console rev 29, `verify-83-r1.md` C13).** The gateway's
+  `listSandboxes()` run from the console pod showed exactly those two
+  labels on a freshly created agent sandbox; no launch, clone or worker
+  key. A namespace-wide query for a Kubernetes label matching
+  `agents-jukebox.io/(launch|clone|worker)` found none. The two legacy
+  sandboxes created before 8.7 still carry their gateway-side
+  `agents-jukebox.io/launch` label.
+- **`/term/<non-agent-path>` is rejected with 401 before the handshake,
+  even with a valid agent ticket (#83 live run, 2026-10-26, console rev
+  29, `verify-83-r1.md` C7).** Raw WebSocket upgrades to `/term/sb-1`
+  got 401 anonymously, with an admin cookie and no ticket, and with an
+  admin cookie and a bogus ticket. A freshly minted, valid agent ticket
+  used on `/term/sb-1` and on `/term/ccbox-hello-world2` (a legacy
+  sandbox name) also got 401; the console rejected the upgrade, nothing
+  reached the sandbox. The retired routes (`GET /api/repos`,
+  `GET /api/sandboxes`, `GET /api/sandboxes/sb-1`,
+  `POST /api/sandboxes/launch`, `POST /api/term/ticket`) answer 404 to an
+  admin session, while anonymous calls to `/api/sandboxes` and
+  `/api/repos` get 401 first.
+- **Postgres 16 accepts a `GENERATED ALWAYS ... STORED` column whose
+  expression casts a UUID with `id::text` (#80, migration
+  `005-agent-sandbox-name.sql`, confirmed both in CI's
+  `db-migrate.integration.test.ts` and live on the dev cluster
+  (2026-10-23 pod log: "migrations up to date (1 applied, 5 known)").**
+  No PG version restriction applies to casting the generated column's own
+  table's `id` inside its own generation expression.
+- **Owner and a shared principal attach to the same tmux session over
+  two independent WebSocket connections (#81, live, 2026-10-23,
+  `verify-81-r1.md` §5 and `verify-81-r2.md` §2).** A marker typed
+  (without Enter) into the pane by one connection appeared verbatim in
+  the other connection's buffer, confirmed via both a raw WS client and
+  the browser; re-run clean on a second image/digest in round 2 with a
+  fresh marker (`R2-MARKER-CLEAN2`). Confirms the session name is
+  derived from the agent's stored `sandbox_name`, not the connecting
+  principal (ADR-004 amendment).
+- **omp started with cwd = `$HOME` silently moves itself to `/tmp`
+  unless given `--allow-home` (#81 round 3, live, 2026-10-26,
+  `fix-81-r3.md`).** The round-1/2 claim that the harness runs in the
+  agent home rested only on `echo $HOME` (the spec's `environment.HOME`,
+  which says nothing about cwd) and was wrong in effect: omp's status
+  line showed `/tmp`. Probed on a real agent sandbox created through the
+  gateway with the exact `agentBootstrapRecipe` argv, exec'd as uid
+  1000790000: `tmux -L <sock> display -p '#{pane_current_path}'` →
+  `/sandbox/home` (tmux `-c` and `bash -lc` are fine, no profile script
+  `cd`s); the same session's omp status line → `🗑 /tmp`, title `π >
+  tmp`. Isolating runs, each `tmux new-session -d -c <dir> -- bash -lc
+  'omp'`: `-c /sandbox/home/proj` → status `📁 ~/proj`, pane path
+  `/sandbox/home/proj`; `-c /sandbox/home` → `/tmp`; `-c /sandbox/home`
+  with `omp --allow-home` → title `π > home`, pane path `/sandbox/home`.
+  `omp --help`: "`--allow-home` Allow starting in ~ without auto-switching
+  to a temp dir". The omp shim in `term/bootstrap.ts` now always passes
+  `--allow-home` (a no-op for repo sandboxes, whose cwd is the repo dir,
+  not `$HOME`). tmux `pane_current_path` shows the wrapper bash's cwd,
+  not omp's, so it is no evidence for omp's cwd.
+  **Fix observed through the real bootstrap** (console rev 28, image
+  `feat-m8-81-agent-terminal-8d967bc`, agent created and attached over
+  `/term/<agentId>`, `verify-81-r3.md`): omp status line `📁 ~`, tmux
+  title `π > home`; `readlink /proc/<omp pid>/cwd` → `/sandbox/home`
+  (readable when exec'd with `kubectl exec` as the sandbox uid; the
+  earlier gateway-exec probe got "Permission denied"); `ps` shows `omp
+  --allow-home --model …`; `!pwd > cwd-probe.txt` typed at omp's prompt
+  created the file in `/sandbox/home`, not `/tmp`. After `/quit` the
+  login shell's `pwd` is `/sandbox/home` and `type omp` shows the
+  `--allow-home` function. Re-attach with a fresh ticket reached the same
+  tmux session. Other harnesses: opencode (ocbox) observed in
+  `/sandbox/home` (footer, `/proc` cwd, probe file); qwen (qcbox), codex
+  (cxbox) and claude (ccbox) were **not probed**.
+  **New-window gap reproduced (#154, live, 2026-10-26, `repro-154.md`).**
+  Console rev 31 (`d628ae8`): in a window opened with `C-b c` over
+  `/term/<agentId>`, `type omp` resolved to the binary, not the shim
+  function. The hand-started omp's `/proc/<pid>/cmdline` had neither
+  `--allow-home` nor `--model`, and `readlink /proc/<pid>/cwd` → `/tmp`.
+  The first window's omp stayed in `/sandbox/home` with both flags, and
+  `tmux list-panes -a` agreed (window 1 `omp` at `/tmp`). Fix: the
+  bootstrap sets the tmux server's `default-command` (ADR-004, #154
+  amendment).
+  **Post-fix rev 32 verified live (#154, 2026-10-26,
+  `verify-154-live-r1.md`; distinct from the pre-fix rev 31 above).**
+  On the retained ompbox test agent after Stop/Start, the new server's
+  `default-command` equalled the bootstrap's fixed literal (compared in
+  memory, not printed). A real `C-b c` sent over `/term/<agentId>`
+  opened window 1 at `/sandbox/home`, where `type -t omp` returned
+  `function`. A hand-started omp there had `--allow-home` and `--model`,
+  its model argument and all following argv equalled the original
+  window's omp, and both `readlink /proc/<pid>/cwd` were `/sandbox/home`.
+  Windows 0 and 1 survived a detach and a fresh-ticket reattach. Only
+  ompbox's `C-b c` window was exercised; `C-b %` panes rest on the
+  real-tmux unit test, other harnesses on #153.
+  The qwen, codex and claude probe is tracked in #153.
+- **A share revoked between ticket mint and WS upgrade is caught at
+  upgrade, not just at mint (#81, live, 2026-10-23, `verify-81-r1.md`
+  §5).** Shared user mints a valid ticket, owner revokes the share
+  immediately after, shared user's upgrade attempt with that
+  still-unexpired ticket gets a raw 404 `agent_not_found` — confirms the
+  `/term` upgrade re-runs `decideAgentAccess` against the agent's
+  current row (closing the #74 TOCTOU gap for the agent path, ADR-011
+  amendment) instead of trusting the principal snapshot taken at mint.
+- **Terminal cancellation logging (#122): measured host correction,
+  2026-10-29; not yet deployed.** Pre-fix live evidence (2026-10-27,
+  `verify-153-live-r1.md`) recorded all 19 normal detaches at ERROR 50,
+  `canceled`, with stacks. At source `b2efde5`, the host's real backend,
+  authenticated ticket route, WebSocket and Pino smoke passed with an
+  in-memory IdP/gateway: info-level detaches emitted no cancellation/error
+  record; debug emitted one code-only cancellation record without `err` or
+  `stack`; unexpected cancellation retained ERROR plus 1011, and an `rpc`
+  failure settling after actual socket close retained ERROR. The 46-case
+  terminal suite passed too (`verify-122-host-after-r2.md`). This does **not**
+  prove real SDK exec timing, Keycloak login, tmux survival or deployed
+  logging; those still require a separately authorized live check.
+- **Headless Chromium's `Network.emulateNetworkConditions({offline:
+  true})` does not tear down an already-open WebSocket (#81, live,
+  2026-10-23, `verify-81-r1.md` §6, `verify-81-r2.md` §4a).** No
+  close/retry cycle was triggered this way, so the frontend's transient
+  "reconnecting" banner could not be observed in round 1. Round 2 closed
+  the gap non-destructively by installing a `window.WebSocket` function
+  wrapper before navigation (a `Proxy`-based wrapper captured 0
+  instances and was abandoned) to grab the Terminal component's own
+  socket object, then calling `.close()` on it directly from the page —
+  this produced the real close event and the banner rendered as
+  designed, in both themes. Verification technique, not a product
+  defect; useful for any future live check of this reconnect path.
+- **`AgentPage`'s own status-gating wins the race against the Terminal's
+  internal 4409 "not running" banner in every live path tried (#81,
+  2026-10-23, `verify-81-r2.md` §4b).** `AgentPage` unmounts `<Terminal/>`
+  in favor of a status-matched `EmptyState` as soon as its 5 s agent-store
+  poll observes a non-`running` status — both via the UI's own Stop
+  button (status flips straight to `Off` with no banner) and via an
+  out-of-band stop from a separate session (the poll still caught up
+  inside an 8 s rapid-poll window). The 4409-banner-with-manual-Reconnect
+  fix is real and unit-tested (`Terminal.test.tsx` case 5) but is only
+  reachable live in an edge case this harness could not safely reproduce
+  (the status-poll request itself stalling while the WS proxy still
+  delivers 4409) — not through a plain "stop while the tab is open."
 
 From the 0.1.4 / 0.1.5 release notes, documented, not yet observed
 here: restricted-PSS install with `pkiInitJob.securityContext`;
@@ -481,3 +782,31 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   on `@nvidia/openshell-sdk` without a GitHub Packages token, but `pnpm
   install --frozen-lockfile --prefer-offline` validates the committed
   lockfile without it (#75).
+- A PatternFly 6.6.1 `Select` (or any `Popper`-based popup) opened inside
+  a `Modal` is keyboard-dead and invisible to assistive tech by default:
+  `Select`'s `Popper` defaults to `appendTo: () => document.body`, which
+  portals the listbox out as a sibling of the modal's own box; the
+  Modal's `FocusTrap` only traps its own subtree, so ArrowDown/Enter in
+  the listbox never keeps focus there — reproduced in Chromium only,
+  since happy-dom has no tabbable-layout information for the focus trap
+  to bounce off of — and the Modal's sibling-hiding marks that portaled
+  sibling `aria-hidden="true"` on every update, reproduced in both
+  Chromium and happy-dom (verify-82-r1 D1/D2, `#82`). Fix:
+  `popperProps={{ appendTo: 'inline' }}` on the `Select`, which renders
+  the listbox inside the modal's own subtree instead of portaling it —
+  verified fixed in both happy-dom and Chromium (verify-82-r2). Also: a
+  `FormGroup`'s `label` is the toggle/input's
+  accessible name, so a selected value's own text (e.g. a harness name)
+  is not queryable by role name — assert `toHaveTextContent` on the
+  field's accessible name instead, and an `isRequired` `FormGroup`
+  label's accessible name includes the trailing " *" even though the
+  asterisk span is `aria-hidden`, so `getByLabelText` needs
+  `{ exact: false }`.
+- A newly created namespace `ResourceQuota` counts pre-existing PVCs
+  immediately — `status.used` showed `persistentvolumeclaims: "3"` /
+  `requests.storage: 12Gi` right after the first `helm upgrade` that
+  enabled `storageQuota.enabled`, before any agent volume was created
+  (verify-139-r1, cluster `cluster-7cvpm`, ns `openshell`). A quota
+  rejection at PVC create is `HTTP 403` with `reason: "Forbidden"` and a
+  message containing `exceeded quota` — confirmed live, matching
+  `isQuotaExceeded` (#139).

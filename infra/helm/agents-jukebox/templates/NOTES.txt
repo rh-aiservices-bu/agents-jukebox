@@ -15,10 +15,14 @@ Try it:
   actually loaded from, which the port-forward's localhost URL is not.
   Use the Route (oc get route {{ .Values.route.name }}) for the SPA and login.
 
-Repos PVC:
-  {{ .Values.reposPvc.name }} is rendered into the release namespace — the gateway's
-  sandbox namespace, so it is the claim sandbox pods mount. Carries
-  helm.sh/resource-policy: keep, so it survives `helm uninstall`.
+Upgrading a release that still rendered repos-pvc (charts before #83):
+  The retired shared claim repos-pvc is no longer rendered. It carried
+  helm.sh/resource-policy: keep, so Helm leaves it in the namespace
+  (orphaned, still counted by storageQuota). Deleting it destroys the
+  shared repositories, and a pod listing cannot show it is unused: a
+  stopped sandbox has no pod but mounts its volumes again on Start.
+  Follow docs/architecture/deployment.md, "Upgrading a release that
+  rendered repos-pvc", before deleting it.
 
 Image: built from the repo-root Dockerfile (build context = repo root) and
 pushed to {{ .Values.console.image.repository }}:{{ .Values.console.image.tag }} before deploying.

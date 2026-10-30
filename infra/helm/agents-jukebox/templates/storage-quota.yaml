@@ -1,0 +1,25 @@
+{{- $q := .Values.storageQuota | default dict }}
+{{- if $q.enabled }}
+{{- $pvcCount := required "storageQuota.persistentVolumeClaims is required when storageQuota.enabled" $q.persistentVolumeClaims }}
+{{- $storage := required "storageQuota.requestsStorage is required when storageQuota.enabled" $q.requestsStorage | toString }}
+{{- if not (regexMatch "^[0-9]+(\\.[0-9]+)?(Ei|Pi|Ti|Gi|Mi|Ki|E|P|T|G|M|k)$" $storage) }}
+{{- fail (printf "storageQuota.requestsStorage must carry a Kubernetes quantity suffix (Mi/Gi/Ti/...) — %q would be parsed as bytes, not a human size" $storage) }}
+{{- end }}
+# Namespace ResourceQuota on PVC count and requested storage (#139,
+# ADR-010 amendment). Off by default — a platform-admin opt-in, since
+# writing resourcequotas needs more than the namespace `admin` role the
+# console's own ServiceAccount holds (console-role.yaml never requests
+# `resourcequotas`). Helm owns this object's lifecycle: `helm rollback`
+# or `helm uninstall` remove it cleanly.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ include "agents-jukebox.fullname" . }}-storage
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+spec:
+  hard:
+    persistentvolumeclaims: {{ $pvcCount | quote }}
+    requests.storage: {{ $storage | quote }}
+{{- end }}

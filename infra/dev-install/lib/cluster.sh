@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # lib/cluster.sh — the cluster-facing steps (#118): check, namespace,
-# controller, gateway, oidc-enable, console-secrets, console, seed-repos,
+# controller, gateway, oidc-enable, console-secrets, console,
 # verify. Every mutating step has an explicit "unchanged" path (contracts
 # §3 idempotency) and never writes a secret value anywhere but a pipe,
 # `/dev/stdin` or the two gitignored logs/ paths `lib/common.sh` defines.
@@ -51,6 +51,14 @@ step_check() {
       failures+=("storage class not found: $STORAGE_CLASS_RWX")
     oc get storageclass "$STORAGE_CLASS_RWO" >/dev/null 2>&1 ||
       failures+=("storage class not found: $STORAGE_CLASS_RWO")
+
+    # #79: the per-agent PVCs wait for Bound before POST /api/agents
+    # answers — a WaitForFirstConsumer class never binds without a pod.
+    local rwx_binding_mode
+    rwx_binding_mode=$(oc get storageclass "$STORAGE_CLASS_RWX" -o jsonpath='{.volumeBindingMode}' 2>/dev/null) || true
+    if [ -n "$rwx_binding_mode" ] && [ "$rwx_binding_mode" != "Immediate" ]; then
+      failures+=("storage class $STORAGE_CLASS_RWX must use volumeBindingMode Immediate (agent volumes wait for Bound)")
+    fi
 
     local node pressure allocatable bytes
     while IFS= read -r node; do
@@ -365,7 +373,6 @@ console:
     tag: "${CONSOLE_TAG}"
   openshell:
     gatewayUrl: "https://openshell.${NS}.svc.cluster.local:8080"
-    gitProviderName: github-clone
     oidc:
       issuer: "${issuer}"
       clientId: agents-jukebox-gateway
@@ -378,15 +385,22 @@ console:
     issuer: "${issuer}"
     clientId: agents-jukebox-console
     publicUrl: "${PUBLIC_URL}"
-reposPvc:
+agentVolumes:
   storageClass: "${STORAGE_CLASS_RWX}"
+agentLimits:
+  maxPerUser: ${AGENT_MAX_PER_USER}
+storageQuota:
+  enabled: ${STORAGE_QUOTA_ENABLED}
+  persistentVolumeClaims: ${STORAGE_QUOTA_PVCS}
+  requestsStorage: "${STORAGE_QUOTA_STORAGE}"
 postgresql:
   persistence:
     storageClass: "${STORAGE_CLASS_RWO}"
 # #70 — the two MaaS inference shared-env keys (ADR-006 channel 1); the
-# backend derives each harness's native env from them at 'ops templates'
-# time (apps/backend/src/launch/inference-env.ts). Helm deep-merges maps,
-# so the chart's sharedEnv.data.TZ default is kept alongside these.
+# backend derives each harness's native env from them inline, at agent
+# sandbox create time (#80, apps/backend/src/launch/inference-env.ts via
+# agents/runtime.ts). Helm deep-merges maps, so the chart's
+# sharedEnv.data.TZ default is kept alongside these.
 sharedEnv:
   data:
     JUKEBOX_LLM_BASE_URL: "https://${MAAS_HOST}/v1"
@@ -399,31 +413,6 @@ EOF
 
   helm_converge agents-jukebox "$chart_dir" "$values"
   oc -n "$NS" rollout status deploy/agents-jukebox-console --timeout=10m
-}
-
-# --- seed-repos (optional) ----------------------------------------------------
-
-step_seed_repos() {
-  log "==> step: seed-repos"
-  local pod
-  # `|| true`: an empty match list makes oc's jsonpath error on the
-  # out-of-range `.items[0]` index (exit non-zero); without `|| true`
-  # that kills the script under `set -e` before the explicit `die`
-  # below ever gets to say why (same pattern as F3 in
-  # _ensure_console_secret).
-  pod=$(oc -n "$NS" get pod -l app.kubernetes.io/component=console -o jsonpath='{.items[0].metadata.name}' 2>/dev/null) || true
-  [ -n "$pod" ] || die "no console pod found in namespace $NS"
-
-  if oc -n "$NS" exec "$pod" -c console -- sh -c 'test -f /sandbox/repos/.config/AGENTS.md' >/dev/null 2>&1; then
-    log "unchanged"
-    return 0
-  fi
-
-  local src
-  src="$(repo_root)/infra/dev-install/repos/AGENTS.md"
-  [ -f "$src" ] || die "missing $src"
-  oc -n "$NS" exec -i "$pod" -c console -- sh -c 'mkdir -p /sandbox/repos/.config && cat > /sandbox/repos/.config/AGENTS.md' <"$src"
-  log "seeded /sandbox/repos/.config/AGENTS.md"
 }
 
 # --- verify --------------------------------------------------------------------
@@ -494,7 +483,7 @@ step_verify() {
   log "note: skipping /api/info check — apps/backend has no such route (only the unauthenticated /api/auth/info)"
 
   if ! ops_status; then
-    failures+=("ops status: not 6/6 profiles and/or templates in sync")
+    failures+=("ops status: not 6/6 profiles in sync")
   fi
 
   if [ "${#failures[@]}" -gt 0 ]; then

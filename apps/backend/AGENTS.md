@@ -32,8 +32,11 @@
 - Target module layout (Phase 3, `docs/architecture/overview.md`
   § Backend modules): `gateway/`, `db/` (pool, `migrations/*.sql`,
   stores), `auth/`, `agents/`, `policy/`, `credentials/`, `term/`,
-  `admin/`, plus `ops/` (the dev-install operator CLI, below). Phase 0–2 modules (`repos.ts`, `repos/`, `launch/templates.ts`,
-  `shared-env.ts` template baking) are retired in M8.
+  `admin/`, plus `ops/` (the dev-install operator CLI, below). The Phase 0–2 modules
+  (repositories, git fetch flow, sandbox routes, legacy terminal) are retired as of
+  #83; `launch/templates.ts` itself went in #80 (ADR-014 amended: there is no gateway workload
+  template anymore — every agent sandbox is created inline,
+  `agents/runtime.ts`).
 - Patterns to lift from `rh-aiservices-bu/sardeenz`
   (`apps/backend/src/`): `db/migrate.ts` (advisory lock, numbered SQL),
   `plugins/auth.ts` (`authenticate` / `requireRole` decorators, public
@@ -50,7 +53,7 @@
   `verifyConnection`), `migrate.ts` (advisory-locked runner),
   `migrations/NNN-name.sql` (numbered SQL files), `stores/` (one module per
   aggregate; first stores `user-store.ts` and `oauth-state-store.ts`
-  arrived with #74).
+  arrived with #74; `agent-store.ts` (agents + shares) with #77).
 - Env (loaded by `loadDatabaseConfig`, never `loadConfig`):
 
   | Var | Required | Default |
@@ -104,6 +107,22 @@
 - Every route module is covered by the route-enumeration test
   (`auth-gate.test.ts` over `app.authRouteTable`); wire a new module into
   that app.
+- Agent routes (`src/agents/`): every by-id route calls
+  `loadAgentForUser(req, id, { requireOwner })` first and sends its
+  404 `agent_not_found` / 403 `agent_owner_required` unchanged (ADR-011
+  amendment, #78); never call a by-id store function from a route
+  without it. Each agent route gets the six-principal matrix in
+  `src/__tests__/agent-routes.test.ts` (memory store:
+  `src/__tests__/helpers/agents.ts`). Agent create/delete go through
+  `agents/volumes.ts` (#79) for the per-agent PVC; its Kubernetes REST
+  seam is `KubeRequest` (`node:https`, no `@kubernetes/client-node`).
+  Create goes through `store.createAgentWithinLimit` (row-locked count,
+  `AGENT_MAX_PER_USER` / `agents/limits.ts`, #139) unless the caller is
+  admin or the cap is 0; never count-then-insert outside that
+  transaction. `POST /api/agents/:id/term/ticket` (#81) is one of these
+  by-id routes too (`requireOwner: false`): it calls
+  `loadAgentForUser` like every other, then mints the agent ticket only
+  once that resolves and the agent is `running`.
 - Never log a token, cookie, code or secret: log `OidcError.code` and claim
   names only (invariant 3).
 - The raw `http.Server 'upgrade'` listener in `term/term.ts` runs outside
@@ -113,24 +132,41 @@
      statement, before any write;
   2. guard every parse (`new URL`, `decodeURIComponent`) and destroy on
      failure;
-  3. authenticate before `handleUpgrade` (Origin, then ticket, then name)
-     and reject with a raw HTTP 401/403 via `rejectUpgrade`, which destroys
-     instead of writing when the socket is no longer writable;
+  3. authenticate before `handleUpgrade` (Origin, then ticket, then the
+     agent ticket's binding; the path must match its agent id) and
+     reject with a raw HTTP 401/403 via `rejectUpgrade`, which destroys
+     instead of writing when the socket is no longer writable; for an
+     agent ticket, re-run the access decision against the current agent
+     row before attaching (#81 — closes the #74 TOCTOU gap for this
+     path), closing 4409 after the handshake if it is no longer
+     `running`. Bound that re-check (#152) with `AGENT_LOOKUP_TIMEOUT_MS`
+     (5 s): the first of lookup settlement, deadline or socket `'close'`
+     owns the socket. On the deadline answer a raw 503
+     `agent_lookup_timeout`; ignore any later result and absorb a late
+     rejection. Retire the timer and the lookup-only `'close'` listener
+     on every path, but never remove the step-1 `'error'` listener. The
+     deadline does not cancel the query;
   4. destroy sockets for paths the listener does not own (Node stops doing
      it once any upgrade listener exists);
   5. attach an `'error'` listener on every accepted `ws`;
   6. test with real sockets: malformed target, missing/expired/reused
-     ticket, wrong Origin, `resetAndDestroy()` mid-handshake.
+     ticket, wrong Origin, `resetAndDestroy()` mid-handshake, a hanging
+     authorization lookup (deadline, late result, reset racing the
+     rejection).
 - Tickets are in memory per pod (`auth/tickets.ts`, 30 s, single use,
   deleted before the expiry check); more than one replica needs #101.
+  `TermTicketBinding` has the single variant `kind: 'agent'` (#81, #83):
+  the agent id plus a snapshot of the minting principal (`sub`, groups,
+  admin flag) for the upgrade's re-authorization.
 
 ## Ops CLI, term bootstrap, harness wiring
 
-- `src/ops/` (`cli.ts profiles|templates|status`) is a one-shot operator
-  CLI run inside the console pod by `infra/dev-install`. It never starts
-  the HTTP server, opens the database pool or runs migrations, and it
-  prints ids and counts only: never a profile body, config value or env
-  value; errors are message-only, exit 2 (ADR-014).
+- `src/ops/` (`cli.ts profiles|status`) is a one-shot operator CLI run
+  inside the console pod by `infra/dev-install`. It never starts the HTTP
+  server, opens the database pool or runs migrations, and it prints ids
+  and counts only: never a profile body, config value or env value;
+  errors are message-only, exit 2 (ADR-014). The `templates` command
+  went with the gateway workload template (#80).
 - `src/term/bootstrap.ts` builds the tmux bootstrap and the harness
   wrapper script from fixed literals only: names travel as separate argv
   elements, and the per-CLI shims (`HARNESS_CLI_SHIM`) read config

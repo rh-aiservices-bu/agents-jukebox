@@ -1,7 +1,9 @@
 # ADR-010 — The agent is the unit: persistent record, private volume, optional shared volume
 
 Status: decided (2026-10-22, Phase 3 redirection) · supersedes ADR-002 and
-ADR-003 · to be live-verified in M8 (plan items 8.3, 8.4)
+ADR-003 · live-verified in M8 (plan item 8.4, 2026-10-23)
+· amended 2026-10-23 (#79): volume at /sandbox/home
+· amended 2026-10-23 (#80): runtime lifecycle, live-verified
 
 ## Context
 
@@ -89,3 +91,176 @@ Option 2.
 > image's baked-in dirs — harmless, since by then `/sandbox` is granted
 > read-write wholesale. The binary relocations and the `profile.d` env
 > restoration stay regardless of the storage model.
+>
+> **Amendment (2026-10-23, #79):** The agent volume cannot mount at
+> `/sandbox` itself. OpenShell 0.1.5's `validate_workspace_mount_target`
+> (`crates/openshell-core/src/driver_mounts.rs:200-208`; upstream test
+> `driver.rs:9590`) rejects any caller mount that is or contains the
+> workspace root (`/sandbox`, `DEFAULT_WORKSPACE_ROOT`) with "mount
+> target '/sandbox' is reserved for the OpenShell workspace"; a mount
+> strictly below it is accepted and disables the default workspace PVC.
+>
+> Chosen path: the PVC `agent-<id>` mounts at `/sandbox/home` instead;
+> 8.4's inline create spec sets `environment.HOME=/sandbox/home` — the
+> supervisor lets spec env override `HOME` for the main process and exec
+> sessions (`crates/openshell-sandbox/src/process.rs:182-202,232-247`;
+> `boundary_exec.rs:155-173`) — so no image change is needed (every
+> harness image derives its state paths from `$HOME`,
+> `CLAUDE_CONFIG_DIR:=${HOME}/.claude` and similar). The per-sandbox
+> filesystem policy keeps `/sandbox` (not just `/sandbox/home`) in
+> `read_write`, so it still covers the agent-home mount and the shared
+> mount at `/sandbox/shared/<name>`.
+>
+> What persists: `HOME` on the agent volume. Any harness state written
+> to an absolute `/sandbox/...` path outside `HOME` (the image-baked
+> `/sandbox/.<harness>` dirs from #68's `HARNESS_STATE_DIRS`) stays on
+> the image's ephemeral filesystem, not the volume; 8.4 owns making each
+> harness's state land under `HOME` instead.
+>
+> Volume lifecycle (refines the Decision above, now implemented by #79):
+> created on `POST /api/agents` (the backend waits for Bound before
+> answering, rolling back the PVC and the agent row on failure — except
+> a 409 on create, which means nothing was created by this request and
+> is left alone), deleted on `deleteData=true`, otherwise labeled
+> `agents-jukebox.io/orphaned=true` and stripped of
+> `openshell.ai/sandbox-attachable` for a cluster admin to reclaim later
+> (`kubectl delete pvc -l agents-jukebox.io/orphaned=true`). The Decision
+> above only said "deleting the agent deletes it after explicit
+> confirmation" — the `deleteData=false` orphan branch, the Bound wait
+> and the rollback are new in #79, not merely an implementation of what
+> was already decided.
+>
+> **Security note (round-1 review, #79):** the console Role grants
+> `get/create/delete/patch` on `persistentvolumeclaims`
+> namespace-wide (`create` cannot be scoped by `resourceNames`); `remove`
+> and `orphan` guard against acting on anything other than an exact
+> `agent-<uuid>` name, but the namespace also holds the gateway's and
+> the database's own PVCs. Volume creation is now bounded (#139, see
+> the amendment below).
+> Separately: `read_write: ['/sandbox']` in the per-sandbox policy grants
+> the whole image tree under `/sandbox`, not just the agent-home and
+> shared mounts — deliberate for Phase 3 (the container is the agent's
+> own), but worth tightening to `/sandbox/home` + the shared mount once
+> 8.4 confirms harness state lands under `HOME`. The orphan relabel
+> removes `openshell.ai/sandbox-attachable` but keeps the workspace
+> label; under the gateway's default `required_labels` config that is
+> sufficient to make the orphan unattachable (live-verified, #79 round
+> 1), but a gateway configured with only the workspace label as its
+> required-labels set would still admit it.
+
+**Amendment (2026-10-23, #139): Bounding volume creation.** The round-1
+security note above flagged that nothing capped how many PVCs one user
+could create. Two independent bounds now apply, both deploy-time
+values (chart `values.yaml` / dev-install `params.env`, not yet
+runtime-adjustable — that is #141):
+
+- **Per-user agent cap** (`AGENT_MAX_PER_USER`, default 5, 0 = no cap).
+  Enforced in the same database transaction that counts and creates
+  the agent row (`agent-store.ts`'s `createAgentWithinLimit`, a
+  row-locked `SELECT ... FOR NO KEY UPDATE` on the user row followed by
+  a `count(*)` of owned agents, not an advisory lock or a trigger
+  counter — chosen so the invariant lives in one transaction instead of
+  being spread across a lock manager and a counter column). Counts only
+  *owned* agents; agents shared with the caller never count against
+  their own cap. Admins (`console.auth.adminGroup`) are exempt from
+  this cap — an application of the existing "admins may do everything"
+  rule (ADR-011), not a new authorization rule. Exceeding it answers
+  `409 agent_limit_reached` before any PVC is touched.
+- **Namespace storage `ResourceQuota`** (`storageQuota.*`, off by
+  default in the chart, turned on by dev-install, chart-owned via
+  `storage-quota.yaml`). A backstop below the
+  per-user cap: it bounds the namespace's total PVC count and requested
+  storage regardless of per-user caps, and also catches the
+  infrastructure PVCs (PostgreSQL, the gateway's own data PVC, the
+  shared repos PVC) sharing the same namespace. The console's Role
+  never gains `resourcequotas` access (writing one needs more than the
+  namespace `admin` role the console's ServiceAccount holds); the quota
+  object's lifecycle is Helm's, not the backend's. A create that the
+  per-user cap allows but the namespace quota rejects (Kubernetes
+  returns `403 Forbidden` with a `.status.message` containing "exceeded
+  quota" on the PVC `create`) answers `507 storage_quota_exceeded` —
+  distinct from `409 agent_limit_reached` because the caller cannot
+  self-resolve a full quota by deleting their own agent (someone else's
+  PVCs may be what filled it), unlike their own per-user cap.
+
+The per-user cap bounds *rows*, not PVCs: deleting an agent with
+`deleteData=false` removes its row (freeing a cap slot) but only
+relabels the PVC orphaned (see above) — it keeps counting against the
+namespace quota until a cluster admin reclaims it. A user can loop
+create/orphan-delete to accumulate orphaned PVCs forever without ever
+exceeding their own cap. `storageQuota.enabled: true` is therefore the
+only bound on that storage; any install that relies on the per-user
+cap alone, with the quota left at its chart default of `false`, is not
+actually bounded. Tracked for a code fix (counting orphaned PVCs
+toward their owner, or disabling `deleteData=false` for non-admins) as
+issue #143.
+
+Both codes are new entries in the existing agent-creation error
+taxonomy (`docs/architecture/api.md`); neither reuses or replaces
+`502 volume_provision_failed`, which still covers every other PVC
+provisioning failure.
+
+**Amendment (2026-10-23, #80): runtime lifecycle.** `agents/runtime.ts` is
+now the only path that calls the gateway's sandbox RPCs for agents (the
+gateway facade stays the SDK import boundary, ADR-009).
+
+- **Name and cap source.** The sandbox name is `agent-<13 hex>` (the
+  `sandbox_name` generated column), not `agent-<id>` — the gateway's
+  own 19-character routable-name cap (`MAX_ROUTABLE_NAME_LEN`,
+  `crates/openshell-server/src/grpc/mod.rs:149`, enforced on both the
+  inline and template create paths by
+  `grpc/validation.rs:241-251`) forces a short id segment, not a UUID.
+  The earlier status.md "69-char /term rejects" note was the console's
+  own `/term` length check (`term/term.ts`), not a gateway fact, and is
+  superseded.
+- **Inline create spec is the only create path** (D7, `composeAgentCreateRequest`):
+  `spec.template` (image + resources from the harness catalog) +
+  `environment` (shared env, then `HOME=/sandbox/home` forced last) +
+  the per-sandbox filesystem policy (8.3) + providers; `workloadTemplate`
+  is never set. Verified live in #79 for the general shape; 8.4's own
+  live runs (console rev 22 and 23 on
+  `cluster-7cvpm`, 2026-10-23) confirmed it end to end for an agent
+  record: the full inline shape (image, resources, forced `HOME`,
+  per-sandbox policy, providers) was accepted by the gateway, and the
+  pod carried no `workspace` volume, only `agent-home`.
+- **Status is projected, never stored**: `projectAgentStatus` derives
+  `off|starting|running|stopping|error` from the gateway's own
+  `listSandboxes`/`getSandbox` phase plus a label check
+  (`agents-jukebox.io/agent=<id>`), each time it is read. No status
+  column exists on the `agents` table.
+- **Recreate** bumps `generation`, deletes the existing sandbox (waiting
+  on the configured timeout, `agentRuntime.deleteTimeoutMs`), then
+  creates a new one at the bumped generation — never the reverse order,
+  so a stuck delete cannot leave two sandboxes answering to one agent.
+- **Delete order**: `DELETE /api/agents/:id` removes the sandbox first,
+  via `runtime.remove`, before touching the agent row or its volume;
+  a runtime failure answers `502 agent_runtime_failed`, a timeout
+  `504 agent_runtime_timeout`, and the row/volume are left untouched in
+  either case.
+- **State under HOME** (F3): with `environment.HOME=/sandbox/home` set
+  by the inline spec, every harness (ccbox, opencode, qwen, codex, omp)
+  writes its state under the agent volume with no image change, because
+  each already follows `$HOME`/XDG defaults. Live-confirmed for one
+  harness (`ompbox`, rev 22 live run: `HOME=/sandbox/home`,
+  a marker file survived stop/start and recreate); the other four were
+  not separately run live, consistent with F3's design (no per-harness
+  code path difference) rather than left open.
+- **Live-verified (closes the line above, 2026-10-23).** The full inline
+  create spec and the HOME-based state behavior were exercised against
+  a real gateway twice (console rev 22 and rev 23,
+  `cluster-7cvpm`): create → start → running → stop → off →
+  start again (HOME data persisted) → recreate (new gateway sandbox id,
+  HOME data survived) → delete, plus the no-op double-start leaving the
+  CR `resourceVersion` unchanged. Two observations from the same runs,
+  not defects in this change: the Sandbox CR's own Kubernetes
+  `metadata.labels` carry only `openshell.ai/*` keys — the
+  `agents-jukebox.io/*` labels sent on create are not mirrored onto the
+  CR object, though the gateway still honors them internally for
+  `listSandboxes`' label-selector filtering, so `GET /api/agents`
+  status projection is unaffected; and `/sandbox` itself is root-owned
+  `0:0 755` and not writable by the non-root harness uid, only
+  `/sandbox/home` (`0:<fsGroup> 2775`) is, matching the pre-existing #79
+  finding. Non-admin authorization paths and the forced
+  `REQUEST_OUTCOME_UNCERTAIN` retry were not independently forced live
+  (route/unit-tested only, per both verification reports); that is a
+  scope limit of the available test user, not an open item in this ADR.

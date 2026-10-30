@@ -1,0 +1,105 @@
+// Agent entity (ADR-010) and shares (ADR-011), #77. Wire shapes shared by the
+// backend agent store/API and the frontend; dates are ISO-8601 strings.
+// The string lists mirror the CHECK constraints in
+// apps/backend/src/db/migrations/004-agents.sql — change both together.
+import type { Harness } from './index.js';
+
+export const STORAGE_MODES = ['private', 'shared'] as const;
+export type StorageMode = (typeof STORAGE_MODES)[number];
+
+export const PRINCIPAL_TYPES = ['user', 'group'] as const;
+export type PrincipalType = (typeof PRINCIPAL_TYPES)[number];
+
+// Runtime status projected onto an agent by 8.4; never stored.
+export const AGENT_STATUSES = ['off', 'starting', 'running', 'stopping', 'error'] as const;
+export type AgentStatus = (typeof AGENT_STATUSES)[number];
+
+// Canonical lowercase UUID (crypto.randomUUID output): keeps agent-<id> a
+// valid Kubernetes name and lets callers reject malformed ids before SQL.
+export const AGENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export interface Agent {
+  id: string;
+  name: string;
+  description: string;
+  ownerSub: string;
+  harness: Harness;
+  storageMode: StorageMode;
+  volumeName: string;
+  sharedVolumeName: string | null;
+  generation: number;
+  // The gateway sandbox name (#80, ADR-010 amendment), <= 19 chars — a
+  // generated DB column (migration 005), never written by the app.
+  sandboxName: string;
+  createdAt: string; // ISO
+  updatedAt: string; // ISO
+}
+
+// #80: `agent-` + the first 13 hex digits of the uuid (no hyphens) = 19
+// chars, matching the gateway's DNS-1123 sandbox-name cap
+// (openshell-server grpc/mod.rs:149, v0.1.5: 19 + 2 + 19 + 2 + 19 = 61 for
+// `<workspace>--<sandbox>--<service>`, under the 63-char DNS label limit).
+export const AGENT_SANDBOX_NAME_PATTERN = /^agent-[0-9a-f]{13}$/;
+export const SANDBOX_NAME_MAX_LENGTH = 19;
+
+/** Mirrors the SQL generated column (migration 005) for the in-memory
+ *  store and tests — SQL is authoritative, this is a pinned duplicate. */
+export function agentSandboxName(agentId: string): string {
+  if (!AGENT_ID_PATTERN.test(agentId)) {
+    throw new Error(
+      `agentSandboxName: agentId is not a canonical UUID: ${JSON.stringify(agentId)}`,
+    );
+  }
+  return `agent-${agentId.replaceAll('-', '').slice(0, 13)}`;
+}
+
+export interface AgentShare {
+  principalType: PrincipalType;
+  principal: string; // a user `sub` or a Keycloak group name
+  grantedBy: string; // sub of the owner or admin who granted it
+  createdAt: string; // ISO
+}
+
+// Agent API (#78). Role of the caller on one agent; precedence owner > admin
+// > shared. A caller with no role never sees the agent (404, ADR-011 amendment).
+export type AgentRole = 'owner' | 'admin' | 'shared';
+
+// Input bounds enforced by the API (the DB columns are unbounded text).
+export const AGENT_DESCRIPTION_MAX_LENGTH = 500;
+export const AGENT_PRINCIPAL_MAX_LENGTH = 255;
+export const AGENT_SHARES_MAX = 100;
+
+export interface AgentSummary extends Agent {
+  status: AgentStatus;
+  role: AgentRole;
+}
+
+export interface AgentDetail extends AgentSummary {
+  shares: AgentShare[];
+}
+
+export interface CreateAgentRequest {
+  name: string;
+  description?: string; // default ''
+  harness: Harness;
+  storageMode?: StorageMode; // default 'private'
+  sharedVolumeName?: string | null; // only with storageMode 'shared'
+}
+
+export interface UpdateAgentRequest {
+  name?: string;
+  description?: string;
+}
+
+export interface ShareGrantRequest {
+  principalType: PrincipalType;
+  principal: string; // a user `sub` or a Keycloak group name
+}
+
+export interface ReplaceSharesRequest {
+  shares: ShareGrantRequest[];
+}
+
+export interface ReplaceSharesResponse {
+  shares: AgentShare[];
+}

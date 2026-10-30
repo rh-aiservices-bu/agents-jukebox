@@ -6,8 +6,8 @@
 //
 // Reads the firewall-domains*.txt files from a LOCAL ccbox checkout path
 // given as an argument. Never fetches anything over the network itself —
-// the caller is responsible for having an up-to-date local clone (e.g. via
-// `git clone`/`git pull` run separately, outside this script). Must not be
+// the caller is responsible for having an up-to-date local checkout (e.g. via
+// `git pull` run separately, outside this script). Must not be
 // run from inside the ccbox checkout directory: it only reads from the path
 // given, it never writes there.
 //

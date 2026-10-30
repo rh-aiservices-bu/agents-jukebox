@@ -3,14 +3,13 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { HARNESS_STATE_DIRS } from '@agents-jukebox/shared';
+import { type Agent, agentSandboxName } from '@agents-jukebox/shared';
 import { clientCredentials, SdkError } from '@nvidia/openshell-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES, DEFAULT_PROVIDERS } from '../config.js';
+import { composeAgentCreateRequest } from '../agents/runtime.js';
+import { type BackendConfig, DEFAULT_HARNESS_CATALOG, DEFAULT_PROVIDERS } from '../config.js';
 import { createGatewayClient } from '../gateway/client.js';
-import { composeLaunchCreateRequest } from '../launch/launch.js';
-import { composePolicy } from '../policy.js';
 
 const tempRoots: string[] = [];
 
@@ -28,26 +27,19 @@ afterEach(async () => {
 // Full-literal BackendConfig (launch.test.ts:633-651 shape) with per-case
 // overrides — the dead-port gateway is the transport under test; this file
 // needs no fastify fakes, so the fixture stands alone here.
-async function makeConfig(overrides: Partial<BackendConfig>): Promise<BackendConfig> {
-  const reposRoot = await makeTempDir('oidc-client-');
+function makeConfig(overrides: Partial<BackendConfig>): BackendConfig {
   return {
     gateway: 'http://127.0.0.1:1',
     clientCert: Buffer.alloc(0),
     clientKey: Buffer.alloc(0),
     workspace: 'default',
-    cloneTemplate: 'repos-clone',
     sharedEnvConfigMap: 'agents-jukebox-shared-env',
-    gitProviderName: 'git-provider',
-    reposRoot,
-    harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
+    harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },
-    reposPvcClaim: 'repos-pvc',
     port: 3000,
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,
     termIdleCloseMs: 55000,
-    cloneSweepIntervalMs: 60_000,
-    cloneOrphanAgeMs: 600_000,
     ...overrides,
   };
 }
@@ -57,7 +49,7 @@ describe('createGatewayClient with oidc config (real transport)', () => {
     const dir = await makeTempDir('oidc-client-');
     const secretPath = join(dir, 'client-secret');
     await writeFile(secretPath, 'SECRET');
-    const config = await makeConfig({
+    const config = makeConfig({
       oidcIssuer: 'https://sso.example.test/realms/agents-jukebox',
       oidcClientId: 'agents-jukebox-gateway',
       oidcClientSecretPath: secretPath,
@@ -67,20 +59,33 @@ describe('createGatewayClient with oidc config (real transport)', () => {
     // (HTTPS issuer, clientSecret is a function, no secret read).
     const gateway = await createGatewayClient(config);
 
+    const agent: Agent = {
+      id: 'a0000000-0000-4000-8000-000000000001',
+      name: 'agent-a',
+      description: '',
+      ownerSub: 'owner-sub',
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: 'agent-a0000000-0000-4000-8000-000000000001',
+      sharedVolumeName: null,
+      generation: 1,
+      sandboxName: agentSandboxName('a0000000-0000-4000-8000-000000000001'),
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
     let caught: unknown;
     try {
-      await gateway.createLaunch(
-        composeLaunchCreateRequest({
-          harness: 'ccbox',
-          repo: 'myrepo',
+      await gateway.createAgentSandbox(
+        composeAgentCreateRequest({
+          agent,
+          workspace: config.workspace,
+          runtime: config.harnessCatalog.ccbox,
+          environment: {},
           providers: [],
           requestId: 'r-1',
-          templateName: config.harnessTemplates.ccbox.templateName,
-          workspace: config.workspace,
-          policy: composePolicy('myrepo', [...HARNESS_STATE_DIRS.ccbox]),
         }),
       );
-      caught = new Error('createLaunch unexpectedly succeeded');
+      caught = new Error('createAgentSandbox unexpectedly succeeded');
     } catch (e) {
       caught = e;
     }
@@ -100,7 +105,7 @@ describe('createGatewayClient with oidc config (real transport)', () => {
     const dir = await makeTempDir('oidc-client-');
     const secretPath = join(dir, 'client-secret');
     await writeFile(secretPath, 'SECRET');
-    const config = await makeConfig({
+    const config = makeConfig({
       oidcIssuer: 'http://sso.example.test/realms/agents-jukebox',
       oidcClientId: 'agents-jukebox-gateway',
       oidcClientSecretPath: secretPath,

@@ -1,0 +1,2382 @@
+import { randomUUID } from 'node:crypto';
+import type { Agent } from '@agents-jukebox/shared';
+import type { FastifyInstance } from 'fastify';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AgentStore } from '../agents/store.js';
+import type { AgentVolumes } from '../agents/volumes.js';
+import { createApp } from '../app.js';
+import type { SessionClaims } from '../auth/session.js';
+import { AgentNotFoundError } from '../db/index.js';
+import {
+  createFakeAgentRuntime,
+  createFakeAgentVolumes,
+  createMemoryAgentStore,
+  GROUP_MEMBER,
+  NO_AGENT_LIMIT,
+  OWNER,
+  SHARED_USER,
+  STRANGER,
+  seedAgentFixture,
+} from './helpers/agents.js';
+import { sessionHeaders, TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
+
+const ADMIN: SessionClaims = TEST_ADMIN;
+
+/** Pins the unified error shape and the expected code in one call. */
+function expectErrorBody(body: unknown, code: string): void {
+  expect(body).toEqual({ error: { code, message: expect.any(String) } });
+}
+
+interface Ctx {
+  store: AgentStore;
+  app: FastifyInstance;
+  agentA: Agent;
+  agentB: Agent;
+  // #79 round-1: exposed so negative-path tests can assert zero volume
+  // side effects (invariant 4/8 tripwire — blueprint-79 §4, review
+  // findings conformance M1 / quality M3 / security L3).
+  volumes: AgentVolumes & { calls: Array<{ op: string; volumeName: string; agentId?: string }> };
+  // #80 round-1 cq-r1 M4 fix: exposed so item 20 (create answers `off`
+  // with zero gateway/runtime calls, D3) can assert it directly instead
+  // of only the status code.
+  runtime: ReturnType<typeof createFakeAgentRuntime>;
+}
+
+async function setup(): Promise<Ctx> {
+  const store = createMemoryAgentStore();
+  const { agentA, agentB } = await seedAgentFixture(store);
+  const volumes = createFakeAgentVolumes();
+  const runtime = createFakeAgentRuntime();
+  const app = await createApp({
+    auth: await testAuthDeps(),
+    agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+  });
+  return { store, app, agentA, agentB, volumes, runtime };
+}
+
+let ctx: Ctx;
+
+beforeEach(async () => {
+  ctx = await setup();
+});
+
+afterEach(async () => {
+  await ctx.app.close();
+});
+
+describe('GET /api/agents', () => {
+  it.each([
+    ['OWNER', OWNER],
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+  ] as const)('%s sees agent A with the right role', async (_label, principal) => {
+    const res = await withSession(ctx.app, principal)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    const a = body.find((x: { id: string }) => x.id === ctx.agentA.id);
+    expect(a).toBeDefined();
+    expect(a.role).toBe(principal === OWNER ? 'owner' : 'shared');
+  });
+
+  it('ADMIN sees every agent, role owner on their own and admin on the rest', async () => {
+    const res = await withSession(ctx.app, ADMIN)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    const a = body.find((x: { id: string }) => x.id === ctx.agentA.id);
+    const b = body.find((x: { id: string }) => x.id === ctx.agentB.id);
+    expect(a.role).toBe('admin');
+    expect(b.role).toBe('admin');
+  });
+
+  it('STRANGER sees only agent B, not agent A', async () => {
+    const res = await withSession(ctx.app, STRANGER)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.some((x: { id: string }) => x.id === ctx.agentA.id)).toBe(false);
+    expect(body.some((x: { id: string }) => x.id === ctx.agentB.id)).toBe(true);
+    const b = body.find((x: { id: string }) => x.id === ctx.agentB.id);
+    expect(b.role).toBe('owner');
+  });
+
+  it('unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(401);
+  });
+});
+
+describe('POST /api/agents', () => {
+  it.each([
+    ['OWNER', OWNER],
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+    ['ADMIN', ADMIN],
+    ['STRANGER', STRANGER],
+  ] as const)('%s can create their own agent', async (_label, principal) => {
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'new-agent', harness: 'ccbox' },
+    });
+    expect(res.statusCode).toBe(201);
+    const body = res.json();
+    expect(body.ownerSub).toBe(principal.sub);
+    expect(body.role).toBe('owner');
+  });
+
+  it('unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'new-agent', harness: 'ccbox' },
+    });
+    expect(res.statusCode).toBe(401);
+  });
+});
+
+describe('GET /api/agents/:id', () => {
+  it.each([
+    ['OWNER', OWNER, 200, 'owner'],
+    ['SHARED_USER', SHARED_USER, 200, 'shared'],
+    ['GROUP_MEMBER', GROUP_MEMBER, 200, 'shared'],
+    ['ADMIN', ADMIN, 200, 'admin'],
+  ] as const)('%s -> status/role as expected', async (_label, principal, status, role) => {
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(res.statusCode).toBe(status);
+    const body = res.json();
+    expect(body.role).toBe(role);
+    // D13: every role that can GET /:id sees the full shares list, not
+    // just the owner — pin it so #82 doesn't silently narrow it per role.
+    expect(body.shares).toHaveLength(2);
+  });
+
+  it('STRANGER -> 404 agent_not_found', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error.code).toBe('agent_not_found');
+  });
+
+  it('unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({ method: 'GET', url: `/api/agents/${ctx.agentA.id}` });
+    expect(res.statusCode).toBe(401);
+  });
+});
+
+describe('PATCH /api/agents/:id', () => {
+  it('OWNER -> 200, description updated', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'x' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().description).toBe('x');
+  });
+
+  it('ADMIN -> 200', async () => {
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'x' },
+    });
+    expect(res.statusCode).toBe(200);
+  });
+
+  it.each([
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+  ] as const)('%s -> 403 agent_owner_required, agent unchanged', async (_label, principal) => {
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'x' },
+    });
+    expect(res.statusCode).toBe(403);
+    expect(res.json().error.code).toBe('agent_owner_required');
+    const stored = await ctx.store.getAgentWithShares(ctx.agentA.id);
+    expect(stored?.agent.description).toBe('');
+  });
+
+  it('STRANGER -> 404, agent unchanged', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'x' },
+    });
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error.code).toBe('agent_not_found');
+    const stored = await ctx.store.getAgentWithShares(ctx.agentA.id);
+    expect(stored?.agent.description).toBe('');
+  });
+
+  it('unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'x' },
+    });
+    expect(res.statusCode).toBe(401);
+  });
+});
+
+describe('DELETE /api/agents/:id', () => {
+  it('OWNER -> 204, then a GET by owner is 404', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
+    });
+    expect(res.statusCode).toBe(204);
+    const after = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(after.statusCode).toBe(404);
+  });
+
+  it('ADMIN -> 204', async () => {
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
+    });
+    expect(res.statusCode).toBe(204);
+  });
+
+  it.each([
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+  ] as const)('%s -> 403, agent still there', async (_label, principal) => {
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
+    });
+    expect(res.statusCode).toBe(403);
+    expectErrorBody(res.json(), 'agent_owner_required');
+    expect(await ctx.store.getAgentWithShares(ctx.agentA.id)).toBeDefined();
+    expect(ctx.volumes.calls).toEqual([]);
+  });
+
+  it('STRANGER -> 404, agent still there', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
+    });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+    expect(await ctx.store.getAgentWithShares(ctx.agentA.id)).toBeDefined();
+    expect(ctx.volumes.calls).toEqual([]);
+  });
+
+  it('unauthenticated -> 401, zero volume calls', async () => {
+    const res = await ctx.app.inject({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
+    });
+    expect(res.statusCode).toBe(401);
+    expect(ctx.volumes.calls).toEqual([]);
+  });
+
+  it('OWNER, invalid deleteData -> 400, zero volume calls', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=maybe`,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(ctx.volumes.calls).toEqual([]);
+  });
+
+  it('deleteData=true -> removes the volume; deleteData=false -> orphans it', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
+    });
+    try {
+      const resTrue = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(resTrue.statusCode).toBe(204);
+
+      const resFalse = await withSession(
+        app,
+        STRANGER,
+      )({ method: 'DELETE', url: `/api/agents/${agentB.id}?deleteData=false` });
+      expect(resFalse.statusCode).toBe(204);
+
+      expect(volumes.calls).toEqual([
+        { op: 'remove', volumeName: agentA.volumeName },
+        { op: 'orphan', volumeName: agentB.volumeName },
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('volume delete failure -> 502, agent row kept', async () => {
+    const volumes = createFakeAgentVolumes({ failRemove: true });
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'volume_delete_failed');
+      expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('volume orphan failure -> 502, agent row kept', async () => {
+    const volumes = createFakeAgentVolumes({ failOrphan: true });
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=false` });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'volume_delete_failed');
+      expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('PUT /api/agents/:id/shares', () => {
+  const payload = { shares: [{ principalType: 'user', principal: 'x-sub' }] };
+
+  it('OWNER -> 200, grantedBy owner-sub', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().shares[0].grantedBy).toBe(OWNER.sub);
+  });
+
+  it('ADMIN -> 200, grantedBy admin-sub', async () => {
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().shares[0].grantedBy).toBe(ADMIN.sub);
+  });
+
+  it.each([
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+  ] as const)('%s -> 403', async (_label, principal) => {
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload,
+    });
+    expect(res.statusCode).toBe(403);
+    expectErrorBody(res.json(), 'agent_owner_required');
+  });
+
+  it('STRANGER -> 404', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload,
+    });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+  });
+
+  it('unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload,
+    });
+    expect(res.statusCode).toBe(401);
+  });
+});
+
+describe('existence-leak cases', () => {
+  it('stranger and a nonexistent id get identical responses', async () => {
+    const randomId = randomUUID();
+    const routes: Array<{ method: 'GET' | 'PATCH' | 'DELETE' | 'PUT'; suffix: string }> = [
+      { method: 'GET', suffix: '' },
+      { method: 'PATCH', suffix: '' },
+      { method: 'DELETE', suffix: '?deleteData=true' },
+      { method: 'PUT', suffix: '/shares' },
+    ];
+    for (const route of routes) {
+      const onA = await withSession(
+        ctx.app,
+        STRANGER,
+      )({
+        method: route.method,
+        url: `/api/agents/${ctx.agentA.id}${route.suffix}`,
+        payload:
+          route.method === 'PATCH'
+            ? { description: 'x' }
+            : route.method === 'PUT'
+              ? { shares: [] }
+              : undefined,
+      });
+      const onRandom = await withSession(
+        ctx.app,
+        STRANGER,
+      )({
+        method: route.method,
+        url: `/api/agents/${randomId}${route.suffix}`,
+        payload:
+          route.method === 'PATCH'
+            ? { description: 'x' }
+            : route.method === 'PUT'
+              ? { shares: [] }
+              : undefined,
+      });
+      expect(onA.statusCode, route.method).toBe(onRandom.statusCode);
+      expect(onA.json(), route.method).toEqual(onRandom.json());
+    }
+  });
+
+  it('malformed and uppercase ids are 404', async () => {
+    const malformed = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'GET',
+      url: '/api/agents/not-a-uuid',
+    });
+    expect(malformed.statusCode).toBe(404);
+    expect(malformed.json().error.code).toBe('agent_not_found');
+
+    const upper = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id.toUpperCase()}`,
+    });
+    expect(upper.statusCode).toBe(404);
+    expect(upper.json().error.code).toBe('agent_not_found');
+  });
+
+  it('authorization precedes validation', async () => {
+    const strangerPatch = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { name: 'BAD NAME' },
+    });
+    expect(strangerPatch.statusCode).toBe(404);
+
+    const sharedPatch = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { name: 'BAD NAME' },
+    });
+    expect(sharedPatch.statusCode).toBe(403);
+
+    const strangerDelete = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(strangerDelete.statusCode).toBe(404);
+
+    const sharedDelete = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(sharedDelete.statusCode).toBe(403);
+
+    const strangerShares = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: { shares: 'x' },
+    });
+    expect(strangerShares.statusCode).toBe(404);
+  });
+
+  it('share changes take effect', async () => {
+    const put = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: { shares: [{ principalType: 'group', principal: 'team-b' }] },
+    });
+    expect(put.statusCode).toBe(200);
+
+    const strangerGet = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(strangerGet.statusCode).toBe(200);
+    expect(strangerGet.json().role).toBe('shared');
+
+    const sharedGet = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(sharedGet.statusCode).toBe(404);
+  });
+});
+
+describe('CSRF', () => {
+  // withSession always sets its own same-origin header, so a foreign Origin
+  // must be injected directly (same pattern as auth-gate.test.ts), reusing
+  // only the signed session cookie.
+  function evilHeaders(): { cookie: string; origin: string } {
+    const { cookie } = sessionHeaders(ctx.app, OWNER);
+    return { cookie, origin: 'https://evil.example.com' };
+  }
+
+  it('POST /api/agents with a foreign Origin -> 403 origin_mismatch, store unchanged', async () => {
+    const before = await ctx.store.listAllAgents();
+    const res = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/agents',
+      headers: evilHeaders(),
+      payload: { name: 'new-agent', harness: 'ccbox' },
+    });
+    expect(res.statusCode).toBe(403);
+    expect(res.json().error.code).toBe('origin_mismatch');
+    const after = await ctx.store.listAllAgents();
+    expect(after).toHaveLength(before.length);
+    expect(after.some((a) => a.name === 'new-agent')).toBe(false);
+  });
+
+  it('PATCH with a foreign Origin -> 403, agent unchanged', async () => {
+    const res = await ctx.app.inject({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      headers: evilHeaders(),
+      payload: { description: 'x' },
+    });
+    expect(res.statusCode).toBe(403);
+    const stored = await ctx.store.getAgentWithShares(ctx.agentA.id);
+    expect(stored?.agent.description).toBe('');
+  });
+
+  it('DELETE with a foreign Origin -> 403, agent unchanged', async () => {
+    const res = await ctx.app.inject({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=true`,
+      headers: evilHeaders(),
+    });
+    expect(res.statusCode).toBe(403);
+    expect(await ctx.store.getAgentWithShares(ctx.agentA.id)).toBeDefined();
+  });
+
+  it('PUT shares with a foreign Origin -> 403, shares unchanged', async () => {
+    const res = await ctx.app.inject({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      headers: evilHeaders(),
+      payload: { shares: [] },
+    });
+    expect(res.statusCode).toBe(403);
+    const stored = await ctx.store.getAgentWithShares(ctx.agentA.id);
+    expect(stored?.shares).toHaveLength(2);
+  });
+});
+
+describe('POST /api/agents validation', () => {
+  it('no body -> 400 invalid_body', async () => {
+    const res = await withSession(ctx.app, OWNER)({ method: 'POST', url: '/api/agents' });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it('array body -> 400 invalid_body', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: [],
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it('malformed JSON -> 400 invalid_body (unified shape via the route errorHandler)', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      headers: { 'content-type': 'application/json' },
+      payload: '{not json',
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it('unknown field -> 400 invalid_body', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'ok', harness: 'ccbox', ownerSub: 'x' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it.each([[undefined], [''], ['Upper'], ['-x'], ['x'.repeat(64)], [42]])(
+    'invalid name %j -> invalid_name',
+    async (name) => {
+      const res = await withSession(
+        ctx.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name, harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error.code).toBe('invalid_name');
+    },
+  );
+
+  it('63-char name -> 201', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'x'.repeat(63), harness: 'ccbox' },
+    });
+    expect(res.statusCode).toBe(201);
+  });
+
+  it('description 501 chars -> invalid_description', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'desc-test', harness: 'ccbox', description: 'x'.repeat(501) },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_description');
+  });
+
+  it('description 500 chars -> 201', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'desc-test2', harness: 'ccbox', description: 'x'.repeat(500) },
+    });
+    expect(res.statusCode).toBe(201);
+  });
+
+  it('description a number -> invalid_description', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'desc-test3', harness: 'ccbox', description: 42 },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_description');
+  });
+
+  it('description with a NUL byte -> invalid_description', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'desc-test4', harness: 'ccbox', description: 'x\u0000y' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_description');
+  });
+
+  it.each([['foo'], [undefined]])('harness %j -> invalid_harness', async (harness) => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'harness-test', harness },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_harness');
+  });
+
+  it('storageMode x -> invalid_storage_mode', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'storage-test', harness: 'ccbox', storageMode: 'x' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_storage_mode');
+  });
+
+  it('private + sharedVolumeName set -> invalid_shared_volume', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'sv-test', harness: 'ccbox', sharedVolumeName: 'v' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_shared_volume');
+  });
+
+  it('private + sharedVolumeName null -> 201', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'sv-test2', harness: 'ccbox', sharedVolumeName: null },
+    });
+    expect(res.statusCode).toBe(201);
+  });
+
+  it('shared without a name -> invalid_shared_volume', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'sv-test3', harness: 'ccbox', storageMode: 'shared' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_shared_volume');
+  });
+
+  it('shared with an invalid name -> invalid_shared_volume', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: {
+        name: 'sv-test4',
+        harness: 'ccbox',
+        storageMode: 'shared',
+        sharedVolumeName: 'Bad Name',
+      },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_shared_volume');
+  });
+
+  it('shared + a valid name -> 400 shared_volume_not_registered, list unchanged', async () => {
+    const before = await ctx.store.listAllAgents();
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: {
+        name: 'sv-test5',
+        harness: 'ccbox',
+        storageMode: 'shared',
+        sharedVolumeName: 'team-data',
+      },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('shared_volume_not_registered');
+    expect(await ctx.store.listAllAgents()).toEqual(before);
+    expect(ctx.volumes.calls).toEqual([]);
+  });
+
+  it('duplicate name for the same owner -> 409, same name by a stranger -> 201', async () => {
+    const dup = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'agent-a', harness: 'ccbox' },
+    });
+    expect(dup.statusCode).toBe(409);
+    expect(dup.json().error.code).toBe('agent_name_taken');
+    expect(ctx.volumes.calls).toEqual([]);
+
+    const other = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'owner-only-name', harness: 'ccbox' },
+    });
+    expect(other.statusCode).toBe(201);
+  });
+
+  it('the 201 body has the full expected shape', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'shape-test', harness: 'ccbox' },
+    });
+    expect(res.statusCode).toBe(201);
+    const body = res.json();
+    expect(body.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    expect(body.volumeName).toBe(`agent-${body.id}`);
+    expect(body.status).toBe('off');
+    expect(body.role).toBe('owner');
+    expect(body.shares).toEqual([]);
+    expect(body.generation).toBe(1);
+    expect(body.description).toBe('');
+    expect(body.storageMode).toBe('private');
+    expect(body.sharedVolumeName).toBeNull();
+    // D3: create never calls the gateway/runtime — the sandbox is created
+    // lazily on the first start.
+    expect(ctx.runtime.calls).toEqual([]);
+  });
+
+  it('a sandbox-name collision on the first attempt retries once with a fresh id', async () => {
+    const store = createMemoryAgentStore({ collideSandboxNameOnce: true });
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'POST', url: '/api/agents', payload: { name: 'collide-once', harness: 'ccbox' } });
+    expect(res.statusCode).toBe(201);
+    const body = res.json();
+    // `volumes.provision` is called exactly once, with the SECOND
+    // (post-regeneration) id/volumeName — the colliding first attempt
+    // never reached the volume step.
+    expect(volumes.calls).toEqual([
+      { op: 'provision', volumeName: body.volumeName, agentId: body.id },
+    ]);
+    await app.close();
+  });
+
+  it('provisions the agent volume under the name the 201 body reports', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'volume-test', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(201);
+      const body = res.json();
+      expect(volumes.calls).toEqual([
+        { op: 'provision', volumeName: body.volumeName, agentId: body.id },
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('volume provisioning failure -> 502, rolls back the volume and the agent row', async () => {
+    const volumes = createFakeAgentVolumes({ failProvision: true });
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'volume-fail-test', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'volume_provision_failed');
+      expect(volumes.calls.map((c) => c.op)).toEqual(['provision', 'remove']);
+      const agents = await store.listAllAgents();
+      expect(agents.find((a) => a.name === 'volume-fail-test')).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('volume provisioning failure, rollback remove ALSO fails -> still 502, agent absent', async () => {
+    const volumes = createFakeAgentVolumes({ failProvision: true, failRemove: true });
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'volume-fail-rollback-fail-test', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'volume_provision_failed');
+      expect(volumes.calls.map((c) => c.op)).toEqual(['provision', 'remove']);
+      const agents = await store.listAllAgents();
+      expect(agents.find((a) => a.name === 'volume-fail-rollback-fail-test')).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('volume create 409 -> 502, skips the rollback remove (quality/security L1, boundary F3)', async () => {
+    const volumes = createFakeAgentVolumes({ failProvision: true, failProvisionStatus: 409 });
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'volume-409-test', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'volume_provision_failed');
+      // Only the provision call — no rollback remove for a 409 (nothing
+      // was created by this request).
+      expect(volumes.calls.map((c) => c.op)).toEqual(['provision']);
+      const agents = await store.listAllAgents();
+      expect(agents.find((a) => a.name === 'volume-409-test')).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('stale session (owner unknown to the store) -> 401 unauthenticated, zero volume calls', async () => {
+    const store = createMemoryAgentStore({ knownOwners: [] });
+    const volumes = createFakeAgentVolumes();
+    const staleApp = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
+    });
+    try {
+      const res = await withSession(
+        staleApp,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'stale-test', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(401);
+      expect(res.json().error.code).toBe('unauthenticated');
+      expect(volumes.calls).toEqual([]);
+    } finally {
+      await staleApp.close();
+    }
+  });
+
+  it('store failure -> 500 internal, body does not leak the error text', async () => {
+    const spy = vi
+      .spyOn(ctx.store, 'createAgent')
+      .mockRejectedValueOnce(new Error('postgres://u:pw@db/x boom'));
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'fail-test', harness: 'ccbox' },
+    });
+    expect(res.statusCode).toBe(500);
+    expect(res.json()).toEqual({ error: { code: 'internal', message: 'internal error' } });
+    expect(res.body).not.toContain('boom');
+    spy.mockRestore();
+  });
+});
+
+describe('POST /api/agents per-user cap (#139)', () => {
+  it('OWNER owns agentA, cap 1 -> 409 agent_limit_reached, zero volume calls', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    await seedAgentFixture(store);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: '/api/agents', payload: { name: 'over-cap', harness: 'ccbox' } });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'agent_limit_reached');
+      expect(volumes.calls).toEqual([]);
+      const all = await store.listAllAgents();
+      expect(all.find((a) => a.name === 'over-cap')).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('OWNER, cap 2 -> 201, 201, then 409; exactly two provision calls', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 2 },
+        runtime: createFakeAgentRuntime(),
+      },
+    });
+    try {
+      const sess = withSession(app, OWNER);
+      const r1 = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'c1', harness: 'ccbox' },
+      });
+      const r2 = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'c2', harness: 'ccbox' },
+      });
+      const r3 = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'c3', harness: 'ccbox' },
+      });
+      expect(r1.statusCode).toBe(201);
+      expect(r2.statusCode).toBe(201);
+      expect(r3.statusCode).toBe(409);
+      expectErrorBody(r3.json(), 'agent_limit_reached');
+      expect(volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('shared agents do not count toward the cap', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    await seedAgentFixture(store); // agentA shared with SHARED_USER, who owns 0
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        SHARED_USER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'shared-create', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(201);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('admin is exempt from the cap: two creates both 201, two provision calls', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
+    });
+    try {
+      const sess = withSession(app, ADMIN);
+      const r1 = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'admin-c1', harness: 'ccbox' },
+      });
+      const r2 = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'admin-c2', harness: 'ccbox' },
+      });
+      expect(r1.statusCode).toBe(201);
+      expect(r2.statusCode).toBe(201);
+      expect(volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('cap 0 = unlimited: OWNER creates 3 agents, all 201', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 0 },
+        runtime: createFakeAgentRuntime(),
+      },
+    });
+    try {
+      const sess = withSession(app, OWNER);
+      for (const name of ['u1', 'u2', 'u3']) {
+        const res = await sess({
+          method: 'POST',
+          url: '/api/agents',
+          payload: { name, harness: 'ccbox' },
+        });
+        expect(res.statusCode).toBe(201);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('validation precedes the cap: invalid name -> 400 invalid_name, zero volume calls', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
+    });
+    try {
+      const sess = withSession(app, OWNER);
+      await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'first', harness: 'ccbox' },
+      });
+      const res = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: '', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'invalid_name');
+      expect(volumes.calls).toHaveLength(1); // only the first, successful create
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('validation precedes the cap: shared storageMode -> 400 shared_volume_not_registered, zero volume calls', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
+    });
+    try {
+      const sess = withSession(app, OWNER);
+      await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'first', harness: 'ccbox' },
+      });
+      const res = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: {
+          name: 'second',
+          harness: 'ccbox',
+          storageMode: 'shared',
+          sharedVolumeName: 'team-data',
+        },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_volume_not_registered');
+      expect(volumes.calls).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('at the cap, a taken name still answers agent_limit_reached (pins the check order)', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
+    });
+    try {
+      const sess = withSession(app, OWNER);
+      await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'taken', harness: 'ccbox' },
+      });
+      const res = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'taken', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'agent_limit_reached');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('stale session (owner unknown), cap 1 -> 401 unauthenticated, zero volume calls', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore({ knownOwners: [] });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: '/api/agents', payload: { name: 'ghost', harness: 'ccbox' } });
+      expect(res.statusCode).toBe(401);
+      expect(res.json().error.code).toBe('unauthenticated');
+      expect(volumes.calls).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('delete frees a slot: at cap 1, DELETE then POST succeeds', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
+    });
+    try {
+      const sess = withSession(app, OWNER);
+      const del = await sess({
+        method: 'DELETE',
+        url: `/api/agents/${agentA.id}?deleteData=true`,
+      });
+      expect(del.statusCode).toBe(204);
+      const res = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'after-delete', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(201);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('failed provision frees the slot: cap 1, second POST on a healthy store succeeds', async () => {
+    const failingVolumes = createFakeAgentVolumes({ failProvision: true });
+    const store = createMemoryAgentStore();
+    const limits = { maxAgentsPerUser: 1 };
+    const failingApp = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: failingVolumes, limits, runtime: createFakeAgentRuntime() },
+    });
+    try {
+      const res = await withSession(
+        failingApp,
+        SHARED_USER,
+      )({ method: 'POST', url: '/api/agents', payload: { name: 'will-fail', harness: 'ccbox' } });
+      expect(res.statusCode).toBe(502);
+    } finally {
+      await failingApp.close();
+    }
+
+    const healthyVolumes = createFakeAgentVolumes();
+    const healthyApp = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: healthyVolumes, limits, runtime: createFakeAgentRuntime() },
+    });
+    try {
+      const res = await withSession(
+        healthyApp,
+        SHARED_USER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'will-succeed', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(201);
+    } finally {
+      await healthyApp.close();
+    }
+  });
+
+  it('quota exceeded -> 507 storage_quota_exceeded, no rollback remove, agent absent', async () => {
+    const volumes = createFakeAgentVolumes({
+      failProvision: true,
+      failProvisionCode: 'quota_exceeded',
+      failProvisionStatus: 403,
+    });
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: '/api/agents', payload: { name: 'quota-test', harness: 'ccbox' } });
+      expect(res.statusCode).toBe(507);
+      expectErrorBody(res.json(), 'storage_quota_exceeded');
+      expect(volumes.calls.map((c) => c.op)).toEqual(['provision']);
+      const all = await store.listAllAgents();
+      expect(all.find((a) => a.name === 'quota-test')).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('plain 403 create_failed still -> 502 volume_provision_failed with rollback remove (regression guard)', async () => {
+    const volumes = createFakeAgentVolumes({ failProvision: true, failProvisionStatus: 403 });
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: '/api/agents', payload: { name: '403-test', harness: 'ccbox' } });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'volume_provision_failed');
+      expect(volumes.calls.map((c) => c.op)).toEqual(['provision', 'remove']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('unauthenticated with cap 1 -> 401, zero volume calls', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+      },
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'unauthenticated-test', harness: 'ccbox' },
+      });
+      expect(res.statusCode).toBe(401);
+      expect(volumes.calls).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('PUT /api/agents/:id/shares validation', () => {
+  it('array body -> invalid_body', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: [],
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it('empty object -> invalid_body', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: {},
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it('shares not an array -> invalid_shares', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: { shares: 'x' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_shares');
+  });
+
+  it('101 entries -> invalid_shares', async () => {
+    const shares = Array.from({ length: 101 }, (_, i) => ({
+      principalType: 'user',
+      principal: `u${i}`,
+    }));
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: { shares },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_shares');
+  });
+
+  it.each([
+    [{ principalType: 'role', principal: 'x' }],
+    [{ principalType: 'user', principal: '' }],
+    [{ principalType: 'user', principal: ' bob' }],
+    [{ principalType: 'user', principal: 'x'.repeat(256) }],
+    [{ principalType: 'user', principal: 'a\u0001b' }],
+    [{ principalType: 'user', principal: 'x', extra: 'y' }],
+  ])('invalid entry %j -> invalid_shares', async (entry) => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: { shares: [entry] },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_shares');
+  });
+
+  it('duplicate entries collapse to one share', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: {
+        shares: [
+          { principalType: 'user', principal: 'x' },
+          { principalType: 'user', principal: 'x' },
+        ],
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().shares).toHaveLength(1);
+  });
+
+  it('empty shares -> 200 [], and SHARED_USER GET A is now 404', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: { shares: [] },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().shares).toEqual([]);
+
+    const after = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(after.statusCode).toBe(404);
+  });
+
+  it('replaceShares rejecting with AgentNotFoundError -> 404', async () => {
+    vi.spyOn(ctx.store, 'replaceShares').mockRejectedValueOnce(new AgentNotFoundError());
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: { shares: [] },
+    });
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error.code).toBe('agent_not_found');
+  });
+});
+
+describe('GET /api/agents list behavior', () => {
+  it('every item has status off', async () => {
+    const res = await withSession(ctx.app, ADMIN)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    for (const item of res.json()) {
+      expect(item.status).toBe('off');
+    }
+  });
+
+  it('ordering follows insertion', async () => {
+    const res = await withSession(ctx.app, ADMIN)({ method: 'GET', url: '/api/agents' });
+    const ids = res.json().map((a: { id: string }) => a.id);
+    expect(ids).toEqual([ctx.agentA.id, ctx.agentB.id]);
+  });
+
+  it('listVisibleAgents throwing -> 500 internal', async () => {
+    vi.spyOn(ctx.store, 'listVisibleAgents').mockRejectedValueOnce(new Error('boom'));
+    const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(500);
+    expect(res.json()).toEqual({ error: { code: 'internal', message: 'internal error' } });
+  });
+});
+
+describe('PATCH /api/agents/:id validation', () => {
+  it('empty body -> invalid_body', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: {},
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it('unknown field -> invalid_body', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { ownerSub: 'x' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it('invalid name -> invalid_name', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { name: 'BAD' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_name');
+  });
+
+  it('rename to a name the owner already uses -> 409', async () => {
+    await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'second-agent', harness: 'ccbox' },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { name: 'second-agent' },
+    });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error.code).toBe('agent_name_taken');
+  });
+
+  it('a valid rename -> 200 with the new name and a changed updatedAt', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { name: 'renamed-agent' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().name).toBe('renamed-agent');
+    expect(res.json().updatedAt).not.toBe(ctx.agentA.updatedAt);
+  });
+
+  it('description 501 chars -> invalid_description', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'x'.repeat(501) },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_description');
+  });
+
+  it('description with a control char -> invalid_description', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'x\x1by' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_description');
+  });
+
+  it('ADMIN rename -> 200', async () => {
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { name: 'admin-renamed' },
+    });
+    expect(res.statusCode).toBe(200);
+  });
+
+  it('updateAgent returning undefined -> 404', async () => {
+    vi.spyOn(ctx.store, 'updateAgent').mockResolvedValueOnce(undefined);
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'y' },
+    });
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error.code).toBe('agent_not_found');
+  });
+});
+
+describe('DELETE /api/agents/:id validation', () => {
+  it('no deleteData -> 400 invalid_delete_data', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_delete_data');
+  });
+
+  it('deleteData=yes -> 400', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=yes`,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_delete_data');
+  });
+
+  it('deleteData repeated -> 400', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=true&deleteData=false`,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_delete_data');
+  });
+
+  it('deleteData=true -> 204 and the row is gone; a second DELETE -> 404', async () => {
+    const first = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=true`,
+    });
+    expect(first.statusCode).toBe(204);
+    expect(await ctx.store.getAgentWithShares(ctx.agentA.id)).toBeUndefined();
+
+    const second = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=true`,
+    });
+    expect(second.statusCode).toBe(404);
+  });
+});
+
+// #80 — the §5 access matrix for start/stop/recreate (Q4-A: owner, admin
+// AND shared/group may all trigger them; only a stranger or anonymous
+// caller is turned away). The fake runtime defaults to a quiescent 'off'
+// agent everywhere, so the happy-path assertions below only need to check
+// the HTTP shape, not a particular transition.
+describe.each([
+  ['start', 'start'] as const,
+  ['stop', 'stop'] as const,
+  ['recreate', 'recreate'] as const,
+])('POST /api/agents/:id/%s', (opName, segment) => {
+  const suffix = `/${segment}`;
+  it.each([
+    ['OWNER', OWNER],
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+    ['ADMIN', ADMIN],
+  ] as const)('%s -> 202 with the projected AgentDetail', async (_label, principal) => {
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({ method: 'POST', url: `/api/agents/${ctx.agentA.id}${suffix}` });
+    expect(res.statusCode).toBe(202);
+    expect(res.json().id).toBe(ctx.agentA.id);
+  });
+
+  it('STRANGER -> 404 agent_not_found, zero runtime calls', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      STRANGER,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}${suffix}` });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+    expect(runtime.calls).toEqual([]);
+    await app.close();
+  });
+
+  it('unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/agents/${ctx.agentA.id}${suffix}`,
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('an unknown id -> 404, no gateway/runtime call beyond the lookup', async () => {
+    const store = createMemoryAgentStore();
+    await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/${randomUUID()}${suffix}` });
+    expect(res.statusCode).toBe(404);
+    expect(runtime.calls).toEqual([]);
+    await app.close();
+  });
+
+  it('a malformed id -> 404', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/not-a-uuid${suffix}` });
+    expect(res.statusCode).toBe(404);
+  });
+
+  it.each([
+    ['agent_busy', 409],
+    ['sandbox_name_conflict', 409],
+    ['agent_runtime_failed', 502],
+    ['agent_runtime_timeout', 504],
+    ['agent_env_invalid', 500],
+  ] as const)(
+    'runtime error %s -> %s, the gateway message never appears in the body',
+    async (code, status) => {
+      const store = createMemoryAgentStore();
+      const { agentA } = await seedAgentFixture(store);
+      const volumes = createFakeAgentVolumes();
+      const sentinel = 'SENTINEL-gateway-detail-should-not-leak';
+      const runtime = createFakeAgentRuntime({
+        failCause: new Error(sentinel),
+        ...(opName === 'start' ? { failStart: code } : {}),
+        ...(opName === 'stop' ? { failStop: code } : {}),
+        ...(opName === 'recreate' ? { failRecreate: code } : {}),
+      });
+      const app = await createApp({
+        auth: await testAuthDeps(),
+        agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}${suffix}` });
+      expect(res.statusCode).toBe(status);
+      expect(res.json().error.code).toBe(code);
+      expect(JSON.stringify(res.json())).not.toContain(sentinel);
+      await app.close();
+    },
+  );
+});
+
+describe('POST /api/agents/:id/recreate response shape', () => {
+  it('generation is bumped by one in the response', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({
+      recreateAgent: { ...agentA, generation: agentA.generation + 1 },
+    });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
+    expect(res.statusCode).toBe(202);
+    expect(res.json().generation).toBe(agentA.generation + 1);
+    await app.close();
+  });
+
+  it('recreate on a row deleted out of band -> 404 agent_not_found', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime();
+    runtime.recreate = async () => {
+      throw new AgentNotFoundError();
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+    await app.close();
+  });
+});
+
+describe('GET /api/agents status projection (#80)', () => {
+  it('list: every row carries the runtime statusMap status, not a hardcoded one', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    // Only agentA's sandbox is in the map (ready); agentB's absence must
+    // project to 'off', not share agentA's status — a test that only
+    // checked `toBeDefined()` would pass even with the old hardcoded 'off'.
+    const statusMap = new Map([
+      [
+        agentA.sandboxName,
+        { phase: 'ready', labels: { 'agents-jukebox.io/agent': agentA.id } } as never,
+      ],
+    ]);
+    const runtime = createFakeAgentRuntime({ statusMap });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(app, ADMIN)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.find((a: { id: string }) => a.id === agentA.id)?.status).toBe('running');
+    expect(body.find((a: { id: string }) => a.id === agentB.id)?.status).toBe('off');
+    await app.close();
+  });
+
+  it('list: statusMap rejecting degrades every row to error (D3) and warns', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime();
+    runtime.statusMap = async () => {
+      throw new Error('gateway unreachable');
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(app, ADMIN)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.find((a: { id: string }) => a.id === agentA.id)?.status).toBe('error');
+    expect(body.find((a: { id: string }) => a.id === agentB.id)?.status).toBe('error');
+    await app.close();
+  });
+
+  it('detail: status comes from statusOf', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(app, OWNER)({ method: 'GET', url: `/api/agents/${agentA.id}` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().status).toBe('running');
+    await app.close();
+  });
+
+  it('detail: statusOf rejecting degrades to error rather than failing the request', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({ statusOfThrows: true });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(app, OWNER)({ method: 'GET', url: `/api/agents/${agentA.id}` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().status).toBe('error');
+    await app.close();
+  });
+});
+
+describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {
+  it('runtime.remove is called before the volume step', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const calls: string[] = [];
+    const volumes: AgentVolumes = {
+      async provision() {},
+      async remove() {
+        calls.push('volume-remove');
+      },
+      async orphan() {
+        calls.push('volume-orphan');
+      },
+    };
+    const runtime = createFakeAgentRuntime();
+    runtime.remove = async () => {
+      calls.push('runtime-remove');
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+    expect(res.statusCode).toBe(204);
+    expect(calls).toEqual(['runtime-remove', 'volume-remove']);
+    await app.close();
+  });
+
+  it('a runtime.remove failure -> 502, the row and volume are untouched', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({ failRemove: 'agent_runtime_failed' });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+    expect(res.statusCode).toBe(502);
+    expect(volumes.calls).toEqual([]);
+    expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+    // review-80-r2 Low: DELETE's 502 body is the *_ON_DELETE variant
+    // ("… the agent was not deleted"), not the generic RUNTIME_ERROR_BODY
+    // shared with start/stop/recreate — assert the body, not just the
+    // status, so a later edit that drops `forDelete` fails here.
+    expect(res.json()).toMatchObject({
+      error: {
+        code: 'agent_runtime_failed',
+        message: 'the agent runtime operation failed; the agent was not deleted',
+      },
+    });
+    await app.close();
+  });
+
+  it('a runtime.remove timeout -> 504', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({ failRemove: 'agent_runtime_timeout' });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+    expect(res.statusCode).toBe(504);
+    expect(res.json()).toMatchObject({
+      error: {
+        code: 'agent_runtime_timeout',
+        message: 'the agent runtime operation timed out; the agent was not deleted',
+      },
+    });
+    await app.close();
+  });
+});
+
+// #81 — the terminal ticket mint: authorization before anything agent-
+// dependent (D2), 409 when not running, 502 on a status projection
+// failure. The upgrade's own re-authorization is exercised in term.test.ts
+// (a real http+ws server is needed there, not fastify.inject).
+describe('POST /api/agents/:id/term/ticket', () => {
+  async function setupRunning(): Promise<
+    Ctx & { runtime: ReturnType<typeof createFakeAgentRuntime> }
+  > {
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    return { store, app, agentA, agentB, volumes, runtime };
+  }
+
+  it.each([
+    ['OWNER', OWNER],
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+  ] as const)('%s mints a ticket for a running agent', async (_label, principal) => {
+    const c = await setupRunning();
+    const res = await withSession(
+      c.app,
+      principal,
+    )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().ticket).toBeTypeOf('string');
+    // ~30 s ahead, not just "sometime in the future" — would miss a TTL
+    // typo (quality review L7).
+    const expiresAt = Date.parse(res.json().expiresAt);
+    expect(expiresAt).toBeGreaterThan(Date.now() + 25_000);
+    expect(expiresAt).toBeLessThanOrEqual(Date.now() + 31_000);
+    await c.app.close();
+  });
+
+  it('ADMIN (non-owner) mints a ticket on agent B', async () => {
+    const c = await setupRunning();
+    const res = await withSession(
+      c.app,
+      ADMIN,
+    )({ method: 'POST', url: `/api/agents/${c.agentB.id}/term/ticket` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().ticket).toBeTypeOf('string');
+    await c.app.close();
+  });
+
+  it('a stranger gets 404 agent_not_found, never reaching the runtime', async () => {
+    const c = await setupRunning();
+    const res = await withSession(
+      c.app,
+      STRANGER,
+    )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket` });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+    expect(c.runtime.calls.filter((call) => call.op === 'statusOf')).toEqual([]);
+    await c.app.close();
+  });
+
+  it('a malformed id gets 404, never reaching the runtime', async () => {
+    const c = await setupRunning();
+    const res = await withSession(
+      c.app,
+      OWNER,
+    )({ method: 'POST', url: '/api/agents/not-a-uuid/term/ticket' });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+    expect(c.runtime.calls.filter((call) => call.op === 'statusOf')).toEqual([]);
+    await c.app.close();
+  });
+
+  it('an unauthenticated caller gets 401', async () => {
+    const c = await setupRunning();
+    const res = await c.app.inject({
+      method: 'POST',
+      url: `/api/agents/${c.agentA.id}/term/ticket`,
+    });
+    expect(res.statusCode).toBe(401);
+    await c.app.close();
+  });
+
+  it.each(['off', 'starting', 'stopping', 'error'] as const)(
+    'status %s -> 409 agent_not_running, no ticket issued',
+    async (status) => {
+      const store = createMemoryAgentStore();
+      const { agentA } = await seedAgentFixture(store);
+      const volumes = createFakeAgentVolumes();
+      const runtime = createFakeAgentRuntime({ statusOf: status });
+      const auth = await testAuthDeps();
+      const issueSpy = vi.spyOn(auth.tickets, 'issue');
+      const app = await createApp({
+        auth,
+        agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/term/ticket` });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'agent_not_running');
+      expect(issueSpy).not.toHaveBeenCalled();
+      await app.close();
+    },
+  );
+
+  it('a status projection failure -> 502 agent_runtime_failed, message never leaked', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({ statusOfThrows: true });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/term/ticket` });
+    expect(res.statusCode).toBe(502);
+    expectErrorBody(res.json(), 'agent_runtime_failed');
+    expect(JSON.stringify(res.json())).not.toContain('fake statusOf failure');
+    await app.close();
+  });
+
+  it('no Origin header -> 403 origin_mismatch (the global gate)', async () => {
+    const c = await setupRunning();
+    const { cookie } = sessionHeaders(c.app, OWNER);
+    const res = await c.app.inject({
+      method: 'POST',
+      url: `/api/agents/${c.agentA.id}/term/ticket`,
+      headers: { cookie },
+    });
+    expect(res.statusCode).toBe(403);
+    await c.app.close();
+  });
+
+  it('the minted ticket binds the agent id and the caller principal', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const auth = await testAuthDeps();
+    const app = await createApp({
+      auth,
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+
+    const sharedRes = await withSession(
+      app,
+      SHARED_USER,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/term/ticket` });
+    expect(sharedRes.statusCode).toBe(200);
+    expect(auth.tickets.consume(sharedRes.json().ticket)).toEqual({
+      kind: 'agent',
+      agentId: agentA.id,
+      principal: { sub: SHARED_USER.sub, groups: [], admin: false },
+      expiresAt: expect.any(Number),
+    });
+
+    const adminRes = await withSession(
+      app,
+      ADMIN,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/term/ticket` });
+    expect(adminRes.statusCode).toBe(200);
+    expect(auth.tickets.consume(adminRes.json().ticket)).toEqual({
+      kind: 'agent',
+      agentId: agentA.id,
+      principal: { sub: ADMIN.sub, groups: ADMIN.groups, admin: true },
+      expiresAt: expect.any(Number),
+    });
+    await app.close();
+  });
+});

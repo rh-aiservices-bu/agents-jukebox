@@ -7,6 +7,9 @@
 # Worktrees for issue branches
 .omp/worktrees/
 
+# OMP profiles
+.omp/profiles
+
 # Runtime logs
 logs/
 

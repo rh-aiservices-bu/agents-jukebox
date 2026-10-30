@@ -1,4 +1,10 @@
-import type { AuthInfoResponse, CurrentUserResponse } from '@agents-jukebox/shared';
+import type {
+  AgentDetail,
+  AgentSummary,
+  AuthInfoResponse,
+  CurrentUserResponse,
+} from '@agents-jukebox/shared';
+import { AGENT_ID_PATTERN, agentSandboxName } from '@agents-jukebox/shared';
 import { vi } from 'vitest';
 import type { AuthContextValue } from '../contexts/AuthContext';
 import type { StubReply } from './api';
@@ -30,6 +36,7 @@ export function authenticatedApi(
     'GET /api/health': { status: 200, body: { status: 'ok' } },
     'GET /api/auth/info': { status: 200, body: AUTH_INFO },
     'GET /api/auth/me': { status: 200, body: user },
+    'GET /api/agents': { status: 200, body: [] },
     ...extra,
   };
 }
@@ -44,6 +51,61 @@ export function anonymousApi(extra: Record<string, StubReply> = {}): Record<stri
     },
     ...extra,
   };
+}
+
+export function makeAgent(over: Partial<AgentDetail> = {}): AgentDetail {
+  const id = over.id ?? '11111111-1111-4111-8111-111111111111';
+  return {
+    id,
+    name: 'demo',
+    description: '',
+    ownerSub: ME_USER.sub,
+    harness: 'ompbox',
+    storageMode: 'private',
+    volumeName: 'agent-11111111-1111-4111-8111-111111111111',
+    sharedVolumeName: null,
+    generation: 1,
+    // Most callers pass a canonical UUID, but some pre-#80 tests (e.g.
+    // `agentStore.test.tsx`) use short synthetic ids like `'1'` — fall back
+    // to a simple derived name rather than making every such test produce a
+    // real UUID just to satisfy this invariant-checked helper.
+    sandboxName: AGENT_ID_PATTERN.test(id) ? agentSandboxName(id) : `agent-${id}`,
+    createdAt: '2026-10-23T00:00:00.000Z',
+    updatedAt: '2026-10-23T00:00:00.000Z',
+    status: 'off',
+    role: 'owner',
+    shares: [],
+    ...over,
+  };
+}
+
+export const AGENT_OWNED = makeAgent();
+
+export const AGENT_SHARED = makeAgent({
+  id: '22222222-2222-4222-8222-222222222222',
+  name: 'team-bot',
+  ownerSub: 'user-2',
+  role: 'shared',
+  shares: [
+    {
+      principalType: 'user',
+      principal: ME_USER.sub,
+      grantedBy: 'user-2',
+      createdAt: '2026-10-23T00:00:00.000Z',
+    },
+  ],
+});
+
+export const AGENT_ADMIN_VIEW = makeAgent({
+  id: '33333333-3333-4333-8333-333333333333',
+  name: 'ops-agent',
+  ownerSub: 'user-3',
+  role: 'admin',
+});
+
+export function toSummary(a: AgentDetail): AgentSummary {
+  const { shares, ...summary } = a;
+  return summary;
 }
 
 export function makeAuthValue(overrides: Partial<AuthContextValue> = {}): AuthContextValue {

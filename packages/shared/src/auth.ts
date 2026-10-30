@@ -26,10 +26,6 @@ export interface LogoutResponse {
   endSessionUrl?: string;
 }
 
-export interface TermTicketRequest {
-  sandbox: string;
-}
-
 export interface TermTicketResponse {
   ticket: string;
   expiresAt: string;
@@ -52,5 +48,3 @@ export type AuthErrorCode = (typeof AUTH_ERROR_CODES)[number];
 // consumer (#75's login UI) reads it from the contract instead of
 // hardcoding the string.
 export const AUTH_ERROR_QUERY_PARAM = 'auth_error';
-
-export const TERM_TICKET_PATH = '/api/term/ticket';

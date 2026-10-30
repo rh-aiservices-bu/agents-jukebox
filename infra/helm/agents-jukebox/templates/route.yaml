@@ -5,6 +5,15 @@ metadata:
   name: {{ .Values.route.name }}
   labels:
     {{- include "agents-jukebox.labels" . | nindent 4 }}
+  annotations:
+    # #79 round-1 boundary F1 / round-2 L2: sets HAProxy's server timeout;
+    # must stay above the worst case for POST /api/agents (create + Bound
+    # wait + one in-flight GET + rollback — see values.yaml route.timeoutSeconds
+    # for the formula). Round-2 F2: a missing/zero `route.timeoutSeconds`
+    # (e.g. from `helm upgrade --reuse-values` against a release whose
+    # stored values predate this key) must not render a 0s timeout, hence
+    # the `default 90`.
+    haproxy.router.openshift.io/timeout: {{ printf "%ds" (.Values.route.timeoutSeconds | default 90 | int) | quote }}
 spec:
   to:
     kind: Service

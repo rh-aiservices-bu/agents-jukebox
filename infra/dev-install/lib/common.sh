@@ -9,7 +9,7 @@
 # Secret rules (ADR-014): nothing in here ever echoes a secret value,
 # passes one through argv, or writes one outside the two gitignored
 # logs/ paths this file defines (params file path is NOT secret; the
-# test-user password path is).
+# test-user password paths are).
 
 log() {
   printf '%s\n' "$*" >&2
@@ -67,6 +67,15 @@ test_user_password_path() {
   printf '%s/logs/credentials/dev-install/%s-test-user.password' "$(repo_root)" "$ns"
 }
 
+# Generated non-admin test-user password (#147):
+# <repo>/logs/credentials/dev-install/<ns>-test-user-<username>.password
+# — same gitignore/perms/never-printed rules as test_user_password_path,
+# keyed on username too since TEST_USERS_NONADMIN can hold several.
+nonadmin_test_user_password_path() {
+  local ns="$1" username="$2"
+  printf '%s/logs/credentials/dev-install/%s-test-user-%s.password' "$(repo_root)" "$ns" "$username"
+}
+
 # Generated Helm values files live under <repo>/logs/dev-install/.
 values_file_path() {
   local name="$1"
@@ -103,7 +112,8 @@ write_secret_file() {
 PARAM_KEYS=(
   NS APPS_DOMAIN KEYCLOAK_URL KEYCLOAK_NAMESPACE REALM PUBLIC_URL
   STORAGE_CLASS_RWX STORAGE_CLASS_RWO CONSOLE_TAG CONSOLE_DIGEST
-  MAAS_HOST MAAS_MODEL TEST_USER
+  MAAS_HOST MAAS_MODEL TEST_USER TEST_USERS_NONADMIN
+  AGENT_MAX_PER_USER STORAGE_QUOTA_ENABLED STORAGE_QUOTA_PVCS STORAGE_QUOTA_STORAGE
 )
 PARAM_REQUIRED=(
   NS KEYCLOAK_URL KEYCLOAK_NAMESPACE STORAGE_CLASS_RWX STORAGE_CLASS_RWO
@@ -153,11 +163,52 @@ _param_validate() {
       [ -z "$value" ] || [[ "$value" =~ ^[a-z0-9._-]{1,64}$ ]] ||
         die "invalid TEST_USER: $value"
       ;;
+    TEST_USERS_NONADMIN)
+      # #147 — space-separated usernames, each validated like TEST_USER;
+      # empty means skip. The whole raw string is checked against this
+      # anchored regex (single-space separator only, no tabs/runs of
+      # spaces) *before* anything splits it, so a glob or other
+      # IFS-special character never reaches a `for tok in $value` loop
+      # anywhere downstream (install.sh, keycloak.sh). Rejects a
+      # duplicate token within the list here (a value-vs-TEST_USER
+      # cross-check runs later in load_params, once TEST_USER's own
+      # default has been applied).
+      if [ -n "$value" ]; then
+        [[ "$value" =~ ^[a-z0-9._-]{1,64}(\ [a-z0-9._-]{1,64})*$ ]] ||
+          die "invalid TEST_USERS_NONADMIN (expected space-separated usernames, each like TEST_USER): $value"
+        local _tu_tok _tu_toks _tu_seen=""
+        read -ra _tu_toks <<<"$value"
+        for _tu_tok in "${_tu_toks[@]}"; do
+          case " $_tu_seen " in
+            *" $_tu_tok "*) die "duplicate username in TEST_USERS_NONADMIN: $_tu_tok" ;;
+          esac
+          _tu_seen="$_tu_seen $_tu_tok"
+        done
+      fi
+      ;;
     MAAS_MODEL)
       # #70 — the full MaaS-served model id, e.g.
       # publishers/prelude-maas/models/gemma4 (inference-env.ts's pattern).
       [ -z "$value" ] || [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$ ]] ||
         die "invalid MAAS_MODEL: $value"
+      ;;
+    AGENT_MAX_PER_USER)
+      # #139 — same range as the backend's AGENT_MAX_PER_USER validator
+      # (agents/limits.ts): integer 0-10000, 0 = no cap.
+      [ -z "$value" ] || [[ "$value" =~ ^(0|[1-9][0-9]{0,3}|10000)$ ]] ||
+        die "invalid AGENT_MAX_PER_USER (expected 0-10000): $value"
+      ;;
+    STORAGE_QUOTA_ENABLED)
+      [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
+        die "invalid STORAGE_QUOTA_ENABLED (expected true or false): $value"
+      ;;
+    STORAGE_QUOTA_PVCS)
+      [ -z "$value" ] || [[ "$value" =~ ^[1-9][0-9]{0,3}$ ]] ||
+        die "invalid STORAGE_QUOTA_PVCS (expected a positive integer): $value"
+      ;;
+    STORAGE_QUOTA_STORAGE)
+      [ -z "$value" ] || [[ "$value" =~ ^[1-9][0-9]*(Mi|Gi|Ti)$ ]] ||
+        die "invalid STORAGE_QUOTA_STORAGE (expected e.g. 300Gi): $value"
       ;;
     *)
       die "no validator registered for params key: $key"
@@ -197,9 +248,32 @@ load_params() {
   : "${REALM:=agents-jukebox}"
   : "${CONSOLE_DIGEST:=}"
   : "${TEST_USER:=}"
+  : "${TEST_USERS_NONADMIN:=}"
   # #70 — the default model is the one the S-C spike verified made tool
   # calls under omp, opencode and qwen.
   : "${MAAS_MODEL:=publishers/prelude-maas/models/gemma4}"
+  # #139 — per-user agent cap and namespace storage quota; see
+  # params.env.example for the sizing formula.
+  : "${AGENT_MAX_PER_USER:=5}"
+  : "${STORAGE_QUOTA_ENABLED:=true}"
+  : "${STORAGE_QUOTA_PVCS:=30}"
+  : "${STORAGE_QUOTA_STORAGE:=300Gi}"
+
+  # #147 — a non-admin test user sharing a username with the admin
+  # TEST_USER would make _realm_ensure_test_user and
+  # _realm_ensure_nonadmin_test_user fight over that user's admins-group
+  # membership (one adds it, the other strips it). Defaults are applied
+  # above, so this catches the case either side left blank too.
+  if [ -n "${TEST_USERS_NONADMIN:-}" ] && [ -n "${TEST_USER:-}" ]; then
+    local _tu_tok _tu_toks
+    read -ra _tu_toks <<<"$TEST_USERS_NONADMIN"
+    for _tu_tok in "${_tu_toks[@]}"; do
+      if [ "$_tu_tok" = "$TEST_USER" ]; then
+        die "TEST_USERS_NONADMIN cannot include TEST_USER ($TEST_USER)"
+      fi
+    done
+  fi
+  return 0
 }
 
 # APPS_DOMAIN / PUBLIC_URL have cluster-dependent defaults (`oc get

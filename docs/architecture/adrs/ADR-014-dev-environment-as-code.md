@@ -35,17 +35,21 @@ engineer or an agent would plausibly fall into again:
 
 Option 3.
 
-- **One path for platform state.** Platform provider profiles and the
-  sandbox templates change only through the install recipe
-  (`install.sh profiles` / `templates`), which runs the backend ops CLI
-  (`apps/backend/src/ops/cli.ts`) inside the console pod. The committed
-  profiles under `infra/openshell/profiles/` and the template derivation
-  in the backend are the source of truth; a hand edit to a committed
-  profile or template is drift, and the next run reverts it. Resources
-  outside the committed set are not managed: a hand-added profile or
-  template survives a run, and `status` does not flag it. User providers (the credentials)
-  stay out of scope: they are created by the user (ADR-012,
-  `infra/dev-install/providers.md`).
+- **One path for platform state.** Platform provider profiles change
+  only through the install recipe (`install.sh profiles`), which runs
+  the backend ops CLI (`apps/backend/src/ops/cli.ts`) inside the console
+  pod. The committed profiles under `infra/openshell/profiles/` are the
+  source of truth; a hand edit to a committed profile is drift, and the
+  next run reverts it. Resources outside the committed set are not
+  managed: a hand-added profile survives a run, and `status` does not
+  flag it. User providers (the credentials) stay out of scope: they are
+  created by the user (ADR-012, `infra/dev-install/providers.md`).
+  **Amended (2026-10-23, #80): sandbox templates no longer exist** —
+  every agent sandbox is created from the inline create spec at
+  create/recreate time (`agents/runtime.ts`, ADR-010 #80 amendment, D7),
+  so the `templates` ops CLI command and the recipe's `templates` step
+  are removed (ADR-014's one path now covers profiles only); `status`
+  reports `profiles` drift only, not "profiles and templates".
 - **The realm is reconciled one resource at a time.** The realm itself,
   each client, protocol mapper, group and the test user are read,
   merged and written back (`GET` → merge → `PUT`), or created when
@@ -54,9 +58,10 @@ Option 3.
   argument, never echoed or printed (no `echo "$SECRET"`, no `set -x`
   around it, no command whose stdout carries it), never written to a
   tracked file. It moves by pipe, `/dev/stdin` or process substitution
-  (`-H @<(printf …)`). The one persisted secret, the generated test-user
-  password, goes to a `0600` file under the gitignored
-  `logs/credentials/`; only its path is printed.
+  (`-H @<(printf …)`). The persisted secrets — the generated test-user
+  password (one per `TEST_USER`/`TEST_USERS_NONADMIN` username, amended
+  by #147) — go to `0600` files under the gitignored
+  `logs/credentials/`; only their paths are printed.
 - **The ops CLI prints ids and counts only.** Never a profile body, a
   config value or an env value. Errors print the message and exit 2,
   with no stack and no config dump. A config error names the key, never
@@ -77,9 +82,10 @@ Option 3.
 
 ## Consequences
 
-- A new profile or template field lands in the committed YAML or the
-  backend derivation first, then reaches the gateway by `install.sh`;
-  `profiles-consistency.test.ts` ties the profiles to the code.
+- A new profile field lands in the committed YAML first, then reaches
+  the gateway by `install.sh`; `profiles-consistency.test.ts` ties the
+  profiles to the code. (A new harness field is the inline spec's
+  concern instead, composed per create — see the #80 amendment above.)
 - The ops CLI never starts the HTTP server, opens the database or runs
   migrations; it is a one-shot operator tool (`apps/backend/AGENTS.md`).
 - Recipe review checks every new secret path against the pipe-only

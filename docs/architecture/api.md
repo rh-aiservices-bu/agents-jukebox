@@ -1,0 +1,274 @@
+# Console API — agents
+
+## Conventions
+
+Every route below requires the session cookie (401 `unauthenticated` when
+absent or invalid; see [`overview.md`](overview.md#console-authentication)).
+Unsafe methods (`POST`, `PATCH`, `PUT`, `DELETE`) additionally need
+`Origin` equal to `AUTH_PUBLIC_URL`, or `Sec-Fetch-Site: same-origin`
+when no `Origin` header is sent (403 `origin_mismatch` otherwise).
+
+Every non-2xx response has the body `{ "error": { "code": "...",
+"message": "..." } }`. Agent ids are lowercase UUIDs
+(`AGENT_ID_PATTERN`); a malformed id behaves exactly like an unknown
+one. Wire types live in `packages/shared/src/agents.ts`. A 413 (body
+too large) or 415 (wrong content type) from Fastify's body parser —
+which runs before any route handler — also answers with `invalid_body`
+at its own status code; it never depends on the agent (a stranger and
+an owner get the same 413/415 on the same oversized or mistyped
+request).
+
+Every `Agent` (and so every `AgentSummary`/`AgentDetail`) carries
+`sandboxName`: the gateway sandbox name (`agent-<13 hex>`,
+`AGENT_SANDBOX_NAME_PATTERN`, ≤ 19 characters — the gateway's own
+routable-name cap, ADR-010 #80 amendment), a generated DB column, never
+written by the app.
+
+## Roles
+
+Every by-id route resolves the caller's role on the agent before doing
+anything else, in this order:
+
+| Caller / agent state | `requireOwner: false` | `requireOwner: true` |
+|---|---|---|
+| id malformed, or unknown | 404 `agent_not_found` | 404 `agent_not_found` |
+| owner (`ownerSub === sub`), admin or not | ok, role `owner` | ok, role `owner` |
+| admin, not owner (shared or not) | ok, role `admin` | ok, role `admin` |
+| shared by a `user` share on `sub` or a `group` share on a session group, not admin | ok, role `shared` | **403 `agent_owner_required`** |
+| stranger (none of the above) | **404 `agent_not_found`** | **404 `agent_not_found`** |
+| unauthenticated | 401 `unauthenticated` (global gate, before the handler) | same |
+
+Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
+`DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`. Shared
+principals may `GET /api/agents/:id` and see the agent in `GET
+/api/agents`; they may never rename, delete, or re-share it.
+`POST /api/agents/:id/{start,stop,recreate}` are `requireOwner: false`
+("operable" per the ADR-011 amendment below): owner, shared and admin
+callers may all trigger them, recreate included.
+`POST /api/agents/:id/term/ticket` is also `requireOwner: false` (#81):
+opening a terminal is an operable action, not a management one. See the
+[ADR-011 amendment](adrs/ADR-011-users-ownership-sharing-admin.md) for
+why.
+
+## Routes
+
+### `GET /api/agents`
+
+Who: any session. Returns every agent the caller may see, as a bare
+`AgentSummary[]` (200). An admin sees every agent (`listAllAgents`),
+role `owner` on their own agents and `admin` on the rest; anyone else
+sees their own and shared-with agents (`listVisibleAgents`), role
+`owner` or `shared`.
+
+Errors: 401 (gate); 500 `internal`.
+
+### `POST /api/agents`
+
+Who: any session (creates an agent they own).
+
+Request JSON: `{ name, description?, harness, storageMode?, sharedVolumeName? }`
+(`CreateAgentRequest`). `description` is a single line: at most 500
+characters, and any control character (including newline and tab)
+gives `invalid_description`. The same rule applies to PATCH.
+
+Success: 201 `AgentDetail` (`role: 'owner'`, `shares: []`, `status: 'off'`).
+
+Errors (check order): 401; 403 `origin_mismatch`; 400 `invalid_body` /
+`invalid_name` / `invalid_description` / `invalid_harness` /
+`invalid_storage_mode` / `invalid_shared_volume`; 400
+`shared_volume_not_registered`; 409 `agent_limit_reached` (caller
+already owns `AGENT_MAX_PER_USER` agents — a deploy-time value until
+issue #141; admins are exempt); 409 `agent_name_taken`; 401
+`unauthenticated` ("session user is unknown; sign in again" — a stale
+session after a DB rebuild); 502 `volume_provision_failed` (the agent
+volume could not be created or did not reach `Bound`; the agent row is
+rolled back — #79); 507 `storage_quota_exceeded` (the namespace
+storage `ResourceQuota` is full; the agent row is rolled back — #139);
+500.
+
+### `GET /api/agents/:id`
+
+Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner: false })`.
+
+Success: 200 `AgentDetail`. The `shares` list is returned in full
+(every principal's `sub`/group name and `grantedBy`) to every role
+that can read it, owner and admin and shared alike — a shared
+principal sees who else the agent is shared with, not just their own
+grant. Accepted for now (collaborators already share the volume,
+credentials and live session; subs and group names are opaque or
+already Keycloak-visible); a future consumer that resolves subs to
+display names should only resolve subs already present in a share
+list the caller can read, so this does not turn into a lookup of
+arbitrary users by UUID.
+
+Errors: 401; 404 `agent_not_found`; 500.
+
+### `PATCH /api/agents/:id`
+
+Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
+
+Request JSON: `{ name?, description? }` (`UpdateAgentRequest`), at
+least one field.
+
+Success: 200 `AgentDetail` with the updated fields.
+
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
+`agent_owner_required`; 400 `invalid_body` / `invalid_name` /
+`invalid_description`; 409 `agent_name_taken`; 500.
+
+### `DELETE /api/agents/:id?deleteData=true|false`
+
+Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
+`deleteData` is required, exactly `true` or `false`: `true` deletes the
+agent's PVC; `false` keeps it, labeled `agents-jukebox.io/orphaned=true`
+and stripped of the attachable label, for a cluster admin to reclaim
+later (#79).
+
+Success: 204, empty body.
+
+The sandbox is removed first, via `agents/runtime.ts`'s `remove`,
+before the row or the volume is touched (D10, #80): a failure or
+timeout here leaves the agent row and its volume untouched.
+
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
+`agent_owner_required`; 400 `invalid_delete_data`; 409
+`sandbox_name_conflict` (the sandbox's labels do not match this agent —
+`remove()`'s label guard: an out-of-band sandbox reused the name; the
+owner cannot delete the agent until an operator removes the foreign
+sandbox with the `openshell` CLI, following the
+[operator runbook](deployment.md#operator-runbook-foreign-or-legacy-gateway-sandboxes);
+the console has no sandbox route outside the agent routes); 502
+`agent_runtime_failed` (the sandbox could not be removed — #80); 504
+`agent_runtime_timeout` (the removal did not finish inside
+`agentRuntime.deleteTimeoutMs` — #80); 502 `volume_delete_failed`
+(issue #79: the volume could not be deleted or relabeled; the agent is
+not deleted); 500.
+
+### `POST /api/agents/:id/start`
+
+Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`.
+
+Starts the agent's sandbox from the state machine keyed by its observed
+gateway phase (absent → create; stopped → `startSandbox`; already
+running → no-op success; `error`/conflict → mapped per the table
+below).
+
+Request body: none (empty JSON object).
+
+Success: 202 `AgentDetail` with the projected post-action `status`.
+
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 409
+`agent_busy` (a conflicting transition is in flight at the gateway, or
+an admitted-but-unresolved requestId recurred after the bump-once
+retry — ADR-009 amendment); 409 `sandbox_name_conflict`; 502
+`agent_runtime_failed`; 504 `agent_runtime_timeout`; 500
+`agent_env_invalid` (the shared/derived env failed composition — the
+message never embeds the gateway's own cause text, CWE-209); 500.
+
+### `POST /api/agents/:id/stop`
+
+Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`.
+
+Stops the agent's sandbox (`stopSandbox`) if it is running; a no-op
+success if already stopped or absent.
+
+Request body: none (empty JSON object).
+
+Success: 202 `AgentDetail` with the projected post-action `status`.
+
+Errors: same set as `start` above.
+
+### `POST /api/agents/:id/recreate`
+
+Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`.
+
+Bumps `generation`, deletes the existing sandbox (waiting up to
+`agentRuntime.deleteTimeoutMs`), then creates a fresh one at the bumped
+generation — never the reverse order. Used when a startup-only setting
+changed and a stop/start cannot pick it up.
+
+Request body: none (empty JSON object).
+
+Success: 202 `AgentDetail` with `generation` incremented and the
+projected post-action `status`.
+
+Errors: same set as `start` above (plus 404 `agent_not_found` if the
+agent row was deleted out-of-band between resolution and the runtime
+call).
+
+### `POST /api/agents/:id/term/ticket`
+
+Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`
+(#81) — opening a terminal is an operable action, not a management one.
+
+Mints a single-use, 30 s ticket bound to this agent id and the caller's
+principal snapshot (`sub`, groups, admin flag at mint time), for the
+SPA to open `/term/:agentId?ticket=…` (see
+[`overview.md`](overview.md#console-authentication) and its § Terminal
+frame protocol). Authorization resolves before anything agent-dependent
+(D2): a stranger or malformed id never reaches the runtime status call.
+The request body is ignored (the SPA sends `{}`).
+
+Request body: none (empty JSON object).
+
+Success: 200 `TermTicketResponse` — `{ ticket, expiresAt }`
+(`expiresAt` an ISO timestamp).
+
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (malformed id,
+unknown agent, or a stranger); 409 `agent_not_running` (resolved and
+authorized, but `status !== 'running'` at mint time); 502
+`agent_runtime_failed` (the live status projection itself threw); 503
+`auth_unavailable` (tickets not configured for this deployment). A
+successful mint does not guarantee the agent is still `running` by the
+time the websocket upgrades — the upgrade re-checks and answers 4409
+after the handshake if it is not (overview.md § Websocket).
+
+### `PUT /api/agents/:id/shares`
+
+Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
+
+Request JSON: `{ shares: [{ principalType: 'user' | 'group', principal
+}] }` (`ReplaceSharesRequest`) — replaces the full share list.
+
+Success: 200 `{ shares }` (`ReplaceSharesResponse`).
+
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
+`agent_owner_required`; 400 `invalid_body` / `invalid_shares`; 500.
+
+### Websocket `/term/:agentId`
+
+Not a Fastify route — the raw `http.Server 'upgrade'` listener, outside
+the session gate. Takes the ticket minted above in the `ticket` query
+param. Pre-upgrade HTTP rejections are raw responses with no 101:
+401/403 (Origin, ticket, path binding), 404 `agent_not_found` (fresh-row
+re-check), 500 `internal`, and 503 `agent_lookup_timeout` when the
+fresh-row re-check has not finished within 5 s (#152). The last is
+distinct from the mint route's 503 `auth_unavailable`. Malformed requests
+and a peer gone during the re-check are dropped without a response. A
+browser cannot read these statuses and sees an abnormal close. Full
+protocol (frames, close codes, the frontend's retry rule):
+[`overview.md`](overview.md#terminal-frame-protocol).
+
+## Status projection (#80)
+
+`status` on every `AgentSummary`/`AgentDetail` is read live from the
+gateway (`projectAgentStatus`, `agents/runtime.ts`) each time the
+agent is returned; it is never a stored column.
+
+| Gateway-observed sandbox | `status` |
+|---|---|
+| no sandbox (never created, or removed) | `off` |
+| exists, labels don't match this agent's id | `error` |
+| exists, phase `stopped` or `completed` | `off` |
+| exists, phase `provisioning` or `starting` | `starting` |
+| exists, phase `ready` | `running` |
+| exists, phase `stopping` or `deleting` | `stopping` |
+| exists, any other phase (e.g. `failed`) | `error` |
+| the status read itself throws | `error` |
+
+## Not yet wired
+
+- `storageMode: 'shared'` always answers `shared_volume_not_registered`
+  until the admin shared-volume registry (#92, 10.3).
+- The accepted harness set is the fixed `HARNESS_NAMES` (all five)
+  until the DB catalog with an `enabled` flag (#90, 10.1).

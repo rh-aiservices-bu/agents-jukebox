@@ -55,15 +55,35 @@ spec:
               value: {{ .Values.console.openshell.gatewayUrl | quote }}
             - name: OPENSHELL_WORKSPACE
               value: {{ .Values.console.openshell.workspace | quote }}
-            - name: GIT_PROVIDER_NAME
-              value: {{ .Values.console.openshell.gitProviderName | quote }}
-            - name: REPOS_ROOT
-              value: {{ .Values.console.repos.mountPath | quote }}
             - name: SHARED_ENV_CONFIGMAP
               value: {{ .Values.sharedEnv.configMapName | quote }}
             {{- if .Values.sharedEnv.namespace }}
             - name: SHARED_ENV_NAMESPACE
               value: {{ .Values.sharedEnv.namespace | quote }}
+            {{- end }}
+            - name: AGENT_VOLUME_STORAGE_CLASS
+              value: {{ .Values.agentVolumes.storageClass | quote }}
+            - name: AGENT_VOLUME_SIZE
+              value: {{ .Values.agentVolumes.size | quote }}
+            - name: AGENT_VOLUME_BIND_TIMEOUT_MS
+              value: {{ .Values.agentVolumes.bindTimeoutMs | int | quote }}
+            # #139: nil-safe (not `default`, which would turn an explicit
+            # 0 into the backend's own default 5) so `--reuse-values`
+            # against a release that predates this key falls back to the
+            # backend's compiled-in default instead of rendering "0".
+            {{- $limits := .Values.agentLimits | default dict }}
+            {{- if not (kindIs "invalid" $limits.maxPerUser) }}
+            - name: AGENT_MAX_PER_USER
+              value: {{ $limits.maxPerUser | int | quote }}
+            {{- end }}
+            # #80: same nil-safe pattern as agentLimits above — an explicit
+            # `agentRuntime: null` (or a release that predates this key)
+            # renders nothing, so the backend falls back to its own
+            # compiled-in default (45000) rather than seeing "0".
+            {{- $runtime := .Values.agentRuntime | default dict }}
+            {{- if not (kindIs "invalid" $runtime.deleteTimeoutMs) }}
+            - name: AGENT_SANDBOX_DELETE_TIMEOUT_MS
+              value: {{ $runtime.deleteTimeoutMs | int | quote }}
             {{- end }}
             # File PATHS only — the console reads each path to a Buffer;
             # secret material never transits env (invariant 6).
@@ -157,10 +177,6 @@ spec:
               mountPath: {{ .Values.console.openshell.oidc.mountPath }}
               readOnly: true
             {{- end }}
-            # Shared repos PVC — the console's REPOS_ROOT and the same root
-            # the clone flow writes into (invariant 2).
-            - name: repos
-              mountPath: {{ .Values.console.repos.mountPath }}
             # Database Secret — the password (in-cluster) or the full URL
             # (external), mounted by name only (no credential in the chart).
             - name: database
@@ -195,15 +211,6 @@ spec:
           secret:
             secretName: {{ .Values.console.openshell.oidc.secretName }}
         {{- end }}
-        - name: repos
-          persistentVolumeClaim:
-            # The release namespace's claim. Since M3-a the release deploys
-            # into the gateway's sandbox namespace (`openshell` — M3-a
-            # topology), so this claim IS the one the sandbox pods mount:
-            # the console reads the same repos tree the clones write into.
-            # Carries `helm.sh/resource-policy: keep` (G4), so the claim
-            # survives a `helm uninstall`.
-            claimName: {{ .Values.reposPvc.name }}
         - name: database
           secret:
             {{- if .Values.postgresql.enabled }}

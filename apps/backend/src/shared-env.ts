@@ -14,11 +14,10 @@ import type { BackendConfig } from './config.js';
  * of shared non-secret env vars … and injects them into every sandbox
  * it launches").
  *
- * On the template path the template owns `environment` (ADR-006:60-66):
- * shared env is baked at template CREATE, never per launch — the server
- * hard-rejects `spec.environment` when a template is set, so
- * `composeLaunchCreateRequest` stays untouched and launched sandboxes
- * inherit the template's env verbatim.
+ * #80 (ADR-014 amended): there is no template anymore — every agent
+ * sandbox is created inline, so `agents/runtime.ts`'s
+ * `composeAgentEnvironment` reads this per CREATE call and merges it with
+ * the derived inference env, HOME applied last (R2).
  *
  * Zero package dependencies: a `node:https` request, not
  * `@kubernetes/client-node` (the M2 lockfile lesson — no new deps).
@@ -143,7 +142,7 @@ export async function readSharedEnv(
 
   if (res.status === 404) {
     console.warn(
-      `shared env ConfigMap ${config.sharedEnvConfigMap} not found in namespace ${namespace} — seeding templates with no shared env`,
+      `shared env ConfigMap ${config.sharedEnvConfigMap} not found in namespace ${namespace} — agent sandboxes will see no shared env`,
     );
     return {};
   }

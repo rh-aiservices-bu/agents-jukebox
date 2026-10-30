@@ -6,7 +6,7 @@ run everything below yourself, in your own shell, against the namespace
 you installed into (`$NS`).
 
 These steps assume `./install.sh all` has already brought up the
-namespace, gateway, realm, console, profiles and templates — it runs
+namespace, gateway, realm, console and profiles — it runs
 all the way through `verify` and always prints a pointer to this file
 at the end, as a reminder, since none of those steps need a provider
 credential to exist.
@@ -39,25 +39,31 @@ and log in as your Keycloak admin-group user). `--gateway-insecure`
 also disables TLS verification toward the issuer — fine for a
 port-forwarded dev gateway, never for a real deployment.
 
-## 3. GitHub token provider (`github-clone`)
+## 3. GitHub token provider (`github`)
 
 ```bash
 read -rsp 'GitHub token: ' GIT_TOKEN; echo; export GIT_TOKEN
-openshell provider create --name github-clone --type github-https --credential GIT_TOKEN
+openshell provider create --name github --type github-https --credential GIT_TOKEN
 unset GIT_TOKEN
 ```
+
+No console create path attaches this provider automatically: the console
+carries no git provider name any more. An agent gets it only if a future
+per-agent provider binding adds it (ADR-012). An existing `github-clone`
+provider on an upgraded gateway is harmless and may be deleted with
+`openshell provider delete github-clone`.
 
 `export` is a shell builtin — the token value never appears as a
 process argument, so it never shows up in `ps` or in another user's
 view of the process table. **Never run `env GIT_TOKEN=... cmd`** —
 that form puts the secret directly in argv.
 
-Idempotency: if `github-clone` already exists, `provider create` fails.
+Idempotency: if `github` already exists, `provider create` fails.
 Check first:
 
 ```bash
-openshell provider get github-clone >/dev/null 2>&1 || \
-  openshell provider create --name github-clone --type github-https --credential GIT_TOKEN
+openshell provider get github >/dev/null 2>&1 || \
+  openshell provider create --name github --type github-https --credential GIT_TOKEN
 ```
 
 To rotate an existing token, use `openshell provider update` if your
@@ -149,9 +155,9 @@ delete + create, if the CLI build lacks `update`).
 
 ## 5. Next
 
-Nothing else to re-run on the `install.sh` side — `profiles`,
-`templates` and `verify` already ran as part of `all` and don't depend
-on providers existing. With the gateway added and all six providers
+Nothing else to re-run on the `install.sh` side — `profiles` and
+`verify` already ran as part of `all` and don't depend on providers
+existing. With the gateway added and all six providers
 created, you're ready for the manual acceptance pass in the main
 `README.md` (sign in through the console, create a sandbox from each
 harness).

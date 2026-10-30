@@ -1,8 +1,8 @@
 # infra/dev-install — reproducible dev-environment install recipe
 
 Brings up one namespace holding a Keycloak realm, an OpenShell gateway
-release, the agents-jukebox console release, six platform provider
-profiles and six sandbox templates — the full stack behind
+release, the agents-jukebox console release and six platform provider
+profiles — the full stack behind
 `docs/architecture/overview.md`, reproducibly, on a fresh OpenShift
 cluster or a fresh namespace on an existing one.
 
@@ -48,9 +48,10 @@ export AJ_NS=my-ns   # so install.sh finds logs/dev-install/my-ns.env by default
 ./infra/dev-install/install.sh check
 ```
 
-Lists every failure it finds (tools, cluster access, storage classes,
-disk pressure, the console image tag, Keycloak reachability) and exits
-1 if there's anything to fix. Fully read-only.
+Lists every failure it finds (tools, cluster access, storage classes —
+including that the RWX class binds Immediately, required by the #79
+per-agent volumes — disk pressure, the console image tag, Keycloak
+reachability) and exits 1 if there's anything to fix. Fully read-only.
 
 ## 3. Bring up the stack
 
@@ -68,11 +69,23 @@ the gateway chart with OIDC turned on), `console-secrets` (generates
 the PostgreSQL and session secrets if absent), `console` (the
 agents-jukebox console chart).
 
-It then continues straight through `profiles`, `templates` and
-`verify` — none of those need provider credentials to exist — and
-always prints a pointer to `providers.md` at the end, as a reminder of
-where to add providers if you haven't yet. This script never touches a
-provider credential itself (invariant 3, ADR-012).
+The `console` step also renders a per-user agent cap and, by default,
+a namespace storage `ResourceQuota` named `agents-jukebox-storage`
+(#139): `AGENT_MAX_PER_USER` (default 5, 0 = no cap; admins are
+exempt) and `STORAGE_QUOTA_ENABLED`/`STORAGE_QUOTA_PVCS`/
+`STORAGE_QUOTA_STORAGE` (default enabled, 30 PVCs, 300Gi) in your
+params file — see `params.env.example` for the sizing formula, which
+must account for the PostgreSQL and gateway PVCs as well as
+agent volumes. Set `STORAGE_QUOTA_ENABLED=false` to skip the quota
+entirely; re-running `install.sh console` after lowering it, disabling
+it, or rolling back the release removes or shrinks the quota object
+(it is chart-owned, so `helm uninstall` removes it too).
+
+It then continues straight through `profiles` and `verify` — neither
+needs provider credentials to exist — and always prints a pointer to
+`providers.md` at the end, as a reminder of where to add providers if
+you haven't yet. This script never touches a provider credential
+itself (invariant 3, ADR-012).
 
 ## 4. Providers (user-only)
 
@@ -84,22 +97,47 @@ This script never creates, reads or relays a provider credential.
 ```bash
 ./infra/dev-install/install.sh all
 # or, equivalently once providers exist:
-./infra/dev-install/install.sh profiles templates verify
+./infra/dev-install/install.sh profiles verify
 ```
 
 `verify` checks pods are Ready, the console Route is Admitted, the
 gateway log shows OIDC enabled, `/api/health` is 200, `/api/auth/me` is
 401 unauthenticated, `/api/auth/login` redirects to Keycloak, and
-`profiles`/`templates` are reported 6/6 in sync (via the console's own
-ops CLI — `./install.sh` never talks to the gateway's SDK directly).
+`profiles` are reported 6/6 in sync (via the console's own ops CLI —
+`./install.sh` never talks to the gateway's SDK directly).
 It exits 1 and lists everything outstanding if anything is off.
+
+On an install from before #80, the gateway still holds the six retired
+sandbox templates (`ccbox-worker`, `ocbox-worker`, `qcbox-worker`,
+`cxbox-worker`, `ompbox-worker`, `repos-clone`) — agents now create
+their sandboxes inline, so nothing references them, but no automated
+step prunes them (ADR-014 amended, D8: the dev cluster this landed on
+was torn down the same week, so a prune step was not worth adding).
+On a long-lived install, delete them once by hand:
+
+```bash
+for t in ccbox-worker ocbox-worker qcbox-worker cxbox-worker ompbox-worker repos-clone; do
+  openshell sandbox template delete "$t"
+done
+```
+
+A namespace upgraded from a release that still rendered `repos-pvc` also
+keeps that orphaned claim; its cleanup is in
+`docs/architecture/deployment.md` (Upgrading a release that rendered
+`repos-pvc`).
 
 ### Manual acceptance (not automated)
 
 - Log in through the console's Route in a browser as the Keycloak test
   user (or your own admin-group user) and confirm the SSO round trip.
-- Create a sandbox from each of the five harnesses at least once.
-- Confirm a sandbox can reach `github.com` (clone) and the MaaS host
+- To live-verify owner/shared-user/stranger paths (runtime-action 403s, stranger 404s — 8.5/#81), set
+  `TEST_USERS_NONADMIN` and log in as one of those usernames too: it is
+  a non-admin member of `agents-jukebox-users` only, so it exercises
+  the 403/404 paths a `TEST_USER` admin never hits.
+- Create an agent for each of the five harnesses, Start it, and confirm
+  it reaches `running` (#80 — agents replace the launch-flow sandboxes
+  this step used to create).
+- Confirm a sandbox can reach `github.com` (git over HTTPS) and the MaaS host
   for its own harness, and nothing else (filesystem/network policy —
   invariant 2).
 - One prompt per harness, typed in the browser terminal. Run them one
@@ -150,13 +188,15 @@ recipe doesn't set.
 
 ## What this never does
 
-- Never prints, logs, or writes a secret value anywhere but the one
-  gitignored 0600 test-user password file (ADR-014). That file is
-  keyed on the namespace, not on `TEST_USER` — one test user per
-  namespace per checkout. Changing `TEST_USER` and re-running `realm`
-  against the same namespace creates the new Keycloak user but then
-  dies writing the password, because the old namespace's password file
-  is still there; see the `TEST_USER` comment in `params.env.example`.
+- Never prints, logs, or writes a secret value anywhere but the
+  gitignored 0600 test-user password files (ADR-014): one for
+  `TEST_USER`, keyed on the namespace (one admin test user per
+  namespace per checkout), plus one per `TEST_USERS_NONADMIN` username,
+  keyed on namespace and username (#147). Changing `TEST_USER` and
+  re-running `realm` against the same namespace creates the new
+  Keycloak user but then dies writing the password, because the old
+  namespace's password file is still there; see the `TEST_USER` and
+  `TEST_USERS_NONADMIN` comments in `params.env.example`.
 - Never deploys or manages Keycloak itself (ADR-007, amended) — only
   configures the one realm, through its admin API.
 - Never creates provider credentials (invariant 3, ADR-012) — see

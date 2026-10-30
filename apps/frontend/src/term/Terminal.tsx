@@ -1,15 +1,64 @@
-import { TERM_TICKET_PATH, type TermTicketResponse } from '@agents-jukebox/shared';
+/**
+ * Terminal bridge client (#27, #74, #81) — xterm host over the
+ * `/term/:agentId` websocket for one agent (`agentId`/`label`). The ticket
+ * is minted through `getAgentTermTicket` → `apiJson`, so a 401 also ends
+ * the SPA session via `auth:unauthorized` (#82). Frame protocol:
+ * `docs/architecture/overview.md` § Terminal frame protocol; constants and
+ * path builders from `@agents-jukebox/shared` (`src/term.ts`).
+ *
+ * Reconnect state machine (#81, D9): a close without an in-band frame is
+ * either terminal (not-running, not-found, protocol error, normal close)
+ * or retryable (any other code — bridge restart, network death).
+ * Retryable closes schedule an automatic reconnect with exponential
+ * backoff (`RECONNECT_BASE_MS` doubling up to `RECONNECT_MAX_MS`, capped
+ * at `RECONNECT_MAX_ATTEMPTS`); the attempt counter resets only once a
+ * socket has stayed open `RECONNECT_STABLE_MS` (15 s) without
+ * interruption, measured from its own `open` — neither a completed
+ * handshake nor a redraw proves the bridge is healthy (#152: an attach
+ * that redraws and then drops would otherwise retry forever) — and on a
+ * manual Reconnect click, so a fresh abnormal drop right after one does
+ * not inherit the exhausted budget of the automatic retries that preceded
+ * it. Every retry mints a fresh ticket.
+ *
+ * Lifecycle hygiene: every `ws` handler starts with `isCurrent()` (a
+ * per-`openSocket()` generation guard, needed because the ticket mint is
+ * async — a Reconnect click while a previous mint is still in flight must
+ * not let both calls create a socket); before the component closes a
+ * socket itself (unmount, Reconnect, a fresh retry attempt superseding an
+ * old one) its handlers are detached first, so a late `onclose` for a
+ * socket the component itself closed can never overwrite the status set
+ * by whatever superseded it. The stability timer (`stableTimer`) belongs
+ * to the current generation and is cleared on that socket's close, on a
+ * new `openSocket()` and on unmount.
+ */
+import {
+  agentTermPath,
+  TERM_CLOSE_AGENT_NOT_RUNNING,
+  TERM_CLOSE_INVALID_FRAME,
+  TERM_CLOSE_NOT_FOUND,
+} from '@agents-jukebox/shared';
+import { Alert, AlertActionLink } from '@patternfly/react-core';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal as XtermTerminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'react';
+import { AGENT_NOT_RUNNING_MESSAGE, getAgentTermTicket } from '../lib/agentApi';
+import { ApiError } from '../lib/api';
 
-export interface TerminalProps {
-  sandboxName: string;
-  wsUrl: string;
-}
+export type TerminalProps = { agentId: string; label: string };
+
+export const RECONNECT_BASE_MS = 1000;
+export const RECONNECT_MAX_MS = 15_000;
+export const RECONNECT_MAX_ATTEMPTS = 5;
+// #152 — a socket must stay open this long (uninterrupted, from its own
+// `open`) before a later abnormal drop starts the schedule over; output,
+// redraws, resizes and keystrokes never count. Equal to the longest
+// backoff step: a bridge that cannot hold a connection that long is unstable.
+const RECONNECT_STABLE_MS = RECONNECT_MAX_MS;
 
 type TerminalStatus =
+  | { kind: 'reconnecting'; attempt: number }
+  | { kind: 'not-running' }
   | { kind: 'exit'; code: number; reason?: string }
   | { kind: 'closed'; reason: string }
   | { kind: 'error'; message: string };
@@ -21,20 +70,50 @@ type BridgeFrame =
   | { type: 'error'; code: string; message: string };
 
 function bannerTextFor(status: TerminalStatus): string {
-  if (status.kind === 'exit') {
-    const overflow = status.reason === 'stdin-overflow' ? ' (stdin overflow)' : '';
-    return `Terminal exited with code ${status.code}${overflow}`;
+  switch (status.kind) {
+    case 'reconnecting':
+      return `Connection lost — reconnecting (attempt ${status.attempt} of ${RECONNECT_MAX_ATTEMPTS})…`;
+    case 'not-running':
+      return AGENT_NOT_RUNNING_MESSAGE;
+    case 'exit': {
+      const overflow = status.reason === 'stdin-overflow' ? ' (stdin overflow)' : '';
+      return `Terminal exited with code ${status.code}${overflow}`;
+    }
+    case 'closed':
+      // The give-up case ("connection lost" after the retry budget runs
+      // out) gets its own text: after five failed attempts the session's
+      // survival in tmux is unverifiable (the pod may be gone), unlike a
+      // deliberate idle/detach close, where it is.
+      return status.reason === 'connection lost'
+        ? 'Connection lost after repeated reconnect attempts.'
+        : `Connection closed (${status.reason}) — session preserved in tmux`;
+    case 'error':
+      return `Terminal error: ${status.message}`;
   }
-  if (status.kind === 'closed') {
-    return `Connection closed (${status.reason}) — session preserved in tmux`;
-  }
-  return `Terminal error: ${status.message}`;
 }
 
-export function Terminal({ sandboxName, wsUrl }: TerminalProps) {
+function alertVariantFor(status: TerminalStatus): 'info' | 'warning' | 'danger' {
+  if (status.kind === 'not-running') return 'warning';
+  if (status.kind === 'error') return 'danger';
+  return 'info';
+}
+
+// Every variant except `reconnecting` (still retrying automatically)
+// offers a manual Reconnect — including `not-running`: the bridge's own
+// `statusOf` can see a transient non-`running` projection while the
+// page's 5 s poll still reports `running` and keeps the tab mounted, so
+// a manual retry is the only recovery short of a page reload (security
+// review, STREAM/UI low).
+function showsReconnect(status: TerminalStatus): boolean {
+  return status.kind !== 'reconnecting';
+}
+
+export function Terminal(props: TerminalProps) {
+  const { agentId, label } = props;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const openSocketRef = useRef<(() => void) | null>(null);
+  const openSocketRef = useRef<((opts?: { resetAttempts?: boolean }) => void) | null>(null);
+  const detachAndCloseRef = useRef<((ws: WebSocket) => void) | null>(null);
   const [status, setStatus] = useState<TerminalStatus | null>(null);
 
   useEffect(() => {
@@ -52,6 +131,33 @@ export function Terminal({ sandboxName, wsUrl }: TerminalProps) {
 
     let lastCols = 0;
     let lastRows = 0;
+    let attempt = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let stableTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearRetryTimer = (): void => {
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    const clearStableTimer = (): void => {
+      if (stableTimer !== null) {
+        clearTimeout(stableTimer);
+        stableTimer = null;
+      }
+    };
+
+    // Detaches a socket's handlers before the component closes it itself
+    // (as opposed to the socket closing on its own) — see header comment.
+    const detachAndClose = (ws: WebSocket): void => {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.close();
+    };
+    detachAndCloseRef.current = detachAndClose;
 
     const fitAndSendGeometry = (): void => {
       fit.fit();
@@ -122,46 +228,77 @@ export function Terminal({ sandboxName, wsUrl }: TerminalProps) {
       }
     };
 
-    // Generation guard (quality review L7): `openSocket` is async (it
-    // awaits the ticket fetch before creating a WebSocket). A Reconnect
-    // click — or any other `openSocket()` call — while a previous call's
-    // fetch is still in flight would otherwise let BOTH calls create a
-    // socket; the second overwrites `wsRef.current`, leaking the first.
-    // Each call captures the generation at start and bails before
-    // creating anything if a later call has already superseded it.
+    // Generation guard (quality review L7, extended #81 D9): `openSocket`
+    // is async (it awaits the ticket fetch before creating a WebSocket).
+    // A Reconnect click, a retry timer firing, or any other `openSocket()`
+    // call while a previous call's fetch is still in flight would
+    // otherwise let more than one call create a socket, overwriting
+    // `wsRef.current` and leaking the loser. Each call captures the
+    // generation at start; every step after an `await` — including every
+    // ws handler, which fires asynchronously on the browser's own
+    // schedule — bails if a later call has already superseded it.
     let socketGeneration = 0;
 
-    const openSocket = (): void => {
+    const scheduleRetry = (isCurrent: () => boolean): void => {
+      if (!isCurrent()) {
+        return;
+      }
+      if (attempt < RECONNECT_MAX_ATTEMPTS) {
+        attempt += 1;
+        setStatus({ kind: 'reconnecting', attempt });
+        const delay = Math.min(RECONNECT_BASE_MS * 2 ** (attempt - 1), RECONNECT_MAX_MS);
+        clearRetryTimer();
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          if (isCurrent()) {
+            openSocket();
+          }
+        }, delay);
+      } else {
+        setStatus({ kind: 'closed', reason: 'connection lost' });
+      }
+    };
+
+    const openSocket = (opts?: { resetAttempts?: boolean }): void => {
+      if (opts?.resetAttempts) {
+        // Manual Reconnect (D9): start the backoff schedule over, so a
+        // fresh abnormal drop right after the click gets a 1 s retry
+        // instead of immediately exhausting the attempt budget the five
+        // earlier automatic retries already spent (security review M1).
+        attempt = 0;
+      }
+      clearRetryTimer();
+      clearStableTimer();
       const myGeneration = ++socketGeneration;
       const isCurrent = (): boolean => !disposed && myGeneration === socketGeneration;
 
       void (async (): Promise<void> => {
         let ticket: string;
         try {
-          const res = await fetch(TERM_TICKET_PATH, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            credentials: 'same-origin',
-            body: JSON.stringify({ sandbox: sandboxName }),
-          });
-          if (res.status === 401) {
-            if (isCurrent()) {
-              setStatus({ kind: 'error', message: 'not signed in — reload to sign in' });
-            }
-            return;
-          }
-          if (!res.ok) {
-            if (isCurrent()) {
-              setStatus({ kind: 'closed', reason: 'connection lost' });
-            }
-            return;
-          }
-          const body = (await res.json()) as TermTicketResponse;
+          const body = await getAgentTermTicket(agentId);
           ticket = body.ticket;
-        } catch {
-          if (isCurrent()) {
-            setStatus({ kind: 'closed', reason: 'connection lost' });
+        } catch (err) {
+          if (!isCurrent()) {
+            return;
           }
+          if (err instanceof ApiError) {
+            if (err.status === 401) {
+              setStatus({ kind: 'error', message: 'not signed in — reload to sign in' });
+              return;
+            }
+            if (err.status === 404 && err.code === 'agent_not_found') {
+              setStatus({
+                kind: 'error',
+                message: 'This agent does not exist, or it is not shared with you.',
+              });
+              return;
+            }
+            if (err.status === 409 && err.code === 'agent_not_running') {
+              setStatus({ kind: 'not-running' });
+              return;
+            }
+          }
+          scheduleRetry(isCurrent);
           return;
         }
         if (!isCurrent()) {
@@ -169,34 +306,80 @@ export function Terminal({ sandboxName, wsUrl }: TerminalProps) {
         }
 
         let sawTerminalFrame = false;
-        const url = new URL(wsUrl, window.location.href);
+        const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
+        const path = agentTermPath(agentId);
+        const url = new URL(`${protocol}://${window.location.host}${path}`);
         url.searchParams.set('ticket', ticket);
         const ws = new WebSocket(url);
         wsRef.current = ws;
 
         const onSocketOpen = (): void => {
+          if (!isCurrent()) {
+            return;
+          }
           // The bridge attached at 0x0 (server default); re-deliver the fitted
           // geometry after every (re)attach by resetting the change tracker.
           lastCols = 0;
           lastRows = 0;
           fitAndSendGeometry();
+          clearStableTimer();
+          stableTimer = setTimeout(() => {
+            stableTimer = null;
+            if (isCurrent() && wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
+              attempt = 0;
+            }
+          }, RECONNECT_STABLE_MS);
         };
         const onSocketMessage = (event: MessageEvent): void => {
+          if (!isCurrent()) {
+            return;
+          }
           const raw = String(event.data);
           sawTerminalFrame = handleBridgeFrame(raw);
         };
-        const onSocketClose = (): void => {
+        const onSocketClose = (event: { code: number }): void => {
+          if (!isCurrent()) {
+            return;
+          }
+          clearStableTimer();
           if (sawTerminalFrame) {
             return;
           }
+          const code = event.code;
+          if (code === TERM_CLOSE_AGENT_NOT_RUNNING) {
+            setStatus({ kind: 'not-running' });
+            return;
+          }
+          if (code === TERM_CLOSE_NOT_FOUND) {
+            // The backend closes 4404 only when the gateway reports the
+            // sandbox missing after the handshake (e.g. stop/remove
+            // racing the attach); an agent that no longer exists or is no
+            // longer shared is instead a raw 404 at upgrade, surfaced
+            // through the mint retry path above.
+            setStatus({ kind: 'error', message: 'The sandbox was not found.' });
+            return;
+          }
+          // 1009 = ws maxPayload (oversized frame) — same fixed message as
+          // the in-band protocol-error close the backend sends for 4400.
+          if (code === TERM_CLOSE_INVALID_FRAME || code === 1009) {
+            setStatus({
+              kind: 'error',
+              message: 'The terminal connection was rejected (protocol error).',
+            });
+            return;
+          }
+          if (code === 1000) {
+            setStatus({ kind: 'closed', reason: 'connection closed' });
+            return;
+          }
           // Abnormal close without an in-band frame (bridge restart, network
-          // death) — still surface the reconnect control.
-          setStatus({ kind: 'closed', reason: 'connection lost' });
+          // death) — retry automatically instead of leaving a dead terminal.
+          scheduleRetry(isCurrent);
         };
 
         ws.onopen = onSocketOpen;
         ws.onmessage = onSocketMessage;
-        ws.onclose = onSocketClose;
+        ws.onclose = onSocketClose as (event: CloseEvent) => void;
       })();
     };
     openSocketRef.current = openSocket;
@@ -212,37 +395,50 @@ export function Terminal({ sandboxName, wsUrl }: TerminalProps) {
 
     return () => {
       disposed = true;
+      clearRetryTimer();
+      clearStableTimer();
       observer.disconnect();
-      wsRef.current?.close();
+      const ws = wsRef.current;
+      if (ws !== null) {
+        detachAndClose(ws);
+      }
       wsRef.current = null;
       term.dispose();
     };
-  }, [wsUrl, sandboxName]);
+    // A different agent id is a new target.
+  }, [agentId]);
 
   const handleReconnect = (): void => {
     const previous = wsRef.current;
     if (previous !== null) {
-      previous.close();
+      detachAndCloseRef.current?.(previous);
     }
+    wsRef.current = null;
     setStatus(null);
-    openSocketRef.current?.();
+    openSocketRef.current?.({ resetAttempts: true });
   };
+
+  const terminalLabel = `agent ${label}`;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', width: '100%' }}>
       <div
         ref={containerRef}
         role="application"
-        aria-label={`Terminal for sandbox ${sandboxName}`}
+        aria-label={`Terminal for ${terminalLabel}`}
         style={{ flex: 1, minHeight: 0 }}
       />
       {status !== null ? (
-        <div style={{ alignItems: 'center', display: 'flex', gap: 8, padding: 8 }}>
-          <span>{bannerTextFor(status)}</span>
-          <button type="button" onClick={handleReconnect}>
-            Reconnect
-          </button>
-        </div>
+        <Alert
+          isInline
+          variant={alertVariantFor(status)}
+          title={bannerTextFor(status)}
+          actionLinks={
+            showsReconnect(status) ? (
+              <AlertActionLink onClick={handleReconnect}>Reconnect</AlertActionLink>
+            ) : undefined
+          }
+        />
       ) : null}
     </div>
   );

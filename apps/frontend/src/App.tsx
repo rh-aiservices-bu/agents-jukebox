@@ -56,9 +56,9 @@ import { useConnection } from './contexts/ConnectionContext';
 import { useNotifications } from './contexts/NotificationContext';
 import { type Theme, useTheme } from './lib/theme';
 import { AccessDenied } from './pages/AccessDenied';
+import { AgentPage } from './pages/AgentPage';
 import { Login } from './pages/Login';
 import { NotFound } from './pages/NotFound';
-import { TerminalPage } from './pages/TerminalPage';
 import { DEFAULT_ROUTE, LOGIN_ROUTE, routes } from './routes';
 
 function StatusPage({
@@ -281,14 +281,6 @@ export function App() {
           element={auth.isAuthenticated ? <Navigate to={DEFAULT_ROUTE} replace /> : <Login />}
         />
         <Route
-          path="/terminal/:name"
-          element={
-            <ProtectedRoute>
-              <TerminalPage />
-            </ProtectedRoute>
-          }
-        />
-        <Route
           element={
             <ProtectedRoute>
               <Shell theme={theme} onThemeChange={setTheme} />
@@ -309,6 +301,7 @@ export function App() {
               }
             />
           ))}
+          <Route path="/agents/:id" element={<AgentPage />} />
           <Route path="*" element={<NotFound />} />
         </Route>
       </Routes>

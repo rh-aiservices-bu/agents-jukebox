@@ -5,7 +5,7 @@
 # "Pulled: …" and "Digest: …" there — used to end up glued onto the real
 # path, and every later `helm upgrade -f values "$release" "$tgz"` died
 # with "invalid chart URL format: Pulled: …" on an empty chart cache (a
-# fresh clone, or a fresh cluster's first `gateway` run). Stubs `helm`
+# fresh checkout, or a fresh cluster's first `gateway` run). Stubs `helm`
 # to behave exactly like that on `pull`, and `sha256sum` to bypass the
 # unrelated checksum pin. Standalone, not sourced by install.sh — run by
 # hand or from CI:

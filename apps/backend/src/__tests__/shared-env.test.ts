@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { type BackendConfig, DEFAULT_HARNESS_TEMPLATES, DEFAULT_PROVIDERS } from '../config.js';
+import { type BackendConfig, DEFAULT_HARNESS_CATALOG, DEFAULT_PROVIDERS } from '../config.js';
 import { readSharedEnv, type SharedEnvRequest } from '../shared-env.js';
 
 // The two SA credential file PATHS `readSharedEnv` forwards through the
@@ -19,20 +19,14 @@ function makeConfig(): BackendConfig {
     clientCert: Buffer.alloc(0),
     clientKey: Buffer.alloc(0),
     workspace: 'default',
-    cloneTemplate: 'repos-clone',
     sharedEnvConfigMap: 'shared-env',
     sharedEnvNamespace: 'test-ns',
-    gitProviderName: 'git-provider',
-    reposRoot: '/sandbox/repos',
-    harnessTemplates: { ...DEFAULT_HARNESS_TEMPLATES },
+    harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },
-    reposPvcClaim: 'repos-pvc',
     port: 3000,
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,
     termIdleCloseMs: 55000,
-    cloneSweepIntervalMs: 60_000,
-    cloneOrphanAgeMs: 600_000,
   };
 }
 

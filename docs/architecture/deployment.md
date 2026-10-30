@@ -16,11 +16,13 @@ One namespace `$NS` holds:
   namespace; sandboxes run in the same namespace);
 - the console release `agents-jukebox` (ServiceAccount, Role,
   RoleBinding `agents-jukebox-console`; ConfigMap
-  `agents-jukebox-shared-env`; PVC `repos-pvc`; Services
+  `agents-jukebox-shared-env`; Services
   `agents-jukebox-console` (3000) and `agents-jukebox-postgresql` (5432);
   Deployment `agents-jukebox-console` (container `console`, probes
   `/api/health`); StatefulSet `agents-jukebox-postgresql`; Route
-  `agents-jukebox`) — one image
+  `agents-jukebox`; ResourceQuota `agents-jukebox-storage` (optional,
+  off by default in the chart, turned on by dev-install —
+  `storageQuota.*`, #139) — one image
   `quay.io/rh-aiservices-bu/agents-jukebox:<tag>` serving `/api/*`, the
   `/term/<name>` websocket and the built SPA (SPA fallback for other GET
   paths, hashed `/assets/*` cached immutable, `index.html` `no-cache`).
@@ -36,7 +38,9 @@ Traffic:
 - console → gateway gRPC with the mTLS client cert **and** the OIDC
   bearer (client credentials of `agents-jukebox-gateway`);
 - console → PostgreSQL 5432;
-- console → Kubernetes API (`get` on the shared-env ConfigMap only,
+- console → Kubernetes API (`get` on the shared-env ConfigMap;
+  `get`/`create`/`delete`/`patch` on `persistentvolumeclaims` in the
+  release namespace for the per-agent volumes, #79 — see
   `console-role.yaml`).
 
 Mounted Secrets (file paths, invariant 3 — never a value):
@@ -55,8 +59,10 @@ per-pod store — both are safe only because the console is ONE replica
 (`replicaCount: 1`). Scaling to more than one replica needs a shared
 ticket store (#101); not built here.
 
-`repos-pvc`: the Phase 0–2 shared claim is still rendered (retired by
-ADR-010, removed in M8 item 8.7).
+`repos-pvc`: the Phase 0–2 shared claim is no longer rendered (removed in
+M8 item 8.7, #83); an upgraded install keeps it orphaned until an
+operator deletes it, see
+[§ Upgrading a release that rendered `repos-pvc`](#upgrading-a-release-that-rendered-repos-pvc).
 
 ## OLM operators
 
@@ -67,7 +73,7 @@ OLM/package-server is listed for completeness):
 | --- | --- | --- |
 | cert-manager operator | `v1.20.1` | Installed on the dev cluster; not required by either chart's defaults (the console Route is edge TLS with the router certificate; the gateway's certgen hook issues its mTLS Secrets) |
 | Red Hat Build of Keycloak operator | `v26.4.16-opr.1` | The Keycloak IdP (namespace `keycloak`) — configuration companion: the [Keycloak configuration guide](keycloak-configuration.md) |
-| OpenShift Data Foundation operator suite | `v4.20.19-rhodf` | The RWX CephFS storage class the repos PVC requires (see [Storage classes](#storage-classes)) |
+| OpenShift Data Foundation operator suite | `v4.20.19-rhodf` | The RWX CephFS storage class the per-agent volumes require (see [Storage classes](#storage-classes)) |
 | OpenShift OLM/package-server | cluster built-in | Operator lifecycle for the above |
 
 ## Not OLM operators
@@ -104,7 +110,68 @@ breach node etiquette (see S9 §1).
 
 | Class | Provisioner | Required for |
 | --- | --- | --- |
-| `ocs-external-storagecluster-cephfs` | ODF (CephFS) | The shared repos PVC — the RWX class both the S4 repos-PVC mount and the chart's `reposPvc.storageClass` require (`infra/helm/agents-jukebox/values.yaml`) |
+| `ocs-external-storagecluster-cephfs` | ODF (CephFS) | The per-agent volumes (`agentVolumes.storageClass`, #79) need an RWX class that binds **Immediately**: the backend waits for `Bound` before answering `POST /api/agents`, and a `WaitForFirstConsumer` class never binds without a pod attached (`infra/dev-install` fails its `check` step if the configured RWX class is not `Immediate`) |
+
+### `agentVolumes.*` (#79)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `agentVolumes.storageClass` | `AGENT_VOLUME_STORAGE_CLASS` | `ocs-external-storagecluster-cephfs` | Must be an RWX class with `volumeBindingMode: Immediate` (above). The backend code default is `''` (omit `storageClassName`, i.e. the cluster's own default class) — a footgun on a cluster whose default class is `WaitForFirstConsumer`; the chart and dev-install both always set this explicitly. |
+| `agentVolumes.size` | `AGENT_VOLUME_SIZE` | `10Gi` | Per-harness sizing is M10 (#90). |
+| `agentVolumes.bindTimeoutMs` | `AGENT_VOLUME_BIND_TIMEOUT_MS` | `60000` | How long `POST /api/agents` waits for the PVC to reach `Bound` before rolling back and answering `502 volume_provision_failed`. The Route's `route.timeoutSeconds` (`haproxy.router.openshift.io/timeout`) must exceed this plus margin, or a slow bind can return a client-visible timeout for a create that actually succeeded. |
+
+There is also an `AGENT_VOLUME_NAMESPACE` env var with no chart value: it
+must equal the gateway's sandbox namespace (both the RBAC Role and the
+gateway's admission check assume it), which in practice is always the
+console's own ServiceAccount namespace — leave it unset.
+
+### `agentRuntime.*` (#80)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `agentRuntime.deleteTimeoutMs` | `AGENT_SANDBOX_DELETE_TIMEOUT_MS` | `45000` | How long `DELETE /api/agents/:id` and `recreate` wait for the gateway to confirm the sandbox is gone before answering `504 agent_runtime_timeout`. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. `agentRuntime: null` (the chart's nil-safe default) renders nothing, falling back to the backend's compiled-in `45000`. Raising it past roughly 70 s needs `route.timeoutSeconds` raised too (below) — the worst case is one delete wait plus margin. |
+
+### `agentLimits.*` (#139)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `agentLimits.maxPerUser` | `AGENT_MAX_PER_USER` | `5` | `POST /api/agents` answers `409 agent_limit_reached` once a non-admin caller owns this many agents. `0` = no cap. Members of `console.auth.adminGroup` are exempt (the namespace storage quota below still bounds them). Runtime adjustment by a portal admin is #141 — until then this is deploy-time only (re-run `install.sh console` / `helm upgrade`). |
+
+### `storageQuota.*` (#139)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `storageQuota.enabled` | — (dev-install `STORAGE_QUOTA_ENABLED`) | `false` in the chart, `true` in dev-install | Renders a namespace `ResourceQuota` named `agents-jukebox-storage` capping PVC count and total requested storage. Off by default in the chart (a platform-admin opt-in — writing a `ResourceQuota` needs more than the namespace `admin` role; the console's own Role never requests `resourcequotas`, see `console-role.yaml`); dev-install turns it on by default. |
+| `storageQuota.persistentVolumeClaims` | — (dev-install `STORAGE_QUOTA_PVCS`) | `30` | Counts **every** PVC in the namespace, not just agent volumes — the PostgreSQL data PVC and the gateway's own data PVC count too (2 "infra" PVCs with the chart's current topology; an install upgraded from a release that still rendered `repos-pvc` also counts the orphaned claim), plus any PVC orphaned by `deleteData=false` (its row — and cap slot — is gone, but the PVC and its quota usage remain until a cluster admin reclaims it; see `agentLimits.*` above and ADR-010's amendment). Formula: `2 + maxPerUser × expected concurrent users + headroom`. Required when `storageQuota.enabled` is true — `helm template`/`install` fails loud if unset. |
+| `storageQuota.requestsStorage` | — (dev-install `STORAGE_QUOTA_STORAGE`) | `300Gi` | Same accounting, by requested storage: ~2Gi of infra PVCs (PostgreSQL 1Gi + gateway data 1Gi at their current sizes; an upgraded install also counts the orphaned `repos-pvc` 10Gi until it is deleted) plus `maxPerUser × expected concurrent users × agentVolumes.size`. Required when `storageQuota.enabled` is true. Must include a Kubernetes quantity suffix (`Mi`/`Gi`/`Ti`) — a bare number such as `300` is bytes, not gigabytes, and every subsequent agent-volume create would then fail; the chart's `storage-quota.yaml` `fail`s the render if the suffix is missing (dev-install's own validator checks the same shape). |
+
+This object is chart-owned: `helm upgrade` re-renders it (shrinking or
+growing the quota), setting `storageQuota.enabled: false` and
+upgrading removes it, and `helm uninstall` removes it along with the
+rest of the release — there is nothing here for an operator to clean
+up by hand.
+
+A newly created `ResourceQuota` counts PVCs that already exist in the
+namespace immediately — `status.used` includes the PostgreSQL, gateway
+PVCs from the first `helm upgrade` that enables it, before any
+agent is created (verified live, `verify-139-r1`). If usage already
+meets or exceeds `hard` — a quota sized too small, or infra PVCs alone
+filling it — nothing already bound is evicted, but **every** new PVC
+create is denied, including a legitimate re-creation of
+`data-agents-jukebox-postgresql-0` or `openshell-data-openshell-0` after
+a manual delete (their `persistentVolumeClaimRetentionPolicy` is
+`Retain`, so this only happens by hand or on a same-name re-install).
+Size the quota generously, or disable it while reclaiming space.
+
+For a short window right after the quota is created, the Kubernetes API
+server may not yet have computed `status.used`; a PVC `create` in that
+window is denied with a `403 Forbidden` whose message says `status
+unknown for quota` instead of `exceeded quota`. `isQuotaExceeded`
+(`apps/backend/src/agents/volumes.ts`) does not match that phrase, so
+the console answers its usual `502 volume_provision_failed` (with a
+harmless rollback `DELETE`) rather than `507 storage_quota_exceeded`
+for this specific transient case; it clears itself within a few seconds
+and a retry succeeds.
 
 ## Prerequisites
 
@@ -240,10 +307,7 @@ anywhere in this repo).
 ### 8. Console release — `console`
 
 Installs/upgrades the `agents-jukebox` release: the image tag (and
-digest, when pinned), `gitProviderName: github-clone` (the dev-install
-recipe's explicit choice — the chart's own default stays
-`git-provider` unchanged, see
-[§ Upgrading from a 0.3.x install](#upgrading-from-a-03x-install)),
+digest, when pinned),
 `console.openshell.gatewayUrl` pointed at the in-cluster
 `openshell.$NS.svc.cluster.local:8080` Service (the chart's own default
 hardcodes the `openshell` namespace, which is wrong whenever `$NS`
@@ -256,11 +320,11 @@ issuer/client id/public URL. Waits for the Deployment to roll out.
 Provider credentials are never created, read or relayed by
 `install.sh` (invariant 3, ADR-012) — only a human, in their own shell,
 runs [`infra/dev-install/providers.md`](../../infra/dev-install/providers.md):
-add the gateway via device-code login, then create the `github-clone`
-provider and the five MaaS providers. None of the remaining steps
-(`profiles`/`templates`/`verify`) need a provider to exist, so
-`install.sh all` runs straight through them and prints this pointer
-only at the very end, as a reminder.
+add the gateway via device-code login, then create the `github`
+provider and the five MaaS providers. Neither of the remaining steps
+(`profiles`/`verify`) needs a provider to exist, so `install.sh all`
+runs straight through them and prints this pointer only at the very
+end, as a reminder.
 
 ### 10. Provider profiles — `profiles`
 
@@ -269,26 +333,13 @@ Converges the six platform provider profiles
 `MAAS_HOST`) against the gateway, through the console pod's own ops CLI
 — the recipe never talks to the gateway's SDK directly, since only the
 console pod holds the service credential (invariant 4). See
-[§ Re-seeding profiles and templates](#re-seeding-profiles-and-templates-after-an-image-bump).
+[§ Re-seeding profiles](#re-seeding-profiles-after-an-image-bump).
 
-### 11. Sandbox templates — `templates`
-
-Converges the six sandbox templates the same way, through the same ops
-CLI call inside the console pod.
-
-### 12. Verify — `verify`
+### 11. Verify — `verify`
 
 Automated checks; the browser login and the checks
 [§ Fresh-namespace walk-through](#fresh-namespace-walk-through) lists
 stay manual.
-
-### Optional: seed repos — `seed-repos`
-
-Not part of `install.sh all`'s default run — only when named explicitly
-(`install.sh seed-repos`). Copies
-[`infra/dev-install/repos/AGENTS.md`](../../infra/dev-install/repos/AGENTS.md)
-onto the repos PVC if `.config/AGENTS.md` is absent there; it never
-clones anything.
 
 ## Upgrading from a 0.3.x install
 
@@ -301,12 +352,9 @@ than inherited from a previous release:
   render or upgrade with no tag set fails loudly instead of resolving
   to the stale `"0.3.3"` default that pointed at an image that doesn't
   exist. Set `CONSOLE_TAG` in the params file.
-- **`gitProviderName` is set explicitly by the recipe** (`github-clone`)
-  — the chart's own default is still `git-provider` for chart
-  consumers who don't use this recipe; a hand-run `helm upgrade
-  --reuse-values` from before #118 would have kept whatever value was
-  already live, but `install.sh console`'s `--reset-values` does not
-  carry anything forward silently.
+- **The shared-claim values and the git provider name value are gone**
+  from the chart (#83); an old overlay still carrying them is ignored,
+  not rejected.
 
 ## PostgreSQL
 
@@ -382,42 +430,43 @@ a Postgres advisory lock, so the first console pod to reach
 migrations. The first console pod may restart a few times until
 PostgreSQL's readiness probe passes — this is expected, not a failure.
 
-## Re-seeding profiles and templates after an image bump
+## Re-seeding profiles after an image bump
 
-The six sandbox templates and the six platform provider profiles are
-baked at install time and do not pick up a later pin change
-(`config.ts`'s `DEFAULT_HARNESS_TEMPLATES`/`DEFAULT_CLONE_TEMPLATE`, or
-a profile YAML edit) on their own. Re-converge an already-deployed
-console to the repo's current desired state with the backend's own ops
-CLI (`apps/backend/src/ops/`, #118), run inside the console pod exactly
-as `install.sh` runs it:
+The six platform provider profiles are baked at install time and do not
+pick up a later profile YAML edit on their own. Re-converge an
+already-deployed console to the repo's current desired state with the
+backend's own ops CLI (`apps/backend/src/ops/`, #118), run inside the
+console pod exactly as `install.sh` runs it:
 
 ```sh
-./infra/dev-install/install.sh -p logs/dev-install/<ns>.env profiles templates
+./infra/dev-install/install.sh -p logs/dev-install/<ns>.env profiles
 ```
 
 or, equivalently, `oc -n "$NS" exec -i deploy/agents-jukebox-console -c
-console -- node apps/backend/dist/ops/cli.js templates` (and `profiles`,
-fed the six repo YAMLs as a JSON array on stdin — see
-`infra/dev-install/lib/ops.sh`) if you'd rather not touch the params
-file. Both are safe to re-run any number of times: each converges
-per-resource (create/update/leave alone) rather than deleting and
-re-creating everything on every call.
+console -- node apps/backend/dist/ops/cli.js profiles`, fed the six
+repo YAMLs as a JSON array on stdin (see `infra/dev-install/lib/ops.sh`)
+if you'd rather not touch the params file. It is safe to re-run any
+number of times: it converges per-resource (create/update/leave alone)
+rather than deleting and re-creating everything on every call.
 
 This is deliberately **operator-invoked, never wired into console
 startup** — `apps/backend/src/index.ts` seeds nothing on boot. An
-automatic reseed on every pod start would mean a template/profile edit
+automatic reseed on every pod start would mean a profile edit
 mid-rollout silently changes what's live for in-flight sandboxes with
 no operator in the loop; re-seeding stays a decision someone makes, not
 a side effect of a deploy.
 
-The shared-env ConfigMap carries two optional MaaS inference keys,
-`JUKEBOX_LLM_BASE_URL` and `JUKEBOX_LLM_MODEL` (#70; `overview.md` §
-Inference wiring); dev-install's `cluster.sh step_console` fills them
-in from `MAAS_HOST`/`MAAS_MODEL`. Changing either takes the same
-`install.sh templates` (or `ops templates`) re-seed as any other
-shared-env change, and only affects *new* sandboxes — ADR-006's
-existing consequence, unchanged.
+There is no equivalent step for agent sandboxes (#80, ADR-010
+amendment): an agent's create request is composed inline, from the
+harness catalog and the shared-env ConfigMap, at the moment the sandbox
+is created or recreated (`agents/runtime.ts`'s `createSandbox`) — never
+from a baked template. A harness-catalog image pin or a shared-env
+change (the two optional MaaS inference keys, `JUKEBOX_LLM_BASE_URL`
+and `JUKEBOX_LLM_MODEL` — #70; `overview.md` § Inference wiring; filled
+in by dev-install's `cluster.sh step_console` from
+`MAAS_HOST`/`MAAS_MODEL`) takes effect on the next console rollout with
+no re-seed step at all, and only affects *new* or *recreated* sandboxes
+— ADR-006's existing consequence, unchanged.
 
 ## Console login (Keycloak)
 
@@ -523,8 +572,8 @@ Follow [`infra/dev-install/README.md`](../../infra/dev-install/README.md):
 `./infra/dev-install/install.sh all`, then the providers (step 9), then
 its § Manual acceptance. `install.sh verify` covers the automated checks
 (pods Ready, Route admitted, gateway OIDC log line, `/api/health` 200,
-`/api/auth/me` 401, `/api/auth/login` 302 to the realm, profiles and
-templates 6/6). The recipe was trialled end to end on a fresh namespace
+`/api/auth/me` 401, `/api/auth/login` 302 to the realm, profiles
+6/6). The recipe was trialled end to end on a fresh namespace
 in 2026-10 (#118, PR #127; `docs/project/status.md`).
 
 Checks the README does not list, worth doing on a new cluster:
@@ -536,7 +585,7 @@ Checks the README does not list, worth doing on a new cluster:
 - `curl -fsS "$PUBLIC_URL/api/auth/info"` →
   `{"mode":"oauth","oauthLoginUrl":"/api/auth/login"}`;
 - in the browser, after the SSO login: the username is in the masthead,
-  the Administration page opens, `$PUBLIC_URL/api/sandboxes` returns
+  the Administration page opens, `$PUBLIC_URL/api/agents` returns
   200 JSON (console → gateway over mTLS + bearer), and user menu → Log
   out passes through Keycloak's logout confirmation page back to the
   login page.
@@ -555,16 +604,343 @@ helm -n "$NS" uninstall openshell   # removes its cluster-scoped openshell-node-
 oc delete project "$NS"             # also deletes the retained data-agents-jukebox-postgresql-0 PVC
 ```
 
-The repos PVC (`reposPvc.name`) carries a `helm.sh/resource-policy:
-keep` annotation (#118), so `helm -n "$NS" uninstall agents-jukebox`
-leaves it behind on purpose — a redeploy into the same namespace finds
-its cloned repos still there. `oc delete project "$NS"` still removes
-it along with everything else, since the keep policy only protects
-against a Helm uninstall, not a namespace delete. To drop it without
-deleting the whole namespace: `oc -n "$NS" delete pvc <reposPvc.name>`
-explicitly.
+Also see
+[§ Upgrading a release that rendered `repos-pvc`](#upgrading-a-release-that-rendered-repos-pvc)
+for the `repos-pvc` claim an upgraded namespace still holds.
 
 Also remove the three `$PUBLIC_URL` entries from the console client.
+
+## Upgrading a release that rendered `repos-pvc`
+
+The `repos-pvc` template is gone (#83). The live claim carries
+`helm.sh/resource-policy: keep`, so `helm upgrade` does not delete it:
+Helm simply stops tracking it, and it keeps counting against
+`storageQuota`. Deleting it destroys the shared repositories, so it is a
+separate data decision that needs the data owner's approval for the
+claim itself; no sandbox cleanup implies it.
+
+A pod listing cannot clear the claim: a stopped sandbox has no pod, but
+its `Sandbox` custom resource keeps its volumes and its next Start
+mounts them again. Keep the claim unless all three hold:
+
+1. [§ Storage check](#storage-check) reads both kinds successfully and
+   no row lists `repos-pvc` under `claims`;
+2. every sandbox the gateway lists in **every** workspace has exactly
+   one `Sandbox` row with its `id`, and that row has `selectable: true`.
+   The gateway must be the one the runbook's Prerequisites tie to
+   `$NS`; otherwise the inventory is **unknown**.
+   List them with the [§ Discovery](#discovery-read-only) command after
+   adding `--all-workspaces` to the `sandbox list` options (after
+   `sandbox list`, next to `--page-size`: it belongs to that subcommand,
+   not to the global options before it), and follow every page. It
+   overrides the `--workspace` that stays on the line and needs gateway
+   platform-admin rights (an operator principal or the gateway's admin
+   role): `PermissionDenied` or any other failed page leaves the
+   inventory **unknown**, never partial or empty. The CLI cannot show
+   what any other sandbox would mount, so it counts as still
+   referencing the claim: resolve it first (an agent's through the
+   console, anything else through
+   [§ Operator runbook](#operator-runbook-foreign-or-legacy-gateway-sandboxes));
+3. the data owner approves deleting the claim.
+
+```sh
+oc -n "$NS" delete pvc repos-pvc
+```
+
+`helm rollback` to a revision that still rendered it re-adopts the same
+claim: verified live on 2026-10-26 (rev 29 upgrade, rev 30 rollback to 28),
+the UID and creationTimestamp were unchanged and Helm logged
+`resource exists on cluster but not in original release, using cluster state as baseline`
+(see `docs/project/lessons.md`, "A chart upgrade that drops a PVC template
+carrying `helm.sh/resource-policy: keep`"). `oc delete project "$NS"` removes
+it with everything else.
+
+## Operator runbook: foreign or legacy gateway sandboxes
+
+The console reaches gateway sandboxes only through the agent routes;
+the #83 cutover retired every generic sandbox route. Two cases need the
+`openshell` CLI: a **foreign-name conflict** (an agent start, stop,
+recreate or delete answers 409 `sandbox_name_conflict`: another
+gateway resource holds the agent's stored sandbox name) and
+**pre-agent legacy sandboxes** (worker/clone sandboxes from before the
+agent console, invisible to it). Everything here is read-only except
+one manual, separately approved single-name delete. Contracts are
+pinned to OpenShell 0.1.5: the CLI's
+<https://docs.nvidia.com/openshell/v0.1.5/how-it-works/sandboxes/overview.md>
+and the Kubernetes driver's storage model,
+<https://github.com/NVIDIA/OpenShell/blob/v0.1.5/crates/openshell-driver-kubernetes/README.md#workspace-persistence>.
+
+### Prerequisites
+
+- An `openshell` CLI matching the gateway, and an explicitly chosen
+  **registered gateway name** and **workspace** (the console's
+  `console.openshell.workspace`, default `default`): every command
+  passes both, because `--workspace` otherwise silently defaults.
+- Proof that this registered gateway is the release in `$NS`: the
+  endpoint `openshell gateway list` shows for that name must reach
+  `svc/openshell` in `$NS`, through a port-forward to that service you
+  started yourself (dev install: the port-forward in providers.md
+  below) or a Route or other forwarding you have verified ends there.
+  Equal gateway ids prove nothing here: every default install uses the
+  id `openshell`. If you cannot confirm it, every result below is
+  **unknown** and every claim stays.
+- Normal operator/admin gateway credentials; for the dev install only,
+  the login and port-forward steps are in
+  [infra/dev-install/providers.md](../../infra/dev-install/providers.md).
+  Do not weaken TLS verification: never pass `--gateway-endpoint` or
+  `--gateway-insecure`.
+- A shell without the CLI's endpoint and TLS overrides: run
+  `unset OPENSHELL_GATEWAY_ENDPOINT OPENSHELL_GATEWAY_INSECURE` first
+  (do not print the environment to check). An exported endpoint
+  replaces the registered gateway's stored address while the CLI still
+  presents that gateway's credentials, and the second variable turns
+  certificate verification off.
+- `oc` read access to `$NS`, where the gateway keeps its `Sandbox`
+  custom resources, pods and non-secret config (§ Console topology).
+- A console admin session for the inventory below. The console cookie
+  authenticates `/api/*` on the console only; it is never a gateway
+  credential.
+- A maintenance window: no competing create, recreate or rename while
+  you work, because discovery pages and the delete are not one
+  transaction.
+
+### Discovery (read-only)
+
+List the chosen gateway and workspace one page at a time. The `jq`
+program projects inside the pipe, so the raw CLI JSON (annotations,
+diagnostics) never reaches a terminal or a file; it keeps `id`, `name`,
+`workspace`, `phase`, the two ownership labels (`kind` =
+`agents-jukebox.io/kind`, `agent` = `agents-jukebox.io/agent`, `null` =
+absent; gateway labels, not Kubernetes labels) and `next_page_token`.
+
+```sh
+GATEWAY='REPLACE-ME'     # registered gateway NAME, not its URL
+WORKSPACE='REPLACE-ME'   # the console's workspace
+PAGE_TOKEN=''            # empty for page 1, then the previous page's next_page_token
+openshell --gateway "$GATEWAY" --workspace "$WORKSPACE" sandbox list \
+  -o json --page-size 100 --page-token "$PAGE_TOKEN" \
+  | jq -en 'input
+      | if (.sandboxes | type) == "array" and (.next_page_token | type) == "string"
+           and all(.sandboxes[]; (.id | type) == "string" and (.name | type) == "string")
+        then {next_page_token, sandboxes: [.sandboxes[] | {id, name, workspace, phase,
+               kind: .labels["agents-jukebox.io/kind"], agent: .labels["agents-jukebox.io/agent"]}]}
+        else error("not a sandbox list response") end' \
+  || echo 'list FAILED or malformed: NOT an empty inventory' >&2
+```
+
+Repeat with `PAGE_TOKEN` set to the printed `next_page_token` until it
+is empty; the first page is not the inventory. Empty, invalid or
+wrongly shaped input makes `jq` exit non-zero, so a failed login or CLI
+error prints the warning, never an empty list. `"sandboxes": []` means
+an empty workspace only when `WORKSPACE` is the console's workspace and
+every row carries that `workspace`.
+
+Then read the console's complete inventory, signed in as an admin:
+`$PUBLIC_URL/api/auth/me` must list `admin` in `roles` (a non-admin
+session also gets a valid array, but only the agents it can see), then
+`$PUBLIC_URL/api/agents` returns a plain array (no pagination) of agent
+summaries with `id` and `sandboxName`. An error object, a login page or
+a non-admin session is not "no agents". Scripted, use an existing
+protected cookie jar (`curl -b`; never a token, cookie value or password
+on argv) and require `jq -e 'type == "array"'`.
+
+### Candidate rules (advisory, not authorization)
+
+A row carrying `agents-jukebox.io/kind=agent` or any
+`agents-jukebox.io/agent` binding is console-managed: normal agent
+lifecycle, never generic cleanup. Match rows to console rows: `agent`
+equal to a console `id` is that agent's own sandbox; a row named like a
+console `sandboxName` but with another or no `agent` binding is the
+conflict case; a row with neither label and a name no console row has
+is a legacy candidate. A missing label, a missing name prefix or
+absence from one list never proves a sandbox is orphaned. On ambiguous
+metadata, such as an ownership label matching no console row or `kind`
+without `agent`, stop and escalate to the owners.
+
+### Foreign-name conflict (409 `sandbox_name_conflict`)
+
+The console's label guard (`assertOwnedByAgent` in
+`apps/backend/src/agents/runtime.ts`) answers 409 when the resource
+holding the agent's stored name does not carry this agent's binding.
+Record the agent's `id` and `sandboxName` from the current console row,
+then read that exact resource with the same projection (the raw detail
+JSON also carries the full sandbox policy):
+
+```sh
+AGENT_SANDBOX='REPLACE-ME'   # sandboxName from the console row (agent-<13 hex>)
+openshell --gateway "$GATEWAY" --workspace "$WORKSPACE" sandbox get "$AGENT_SANDBOX" -o json \
+  | jq -en 'input
+      | if (.id | type) == "string" and (.name | type) == "string"
+        then {id, name, workspace, phase,
+              kind: .labels["agents-jukebox.io/kind"], agent: .labels["agents-jukebox.io/agent"]}
+        else error("not a sandbox response") end' \
+  || echo 'get FAILED or malformed: not proof the name is free' >&2
+```
+
+`agent` equal to the console row's `id` (the agent id, not the gateway
+`id` above) is this agent's own sandbox: normal lifecycle, not a
+foreign remedy. `agent` and `kind` both `null` is a
+foreign resource: run [§ Storage check](#storage-check) for it and
+propose it for § Remedy. Any other combination is ambiguous: stop and
+escalate. Once § Remedy confirms the resource is gone, retry the
+original console action.
+
+### Pre-agent legacy sandboxes
+
+Legacy candidates are discovery rows with neither ownership label whose
+name no console row has; they never appear in `GET /api/agents`.
+Record each one's `id`, `name`, `workspace` and `phase`, run
+[§ Storage check](#storage-check) for it, and confirm each exact
+candidate individually with its owner before § Remedy. Never select
+candidates by name prefix or selector.
+
+### Storage check
+
+The CLI cannot show a sandbox's volumes (0.1.5 `sandbox get -o json`
+has no volume list), and a stopped sandbox has no pod. Its `Sandbox`
+custom resource holds them: Start reuses that resource's saved pod
+volume list (and refuses a resource without one), and delete removes
+the resource together with the storage it owns (driver README above).
+
+First fix the gateway's own id and where its driver looks: the driver
+starts or deletes only a resource labelled with that id
+(`openshell.ai/gateway-id`), and in `shared` mode looks only in its
+configured namespace. Take both from the OpenShell release's
+non-secret config, never from a `Sandbox` resource, a token or a
+credential file:
+
+```sh
+oc -n "$NS" get configmap openshell-config -o json \
+  | jq -enr 'input
+      | if .kind == "ConfigMap" and (.data["gateway.toml"] | type) == "string"
+           and .data["gateway.toml"] != ""
+        then .data["gateway.toml"] else error("no gateway.toml") end' \
+  | grep -nE '^\[|^(gateway_id|namespace|workspace_mode) = ' \
+  || echo 'config read FAILED or malformed: every row unknown' >&2
+```
+
+`openshell-config` is `<release full name>-config`; the release
+`openshell` has the full name `openshell` through the 0.1.5 chart's
+default `nameOverride` (a renamed release finds nothing: unknown). The
+filter prints only TOML table headers and lines starting with those
+three keys: a line filter over the chart's rendered TOML, not a TOML
+parser, so read each key under the nearest header above it. Expect,
+under `[openshell.drivers.kubernetes]`, exactly one `gateway_id`, one
+`namespace` equal to `$NS` and `workspace_mode = "shared"`, and under
+`[openshell.gateway.gateway_jwt]` one `gateway_id` with the same value
+(the chart defaults both to the release's full name). Another mode or
+namespace, a missing or repeated key, a key you cannot place under its
+header, the warning, or an id you cannot confirm with the gateway's
+administrator leaves every row below **unknown**. The id pins the
+driver's labels, not the server the CLI reaches: that is the endpoint
+check in Prerequisites.
+
+Then read the resources (stopped ones included) and the pods in `$NS`.
+The program reports claims only from the fields the driver uses: the
+`persistentVolumeClaim.claimName` of each saved pod volume (a pod's own
+volumes for pods) and the names in `volumeClaimTemplates`. A resource
+whose `metadata` is not an object with a non-empty string `name`, a
+`Sandbox` without a saved volume list, or a malformed label,
+annotation, volume or template entry fails the read of that whole
+kind. Missing labels or annotations only make a row unselectable, and
+a pod without volumes is valid and lists none.
+
+```sh
+GATEWAY_ID='REPLACE-ME'   # the single value confirmed above
+for KIND in sandboxes.agents.x-k8s.io pods; do
+  oc -n "$NS" get "$KIND" -o json \
+    | jq -en --arg gw "$GATEWAY_ID" '
+        def obj: if . == null then {} elif type == "object" then . else error("bad metadata") end;
+        def meta: if type == "object" and (.name | type) == "string" and .name != ""
+            then . else error("no resource name") end;
+        def claims: map(if type != "object" then error("bad volume")
+            elif .persistentVolumeClaim == null then empty
+            elif (.persistentVolumeClaim | type) == "object"
+                 and (.persistentVolumeClaim.claimName | type) == "string"
+            then .persistentVolumeClaim.claimName
+            else error("bad volume claim") end) | unique;
+        input
+        | if (.items | type) == "array" then . else error("not a list") end
+        | [.items[] | (.metadata | meta) as $m
+           | if .kind == "Sandbox" then
+               ($m.labels | obj) as $l | ($m.annotations | obj) as $a
+               | {kind, name: $m.name, id: $l["openshell.ai/sandbox-id"],
+                  selectable: (($l["openshell.ai/sandbox-id"] | type) == "string"
+                    and $a["openshell.ai/sandbox-id"] == $l["openshell.ai/sandbox-id"]
+                    and $l["openshell.ai/managed-by"] == "openshell"
+                    and $l["openshell.ai/gateway-id"] == $gw),
+                  claims: (.spec.podTemplate.spec.volumes
+                    | if type == "array" then claims else error("no saved volume list") end),
+                  claim_templates: (.spec.volumeClaimTemplates
+                    | if . == null then []
+                      elif type == "array" then map(.metadata.name
+                        | if type == "string" then . else error("bad claim template") end)
+                      else error("bad claim templates") end)}
+             elif .kind == "Pod" then
+               {kind, name: $m.name, claims: (.spec.volumes
+                 | if . == null then [] elif type == "array" then claims
+                   else error("bad pod volumes") end)}
+             else error("unexpected kind") end]' \
+    || echo "$KIND read FAILED or malformed: references unknown" >&2
+done
+```
+
+The candidate's retained storage is the one `Sandbox` row whose `id`
+(its `openshell.ai/sandbox-id` label) equals the candidate's gateway
+`id`, and only if that row has `selectable: true`: the labels the
+driver's own lookup needs (`managed-by=openshell` and this gateway's
+`gateway-id`) plus a `sandbox-id` annotation equal to the label. Its
+`claims` are claims it mounts but does not own (the delete leaves
+them); each `claim_templates` entry is a claim it owns, which the
+delete removes (spike S5 saw `workspace-<workspace>--<name>`; match it
+in `oc -n "$NS" get pvc`). No such row, more than one row with that
+`id`, `selectable: false`, or a failed or malformed read means its
+references are **unknown**, never "no volumes". The driver also checks
+the resource's namespace and UID against the gateway's record, which
+the CLI does not show: one selectable row in `$NS` is the closest check
+available here. Put the row, or "unknown", in the approval record and
+take every owned or unknown claim to its data owner first. This
+runbook never deletes a PVC; `repos-pvc` has its own decision in
+[§ Upgrading a release that rendered `repos-pvc`](#upgrading-a-release-that-rendered-repos-pvc).
+
+### Remedy (manual, per-resource approval)
+
+One resource at a time, inside the maintenance window, only after the
+checks above and an explicit approval that names the resource's gateway,
+workspace, `name` and `id` and settles its storage question. The block
+starts from `unset`, which also drops the CLI's endpoint and TLS
+overrides, and takes all four from that approval record, never from
+earlier shell state, then re-reads the live resource: it deletes only
+if `id`, `name` and `workspace` still match **and** it carries neither
+ownership label (labels that are not an object stop it too), so a
+stale value fails the check instead of deleting. The CLI deletes by
+name alone: another actor could re-take the name between the check and
+the delete, so this narrows the race but never closes it.
+
+```sh
+unset GATEWAY WORKSPACE SANDBOX SANDBOX_ID OPENSHELL_GATEWAY_ENDPOINT OPENSHELL_GATEWAY_INSECURE
+GATEWAY='REPLACE-ME'      # all four from the approval record
+WORKSPACE='REPLACE-ME'
+SANDBOX='REPLACE-ME'      # exact sandbox name
+SANDBOX_ID='REPLACE-ME'   # its gateway id
+openshell --gateway "$GATEWAY" --workspace "$WORKSPACE" sandbox get "$SANDBOX" -o json \
+  | jq -en --arg id "$SANDBOX_ID" --arg name "$SANDBOX" --arg ws "$WORKSPACE" \
+      'input
+       | (.labels | if . == null then {} elif type == "object" then .
+                    else error("labels not an object") end) as $l
+       | .id == $id and .name == $name and .workspace == $ws
+         and ($l | has("agents-jukebox.io/agent") or has("agents-jukebox.io/kind") | not)' \
+  && openshell --gateway "$GATEWAY" --workspace "$WORKSPACE" sandbox delete "$SANDBOX"
+```
+
+Documenting this command does not grant or exercise it. Never use
+`--all`, several names, piped or looped deletes, `kubectl delete` as a
+bypass, quota changes or provider deletion. A returned delete is not
+completion (`deletion accepted; cleanup is pending`), and an
+already-absent name also reports success: confirm absence with an
+exact-name `sandbox get` until the CLI reports the sandbox as not found
+(a connection or authorization error is not absence), then repeat
+§ Storage check if a claim decision depends on it.
 
 ## Fresh-cluster gotchas
 
@@ -580,7 +956,7 @@ step 1 (`namespace`) reads; its values default `1000790000` is the dev
 `openshell` range only. Sandbox pods and PostgreSQL need no override.
 
 **fsGroup makes CephFS RWX shareable** across pods without per-file
-chmod; `/sandbox/repos` showed `0:1000790000`. `kubectl cp` cannot write
+chmod; a shared mount showed `0:1000790000`. `kubectl cp` cannot write
 into a `restricted-v2` CephFS mount — write through a shell in a pod
 instead.
 

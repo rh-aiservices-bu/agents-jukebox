@@ -2,8 +2,10 @@
 # install.sh — reproducible dev-environment install recipe (#118): one
 # namespace holding a Keycloak realm (reconciled through the admin API,
 # never `partialImport` — that regenerates client UUIDs/secrets), a gateway
-# release, a console release, six platform provider profiles and six
-# sandbox templates. Every step converges (GET/merge/PUT, or `helm upgrade
+# release, a console release and six platform provider profiles. Every
+# agent sandbox is created inline at runtime (#80, ADR-014 amended) — there
+# is no sandbox template step anymore. Every step converges (GET/merge/PUT,
+# or `helm upgrade
 # --install`) and prints "unchanged" when a second run finds nothing to
 # do — `./install.sh all` twice in a row with no diffs is the idempotency
 # test (ADR-014).
@@ -17,9 +19,7 @@
 #   STEP…  — run one or more named steps directly, in the order given.
 #
 # Steps, in order: check, namespace, controller, gateway, realm,
-# oidc-secret, oidc-enable, console-secrets, console, profiles, templates,
-# verify. 'seed-repos' is optional — it only runs when named explicitly,
-# never as part of 'all'.
+# oidc-secret, oidc-enable, console-secrets, console, profiles, verify.
 #
 # Params file: allowlisted KEY=value pairs, never `source`d (lib/common.sh
 # parses it line by line). Default path: <repo>/logs/dev-install/${AJ_NS}.env
@@ -30,10 +30,11 @@
 # ever printed to stdout/stderr, ever written to a file this repo tracks,
 # and never lands in $TMPD or shell history. The Keycloak admin password,
 # the gateway client secret, and the generated console/PG secrets all flow
-# by pipe, /dev/stdin or process substitution only. The one secret this
-# recipe persists to disk — the generated test-user password — goes to a
-# 0600 file under logs/credentials/dev-install/ (gitignored); only its PATH
-# is ever printed. This script never takes a secret as an argument or an
+# by pipe, /dev/stdin or process substitution only. The secrets this
+# recipe persists to disk — the generated test-user passwords, one per
+# TEST_USER/TEST_USERS_NONADMIN username — go to 0600 files under
+# logs/credentials/dev-install/ (gitignored); only their paths are ever
+# printed. This script never takes a secret as an argument or an
 # env var, and provider credentials are never its concern at all — see
 # providers.md, run by the user in their own shell.
 set -euo pipefail
@@ -58,8 +59,8 @@ source "$SCRIPT_DIR/lib/keycloak.sh"
 # shellcheck source=infra/dev-install/lib/ops.sh disable=SC1091
 source "$SCRIPT_DIR/lib/ops.sh"
 
-ALL_STEPS=(check namespace controller gateway realm oidc-secret oidc-enable console-secrets console profiles templates verify)
-VALID_STEPS=(check namespace controller gateway realm oidc-secret oidc-enable console-secrets console profiles templates seed-repos verify)
+ALL_STEPS=(check namespace controller gateway realm oidc-secret oidc-enable console-secrets console profiles verify)
+VALID_STEPS=(check namespace controller gateway realm oidc-secret oidc-enable console-secrets console profiles verify)
 
 usage() {
   cat <<EOF
@@ -67,7 +68,6 @@ Usage: install.sh [-p PARAMS_FILE] <check|list|all|STEP...>
 
 Steps, in order:
 $(printf '  %s\n' "${ALL_STEPS[@]}")
-  seed-repos   (optional — only runs when named explicitly)
 
 Default params file: <repo>/logs/dev-install/\${AJ_NS}.env
 (set AJ_NS, or pass -p PARAMS_FILE). See params.env.example.
@@ -109,10 +109,10 @@ run_all() {
   # console_available is true on any successful run — the old "stop and
   # print the pointer only if NOT yet Available" branch never actually
   # fired, and the operator never saw where to go set up providers
-  # (review finding S1). Run profiles/templates/verify regardless (they
-  # don't need providers to exist), then print the pointer unconditionally
-  # at the end, every time, as a plain reminder of where providers live.
-  for s in profiles templates verify; do
+  # (review finding S1). Run profiles/verify regardless (they don't need
+  # providers to exist), then print the pointer unconditionally at the
+  # end, every time, as a plain reminder of where providers live.
+  for s in profiles verify; do
     run_step "$s"
   done
   print_provider_pointer
@@ -145,7 +145,6 @@ main() {
 
   if [ "$cmd" = "list" ]; then
     printf '%s\n' "${ALL_STEPS[@]}"
-    echo "seed-repos (optional)"
     exit 0
   fi
 

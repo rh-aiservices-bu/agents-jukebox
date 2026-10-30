@@ -6,8 +6,8 @@ import { anonymousApi, authenticatedApi, ME_ADMIN } from './test/fixtures';
 import { renderWithProviders } from './test/renderWithProviders';
 
 vi.mock('./term/Terminal', () => {
-  function Terminal(props: { sandboxName: string; wsUrl: string }): string {
-    return `${props.sandboxName}@${props.wsUrl}`;
+  function Terminal(props: { agentId?: string }): string {
+    return `${props.agentId}`;
   }
   return { Terminal };
 });
@@ -68,7 +68,7 @@ describe('App', () => {
       await screen.findByRole('heading', { name: 'agents-jukebox', level: 1 }),
     ).toBeInTheDocument();
     expect(await screen.findByText('No agents yet')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Create agent' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Create agent' })).toBeEnabled();
     expect(screen.getByText(`Version ${__APP_VERSION__}`)).toBeInTheDocument();
     const link = screen.getByRole('link', { name: 'Source on GitHub' });
     expect(link).toHaveAttribute('href', 'https://github.com/rh-aiservices-bu/agents-jukebox');
@@ -180,24 +180,25 @@ describe('App', () => {
     expect(await screen.findByText('Log out failed')).toBeInTheDocument();
   });
 
-  it('renders the terminal for an authenticated valid name and NotFound for a bad one', async () => {
+  it('a retired /terminal/<name> URL renders NotFound', async () => {
     stubApi(authenticatedApi());
     renderWithProviders(<App />, { route: '/terminal/sb-1' });
-    expect(await screen.findByText(/^sb-1@ws:\/\/.+\/term\/sb-1$/)).toBeInTheDocument();
-    expect(screen.queryByRole('navigation')).not.toBeInTheDocument();
-  });
-
-  it('renders NotFound for an invalid terminal name', async () => {
-    stubApi(authenticatedApi());
-    renderWithProviders(<App />, { route: '/terminal/BAD_NAME' });
     expect(await screen.findByText('Page not found')).toBeInTheDocument();
   });
 
-  it('redirects an anonymous terminal visit to login', async () => {
-    stubApi(anonymousApi());
-    renderWithProviders(<App />, { route: '/terminal/sb-1' });
+  it('a mid-session 401 on the agent list returns to the login page', async () => {
+    stubApi(authenticatedApi(undefined, { 'GET /api/agents': { status: 401 } }));
+    renderWithProviders(<App />);
     expect(
       await screen.findByRole('heading', { name: 'Log in to agents-jukebox' }),
     ).toBeInTheDocument();
+    expect(await screen.findByText('Your session expired. Log in again.')).toBeInTheDocument();
+  });
+
+  it('highlights the Agents nav link while on an agent detail page', async () => {
+    stubApi(authenticatedApi(undefined, { 'GET /api/agents/not-a-uuid': { status: 404 } }));
+    renderWithProviders(<App />, { route: '/agents/not-a-uuid' });
+    await screen.findByText('Agent not found');
+    expect(screen.getByRole('link', { name: 'Agents' })).toHaveAttribute('aria-current', 'page');
   });
 });
