@@ -4,17 +4,15 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-10-30. **M8 — Agents: wrap-up.** Every plan item (8.1–8.7)
-and all approved follow-up fixes are merged into `milestone/m8-agents`
-(`e786062b`, PRs #131–#163 including #161's operator runbook). Next: the
-milestone → `dev` PR (user approval), then M9. M6 and M7 are on `dev`.
+Updated: 2026-10-30. **M8 — Agents: CLOSED.** PR #164 merged into
+`dev` (`a2913f9f`): all 8 plan items and every approved follow-up are
+on `dev`. M6 and M7 are on `dev`. Next: M9 — Agent configuration.
 
 ## Current phase / milestone
 
 Phase 3: plan in [`plans/phase-3.md`](plans/phase-3.md), decisions in
 ADR-010 to ADR-014, GitHub milestones M6–M11 with one issue per plan
-item. **M8 wrap-up: only the milestone → `dev` PR remains** (user
-approval). Follow-up state after the 2026-10-30 triage:
+item. **M8 closed 2026-10-30 (PR #164 into `dev`).** Follow-up state:
 
 - **Deployed + live-verified:** #122 (terminal cancel logging, rev 34,
   `live-evidence-122-20261030.md`), #154 (tmux shim, live 2026-10-29),
@@ -29,9 +27,10 @@ approval). Follow-up state after the 2026-10-30 triage:
   #160), #160 (Claude ECONNREFUSED root cause).
 - **Obsolete, closure pending user instruction:** #121 (sandbox naming
   decoupled by #80/#83), #152 subitem 3 (legacy page removed).
-  Plan items' issues (#77–#83) stay open until the milestone PR merges.
+  Plan items' issues (#77–#83) are now closable (user instruction
+  pending).
 
-Merged into `milestone/m8-agents` (one PR per issue, CI with
+Merged into `dev` via PR #164 (one PR per issue, CI with
 PostgreSQL 16 on each):
 
 - **8.1 #77** (PR #131): migration `004` with `agents` and
@@ -93,8 +92,9 @@ PostgreSQL 16 on each):
   routine — no error-level record, no error object/stack. The old
   symptom (sandbox delete through the Route returning 504 although the
   delete completes) needs a delete check to confirm.
-- Sandboxes created outside the agent flow have no admin remedy since
-  `/api/sandboxes*` was retired (#156).
+- Sandboxes created outside the agent flow have no in-console remedy;
+  the operator uses the CLI runbook in `docs/architecture/deployment.md`
+  (#156, merged via PR #161; first operator CLI check still pending).
 - omp's first-run setup wizard appears on every new sandbox; one Ctrl-C
   skips it (`lessons.md` § ccbox images). omp grammar downloads fail on
   the read-only natives dir (#117).
