@@ -10,6 +10,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- `EnMaaS-free` and `EnMaaS-standard` model-routing overlays: a
+  provider-independent picker-free pool with explicit agent overrides and
+  free-only recovery, plus a restorable original mixed free/paid lineup.
+  Normal defaults and authentication stores remain unchanged.
+
 - Project-scoped omp model roles and issue-agent defaults for the approved
   cost-aware gateway trial; a pre-tool safety hook blocks destructive shell
   operations, agent-run Helm deploys, and direct edits to protected files.

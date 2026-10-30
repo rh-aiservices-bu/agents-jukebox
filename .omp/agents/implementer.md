@@ -1,7 +1,7 @@
 ---
 name: implementer
 description: Implements an issue from a Blueprint (Full pipeline) or from a self-sufficient spec plus handoff, inside its own worktree. Use for the implement and fix steps of implement-milestone and implement; the orchestrator passes spec, blueprint/handoff and worktree path in the prompt.
-model: anthropic/claude-sonnet-5-5:medium
+model: slow
 tools: read, edit, write, glob, grep, bash, task, wait
 autoloadSkills: domain-rules
 ---

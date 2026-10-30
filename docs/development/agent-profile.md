@@ -52,7 +52,7 @@ gateway key in this variable or in the repo.
   | Role | Agent definition | Default model | Effort |
   |---|---|---|---|
   | Builder (Light) | `blueprint-implementer` | `enmaas-glm-5-3/rits/zai-org/glm-5-3` | medium |
-  | Implementer / fixer | `implementer` | `anthropic/claude-sonnet-5-5`; override with Opus for auth, raw sockets, credentials, `term/` and user-granted rounds beyond the cap | medium / high |
+  | Implementer / fixer | `implementer` | `slow` role (normally Opus 5.5); preserve the user's role binding | medium / high |
   | Reviewer | `reviewer` | `openai/gpt-6.1-sol`; add a separate Opus seat for high-risk Full issues | medium / high |
   | Boundary reviewer | `boundary-reviewer` | `anthropic/claude-opus-5-5` | high |
   | Verifier | `verifier` | `openai/gpt-6-sol` | medium |
@@ -86,6 +86,45 @@ gateway key in this variable or in the repo.
   selector if a role 404s, and refresh the catalog once if necessary. The
   project disables automatic request-failure model fallbacks so a cheaper
   model cannot silently take over a security-sensitive seat.
+
+### EnMaaS-free allocation mode
+
+When paid allocations are exhausted, launch the project-local routing overlay:
+
+```bash
+omp --config .omp/profiles/EnMaaS-free.yml
+```
+
+This is a model-routing profile, not an isolated `omp --profile` auth store.
+It reuses existing credentials and leaves normal defaults untouched. Its pool
+contains the current picker-`free` chat entries across providers, not only `tmm`.
+The label is catalog metadata, not a billing guarantee. Embeddings mislabeled
+as chat remain in the eligible pool but never become agent fallbacks.
+
+Implementation uses GLM-5.3-Flash; reasoning/review uses EnMaaS DeepSeek V4.1
+Flash, and independent acceptance uses EnMaaS GLM-5.3. Agent overrides take
+precedence over the normal frontmatter pins. Automatic recovery is limited to
+these stronger free candidates and never restores an exhausted paid primary.
+This user-selected mode replaces the normal Opus-seat requirement; record the
+actual model, and retain separate writer, reviewer and acceptance instances.
+
+GLM-Flash, DeepSeek and GLM passed response and agent read-tool smokes. This is
+not review-quality equivalence. Gemma 4's response probe passed, but its full
+agent request timed out before the first event; it is not an automatic review
+fallback. Its advertised image capability remains unverified.
+
+### EnMaaS-standard restoration profile
+
+After paid allocations recover, start the original mixed free/paid lineup:
+
+```bash
+omp --config .omp/profiles/EnMaaS-standard.yml
+```
+
+This restores the recorded default/plan/slow/smol/vision assignments, uses the
+unchanged agent frontmatter, allows non-free models and keeps automatic
+seat replacement disabled. Use one profile overlay per launch, not both.
+Creating this profile does not activate paid models in the current session.
 
 ## Tracker
 
