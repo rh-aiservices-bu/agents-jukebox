@@ -129,8 +129,16 @@ describeWithDatabase('agent credential store (integration)', () => {
       const got = await store.get(agentId, listed[0]?.id ?? '');
       expect(got?.name).toBe(listed[0]?.name);
 
-      // A credential id from another agent -> undefined.
-      const other = newCredentialInput();
+      // A credential id from another agent -> undefined. The other
+      // agent must exist (FK): create it, then insert the credential
+      // for it, then verify get(agentId, otherId) is undefined.
+      const otherAgent = randomUUID();
+      await pool.query(
+        `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name)
+         VALUES ($1, 'cred-agent-2', '', 'owner-sub', 'ccbox', 'private', $2)`,
+        [otherAgent, `agent-${otherAgent}`],
+      );
+      const other = newCredentialInput({ agentId: otherAgent });
       await insertAgentCredential(pool, other);
       expect(await store.get(agentId, other.id)).toBeUndefined();
     });
