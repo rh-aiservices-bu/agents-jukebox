@@ -42,8 +42,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   hosts outside the ceiling are provenance-only, never rules (fail-closed).
   The PUT config path composes before persisting (a wildcard host is
   rejected `400 invalid_host`, nothing written) and live-applies to a
-  running sandbox — success marks the config applied, a failure logs the
-  cause and bumps `configVersion` so `restartRequired` stays honest.
+  running sandbox — success marks the config applied only when nothing is
+  left pending (an `env` change is create-time only and keeps
+  `restartRequired` true), and a failure — or a PUT whose status
+  projection degrades — logs the cause and bumps `configVersion` so
+  `restartRequired` stays honest.
   Composed rules reject wildcard hosts (S11 Q1 probes 4/5 — a wildcard
   never matches through the supervisor DNS-mapping path on 0.1.5);
   ceiling wildcards match subdomains only, apex excluded. Provisional

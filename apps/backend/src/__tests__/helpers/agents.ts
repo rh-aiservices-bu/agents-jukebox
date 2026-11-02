@@ -2,7 +2,7 @@
 // db/stores/agent-store.ts closely enough for route tests to run without a
 // database. Access resolution reuses the real `resolveAgentAccess`, so the
 // matching logic under test is the production one, not a reimplementation.
-import type { Agent, AgentShare, AgentStatus } from '@agents-jukebox/shared';
+import type { Agent, AgentShare, AgentStatus, NetworkPolicyRule } from '@agents-jukebox/shared';
 import { AGENT_ID_PATTERN, agentSandboxName } from '@agents-jukebox/shared';
 import type { AgentLimits } from '../../agents/limits.js';
 import {
@@ -460,11 +460,15 @@ export function createFakeAgentRuntime(opts?: {
   calls: Array<{
     op: 'statusOf' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'remove' | 'applyNetworkPolicy';
     agentId?: string;
+    // #86 — the composed rules the PUT live apply pushed (so a test can
+    // pin them, not only the call's occurrence).
+    rules?: readonly NetworkPolicyRule[];
   }>;
 } {
   const calls: Array<{
     op: 'statusOf' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'remove' | 'applyNetworkPolicy';
     agentId?: string;
+    rules?: readonly NetworkPolicyRule[];
   }> = [];
   return {
     calls,
@@ -511,8 +515,8 @@ export function createFakeAgentRuntime(opts?: {
     },
     // #86 — the live network-policy apply; records the composed rules so
     // the PUT live-apply tests can assert what the route applied.
-    async applyNetworkPolicy(agent, _rules) {
-      calls.push({ op: 'applyNetworkPolicy', agentId: agent.id });
+    async applyNetworkPolicy(agent, rules) {
+      calls.push({ op: 'applyNetworkPolicy', agentId: agent.id, rules });
       if (opts?.failApplyNetworkPolicy !== undefined) {
         throw new AgentRuntimeError(opts.failApplyNetworkPolicy, opts.failCause);
       }

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
-import type { Agent } from '@agents-jukebox/shared';
+import { type Agent, HARNESS_BINARIES } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentStore } from '../agents/store.js';
@@ -2856,25 +2856,27 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
     statusOfThrows?: boolean;
     failApplyNetworkPolicy?: 'agent_runtime_failed';
   }) {
-    return createApp({
+    const runtime = createFakeAgentRuntime({
+      statusOf: opts?.statusOf ?? 'off',
+      ...(opts?.statusOfThrows ? { statusOfThrows: true } : {}),
+      ...(opts?.failApplyNetworkPolicy
+        ? {
+            failApplyNetworkPolicy: opts.failApplyNetworkPolicy,
+            failCause: new Error('setPolicy denied'),
+          }
+        : {}),
+    });
+    const app = await createApp({
       auth: await testAuthDeps(),
       agents: {
         store,
         volumes: createFakeAgentVolumes(),
         limits: NO_AGENT_LIMIT,
-        runtime: createFakeAgentRuntime({
-          statusOf: opts?.statusOf ?? 'off',
-          ...(opts?.statusOfThrows ? { statusOfThrows: true } : {}),
-          ...(opts?.failApplyNetworkPolicy
-            ? {
-                failApplyNetworkPolicy: opts.failApplyNetworkPolicy,
-                failCause: new Error('setPolicy denied'),
-              }
-            : {}),
-        }),
+        runtime,
         networkGlobalAllow: ['*'],
       },
     });
+    return { app, runtime };
   }
 
   /** A prior create/recreate stamped the row fully applied. */
@@ -2884,7 +2886,7 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
   }
 
   it('a wildcard body -> 400 invalid_host, store unchanged', async () => {
-    const app = await setup();
+    const { app } = await setup();
     try {
       const res = await withSession(
         app,
@@ -2906,7 +2908,7 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
 
   it('running + fully applied: hosts-only PUT -> 200, applied live, restartRequired stays false', async () => {
     await seedAppliedConfig();
-    const app = await setup({ statusOf: 'running' });
+    const { app, runtime } = await setup({ statusOf: 'running' });
     try {
       const res = await withSession(
         app,
@@ -2919,6 +2921,43 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
       expect(res.statusCode).toBe(200);
       expect(res.json().allowedHosts).toEqual(['example.com']);
       expect(res.json().restartRequired).toBe(false);
+      // Pin the live apply itself: one call, carrying the composed rule
+      // set (host 443 + the harness binaries) — a deleted apply would
+      // otherwise still pass the response assertions above.
+      const applies = runtime.calls.filter((c) => c.op === 'applyNetworkPolicy');
+      expect(applies).toHaveLength(1);
+      expect(applies[0]?.agentId).toBe(agentA.id);
+      const rules = applies[0]?.rules ?? [];
+      expect(rules.find((r) => r.host === 'example.com')).toMatchObject({
+        host: 'example.com',
+        port: 443,
+      });
+      expect(rules.find((r) => r.host === 'example.com')?.binaries).toEqual(
+        [...HARNESS_BINARIES.ccbox].sort(),
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('running + fresh row: hosts-only PUT leaves restartRequired true (the insert leg is version 1 — safe direction)', async () => {
+    // No prior config row: the first write lands at config_version 1 over
+    // applied 0, so the change stays pending even though the hosts applied
+    // live (the pre-#85-row / first-PUT case; the next create stamps it).
+    const { app, runtime } = await setup({ statusOf: 'running' });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().configVersion).toBe(1);
+      expect(res.json().restartRequired).toBe(true);
+      expect(runtime.calls.filter((c) => c.op === 'applyNetworkPolicy')).toHaveLength(1);
     } finally {
       await app.close();
     }
@@ -2926,7 +2965,7 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
 
   it('running: an env-change PUT applies the hosts live but leaves restartRequired true (env is create-time only)', async () => {
     await seedAppliedConfig();
-    const app = await setup({ statusOf: 'running' });
+    const { app, runtime } = await setup({ statusOf: 'running' });
     try {
       const res = await withSession(
         app,
@@ -2943,6 +2982,8 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
       expect(res.json().configVersion).toBe(2);
       expect(res.json().restartRequired).toBe(true);
       expect(res.json().env).toEqual({ FOO: 'bar' });
+      // The hosts DID apply live (the env skip must not skip the network).
+      expect(runtime.calls.filter((c) => c.op === 'applyNetworkPolicy')).toHaveLength(1);
     } finally {
       await app.close();
     }
@@ -2950,7 +2991,7 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
 
   it('running: a failed live apply -> 502 agent_runtime_failed, configVersion bumped, hosts kept', async () => {
     await seedAppliedConfig();
-    const app = await setup({
+    const { app } = await setup({
       statusOf: 'running',
       failApplyNetworkPolicy: 'agent_runtime_failed',
     });
@@ -2980,7 +3021,7 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
 
   it('a degraded status projection -> 200 with the change marked pending (no silent drift)', async () => {
     await seedAppliedConfig();
-    const app = await setup({ statusOfThrows: true });
+    const { app } = await setup({ statusOfThrows: true });
     try {
       const res = await withSession(
         app,
@@ -3002,7 +3043,7 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
   });
 
   it('off: no applyNetworkPolicy call, 200 with the stored config', async () => {
-    const app = await setup({ statusOf: 'off' });
+    const { app, runtime } = await setup({ statusOf: 'off' });
     try {
       const res = await withSession(
         app,
@@ -3014,6 +3055,7 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
       });
       expect(res.statusCode).toBe(200);
       expect(res.json().allowedHosts).toEqual(['example.com']);
+      expect(runtime.calls.filter((c) => c.op === 'applyNetworkPolicy')).toEqual([]);
     } finally {
       await app.close();
     }

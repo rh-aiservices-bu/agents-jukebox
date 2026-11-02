@@ -565,18 +565,20 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           await store.markConfigApplied(lookup.agent.id, lookup.agent.generation);
         }
       } else if (status === 'error') {
-        // A degraded status projection (the gateway was unreachable) leaves
-        // the sandbox state unknown: the hosts persisted, but whether a
-        // running sandbox picked them up is unproven. Bump the version so
-        // `restartRequired` stays the honest "a config change is pending"
-        // signal — the next recreate composes the hosts and clears it. A
-        // hosts-only write does not bump on its own (CONFIG_CHANGED), so
-        // without this a silent drift would hide behind
-        // `restartRequired: false`. A genuinely off/stopped agent is
-        // handled by the next `createSandbox` either way.
+        // `'error'` covers two cases: a degraded status projection (the
+        // gateway was unreachable, so the sandbox state is unknown) and a
+        // sandbox genuinely in the `error` phase. In both the hosts
+        // persisted but whether a running sandbox picked them up is
+        // unproven, so bump the version to keep `restartRequired` the
+        // honest "a config change is pending" signal — the next
+        // create/recreate composes the hosts and clears it. A hosts-only
+        // write does not bump on its own (CONFIG_CHANGED), so without this
+        // a silent drift would hide behind `restartRequired: false`. A
+        // genuinely off/stopped agent mints a fresh sandbox from the new
+        // hosts either way.
         req.log.warn(
           { agentId: req.params.id },
-          'agent config PUT: status projection degraded; marking the config change pending',
+          'agent config PUT: status error (degraded projection or errored sandbox); marking the config change pending',
         );
         await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
           req.log.error(
