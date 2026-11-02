@@ -52,7 +52,9 @@ Options 3 and b.
   supports it (spike S11), otherwise at the next recreate.
 - **Environment variables.** Admin shared env (ConfigMap, ADR-006
   channel 1) merged with agent env (non-secret, agent wins except
-  reserved names), injected through the inline spec `environment`.
+  reserved names), injected through the inline spec `environment` —
+  fixed order: shared env → agent env → derived inference env → forced
+  `HOME`; the reserved names are #85's `isReservedAgentEnvName` list.
 - **Advanced panel.** Admins see the composed policy and may set a raw
   override applied at the next recreate, with the prover result shown.
 

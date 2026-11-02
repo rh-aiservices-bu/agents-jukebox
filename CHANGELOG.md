@@ -10,6 +10,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Agent env (`agent_config.env`) is merged into the sandbox environment at
+  create/recreate (#88): shared env first, agent env wins except #85's
+  reserved names (compose-time drop for pre-rule rows, key names only in
+  logs), derived inference env and forced `HOME` last; a successful create
+  marks the config applied via `markConfigApplied` — on `already_exists` the
+  marker is left untouched so `restartRequired` stays true.
+
 - Agent configuration storage and API (#85): migration `006` adds
   `agent_config` (allowed hosts, non-secret env, config/applied versions)
   and `agent_credentials` (reference rows only — never a credential value);

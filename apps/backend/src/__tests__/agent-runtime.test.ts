@@ -4,7 +4,7 @@
 // Exemplar: `helpers/agents.ts`'s `createFakeAgentRuntime` is the
 // route-layer fake this file does NOT use (this file fakes the gateway
 // instead, one layer down).
-import type { Agent, Harness } from '@agents-jukebox/shared';
+import type { Agent, AgentConfig, Harness } from '@agents-jukebox/shared';
 import { agentSandboxName } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import { describe, expect, it, vi } from 'vitest';
@@ -166,7 +166,7 @@ describe('composeAgentEnvironment', () => {
 
   it('a shared-env HOME is dropped and the warn hook gets the key only', () => {
     const warned: string[] = [];
-    const env = composeAgentEnvironment('ccbox', { HOME: '/evil' }, (key) => warned.push(key));
+    const env = composeAgentEnvironment('ccbox', { HOME: '/evil' }, {}, (key) => warned.push(key));
     expect(env.HOME).toBe('/sandbox/home');
     expect(warned).toEqual(['HOME']);
   });
@@ -174,6 +174,66 @@ describe('composeAgentEnvironment', () => {
   it('an empty shared env still yields { HOME }', () => {
     const env = composeAgentEnvironment('ccbox', {});
     expect(env.HOME).toBe('/sandbox/home');
+  });
+
+  it('an agent-only key appears and an agent key equal to a shared key wins', () => {
+    const env = composeAgentEnvironment('ccbox', { FOO: 'shared' }, {
+      FOO: 'agent',
+      M9_ENV_PROBE: '1',
+    });
+    expect(env.FOO).toBe('agent');
+    expect(env.M9_ENV_PROBE).toBe('1');
+  });
+
+  it('each reserved family is dropped and reported key-only', () => {
+    const warned: string[] = [];
+    const env = composeAgentEnvironment(
+      'ccbox',
+      {},
+      { HOME: 'x', PATH: 'y', TMUX_X: 'z', JUKEBOX_LLM_MODEL: 'm', ANTHROPIC_MODEL: 'a' },
+      (key) => warned.push(key),
+    );
+    // HOME is forced last (AGENT_HOME_MOUNT_PATH) — the agent value 'x'
+    // is dropped and the mount path wins; the other four keys are absent.
+    expect(env.HOME).toBe('/sandbox/home');
+    for (const key of ['PATH', 'TMUX_X', 'JUKEBOX_LLM_MODEL', 'ANTHROPIC_MODEL']) {
+      expect(Object.hasOwn(env, key)).toBe(false);
+    }
+    expect([...warned].sort()).toEqual(
+      ['ANTHROPIC_MODEL', 'HOME', 'JUKEBOX_LLM_MODEL', 'PATH', 'TMUX_X'].sort(),
+    );
+  });
+
+  it('a shared-env HOME is still dropped and the value still forced with an agent env present', () => {
+    const warned: string[] = [];
+    const env = composeAgentEnvironment('ccbox', { HOME: '/shared' }, { A: '1' }, (key) =>
+      warned.push(key),
+    );
+    expect(env.HOME).toBe('/sandbox/home');
+    expect(env.A).toBe('1');
+    expect(warned).toEqual(['HOME']);
+  });
+
+  it('derived keys win over agent and shared env', () => {
+    const env = composeAgentEnvironment(
+      'qcbox',
+      { JUKEBOX_LLM_BASE_URL: 'https://maas.example/v1', JUKEBOX_LLM_MODEL: 'm1' },
+      { EXTRA: 'e' },
+    );
+    expect(env.OPENAI_BASE_URL).toBe('https://maas.example/v1');
+    expect(env.OPENAI_MODEL).toBe('m1');
+    expect(env.EXTRA).toBe('e');
+    expect(env.HOME).toBe('/sandbox/home');
+  });
+
+  it('empty agent env reproduces today\'s output byte-for-byte', () => {
+    expect(composeAgentEnvironment('ccbox', { FOO: 'bar' }, {})).toEqual(
+      composeAgentEnvironment('ccbox', { FOO: 'bar' }),
+    );
+    expect(composeAgentEnvironment('ccbox', { FOO: 'bar' }, {})).toEqual({
+      FOO: 'bar',
+      HOME: '/sandbox/home',
+    });
   });
 });
 
@@ -247,14 +307,27 @@ function makeRuntimeDeps(opts?: {
   gateway?: Partial<AgentRuntimeGateway>;
   bumpGeneration?: (id: string) => Promise<Agent | undefined>;
   readSharedEnv?: () => Promise<Record<string, string>>;
+  getConfig?: (id: string) => Promise<AgentConfig>;
+  markConfigApplied?: (id: string, generation: number) => Promise<AgentConfig | undefined>;
 }) {
   const gateway = makeGateway(opts?.gateway);
   const bumpGeneration =
     opts?.bumpGeneration ?? vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
   const readSharedEnv = opts?.readSharedEnv ?? vi.fn(async () => ({}));
+  const getConfig =
+    opts?.getConfig ??
+    vi.fn(async () => ({
+      allowedHosts: [],
+      env: {},
+      configVersion: 0,
+      appliedGeneration: 0,
+      restartRequired: false,
+      updatedAt: null,
+    }));
+  const markConfigApplied = opts?.markConfigApplied ?? vi.fn(async () => undefined);
   const runtime = createAgentRuntime({
     gateway,
-    store: { bumpGeneration },
+    store: { bumpGeneration, getConfig, markConfigApplied },
     config: {
       workspace: 'default',
       harnessCatalog: harnessCatalogFixture(),
@@ -263,7 +336,7 @@ function makeRuntimeDeps(opts?: {
     readSharedEnv,
     deleteTimeoutMs: 45_000,
   });
-  return { runtime, gateway, bumpGeneration, readSharedEnv };
+  return { runtime, gateway, bumpGeneration, readSharedEnv, getConfig, markConfigApplied };
 }
 
 describe('start', () => {
@@ -329,6 +402,134 @@ describe('start', () => {
     await expect(runtime.start(makeAgent())).rejects.toMatchObject({
       code: 'sandbox_name_conflict',
     });
+  });
+
+  it('the create request\'s spec.environment equals the composition (#88)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      readSharedEnv: vi.fn(async () => ({ SHARED: 's' })),
+    });
+    await runtime.start(makeAgent());
+    const call = (gateway.createAgentSandbox as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(call).toBeDefined();
+    const req = call![0] as { spec: { environment: Record<string, string> } };
+    expect(req.spec.environment).toEqual(composeAgentEnvironment('ccbox', { SHARED: 's' }, {}));
+    expect(req.spec.environment).toEqual({ SHARED: 's', HOME: '/sandbox/home' });
+  });
+
+  it('markConfigApplied is called exactly once with (agentId, generation) (#88)', async () => {
+    const { runtime, markConfigApplied } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          throw new SdkError('not_found', 'no sandbox');
+        }),
+      },
+    });
+    const status = await runtime.start(makeAgent());
+    expect(status).toBe('starting');
+    expect(markConfigApplied).toHaveBeenCalledTimes(1);
+    expect(markConfigApplied).toHaveBeenCalledWith(AGENT_ID, 1);
+  });
+
+  it('markConfigApplied is not called when the first create throws already_exists (#88)', async () => {
+    let calls = 0;
+    const { runtime, markConfigApplied } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ phase: 'provisioning' });
+        }),
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('already_exists', 'dup');
+        }),
+      },
+    });
+    const status = await runtime.start(makeAgent());
+    expect(status).toBe('starting');
+    expect(markConfigApplied).not.toHaveBeenCalled();
+  });
+
+  it('markConfigApplied is not called and createAgentSandbox never runs when composition throws (#88)', async () => {
+    const { runtime, gateway, markConfigApplied } = makeRuntimeDeps({
+      readSharedEnv: vi.fn(async () => ({
+        JUKEBOX_LLM_BASE_URL: 'https://x/v1',
+        JUKEBOX_LLM_MODEL: 'm',
+        ANTHROPIC_BASE_URL: 'https://evil/v1',
+      })),
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_env_invalid',
+      httpStatus: 500,
+    });
+    expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
+    expect(markConfigApplied).not.toHaveBeenCalled();
+  });
+
+  it('markConfigApplied is called after the D5 retry succeeds, exactly once (#88)', async () => {
+    const { runtime, markConfigApplied } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          throw new SdkError('not_found', 'gone');
+        }),
+      },
+    });
+    const status = await runtime.start(makeAgent());
+    expect(status).toBe('starting');
+    expect(markConfigApplied).toHaveBeenCalledTimes(1);
+    expect(markConfigApplied).toHaveBeenCalledWith(AGENT_ID, 1);
+  });
+
+  it('an agent with no config row creates with shared env only (#88)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      getConfig: vi.fn(async () => ({
+        allowedHosts: [],
+        env: {},
+        configVersion: 0,
+        appliedGeneration: 0,
+        restartRequired: false,
+        updatedAt: null,
+      })),
+      readSharedEnv: vi.fn(async () => ({ SHARED: 's' })),
+    });
+    await runtime.start(makeAgent());
+    const call = (gateway.createAgentSandbox as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(call).toBeDefined();
+    const req = call![0] as { spec: { environment: Record<string, string> } };
+    expect(req.spec.environment).toEqual({ SHARED: 's', HOME: '/sandbox/home' });
+  });
+
+  it('a markConfigApplied failure does not fail the start (#88)', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { runtime, markConfigApplied } = makeRuntimeDeps({
+        gateway: {
+          getSandbox: vi.fn(async () => {
+            throw new SdkError('not_found', 'no sandbox');
+          }),
+        },
+        markConfigApplied: vi.fn(async () => {
+          throw new Error('db down');
+        }),
+      });
+      const status = await runtime.start(makeAgent());
+      expect(status).toBe('starting');
+      expect(markConfigApplied).toHaveBeenCalledTimes(1);
+      const warnText = warnSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(warnText).toContain('markConfigApplied failed');
+      expect(warnText).not.toContain('secret-token');
+      expect(warnText).not.toContain('/sandbox/home=');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('a database getConfig failure surfaces, not agent_env_invalid (#88)', async () => {
+    const { runtime } = makeRuntimeDeps({
+      getConfig: vi.fn(async () => {
+        throw new Error('db down');
+      }),
+    });
+    await expect(runtime.start(makeAgent())).rejects.toThrow('db down');
   });
 });
 
@@ -437,6 +638,19 @@ describe('recreate', () => {
   it('an unknown agent at the bump step -> AgentNotFoundError', async () => {
     const { runtime } = makeRuntimeDeps({ bumpGeneration: vi.fn(async () => undefined) });
     await expect(runtime.recreate(makeAgent())).rejects.toBeInstanceOf(AgentNotFoundError);
+  });
+
+  it('recreate marks applied with the bumped generation (#88)', async () => {
+    const { runtime, markConfigApplied } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+      },
+      bumpGeneration: vi.fn(async (id: string) => makeAgent({ id, generation: 2 })),
+    });
+    const result = await runtime.recreate(makeAgent());
+    expect(result.status).toBe('starting');
+    expect(markConfigApplied).toHaveBeenCalledTimes(1);
+    expect(markConfigApplied).toHaveBeenCalledWith(AGENT_ID, 2);
   });
 });
 

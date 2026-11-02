@@ -48,13 +48,16 @@ a filesystem policy granting exactly those paths under `hard_requirement`
 (invariant 2), a network policy composed from the harness baseline, the
 agent's allowed websites, the pending rules its owner or an admin
 approved, and the admin global allowlist (ADR-012 as amended [M9]),
-the merged environment (admin shared env + agent env), and the agent's
-state and recreated (generation bump) when a startup-only setting
-changes. Host policy changes (the allowed websites, approved pending
+the merged environment — admin shared env → agent env (wins key-for-key
+except #85's reserved names) → derived inference env → `HOME` forced last
+(ADR-012) — and the agent's state and recreated (generation bump) when a
+startup-only setting changes. Host policy changes (the allowed websites, approved pending
 rules) apply live — the supervisor settings poll reloads them, no
 restart needed (S11 Q2, 2026-11-02); an `env` change marks the agent
 restart required, cleared by a restart/recreate plus
-`markConfigApplied`.
+`markConfigApplied` — a create/recreate marks the current config
+version applied in `createSandbox`, in one place; on `already_exists`
+the marker is left untouched (restart required stays true).
 
 Inside the sandbox the harness runs in a tmux session [M6]: the term
 bootstrap starts the harness CLI in the session on first attach, cwd'd
