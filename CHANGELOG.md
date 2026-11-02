@@ -10,6 +10,37 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Credential relay (#87): `POST`/`GET`/`DELETE /api/agents/:id/credentials`
+  relay an API key once to an OpenShell provider — the backend generates a
+  harness-adapted provider profile (binaries from the shared
+  `HARNESS_BINARIES` table, endpoints from the request's exact hosts, the
+  request's env var as the placeholder name), imports it platform-scoped,
+  creates the workspace-scoped provider with the value, and stores only the
+  reference row in `agent_credentials` — the value is never a column, a log
+  line (pino log scrubber), a pod spec or a response field; hostnames are
+  exact (no wildcards), the five native CLI credential names are accepted,
+  and writes bump `config_version` so `restartRequired` marks the next
+  recreate, which attaches the provider by name.
+- Agent env (`agent_config.env`) is merged into the sandbox environment at
+  create/recreate (#88): shared env first, agent env wins except #85's
+  reserved names (compose-time drop for pre-rule rows, key names only in
+  logs), derived inference env and forced `HOME` last; a successful create
+  marks the config applied via `markConfigApplied` — on `already_exists` the
+  marker is left untouched so `restartRequired` stays true.
+
+- Agent configuration storage and API (#85): migration `006` adds
+  `agent_config` (allowed hosts, non-secret env, config/applied versions)
+  and `agent_credentials` (reference rows only — never a credential value);
+  `GET`/`PUT /api/agents/:id/config` (shared may read, owner/admin write)
+  with strict validation — hostname/`*.domain` patterns, `^[A-Z_][A-Z0-9_]*$`
+  env names, reserved names rejected, size limits, and a schema-level guard
+  that rejects secret-shaped values; the response carries
+  `configVersion`/`appliedGeneration`/`restartRequired`. Host policy
+  changes apply live (S11 Q2, 2026-11-02) and do NOT bump
+  `configVersion`/`restartRequired`; only an `env` change does
+  (credentials/approved rules are NOT live and still bump via
+  `bumpAgentConfigVersion` — #85 amendment).
+
 - Agent definitions reference role aliases instead of pinned models:
   `.omp/agents/*` frontmatter now names `slow`, `plan` or `smol` roles
   (implementer, boundary-reviewer and acceptance: `slow`; reviewer and

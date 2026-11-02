@@ -14,6 +14,7 @@ import {
   loadAuthConfig,
 } from './auth/index.js';
 import { loadConfig, resolveStaticDir } from './config.js';
+import { bindCredentialStore } from './credentials/index.js';
 import { createPool, loadDatabaseConfig, runMigrations, verifyConnection } from './db/index.js';
 import { createGatewayClient } from './gateway/client.js';
 import { buildLoggerOptions, resolveLogLevel } from './logging.js';
@@ -33,12 +34,21 @@ async function run(): Promise<void> {
   await runMigrations(db);
   const gateway = await createGatewayClient(config);
   const agentStore = bindAgentStore(db);
+  // #87 — the credential relay: built once, passed to both the routes block
+  // and the runtime's `listCredentialProviders`.
+  const credentialStore = bindCredentialStore(db);
   const app = await createApp({
     term: { gateway, config },
     agents: {
       store: agentStore,
       volumes: createAgentVolumes({ config: agentVolumeConfig, workspace: config.workspace }),
       limits: agentLimits,
+      // #87 — the credential relay: the store built once and the runtime's
+      // provider-name reader ride the same agents block.
+      credentials: {
+        store: credentialStore,
+        gateway,
+      },
       runtime: createAgentRuntime({
         gateway,
         store: agentStore,
@@ -48,6 +58,7 @@ async function run(): Promise<void> {
           providers: config.providers,
         },
         readSharedEnv: () => readSharedEnv(config),
+        listCredentialProviders: (agentId) => credentialStore.listProviderNames(agentId),
         deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
       }),
     },

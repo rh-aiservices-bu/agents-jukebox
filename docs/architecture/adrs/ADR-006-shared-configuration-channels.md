@@ -145,4 +145,10 @@ channel).
 (`apps/backend/src/agents/runtime.ts`) merges the shared env (and the
 derived inference env) into the inline create spec's `environment`,
 with `HOME=/sandbox/home` forced last (ADR-010 #79/#80 amendments). No
-further change to this ADR's channels or mechanism.
+further change to this ADR's channels or mechanism. #88 extends the
+same composer: agent env (`agent_config.env`) merges over the shared
+env with #85's reserved names dropped (compose-time defence in depth,
+key names only in logs), and a successful create/recreate clears
+restart-required via `markConfigApplied` — on `already_exists` the
+marker is left untouched, so restart-required stays true (the safe
+direction).

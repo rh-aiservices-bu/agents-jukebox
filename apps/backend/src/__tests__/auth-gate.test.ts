@@ -22,6 +22,7 @@ import {
   testAuthDeps,
   withSession,
 } from './helpers/auth.js';
+import { createFakeCredentialGateway, createMemoryCredentialStore } from './helpers/credentials.js';
 
 // The gate is global today, so these routes never reach a handler — the
 // stub below is never actually called. It exists so EVERY route module is
@@ -65,6 +66,12 @@ async function createEnumerationApp(): Promise<FastifyInstance> {
       volumes: createFakeAgentVolumes(),
       limits: NO_AGENT_LIMIT,
       runtime: createFakeAgentRuntime(),
+      // #87 — the credential routes register with stub deps so the
+      // sentinel-url assertion below covers them.
+      credentials: {
+        store: createMemoryCredentialStore(),
+        gateway: createFakeCredentialGateway(),
+      },
     },
   });
 }
@@ -73,11 +80,15 @@ const KNOWN_NON_PUBLIC_ROUTES = [
   '/api/auth/me',
   '/api/agents',
   '/api/agents/:id',
+  '/api/agents/:id/config',
   '/api/agents/:id/shares',
   '/api/agents/:id/start',
   '/api/agents/:id/stop',
   '/api/agents/:id/recreate',
   '/api/agents/:id/term/ticket',
+  // #87 — the three credential relay routes.
+  '/api/agents/:id/credentials',
+  '/api/agents/:id/credentials/:credId',
 ];
 
 describe('auth gate', () => {

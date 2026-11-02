@@ -1,5 +1,7 @@
 import type { FastifyServerOptions } from 'fastify';
 
+import { createScrubHook } from './credentials/scrub.js';
+
 const LOG_LEVELS = new Set(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']);
 
 export function resolveLogLevel(env: Record<string, string | undefined>): string {
@@ -21,6 +23,12 @@ export function buildLoggerOptions(
 ): FastifyServerOptions['logger'] {
   const options: NonNullable<FastifyServerOptions['logger']> = {
     level,
+    // #87: every `request.log`/`app.log` record passes through the
+    // credential scrubber — a string containing a registered credential
+    // value is replaced whole with '[redacted-credential]' before pino
+    // ever serializes it. Installed unconditionally next to the `redact`
+    // block; the registry is empty until a relay request registers one.
+    hooks: createScrubHook(),
     // `req.headers.*` paths are belt-and-braces only: the custom `req`
     // serializer below replaces the whole request object with
     // method/url/remoteAddress before pino ever sees it, so headers never

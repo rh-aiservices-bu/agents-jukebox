@@ -48,10 +48,16 @@ a filesystem policy granting exactly those paths under `hard_requirement`
 (invariant 2), a network policy composed from the harness baseline, the
 agent's allowed websites, the pending rules its owner or an admin
 approved, and the admin global allowlist (ADR-012 as amended [M9]),
-the merged environment (admin shared env + agent env), and the agent's
-providers by name. The sandbox is stopped and resumed without losing
-state and recreated (generation bump) when a startup-only setting
-changes.
+the merged environment — admin shared env → agent env (wins key-for-key
+except #85's reserved names) → derived inference env → `HOME` forced last
+(ADR-012) — and the agent's state and recreated (generation bump) when a
+startup-only setting changes. Host policy changes (the allowed websites, approved pending
+rules) apply live — the supervisor settings poll reloads them, no
+restart needed (S11 Q2, 2026-11-02); an `env` change marks the agent
+restart required, cleared by a restart/recreate plus
+`markConfigApplied` — a create/recreate marks the current config
+version applied in `createSandbox`, in one place; on `already_exists`
+the marker is left untouched (restart required stays true).
 
 Inside the sandbox the harness runs in a tmux session [M6]: the term
 bootstrap starts the harness CLI in the session on first attach, cwd'd
@@ -200,15 +206,23 @@ matters for anything that *does* have Unix write permission under it
 | `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness on first attach (#69, in the agent's `HOME`, #81) |
 | `admin/` | Catalog, global network policy, shared providers and volumes, quotas |
 
-Implemented today (M7 + M6, M8 in progress): `gateway/`, `db/` (stores `user-store`,
-`oauth-state-store`, `agent-store`; #77: `agents` + `agent_shares`,
-visibility query, share replacement, admin listing `listAllAgents`;
-migrations `001`–`004`), `auth/`, `agents/` (#78: the agent API and its
-authorization helper `loadAgentForUser`, routes in
-[`api.md`](api.md); #79: `agents/volumes.ts` — the per-agent PVC
+Implemented today (M7 + M6, M8 in progress, M9 wave 2): `gateway/`, `db/`
+(stores
+`user-store`, `oauth-state-store`, `agent-store`, `agent-config-store`,
+`agent-credential-store` —
+the `agent_config` + `agent_credentials` reference rows, #85; #77: `agents`
+and `agent_shares`, visibility query, share replacement, admin listing
+`listAllAgents`; migrations `001`–`006`), `auth/`, `agents/` (#78: the
+agent API and its authorization helper `loadAgentForUser`, routes in
+[`api.md`](api.md) — #85 adds `GET`/`PUT /api/agents/:id/config`;
+issue #79: `agents/volumes.ts` — the per-agent PVC
 lifecycle over a `node:https` Kubernetes REST seam), `policy/filesystem.ts`
 (#79: the per-agent filesystem policy composer), `term/` (with the harness bootstrap in
-`term/bootstrap.ts`, #69), and
+`term/bootstrap.ts`, #69), `credentials/` (#87: the credential relay —
+`profiles.ts` per-harness provider-profile generation from the shared
+`HARNESS_BINARIES` table, `validation.ts`, `scrub.ts` (the pino log
+scrubber), `routes.ts` (`GET`/`POST`/`DELETE
+/api/agents/:id/credentials`), `store.ts`), and
 `launch/inference-env.ts` (#70), which derives the per-harness MaaS
 env, composed into the inline create spec by `agents/runtime.ts` (#80).
 Agent ids are caller-generated UUIDs, names unique per owner, strangers'

@@ -1,0 +1,64 @@
+// The credential API's view of the store (#87, ADR-012 § Design 5): bound
+// to a Queryable in production (index.ts), an in-memory fake in route tests
+// (`helpers/credentials.ts`). SQL functions over #85's `agent_credentials`
+// table — the reference side of the relay, never a credential value
+// (invariant 3). Shape of `agents/store.ts`: module-level interface, a
+// `bind` factory delegating to the `db/stores/` SQL functions.
+
+import { AGENT_ID_PATTERN, type AgentCredential, NAME_PATTERN } from '@agents-jukebox/shared';
+
+import type { Queryable } from '../db/connection.js';
+import {
+  AgentCredentialNameTakenError,
+  type AgentCredentialRowInput,
+  deleteAgentCredential,
+  getAgentCredential,
+  insertAgentCredential,
+  listAgentCredentialProviderNames,
+  listAgentCredentials,
+} from '../db/index.js';
+
+// `agentId`/`name` validated against `AGENT_ID_PATTERN`/`NAME_PATTERN`
+// before any query where the SQL would otherwise error.
+export interface CredentialStore {
+  insert(input: AgentCredentialRowInput): Promise<AgentCredential>; // AgentCredentialNameTakenError on 23505
+  list(agentId: string): Promise<AgentCredential[]>; // ORDER BY created_at, name
+  get(agentId: string, credentialId: string): Promise<AgentCredential | undefined>;
+  delete(agentId: string, credentialId: string): Promise<boolean>;
+  listProviderNames(agentId: string): Promise<string[]>; // ORDER BY created_at
+}
+
+export function bindCredentialStore(db: Queryable): CredentialStore {
+  return {
+    insert: (input) => {
+      if (!AGENT_ID_PATTERN.test(input.agentId) || !NAME_PATTERN.test(input.name)) {
+        throw new AgentCredentialNameTakenError(input.name);
+      }
+      return insertAgentCredential(db, input);
+    },
+    list: (agentId) => {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return Promise.resolve([]);
+      }
+      return listAgentCredentials(db, agentId);
+    },
+    get: (agentId, credentialId) => {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return Promise.resolve(undefined);
+      }
+      return getAgentCredential(db, agentId, credentialId);
+    },
+    delete: (agentId, credentialId) => {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return Promise.resolve(false);
+      }
+      return deleteAgentCredential(db, agentId, credentialId);
+    },
+    listProviderNames: (agentId) => {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return Promise.resolve([]);
+      }
+      return listAgentCredentialProviderNames(db, agentId);
+    },
+  };
+}

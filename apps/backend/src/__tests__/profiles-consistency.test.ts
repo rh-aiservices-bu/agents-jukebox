@@ -13,10 +13,10 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-
+import { HARNESS_BINARIES, HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
-
 import { DEFAULT_PROVIDERS } from '../config.js';
+import { AUTH_STYLE_BY_HARNESS } from '../credentials/profiles.js';
 import { deriveInferenceEnv } from '../launch/inference-env.js';
 import { harnessCliShim } from '../term/bootstrap.js';
 
@@ -142,5 +142,41 @@ describe('provider profile / inference wiring consistency (#70)', () => {
     expect(config.provider.maas.options.apiKey).toBe(
       `{env:${EXPECTED_CREDENTIAL_ENV['ocbox-opencode.yaml']}}`,
     );
+  });
+});
+
+// #87 — the shared `HARNESS_BINARIES` table and the relay's
+// `AUTH_STYLE_BY_HARNESS` cannot drift from the committed profile YAMLs.
+describe('credential relay drift guards (#87)', () => {
+  const PROFILE_BY_HARNESS: Record<Harness, string> = {
+    ccbox: 'ccbox-claude.yaml',
+    ocbox: 'ocbox-opencode.yaml',
+    qcbox: 'qcbox-qwen.yaml',
+    cxbox: 'cxbox-codex.yaml',
+    ompbox: 'ompbox-omp.yaml',
+  };
+
+  it('HARNESS_BINARIES deep-equals the binaries blocks of every committed harness profile', () => {
+    for (const harness of HARNESS_NAMES) {
+      const yaml = readProfile(PROFILE_BY_HARNESS[harness]);
+      expect(extractBinaries(yaml), `${PROFILE_BY_HARNESS[harness]} binaries`).toEqual([
+        ...HARNESS_BINARIES[harness],
+      ]);
+    }
+  });
+
+  it('AUTH_STYLE_BY_HARNESS equals the auth_style/header_name read out of each profile', () => {
+    for (const harness of HARNESS_NAMES) {
+      const file = PROFILE_BY_HARNESS[harness];
+      const yaml = readProfile(file);
+      const authStyle = yaml.match(/auth_style:\s*(\S+)/)?.[1];
+      const headerName = yaml.match(/header_name:\s*(\S+)/)?.[1];
+      expect(authStyle, `${file} auth_style`).toBeDefined();
+      expect(headerName, `${file} header_name`).toBeDefined();
+      expect(AUTH_STYLE_BY_HARNESS[harness]).toEqual({
+        authStyle,
+        headerName,
+      });
+    }
   });
 });

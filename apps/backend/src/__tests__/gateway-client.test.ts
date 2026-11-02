@@ -15,6 +15,7 @@ import { DEFAULT_PROVIDERS } from '../config.js';
 import {
   type AgentCreateRequest,
   createGatewayClient,
+  errorCode,
   isReplayBumpTrigger,
   isRequestOutcomeUncertain,
 } from '../gateway/client.js';
@@ -278,5 +279,105 @@ describe('listSandboxes', () => {
       workspace: 'default',
       labelSelector: 'agents-jukebox.io/kind=agent',
     });
+  });
+});
+
+// #87 — provider-instance facade cases (exemplar: the createAgentSandbox
+// cases above; `OpenShellClient.connect` is spied, `SdkError` stays real).
+describe('#87 provider instances', () => {
+  it('createProvider sends the workspace-scoped body with the relayed credentials map', async () => {
+    const createProvider = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { createProvider },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await gateway.createProvider({
+      name: 'aj-01234567-1234-4123-8123-456789abcdef',
+      type: 'aj-01234567-1234-4123-8123-456789abcdef',
+      credentials: { OPENAI_API_KEY: 'sk-sentinel' },
+      profileWorkspace: '',
+    });
+    expect(createProvider).toHaveBeenCalledTimes(1);
+    const body = createProvider.mock.calls[0]?.[0] as {
+      provider: {
+        metadata: { name: string };
+        type: string;
+        credentials: Record<string, string>;
+        profileWorkspace: string;
+      };
+      workspaceScope: { selection: { case: string; value: string } };
+      requestId: string;
+    };
+    expect(body.provider.metadata.name).toBe('aj-01234567-1234-4123-8123-456789abcdef');
+    expect(body.provider.type).toBe('aj-01234567-1234-4123-8123-456789abcdef');
+    expect(body.provider.credentials).toEqual({ OPENAI_API_KEY: 'sk-sentinel' });
+    expect(body.provider.profileWorkspace).toBe('');
+    expect(body.workspaceScope).toEqual({
+      selection: { case: 'workspace', value: 'default' },
+    });
+    expect(body.requestId).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it('deleteProvider sends allowMissing: true + the same named workspace scope', async () => {
+    const deleteProvider = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { deleteProvider },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await gateway.deleteProvider('aj-01234567-1234-4123-8123-456789abcdef');
+    expect(deleteProvider).toHaveBeenCalledTimes(1);
+    const body = deleteProvider.mock.calls[0]?.[0] as {
+      name: string;
+      workspaceScope: { selection: { case: string; value: string } };
+      allowMissing: boolean;
+      requestId: string;
+    };
+    expect(body.name).toBe('aj-01234567-1234-4123-8123-456789abcdef');
+    expect(body.workspaceScope).toEqual({
+      selection: { case: 'workspace', value: 'default' },
+    });
+    expect(body.allowMissing).toBe(true);
+  });
+
+  it('deleteProviderProfile sends NO workspaceScope (platform scope) + allowMissing: true', async () => {
+    const deleteProviderProfile = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { deleteProviderProfile },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await gateway.deleteProviderProfile('aj-01234567-1234-4123-8123-456789abcdef');
+    expect(deleteProviderProfile).toHaveBeenCalledTimes(1);
+    const body = deleteProviderProfile.mock.calls[0]?.[0] as {
+      id: string;
+      workspaceScope?: unknown;
+      allowMissing: boolean;
+    };
+    expect(body.id).toBe('aj-01234567-1234-4123-8123-456789abcdef');
+    expect(body.allowMissing).toBe(true);
+    // Omitting workspaceScope is what makes the delete platform-scoped
+    // (openshell_pb.d.ts:4588-4612).
+    expect('workspaceScope' in body).toBe(false);
+  });
+
+  it('an SdkError from createProvider propagates unchanged (errorCode discernible)', async () => {
+    const createProvider = vi.fn().mockRejectedValue(new SdkError('rpc', 'provider create denied'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { createProvider },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const caught = await gateway
+      .createProvider({
+        name: 'aj-01234567-1234-4123-8123-456789abcdef',
+        type: 'aj-01234567-1234-4123-8123-456789abcdef',
+        credentials: { OPENAI_API_KEY: 'sk-sentinel' },
+        profileWorkspace: '',
+      })
+      .catch((err: unknown) => err);
+    expect(caught).toBeInstanceOf(SdkError);
+    expect(errorCode(caught)).toBe('rpc');
   });
 });

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { Writable } from 'node:stream';
 import type { Agent } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,6 +8,7 @@ import type { AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
 import { AgentNotFoundError } from '../db/index.js';
+import { buildLoggerOptions } from '../logging.js';
 import {
   createFakeAgentRuntime,
   createFakeAgentVolumes,
@@ -2378,5 +2380,359 @@ describe('POST /api/agents/:id/term/ticket', () => {
       expiresAt: expect.any(Number),
     });
     await app.close();
+  });
+});
+
+describe('GET /api/agents/:id/config', () => {
+  const DEFAULT_CONFIG = {
+    allowedHosts: [],
+    env: {},
+    configVersion: 0,
+    appliedGeneration: 0,
+    restartRequired: false,
+    updatedAt: null,
+  };
+
+  it.each([
+    ['OWNER', OWNER],
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+    ['ADMIN', ADMIN],
+  ] as const)('%s -> 200 with the default body shape', async (_label, principal) => {
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({ method: 'GET', url: `/api/agents/${ctx.agentA.id}/config` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual(DEFAULT_CONFIG);
+  });
+
+  it('STRANGER -> 404 agent_not_found', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({ method: 'GET', url: `/api/agents/${ctx.agentA.id}/config` });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+  });
+
+  it('unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({ method: 'GET', url: `/api/agents/${ctx.agentA.id}/config` });
+    expect(res.statusCode).toBe(401);
+  });
+});
+
+describe('PUT /api/agents/:id/config', () => {
+  const payload = { allowedHosts: ['example.com'], env: { FOO: 'bar' } };
+
+  it('OWNER -> 200 with configVersion 1 and restartRequired true', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'PUT', url: `/api/agents/${ctx.agentA.id}/config`, payload });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({
+      allowedHosts: ['example.com'],
+      env: { FOO: 'bar' },
+      configVersion: 1,
+      restartRequired: true,
+    });
+  });
+
+  it('ADMIN -> 200', async () => {
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({ method: 'PUT', url: `/api/agents/${ctx.agentA.id}/config`, payload });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().configVersion).toBe(1);
+  });
+
+  it('SHARED_USER -> 403 agent_owner_required, store unchanged', async () => {
+    const res = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({ method: 'PUT', url: `/api/agents/${ctx.agentA.id}/config`, payload });
+    expect(res.statusCode).toBe(403);
+    expectErrorBody(res.json(), 'agent_owner_required');
+    const config = await ctx.store.getConfig(ctx.agentA.id);
+    expect(config.configVersion).toBe(0);
+    expect(config.env).toEqual({});
+  });
+
+  it('STRANGER -> 404 agent_not_found', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({ method: 'PUT', url: `/api/agents/${ctx.agentA.id}/config`, payload });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+  });
+
+  it('unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/config`,
+      payload,
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('malformed id -> 404', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'PUT', url: '/api/agents/not-a-uuid/config', payload });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+  });
+
+  it('foreign Origin -> 403 origin_mismatch, store unchanged', async () => {
+    const { cookie } = sessionHeaders(ctx.app, OWNER);
+    const res = await ctx.app.inject({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/config`,
+      headers: { cookie, origin: 'https://evil.example.com' },
+      payload,
+    });
+    expect(res.statusCode).toBe(403);
+    expect(res.json().error.code).toBe('origin_mismatch');
+    const config = await ctx.store.getConfig(ctx.agentA.id);
+    expect(config.configVersion).toBe(0);
+  });
+
+  it('no Origin header -> 403 (the global gate)', async () => {
+    const { cookie } = sessionHeaders(ctx.app, OWNER);
+    const res = await ctx.app.inject({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/config`,
+      headers: { cookie },
+      payload,
+    });
+    expect(res.statusCode).toBe(403);
+    expect(res.json().error.code).toBe('origin_mismatch');
+  });
+});
+
+describe('PUT /api/agents/:id/config validation', () => {
+  it.each([
+    ['no body', undefined],
+    ['array body', [1, 2]],
+    ['unknown key', { allowedHosts: [], env: {}, extra: 1 }],
+    ['missing env', { allowedHosts: [] }],
+    ['allowedHosts not an array', { allowedHosts: 'x', env: {} }],
+    [
+      'too many hosts',
+      { allowedHosts: Array.from({ length: 101 }, (_, i) => `h${i}.example.com`), env: {} },
+    ],
+  ])('%s -> 400 invalid_body', async (_label, body) => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'PUT', url: `/api/agents/${ctx.agentA.id}/config`, payload: body });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_body');
+  });
+
+  it.each([
+    ['a URL', ['https://x']],
+    ['an IP literal', ['1.2.3.4']],
+  ])('allowedHosts with %s -> 400 invalid_host', async (_label, hosts) => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/config`,
+      payload: { allowedHosts: hosts, env: {} },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_host');
+  });
+
+  it('env with a lowercase key -> 400 invalid_env_name', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/config`,
+      payload: { allowedHosts: [], env: { foo: 'x' } },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_env_name');
+  });
+
+  it('env with a reserved key -> 400 reserved_env_name', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/config`,
+      payload: { allowedHosts: [], env: { HOME: '/x' } },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('reserved_env_name');
+  });
+
+  it.each([
+    ['a non-string value', { FOO: 1 }],
+    ['a 5000-char value', { FOO: 'x'.repeat(5000) }],
+    ['an openshell: placeholder value', { FOO: 'openshell:resolve:env:x' }],
+  ])('env with %s -> 400 invalid_env_value', async (_label, env) => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/config`,
+      payload: { allowedHosts: [], env },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_env_value');
+  });
+});
+
+describe('PUT /api/agents/:id/config secret-value rejection (invariant 3)', () => {
+  it('credential-shaped value -> 400 secret_value_rejected, logged keys-only', async () => {
+    const secret = 'ghp_abcdefghijklmnopqrstuvwxyz012345';
+    // The default app logger is off (test silence); capture through the
+    // app's real logger options at info so the route's one info line is
+    // observable as pino emits it (one JSON record per line).
+    const records: Array<Record<string, unknown>> = [];
+    let partial = '';
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        const lines = `${partial}${chunk.toString('utf8')}`.split('\n');
+        partial = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line.trim().length > 0) records.push(JSON.parse(line) as Record<string, unknown>);
+        }
+        cb();
+      },
+    });
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+      },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: [], env: { GITHUB_TOKEN: secret } },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error.code).toBe('secret_value_rejected');
+      // Neither the response body nor any captured log record carries the value.
+      expect(JSON.stringify(res.json())).not.toContain(secret);
+      expect(JSON.stringify(records)).not.toContain(secret);
+      // The one info line names the key and the agent id, never the value.
+      const configLine = records.find(
+        (r) => r.msg === 'agent config PUT: credential-shaped env entries rejected',
+      );
+      expect(configLine).toMatchObject({ agentId: agentA.id, keys: ['GITHUB_TOKEN'] });
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('PUT /api/agents/:id/config semantics', () => {
+  it('authorization precedes validation: a stranger invalid body -> 404, not 400', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/config`,
+      payload: { allowedHosts: 'x', env: {} },
+    });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+  });
+
+  it('two identical PUTs: configVersion stays 1 (the no-op case)', async () => {
+    const payload = { allowedHosts: ['example.com'], env: { FOO: 'bar' } };
+    const first = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'PUT', url: `/api/agents/${ctx.agentA.id}/config`, payload });
+    expect(first.json().configVersion).toBe(1);
+    const updatedAt = first.json().updatedAt;
+    const second = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'PUT', url: `/api/agents/${ctx.agentA.id}/config`, payload });
+    expect(second.statusCode).toBe(200);
+    expect(second.json().configVersion).toBe(1);
+    expect(second.json().updatedAt).toBe(updatedAt);
+  });
+
+  it('reordered hosts PUT (same set, different order): configVersion stays 1', async () => {
+    const first = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/config`,
+      payload: { allowedHosts: ['a.example.com', 'b.example.com'], env: { FOO: 'bar' } },
+    });
+    expect(first.json().configVersion).toBe(1);
+    const updatedAt = first.json().updatedAt;
+    // The parser canonicalizes each send (sorted ascending), so a
+    // reordered resend is a true no-op under the store compare.
+    const second = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/config`,
+      payload: { allowedHosts: ['b.example.com', 'a.example.com'], env: { FOO: 'bar' } },
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.json().configVersion).toBe(1);
+    expect(second.json().updatedAt).toBe(updatedAt);
+    expect(second.json().allowedHosts).toEqual(['a.example.com', 'b.example.com']);
+  });
+
+  it('hosts-only PUT: 200, configVersion and restartRequired unchanged, stored hosts updated', async () => {
+    const first = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/config`,
+      payload: { allowedHosts: ['a.example.com'], env: { FOO: 'bar' } },
+    });
+    expect(first.json().configVersion).toBe(1);
+    const updatedAt = first.json().updatedAt;
+
+    const second = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/config`,
+      payload: { allowedHosts: ['a.example.com', 'b.example.com'], env: { FOO: 'bar' } },
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.json().configVersion).toBe(1);
+    expect(second.json().updatedAt).toBe(updatedAt);
+    // restartRequired mirrors the insert leg: config_version 1 over
+    // applied_config_version 0 — the hosts-only update did not bump it.
+    expect(second.json().restartRequired).toBe(true);
+    expect(second.json().allowedHosts).toEqual(['a.example.com', 'b.example.com']);
   });
 });

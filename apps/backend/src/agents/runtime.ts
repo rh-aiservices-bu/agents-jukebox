@@ -13,6 +13,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import type { Agent, AgentStatus, Harness } from '@agents-jukebox/shared';
+import { isReservedAgentEnvName } from '@agents-jukebox/shared';
 import type { HarnessRuntimeConfig } from '../config.js';
 import { AgentNotFoundError } from '../db/index.js';
 import { AGENT_HOME_MOUNT_PATH, composeAgentDriverConfig } from '../driver-config.js';
@@ -139,15 +140,29 @@ export function agentRequestId(input: AgentRequestIdInput): string {
 
 // --- D7: inline create shape -------------------------------------------------
 
-/** `{...sharedEnv, ...derived}` with `HOME` applied LAST, so the shared
- *  env can never override it (R2). A shared-env `HOME` key is dropped
- *  with a warn naming the key only (never its value). */
+/** Composed sandbox env, merged in a FIXED order (ADR-012 § Decision):
+ *  admin shared env → agent env (wins key-for-key except reserved names)
+ *  → derived inference env (wins over both; a collision still throws,
+ *  inference-env.ts:149-155) → `HOME` forced last. `log` receives each
+ *  dropped reserved key and the forced `HOME` — key names only, never
+ *  values (invariant 3). The compose-time drop is defence in depth for
+ *  agent_config rows that predate #85's PUT rejection; the API-level
+ *  rejection (400 `reserved_env_name`) stays #85's (validation.ts:272). */
 export function composeAgentEnvironment(
   harness: Harness,
   sharedEnv: Record<string, string>,
+  agentEnv: Record<string, string> = {},
   log?: (key: string) => void,
 ): Record<string, string> {
-  const merged = harnessEnvironment(harness, sharedEnv);
+  const filteredAgentEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(agentEnv)) {
+    if (isReservedAgentEnvName(key)) {
+      log?.(key);
+      continue;
+    }
+    filteredAgentEnv[key] = value;
+  }
+  const merged = harnessEnvironment(harness, { ...sharedEnv, ...filteredAgentEnv });
   if (Object.hasOwn(merged, 'HOME')) {
     log?.('HOME');
   }
@@ -267,16 +282,21 @@ export interface AgentRuntime {
 
 export function createAgentRuntime(deps: {
   gateway: AgentRuntimeGateway;
-  store: Pick<AgentStore, 'bumpGeneration'>;
+  store: Pick<AgentStore, 'bumpGeneration' | 'getConfig' | 'markConfigApplied'>;
   config: {
     workspace: string;
     harnessCatalog: Record<Harness, HarnessRuntimeConfig>;
     providers: Record<Harness, string>;
   };
   readSharedEnv: () => Promise<Record<string, string>>;
+  // #87 — the credential relay's provider names for one agent, read at
+  // create/recreate (attach by name; a credential added to a running
+  // sandbox takes effect on the next recreate — exactly what
+  // `restartRequired` communicates). Faked by tests like `readSharedEnv`.
+  listCredentialProviders: (agentId: string) => Promise<string[]>;
   deleteTimeoutMs: number;
 }): AgentRuntime {
-  const { gateway, store, config, readSharedEnv, deleteTimeoutMs } = deps;
+  const { gateway, store, config, readSharedEnv, listCredentialProviders, deleteTimeoutMs } = deps;
 
   async function getSandboxOrNull(name: string): Promise<SandboxSummary | null> {
     try {
@@ -296,19 +316,42 @@ export function createAgentRuntime(deps: {
   }
 
   async function createSandbox(agent: Agent): Promise<AgentStatus> {
+    // The config read stays OUTSIDE the composition try: a database failure
+    // is a 500 from the generic handler, never a misleading
+    // `agent_env_invalid`. getConfig never returns undefined (#85): no row
+    // yields the empty config.
+    const agentConfig = await store.getConfig(agent.id);
     let environment: Record<string, string>;
     try {
       const sharedEnv = await readSharedEnv();
-      environment = composeAgentEnvironment(agent.harness, sharedEnv, () => {
-        // A shared-env HOME key is dropped — never override AGENT_HOME_MOUNT_PATH.
-        console.warn('agent create: shared env key HOME is reserved and was dropped');
+      environment = composeAgentEnvironment(agent.harness, sharedEnv, agentConfig.env, (key) => {
+        // Key name only, never a value (invariant 3). Source-neutral: this
+        // callback fires for a dropped agent env key AND for a shared-env
+        // HOME caught by the forced-last branch.
+        console.warn(`agent create: env key ${key} is reserved and was dropped`);
       });
     } catch (err) {
       throw new AgentRuntimeError('agent_env_invalid', err);
     }
     const runtime = config.harnessCatalog[agent.harness];
-    const providerName = config.providers[agent.harness];
-    const providers = providerName ? [providerName] : [];
+    // The static per-harness MaaS provider (DEFAULT_PROVIDERS) stays
+    // attached; the credential relay's provider names (#87) are additive.
+    // Dedupe so a credential accidentally named like the static provider is
+    // attached once. A failed credential read surfaces as
+    // `agent_runtime_failed`, never a silent empty list.
+    const staticProvider = config.providers[agent.harness];
+    // A failed credential read surfaces as `agent_runtime_failed` (the
+    // comment above + issue #87's spec): a silent empty list would launch
+    // the sandbox without its authorized providers.
+    let credentialProviders: string[];
+    try {
+      credentialProviders = await listCredentialProviders(agent.id);
+    } catch (err) {
+      throw mapError(err);
+    }
+    const providers = [
+      ...new Set([...(staticProvider ? [staticProvider] : []), ...credentialProviders]),
+    ];
     const requestId = agentRequestId({
       workspace: config.workspace,
       agentId: agent.id,
@@ -323,12 +366,22 @@ export function createAgentRuntime(deps: {
       providers,
       requestId,
     });
+    // Recreate deletes, bumps the generation, then calls
+    // createSandbox(bumped) — the recreate path therefore reads the CURRENT
+    // config version and marks it applied here, in one place; start on an
+    // absent sandbox does the same. Nothing outside createSandbox may write
+    // the applied marker.
+    let specApplied = false;
     try {
       await gateway.createAgentSandbox(req);
+      specApplied = true;
     } catch (err) {
       if (errorCode(err) !== 'already_exists') {
         throw mapError(err);
       }
+      // already_exists: our composition was NOT what the gateway accepted —
+      // leave the applied marker untouched; restartRequired stays true, the
+      // safe direction.
     }
     // D5 stale-replay guard: a replayed create "success" for a sandbox
     // that was deleted out of band shows up as not_found right after.
@@ -336,10 +389,54 @@ export function createAgentRuntime(deps: {
     if (after === null) {
       try {
         await gateway.createAgentSandbox({ ...req, requestId: randomUUID() });
+        specApplied = true;
       } catch (err) {
         if (errorCode(err) !== 'already_exists') {
           throw mapError(err);
         }
+      }
+    }
+    if (specApplied) {
+      // TOCTOU guard: the env above was composed from the config version
+      // read at the top of this function. Re-read the row now; if a config
+      // PUT bumped the version while the create was in flight, the sandbox
+      // runs the OLDER env — do not stamp the newer version as applied.
+      // Leaving the marker untouched keeps restartRequired true, the safe
+      // direction (the newer env applies on a later recreate).
+      try {
+        const current = await store.getConfig(agent.id);
+        if (current.configVersion !== agentConfig.configVersion) {
+          console.warn(
+            `agent create: applied marker skipped for agent ${agent.id}: ` +
+              `config version moved during create (composed v${agentConfig.configVersion}, ` +
+              `now v${current.configVersion})`,
+          );
+        } else {
+          try {
+            const applied = await store.markConfigApplied(agent.id, agent.generation);
+            if (applied === undefined) {
+              // A no-op write (stale agent row) returns undefined without
+              // throwing — warn so the under-report is visible;
+              // restartRequired stays true, the safe direction.
+              console.warn(`agent create: markConfigApplied wrote no row for agent ${agent.id}`);
+            }
+          } catch (err) {
+            // Never fail the start the sandbox already got; the marker under-
+            // reports (restartRequired stays true) which is the safe direction.
+            console.warn(
+              `agent create: markConfigApplied failed for agent ${agent.id}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+          }
+        }
+      } catch (err) {
+        // A failed staleness re-read must not fail the start either and is
+        // NOT a markConfigApplied failure — warn with the error message only.
+        console.warn(
+          `agent create: applied marker not written for agent ${agent.id}: ` +
+            `staleness re-read failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
     return 'starting';

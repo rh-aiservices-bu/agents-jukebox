@@ -11,7 +11,9 @@ when no `Origin` header is sent (403 `origin_mismatch` otherwise).
 Every non-2xx response has the body `{ "error": { "code": "...",
 "message": "..." } }`. Agent ids are lowercase UUIDs
 (`AGENT_ID_PATTERN`); a malformed id behaves exactly like an unknown
-one. Wire types live in `packages/shared/src/agents.ts`. A 413 (body
+one. Wire types live in `packages/shared/src/agents.ts`; the agent-config
+wire types and validators live in `packages/shared/src/agent-config.ts`
+(#85). A 413 (body
 too large) or 415 (wrong content type) from Fastify's body parser —
 which runs before any route handler — also answers with `invalid_body`
 at its own status code; it never depends on the agent (a stranger and
@@ -39,9 +41,13 @@ anything else, in this order:
 | unauthenticated | 401 `unauthenticated` (global gate, before the handler) | same |
 
 Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
-`DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`. Shared
-principals may `GET /api/agents/:id` and see the agent in `GET
-/api/agents`; they may never rename, delete, or re-share it.
+`DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`,
+`PUT /api/agents/:id/config`, `POST /api/agents/:id/credentials`,
+`DELETE /api/agents/:id/credentials/:credId`. Shared principals may
+`GET /api/agents/:id`, `GET /api/agents/:id/config`,
+`GET /api/agents/:id/credentials` and see the agent in
+`GET /api/agents`; they may never rename, delete, re-share,
+reconfigure it or relay a credential.
 `POST /api/agents/:id/{start,stop,recreate}` are `requireOwner: false`
 ("operable" per the ADR-011 amendment below): owner, shared and admin
 callers may all trigger them, recreate included.
@@ -115,6 +121,55 @@ Success: 200 `AgentDetail` with the updated fields.
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
 `agent_owner_required`; 400 `invalid_body` / `invalid_name` /
 `invalid_description`; 409 `agent_name_taken`; 500.
+
+### `GET /api/agents/:id/config`
+
+Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner:
+false })`.
+
+Success: 200 `AgentConfig` (`{ allowedHosts, env, configVersion,
+appliedGeneration, restartRequired, updatedAt }`). A missing row reads
+as the empty config (version 0, `restartRequired: false`, `updatedAt:
+null`). `restartRequired = configVersion > appliedConfigVersion`,
+derived on every read, never stored; a sandbox restart/recreate
+(`POST /api/agents/:id/recreate`) plus the composer's
+`markConfigApplied` call (issue #86/#88) clears it. Only an `env`
+change bumps `configVersion`: host policy changes apply live (S11 Q2
+verdict, 2026-11-02) and do NOT mark restart required; env, credential
+and approved-rule changes do (those are NOT live — #87/#111 still bump
+via `bumpAgentConfigVersion`). `GET /api/agents/:id` and `GET
+/api/agents` do not carry the flag.
+
+Errors: 401; 404 `agent_not_found`; 500.
+
+### `PUT /api/agents/:id/config`
+
+Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`
+— authorization precedes validation; the global Origin/Sec-Fetch-Site
+gate covers PUT (no route-local CSRF).
+
+Request JSON: `{ allowedHosts, env }` (`UpdateAgentConfigRequest`),
+both required, replaced wholesale. Hosts are normalized (trim +
+lowercase), de-duplicated and sorted; only an `env` change bumps
+`configVersion` — host policy changes apply live (S11 Q2 verdict,
+2026-11-02) and do NOT mark restart required; env, credential and
+approved-rule changes do (those are NOT live — #87/#111 still bump via
+`bumpAgentConfigVersion`). `env` keys must match
+`^[A-Z_][A-Z0-9_]*$` (≤ 128 chars), must not be reserved
+(`HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, the derived inference
+keys), and values must be strings of at most 4096 characters without
+control characters and must not start with `openshell:`; a schema-level
+guard rejects credential-shaped names and values.
+
+Success: 200 — the same `AgentConfig` shape as GET.
+
+Errors (check order): 401; 403 `origin_mismatch`; 404
+`agent_not_found` (malformed id, unknown agent, stranger, or the agent
+vanished between lookup and write); 403 `agent_owner_required`; 400
+`invalid_body` / `invalid_host` / `invalid_env_name` /
+`reserved_env_name` / `invalid_env_value` / `secret_value_rejected`
+(rejection bodies and log lines name keys or indexes only, never
+values — ADR-012); 500.
 
 ### `DELETE /api/agents/:id?deleteData=true|false`
 
@@ -234,6 +289,83 @@ Success: 200 `{ shares }` (`ReplaceSharesResponse`).
 
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
 `agent_owner_required`; 400 `invalid_body` / `invalid_shares`; 500.
+
+### `GET /api/agents/:id/credentials`
+
+Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner:
+false })`.
+
+Success: 200 `AgentCredential[]` (`packages/shared/src/agents.ts`) —
+`{ id, name, envVar, hosts, createdAt }`, ordered `createdAt, name`.
+The list is the reference rows only: the gateway-side provider name and
+the credential value are never returned (`AgentCredential` carries no
+`providerName` and no `value` field — pinned by a unit test).
+
+Errors: 401; 404 `agent_not_found`; 500.
+
+### `POST /api/agents/:id/credentials`
+
+Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`
+— authorization precedes validation.
+
+Request JSON: `{ name, envVar, hosts[], value }`
+(`CreateCredentialRequest`). `envVar` must match
+`^[A-Z_][A-Z0-9_]*$` (≤ 128 chars) and must not be reserved: exact
+`HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, and every derived inference
+key (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, …) are rejected. The five
+native credential names (`ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`,
+`CODEX_API_KEY`, `OPENCODE_API_KEY`, `AIAND_API_KEY`) are ACCEPTED
+(ADR-012 amendment 2026-10-23). `hosts` are exact hostnames only (no
+`*.domain`, no IP literals), normalized, de-duplicated, sorted, ≤ 100.
+`value` is relayed byte-exact: ≤ 4096 chars, no control characters,
+never trimmed.
+
+The backend generates an OpenShell provider profile for the agent's
+harness (binaries from the shared `HARNESS_BINARIES` table, endpoints
+from the request's hosts, `bearer`/`authorization` auth style), imports
+it platform-scoped, creates the workspace-scoped provider with the
+value, and stores only `{name, provider_name, hosts, env_var}` in
+`agent_credentials` — the value is never a column, never in a log line
+(a scrubber test enforces it), never in any response. The row is
+inserted before the gateway calls; any provider failure compensates
+(provider → profile → row) and answers a fixed 502. The write bumps
+`config_version` so `restartRequired` becomes true until the agent is
+recreated.
+
+Success: 201 `AgentCredential` (`{ id, name, envVar, hosts,
+createdAt }` — no `value`, no `providerName`).
+
+Rotation = delete + create (no rotate endpoint, no provider update
+path — `infra/dev-install/providers.md` § 4b is operator-only).
+
+Errors (check order): 401; 403 `origin_mismatch`; 404
+`agent_not_found` (malformed id, unknown agent, stranger); 403
+`agent_owner_required`; 400 `invalid_body` / `invalid_credential_name`
+/ `invalid_env_var` / `reserved_env_var` / `invalid_hosts` /
+`invalid_host` / `invalid_value` (rejection bodies and log lines name
+the credential name, the env-var name or an index — never a value or a
+value prefix, ADR-012); 409 `credential_name_taken` (the per-agent
+label unique); 502 `credential_provider_failed` (the profile import or
+provider create failed; the row and any gateway state are compensated);
+500.
+
+### `DELETE /api/agents/:id/credentials/:credId`
+
+Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
+
+Removes provider → profile → row, in that order: the row is deleted
+last, so any failure leaves it and every DELETE is retryable (both
+gateway deletes are allowMissing, so a retry after a recreate
+converges). The write bumps `config_version` so `restartRequired`
+becomes true.
+
+Success: 204, empty body.
+
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
+`agent_owner_required`; 404 `credential_not_found` (one constant body
+for "unknown" and "another agent's credential"); 502
+`credential_delete_failed` ("the credential is still listed" — the row
+is kept); 500.
 
 ### Websocket `/term/:agentId`
 

@@ -49,6 +49,7 @@ import {
   parseDeleteData,
   parseReplaceSharesBody,
   parseUpdateAgentBody,
+  parseUpdateConfigBody,
 } from './validation.js';
 import { AgentVolumeError, type AgentVolumes, agentVolumeName } from './volumes.js';
 
@@ -400,8 +401,51 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       }
     },
   );
+  // 5. Get config — owner / admin / shared (read is operable-adjacent, not management)
+  app.get<{ Params: { id: string } }>(
+    '/api/agents/:id/config',
+    { errorHandler: agentRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      const config = await store.getConfig(req.params.id);
+      return reply.code(200).send(config);
+    },
+  );
 
-  // 5. Delete — owner / admin only
+  // 6. Replace config — owner / admin only. Authorization precedes validation
+  // (ADR-011 amendment); the global Origin/Sec-Fetch-Site gate covers PUT.
+  app.put<{ Params: { id: string }; Body: unknown }>(
+    '/api/agents/:id/config',
+    { errorHandler: agentRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: true });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      const v = parseUpdateConfigBody(req.body);
+      if (!v.ok) {
+        if (v.secretKeys !== undefined) {
+          // One info line: keys only, never values (invariant 3).
+          req.log.info(
+            { agentId: req.params.id, keys: v.secretKeys },
+            'agent config PUT: credential-shaped env entries rejected',
+          );
+        }
+        return reply.code(400).send(v.body);
+      }
+      // TOCTOU note: same assumption as the PATCH/DELETE handlers above.
+      const config = await store.replaceConfig(req.params.id, v.value);
+      if (config === undefined) {
+        return reply.code(404).send(AGENT_NOT_FOUND);
+      }
+      return reply.code(200).send(config);
+    },
+  );
+
+  // 7. Delete — owner / admin only
   app.delete<{ Params: { id: string }; Querystring: unknown }>(
     '/api/agents/:id',
     { errorHandler: agentRouteErrorHandler },
@@ -462,7 +506,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     },
   );
 
-  // 6. Replace shares — owner / admin only
+  // 8. Replace shares — owner / admin only
   app.put<{ Params: { id: string }; Body: unknown }>(
     '/api/agents/:id/shares',
     { errorHandler: agentRouteErrorHandler },
@@ -488,7 +532,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     },
   );
 
-  // 7. Start — owner / admin / shared (Q4-A: requireOwner: false)
+  // 9. Start — owner / admin / shared (Q4-A: requireOwner: false)
   app.post<{ Params: { id: string } }>(
     '/api/agents/:id/start',
     { errorHandler: agentRouteErrorHandler },
@@ -508,7 +552,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     },
   );
 
-  // 8. Stop — owner / admin / shared (Q4-A: requireOwner: false)
+  // 10. Stop — owner / admin / shared (Q4-A: requireOwner: false)
   app.post<{ Params: { id: string } }>(
     '/api/agents/:id/stop',
     { errorHandler: agentRouteErrorHandler },
@@ -528,7 +572,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     },
   );
 
-  // 9. Recreate — owner / admin / shared (Q4-A: requireOwner: false). Bumps
+  // 11. Recreate — owner / admin / shared (Q4-A: requireOwner: false). Bumps
   // the agent's generation (the sandbox name is stable, Q1-B; the
   // generation only changes the create requestId) — `AgentNotFoundError`
   // can surface here if the row was deleted concurrently.
@@ -552,7 +596,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     },
   );
 
-  // 10. Terminal ticket — owner / admin / shared (requireOwner: false,
+  // 12. Terminal ticket — owner / admin / shared (requireOwner: false,
   // ADR-011 #78 amendment). Authorization happens before anything
   // agent-dependent (D2): a stranger or malformed id never reaches the
   // runtime status call. The body is ignored (the SPA sends `{}`).

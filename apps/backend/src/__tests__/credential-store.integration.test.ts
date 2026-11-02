@@ -1,0 +1,259 @@
+// #87 — integration tests for the credential reference store over
+// `agent_credentials` (exemplar: `agent-store.integration.test.ts`:61-73 —
+// a bare `createTestSchema()`, never an already-migrated schema), plus the
+// DB-absence (anti-leak) test: a credential value relayed through the
+// route is scanned over EVERY table/column in the test schema, not just
+// "no column named value" (invariant 3: never at rest). Skips without
+// TEST_DATABASE_URL; CI's postgres job is the evidence.
+import { randomUUID } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import type { Pool } from 'pg';
+import { expect, it } from 'vitest';
+import { bindAgentStore } from '../agents/index.js';
+import { createApp } from '../app.js';
+import type { SessionClaims } from '../auth/session.js';
+import { bindCredentialStore } from '../credentials/index.js';
+import type { AgentCredentialRowInput } from '../db/index.js';
+import { AgentCredentialNameTakenError, insertAgentCredential, upsertUser } from '../db/index.js';
+import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
+import {
+  createFakeAgentRuntime,
+  createFakeAgentVolumes,
+  NO_AGENT_LIMIT,
+} from './helpers/agents.js';
+import { testAuthDeps, withSession } from './helpers/auth.js';
+import { createFakeCredentialGateway } from './helpers/credentials.js';
+import { createTestSchema, describeWithDatabase } from './helpers/test-database.js';
+
+const OWNER: SessionClaims = { sub: 'owner-sub', username: 'owner', groups: [] };
+
+// A value known only to this test; the whole-schema scan asserts no cell
+// ever contains it (invariant 3).
+const SENTINEL_VALUE = 'sk-integration-sentinel-1a2b3c4d5e6f';
+
+const VALID_BODY = {
+  name: 'int-key',
+  envVar: 'OPENAI_API_KEY',
+  hosts: ['maas.example.com'],
+  value: SENTINEL_VALUE,
+};
+
+function newCredentialInput(
+  overrides: Partial<AgentCredentialRowInput> = {},
+): AgentCredentialRowInput {
+  return {
+    id: randomUUID(),
+    agentId: randomUUID(),
+    name: 'my-credential',
+    providerName: `aj-${randomUUID()}`,
+    hosts: ['maas.example.com'],
+    envVar: 'OPENAI_API_KEY',
+    ...overrides,
+  };
+}
+
+// `AgentCredentialRowInput` names the wire type without importing the
+// shared package twice; the SQL function is the unit under test.
+
+async function withCredentialsDb(fn: (pool: Pool) => Promise<void>): Promise<void> {
+  const s = await createTestSchema();
+  try {
+    const pool = s.createPool();
+    await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+    await upsertUser(pool, { sub: 'owner-sub', username: 'owner', groups: [] });
+    await upsertUser(pool, { sub: 'shared-sub', username: 'shared', groups: [] });
+    await fn(pool);
+  } finally {
+    await s.drop();
+  }
+}
+
+describeWithDatabase('agent credential store (integration)', () => {
+  it('migration 006 creates agent_credentials; insert returns the seven-column shape', async () => {
+    await withCredentialsDb(async (pool) => {
+      const agentId = randomUUID();
+      await pool.query(
+        `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name)
+         VALUES ($1, 'cred-agent', '', 'owner-sub', 'ccbox', 'private', $2)`,
+        [agentId, `agent-${agentId}`],
+      );
+      const input = newCredentialInput({ agentId });
+      const row = await insertAgentCredential(pool, input);
+      expect(row).toEqual({
+        id: input.id,
+        name: 'my-credential',
+        envVar: 'OPENAI_API_KEY',
+        hosts: ['maas.example.com'],
+        createdAt: expect.any(String),
+      });
+      // No value column exists at all: the wire type has five keys.
+      expect(Object.keys(row).sort()).toEqual(['createdAt', 'envVar', 'hosts', 'id', 'name']);
+    });
+  });
+
+  it('list orders by created_at, name; listProviderNames orders by created_at; get by (agent_id, id)', async () => {
+    await withCredentialsDb(async (pool) => {
+      const agentId = randomUUID();
+      await pool.query(
+        `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name)
+         VALUES ($1, 'cred-agent', '', 'owner-sub', 'ccbox', 'private', $2)`,
+        [agentId, `agent-${agentId}`],
+      );
+      const store = bindCredentialStore(pool);
+      // The store orders by (created_at, name). created_at comes from
+      // now() per statement; rows inserted in a tight loop get distinct
+      // microsecond timestamps in an arbitrary-but-fixed order, so the
+      // deterministic assertion is set equality on names, and the
+      // ORDER BY contract is pinned by listProviderNames returning the
+      // SAME rows in the same order as list (matched by name).
+      const insertedProviders = new Map<string, string>();
+      for (const name of ['b-second', 'a-first', 'b-second-dup']) {
+        const providerName = `aj-${randomUUID()}`;
+        insertedProviders.set(name, providerName);
+        await store.insert(newCredentialInput({ agentId, name, providerName }));
+      }
+      const listed = await store.list(agentId);
+      expect(
+        listed
+          .map((r) => r.name)
+          .slice()
+          .sort(),
+      ).toEqual(['a-first', 'b-second', 'b-second-dup']);
+      expect(new Set(listed.map((r) => r.name)).size).toBe(3);
+
+      const names = await store.listProviderNames(agentId);
+      expect(names).toEqual(listed.map((r) => insertedProviders.get(r.name)));
+      // The stored provider_name is its own uuid, distinct from the row id.
+      expect(names[0]).not.toBe(listed[0]?.id);
+
+      const got = await store.get(agentId, listed[0]?.id ?? '');
+      expect(got?.name).toBe(listed[0]?.name);
+
+      // A credential id from another agent -> undefined. The other
+      // agent must exist (FK): create it, then insert the credential
+      // for it, then verify get(agentId, otherId) is undefined.
+      const otherAgent = randomUUID();
+      await pool.query(
+        `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name)
+         VALUES ($1, 'cred-agent-2', '', 'owner-sub', 'ccbox', 'private', $2)`,
+        [otherAgent, `agent-${otherAgent}`],
+      );
+      const other = newCredentialInput({ agentId: otherAgent });
+      await insertAgentCredential(pool, other);
+      expect(await store.get(agentId, other.id)).toBeUndefined();
+    });
+  });
+
+  it('duplicate (agent_id, name) -> AgentCredentialNameTakenError; delete + get false; deleting the agent cascades', async () => {
+    await withCredentialsDb(async (pool) => {
+      const agentId = randomUUID();
+      await pool.query(
+        `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name)
+         VALUES ($1, 'cred-agent', '', 'owner-sub', 'ccbox', 'private', $2)`,
+        [agentId, `agent-${agentId}`],
+      );
+      const input = newCredentialInput({ agentId });
+      await insertAgentCredential(pool, input);
+      await expect(
+        insertAgentCredential(pool, { ...input, id: randomUUID() }),
+      ).rejects.toBeInstanceOf(AgentCredentialNameTakenError);
+
+      const store = bindCredentialStore(pool);
+      // Duplicate provider_name ACROSS agents is the generator-bug path —
+      // a plain throw (a uuid-derived `aj-<uuid>` cannot collide in practice).
+      const otherAgent = randomUUID();
+      await pool.query(
+        `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name)
+         VALUES ($1, 'cred-agent-2', '', 'owner-sub', 'ccbox', 'private', $2)`,
+        [otherAgent, `agent-${otherAgent}`],
+      );
+      await expect(
+        insertAgentCredential(pool, {
+          ...newCredentialInput({ agentId: otherAgent }),
+          providerName: input.providerName,
+        }),
+      ).rejects.toSatisfy((err: unknown) => !(err instanceof AgentCredentialNameTakenError));
+
+      expect(await store.delete(agentId, input.id)).toBe(true);
+      expect(await store.get(agentId, input.id)).toBeUndefined();
+      expect(await store.delete(agentId, input.id)).toBe(false);
+
+      // Deleting the agent cascades the credential rows.
+      await store.insert(newCredentialInput({ agentId }));
+      await pool.query('DELETE FROM agents WHERE id = $1', [agentId]);
+      expect(await store.list(agentId)).toEqual([]);
+    });
+  });
+
+  it('DB absence (the anti-leak test): the relayed value never at rest over EVERY table/column', async () => {
+    const s = await createTestSchema();
+    try {
+      const pool = s.createPool();
+      await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      await upsertUser(pool, { sub: 'owner-sub', username: 'owner', groups: [] });
+      const app: FastifyInstance = await createApp({
+        auth: await testAuthDeps(),
+        agents: {
+          store: bindAgentStore(pool),
+          volumes: createFakeAgentVolumes(),
+          limits: NO_AGENT_LIMIT,
+          runtime: createFakeAgentRuntime(),
+          credentials: { store: bindCredentialStore(pool), gateway: createFakeCredentialGateway() },
+        },
+      });
+      try {
+        // Create an agent, then relay a credential with the sentinel value.
+        const created = await withSession(
+          app,
+          OWNER,
+        )({
+          method: 'POST',
+          url: '/api/agents',
+          payload: { name: 'absence-agent', harness: 'ccbox' },
+        });
+        expect(created.statusCode).toBe(201);
+        const agentId = created.json().id as string;
+        const relayed = await withSession(
+          app,
+          OWNER,
+        )({
+          method: 'POST',
+          url: `/api/agents/${agentId}/credentials`,
+          payload: VALID_BODY,
+        });
+        expect(relayed.statusCode).toBe(201);
+
+        // Whole-schema scan: enumerate every table/column, cast each cell
+        // to text, assert no cell contains the sentinel.
+        const columns = await pool.query<{
+          table_schema: string;
+          table_name: string;
+          column_name: string;
+        }>(
+          `SELECT table_schema, table_name, column_name
+           FROM information_schema.columns
+           WHERE table_schema NOT IN ('pg_catalog', 'information_schema')`,
+        );
+        expect(columns.rows.length).toBeGreaterThan(0);
+        for (const col of columns.rows) {
+          const cells = await pool.query<{ cell: string | null }>(
+            `SELECT CAST("${col.column_name.replace(
+              /"/g,
+              '""',
+            )}" AS text) AS cell FROM "${col.table_schema.replace(
+              /"/g,
+              '""',
+            )}"."${col.table_name.replace(/"/g, '""')}"`,
+          );
+          for (const row of cells.rows) {
+            expect(row.cell ?? '').not.toContain(SENTINEL_VALUE);
+          }
+        }
+      } finally {
+        await app.close();
+      }
+    } finally {
+      await s.drop();
+    }
+  });
+});

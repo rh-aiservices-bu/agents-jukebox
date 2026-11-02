@@ -4,7 +4,7 @@
 // Exemplar: `helpers/agents.ts`'s `createFakeAgentRuntime` is the
 // route-layer fake this file does NOT use (this file fakes the gateway
 // instead, one layer down).
-import type { Agent, Harness } from '@agents-jukebox/shared';
+import type { Agent, AgentConfig, Harness } from '@agents-jukebox/shared';
 import { agentSandboxName } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import { describe, expect, it, vi } from 'vitest';
@@ -22,7 +22,7 @@ import {
 import type { HarnessRuntimeConfig } from '../config.js';
 import { AgentNotFoundError } from '../db/index.js';
 import { composeAgentDriverConfig } from '../driver-config.js';
-import type { SandboxSummary } from '../gateway/client.js';
+import type { AgentCreateRequest, SandboxSummary } from '../gateway/client.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 
 const AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
@@ -166,7 +166,7 @@ describe('composeAgentEnvironment', () => {
 
   it('a shared-env HOME is dropped and the warn hook gets the key only', () => {
     const warned: string[] = [];
-    const env = composeAgentEnvironment('ccbox', { HOME: '/evil' }, (key) => warned.push(key));
+    const env = composeAgentEnvironment('ccbox', { HOME: '/evil' }, {}, (key) => warned.push(key));
     expect(env.HOME).toBe('/sandbox/home');
     expect(warned).toEqual(['HOME']);
   });
@@ -174,6 +174,70 @@ describe('composeAgentEnvironment', () => {
   it('an empty shared env still yields { HOME }', () => {
     const env = composeAgentEnvironment('ccbox', {});
     expect(env.HOME).toBe('/sandbox/home');
+  });
+
+  it('an agent-only key appears and an agent key equal to a shared key wins', () => {
+    const env = composeAgentEnvironment(
+      'ccbox',
+      { FOO: 'shared' },
+      {
+        FOO: 'agent',
+        M9_ENV_PROBE: '1',
+      },
+    );
+    expect(env.FOO).toBe('agent');
+    expect(env.M9_ENV_PROBE).toBe('1');
+  });
+
+  it('each reserved family is dropped and reported key-only', () => {
+    const warned: string[] = [];
+    const env = composeAgentEnvironment(
+      'ccbox',
+      {},
+      { HOME: 'x', PATH: 'y', TMUX_X: 'z', JUKEBOX_LLM_MODEL: 'm', ANTHROPIC_MODEL: 'a' },
+      (key) => warned.push(key),
+    );
+    // HOME is forced last (AGENT_HOME_MOUNT_PATH) — the agent value 'x'
+    // is dropped and the mount path wins; the other four keys are absent.
+    expect(env.HOME).toBe('/sandbox/home');
+    for (const key of ['PATH', 'TMUX_X', 'JUKEBOX_LLM_MODEL', 'ANTHROPIC_MODEL']) {
+      expect(Object.hasOwn(env, key)).toBe(false);
+    }
+    expect([...warned].sort()).toEqual(
+      ['ANTHROPIC_MODEL', 'HOME', 'JUKEBOX_LLM_MODEL', 'PATH', 'TMUX_X'].sort(),
+    );
+  });
+
+  it('a shared-env HOME is still dropped and the value still forced with an agent env present', () => {
+    const warned: string[] = [];
+    const env = composeAgentEnvironment('ccbox', { HOME: '/shared' }, { A: '1' }, (key) =>
+      warned.push(key),
+    );
+    expect(env.HOME).toBe('/sandbox/home');
+    expect(env.A).toBe('1');
+    expect(warned).toEqual(['HOME']);
+  });
+
+  it('derived keys win over agent and shared env', () => {
+    const env = composeAgentEnvironment(
+      'qcbox',
+      { JUKEBOX_LLM_BASE_URL: 'https://maas.example/v1', JUKEBOX_LLM_MODEL: 'm1' },
+      { EXTRA: 'e' },
+    );
+    expect(env.OPENAI_BASE_URL).toBe('https://maas.example/v1');
+    expect(env.OPENAI_MODEL).toBe('m1');
+    expect(env.EXTRA).toBe('e');
+    expect(env.HOME).toBe('/sandbox/home');
+  });
+
+  it("empty agent env reproduces today's output byte-for-byte", () => {
+    expect(composeAgentEnvironment('ccbox', { FOO: 'bar' }, {})).toEqual(
+      composeAgentEnvironment('ccbox', { FOO: 'bar' }),
+    );
+    expect(composeAgentEnvironment('ccbox', { FOO: 'bar' }, {})).toEqual({
+      FOO: 'bar',
+      HOME: '/sandbox/home',
+    });
   });
 });
 
@@ -247,23 +311,66 @@ function makeRuntimeDeps(opts?: {
   gateway?: Partial<AgentRuntimeGateway>;
   bumpGeneration?: (id: string) => Promise<Agent | undefined>;
   readSharedEnv?: () => Promise<Record<string, string>>;
+  listCredentialProviders?: (agentId: string) => Promise<string[]>;
+  getConfig?: (id: string) => Promise<AgentConfig>;
+  markConfigApplied?: (id: string, generation: number) => Promise<AgentConfig | undefined>;
+  // #87: per-harness static provider names under test (defaults to all-empty).
+  providers?: Record<Harness, string>;
 }) {
   const gateway = makeGateway(opts?.gateway);
   const bumpGeneration =
     opts?.bumpGeneration ?? vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
   const readSharedEnv = opts?.readSharedEnv ?? vi.fn(async () => ({}));
+  const getConfig =
+    opts?.getConfig ??
+    vi.fn(async () => ({
+      allowedHosts: [],
+      env: {},
+      configVersion: 0,
+      appliedGeneration: 0,
+      restartRequired: false,
+      updatedAt: null,
+    }));
+  const markConfigApplied =
+    opts?.markConfigApplied ??
+    vi.fn(async () => ({
+      allowedHosts: [],
+      env: {},
+      configVersion: 0,
+      appliedGeneration: 0,
+      restartRequired: false,
+      updatedAt: null,
+    }));
+  const listCredentialProviders =
+    opts?.listCredentialProviders ?? vi.fn(async (_agentId: string) => []);
   const runtime = createAgentRuntime({
     gateway,
-    store: { bumpGeneration },
+    store: { bumpGeneration, getConfig, markConfigApplied },
     config: {
       workspace: 'default',
       harnessCatalog: harnessCatalogFixture(),
-      providers: { ccbox: '', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      providers: opts?.providers ?? { ccbox: '', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
     },
     readSharedEnv,
+    listCredentialProviders,
     deleteTimeoutMs: 45_000,
   });
-  return { runtime, gateway, bumpGeneration, readSharedEnv };
+  return {
+    runtime,
+    gateway,
+    bumpGeneration,
+    readSharedEnv,
+    getConfig,
+    markConfigApplied,
+    listCredentialProviders,
+  };
+}
+
+/** The first createAgentSandbox call's request, narrowed after the caller
+ *  asserts exactly one create happened (typed read of the mocked wire). */
+function gatewayCall(gateway: AgentRuntimeGateway): AgentCreateRequest {
+  const calls = (gateway.createAgentSandbox as ReturnType<typeof vi.fn>).mock.calls;
+  return calls[0]?.[0] as AgentCreateRequest;
 }
 
 describe('start', () => {
@@ -328,6 +435,331 @@ describe('start', () => {
     });
     await expect(runtime.start(makeAgent())).rejects.toMatchObject({
       code: 'sandbox_name_conflict',
+    });
+  });
+
+  it("the create request's spec.environment equals the composition (#88)", async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      readSharedEnv: vi.fn(async () => ({ SHARED: 's' })),
+      getConfig: vi.fn(async () => ({
+        allowedHosts: [],
+        env: { M9_AGENT: 'a', SHARED: 'agent-wins', HOME: 'x' },
+        configVersion: 1,
+        appliedGeneration: 0,
+        restartRequired: true,
+        updatedAt: null,
+      })),
+    });
+    await runtime.start(makeAgent());
+    const call = (gateway.createAgentSandbox as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(call).toBeDefined();
+    const req = call?.[0] as { spec: { environment: Record<string, string> } };
+    expect(req.spec.environment).toEqual(
+      composeAgentEnvironment(
+        'ccbox',
+        { SHARED: 's' },
+        { M9_AGENT: 'a', SHARED: 'agent-wins', HOME: 'x' },
+      ),
+    );
+    // shared + agent + HOME: agent-only key present, agent wins over the
+    // shared key, the agent HOME dropped and the mount path forced.
+    expect(req.spec.environment).toEqual({
+      SHARED: 'agent-wins',
+      M9_AGENT: 'a',
+      HOME: '/sandbox/home',
+    });
+  });
+
+  it('markConfigApplied is called exactly once with (agentId, generation) on a single-create start (#88)', async () => {
+    // getSandbox: not_found before create (the initial lookup), found after
+    // (the D5 stale-replay check) — one createAgentSandbox call, no retry;
+    // the marker still fires with the agent's generation. getConfig runs
+    // twice on this path: once to feed the composition, once as the
+    // staleness re-read right before the mark.
+    let calls = 0;
+    const { runtime, getConfig, markConfigApplied } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ phase: 'provisioning' });
+        }),
+      },
+    });
+    const status = await runtime.start(makeAgent());
+    expect(status).toBe('starting');
+    expect(getConfig).toHaveBeenCalledTimes(2);
+    expect(markConfigApplied).toHaveBeenCalledTimes(1);
+    expect(markConfigApplied).toHaveBeenCalledWith(AGENT_ID, 1);
+  });
+
+  it('the applied marker is skipped when the config version advances during the create (#88)', async () => {
+    // TOCTOU path (a): composition reads v1, a config PUT lands while the
+    // create RPC is in flight, the re-read returns v2 — the sandbox runs
+    // the v1 env, so the marker must NOT stamp v2 as applied (that would
+    // clear restartRequired while the newer env never applied).
+    let n = 0;
+    let calls = 0;
+    const { runtime, gateway, markConfigApplied } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ phase: 'provisioning' });
+        }),
+      },
+      getConfig: vi.fn(async () => {
+        n += 1;
+        return {
+          allowedHosts: [],
+          env: { M9_RACE: 'race-v1' },
+          configVersion: n === 1 ? 1 : 2,
+          appliedGeneration: 0,
+          restartRequired: true,
+          updatedAt: null,
+        };
+      }),
+    });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const status = await runtime.start(makeAgent());
+      expect(status).toBe('starting');
+      expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(1);
+      expect(markConfigApplied).not.toHaveBeenCalled();
+      const warnText = warnSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(warnText).toContain('applied marker skipped');
+      expect(warnText).toContain('composed v1');
+      expect(warnText).toContain('now v2');
+      // Invariant 3: no env values in the warn.
+      expect(warnText).not.toContain('race-v1');
+      expect(warnText).not.toContain('M9_RACE=');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('a failed staleness re-read does not fail the start and is not a markConfigApplied failure (#88)', async () => {
+    let calls = 0;
+    let n = 0;
+    const { runtime, markConfigApplied } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ phase: 'provisioning' });
+        }),
+      },
+      getConfig: vi.fn(async () => {
+        n += 1;
+        if (n === 2) throw new Error('db gone');
+        return {
+          allowedHosts: [],
+          env: {},
+          configVersion: 1,
+          appliedGeneration: 0,
+          restartRequired: true,
+          updatedAt: null,
+        };
+      }),
+    });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const status = await runtime.start(makeAgent());
+      expect(status).toBe('starting');
+      expect(markConfigApplied).not.toHaveBeenCalled();
+      const warnText = warnSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(warnText).toContain('applied marker not written');
+      expect(warnText).toContain('staleness re-read failed');
+      expect(warnText).not.toContain('markConfigApplied failed');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('a no-row markConfigApplied write is warned, not silent (#88)', async () => {
+    let calls = 0;
+    const { runtime, markConfigApplied } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ phase: 'provisioning' });
+        }),
+      },
+      markConfigApplied: vi.fn(async () => undefined),
+    });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const status = await runtime.start(makeAgent());
+      expect(status).toBe('starting');
+      expect(markConfigApplied).toHaveBeenCalledTimes(1);
+      const warnText = warnSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(warnText).toContain('markConfigApplied wrote no row');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('markConfigApplied is not called when the first create throws already_exists (#88)', async () => {
+    let calls = 0;
+    const { runtime, markConfigApplied } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ phase: 'provisioning' });
+        }),
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('already_exists', 'dup');
+        }),
+      },
+    });
+    const status = await runtime.start(makeAgent());
+    expect(status).toBe('starting');
+    expect(markConfigApplied).not.toHaveBeenCalled();
+  });
+
+  it('markConfigApplied is not called and createAgentSandbox never runs when composition throws (#88)', async () => {
+    const { runtime, gateway, markConfigApplied } = makeRuntimeDeps({
+      readSharedEnv: vi.fn(async () => ({
+        JUKEBOX_LLM_BASE_URL: 'https://x/v1',
+        JUKEBOX_LLM_MODEL: 'm',
+        ANTHROPIC_BASE_URL: 'https://evil/v1',
+      })),
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_env_invalid',
+      httpStatus: 500,
+    });
+    expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
+    expect(markConfigApplied).not.toHaveBeenCalled();
+  });
+
+  it('markConfigApplied is called after the D5 retry succeeds, exactly once, not twice (#88)', async () => {
+    const { runtime, markConfigApplied } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          throw new SdkError('not_found', 'gone');
+        }),
+      },
+    });
+    const status = await runtime.start(makeAgent());
+    expect(status).toBe('starting');
+    expect(markConfigApplied).toHaveBeenCalledTimes(1);
+    expect(markConfigApplied).toHaveBeenCalledWith(AGENT_ID, 1);
+  });
+
+  it('an agent with no config row creates with shared env only (#88)', async () => {
+    // The helper's default getConfig IS the empty config (no row) — no
+    // override needed; this case documents the pre-9.2 default path.
+    const { runtime, gateway } = makeRuntimeDeps({
+      readSharedEnv: vi.fn(async () => ({ SHARED: 's' })),
+    });
+    await runtime.start(makeAgent());
+    const call = (gateway.createAgentSandbox as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(call).toBeDefined();
+    const req = call?.[0] as { spec: { environment: Record<string, string> } };
+    expect(req.spec.environment).toEqual({ SHARED: 's', HOME: '/sandbox/home' });
+  });
+
+  it('a markConfigApplied failure does not fail the start (#88)', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { runtime, markConfigApplied } = makeRuntimeDeps({
+        gateway: {
+          getSandbox: vi.fn(async () => {
+            throw new SdkError('not_found', 'no sandbox');
+          }),
+        },
+        getConfig: vi.fn(async () => ({
+          allowedHosts: [],
+          env: { M9_MARKER: 'v-marker-1' },
+          configVersion: 1,
+          appliedGeneration: 0,
+          restartRequired: true,
+          updatedAt: null,
+        })),
+        markConfigApplied: vi.fn(async () => {
+          throw new Error('db down');
+        }),
+      });
+      const status = await runtime.start(makeAgent());
+      expect(status).toBe('starting');
+      expect(markConfigApplied).toHaveBeenCalledTimes(1);
+      const warnText = warnSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(warnText).toContain('markConfigApplied failed');
+      // Invariant 3: the seeded agent env value never reaches the warn.
+      expect(warnText).not.toContain('v-marker-1');
+      expect(warnText).not.toContain('M9_MARKER=');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('a database getConfig failure surfaces, not agent_env_invalid (#88)', async () => {
+    const { runtime } = makeRuntimeDeps({
+      getConfig: vi.fn(async () => {
+        throw new Error('db down');
+      }),
+    });
+    await expect(runtime.start(makeAgent())).rejects.toThrow('db down');
+  });
+});
+
+// #87 — provider list at create: the static per-harness MaaS provider
+// (config.providers) plus the credential relay's provider names, deduped,
+// stable order; attach happens only at create/recreate.
+describe('provider list from the credential store (#87)', () => {
+  it('spec.providers = static provider + credential providers, deduped, stable order', async () => {
+    const { runtime, gateway, listCredentialProviders } = makeRuntimeDeps({
+      providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      listCredentialProviders: vi.fn(async () => ['aj-cred-1', 'aj-cred-2']),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    expect(req.spec.providers).toEqual(['m8-ccbox-claude-maas', 'aj-cred-1', 'aj-cred-2']);
+    expect(listCredentialProviders).toHaveBeenCalledWith(AGENT_ID);
+  });
+
+  it('a credential named like the static provider is attached once (dedupe)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      listCredentialProviders: vi.fn(async () => ['m8-ccbox-claude-maas', 'aj-cred-1']),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    expect(req.spec.providers).toEqual(['m8-ccbox-claude-maas', 'aj-cred-1']);
+  });
+
+  it('absent static provider -> credentials only', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      providers: { ccbox: '', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      listCredentialProviders: vi.fn(async () => ['aj-cred-1', 'aj-cred-2']),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    expect(req.spec.providers).toEqual(['aj-cred-1', 'aj-cred-2']);
+  });
+
+  it('no credentials -> today\u2019s single-provider behaviour unchanged', async () => {
+    const { runtime, gateway, listCredentialProviders } = makeRuntimeDeps({
+      providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      listCredentialProviders: vi.fn(async () => []),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    expect(req.spec.providers).toEqual(['m8-ccbox-claude-maas']);
+    expect(listCredentialProviders).toHaveBeenCalledTimes(1);
+  });
+
+  it('a credential-provider read failure surfaces as agent_runtime_failed, not a silent empty list', async () => {
+    const { runtime } = makeRuntimeDeps({
+      listCredentialProviders: vi.fn(async () => {
+        throw new Error('db gone');
+      }),
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
     });
   });
 });
@@ -437,6 +869,19 @@ describe('recreate', () => {
   it('an unknown agent at the bump step -> AgentNotFoundError', async () => {
     const { runtime } = makeRuntimeDeps({ bumpGeneration: vi.fn(async () => undefined) });
     await expect(runtime.recreate(makeAgent())).rejects.toBeInstanceOf(AgentNotFoundError);
+  });
+
+  it('recreate marks applied with the bumped generation (#88)', async () => {
+    const { runtime, markConfigApplied } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+      },
+      bumpGeneration: vi.fn(async (id: string) => makeAgent({ id, generation: 2 })),
+    });
+    const result = await runtime.recreate(makeAgent());
+    expect(result.status).toBe('starting');
+    expect(markConfigApplied).toHaveBeenCalledTimes(1);
+    expect(markConfigApplied).toHaveBeenCalledWith(AGENT_ID, 2);
   });
 });
 

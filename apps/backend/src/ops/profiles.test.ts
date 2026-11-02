@@ -223,6 +223,11 @@ function makeGateway(fakes: ProfilesGatewayFakes): GatewayClient {
     execStream: vi.fn(),
     stopSandbox: vi.fn(),
     startSandbox: vi.fn(),
+    // #87 — not exercised by the ops CLI tests; no-op stubs satisfy the
+    // widened GatewayClient interface.
+    createProvider: vi.fn(),
+    deleteProvider: vi.fn(),
+    deleteProviderProfile: vi.fn(),
     listPlatformProfiles: fakes.listPlatformProfiles,
     importPlatformProfiles: fakes.importPlatformProfiles,
     updatePlatformProfile: fakes.updatePlatformProfile,

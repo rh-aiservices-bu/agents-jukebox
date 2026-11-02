@@ -1,23 +1,38 @@
-// Pure body/query parsers for the agent API (#78). Every failure is a 400
-// with the unified `{ error: { code, message } }` shape; the route decides
-// the status code (always 400 here — callers just forward `v.body`).
 import {
   AGENT_DESCRIPTION_MAX_LENGTH,
+  AGENT_ENV_BYTES_MAX,
+  AGENT_ENV_MAX,
+  AGENT_ENV_NAME_MAX_LENGTH,
+  AGENT_ENV_NAME_PATTERN,
+  AGENT_ENV_PLACEHOLDER_PREFIX,
+  AGENT_ENV_VALUE_MAX_LENGTH,
+  AGENT_HOSTS_MAX,
   AGENT_PRINCIPAL_MAX_LENGTH,
   AGENT_SHARES_MAX,
+  findSecretLikeEnvKeys,
   HARNESS_NAMES,
   type Harness,
+  isReservedAgentEnvName,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
+  normalizeAgentHost,
   PRINCIPAL_TYPES,
   type PrincipalType,
   STORAGE_MODES,
   type StorageMode,
+  type UpdateAgentConfigRequest,
 } from '@agents-jukebox/shared';
+
 import type { AgentPatch, ShareGrant } from '../db/index.js';
 import { type AgentErrorBody, agentError } from './access.js';
 
-export type Validated<T> = { ok: true; value: T } | { ok: false; body: AgentErrorBody };
+// Pure body/query parsers for the agent API (#78) — extended by #85's
+// `parseUpdateConfigBody`. Every failure is a 400
+// with the unified `{ error: { code, message } }` shape; the route decides
+// the status code (always 400 here — callers just forward `v.body`).
+export type Validated<T> =
+  | { ok: true; value: T }
+  | { ok: false; body: AgentErrorBody; secretKeys?: string[] };
 
 export interface CreateAgentFields {
   name: string;
@@ -63,6 +78,13 @@ function hasControlChar(s: string): boolean {
 
 const INVALID_NAME_MESSAGE =
   'name must be 1-63 chars of [a-z0-9._-], not starting or ending with punctuation';
+const INVALID_HOST_MESSAGE = 'each entry of allowedHosts must be a hostname or *.domain pattern';
+const INVALID_ENV_NAME_MESSAGE =
+  'env keys must match ^[A-Z_][A-Z0-9_]*$ and be at most 128 characters';
+const RESERVED_ENV_NAME_PREFIX = 'env key is reserved: ';
+const INVALID_ENV_VALUE_MESSAGE =
+  'env values must be strings of at most 4096 characters without control characters and must not start with openshell:';
+const SECRET_VALUE_MESSAGE_PREFIX = 'env entries rejected as credential-shaped: ';
 
 /** Same control-char rule as `principal`: no C0/DEL (PostgreSQL rejects NUL
  * in `text` with 22021, and raw control chars render badly wherever the
@@ -208,4 +230,70 @@ export function parseDeleteData(query: unknown): Validated<boolean> {
     return ok(false);
   }
   return fail('invalid_delete_data', 'deleteData must be true or false');
+}
+
+// #85: `PUT /api/agents/:id/config`. First failure wins; all codes are 400
+// (the route forwards `v.body`). On success the hosts are canonicalized —
+// normalized, de-duplicated and sorted ascending — so a reordered resend
+// is a true no-op under the store's CONFIG_CHANGED compare.
+export function parseUpdateConfigBody(body: unknown): Validated<UpdateAgentConfigRequest> {
+  if (!isPlainObject(body) || !hasOnlyKeys(body, ['allowedHosts', 'env'])) {
+    return fail('invalid_body', 'request body must be a JSON object with allowedHosts and env');
+  }
+  if (body.allowedHosts === undefined || body.env === undefined) {
+    return fail('invalid_body', 'request body must set allowedHosts and env');
+  }
+  if (!Array.isArray(body.allowedHosts) || body.allowedHosts.length > AGENT_HOSTS_MAX) {
+    return fail('invalid_body', 'allowedHosts must be an array of at most 100 hostnames');
+  }
+  const hosts: string[] = [];
+  for (let i = 0; i < body.allowedHosts.length; i += 1) {
+    const entry = body.allowedHosts[i];
+    if (typeof entry !== 'string') {
+      return fail('invalid_host', `${INVALID_HOST_MESSAGE} (index ${i})`);
+    }
+    const normalized = normalizeAgentHost(entry);
+    if (normalized === undefined) {
+      return fail('invalid_host', `${INVALID_HOST_MESSAGE} (index ${i})`);
+    }
+    hosts.push(normalized);
+  }
+  if (!isPlainObject(body.env) || Object.keys(body.env).length > AGENT_ENV_MAX) {
+    return fail('invalid_body', 'env must be an object of at most 50 entries');
+  }
+  if (JSON.stringify(body.env).length > AGENT_ENV_BYTES_MAX) {
+    return fail('invalid_body', 'env must serialize to at most 8192 characters');
+  }
+  const env: Record<string, string> = {};
+  for (const key of Object.keys(body.env)) {
+    if (!AGENT_ENV_NAME_PATTERN.test(key) || key.length > AGENT_ENV_NAME_MAX_LENGTH) {
+      return fail('invalid_env_name', `${key} — ${INVALID_ENV_NAME_MESSAGE}`);
+    }
+    if (isReservedAgentEnvName(key)) {
+      return fail('reserved_env_name', `${RESERVED_ENV_NAME_PREFIX}${key}`);
+    }
+    const value: unknown = body.env[key];
+    if (
+      typeof value !== 'string' ||
+      value.length > AGENT_ENV_VALUE_MAX_LENGTH ||
+      hasControlChar(value) ||
+      value.startsWith(AGENT_ENV_PLACEHOLDER_PREFIX)
+    ) {
+      return fail('invalid_env_value', `${key} — ${INVALID_ENV_VALUE_MESSAGE}`);
+    }
+    env[key] = value;
+  }
+  const secretKeys = findSecretLikeEnvKeys(env);
+  if (secretKeys.length > 0) {
+    const v: Validated<UpdateAgentConfigRequest> = {
+      ok: false,
+      body: agentError(
+        'secret_value_rejected',
+        `${SECRET_VALUE_MESSAGE_PREFIX}${secretKeys.join(', ')}`,
+      ),
+      secretKeys,
+    };
+    return v;
+  }
+  return ok({ allowedHosts: [...new Set(hosts)].sort(), env });
 }

@@ -64,6 +64,18 @@ export function createMemoryAgentStore(opts?: {
   // id-regeneration retry can be exercised without a real UUID collision.
   collideSandboxNameOnce?: boolean;
 }): AgentStore {
+  // #85: one config row per agent, mirroring the agent_config table.
+  const configById = new Map<
+    string,
+    {
+      allowedHosts: string[];
+      env: Record<string, string>;
+      configVersion: number;
+      appliedConfigVersion: number;
+      appliedGeneration: number;
+      updatedAt: string | null;
+    }
+  >();
   const byId = new Map<string, StoredAgent>();
   const bySandboxName = new Set<string>();
   const insertionOrder: string[] = [];
@@ -219,6 +231,8 @@ export function createMemoryAgentStore(opts?: {
         return false;
       }
       const existed = byId.delete(id);
+      // #85: mirrors the ON DELETE CASCADE both config tables carry.
+      configById.delete(id);
       if (existed) {
         const idx = insertionOrder.indexOf(id);
         if (idx !== -1) insertionOrder.splice(idx, 1);
@@ -264,6 +278,106 @@ export function createMemoryAgentStore(opts?: {
       }
       stored.shares = sortShares(kept);
       return stored.shares.map((s) => ({ ...s }));
+    },
+
+    // #85: mirrors the SQL semantics of db/stores/agent-config-store.ts.
+    async getConfig(id) {
+      const defaults = {
+        allowedHosts: [] as string[],
+        env: {} as Record<string, string>,
+        configVersion: 0,
+        appliedGeneration: 0,
+        restartRequired: false,
+        updatedAt: null as string | null,
+      };
+      if (!AGENT_ID_PATTERN.test(id)) {
+        return defaults;
+      }
+      const row = configById.get(id);
+      if (row === undefined) {
+        return defaults;
+      }
+      return { ...row, restartRequired: row.configVersion > row.appliedConfigVersion };
+    },
+    async replaceConfig(id, input) {
+      if (!AGENT_ID_PATTERN.test(id)) {
+        return undefined;
+      }
+      // Mirrors the store: hosts are canonicalized (sorted/deduped) on
+      // every write, but only an `env` change bumps the version (S11 Q2:
+      // host changes apply live, no restart needed).
+      const allowedHosts = [...new Set(input.allowedHosts)].sort();
+      const row = configById.get(id);
+      if (row === undefined) {
+        // The insert leg always writes configVersion 1.
+        const created = {
+          allowedHosts,
+          env: { ...input.env },
+          configVersion: 1,
+          appliedConfigVersion: 0,
+          appliedGeneration: 0,
+          updatedAt: nextTimestamp(),
+        };
+        configById.set(id, created);
+        return { ...created, restartRequired: true };
+      }
+      // The env IS DISTINCT FROM mirror: key-set + values.
+      const envKeysChanged =
+        Object.keys(row.env).length !== Object.keys(input.env).length ||
+        Object.keys(row.env).some((k) => row.env[k] !== input.env[k]);
+      if (envKeysChanged) {
+        row.allowedHosts = allowedHosts;
+        row.env = { ...input.env };
+        row.configVersion += 1;
+        row.updatedAt = nextTimestamp();
+      } else {
+        row.allowedHosts = allowedHosts;
+      }
+      return { ...row, restartRequired: row.configVersion > row.appliedConfigVersion };
+    },
+    async bumpConfigVersion(id) {
+      if (!AGENT_ID_PATTERN.test(id)) {
+        return undefined;
+      }
+      const row = configById.get(id);
+      if (row === undefined) {
+        const created = {
+          allowedHosts: [] as string[],
+          env: {} as Record<string, string>,
+          configVersion: 1,
+          appliedConfigVersion: 0,
+          appliedGeneration: 0,
+          updatedAt: nextTimestamp(),
+        };
+        configById.set(id, created);
+        return { ...created, restartRequired: true };
+      }
+      row.configVersion += 1;
+      row.updatedAt = nextTimestamp();
+      return { ...row, restartRequired: row.configVersion > row.appliedConfigVersion };
+    },
+    async markConfigApplied(id, generation) {
+      if (!AGENT_ID_PATTERN.test(id)) {
+        return undefined;
+      }
+      const row = configById.get(id);
+      if (row === undefined) {
+        // The SQL insert leg carries the table's now() default on
+        // created_at/updated_at, so the fake mirrors a timestamp here.
+        const created = {
+          allowedHosts: [] as string[],
+          env: {} as Record<string, string>,
+          configVersion: 0,
+          appliedConfigVersion: 0,
+          appliedGeneration: generation,
+          updatedAt: nextTimestamp(),
+        };
+        configById.set(id, created);
+        return { ...created, restartRequired: false };
+      }
+      row.appliedConfigVersion = row.configVersion;
+      row.appliedGeneration = generation;
+      return { ...row, restartRequired: row.configVersion > row.appliedConfigVersion };
     },
   };
 }
