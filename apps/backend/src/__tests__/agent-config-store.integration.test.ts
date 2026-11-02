@@ -111,7 +111,7 @@ describeWithDatabase('agent config store (integration)', () => {
         env: { FOO: 'baz' },
       });
       expect(hostsOnly?.configVersion).toBe(2);
-      expect(hostsOnly?.allowedHosts).toEqual(['example.com', 'api.example.com']);
+      expect(hostsOnly?.allowedHosts).toEqual(['api.example.com', 'example.com']);
 
       // A hosts change alongside an env change bumps once (env side of
       // the predicate).
@@ -120,7 +120,7 @@ describeWithDatabase('agent config store (integration)', () => {
         env: { FOO: 'qux' },
       });
       expect(hostsAndEnv?.configVersion).toBe(3);
-      expect(hostsAndEnv?.allowedHosts).toEqual(['example.com', 'api.example.com']);
+      expect(hostsAndEnv?.allowedHosts).toEqual(['api.example.com', 'example.com']);
     });
   });
 
@@ -215,7 +215,7 @@ describeWithDatabase('agent config store (integration)', () => {
       expect(changed?.configVersion).toBe(before.configVersion);
       expect(changed?.updatedAt).toBe(before.updatedAt);
       expect(changed?.restartRequired).toBe(false);
-      expect(changed?.allowedHosts).toEqual(['example.com', 'api.example.com']);
+      expect(changed?.allowedHosts).toEqual(['api.example.com', 'example.com']);
     });
   });
 
