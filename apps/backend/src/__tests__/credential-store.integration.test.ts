@@ -104,11 +104,13 @@ describeWithDatabase('agent credential store (integration)', () => {
       // now() per statement; rows inserted in a tight loop get distinct
       // microsecond timestamps in an arbitrary-but-fixed order, so the
       // deterministic assertion is set equality on names, and the
-      // ORDER BY contract is pinned by listProviderNames mirroring list.
+      // ORDER BY contract is pinned by listProviderNames returning the
+      // SAME rows in the same order as list (matched by name).
+      const insertedProviders = new Map<string, string>();
       for (const name of ['b-second', 'a-first', 'b-second-dup']) {
-        await store.insert(
-          newCredentialInput({ agentId, name, providerName: `aj-${randomUUID()}` }),
-        );
+        const providerName = `aj-${randomUUID()}`;
+        insertedProviders.set(name, providerName);
+        await store.insert(newCredentialInput({ agentId, name, providerName }));
       }
       const listed = await store.list(agentId);
       expect(
@@ -120,7 +122,9 @@ describeWithDatabase('agent credential store (integration)', () => {
       expect(new Set(listed.map((r) => r.name)).size).toBe(3);
 
       const names = await store.listProviderNames(agentId);
-      expect(names).toEqual(listed.map((r) => `aj-${r.id}`));
+      expect(names).toEqual(listed.map((r) => insertedProviders.get(r.name)));
+      // The stored provider_name is its own uuid, distinct from the row id.
+      expect(names[0]).not.toBe(listed[0]?.id);
 
       const got = await store.get(agentId, listed[0]?.id ?? '');
       expect(got?.name).toBe(listed[0]?.name);
