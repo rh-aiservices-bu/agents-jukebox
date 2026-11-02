@@ -45,7 +45,8 @@ Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
 `PUT /api/agents/:id/config`, `POST /api/agents/:id/credentials`,
 `DELETE /api/agents/:id/credentials/:credId`. Shared principals may
 `GET /api/agents/:id`, `GET /api/agents/:id/config`,
-`GET /api/agents/:id/credentials` and see the agent in
+`GET /api/agents/:id/credentials`,
+`GET /api/agents/:id/effective-policy` (#86) and see the agent in
 `GET /api/agents`; they may never rename, delete, re-share,
 reconfigure it or relay a credential.
 `POST /api/agents/:id/{start,stop,recreate}` are `requireOwner: false`
@@ -108,6 +109,30 @@ list the caller can read, so this does not turn into a lookup of
 arbitrary users by UUID.
 
 Errors: 401; 404 `agent_not_found`; 500.
+
+### `GET /api/agents/:id/effective-policy` (#86)
+
+Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner:
+false })` — the same six-row matrix as GET-by-id. Read-only report, no
+gateway call: what the console WOULD compose for this agent right now,
+plus per-host provenance.
+
+Success: 200 `EffectivePolicy` (`packages/shared/src/network-policy.ts`):
+`harness`; `network.mode` (`open` when the ceiling is `['*']`, else
+`allowlist`); `network.globalAllow` echoed; `network.binaries` (the
+`HARNESS_BINARIES` list the rules were built with); `network.rules` (the
+composed allowlist — baseline ∪ agent ∪ approved filtered by the admin
+ceiling, 443/baseline-agent ports, chunk ports for approved); and
+`network.hosts[]` carrying `sources` (every contributor, order baseline →
+agent → approved), `allowed` and `blockedByAdmin` — a host outside the
+ceiling is provenance-only, never a rule. `apply` is
+`{ mode: 'live', runningHarnessPicksUp: 'immediately' }` (S11 Q2/Q3
+verdict: host additions and removals apply live; a running harness's
+next connection picks the change up immediately).
+
+Errors: 401; 404 `agent_not_found`; 502 `agent_runtime_failed` (a stored
+pre-#86 wildcard host cannot compose — sanitized, the cause is logged,
+never echoed); 500.
 
 ### `PATCH /api/agents/:id`
 

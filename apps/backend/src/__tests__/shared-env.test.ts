@@ -23,6 +23,7 @@ function makeConfig(): BackendConfig {
     sharedEnvNamespace: 'test-ns',
     harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },
+    networkGlobalAllow: ['*'],
     port: 3000,
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,

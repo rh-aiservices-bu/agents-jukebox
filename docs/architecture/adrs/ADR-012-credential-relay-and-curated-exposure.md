@@ -49,7 +49,14 @@ Options 3 and b.
 - **Allowed websites.** Effective allowlist = harness baseline (ccbox
   firewall domains) ∪ agent list, ∩ admin global allowlist. Composed
   into the OpenShell network policy; applied live if `policy update`
-  supports it (spike S11), otherwise at the next recreate.
+  supports it (spike S11), otherwise at the next recreate. The chart
+  value `networkPolicy.globalAllow` (`AGENT_NETWORK_GLOBAL_ALLOW`) is
+  the admin ceiling — provisional until M10 10.2, which replaces it with
+  the DB-backed global policy behind the same `globalAllow` input.
+  Composed agent rules reject wildcard hosts per S11 Q1 probes 4/5 (a
+  wildcard never matches through the supervisor DNS-mapping path on
+  0.1.5), while ceiling wildcards match subdomains only (apex excluded,
+  stricter = the safe failure mode).
 - **Environment variables.** Admin shared env (ConfigMap, ADR-006
   channel 1) merged with agent env (non-secret, agent wins except
   reserved names), injected through the inline spec `environment` —

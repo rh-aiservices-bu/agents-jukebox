@@ -791,6 +791,16 @@ facade, run inside the backend pod):
   reachable live in an edge case this harness could not safely reproduce
   (the status-poll request itself stalling while the WS proxy still
   delivers 4409) — not through a plain "stop while the tab is open."
+- **A `*.` wildcard network rule never matches through the supervisor
+  DNS-mapping path on 0.1.5 (S11 Q1 probes 4/5).** A `**.example.com`
+  rule against the real apex/first-label host denies with
+  `reason:transparent_tcp_policy_denied` (wildcard vs real apex); a
+  non-real wildcard denies with `reason:policy_dns_upstream_no_data`
+  (upstream DNS returned nothing — not a policy decision). The console
+  composer therefore rejects any `*.` entry at compose time and emits
+  only exact hostnames; the admin ceiling matcher handles `*.domain`
+  patterns subdomain-only, apex excluded (stricter = the safe failure
+  mode). Cross-reference `docs/project/spikes/S11-network-policy.md`.
 
 From the 0.1.4 / 0.1.5 release notes, documented, not yet observed
 here: restricted-PSS install with `pkiInitJob.securityContext`;

@@ -27,6 +27,28 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   logs), derived inference env and forced `HOME` last; a successful create
   marks the config applied via `markConfigApplied` — on `already_exists` the
   marker is left untouched so `restartRequired` stays true.
+- Network allowlist composition into the OpenShell policy (#86, 9.3): a
+  pure composer (`apps/backend/src/policy/network.ts`) merges the harness
+  baseline (#71), the agent's allowed hosts (#85) and the approved-rule
+  chunks (#111 feeds `approvedRules`; `[]` until then) under the admin
+  ceiling (`AGENT_NETWORK_GLOBAL_ALLOW` / `networkPolicy.globalAllow`,
+  default `["*"]` = open), and the result rides the inline create spec's
+  `network_policies` (always emitted, `{}` when zero rules) and live
+  applies on a running sandbox via the curated `sandbox.setPolicy`
+  wrapper (`GatewayClient.updateNetworkPolicy`, full policy — S11 Q2:
+  additions and removals apply live). `GET /api/agents/:id/effective-policy`
+  (owner/admin/shared, matrix identical to GET-by-id) reports the composed
+  policy with per-host provenance (`sources`/`allowed`/`blockedByAdmin`);
+  hosts outside the ceiling are provenance-only, never rules (fail-closed).
+  The PUT config path composes before persisting (a wildcard host is
+  rejected `400 invalid_host`, nothing written) and live-applies to a
+  running sandbox — success marks the config applied, a failure logs the
+  cause and bumps `configVersion` so `restartRequired` stays honest.
+  Composed rules reject wildcard hosts (S11 Q1 probes 4/5 — a wildcard
+  never matches through the supervisor DNS-mapping path on 0.1.5);
+  ceiling wildcards match subdomains only, apex excluded. Provisional
+  ceiling until M10 10.2 (#90). Helm: `networkPolicy.globalAllow` +
+  nil-safe `AGENT_NETWORK_GLOBAL_ALLOW` env.
 
 - Agent configuration storage and API (#85): migration `006` adds
   `agent_config` (allowed hosts, non-secret env, config/applied versions)

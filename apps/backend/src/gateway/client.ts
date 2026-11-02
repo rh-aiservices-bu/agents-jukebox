@@ -9,6 +9,7 @@ import {
   OpenShellClient,
   type SandboxPhaseName,
   SdkError,
+  type UpdateConfigResult,
 } from '@nvidia/openshell-sdk';
 import {
   NetworkAccessPreset,
@@ -44,9 +45,9 @@ export {
   ProviderProfileCategory,
 };
 
+import type { NetworkPolicyRule } from '@agents-jukebox/shared';
 import type { BackendConfig } from '../config.js';
-import type { AgentPolicy } from '../policy/filesystem.js';
-
+import { type AgentPolicy, composeAgentPolicy } from '../policy/filesystem.js';
 /**
  * Raw-path restart policy. The raw createSandbox request field is the numeric
  * proto enum (`gen/openshell_pb.d.ts:575`); it is set explicitly so the gateway
@@ -62,6 +63,50 @@ export const AGENT_RESTART_POLICY: SandboxRestartPolicy = SandboxRestartPolicy.N
 // budget; 100 pages × the gateway-default page size (100) = 10 000
 // entries, far beyond any realistic profile set.
 const PROFILE_LIST_MAX_PAGES = 100;
+
+/** Maps composed console rules (#86) to the proto `network_policies` map.
+ *  One policy entry per distinct binaries set (least-privilege scoping —
+ *  S11 Q1 probe 3: a binary not in `binaries` is denied even when the host
+ *  rule matches), named `agent-allow`, `agent-allow-2`, … in first-seen
+ *  order. L4-only envelope pinned once from S11 Q1/Q7: protocol '' (L4),
+ *  enforcement ENFORCE (unset means "log and allow" — probe 10), tls
+ *  omitted (UNSPECIFIED), no access preset, no rules, never allowedIps
+ *  (probe 9). Empty rules → {} (proto3 map: {} == absent). */
+export function composeNetworkPolicies(
+  rules: readonly NetworkPolicyRule[],
+): AgentPolicy['networkPolicies'] {
+  const byBinaries = new Map<
+    string,
+    { name: string; endpoints: Map<string, { host: string; port: number }>; binaries: string[] }
+  >();
+  for (const rule of rules) {
+    const binariesKey = [...rule.binaries].sort().join('\u0000');
+    let entry = byBinaries.get(binariesKey);
+    if (entry === undefined) {
+      entry = {
+        name: byBinaries.size === 0 ? 'agent-allow' : `agent-allow-${byBinaries.size + 1}`,
+        endpoints: new Map(),
+        binaries: [...rule.binaries].sort(),
+      };
+      byBinaries.set(binariesKey, entry);
+    }
+    entry.endpoints.set(`${rule.host}\u0000${rule.port}`, { host: rule.host, port: rule.port });
+  }
+  const map: AgentPolicy['networkPolicies'] = {};
+  for (const { name, endpoints, binaries } of byBinaries.values()) {
+    map[name] = {
+      name,
+      endpoints: [...endpoints.values()].map((e) => ({
+        host: e.host,
+        port: e.port,
+        protocol: '',
+        enforcement: NetworkEnforcementMode.ENFORCE,
+      })),
+      binaries: binaries.map((path) => ({ path })),
+    };
+  }
+  return map;
+}
 
 /**
  * #118 — raw `ProviderProfile` (`openshell_pb.d.ts:4247-4300`) projected to
@@ -434,6 +479,22 @@ export interface GatewayClient {
    * `openshell_pb.d.ts:4588-4612`) with `allowMissing: true`.
    */
   deleteProviderProfile(id: string): Promise<void>;
+  // --- #86 (network allowlist) ---------------------------------------------
+  /**
+   * Live-applies the composed network policy to a running sandbox (S11 Q2:
+   * additions and removals apply live, supervisor poll ~10 s). Carries the
+   * FULL policy — the create-time fs/landlock block (the curated setPolicy
+   * rejects a mismatched static block, client.js:1423-1426) plus the
+   * composed network_policies; the composition is total, so replace is the
+   * correct semantics. Thin wrapper over the CURATED client.sandbox.setPolicy
+   * (client.d.ts:1338 — workspaceScope injection + fromConnect built in);
+   * no `wait` option (the RPC returns after the gateway-side write; the
+   * supervisor poll is the documented ~10 s live behavior).
+   */
+  updateNetworkPolicy(
+    sandboxName: string,
+    rules: readonly NetworkPolicyRule[],
+  ): Promise<UpdateConfigResult>;
   deleteAndWait(sandboxName: string, timeoutMs: number, expectedSandboxId?: string): Promise<void>;
   // --- #80 (agent runtime) -------------------------------------------------
   /**
@@ -763,6 +824,28 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       } catch (err) {
         throw fromConnect(err);
       }
+    },
+
+    /**
+     * #86 — live-applies the composed network policy over the CURATED
+     * `client.sandbox.setPolicy` (client.d.ts:1338): the curated method
+     * injects `workspaceScope` itself (client.js:225-227) and wraps errors
+     * in `fromConnect`/`SdkError` (client.js:1446-1448), so no error
+     * mapping is added here — the runtime's `mapError` classifies. The
+     * policy carries the FULL block: the create-time fs/landlock shape
+     * byte-identical (`composeAgentPolicy({})`; the curated setPolicy
+     * rejects a mismatched static block, client.js:1423-1426) plus the
+     * composed `network_policies` map ({} when zero rules — proto3 map
+     * semantics make {} == absent). No `wait` option: the RPC returns
+     * after the gateway-side write; the supervisor poll is the documented
+     * ~10 s live behavior (S11 Q2).
+     */
+    async updateNetworkPolicy(sandboxName, rules) {
+      return client.sandbox.setPolicy(
+        sandboxName,
+        { ...composeAgentPolicy({}), networkPolicies: composeNetworkPolicies(rules) },
+        { workspace },
+      );
     },
 
     /**

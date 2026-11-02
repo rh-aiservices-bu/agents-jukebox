@@ -36,24 +36,26 @@ afterEach(async () => {
   tempRoots.length = 0;
 });
 
-describe('loadConfig (providers + shared env keys)', () => {
-  // loadConfig reads the mTLS PEMs from disk, so each case writes temp PEM
-  // files and points the env at them (the blueprint's assumed side effect).
-  async function loadWith(overrides: Record<string, string>): Promise<BackendConfig> {
-    const dir = await makeTempDir('cfg-');
-    const cert = join(dir, 'client.crt');
-    const key = join(dir, 'client.key');
-    await writeFile(cert, 'CERT\n');
-    await writeFile(key, 'KEY\n');
-    const env: Record<string, string | undefined> = {
-      OPENSHELL_GATEWAY: 'https://127.0.0.1:18080',
-      OPENSHELL_CLIENT_CERT: cert,
-      OPENSHELL_CLIENT_KEY: key,
-      ...overrides,
-    };
-    return loadConfig(env);
-  }
+// loadConfig reads the mTLS PEMs from disk, so each case writes temp PEM
+// files and points the env at them (the blueprint's assumed side effect).
+// Module scope: shared by the loadConfig and AGENT_NETWORK_GLOBAL_ALLOW
+// describes below.
+async function loadWith(overrides: Record<string, string>): Promise<BackendConfig> {
+  const dir = await makeTempDir('cfg-');
+  const cert = join(dir, 'client.crt');
+  const key = join(dir, 'client.key');
+  await writeFile(cert, 'CERT\n');
+  await writeFile(key, 'KEY\n');
+  const env: Record<string, string | undefined> = {
+    OPENSHELL_GATEWAY: 'https://127.0.0.1:18080',
+    OPENSHELL_CLIENT_CERT: cert,
+    OPENSHELL_CLIENT_KEY: key,
+    ...overrides,
+  };
+  return loadConfig(env);
+}
 
+describe('loadConfig (providers + shared env keys)', () => {
   it('defaults providers to the five ratified D6 ids', async () => {
     const config = await loadWith({});
     expect(config.providers.ccbox).toBe('m8-ccbox-claude-maas');
@@ -182,6 +184,30 @@ describe('loadConfig (providers + shared env keys)', () => {
     expect(config.oidcClientSecretPath).toBeUndefined();
     expect(config.oidcAudience).toBeUndefined();
   });
+});
+describe('AGENT_NETWORK_GLOBAL_ALLOW (#86)', () => {
+  it('defaults to the open ceiling when absent or empty', async () => {
+    expect((await loadWith({})).networkGlobalAllow).toEqual(['*']);
+    expect((await loadWith({ AGENT_NETWORK_GLOBAL_ALLOW: '' })).networkGlobalAllow).toEqual(['*']);
+  });
+
+  it('parses a JSON array of valid hosts and a bare * alone', async () => {
+    expect(
+      (await loadWith({ AGENT_NETWORK_GLOBAL_ALLOW: '["github.com"]' })).networkGlobalAllow,
+    ).toEqual(['github.com']);
+    expect((await loadWith({ AGENT_NETWORK_GLOBAL_ALLOW: '["*"]' })).networkGlobalAllow).toEqual([
+      '*',
+    ]);
+  });
+
+  it.each(['[]', '["github.com",.x]', '["*","github.com"]', '[1]', '["not a host!"]'])(
+    'throws on %s with the offending value in the message',
+    async (value) => {
+      await expect(loadWith({ AGENT_NETWORK_GLOBAL_ALLOW: value })).rejects.toThrow(
+        /AGENT_NETWORK_GLOBAL_ALLOW/,
+      );
+    },
+  );
 });
 
 describe('resolveStaticDir', () => {

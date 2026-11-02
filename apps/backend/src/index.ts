@@ -56,6 +56,7 @@ async function run(): Promise<void> {
           workspace: config.workspace,
           harnessCatalog: config.harnessCatalog,
           providers: config.providers,
+          networkGlobalAllow: config.networkGlobalAllow,
         },
         readSharedEnv: () => readSharedEnv(config),
         listCredentialProviders: (agentId) => credentialStore.listProviderNames(agentId),

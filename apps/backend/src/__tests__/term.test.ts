@@ -372,6 +372,7 @@ function makeConfig(): BackendConfig {
     sharedEnvConfigMap: 'agents-jukebox-shared-env',
     harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },
+    networkGlobalAllow: ['*'],
     port: 3000,
     termMaxFrameBytes: 512,
     termStdinWatermarkBytes: 64,

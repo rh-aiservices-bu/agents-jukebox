@@ -12,6 +12,8 @@ import type {
   AgentRole,
   AgentStatus,
   AgentSummary,
+  EffectivePolicy,
+  Harness,
   TermTicketResponse,
 } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -23,6 +25,7 @@ import {
   AgentOwnerUnknownError,
   AgentSandboxNameTakenError,
 } from '../db/index.js';
+import { composeEffectiveNetworkPolicy, NETWORK_POLICY_APPLY } from '../policy/network.js';
 import {
   AGENT_BUSY,
   AGENT_ENV_INVALID,
@@ -45,6 +48,7 @@ import type { AgentLimits } from './limits.js';
 import { type AgentRuntime, AgentRuntimeError, projectAgentStatus } from './runtime.js';
 import type { AgentStore } from './store.js';
 import {
+  INVALID_HOST_MESSAGE,
   parseCreateAgentBody,
   parseDeleteData,
   parseReplaceSharesBody,
@@ -63,6 +67,10 @@ export interface AgentRouteDeps {
   // #81 — possibly-undefined so a forgotten wiring is a compile error, not
   // a silently ticket-less deployment (the mint answers 503 when absent).
   tickets: TicketStore | undefined;
+  // #86 — the admin ceiling for agent egress. Non-optional (deliberately
+  // the opposite of `tickets`): a forgotten wiring is a compile error, not
+  // a silently open ceiling in the effective-policy report.
+  networkGlobalAllow: readonly string[];
 }
 
 // #80 — maps every AgentRuntimeError code to its fixed {code, message, httpStatus}
@@ -188,7 +196,16 @@ function agentRouteErrorHandler(err: FastifyError, req: FastifyRequest, reply: F
 }
 
 export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps): void {
-  const { store, loadAgentForUser, adminGroup, volumes, limits, runtime, tickets } = deps;
+  const {
+    store,
+    loadAgentForUser,
+    adminGroup,
+    volumes,
+    limits,
+    runtime,
+    tickets,
+    networkGlobalAllow,
+  } = deps;
 
   // 1. List — one `statusMap()` call projects every agent's status (D3);
   // a failed projection degrades every agent to `error` rather than
@@ -369,7 +386,39 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     },
   );
 
-  // 4. Update — owner / admin only
+  // 4. Effective network policy — owner / admin / shared (read-only report;
+  //    no gateway call: what the console WOULD compose + provenance).
+  app.get<{ Params: { id: string } }>(
+    '/api/agents/:id/effective-policy',
+    { errorHandler: agentRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      const config = await deps.store.getConfig(lookup.agent.id);
+      let composed: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness };
+      try {
+        composed = composeEffectiveNetworkPolicy({
+          harness: lookup.agent.harness,
+          agentHosts: config.allowedHosts,
+          approvedRules: [],
+          globalAllow: networkGlobalAllow,
+        });
+      } catch (err) {
+        // A stored wildcard host (a pre-#86 row) is a sanitized 502, cause
+        // logged — never the composition error in the body.
+        req.log.error(
+          { agentId: lookup.agent.id, err },
+          'agent effective-policy: composition failed',
+        );
+        return reply.code(502).send(AGENT_RUNTIME_FAILED);
+      }
+      return reply.code(200).send({ ...composed, apply: NETWORK_POLICY_APPLY });
+    },
+  );
+
+  // 5. Update — owner / admin only
   app.patch<{ Params: { id: string }; Body: unknown }>(
     '/api/agents/:id',
     { errorHandler: agentRouteErrorHandler },
@@ -401,7 +450,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       }
     },
   );
-  // 5. Get config — owner / admin / shared (read is operable-adjacent, not management)
+  // 6. Get config — owner / admin / shared (read is operable-adjacent, not management)
   app.get<{ Params: { id: string } }>(
     '/api/agents/:id/config',
     { errorHandler: agentRouteErrorHandler },
@@ -415,8 +464,31 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     },
   );
 
-  // 6. Replace config — owner / admin only. Authorization precedes validation
+  // 7. Replace config — owner / admin only. Authorization precedes validation
   // (ADR-011 amendment); the global Origin/Sec-Fetch-Site gate covers PUT.
+  // #86 builds on the shipped semantics (hosts-only writes do not bump
+  // `configVersion`, agent-config-store.ts CONFIG_CHANGED); the live apply
+  // is the addition, ordered fail-closed:
+  //   1. compose from the request body BEFORE persisting — a wildcard host
+  //      (or anything else unrepresentable) is rejected here as 400
+  //      invalid_host with nothing written;
+  //   2. `store.replaceConfig` (shipped, unchanged);
+  //   3. a `running` sandbox gets `runtime.applyNetworkPolicy` (the same
+  //      composed value — same hosts); success → `markConfigApplied` (the
+  //      derived `restartRequired` flips false). Failure → log the cause,
+  //      `bumpConfigVersion` (restartRequired true — the honest "a config
+  //      change is pending" signal; hosts-only writes don't bump, so
+  //      without this a failed live apply would leave restartRequired false
+  //      while the sandbox runs old rules — a silent drift), re-read the
+  //      config, then sendRuntimeError (502);
+  //   4. a non-`running` status (off/stopped/transient) skips the live
+  //      apply — the hosts persist with shipped semantics and the next
+  //      createSandbox composes them (restartRequired false is correct).
+  //      Known edge, documented: a PUT landing while the sandbox is
+  //      `starting` may miss the window; the next recreate picks it up
+  //      (no live data on setPolicy during startup — S11 covers ready
+  //      sandboxes only);
+  //   5. the response body stays the shipped `AgentConfig` — no new field.
   app.put<{ Params: { id: string }; Body: unknown }>(
     '/api/agents/:id/config',
     { errorHandler: agentRouteErrorHandler },
@@ -436,16 +508,56 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         }
         return reply.code(400).send(v.body);
       }
+      // Step 1 — compose BEFORE persisting (fail-closed at the validation
+      // boundary; this is the one deliberate 400 from the composer).
+      let composed: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness };
+      try {
+        composed = composeEffectiveNetworkPolicy({
+          harness: lookup.agent.harness,
+          agentHosts: v.value.allowedHosts,
+          approvedRules: [],
+          globalAllow: networkGlobalAllow,
+        });
+      } catch {
+        return reply.code(400).send(agentError('invalid_host', INVALID_HOST_MESSAGE));
+      }
       // TOCTOU note: same assumption as the PATCH/DELETE handlers above.
       const config = await store.replaceConfig(req.params.id, v.value);
       if (config === undefined) {
         return reply.code(404).send(AGENT_NOT_FOUND);
       }
-      return reply.code(200).send(config);
+      // Step 3 — the live apply, only for a running sandbox.
+      const status = await statusOfOrDegraded(req, runtime, lookup.agent);
+      if (status === 'running') {
+        try {
+          await runtime.applyNetworkPolicy(lookup.agent, composed.network.rules);
+        } catch (err) {
+          // Log the cause (CWE-209: the fixed reply body never carries it),
+          // bump the version so restartRequired stays the honest "pending"
+          // signal, re-read the config, then answer 502.
+          req.log.error(
+            { agentId: req.params.id, err },
+            'agent config PUT: live network policy apply failed',
+          );
+          await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
+            req.log.error(
+              { agentId: req.params.id, err: bumpErr },
+              'agent config PUT: bumpConfigVersion after a failed live apply failed',
+            );
+          });
+          return sendRuntimeError(req, reply, err);
+        }
+        // Success: mark the config applied — the response's derived
+        // `restartRequired` is false.
+        await store.markConfigApplied(lookup.agent.id, lookup.agent.generation);
+      }
+      // Step 4/5 — not running (or the apply succeeded): the shipped body.
+      const current = await store.getConfig(req.params.id);
+      return reply.code(200).send(current);
     },
   );
 
-  // 7. Delete — owner / admin only
+  // 8. Delete — owner / admin only
   app.delete<{ Params: { id: string }; Querystring: unknown }>(
     '/api/agents/:id',
     { errorHandler: agentRouteErrorHandler },
@@ -506,7 +618,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     },
   );
 
-  // 8. Replace shares — owner / admin only
+  // 9. Replace shares — owner / admin only
   app.put<{ Params: { id: string }; Body: unknown }>(
     '/api/agents/:id/shares',
     { errorHandler: agentRouteErrorHandler },
@@ -532,7 +644,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     },
   );
 
-  // 9. Start — owner / admin / shared (Q4-A: requireOwner: false)
+  // 10. Start — owner / admin / shared (Q4-A: requireOwner: false)
   app.post<{ Params: { id: string } }>(
     '/api/agents/:id/start',
     { errorHandler: agentRouteErrorHandler },
@@ -552,7 +664,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     },
   );
 
-  // 10. Stop — owner / admin / shared (Q4-A: requireOwner: false)
+  // 11. Stop — owner / admin / shared (Q4-A: requireOwner: false)
   app.post<{ Params: { id: string } }>(
     '/api/agents/:id/stop',
     { errorHandler: agentRouteErrorHandler },
@@ -572,7 +684,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     },
   );
 
-  // 11. Recreate — owner / admin / shared (Q4-A: requireOwner: false). Bumps
+  // 12. Recreate — owner / admin / shared (Q4-A: requireOwner: false). Bumps
   // the agent's generation (the sandbox name is stable, Q1-B; the
   // generation only changes the create requestId) — `AgentNotFoundError`
   // can surface here if the row was deleted concurrently.
@@ -596,7 +708,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     },
   );
 
-  // 12. Terminal ticket — owner / admin / shared (requireOwner: false,
+  // 13. Terminal ticket — owner / admin / shared (requireOwner: false,
   // ADR-011 #78 amendment). Authorization happens before anything
   // agent-dependent (D2): a stranger or malformed id never reaches the
   // runtime status call. The body is ignored (the SPA sends `{}`).

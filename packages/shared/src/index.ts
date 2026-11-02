@@ -46,5 +46,9 @@ export * from './auth.js';
 // § Amendment 2026-10-23). See harness-binaries.ts for provenance.
 export * from './harness-binaries.js';
 export * from './network-baselines.js';
+// Composed network-policy shapes (#86, 9.3): the console-side semantic
+// rule/host/policy types the composer and the effective-policy route emit.
+// See network-policy.ts for the S11-pinned field set.
+export * from './network-policy.js';
 // Terminal bridge protocol constants (#81).
 export * from './term.js';

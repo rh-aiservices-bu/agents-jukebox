@@ -137,6 +137,12 @@ console's own ServiceAccount namespace — leave it unset.
 | --- | --- | --- | --- |
 | `agentLimits.maxPerUser` | `AGENT_MAX_PER_USER` | `5` | `POST /api/agents` answers `409 agent_limit_reached` once a non-admin caller owns this many agents. `0` = no cap. Members of `console.auth.adminGroup` are exempt (the namespace storage quota below still bounds them). Runtime adjustment by a portal admin is #141 — until then this is deploy-time only (re-run `install.sh console` / `helm upgrade`). |
 
+### `networkPolicy.*` (#86, 9.3)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `networkPolicy.globalAllow` | `AGENT_NETWORK_GLOBAL_ALLOW` | `["*"]` | The admin ceiling for agent egress, a JSON array. `["*"]` = open ceiling (no host blocked by the admin); a list of hosts = allowlist — entries may be hostnames or `*.domain` patterns (the ceiling matcher admits a wildcard's subdomains only; the apex must be listed explicitly). A bare `*` must be ALONE; an empty list is refused at backend boot (it would silently deny every host). The composer never emits wildcard rules for the sandbox (S11 Q1 probes 4/5 — a wildcard never matches through the supervisor DNS-mapping path on 0.1.5), so ceiling wildcards only widen what the admin admits. Applied at create/recreate and live on the PUT config path (a failed live apply bumps `configVersion` so `restartRequired` stays the honest pending signal). PROVISIONAL until M10 10.2 (#90), which replaces it with the DB-backed global policy behind the same `globalAllow` input. Nil-safe in the chart: a release predating the key renders nothing and the backend's compiled-in `["*"]` applies. |
+
 ### `storageQuota.*` (#139)
 
 | Value | Env var | Default | Notes |

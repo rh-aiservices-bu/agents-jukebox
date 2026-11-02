@@ -19,6 +19,7 @@ import {
   isReplayBumpTrigger,
   isRequestOutcomeUncertain,
 } from '../gateway/client.js';
+import { composeAgentPolicy } from '../policy/filesystem.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -42,6 +43,7 @@ function configFixture(): BackendConfig {
     sharedEnvConfigMap: 'agents-jukebox-shared-env',
     harnessCatalog: harnessCatalogFixture() as BackendConfig['harnessCatalog'],
     providers: { ...DEFAULT_PROVIDERS },
+    networkGlobalAllow: ['*'],
     port: 3000,
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,
@@ -376,6 +378,91 @@ describe('#87 provider instances', () => {
         credentials: { OPENAI_API_KEY: 'sk-sentinel' },
         profileWorkspace: '',
       })
+      .catch((err: unknown) => err);
+    expect(caught).toBeInstanceOf(SdkError);
+    expect(errorCode(caught)).toBe('rpc');
+  });
+});
+
+// #86 — the live network-policy facade: the curated `sandbox.setPolicy`
+// carries the FULL policy (fs/landlock byte-identical + the composed
+// map); an SdkError propagates unchanged (the facade adds no mapping).
+describe('#86 updateNetworkPolicy', () => {
+  it('sends the full policy with the composed networkPolicies to the curated setPolicy', async () => {
+    const setPolicy = vi.fn().mockResolvedValue({
+      version: 2,
+      policyHash: 'h',
+      settingsRevision: 'r',
+      deleted: false,
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { setPolicy },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const result = await gateway.updateNetworkPolicy('agent-0123456789abc', [
+      { host: 'pypi.org', port: 443, binaries: ['/usr/bin/curl', '/usr/local/bin/claude'] },
+      { host: 'example.com', port: 8080, binaries: ['/usr/bin/curl'] },
+    ]);
+    expect(result).toEqual({ version: 2, policyHash: 'h', settingsRevision: 'r', deleted: false });
+    expect(setPolicy).toHaveBeenCalledTimes(1);
+    const [name, policy, options] = setPolicy.mock.calls[0] as [
+      string,
+      {
+        filesystem: unknown;
+        landlock: unknown;
+        networkPolicies: Record<
+          string,
+          {
+            name: string;
+            endpoints: Array<{ host: string; port: number; protocol: string; enforcement: number }>;
+            binaries: Array<{ path: string }>;
+          }
+        >;
+      },
+      { workspace: string },
+    ];
+    expect(name).toBe('agent-0123456789abc');
+    expect(options).toEqual({ workspace: 'default' });
+    expect(policy.filesystem).toEqual(composeAgentPolicy({}).filesystem);
+    expect(policy.landlock).toEqual(composeAgentPolicy({}).landlock);
+    // Two distinct binaries sets → two entries, named in first-seen order.
+    expect(Object.keys(policy.networkPolicies)).toEqual(['agent-allow', 'agent-allow-2']);
+    const first = policy.networkPolicies['agent-allow'];
+    expect(first?.endpoints).toEqual([
+      { host: 'pypi.org', port: 443, protocol: '', enforcement: 1 },
+    ]);
+    expect(first?.binaries).toEqual([{ path: '/usr/bin/curl' }, { path: '/usr/local/bin/claude' }]);
+    const second = policy.networkPolicies['agent-allow-2'];
+    expect(second?.endpoints).toEqual([
+      { host: 'example.com', port: 8080, protocol: '', enforcement: 1 },
+    ]);
+  });
+
+  it('empty rules compose an empty networkPolicies map', async () => {
+    const setPolicy = vi.fn().mockResolvedValue({
+      version: 2,
+      policyHash: 'h',
+      settingsRevision: 'r',
+      deleted: false,
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { setPolicy },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+    await gateway.updateNetworkPolicy('agent-0123456789abc', []);
+    const policy = setPolicy.mock.calls[0]?.[1] as { networkPolicies: Record<string, unknown> };
+    expect(policy.networkPolicies).toEqual({});
+  });
+
+  it('an SdkError from setPolicy propagates unchanged (errorCode discernible)', async () => {
+    const setPolicy = vi.fn().mockRejectedValue(new SdkError('rpc', 'setPolicy denied'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { setPolicy },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+    const caught = await gateway
+      .updateNetworkPolicy('agent-0123456789abc', [])
       .catch((err: unknown) => err);
     expect(caught).toBeInstanceOf(SdkError);
     expect(errorCode(caught)).toBe('rpc');

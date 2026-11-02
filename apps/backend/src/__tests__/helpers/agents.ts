@@ -446,6 +446,9 @@ export function createFakeAgentRuntime(opts?: {
   failStop?: AgentRuntimeErrorCode;
   failRecreate?: AgentRuntimeErrorCode;
   failRemove?: AgentRuntimeErrorCode;
+  // #86 — the live network-policy apply fails with the named code (same
+  // shape as failStart: the cause rides `err.cause` via failCause).
+  failApplyNetworkPolicy?: AgentRuntimeErrorCode;
   // #80 round-1 sb-r1 L2 fix: the gateway-message-never-leaks test
   // (`agent-routes.test.ts`) asserted a sentinel never appeared in the
   // response body without ever injecting it anywhere, so it could not
@@ -455,12 +458,12 @@ export function createFakeAgentRuntime(opts?: {
   recreateAgent?: Agent;
 }): AgentRuntime & {
   calls: Array<{
-    op: 'statusOf' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'remove';
+    op: 'statusOf' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'remove' | 'applyNetworkPolicy';
     agentId?: string;
   }>;
 } {
   const calls: Array<{
-    op: 'statusOf' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'remove';
+    op: 'statusOf' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'remove' | 'applyNetworkPolicy';
     agentId?: string;
   }> = [];
   return {
@@ -504,6 +507,14 @@ export function createFakeAgentRuntime(opts?: {
       calls.push({ op: 'remove', agentId: agent.id });
       if (opts?.failRemove !== undefined) {
         throw new AgentRuntimeError(opts.failRemove, opts.failCause);
+      }
+    },
+    // #86 — the live network-policy apply; records the composed rules so
+    // the PUT live-apply tests can assert what the route applied.
+    async applyNetworkPolicy(agent, _rules) {
+      calls.push({ op: 'applyNetworkPolicy', agentId: agent.id });
+      if (opts?.failApplyNetworkPolicy !== undefined) {
+        throw new AgentRuntimeError(opts.failApplyNetworkPolicy, opts.failCause);
       }
     },
   };

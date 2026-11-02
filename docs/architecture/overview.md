@@ -216,8 +216,11 @@ and `agent_shares`, visibility query, share replacement, admin listing
 agent API and its authorization helper `loadAgentForUser`, routes in
 [`api.md`](api.md) — #85 adds `GET`/`PUT /api/agents/:id/config`;
 issue #79: `agents/volumes.ts` — the per-agent PVC
-lifecycle over a `node:https` Kubernetes REST seam), `policy/filesystem.ts`
-(#79: the per-agent filesystem policy composer), `term/` (with the harness bootstrap in
+lifecycle over a `node:https` Kubernetes REST seam), `policy/`
+(#79: the per-agent filesystem policy composer `filesystem.ts`; #86
+(9.3): the network composition + ceiling `network.ts`, the effective-policy
+route `GET /api/agents/:id/effective-policy`, and the live apply on the
+PUT config path), `term/` (with the harness bootstrap in
 `term/bootstrap.ts`, #69), `credentials/` (#87: the credential relay —
 `profiles.ts` per-harness provider-profile generation from the shared
 `HARNESS_BINARIES` table, `validation.ts`, `scrub.ts` (the pino log

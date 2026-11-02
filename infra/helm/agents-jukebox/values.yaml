@@ -170,6 +170,18 @@ agentLimits:
 # ADR-010's #139 amendment and issue #143. Any multi-user install that
 # relies on the cap for storage safety should keep storageQuota.enabled
 # true; the cap alone does not bound total storage.
+
+# Admin ceiling for agent egress (ADR-012 as amended; item 9.3). PROVISIONAL
+# until M10 10.2 (#90), which replaces it with the DB-backed global policy
+# behind the same globalAllow input.
+#   ["*"]   = open ceiling (default; no host blocked by the admin)
+#   [host…] = allowlist; hosts or *.domain patterns (the apex of a wildcard
+#             must be listed explicitly; a composed agent rule may not be a
+#             wildcard — S11 Q1 probes 4/5)
+# A bare "*" must be alone; an empty list is refused at backend boot.
+networkPolicy:
+  globalAllow: ["*"]
+
 storageQuota:
   enabled: false
   persistentVolumeClaims: 30

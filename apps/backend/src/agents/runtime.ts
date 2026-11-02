@@ -12,7 +12,13 @@
 // same generation.
 
 import { createHash, randomUUID } from 'node:crypto';
-import type { Agent, AgentStatus, Harness } from '@agents-jukebox/shared';
+import type {
+  Agent,
+  AgentStatus,
+  EffectivePolicy,
+  Harness,
+  NetworkPolicyRule,
+} from '@agents-jukebox/shared';
 import { isReservedAgentEnvName } from '@agents-jukebox/shared';
 import type { HarnessRuntimeConfig } from '../config.js';
 import { AgentNotFoundError } from '../db/index.js';
@@ -20,6 +26,7 @@ import { AGENT_HOME_MOUNT_PATH, composeAgentDriverConfig } from '../driver-confi
 import {
   AGENT_RESTART_POLICY,
   type AgentCreateRequest,
+  composeNetworkPolicies,
   errorCode,
   type GatewayClient,
   isRequestOutcomeUncertain,
@@ -27,6 +34,7 @@ import {
 } from '../gateway/client.js';
 import { harnessEnvironment } from '../launch/inference-env.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
+import { composeEffectiveNetworkPolicy } from '../policy/network.js';
 import type { AgentStore } from './store.js';
 import { AGENT_LABEL_KEY } from './volumes.js';
 
@@ -176,6 +184,9 @@ export function composeAgentCreateRequest(input: {
   runtime: HarnessRuntimeConfig;
   environment: Record<string, string>;
   providers: string[];
+  // #86 — the composed network rules (baseline ∪ agent ∪ approved, ceiling
+  // filtered); mapped to the proto network_policies by the gateway mapper.
+  networkPolicy: readonly NetworkPolicyRule[];
   requestId: string;
 }): AgentCreateRequest {
   return {
@@ -191,7 +202,10 @@ export function composeAgentCreateRequest(input: {
         driverConfig: composeAgentDriverConfig({ agentClaim: input.agent.volumeName }),
       },
       environment: input.environment,
-      policy: composeAgentPolicy({}),
+      policy: {
+        ...composeAgentPolicy({}),
+        networkPolicies: composeNetworkPolicies(input.networkPolicy),
+      },
       providers: input.providers,
       command: [],
       tty: true,
@@ -269,6 +283,7 @@ export type AgentRuntimeGateway = Pick<
   | 'startSandbox'
   | 'stopSandbox'
   | 'deleteAndWait'
+  | 'updateNetworkPolicy'
 >;
 
 export interface AgentRuntime {
@@ -278,6 +293,10 @@ export interface AgentRuntime {
   stop(agent: Agent): Promise<AgentStatus>;
   recreate(agent: Agent): Promise<{ agent: Agent; status: AgentStatus }>;
   remove(agent: Agent): Promise<void>;
+  // #86 — live-applies the composed network policy to the running sandbox
+  // (S11 Q2: additions and removals apply live). Throws
+  // AgentRuntimeError('agent_runtime_failed') on a gateway failure.
+  applyNetworkPolicy(agent: Agent, rules: readonly NetworkPolicyRule[]): Promise<void>;
 }
 
 export function createAgentRuntime(deps: {
@@ -287,6 +306,10 @@ export function createAgentRuntime(deps: {
     workspace: string;
     harnessCatalog: Record<Harness, HarnessRuntimeConfig>;
     providers: Record<Harness, string>;
+    // #86 — the admin ceiling for agent egress (BackendConfig
+    // .networkGlobalAllow). Required — a forgotten wiring is a compile
+    // error, not an open ceiling.
+    networkGlobalAllow: readonly string[];
   };
   readSharedEnv: () => Promise<Record<string, string>>;
   // #87 — the credential relay's provider names for one agent, read at
@@ -333,6 +356,24 @@ export function createAgentRuntime(deps: {
     } catch (err) {
       throw new AgentRuntimeError('agent_env_invalid', err);
     }
+    // #86: compose the effective network policy from the SAME config read
+    // as the env above (policy and env stay consistent — the TOCTOU guard
+    // at the applied-marker step is untouched). A stored wildcard host (a
+    // pre-#86 row) surfaces as a sanitized 502 with the cause logged —
+    // fail-closed, never a silently unenforced host.
+    let networkRules: readonly NetworkPolicyRule[];
+    try {
+      const effective: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness } =
+        composeEffectiveNetworkPolicy({
+          harness: agent.harness,
+          agentHosts: agentConfig.allowedHosts,
+          approvedRules: [], // #111 feeds this; composition untouched
+          globalAllow: config.networkGlobalAllow,
+        });
+      networkRules = effective.network.rules;
+    } catch (err) {
+      throw new AgentRuntimeError('agent_runtime_failed', err);
+    }
     const runtime = config.harnessCatalog[agent.harness];
     // The static per-harness MaaS provider (DEFAULT_PROVIDERS) stays
     // attached; the credential relay's provider names (#87) are additive.
@@ -364,6 +405,7 @@ export function createAgentRuntime(deps: {
       runtime,
       environment,
       providers,
+      networkPolicy: networkRules,
       requestId,
     });
     // Recreate deletes, bumps the generation, then calls
@@ -554,6 +596,20 @@ export function createAgentRuntime(deps: {
     }
   }
 
+  // #86 — the PUT live-apply: gateway failure is a sanitized
+  // agent_runtime_failed (the cause rides `err.cause` for the log), never
+  // a raw SDK error to the route.
+  async function applyNetworkPolicy(
+    agent: Agent,
+    rules: readonly NetworkPolicyRule[],
+  ): Promise<void> {
+    try {
+      await gateway.updateNetworkPolicy(agent.sandboxName, rules);
+    } catch (err) {
+      throw new AgentRuntimeError('agent_runtime_failed', err);
+    }
+  }
+
   return {
     async statusOf(agent) {
       // #80 round-1 fix: no longer swallows the error here (it used to
@@ -574,5 +630,6 @@ export function createAgentRuntime(deps: {
     stop,
     recreate,
     remove,
+    applyNetworkPolicy,
   };
 }
