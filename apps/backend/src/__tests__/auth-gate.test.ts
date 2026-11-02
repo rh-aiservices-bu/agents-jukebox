@@ -73,6 +73,7 @@ const KNOWN_NON_PUBLIC_ROUTES = [
   '/api/auth/me',
   '/api/agents',
   '/api/agents/:id',
+  '/api/agents/:id/config',
   '/api/agents/:id/shares',
   '/api/agents/:id/start',
   '/api/agents/:id/stop',

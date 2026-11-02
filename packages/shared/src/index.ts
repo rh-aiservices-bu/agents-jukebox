@@ -34,6 +34,8 @@ export const HARNESS_STATE_DIRS: Record<Harness, readonly string[]> = {
   ompbox: ['/sandbox/.omp'],
 };
 
+// Agent configuration wire types, validators and reserved lists (#85).
+export * from './agent-config.js';
 // Agent entity and shares (ADR-010, ADR-011, #77).
 export * from './agents.js';
 export * from './auth.js';

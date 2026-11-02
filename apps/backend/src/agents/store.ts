@@ -1,17 +1,27 @@
-import type { Agent, AgentShare } from '@agents-jukebox/shared';
+import type {
+  Agent,
+  AgentConfig,
+  AgentShare,
+  UpdateAgentConfigRequest,
+} from '@agents-jukebox/shared';
+
 import type { TransactionalDb } from '../db/connection.js';
 import {
   type AgentPatch,
   type AgentPrincipal,
   type AgentWithShares,
+  bumpAgentConfigVersion,
   bumpAgentGeneration,
   type CreateAgentInput,
   createAgent,
   createAgentWithinLimit,
   deleteAgent,
+  getAgentConfig,
   getAgentWithShares,
   listAllAgents,
   listVisibleAgents,
+  markAgentConfigApplied,
+  replaceAgentConfig,
   replaceShares,
   type ShareGrant,
   updateAgent,
@@ -36,6 +46,13 @@ export interface AgentStore {
     grants: readonly ShareGrant[],
     grantedBy: string,
   ): Promise<AgentShare[]>;
+  // #85: one row per agent; a missing row reads as the empty config (version 0).
+  getConfig(id: string): Promise<AgentConfig>;
+  replaceConfig(id: string, input: UpdateAgentConfigRequest): Promise<AgentConfig | undefined>;
+  // #87/#111 call this; always bumps.
+  bumpConfigVersion(id: string): Promise<AgentConfig | undefined>;
+  // #86/#88's composer calls this after a successful gateway create; #85 ships it unwired.
+  markConfigApplied(id: string, generation: number): Promise<AgentConfig | undefined>;
 }
 
 export function bindAgentStore(db: TransactionalDb): AgentStore {
@@ -50,5 +67,9 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     bumpGeneration: (id) => bumpAgentGeneration(db, id),
     deleteAgent: (id) => deleteAgent(db, id),
     replaceShares: (agentId, grants, grantedBy) => replaceShares(db, agentId, grants, grantedBy),
+    getConfig: (id) => getAgentConfig(db, id),
+    replaceConfig: (id, input) => replaceAgentConfig(db, id, input),
+    bumpConfigVersion: (id) => bumpAgentConfigVersion(db, id),
+    markConfigApplied: (id, generation) => markAgentConfigApplied(db, id, generation),
   };
 }

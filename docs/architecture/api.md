@@ -11,7 +11,9 @@ when no `Origin` header is sent (403 `origin_mismatch` otherwise).
 Every non-2xx response has the body `{ "error": { "code": "...",
 "message": "..." } }`. Agent ids are lowercase UUIDs
 (`AGENT_ID_PATTERN`); a malformed id behaves exactly like an unknown
-one. Wire types live in `packages/shared/src/agents.ts`. A 413 (body
+one. Wire types live in `packages/shared/src/agents.ts`; the agent-config
+wire types and validators live in `packages/shared/src/agent-config.ts`
+(#85). A 413 (body
 too large) or 415 (wrong content type) from Fastify's body parser —
 which runs before any route handler — also answers with `invalid_body`
 at its own status code; it never depends on the agent (a stranger and
@@ -39,9 +41,11 @@ anything else, in this order:
 | unauthenticated | 401 `unauthenticated` (global gate, before the handler) | same |
 
 Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
-`DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`. Shared
-principals may `GET /api/agents/:id` and see the agent in `GET
-/api/agents`; they may never rename, delete, or re-share it.
+`DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`,
+`PUT /api/agents/:id/config`. Shared principals may `GET
+/api/agents/:id`, `GET /api/agents/:id/config` and see the agent in
+`GET /api/agents`; they may never rename, delete, re-share or
+reconfigure it.
 `POST /api/agents/:id/{start,stop,recreate}` are `requireOwner: false`
 ("operable" per the ADR-011 amendment below): owner, shared and admin
 callers may all trigger them, recreate included.
@@ -115,6 +119,48 @@ Success: 200 `AgentDetail` with the updated fields.
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
 `agent_owner_required`; 400 `invalid_body` / `invalid_name` /
 `invalid_description`; 409 `agent_name_taken`; 500.
+
+### `GET /api/agents/:id/config`
+
+Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner:
+false })`.
+
+Success: 200 `AgentConfig` (`{ allowedHosts, env, configVersion,
+appliedGeneration, restartRequired, updatedAt }`). A missing row reads
+as the empty config (version 0, `restartRequired: false`, `updatedAt:
+null`). `restartRequired = configVersion > appliedConfigVersion`,
+derived on every read, never stored; a sandbox restart/recreate
+(`POST /api/agents/:id/recreate`) plus the composer's
+`markConfigApplied` call (issue #86/#88) clears it. `GET
+/api/agents/:id` and `GET /api/agents` do not carry the flag.
+
+Errors: 401; 404 `agent_not_found`; 500.
+
+### `PUT /api/agents/:id/config`
+
+Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`
+— authorization precedes validation; the global Origin/Sec-Fetch-Site
+gate covers PUT (no route-local CSRF).
+
+Request JSON: `{ allowedHosts, env }` (`UpdateAgentConfigRequest`),
+both required, replaced wholesale. Hosts are normalized (trim +
+lowercase), de-duplicated and sorted; a reordered resend is a no-op
+(`configVersion` unchanged). `env` keys must match
+`^[A-Z_][A-Z0-9_]*$` (≤ 128 chars), must not be reserved
+(`HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, the derived inference
+keys), and values must be strings of at most 4096 characters without
+control characters and must not start with `openshell:`; a schema-level
+guard rejects credential-shaped names and values.
+
+Success: 200 — the same `AgentConfig` shape as GET.
+
+Errors (check order): 401; 403 `origin_mismatch`; 404
+`agent_not_found` (malformed id, unknown agent, stranger, or the agent
+vanished between lookup and write); 403 `agent_owner_required`; 400
+`invalid_body` / `invalid_host` / `invalid_env_name` /
+`reserved_env_name` / `invalid_env_value` / `secret_value_rejected`
+(rejection bodies and log lines name keys or indexes only, never
+values — ADR-012); 500.
 
 ### `DELETE /api/agents/:id?deleteData=true|false`
 

@@ -1,4 +1,10 @@
 export {
+  bumpAgentConfigVersion,
+  getAgentConfig,
+  markAgentConfigApplied,
+  replaceAgentConfig,
+} from './agent-config.js';
+export {
   type AgentAccess,
   AgentLimitReachedError,
   AgentNameTakenError,

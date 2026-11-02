@@ -10,6 +10,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Agent configuration storage and API (#85): migration `006` adds
+  `agent_config` (allowed hosts, non-secret env, config/applied versions)
+  and `agent_credentials` (reference rows only — never a credential value);
+  `GET`/`PUT /api/agents/:id/config` (shared may read, owner/admin write)
+  with strict validation — hostname/`*.domain` patterns, `^[A-Z_][A-Z0-9_]*$`
+  env names, reserved names rejected, size limits, and a schema-level guard
+  that rejects secret-shaped values; the response carries
+  `configVersion`/`appliedGeneration`/`restartRequired` (always-bump
+  semantics; the S11-gated hosts-only refinement is a later amendment).
+
 - Agent definitions reference role aliases instead of pinned models:
   `.omp/agents/*` frontmatter now names `slow`, `plan` or `smol` roles
   (implementer, boundary-reviewer and acceptance: `slow`; reviewer and
