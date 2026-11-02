@@ -45,8 +45,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   running sandbox — success marks the config applied only when nothing is
   left pending (an `env` change is create-time only and keeps
   `restartRequired` true), and a failure — or a PUT whose status
-  projection degrades — logs the cause and bumps `configVersion` so
-  `restartRequired` stays honest.
+  projection degrades — logs the cause and bumps `configVersion` (when
+  the request's hosts changed) so `restartRequired` stays honest. When
+  the hosts changed and the sandbox is not running (a stopped sandbox is
+  resumed by `start()` without recomposing; `projectAgentStatus` maps
+  `stopped` to `off`), the route bumps `configVersion` too — the honest
+  pending signal; a fresh row's first write is excluded (its insert leg
+  is already version 1 over applied 0).
   Composed rules reject wildcard hosts (S11 Q1 probes 4/5 — a wildcard
   never matches through the supervisor DNS-mapping path on 0.1.5);
   ceiling wildcards match subdomains only, apex excluded. Provisional
@@ -60,10 +65,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   env names, reserved names rejected, size limits, and a schema-level guard
   that rejects secret-shaped values; the response carries
   `configVersion`/`appliedGeneration`/`restartRequired`. Host policy
-  changes apply live (S11 Q2, 2026-11-02) and do NOT bump
-  `configVersion`/`restartRequired`; only an `env` change does
+  changes apply live (S11 Q2, 2026-11-02); the store bumps
+  `configVersion`/`restartRequired` only for an `env` change
   (credentials/approved rules are NOT live and still bump via
-  `bumpAgentConfigVersion` — #85 amendment).
+  `bumpAgentConfigVersion` — #85 amendment). The #86 route below is the
+  exception: it additionally bumps when the hosts changed and the
+  sandbox is not running.
 - Agent definitions reference role aliases instead of pinned models:
   `.omp/agents/*` frontmatter now names `slow`, `plan` or `smol` roles
   (implementer, boundary-reviewer and acceptance: `slow`; reviewer and

@@ -2859,6 +2859,7 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
     statusOf?: 'running' | 'off';
     statusOfThrows?: boolean;
     failApplyNetworkPolicy?: 'agent_runtime_failed';
+    ceiling?: readonly string[];
   }) {
     const runtime = createFakeAgentRuntime({
       statusOf: opts?.statusOf ?? 'off',
@@ -2877,7 +2878,7 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
         volumes: createFakeAgentVolumes(),
         limits: NO_AGENT_LIMIT,
         runtime,
-        networkGlobalAllow: ['*'],
+        networkGlobalAllow: opts?.ceiling ?? ['*'],
       },
     });
     return { app, runtime };
@@ -2944,6 +2945,46 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
       expect(rules.find((r) => r.host === 'example.com')?.binaries).toEqual(
         [...HARNESS_BINARIES.ccbox].sort(),
       );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('running: a restrictive ceiling filters the applied set (baseline host blocked, agent host in)', async () => {
+    await seedAppliedConfig();
+    // github.com is in the ccbox baseline (the composer collects it) but
+    // outside the ceiling; pypi.org is admitted by equality. The applied
+    // rule set must carry only the ceiling-admitted hosts (the round-1
+    // HIGH's live consequence, pinned at the site that pushes the policy).
+    const { app, runtime } = await setup({
+      statusOf: 'running',
+      ceiling: ['github.com', 'pypi.org', 'files.pythonhosted.org'],
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['pypi.org'], env: {} },
+      });
+      expect(res.statusCode).toBe(200);
+      const applies = runtime.calls.filter((c) => c.op === 'applyNetworkPolicy');
+      expect(applies).toHaveLength(1);
+      const rules = applies[0]?.rules ?? [];
+      const hosts = rules.map((r) => r.host);
+      // In the ceiling: the agent's own host and the baseline's
+      // files.pythonhosted.org. Out (provenance-only, never rules):
+      // github.com itself is the ceiling entry — the baseline's
+      // api.github.com/objects.githubusercontent.com subdomains are NOT
+      // admitted (the apex must be listed), nor npmjs/anthropic/sentry.
+      expect(hosts).toContain('pypi.org');
+      expect(hosts).toContain('files.pythonhosted.org');
+      expect(hosts).not.toContain('api.github.com');
+      expect(hosts).not.toContain('objects.githubusercontent.com');
+      expect(hosts).not.toContain('registry.npmjs.org');
+      expect(hosts).not.toContain('api.anthropic.com');
     } finally {
       await app.close();
     }

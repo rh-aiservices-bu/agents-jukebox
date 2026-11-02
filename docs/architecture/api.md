@@ -157,19 +157,27 @@ appliedGeneration, restartRequired, updatedAt }`). A missing row reads
 as the empty config (version 0, `restartRequired: false`, `updatedAt:
 null`). `restartRequired = configVersion > appliedConfigVersion`,
 derived on every read, never stored. It is cleared by a sandbox
-restart/recreate (`POST /api/agents/:id/recreate`) plus the composer's
+recreate (`POST /api/agents/:id/recreate`) plus the composer's
 `markConfigApplied` call (issue #86/#88), and — for a running sandbox —
 by the `PUT /api/agents/:id/config` live apply, but only when that write
 left nothing pending (`replaceConfig`'s derived `restartRequired` is
 false: a hosts-only write on a fully-applied row). An `env` change is
 create-time only, so it is never stamped by the PUT and stays pending
-until the next restart/recreate; a failed live apply — or a PUT whose
-status projection degrades — bumps `configVersion` to keep the flag
-honest. Only an `env` change bumps `configVersion`: host policy changes
-apply live (S11 Q2 verdict, 2026-11-02) and do NOT mark restart
-required; env, credential and approved-rule changes do (those are NOT
-live — #87/#111 still bump via `bumpAgentConfigVersion`). `GET
-/api/agents/:id` and `GET /api/agents` do not carry the flag.
+until the next recreate; a failed live apply — or a PUT whose status
+projection degrades — bumps `configVersion` to keep the flag honest
+(but only when the request's hosts changed — an unchanged-hosts write
+has nothing to apply). Bump ownership: the *store* bumps
+`configVersion`/`updatedAt` only for an `env` change
+(`agent-config-store.ts` CONFIG_CHANGED); the *route* additionally
+bumps when the request's hosts changed and the sandbox is not running
+(off/starting/stopping/error; update leg only — a fresh row's insert is
+already version 1 over applied 0), so a stopped sandbox's
+`restartRequired` reports the pending recreate (see the PUT section
+below). Host policy changes apply live on a running sandbox (S11 Q2
+verdict, 2026-11-02); env, credential and approved-rule changes are NOT
+live (credentials/approved rules still bump via `bumpAgentConfigVersion`
+— #87/#111). `GET /api/agents/:id` and `GET /api/agents` do not carry
+the flag.
 
 Errors: 401; 404 `agent_not_found`; 500.
 
@@ -181,11 +189,14 @@ gate covers PUT (no route-local CSRF).
 
 Request JSON: `{ allowedHosts, env }` (`UpdateAgentConfigRequest`),
 both required, replaced wholesale. Hosts are normalized (trim +
-lowercase), de-duplicated and sorted; only an `env` change bumps
-`configVersion` — host policy changes apply live (S11 Q2 verdict,
-2026-11-02) and do NOT mark restart required; env, credential and
-approved-rule changes do (those are NOT live — #87/#111 still bump via
-`bumpAgentConfigVersion`). `env` keys must match
+lowercase), de-duplicated and sorted. Bump ownership: the *store* bumps
+`configVersion` only for an `env` change; the *route* additionally
+bumps when the request's hosts changed and the sandbox is not running
+(off/starting/stopping/error; update leg only) so `restartRequired`
+reports the pending recreate — host policy changes apply live on a
+running sandbox (S11 Q2 verdict, 2026-11-02) and do NOT mark restart
+required there; env, credential and approved-rule changes are NOT live
+(#87/#111 still bump via `bumpAgentConfigVersion`). `env` keys must match
 `^[A-Z_][A-Z0-9_]*$` (≤ 128 chars), must not be reserved
 (`HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, the derived inference
 keys), and values must be strings of at most 4096 characters without

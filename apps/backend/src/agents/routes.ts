@@ -622,10 +622,14 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         // Hosts-only writes do not bump on their own (CONFIG_CHANGED), so
         // without this a stopped sandbox would run old rules behind
         // `restartRequired: false` — a silent drift.
-        const beforeHosts = [...before.allowedHosts].sort();
-        const nextHosts = [...v.value.allowedHosts].sort();
+        // Sets, not arrays: the parser does not de-duplicate
+        // (validation.ts) while the store does, so a duplicated input
+        // would otherwise report a change the store will not record.
+        // Both sides are already normalized (lowercase) by the parser.
+        const beforeSet = new Set(before.allowedHosts);
+        const nextSet = new Set(v.value.allowedHosts);
         const hostsChanged =
-          beforeHosts.length !== nextHosts.length || beforeHosts.some((h, i) => h !== nextHosts[i]);
+          beforeSet.size !== nextSet.size || [...nextSet].some((h) => !beforeSet.has(h));
         if (hostsChanged && before.configVersion > 0) {
           if (status === 'error') {
             // The degraded-projection (gateway unreachable) and errored

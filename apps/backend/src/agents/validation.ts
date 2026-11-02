@@ -78,8 +78,7 @@ function hasControlChar(s: string): boolean {
 
 const INVALID_NAME_MESSAGE =
   'name must be 1-63 chars of [a-z0-9._-], not starting or ending with punctuation';
-export const INVALID_HOST_MESSAGE =
-  'each entry of allowedHosts must be a hostname or *.domain pattern';
+const INVALID_HOST_MESSAGE = 'each entry of allowedHosts must be a hostname or *.domain pattern';
 const INVALID_ENV_NAME_MESSAGE =
   'env keys must match ^[A-Z_][A-Z0-9_]*$ and be at most 128 characters';
 const RESERVED_ENV_NAME_PREFIX = 'env key is reserved: ';
