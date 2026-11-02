@@ -190,7 +190,15 @@ approved-rule changes do (those are NOT live — #87/#111 still bump via
 (`HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, the derived inference
 keys), and values must be strings of at most 4096 characters without
 control characters and must not start with `openshell:`; a schema-level
-guard rejects credential-shaped names and values.
+guard rejects credential-shaped names and values. A `*.domain` host is
+rejected (`400 invalid_host` — wildcard hosts are not supported; list
+exact hostnames; S11 Q1 probes 4/5): the sandbox policy composer cannot
+represent a wildcard. When the hosts change and the live apply does not
+happen (the sandbox is not running), the route bumps `configVersion` so
+`restartRequired` reports the pending change (#86 round 2): a stopped
+sandbox is resumed by `start()` without recomposing, and an absent
+sandbox's next `createSandbox` composes the hosts and clears the flag
+via `markConfigApplied`.
 
 Success: 200 — the same `AgentConfig` shape as GET.
 

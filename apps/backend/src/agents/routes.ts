@@ -470,9 +470,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   // #86 builds on the shipped semantics (hosts-only writes do not bump
   // `configVersion`, agent-config-store.ts CONFIG_CHANGED); the live apply
   // is the addition, ordered fail-closed:
-  //   1. compose from the request body BEFORE persisting — a wildcard host
-  //      (or anything else unrepresentable) is rejected here as 400
-  //      invalid_host with nothing written;
+  //   1. a `*.` wildcard host is rejected before composing as 400
+  //      invalid_host with nothing written (the parser accepts `*.domain`
+  //      but the sandbox policy cannot represent it); the compose itself
+  //      runs in a try — a throw there is a server-side bug answered 502;
   //   2. `store.replaceConfig` (shipped, unchanged);
   //   3. a `running` sandbox gets `runtime.applyNetworkPolicy` (the same
   //      composed value — same hosts); success → `markConfigApplied` (the
@@ -482,13 +483,17 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   //      without this a failed live apply would leave restartRequired false
   //      while the sandbox runs old rules — a silent drift), re-read the
   //      config, then sendRuntimeError (502);
-  //   4. a non-`running` status (off/stopped/transient) skips the live
-  //      apply — the hosts persist with shipped semantics and the next
-  //      createSandbox composes them (restartRequired false is correct).
-  //      Known edge, documented: a PUT landing while the sandbox is
-  //      `starting` may miss the window; the next recreate picks it up
-  //      (no live data on setPolicy during startup — S11 covers ready
-  //      sandboxes only);
+  //   4. a non-`running` status (off/stopped/starting/stopping/error)
+  //      skips the live apply. A hosts change under a non-running status
+  //      bumps `configVersion` so `restartRequired` stays true — the
+  //      honest pending signal: a stopped sandbox is RESUMED by
+  //      `start()` without recomposing (it keeps its create-time policy
+  //      until a recreate), while an absent sandbox's next
+  //      `createSandbox` composes the hosts and clears the flag via
+  //      `markConfigApplied` (the bump is harmless there). A PUT landing
+  //      while the sandbox is `starting` may miss the window; the next
+  //      recreate picks it up (no live data on setPolicy during startup
+  //      — S11 covers ready sandboxes only);
   //   5. the response body stays the shipped `AgentConfig` — no new field.
   app.put<{ Params: { id: string }; Body: unknown }>(
     '/api/agents/:id/config',
@@ -509,8 +514,29 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         }
         return reply.code(400).send(v.body);
       }
-      // Step 1 — compose BEFORE persisting (fail-closed at the validation
-      // boundary; this is the one deliberate 400 from the composer).
+      // Step 1a — a `*.` wildcard is representable to #85's parser (which
+      // accepts `*.domain`) but unrepresentable in the sandbox policy —
+      // the composer throws on it (S11 Q1 probes 4/5: a wildcard never
+      // matches through the supervisor DNS-mapping path on 0.1.5).
+      // Prechecked here so the client gets the accurate 400 at the
+      // validation boundary, with nothing written, instead of a 502.
+      if (v.value.allowedHosts.some((h) => h.trim().toLowerCase().startsWith('*.'))) {
+        // #85's parser message advertises `*.domain` (which it accepts);
+        // #86's composer rejects wildcards for the sandbox policy, so
+        // this rejection needs its own accurate wording — never the
+        // "or *.domain pattern" text that promises what it refuses.
+        return reply
+          .code(400)
+          .send(
+            agentError(
+              'invalid_host',
+              'allowedHosts entries in a sandbox network policy must be exact hostnames; *.domain wildcards are not supported',
+            ),
+          );
+      }
+      // Step 1b — compose BEFORE persisting (fail-closed at the validation
+      // boundary). The wildcard case above is the only client error from
+      // the composer; anything else it throws is a server-side bug.
       let composed: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness };
       try {
         composed = composeEffectiveNetworkPolicy({
@@ -523,21 +549,25 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           approvedRules: [],
           globalAllow: networkGlobalAllow,
         });
-      } catch {
-        // #85's parser message advertises `*.domain` (which it accepts);
-        // #86's composer rejects wildcards for the sandbox policy (S11 Q1
-        // probes 4/5), so this rejection needs its own accurate wording —
-        // never the "or *.domain pattern" text that promises what it
-        // refuses.
-        return reply
-          .code(400)
-          .send(
-            agentError(
-              'invalid_host',
-              'allowedHosts entries in a sandbox network policy must be exact hostnames; *.domain wildcards are not supported',
-            ),
-          );
+      } catch (err) {
+        // A ceiling invariant, a stored row predating #86, an over-limit
+        // rule set — server-side states, never a client error: log the
+        // cause (CWE-209: the fixed reply body never carries it) and
+        // answer the fixed 502.
+        req.log.error(
+          { agentId: req.params.id, err },
+          'agent config PUT: network policy composition failed',
+        );
+        return reply.code(502).send(AGENT_RUNTIME_FAILED);
       }
+      // Read the pre-write row BEFORE replaceConfig. A fresh row (no
+      // prior config) reads as the empty config, so a first hosts write
+      // reports hostsChanged — but its insert leg already lands at
+      // config_version 1 over applied 0 (restartRequired true), which IS
+      // the honest pending signal; bumping again would double-count the
+      // first PUT. The rule therefore applies to the update leg only
+      // (`before.configVersion > 0`).
+      const before = await store.getConfig(req.params.id);
       // TOCTOU note: same assumption as the PATCH/DELETE handlers above.
       const config = await store.replaceConfig(req.params.id, v.value);
       if (config === undefined) {
@@ -575,28 +605,48 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         if (config.restartRequired === false) {
           await store.markConfigApplied(lookup.agent.id, lookup.agent.generation);
         }
-      } else if (status === 'error') {
-        // `'error'` covers two cases: a degraded status projection (the
-        // gateway was unreachable, so the sandbox state is unknown) and a
-        // sandbox genuinely in the `error` phase. In both the hosts
-        // persisted but whether a running sandbox picked them up is
-        // unproven, so bump the version to keep `restartRequired` the
-        // honest "a config change is pending" signal — the next
-        // create/recreate composes the hosts and clears it. A hosts-only
-        // write does not bump on its own (CONFIG_CHANGED), so without this
-        // a silent drift would hide behind `restartRequired: false`. A
-        // genuinely off/stopped agent mints a fresh sandbox from the new
-        // hosts either way.
-        req.log.warn(
-          { agentId: req.params.id },
-          'agent config PUT: status error (degraded projection or errored sandbox); marking the config change pending',
-        );
-        await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
-          req.log.error(
-            { agentId: req.params.id, err: bumpErr },
-            'agent config PUT: bumpConfigVersion after a degraded projection failed',
-          );
-        });
+      } else {
+        // The live apply did not happen (off/starting/stopping/error).
+        // Order-insensitive hosts compare (the store canonicalizes to the
+        // same sorted array): when the hosts did not change the stored row
+        // already matches the sandbox's create-time policy and nothing is
+        // pending. When they DID change, the honest pending signal must
+        // fire: a stopped sandbox is RESUMED by `start()` via
+        // `startSandbox`, NOT recreated, so it keeps its create-time
+        // policy until a recreate — and `projectAgentStatus` maps phase
+        // `stopped` to `'off'`, the same bucket as an absent sandbox (for
+        // which the next start's `createSandbox` DOES compose the new
+        // hosts and clears the flag via `markConfigApplied`, so the bump
+        // is harmless there). A fresh row's first write is excluded (its
+        // insert leg is version 1 over applied 0 — already pending).
+        // Hosts-only writes do not bump on their own (CONFIG_CHANGED), so
+        // without this a stopped sandbox would run old rules behind
+        // `restartRequired: false` — a silent drift.
+        const beforeHosts = [...before.allowedHosts].sort();
+        const nextHosts = [...v.value.allowedHosts].sort();
+        const hostsChanged =
+          beforeHosts.length !== nextHosts.length || beforeHosts.some((h, i) => h !== nextHosts[i]);
+        if (hostsChanged && before.configVersion > 0) {
+          if (status === 'error') {
+            // The degraded-projection (gateway unreachable) and errored
+            // cases keep their own warning: the sandbox state is unknown.
+            req.log.warn(
+              { agentId: req.params.id },
+              'agent config PUT: status error (degraded projection or errored sandbox); marking the config change pending',
+            );
+          } else {
+            req.log.warn(
+              { agentId: req.params.id, status },
+              'agent config PUT: hosts changed without a live apply (sandbox not running); marking the config change pending',
+            );
+          }
+          await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
+            req.log.error(
+              { agentId: req.params.id, err: bumpErr },
+              'agent config PUT: bumpConfigVersion after a non-running hosts change failed',
+            );
+          });
+        }
       }
       // Step 4/5 — not running (or the apply succeeded): the shipped body.
       const current = await store.getConfig(req.params.id);

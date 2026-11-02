@@ -2707,7 +2707,7 @@ describe('PUT /api/agents/:id/config semantics', () => {
     expect(second.json().allowedHosts).toEqual(['a.example.com', 'b.example.com']);
   });
 
-  it('hosts-only PUT: 200, configVersion and restartRequired unchanged, stored hosts updated', async () => {
+  it('hosts-only PUT on a stored row with changed hosts: configVersion bumps (F1 pending signal), restartRequired true, stored hosts updated', async () => {
     const first = await withSession(
       ctx.app,
       OWNER,
@@ -2728,10 +2728,14 @@ describe('PUT /api/agents/:id/config semantics', () => {
       payload: { allowedHosts: ['a.example.com', 'b.example.com'], env: { FOO: 'bar' } },
     });
     expect(second.statusCode).toBe(200);
-    expect(second.json().configVersion).toBe(1);
-    expect(second.json().updatedAt).toBe(updatedAt);
-    // restartRequired mirrors the insert leg: config_version 1 over
-    // applied_config_version 0 — the hosts-only update did not bump it.
+    // #86 round 2 (F1): the hosts changed and the live apply did not
+    // happen (no sandbox in route tests), so the route bumps the version
+    // — the honest pending signal (an 'off' projection covers a stopped
+    // sandbox, which `start()` resumes WITHOUT recomposing; the next
+    // start's createSandbox for an absent sandbox clears the flag via
+    // markConfigApplied). The bump also rewrites updated_at.
+    expect(second.json().configVersion).toBe(2);
+    expect(second.json().updatedAt).not.toBe(updatedAt);
     expect(second.json().restartRequired).toBe(true);
     expect(second.json().allowedHosts).toEqual(['a.example.com', 'b.example.com']);
   });

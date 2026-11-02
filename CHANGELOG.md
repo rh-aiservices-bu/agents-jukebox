@@ -52,7 +52,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   ceiling wildcards match subdomains only, apex excluded. Provisional
   ceiling until M10 10.2 (#90). Helm: `networkPolicy.globalAllow` +
   nil-safe `AGENT_NETWORK_GLOBAL_ALLOW` env.
-
 - Agent configuration storage and API (#85): migration `006` adds
   `agent_config` (allowed hosts, non-secret env, config/applied versions)
   and `agent_credentials` (reference rows only — never a credential value);
@@ -65,23 +64,19 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `configVersion`/`restartRequired`; only an `env` change does
   (credentials/approved rules are NOT live and still bump via
   `bumpAgentConfigVersion` — #85 amendment).
-
 - Agent definitions reference role aliases instead of pinned models:
   `.omp/agents/*` frontmatter now names `slow`, `plan` or `smol` roles
   (implementer, boundary-reviewer and acceptance: `slow`; reviewer and
   verifier: `plan`; blueprint-implementer: `smol`), resolved through the
   active config or `--config` routing profile. Switching profiles re-points
   every agent without editing agent definitions.
-
 - `EnMaaS-free` and `EnMaaS-standard` model-routing overlays: a
   provider-independent picker-free pool with explicit agent overrides and
   free-only recovery, plus a restorable original mixed free/paid lineup.
   Normal defaults and authentication stores remain unchanged.
-
 - Project-scoped omp model roles and issue-agent defaults for the approved
   cost-aware gateway trial; a pre-tool safety hook blocks destructive shell
   operations, agent-run Helm deploys, and direct edits to protected files.
-
 - Agent runtime lifecycle (#80): `POST /api/agents/:id/{start,stop,recreate}`,
   all three `requireOwner: false` (owner, shared or admin may trigger
   them). `agents/runtime.ts` is the only path that creates an agent's
