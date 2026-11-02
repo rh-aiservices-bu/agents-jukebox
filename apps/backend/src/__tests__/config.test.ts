@@ -200,6 +200,15 @@ describe('AGENT_NETWORK_GLOBAL_ALLOW (#86)', () => {
     ]);
   });
 
+  it('normalizes ceiling entries (trim + lowercase) so the exact matcher still admits them', async () => {
+    // The composer compares composed hosts (already lowercase) exactly; a
+    // mixed-case ceiling entry kept verbatim would silently deny its host.
+    expect(
+      (await loadWith({ AGENT_NETWORK_GLOBAL_ALLOW: '["GitHub.com", " *.Example.COM "]' }))
+        .networkGlobalAllow,
+    ).toEqual(['github.com', '*.example.com']);
+  });
+
   it.each(['[]', '["github.com",.x]', '["*","github.com"]', '[1]', '["not a host!"]'])(
     'throws on %s with the offending value in the message',
     async (value) => {

@@ -402,6 +402,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         composed = composeEffectiveNetworkPolicy({
           harness: lookup.agent.harness,
           agentHosts: config.allowedHosts,
+          // #111 MUST feed the approved chunks here too, or the report
+          // understates what a live apply would push (#111 contract).
           approvedRules: [],
           globalAllow: networkGlobalAllow,
         });
@@ -515,6 +517,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         composed = composeEffectiveNetworkPolicy({
           harness: lookup.agent.harness,
           agentHosts: v.value.allowedHosts,
+          // #111 MUST feed the approved chunks here too. The curated
+          // setPolicy REPLACES the whole policy, so a live apply composed
+          // without them would wipe every approved rule off a running
+          // sandbox (cross-issue contract, blueprint resolved question 2).
           approvedRules: [],
           globalAllow: networkGlobalAllow,
         });
@@ -547,9 +553,37 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           });
           return sendRuntimeError(req, reply, err);
         }
-        // Success: mark the config applied — the response's derived
-        // `restartRequired` is false.
-        await store.markConfigApplied(lookup.agent.id, lookup.agent.generation);
+        // Success: stamp the config applied ONLY when the write left
+        // nothing pending (`replaceConfig`'s derived `restartRequired`
+        // false — a hosts-only write on a fully-applied row). An `env`
+        // change bumps `configVersion` and is NEVER live (the create spec
+        // is the only carrier), so it applies on the next recreate;
+        // stamping here would clear `restartRequired` for a change that
+        // never took effect — a silent drift. A pending env from an
+        // earlier PUT is preserved the same way.
+        if (config.restartRequired === false) {
+          await store.markConfigApplied(lookup.agent.id, lookup.agent.generation);
+        }
+      } else if (status === 'error') {
+        // A degraded status projection (the gateway was unreachable) leaves
+        // the sandbox state unknown: the hosts persisted, but whether a
+        // running sandbox picked them up is unproven. Bump the version so
+        // `restartRequired` stays the honest "a config change is pending"
+        // signal — the next recreate composes the hosts and clears it. A
+        // hosts-only write does not bump on its own (CONFIG_CHANGED), so
+        // without this a silent drift would hide behind
+        // `restartRequired: false`. A genuinely off/stopped agent is
+        // handled by the next `createSandbox` either way.
+        req.log.warn(
+          { agentId: req.params.id },
+          'agent config PUT: status projection degraded; marking the config change pending',
+        );
+        await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
+          req.log.error(
+            { agentId: req.params.id, err: bumpErr },
+            'agent config PUT: bumpConfigVersion after a degraded projection failed',
+          );
+        });
       }
       // Step 4/5 — not running (or the apply succeeded): the shipped body.
       const current = await store.getConfig(req.params.id);

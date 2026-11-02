@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { HARNESS_NAMES, type Harness, isValidAgentHost } from '@agents-jukebox/shared';
+import { HARNESS_NAMES, type Harness, normalizeAgentHost } from '@agents-jukebox/shared';
 
 // Provider names only, never values (invariant 3). Empty entries are
 // rejected by the pattern; '' as a stored per-harness value means opt-out.
@@ -141,7 +141,7 @@ function readPemFile(env: Record<string, string | undefined>, name: string): Buf
  * absent/'' → ['*'] (the open ceiling, the compiled-in default identical
  * to the Helm default). Throws: a JSON parse failure, a non-array, `[]`
  * (an empty ceiling would silently deny every host — a deploy error, not
- * a policy), a non-string member, a member failing `isValidAgentHost`
+ * a policy), a non-string member, a member failing `normalizeAgentHost`
  * (a bare `*` is legal ALONE — special-cased, the pattern rejects it),
  * or `*` mixed with other entries (the composer refuses the mix). */
 export function loadNetworkGlobalAllow(env: Record<string, string | undefined>): readonly string[] {
@@ -179,13 +179,21 @@ export function loadNetworkGlobalAllow(env: Record<string, string | undefined>):
     );
   }
   if (!hasStar) {
+    // Normalize each entry (trim + lowercase) into the stored ceiling: the
+    // composer compares composed hosts (already lowercase) exactly, so a
+    // mixed-case ceiling entry would silently deny its host instead of
+    // admitting it.
+    const normalized: string[] = [];
     for (const entry of entries) {
-      if (!isValidAgentHost(entry)) {
+      const host = normalizeAgentHost(entry);
+      if (host === undefined) {
         throw new Error(
           `AGENT_NETWORK_GLOBAL_ALLOW entry ${JSON.stringify(entry)} is not a hostname or *.domain pattern`,
         );
       }
+      normalized.push(host);
     }
+    return normalized;
   }
   return entries;
 }

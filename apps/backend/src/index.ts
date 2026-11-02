@@ -43,6 +43,11 @@ async function run(): Promise<void> {
       store: agentStore,
       volumes: createAgentVolumes({ config: agentVolumeConfig, workspace: config.workspace }),
       limits: agentLimits,
+      // #86 — the admin ceiling for the agent routes' effective-policy
+      // report and the PUT live apply (the same loaded value the runtime
+      // gets below; a forgotten wiring here would silently fall back to
+      // the open ['*'] default in app.ts).
+      networkGlobalAllow: config.networkGlobalAllow,
       // #87 — the credential relay: the store built once and the runtime's
       // provider-name reader ride the same agents block.
       credentials: {

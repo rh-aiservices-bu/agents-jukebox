@@ -367,7 +367,11 @@ export function createAgentRuntime(deps: {
         composeEffectiveNetworkPolicy({
           harness: agent.harness,
           agentHosts: agentConfig.allowedHosts,
-          approvedRules: [], // #111 feeds this; composition untouched
+          // #111 MUST feed the approved chunks here too: the create spec
+          // carries the FULL policy, so a create without them would drop
+          // every approved rule (cross-issue contract, blueprint resolved
+          // question 2).
+          approvedRules: [],
           globalAllow: config.networkGlobalAllow,
         });
       networkRules = effective.network.rules;
