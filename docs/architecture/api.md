@@ -156,14 +156,20 @@ Success: 200 `AgentConfig` (`{ allowedHosts, env, configVersion,
 appliedGeneration, restartRequired, updatedAt }`). A missing row reads
 as the empty config (version 0, `restartRequired: false`, `updatedAt:
 null`). `restartRequired = configVersion > appliedConfigVersion`,
-derived on every read, never stored; a sandbox restart/recreate
-(`POST /api/agents/:id/recreate`) plus the composer's
-`markConfigApplied` call (issue #86/#88) clears it. Only an `env`
-change bumps `configVersion`: host policy changes apply live (S11 Q2
-verdict, 2026-11-02) and do NOT mark restart required; env, credential
-and approved-rule changes do (those are NOT live — #87/#111 still bump
-via `bumpAgentConfigVersion`). `GET /api/agents/:id` and `GET
-/api/agents` do not carry the flag.
+derived on every read, never stored. It is cleared by a sandbox
+restart/recreate (`POST /api/agents/:id/recreate`) plus the composer's
+`markConfigApplied` call (issue #86/#88), and — for a running sandbox —
+by the `PUT /api/agents/:id/config` live apply, but only when that write
+left nothing pending (`replaceConfig`'s derived `restartRequired` is
+false: a hosts-only write on a fully-applied row). An `env` change is
+create-time only, so it is never stamped by the PUT and stays pending
+until the next restart/recreate; a failed live apply — or a PUT whose
+status projection degrades — bumps `configVersion` to keep the flag
+honest. Only an `env` change bumps `configVersion`: host policy changes
+apply live (S11 Q2 verdict, 2026-11-02) and do NOT mark restart
+required; env, credential and approved-rule changes do (those are NOT
+live — #87/#111 still bump via `bumpAgentConfigVersion`). `GET
+/api/agents/:id` and `GET /api/agents` do not carry the flag.
 
 Errors: 401; 404 `agent_not_found`; 500.
 
