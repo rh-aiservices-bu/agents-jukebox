@@ -1,0 +1,182 @@
+// #87 test doubles for the credential relay (deliberately separate from
+// `helpers/agents.ts`: #85 and #88 both edit that file, this one is
+// credential-only). `createMemoryCredentialStore` mirrors the SQL
+// semantics of `db/stores/agent-credential-store.ts` closely enough for
+// route tests to run without a database; `createFakeCredentialGateway`
+// records every facade call and optionally fails the named operation, so
+// tests can assert on compensation ordering without a gateway.
+import type { AgentCredential } from '@agents-jukebox/shared';
+import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
+import type { CredentialStore } from '../../credentials/store.js';
+import type { AgentCredentialRowInput } from '../../db/index.js';
+import type { ProfileImportItem, ProfileImportResult, ProviderInit } from '../../gateway/client.js';
+
+interface StoredCredential {
+  row: AgentCredential;
+  providerName: string;
+}
+
+export function createMemoryCredentialStore(): CredentialStore {
+  // Keyed by agentId; per-agent insertion order mirrors ORDER BY created_at.
+  const byAgent = new Map<string, StoredCredential[]>();
+  const rowsOf = (agentId: string): StoredCredential[] => byAgent.get(agentId) ?? [];
+
+  return {
+    async insert(input: AgentCredentialRowInput): Promise<AgentCredential> {
+      if (!AGENT_ID_PATTERN.test(input.agentId)) {
+        throw new Error('AgentCredentialNameTakenError: invalid agent id');
+      }
+      const rows = rowsOf(input.agentId);
+      if (rows.some((s) => s.row.name === input.name)) {
+        // The route only discriminates by `err.name === 'AgentCredentialNameTakenError'`.
+        const err = new Error(`an agent credential named ${input.name} already exists`);
+        err.name = 'AgentCredentialNameTakenError';
+        throw err;
+      }
+      if (rows.some((s) => s.providerName === input.providerName)) {
+        // The `provider_name` unique is a generator bug (a uuid-derived
+        // `aj-<uuid>` cannot collide in practice) — a plain 500.
+        throw new Error('agent credential provider name already exists');
+      }
+      const row: AgentCredential = {
+        id: input.id,
+        name: input.name,
+        envVar: input.envVar,
+        hosts: [...input.hosts],
+        createdAt: new Date().toISOString(),
+      };
+      rows.push({ row, providerName: input.providerName });
+      byAgent.set(input.agentId, rows);
+      return { ...row, hosts: [...row.hosts] };
+    },
+
+    async list(agentId: string): Promise<AgentCredential[]> {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return [];
+      }
+      return rowsOf(agentId).map((s) => ({ ...s.row, hosts: [...s.row.hosts] }));
+    },
+
+    async get(agentId: string, credentialId: string): Promise<AgentCredential | undefined> {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return undefined;
+      }
+      const found = rowsOf(agentId).find((s) => s.row.id === credentialId);
+      return found === undefined ? undefined : { ...found.row, hosts: [...found.row.hosts] };
+    },
+
+    async delete(agentId: string, credentialId: string): Promise<boolean> {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return false;
+      }
+      const rows = rowsOf(agentId);
+      const idx = rows.findIndex((s) => s.row.id === credentialId);
+      if (idx === -1) {
+        return false;
+      }
+      rows.splice(idx, 1);
+      return true;
+    },
+
+    async listProviderNames(agentId: string): Promise<string[]> {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return [];
+      }
+      return rowsOf(agentId).map((s) => s.providerName);
+    },
+  };
+}
+
+export interface FakeCredentialGateway {
+  importPlatformProfiles(items: ProfileImportItem[]): Promise<ProfileImportResult>;
+  createProvider(init: ProviderInit): Promise<void>;
+  deleteProvider(name: string): Promise<void>;
+  deleteProviderProfile(id: string): Promise<void>;
+  calls: Array<
+    | { op: 'importPlatformProfiles'; items: ProfileImportItem[] }
+    | { op: 'createProvider'; init: ProviderInit }
+    | { op: 'deleteProvider'; name: string }
+    | { op: 'deleteProviderProfile'; id: string }
+  >;
+  /** Per-op projections: tests assert on `imports`/`creates`/`providerDeletes`/`profileDeletes`
+   *  instead of narrowing the discriminated union inline. */
+  imports: ProfileImportItem[][];
+  creates: ProviderInit[];
+  providerDeletes: string[];
+  profileDeletes: string[];
+}
+
+export interface FakeCredentialGatewayOptions {
+  failImport?: boolean;
+  // A severity === 'error' diagnostic makes the route compensate exactly
+  // like a throw (ADR-012 § Design 6 step 6) without a thrown error.
+  importErrorDiagnostics?: boolean;
+  failCreateProvider?: boolean;
+  failDeleteProvider?: boolean;
+  failDeleteProviderProfile?: boolean;
+}
+
+/** Fake `CredentialGateway` for route tests: records every facade call in
+ *  order and optionally fails the named operation (once or always), so
+ *  tests can assert on the create/compensate/delete ordering without a
+ *  cluster. Defaults return a clean import result. */
+export function createFakeCredentialGateway(
+  opts?: FakeCredentialGatewayOptions,
+): FakeCredentialGateway {
+  const calls: FakeCredentialGateway['calls'] = [];
+  const imports: ProfileImportItem[][] = [];
+  const creates: ProviderInit[] = [];
+  const providerDeletes: string[] = [];
+  const profileDeletes: string[] = [];
+  return {
+    calls,
+    imports,
+    creates,
+    providerDeletes,
+    profileDeletes,
+    async importPlatformProfiles(items) {
+      calls.push({ op: 'importPlatformProfiles', items });
+      imports.push(items);
+      if (opts?.failImport) {
+        throw new Error('fake provider profile import failure');
+      }
+      if (opts?.importErrorDiagnostics) {
+        return {
+          diagnostics: [
+            {
+              source: 'console',
+              profileId: items[0]?.profile.id ?? 'unknown',
+              field: 'profile',
+              message: 'fake import diagnostic',
+              severity: 'error',
+            },
+          ],
+          profiles: [],
+          imported: false,
+        };
+      }
+      return { diagnostics: [], profiles: [], imported: true };
+    },
+    async createProvider(init) {
+      calls.push({ op: 'createProvider', init });
+      creates.push(init);
+      if (opts?.failCreateProvider) {
+        throw new Error('fake createProvider failure');
+      }
+    },
+    async deleteProvider(name) {
+      calls.push({ op: 'deleteProvider', name });
+      providerDeletes.push(name);
+      if (opts?.failDeleteProvider) {
+        throw new Error('fake deleteProvider failure');
+      }
+    },
+    async deleteProviderProfile(id) {
+      calls.push({ op: 'deleteProviderProfile', id });
+      profileDeletes.push(id);
+      if (opts?.failDeleteProviderProfile) {
+        throw new Error('fake deleteProviderProfile failure');
+      }
+    },
+  };
+}

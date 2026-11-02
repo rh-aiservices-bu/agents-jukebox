@@ -22,7 +22,7 @@ import {
 import type { HarnessRuntimeConfig } from '../config.js';
 import { AgentNotFoundError } from '../db/index.js';
 import { composeAgentDriverConfig } from '../driver-config.js';
-import type { SandboxSummary } from '../gateway/client.js';
+import type { AgentCreateRequest, SandboxSummary } from '../gateway/client.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 
 const AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
@@ -314,6 +314,8 @@ function makeRuntimeDeps(opts?: {
   listCredentialProviders?: (agentId: string) => Promise<string[]>;
   getConfig?: (id: string) => Promise<AgentConfig>;
   markConfigApplied?: (id: string, generation: number) => Promise<AgentConfig | undefined>;
+  // #87: per-harness static provider names under test (defaults to all-empty).
+  providers?: Record<Harness, string>;
 }) {
   const gateway = makeGateway(opts?.gateway);
   const bumpGeneration =
@@ -339,19 +341,36 @@ function makeRuntimeDeps(opts?: {
       restartRequired: false,
       updatedAt: null,
     }));
+  const listCredentialProviders =
+    opts?.listCredentialProviders ?? vi.fn(async (_agentId: string) => []);
   const runtime = createAgentRuntime({
     gateway,
     store: { bumpGeneration, getConfig, markConfigApplied },
     config: {
       workspace: 'default',
       harnessCatalog: harnessCatalogFixture(),
-      providers: { ccbox: '', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      providers: opts?.providers ?? { ccbox: '', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
     },
     readSharedEnv,
-    listCredentialProviders: opts?.listCredentialProviders ?? vi.fn(async () => []),
+    listCredentialProviders,
     deleteTimeoutMs: 45_000,
   });
-  return { runtime, gateway, bumpGeneration, readSharedEnv, getConfig, markConfigApplied };
+  return {
+    runtime,
+    gateway,
+    bumpGeneration,
+    readSharedEnv,
+    getConfig,
+    markConfigApplied,
+    listCredentialProviders,
+  };
+}
+
+/** The first createAgentSandbox call's request, narrowed after the caller
+ *  asserts exactly one create happened (typed read of the mocked wire). */
+function gatewayCall(gateway: AgentRuntimeGateway): AgentCreateRequest {
+  const calls = (gateway.createAgentSandbox as ReturnType<typeof vi.fn>).mock.calls;
+  return calls[0]?.[0] as AgentCreateRequest;
 }
 
 describe('start', () => {
@@ -684,6 +703,64 @@ describe('start', () => {
       }),
     });
     await expect(runtime.start(makeAgent())).rejects.toThrow('db down');
+  });
+});
+
+// #87 — provider list at create: the static per-harness MaaS provider
+// (config.providers) plus the credential relay's provider names, deduped,
+// stable order; attach happens only at create/recreate.
+describe('provider list from the credential store (#87)', () => {
+  it('spec.providers = static provider + credential providers, deduped, stable order', async () => {
+    const { runtime, gateway, listCredentialProviders } = makeRuntimeDeps({
+      providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      listCredentialProviders: vi.fn(async () => ['aj-cred-1', 'aj-cred-2']),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    expect(req.spec.providers).toEqual(['m8-ccbox-claude-maas', 'aj-cred-1', 'aj-cred-2']);
+    expect(listCredentialProviders).toHaveBeenCalledWith(AGENT_ID);
+  });
+
+  it('a credential named like the static provider is attached once (dedupe)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      listCredentialProviders: vi.fn(async () => ['m8-ccbox-claude-maas', 'aj-cred-1']),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    expect(req.spec.providers).toEqual(['m8-ccbox-claude-maas', 'aj-cred-1']);
+  });
+
+  it('absent static provider -> credentials only', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      providers: { ccbox: '', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      listCredentialProviders: vi.fn(async () => ['aj-cred-1', 'aj-cred-2']),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    expect(req.spec.providers).toEqual(['aj-cred-1', 'aj-cred-2']);
+  });
+
+  it('no credentials -> today\u2019s single-provider behaviour unchanged', async () => {
+    const { runtime, gateway, listCredentialProviders } = makeRuntimeDeps({
+      providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      listCredentialProviders: vi.fn(async () => []),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    expect(req.spec.providers).toEqual(['m8-ccbox-claude-maas']);
+    expect(listCredentialProviders).toHaveBeenCalledTimes(1);
+  });
+
+  it('a credential-provider read failure surfaces as agent_runtime_failed, not a silent empty list', async () => {
+    const { runtime } = makeRuntimeDeps({
+      listCredentialProviders: vi.fn(async () => {
+        throw new Error('db gone');
+      }),
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+    });
   });
 });
 

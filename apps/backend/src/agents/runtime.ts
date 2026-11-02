@@ -340,7 +340,15 @@ export function createAgentRuntime(deps: {
     // attached once. A failed credential read surfaces as
     // `agent_runtime_failed`, never a silent empty list.
     const staticProvider = config.providers[agent.harness];
-    const credentialProviders = await listCredentialProviders(agent.id);
+    // A failed credential read surfaces as `agent_runtime_failed` (the
+    // comment above + issue #87's spec): a silent empty list would launch
+    // the sandbox without its authorized providers.
+    let credentialProviders: string[];
+    try {
+      credentialProviders = await listCredentialProviders(agent.id);
+    } catch (err) {
+      throw mapError(err);
+    }
     const providers = [
       ...new Set([...(staticProvider ? [staticProvider] : []), ...credentialProviders]),
     ];
