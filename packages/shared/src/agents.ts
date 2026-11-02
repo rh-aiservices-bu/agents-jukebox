@@ -103,3 +103,24 @@ export interface ReplaceSharesRequest {
 export interface ReplaceSharesResponse {
   shares: AgentShare[];
 }
+
+// Credential relay wire shapes (#87, ADR-012): the SPA's read surface for
+// one agent's relayed credentials. There is deliberately no providerName
+// and no value field in AgentCredential: the gateway-side reference stays
+// server-side, and `value` is write-only in the POST request (never in any
+// response type). Pinned by a unit test (JSON.stringify of a response
+// contains no `value` key).
+export interface AgentCredential {
+  id: string; // uuid; the DELETE key
+  name: string; // user label, unique per agent
+  envVar: string; // placeholder env var the harness sees
+  hosts: string[]; // exact hostnames, lowercase
+  createdAt: string; // ISO
+}
+
+export interface CreateCredentialRequest {
+  name: string;
+  envVar: string;
+  hosts: string[];
+  value: string; // write-only; never in any response type
+}

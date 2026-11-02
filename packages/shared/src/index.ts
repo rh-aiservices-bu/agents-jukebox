@@ -42,6 +42,9 @@ export * from './auth.js';
 // Per-harness network egress baselines (#71), derived from ccbox's
 // firewall-domains*.txt. See network-baselines.ts for provenance and the
 // refresh procedure.
+// Per-harness egress binaries for the credential relay (#87, ADR-012
+// § Amendment 2026-10-23). See harness-binaries.ts for provenance.
+export * from './harness-binaries.js';
 export * from './network-baselines.js';
 // Terminal bridge protocol constants (#81).
 export * from './term.js';

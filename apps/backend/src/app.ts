@@ -11,6 +11,8 @@ import {
 import type { AuthDeps } from './auth/index.js';
 import { registerAuth } from './auth/index.js';
 import type { BackendConfig } from './config.js';
+import { registerCredentialRoutes } from './credentials/index.js';
+import type { CredentialStore } from './credentials/store.js';
 import type { GatewayClient } from './gateway/client.js';
 import { registerStatic } from './static.js';
 import { registerTermRoutes } from './term/term.js';
@@ -21,7 +23,22 @@ export interface CreateAppOptions {
   // and `runtime` are required (not optional within the block) so a
   // forgotten wiring is a compile error, not a silently uncapped/sandbox-
   // less deployment.
-  agents?: { store: AgentStore; volumes: AgentVolumes; limits: AgentLimits; runtime: AgentRuntime };
+  agents?: {
+    store: AgentStore;
+    volumes: AgentVolumes;
+    limits: AgentLimits;
+    runtime: AgentRuntime;
+    // #87 — optional like the rest of the block so DB-free/route-less apps
+    // keep working; present = the three /api/agents/:id/credentials routes
+    // register.
+    credentials?: {
+      store: CredentialStore;
+      gateway: Pick<
+        GatewayClient,
+        'importPlatformProfiles' | 'createProvider' | 'deleteProvider' | 'deleteProviderProfile'
+      >;
+    };
+  };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
   auth?: AuthDeps; // #74 — Keycloak OIDC login; absent = every non-public /api/* route 401s (fail-closed)
@@ -67,6 +84,26 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       adminGroup,
       loadAgentForUser: createAgentAccess({ store, adminGroup }),
       tickets: options.auth?.tickets,
+    });
+  }
+
+  // #87 — one `loadAgentForUser` instance, not a second (ADR-012 § Design 9):
+  // the credential routes authorize through the same helper as the agent
+  // routes, and the bump goes through the agent store's `bumpConfigVersion`.
+  if (options?.agents?.credentials) {
+    const adminGroup = options.auth?.config.adminGroup;
+    // Hoisted so the closure below narrows both `agents` and `credentials`
+    // (a closure over `options.*` loses the guard's narrowing).
+    const agents = options.agents;
+    const credentials = agents.credentials;
+    if (credentials === undefined) {
+      return app;
+    }
+    registerCredentialRoutes(app, {
+      store: credentials.store,
+      gateway: credentials.gateway,
+      loadAgentForUser: createAgentAccess({ store: agents.store, adminGroup }),
+      bumpConfigVersion: (agentId) => agents.store.bumpConfigVersion(agentId),
     });
   }
 

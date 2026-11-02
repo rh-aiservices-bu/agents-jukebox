@@ -395,7 +395,45 @@ export interface TermSessionControl {
   readonly exitCode: number | undefined;
 }
 
+// --- #87 (credential relay): provider instances -----------------------------
+
+/**
+ * #87 — structural request shape for the raw `createProvider` RPC
+ * (`openshell_pb.d.ts:3249-3267`: workspaceScope + provider + requestId).
+ * `credentials` is keyed by the env-var name the provider stores the value
+ * under ("A provider stores its credential under the env-var name it was
+ * created with", `infra/dev-install/providers.md`); `profileWorkspace: ''`
+ * is platform scope (`datamodel_pb.d.ts:216-268` — empty string =
+ * platform/global scope). No method returns the credential map;
+ * `createProvider` returns `void`.
+ */
+export interface ProviderInit {
+  name: string;
+  type: string; // platform profile id
+  credentials: Record<string, string>; // key = the env-var name
+  profileWorkspace: string; // '' = platform-scoped profile
+}
+
 export interface GatewayClient {
+  // --- #87 (credential relay): provider instances ---------------------------
+  /**
+   * Workspace-scoped `createProvider` (only a named workspace selection is
+   * accepted, `openshell_pb.d.ts:3249-3260`). A fresh at-most-once
+   * `requestId` per call; the value rides the `credentials` map (see
+   * `ProviderInit`). Returns `void` — no method returns the credential map.
+   */
+  createProvider(init: ProviderInit): Promise<void>;
+  /**
+   * Workspace-scoped `deleteProvider` with `allowMissing: true` — a failed
+   * create may mean no provider was ever admitted, and a retry converges.
+   */
+  deleteProvider(name: string): Promise<void>;
+  /**
+   * PLATFORM-scoped `deleteProviderProfile` (no `workspaceScope` —
+   * omitting it is what makes the delete platform-scoped,
+   * `openshell_pb.d.ts:4588-4612`) with `allowMissing: true`.
+   */
+  deleteProviderProfile(id: string): Promise<void>;
   deleteAndWait(sandboxName: string, timeoutMs: number, expectedSandboxId?: string): Promise<void>;
   // --- #80 (agent runtime) -------------------------------------------------
   /**
@@ -676,6 +714,70 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
           result.profile = mapProfileLive(resp.profile);
         }
         return result;
+      } catch (err) {
+        throw fromConnect(err);
+      }
+    },
+
+    /**
+     * #87 — workspace-scoped `createProvider` (only a named workspace
+     * selection is accepted, `openshell_pb.d.ts:3249-3260`). The raw RPC is
+     * NOT SDK-normalized, so the whole body runs inside `fromConnect`: real
+     * gateway failures surface as string-coded `SdkError` the route maps to
+     * fixed bodies. The value rides the `credentials` map keyed by the
+     * env-var name; no response projection — the RPC returns `void` to the
+     * caller (the response's provider object would carry handles, never
+     * returned).
+     */
+    async createProvider(init) {
+      try {
+        await client.raw.createProvider({
+          provider: {
+            metadata: { name: init.name },
+            type: init.type,
+            credentials: init.credentials,
+            config: {},
+            profileWorkspace: init.profileWorkspace,
+          },
+          workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+          requestId: randomUUID(),
+        });
+      } catch (err) {
+        throw fromConnect(err);
+      }
+    },
+
+    /**
+     * #87 — workspace-scoped `deleteProvider` with `allowMissing: true`
+     * (a failed create may mean no provider was ever admitted; a retry
+     * converges). `fromConnect` wraps real gateway failures the same way.
+     */
+    async deleteProvider(name) {
+      try {
+        await client.raw.deleteProvider({
+          name,
+          workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+          allowMissing: true,
+          requestId: randomUUID(),
+        });
+      } catch (err) {
+        throw fromConnect(err);
+      }
+    },
+
+    /**
+     * #87 — PLATFORM-scoped `deleteProviderProfile` (no `workspaceScope` —
+     * omitting it is what makes the delete platform-scoped,
+     * `openshell_pb.d.ts:4588-4612`) with `allowMissing: true`, matching
+     * the profile import/delete scope above.
+     */
+    async deleteProviderProfile(id) {
+      try {
+        await client.raw.deleteProviderProfile({
+          id,
+          allowMissing: true,
+          requestId: randomUUID(),
+        });
       } catch (err) {
         throw fromConnect(err);
       }

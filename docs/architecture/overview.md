@@ -206,8 +206,10 @@ matters for anything that *does* have Unix write permission under it
 | `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness on first attach (#69, in the agent's `HOME`, #81) |
 | `admin/` | Catalog, global network policy, shared providers and volumes, quotas |
 
-Implemented today (M7 + M6, M8 in progress): `gateway/`, `db/` (stores
-`user-store`, `oauth-state-store`, `agent-store`, `agent-config-store` —
+Implemented today (M7 + M6, M8 in progress, M9 wave 2): `gateway/`, `db/`
+(stores
+`user-store`, `oauth-state-store`, `agent-store`, `agent-config-store`,
+`agent-credential-store` —
 the `agent_config` + `agent_credentials` reference rows, #85; #77: `agents`
 and `agent_shares`, visibility query, share replacement, admin listing
 `listAllAgents`; migrations `001`–`006`), `auth/`, `agents/` (#78: the
@@ -216,7 +218,11 @@ agent API and its authorization helper `loadAgentForUser`, routes in
 issue #79: `agents/volumes.ts` — the per-agent PVC
 lifecycle over a `node:https` Kubernetes REST seam), `policy/filesystem.ts`
 (#79: the per-agent filesystem policy composer), `term/` (with the harness bootstrap in
-`term/bootstrap.ts`, #69), and
+`term/bootstrap.ts`, #69), `credentials/` (#87: the credential relay —
+`profiles.ts` per-harness provider-profile generation from the shared
+`HARNESS_BINARIES` table, `validation.ts`, `scrub.ts` (the pino log
+scrubber), `routes.ts` (`GET`/`POST`/`DELETE
+/api/agents/:id/credentials`), `store.ts`), and
 `launch/inference-env.ts` (#70), which derives the per-harness MaaS
 env, composed into the inline create spec by `agents/runtime.ts` (#80).
 Agent ids are caller-generated UUIDs, names unique per owner, strangers'

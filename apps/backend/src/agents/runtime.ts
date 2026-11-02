@@ -289,9 +289,14 @@ export function createAgentRuntime(deps: {
     providers: Record<Harness, string>;
   };
   readSharedEnv: () => Promise<Record<string, string>>;
+  // #87 — the credential relay's provider names for one agent, read at
+  // create/recreate (attach by name; a credential added to a running
+  // sandbox takes effect on the next recreate — exactly what
+  // `restartRequired` communicates). Faked by tests like `readSharedEnv`.
+  listCredentialProviders: (agentId: string) => Promise<string[]>;
   deleteTimeoutMs: number;
 }): AgentRuntime {
-  const { gateway, store, config, readSharedEnv, deleteTimeoutMs } = deps;
+  const { gateway, store, config, readSharedEnv, listCredentialProviders, deleteTimeoutMs } = deps;
 
   async function getSandboxOrNull(name: string): Promise<SandboxSummary | null> {
     try {
@@ -329,8 +334,16 @@ export function createAgentRuntime(deps: {
       throw new AgentRuntimeError('agent_env_invalid', err);
     }
     const runtime = config.harnessCatalog[agent.harness];
-    const providerName = config.providers[agent.harness];
-    const providers = providerName ? [providerName] : [];
+    // The static per-harness MaaS provider (DEFAULT_PROVIDERS) stays
+    // attached; the credential relay's provider names (#87) are additive.
+    // Dedupe so a credential accidentally named like the static provider is
+    // attached once. A failed credential read surfaces as
+    // `agent_runtime_failed`, never a silent empty list.
+    const staticProvider = config.providers[agent.harness];
+    const credentialProviders = await listCredentialProviders(agent.id);
+    const providers = [
+      ...new Set([...(staticProvider ? [staticProvider] : []), ...credentialProviders]),
+    ];
     const requestId = agentRequestId({
       workspace: config.workspace,
       agentId: agent.id,

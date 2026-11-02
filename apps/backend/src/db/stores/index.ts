@@ -5,6 +5,15 @@ export {
   replaceAgentConfig,
 } from './agent-config-store.js';
 export {
+  AgentCredentialNameTakenError,
+  type AgentCredentialRowInput,
+  deleteAgentCredential,
+  getAgentCredential,
+  insertAgentCredential,
+  listAgentCredentialProviderNames,
+  listAgentCredentials,
+} from './agent-credential-store.js';
+export {
   type AgentAccess,
   AgentLimitReachedError,
   AgentNameTakenError,

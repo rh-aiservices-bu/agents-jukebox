@@ -10,6 +10,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Credential relay (#87): `POST`/`GET`/`DELETE /api/agents/:id/credentials`
+  relay an API key once to an OpenShell provider — the backend generates a
+  harness-adapted provider profile (binaries from the shared
+  `HARNESS_BINARIES` table, endpoints from the request's exact hosts, the
+  request's env var as the placeholder name), imports it platform-scoped,
+  creates the workspace-scoped provider with the value, and stores only the
+  reference row in `agent_credentials` — the value is never a column, a log
+  line (pino log scrubber), a pod spec or a response field; hostnames are
+  exact (no wildcards), the five native CLI credential names are accepted,
+  and writes bump `config_version` so `restartRequired` marks the next
+  recreate, which attaches the provider by name.
 - Agent env (`agent_config.env`) is merged into the sandbox environment at
   create/recreate (#88): shared env first, agent env wins except #85's
   reserved names (compose-time drop for pre-rule rows, key names only in

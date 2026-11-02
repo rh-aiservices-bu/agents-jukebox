@@ -311,6 +311,7 @@ function makeRuntimeDeps(opts?: {
   gateway?: Partial<AgentRuntimeGateway>;
   bumpGeneration?: (id: string) => Promise<Agent | undefined>;
   readSharedEnv?: () => Promise<Record<string, string>>;
+  listCredentialProviders?: (agentId: string) => Promise<string[]>;
   getConfig?: (id: string) => Promise<AgentConfig>;
   markConfigApplied?: (id: string, generation: number) => Promise<AgentConfig | undefined>;
 }) {
@@ -347,6 +348,7 @@ function makeRuntimeDeps(opts?: {
       providers: { ccbox: '', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
     },
     readSharedEnv,
+    listCredentialProviders: opts?.listCredentialProviders ?? vi.fn(async () => []),
     deleteTimeoutMs: 45_000,
   });
   return { runtime, gateway, bumpGeneration, readSharedEnv, getConfig, markConfigApplied };

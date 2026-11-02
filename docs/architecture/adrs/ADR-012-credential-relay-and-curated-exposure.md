@@ -167,3 +167,30 @@ Consequences: `profiles-consistency.test.ts` checks that each committed
 profile's credential env var is the one the harness wiring reads; a
 new harness adds its profile and its row there (`apps/backend/AGENTS.md`).
 The relay (§ Decision) generates profiles from the same rules.
+
+## Verified live (2026-11-02, #87 implementation)
+
+The code half of the relay (#87) landed on `milestone/m9-agent-configuration`
+and the facts below are proven by the implementation and its tests; the
+live-cluster probes (L1–L10) remain gated on a user-run console deploy.
+
+- The relay exists as specified: `POST /api/agents/:id/credentials` parses
+  `{name, envVar, hosts[], value}`, generates the provider profile from the
+  shared `HARNESS_BINARIES` table (`packages/shared/src/harness-binaries.ts`,
+  the exact `binaries:` blocks of `infra/openshell/profiles/*.yaml`,
+  qcbox listing the real egress executable `/usr/bin/node-24`), imports it
+  platform-scoped with `source: 'console'`, creates the workspace-scoped
+  provider with `profileWorkspace: ''`, and stores only
+  `{name, provider_name, hosts, env_var}` in `agent_credentials`.
+- The value is never a column (whole-schema DB-absence test),
+  never a log line (pino `hooks.logMethod` scrubber installed
+  unconditionally in `logging.ts`, belt-and-braces release discipline in
+  the route), never in a response (`AgentCredential` carries no `value`
+  and no `providerName`; pinned by a unit test).
+- Hosts are exact hostnames only — `*.domain` is rejected here even though
+  #85 accepts it for `allowedHosts` (the profile must name each host,
+  § Amendment on profiles).
+- The five native credential env names are accepted and the derived
+  inference keys are rejected (§ Amendment 2026-10-23; regression test).
+- Rotation stays delete + create; the DELETE removes provider → profile →
+  row, row last, so every DELETE is retryable.
