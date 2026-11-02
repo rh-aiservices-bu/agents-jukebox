@@ -12,8 +12,8 @@
 // same generation.
 
 import { createHash, randomUUID } from 'node:crypto';
-import { isReservedAgentEnvName } from '@agents-jukebox/shared';
 import type { Agent, AgentStatus, Harness } from '@agents-jukebox/shared';
+import { isReservedAgentEnvName } from '@agents-jukebox/shared';
 import type { HarnessRuntimeConfig } from '../config.js';
 import { AgentNotFoundError } from '../db/index.js';
 import { AGENT_HOME_MOUNT_PATH, composeAgentDriverConfig } from '../driver-config.js';
@@ -320,9 +320,10 @@ export function createAgentRuntime(deps: {
     try {
       const sharedEnv = await readSharedEnv();
       environment = composeAgentEnvironment(agent.harness, sharedEnv, agentConfig.env, (key) => {
-        // Key name only, never a value (invariant 3). Exemplar:
-        // the shared-env HOME warn this callback replaces.
-        console.warn(`agent create: agent env key ${key} is reserved and was dropped`);
+        // Key name only, never a value (invariant 3). Source-neutral: this
+        // callback fires for a dropped agent env key AND for a shared-env
+        // HOME caught by the forced-last branch.
+        console.warn(`agent create: env key ${key} is reserved and was dropped`);
       });
     } catch (err) {
       throw new AgentRuntimeError('agent_env_invalid', err);
@@ -376,7 +377,13 @@ export function createAgentRuntime(deps: {
     }
     if (specApplied) {
       try {
-        await store.markConfigApplied(agent.id, agent.generation);
+        const applied = await store.markConfigApplied(agent.id, agent.generation);
+        if (applied === undefined) {
+          // A no-op write (stale agent row) returns undefined without
+          // throwing — warn so the under-report is visible;
+          // restartRequired stays true, the safe direction.
+          console.warn(`agent create: markConfigApplied wrote no row for agent ${agent.id}`);
+        }
       } catch (err) {
         // Never fail the start the sandbox already got; the marker under-
         // reports (restartRequired stays true) which is the safe direction.

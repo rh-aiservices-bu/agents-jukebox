@@ -20,8 +20,9 @@
  * existing installs that never set the keys keep today's behaviour.
  *
  * #80 (ADR-012 as landed): the shared-env ConfigMap is read per CREATE
- * call and merged here, then `agents/runtime.ts`'s
- * `composeAgentEnvironment` applies `HOME` last on top.
+ * call and merged here (with the agent env, #88), then
+ * `agents/runtime.ts`'s `composeAgentEnvironment` applies `HOME` last on
+ * top; the fixed order lives in `composeAgentEnvironment`'s docblock.
  */
 
 import type { Harness } from '@agents-jukebox/shared';

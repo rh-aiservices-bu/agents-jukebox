@@ -17,7 +17,8 @@ import type { BackendConfig } from './config.js';
  * #80 (ADR-014 amended): there is no template anymore — every agent
  * sandbox is created inline, so `agents/runtime.ts`'s
  * `composeAgentEnvironment` reads this per CREATE call and merges it with
- * the derived inference env, HOME applied last (R2).
+ * the agent env (#88) and the derived inference env, HOME applied last
+ * (R2); the fixed order lives in `composeAgentEnvironment`'s docblock.
  *
  * Zero package dependencies: a `node:https` request, not
  * `@kubernetes/client-node` (the M2 lockfile lesson — no new deps).

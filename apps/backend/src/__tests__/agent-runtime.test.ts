@@ -177,10 +177,14 @@ describe('composeAgentEnvironment', () => {
   });
 
   it('an agent-only key appears and an agent key equal to a shared key wins', () => {
-    const env = composeAgentEnvironment('ccbox', { FOO: 'shared' }, {
-      FOO: 'agent',
-      M9_ENV_PROBE: '1',
-    });
+    const env = composeAgentEnvironment(
+      'ccbox',
+      { FOO: 'shared' },
+      {
+        FOO: 'agent',
+        M9_ENV_PROBE: '1',
+      },
+    );
     expect(env.FOO).toBe('agent');
     expect(env.M9_ENV_PROBE).toBe('1');
   });
@@ -226,7 +230,7 @@ describe('composeAgentEnvironment', () => {
     expect(env.HOME).toBe('/sandbox/home');
   });
 
-  it('empty agent env reproduces today\'s output byte-for-byte', () => {
+  it("empty agent env reproduces today's output byte-for-byte", () => {
     expect(composeAgentEnvironment('ccbox', { FOO: 'bar' }, {})).toEqual(
       composeAgentEnvironment('ccbox', { FOO: 'bar' }),
     );
@@ -404,23 +408,49 @@ describe('start', () => {
     });
   });
 
-  it('the create request\'s spec.environment equals the composition (#88)', async () => {
+  it("the create request's spec.environment equals the composition (#88)", async () => {
     const { runtime, gateway } = makeRuntimeDeps({
       readSharedEnv: vi.fn(async () => ({ SHARED: 's' })),
+      getConfig: vi.fn(async () => ({
+        allowedHosts: [],
+        env: { M9_AGENT: 'a', SHARED: 'agent-wins', HOME: 'x' },
+        configVersion: 1,
+        appliedGeneration: 0,
+        restartRequired: true,
+        updatedAt: null,
+      })),
     });
     await runtime.start(makeAgent());
     const call = (gateway.createAgentSandbox as ReturnType<typeof vi.fn>).mock.calls[0];
     expect(call).toBeDefined();
-    const req = call![0] as { spec: { environment: Record<string, string> } };
-    expect(req.spec.environment).toEqual(composeAgentEnvironment('ccbox', { SHARED: 's' }, {}));
-    expect(req.spec.environment).toEqual({ SHARED: 's', HOME: '/sandbox/home' });
+    const req = call?.[0] as { spec: { environment: Record<string, string> } };
+    expect(req.spec.environment).toEqual(
+      composeAgentEnvironment(
+        'ccbox',
+        { SHARED: 's' },
+        { M9_AGENT: 'a', SHARED: 'agent-wins', HOME: 'x' },
+      ),
+    );
+    // shared + agent + HOME: agent-only key present, agent wins over the
+    // shared key, the agent HOME dropped and the mount path forced.
+    expect(req.spec.environment).toEqual({
+      SHARED: 'agent-wins',
+      M9_AGENT: 'a',
+      HOME: '/sandbox/home',
+    });
   });
 
-  it('markConfigApplied is called exactly once with (agentId, generation) (#88)', async () => {
+  it('markConfigApplied is called exactly once with (agentId, generation) on a single-create start (#88)', async () => {
+    // getSandbox: not_found before create (the initial lookup), found after
+    // (the D5 stale-replay check) — one createAgentSandbox call, no retry;
+    // the marker still fires with the agent's generation.
+    let calls = 0;
     const { runtime, markConfigApplied } = makeRuntimeDeps({
       gateway: {
         getSandbox: vi.fn(async () => {
-          throw new SdkError('not_found', 'no sandbox');
+          calls += 1;
+          if (calls === 1) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ phase: 'provisioning' });
         }),
       },
     });
@@ -465,7 +495,7 @@ describe('start', () => {
     expect(markConfigApplied).not.toHaveBeenCalled();
   });
 
-  it('markConfigApplied is called after the D5 retry succeeds, exactly once (#88)', async () => {
+  it('markConfigApplied is called after the D5 retry succeeds, exactly once, not twice (#88)', async () => {
     const { runtime, markConfigApplied } = makeRuntimeDeps({
       gateway: {
         getSandbox: vi.fn(async () => {
@@ -480,21 +510,15 @@ describe('start', () => {
   });
 
   it('an agent with no config row creates with shared env only (#88)', async () => {
+    // The helper's default getConfig IS the empty config (no row) — no
+    // override needed; this case documents the pre-9.2 default path.
     const { runtime, gateway } = makeRuntimeDeps({
-      getConfig: vi.fn(async () => ({
-        allowedHosts: [],
-        env: {},
-        configVersion: 0,
-        appliedGeneration: 0,
-        restartRequired: false,
-        updatedAt: null,
-      })),
       readSharedEnv: vi.fn(async () => ({ SHARED: 's' })),
     });
     await runtime.start(makeAgent());
     const call = (gateway.createAgentSandbox as ReturnType<typeof vi.fn>).mock.calls[0];
     expect(call).toBeDefined();
-    const req = call![0] as { spec: { environment: Record<string, string> } };
+    const req = call?.[0] as { spec: { environment: Record<string, string> } };
     expect(req.spec.environment).toEqual({ SHARED: 's', HOME: '/sandbox/home' });
   });
 
@@ -507,6 +531,14 @@ describe('start', () => {
             throw new SdkError('not_found', 'no sandbox');
           }),
         },
+        getConfig: vi.fn(async () => ({
+          allowedHosts: [],
+          env: { M9_MARKER: 'v-marker-1' },
+          configVersion: 1,
+          appliedGeneration: 0,
+          restartRequired: true,
+          updatedAt: null,
+        })),
         markConfigApplied: vi.fn(async () => {
           throw new Error('db down');
         }),
@@ -516,8 +548,9 @@ describe('start', () => {
       expect(markConfigApplied).toHaveBeenCalledTimes(1);
       const warnText = warnSpy.mock.calls.map((c) => c.join(' ')).join('\n');
       expect(warnText).toContain('markConfigApplied failed');
-      expect(warnText).not.toContain('secret-token');
-      expect(warnText).not.toContain('/sandbox/home=');
+      // Invariant 3: the seeded agent env value never reaches the warn.
+      expect(warnText).not.toContain('v-marker-1');
+      expect(warnText).not.toContain('M9_MARKER=');
     } finally {
       warnSpy.mockRestore();
     }
