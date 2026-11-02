@@ -111,11 +111,12 @@ describeWithDatabase('agent credential store (integration)', () => {
         );
       }
       const listed = await store.list(agentId);
-      expect(listed.map((r) => r.name).slice().sort()).toEqual([
-        'a-first',
-        'b-second',
-        'b-second-dup',
-      ]);
+      expect(
+        listed
+          .map((r) => r.name)
+          .slice()
+          .sort(),
+      ).toEqual(['a-first', 'b-second', 'b-second-dup']);
       expect(new Set(listed.map((r) => r.name)).size).toBe(3);
 
       const names = await store.listProviderNames(agentId);

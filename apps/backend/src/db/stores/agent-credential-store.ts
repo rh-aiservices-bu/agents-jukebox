@@ -141,7 +141,7 @@ export async function listAgentCredentialProviderNames(
     return [];
   }
   const result = await db.query<{ provider_name: string }>(
-    'SELECT provider_name FROM agent_credentials WHERE agent_id = $1 ORDER BY created_at',
+    'SELECT provider_name FROM agent_credentials WHERE agent_id = $1 ORDER BY created_at, name',
     [agentId],
   );
   return result.rows.map((r) => r.provider_name);
