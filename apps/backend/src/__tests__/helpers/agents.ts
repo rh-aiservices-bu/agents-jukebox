@@ -303,9 +303,9 @@ export function createMemoryAgentStore(opts?: {
       if (!AGENT_ID_PATTERN.test(id)) {
         return undefined;
       }
-      // Mirrors the store's canonicalization (sorted ascending) — the
-      // element-order-sensitive compare then sees a reordered resend as
-      // unchanged.
+      // Mirrors the store: hosts are canonicalized (sorted/deduped) on
+      // every write, but only an `env` change bumps the version (S11 Q2:
+      // host changes apply live, no restart needed).
       const allowedHosts = [...new Set(input.allowedHosts)].sort();
       const row = configById.get(id);
       if (row === undefined) {
@@ -321,19 +321,17 @@ export function createMemoryAgentStore(opts?: {
         configById.set(id, created);
         return { ...created, restartRequired: true };
       }
-      // Structural compare — the jsonb IS DISTINCT FROM mirror: hosts
-      // element-wise, env key-set + values.
-      const hostsChanged =
-        row.allowedHosts.length !== allowedHosts.length ||
-        row.allowedHosts.some((h, i) => h !== allowedHosts[i]);
+      // The env IS DISTINCT FROM mirror: key-set + values.
       const envKeysChanged =
         Object.keys(row.env).length !== Object.keys(input.env).length ||
         Object.keys(row.env).some((k) => row.env[k] !== input.env[k]);
-      if (hostsChanged || envKeysChanged) {
+      if (envKeysChanged) {
         row.allowedHosts = allowedHosts;
         row.env = { ...input.env };
         row.configVersion += 1;
         row.updatedAt = nextTimestamp();
+      } else {
+        row.allowedHosts = allowedHosts;
       }
       return { ...row, restartRequired: row.configVersion > row.appliedConfigVersion };
     },

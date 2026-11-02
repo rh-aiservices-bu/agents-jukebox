@@ -74,7 +74,7 @@ describeWithDatabase('agent config store (integration)', () => {
     });
   });
 
-  it('replaceAgentConfig: insert writes version 1, identical resend is a no-op, changes bump', async () => {
+  it('replaceAgentConfig: insert writes version 1, identical resend is a no-op, env changes bump', async () => {
     await withAgentsDb(async (pool) => {
       const id = await createTestAgent(pool, 'bumpy');
 
@@ -104,11 +104,23 @@ describeWithDatabase('agent config store (integration)', () => {
       });
       expect(envBumped?.configVersion).toBe(2);
 
-      const hostsBumped = await replaceAgentConfig(pool, id, {
+      // A hosts-only change writes but does not bump: host policy changes
+      // apply live (S11 Q2), so no restart is required.
+      const hostsOnly = await replaceAgentConfig(pool, id, {
         allowedHosts: ['example.com', 'api.example.com'],
         env: { FOO: 'baz' },
       });
-      expect(hostsBumped?.configVersion).toBe(3);
+      expect(hostsOnly?.configVersion).toBe(2);
+      expect(hostsOnly?.allowedHosts).toEqual(['example.com', 'api.example.com']);
+
+      // A hosts change alongside an env change bumps once (env side of
+      // the predicate).
+      const hostsAndEnv = await replaceAgentConfig(pool, id, {
+        allowedHosts: ['example.com', 'api.example.com'],
+        env: { FOO: 'qux' },
+      });
+      expect(hostsAndEnv?.configVersion).toBe(3);
+      expect(hostsAndEnv?.allowedHosts).toEqual(['example.com', 'api.example.com']);
     });
   });
 
@@ -118,9 +130,8 @@ describeWithDatabase('agent config store (integration)', () => {
 
       // The route canonicalizes both sends (sorted hosts, env as-is), so
       // a reordered RESEND arrives at the store in the same canonical
-      // order and must not bump; the store additionally canonicalizes
-      // direct callers. Reordered env KEYS are a jsonb structural no-op
-      // regardless of key order.
+      // order; hosts never bump. Reordered env KEYS are a jsonb
+      // structural no-op regardless of key order.
       const first = await replaceAgentConfig(pool, id, {
         allowedHosts: ['a.example.com', 'b.example.com'],
         env: { ALPHA: '1', BETA: '2' },
@@ -137,9 +148,8 @@ describeWithDatabase('agent config store (integration)', () => {
       expect(reordered?.allowedHosts).toEqual(['a.example.com', 'b.example.com']);
       expect(reordered?.env).toEqual({ ALPHA: '1', BETA: '2' });
 
-      // The store canonicalizes unsorted direct callers instead of
-      // bumping on element order (text[] IS DISTINCT FROM is
-      // order-sensitive): same hosts, unsorted input -> still a no-op.
+      // The store canonicalizes unsorted direct callers: same hosts,
+      // unsorted input -> stored array canonical, still no bump.
       const unsorted = await replaceAgentConfig(pool, id, {
         allowedHosts: ['b.example.com', 'a.example.com'],
         env: { ALPHA: '1', BETA: '2' },
@@ -163,7 +173,7 @@ describeWithDatabase('agent config store (integration)', () => {
     });
   });
 
-  it('markAgentConfigApplied clears restartRequired; a later change re-sets it', async () => {
+  it('markAgentConfigApplied clears restartRequired; a later env change re-sets it', async () => {
     await withAgentsDb(async (pool) => {
       const id = await createTestAgent(pool, 'applied');
 
@@ -179,10 +189,33 @@ describeWithDatabase('agent config store (integration)', () => {
       expect(applied?.restartRequired).toBe(false);
 
       const changed = await replaceAgentConfig(pool, id, {
-        allowedHosts: ['api.example.com'],
-        env: { FOO: 'bar' },
+        allowedHosts: [],
+        env: { FOO: 'baz' },
       });
       expect(changed?.restartRequired).toBe(true);
+    });
+  });
+
+  it('hosts-only change updates allowedHosts but leaves config_version and updatedAt untouched', async () => {
+    await withAgentsDb(async (pool) => {
+      const id = await createTestAgent(pool, 'hosts-only');
+
+      await replaceAgentConfig(pool, id, {
+        allowedHosts: ['example.com'],
+        env: { FOO: 'bar' },
+      });
+      const applied = await markAgentConfigApplied(pool, id, 1);
+      expect(applied?.restartRequired).toBe(false);
+      const before = await getAgentConfig(pool, id);
+
+      const changed = await replaceAgentConfig(pool, id, {
+        allowedHosts: ['example.com', 'api.example.com'],
+        env: { FOO: 'bar' },
+      });
+      expect(changed?.configVersion).toBe(before.configVersion);
+      expect(changed?.updatedAt).toBe(before.updatedAt);
+      expect(changed?.restartRequired).toBe(false);
+      expect(changed?.allowedHosts).toEqual(['example.com', 'api.example.com']);
     });
   });
 

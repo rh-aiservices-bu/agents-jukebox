@@ -131,8 +131,12 @@ as the empty config (version 0, `restartRequired: false`, `updatedAt:
 null`). `restartRequired = configVersion > appliedConfigVersion`,
 derived on every read, never stored; a sandbox restart/recreate
 (`POST /api/agents/:id/recreate`) plus the composer's
-`markConfigApplied` call (issue #86/#88) clears it. `GET
-/api/agents/:id` and `GET /api/agents` do not carry the flag.
+`markConfigApplied` call (issue #86/#88) clears it. Only an `env`
+change bumps `configVersion`: host policy changes apply live (S11 Q2
+verdict, 2026-11-02) and do NOT mark restart required; env, credential
+and approved-rule changes do (those are NOT live — #87/#111 still bump
+via `bumpAgentConfigVersion`). `GET /api/agents/:id` and `GET
+/api/agents` do not carry the flag.
 
 Errors: 401; 404 `agent_not_found`; 500.
 
@@ -144,8 +148,11 @@ gate covers PUT (no route-local CSRF).
 
 Request JSON: `{ allowedHosts, env }` (`UpdateAgentConfigRequest`),
 both required, replaced wholesale. Hosts are normalized (trim +
-lowercase), de-duplicated and sorted; a reordered resend is a no-op
-(`configVersion` unchanged). `env` keys must match
+lowercase), de-duplicated and sorted; only an `env` change bumps
+`configVersion` — host policy changes apply live (S11 Q2 verdict,
+2026-11-02) and do NOT mark restart required; env, credential and
+approved-rule changes do (those are NOT live — #87/#111 still bump via
+`bumpAgentConfigVersion`). `env` keys must match
 `^[A-Z_][A-Z0-9_]*$` (≤ 128 chars), must not be reserved
 (`HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, the derived inference
 keys), and values must be strings of at most 4096 characters without

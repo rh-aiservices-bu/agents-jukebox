@@ -17,8 +17,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   with strict validation — hostname/`*.domain` patterns, `^[A-Z_][A-Z0-9_]*$`
   env names, reserved names rejected, size limits, and a schema-level guard
   that rejects secret-shaped values; the response carries
-  `configVersion`/`appliedGeneration`/`restartRequired` (always-bump
-  semantics; the S11-gated hosts-only refinement is a later amendment).
+  `configVersion`/`appliedGeneration`/`restartRequired`. Host policy
+  changes apply live (S11 Q2, 2026-11-02) and do NOT bump
+  `configVersion`/`restartRequired`; only an `env` change does
+  (credentials/approved rules are NOT live and still bump via
+  `bumpAgentConfigVersion` — #85 amendment).
 
 - Agent definitions reference role aliases instead of pinned models:
   `.omp/agents/*` frontmatter now names `slow`, `plan` or `smol` roles

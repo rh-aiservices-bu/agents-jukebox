@@ -2706,4 +2706,33 @@ describe('PUT /api/agents/:id/config semantics', () => {
     expect(second.json().updatedAt).toBe(updatedAt);
     expect(second.json().allowedHosts).toEqual(['a.example.com', 'b.example.com']);
   });
+
+  it('hosts-only PUT: 200, configVersion and restartRequired unchanged, stored hosts updated', async () => {
+    const first = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/config`,
+      payload: { allowedHosts: ['a.example.com'], env: { FOO: 'bar' } },
+    });
+    expect(first.json().configVersion).toBe(1);
+    const updatedAt = first.json().updatedAt;
+
+    const second = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/config`,
+      payload: { allowedHosts: ['a.example.com', 'b.example.com'], env: { FOO: 'bar' } },
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.json().configVersion).toBe(1);
+    expect(second.json().updatedAt).toBe(updatedAt);
+    // restartRequired mirrors the insert leg: config_version 1 over
+    // applied_config_version 0 — the hosts-only update did not bump it.
+    expect(second.json().restartRequired).toBe(true);
+    expect(second.json().allowedHosts).toEqual(['a.example.com', 'b.example.com']);
+  });
 });

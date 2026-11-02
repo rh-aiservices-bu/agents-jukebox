@@ -49,9 +49,12 @@ a filesystem policy granting exactly those paths under `hard_requirement`
 agent's allowed websites, the pending rules its owner or an admin
 approved, and the admin global allowlist (ADR-012 as amended [M9]),
 the merged environment (admin shared env + agent env), and the agent's
-providers by name. The sandbox is stopped and resumed without losing
 state and recreated (generation bump) when a startup-only setting
-changes.
+changes. Host policy changes (the allowed websites, approved pending
+rules) apply live — the supervisor settings poll reloads them, no
+restart needed (S11 Q2, 2026-11-02); an `env` change marks the agent
+restart required, cleared by a restart/recreate plus
+`markConfigApplied`.
 
 Inside the sandbox the harness runs in a tmux session [M6]: the term
 bootstrap starts the harness CLI in the session on first attach, cwd'd

@@ -22,11 +22,13 @@ interface AgentConfigRow {
 }
 
 // Module-level const — SQL text, NOT a bound value (the store convention
-// bans value interpolation, not constant SQL fragments). The S11-gated
-// hosts-only refinement edits EXACTLY this const (drops the first clause).
-const CONFIG_CHANGED =
-  '(agent_config.allowed_hosts IS DISTINCT FROM EXCLUDED.allowed_hosts ' +
-  'OR agent_config.env IS DISTINCT FROM EXCLUDED.env)';
+// bans value interpolation, not constant SQL fragments). Bumps version and
+// updated_at ONLY when `env` changed: host policy changes apply live
+// (S11 Q2 verdict, 2026-11-02, docs/project/spikes/S11-network-policy.md),
+// so a hosts-only write must NOT mark the agent restart-required. #87/#111
+// still bump via `bumpAgentConfigVersion` (credentials/approved rules are
+// NOT live). A fresh row's first write always lands at version 1.
+const CONFIG_CHANGED = '(agent_config.env IS DISTINCT FROM EXCLUDED.env)';
 
 function isConstraintViolation(err: unknown, code: string, constraint: string): boolean {
   const e = err as { code?: unknown; constraint?: unknown };
@@ -72,11 +74,10 @@ export async function replaceAgentConfig(
   if (!AGENT_ID_PATTERN.test(agentId)) {
     return undefined;
   }
-  // text[] IS DISTINCT FROM is element-ORDER-sensitive, so the store
-  // canonicalizes the hosts the same way the route's validator does
-  // (sorted ascending): a reordered resend is a true no-op under
-  // CONFIG_CHANGED, and the stored array is canonical. Callers outside
-  // the route (#86/#87/#111) get the same guarantee.
+  // Hosts are still canonicalized (sorted/deduped) on every write — they
+  // just no longer participate in the CONFIG_CHANGED bump test (S11 Q2:
+  // host changes apply live). Callers outside the route (#86/#87/#111)
+  // get the same canonical stored array.
   const allowedHosts = [...new Set(input.allowedHosts)].sort();
   let result: { rows: AgentConfigRow[] };
   try {
