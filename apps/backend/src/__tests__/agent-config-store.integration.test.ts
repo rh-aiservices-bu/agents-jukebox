@@ -116,6 +116,11 @@ describeWithDatabase('agent config store (integration)', () => {
     await withAgentsDb(async (pool) => {
       const id = await createTestAgent(pool, 'reorder');
 
+      // The route canonicalizes both sends (sorted hosts, env as-is), so
+      // a reordered RESEND arrives at the store in the same canonical
+      // order and must not bump; the store additionally canonicalizes
+      // direct callers. Reordered env KEYS are a jsonb structural no-op
+      // regardless of key order.
       const first = await replaceAgentConfig(pool, id, {
         allowedHosts: ['a.example.com', 'b.example.com'],
         env: { ALPHA: '1', BETA: '2' },
@@ -124,13 +129,24 @@ describeWithDatabase('agent config store (integration)', () => {
       const updatedAt = first?.updatedAt;
 
       const reordered = await replaceAgentConfig(pool, id, {
-        allowedHosts: ['b.example.com', 'a.example.com'],
+        allowedHosts: ['a.example.com', 'b.example.com'],
         env: { BETA: '2', ALPHA: '1' },
       });
       expect(reordered?.configVersion).toBe(1);
       expect(reordered?.updatedAt).toBe(updatedAt);
       expect(reordered?.allowedHosts).toEqual(['a.example.com', 'b.example.com']);
       expect(reordered?.env).toEqual({ ALPHA: '1', BETA: '2' });
+
+      // The store canonicalizes unsorted direct callers instead of
+      // bumping on element order (text[] IS DISTINCT FROM is
+      // order-sensitive): same hosts, unsorted input -> still a no-op.
+      const unsorted = await replaceAgentConfig(pool, id, {
+        allowedHosts: ['b.example.com', 'a.example.com'],
+        env: { ALPHA: '1', BETA: '2' },
+      });
+      expect(unsorted?.configVersion).toBe(1);
+      expect(unsorted?.updatedAt).toBe(updatedAt);
+      expect(unsorted?.allowedHosts).toEqual(['a.example.com', 'b.example.com']);
     });
   });
 
@@ -198,6 +214,12 @@ describeWithDatabase('agent config store (integration)', () => {
       await expect(
         insert(agentB, 'secondary', 'provider-three', 'bad-env-var'),
       ).rejects.toMatchObject({ code: '23514' });
+
+      // Config rows first, so the cascade assertion is not vacuous.
+      await replaceAgentConfig(pool, agentA, { allowedHosts: [], env: { A: '1' } });
+      await replaceAgentConfig(pool, agentB, { allowedHosts: [], env: { B: '2' } });
+      const before = await pool.query('SELECT * FROM agent_config');
+      expect(before.rowCount).toBe(2);
 
       // DELETE FROM agents cascades away both tables' rows.
       await pool.query('DELETE FROM agents');

@@ -11,9 +11,11 @@ export const AGENT_HOSTS_MAX = 100;
 // Hostname or *.wildcard; the {1,253} lookahead embeds AGENT_HOST_MAX_LENGTH.
 export const HOSTNAME_PATTERN =
   /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
-// A wildcard must cover at least TWO labels after *. ('*.com' rejected).
+// A wildcard must cover at least TWO labels after *. ('*.com' rejected);
+// the {1,250} lookahead embeds AGENT_HOST_MAX_LENGTH on this branch too
+// ('*.' + at most 250 chars = at most 253 total).
 export const WILDCARD_HOST_PATTERN =
-  /^\*\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
+  /^(?=\*\..{1,250}$)\*\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
 // trim + lowercase, then either pattern; undefined when invalid; an
 // all-digits-and-dots value (/^[0-9.]+$/ — an IP literal) is rejected.
@@ -79,7 +81,7 @@ export const AGENT_ENV_PLACEHOLDER_PREFIX = 'openshell:';
 // (no match); OPENAI_API_KEY, MY_SECRET, DB_PASSWORD match.
 const SECRET_LIKE_NAME = /(^|_)(PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|CREDENTIAL|PRIVATE_KEY)(_|$)/;
 const SECRET_LIKE_VALUE_PATTERNS: readonly RegExp[] = [
-  /^sk-[A-Za-z0-9_-]{16,}$/,
+  /(?:^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}/,
   /^gh[pousr]_[A-Za-z0-9]{20,}$/,
   /^github_pat_[A-Za-z0-9_]{20,}$/,
   /^xox[abprs]-[A-Za-z0-9-]{10,}$/,
@@ -87,10 +89,12 @@ const SECRET_LIKE_VALUE_PATTERNS: readonly RegExp[] = [
   /^-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /^[A-Za-z0-9+/]{40,}={0,2}$/,
 ];
-
 // Extends the shared-env.ts CREDENTIAL_LOOKING_KEY precedent (a warn) into
-// a rejection with tighter patterns. `sk-…`/JWT values carry an arbitrary
-// tail, so those two match anywhere in the value; the rest are anchored.
+// a rejection with tighter patterns. `sk-…` and JWT values carry an
+// arbitrary tail ('Bearer sk-…'), so those two match anywhere in the
+// value (the sk- form needs a non-alphanumeric left boundary so an
+// ordinary word like 'Task-force-budget-allocation' does not trip it);
+// the rest are anchored.
 export function isSecretLikeEnvEntry(name: string, value: string): boolean {
   if (SECRET_LIKE_NAME.test(name)) {
     return true;

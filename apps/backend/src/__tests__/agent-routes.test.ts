@@ -2679,4 +2679,31 @@ describe('PUT /api/agents/:id/config semantics', () => {
     expect(second.json().configVersion).toBe(1);
     expect(second.json().updatedAt).toBe(updatedAt);
   });
+
+  it('reordered hosts PUT (same set, different order): configVersion stays 1', async () => {
+    const first = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/config`,
+      payload: { allowedHosts: ['a.example.com', 'b.example.com'], env: { FOO: 'bar' } },
+    });
+    expect(first.json().configVersion).toBe(1);
+    const updatedAt = first.json().updatedAt;
+    // The parser canonicalizes each send (sorted ascending), so a
+    // reordered resend is a true no-op under the store compare.
+    const second = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/config`,
+      payload: { allowedHosts: ['b.example.com', 'a.example.com'], env: { FOO: 'bar' } },
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.json().configVersion).toBe(1);
+    expect(second.json().updatedAt).toBe(updatedAt);
+    expect(second.json().allowedHosts).toEqual(['a.example.com', 'b.example.com']);
+  });
 });

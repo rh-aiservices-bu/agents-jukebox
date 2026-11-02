@@ -26,7 +26,7 @@ const INVALID_HOSTS = [
   'bad-.com',
   'a..b',
   '',
-  `a${'.a'.repeat(127)}`, // 254 chars
+  `a${'.a'.repeat(127)}`, // 255 chars — over the 253 cap
   '1.2.3.4', // IP literal
   '*.com', // single label after *.
   'example.com.', // trailing dot
@@ -65,8 +65,8 @@ describe('normalizeAgentHost / isValidAgentHost (#85)', () => {
   });
 });
 
-describe('canonicalization properties', () => {
-  it('duplicates and reordered input normalize to one sorted list', () => {
+describe('canonicalization (#85)', () => {
+  it('duplicates, case and whitespace normalize to one sorted list (the route parser and the store both canonicalize)', () => {
     const input = ['b.example.com', 'a.example.com', 'b.example.com', ' A.Example.COM '];
     const canonical = [...new Set(input.map((h) => normalizeAgentHost(h) as string))].sort();
     expect(canonical).toEqual(['a.example.com', 'b.example.com']);
@@ -151,7 +151,7 @@ describe('secret-shaped value guard (#85, ADR-012)', () => {
   });
 
   it.each([
-    ['sk-abcdef1234567890abcdef'], // 16+ after sk-
+    ['Bearer sk-abcdef1234567890abcdef'], // sk- with an arbitrary left tail
     ['ghp_abcdefghijklmnopqrstuvwxyz'], // 20+ after ghp_
     ['github_pat_ABCDEFGHIJKLMNOPQRST'],
     ['xoxb-abcdefghijklmnop'],
@@ -163,10 +163,11 @@ describe('secret-shaped value guard (#85, ADR-012)', () => {
     expect(isSecretLikeEnvEntry('FOO', value)).toBe(true);
   });
 
-  it('accepts ordinary values: a URL, a model id, a JSON blob', () => {
+  it('accepts ordinary values: a URL, a model id, a JSON blob, an ordinary hyphenated word', () => {
     expect(isSecretLikeEnvEntry('JUKEBOX_LLM_BASE_URL', 'https://maas.example.com/v1')).toBe(false);
     expect(isSecretLikeEnvEntry('MODEL', 'maas/gpt-6.1-sol')).toBe(false);
     expect(isSecretLikeEnvEntry('CONFIG', `{"a":"${'b'.repeat(90)}"}`)).toBe(false);
+    expect(isSecretLikeEnvEntry('FOO', 'Task-force-budget-allocation')).toBe(false);
   });
 
   it('an openshell: placeholder value is not this guard rejection (route invalid_env_value)', () => {

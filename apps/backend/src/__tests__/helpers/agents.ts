@@ -279,7 +279,8 @@ export function createMemoryAgentStore(opts?: {
       stored.shares = sortShares(kept);
       return stored.shares.map((s) => ({ ...s }));
     },
-    // #85: mirrors the SQL semantics of db/stores/agent-config.ts.
+
+    // #85: mirrors the SQL semantics of db/stores/agent-config-store.ts.
     async getConfig(id) {
       const defaults = {
         allowedHosts: [] as string[],
@@ -302,11 +303,15 @@ export function createMemoryAgentStore(opts?: {
       if (!AGENT_ID_PATTERN.test(id)) {
         return undefined;
       }
+      // Mirrors the store's canonicalization (sorted ascending) — the
+      // element-order-sensitive compare then sees a reordered resend as
+      // unchanged.
+      const allowedHosts = [...new Set(input.allowedHosts)].sort();
       const row = configById.get(id);
       if (row === undefined) {
         // The insert leg always writes configVersion 1.
         const created = {
-          allowedHosts: [...input.allowedHosts],
+          allowedHosts,
           env: { ...input.env },
           configVersion: 1,
           appliedConfigVersion: 0,
@@ -319,13 +324,13 @@ export function createMemoryAgentStore(opts?: {
       // Structural compare — the jsonb IS DISTINCT FROM mirror: hosts
       // element-wise, env key-set + values.
       const hostsChanged =
-        row.allowedHosts.length !== input.allowedHosts.length ||
-        row.allowedHosts.some((h, i) => h !== input.allowedHosts[i]);
+        row.allowedHosts.length !== allowedHosts.length ||
+        row.allowedHosts.some((h, i) => h !== allowedHosts[i]);
       const envKeysChanged =
         Object.keys(row.env).length !== Object.keys(input.env).length ||
         Object.keys(row.env).some((k) => row.env[k] !== input.env[k]);
       if (hostsChanged || envKeysChanged) {
-        row.allowedHosts = [...input.allowedHosts];
+        row.allowedHosts = allowedHosts;
         row.env = { ...input.env };
         row.configVersion += 1;
         row.updatedAt = nextTimestamp();
@@ -359,13 +364,15 @@ export function createMemoryAgentStore(opts?: {
       }
       const row = configById.get(id);
       if (row === undefined) {
+        // The SQL insert leg carries the table's now() default on
+        // created_at/updated_at, so the fake mirrors a timestamp here.
         const created = {
           allowedHosts: [] as string[],
           env: {} as Record<string, string>,
           configVersion: 0,
           appliedConfigVersion: 0,
           appliedGeneration: generation,
-          updatedAt: null as string | null,
+          updatedAt: nextTimestamp(),
         };
         configById.set(id, created);
         return { ...created, restartRequired: false };

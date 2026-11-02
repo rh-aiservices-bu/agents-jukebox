@@ -3,7 +3,7 @@ export {
   getAgentConfig,
   markAgentConfigApplied,
   replaceAgentConfig,
-} from './agent-config.js';
+} from './agent-config-store.js';
 export {
   type AgentAccess,
   AgentLimitReachedError,

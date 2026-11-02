@@ -72,6 +72,12 @@ export async function replaceAgentConfig(
   if (!AGENT_ID_PATTERN.test(agentId)) {
     return undefined;
   }
+  // text[] IS DISTINCT FROM is element-ORDER-sensitive, so the store
+  // canonicalizes the hosts the same way the route's validator does
+  // (sorted ascending): a reordered resend is a true no-op under
+  // CONFIG_CHANGED, and the stored array is canonical. Callers outside
+  // the route (#86/#87/#111) get the same guarantee.
+  const allowedHosts = [...new Set(input.allowedHosts)].sort();
   let result: { rows: AgentConfigRow[] };
   try {
     result = await db.query<AgentConfigRow>(
@@ -85,7 +91,7 @@ export async function replaceAgentConfig(
              updated_at = CASE WHEN ${CONFIG_CHANGED}
                THEN now() ELSE agent_config.updated_at END
        RETURNING *`,
-      [agentId, input.allowedHosts, input.env],
+      [agentId, allowedHosts, input.env],
     );
   } catch (err) {
     if (isConstraintViolation(err, '23503', 'agent_config_agent_fk')) {
