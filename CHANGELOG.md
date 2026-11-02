@@ -44,14 +44,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   rejected `400 invalid_host`, nothing written) and live-applies to a
   running sandbox — success marks the config applied only when nothing is
   left pending (an `env` change is create-time only and keeps
-  `restartRequired` true), and a failure — or a PUT whose status
-  projection degrades — logs the cause and bumps `configVersion` (when
-  the request's hosts changed) so `restartRequired` stays honest. When
-  the hosts changed and the sandbox is not running (a stopped sandbox is
-  resumed by `start()` without recomposing; `projectAgentStatus` maps
-  `stopped` to `off`), the route bumps `configVersion` too — the honest
-  pending signal; a fresh row's first write is excluded (its insert leg
-  is already version 1 over applied 0).
+  `restartRequired` true), a failure always bumps `configVersion`, and a
+  PUT whose status projection degrades bumps when the request's hosts
+  changed — so `restartRequired` stays honest. When the hosts changed
+  and the sandbox is not running (a stopped sandbox is resumed by
+  `start()` without recomposing; `projectAgentStatus` maps `stopped` to
+  `off`), the route bumps `configVersion` too — the honest pending
+  signal; the update leg is gated by row existence (a fresh no-row
+  insert is already version 1 over applied 0), while a v0 row created by
+  `markConfigApplied` still bumps.
   Composed rules reject wildcard hosts (S11 Q1 probes 4/5 — a wildcard
   never matches through the supervisor DNS-mapping path on 0.1.5);
   ceiling wildcards match subdomains only, apex excluded. Provisional

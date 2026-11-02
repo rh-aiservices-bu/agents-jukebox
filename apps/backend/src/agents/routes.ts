@@ -565,10 +565,16 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // reports hostsChanged — but its insert leg already lands at
       // config_version 1 over applied 0 (restartRequired true), which IS
       // the honest pending signal; bumping again would double-count the
-      // first PUT. The rule therefore applies to the update leg only
-      // (`before.configVersion > 0`).
+      // first PUT. The update leg is scoped by ROW EXISTENCE, not the
+      // version (`before.updatedAt !== null`): EMPTY_CONFIG's updatedAt
+      // is null while every real row carries the table's
+      // `updated_at NOT NULL DEFAULT now()` — including the schema-
+      // default v0 row `markAgentConfigApplied` inserts (a create→start
+      // →stop leaves a real, applied row at config_version 0), which the
+      // version gate would wrongly exclude.
       const before = await store.getConfig(req.params.id);
-      // TOCTOU note: same assumption as the PATCH/DELETE handlers above.
+      // TOCTOU note: same assumption as the PATCH/DELETE handlers above
+      // (the unconditional-stamp concurrency follow-up is issue #169).
       const config = await store.replaceConfig(req.params.id, v.value);
       if (config === undefined) {
         return reply.code(404).send(AGENT_NOT_FOUND);
@@ -581,7 +587,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         } catch (err) {
           // Log the cause (CWE-209: the fixed reply body never carries it),
           // bump the version so restartRequired stays the honest "pending"
-          // signal, re-read the config, then answer 502.
+          // signal, then answer 502.
           req.log.error(
             { agentId: req.params.id, err },
             'agent config PUT: live network policy apply failed',
@@ -622,15 +628,15 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         // Hosts-only writes do not bump on their own (CONFIG_CHANGED), so
         // without this a stopped sandbox would run old rules behind
         // `restartRequired: false` — a silent drift.
-        // Sets, not arrays: the parser does not de-duplicate
-        // (validation.ts) while the store does, so a duplicated input
-        // would otherwise report a change the store will not record.
-        // Both sides are already normalized (lowercase) by the parser.
+        // Sets, not arrays: a duplicated input would otherwise report a
+        // change the store's de-dup will not record (the parser already
+        // de-duplicates, so this mirrors its canonical shape). Both
+        // sides are already normalized (lowercase) by the parser.
         const beforeSet = new Set(before.allowedHosts);
         const nextSet = new Set(v.value.allowedHosts);
         const hostsChanged =
           beforeSet.size !== nextSet.size || [...nextSet].some((h) => !beforeSet.has(h));
-        if (hostsChanged && before.configVersion > 0) {
+        if (hostsChanged && before.updatedAt !== null) {
           if (status === 'error') {
             // The degraded-projection (gateway unreachable) and errored
             // cases keep their own warning: the sandbox state is unknown.

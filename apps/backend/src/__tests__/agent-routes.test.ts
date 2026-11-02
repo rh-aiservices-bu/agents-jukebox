@@ -2952,10 +2952,13 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
 
   it('running: a restrictive ceiling filters the applied set (baseline host blocked, agent host in)', async () => {
     await seedAppliedConfig();
-    // github.com is in the ccbox baseline (the composer collects it) but
-    // outside the ceiling; pypi.org is admitted by equality. The applied
-    // rule set must carry only the ceiling-admitted hosts (the round-1
-    // HIGH's live consequence, pinned at the site that pushes the policy).
+    // github.com and pypi.org are ccbox baseline hosts (the composer
+    // collects them); github.com is listed IN the ceiling (admitted by
+    // equality) so its baseline subdomains (api.github.com etc.) are the
+    // meaningful exclusions, and pypi.org is admitted as the agent's own
+    // host. The applied rule set must carry only the ceiling-admitted
+    // hosts (the round-1 HIGH's live consequence, pinned at the site
+    // that pushes the policy).
     const { app, runtime } = await setup({
       statusOf: 'running',
       ceiling: ['github.com', 'pypi.org', 'files.pythonhosted.org'],
@@ -3008,6 +3011,47 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
       expect(res.json().configVersion).toBe(1);
       expect(res.json().restartRequired).toBe(true);
       expect(runtime.calls.filter((c) => c.op === 'applyNetworkPolicy')).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a v0 applied row (create→start→stop): hosts-changing PUT on a stopped sandbox bumps and stays pending', async () => {
+    // markAgentConfigApplied INSERTs a row at the schema-default
+    // config_version 0 (updated_at NOT NULL), so a real, previously
+    // applied row can sit at v0 — the bump gate is ROW EXISTENCE
+    // (`before.updatedAt !== null`), never the version. A hosts-changing
+    // PUT while stopped must bump: start() RESUMES the sandbox without
+    // recomposing, so without the bump the removed host stays allowed
+    // behind restartRequired: false (fail-open).
+    await store.markConfigApplied(agentA.id, agentA.generation);
+    const seeded = await store.getConfig(agentA.id);
+    expect(seeded.configVersion).toBe(0);
+    expect(seeded.updatedAt).not.toBeNull();
+    const { app, runtime } = await setup({ statusOf: 'off' });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(200);
+      // The bump fired over the v0 row (version 0 → 1) even though the
+      // row is not a fresh insert (no hosts/env write happened before).
+      expect(res.json().configVersion).toBe(1);
+      expect(res.json().restartRequired).toBe(true);
+      expect(res.json().allowedHosts).toEqual(['example.com']);
+      // No live apply — the sandbox is stopped; the recreate applies it.
+      expect(runtime.calls.filter((c) => c.op === 'applyNetworkPolicy')).toEqual([]);
+      const reget = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/config` });
+      expect(reget.json().configVersion).toBe(1);
+      expect(reget.json().restartRequired).toBe(true);
     } finally {
       await app.close();
     }

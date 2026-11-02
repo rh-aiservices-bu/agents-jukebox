@@ -163,16 +163,16 @@ by the `PUT /api/agents/:id/config` live apply, but only when that write
 left nothing pending (`replaceConfig`'s derived `restartRequired` is
 false: a hosts-only write on a fully-applied row). An `env` change is
 create-time only, so it is never stamped by the PUT and stays pending
-until the next recreate; a failed live apply — or a PUT whose status
-projection degrades — bumps `configVersion` to keep the flag honest
-(but only when the request's hosts changed — an unchanged-hosts write
+until the next recreate; a failed live apply always bumps `configVersion`
+to keep the flag honest, while a PUT whose status projection degrades
+bumps only when the request's hosts changed (an unchanged-hosts write
 has nothing to apply). Bump ownership: the *store* bumps
 `configVersion`/`updatedAt` only for an `env` change
 (`agent-config-store.ts` CONFIG_CHANGED); the *route* additionally
 bumps when the request's hosts changed and the sandbox is not running
-(off/starting/stopping/error; update leg only — a fresh row's insert is
-already version 1 over applied 0), so a stopped sandbox's
-`restartRequired` reports the pending recreate (see the PUT section
+(off/starting/stopping/error; row existence gates the update leg — a
+fresh no-row insert is already version 1 over applied 0), so a stopped
+sandbox's `restartRequired` reports the pending recreate (see the PUT
 below). Host policy changes apply live on a running sandbox (S11 Q2
 verdict, 2026-11-02); env, credential and approved-rule changes are NOT
 live (credentials/approved rules still bump via `bumpAgentConfigVersion`
@@ -192,7 +192,8 @@ both required, replaced wholesale. Hosts are normalized (trim +
 lowercase), de-duplicated and sorted. Bump ownership: the *store* bumps
 `configVersion` only for an `env` change; the *route* additionally
 bumps when the request's hosts changed and the sandbox is not running
-(off/starting/stopping/error; update leg only) so `restartRequired`
+(off/starting/stopping/error; row existence gates the update leg — a
+fresh no-row insert is already pending) so `restartRequired`
 reports the pending recreate — host policy changes apply live on a
 running sandbox (S11 Q2 verdict, 2026-11-02) and do NOT mark restart
 required there; env, credential and approved-rule changes are NOT live

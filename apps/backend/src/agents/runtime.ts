@@ -602,7 +602,10 @@ export function createAgentRuntime(deps: {
 
   // #86 — the PUT live-apply: gateway failure is a sanitized
   // agent_runtime_failed (the cause rides `err.cause` for the log), never
-  // a raw SDK error to the route.
+  // a raw SDK error to the route. Unlike start/stop/recreate/remove, no
+  // `assertOwnedByAgent` runs here: the PUT route calls this only on a
+  // `running` projection (`projectAgentStatus`, which is `'error'` on a
+  // label mismatch), so the sandbox is agent-owned by construction.
   async function applyNetworkPolicy(
     agent: Agent,
     rules: readonly NetworkPolicyRule[],
