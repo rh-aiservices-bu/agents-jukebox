@@ -376,21 +376,45 @@ export function createAgentRuntime(deps: {
       }
     }
     if (specApplied) {
+      // TOCTOU guard: the env above was composed from the config version
+      // read at the top of this function. Re-read the row now; if a config
+      // PUT bumped the version while the create was in flight, the sandbox
+      // runs the OLDER env — do not stamp the newer version as applied.
+      // Leaving the marker untouched keeps restartRequired true, the safe
+      // direction (the newer env applies on a later recreate).
       try {
-        const applied = await store.markConfigApplied(agent.id, agent.generation);
-        if (applied === undefined) {
-          // A no-op write (stale agent row) returns undefined without
-          // throwing — warn so the under-report is visible;
-          // restartRequired stays true, the safe direction.
-          console.warn(`agent create: markConfigApplied wrote no row for agent ${agent.id}`);
+        const current = await store.getConfig(agent.id);
+        if (current.configVersion !== agentConfig.configVersion) {
+          console.warn(
+            `agent create: applied marker skipped for agent ${agent.id}: ` +
+              `config version moved during create (composed v${agentConfig.configVersion}, ` +
+              `now v${current.configVersion})`,
+          );
+        } else {
+          try {
+            const applied = await store.markConfigApplied(agent.id, agent.generation);
+            if (applied === undefined) {
+              // A no-op write (stale agent row) returns undefined without
+              // throwing — warn so the under-report is visible;
+              // restartRequired stays true, the safe direction.
+              console.warn(`agent create: markConfigApplied wrote no row for agent ${agent.id}`);
+            }
+          } catch (err) {
+            // Never fail the start the sandbox already got; the marker under-
+            // reports (restartRequired stays true) which is the safe direction.
+            console.warn(
+              `agent create: markConfigApplied failed for agent ${agent.id}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+          }
         }
       } catch (err) {
-        // Never fail the start the sandbox already got; the marker under-
-        // reports (restartRequired stays true) which is the safe direction.
+        // A failed staleness re-read must not fail the start either and is
+        // NOT a markConfigApplied failure — warn with the error message only.
         console.warn(
-          `agent create: markConfigApplied failed for agent ${agent.id}: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
+          `agent create: applied marker not written for agent ${agent.id}: ` +
+            `staleness re-read failed: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }

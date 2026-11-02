@@ -328,7 +328,16 @@ function makeRuntimeDeps(opts?: {
       restartRequired: false,
       updatedAt: null,
     }));
-  const markConfigApplied = opts?.markConfigApplied ?? vi.fn(async () => undefined);
+  const markConfigApplied =
+    opts?.markConfigApplied ??
+    vi.fn(async () => ({
+      allowedHosts: [],
+      env: {},
+      configVersion: 0,
+      appliedGeneration: 0,
+      restartRequired: false,
+      updatedAt: null,
+    }));
   const runtime = createAgentRuntime({
     gateway,
     store: { bumpGeneration, getConfig, markConfigApplied },
@@ -443,9 +452,11 @@ describe('start', () => {
   it('markConfigApplied is called exactly once with (agentId, generation) on a single-create start (#88)', async () => {
     // getSandbox: not_found before create (the initial lookup), found after
     // (the D5 stale-replay check) — one createAgentSandbox call, no retry;
-    // the marker still fires with the agent's generation.
+    // the marker still fires with the agent's generation. getConfig runs
+    // twice on this path: once to feed the composition, once as the
+    // staleness re-read right before the mark.
     let calls = 0;
-    const { runtime, markConfigApplied } = makeRuntimeDeps({
+    const { runtime, getConfig, markConfigApplied } = makeRuntimeDeps({
       gateway: {
         getSandbox: vi.fn(async () => {
           calls += 1;
@@ -456,8 +467,116 @@ describe('start', () => {
     });
     const status = await runtime.start(makeAgent());
     expect(status).toBe('starting');
+    expect(getConfig).toHaveBeenCalledTimes(2);
     expect(markConfigApplied).toHaveBeenCalledTimes(1);
     expect(markConfigApplied).toHaveBeenCalledWith(AGENT_ID, 1);
+  });
+
+  it('the applied marker is skipped when the config version advances during the create (#88)', async () => {
+    // TOCTOU path (a): composition reads v1, a config PUT lands while the
+    // create RPC is in flight, the re-read returns v2 — the sandbox runs
+    // the v1 env, so the marker must NOT stamp v2 as applied (that would
+    // clear restartRequired while the newer env never applied).
+    let n = 0;
+    let calls = 0;
+    const { runtime, gateway, markConfigApplied } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ phase: 'provisioning' });
+        }),
+      },
+      getConfig: vi.fn(async () => {
+        n += 1;
+        return {
+          allowedHosts: [],
+          env: { M9_RACE: 'race-v1' },
+          configVersion: n === 1 ? 1 : 2,
+          appliedGeneration: 0,
+          restartRequired: true,
+          updatedAt: null,
+        };
+      }),
+    });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const status = await runtime.start(makeAgent());
+      expect(status).toBe('starting');
+      expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(1);
+      expect(markConfigApplied).not.toHaveBeenCalled();
+      const warnText = warnSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(warnText).toContain('applied marker skipped');
+      expect(warnText).toContain('composed v1');
+      expect(warnText).toContain('now v2');
+      // Invariant 3: no env values in the warn.
+      expect(warnText).not.toContain('race-v1');
+      expect(warnText).not.toContain('M9_RACE=');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('a failed staleness re-read does not fail the start and is not a markConfigApplied failure (#88)', async () => {
+    let calls = 0;
+    let n = 0;
+    const { runtime, markConfigApplied } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ phase: 'provisioning' });
+        }),
+      },
+      getConfig: vi.fn(async () => {
+        n += 1;
+        if (n === 2) throw new Error('db gone');
+        return {
+          allowedHosts: [],
+          env: {},
+          configVersion: 1,
+          appliedGeneration: 0,
+          restartRequired: true,
+          updatedAt: null,
+        };
+      }),
+    });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const status = await runtime.start(makeAgent());
+      expect(status).toBe('starting');
+      expect(markConfigApplied).not.toHaveBeenCalled();
+      const warnText = warnSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(warnText).toContain('applied marker not written');
+      expect(warnText).toContain('staleness re-read failed');
+      expect(warnText).not.toContain('markConfigApplied failed');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('a no-row markConfigApplied write is warned, not silent (#88)', async () => {
+    let calls = 0;
+    const { runtime, markConfigApplied } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ phase: 'provisioning' });
+        }),
+      },
+      markConfigApplied: vi.fn(async () => undefined),
+    });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const status = await runtime.start(makeAgent());
+      expect(status).toBe('starting');
+      expect(markConfigApplied).toHaveBeenCalledTimes(1);
+      const warnText = warnSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(warnText).toContain('markConfigApplied wrote no row');
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it('markConfigApplied is not called when the first create throws already_exists (#88)', async () => {
