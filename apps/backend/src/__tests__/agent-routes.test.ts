@@ -2898,6 +2898,11 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
       });
       expect(res.statusCode).toBe(400);
       expectErrorBody(res.json(), 'invalid_host');
+      // The rejection names the real rule (exact hostnames only) rather
+      // than #85's "or *.domain pattern" text, which advertises the very
+      // value the composer refuses.
+      expect(res.json().error.message).toContain('exact hostnames');
+      expect(res.json().error.message).not.toContain('*.domain pattern');
       const config = await store.getConfig(agentA.id);
       expect(config.configVersion).toBe(0);
       expect(config.allowedHosts).toEqual([]);

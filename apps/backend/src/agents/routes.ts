@@ -48,7 +48,6 @@ import type { AgentLimits } from './limits.js';
 import { type AgentRuntime, AgentRuntimeError, projectAgentStatus } from './runtime.js';
 import type { AgentStore } from './store.js';
 import {
-  INVALID_HOST_MESSAGE,
   parseCreateAgentBody,
   parseDeleteData,
   parseReplaceSharesBody,
@@ -525,7 +524,19 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           globalAllow: networkGlobalAllow,
         });
       } catch {
-        return reply.code(400).send(agentError('invalid_host', INVALID_HOST_MESSAGE));
+        // #85's parser message advertises `*.domain` (which it accepts);
+        // #86's composer rejects wildcards for the sandbox policy (S11 Q1
+        // probes 4/5), so this rejection needs its own accurate wording —
+        // never the "or *.domain pattern" text that promises what it
+        // refuses.
+        return reply
+          .code(400)
+          .send(
+            agentError(
+              'invalid_host',
+              'allowedHosts entries in a sandbox network policy must be exact hostnames; *.domain wildcards are not supported',
+            ),
+          );
       }
       // TOCTOU note: same assumption as the PATCH/DELETE handlers above.
       const config = await store.replaceConfig(req.params.id, v.value);
