@@ -3,7 +3,7 @@
 // database. Access resolution reuses the real `resolveAgentAccess`, so the
 // matching logic under test is the production one, not a reimplementation.
 import type { Agent, AgentShare, AgentStatus, NetworkPolicyRule } from '@agents-jukebox/shared';
-import { AGENT_ID_PATTERN, agentSandboxName } from '@agents-jukebox/shared';
+import { AGENT_ID_PATTERN, agentSandboxName, normalizeAgentHost } from '@agents-jukebox/shared';
 import type { AgentLimits } from '../../agents/limits.js';
 import {
   type AgentRuntime,
@@ -130,6 +130,13 @@ export function createMemoryAgentStore(opts?: {
     insertionOrder.push(agent.id);
     return { ...agent };
   }
+
+  // #111: the approved-rule rows (agent → rows), mirroring the
+  // agent_approved_rules table.
+  const approvedRulesByAgent = new Map<
+    string,
+    Array<{ chunkId: string; host: string; port: number; binaries: string[] }>
+  >();
 
   return {
     async listVisibleAgents(principal) {
@@ -378,6 +385,64 @@ export function createMemoryAgentStore(opts?: {
       row.appliedConfigVersion = row.configVersion;
       row.appliedGeneration = generation;
       return { ...row, restartRequired: row.configVersion > row.appliedConfigVersion };
+    },
+    // #111: mirrors the agent_approved_rules table — one row per (agent,
+    // chunk, host, port), recorded after the gateway confirms an approval;
+    // the approved-rule tests assert on these calls directly.
+    async listApprovedNetworkRules(agentId) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return [];
+      }
+      const rows = approvedRulesByAgent.get(agentId) ?? [];
+      const byHostPort = new Map<string, { host: string; port: number; binaries: string[] }>();
+      for (const row of rows) {
+        const key = `${row.host}\u0000${row.port}`;
+        const existing = byHostPort.get(key);
+        if (existing === undefined) {
+          byHostPort.set(key, { host: row.host, port: row.port, binaries: [...row.binaries] });
+        } else {
+          const merged = new Set([...existing.binaries, ...row.binaries]);
+          existing.binaries = [...merged];
+        }
+      }
+      return [...byHostPort.values()].sort((a, b) =>
+        a.host < b.host ? -1 : a.host > b.host ? 1 : a.port - b.port,
+      );
+    },
+    async recordApprovedNetworkRule(input) {
+      if (!AGENT_ID_PATTERN.test(input.agentId)) {
+        return;
+      }
+      // Mirrors the SQL store's defence in depth: only endpoints the
+      // composer and the CHECK can read survive (a normalized,
+      // non-wildcard host and an integer port 1..65535), and the stored
+      // host is the normalized one.
+      const endpoints = input.endpoints.flatMap(({ host, port }) => {
+        const normalized = normalizeAgentHost(host);
+        if (
+          normalized === undefined ||
+          normalized.startsWith('*.') ||
+          !Number.isInteger(port) ||
+          port < 1 ||
+          port > 65535
+        ) {
+          return [];
+        }
+        return [{ host: normalized, port }];
+      });
+      if (endpoints.length === 0) {
+        return;
+      }
+      const rows = approvedRulesByAgent.get(input.agentId) ?? [];
+      for (const endpoint of endpoints) {
+        rows.push({
+          chunkId: input.chunkId,
+          host: endpoint.host,
+          port: endpoint.port,
+          binaries: [...input.binaries],
+        });
+      }
+      approvedRulesByAgent.set(input.agentId, rows);
     },
   };
 }

@@ -50,5 +50,8 @@ export * from './network-baselines.js';
 // rule/host/policy types the composer and the effective-policy route emit.
 // See network-policy.ts for the S11-pinned field set.
 export * from './network-policy.js';
+// Pending network-request review wire types and path builders (#111).
+// See network-requests.ts for the backend-only review-token rule.
+export * from './network-requests.js';
 // Terminal bridge protocol constants (#81).
 export * from './term.js';

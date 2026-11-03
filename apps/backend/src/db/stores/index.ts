@@ -39,6 +39,11 @@ export {
   updateAgent,
 } from './agent-store.js';
 export {
+  type ApprovedRuleRowInput,
+  listApprovedNetworkRules,
+  recordApprovedNetworkRule,
+} from './approved-rules-store.js';
+export {
   consumeOAuthState,
   deleteExpiredOAuthStates,
   saveOAuthState,

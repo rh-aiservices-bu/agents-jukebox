@@ -6,7 +6,10 @@ import {
   type AgentStore,
   type AgentVolumes,
   createAgentAccess,
+  createNetworkCeiling,
+  createPendingNetworkRequestCounts,
   registerAgentRoutes,
+  registerNetworkRequestRoutes,
 } from './agents/index.js';
 import type { AuthDeps } from './auth/index.js';
 import { registerAuth } from './auth/index.js';
@@ -36,6 +39,11 @@ export interface CreateAppOptions {
     // #87 — optional like the rest of the block so DB-free/route-less apps
     // keep working; present = the three /api/agents/:id/credentials routes
     // register.
+    // #111 — optional like the rest of the block so DB-free/route-less
+    // apps keep working; present = the three
+    // /api/agents/:id/network-requests routes register and the badge
+    // counts ride the list handler.
+    drafts?: Pick<GatewayClient, 'getDraftPolicy' | 'approveDraftChunk' | 'rejectDraftChunk'>;
     credentials?: {
       store: CredentialStore;
       gateway: Pick<
@@ -81,18 +89,42 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
   if (options?.agents) {
     const adminGroup = options.auth?.config.adminGroup;
     const { store, volumes, limits, runtime } = options.agents;
+    // One `loadAgentForUser` for both registrations (the ADR-012 § Design
+    // 9 rule); one resolved ceiling value feeds the ceiling seam and the
+    // agent routes. #111: the counts instance is shared by both
+    // registrations — the list reads what the decisions invalidate.
+    const loadAgentForUser = createAgentAccess({ store, adminGroup });
+    const networkGlobalAllow = options.agents.networkGlobalAllow ?? ['*'];
+    // Hoisted so the guard below narrows both `drafts` and the counts
+    // instance (a closure over `options.*` loses the narrowing — the
+    // same pattern as the credentials block below).
+    const drafts = options.agents.drafts;
+    const pendingNetworkRequestCounts = drafts
+      ? createPendingNetworkRequestCounts({ drafts, log: app.log })
+      : undefined;
     registerAgentRoutes(app, {
       store,
       volumes,
       limits,
       runtime,
       adminGroup,
-      loadAgentForUser: createAgentAccess({ store, adminGroup }),
+      loadAgentForUser,
       tickets: options.auth?.tickets,
       // #86: nil-safe like the chart — a release predating the key renders
       // nothing, so the compiled-in ['*'] open default applies.
-      networkGlobalAllow: options.agents.networkGlobalAllow ?? ['*'],
+      networkGlobalAllow,
+      pendingNetworkRequestCounts,
     });
+    if (drafts !== undefined && pendingNetworkRequestCounts !== undefined) {
+      registerNetworkRequestRoutes(app, {
+        store,
+        loadAgentForUser,
+        adminGroup,
+        drafts,
+        ceiling: createNetworkCeiling({ globalAllow: networkGlobalAllow }),
+        counts: pendingNetworkRequestCounts,
+      });
+    }
   }
 
   // #87 — one `loadAgentForUser` instance, not a second (ADR-012 § Design 9):

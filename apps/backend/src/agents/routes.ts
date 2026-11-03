@@ -45,6 +45,7 @@ import {
   STORAGE_QUOTA_EXCEEDED,
 } from './access.js';
 import type { AgentLimits } from './limits.js';
+import type { PendingNetworkRequestCounts } from './network-request-counts.js';
 import { type AgentRuntime, AgentRuntimeError, projectAgentStatus } from './runtime.js';
 import type { AgentStore } from './store.js';
 import {
@@ -55,7 +56,6 @@ import {
   parseUpdateConfigBody,
 } from './validation.js';
 import { AgentVolumeError, type AgentVolumes, agentVolumeName } from './volumes.js';
-
 export interface AgentRouteDeps {
   store: AgentStore;
   loadAgentForUser: LoadAgentForUser;
@@ -70,6 +70,10 @@ export interface AgentRouteDeps {
   // the opposite of `tickets`): a forgotten wiring is a compile error, not
   // a silently open ceiling in the effective-policy report.
   networkGlobalAllow: readonly string[];
+  // #111 — optional like `tickets` so the ~25 existing createApp call
+  // sites stay unchanged; present = the list handler fills
+  // `pendingNetworkRequests` (absent = no badge).
+  pendingNetworkRequestCounts?: PendingNetworkRequestCounts;
 }
 
 // #80 — maps every AgentRuntimeError code to its fixed {code, message, httpStatus}
@@ -204,11 +208,17 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     runtime,
     tickets,
     networkGlobalAllow,
+    pendingNetworkRequestCounts,
   } = deps;
 
   // 1. List — one `statusMap()` call projects every agent's status (D3);
   // a failed projection degrades every agent to `error` rather than
-  // failing the list (the route still answers 200).
+  // failing the list (the route still answers 200). #111: the pending
+  // network-request counts ride the same list (one `countsFor(agents)`
+  // sweep, never rejects — no try/catch); an agent without a map entry
+  // (the dep absent, or the sweep's read failed) gets NO
+  // `pendingNetworkRequests` field → no badge (the statusOfOrDegraded
+  // degradation philosophy above).
   app.get('/api/agents', { errorHandler: agentRouteErrorHandler }, async (req, reply) => {
     const caller = callerFromRequest(req, adminGroup);
     const agents = caller.admin
@@ -223,6 +233,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         'agent list: status projection failed; reporting error for every agent',
       );
     }
+    const pendingCounts =
+      pendingNetworkRequestCounts === undefined
+        ? undefined
+        : await pendingNetworkRequestCounts.countsFor(agents);
     const otherRole: AgentRole = caller.admin ? 'admin' : 'shared';
     return reply.code(200).send(
       agents.map((agent) => {
@@ -230,7 +244,12 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           statusMap === undefined
             ? 'error'
             : projectAgentStatus(statusMap.get(agent.sandboxName) ?? null, agent.id);
-        return toAgentSummary(agent, agent.ownerSub === caller.sub ? 'owner' : otherRole, status);
+        return {
+          ...toAgentSummary(agent, agent.ownerSub === caller.sub ? 'owner' : otherRole, status),
+          ...(pendingCounts?.has(agent.id)
+            ? { pendingNetworkRequests: pendingCounts.get(agent.id) }
+            : {}),
+        };
       }),
     );
   });
@@ -401,9 +420,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         composed = composeEffectiveNetworkPolicy({
           harness: lookup.agent.harness,
           agentHosts: config.allowedHosts,
-          // #111 MUST feed the approved chunks here too, or the report
-          // understates what a live apply would push (#111 contract).
-          approvedRules: [],
+          // #111: the stored approved rows (the console's copy of what the
+          // gateway approved) — the report's provenance matches the
+          // composed policy (#111 contract).
+          approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
           globalAllow: networkGlobalAllow,
         });
       } catch (err) {
@@ -542,11 +562,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         composed = composeEffectiveNetworkPolicy({
           harness: lookup.agent.harness,
           agentHosts: v.value.allowedHosts,
-          // #111 MUST feed the approved chunks here too. The curated
-          // setPolicy REPLACES the whole policy, so a live apply composed
-          // without them would wipe every approved rule off a running
-          // sandbox (cross-issue contract, blueprint resolved question 2).
-          approvedRules: [],
+          // #111: the stored approved rows — the curated setPolicy
+          // REPLACES the whole policy, so a live apply composed without
+          // them would wipe every approved rule off a running sandbox
+          // (cross-issue contract, blueprint resolved question 2).
+          approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
           globalAllow: networkGlobalAllow,
         });
       } catch (err) {

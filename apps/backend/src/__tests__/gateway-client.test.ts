@@ -15,9 +15,12 @@ import { DEFAULT_PROVIDERS } from '../config.js';
 import {
   type AgentCreateRequest,
   createGatewayClient,
+  deterministicChunkDecisionRequestId,
+  deterministicStopRequestId,
   errorCode,
   isReplayBumpTrigger,
   isRequestOutcomeUncertain,
+  isStaleDraftDecision,
 } from '../gateway/client.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 
@@ -466,5 +469,268 @@ describe('#86 updateNetworkPolicy', () => {
       .catch((err: unknown) => err);
     expect(caught).toBeInstanceOf(SdkError);
     expect(errorCode(caught)).toBe('rpc');
+  });
+});
+
+// #111 round-1 H1/H2/H3 — the pending network-rule facade: request shapes
+// (workspaceScope, statusFilter, no requestId on the read), the
+// deterministic decision ids (token-mixed), the bump-once retry with its
+// fromConnect re-map, NOT_FOUND preservation, and the PolicyChunk → view
+// mapping. `OpenShellClient.connect` is spied; `SdkError`/`errorCode` stay
+// real, exactly like the #80/#86 describes above.
+describe('#111 draft policy', () => {
+  const WORKSPACE = 'default';
+  const SANDBOX = 'agent-0123456789abc';
+  const CHUNK = 'allow_github_com_80';
+  const TOKEN = 'rt-live-token-1';
+  const STALE_DRAFT_MESSAGE =
+    'FAILED_PRECONDITION: review token does not match the fetched proposal; refetch and review again';
+
+  function policyChunkFixture(): Record<string, unknown> {
+    return {
+      id: CHUNK,
+      status: 'pending',
+      ruleName: 'allow_github_com_80',
+      proposedRule: {
+        name: 'allow_github_com_80',
+        endpoints: [
+          {
+            host: 'github.com',
+            port: 0,
+            protocol: 'rest',
+            ports: [80, 443],
+            advisorProposed: true,
+          },
+          { host: 'api.example.com', port: 8443, protocol: '', ports: [], advisorProposed: false },
+        ],
+        binaries: [{ path: '/usr/bin/curl' }],
+      },
+      binary: '/usr/bin/curl',
+      stage: 'initial',
+      supersedesChunkId: '',
+      rationale: 'Allow curl to reach github.com.',
+      securityNotes: '',
+      validationResult: 'prover: no new findings',
+      rejectionReason: '',
+      applicationError: '',
+      hitCount: 2,
+      firstSeenTime: { seconds: 0n, nanos: 500_000_000 },
+      lastSeenTime: undefined,
+      reviewToken: TOKEN,
+      confidence: 0,
+      denialSummaryIds: [],
+      draftVersion: 7n,
+    };
+  }
+
+  it('getDraftPolicy sends workspaceScope + statusFilter and NO requestId', async () => {
+    const getDraftPolicy = vi.fn().mockResolvedValue({
+      chunks: [],
+      rollingSummary: 'summary',
+      draftVersion: 9n,
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { getDraftPolicy } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await gateway.getDraftPolicy(SANDBOX, { statusFilter: 'pending' });
+    expect(getDraftPolicy).toHaveBeenCalledTimes(1);
+    const body = getDraftPolicy.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(body.sandbox).toBe(SANDBOX);
+    expect(body.statusFilter).toBe('pending');
+    expect(body.workspaceScope).toEqual({
+      selection: { case: 'workspace', value: WORKSPACE },
+    });
+    // The proto request has no requestId field (openshell_pb.d.ts:7068-7085).
+    expect('requestId' in body).toBe(false);
+
+    // The default statusFilter is 'pending' too.
+    await gateway.getDraftPolicy(SANDBOX);
+    const defaulted = getDraftPolicy.mock.calls[1]?.[0] as Record<string, unknown>;
+    expect(defaulted.statusFilter).toBe('pending');
+  });
+
+  it('approveDraftChunk sends the review token and the deterministic approve id', async () => {
+    const approveDraftChunk = vi.fn().mockResolvedValue({ policyVersion: 3, policyHash: 'hash-3' });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { approveDraftChunk } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const result = await gateway.approveDraftChunk(SANDBOX, CHUNK, TOKEN);
+    expect(result).toEqual({ policyVersion: 3, policyHash: 'hash-3' });
+    expect(approveDraftChunk).toHaveBeenCalledTimes(1);
+    const body = approveDraftChunk.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(body.sandbox).toBe(SANDBOX);
+    expect(body.chunkId).toBe(CHUNK);
+    expect(body.reviewToken).toBe(TOKEN);
+    expect(body.workspaceScope).toEqual({
+      selection: { case: 'workspace', value: WORKSPACE },
+    });
+    expect(body.requestId).toBe(
+      deterministicChunkDecisionRequestId(WORKSPACE, SANDBOX, CHUNK, 'approve', TOKEN),
+    );
+  });
+
+  it('rejectDraftChunk sends the reject id and NO reviewToken field', async () => {
+    const rejectDraftChunk = vi.fn().mockResolvedValue({});
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { rejectDraftChunk } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await gateway.rejectDraftChunk(SANDBOX, CHUNK, 'not needed', TOKEN);
+    const body = rejectDraftChunk.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(body.chunkId).toBe(CHUNK);
+    expect(body.reason).toBe('not needed');
+    // The reject proto has no token field (openshell_pb.d.ts:7194-7225).
+    expect('reviewToken' in body).toBe(false);
+    expect(body.requestId).toBe(
+      deterministicChunkDecisionRequestId(WORKSPACE, SANDBOX, CHUNK, 'reject', TOKEN),
+    );
+
+    // The reason defaults to '' (the proto string field).
+    await gateway.rejectDraftChunk(SANDBOX, CHUNK, undefined, TOKEN);
+    const defaulted = rejectDraftChunk.mock.calls[1]?.[0] as Record<string, unknown>;
+    expect(defaulted.reason).toBe('');
+  });
+
+  it('decision ids are stable, differ per decision, differ per review token and from the stop id', () => {
+    const approve = deterministicChunkDecisionRequestId(
+      WORKSPACE,
+      SANDBOX,
+      CHUNK,
+      'approve',
+      TOKEN,
+    );
+    expect(deterministicChunkDecisionRequestId(WORKSPACE, SANDBOX, CHUNK, 'approve', TOKEN)).toBe(
+      approve,
+    );
+    expect(
+      deterministicChunkDecisionRequestId(WORKSPACE, SANDBOX, CHUNK, 'reject', TOKEN),
+    ).not.toBe(approve);
+    // The token is the live-inputs digest: a fresh token after a recreate is
+    // new intent, not a replay of the old success.
+    expect(
+      deterministicChunkDecisionRequestId(WORKSPACE, SANDBOX, CHUNK, 'approve', 'rt-fresh'),
+    ).not.toBe(approve);
+    // UUIDv5 shape + dice-variant bits, and domain-separated from stop/start.
+    expect(approve).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(approve).not.toBe(deterministicStopRequestId(WORKSPACE, SANDBOX));
+  });
+
+  it('bumps once on an uncertain outcome; the retry id is random and the retry failure stays string-coded', async () => {
+    const approveDraftChunk = vi
+      .fn()
+      .mockRejectedValueOnce(new SdkError('rpc', UNCERTAIN_MESSAGE))
+      .mockRejectedValueOnce(new Error('retry blew up'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { approveDraftChunk } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const caught = await gateway.approveDraftChunk(SANDBOX, CHUNK, TOKEN).catch((e: unknown) => e);
+    expect(approveDraftChunk).toHaveBeenCalledTimes(2);
+    const firstBody = approveDraftChunk.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
+    const secondBody = approveDraftChunk.mock.calls[1]?.[0] as Record<string, unknown> | undefined;
+    const firstId = firstBody?.requestId;
+    const secondId = secondBody?.requestId;
+    expect(firstId).toBe(
+      deterministicChunkDecisionRequestId(WORKSPACE, SANDBOX, CHUNK, 'approve', TOKEN),
+    );
+    expect(secondId).not.toBe(firstId);
+    expect(String(secondId)).toMatch(/^[0-9a-f-]{36}$/);
+    // A non-SdkError retry rejection is re-mapped through fromConnect, so the
+    // route's stale/rpc discrimination keeps a STRING code.
+    expect(caught).toBeInstanceOf(SdkError);
+    expect(errorCode(caught)).toBe('rpc');
+  });
+
+  it('rejectDraftChunk bumps once on an uncertain outcome and retries with a random id (round-2 N1)', async () => {
+    const rejectDraftChunk = vi
+      .fn()
+      .mockRejectedValueOnce(new SdkError('rpc', UNCERTAIN_MESSAGE))
+      .mockResolvedValueOnce({});
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { rejectDraftChunk } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await expect(
+      gateway.rejectDraftChunk(SANDBOX, CHUNK, 'denied by the owner', TOKEN),
+    ).resolves.toBeUndefined();
+    expect(rejectDraftChunk).toHaveBeenCalledTimes(2);
+    const firstBody = rejectDraftChunk.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
+    const secondBody = rejectDraftChunk.mock.calls[1]?.[0] as Record<string, unknown> | undefined;
+    expect(firstBody?.requestId).toBe(
+      deterministicChunkDecisionRequestId(WORKSPACE, SANDBOX, CHUNK, 'reject', TOKEN),
+    );
+    expect(secondBody?.requestId).not.toBe(firstBody?.requestId);
+    expect(String(secondBody?.requestId)).toMatch(/^[0-9a-f-]{36}$/);
+    // The reject request stays token-free even on the retry.
+    expect('reviewToken' in (secondBody ?? {})).toBe(false);
+    expect(secondBody?.reason).toBe('denied by the owner');
+  });
+
+  it('preserves NOT_FOUND as errorCode not_found', async () => {
+    const getDraftPolicy = vi.fn().mockRejectedValue(new SdkError('not_found', 'sandbox gone'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { getDraftPolicy } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const caught = await gateway.getDraftPolicy(SANDBOX).catch((e: unknown) => e);
+    expect(errorCode(caught)).toBe('not_found');
+  });
+
+  it('maps a PolicyChunk field-for-field: ports expansion, advisor origin, ISO timestamps, no draftVersion', async () => {
+    const getDraftPolicy = vi.fn().mockResolvedValue({
+      chunks: [policyChunkFixture()],
+      rollingSummary: 'rolling',
+      draftVersion: 7n,
+      lastAnalyzedTime: { seconds: 0n },
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { getDraftPolicy } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const view = await gateway.getDraftPolicy(SANDBOX);
+    expect(Object.keys(view).sort()).toEqual(['chunks', 'rollingSummary']);
+    expect(view.rollingSummary).toBe('rolling');
+    const chunk = view.chunks[0];
+    expect(chunk).toBeDefined();
+    if (chunk === undefined) return;
+
+    // ports[] non-empty wins over the single port: one entry per port,
+    // protocol copied; the ports-empty endpoint falls back to `port`.
+    expect(chunk.endpoints).toEqual([
+      { host: 'github.com', port: 80, protocol: 'rest' },
+      { host: 'github.com', port: 443, protocol: 'rest' },
+      { host: 'api.example.com', port: 8443, protocol: '' },
+    ]);
+    expect(chunk.origin).toBe('advisor');
+    expect(chunk.firstSeen).toBe(new Date(500).toISOString());
+    expect(chunk.lastSeen).toBeNull();
+    expect(chunk.reviewToken).toBe(TOKEN);
+    expect('draftVersion' in chunk).toBe(false);
+    expect('confidence' in chunk).toBe(false);
+    expect('denialSummaryIds' in chunk).toBe(false);
+  });
+
+  it('isStaleDraftDecision: the recorded message, any connectCode 9, never a plain rpc error', () => {
+    expect(isStaleDraftDecision(new SdkError('rpc', STALE_DRAFT_MESSAGE))).toBe(true);
+    // Decided-meanwhile: FAILED_PRECONDITION (9) with a DIFFERENT message.
+    expect(
+      isStaleDraftDecision(new SdkError('rpc', 'chunk already decided', { connectCode: 9 })),
+    ).toBe(true);
+    // The `[code]`-prefixed plain-Error path keeps the message match.
+    expect(isStaleDraftDecision(new Error(`[rpc] ${STALE_DRAFT_MESSAGE}`))).toBe(true);
+    // A plain rpc failure, and a non-FailedPrecondition code, are not stale.
+    expect(isStaleDraftDecision(new SdkError('rpc', 'gateway down'))).toBe(false);
+    expect(isStaleDraftDecision(new SdkError('rpc', 'internal', { connectCode: 13 }))).toBe(false);
   });
 });

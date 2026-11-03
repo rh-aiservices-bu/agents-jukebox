@@ -10,6 +10,59 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Pending network-rule review API (#111, 9.8): `GET
+  /api/agents/:id/network-requests` and `POST
+  /api/agents/:id/network-requests/:chunkId/{approve,reject}` surface the
+  gateway's pending draft chunks to owner/admin/shared callers — the
+  admin ceiling is the non-admin refusal, keyed on the CALLER's admin
+  flag (an admin who owns the agent keeps the bypass); endpoint hosts are
+  normalized with `normalizeAgentHost` before the ceiling check and the
+  record, a host the #86 composer refuses (an IP literal, a `*.` wildcard
+  — `unsupportedHosts` on the list wire) is refused 400
+  `network_request_unsupported_host` for every caller, admins included,
+  and the store filters unrepresentable endpoints instead of aborting the
+  insert. The gateway service client drives the drafts via
+  workspace-scoped raw RPCs with a deterministic chunk-decision
+  `requestId` (mixed with the chunk's `reviewToken`, so a re-decide after
+  a recreate is new intent, not a replay) and the bump-once retry; stale
+  tokens and a chunk decided meanwhile answer 409
+  `network_request_stale`. The review token is backend-only — never
+  serialized to a response, never logged (redact paths + a sentinel
+  test). Approved endpoints are recorded in `agent_approved_rules`
+  (migration `007`, `approved-rules-store.ts`) after the gateway
+  confirms — a failed record is absorbed, success never turns into an
+  error — and the composer feeds the stored rows at the three
+  composition sites (create spec, effective-policy report, PUT live
+  apply). The decision response carries `decided` (the decided chunk's
+  ceiling projection). The agent list carries `pendingNetworkRequests`
+  (badge count, 15 s TTL cache with `Promise.allSettled`; `not_found`
+  counts 0, a failing read omits the agent and warns once per sweep). An
+  approval is a host change: the gateway merges the rule live,
+  `agent_config` is not written and `restartRequired` is unaffected.
+- Pending network-request review UI (#111, 9.8): the Configuration tab's
+  `NetworkRequestsList` — one `Stack` sibling visible to every role
+  (shared users decide too; the backend still refuses a non-admin's
+  blocked-host Approve, invariant 8) — renders host:port labels, the
+  drafting binary, the origin label, hit count/last seen (an em dash,
+  never the current time, when the gateway never flushed a denial
+  counter) and the prover text verbatim (never collapsed), the red
+  blocked-by-policy label with a disabled Approve + sibling-ref Tooltip
+  for non-admins, the red unsupported-host label whose Approve is
+  disabled for every caller (the composer cannot represent it — an IP
+  literal, a wildcard) and the `applyNote` info alert. `admin` rides the
+  session (`AuthContext.isAdmin`) through `AgentPage` → `AgentConfigTab`,
+  never the projected `agent.role` (an admin who owns the agent is
+  projected `owner`). Approve POSTs immediately and adopts the computed
+  decision response without a refetch — a request-sequence guard drops
+  any poll that resolves after a decision, every row's buttons disable
+  while one is in flight, and an approval whose `decided.blockedByPolicy`
+  is true says the rule stays off the sandbox until the ceiling admits
+  the host. Reject opens the bounded-reason `TextArea` modal (500-char
+  ceiling) and surfaces its own failure inside the modal; a stale or
+  decided-elsewhere (404) answer shows the reload copy and refetches,
+  and an unmapped error falls back to the server's fixed message. The
+  list refetches on mount and on a 15 s interval; the agent card carries
+  the `pendingNetworkRequests` badge.
 - Configuration tab (#89): allowed-website chips (harness baseline
   read-only from the effective-policy route, administrator-blocked
   entries disabled with a tooltip and blocked accessible name), env

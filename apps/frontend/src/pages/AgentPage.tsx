@@ -85,7 +85,7 @@ export function AgentPage() {
   const { id = '' } = useParams();
   useAgentStatusNotifications();
   const { agents } = useAgents();
-  const { user } = useAuth();
+  const { user, isAdmin } = useAuth();
   const navigate = useNavigate();
   const { addNotification } = useNotifications();
 
@@ -287,7 +287,7 @@ export function AgentPage() {
               config GET lazy; the per-agent reset above unmounts the tab
               on id change. */}
           <Tab eventKey="configuration" title={<TabTitleText>Configuration</TabTitleText>}>
-            <AgentConfigTab agent={agent} status={status} canManage={canManage} />
+            <AgentConfigTab agent={agent} status={status} canManage={canManage} isAdmin={isAdmin} />
           </Tab>
         </Tabs>
       </PageSection>

@@ -301,7 +301,10 @@ export interface AgentRuntime {
 
 export function createAgentRuntime(deps: {
   gateway: AgentRuntimeGateway;
-  store: Pick<AgentStore, 'bumpGeneration' | 'getConfig' | 'markConfigApplied'>;
+  store: Pick<
+    AgentStore,
+    'bumpGeneration' | 'getConfig' | 'markConfigApplied' | 'listApprovedNetworkRules'
+  >;
   config: {
     workspace: string;
     harnessCatalog: Record<Harness, HarnessRuntimeConfig>;
@@ -367,11 +370,12 @@ export function createAgentRuntime(deps: {
         composeEffectiveNetworkPolicy({
           harness: agent.harness,
           agentHosts: agentConfig.allowedHosts,
-          // #111 MUST feed the approved chunks here too: the create spec
-          // carries the FULL policy, so a create without them would drop
-          // every approved rule (cross-issue contract, blueprint resolved
-          // question 2).
-          approvedRules: [],
+          // #111: the stored approved rows — the create spec carries the
+          // FULL policy, so a create without them would drop every
+          // approved rule (cross-issue contract, blueprint resolved
+          // question 2). A failed read surfaces as
+          // `agent_runtime_failed` (fail-closed, below).
+          approvedRules: await store.listApprovedNetworkRules(agent.id),
           globalAllow: config.networkGlobalAllow,
         });
       networkRules = effective.network.rules;

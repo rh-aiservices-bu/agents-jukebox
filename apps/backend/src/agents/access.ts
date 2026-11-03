@@ -82,6 +82,39 @@ export const AGENT_NOT_RUNNING: AgentErrorBody = agentError(
   'agent_not_running',
   'the agent is not running; start it first',
 );
+// #111 — pending network-request review: not-found (unknown/malformed
+// chunk id or vanished sandbox — one body, the ADR-011 rule), the
+// non-admin ceiling refusal (403), the stale review token (409) and the
+// gateway-unavailable 502.
+export const NETWORK_REQUEST_NOT_FOUND: AgentErrorBody = agentError(
+  'network_request_not_found',
+  'pending network request not found',
+);
+export const NETWORK_REQUEST_BLOCKED_BY_POLICY: AgentErrorBody = agentError(
+  'network_request_blocked_by_policy',
+  "this host is blocked by the administrator's network policy",
+);
+export const NETWORK_REQUEST_STALE: AgentErrorBody = agentError(
+  'network_request_stale',
+  'the request changed since it was loaded; reload and review again',
+);
+// #111 round-1 fix (host poisoning): an endpoint host the #86 composer
+// refuses — an IP literal, a `*.wildcard`, an endpoint without a host
+// name, anything `normalizeAgentHost` rejects — cannot be approved by ANY
+// caller (admins included): the row would permanently break every
+// composition path for the agent (`agent_approved_rules` has no delete
+// path). 400 — the caller asked the console to store something it cannot
+// represent; not a policy verdict. The copy states the real constraint:
+// no ceiling value makes such a host representable, so it must not send
+// the user to an administrator.
+export const NETWORK_REQUEST_UNSUPPORTED_HOST: AgentErrorBody = agentError(
+  'network_request_unsupported_host',
+  'this request cannot be approved: its host cannot be represented in a network policy (a network policy needs a hostname, not an IP address, a wildcard or an unnamed endpoint)',
+);
+export const NETWORK_REQUESTS_UNAVAILABLE: AgentErrorBody = agentError(
+  'network_requests_unavailable',
+  'pending network requests are unavailable',
+);
 
 export interface AgentCaller extends AgentPrincipal {
   admin: boolean;

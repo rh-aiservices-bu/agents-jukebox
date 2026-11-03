@@ -42,6 +42,7 @@ import { ApiError } from '../lib/api';
 import { AgentAllowedHostsSection } from './AgentAllowedHostsSection';
 import { AgentCredentialsSection } from './AgentCredentialsSection';
 import { type AgentEnvRow, AgentEnvSection } from './AgentEnvSection';
+import { NetworkRequestsList } from './NetworkRequestsList';
 
 export interface AgentConfigTabProps {
   agent: AgentDetail;
@@ -50,6 +51,10 @@ export interface AgentConfigTabProps {
   /** `AgentPage`'s owner/admin expression, passed down (invariant 8 —
    *  presentation-only gating; the backend enforces every write). */
   canManage: boolean;
+  /** The session's admin flag (`AuthContext.isAdmin`), passed down for
+   *  #111's Approve gate — never derived from `agent.role`, which projects
+   *  an admin who owns the agent as `owner` (invariant 8). */
+  isAdmin: boolean;
 }
 
 // The single conversion point between the editing rows (a `Record` cannot
@@ -73,7 +78,7 @@ function toEnvRows(env: Record<string, string>): AgentEnvRow[] {
   return Object.entries(env).map(([name, value]) => ({ name, value }));
 }
 
-export function AgentConfigTab({ agent, status, canManage }: AgentConfigTabProps) {
+export function AgentConfigTab({ agent, status, canManage, isAdmin }: AgentConfigTabProps) {
   const { addNotification } = useNotifications();
   const [config, setConfig] = useState<AgentConfig | undefined>(undefined);
   const [configError, setConfigError] = useState<string | undefined>(undefined);
@@ -307,6 +312,13 @@ export function AgentConfigTab({ agent, status, canManage }: AgentConfigTabProps
         canManage={canManage}
         onChanged={() => void refreshSavedConfig()}
       />
+      {/* #111 — one more direct `Stack` sibling: the pending network-request
+          review list. Visible to every role (ADR-012 — shared users decide
+          too); `admin` rides the session (`AuthContext.isAdmin`), never
+          `agent.role` — the backend projects an admin who owns the agent as
+          `owner`. Only the admin ceiling blocks a non-admin's Approve, and
+          the backend still refuses (invariant 8). */}
+      <NetworkRequestsList agentId={agent.id} admin={isAdmin} />
       {saveError && <Alert variant="danger" isInline isLiveRegion title={saveError} />}
       {canManage && (
         <div>

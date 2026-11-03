@@ -2,6 +2,7 @@ import type {
   Agent,
   AgentConfig,
   AgentShare,
+  ApprovedNetworkRule,
   UpdateAgentConfigRequest,
 } from '@agents-jukebox/shared';
 
@@ -10,6 +11,7 @@ import {
   type AgentPatch,
   type AgentPrincipal,
   type AgentWithShares,
+  type ApprovedRuleRowInput,
   bumpAgentConfigVersion,
   bumpAgentGeneration,
   type CreateAgentInput,
@@ -19,8 +21,10 @@ import {
   getAgentConfig,
   getAgentWithShares,
   listAllAgents,
+  listApprovedNetworkRules,
   listVisibleAgents,
   markAgentConfigApplied,
+  recordApprovedNetworkRule,
   replaceAgentConfig,
   replaceShares,
   type ShareGrant,
@@ -53,6 +57,12 @@ export interface AgentStore {
   bumpConfigVersion(id: string): Promise<AgentConfig | undefined>;
   // #86/#88's composer calls this after a successful gateway create; #85 ships it unwired.
   markConfigApplied(id: string, generation: number): Promise<AgentConfig | undefined>;
+  // #111 — the approved pending-rule rows: read at the three composition
+  // sites (create compose, effective-policy report, PUT live apply) and
+  // written after the gateway confirms an approval. Approvals are NOT an
+  // agent_config write — no bumpConfigVersion call is added.
+  listApprovedNetworkRules(agentId: string): Promise<ApprovedNetworkRule[]>;
+  recordApprovedNetworkRule(input: ApprovedRuleRowInput): Promise<void>;
 }
 
 export function bindAgentStore(db: TransactionalDb): AgentStore {
@@ -71,5 +81,7 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     replaceConfig: (id, input) => replaceAgentConfig(db, id, input),
     bumpConfigVersion: (id) => bumpAgentConfigVersion(db, id),
     markConfigApplied: (id, generation) => markAgentConfigApplied(db, id, generation),
+    listApprovedNetworkRules: (agentId) => listApprovedNetworkRules(db, agentId),
+    recordApprovedNetworkRule: (input) => recordApprovedNetworkRule(db, input),
   };
 }

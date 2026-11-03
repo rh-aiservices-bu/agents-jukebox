@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { type Agent, HARNESS_BINARIES } from '@agents-jukebox/shared';
+import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentStore } from '../agents/store.js';
@@ -1701,6 +1702,54 @@ describe('GET /api/agents list behavior', () => {
   });
 });
 
+describe('GET /api/agents badge fill (#111)', () => {
+  it('fills pendingNetworkRequests for an agent the sweep read, absent for one it omitted', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    // agentA's sandbox has two pending chunks; agentB's read fails → the
+    // counts map omits it → the field must stay ABSENT (JSON-shape contract).
+    const drafts = {
+      getDraftPolicy: async (sandbox: string) => {
+        if (sandbox === agentA.sandboxName) {
+          return { chunks: [{} as never, {} as never], rollingSummary: '' };
+        }
+        throw new SdkError('rpc', 'gateway down');
+      },
+      approveDraftChunk: async () => ({ policyVersion: 1, policyHash: 'h' }),
+      rejectDraftChunk: async () => undefined,
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        drafts,
+      },
+    });
+    try {
+      const res = await withSession(app, ADMIN)({ method: 'GET', url: '/api/agents' });
+      expect(res.statusCode).toBe(200);
+      const list = res.json() as Array<Record<string, unknown>>;
+      const a = list.find((item) => item.id === agentA.id);
+      const b = list.find((item) => item.id === agentB.id);
+      expect(a?.pendingNetworkRequests).toBe(2);
+      expect(b !== undefined && 'pendingNetworkRequests' in b).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('no agent carries the field when the counts dep is not wired', async () => {
+    const res = await withSession(ctx.app, ADMIN)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    for (const item of res.json() as Array<Record<string, unknown>>) {
+      expect('pendingNetworkRequests' in item).toBe(false);
+    }
+  });
+});
+
 describe('PATCH /api/agents/:id validation', () => {
   it('empty body -> invalid_body', async () => {
     const res = await withSession(
@@ -2841,6 +2890,40 @@ describe('GET /api/agents/:id/effective-policy', () => {
       await app.close();
     }
   });
+
+  it('a stored approved rule feeds the composer with its approved provenance (#111)', async () => {
+    // The record the approve route writes: the console's copy of the
+    // gateway's decision. A reverted read (`approvedRules: []`) would drop
+    // the host from the composed policy while every other assertion here
+    // stayed green (round-2 M1 / boundary N2).
+    await store.recordApprovedNetworkRule({
+      agentId: agentA.id,
+      chunkId: 'allow_api_example_8443',
+      ruleName: 'allow_api_example_8443',
+      endpoints: [{ host: 'api.example.com', port: 8443 }],
+      binaries: ['/usr/bin/gh'],
+      approvedBy: 'user-1',
+    });
+    const app = await setupWithCeiling(['*']);
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/effective-policy` });
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      const row = body.network.hosts.find((h: { host: string }) => h.host === 'api.example.com');
+      expect(row).toMatchObject({ sources: ['approved'], allowed: true });
+      const rule = body.network.rules.find((r: { host: string }) => r.host === 'api.example.com');
+      expect(rule).toMatchObject({
+        host: 'api.example.com',
+        port: 8443,
+        binaries: ['/usr/bin/gh'],
+      });
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 // #86 — the PUT live apply: ordered fail-closed (compose before persist,
@@ -2945,6 +3028,44 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
       expect(rules.find((r) => r.host === 'example.com')?.binaries).toEqual(
         [...HARNESS_BINARIES.ccbox].sort(),
       );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('running: the PUT live apply carries the stored approved rules (#111)', async () => {
+    await seedAppliedConfig();
+    // The curated `setPolicy` REPLACES the whole policy, so a live apply
+    // composed without the approved rows wipes them off the running
+    // sandbox (round-2 M1 / boundary N2). Reverting the read at
+    // `routes.ts` (or passing `req.params.id`) fails this assertion.
+    await store.recordApprovedNetworkRule({
+      agentId: agentA.id,
+      chunkId: 'allow_api_example_8443',
+      ruleName: 'allow_api_example_8443',
+      endpoints: [{ host: 'api.example.com', port: 8443 }],
+      binaries: ['/usr/bin/gh'],
+      approvedBy: 'user-1',
+    });
+    const { app, runtime } = await setup({ statusOf: 'running' });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(200);
+      const applies = runtime.calls.filter((c) => c.op === 'applyNetworkPolicy');
+      expect(applies).toHaveLength(1);
+      const rules = applies[0]?.rules ?? [];
+      expect(rules.find((r) => r.host === 'api.example.com')).toMatchObject({
+        host: 'api.example.com',
+        port: 8443,
+        binaries: ['/usr/bin/gh'],
+      });
     } finally {
       await app.close();
     }

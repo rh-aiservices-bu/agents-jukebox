@@ -207,7 +207,7 @@ matters for anything that *does* have Unix write permission under it
 | `gateway/` | The only place that imports the OpenShell SDK at runtime; facade with deterministic requestIds and the bump-once retry (ADR-009) |
 | `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog) |
 | `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
-| `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent cap (`limits.ts`, #139) |
+| `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent cap (`limits.ts`, #139), the pending network-request review (`network-requests.ts`, #111) and its badge counts (`network-request-counts.ts`) |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
 | `credentials/` | Relay to providers, profile generation per harness, log scrubbing |
 | `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness on first attach (#69, in the agent's `HOME`, #81) |
@@ -219,7 +219,7 @@ Implemented today (M7 + M6, M8 in progress, M9 wave 2): `gateway/`, `db/`
 `agent-credential-store` —
 the `agent_config` + `agent_credentials` reference rows, #85; #77: `agents`
 and `agent_shares`, visibility query, share replacement, admin listing
-`listAllAgents`; migrations `001`–`006`), `auth/`, `agents/` (#78: the
+`listAllAgents`, the approved pending-rule rows #111 writes — `approved-rules-store` over `agent_approved_rules`; migrations `001`–`007`), `auth/`, `agents/` (#78: the
 agent API and its authorization helper `loadAgentForUser`, routes in
 [`api.md`](api.md) — #85 adds `GET`/`PUT /api/agents/:id/config`;
 issue #79: `agents/volumes.ts` — the per-agent PVC
@@ -227,7 +227,19 @@ lifecycle over a `node:https` Kubernetes REST seam), `policy/`
 (#79: the per-agent filesystem policy composer `filesystem.ts`; #86
 (9.3): the network composition + ceiling `network.ts`, the effective-policy
 route `GET /api/agents/:id/effective-policy`, and the live apply on the
-PUT config path), `term/` (with the harness bootstrap in
+PUT config path; #111 (9.8): the pending network-request review
+`agents/network-requests.ts` (GET + approve/reject over the gateway
+drafts — endpoint hosts normalized with `normalizeAgentHost` before the
+ceiling check and the record, hosts the composer refuses (IP literals,
+wildcards) listed as `unsupportedHosts` and refused 400 for every caller,
+the CALLER's admin flag as the ceiling bypass, a decided-meanwhile
+`FAILED_PRECONDITION` mapped to 409, and `decided` on the decision
+response), the badge counts
+`agents/network-request-counts.ts` (TTL cache over `getDraftPolicy`, one
+warn per failing read per sweep),
+and `agent_approved_rules` (migration `007`, the
+`approved-rules-store.ts`) — the rows #86's composer reads at the
+create compose, the effective-policy report and the PUT live apply), `term/` (with the harness bootstrap in
 `term/bootstrap.ts`, #69), `credentials/` (#87: the credential relay —
 `profiles.ts` per-harness provider-profile generation from the shared
 `HARNESS_BINARIES` table, `validation.ts`, `scrub.ts` (the pino log
@@ -393,11 +405,11 @@ of the protocol lives in `term/term.ts`, the client side in
 | `contexts/AuthContext.tsx` | Fetches `/api/auth/info` + `/api/auth/me`, tracks session expiry, exposes `login`/`logout`/`hasRole`; also listens for the `auth:unauthorized` window event (any `lib/api.ts` 401) and ends the session with a `session_expired` notice |
 | `contexts/NotificationContext.tsx` | In-memory notification list and toast queue, deduped |
 | `pages/Login.tsx`, `AccessDenied.tsx`, `Agents.tsx`, `Administration.tsx`, `NotFound.tsx` | Routed pages; `routes.tsx` holds the route table. `pages/AgentPage.tsx` (`/agents/:id`) is registered directly in `App.tsx` inside the shell but outside the route table, so it has no nav entry (the sidebar's "Agents" link stays highlighted by prefix match) |
-| `pages/Agents.tsx` + `components/AgentCard.tsx`, `AgentStatusLabel.tsx`, `AgentLifecycleActions.tsx` | Agent list as a PF `Gallery` of cards, not a table: no `@patternfly/react-table` dependency (ADR-013), each card carries multi-line content and several actions, and a user has a handful of agents, not hundreds, so a table's sorting/density benefits do not apply (sardeenz card pattern). Start/Stop reflect the live projected status (8.4: off/starting/running/stopping/error); Open is enabled only while `running` and navigates to `pages/AgentPage.tsx`, which hosts the terminal (#81) |
+| `pages/Agents.tsx` + `components/AgentCard.tsx`, `AgentStatusLabel.tsx`, `AgentLifecycleActions.tsx` | Agent list as a PF `Gallery` of cards, not a table: no `@patternfly/react-table` dependency (ADR-013), each card carries multi-line content and several actions, and a user has a handful of agents, not hundreds, so a table's sorting/density benefits do not apply (sardeenz card pattern). Start/Stop reflect the live projected status (8.4: off/starting/running/stopping/error); Open is enabled only while `running` and navigates to `pages/AgentPage.tsx`, which hosts the terminal (#81). `AgentCard` also renders the pending network-requests badge (#111) when the list response carries `pendingNetworkRequests` > 0 |
 | `pages/AgentPage.tsx` | `/agents/:id`. Terminal tab: the live per-agent terminal (`term/Terminal.tsx`) while the store reports `running`, a status-matched `EmptyState` otherwise (off/starting/stopping/error, #81 D10) — shared users get the terminal too, no role gate (ADR-011: the UI is never the only gate, the backend already enforced it at mint and at upgrade). Sharing tab stays owner/admin only. Configuration tab (#89): third tab, all roles — the allowed-hosts/env single draft + Save, the restart banner from `restartRequired`, and the credentials list |
-| `components/CreateAgentModal.tsx`, `EditAgentModal.tsx`, `DeleteAgentModal.tsx`, `AgentSharingTab.tsx`, `AgentIdentityFields.tsx`, `AgentConfigTab.tsx`, `AgentAllowedHostsSection.tsx`, `AgentEnvSection.tsx`, `AgentCredentialsSection.tsx`, `CredentialModal.tsx` | Create/edit/delete, sharing and configuration UI for `pages/Agents.tsx` and `pages/AgentPage.tsx`. Role gating (owner/admin vs. shared) only hides these actions in `AgentCard.tsx`/`AgentPage.tsx`; the backend enforces authorization on every request (ADR-011). The Configuration tab is visible read-only to shared users; the backend enforces every write (ADR-011) |
+| `components/CreateAgentModal.tsx`, `EditAgentModal.tsx`, `DeleteAgentModal.tsx`, `AgentSharingTab.tsx`, `AgentIdentityFields.tsx`, `AgentConfigTab.tsx`, `AgentAllowedHostsSection.tsx`, `AgentEnvSection.tsx`, `AgentCredentialsSection.tsx`, `NetworkRequestsList.tsx`, `CredentialModal.tsx` | Create/edit/delete, sharing and configuration UI for `pages/Agents.tsx` and `pages/AgentPage.tsx`. Role gating (owner/admin vs. shared) only hides these actions in `AgentCard.tsx`/`AgentPage.tsx`; the backend enforces authorization on every request (ADR-011). The Configuration tab is visible read-only to shared users; the backend enforces every write (ADR-011). `NetworkRequestsList` (#111) is the Configuration tab's pending network-request review list: one direct `Stack` sibling visible to every role (ADR-012 — shared users decide), host:port labels, the prover text verbatim, the red blocked-by-policy label with a disabled Approve + sibling-ref Tooltip for non-admins, the red unsupported-host label whose Approve is disabled for every caller, the `applyNote` info alert and the approved-but-ceiling-blocked note, Approve/Reject through the bounded-reason `TextArea` modal (its own failure surfaces inside it), and a 15 s refetch interval guarded against an in-flight decision — `admin` is the session's flag from `AuthContext`, never the projected agent role |
 | `lib/api.ts` | Fetch wrapper (`apiFetch`/`apiJson`) used by every agent API call, including the per-agent terminal ticket mint (#81); any 401 dispatches the `auth:unauthorized` window event, which `AuthContext` listens for to end the session |
-| `lib/agentApi.ts`, `lib/agentStore.ts`, `lib/agentValidation.ts`, `lib/agentNotifications.ts` | `agentApi.ts` wraps the agent REST endpoints, including `getAgentTermTicket` (#81); `agentStore.ts` polls `GET /api/agents` every 5 s with no overlapping requests and resets on teardown; `agentValidation.ts` mirrors the backend's name/description/principal limits client-side, plus #85's config and #87's credential bounds; `agentNotifications.ts` toasts on agent status transitions detected by the store |
+| `lib/agentApi.ts`, `lib/agentStore.ts`, `lib/agentValidation.ts`, `lib/agentNotifications.ts` | `agentApi.ts` wraps the agent REST endpoints, including `getAgentTermTicket` (#81) and the pending network-request read + approve/reject calls (#111); `agentStore.ts` polls `GET /api/agents` every 5 s with no overlapping requests and resets on teardown; `agentValidation.ts` mirrors the backend's name/description/principal limits client-side, plus #85's config and #87's credential bounds; `agentNotifications.ts` toasts on agent status transitions detected by the store |
 | `term/Terminal.tsx` | xterm.js host for the agent bridge via `TerminalProps` (`agentId`/`label`, #81): mints the per-agent ticket, opens the websocket, forwards keystrokes/resize, and runs an exponential-backoff reconnect state machine on an unexpected close (1 s base, doubling, capped at 15 s, 5 attempts — see § Terminal frame protocol) |
 
 Login is a single redirect to `/api/auth/login`; the Keycloak code-flow

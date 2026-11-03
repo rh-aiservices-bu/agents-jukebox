@@ -104,6 +104,29 @@ describe('Agents page', () => {
     }
   });
 
+  it('a pendingNetworkRequests count renders the card badge; absent/0 renders none (#111)', async () => {
+    const withBadge = {
+      ...toSummary(AGENT_OWNED),
+      status: 'off' as const,
+      pendingNetworkRequests: 2,
+    };
+    const zero = {
+      ...toSummary(AGENT_SHARED),
+      status: 'running' as const,
+      pendingNetworkRequests: 0,
+    };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': { status: 200, body: [withBadge, zero] },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('demo');
+    // The Badge renders a plain span (PF role none): find by accessible name.
+    expect(screen.getByLabelText('2 pending network requests')).toBeInTheDocument();
+    expect(screen.queryByLabelText('0 pending network requests')).not.toBeInTheDocument();
+  });
+
   it('error: shows Could not load agents, Retry re-fetches', async () => {
     const handlers = authenticatedApi(undefined, {
       'GET /api/agents': { status: 500, body: { error: { code: 'internal', message: 'db down' } } },
