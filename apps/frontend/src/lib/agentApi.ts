@@ -9,10 +9,14 @@ import {
   type AgentDetail,
   type AgentShare,
   type AgentSummary,
+  agentNetworkRequestDecisionPath,
+  agentNetworkRequestsPath,
   agentTermTicketPath,
   type CreateAgentRequest,
   type CreateCredentialRequest,
   type EffectivePolicy,
+  type NetworkRequestDecisionResponse,
+  type NetworkRequestsResponse,
   type ReplaceSharesResponse,
   type ShareGrantRequest,
   type TermTicketResponse,
@@ -119,6 +123,35 @@ export function getAgentTermTicket(id: string): Promise<TermTicketResponse> {
   return apiJson<TermTicketResponse>(agentTermTicketPath(id), jsonRequest('POST', {}));
 }
 
+// #111 — pending network-request review (#89's Configuration tab). All
+// through `apiJson`/`jsonRequest` so a 401 still ends the SPA session;
+// the approve body is ignored (`{}`, the term/ticket precedent) and the
+// reject carries the optional reason.
+export function listNetworkRequests(id: string): Promise<NetworkRequestsResponse> {
+  return apiJson<NetworkRequestsResponse>(agentNetworkRequestsPath(id));
+}
+
+export function approveNetworkRequest(
+  id: string,
+  chunkId: string,
+): Promise<NetworkRequestDecisionResponse> {
+  return apiJson<NetworkRequestDecisionResponse>(
+    agentNetworkRequestDecisionPath(id, chunkId, 'approve'),
+    jsonRequest('POST', {}),
+  );
+}
+
+export function rejectNetworkRequest(
+  id: string,
+  chunkId: string,
+  reason?: string,
+): Promise<NetworkRequestDecisionResponse> {
+  return apiJson<NetworkRequestDecisionResponse>(
+    agentNetworkRequestDecisionPath(id, chunkId, 'reject'),
+    jsonRequest('POST', reason === undefined ? {} : { reason }),
+  );
+}
+
 export async function replaceShares(
   id: string,
   shares: ShareGrantRequest[],
@@ -149,6 +182,12 @@ export const AGENT_NOT_RUNNING_MESSAGE = 'The agent is not running.';
 export const CREDENTIAL_NAME_TAKEN_MESSAGE =
   'A credential with this name already exists for this agent.';
 
+// #111 — pending network-request review constants + error mapping.
+export const NETWORK_REQUEST_BLOCKED_MESSAGE =
+  'This host is blocked by the administrator\u2019s network policy. An administrator can approve it.';
+export const NETWORK_REQUEST_STALE_MESSAGE =
+  'The request changed since it was loaded. Reload the list and review again.';
+
 export function mapLifecycleError(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.status === 404) {
@@ -156,6 +195,23 @@ export function mapLifecycleError(err: unknown): string {
     }
     if (err.status === 409 && err.code === 'agent_busy') {
       return AGENT_BUSY_MESSAGE;
+    }
+  }
+  return UNEXPECTED_ERROR_MESSAGE;
+}
+
+// #111 — the review list's error mapping (NetworkRequestsList): the ceiling
+// refusal and the stale token get fixed copy, a 404 means the agent (or the
+// pending set) is gone, everything else is generic.
+export function mapNetworkRequestError(err: unknown): string {
+  if (err instanceof ApiError) {
+    switch (err.code) {
+      case 'network_request_blocked_by_policy':
+        return NETWORK_REQUEST_BLOCKED_MESSAGE;
+      case 'network_request_stale':
+        return NETWORK_REQUEST_STALE_MESSAGE;
+      case 'agent_not_found':
+        return AGENT_GONE_MESSAGE;
     }
   }
   return UNEXPECTED_ERROR_MESSAGE;

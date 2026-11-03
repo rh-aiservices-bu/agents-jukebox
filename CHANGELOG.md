@@ -31,6 +31,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   failing read omits the agent). An approval is a host change: the
   gateway merges the rule live, `agent_config` is not written and
   `restartRequired` is unaffected.
+- Pending network-request review UI (#111, 9.8): the Configuration tab's
+  `NetworkRequestsList` — one `Stack` sibling visible to every role
+  (shared users decide too; the backend still refuses a non-admin's
+  blocked-host Approve, invariant 8) — renders host:port labels, the
+  drafting binary, the origin label, hit count/last seen and the prover
+  text verbatim (never collapsed), the red blocked-by-policy label with a
+  disabled Approve + sibling-ref Tooltip for non-admins and the
+  `applyNote` info alert. Approve POSTs immediately; Reject opens the
+  bounded-reason modal (500-char ceiling). The list refetches on mount,
+  after each decision and on a 15 s interval; the agent card carries the
+  `pendingNetworkRequests` badge.
 - Configuration tab (#89): allowed-website chips (harness baseline
   read-only from the effective-policy route, administrator-blocked
   entries disabled with a tooltip and blocked accessible name), env

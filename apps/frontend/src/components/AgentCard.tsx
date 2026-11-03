@@ -4,6 +4,7 @@
  */
 import type { AgentSummary } from '@agents-jukebox/shared';
 import {
+  Badge,
   Button,
   Card,
   CardBody,
@@ -43,6 +44,14 @@ export function AgentCard({ agent, currentSub, onDelete }: AgentCardProps) {
           <Label isCompact variant="outline">
             {agent.harness}
           </Label>
+          {/* #111 — pending network-request badge: present only when the
+              backend's counts dep answered for this agent (absent/0 = no
+              badge); the aria-label carries the count for screen readers. */}
+          {agent.pendingNetworkRequests !== undefined && agent.pendingNetworkRequests > 0 && (
+            <Badge isRead aria-label={`${agent.pendingNetworkRequests} pending network requests`}>
+              {agent.pendingNetworkRequests}
+            </Badge>
+          )}
           {agent.role === 'shared' && (
             <Label isCompact color="blue">
               Shared with you

@@ -3,6 +3,7 @@ import type {
   AgentSummary,
   AuthInfoResponse,
   CurrentUserResponse,
+  NetworkRequest,
 } from '@agents-jukebox/shared';
 import { AGENT_ID_PATTERN, agentSandboxName } from '@agents-jukebox/shared';
 import { vi } from 'vitest';
@@ -75,6 +76,31 @@ export function makeAgent(over: Partial<AgentDetail> = {}): AgentDetail {
     status: 'off',
     role: 'owner',
     shares: [],
+    ...over,
+  };
+}
+
+// #111 — one pending network-request row for the review-list tests. The
+// flagged shape (blocked host) is the default so a test that forgets to
+// assert the red label cannot silently pass an unflagged row. `makeAgent`
+// needs no change: `pendingNetworkRequests` rides `Partial<AgentDetail>`.
+export function makeNetworkRequest(over: Partial<NetworkRequest> = {}): NetworkRequest {
+  return {
+    chunkId: 'allow_github_com_443',
+    ruleName: 'allow_github_com_443',
+    endpoints: [{ host: 'github.com', port: 443 }],
+    binary: '/usr/bin/gh',
+    origin: 'denial',
+    stage: 'draft',
+    rationale: 'connection denied by the policy',
+    securityNotes: '',
+    validationResult: '',
+    applicationError: '',
+    hitCount: 3,
+    firstSeen: '2026-11-01T00:00:00.000Z',
+    lastSeen: '2026-11-01T12:00:00.000Z',
+    blockedByPolicy: true,
+    blockedHosts: ['github.com'],
     ...over,
   };
 }

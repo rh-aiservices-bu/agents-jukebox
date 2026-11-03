@@ -42,6 +42,7 @@ import { ApiError } from '../lib/api';
 import { AgentAllowedHostsSection } from './AgentAllowedHostsSection';
 import { AgentCredentialsSection } from './AgentCredentialsSection';
 import { type AgentEnvRow, AgentEnvSection } from './AgentEnvSection';
+import { NetworkRequestsList } from './NetworkRequestsList';
 
 export interface AgentConfigTabProps {
   agent: AgentDetail;
@@ -307,6 +308,11 @@ export function AgentConfigTab({ agent, status, canManage }: AgentConfigTabProps
         canManage={canManage}
         onChanged={() => void refreshSavedConfig()}
       />
+      {/* #111 — one more direct `Stack` sibling: the pending network-request
+          review list. Visible to every role (ADR-012 — shared users decide
+          too); only the admin ceiling blocks a non-admin's Approve, and the
+          backend still refuses (invariant 8). */}
+      <NetworkRequestsList agentId={agent.id} admin={agent.role === 'admin'} />
       {saveError && <Alert variant="danger" isInline isLiveRegion title={saveError} />}
       {canManage && (
         <div>
