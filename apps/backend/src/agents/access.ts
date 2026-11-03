@@ -98,6 +98,16 @@ export const NETWORK_REQUEST_STALE: AgentErrorBody = agentError(
   'network_request_stale',
   'the request changed since it was loaded; reload and review again',
 );
+// #111 round-1 fix (host poisoning): an endpoint host the #86 composer
+// refuses — an IP literal, a `*.wildcard`, anything `normalizeAgentHost`
+// rejects — cannot be approved by ANY caller (admins included): the row
+// would permanently break every composition path for the agent
+// (`agent_approved_rules` has no delete path). 400 — the caller asked the
+// console to store something it cannot represent; not a policy verdict.
+export const NETWORK_REQUEST_UNSUPPORTED_HOST: AgentErrorBody = agentError(
+  'network_request_unsupported_host',
+  'this request names a host the console cannot represent in a policy (an IP address or wildcard is not supported); ask the administrator to allow it via the global policy',
+);
 export const NETWORK_REQUESTS_UNAVAILABLE: AgentErrorBody = agentError(
   'network_requests_unavailable',
   'pending network requests are unavailable',

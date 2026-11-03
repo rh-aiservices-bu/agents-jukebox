@@ -101,6 +101,7 @@ export function makeNetworkRequest(over: Partial<NetworkRequest> = {}): NetworkR
     lastSeen: '2026-11-01T12:00:00.000Z',
     blockedByPolicy: true,
     blockedHosts: ['github.com'],
+    unsupportedHosts: [],
     ...over,
   };
 }

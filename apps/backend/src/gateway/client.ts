@@ -12,6 +12,7 @@ import {
   type UpdateConfigResult,
 } from '@nvidia/openshell-sdk';
 import {
+  type GetDraftPolicyResponse,
   NetworkAccessPreset,
   NetworkEnforcementMode,
   NetworkTlsMode,
@@ -264,21 +265,29 @@ export function isReplayBumpTrigger(err: unknown): boolean {
 
 /**
  * #111 — a draft decision whose `reviewToken` no longer matches the live
- * inputs (S11 Q4: stale tokens fail `FAILED_PRECONDITION` code 9, message
- * "review token does not match the fetched proposal; refetch and review
- * again"). `fromConnect` maps `FAILED_PRECONDITION` to the default
- * `SdkError('rpc', …)` branch (errors.js — no FailedPrecondition case), so
- * the code alone cannot discriminate; the recorded message is the marker.
- * Same message-matching precedent as `isRequestOutcomeUncertain` above. A
- * decided-meanwhile failure with a different message stays a plain `rpc`
- * error (the route's pending-set pre-check narrows that race); widening
- * the match is evidence-gated like the chunk-id charset.
+ * inputs, OR the chunk was decided meanwhile (spec § Design C step 4: both
+ * causes are "reload and review again"). S11 Q4: stale tokens fail
+ * `FAILED_PRECONDITION` code 9, message "review token does not match the
+ * fetched proposal; refetch and review again". `fromConnect` maps
+ * `FAILED_PRECONDITION` to the default `SdkError('rpc', …)` branch
+ * (errors.js — no FailedPrecondition case) but preserves the code as
+ * `connectCode`, so the discriminator matches `connectCode === 9` first
+ * (any message — a decided-meanwhile failure carries a different one) and
+ * keeps the recorded-message branch for a message-only `Error` with a
+ * `[rpc]` prefix. Same message-matching precedent as
+ * `isRequestOutcomeUncertain` above; `isReplayBumpTrigger` is evaluated
+ * before this matcher, so a replay-bump poisoning is retried first.
  */
 export function isStaleDraftDecision(err: unknown): boolean {
+  // `Code.FailedPrecondition` is 9 (connect-es code.d.ts); the numeric
+  // compare avoids importing `@connectrpc/connect` (a transitive backend
+  // dependency, not in apps/backend/package.json — the phantom-dependency
+  // rule; `SdkError.connectCode` is that enum's value at runtime).
   return (
-    errorCode(err) === 'rpc' &&
-    err instanceof Error &&
-    err.message.includes('review token does not match')
+    (errorCode(err) === 'rpc' && err instanceof SdkError && err.connectCode === 9) ||
+    (errorCode(err) === 'rpc' &&
+      err instanceof Error &&
+      err.message.includes('review token does not match'))
   );
 }
 
@@ -322,23 +331,30 @@ export function deterministicStartRequestId(workspace: string, name: string): st
 
 /**
  * #111 — deterministic chunk-decision requestId: sha256 over
- * `<workspace>\nchunk\n<sandbox>\n<chunkId>\n<decision>`, formatted as
- * UUIDv5 — the same version/variant fixups as the stop/start ids. A
- * separate payload domain (the `chunk\n` prefix): a draft decision id
+ * `chunk\n<workspace>\n<sandbox>\n<chunkId>\n<decision>\n<reviewToken>`,
+ * formatted as UUIDv5 — the same version/variant fixups as the stop/start
+ * ids. A separate payload domain (the `chunk` prefix): a draft decision id
  * never collides with a stop/start id for the same workspace+sandbox in
- * the 24 h replay window. A re-decide inside the window replays the
- * original result — a second approve of an already-approved chunk
- * replays, it does not merge twice.
+ * the 24 h replay window. The chunk's `reviewToken` (the live-inputs
+ * digest the gateway binds the review to) is mixed into the payload, so a
+ * re-decide inside the window replays the original result only while the
+ * live inputs are unchanged; a fresh token after a refetch/recreate is new
+ * intent, not a replay of the old success. S11's chunk names are
+ * host:port-derived (`allow_github_com_80`), so the same chunk id can
+ * reappear across a recreate — without the token the re-approve would
+ * replay the old success (200, the old `policyVersion`, the host stays
+ * denied) instead of merging into the new policy.
  */
 export function deterministicChunkDecisionRequestId(
   workspace: string,
   sandbox: string,
   chunkId: string,
   decision: 'approve' | 'reject',
+  reviewToken: string,
 ): string {
   const bytes = Array.from(
     createHash('sha256')
-      .update(['chunk', workspace, sandbox, chunkId, decision].join('\n'))
+      .update(['chunk', workspace, sandbox, chunkId, decision, reviewToken].join('\n'))
       .digest()
       .subarray(0, 16),
   );
@@ -716,10 +732,18 @@ export interface GatewayClient {
     reviewToken: string,
   ): Promise<DraftDecisionResult>;
   /**
-   * Workspace-scoped `rejectDraftChunk` (no token — the reject RPC carries
-   * only the reason; S11 Q4). Response is `{}` → resolved as `void`.
+   * Workspace-scoped `rejectDraftChunk` (no token in the request body —
+   * the reject RPC carries only the reason; S11 Q4). The `reviewToken`
+   * argument rides the requestId digest only, so a re-decide of a
+   * re-drafted chunk after a recreate is new intent. Bumps once on
+   * `isReplayBumpTrigger`. Response is `{}` → resolved as `void`.
    */
-  rejectDraftChunk(sandbox: string, chunkId: string, reason?: string): Promise<void>;
+  rejectDraftChunk(
+    sandbox: string,
+    chunkId: string,
+    reason: string | undefined,
+    reviewToken: string,
+  ): Promise<void>;
   // --- sandbox reads + lifecycle ------------------------------------------
   /** All sandboxes in the workspace. `opts.labelSelector` forwards a
    *  server-side `key=value` selector (`statusMap` in the agent runtime
@@ -1052,19 +1076,23 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * openshell_pb.d.ts:7068-7085). Returns the mapped `DraftPolicyView`.
      */
     async getDraftPolicy(sandbox, opts) {
+      let resp: GetDraftPolicyResponse;
       try {
-        const resp = await client.sandbox.raw.getDraftPolicy({
+        resp = await client.sandbox.raw.getDraftPolicy({
           sandbox,
           statusFilter: opts?.statusFilter ?? 'pending',
           workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
         });
-        return {
-          chunks: resp.chunks.map(mapDraftChunk),
-          rollingSummary: resp.rollingSummary,
-        };
       } catch (err) {
         throw fromConnect(err);
       }
+      // The response mapping runs OUTSIDE the fromConnect try (boundary r1
+      // L6): a mapping defect is a console bug, not a gateway failure, and
+      // re-mapping it here would surface it as a 502 "gateway read failed".
+      return {
+        chunks: resp.chunks.map(mapDraftChunk),
+        rollingSummary: resp.rollingSummary,
+      };
     },
 
     /**
@@ -1087,7 +1115,15 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       });
       try {
         const resp = await client.sandbox.raw.approveDraftChunk(
-          buildReq(deterministicChunkDecisionRequestId(workspace, sandbox, chunkId, 'approve')),
+          buildReq(
+            deterministicChunkDecisionRequestId(
+              workspace,
+              sandbox,
+              chunkId,
+              'approve',
+              reviewToken,
+            ),
+          ),
         );
         return { policyVersion: resp.policyVersion, policyHash: resp.policyHash };
       } catch (err) {
@@ -1109,11 +1145,14 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     },
 
     /**
-     * #111 — workspace-scoped `rejectDraftChunk` (NO token — the reject
-     * RPC carries only the reason; S11 Q4). Same bump-once as the approve
-     * twin. The response is `{}` — resolved as `void` to the caller.
+     * #111 — workspace-scoped `rejectDraftChunk` (NO token in the request
+     * body — the proto carries only the reason; S11 Q4). Same bump-once as
+     * the approve twin. The response is `{}` — resolved as `void` to the
+     * caller. The chunk's `reviewToken` rides the arguments only for the
+     * requestId digest, so re-rejecting a re-drafted same-named chunk
+     * after a recreate is new intent, not a replay of the old success.
      */
-    async rejectDraftChunk(sandbox, chunkId, reason) {
+    async rejectDraftChunk(sandbox, chunkId, reason, reviewToken) {
       const buildReq = (rid: string) => ({
         sandbox,
         chunkId,
@@ -1123,7 +1162,9 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       });
       try {
         await client.sandbox.raw.rejectDraftChunk(
-          buildReq(deterministicChunkDecisionRequestId(workspace, sandbox, chunkId, 'reject')),
+          buildReq(
+            deterministicChunkDecisionRequestId(workspace, sandbox, chunkId, 'reject', reviewToken),
+          ),
         );
       } catch (err) {
         const mapped = fromConnect(err);

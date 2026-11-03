@@ -110,15 +110,52 @@ describe('pending network-request counts (#111)', () => {
     expect(drafts.calls.length).toBe(readsAfterFirst);
   });
 
-  it('a failing read omits the agent from the map and never rejects', async () => {
+  it('a failing read omits the agent, never rejects, and warns exactly once', async () => {
     drafts.queue.push(async () => {
       throw new SdkError('rpc', 'gateway down');
     });
-    const counts = createPendingNetworkRequestCounts({ drafts: drafts, ttlMs: 15_000 });
+    const warns: Array<{ obj: unknown; msg: string }> = [];
+    const counts = createPendingNetworkRequestCounts({
+      drafts: drafts,
+      ttlMs: 15_000,
+      log: {
+        warn: (obj: unknown, msg: string) => {
+          warns.push({ obj, msg });
+        },
+      },
+    });
     const agent = makeAgent();
 
     const out = await counts.countsFor([agent]);
     expect(out.has(agent.id)).toBe(false);
+    expect(warns).toHaveLength(1);
+    expect(warns[0]?.obj).toEqual({ agentId: agent.id, code: 'rpc' });
+    // Never the gateway message (it could echo user-controlled text).
+    expect(warns[0]?.msg).not.toContain('gateway down');
+
+    // A second sweep inside the TTL: the failed read was not cached, so the
+    // agent is re-read (the queue is empty → success) and adds no warn.
+    const second = await counts.countsFor([agent]);
+    expect(second.get(agent.id)).toBe(0);
+    expect(warns).toHaveLength(1);
+  });
+
+  it('a healthy sweep warns nothing', async () => {
+    drafts.queue.push(async () => ({ chunks: [{} as DraftChunkView], rollingSummary: '' }));
+    const warns: unknown[] = [];
+    const counts = createPendingNetworkRequestCounts({
+      drafts: drafts,
+      ttlMs: 15_000,
+      log: {
+        warn: (obj: unknown) => {
+          warns.push(obj);
+        },
+      },
+    });
+
+    const out = await counts.countsFor([makeAgent()]);
+    expect(out.size).toBe(1);
+    expect(warns).toEqual([]);
   });
 
   it('invalidate drops one entry so the next sweep re-reads', async () => {

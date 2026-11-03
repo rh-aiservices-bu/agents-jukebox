@@ -9,6 +9,7 @@ import {
   AGENT_SHARED,
   authenticatedApi,
   ME_ADMIN,
+  makeNetworkRequest,
   toSummary,
 } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
@@ -235,6 +236,52 @@ describe('AgentPage', () => {
     renderWithProviders(<App />, { route: `/agents/${AGENT_ADMIN_VIEW.id}` });
     await screen.findByRole('heading', { name: 'ops-agent', level: 2 });
     expect(screen.getByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
+  });
+
+  it('an admin session enables Approve on a blocked row of the agent they own (#111 — the session flag, not the projected role)', async () => {
+    stubApi(
+      authenticatedApi(ME_ADMIN, {
+        // AGENT_OWNED projects `role: 'owner'` (the caller is the owner); the
+        // admin flag lives on the session. Keying the #111 gate on
+        // `agent.role` would disable this admin's Approve on a blocked row.
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+        [`GET /api/agents/${AGENT_OWNED.id}/config`]: {
+          status: 200,
+          body: {
+            allowedHosts: [],
+            env: {},
+            configVersion: 1,
+            appliedGeneration: 1,
+            restartRequired: false,
+            updatedAt: null,
+          },
+        },
+        [`GET /api/agents/${AGENT_OWNED.id}/effective-policy`]: {
+          status: 200,
+          body: {
+            harness: 'ompbox',
+            network: { mode: 'open', globalAllow: ['*'], binaries: [], rules: [], hosts: [] },
+            apply: { mode: 'live', runningHarnessPicksUp: 'immediately' },
+          },
+        },
+        [`GET /api/agents/${AGENT_OWNED.id}/credentials`]: { status: 200, body: [] },
+        [`GET /api/agents/${AGENT_OWNED.id}/network-requests`]: {
+          status: 200,
+          body: {
+            requests: [makeNetworkRequest()],
+            pendingCount: 1,
+            sandboxPresent: true,
+            applyNote: 'live',
+          },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByRole('heading', { name: 'demo', level: 2 });
+    fireEvent.click(screen.getByRole('tab', { name: 'Configuration' }));
+    // The fixture row is policy-blocked (`blockedByPolicy: true`).
+    expect(await screen.findByText('github.com:443')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Approve' })).not.toBeDisabled();
   });
 
   it('the Configuration tab fetches the config only when selected (mountOnEnter)', async () => {

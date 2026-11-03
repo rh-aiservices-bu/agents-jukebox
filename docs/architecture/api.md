@@ -151,11 +151,18 @@ pending chunk with `chunkId`, `ruleName`, `endpoints` (`{host, port}`),
 `binary`, `origin` (`denial` | `advisor`), `stage`,
 `supersedesChunkId?` (omitted when empty), the four free-text fields
 `rationale`/`securityNotes`/`validationResult`/`applicationError` (each
-cut at 4096 characters with an `…` suffix), `hitCount`,
-`firstSeen`/`lastSeen` (ISO or null), and the ceiling projection
-`blockedHosts` (the deduped endpoint hosts outside
-`networkPolicy.globalAllow`, fail-closed via `adminCeilingAllows`) with
-`blockedByPolicy` = `blockedHosts.length > 0`. `pendingCount` =
+bounded at 4096 characters total, the cut marked with an `…` suffix),
+`hitCount`, `firstSeen`/`lastSeen` (ISO or null), and the ceiling
+projection: every endpoint host is normalized with `normalizeAgentHost`
+(the same helper #86's composer runs, so the flag can never contradict
+the composed rule) before the `adminCeilingAllows` compare —
+`blockedHosts` is the deduped normalized subset outside
+`networkPolicy.globalAllow` (fail-closed) and `blockedByPolicy` =
+`blockedHosts.length > 0`. Endpoint hosts the console cannot represent in
+a composed policy — an IP literal, a `*.` wildcard, anything
+`normalizeAgentHost` rejects — ride `unsupportedHosts` (original strings,
+deduped) and are excluded from `blockedHosts`; they make the request not
+approvable (400 on the approve route, see below). `pendingCount` =
 `requests.length`; `applyNote` is derived from #86's shipped
 `NETWORK_POLICY_APPLY` (`'live'` on 0.1.5); `sandboxPresent` is `true`.
 
@@ -168,32 +175,43 @@ failure — sanitized, the gateway code is logged, never echoed); 500.
 ### `POST /api/agents/:id/network-requests/:chunkId/approve` (#111)
 
 Who: owner, admin or shared (`requireOwner: false` — the ADR-012
-amendment governs; only `role === 'admin'` bypasses the ceiling refusal
-below). Body ignored (the SPA sends `{}`). The chunk is re-read from the
-gateway's pending set at decide time; the `reviewToken` is backend-only
-(never serialized to a response, never logged).
+amendment governs). The ceiling refusal below keys on the CALLER's admin
+flag, not the projected relationship role — `decideAgentAccess` projects
+owner first, so an admin who owns the agent is `role: 'owner'` and keeps
+the bypass. Body ignored (the SPA sends `{}`). The chunk is re-read from
+the gateway's pending set at decide time; the `reviewToken` is
+backend-only (never serialized to a response, never logged).
 
 Success: 200 `NetworkRequestDecisionResponse` computed locally — the
 fetched set minus the decided chunk re-projected as in GET (no second
 RPC), `decision: 'approved'`, `policyVersion` (string) and `policyHash`
-from the approve result. The gateway merges the rule live (S11 Q4);
-`agent_config` is NOT written, `restartRequired`/the banner is
-unaffected, `applyNote` stays `'live'`. The approved endpoints are
-recorded in `agent_approved_rules` (migration 007) after the gateway
-confirms, so a recreate/live-apply recomposes them (#86 reads the rows
-at the three composition sites); a failed record is logged and absorbed
-— success never turns into an error.
+from the approve result, and `decided: { chunkId, ruleName,
+blockedByPolicy, blockedHosts }` for the decided chunk as it read at
+decide time (the row is gone from `requests`, so an admin approving a
+ceiling-blocked host — `decided.blockedByPolicy: true` — must be told
+that #86 keeps the rule off the sandbox). The gateway merges the rule
+live (S11 Q4);`agent_config` is NOT written, `restartRequired`/the
+banner is unaffected, `applyNote` stays `'live'`. The approved endpoints
+are recorded in `agent_approved_rules` (migration 007) after the gateway
+confirms — normalized hosts only, so a stored row is always one the
+composer can read; a failed record is logged and absorbed — success never
+turns into an error.
 
 Errors (check order): 401; 404 `agent_not_found`; 404
 `network_request_not_found` (a malformed or unknown chunk id — one body,
 the caller can't tell the two apart; a chunk already left the pending
-set; or a vanished sandbox); 403 `network_request_blocked_by_policy` (a
-non-admin approving a host the admin policy blocks — an admin may
-approve, the row is recorded and the gateway merges, but #86's ceiling
-filter keeps the composed rule off the sandbox until the admin policy
-admits the host); 409 `network_request_stale` (the review token no
-longer matches the live inputs — reload and review again); 502
-`network_requests_unavailable`; 500.
+set; or a vanished sandbox); 400 `network_request_unsupported_host` (a
+chunk endpoint host the console cannot represent in a composed policy —
+an IP literal or a `*.` wildcard; refused for EVERY caller, admins
+included, before the decision RPC, and nothing is recorded); 403
+`network_request_blocked_by_policy` (a caller without the admin flag
+approving a host the admin policy blocks — an admin may approve, the row
+is recorded and the gateway merges, but #86's ceiling filter keeps the
+composed rule off the sandbox until the admin policy admits the host);
+409 `network_request_stale` (the review token no longer matches the live
+inputs, OR the chunk was decided meanwhile — a gateway
+`FAILED_PRECONDITION`, discriminated on the Connect code, reload and
+review again); 502 `network_requests_unavailable`; 500.
 
 ### `POST /api/agents/:id/network-requests/:chunkId/reject` (#111)
 
@@ -203,12 +221,13 @@ characters (`NETWORK_REQUEST_REASON_MAX_LENGTH`) give `invalid_body`.
 
 Success: 200 `NetworkRequestDecisionResponse` computed locally as in
 approve, `decision: 'rejected'`, `policyVersion: null`/`policyHash:
-null` (the reject RPC is void). Nothing is recorded and `agent_config`
-is untouched.
+null` (the reject RPC is void), plus `decided` as in approve. Nothing is
+recorded and `agent_config` is untouched.
 
-Errors (check order): 401; 400 `invalid_body`; 404 `agent_not_found`;
+Errors (check order): 401; 404 `agent_not_found`; 400 `invalid_body`;
 404 `network_request_not_found` (as in approve); 409
-`network_request_stale`; 502 `network_requests_unavailable`; 500.
+`network_request_stale` (stale token or decided meanwhile); 502
+`network_requests_unavailable`; 500.
 
 ### `PATCH /api/agents/:id`
 

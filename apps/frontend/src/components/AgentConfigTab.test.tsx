@@ -49,6 +49,7 @@ function tabProps(over: Partial<Parameters<typeof AgentConfigTab>[0]> = {}) {
     agent: AGENT_OWNED,
     status: 'off' as const,
     canManage: true,
+    isAdmin: false,
     ...over,
   };
 }
@@ -181,7 +182,9 @@ describe('AgentConfigTab', () => {
       },
       [`GET /api/agents/${shared.id}/credentials`]: { status: 200, body: [] },
     });
-    renderWithProviders(<AgentConfigTab agent={shared} status="running" canManage={false} />);
+    renderWithProviders(
+      <AgentConfigTab agent={shared} status="running" canManage={false} isAdmin={false} />,
+    );
     expect(await screen.findByText('Restart to apply')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Restart' })).not.toBeInTheDocument();
   });
@@ -393,7 +396,9 @@ describe('AgentConfigTab', () => {
       },
       [`GET /api/agents/${shared.id}/credentials`]: { status: 200, body: [] },
     });
-    renderWithProviders(<AgentConfigTab agent={shared} status="running" canManage={false} />);
+    renderWithProviders(
+      <AgentConfigTab agent={shared} status="running" canManage={false} isAdmin={false} />,
+    );
     expect(await screen.findByText('pypi.org')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Reset' })).not.toBeInTheDocument();
@@ -410,7 +415,12 @@ describe('AgentConfigTab', () => {
     stubApi(configHandlers({ restartRequired: true }));
     const running = makeAgent({ status: 'running' as const });
     renderWithProviders(
-      <AgentConfigTab agent={running} status={toSummary(running).status} canManage={true} />,
+      <AgentConfigTab
+        agent={running}
+        status={toSummary(running).status}
+        canManage={true}
+        isAdmin={false}
+      />,
     );
     expect(await screen.findByText('Restart to apply')).toBeInTheDocument();
     expect(

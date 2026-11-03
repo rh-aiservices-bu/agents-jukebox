@@ -566,7 +566,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           // REPLACES the whole policy, so a live apply composed without
           // them would wipe every approved rule off a running sandbox
           // (cross-issue contract, blueprint resolved question 2).
-          approvedRules: await store.listApprovedNetworkRules(req.params.id),
+          approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
           globalAllow: networkGlobalAllow,
         });
       } catch (err) {

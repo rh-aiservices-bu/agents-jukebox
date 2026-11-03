@@ -5,15 +5,25 @@
 // Authorized roles: `loadAgentForUser(req, id, { requireOwner: false })`
 // FIRST on all three routes — owner, admin and shared principals may read
 // and decide (the ADR-012 amendment governs over the issue title); only
-// `role === 'admin'` bypasses the ceiling refusal below (invariant 8: the
-// backend always re-decides, the UI is never the only gate).
+// the CALLER's admin flag (`callerFromRequest(req, adminGroup).admin`)
+// bypasses the ceiling refusal below — not the projected relationship
+// role, which is `owner` for an admin who owns the agent (invariant 8:
+// the backend always re-decides, the UI is never the only gate).
+//
+// Endpoint hosts are normalized with `normalizeAgentHost` before the
+// ceiling compare and before recording (the SAME helper the #86 composer
+// runs, so the flag can never disagree with the composed rule); a host it
+// refuses is collected into the wire `unsupportedHosts` and the decision
+// is refused with 400 `network_request_unsupported_host` for every
+// caller, admins included — the store has no delete path, so a recorded
+// unsupported host would permanently break every composition site.
 //
 // applyNote mapping — one source, `deriveApplyNote()`: derived from #86's
 // shipped `NETWORK_POLICY_APPLY` (policy/network.ts) —
 // `{ mode: 'live', runningHarnessPicksUp: 'immediately' }` → `'live'`;
 // `runningHarnessPicksUp: 'new-connections'` → `'new-connections-only'`;
-// `mode: 'restart-required'` or `'not-until-restart'` →
-// `'restart-required'`.
+// `mode: 'restart-required'` or `runningHarnessPicksUp: 'not-until-restart'`
+// → `'restart-required'`.
 //
 // Restart semantics (pinned): an approval is a host change under the
 // shipped #85/#86 semantics — the gateway merges the rule live (S11 Q4:
@@ -30,6 +40,7 @@ import {
   type NetworkRequest,
   type NetworkRequestDecisionResponse,
   type NetworkRequestsResponse,
+  normalizeAgentHost,
 } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
@@ -49,6 +60,7 @@ import {
   NETWORK_REQUEST_BLOCKED_BY_POLICY,
   NETWORK_REQUEST_NOT_FOUND,
   NETWORK_REQUEST_STALE,
+  NETWORK_REQUEST_UNSUPPORTED_HOST,
   NETWORK_REQUESTS_UNAVAILABLE,
 } from './access.js';
 import type { PendingNetworkRequestCounts } from './network-request-counts.js';
@@ -85,7 +97,7 @@ export function deriveApplyNote(apply: {
   mode: 'live' | 'restart-required';
   runningHarnessPicksUp: 'immediately' | 'new-connections' | 'not-until-restart';
 }): NetworkApplyNote {
-  if (apply.mode === 'restart-required' || apply.mode === ('not-until-restart' as never)) {
+  if (apply.mode === 'restart-required' || apply.runningHarnessPicksUp === 'not-until-restart') {
     return 'restart-required';
   }
   if (apply.runningHarnessPicksUp === 'new-connections') {
@@ -97,10 +109,11 @@ export function deriveApplyNote(apply: {
 const APPLY_NOTE: NetworkApplyNote = deriveApplyNote(NETWORK_POLICY_APPLY);
 
 // Cut + ellipsis: the four free-text fields are bounded at 4096 chars on
-// the wire (the proto fields are unbounded text; a runaway gateway string
-// would otherwise flood the UI card).
+// the wire IN TOTAL (the ellipsis is inside the cap — the proto fields are
+// unbounded text; a runaway gateway string would otherwise flood the UI
+// card).
 function boundText(v: string, max = 4096): string {
-  return v.length > max ? `${v.slice(0, max)}…` : v;
+  return v.length > max ? `${v.slice(0, max - 1)}…` : v;
 }
 
 // Local twin of validation.ts's module-private helpers (validation.ts stays
@@ -165,14 +178,42 @@ function parseRejectBody(body: unknown): Validated<string | undefined> {
 const CHUNK_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
 function projectChunk(chunk: DraftChunkView, ceiling: NetworkCeiling): NetworkRequest {
-  const endpoints = chunk.endpoints.map(({ host, port }) => ({ host, port }));
+  // Normalize every endpoint host once — the SAME helper the #86 composer
+  // runs (normalizeAgentHost, shared/src/agent-config.ts) so the flag can
+  // never disagree with the composed rule (spec constraint): an exact
+  // lowercase compare only after trim+lowercase.
+  const endpoints = chunk.endpoints.map(({ host, port }) => ({
+    host,
+    port,
+    normalized: normalizeAgentHost(host),
+  }));
+  // Hosts the console cannot represent in a composed policy — an IP
+  // literal, a `*.` wildcard, anything normalizeAgentHost rejects. #86's
+  // composer throws on them, so approving such a chunk would break every
+  // composition path for the agent (the store has no delete path). They
+  // are collected verbatim (deduped) for the wire and excluded from
+  // blockedHosts: "unsupported" is not "blocked by policy".
+  const unsupportedHosts = Array.from(
+    new Set(
+      endpoints
+        .filter((e) => e.normalized === undefined || e.normalized.startsWith('*.'))
+        .map((e) => e.host),
+    ),
+  );
+  const supported = endpoints.filter(
+    (e) => e.normalized !== undefined && !e.normalized.startsWith('*.'),
+  );
   const blockedHosts = Array.from(
-    new Set(endpoints.map((e) => e.host).filter((h) => !ceiling.allows(h))),
+    new Set(
+      supported
+        .filter((e) => !ceiling.allows(e.normalized as string))
+        .map((e) => e.normalized as string),
+    ),
   );
   const request: NetworkRequest = {
     chunkId: chunk.chunkId,
     ruleName: chunk.ruleName,
-    endpoints,
+    endpoints: supported.map((e) => ({ host: e.normalized as string, port: e.port })),
     binary: chunk.binary,
     origin: chunk.origin,
     stage: chunk.stage,
@@ -185,6 +226,7 @@ function projectChunk(chunk: DraftChunkView, ceiling: NetworkCeiling): NetworkRe
     lastSeen: chunk.lastSeen,
     blockedHosts,
     blockedByPolicy: blockedHosts.length > 0,
+    unsupportedHosts,
   };
   if (chunk.supersedesChunkId !== '') {
     request.supersedesChunkId = chunk.supersedesChunkId;
@@ -298,15 +340,29 @@ export function registerNetworkRequestRoutes(
         // nothing leaks.
         return reply.code(404).send(NETWORK_REQUEST_NOT_FOUND);
       }
-      // Ceiling (approve only): a non-admin may not approve a host the
-      // admin policy blocks. An admin may: the row is recorded and the
-      // gateway merges the rule, but #86's ceiling filter keeps the
-      // composed rule off the sandbox until the admin policy admits the
-      // host — no composition special-case.
-      const blockedHosts = Array.from(
-        new Set(chunk.endpoints.map((e) => e.host).filter((h) => !ceiling.allows(h))),
-      );
-      if (lookup.role !== 'admin' && blockedHosts.length > 0) {
+      // Ceiling + unsupported-host projection (approve only) — the SAME
+      // helpers as the list (projectChunk): normalizeAgentHost before the
+      // ceiling compare (an exact lowercase compare after trim+lowercase —
+      // the composer's own order), `unsupportedHosts` collected verbatim.
+      const projectedChunk = projectChunk(chunk, ceiling);
+      // Unsupported host (approve only): a chunk naming a host the #86
+      // composer refuses is refused for EVERY caller, admins included,
+      // BEFORE any gateway call — the row would permanently break every
+      // composition path for the agent (`agent_approved_rules` has no
+      // delete path). 400: the caller asked the console to store something
+      // it cannot represent.
+      if (projectedChunk.unsupportedHosts.length > 0) {
+        return reply.code(400).send(NETWORK_REQUEST_UNSUPPORTED_HOST);
+      }
+      // Ceiling: keyed on the CALLER's admin flag, not the projected
+      // relationship role — decideAgentAccess projects owner first, so an
+      // admin who owns the agent is `role: 'owner'` and a `role !==
+      // 'admin'` check would refuse them (round-1 H2). An admin may
+      // approve: the row is recorded and the gateway merges the rule, but
+      // #86's ceiling filter keeps the composed rule off the sandbox until
+      // the admin policy admits the host — no composition special-case.
+      const caller = callerFromRequest(req, adminGroup);
+      if (!caller.admin && projectedChunk.blockedHosts.length > 0) {
         return reply.code(403).send(NETWORK_REQUEST_BLOCKED_BY_POLICY);
       }
       let result: DraftDecisionResult;
@@ -337,9 +393,13 @@ export function registerNetworkRequestRoutes(
           agentId: lookup.agent.id,
           chunkId: req.params.chunkId,
           ruleName: chunk.ruleName,
-          endpoints: chunk.endpoints.map(({ host, port }) => ({ host, port })),
+          // The NORMALIZED hosts only (round-1 H3: the raw gateway host is
+          // verbatim for the wire, but the row the composer reads must be
+          // one the composer admits — an unsupported host was already
+          // refused above, so every remaining endpoint normalizes).
+          endpoints: projectedChunk.endpoints,
           binaries: chunk.binaries.length > 0 ? chunk.binaries : [chunk.binary].filter(Boolean),
-          approvedBy: callerFromRequest(req, adminGroup).sub,
+          approvedBy: caller.sub,
         });
       } catch (err) {
         req.log.error(
@@ -348,7 +408,11 @@ export function registerNetworkRequestRoutes(
         );
       }
       // Response computed locally — remaining chunks (fetched set minus
-      // the decided one), no second RPC.
+      // the decided one), no second RPC. `decided` carries the decided
+      // chunk as it read at decide time (an admin's approval of a
+      // ceiling-blocked host succeeds, but the composed rule stays off the
+      // sandbox until the admin policy admits the host — the decided row
+      // is gone from `requests`, so it cannot be inferred).
       const remaining = policy.chunks.filter((c) => c.chunkId !== req.params.chunkId);
       const projected = projectRequests(remaining, ceiling);
       const response: NetworkRequestDecisionResponse = {
@@ -358,6 +422,12 @@ export function registerNetworkRequestRoutes(
         decision: 'approved',
         policyVersion: String(result.policyVersion),
         policyHash: result.policyHash,
+        decided: {
+          chunkId: projectedChunk.chunkId,
+          ruleName: projectedChunk.ruleName,
+          blockedByPolicy: projectedChunk.blockedByPolicy,
+          blockedHosts: projectedChunk.blockedHosts,
+        },
       };
       counts.invalidate(lookup.agent.id);
       return reply.code(200).send(response);
@@ -398,8 +468,14 @@ export function registerNetworkRequestRoutes(
       if (chunk === undefined) {
         return reply.code(404).send(NETWORK_REQUEST_NOT_FOUND);
       }
+      const projectedChunk = projectChunk(chunk, ceiling);
       try {
-        await drafts.rejectDraftChunk(lookup.agent.sandboxName, req.params.chunkId, v.value);
+        await drafts.rejectDraftChunk(
+          lookup.agent.sandboxName,
+          req.params.chunkId,
+          v.value,
+          chunk.reviewToken,
+        );
       } catch (err) {
         if (isStaleDraftDecision(err)) {
           return reply.code(409).send(NETWORK_REQUEST_STALE);
@@ -410,7 +486,9 @@ export function registerNetworkRequestRoutes(
         );
         return reply.code(502).send(NETWORK_REQUESTS_UNAVAILABLE);
       }
-      // Reject writes nothing (no row, no config bump).
+      // Reject writes nothing (no row, no config bump). `decided` carries
+      // the decided chunk as it read at decide time — the decided row is
+      // gone from `requests`, so it cannot be inferred.
       const remaining = policy.chunks.filter((c) => c.chunkId !== req.params.chunkId);
       const projected = projectRequests(remaining, ceiling);
       const response: NetworkRequestDecisionResponse = {
@@ -420,6 +498,12 @@ export function registerNetworkRequestRoutes(
         decision: 'rejected',
         policyVersion: null,
         policyHash: null,
+        decided: {
+          chunkId: projectedChunk.chunkId,
+          ruleName: projectedChunk.ruleName,
+          blockedByPolicy: projectedChunk.blockedByPolicy,
+          blockedHosts: projectedChunk.blockedHosts,
+        },
       };
       counts.invalidate(lookup.agent.id);
       return reply.code(200).send(response);

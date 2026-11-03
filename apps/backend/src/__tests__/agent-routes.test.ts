@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { type Agent, HARNESS_BINARIES } from '@agents-jukebox/shared';
+import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentStore } from '../agents/store.js';
@@ -1698,6 +1699,54 @@ describe('GET /api/agents list behavior', () => {
     const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
     expect(res.statusCode).toBe(500);
     expect(res.json()).toEqual({ error: { code: 'internal', message: 'internal error' } });
+  });
+});
+
+describe('GET /api/agents badge fill (#111)', () => {
+  it('fills pendingNetworkRequests for an agent the sweep read, absent for one it omitted', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    // agentA's sandbox has two pending chunks; agentB's read fails → the
+    // counts map omits it → the field must stay ABSENT (JSON-shape contract).
+    const drafts = {
+      getDraftPolicy: async (sandbox: string) => {
+        if (sandbox === agentA.sandboxName) {
+          return { chunks: [{} as never, {} as never], rollingSummary: '' };
+        }
+        throw new SdkError('rpc', 'gateway down');
+      },
+      approveDraftChunk: async () => ({ policyVersion: 1, policyHash: 'h' }),
+      rejectDraftChunk: async () => undefined,
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        drafts,
+      },
+    });
+    try {
+      const res = await withSession(app, ADMIN)({ method: 'GET', url: '/api/agents' });
+      expect(res.statusCode).toBe(200);
+      const list = res.json() as Array<Record<string, unknown>>;
+      const a = list.find((item) => item.id === agentA.id);
+      const b = list.find((item) => item.id === agentB.id);
+      expect(a?.pendingNetworkRequests).toBe(2);
+      expect(b !== undefined && 'pendingNetworkRequests' in b).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('no agent carries the field when the counts dep is not wired', async () => {
+    const res = await withSession(ctx.app, ADMIN)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    for (const item of res.json() as Array<Record<string, unknown>>) {
+      expect('pendingNetworkRequests' in item).toBe(false);
+    }
   });
 });
 

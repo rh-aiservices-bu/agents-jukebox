@@ -9,6 +9,7 @@ import type { Agent } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { deriveApplyNote } from '../agents/network-requests.js';
 import type { AgentStore } from '../agents/store.js';
 import type { AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
@@ -92,7 +93,7 @@ interface FakeDraftPolicyGateway {
     sandbox: string;
     chunkId?: string;
     reviewToken?: string;
-    requestId?: string;
+    reason?: string;
   }>;
   chunks: DraftChunkView[];
   failWith?: () => unknown;
@@ -107,7 +108,12 @@ interface FakeDraftPolicyGateway {
     chunkId: string,
     reviewToken: string,
   ) => Promise<DraftDecisionResult>;
-  rejectDraftChunk: (sandbox: string, chunkId: string, reason?: string) => Promise<void>;
+  rejectDraftChunk: (
+    sandbox: string,
+    chunkId: string,
+    reason: string | undefined,
+    reviewToken: string,
+  ) => Promise<void>;
 }
 
 function createFakeDraftPolicyGateway(opts?: {
@@ -123,7 +129,7 @@ function createFakeDraftPolicyGateway(opts?: {
     approveWith: opts?.approveWith,
     rejectWith: opts?.rejectWith,
     async getDraftPolicy(sandbox, opts2) {
-      gateway.calls.push({ op: 'getDraftPolicy', sandbox, requestId: opts2?.statusFilter });
+      gateway.calls.push({ op: 'getDraftPolicy', sandbox, reason: opts2?.statusFilter });
       if (gateway.failWith !== undefined) {
         throw gateway.failWith();
       }
@@ -139,8 +145,14 @@ function createFakeDraftPolicyGateway(opts?: {
       }
       return { policyVersion: 10, policyHash: 'abc123' };
     },
-    async rejectDraftChunk(sandbox, chunkId, reason) {
-      gateway.calls.push({ op: 'rejectDraftChunk', sandbox, chunkId, requestId: reason });
+    async rejectDraftChunk(sandbox, chunkId, reason, reviewToken) {
+      gateway.calls.push({
+        op: 'rejectDraftChunk',
+        sandbox,
+        chunkId,
+        reason,
+        reviewToken,
+      });
       if (gateway.rejectWith !== undefined) {
         throw gateway.rejectWith();
       }
@@ -298,15 +310,52 @@ describe('GET /api/agents/:id/network-requests', () => {
     expect(c2.blockedHosts).toEqual(['api.example.com']);
   });
 
-  it('free text > 4096 chars is cut with an ellipsis', async () => {
+  it('free text > 4096 chars is cut with an ellipsis INSIDE the 4096 cap', async () => {
     const long = 'x'.repeat(5000);
     ctx = await setup({
       gateway: { chunks: [draftChunk({ chunkId: 'c1', rationale: long })] },
     });
     const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: requestsUrl(ctx.agentA) });
     const body = res.json();
-    expect(body.requests[0].rationale.length).toBe(4097);
+    expect(body.requests[0].rationale.length).toBe(4096);
     expect(body.requests[0].rationale.endsWith('…')).toBe(true);
+  });
+
+  it('an IP literal is listed as unsupportedHosts, never as blockedByPolicy', async () => {
+    ctx = await setup({
+      // The shipped default open ceiling: an IP literal is representability-
+      // blocked, not policy-blocked.
+      gateway: {
+        chunks: [draftChunk({ chunkId: 'ip', endpoints: [{ host: '8.8.8.8', port: 53 }] })],
+      },
+    });
+    const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: requestsUrl(ctx.agentA) });
+    expect(res.statusCode).toBe(200);
+    const request = res.json().requests[0];
+    expect(request.unsupportedHosts).toEqual(['8.8.8.8']);
+    expect(request.blockedByPolicy).toBe(false);
+    expect(request.blockedHosts).toEqual([]);
+  });
+
+  it('blockedHosts dedupes two endpoints on one host', async () => {
+    ctx = await setup({
+      narrowCeiling: true,
+      gateway: {
+        chunks: [
+          draftChunk({
+            chunkId: 'dup',
+            endpoints: [
+              { host: 'api.example.com', port: 80 },
+              { host: 'api.example.com', port: 443 },
+            ],
+          }),
+        ],
+      },
+    });
+    const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: requestsUrl(ctx.agentA) });
+    const request = res.json().requests[0];
+    expect(request.blockedHosts).toEqual(['api.example.com']);
+    expect(request.blockedHosts).toHaveLength(1);
   });
 });
 
@@ -319,7 +368,7 @@ describe('POST …/approve', () => {
     await ctx.app.close();
   });
 
-  it('happy path: 200, decision approved, policyVersion stringified, row recorded, counts invalidated', async () => {
+  it('happy path: 200, decision approved, policyVersion stringified, decided carried, row recorded, counts invalidated', async () => {
     const res = await withSession(
       ctx.app,
       OWNER,
@@ -335,6 +384,12 @@ describe('POST …/approve', () => {
     expect(body.policyHash).toBe('abc123');
     expect(body.pendingCount).toBe(0);
     expect(body.sandboxPresent).toBe(true);
+    expect(body.decided).toEqual({
+      chunkId: 'allow_github_com_80',
+      ruleName: 'allow_allow_github_com_80',
+      blockedByPolicy: false,
+      blockedHosts: [],
+    });
     // Row recorded (store assert).
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
     expect(rows).toEqual([{ host: 'example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
@@ -381,8 +436,181 @@ describe('POST …/approve', () => {
       payload: {},
     });
     expect(res.statusCode).toBe(200);
+    // The decided chunk rides the response (round-1 L4): an admin's
+    // approval of a ceiling-blocked host succeeds but #86 keeps the rule
+    // off the sandbox — the decided row is gone from `requests`.
+    expect(res.json().decided).toEqual({
+      chunkId: 'blocked',
+      ruleName: 'allow_blocked',
+      blockedByPolicy: true,
+      blockedHosts: ['api.example.com'],
+    });
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
     expect(rows).toEqual([{ host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+  });
+
+  it('an admin WHO OWNS the agent approves a blocked host -> 200 (the caller admin flag, not the projected role)', async () => {
+    // round-1 H2: decideAgentAccess projects owner first, so this caller is
+    // `role: 'owner'` — the old `role !== 'admin'` check refused them.
+    const store = createMemoryAgentStore();
+    const adminOwned = await store.createAgent({
+      id: 'c0000000-0000-4000-8000-000000000003',
+      name: 'admin-owned',
+      description: '',
+      ownerSub: ADMIN.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: 'agent-c0000000-0000-4000-8000-000000000003',
+      sharedVolumeName: null,
+    });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        networkGlobalAllow: ['example.com'],
+        drafts: createFakeDraftPolicyGateway({
+          chunks: [
+            draftChunk({ chunkId: 'blocked', endpoints: [{ host: 'api.example.com', port: 443 }] }),
+          ],
+        }),
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        ADMIN,
+      )({
+        method: 'POST',
+        url: `/api/agents/${adminOwned.id}/network-requests/blocked/approve`,
+        payload: {},
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().decided.blockedByPolicy).toBe(true);
+      const rows = await store.listApprovedNetworkRules(adminOwned.id);
+      expect(rows).toEqual([{ host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a mixed-case host matches the ceiling after normalization and stores the lowercase host', async () => {
+    await ctx.app.close();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        networkGlobalAllow: ['api.example.com'],
+        drafts: createFakeDraftPolicyGateway({
+          chunks: [
+            draftChunk({ chunkId: 'cased', endpoints: [{ host: 'API.Example.COM', port: 443 }] }),
+          ],
+        }),
+      },
+    });
+    try {
+      const listed = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/network-requests` });
+      const request = listed.json().requests[0];
+      // The flag must not contradict the composed rule (round-1 M4).
+      expect(request.blockedByPolicy).toBe(false);
+      expect(request.blockedHosts).toEqual([]);
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/network-requests/cased/approve`,
+        payload: {},
+      });
+      expect(res.statusCode).toBe(200);
+      const rows = await store.listApprovedNetworkRules(agentA.id);
+      expect(rows).toEqual([{ host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    ['an IP literal', '8.8.8.8', 53],
+    ['a *. wildcard', '*.example.com', 443],
+  ] as const)(
+    'an unsupported host (%s) -> 400 network_request_unsupported_host for EVERY caller, nothing recorded',
+    async (_label, host, port) => {
+      ctx = await setup({
+        // The default `['*']` ceiling admits everything — proving the
+        // refusal is about representability, not the admin policy.
+        gateway: { chunks: [draftChunk({ chunkId: 'poison', endpoints: [{ host, port }] })] },
+      });
+      for (const principal of [OWNER, ADMIN] as const) {
+        const res = await withSession(
+          ctx.app,
+          principal,
+        )({
+          method: 'POST',
+          url: decideUrl(ctx.agentA, 'poison', 'approve'),
+          payload: {},
+        });
+        expect(res.statusCode).toBe(400);
+        expectErrorBody(res.json(), 'network_request_unsupported_host');
+      }
+      // No gateway decision call, no row recorded.
+      expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
+      const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
+      expect(rows).toEqual([]);
+      // The composition surface is untouched — the follow-up GET stays 200.
+      const effective = await withSession(
+        ctx.app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${ctx.agentA.id}/effective-policy` });
+      expect(effective.statusCode).toBe(200);
+    },
+  );
+
+  it('stale token by CODE (connectCode 9, any message) -> 409 network_request_stale', async () => {
+    ctx = await setup({
+      gateway: {
+        approveWith: () =>
+          new SdkError('rpc', 'chunk already decided meanwhile', { connectCode: 9 }),
+      },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'allow_github_com_80', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(409);
+    expectErrorBody(res.json(), 'network_request_stale');
+  });
+
+  it('a non-FailedPrecondition connectCode (13) stays a 502', async () => {
+    ctx = await setup({
+      gateway: {
+        approveWith: () => new SdkError('rpc', 'internal gateway error', { connectCode: 13 }),
+      },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'allow_github_com_80', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(502);
+    expectErrorBody(res.json(), 'network_requests_unavailable');
   });
 
   it('unknown chunk id -> 404 network_request_not_found', async () => {
@@ -519,8 +747,13 @@ describe('POST …/approve', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(JSON.stringify(res.body)).not.toContain(REVIEW_TOKEN_SENTINEL);
-    // Also exercise the error paths that carry gateway context.
-    const stale = await withSession(
+    // Error leg (round-1 L1): the gateway failure ECHOES the token in its
+    // message — the fixed 502 body and every captured log line must still
+    // lack it (a route logging `err`/`err.message` fails this).
+    ctx.gateway.calls.length = 0;
+    ctx.gateway.approveWith = () =>
+      new SdkError('rpc', `gateway rejected the review token ${REVIEW_TOKEN_SENTINEL}`);
+    const failed = await withSession(
       ctx.app,
       OWNER,
     )({
@@ -528,11 +761,13 @@ describe('POST …/approve', () => {
       url: decideUrl(ctx.agentA, 'allow_github_com_80', 'approve'),
       payload: {},
     });
-    void stale;
+    expect(failed.statusCode).toBe(502);
+    expectErrorBody(failed.json(), 'network_requests_unavailable');
+    expect(JSON.stringify(failed.body)).not.toContain(REVIEW_TOKEN_SENTINEL);
     expect(lines.join('')).not.toContain(REVIEW_TOKEN_SENTINEL);
   });
 
-  it('the facade received the chunk token and a deterministic requestId', async () => {
+  it('the facade received the chunk token and the agent sandbox name', async () => {
     const res = await withSession(
       ctx.app,
       OWNER,
@@ -546,6 +781,76 @@ describe('POST …/approve', () => {
     expect(approveCall).toBeDefined();
     expect(approveCall?.reviewToken).toBe(REVIEW_TOKEN_SENTINEL);
     expect(approveCall?.sandbox).toBe(ctx.agentA.sandboxName);
+  });
+
+  it.each([
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+  ] as const)(
+    '%s approves -> 200 and the row is recorded (requireOwner: false)',
+    async (_label, principal) => {
+      const res = await withSession(
+        ctx.app,
+        principal,
+      )({
+        method: 'POST',
+        url: decideUrl(ctx.agentA, 'allow_github_com_80', 'approve'),
+        payload: {},
+      });
+      expect(res.statusCode).toBe(200);
+      const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
+      expect(rows).toEqual([{ host: 'example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+    },
+  );
+
+  it('STRANGER approves -> 404 agent_not_found (the role check happens first)', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'allow_github_com_80', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+  });
+
+  it('unauthenticated approve -> 401 (global gate)', async () => {
+    const res = await ctx.app.inject({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'allow_github_com_80', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('a successful decision invalidates the badge cache: the next list GET re-reads the gateway', async () => {
+    const badgeReads = (): number =>
+      ctx.gateway.calls.filter(
+        (c) => c.op === 'getDraftPolicy' && c.sandbox === ctx.agentA.sandboxName,
+      ).length;
+    // Warm the badge cache (one sweep read).
+    await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
+    expect(badgeReads()).toBe(1);
+    // The decision's own pending read + the invalidation.
+    await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'allow_github_com_80', 'approve'),
+      payload: {},
+    });
+    const afterDecision = badgeReads();
+    expect(afterDecision).toBe(2);
+    // The invalidated entry forces a fresh sweep read (a TTL hit would add
+    // zero) — the mutation this catches is dropping counts.invalidate().
+    await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
+    expect(badgeReads()).toBe(afterDecision + 1);
+    // And the fresh entry is cached again: a third list GET adds nothing.
+    await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
+    expect(badgeReads()).toBe(afterDecision + 1);
   });
 });
 
@@ -654,5 +959,130 @@ describe('POST …/reject', () => {
     });
     expect(res.statusCode).toBe(409);
     expectErrorBody(res.json(), 'network_request_stale');
+  });
+
+  it('decided meanwhile (connectCode 9, different message) -> 409 network_request_stale', async () => {
+    ctx = await setup({
+      gateway: {
+        rejectWith: () =>
+          new SdkError('rpc', 'chunk was decided by another reviewer', {
+            connectCode: 9,
+          }),
+      },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'allow_github_com_80', 'reject'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(409);
+    expectErrorBody(res.json(), 'network_request_stale');
+  });
+
+  it('the decision response carries `decided` with the chunk as it read at decide time', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'allow_github_com_80', 'reject'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().decided).toEqual({
+      chunkId: 'allow_github_com_80',
+      ruleName: 'allow_allow_github_com_80',
+      blockedByPolicy: false,
+      blockedHosts: [],
+    });
+    // The request carries the reason (and the token rides the digest only).
+    const rejectCall = ctx.gateway.calls.find((c) => c.op === 'rejectDraftChunk');
+    expect(rejectCall?.reviewToken).toBe(REVIEW_TOKEN_SENTINEL);
+  });
+
+  it.each([
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+  ] as const)(
+    '%s rejects -> 200, nothing recorded (requireOwner: false)',
+    async (_label, principal) => {
+      const res = await withSession(
+        ctx.app,
+        principal,
+      )({
+        method: 'POST',
+        url: decideUrl(ctx.agentA, 'allow_github_com_80', 'reject'),
+        payload: { reason: 'not needed' },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().decision).toBe('rejected');
+      const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
+      expect(rows).toEqual([]);
+    },
+  );
+
+  it('STRANGER rejects -> 404 agent_not_found', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'allow_github_com_80', 'reject'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+  });
+
+  it('unauthenticated reject -> 401 (global gate)', async () => {
+    const res = await ctx.app.inject({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'allow_github_com_80', 'reject'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('authorization precedes validation: a stranger with an invalid body -> 404, not 400', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'allow_github_com_80', 'reject'),
+      payload: { reason: 'r'.repeat(501) },
+    });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+  });
+});
+
+describe('deriveApplyNote (#111)', () => {
+  // All three output mappings — pins the "#86's NETWORK_POLICY_APPLY is the
+  // single source" contract (a hardcoded 'live' in the route would not
+  // change these, but the mapping itself is now covered).
+  it('maps the shipped live/immediately shape to live', () => {
+    expect(deriveApplyNote({ mode: 'live', runningHarnessPicksUp: 'immediately' })).toBe('live');
+  });
+
+  it('maps new-connections to new-connections-only', () => {
+    expect(deriveApplyNote({ mode: 'live', runningHarnessPicksUp: 'new-connections' })).toBe(
+      'new-connections-only',
+    );
+  });
+
+  it('maps restart-required mode to restart-required', () => {
+    expect(
+      deriveApplyNote({ mode: 'restart-required', runningHarnessPicksUp: 'immediately' }),
+    ).toBe('restart-required');
+  });
+
+  it('maps a not-until-restart refresh to restart-required even in live mode', () => {
+    expect(deriveApplyNote({ mode: 'live', runningHarnessPicksUp: 'not-until-restart' })).toBe(
+      'restart-required',
+    );
   });
 });

@@ -123,6 +123,28 @@ describeWithDatabase('approved network rules store (integration)', () => {
     });
   });
 
+  it('an endpoint the CHECK would refuse is filtered, not fatal: the valid row survives', async () => {
+    await withAgentsDb(async (pool) => {
+      const agentId = await createTestAgent(pool, 'partial-insert');
+      await recordApprovedNetworkRule(pool, {
+        agentId,
+        chunkId: 'chunk_mixed',
+        ruleName: 'mixed',
+        // The second endpoint violates the port CHECK and the composer's
+        // host rule — one bad row must not abort the atomic multi-row
+        // INSERT and lose the valid endpoint with it (round-1 M6/L2).
+        endpoints: [
+          { host: 'api.example.com', port: 443 },
+          { host: '', port: 0 },
+        ],
+        binaries: ['/usr/bin/curl'],
+        approvedBy: 'owner-sub',
+      });
+      const rows = await listApprovedNetworkRules(pool, agentId);
+      expect(rows).toEqual([{ host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+    });
+  });
+
   it('a port outside 1..65535 violates the CHECK', async () => {
     await withAgentsDb(async (pool) => {
       const agentId = await createTestAgent(pool, 'port-check');

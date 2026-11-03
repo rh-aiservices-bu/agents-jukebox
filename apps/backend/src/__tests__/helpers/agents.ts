@@ -3,7 +3,7 @@
 // database. Access resolution reuses the real `resolveAgentAccess`, so the
 // matching logic under test is the production one, not a reimplementation.
 import type { Agent, AgentShare, AgentStatus, NetworkPolicyRule } from '@agents-jukebox/shared';
-import { AGENT_ID_PATTERN, agentSandboxName } from '@agents-jukebox/shared';
+import { AGENT_ID_PATTERN, agentSandboxName, normalizeAgentHost } from '@agents-jukebox/shared';
 import type { AgentLimits } from '../../agents/limits.js';
 import {
   type AgentRuntime,
@@ -131,20 +131,12 @@ export function createMemoryAgentStore(opts?: {
     return { ...agent };
   }
 
-  // #111: the approved-rule rows (agent → rows) and the call log the
-  // approved-rule route tests assert on.
+  // #111: the approved-rule rows (agent → rows), mirroring the
+  // agent_approved_rules table.
   const approvedRulesByAgent = new Map<
     string,
     Array<{ chunkId: string; host: string; port: number; binaries: string[] }>
   >();
-  const approvedRuleCalls: Array<{
-    agentId: string;
-    chunkId: string;
-    ruleName: string;
-    endpoints: Array<{ host: string; port: number }>;
-    binaries: readonly string[];
-    approvedBy: string;
-  }> = [];
 
   return {
     async listVisibleAgents(principal) {
@@ -418,11 +410,27 @@ export function createMemoryAgentStore(opts?: {
       );
     },
     async recordApprovedNetworkRule(input) {
-      if (input.endpoints.length === 0 || !AGENT_ID_PATTERN.test(input.agentId)) {
+      if (!AGENT_ID_PATTERN.test(input.agentId)) {
+        return;
+      }
+      // Mirrors the SQL store's defence in depth: only endpoints the
+      // composer and the CHECK can read survive (a normalized,
+      // non-wildcard host and an integer port 1..65535).
+      const endpoints = input.endpoints.filter(({ host, port }) => {
+        const normalized = normalizeAgentHost(host);
+        return (
+          normalized !== undefined &&
+          !normalized.startsWith('*.') &&
+          Number.isInteger(port) &&
+          port >= 1 &&
+          port <= 65535
+        );
+      });
+      if (endpoints.length === 0) {
         return;
       }
       const rows = approvedRulesByAgent.get(input.agentId) ?? [];
-      for (const endpoint of input.endpoints) {
+      for (const endpoint of endpoints) {
         rows.push({
           chunkId: input.chunkId,
           host: endpoint.host,
@@ -431,7 +439,6 @@ export function createMemoryAgentStore(opts?: {
         });
       }
       approvedRulesByAgent.set(input.agentId, rows);
-      approvedRuleCalls.push({ ...input, endpoints: [...input.endpoints] });
     },
   };
 }

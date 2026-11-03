@@ -100,7 +100,7 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
     // same pattern as the credentials block below).
     const drafts = options.agents.drafts;
     const pendingNetworkRequestCounts = drafts
-      ? createPendingNetworkRequestCounts({ drafts })
+      ? createPendingNetworkRequestCounts({ drafts, log: app.log })
       : undefined;
     registerAgentRoutes(app, {
       store,

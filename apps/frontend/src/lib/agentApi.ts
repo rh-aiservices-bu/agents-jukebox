@@ -17,6 +17,7 @@ import {
   type EffectivePolicy,
   type NetworkRequestDecisionResponse,
   type NetworkRequestsResponse,
+  type RejectNetworkRequestBody,
   type ReplaceSharesResponse,
   type ShareGrantRequest,
   type TermTicketResponse,
@@ -146,9 +147,10 @@ export function rejectNetworkRequest(
   chunkId: string,
   reason?: string,
 ): Promise<NetworkRequestDecisionResponse> {
+  const body: RejectNetworkRequestBody = reason === undefined ? {} : { reason };
   return apiJson<NetworkRequestDecisionResponse>(
     agentNetworkRequestDecisionPath(id, chunkId, 'reject'),
-    jsonRequest('POST', reason === undefined ? {} : { reason }),
+    jsonRequest('POST', body),
   );
 }
 
@@ -182,7 +184,10 @@ export const AGENT_NOT_RUNNING_MESSAGE = 'The agent is not running.';
 export const CREDENTIAL_NAME_TAKEN_MESSAGE =
   'A credential with this name already exists for this agent.';
 
-// #111 — pending network-request review constants + error mapping.
+// #111 — pending network-request review constants + error mapping. The
+// reload copy serves both a stale token (409) and a decided-elsewhere or
+// vanished request (404 `network_request_not_found`): the remedy is the
+// same — reload the live inputs and review again.
 export const NETWORK_REQUEST_BLOCKED_MESSAGE =
   'This host is blocked by the administrator\u2019s network policy. An administrator can approve it.';
 export const NETWORK_REQUEST_STALE_MESSAGE =
@@ -201,8 +206,11 @@ export function mapLifecycleError(err: unknown): string {
 }
 
 // #111 — the review list's error mapping (NetworkRequestsList): the ceiling
-// refusal and the stale token get fixed copy, a 404 means the agent (or the
-// pending set) is gone, everything else is generic.
+// refusal and the stale token get fixed copy, a 404 `network_request_not_found`
+// (decided elsewhere, or the sandbox vanished) gets the reload copy, a missing
+// agent gets the gone copy, and any other `ApiError` falls back to the
+// server's own fixed message (the backend never echoes a submitted value —
+// invariant 3).
 export function mapNetworkRequestError(err: unknown): string {
   if (err instanceof ApiError) {
     switch (err.code) {
@@ -210,8 +218,12 @@ export function mapNetworkRequestError(err: unknown): string {
         return NETWORK_REQUEST_BLOCKED_MESSAGE;
       case 'network_request_stale':
         return NETWORK_REQUEST_STALE_MESSAGE;
+      case 'network_request_not_found':
+        return NETWORK_REQUEST_STALE_MESSAGE;
       case 'agent_not_found':
         return AGENT_GONE_MESSAGE;
+      default:
+        return err.message;
     }
   }
   return UNEXPECTED_ERROR_MESSAGE;

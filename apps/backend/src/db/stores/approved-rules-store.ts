@@ -10,7 +10,11 @@
 // `Queryable` first arg, a `<Row>` interface, `$n` parameters only, no
 // ORM, no pool singleton.
 
-import { AGENT_ID_PATTERN, type ApprovedNetworkRule } from '@agents-jukebox/shared';
+import {
+  AGENT_ID_PATTERN,
+  type ApprovedNetworkRule,
+  normalizeAgentHost,
+} from '@agents-jukebox/shared';
 
 import type { Queryable } from '../connection.js';
 
@@ -72,14 +76,32 @@ export async function recordApprovedNetworkRule(
   db: Queryable,
   input: ApprovedRuleRowInput,
 ): Promise<void> {
-  if (input.endpoints.length === 0 || !AGENT_ID_PATTERN.test(input.agentId)) {
+  if (!AGENT_ID_PATTERN.test(input.agentId)) {
+    return;
+  }
+  // Defence in depth (round-1 M6/L2): only endpoints the composer and the
+  // CHECK can read survive the insert — a normalized, non-wildcard host
+  // and an integer port 1..65535. One refused endpoint would abort the
+  // ATOMIC multi-row INSERT and lose every valid endpoint of the chunk
+  // with it, so they are filtered here; if none survive, no query runs.
+  const endpoints = input.endpoints.filter(({ host, port }) => {
+    const normalized = normalizeAgentHost(host);
+    return (
+      normalized !== undefined &&
+      !normalized.startsWith('*.') &&
+      Number.isInteger(port) &&
+      port >= 1 &&
+      port <= 65535
+    );
+  });
+  if (endpoints.length === 0) {
     return;
   }
   const values: unknown[] = [input.agentId, input.ruleName, input.binaries, input.approvedBy];
   const rows: string[] = [];
   // $1 = agentId, $2 = ruleName, $3 = binaries (one array reused),
   // $4 = approvedBy; each endpoint row binds its own chunkId/host/port.
-  for (const endpoint of input.endpoints) {
+  for (const endpoint of endpoints) {
     const chunkIdParam = `$${values.length + 1}`;
     values.push(input.chunkId);
     const hostParam = `$${values.length + 1}`;

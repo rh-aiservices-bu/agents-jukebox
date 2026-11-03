@@ -143,8 +143,19 @@ Landed in 9.8 (#111, backend half): the gateway service client drives
 `apps/backend/src/gateway/client.ts` (workspace-scoped raw RPCs with
 `workspaceScope`); `GET/POST /api/agents/:id/network-requests…` surface
 the pending chunks to owner/admin/shared callers with the admin ceiling
-as the non-admin refusal (only `role === 'admin'` approves a blocked
-host); the review token is backend-only — never serialized to a
+as the non-admin refusal — keyed on the CALLER's admin flag, not the
+projected relationship role, so an admin who owns the agent keeps the
+bypass; endpoint hosts are normalized with `normalizeAgentHost` before
+the ceiling compare and before recording, and a host the #86 composer
+cannot represent (an IP literal, a `*.` wildcard — surfaced as
+`unsupportedHosts` on the list wire) is refused with 400
+`network_request_unsupported_host` for every caller, admins included, so
+no stored row can break the agent's composition surface; a decided
+meanwhile `FAILED_PRECONDITION` (matched on the Connect code, not only
+the recorded message) answers 409 `network_request_stale`; the decision
+response carries `decided` (the decided chunk's `blockedByPolicy` /
+`blockedHosts`, which is how an admin's approval of a blocked host is
+reported). The review token is backend-only — never serialized to a
 response, never logged (redact paths + a sentinel test). Approved
 endpoints are recorded in `agent_approved_rules` (migration 007) after
 the gateway confirms, and #86's composer reads the rows at the three

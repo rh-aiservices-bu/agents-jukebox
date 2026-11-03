@@ -1,7 +1,9 @@
 // Pending network-request badge counts (#111): a TTL cache over
 // `getDraftPolicy(statusFilter: 'pending')` per visible agent, feeding
 // `AgentSummary.pendingNetworkRequests` in the list handler. The route and
-// the UI never branch on it — one `countsFor(agents)` per list call.
+// the UI never branch on it — one `countsFor(agents)` per list call, with
+// an injectable warn sink (app.ts wires the Fastify `app.log`) that fires
+// ONE `warn({ agentId, code })` per failing agent per sweep.
 //
 // S11 Q4 partial: `watchSandbox` ran but no `draftPolicyUpdate` event was
 // captured on 0.1.5 → TTL polling only, no subscription. If a later
@@ -28,14 +30,20 @@ export interface PendingNetworkRequestCounts {
 export function createPendingNetworkRequestCounts(deps: {
   drafts: Pick<GatewayClient, 'getDraftPolicy'>;
   ttlMs?: number;
+  // Injectable warn sink (round-1 M2): a failing read must leave ONE
+  // `warn({ agentId, code })` per failing agent per sweep — never a thrown
+  // rejection (`countsFor` never rejects), never the gateway message.
+  // Wired from app.ts with the Fastify `app.log`; optional so the unit
+  // tests can pass a spy.
+  log?: { warn(obj: unknown, msg: string): void };
 }): PendingNetworkRequestCounts {
-  const { drafts } = deps;
+  const { drafts, log } = deps;
   const ttlMs = deps.ttlMs ?? PENDING_COUNT_TTL_MS;
   const cache = new Map<string, { value: number; expiresAt: number }>();
 
   async function readOne(
     agent: Agent,
-  ): Promise<{ id: string; count: number } | { id: string; failed: true }> {
+  ): Promise<{ id: string; count: number } | { id: string; failed: true; code: string | null }> {
     try {
       const policy = await drafts.getDraftPolicy(agent.sandboxName, { statusFilter: 'pending' });
       return { id: agent.id, count: policy.chunks.length };
@@ -43,7 +51,7 @@ export function createPendingNetworkRequestCounts(deps: {
       if (errorCode(err) === 'not_found') {
         return { id: agent.id, count: 0 };
       }
-      return { id: agent.id, failed: true };
+      return { id: agent.id, failed: true, code: errorCode(err) };
     }
   }
 
@@ -70,6 +78,12 @@ export function createPendingNetworkRequestCounts(deps: {
         }
         const read = outcome.value;
         if ('failed' in read) {
+          // One warn per failing agent per sweep — the code only, never
+          // the gateway message (the gateway text could echo a token).
+          log?.warn(
+            { agentId: read.id, code: read.code },
+            'agent pending-network-request count read failed',
+          );
           continue;
         }
         cache.set(read.id, { value: read.count, expiresAt: Date.now() + ttlMs });
