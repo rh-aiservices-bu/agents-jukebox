@@ -141,12 +141,19 @@ and shared volumes for users to pick from [M10].
 When the harness tries a host it was not given, the gateway drafts a
 pending rule (binary, host, port, prover risk findings) and the console
 shows it beside the typed allowlist for the owner or an admin to approve
-or reject within the admin's ceiling [M9 9.8]. The gateway's policy
-advisor is on in manual mode, so a harness may also propose a rule from
-inside the sandbox; the proposal is just another pending chunk and is
-never auto-approved [M10 10.6]. Harnesses that serve a web UI can be
-exposed through the gateway and opened from the console behind the
-session, once spike S12 settles how [M10 10.7, provisional].
+or reject within the admin's ceiling [M9 9.8]; an approved chunk becomes
+a live rule without a restart (S11, 2026-11-02 — network changes apply
+live, established connections survive a removal). The gateway's policy
+advisor runs in manual mode gateway-side, but on 0.1.5 the in-sandbox
+surface (skills file + `policy.local` routes) does not ship yet, so a
+harness cannot yet propose a rule from inside the sandbox; proposals
+remain gateway-drafted and never auto-approved [M10 10.6]. Harnesses
+that serve a web UI can be exposed through the gateway and opened from
+the console behind the session, once spike S12 settles how [M10 10.7,
+provisional]. In-cluster service names are DNS-ineligible from a sandbox
+on 0.1.5 (the policy DNS does not forward `*.svc` upstream), so
+in-cluster model endpoints need plain HTTP with an L4 rule and an
+upstream-resolvable name, or a public-CA Route (S11).
 
 ```mermaid
 flowchart LR

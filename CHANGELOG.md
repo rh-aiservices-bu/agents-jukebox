@@ -58,6 +58,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   ceiling wildcards match subdomains only, apex excluded. Provisional
   ceiling until M10 10.2 (#90). Helm: `networkPolicy.globalAllow` +
   nil-safe `AGENT_NETWORK_GLOBAL_ALLOW` env.
+- Spike S11 network-policy verdicts on 0.1.5 (#84): network rules apply
+  live (filesystem/Landlock stay startup-only); the gateway service
+  client drives the full pending-rule draft lifecycle (approve → live
+  rule, stale tokens `FAILED_PRECONDITION`); in-cluster service names
+  are DNS-ineligible from a sandbox; the advisor's in-sandbox surface is
+  not shipped on 0.1.5; prover 0.1.5 needs homogeneous network rule sets
+  (`docs/project/spikes/S11-network-policy.md`).
 - Agent configuration storage and API (#85): migration `006` adds
   `agent_config` (allowed hosts, non-secret env, config/applied versions)
   and `agent_credentials` (reference rows only — never a credential value);

@@ -88,6 +88,15 @@ PostgreSQL 16 on each):
   (#124). **cxbox tool calls hang** on `/v1/responses` (#125);
   bubblewrap cannot run under OpenShell (#119).
 - qwen, codex and claude working directory not probed (#153).
+- **S11 network-policy verdicts landed 2026-11-02** (fresh cluster, not
+  yet reproducible on `cluster-7cvpm`): network rules apply live,
+  filesystem/Landlock stay startup-only; the gateway service client
+  (not the public console client) drives the draft lifecycle; in-cluster
+  service names are DNS-ineligible from a sandbox on 0.1.5
+  (`policy_dns_upstream_nxdomain`); the advisor's in-sandbox surface
+  (skills file, `policy.local` routes) is not shipped on 0.1.5;
+  prover 0.1.5 needs homogeneous network rule sets. Record:
+  `docs/project/spikes/S11-network-policy.md`.
 - **#122 fix deployed and live-verified 2026-10-30** (`logs/deploy-122/live-evidence-122-20261030.md`):
   bridge-initiated cancel after a mid-conversation detach logged as
   routine — no error-level record, no error object/stack. The old
@@ -105,17 +114,14 @@ PostgreSQL 16 on each):
 
 ## Dev cluster state
 
-`cluster-7cvpm` (workshop environment), alive until about 2026-10-30;
-`KUBECONFIG=/workspace/.kubeconfig`. A replacement is installed with
-`infra/dev-install` (ADR-014).
+Fresh cluster `cluster-mbml9` (2026-11-02, `infra/dev-install`,
+ADR-014); `KUBECONFIG=/workspace/.kubeconfig`.
 
-- Gateway release `openshell` (chart 0.1.5, OIDC on), namespace
-  `openshell`.
-- Console release `agents-jukebox` **rev 34** (deployed 2026-10-30 via
-  `logs/deploy-122/upgrade-r1.sh`),
-  `fix-m8-122-terminal-cancel-logging-148a50e@sha256:11608c27…`. Rollback
-  target rev 33 (the #152 image): `logs/deploy-122/rollback-r1.sh`. The
-  `deploy-83` and `deploy-152` rollback scripts are stale.
+- Gateway release `openshell` 0.1.5 (OIDC on), namespace **`aj-fresh`**
+  (S11 verified 2026-11-02 against it; the pre-install docs' `openshell`
+  namespace is stale).
+- Console release `agents-jukebox` (rev from the fresh `infra/dev-install`
+  run; the `cluster-7cvpm` rev 34 image is gone with the old cluster).
 - The Phase 0–2 shared PVC `repos-pvc` is orphaned and kept on purpose
   (`helm.sh/resource-policy: keep`); delete it only with the user's OK.
 - Keycloak realm `agents-jukebox`, test users `console-user` (admin),

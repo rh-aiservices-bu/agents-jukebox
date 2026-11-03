@@ -892,3 +892,73 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   rejection at PVC create is `HTTP 403` with `reason: "Forbidden"` and a
   message containing `exceeded quota` — confirmed live, matching
   `isQuotaExceeded` (#139).
+- **Network policy applies live; filesystem/Landlock stay startup-only
+  (S11, 2026-11-02, fresh cluster `cluster-mbml9`, ns `aj-fresh`).**
+  `sandbox.setPolicy(name, policy, {wait: true})` on 0.1.5 applies host
+  additions and removals without a restart (before/after
+  `{version, policyHash}`; supervisor settings poll reloads within
+  ~10 s, OCSF `CONFIG:DETECTED` → `CONFIG:LOADED`); the filesystem block
+  stays byte-identical and landlock stays `hard_requirement`. An
+  established connection is not torn down when its rule is removed
+  (`post-removal read: STILL ALIVE`), while old and fresh processes see
+  changes on their next connection.
+- **Binary scoping decides before enforcement, on the resolved real
+  path.** A binary not in the rule's `binaries` list is denied even when
+  the host rule matches (OCSF
+  `NET:OPEN [MED] DENIED /usr/bin/perl(0) -> host:port
+  [reason:transparent_tcp_policy_denied]`); copying the binary to
+  another path does not bypass it — OCSF names the real binary path, not
+  argv[0]. A matching in-scope binary is allowed with
+  `[policy:<rule> engine:opa]`.
+- **Raw policy RPCs require `workspaceScope`.** `getDraftPolicy`,
+  `approveDraftChunk`, `rejectDraftChunk` and `watchSandbox` through
+  `sandbox.raw.<rpc>` reject a bare `sandbox` argument with
+  `INVALID_ARGUMENT` ("workspace_scope is required"); the accepted shape
+  is `workspaceScope: { selection: { case: 'workspace', value: 'default'
+  } }` (the protobuf oneof init shape).
+- **The console OIDC client cannot drive the gateway.**
+  `agents-jukebox-console` is a public client (`publicClient: true`,
+  `serviceAccountsEnabled: false` in the realm import) — its secret
+  fails client-credentials with HTTP 401 `unauthorized_client` ("Public
+  client not allowed to retrieve service account"). The gateway service
+  client `agents-jukebox-gateway` (`serviceAccountsEnabled: true`)
+  exchanges the same secret successfully and carries audience
+  `agents-jukebox-gateway`.
+- **Stale review tokens fail closed.** Approving a draft chunk with a
+  `reviewToken` captured before another policy change returns
+  `FAILED_PRECONDITION` (code 9), message "review token does not match
+  the fetched proposal; refetch and review again".
+- **In-cluster service names are DNS-ineligible from a sandbox (0.1.5).**
+  Rules for `kubernetes.default.svc:443` or
+  `agents-jukebox-backend.…svc.cluster.local:3000` are denied at the DNS
+  layer (`NET:REFUSE [LOW] DENIED …
+  [reason:policy_dns_upstream_nxdomain]`) — the supervisor policy DNS
+  does not forward `*.svc` names upstream, so the synthetic mapping
+  never stages. Public hostnames get sequential 198.18.0.0/15 fake-IPs
+  and direct-IP/fake-IP connects are denied
+  (`transparent_tcp_policy_denied` / `transparent_tcp_mapping_denied`).
+  In-cluster model endpoints need plain HTTP with an L4 rule and a name
+  that resolves upstream, or a public-CA Route.
+- **The advisor's in-sandbox surface is not shipped on 0.1.5.**
+  `/etc/openshell/skills/policy_advisor.md` is absent and every
+  documented `policy.local` route (`GET /`, `GET /v1/policy`,
+  `GET /v1/policy/current`, `GET|POST /v1/proposals`) returns HTTP 404
+  `{"detail", "error"}` — the mechanistic chunks in Q4 come from the
+  denial aggregator, not the HTTP surface. The per-sandbox setting keys
+  `agent_policy_proposals_enabled` and `proposal_approval_mode` are real
+  (both null/unspecified by default).
+- **Prover 0.1.5 needs homogeneous network rule sets.** Identical
+  fs-only boundaries and one rest rule with explicit allow rules verify
+  `within_boundary`; any boundary mixing an inspected rest endpoint with
+  uninspected L4 endpoints in one rule is `unsupported` ("mixes REST
+  controls into L4 authority"), and any network expansion or
+  `enforcement: audit` candidate is `unsupported` (`reason_code:
+  unsupported_policy_shape`, exit 3). `network_l4`/`network_rest` are
+  declared in coverage but never independently decided.
+- **0.1.5 NetworkPolicy selects on `openshell.ai/boundary-role`.** The
+  sandbox workload pod carries `openshell.ai/boundary-role: workload`,
+  `openshell.ai/boundary-pair: <sandbox uuid>` and
+  `agents.x-k8s.io/sandbox-name-hash: <8 hex>` — the workshop's
+  `openshell.ai/managed-by` finding is superseded; the S5 shape (workload
+  deny-all egress except supervisor:5500, supervisors allow-all) is the
+  0.1.5 baseline unchanged.
