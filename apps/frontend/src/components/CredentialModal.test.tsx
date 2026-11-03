@@ -3,7 +3,7 @@ import { fireEvent, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { stubApi } from '../test/api';
 import { renderWithProviders } from '../test/renderWithProviders';
-import { CredentialModal } from './CredentialModal';
+import { CredentialModal, REPLACE_CONFLICT_MESSAGE } from './CredentialModal';
 
 const AGENT_ID = '11111111-1111-4111-8111-111111111111';
 const SENTINEL = 'sentinel-value-do-not-echo';
@@ -220,6 +220,34 @@ describe('CredentialModal', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
     expect(screen.getByText('Add at least one authorized host.')).toBeInTheDocument();
     expect(mock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+  });
+
+  it('a replace-mode 409 is actionable: conflict copy, no name-field dead end, close-and-reload offered', async () => {
+    const handlers: Record<string, { status: number; body?: unknown }> = {
+      [`DELETE /api/agents/${AGENT_ID}/credentials/${CREDENTIAL.id}`]: { status: 204 },
+      [`POST /api/agents/${AGENT_ID}/credentials`]: {
+        status: 409,
+        body: { error: { code: 'credential_name_taken', message: 'exists' } },
+      },
+    };
+    stubApi(handlers);
+    const onClose = vi.fn();
+    renderWithProviders(
+      <CredentialModal
+        agentId={AGENT_ID}
+        mode={{ kind: 'replace', credential: CREDENTIAL }}
+        onClose={onClose}
+        onSaved={vi.fn()}
+      />,
+    );
+    fireEvent.change(passwordValue(), { target: { value: SENTINEL } });
+    fireEvent.click(screen.getByRole('button', { name: 'Replace' }));
+    expect(await screen.findByText(REPLACE_CONFLICT_MESSAGE)).toBeInTheDocument();
+    expect(
+      screen.queryByText('A credential with this name already exists for this agent.'),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Close and reload' }));
+    expect(onClose).toHaveBeenCalled();
   });
 
   it('Escape clears the value as it closes', () => {

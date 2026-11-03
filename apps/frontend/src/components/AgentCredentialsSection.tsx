@@ -234,7 +234,12 @@ export function AgentCredentialsSection({
         <CredentialModal
           agentId={agentId}
           mode={modal.mode}
-          onClose={() => setModal({ kind: 'none' })}
+          onClose={() => {
+            setModal({ kind: 'none' });
+            // Closing may follow a partial replace (or a 409) — reload.
+            onChanged?.();
+            refresh();
+          }}
           onSaved={() => {
             setModal({ kind: 'none' });
             refresh();

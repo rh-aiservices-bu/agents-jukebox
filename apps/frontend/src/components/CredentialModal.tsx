@@ -42,6 +42,11 @@ export type CredentialModalMode =
   | { kind: 'add' }
   | { kind: 'replace'; credential: AgentCredential };
 
+// Replace-mode 409 recovery: the name is read-only there, so the user needs a
+// way forward rather than a field error they cannot edit.
+export const REPLACE_CONFLICT_MESSAGE =
+  'This credential already exists again — close and reload the list to see its current state.';
+
 export interface CredentialModalProps {
   agentId: string;
   mode: CredentialModalMode;
@@ -114,12 +119,20 @@ export function CredentialModal({ agentId, mode, onClose, onSaved }: CredentialM
         }
         try {
           await createAgentCredential(agentId, body);
-        } catch {
+        } catch (err) {
           // The credential was removed but could not be re-created — keep
           // the modal open, fields intact, so a retry re-runs DELETE→POST
           // (the now-404 DELETE is skipped by the same rule).
           setRecreateFailed(true);
           setValue('');
+          // A 409 means the name exists again (the earlier POST landed but its
+          // reply was lost, or another admin re-created it). The name field is
+          // read-only in replace mode, so a field error would be a dead end.
+          if (err instanceof ApiError && err.code === 'credential_name_taken') {
+            setErrors({ form: REPLACE_CONFLICT_MESSAGE });
+          } else {
+            setErrors(mapCredentialError(err));
+          }
           return;
         }
       } else {
@@ -161,6 +174,11 @@ export function CredentialModal({ agentId, mode, onClose, onSaved }: CredentialM
             isInline
             isLiveRegion
             title="The credential was removed but could not be re-created — add it again."
+            actionLinks={
+              <Button variant="link" onClick={close}>
+                Close and reload
+              </Button>
+            }
           />
         )}
         <Form
