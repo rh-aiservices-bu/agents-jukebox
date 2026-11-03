@@ -481,8 +481,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   //      `bumpConfigVersion` (restartRequired true — the honest "a config
   //      change is pending" signal; hosts-only writes don't bump, so
   //      without this a failed live apply would leave restartRequired false
-  //      while the sandbox runs old rules — a silent drift), re-read the
-  //      config, then sendRuntimeError (502);
+  //      while the sandbox runs old rules — a silent drift), then
+  //      sendRuntimeError (502);
   //   4. a non-`running` status (off/stopped/starting/stopping/error)
   //      skips the live apply. A hosts change under a non-running status
   //      bumps `configVersion` so `restartRequired` stays true — the
