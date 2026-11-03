@@ -131,10 +131,20 @@ export function AgentAllowedHostsSection({
       <LabelGroup categoryName="Added by you" numLabels={draftHosts.length} isCompact>
         {draftHosts.map((host) => (
           <span key={host}>
+            {/* Removal is a management action: a shared user's draft is local
+                and Save is hidden, so the close button would be a dead control
+                (shared users read-only). */}
             {isBlocked(host, effectiveHosts) ? (
-              <BlockedHostLabel host={host} onRemove={() => remove(host)} />
+              <BlockedHostLabel
+                host={host}
+                onRemove={canManage ? () => remove(host) : undefined}
+              />
             ) : (
-              <Label isCompact onClose={() => remove(host)} closeBtnAriaLabel={`Remove ${host}`}>
+              <Label
+                isCompact
+                onClose={canManage ? () => remove(host) : undefined}
+                closeBtnAriaLabel={canManage ? `Remove ${host}` : undefined}
+              >
                 {host}
               </Label>
             )}

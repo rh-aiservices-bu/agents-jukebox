@@ -146,9 +146,12 @@ describe('AgentAllowedHostsSection', () => {
     expect(screen.getByText('pypi.org')).toBeInTheDocument();
   });
 
-  it('a shared user sees the groups but no add form', () => {
+  it('a shared user sees the groups but no add form and no close buttons (read-only)', () => {
     renderSection({ draftHosts: ['pypi.org'], canManage: false });
     expect(screen.getByText('pypi.org')).toBeInTheDocument();
     expect(screen.queryByLabelText('Add a website')).not.toBeInTheDocument();
+    // Removal is a management action: no close button on the user's own chip
+    // for a shared user (the draft is local and Save is hidden).
+    expect(screen.queryByRole('button', { name: 'Remove pypi.org' })).not.toBeInTheDocument();
   });
 });
