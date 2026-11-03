@@ -246,6 +246,11 @@ describe('CredentialModal', () => {
     expect(
       screen.queryByText('A credential with this name already exists for this agent.'),
     ).not.toBeInTheDocument();
+    // Both alerts must agree — "add it again" would contradict "it exists again".
+    expect(screen.getByText('The credential already exists again.')).toBeInTheDocument();
+    expect(
+      screen.queryByText('The credential was removed but could not be re-created — add it again.'),
+    ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Close and reload' }));
     expect(onClose).toHaveBeenCalled();
   });

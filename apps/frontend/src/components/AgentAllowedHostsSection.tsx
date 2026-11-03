@@ -41,31 +41,42 @@ function isBlocked(
 }
 
 function BlockedHostLabel({ host, onRemove }: { host: string; onRemove?: () => void }) {
-  const labelRef = useRef<HTMLSpanElement>(null);
+  // The trigger is a focusable wrapper, not the label: the blocked label is
+  // `isDisabled` + clickable, so PF renders a disabled inner <button> — no
+  // pointer events reach the span and there is no focus path, which left the
+  // tooltip unreachable. `tabIndex={0}` gives keyboard users the same reason
+  // the hover path shows; the blocked `aria-label` on the Label stays the
+  // primary (screen-reader) affordance.
+  const triggerRef = useRef<HTMLSpanElement>(null);
   return (
     <>
-      <Label
-        ref={labelRef}
-        isCompact
-        // A `Label` renders the `pf-m-disabled` modifier only on a
-        // clickable label — the no-op onClick is required for the disabled
-        // styling (Label.js `isClickableDisabled`).
-        isDisabled
-        onClick={() => {}}
-        onClose={onRemove}
-        closeBtnAriaLabel={onRemove ? `Remove ${host}` : undefined}
-        // PF disables the close Button whenever the label is
-        // clickable-disabled (`isClickableDisabled`, Label.js). `closeBtnProps`
-        // is spread after that flag, so re-enabling it here keeps a blocked
-        // host the user added removable (baseline chips pass no onClose).
-        closeBtnProps={onRemove ? { isDisabled: false } : undefined}
-        aria-label={`${host} — blocked by administrator policy`}
+      <span
+        ref={triggerRef}
+        // biome-ignore lint/a11y/noNoninteractiveTabindex: the focusable wrapper is the only way keyboard users can reach the reason — PF renders a disabled inner button for a blocked label, which has no focus path.
+        tabIndex={0}
       >
-        {host}
-      </Label>
+        <Label
+          isCompact
+          // A `Label` renders the `pf-m-disabled` modifier only on a
+          // clickable label — the no-op onClick is required for the disabled
+          // styling (Label.js `isClickableDisabled`).
+          isDisabled
+          onClick={() => {}}
+          onClose={onRemove}
+          closeBtnAriaLabel={onRemove ? `Remove ${host}` : undefined}
+          // PF disables the close Button whenever the label is
+          // clickable-disabled (`isClickableDisabled`, Label.js). `closeBtnProps`
+          // is spread after that flag, so re-enabling it here keeps a blocked
+          // host the user added removable (baseline chips pass no onClose).
+          closeBtnProps={onRemove ? { isDisabled: false } : undefined}
+          aria-label={`${host} — blocked by administrator policy`}
+        >
+          {host}
+        </Label>
+      </span>
       {/* Sibling-ref Tooltip, never child-cloning (a child-cloning Tooltip
           remounts its trigger and breaks focus). */}
-      <Tooltip triggerRef={labelRef} content={`${host} is blocked by administrator policy`} />
+      <Tooltip triggerRef={triggerRef} content={`${host} is blocked by administrator policy`} />
     </>
   );
 }

@@ -86,16 +86,37 @@ describe('AgentAllowedHostsSection', () => {
     ).not.toBeInTheDocument();
   });
 
-  it('a blocked agent host keeps its close button and carries the blocked accessible name', () => {
-    renderSection({
+  it('a blocked agent host is removable, focusable (tooltip trigger) and carries the blocked accessible name', () => {
+    const { onDraftHostsChange } = renderSection({
       draftHosts: ['pypi.org'],
       effectiveHosts: [
         BASELINE,
         { host: 'pypi.org', sources: ['agent'], allowed: false, blockedByAdmin: true },
       ],
     });
+    // The screen-reader affordance stays on the label itself.
     expect(screen.getByLabelText('pypi.org — blocked by administrator policy')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Remove pypi.org' })).toBeInTheDocument();
+    // The tooltip's trigger is the focusable wrapper — a disabled inner button
+    // swallows pointer events and has no focus path, so a label-anchored
+    // tooltip could never open.
+    // The trigger is the focusable wrapper (no role/label of its own — the
+    // Label inside keeps the blocked accessible name).
+    const trigger = document.querySelector('[tabindex="0"]') as HTMLElement;
+    expect(trigger).not.toBeNull();
+    trigger.focus();
+    expect(trigger).toHaveFocus();
+    // Hover/focus open the tooltip (PF attaches the listeners to `triggerRef`).
+    fireEvent.focus(trigger);
+    fireEvent.mouseEnter(trigger);
+    expect(screen.getByRole('tooltip')).toHaveTextContent(
+      'pypi.org is blocked by administrator policy',
+    );
+    // PF disables a clickable-disabled label's close button; the component
+    // re-enables it so a blocked host the user added can still go.
+    const close = screen.getByRole('button', { name: 'Remove pypi.org' });
+    expect(close).not.toBeDisabled();
+    fireEvent.click(close);
+    expect(onDraftHostsChange).toHaveBeenCalledWith([]);
   });
 
   it('a blocked baseline chip carries the same aria-label and is not removable', () => {

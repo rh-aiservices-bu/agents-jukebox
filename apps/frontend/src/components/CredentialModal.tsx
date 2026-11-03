@@ -173,7 +173,11 @@ export function CredentialModal({ agentId, mode, onClose, onSaved }: CredentialM
             variant="danger"
             isInline
             isLiveRegion
-            title="The credential was removed but could not be re-created — add it again."
+            title={
+              errors.form === REPLACE_CONFLICT_MESSAGE
+                ? 'The credential already exists again.'
+                : 'The credential was removed but could not be re-created — add it again.'
+            }
             actionLinks={
               <Button variant="link" onClick={close}>
                 Close and reload
