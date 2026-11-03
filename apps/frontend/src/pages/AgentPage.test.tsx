@@ -204,6 +204,77 @@ describe('AgentPage', () => {
     await vi.waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/agents$/));
   });
 
+  it('the Configuration tab exists for owner, admin and shared roles', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByRole('heading', { name: 'demo', level: 2 });
+    expect(screen.getByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
+  });
+
+  it('a shared user sees the Configuration tab too (read-only surface)', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_SHARED.id}`]: { status: 200, body: AGENT_SHARED },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_SHARED.id}` });
+    await screen.findByRole('heading', { name: 'team-bot', level: 2 });
+    expect(screen.getByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
+  });
+
+  it('an admin sees the Configuration tab', async () => {
+    stubApi(
+      authenticatedApi(ME_ADMIN, {
+        [`GET /api/agents/${AGENT_ADMIN_VIEW.id}`]: { status: 200, body: AGENT_ADMIN_VIEW },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_ADMIN_VIEW.id}` });
+    await screen.findByRole('heading', { name: 'ops-agent', level: 2 });
+    expect(screen.getByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
+  });
+
+  it('the Configuration tab fetches the config only when selected (mountOnEnter)', async () => {
+    const handlers = authenticatedApi(undefined, {
+      [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      [`GET /api/agents/${AGENT_OWNED.id}/config`]: {
+        status: 200,
+        body: {
+          allowedHosts: [],
+          env: {},
+          configVersion: 1,
+          appliedGeneration: 1,
+          restartRequired: false,
+          updatedAt: null,
+        },
+      },
+      [`GET /api/agents/${AGENT_OWNED.id}/effective-policy`]: {
+        status: 200,
+        body: {
+          harness: 'ompbox',
+          network: { mode: 'open', globalAllow: ['*'], binaries: [], rules: [], hosts: [] },
+          apply: { mode: 'live', runningHarnessPicksUp: 'immediately' },
+        },
+      },
+      [`GET /api/agents/${AGENT_OWNED.id}/credentials`]: { status: 200, body: [] },
+    });
+    const mock = stubApi(handlers);
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByRole('heading', { name: 'demo', level: 2 });
+    const configCalls = () =>
+      mock.mock.calls.filter(([input]) => String(input).endsWith('/config')).length;
+    expect(configCalls()).toBe(0);
+    fireEvent.click(screen.getByRole('tab', { name: 'Configuration' }));
+    // The tab mounts on selection and hits the config route exactly once;
+    // the credentials section (which always renders once the tab body is up)
+    // confirms the body mounted.
+    await vi.waitFor(() => expect(configCalls()).toBe(1));
+    expect(await screen.findByText('No credentials yet')).toBeInTheDocument();
+  });
+
   it('switching :id from an owned agent to a shared one resets the active tab (quality review M2)', async () => {
     stubApi(
       authenticatedApi(undefined, {

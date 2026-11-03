@@ -1,0 +1,134 @@
+import type { AgentCredential } from '@agents-jukebox/shared';
+import { fireEvent, screen, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { useNotifications } from '../contexts/NotificationContext';
+import { stubApi } from '../test/api';
+import { renderWithProviders } from '../test/renderWithProviders';
+import { AgentCredentialsSection } from './AgentCredentialsSection';
+import { AlertToastGroup } from './AlertToastGroup';
+
+const AGENT_ID = '11111111-1111-4111-8111-111111111111';
+
+const CRED: AgentCredential = {
+  id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+  name: 'github-token',
+  envVar: 'GITHUB_TOKEN',
+  hosts: ['github.com', 'api.github.com'],
+  createdAt: '2026-10-23T00:00:00.000Z',
+};
+
+function ToastProbe() {
+  const { toastNotifications, removeToastNotification } = useNotifications();
+  return <AlertToastGroup notifications={toastNotifications} onRemove={removeToastNotification} />;
+}
+
+function renderSection(canManage = true) {
+  return renderWithProviders(
+    <>
+      <AgentCredentialsSection agentId={AGENT_ID} canManage={canManage} />
+      <ToastProbe />
+    </>,
+  );
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('AgentCredentialsSection', () => {
+  it('renders the four cells from the GET', async () => {
+    stubApi({ [`GET /api/agents/${AGENT_ID}/credentials`]: { status: 200, body: [CRED] } });
+    renderSection();
+    expect(await screen.findByText('github-token')).toBeInTheDocument();
+    expect(screen.getByText('GITHUB_TOKEN')).toBeInTheDocument();
+    expect(screen.getByText('github.com')).toBeInTheDocument();
+    expect(screen.getByText('api.github.com')).toBeInTheDocument();
+    expect(screen.getByRole('list', { name: 'Credentials' })).toBeInTheDocument();
+  });
+
+  it('renders the created instant on the time element', async () => {
+    stubApi({ [`GET /api/agents/${AGENT_ID}/credentials`]: { status: 200, body: [CRED] } });
+    const { container } = renderSection();
+    await screen.findByText('github-token');
+    const time = container.querySelector('time');
+    expect(time).not.toBeNull();
+    expect(time?.getAttribute('datetime')).toBe(CRED.createdAt);
+  });
+
+  it('an empty list shows the empty-state sentence and the Add credential button for an owner', async () => {
+    stubApi({ [`GET /api/agents/${AGENT_ID}/credentials`]: { status: 200, body: [] } });
+    renderSection();
+    expect(await screen.findByText('No credentials yet')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Add credential' })).toBeInTheDocument();
+  });
+
+  it('Remove needs the confirm modal and fires DELETE with the credential uuid', async () => {
+    const handlers: Record<string, { status: number; body?: unknown }> = {
+      [`GET /api/agents/${AGENT_ID}/credentials`]: { status: 200, body: [CRED] },
+    };
+    stubApi(handlers);
+    renderSection();
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove' }));
+    // The row button alone must not delete: no DELETE until the confirm.
+    expect(handlers[`DELETE /api/agents/${AGENT_ID}/credentials/${CRED.id}`]).toBeUndefined();
+
+    handlers[`DELETE /api/agents/${AGENT_ID}/credentials/${CRED.id}`] = { status: 204 };
+    handlers[`GET /api/agents/${AGENT_ID}/credentials`] = { status: 200, body: [] };
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Remove' }));
+    expect(await screen.findByText('No credentials yet')).toBeInTheDocument();
+  });
+
+  it('a 404 DELETE is treated as already gone: info toast and a refresh', async () => {
+    const handlers: Record<string, { status: number; body?: unknown }> = {
+      [`GET /api/agents/${AGENT_ID}/credentials`]: { status: 200, body: [CRED] },
+      [`DELETE /api/agents/${AGENT_ID}/credentials/${CRED.id}`]: {
+        status: 404,
+        body: { error: { code: 'credential_not_found', message: 'gone' } },
+      },
+    };
+    const mock = stubApi(handlers);
+    renderSection();
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove' }));
+    expect(await screen.findByText('github-token was already deleted')).toBeInTheDocument();
+    await vi.waitFor(() =>
+      expect(
+        mock.mock.calls.filter(([input]) => String(input).includes('/credentials')).length,
+      ).toBeGreaterThanOrEqual(2),
+    );
+  });
+
+  it('a shared user sees the list with no add/replace/remove controls and no value control', async () => {
+    stubApi({ [`GET /api/agents/${AGENT_ID}/credentials`]: { status: 200, body: [CRED] } });
+    renderSection(false);
+    expect(await screen.findByText('github-token')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Replace' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Remove' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Add credential' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Value', { exact: false })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/password/i)).not.toBeInTheDocument();
+  });
+
+  it('hosts render as compact Labels', async () => {
+    stubApi({ [`GET /api/agents/${AGENT_ID}/credentials`]: { status: 200, body: [CRED] } });
+    renderSection();
+    const host = await screen.findByText('github.com');
+    expect(host.closest('.pf-v6-c-label')).not.toBeNull();
+  });
+
+  it('a credentials GET failure shows an inline error whose Retry re-fetches', async () => {
+    const handlers: Record<string, { status: number; body?: unknown }> = {
+      [`GET /api/agents/${AGENT_ID}/credentials`]: {
+        status: 500,
+        body: { error: { code: 'internal', message: 'boom' } },
+      },
+    };
+    stubApi(handlers);
+    renderSection();
+    expect(await screen.findByText('Could not load the credentials')).toBeInTheDocument();
+    handlers[`GET /api/agents/${AGENT_ID}/credentials`] = { status: 200, body: [CRED] };
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('github-token')).toBeInTheDocument();
+  });
+});

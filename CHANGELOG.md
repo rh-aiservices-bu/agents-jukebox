@@ -10,6 +10,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Configuration tab (#89): allowed-website chips (harness baseline
+  read-only from the effective-policy route, administrator-blocked
+  entries disabled with a tooltip and blocked accessible name), env
+  key/value rows with inline validation (reserved names rejected), the
+  credential reference list with add/replace(delete+create)/remove and a
+  write-only value that is never rendered, and the "Restart to apply"
+  banner (Restart = recreate, owner/admin) driven by `restartRequired`.
 - Credential relay (#87): `POST`/`GET`/`DELETE /api/agents/:id/credentials`
   relay an API key once to an OpenShell provider — the backend generates a
   harness-adapted provider profile (binaries from the shared

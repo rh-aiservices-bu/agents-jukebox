@@ -4,14 +4,19 @@
  * the route contracts this mirrors.
  */
 import {
+  type AgentConfig,
+  type AgentCredential,
   type AgentDetail,
   type AgentShare,
   type AgentSummary,
   agentTermTicketPath,
   type CreateAgentRequest,
+  type CreateCredentialRequest,
+  type EffectivePolicy,
   type ReplaceSharesResponse,
   type ShareGrantRequest,
   type TermTicketResponse,
+  type UpdateAgentConfigRequest,
   type UpdateAgentRequest,
 } from '@agents-jukebox/shared';
 import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
@@ -64,6 +69,50 @@ export function recreateAgent(id: string): Promise<AgentDetail> {
   );
 }
 
+// #89 — the Configuration tab's read/write surfaces (#85 config, #86
+// effective policy, #87 credential relay). All through `apiJson`/`apiFetch`
+// so a 401 still ends the SPA session (`lib/api.ts`).
+export function getAgentConfig(id: string): Promise<AgentConfig> {
+  return apiJson<AgentConfig>(`/api/agents/${encodeURIComponent(id)}/config`);
+}
+
+export function putAgentConfig(id: string, req: UpdateAgentConfigRequest): Promise<AgentConfig> {
+  return apiJson<AgentConfig>(
+    `/api/agents/${encodeURIComponent(id)}/config`,
+    jsonRequest('PUT', req),
+  );
+}
+
+export function getAgentEffectivePolicy(id: string): Promise<EffectivePolicy> {
+  return apiJson<EffectivePolicy>(`/api/agents/${encodeURIComponent(id)}/effective-policy`);
+}
+
+export function listAgentCredentials(id: string): Promise<AgentCredential[]> {
+  return apiJson<AgentCredential[]>(`/api/agents/${encodeURIComponent(id)}/credentials`);
+}
+
+export function createAgentCredential(
+  id: string,
+  req: CreateCredentialRequest,
+): Promise<AgentCredential> {
+  return apiJson<AgentCredential>(
+    `/api/agents/${encodeURIComponent(id)}/credentials`,
+    jsonRequest('POST', req),
+  );
+}
+
+// Bare init: a DELETE must NOT carry `Content-Type` (Fastify 400 with that
+// header + an empty body — `lib/api.ts`), and the 204's empty body must be
+// read with `apiFetch`, never `apiJson`.
+export async function deleteAgentCredential(id: string, credId: string): Promise<void> {
+  await apiFetch(
+    `/api/agents/${encodeURIComponent(id)}/credentials/${encodeURIComponent(credId)}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
 // #81 — mints the per-agent terminal ticket through `apiJson`: a 401 here
 // also ends the SPA session via `auth:unauthorized`.
 export function getAgentTermTicket(id: string): Promise<TermTicketResponse> {
@@ -96,6 +145,9 @@ export const UNEXPECTED_ERROR_MESSAGE = 'Unexpected error. Try again.';
 export const AGENT_BUSY_MESSAGE = 'The agent is busy. Try again in a moment.';
 // #81 — per-agent terminal status banners (term/Terminal.tsx).
 export const AGENT_NOT_RUNNING_MESSAGE = 'The agent is not running.';
+// #87 — credential rotation conflict, surfaced on the modal's name field.
+export const CREDENTIAL_NAME_TAKEN_MESSAGE =
+  'A credential with this name already exists for this agent.';
 
 export function mapLifecycleError(err: unknown): string {
   if (err instanceof ApiError) {
@@ -122,6 +174,76 @@ export function mapAgentFormError(err: unknown): AgentFormErrors {
       return { description: err.message };
     case 'invalid_harness':
       return { harness: err.message };
+    case 'agent_owner_required':
+      return { form: OWNER_REQUIRED_MESSAGE };
+    case 'agent_not_found':
+      return { form: AGENT_GONE_MESSAGE };
+    default:
+      return { form: err.message };
+  }
+}
+
+// #89 — the Configuration tab's error surfaces. Every mapped string is a
+// constant or `err.message` from the backend, whose messages name env keys,
+// indices or bounds only — never a submitted value (invariant 3).
+export interface AgentConfigErrors {
+  host?: string;
+  env?: string;
+  form?: string;
+}
+
+export function mapConfigError(err: unknown): AgentConfigErrors {
+  if (!(err instanceof ApiError)) {
+    return { form: UNEXPECTED_ERROR_MESSAGE };
+  }
+  switch (err.code) {
+    case 'invalid_host':
+      return { host: err.message };
+    case 'invalid_env_name':
+    case 'reserved_env_name':
+    case 'invalid_env_value':
+    case 'secret_value_rejected':
+      return { env: err.message };
+    case 'invalid_body':
+      return { form: err.message };
+    case 'agent_owner_required':
+      return { form: OWNER_REQUIRED_MESSAGE };
+    case 'agent_not_found':
+      return { form: AGENT_GONE_MESSAGE };
+    default:
+      return { form: err.message };
+  }
+}
+
+export interface CredentialErrors {
+  name?: string;
+  envVar?: string;
+  hosts?: string;
+  value?: string;
+  form?: string;
+}
+
+export function mapCredentialError(err: unknown): CredentialErrors {
+  if (!(err instanceof ApiError)) {
+    return { form: UNEXPECTED_ERROR_MESSAGE };
+  }
+  switch (err.code) {
+    case 'invalid_credential_name':
+      return { name: err.message };
+    case 'credential_name_taken':
+      return { name: CREDENTIAL_NAME_TAKEN_MESSAGE };
+    case 'invalid_env_var':
+    case 'reserved_env_var':
+      return { envVar: err.message };
+    case 'invalid_hosts':
+    case 'invalid_host':
+      return { hosts: err.message };
+    // The backend's message carries the bounds only — safe to surface.
+    case 'invalid_value':
+      return { value: err.message };
+    case 'credential_provider_failed':
+    case 'credential_delete_failed':
+      return { form: err.message };
     case 'agent_owner_required':
       return { form: OWNER_REQUIRED_MESSAGE };
     case 'agent_not_found':

@@ -1,0 +1,326 @@
+import type { AgentConfig } from '@agents-jukebox/shared';
+import { fireEvent, screen } from '@testing-library/react';
+import type { ReactElement } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { useNotifications } from '../contexts/NotificationContext';
+import { stubApi } from '../test/api';
+import { AGENT_OWNED, AGENT_SHARED, makeAgent, toSummary } from '../test/fixtures';
+import { renderWithProviders } from '../test/renderWithProviders';
+import { AgentConfigTab } from './AgentConfigTab';
+import { AlertToastGroup } from './AlertToastGroup';
+
+function makeConfig(over: Partial<AgentConfig> = {}): AgentConfig {
+  return {
+    allowedHosts: [],
+    env: {},
+    configVersion: 1,
+    appliedGeneration: 1,
+    restartRequired: false,
+    updatedAt: '2026-11-01T00:00:00.000Z',
+    ...over,
+  };
+}
+
+function configHandlers(
+  over: Partial<AgentConfig> = {},
+): Record<string, { status: number; body: unknown }> {
+  return {
+    [`GET /api/agents/${AGENT_OWNED.id}/config`]: { status: 200, body: makeConfig(over) },
+    [`GET /api/agents/${AGENT_OWNED.id}/effective-policy`]: {
+      status: 200,
+      body: {
+        harness: 'ompbox',
+        network: {
+          mode: 'open',
+          globalAllow: ['*'],
+          binaries: [],
+          rules: [],
+          hosts: [],
+        },
+        apply: { mode: 'live', runningHarnessPicksUp: 'immediately' },
+      },
+    },
+    [`GET /api/agents/${AGENT_OWNED.id}/credentials`]: { status: 200, body: [] },
+  };
+}
+
+function tabProps(over: Partial<Parameters<typeof AgentConfigTab>[0]> = {}) {
+  return {
+    agent: AGENT_OWNED,
+    status: 'off' as const,
+    canManage: true,
+    ...over,
+  };
+}
+
+// The toast itself needs `AlertToastGroup` mounted to assert its text
+// (the AgentLifecycleActions.test.tsx pattern).
+function ToastProbe() {
+  const { toastNotifications, removeToastNotification } = useNotifications();
+  return <AlertToastGroup notifications={toastNotifications} onRemove={removeToastNotification} />;
+}
+
+// renderWithProviders does not mount the toast group; this variant does.
+function renderWithToasts(ui: ReactElement) {
+  return renderWithProviders(
+    <>
+      {ui}
+      <ToastProbe />
+    </>,
+  );
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('AgentConfigTab', () => {
+  it('shows the loading spinner while the config GET is in flight', () => {
+    stubApi({});
+    renderWithProviders(<AgentConfigTab {...tabProps()} />);
+    expect(screen.getByRole('progressbar', { name: 'Loading configuration' })).toBeInTheDocument();
+  });
+
+  it('a config GET 500 shows the danger EmptyState and Retry re-fetches', async () => {
+    const handlers: Record<string, { status: number; body: unknown }> = {
+      [`GET /api/agents/${AGENT_OWNED.id}/config`]: {
+        status: 500,
+        body: { error: { code: 'internal', message: 'boom' } },
+      },
+      [`GET /api/agents/${AGENT_OWNED.id}/effective-policy`]: {
+        status: 502,
+        body: { error: { code: 'agent_runtime_failed', message: 'nope' } },
+      },
+    };
+    stubApi(handlers);
+    renderWithProviders(<AgentConfigTab {...tabProps()} />);
+    expect(await screen.findByText('Could not load the configuration')).toBeInTheDocument();
+    // The flipped config carries a host so the re-rendered chip group is
+    // observable (PF's `LabelGroup` renders nothing for zero children).
+    handlers[`GET /api/agents/${AGENT_OWNED.id}/config`] = {
+      status: 200,
+      body: makeConfig({ allowedHosts: ['pypi.org'] }),
+    };
+    handlers[`GET /api/agents/${AGENT_OWNED.id}/effective-policy`] = {
+      status: 200,
+      body: {
+        harness: 'ompbox',
+        network: {
+          mode: 'open',
+          globalAllow: ['*'],
+          binaries: [],
+          rules: [],
+          hosts: [{ host: 'pypi.org', sources: ['agent'], allowed: true, blockedByAdmin: false }],
+        },
+        apply: { mode: 'live', runningHarnessPicksUp: 'immediately' },
+      },
+    };
+    handlers[`GET /api/agents/${AGENT_OWNED.id}/credentials`] = {
+      status: 200,
+      body: [],
+    };
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Added by you')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Remove pypi.org' })).toBeInTheDocument();
+  });
+
+  it('an effective-policy failure degrades with the warning and still renders the agent chips', async () => {
+    const handlers = configHandlers();
+    handlers[`GET /api/agents/${AGENT_OWNED.id}/config`] = {
+      status: 200,
+      body: makeConfig({ allowedHosts: ['pypi.org'] }),
+    };
+    handlers[`GET /api/agents/${AGENT_OWNED.id}/effective-policy`] = {
+      status: 502,
+      body: { error: { code: 'agent_runtime_failed', message: 'nope' } },
+    };
+    stubApi(handlers);
+    renderWithProviders(<AgentConfigTab {...tabProps({ status: 'running' })} />);
+    expect(await screen.findByText('pypi.org')).toBeInTheDocument();
+    expect(screen.getByText('Added by you')).toBeInTheDocument();
+    expect(screen.queryByText(/Included by the ompbox harness/)).not.toBeInTheDocument();
+  });
+
+  it('the restart banner renders when restartRequired is true and hides after a save without it', async () => {
+    const handlers = configHandlers({ restartRequired: true });
+    stubApi(handlers);
+    renderWithProviders(<AgentConfigTab {...tabProps({ status: 'running' })} />);
+    expect(await screen.findByText('Restart to apply')).toBeInTheDocument();
+
+    // A successful save whose response has restartRequired: false removes it.
+    handlers[`PUT /api/agents/${AGENT_OWNED.id}/config`] = {
+      status: 200,
+      body: makeConfig({ restartRequired: false }),
+    };
+    // Dirty the draft via a host chip (no env rows are seeded; the PUT
+    // response clears the mark).
+    fireEvent.change(screen.getByLabelText('Add a website'), {
+      target: { value: 'pypi.org' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await vi.waitFor(() => expect(screen.queryByText('Restart to apply')).not.toBeInTheDocument());
+  });
+
+  it('the banner has no Restart button for a shared user', async () => {
+    const shared = AGENT_SHARED;
+    stubApi({
+      [`GET /api/agents/${shared.id}/config`]: {
+        status: 200,
+        body: makeConfig({ restartRequired: true }),
+      },
+      [`GET /api/agents/${shared.id}/effective-policy`]: {
+        status: 200,
+        body: {
+          harness: 'ompbox',
+          network: { mode: 'open', globalAllow: ['*'], binaries: [], rules: [], hosts: [] },
+          apply: { mode: 'live', runningHarnessPicksUp: 'immediately' },
+        },
+      },
+      [`GET /api/agents/${shared.id}/credentials`]: { status: 200, body: [] },
+    });
+    renderWithProviders(<AgentConfigTab agent={shared} status="running" canManage={false} />);
+    expect(await screen.findByText('Restart to apply')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Restart' })).not.toBeInTheDocument();
+  });
+
+  it('the off-status banner copy says the change applies at next start', async () => {
+    stubApi(configHandlers({ restartRequired: true }));
+    renderWithProviders(<AgentConfigTab {...tabProps({ status: 'off' })} />);
+    expect(await screen.findByText('Restart to apply')).toBeInTheDocument();
+    expect(screen.getByText('Changes apply the next time the agent starts.')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Restart' })).not.toBeInTheDocument();
+  });
+
+  it('Restart fires the recreate POST once, toasts, refreshes the store and re-runs the loader', async () => {
+    const handlers = configHandlers({ restartRequired: true });
+    handlers[`POST /api/agents/${AGENT_OWNED.id}/recreate`] = { status: 202, body: {} };
+    handlers['GET /api/agents'] = { status: 200, body: [] };
+    const mock = stubApi(handlers);
+    renderWithToasts(<AgentConfigTab {...tabProps({ status: 'running' })} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Restart' }));
+    await vi.waitFor(() => {
+      const recreate = mock.mock.calls.filter(
+        ([input, init]) => init?.method === 'POST' && String(input).includes('/recreate'),
+      );
+      expect(recreate).toHaveLength(1);
+    });
+    // The toast lands after the recreate reply resolves — wait for it.
+    expect(await screen.findByText(`Restart started for ${AGENT_OWNED.name}`)).toBeInTheDocument();
+  });
+
+  it('a recreate 502 toasts the lifecycle-error copy', async () => {
+    const handlers = configHandlers({ restartRequired: true });
+    handlers[`POST /api/agents/${AGENT_OWNED.id}/recreate`] = {
+      status: 502,
+      body: { error: { code: 'agent_runtime_failed', message: 'nope' } },
+    };
+    stubApi(handlers);
+    renderWithToasts(<AgentConfigTab {...tabProps({ status: 'running' })} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Restart' }));
+    expect(await screen.findByText('Unexpected error. Try again.')).toBeInTheDocument();
+  });
+
+  it('Save is disabled until dirty and disabled again immediately after a successful save', async () => {
+    const handlers = configHandlers();
+    stubApi(handlers);
+    renderWithProviders(<AgentConfigTab {...tabProps()} />);
+    const save = await screen.findByRole('button', { name: 'Save' });
+    expect(save).toBeDisabled();
+    handlers[`PUT /api/agents/${AGENT_OWNED.id}/config`] = {
+      status: 200,
+      body: makeConfig({ allowedHosts: ['pypi.org'] }),
+    };
+    fireEvent.change(screen.getByLabelText('Add a website'), { target: { value: 'pypi.org' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    await vi.waitFor(() => expect(save).toBeDisabled());
+  });
+
+  it('the PUT body contains hosts and env together', async () => {
+    const handlers = configHandlers();
+    const mock = stubApi(handlers);
+    renderWithProviders(<AgentConfigTab {...tabProps()} />);
+    const save = await screen.findByRole('button', { name: 'Save' });
+    handlers[`PUT /api/agents/${AGENT_OWNED.id}/config`] = { status: 200, body: makeConfig() };
+    fireEvent.change(screen.getByLabelText('Add a website'), { target: { value: 'pypi.org' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add environment variable' }));
+    fireEvent.change(screen.getByLabelText('Environment variable 1 name'), {
+      target: { value: 'FOO' },
+    });
+    fireEvent.change(screen.getByLabelText('Environment variable 1 value'), {
+      target: { value: 'bar' },
+    });
+    fireEvent.click(save);
+    await vi.waitFor(() => {
+      const put = mock.mock.calls.find(([, init]) => init?.method === 'PUT');
+      expect(put).toBeDefined();
+      expect(JSON.parse(String(put?.[1]?.body))).toEqual({
+        allowedHosts: ['pypi.org'],
+        env: { FOO: 'bar' },
+      });
+    });
+  });
+
+  it('a successful save toasts "Configuration saved for demo"', async () => {
+    const handlers = configHandlers();
+    stubApi(handlers);
+    renderWithToasts(<AgentConfigTab {...tabProps()} />);
+    const save = await screen.findByRole('button', { name: 'Save' });
+    handlers[`PUT /api/agents/${AGENT_OWNED.id}/config`] = {
+      status: 200,
+      body: makeConfig({ allowedHosts: ['pypi.org'] }),
+    };
+    fireEvent.change(screen.getByLabelText('Add a website'), { target: { value: 'pypi.org' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    fireEvent.click(save);
+    expect(await screen.findByText('Configuration saved for demo')).toBeInTheDocument();
+  });
+
+  it('a shared user sees no Save/Reset, no add forms, env rows as text and no credential actions', async () => {
+    const shared = AGENT_SHARED;
+    stubApi({
+      [`GET /api/agents/${shared.id}/config`]: {
+        status: 200,
+        body: makeConfig({ allowedHosts: ['pypi.org'], env: { FOO: 'bar' } }),
+      },
+      [`GET /api/agents/${shared.id}/effective-policy`]: {
+        status: 200,
+        body: {
+          harness: 'ompbox',
+          network: { mode: 'open', globalAllow: ['*'], binaries: [], rules: [], hosts: [] },
+          apply: { mode: 'live', runningHarnessPicksUp: 'immediately' },
+        },
+      },
+      [`GET /api/agents/${shared.id}/credentials`]: { status: 200, body: [] },
+    });
+    renderWithProviders(<AgentConfigTab agent={shared} status="running" canManage={false} />);
+    expect(await screen.findByText('pypi.org')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Reset' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Add' })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Add environment variable' }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Add credential' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Environment variable 1 name')).not.toBeInTheDocument();
+    expect(screen.getByText('FOO')).toBeInTheDocument();
+  });
+
+  it('the projected status prop drives the banner copy (running agent)', async () => {
+    stubApi(configHandlers({ restartRequired: true }));
+    const running = makeAgent({ status: 'running' as const });
+    renderWithProviders(
+      <AgentConfigTab agent={running} status={toSummary(running).status} canManage={true} />,
+    );
+    expect(await screen.findByText('Restart to apply')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'The agent keeps using its previous configuration until it is restarted. Restarting recreates the sandbox and ends an open terminal session.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Restart' })).toBeInTheDocument();
+  });
+});
