@@ -816,6 +816,28 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
 
 - Pinning versions and digests in the chart, and bumping them with the
   code, avoided "which image is live" confusion; keep doing it.
+- Subagents drift into the main checkout even when briefed with absolute
+  worktree paths: five M9 incidents wrote tracked files into `/workspace`
+  (usually a relative `edit` path). Two cheap guards: every agent brief
+  names the worktree root and forbids `/workspace`, and the orchestrator
+  runs `git -C /workspace status --porcelain` immediately before every
+  integration (revert if dirty — the tree, not the brief, is the fact).
+- Trust the diff, not the report. An implementer report listed two test
+  files (+242 lines) that never reached the branch; the round-1
+  conformance seat found it by diffing the report's file table against
+  `git diff --stat`. Make that reconciliation part of verification, and
+  have every review contract row name the test file and line that pins it.
+- One owner per worktree. A stopped implementer that keeps fixing
+  collides with a fixer spawned for the same files; send an explicit STOP
+  to everyone else, then re-read `git status`/`git log` instead of
+  trusting a completion notice.
+- A four-seat review round (conformance + security + boundary + browser)
+  earns its cost on any UI or cross-service item: on #89 and #111 it
+  caught the defects that unit tests had shipped green — an
+  always-mounted PF error helper, an unremovable blocked chip, a silent
+  PUT 400, an entirely untested gateway facade, and an approve path that
+  could brick an agent permanently. Keep "a test must fail on the
+  defect" as the bar for every fix.
 - Spike-before-build worked: every assumption that was spiked held or was
   corrected cheaply. The assumption that was never spiked (the harness
   runs as the sandbox uid) is the one that stayed broken.
@@ -928,6 +950,27 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   `reviewToken` captured before another policy change returns
   `FAILED_PRECONDITION` (code 9), message "review token does not match
   the fetched proposal; refetch and review again".
+  `RejectDraftChunkRequest` carries **no** token (only a `reason`), so a
+  reject cannot be salted with it; a decided-meanwhile failure also
+  arrives as code 9 with a different message — discriminate on the code,
+  not only on that message.
+- **The gateway drafts chunks for raw-IP connects.** S11 Q4's observed
+  chunk names are host:port-derived and include `allow_8_8_8_8_53` and
+  `allow_104_16_0_34_443`, i.e. denial-aggregator chunks for IP
+  literals. A network policy needs a hostname: `normalizeAgentHost`
+  rejects every IPv4 literal and the #86 composer throws on such an
+  entry at every composition site, so approving one must be refused
+  before the record (400 `network_request_unsupported_host`, every
+  caller) — `agent_approved_rules` has no delete path, and one stored
+  row would break the agent's effective-policy report, its config PUT
+  and every recreate. The store filters unrepresentable endpoints as
+  defence in depth (#111).
+- **`watchSandbox` delivered no `draftPolicyUpdate` event in a short
+  window on 0.1.5** (S11 Q4: `raw.watchSandbox` answered 200 across two
+  attempts, no event captured). The console polls instead — a 15 s TTL
+  per agent for the pending badge, an explicit read for the list. If a
+  later probe proves the stream, the badge cache gets a subscription
+  without a route or UI change.
 - **In-cluster service names are DNS-ineligible from a sandbox (0.1.5).**
   Rules for `kubernetes.default.svc:443` or
   `agents-jukebox-backend.…svc.cluster.local:3000` are denied at the DNS

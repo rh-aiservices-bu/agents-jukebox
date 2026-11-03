@@ -45,6 +45,18 @@
 - Credentials: a relay route holds a secret value for one request only;
   its body is never logged (invariant 3, ADR-012). Add a log-scrubber
   test whenever a route receives a secret.
+- Composed-policy inputs are validated before they are stored: any route
+  or store that writes a host destined for `policy/network.ts` must pass
+  it through `normalizeAgentHost` and refuse what the composer refuses
+  (IP literals, `*.` wildcards). The composer throws loudly on those, the
+  store has no delete path, and one bad row breaks the agent's
+  effective-policy report, its config PUT and every recreate (#111:
+  400 `network_request_unsupported_host`, plus a store-side filter).
+- A decision API that carries a gateway `review_token` keeps it inside
+  `gateway/` and the route: never in a response, never in a log line
+  (`logging.ts` redact paths are belt-and-braces), and never in a
+  caller-supplied requestId — salt the deterministic id with it instead
+  (#111).
 - Error bodies: one structured shape, `{ error: { code, message } }`.
 
 ## Database
