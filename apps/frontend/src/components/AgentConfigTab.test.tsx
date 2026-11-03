@@ -207,6 +207,14 @@ describe('AgentConfigTab', () => {
       );
       expect(recreate).toHaveLength(1);
     });
+    const countOf = (suffix: string) =>
+      mock.mock.calls.filter(([input]) => String(input).endsWith(suffix)).length;
+    // "refreshes the store and re-runs the loader" — both are now asserted.
+    await vi.waitFor(() => {
+      expect(countOf('/api/agents')).toBe(1);
+      expect(countOf('/config')).toBe(2);
+      expect(countOf('/effective-policy')).toBe(2);
+    });
     // The toast lands after the recreate reply resolves — wait for it.
     expect(await screen.findByText(`Restart started for ${AGENT_OWNED.name}`)).toBeInTheDocument();
   });
@@ -325,6 +333,32 @@ describe('AgentConfigTab', () => {
     expect(
       await screen.findByText(/env entries rejected as credential-shaped: GITHUB_TOKEN/),
     ).toBeInTheDocument();
+  });
+
+  it('a successful save re-fires the effective-policy GET so blocked chips cannot go stale', async () => {
+    const handlers = configHandlers();
+    const mock = stubApi(handlers);
+    renderWithProviders(<AgentConfigTab {...tabProps()} />);
+    const save = await screen.findByRole('button', { name: 'Save' });
+    const policyCalls = () =>
+      mock.mock.calls.filter(([input]) => String(input).endsWith('/effective-policy')).length;
+    await vi.waitFor(() => expect(policyCalls()).toBeGreaterThan(0));
+    const before = policyCalls();
+    handlers[`PUT /api/agents/${AGENT_OWNED.id}/config`] = {
+      status: 200,
+      body: makeConfig({ allowedHosts: ['pypi.org'] }),
+    };
+    fireEvent.change(screen.getByLabelText('Add a website'), { target: { value: 'pypi.org' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    fireEvent.click(save);
+    await vi.waitFor(() => expect(policyCalls()).toBe(before + 1));
+    // The config document is not re-read by the policy refresh (only the
+    // initial GET; the write itself is a PUT on the same path).
+    expect(
+      mock.mock.calls.filter(
+        ([input, init]) => (init?.method ?? 'GET') === 'GET' && String(input).endsWith('/config'),
+      ),
+    ).toHaveLength(1);
   });
 
   it('a successful save toasts "Configuration saved for demo"', async () => {

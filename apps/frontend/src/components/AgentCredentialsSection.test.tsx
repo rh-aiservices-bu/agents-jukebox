@@ -99,6 +99,29 @@ describe('AgentCredentialsSection', () => {
     );
   });
 
+  it('closing the credential modal reloads the list and notifies the tab', async () => {
+    const handlers: Record<string, { status: number; body?: unknown }> = {
+      [`GET /api/agents/${AGENT_ID}/credentials`]: { status: 200, body: [CRED] },
+    };
+    const mock = stubApi(handlers);
+    const onChanged = vi.fn();
+    renderWithProviders(
+      <AgentCredentialsSection agentId={AGENT_ID} canManage={true} onChanged={onChanged} />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Replace' }));
+    const listCalls = () =>
+      mock.mock.calls.filter(
+        ([input, init]) =>
+          (init?.method ?? 'GET') === 'GET' && String(input).endsWith('/credentials'),
+      ).length;
+    const before = listCalls();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    // The close path is the "Close and reload" remedy: the list is re-read and
+    // the tab is told to re-read the saved config (restartRequired may move).
+    await vi.waitFor(() => expect(listCalls()).toBe(before + 1));
+    expect(onChanged).toHaveBeenCalled();
+  });
+
   it('a shared user sees the list with no add/replace/remove controls and no value control', async () => {
     stubApi({ [`GET /api/agents/${AGENT_ID}/credentials`]: { status: 200, body: [CRED] } });
     renderSection(false);

@@ -91,7 +91,7 @@ describe('AgentEnvSection', () => {
     expect(screen.getByText(ENV_NAME_REQUIRED)).toBeInTheDocument();
   });
 
-  it('never renders the conditional as literal text (valid and invalid rows)', () => {
+  it('mounts the per-row error helper only for invalid rows (the round-1 defect)', () => {
     const { container } = render(
       <AgentEnvSection
         envRows={[
@@ -102,10 +102,37 @@ describe('AgentEnvSection', () => {
         canManage={true}
       />,
     );
-    expect(container.textContent).not.toContain('rowError');
-    expect(container.textContent).not.toContain('&&');
-    // A valid row shows no error helper at all; the invalid one shows exactly one.
-    expect(screen.getAllByText(ENV_NAME_INVALID)).toHaveLength(1);
+    // Valid row: no helper element at all and nothing describing its inputs.
+    expect(container.querySelector('#config-env-0-helper')).toBeNull();
+    expect(screen.getByLabelText('Environment variable 1 name')).not.toHaveAttribute(
+      'aria-describedby',
+    );
+    expect(screen.getByLabelText('Environment variable 1 value')).not.toHaveAttribute(
+      'aria-describedby',
+    );
+    // Invalid row: exactly one helper, carrying the validator message and wired
+    // as the description of the offending input.
+    const helpers = container.querySelectorAll('[id$="-helper"]');
+    expect(helpers).toHaveLength(1);
+    expect(helpers[0]?.id).toBe('config-env-1-helper');
+    expect(helpers[0]?.textContent).toContain(ENV_NAME_INVALID);
+    expect(screen.getByLabelText('Environment variable 2 name')).toHaveAttribute(
+      'aria-describedby',
+      'config-env-1-helper',
+    );
+  });
+
+  it('renders no helper element at all for a read-only row, even when it is invalid', () => {
+    const { container } = render(
+      <AgentEnvSection
+        envRows={[{ name: 'foo', value: '' }]}
+        onEnvRowsChange={vi.fn()}
+        canManage={false}
+      />,
+    );
+    expect(container.querySelector('[id$="-helper"]')).toBeNull();
+    // The validator message is never rendered in text either.
+    expect(screen.queryByText(ENV_NAME_INVALID)).not.toBeInTheDocument();
   });
 
   it('a shared user sees text rows with no inputs, helpers or remove buttons', () => {

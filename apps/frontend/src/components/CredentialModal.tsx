@@ -69,11 +69,15 @@ export function CredentialModal({ agentId, mode, onClose, onSaved }: CredentialM
   // The POST failure after a successful DELETE — the modal stays open with
   // the fields intact so the user can retry.
   const [recreateFailed, setRecreateFailed] = useState(false);
+  // Named separately from `errors.form`: the conflict outlives a field edit
+  // (`clearError` wipes `form`), and only a new submit or a close ends it.
+  const [recreateConflict, setRecreateConflict] = useState(false);
 
   const close = (): void => {
     // Cleared on close (invariant 3) — the state dies with the unmount,
     // but the guard keeps the contract explicit.
     setValue('');
+    setRecreateConflict(false);
     onClose();
   };
 
@@ -105,6 +109,7 @@ export function CredentialModal({ agentId, mode, onClose, onSaved }: CredentialM
     const body: CreateCredentialRequest = { name, envVar, hosts, value };
     setIsSubmitting(true);
     setRecreateFailed(false);
+    setRecreateConflict(false);
     try {
       if (isReplace && existing) {
         // Rotation = delete + create. The DELETE's 404 is not an error
@@ -129,6 +134,7 @@ export function CredentialModal({ agentId, mode, onClose, onSaved }: CredentialM
           // reply was lost, or another admin re-created it). The name field is
           // read-only in replace mode, so a field error would be a dead end.
           if (err instanceof ApiError && err.code === 'credential_name_taken') {
+            setRecreateConflict(true);
             setErrors({ form: REPLACE_CONFLICT_MESSAGE });
           } else {
             setErrors(mapCredentialError(err));
@@ -167,14 +173,16 @@ export function CredentialModal({ agentId, mode, onClose, onSaved }: CredentialM
         labelId="credential-modal-title"
       />
       <ModalBody>
-        {errors.form && <Alert variant="danger" isInline isLiveRegion title={errors.form} />}
+        {errors.form && !recreateConflict && (
+          <Alert variant="danger" isInline isLiveRegion title={errors.form} />
+        )}
         {recreateFailed && (
           <Alert
             variant="danger"
             isInline
             isLiveRegion
             title={
-              errors.form === REPLACE_CONFLICT_MESSAGE
+              recreateConflict
                 ? 'The credential already exists again.'
                 : 'The credential was removed but could not be re-created — add it again.'
             }
@@ -183,7 +191,9 @@ export function CredentialModal({ agentId, mode, onClose, onSaved }: CredentialM
                 Close and reload
               </Button>
             }
-          />
+          >
+            {recreateConflict ? REPLACE_CONFLICT_MESSAGE : undefined}
+          </Alert>
         )}
         <Form
           id="credential-form"

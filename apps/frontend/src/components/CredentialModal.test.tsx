@@ -251,6 +251,15 @@ describe('CredentialModal', () => {
     expect(
       screen.queryByText('The credential was removed but could not be re-created — add it again.'),
     ).not.toBeInTheDocument();
+    // Editing a field must not flip the alert back to "add it again": the
+    // conflict is its own state, not the transient form error.
+    fireEvent.change(screen.getByLabelText('Environment variable', { exact: false }), {
+      target: { value: 'OTHER_TOKEN' },
+    });
+    expect(screen.getByText('The credential already exists again.')).toBeInTheDocument();
+    expect(
+      screen.queryByText('The credential was removed but could not be re-created — add it again.'),
+    ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Close and reload' }));
     expect(onClose).toHaveBeenCalled();
   });

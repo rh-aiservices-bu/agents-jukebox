@@ -125,7 +125,7 @@ export function AgentEnvSection({ envRows, onEnvRowsChange, canManage }: AgentEn
                   </DataListAction>
                 )}
               </DataListItemRow>
-              {rowError && (
+              {canManage && rowError && (
                 <HelperText>
                   <HelperTextItem id={helperId} variant="error">
                     {rowError}

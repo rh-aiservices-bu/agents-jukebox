@@ -105,8 +105,15 @@ describe('AgentAllowedHostsSection', () => {
     expect(trigger).not.toBeNull();
     trigger.focus();
     expect(trigger).toHaveFocus();
-    // Hover/focus open the tooltip (PF attaches the listeners to `triggerRef`).
+    // Keyboard path ONLY (no pointer event): the round-1 defect was that a
+    // disabled label has no focus path at all.
     fireEvent.focus(trigger);
+    expect(screen.getByRole('tooltip')).toHaveTextContent(
+      'pypi.org is blocked by administrator policy',
+    );
+    // Blur closes it; the pointer path opens it independently.
+    fireEvent.blur(trigger);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
     fireEvent.mouseEnter(trigger);
     expect(screen.getByRole('tooltip')).toHaveTextContent(
       'pypi.org is blocked by administrator policy',
