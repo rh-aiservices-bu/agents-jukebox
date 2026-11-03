@@ -54,6 +54,11 @@ function BlockedHostLabel({ host, onRemove }: { host: string; onRemove?: () => v
         onClick={() => {}}
         onClose={onRemove}
         closeBtnAriaLabel={onRemove ? `Remove ${host}` : undefined}
+        // PF disables the close Button whenever the label is
+        // clickable-disabled (`isClickableDisabled`, Label.js). `closeBtnProps`
+        // is spread after that flag, so re-enabling it here keeps a blocked
+        // host the user added removable (baseline chips pass no onClose).
+        closeBtnProps={onRemove ? { isDisabled: false } : undefined}
         aria-label={`${host} — blocked by administrator policy`}
       >
         {host}

@@ -222,6 +222,70 @@ describe('CredentialModal', () => {
     expect(mock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
   });
 
+  it('Escape clears the value as it closes', () => {
+    const onClose = vi.fn();
+    renderWithProviders(
+      <CredentialModal
+        agentId={AGENT_ID}
+        mode={{ kind: 'add' }}
+        onClose={onClose}
+        onSaved={vi.fn()}
+      />,
+    );
+    fireEvent.change(passwordValue(), { target: { value: SENTINEL } });
+    expect(passwordValue().value).toBe(SENTINEL);
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    expect(onClose).toHaveBeenCalled();
+    expect(passwordValue().value).toBe('');
+    expect(document.body.innerHTML).not.toContain(SENTINEL);
+  });
+
+  it('a 400 invalid_value shows the bounds copy and logs nothing containing the value', async () => {
+    const spies = (['log', 'warn', 'error', 'info'] as const).map((m) =>
+      vi.spyOn(console, m).mockImplementation(() => {}),
+    );
+    stubApi({
+      [`POST /api/agents/${AGENT_ID}/credentials`]: {
+        status: 400,
+        body: {
+          error: {
+            code: 'invalid_value',
+            message: 'value must be a string of at most 4096 characters without control characters',
+          },
+        },
+      },
+    });
+    renderWithProviders(
+      <CredentialModal
+        agentId={AGENT_ID}
+        mode={{ kind: 'add' }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText('Name', { exact: false }), {
+      target: { value: 'github-token' },
+    });
+    fireEvent.change(screen.getByLabelText('Environment variable', { exact: false }), {
+      target: { value: 'GITHUB_TOKEN' },
+    });
+    fireEvent.change(screen.getByLabelText('Add an authorized host'), {
+      target: { value: 'github.com' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Add host' }));
+    fireEvent.change(passwordValue(), { target: { value: SENTINEL } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    expect(await screen.findByText(/at most 4096 characters/)).toBeInTheDocument();
+    // The value legitimately stays in the password field for correction after a
+    // failed submit; it must never appear in a rendered message or a log call.
+    for (const spy of spies) {
+      for (const call of spy.mock.calls) {
+        expect(JSON.stringify(call)).not.toContain(SENTINEL);
+      }
+    }
+    expect(screen.queryByText(new RegExp(SENTINEL))).not.toBeInTheDocument();
+  });
+
   it('Escape closes the modal', () => {
     const onClose = vi.fn();
     renderWithProviders(

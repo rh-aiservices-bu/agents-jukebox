@@ -21,7 +21,6 @@ import {
   EmptyStateActions,
   EmptyStateBody,
   EmptyStateFooter,
-  PageSection,
   Spinner,
   Stack,
 } from '@patternfly/react-core';
@@ -35,12 +34,14 @@ import {
   mapLifecycleError,
   putAgentConfig,
   recreateAgent,
+  UNEXPECTED_ERROR_MESSAGE,
 } from '../lib/agentApi';
 import { refresh } from '../lib/agentStore';
+import { validateEnvName, validateEnvValue } from '../lib/agentValidation';
 import { ApiError } from '../lib/api';
 import { AgentAllowedHostsSection } from './AgentAllowedHostsSection';
 import { AgentCredentialsSection } from './AgentCredentialsSection';
-import { AgentEnvSection } from './AgentEnvSection';
+import { type AgentEnvRow, AgentEnvSection } from './AgentEnvSection';
 
 export interface AgentConfigTabProps {
   agent: AgentDetail;
@@ -51,16 +52,11 @@ export interface AgentConfigTabProps {
   canManage: boolean;
 }
 
-interface EnvRow {
-  name: string;
-  value: string;
-}
-
 // The single conversion point between the editing rows (a `Record` cannot
 // represent an in-progress duplicate name) and the wire shape: first
 // occurrence wins, blank rows (name and value both empty) are dropped.
 // Applied only when building the PUT body and the dirty compare.
-function buildEnv(rows: readonly EnvRow[]): Record<string, string> {
+function buildEnv(rows: readonly AgentEnvRow[]): Record<string, string> {
   const env: Record<string, string> = {};
   for (const row of rows) {
     if (row.name === '' && row.value === '') {
@@ -73,7 +69,7 @@ function buildEnv(rows: readonly EnvRow[]): Record<string, string> {
   return env;
 }
 
-function toEnvRows(env: Record<string, string>): EnvRow[] {
+function toEnvRows(env: Record<string, string>): AgentEnvRow[] {
   return Object.entries(env).map(([name, value]) => ({ name, value }));
 }
 
@@ -86,26 +82,39 @@ export function AgentConfigTab({ agent, status, canManage }: AgentConfigTabProps
   // Draft (single document, hosts + env together) — seeded from the GET
   // response; after a successful save, re-seeded from the response.
   const [draftHosts, setDraftHosts] = useState<string[]>([]);
-  const [draftEnvRows, setDraftEnvRows] = useState<EnvRow[]>([]);
+  const [draftEnvRows, setDraftEnvRows] = useState<AgentEnvRow[]>([]);
   const [saved, setSaved] = useState<AgentConfig | undefined>(undefined);
   const [saveError, setSaveError] = useState<string | undefined>(undefined);
   const [isSaving, setIsSaving] = useState(false);
   const [isRestarting, setIsRestarting] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
+  const [policyReloadKey, setPolicyReloadKey] = useState(0);
 
-  const hostsDiffer =
-    saved !== undefined &&
-    (draftHosts.length !== saved.allowedHosts.length ||
-      draftHosts.some((h, i) => h !== saved.allowedHosts[i]));
+  // The backend canonicalizes hosts (dedupe + sort, agents/validation.ts), so
+  // compare as sets — a reorder is not a change.
+  const hostSet = [...new Set(draftHosts)].sort().join('\n');
+  const savedHostSet = [...new Set(saved?.allowedHosts ?? [])].sort().join('\n');
+  const hostsDiffer = saved !== undefined && hostSet !== savedHostSet;
   const envChanged =
     saved !== undefined && JSON.stringify(buildEnv(draftEnvRows)) !== JSON.stringify(saved.env);
-  const dirty = hostsDiffer || envChanged;
+  // Save is gated on validity too: the row/host checks are pure functions of
+  // the draft, so an invalid document needs no round trip (the server would
+  // answer 400 with a field error the tab cannot place).
+  const draftInvalid =
+    draftEnvRows.some(
+      (row, index) =>
+        validateEnvName(row.name, draftEnvRows, index) !== undefined ||
+        validateEnvValue(row.value) !== undefined,
+    ) ||
+    draftEnvRows
+      .map((row) => row.name)
+      .some((name) => name !== '' && draftEnvRows.filter((r) => r.name === name).length > 1);
+  const dirty = !draftInvalid && (hostsDiffer || envChanged);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger, not read in the body.
   useEffect(() => {
     let cancelled = false;
     setConfigError(undefined);
-    setPolicyError(false);
     const load = async (): Promise<void> => {
       try {
         const next = await getAgentConfig(agent.id);
@@ -122,9 +131,23 @@ export function AgentConfigTab({ agent, status, canManage }: AgentConfigTabProps
         }
         setConfigError(err instanceof ApiError ? err.message : 'Failed to load the configuration.');
       }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [agent.id, reloadKey]);
+
+  // The effective policy is fetched on its own axis: it is optional
+  // (independently caught — a failure must never hide the agent's own hosts)
+  // and a successful save can change it (a host the ceiling blocks), so the
+  // save refreshes it without re-reading the config document.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: policyReloadKey is a deliberate re-fetch trigger, not read in the body.
+  useEffect(() => {
+    let cancelled = false;
+    setPolicyError(false);
+    const loadPolicy = async (): Promise<void> => {
       try {
-        // Optional and independently caught: a policy failure must never
-        // hide the agent's own hosts.
         const nextPolicy = await getAgentEffectivePolicy(agent.id);
         if (!cancelled) {
           setPolicy(nextPolicy);
@@ -135,31 +158,29 @@ export function AgentConfigTab({ agent, status, canManage }: AgentConfigTabProps
         }
       }
     };
-    void load();
+    void loadPolicy();
     return () => {
       cancelled = true;
     };
-  }, [agent.id, reloadKey]);
+  }, [agent.id, policyReloadKey]);
 
   if (configError !== undefined) {
     return (
-      <PageSection isFilled>
-        <EmptyState
-          status="danger"
-          icon={ExclamationCircleIcon}
-          titleText="Could not load the configuration"
-          headingLevel="h3"
-        >
-          <EmptyStateBody>{configError}</EmptyStateBody>
-          <EmptyStateFooter>
-            <EmptyStateActions>
-              <Button variant="primary" onClick={() => setReloadKey((k) => k + 1)}>
-                Retry
-              </Button>
-            </EmptyStateActions>
-          </EmptyStateFooter>
-        </EmptyState>
-      </PageSection>
+      <EmptyState
+        status="danger"
+        icon={ExclamationCircleIcon}
+        titleText="Could not load the configuration"
+        headingLevel="h3"
+      >
+        <EmptyStateBody>{configError}</EmptyStateBody>
+        <EmptyStateFooter>
+          <EmptyStateActions>
+            <Button variant="primary" onClick={() => setReloadKey((k) => k + 1)}>
+              Retry
+            </Button>
+          </EmptyStateActions>
+        </EmptyStateFooter>
+      </EmptyState>
     );
   }
 
@@ -184,8 +205,16 @@ export function AgentConfigTab({ agent, status, canManage }: AgentConfigTabProps
       setDraftEnvRows(toEnvRows(next.env));
       setSaveError(undefined);
       addNotification({ variant: 'success', title: `Configuration saved for ${agent.name}` });
+      // The effective-policy answer moved with the write: re-fetch it so the
+      // blocked-by-administrator flags cannot go stale.
+      setPolicyReloadKey((k) => k + 1);
     } catch (err) {
-      setSaveError(mapConfigError(err).form);
+      // The PUT can answer with a field error (`invalid_host` → `.host`,
+      // `invalid_env_name`/`reserved_env_name`/`invalid_env_value`/
+      // `secret_value_rejected` → `.env`); the tab has no per-field slot for
+      // those, so surface the first mapped message instead of nothing.
+      const mapped = mapConfigError(err);
+      setSaveError(mapped.host ?? mapped.env ?? mapped.form ?? UNEXPECTED_ERROR_MESSAGE);
     } finally {
       setIsSaving(false);
     }
@@ -200,6 +229,17 @@ export function AgentConfigTab({ agent, status, canManage }: AgentConfigTabProps
     setSaveError(undefined);
   };
 
+  // A credential write bumps `configVersion` server-side, so `restartRequired`
+  // changes without the config document being re-fetched through the loader.
+  // Re-read it and update only `saved` — the user's draft is never clobbered.
+  const refreshSavedConfig = async (): Promise<void> => {
+    try {
+      setSaved(await getAgentConfig(agent.id));
+    } catch {
+      // Non-fatal: the banner simply keeps its previous value.
+    }
+  };
+
   const restart = async (): Promise<void> => {
     setIsRestarting(true);
     try {
@@ -207,6 +247,7 @@ export function AgentConfigTab({ agent, status, canManage }: AgentConfigTabProps
       addNotification({ variant: 'success', title: `Restart started for ${agent.name}` });
       void refresh();
       setReloadKey((k) => k + 1);
+      setPolicyReloadKey((k) => k + 1);
     } catch (err) {
       addNotification({ variant: 'danger', title: mapLifecycleError(err) });
     } finally {
@@ -237,20 +278,36 @@ export function AgentConfigTab({ agent, status, canManage }: AgentConfigTabProps
             : 'The agent keeps using its previous configuration until it is restarted. Restarting recreates the sandbox and ends an open terminal session.'}
         </Alert>
       )}
+      {policyError && (
+        <Alert variant="warning" isInline title="The effective policy could not be loaded">
+          The harness baseline and administrator-blocked hosts are unavailable right now. Your own
+          hosts below are unaffected.
+        </Alert>
+      )}
       <AgentAllowedHostsSection
         harness={agent.harness}
         draftHosts={draftHosts}
-        onDraftHostsChange={setDraftHosts}
+        onDraftHostsChange={(hosts) => {
+          setDraftHosts(hosts);
+          setSaveError(undefined);
+        }}
         effectiveHosts={policy?.network.hosts}
         policyError={policyError}
         canManage={canManage}
       />
       <AgentEnvSection
         envRows={draftEnvRows}
-        onEnvRowsChange={setDraftEnvRows}
+        onEnvRowsChange={(rows) => {
+          setDraftEnvRows(rows);
+          setSaveError(undefined);
+        }}
         canManage={canManage}
       />
-      <AgentCredentialsSection agentId={agent.id} canManage={canManage} />
+      <AgentCredentialsSection
+        agentId={agent.id}
+        canManage={canManage}
+        onChanged={() => void refreshSavedConfig()}
+      />
       {saveError && <Alert variant="danger" isInline isLiveRegion title={saveError} />}
       {canManage && (
         <div>

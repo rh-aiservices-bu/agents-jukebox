@@ -138,6 +138,8 @@ describe('AgentConfigTab', () => {
     renderWithProviders(<AgentConfigTab {...tabProps({ status: 'running' })} />);
     expect(await screen.findByText('pypi.org')).toBeInTheDocument();
     expect(screen.getByText('Added by you')).toBeInTheDocument();
+    // The degrade is announced, not silent (blueprint §G case 3).
+    expect(screen.getByText('The effective policy could not be loaded')).toBeInTheDocument();
     expect(screen.queryByText(/Included by the ompbox harness/)).not.toBeInTheDocument();
   });
 
@@ -238,6 +240,18 @@ describe('AgentConfigTab', () => {
     await vi.waitFor(() => expect(save).toBeDisabled());
   });
 
+  it('Save stays disabled while the draft is invalid', async () => {
+    stubApi(configHandlers());
+    renderWithProviders(<AgentConfigTab {...tabProps()} />);
+    const save = await screen.findByRole('button', { name: 'Save' });
+    fireEvent.click(screen.getByRole('button', { name: 'Add environment variable' }));
+    fireEvent.change(screen.getByLabelText('Environment variable 1 name'), {
+      target: { value: 'foo' },
+    });
+    expect(screen.getByText(/Use A–Z, digits and "_"/)).toBeInTheDocument();
+    expect(save).toBeDisabled();
+  });
+
   it('the PUT body contains hosts and env together', async () => {
     const handlers = configHandlers();
     const mock = stubApi(handlers);
@@ -262,6 +276,55 @@ describe('AgentConfigTab', () => {
         env: { FOO: 'bar' },
       });
     });
+  });
+
+  it('a PUT 400 invalid_host surfaces the backend message instead of nothing', async () => {
+    const handlers = configHandlers();
+    stubApi(handlers);
+    renderWithProviders(<AgentConfigTab {...tabProps()} />);
+    const save = await screen.findByRole('button', { name: 'Save' });
+    handlers[`PUT /api/agents/${AGENT_OWNED.id}/config`] = {
+      status: 400,
+      body: {
+        error: {
+          code: 'invalid_host',
+          message: 'each entry of allowedHosts must be a hostname or *.domain pattern (index 0)',
+        },
+      },
+    };
+    fireEvent.change(screen.getByLabelText('Add a website'), { target: { value: 'pypi.org' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    fireEvent.click(save);
+    expect(
+      await screen.findByText(/each entry of allowedHosts must be a hostname/),
+    ).toBeInTheDocument();
+  });
+
+  it('a PUT 400 secret_value_rejected surfaces the key-naming backend message', async () => {
+    const handlers = configHandlers();
+    stubApi(handlers);
+    renderWithProviders(<AgentConfigTab {...tabProps()} />);
+    const save = await screen.findByRole('button', { name: 'Save' });
+    handlers[`PUT /api/agents/${AGENT_OWNED.id}/config`] = {
+      status: 400,
+      body: {
+        error: {
+          code: 'secret_value_rejected',
+          message: 'env entries rejected as credential-shaped: GITHUB_TOKEN',
+        },
+      },
+    };
+    fireEvent.click(screen.getByRole('button', { name: 'Add environment variable' }));
+    fireEvent.change(screen.getByLabelText('Environment variable 1 name'), {
+      target: { value: 'GITHUB_TOKEN' },
+    });
+    fireEvent.change(screen.getByLabelText('Environment variable 1 value'), {
+      target: { value: 'x' },
+    });
+    fireEvent.click(save);
+    expect(
+      await screen.findByText(/env entries rejected as credential-shaped: GITHUB_TOKEN/),
+    ).toBeInTheDocument();
   });
 
   it('a successful save toasts "Configuration saved for demo"', async () => {

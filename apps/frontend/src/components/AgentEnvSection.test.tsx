@@ -91,6 +91,23 @@ describe('AgentEnvSection', () => {
     expect(screen.getByText(ENV_NAME_REQUIRED)).toBeInTheDocument();
   });
 
+  it('never renders the conditional as literal text (valid and invalid rows)', () => {
+    const { container } = render(
+      <AgentEnvSection
+        envRows={[
+          { name: 'FOO', value: 'bar' },
+          { name: 'foo', value: '' },
+        ]}
+        onEnvRowsChange={vi.fn()}
+        canManage={true}
+      />,
+    );
+    expect(container.textContent).not.toContain('rowError');
+    expect(container.textContent).not.toContain('&&');
+    // A valid row shows no error helper at all; the invalid one shows exactly one.
+    expect(screen.getAllByText(ENV_NAME_INVALID)).toHaveLength(1);
+  });
+
   it('a shared user sees text rows with no inputs, helpers or remove buttons', () => {
     renderSection([{ name: 'FOO', value: 'bar' }], false);
     expect(screen.getByText('FOO')).toBeInTheDocument();

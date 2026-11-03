@@ -66,11 +66,11 @@ describe('AgentCredentialsSection', () => {
     const handlers: Record<string, { status: number; body?: unknown }> = {
       [`GET /api/agents/${AGENT_ID}/credentials`]: { status: 200, body: [CRED] },
     };
-    stubApi(handlers);
+    const mock = stubApi(handlers);
     renderSection();
     fireEvent.click(await screen.findByRole('button', { name: 'Remove' }));
     // The row button alone must not delete: no DELETE until the confirm.
-    expect(handlers[`DELETE /api/agents/${AGENT_ID}/credentials/${CRED.id}`]).toBeUndefined();
+    expect(mock.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(0);
 
     handlers[`DELETE /api/agents/${AGENT_ID}/credentials/${CRED.id}`] = { status: 204 };
     handlers[`GET /api/agents/${AGENT_ID}/credentials`] = { status: 200, body: [] };

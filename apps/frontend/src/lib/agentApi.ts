@@ -244,6 +244,10 @@ export function mapCredentialError(err: unknown): CredentialErrors {
     case 'credential_provider_failed':
     case 'credential_delete_failed':
       return { form: err.message };
+    // Both call sites special-case this 404 (already-gone / tolerated before a
+    // re-create); the mapper still names it for any future consumer.
+    case 'credential_not_found':
+      return { form: 'This credential no longer exists.' };
     case 'agent_owner_required':
       return { form: OWNER_REQUIRED_MESSAGE };
     case 'agent_not_found':

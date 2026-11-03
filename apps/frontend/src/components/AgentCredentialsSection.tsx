@@ -7,6 +7,7 @@
 import type { AgentCredential } from '@agents-jukebox/shared';
 import {
   Alert,
+  Bullseye,
   Button,
   DataList,
   DataListAction,
@@ -36,6 +37,9 @@ import { CredentialModal, type CredentialModalMode } from './CredentialModal';
 export interface AgentCredentialsSectionProps {
   agentId: string;
   canManage: boolean;
+  /** Fired after a successful add/replace/remove: the writes bump
+   *  `configVersion` server-side, so the tab's restart banner can go stale. */
+  onChanged?: () => void;
 }
 
 type ModalState =
@@ -43,7 +47,11 @@ type ModalState =
   | { kind: 'credential'; mode: CredentialModalMode }
   | { kind: 'confirm'; credential: AgentCredential };
 
-export function AgentCredentialsSection({ agentId, canManage }: AgentCredentialsSectionProps) {
+export function AgentCredentialsSection({
+  agentId,
+  canManage,
+  onChanged,
+}: AgentCredentialsSectionProps) {
   const [credentials, setCredentials] = useState<AgentCredential[] | undefined>(undefined);
   const [listError, setListError] = useState<string | undefined>(undefined);
   const [modal, setModal] = useState<ModalState>({ kind: 'none' });
@@ -98,9 +106,9 @@ export function AgentCredentialsSection({ agentId, canManage }: AgentCredentials
 
   if (credentials === undefined) {
     return (
-      <div style={{ textAlign: 'center' }}>
+      <Bullseye>
         <Spinner aria-label="Loading credentials" />
-      </div>
+      </Bullseye>
     );
   }
 
@@ -115,6 +123,7 @@ export function AgentCredentialsSection({ agentId, canManage }: AgentCredentials
       setConfirmError(undefined);
       setModal({ kind: 'none' });
       refresh();
+      onChanged?.();
     } catch (err) {
       if (err instanceof ApiError && err.code === 'credential_not_found') {
         // Already gone (another admin removed it) — refresh, no error.
@@ -122,6 +131,7 @@ export function AgentCredentialsSection({ agentId, canManage }: AgentCredentials
         setConfirmError(undefined);
         setModal({ kind: 'none' });
         refresh();
+        onChanged?.();
         return;
       }
       setConfirmError(mapCredentialError(err).form);
@@ -228,6 +238,7 @@ export function AgentCredentialsSection({ agentId, canManage }: AgentCredentials
           onSaved={() => {
             setModal({ kind: 'none' });
             refresh();
+            onChanged?.();
           }}
         />
       )}

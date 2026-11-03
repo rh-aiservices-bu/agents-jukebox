@@ -80,7 +80,7 @@ export function AgentEnvSection({ envRows, onEnvRowsChange, canManage }: AgentEn
                           id={nameId}
                           value={row.name}
                           aria-label={`Environment variable ${index + 1} name`}
-                          aria-describedby={helperId}
+                          aria-describedby={nameError ? helperId : undefined}
                           placeholder="NAME"
                           validated={nameError ? 'error' : 'default'}
                           onChange={(_e, v) => setName(index, v)}
@@ -97,7 +97,7 @@ export function AgentEnvSection({ envRows, onEnvRowsChange, canManage }: AgentEn
                           id={valueId}
                           value={row.value}
                           aria-label={`Environment variable ${index + 1} value`}
-                          aria-describedby={helperId}
+                          aria-describedby={valueError ? helperId : undefined}
                           placeholder="value"
                           validated={valueError ? 'error' : 'default'}
                           onChange={(_e, v) => setValue(index, v)}
@@ -125,13 +125,13 @@ export function AgentEnvSection({ envRows, onEnvRowsChange, canManage }: AgentEn
                   </DataListAction>
                 )}
               </DataListItemRow>
-              rowError && (
-              <HelperText>
-                <HelperTextItem id={helperId} variant="error">
-                  {rowError}
-                </HelperTextItem>
-              </HelperText>
-              )
+              {rowError && (
+                <HelperText>
+                  <HelperTextItem id={helperId} variant="error">
+                    {rowError}
+                  </HelperTextItem>
+                </HelperText>
+              )}
             </DataListItem>
           );
         })}
