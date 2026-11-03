@@ -135,10 +135,7 @@ export function AgentAllowedHostsSection({
                 and Save is hidden, so the close button would be a dead control
                 (shared users read-only). */}
             {isBlocked(host, effectiveHosts) ? (
-              <BlockedHostLabel
-                host={host}
-                onRemove={canManage ? () => remove(host) : undefined}
-              />
+              <BlockedHostLabel host={host} onRemove={canManage ? () => remove(host) : undefined} />
             ) : (
               <Label
                 isCompact
