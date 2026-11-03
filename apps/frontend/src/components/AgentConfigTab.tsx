@@ -100,15 +100,14 @@ export function AgentConfigTab({ agent, status, canManage }: AgentConfigTabProps
   // Save is gated on validity too: the row/host checks are pure functions of
   // the draft, so an invalid document needs no round trip (the server would
   // answer 400 with a field error the tab cannot place).
-  const draftInvalid =
-    draftEnvRows.some(
-      (row, index) =>
-        validateEnvName(row.name, draftEnvRows, index) !== undefined ||
-        validateEnvValue(row.value) !== undefined,
-    ) ||
-    draftEnvRows
-      .map((row) => row.name)
-      .some((name) => name !== '' && draftEnvRows.filter((r) => r.name === name).length > 1);
+  // `validateEnvName` already reports duplicates (for both colliding rows), so
+  // the row checks alone cover name validity, duplicates, reserved names and
+  // value bounds.
+  const draftInvalid = draftEnvRows.some(
+    (row, index) =>
+      validateEnvName(row.name, draftEnvRows, index) !== undefined ||
+      validateEnvValue(row.value) !== undefined,
+  );
   const dirty = !draftInvalid && (hostsDiffer || envChanged);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger, not read in the body.
