@@ -7,6 +7,16 @@
 // that way rather than re-exporting symbols no one imports from here.
 export { createAgentAccess } from './access.js';
 export { type AgentLimits, loadAgentLimits } from './limits.js';
+export {
+  createPendingNetworkRequestCounts,
+  type PendingNetworkRequestCounts,
+} from './network-request-counts.js';
+export {
+  createNetworkCeiling,
+  type NetworkCeiling,
+  type NetworkRequestRouteDeps,
+  registerNetworkRequestRoutes,
+} from './network-requests.js';
 export { type AgentRouteDeps, registerAgentRoutes } from './routes.js';
 export {
   type AgentRuntime,

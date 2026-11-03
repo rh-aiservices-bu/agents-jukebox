@@ -4,7 +4,7 @@
 // Exemplar: `helpers/agents.ts`'s `createFakeAgentRuntime` is the
 // route-layer fake this file does NOT use (this file fakes the gateway
 // instead, one layer down).
-import type { Agent, AgentConfig, Harness } from '@agents-jukebox/shared';
+import type { Agent, AgentConfig, ApprovedNetworkRule, Harness } from '@agents-jukebox/shared';
 import { agentSandboxName, HARNESS_BINARIES } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import { describe, expect, it, vi } from 'vitest';
@@ -322,7 +322,7 @@ function makeRuntimeDeps(opts?: {
   listCredentialProviders?: (agentId: string) => Promise<string[]>;
   getConfig?: (id: string) => Promise<AgentConfig>;
   markConfigApplied?: (id: string, generation: number) => Promise<AgentConfig | undefined>;
-  // #87: per-harness static provider names under test (defaults to all-empty).
+  listApprovedNetworkRules?: (agentId: string) => Promise<ApprovedNetworkRule[]>;
   providers?: Record<Harness, string>;
   // #86: the admin ceiling under test (defaults to the open ceiling).
   networkGlobalAllow?: readonly string[];
@@ -353,9 +353,13 @@ function makeRuntimeDeps(opts?: {
     }));
   const listCredentialProviders =
     opts?.listCredentialProviders ?? vi.fn(async (_agentId: string) => []);
+  // #111 — the approved-rule rows for the create-path compose (defaults to
+  // an empty list; tests may override).
+  const listApprovedNetworkRules =
+    opts?.listApprovedNetworkRules ?? vi.fn(async (_agentId: string) => []);
   const runtime = createAgentRuntime({
     gateway,
-    store: { bumpGeneration, getConfig, markConfigApplied },
+    store: { bumpGeneration, getConfig, markConfigApplied, listApprovedNetworkRules },
     config: {
       workspace: 'default',
       harnessCatalog: harnessCatalogFixture(),
@@ -374,6 +378,7 @@ function makeRuntimeDeps(opts?: {
     getConfig,
     markConfigApplied,
     listCredentialProviders,
+    listApprovedNetworkRules,
   };
 }
 
@@ -1163,5 +1168,54 @@ describe('network policy at create (#86)', () => {
     expect(caught).toBeInstanceOf(AgentRuntimeError);
     expect((caught as AgentRuntimeError).code).toBe('agent_runtime_failed');
     expect((caught as AgentRuntimeError).cause).toBeInstanceOf(SdkError);
+  });
+});
+
+// #111 — the create path composes the stored approved-rule rows into the
+// FULL policy; a failed read surfaces as agent_runtime_failed
+// (fail-closed, the create spec carries the whole policy).
+describe('network policy at create (#111 approved rows)', () => {
+  it('the composed network_policies include an approved row host/port/binaries', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      listApprovedNetworkRules: vi.fn(async () => [
+        { host: 'internal.example.com', port: 8443, binaries: ['/usr/bin/node-24'] },
+      ]),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    const entries = Object.entries(req.spec.policy.networkPolicies);
+    const approvedEntry = entries.find(
+      ([, policy]) =>
+        'endpoints' in policy &&
+        (policy.endpoints as unknown[]).some(
+          (e) =>
+            typeof e === 'object' && e !== null && 'host' in e && e.host === 'internal.example.com',
+        ),
+    );
+    expect(approvedEntry).toBeDefined();
+    const [approvedName, approvedPolicy] = approvedEntry as [
+      string,
+      {
+        name: string;
+        endpoints: Array<{ host: string; port: number; protocol: string; enforcement: number }>;
+        binaries: Array<{ path: string }>;
+      },
+    ];
+    expect(approvedName).toBe(approvedPolicy.name);
+    const endpoint = approvedPolicy.endpoints.find((e) => e.host === 'internal.example.com');
+    expect(endpoint).toMatchObject({ host: 'internal.example.com', port: 8443, protocol: '' });
+    expect(approvedPolicy.binaries).toEqual([{ path: '/usr/bin/node-24' }]);
+  });
+
+  it('a failing approved-rules read -> agent_runtime_failed before any create', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      listApprovedNetworkRules: vi.fn(async () => {
+        throw new Error('db down');
+      }),
+    });
+    const caught = await runtime.start(makeAgent()).catch((err: unknown) => err);
+    expect(caught).toBeInstanceOf(AgentRuntimeError);
+    expect((caught as AgentRuntimeError).code).toBe('agent_runtime_failed');
+    expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
   });
 });

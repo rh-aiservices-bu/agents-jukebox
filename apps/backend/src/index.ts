@@ -48,6 +48,10 @@ async function run(): Promise<void> {
       // gets below; a forgotten wiring here would silently fall back to
       // the open ['*'] default in app.ts).
       networkGlobalAllow: config.networkGlobalAllow,
+      // #111 — the pending network-request drafts: the same gateway client
+      // (the service credential) drives the review routes and the badge
+      // counts; next to the credentials block above.
+      drafts: gateway,
       // #87 — the credential relay: the store built once and the runtime's
       // provider-name reader ride the same agents block.
       credentials: {

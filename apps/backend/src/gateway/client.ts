@@ -15,6 +15,7 @@ import {
   NetworkAccessPreset,
   NetworkEnforcementMode,
   NetworkTlsMode,
+  type PolicyChunk,
   type ProviderProfile,
   ProviderProfileCategory,
   type ProviderProfileDiagnostic,
@@ -160,6 +161,66 @@ function mapProfileDiagnostic(diagnostic: ProviderProfileDiagnostic): ProfileDia
 }
 
 /**
+ * #111 — `google.protobuf.Timestamp` (structural: `{ seconds, nanos? }`)
+ * → ISO-8601; null when absent. A local structural helper — no
+ * `@bufbuild/protobuf/wkt` import (the phantom-dependency rule: the
+ * facade has no Timestamp precedent and `@bufbuild/protobuf` is only a
+ * transitive dependency of the SDK, not a backend dependency).
+ */
+function timestampToIso(
+  t: { seconds: number | bigint; nanos?: number } | undefined,
+): string | null {
+  if (t === undefined) {
+    return null;
+  }
+  return new Date(Number(t.seconds) * 1000 + Math.floor((t.nanos ?? 0) / 1e6)).toISOString();
+}
+
+/**
+ * #111 — raw `PolicyChunk` (proto openshell_pb.d.ts:6780-6930) projected
+ * to the structural `DraftChunkView`, field-for-field (the
+ * curated-mapped style, `listSandboxes`): exactly the view's fields,
+ * nothing more. `confidence`, `denialSummaryIds`, the two effective-policy
+ * hashes/policies and `draftVersion` are deliberately absent (no
+ * consumer; `draftVersion` is bigint — JSON-hostile). The review token
+ * rides the view backend-only (the route reads it to decide); it is never
+ * serialized to the wire.
+ *
+ * Endpoints: `ports[]` non-empty takes precedence over the single `port`
+ * (proto doc sandbox_pb.d.ts:324-326 — one entry per port, protocol
+ * copied; else the port as-is). `origin` is `'advisor'` iff any endpoint
+ * carries `advisorProposed` (proto sandbox_pb.d.ts:403).
+ */
+function mapDraftChunk(chunk: PolicyChunk): DraftChunkView {
+  const proposed = chunk.proposedRule;
+  const endpoints: DraftChunkEndpoint[] = (proposed?.endpoints ?? []).flatMap((e) =>
+    e.ports.length > 0
+      ? e.ports.map((port) => ({ host: e.host, port, protocol: e.protocol }))
+      : [{ host: e.host, port: e.port, protocol: e.protocol }],
+  );
+  return {
+    chunkId: chunk.id,
+    status: chunk.status,
+    ruleName: chunk.ruleName,
+    endpoints,
+    binaries: (proposed?.binaries ?? []).map((b) => b.path),
+    binary: chunk.binary,
+    origin: (proposed?.endpoints ?? []).some((e) => e.advisorProposed) ? 'advisor' : 'denial',
+    stage: chunk.stage,
+    supersedesChunkId: chunk.supersedesChunkId,
+    rationale: chunk.rationale,
+    securityNotes: chunk.securityNotes,
+    validationResult: chunk.validationResult,
+    applicationError: chunk.applicationError,
+    rejectionReason: chunk.rejectionReason,
+    hitCount: chunk.hitCount,
+    firstSeen: timestampToIso(chunk.firstSeenTime),
+    lastSeen: timestampToIso(chunk.lastSeenTime),
+    reviewToken: chunk.reviewToken,
+  };
+}
+
+/**
  * #80 — `REQUEST_OUTCOME_UNCERTAIN` ("admitted but has no confirmed
  * replayable success …", mutation_replay.rs:566-571): the agent runtime
  * maps this to 409 `agent_busy` rather than 502, so it needs a decider
@@ -202,6 +263,26 @@ export function isReplayBumpTrigger(err: unknown): boolean {
 }
 
 /**
+ * #111 — a draft decision whose `reviewToken` no longer matches the live
+ * inputs (S11 Q4: stale tokens fail `FAILED_PRECONDITION` code 9, message
+ * "review token does not match the fetched proposal; refetch and review
+ * again"). `fromConnect` maps `FAILED_PRECONDITION` to the default
+ * `SdkError('rpc', …)` branch (errors.js — no FailedPrecondition case), so
+ * the code alone cannot discriminate; the recorded message is the marker.
+ * Same message-matching precedent as `isRequestOutcomeUncertain` above. A
+ * decided-meanwhile failure with a different message stays a plain `rpc`
+ * error (the route's pending-set pre-check narrows that race); widening
+ * the match is evidence-gated like the chunk-id charset.
+ */
+export function isStaleDraftDecision(err: unknown): boolean {
+  return (
+    errorCode(err) === 'rpc' &&
+    err instanceof Error &&
+    err.message.includes('review token does not match')
+  );
+}
+
+/**
  * Deterministic stop requestId (#28): sha256 over `<workspace>\n<name>`,
  * formatted as UUIDv5 (version nibble 5) — the 16 leading digest
  * bytes with the version nibble set to 5 and the
@@ -232,6 +313,34 @@ export function deterministicStopRequestId(workspace: string, name: string): str
 export function deterministicStartRequestId(workspace: string, name: string): string {
   const bytes = Array.from(
     createHash('sha256').update(`${workspace}\nstart-${name}`).digest().subarray(0, 16),
+  );
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50; // version 5
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80; // variant 10xx
+  const hex = bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+/**
+ * #111 — deterministic chunk-decision requestId: sha256 over
+ * `<workspace>\nchunk\n<sandbox>\n<chunkId>\n<decision>`, formatted as
+ * UUIDv5 — the same version/variant fixups as the stop/start ids. A
+ * separate payload domain (the `chunk\n` prefix): a draft decision id
+ * never collides with a stop/start id for the same workspace+sandbox in
+ * the 24 h replay window. A re-decide inside the window replays the
+ * original result — a second approve of an already-approved chunk
+ * replays, it does not merge twice.
+ */
+export function deterministicChunkDecisionRequestId(
+  workspace: string,
+  sandbox: string,
+  chunkId: string,
+  decision: 'approve' | 'reject',
+): string {
+  const bytes = Array.from(
+    createHash('sha256')
+      .update(['chunk', workspace, sandbox, chunkId, decision].join('\n'))
+      .digest()
+      .subarray(0, 16),
   );
   bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50; // version 5
   bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80; // variant 10xx
@@ -459,6 +568,59 @@ export interface ProviderInit {
   profileWorkspace: string; // '' = platform-scoped profile
 }
 
+// --- #111 (pending network rules): mapped draft views ------------------------
+
+/** One proposed endpoint of a draft chunk (`NetworkEndpoint`, proto
+ *  sandbox_pb.d.ts:263-331): `ports[]` non-empty takes precedence over the
+ *  single `port` (proto doc :324-326), one entry per port. */
+export interface DraftChunkEndpoint {
+  host: string;
+  port: number;
+  protocol: string;
+}
+
+/**
+ * One `PolicyChunk` (proto openshell_pb.d.ts:6780-6930) projected to the
+ * structural view the route/UI consume — curated-mapped style
+ * (`listSandboxes`): field-for-field, nothing more. `confidence`,
+ * `denialSummaryIds`, the two effective-policy hashes/policies and
+ * `draftVersion` are deliberately absent (no consumer; `draftVersion` is
+ * bigint — JSON-hostile). `reviewToken` is backend-only: the route reads
+ * it to decide, and it is NEVER serialized to the wire (invariant 3).
+ */
+export interface DraftChunkView {
+  chunkId: string;
+  status: string;
+  ruleName: string;
+  endpoints: DraftChunkEndpoint[];
+  binaries: string[];
+  binary: string;
+  origin: 'denial' | 'advisor';
+  stage: string;
+  supersedesChunkId: string;
+  rationale: string;
+  securityNotes: string;
+  validationResult: string;
+  applicationError: string;
+  rejectionReason: string;
+  hitCount: number;
+  firstSeen: string | null;
+  lastSeen: string | null;
+  reviewToken: string;
+}
+
+export interface DraftPolicyView {
+  chunks: DraftChunkView[];
+  rollingSummary: string;
+}
+
+/** The approve response's decision fields (`ApproveDraftChunkResponse`,
+ *  proto :7170-7183; uint32 → number safe). */
+export interface DraftDecisionResult {
+  policyVersion: number;
+  policyHash: string;
+}
+
 export interface GatewayClient {
   // --- #87 (credential relay): provider instances ---------------------------
   /**
@@ -530,6 +692,34 @@ export interface GatewayClient {
     profile: ProfileInit,
     resourceVersion: bigint,
   ): Promise<ProfileUpdateResult>;
+  // --- #111 (pending network rules) -----------------------------------------
+  /**
+   * Workspace-scoped `getDraftPolicy` for one sandbox (S11 Q4: the service
+   * client drives the draft lifecycle end-to-end). `NOT_FOUND` propagates
+   * as `SdkError('not_found')` for the route to map (a vanished sandbox).
+   * Returns the mapped `DraftPolicyView` — the review token rides it
+   * backend-only, never serialized to the wire.
+   */
+  getDraftPolicy(
+    sandbox: string,
+    opts?: { statusFilter?: 'pending' | 'approved' | 'rejected' },
+  ): Promise<DraftPolicyView>;
+  /**
+   * Workspace-scoped `approveDraftChunk` with the chunk's `reviewToken`
+   * (re-read at decide time — never a stale client-supplied one). Bumps
+   * once on `isReplayBumpTrigger`; returns the merged policy's version +
+   * hash.
+   */
+  approveDraftChunk(
+    sandbox: string,
+    chunkId: string,
+    reviewToken: string,
+  ): Promise<DraftDecisionResult>;
+  /**
+   * Workspace-scoped `rejectDraftChunk` (no token — the reject RPC carries
+   * only the reason; S11 Q4). Response is `{}` → resolved as `void`.
+   */
+  rejectDraftChunk(sandbox: string, chunkId: string, reason?: string): Promise<void>;
   // --- sandbox reads + lifecycle ------------------------------------------
   /** All sandboxes in the workspace. `opts.labelSelector` forwards a
    *  server-side `key=value` selector (`statusMap` in the agent runtime
@@ -846,6 +1036,108 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         { ...composeAgentPolicy({}), networkPolicies: composeNetworkPolicies(rules) },
         { workspace },
       );
+    },
+
+    /**
+     * #111 — workspace-scoped `getDraftPolicy`. The draft RPCs are
+     * WORKSPACE-scoped, so every call here goes through
+     * `client.sandbox.raw.*` (the same generated service either way — the
+     * deliberate deviation from the spec's literal `client.raw.` text:
+     * `client.raw.*` is the platform-scoped family,
+     * `listProviderProfiles`/`importProviderProfiles`; S11 drove
+     * `sandbox.raw.<rpc>` live with `workspaceScope`). The raw RPC is NOT
+     * SDK-normalized, so the whole body runs inside `fromConnect` —
+     * `NOT_FOUND` surfaces as `SdkError('not_found')` for the route to
+     * map. No `requestId` (the proto request has none,
+     * openshell_pb.d.ts:7068-7085). Returns the mapped `DraftPolicyView`.
+     */
+    async getDraftPolicy(sandbox, opts) {
+      try {
+        const resp = await client.sandbox.raw.getDraftPolicy({
+          sandbox,
+          statusFilter: opts?.statusFilter ?? 'pending',
+          workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+        });
+        return {
+          chunks: resp.chunks.map(mapDraftChunk),
+          rollingSummary: resp.rollingSummary,
+        };
+      } catch (err) {
+        throw fromConnect(err);
+      }
+    },
+
+    /**
+     * #111 — workspace-scoped `approveDraftChunk` with the chunk's
+     * `reviewToken` (re-read from the gateway at decide time — the route
+     * never passes a client-supplied token). Same bump-once pattern as
+     * `stopSandbox` below: one retry with a fresh `randomUUID()` on any
+     * `isReplayBumpTrigger` match (an uncertain outcome means the merge
+     * may or may not have landed — idempotent, so retrying is safe); the
+     * bumped retry's failure re-maps through `fromConnect` so it stays
+     * string-coded and classifiable (`isStaleDraftDecision` → 409).
+     */
+    async approveDraftChunk(sandbox, chunkId, reviewToken) {
+      const buildReq = (rid: string) => ({
+        sandbox,
+        chunkId,
+        reviewToken,
+        workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+        requestId: rid,
+      });
+      try {
+        const resp = await client.sandbox.raw.approveDraftChunk(
+          buildReq(deterministicChunkDecisionRequestId(workspace, sandbox, chunkId, 'approve')),
+        );
+        return { policyVersion: resp.policyVersion, policyHash: resp.policyHash };
+      } catch (err) {
+        const mapped = fromConnect(err);
+        if (isReplayBumpTrigger(mapped)) {
+          // The bumped retry's failure must also go back through
+          // `fromConnect` (the stopSandbox rationale, review-80-r2 M2):
+          // unmapped it propagates as a numeric ConnectError and the
+          // route's stale/rpc discrimination degrades to a generic 502.
+          try {
+            const resp = await client.sandbox.raw.approveDraftChunk(buildReq(randomUUID()));
+            return { policyVersion: resp.policyVersion, policyHash: resp.policyHash };
+          } catch (retryErr) {
+            throw fromConnect(retryErr);
+          }
+        }
+        throw mapped;
+      }
+    },
+
+    /**
+     * #111 — workspace-scoped `rejectDraftChunk` (NO token — the reject
+     * RPC carries only the reason; S11 Q4). Same bump-once as the approve
+     * twin. The response is `{}` — resolved as `void` to the caller.
+     */
+    async rejectDraftChunk(sandbox, chunkId, reason) {
+      const buildReq = (rid: string) => ({
+        sandbox,
+        chunkId,
+        reason: reason ?? '',
+        workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+        requestId: rid,
+      });
+      try {
+        await client.sandbox.raw.rejectDraftChunk(
+          buildReq(deterministicChunkDecisionRequestId(workspace, sandbox, chunkId, 'reject')),
+        );
+      } catch (err) {
+        const mapped = fromConnect(err);
+        if (isReplayBumpTrigger(mapped)) {
+          // See `approveDraftChunk` above — the retry's failure re-maps.
+          try {
+            await client.sandbox.raw.rejectDraftChunk(buildReq(randomUUID()));
+          } catch (retryErr) {
+            throw fromConnect(retryErr);
+          }
+        } else {
+          throw mapped;
+        }
+      }
     },
 
     /**

@@ -207,7 +207,7 @@ matters for anything that *does* have Unix write permission under it
 | `gateway/` | The only place that imports the OpenShell SDK at runtime; facade with deterministic requestIds and the bump-once retry (ADR-009) |
 | `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog) |
 | `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
-| `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent cap (`limits.ts`, #139) |
+| `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent cap (`limits.ts`, #139), the pending network-request review (`network-requests.ts`, #111) and its badge counts (`network-request-counts.ts`) |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
 | `credentials/` | Relay to providers, profile generation per harness, log scrubbing |
 | `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness on first attach (#69, in the agent's `HOME`, #81) |
@@ -219,7 +219,7 @@ Implemented today (M7 + M6, M8 in progress, M9 wave 2): `gateway/`, `db/`
 `agent-credential-store` —
 the `agent_config` + `agent_credentials` reference rows, #85; #77: `agents`
 and `agent_shares`, visibility query, share replacement, admin listing
-`listAllAgents`; migrations `001`–`006`), `auth/`, `agents/` (#78: the
+`listAllAgents`, the approved pending-rule rows #111 writes — `approved-rules-store` over `agent_approved_rules`; migrations `001`–`007`), `auth/`, `agents/` (#78: the
 agent API and its authorization helper `loadAgentForUser`, routes in
 [`api.md`](api.md) — #85 adds `GET`/`PUT /api/agents/:id/config`;
 issue #79: `agents/volumes.ts` — the per-agent PVC
@@ -227,7 +227,13 @@ lifecycle over a `node:https` Kubernetes REST seam), `policy/`
 (#79: the per-agent filesystem policy composer `filesystem.ts`; #86
 (9.3): the network composition + ceiling `network.ts`, the effective-policy
 route `GET /api/agents/:id/effective-policy`, and the live apply on the
-PUT config path), `term/` (with the harness bootstrap in
+PUT config path; #111 (9.8): the pending network-request review
+`agents/network-requests.ts` (GET + approve/reject over the gateway
+drafts, the admin ceiling as the non-admin refusal), the badge counts
+`agents/network-request-counts.ts` (TTL cache over `getDraftPolicy`),
+and `agent_approved_rules` (migration `007`, the
+`approved-rules-store.ts`) — the rows #86's composer reads at the
+create compose, the effective-policy report and the PUT live apply), `term/` (with the harness bootstrap in
 `term/bootstrap.ts`, #69), `credentials/` (#87: the credential relay —
 `profiles.ts` per-harness provider-profile generation from the shared
 `HARNESS_BINARIES` table, `validation.ts`, `scrub.ts` (the pino log

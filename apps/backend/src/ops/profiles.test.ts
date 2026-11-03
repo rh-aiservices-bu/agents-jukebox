@@ -229,6 +229,11 @@ function makeGateway(fakes: ProfilesGatewayFakes): GatewayClient {
     deleteProvider: vi.fn(),
     deleteProviderProfile: vi.fn(),
     updateNetworkPolicy: vi.fn(),
+    // #111 — not exercised by the ops CLI tests; no-op stubs satisfy the
+    // widened GatewayClient interface.
+    getDraftPolicy: vi.fn(),
+    approveDraftChunk: vi.fn(),
+    rejectDraftChunk: vi.fn(),
     listPlatformProfiles: fakes.listPlatformProfiles,
     importPlatformProfiles: fakes.importPlatformProfiles,
     updatePlatformProfile: fakes.updatePlatformProfile,

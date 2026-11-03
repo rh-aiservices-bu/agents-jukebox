@@ -42,6 +42,13 @@ export function buildLoggerOptions(
         'res.headers["set-cookie"]',
         'headers.cookie',
         'headers.authorization',
+        // #111 — belt-and-braces only: the network-request routes never
+        // log the review token (same rationale as the kept `headers.*`
+        // paths above — these apply to an ad-hoc log call elsewhere).
+        'reviewToken',
+        'review_token',
+        '*.reviewToken',
+        '*.review_token',
       ],
       censor: '[redacted]',
     },

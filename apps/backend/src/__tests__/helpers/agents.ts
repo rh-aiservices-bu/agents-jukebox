@@ -131,6 +131,21 @@ export function createMemoryAgentStore(opts?: {
     return { ...agent };
   }
 
+  // #111: the approved-rule rows (agent → rows) and the call log the
+  // approved-rule route tests assert on.
+  const approvedRulesByAgent = new Map<
+    string,
+    Array<{ chunkId: string; host: string; port: number; binaries: string[] }>
+  >();
+  const approvedRuleCalls: Array<{
+    agentId: string;
+    chunkId: string;
+    ruleName: string;
+    endpoints: Array<{ host: string; port: number }>;
+    binaries: readonly string[];
+    approvedBy: string;
+  }> = [];
+
   return {
     async listVisibleAgents(principal) {
       const result: Agent[] = [];
@@ -378,6 +393,45 @@ export function createMemoryAgentStore(opts?: {
       row.appliedConfigVersion = row.configVersion;
       row.appliedGeneration = generation;
       return { ...row, restartRequired: row.configVersion > row.appliedConfigVersion };
+    },
+    // #111: mirrors the agent_approved_rules table — one row per (agent,
+    // chunk, host, port), recorded after the gateway confirms an approval;
+    // the approved-rule tests assert on these calls directly.
+    async listApprovedNetworkRules(agentId) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return [];
+      }
+      const rows = approvedRulesByAgent.get(agentId) ?? [];
+      const byHostPort = new Map<string, { host: string; port: number; binaries: string[] }>();
+      for (const row of rows) {
+        const key = `${row.host}\u0000${row.port}`;
+        const existing = byHostPort.get(key);
+        if (existing === undefined) {
+          byHostPort.set(key, { host: row.host, port: row.port, binaries: [...row.binaries] });
+        } else {
+          const merged = new Set([...existing.binaries, ...row.binaries]);
+          existing.binaries = [...merged];
+        }
+      }
+      return [...byHostPort.values()].sort((a, b) =>
+        a.host < b.host ? -1 : a.host > b.host ? 1 : a.port - b.port,
+      );
+    },
+    async recordApprovedNetworkRule(input) {
+      if (input.endpoints.length === 0 || !AGENT_ID_PATTERN.test(input.agentId)) {
+        return;
+      }
+      const rows = approvedRulesByAgent.get(input.agentId) ?? [];
+      for (const endpoint of input.endpoints) {
+        rows.push({
+          chunkId: input.chunkId,
+          host: endpoint.host,
+          port: endpoint.port,
+          binaries: [...input.binaries],
+        });
+      }
+      approvedRulesByAgent.set(input.agentId, rows);
+      approvedRuleCalls.push({ ...input, endpoints: [...input.endpoints] });
     },
   };
 }

@@ -138,6 +138,19 @@ Decision: (iii) and (b).
   How that gate is built — console reverse proxy or gateway-gated URL —
   is spike S12's question; nothing is exposed before it lands.
 
+Landed in 9.8 (#111, backend half): the gateway service client drives
+`getDraftPolicy` → `approveDraftChunk`/`rejectDraftChunk` through
+`apps/backend/src/gateway/client.ts` (workspace-scoped raw RPCs with
+`workspaceScope`); `GET/POST /api/agents/:id/network-requests…` surface
+the pending chunks to owner/admin/shared callers with the admin ceiling
+as the non-admin refusal (only `role === 'admin'` approves a blocked
+host); the review token is backend-only — never serialized to a
+response, never logged (redact paths + a sentinel test). Approved
+endpoints are recorded in `agent_approved_rules` (migration 007) after
+the gateway confirms, and #86's composer reads the rows at the three
+composition sites (create compose, effective-policy report, PUT live
+apply). The frontend list is the second commit of the same PR.
+
 Consequences: items 9.8, 10.6 and 10.7 in the Phase 3 plan; spikes S11
 (questions 4–5) and S12; the credential profile's authorized hosts
 remain distinct from all three allowlist sources. The composition

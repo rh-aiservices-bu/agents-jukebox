@@ -10,6 +10,27 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Pending network-rule review API (#111, 9.8): `GET
+  /api/agents/:id/network-requests` and `POST
+  /api/agents/:id/network-requests/:chunkId/{approve,reject}` surface the
+  gateway's pending draft chunks to owner/admin/shared callers — the
+  admin ceiling is the non-admin refusal (only an admin approves a
+  blocked host; the composed rule stays off the sandbox until the admin
+  policy admits it). The gateway service client drives the drafts via
+  workspace-scoped raw RPCs with a deterministic chunk-decision
+  `requestId` and the bump-once retry; stale tokens answer 409
+  `network_request_stale`. The review token is backend-only — never
+  serialized to a response, never logged (redact paths + a sentinel
+  test). Approved endpoints are recorded in `agent_approved_rules`
+  (migration `007`, `approved-rules-store.ts`) after the gateway
+  confirms — a failed record is absorbed, success never turns into an
+  error — and the composer feeds the stored rows at the three
+  composition sites (create spec, effective-policy report, PUT live
+  apply). The agent list carries `pendingNetworkRequests` (badge count,
+  15 s TTL cache with `Promise.allSettled`; `not_found` counts 0, a
+  failing read omits the agent). An approval is a host change: the
+  gateway merges the rule live, `agent_config` is not written and
+  `restartRequired` is unaffected.
 - Configuration tab (#89): allowed-website chips (harness baseline
   read-only from the effective-policy route, administrator-blocked
   entries disabled with a tooltip and blocked accessible name), env

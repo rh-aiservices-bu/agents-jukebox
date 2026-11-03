@@ -72,6 +72,9 @@ export const AGENT_SHARES_MAX = 100;
 export interface AgentSummary extends Agent {
   status: AgentStatus;
   role: AgentRole;
+  // #111 — pending network requests badge count. Optional: absent = no
+  // badge (the counts dep is not wired or the read failed).
+  pendingNetworkRequests?: number;
 }
 
 export interface AgentDetail extends AgentSummary {

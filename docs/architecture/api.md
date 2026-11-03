@@ -46,8 +46,11 @@ Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
 `DELETE /api/agents/:id/credentials/:credId`. Shared principals may
 `GET /api/agents/:id`, `GET /api/agents/:id/config`,
 `GET /api/agents/:id/credentials`,
-`GET /api/agents/:id/effective-policy` (#86) and see the agent in
-`GET /api/agents`; they may never rename, delete, re-share,
+`GET /api/agents/:id/effective-policy` (#86),
+`GET /api/agents/:id/network-requests` (#111),
+`POST /api/agents/:id/network-requests/:chunkId/approve` (#111),
+`POST /api/agents/:id/network-requests/:chunkId/reject` (#111) and see
+the agent in `GET /api/agents`; they may never rename, delete, re-share,
 reconfigure it or relay a credential.
 `POST /api/agents/:id/{start,stop,recreate}` are `requireOwner: false`
 ("operable" per the ADR-011 amendment below): owner, shared and admin
@@ -133,6 +136,79 @@ next connection picks the change up immediately).
 Errors: 401; 404 `agent_not_found`; 502 `agent_runtime_failed` (a stored
 pre-#86 wildcard host cannot compose — sanitized, the cause is logged,
 never echoed); 500.
+
+### `GET /api/agents/:id/network-requests` (#111)
+
+Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner:
+false })` — the same six-row matrix as GET-by-id. The gateway service
+client reads the pending draft chunks for the agent's sandbox
+(`getDraftPolicy`, `statusFilter: 'pending'`; the sandbox name comes from
+the agent row, never input).
+
+Success: 200 `NetworkRequestsResponse`
+(`packages/shared/src/network-requests.ts`): `requests[]` — one entry per
+pending chunk with `chunkId`, `ruleName`, `endpoints` (`{host, port}`),
+`binary`, `origin` (`denial` | `advisor`), `stage`,
+`supersedesChunkId?` (omitted when empty), the four free-text fields
+`rationale`/`securityNotes`/`validationResult`/`applicationError` (each
+cut at 4096 characters with an `…` suffix), `hitCount`,
+`firstSeen`/`lastSeen` (ISO or null), and the ceiling projection
+`blockedHosts` (the deduped endpoint hosts outside
+`networkPolicy.globalAllow`, fail-closed via `adminCeilingAllows`) with
+`blockedByPolicy` = `blockedHosts.length > 0`. `pendingCount` =
+`requests.length`; `applyNote` is derived from #86's shipped
+`NETWORK_POLICY_APPLY` (`'live'` on 0.1.5); `sandboxPresent` is `true`.
+
+Errors (check order): 401; 404 `agent_not_found`; 200 with
+`sandboxPresent: false` when the gateway reports `not_found` (a vanished
+sandbox; unprobed on a stopped sandbox → the documented empty
+behaviour); 502 `network_requests_unavailable` (any other gateway
+failure — sanitized, the gateway code is logged, never echoed); 500.
+
+### `POST /api/agents/:id/network-requests/:chunkId/approve` (#111)
+
+Who: owner, admin or shared (`requireOwner: false` — the ADR-012
+amendment governs; only `role === 'admin'` bypasses the ceiling refusal
+below). Body ignored (the SPA sends `{}`). The chunk is re-read from the
+gateway's pending set at decide time; the `reviewToken` is backend-only
+(never serialized to a response, never logged).
+
+Success: 200 `NetworkRequestDecisionResponse` computed locally — the
+fetched set minus the decided chunk re-projected as in GET (no second
+RPC), `decision: 'approved'`, `policyVersion` (string) and `policyHash`
+from the approve result. The gateway merges the rule live (S11 Q4);
+`agent_config` is NOT written, `restartRequired`/the banner is
+unaffected, `applyNote` stays `'live'`. The approved endpoints are
+recorded in `agent_approved_rules` (migration 007) after the gateway
+confirms, so a recreate/live-apply recomposes them (#86 reads the rows
+at the three composition sites); a failed record is logged and absorbed
+— success never turns into an error.
+
+Errors (check order): 401; 404 `agent_not_found`; 404
+`network_request_not_found` (a malformed or unknown chunk id — one body,
+the caller can't tell the two apart; a chunk already left the pending
+set; or a vanished sandbox); 403 `network_request_blocked_by_policy` (a
+non-admin approving a host the admin policy blocks — an admin may
+approve, the row is recorded and the gateway merges, but #86's ceiling
+filter keeps the composed rule off the sandbox until the admin policy
+admits the host); 409 `network_request_stale` (the review token no
+longer matches the live inputs — reload and review again); 502
+`network_requests_unavailable`; 500.
+
+### `POST /api/agents/:id/network-requests/:chunkId/reject` (#111)
+
+Who: owner, admin or shared (`requireOwner: false`). Request JSON:
+`{ reason? }` — unknown keys, control characters or a reason over 500
+characters (`NETWORK_REQUEST_REASON_MAX_LENGTH`) give `invalid_body`.
+
+Success: 200 `NetworkRequestDecisionResponse` computed locally as in
+approve, `decision: 'rejected'`, `policyVersion: null`/`policyHash:
+null` (the reject RPC is void). Nothing is recorded and `agent_config`
+is untouched.
+
+Errors (check order): 401; 400 `invalid_body`; 404 `agent_not_found`;
+404 `network_request_not_found` (as in approve); 409
+`network_request_stale`; 502 `network_requests_unavailable`; 500.
 
 ### `PATCH /api/agents/:id`
 
