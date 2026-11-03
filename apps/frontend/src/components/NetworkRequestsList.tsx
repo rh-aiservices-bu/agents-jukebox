@@ -77,7 +77,23 @@ const APPLY_NOTE_COPY: Record<Exclude<NetworkRequestsResponse['applyNote'], 'liv
   'restart-required': 'Restart the agent to apply.',
 };
 
+// An endpoint with no host name is proto-legal (an IP-scoped rule) and
+// arrives as '' — name it rather than rendering an empty string.
+const UNNAMED_ENDPOINT = 'an unnamed (IP-scoped) endpoint';
+
+// One source for the refused-host list: the row's fallback endpoint text,
+// the danger label and its accessible name all read it.
+function unsupportedText(req: NetworkRequest): string {
+  return req.unsupportedHosts.map((host) => (host === '' ? UNNAMED_ENDPOINT : host)).join(', ');
+}
+
 function endpointText(req: NetworkRequest): string {
+  // `endpoints` on the wire carries the representable subset only: a chunk
+  // refused wholesale would otherwise render an empty label and the
+  // reviewer could not see what was actually requested.
+  if (req.endpoints.length === 0 && req.unsupportedHosts.length > 0) {
+    return unsupportedText(req);
+  }
   return req.endpoints.map((e) => `${e.host}:${e.port}`).join(', ');
 }
 
@@ -123,10 +139,16 @@ export function NetworkRequestsList({ agentId, admin }: NetworkRequestsListProps
   // the decision window).
   const loadSeq = useRef(0);
   const decisionEpoch = useRef(0);
+  // A refetch asked for while a poll is in flight (the stale/404 decision
+  // remedy) is remembered and run from that load's `finally` — otherwise
+  // the reload copy promises a refetch the in-flight guard swallows and
+  // the ghost row survives until the next 15 s tick.
+  const pendingReload = useRef(false);
 
   const load = useCallback(async (): Promise<void> => {
     // In-flight guard: the 15 s interval must not stack requests behind a
-    // slow response (the `agentStore.ts` pattern).
+    // slow response (the `agentStore.ts` pattern). A decision-driven
+    // reload is queued instead (`requestReload`), never dropped.
     if (inFlight.current) {
       return;
     }
@@ -148,6 +170,10 @@ export function NetworkRequestsList({ agentId, admin }: NetworkRequestsListProps
       setLoadError(err instanceof ApiError ? err.message : 'Failed to load the pending requests.');
     } finally {
       inFlight.current = false;
+      if (pendingReload.current) {
+        pendingReload.current = false;
+        void load();
+      }
     }
   }, [agentId]);
 
@@ -161,6 +187,17 @@ export function NetworkRequestsList({ agentId, admin }: NetworkRequestsListProps
       window.clearInterval(timer);
     };
   }, [agentId, reloadKey]);
+
+  // A decision-driven refetch: honored immediately, or queued behind the
+  // in-flight poll (which would otherwise swallow it for up to 15 s while
+  // the reload copy tells the user to review again).
+  const requestReload = useCallback((): void => {
+    if (inFlight.current) {
+      pendingReload.current = true;
+      return;
+    }
+    setReloadKey((k) => k + 1);
+  }, []);
 
   // The decision outcome carries the mapped error copy (see `DecisionResult`).
   const decide = async (
@@ -184,10 +221,12 @@ export function NetworkRequestsList({ agentId, admin }: NetworkRequestsListProps
       setLoadError(undefined);
       // An admin's approval of a ceiling-blocked host succeeds, but the
       // composed rule stays off the sandbox until the admin policy admits
-      // the host — say so once, above the list.
-      if (decision === 'approve' && next.decided.blockedByPolicy) {
-        setPolicyNote(next.decided);
-      }
+      // the host — say so once, above the list. Set on EVERY successful
+      // decision (undefined when the decided chunk was not blocked): the
+      // note describes exactly one decision, so it must not outlive it.
+      setPolicyNote(
+        decision === 'approve' && next.decided.blockedByPolicy ? next.decided : undefined,
+      );
       return { ok: true };
     } catch (err) {
       if (
@@ -196,10 +235,11 @@ export function NetworkRequestsList({ agentId, admin }: NetworkRequestsListProps
       ) {
         // The chunk changed or is no longer pending (decided elsewhere, or
         // the sandbox vanished) — refetch so the list shows the live inputs;
-        // the reload copy explains the remedy on both sinks.
+        // the reload copy explains the remedy on both sinks. The refetch is
+        // queued, not best-effort (`requestReload`).
         const message = mapNetworkRequestError(err);
         setDecisionError(message);
-        setReloadKey((k) => k + 1);
+        requestReload();
         return { ok: false, message };
       }
       const message = mapNetworkRequestError(err);
@@ -332,10 +372,10 @@ export function NetworkRequestsList({ agentId, admin }: NetworkRequestsListProps
                         {req.unsupportedHosts.length > 0 && (
                           <Label
                             color="red"
-                            aria-label={`${req.unsupportedHosts.join(', ')} cannot be approved`}
+                            aria-label={`${unsupportedText(req)} cannot be approved`}
                           >
-                            {`The console cannot put ${req.unsupportedHosts.join(
-                              ', ',
+                            {`The console cannot put ${unsupportedText(
+                              req,
                             )} in a network policy (for example an IP address), so the request cannot be approved.`}
                           </Label>
                         )}

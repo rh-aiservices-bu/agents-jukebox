@@ -35,6 +35,7 @@
 // decide time, never serialized to a response and never logged (the
 // `redact.paths` belt-and-braces in logging.ts + a sentinel test).
 import {
+  AGENT_HOST_MAX_LENGTH,
   NETWORK_REQUEST_REASON_MAX_LENGTH,
   type NetworkApplyNote,
   type NetworkRequest,
@@ -191,13 +192,16 @@ function projectChunk(chunk: DraftChunkView, ceiling: NetworkCeiling): NetworkRe
   // literal, a `*.` wildcard, anything normalizeAgentHost rejects. #86's
   // composer throws on them, so approving such a chunk would break every
   // composition path for the agent (the store has no delete path). They
-  // are collected verbatim (deduped) for the wire and excluded from
-  // blockedHosts: "unsupported" is not "blocked by policy".
+  // are collected verbatim (deduped, and bounded like every other
+  // gateway-authored string: a runaway host cannot flood the row) for the
+  // wire and excluded from blockedHosts: "unsupported" is not "blocked by
+  // policy". An empty entry is an endpoint without a host name (a
+  // proto-legal IP-scoped rule); it is refused the same way.
   const unsupportedHosts = Array.from(
     new Set(
       endpoints
         .filter((e) => e.normalized === undefined || e.normalized.startsWith('*.'))
-        .map((e) => e.host),
+        .map((e) => boundText(e.host, AGENT_HOST_MAX_LENGTH)),
     ),
   );
   const supported = endpoints.filter(

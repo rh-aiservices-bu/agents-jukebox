@@ -84,15 +84,22 @@ export async function recordApprovedNetworkRule(
   // and an integer port 1..65535. One refused endpoint would abort the
   // ATOMIC multi-row INSERT and lose every valid endpoint of the chunk
   // with it, so they are filtered here; if none survive, no query runs.
-  const endpoints = input.endpoints.filter(({ host, port }) => {
+  // The NORMALIZED host is what gets bound (round-2 L4): the PK and the
+  // composer's exact compare are case-sensitive, so a future caller
+  // passing `API.Example.com` must not create a second row for
+  // `api.example.com`.
+  const endpoints = input.endpoints.flatMap(({ host, port }) => {
     const normalized = normalizeAgentHost(host);
-    return (
-      normalized !== undefined &&
-      !normalized.startsWith('*.') &&
-      Number.isInteger(port) &&
-      port >= 1 &&
-      port <= 65535
-    );
+    if (
+      normalized === undefined ||
+      normalized.startsWith('*.') ||
+      !Number.isInteger(port) ||
+      port < 1 ||
+      port > 65535
+    ) {
+      return [];
+    }
+    return [{ host: normalized, port }];
   });
   if (endpoints.length === 0) {
     return;

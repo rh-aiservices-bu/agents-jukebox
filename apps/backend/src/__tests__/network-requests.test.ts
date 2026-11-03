@@ -289,6 +289,29 @@ describe('GET /api/agents/:id/network-requests', () => {
     expect(lines.join('')).toContain('network requests: gateway read failed');
   });
 
+  it('a failing badge sweep leaves one warn on the app logger (round-2 L6)', async () => {
+    // The unit test injects its own sink, so deleting `log: app.log` in
+    // app.ts would keep the suite green while production went silent.
+    const lines: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        lines.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    ctx = await setup({
+      gateway: { failWith: () => new SdkError('rpc', 'gateway down') },
+      logger: true,
+      logStream: stream,
+    });
+    const res = await withSession(ctx.app, ADMIN)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    const out = lines.join('');
+    expect(out).toContain('agent pending-network-request count read failed');
+    expect(out).toContain('"code":"rpc"');
+    expect(out).not.toContain('gateway down');
+  });
+
   it('blockedByPolicy/blockedHosts with a narrow ceiling (apex admitted, api subdomain blocked)', async () => {
     ctx = await setup({
       narrowCeiling: true,
@@ -335,6 +358,23 @@ describe('GET /api/agents/:id/network-requests', () => {
     expect(request.unsupportedHosts).toEqual(['8.8.8.8']);
     expect(request.blockedByPolicy).toBe(false);
     expect(request.blockedHosts).toEqual([]);
+  });
+
+  it('an over-long unsupported host is bounded on the wire (round-2 L2)', async () => {
+    const huge = 'x'.repeat(10_000);
+    ctx = await setup({
+      gateway: {
+        chunks: [draftChunk({ chunkId: 'huge', endpoints: [{ host: huge, port: 53 }] })],
+      },
+    });
+    const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: requestsUrl(ctx.agentA) });
+    expect(res.statusCode).toBe(200);
+    const request = res.json().requests[0];
+    // The gateway's raw string never reaches the DOM unbounded: every
+    // gateway-authored string on this wire is bounded, this one to the
+    // hostname limit (253) with the cut marked.
+    expect(request.unsupportedHosts[0].length).toBe(253);
+    expect(request.unsupportedHosts[0].endsWith('…')).toBe(true);
   });
 
   it('blockedHosts dedupes two endpoints on one host', async () => {
@@ -562,6 +602,16 @@ describe('POST …/approve', () => {
         });
         expect(res.statusCode).toBe(400);
         expectErrorBody(res.json(), 'network_request_unsupported_host');
+        // The copy is pinned whole (round-2 L4): it must state the real
+        // constraint — no ceiling value makes such a host representable —
+        // and must not send the user to an administrator who cannot act.
+        expect(res.json()).toEqual({
+          error: {
+            code: 'network_request_unsupported_host',
+            message:
+              'this request cannot be approved: its host cannot be represented in a network policy (a network policy needs a hostname, not an IP address, a wildcard or an unnamed endpoint)',
+          },
+        });
       }
       // No gateway decision call, no row recorded.
       expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
@@ -575,6 +625,37 @@ describe('POST …/approve', () => {
       expect(effective.statusCode).toBe(200);
     },
   );
+
+  it('a MIXED chunk (one representable, one not) -> 400, nothing recorded (round-2 L1)', async () => {
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({
+            chunkId: 'mixed',
+            endpoints: [
+              { host: 'api.example.com', port: 443 },
+              { host: '8.8.8.8', port: 53 },
+            ],
+          }),
+        ],
+      },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'mixed', 'approve'),
+      payload: {},
+    });
+    // The refusal is "ANY unrepresentable endpoint", not "all of them" —
+    // a narrowed predicate would merge the IP rule gateway-side and record
+    // only the representable half, a policy the console cannot reproduce.
+    expect(res.statusCode).toBe(400);
+    expectErrorBody(res.json(), 'network_request_unsupported_host');
+    expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
+    expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+  });
 
   it('stale token by CODE (connectCode 9, any message) -> 409 network_request_stale', async () => {
     ctx = await setup({
@@ -1057,6 +1138,31 @@ describe('POST …/reject', () => {
     });
     expect(res.statusCode).toBe(404);
     expectErrorBody(res.json(), 'agent_not_found');
+  });
+});
+
+describe('memory approved-rule store (#111)', () => {
+  it('stores the normalized host and drops endpoints the SQL store would filter', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    await store.recordApprovedNetworkRule({
+      agentId: agentA.id,
+      chunkId: 'c1',
+      ruleName: 'allow_api_example',
+      endpoints: [
+        { host: 'API.Example.COM', port: 443 },
+        { host: '', port: 0 },
+        { host: '8.8.8.8', port: 53 },
+      ],
+      binaries: ['/usr/bin/curl'],
+      approvedBy: 'user-1',
+    });
+    // The memory twin must mirror the SQL filter exactly (round-2 L5): the
+    // case variant collapses onto the normalized row, and the empty-host /
+    // zero-port / IP endpoints never become rules.
+    expect(await store.listApprovedNetworkRules(agentA.id)).toEqual([
+      { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'] },
+    ]);
   });
 });
 

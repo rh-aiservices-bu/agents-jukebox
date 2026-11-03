@@ -415,16 +415,20 @@ export function createMemoryAgentStore(opts?: {
       }
       // Mirrors the SQL store's defence in depth: only endpoints the
       // composer and the CHECK can read survive (a normalized,
-      // non-wildcard host and an integer port 1..65535).
-      const endpoints = input.endpoints.filter(({ host, port }) => {
+      // non-wildcard host and an integer port 1..65535), and the stored
+      // host is the normalized one.
+      const endpoints = input.endpoints.flatMap(({ host, port }) => {
         const normalized = normalizeAgentHost(host);
-        return (
-          normalized !== undefined &&
-          !normalized.startsWith('*.') &&
-          Number.isInteger(port) &&
-          port >= 1 &&
-          port <= 65535
-        );
+        if (
+          normalized === undefined ||
+          normalized.startsWith('*.') ||
+          !Number.isInteger(port) ||
+          port < 1 ||
+          port > 65535
+        ) {
+          return [];
+        }
+        return [{ host: normalized, port }];
       });
       if (endpoints.length === 0) {
         return;

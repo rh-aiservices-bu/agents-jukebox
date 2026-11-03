@@ -2890,6 +2890,40 @@ describe('GET /api/agents/:id/effective-policy', () => {
       await app.close();
     }
   });
+
+  it('a stored approved rule feeds the composer with its approved provenance (#111)', async () => {
+    // The record the approve route writes: the console's copy of the
+    // gateway's decision. A reverted read (`approvedRules: []`) would drop
+    // the host from the composed policy while every other assertion here
+    // stayed green (round-2 M1 / boundary N2).
+    await store.recordApprovedNetworkRule({
+      agentId: agentA.id,
+      chunkId: 'allow_api_example_8443',
+      ruleName: 'allow_api_example_8443',
+      endpoints: [{ host: 'api.example.com', port: 8443 }],
+      binaries: ['/usr/bin/gh'],
+      approvedBy: 'user-1',
+    });
+    const app = await setupWithCeiling(['*']);
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/effective-policy` });
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      const row = body.network.hosts.find((h: { host: string }) => h.host === 'api.example.com');
+      expect(row).toMatchObject({ sources: ['approved'], allowed: true });
+      const rule = body.network.rules.find((r: { host: string }) => r.host === 'api.example.com');
+      expect(rule).toMatchObject({
+        host: 'api.example.com',
+        port: 8443,
+        binaries: ['/usr/bin/gh'],
+      });
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 // #86 — the PUT live apply: ordered fail-closed (compose before persist,
@@ -2994,6 +3028,44 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
       expect(rules.find((r) => r.host === 'example.com')?.binaries).toEqual(
         [...HARNESS_BINARIES.ccbox].sort(),
       );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('running: the PUT live apply carries the stored approved rules (#111)', async () => {
+    await seedAppliedConfig();
+    // The curated `setPolicy` REPLACES the whole policy, so a live apply
+    // composed without the approved rows wipes them off the running
+    // sandbox (round-2 M1 / boundary N2). Reverting the read at
+    // `routes.ts` (or passing `req.params.id`) fails this assertion.
+    await store.recordApprovedNetworkRule({
+      agentId: agentA.id,
+      chunkId: 'allow_api_example_8443',
+      ruleName: 'allow_api_example_8443',
+      endpoints: [{ host: 'api.example.com', port: 8443 }],
+      binaries: ['/usr/bin/gh'],
+      approvedBy: 'user-1',
+    });
+    const { app, runtime } = await setup({ statusOf: 'running' });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(200);
+      const applies = runtime.calls.filter((c) => c.op === 'applyNetworkPolicy');
+      expect(applies).toHaveLength(1);
+      const rules = applies[0]?.rules ?? [];
+      expect(rules.find((r) => r.host === 'api.example.com')).toMatchObject({
+        host: 'api.example.com',
+        port: 8443,
+        binaries: ['/usr/bin/gh'],
+      });
     } finally {
       await app.close();
     }

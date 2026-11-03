@@ -649,6 +649,32 @@ describe('#111 draft policy', () => {
     expect(errorCode(caught)).toBe('rpc');
   });
 
+  it('rejectDraftChunk bumps once on an uncertain outcome and retries with a random id (round-2 N1)', async () => {
+    const rejectDraftChunk = vi
+      .fn()
+      .mockRejectedValueOnce(new SdkError('rpc', UNCERTAIN_MESSAGE))
+      .mockResolvedValueOnce({});
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { rejectDraftChunk } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await expect(
+      gateway.rejectDraftChunk(SANDBOX, CHUNK, 'denied by the owner', TOKEN),
+    ).resolves.toBeUndefined();
+    expect(rejectDraftChunk).toHaveBeenCalledTimes(2);
+    const firstBody = rejectDraftChunk.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
+    const secondBody = rejectDraftChunk.mock.calls[1]?.[0] as Record<string, unknown> | undefined;
+    expect(firstBody?.requestId).toBe(
+      deterministicChunkDecisionRequestId(WORKSPACE, SANDBOX, CHUNK, 'reject', TOKEN),
+    );
+    expect(secondBody?.requestId).not.toBe(firstBody?.requestId);
+    expect(String(secondBody?.requestId)).toMatch(/^[0-9a-f-]{36}$/);
+    // The reject request stays token-free even on the retry.
+    expect('reviewToken' in (secondBody ?? {})).toBe(false);
+    expect(secondBody?.reason).toBe('denied by the owner');
+  });
+
   it('preserves NOT_FOUND as errorCode not_found', async () => {
     const getDraftPolicy = vi.fn().mockRejectedValue(new SdkError('not_found', 'sandbox gone'));
     vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({

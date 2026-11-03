@@ -29,6 +29,9 @@ type DecisionBody = NetworkRequestsResponse & {
   decided?: NetworkRequestDecided;
 };
 
+// The minimal reply shape these tests stub in place of a real `Response`.
+type MockFetchReply = { ok: boolean; status: number; json: () => Promise<unknown> };
+
 function pendingResponse(
   requests: NetworkRequest[],
   over: Partial<Omit<DecisionBody, 'requests'>> = {},
@@ -503,6 +506,84 @@ describe('NetworkRequestsList', () => {
     ).toBeInTheDocument();
   });
 
+  it('the ceiling note is cleared by a later plain decision', async () => {
+    const blockedRow = makeNetworkRequest({ chunkId: 'c-blocked', ruleName: 'c-blocked' });
+    const plainRow = makeNetworkRequest({
+      chunkId: 'c-plain',
+      ruleName: 'c-plain',
+      blockedByPolicy: false,
+      blockedHosts: [],
+    });
+    const handlers: Record<string, { status: number; body: unknown }> = {
+      [`GET ${LIST_PATH}`]: { status: 200, body: pendingResponse([blockedRow, plainRow]) },
+      [`POST ${LIST_PATH}/c-blocked/approve`]: {
+        status: 200,
+        body: {
+          ...pendingResponse([plainRow], {
+            decision: 'approved',
+            policyVersion: '3',
+            policyHash: 'h',
+            decided: decided({
+              chunkId: 'c-blocked',
+              blockedByPolicy: true,
+              blockedHosts: ['github.com'],
+            }),
+          }),
+        },
+      },
+      [`POST ${LIST_PATH}/c-plain/approve`]: {
+        status: 200,
+        body: {
+          ...pendingResponse([], {
+            decision: 'approved',
+            policyVersion: '4',
+            policyHash: 'h',
+            decided: decided({ chunkId: 'c-plain' }),
+          }),
+        },
+      },
+    };
+    stubApi(handlers);
+    renderWithProviders(<NetworkRequestsList agentId={AGENT_ID} admin={true} />);
+    // Two rows carry an Approve button; the first is the blocked one.
+    const [firstApprove] = await screen.findAllByRole('button', { name: 'Approve' });
+    assert(firstApprove !== undefined);
+    fireEvent.click(firstApprove);
+    expect(
+      await screen.findByText(/keeps github\.com off the sandbox until the ceiling admits it/),
+    ).toBeInTheDocument();
+    // A later decision describes a different chunk: the note must not
+    // outlive the decision that produced it.
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    await vi.waitFor(() => {
+      expect(
+        screen.queryByText(/keeps github\.com off the sandbox until the ceiling admits it/),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it('an unsupported-only row shows its refused host instead of an empty endpoint label', async () => {
+    stubApi({
+      [`GET ${LIST_PATH}`]: {
+        status: 200,
+        body: pendingResponse([
+          makeNetworkRequest({
+            endpoints: [],
+            unsupportedHosts: [''],
+            blockedByPolicy: false,
+            blockedHosts: [],
+          }),
+        ]),
+      },
+    });
+    renderWithProviders(<NetworkRequestsList agentId={AGENT_ID} admin={false} />);
+    // The endpoint cell falls back to the refused host, and an endpoint
+    // without a host name is named rather than rendered as an empty label.
+    const fallback = await screen.findAllByText('an unnamed (IP-scoped) endpoint');
+    expect(fallback.length).toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+  });
+
   it('a failed reject shows the mapped copy inside the open modal after one click', async () => {
     const handlers: Record<string, { status: number; body: unknown }> = {
       [`GET ${LIST_PATH}`]: { status: 200, body: pendingResponse([flaggedRequest()]) },
@@ -581,6 +662,72 @@ describe('NetworkRequestsList', () => {
     });
   });
 
+  it('a reload requested during an in-flight poll is queued, not swallowed', async () => {
+    vi.useFakeTimers();
+    const row = makeNetworkRequest({ blockedByPolicy: false, blockedHosts: [] });
+    let releaseHeldGet: (() => void) | undefined;
+    const mock = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      const path = String(input);
+      if (method === 'GET' && path === LIST_PATH) {
+        const n = mock.mock.calls.filter(([i]) => String(i) === LIST_PATH).length;
+        if (n === 1) {
+          return { ok: true, status: 200, json: async () => pendingResponse([row]) };
+        }
+        if (n === 2) {
+          // The interval poll: held in flight across the decision. Plain
+          // executor form because the app's TS lib target predates ES2024
+          // (`Promise.withResolvers` does not typecheck here).
+          return new Promise<MockFetchReply>((resolve) => {
+            releaseHeldGet = () =>
+              resolve({ ok: true, status: 200, json: async () => pendingResponse([row]) });
+          });
+        }
+        return { ok: true, status: 200, json: async () => pendingResponse([]) };
+      }
+      if (method === 'POST' && path === APPROVE_PATH) {
+        return {
+          ok: false,
+          status: 404,
+          json: async () => ({
+            error: {
+              code: 'network_request_not_found',
+              message: 'the pending request was not found',
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 503, json: async () => ({}) };
+    });
+    vi.stubGlobal('fetch', mock);
+    const getCount = () => mock.mock.calls.filter(([i]) => String(i) === LIST_PATH).length;
+    renderWithProviders(<NetworkRequestsList agentId={AGENT_ID} admin={false} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(getCount()).toBe(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText(NETWORK_REQUEST_STALE_MESSAGE)).toBeInTheDocument();
+    // The refetch was queued behind the held poll instead of being dropped
+    // by the in-flight guard (which would leave the ghost row until the
+    // next 15 s tick).
+    expect(getCount()).toBe(2);
+    await act(async () => {
+      releaseHeldGet?.();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(getCount()).toBe(3);
+    expect(
+      screen.getByText('Requests appear here when a connection is denied.'),
+    ).toBeInTheDocument();
+  });
+
   it('a GET resolved after the decision response cannot resurrect the decided row', async () => {
     vi.useFakeTimers();
     const row = makeNetworkRequest({ blockedByPolicy: false, blockedHosts: [] });
@@ -595,7 +742,8 @@ describe('NetworkRequestsList', () => {
         if (mock.mock.calls.filter(([i]) => String(i) === LIST_PATH).length === 1) {
           return { ok: true, status: 200, json: async () => withRow };
         }
-        return new Promise((resolve) => {
+        // Plain executor form: the app's TS lib target predates ES2024.
+        return new Promise<MockFetchReply>((resolve) => {
           releaseGet = () => resolve({ ok: true, status: 200, json: async () => withRow });
         });
       }

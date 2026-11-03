@@ -158,10 +158,15 @@ projection: every endpoint host is normalized with `normalizeAgentHost`
 the composed rule) before the `adminCeilingAllows` compare —
 `blockedHosts` is the deduped normalized subset outside
 `networkPolicy.globalAllow` (fail-closed) and `blockedByPolicy` =
-`blockedHosts.length > 0`. Endpoint hosts the console cannot represent in
-a composed policy — an IP literal, a `*.` wildcard, anything
-`normalizeAgentHost` rejects — ride `unsupportedHosts` (original strings,
-deduped) and are excluded from `blockedHosts`; they make the request not
+`blockedHosts.length > 0`. `endpoints` carries the representable,
+normalized subset (`host` and `port` as the composer will read them), so a
+chunk whose endpoints are all unrepresentable is listed with an empty
+`endpoints` array. Endpoint hosts the console cannot represent in a
+composed policy — an IP literal, a `*.` wildcard, an endpoint without a
+host name, anything `normalizeAgentHost` rejects — ride `unsupportedHosts`
+(the raw drafted strings, deduped, each bounded to 253 characters with an
+`…` cut; an empty entry is an endpoint that carries no host name) and are
+excluded from `blockedHosts`; any such endpoint makes the request not
 approvable (400 on the approve route, see below). `pendingCount` =
 `requests.length`; `applyNote` is derived from #86's shipped
 `NETWORK_POLICY_APPLY` (`'live'` on 0.1.5); `sandboxPresent` is `true`.
@@ -190,7 +195,7 @@ blockedByPolicy, blockedHosts }` for the decided chunk as it read at
 decide time (the row is gone from `requests`, so an admin approving a
 ceiling-blocked host — `decided.blockedByPolicy: true` — must be told
 that #86 keeps the rule off the sandbox). The gateway merges the rule
-live (S11 Q4);`agent_config` is NOT written, `restartRequired`/the
+live (S11 Q4); `agent_config` is NOT written, `restartRequired`/the
 banner is unaffected, `applyNote` stays `'live'`. The approved endpoints
 are recorded in `agent_approved_rules` (migration 007) after the gateway
 confirms — normalized hosts only, so a stored row is always one the

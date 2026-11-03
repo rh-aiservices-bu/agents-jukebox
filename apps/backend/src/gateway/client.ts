@@ -1070,10 +1070,12 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * `client.raw.*` is the platform-scoped family,
      * `listProviderProfiles`/`importProviderProfiles`; S11 drove
      * `sandbox.raw.<rpc>` live with `workspaceScope`). The raw RPC is NOT
-     * SDK-normalized, so the whole body runs inside `fromConnect` —
+     * SDK-normalized, so the RPC CALL is wrapped in `fromConnect` —
      * `NOT_FOUND` surfaces as `SdkError('not_found')` for the route to
-     * map. No `requestId` (the proto request has none,
-     * openshell_pb.d.ts:7068-7085). Returns the mapped `DraftPolicyView`.
+     * map; the response mapping runs outside that try (a mapping defect
+     * is a console bug, not a gateway failure). No `requestId` (the proto
+     * request has none, openshell_pb.d.ts:7068-7085). Returns the mapped
+     * `DraftPolicyView`.
      */
     async getDraftPolicy(sandbox, opts) {
       let resp: GetDraftPolicyResponse;
