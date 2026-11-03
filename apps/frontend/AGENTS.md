@@ -89,6 +89,21 @@
   itself). Hosts + env are one draft with one Save (the PUT replaces the
   document); the credential value is `type="password"`, never
   pre-filled, cleared on success/close, never rendered (invariant 3).
+- The Configuration tab also hosts `NetworkRequestsList` (#111): the
+  gateway's pending network rules, mounted outside `canManage` because
+  shared-with users decide too (ADR-012). Its admin gate is the session
+  flag `useAuth().isAdmin` passed down from `AgentPage`, **never**
+  `agent.role` — `decideAgentAccess` projects owner precedence, so an
+  admin who owns an agent is `role: 'owner'`. A disabled control that
+  carries the reason must use the sibling-ref tooltip on a focusable
+  wrapper (`AgentAllowedHostsSection`'s `BlockedHostLabel`): PF renders a
+  disabled inner button with no focus path, so a child-cloning tooltip is
+  unreachable.
+- A list that mirrors server state needs the guards `NetworkRequestsList`
+  has: an in-flight load guard with a queued reload for decision-driven
+  refetches, a load-sequence/decision-epoch check so a pre-decision poll
+  cannot resurrect a decided row, and every row locked while a decision
+  is in flight.
 
 ## Commands
 

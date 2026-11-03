@@ -138,7 +138,7 @@ Decision: (iii) and (b).
   How that gate is built — console reverse proxy or gateway-gated URL —
   is spike S12's question; nothing is exposed before it lands.
 
-Landed in 9.8 (#111, backend half): the gateway service client drives
+Landed in 9.8 (#111): the gateway service client drives
 `getDraftPolicy` → `approveDraftChunk`/`rejectDraftChunk` through
 `apps/backend/src/gateway/client.ts` (workspace-scoped raw RPCs with
 `workspaceScope`); `GET/POST /api/agents/:id/network-requests…` surface
@@ -160,7 +160,12 @@ response, never logged (redact paths + a sentinel test). Approved
 endpoints are recorded in `agent_approved_rules` (migration 007) after
 the gateway confirms, and #86's composer reads the rows at the three
 composition sites (create compose, effective-policy report, PUT live
-apply). The frontend list is the second commit of the same PR.
+apply). The frontend list is the second commit of the same PR. The
+decision's deterministic `requestId` is a UUIDv5 salted with the
+chunk's `review_token`, so a re-approval of a stale, same-named chunk
+after a recreate is a new intent rather than a replay of the previous
+success inside the gateway's 24 h window (S11's chunk names are
+host:port-derived and stable across a recreate).
 
 Consequences: items 9.8, 10.6 and 10.7 in the Phase 3 plan; spikes S11
 (questions 4–5) and S12; the credential profile's authorized hosts
