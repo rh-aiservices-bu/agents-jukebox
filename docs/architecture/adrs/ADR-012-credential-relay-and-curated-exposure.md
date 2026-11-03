@@ -185,6 +185,8 @@ rule or L4-only endpoints per rule) because prover 0.1.5 rejects
 mixed-protocol rules, and must never set `allowedIps` (it replaces the
 SSRF internal-IP check).
 
+## Amendment 2026-10-23 — credential env var names and profile binaries (#70)
+
 Context: wiring the five harnesses to MaaS (#70, spike
 [S15](../../project/spikes/S15-maas-first-call.md), "S-C") showed three
 constraints on the per-harness profile that § Decision's "adaptation
