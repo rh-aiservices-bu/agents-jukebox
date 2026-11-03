@@ -10,6 +10,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Configuration tab (#89): allowed-website chips (harness baseline
+  read-only from the effective-policy route, administrator-blocked
+  entries disabled with a tooltip and blocked accessible name), env
+  key/value rows with inline validation (reserved names rejected), the
+  credential reference list with add/replace(delete+create)/remove and a
+  write-only value that is never rendered, and the "Restart to apply"
+  banner (Restart = recreate, owner/admin) driven by `restartRequired`.
 - Credential relay (#87): `POST`/`GET`/`DELETE /api/agents/:id/credentials`
   relay an API key once to an OpenShell provider — the backend generates a
   harness-adapted provider profile (binaries from the shared
@@ -27,7 +34,44 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   logs), derived inference env and forced `HOME` last; a successful create
   marks the config applied via `markConfigApplied` — on `already_exists` the
   marker is left untouched so `restartRequired` stays true.
-
+- Network allowlist composition into the OpenShell policy (#86, 9.3): a
+  pure composer (`apps/backend/src/policy/network.ts`) merges the harness
+  baseline (#71), the agent's allowed hosts (#85) and the approved-rule
+  chunks (#111 feeds `approvedRules`; `[]` until then) under the admin
+  ceiling (`AGENT_NETWORK_GLOBAL_ALLOW` / `networkPolicy.globalAllow`,
+  default `["*"]` = open), and the result rides the inline create spec's
+  `network_policies` (always emitted, `{}` when zero rules) and live
+  applies on a running sandbox via the curated `sandbox.setPolicy`
+  wrapper (`GatewayClient.updateNetworkPolicy`, full policy — S11 Q2:
+  additions and removals apply live). `GET /api/agents/:id/effective-policy`
+  (owner/admin/shared, matrix identical to GET-by-id) reports the composed
+  policy with per-host provenance (`sources`/`allowed`/`blockedByAdmin`);
+  hosts outside the ceiling are provenance-only, never rules (fail-closed).
+  The PUT config path composes before persisting (a wildcard host is
+  rejected `400 invalid_host`, nothing written) and live-applies to a
+  running sandbox — success marks the config applied only when nothing is
+  left pending (an `env` change is create-time only and keeps
+  `restartRequired` true), a failure always bumps `configVersion`, and a
+  PUT whose status projection degrades bumps when the request's hosts
+  changed — so `restartRequired` stays honest. When the hosts changed
+  and the sandbox is not running (a stopped sandbox is resumed by
+  `start()` without recomposing; `projectAgentStatus` maps `stopped` to
+  `off`), the route bumps `configVersion` too — the honest pending
+  signal; the update leg is gated by row existence (a fresh no-row
+  insert is already version 1 over applied 0), while a v0 row created by
+  `markConfigApplied` still bumps.
+  Composed rules reject wildcard hosts (S11 Q1 probes 4/5 — a wildcard
+  never matches through the supervisor DNS-mapping path on 0.1.5);
+  ceiling wildcards match subdomains only, apex excluded. Provisional
+  ceiling until M10 10.2 (#90). Helm: `networkPolicy.globalAllow` +
+  nil-safe `AGENT_NETWORK_GLOBAL_ALLOW` env.
+- Spike S11 network-policy verdicts on 0.1.5 (#84): network rules apply
+  live (filesystem/Landlock stay startup-only); the gateway service
+  client drives the full pending-rule draft lifecycle (approve → live
+  rule, stale tokens `FAILED_PRECONDITION`); in-cluster service names
+  are DNS-ineligible from a sandbox; the advisor's in-sandbox surface is
+  not shipped on 0.1.5; prover 0.1.5 needs homogeneous network rule sets
+  (`docs/project/spikes/S11-network-policy.md`).
 - Agent configuration storage and API (#85): migration `006` adds
   `agent_config` (allowed hosts, non-secret env, config/applied versions)
   and `agent_credentials` (reference rows only — never a credential value);
@@ -36,27 +80,25 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   env names, reserved names rejected, size limits, and a schema-level guard
   that rejects secret-shaped values; the response carries
   `configVersion`/`appliedGeneration`/`restartRequired`. Host policy
-  changes apply live (S11 Q2, 2026-11-02) and do NOT bump
-  `configVersion`/`restartRequired`; only an `env` change does
+  changes apply live (S11 Q2, 2026-11-02); the store bumps
+  `configVersion`/`restartRequired` only for an `env` change
   (credentials/approved rules are NOT live and still bump via
-  `bumpAgentConfigVersion` — #85 amendment).
-
+  `bumpAgentConfigVersion` — #85 amendment). The #86 route below is the
+  exception: it additionally bumps when the hosts changed and the
+  sandbox is not running.
 - Agent definitions reference role aliases instead of pinned models:
   `.omp/agents/*` frontmatter now names `slow`, `plan` or `smol` roles
   (implementer, boundary-reviewer and acceptance: `slow`; reviewer and
   verifier: `plan`; blueprint-implementer: `smol`), resolved through the
   active config or `--config` routing profile. Switching profiles re-points
   every agent without editing agent definitions.
-
 - `EnMaaS-free` and `EnMaaS-standard` model-routing overlays: a
   provider-independent picker-free pool with explicit agent overrides and
   free-only recovery, plus a restorable original mixed free/paid lineup.
   Normal defaults and authentication stores remain unchanged.
-
 - Project-scoped omp model roles and issue-agent defaults for the approved
   cost-aware gateway trial; a pre-tool safety hook blocks destructive shell
   operations, agent-run Helm deploys, and direct edits to protected files.
-
 - Agent runtime lifecycle (#80): `POST /api/agents/:id/{start,stop,recreate}`,
   all three `requireOwner: false` (owner, shared or admin may trigger
   them). `agents/runtime.ts` is the only path that creates an agent's

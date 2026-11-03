@@ -141,12 +141,19 @@ and shared volumes for users to pick from [M10].
 When the harness tries a host it was not given, the gateway drafts a
 pending rule (binary, host, port, prover risk findings) and the console
 shows it beside the typed allowlist for the owner or an admin to approve
-or reject within the admin's ceiling [M9 9.8]. The gateway's policy
-advisor is on in manual mode, so a harness may also propose a rule from
-inside the sandbox; the proposal is just another pending chunk and is
-never auto-approved [M10 10.6]. Harnesses that serve a web UI can be
-exposed through the gateway and opened from the console behind the
-session, once spike S12 settles how [M10 10.7, provisional].
+or reject within the admin's ceiling [M9 9.8]; an approved chunk becomes
+a live rule without a restart (S11, 2026-11-02 — network changes apply
+live, established connections survive a removal). The gateway's policy
+advisor runs in manual mode gateway-side, but on 0.1.5 the in-sandbox
+surface (skills file + `policy.local` routes) does not ship yet, so a
+harness cannot yet propose a rule from inside the sandbox; proposals
+remain gateway-drafted and never auto-approved [M10 10.6]. Harnesses
+that serve a web UI can be exposed through the gateway and opened from
+the console behind the session, once spike S12 settles how [M10 10.7,
+provisional]. In-cluster service names are DNS-ineligible from a sandbox
+on 0.1.5 (the policy DNS does not forward `*.svc` upstream), so
+in-cluster model endpoints need plain HTTP with an L4 rule and an
+upstream-resolvable name, or a public-CA Route (S11).
 
 ```mermaid
 flowchart LR
@@ -216,8 +223,11 @@ and `agent_shares`, visibility query, share replacement, admin listing
 agent API and its authorization helper `loadAgentForUser`, routes in
 [`api.md`](api.md) — #85 adds `GET`/`PUT /api/agents/:id/config`;
 issue #79: `agents/volumes.ts` — the per-agent PVC
-lifecycle over a `node:https` Kubernetes REST seam), `policy/filesystem.ts`
-(#79: the per-agent filesystem policy composer), `term/` (with the harness bootstrap in
+lifecycle over a `node:https` Kubernetes REST seam), `policy/`
+(#79: the per-agent filesystem policy composer `filesystem.ts`; #86
+(9.3): the network composition + ceiling `network.ts`, the effective-policy
+route `GET /api/agents/:id/effective-policy`, and the live apply on the
+PUT config path), `term/` (with the harness bootstrap in
 `term/bootstrap.ts`, #69), `credentials/` (#87: the credential relay —
 `profiles.ts` per-harness provider-profile generation from the shared
 `HARNESS_BINARIES` table, `validation.ts`, `scrub.ts` (the pino log
@@ -384,10 +394,10 @@ of the protocol lives in `term/term.ts`, the client side in
 | `contexts/NotificationContext.tsx` | In-memory notification list and toast queue, deduped |
 | `pages/Login.tsx`, `AccessDenied.tsx`, `Agents.tsx`, `Administration.tsx`, `NotFound.tsx` | Routed pages; `routes.tsx` holds the route table. `pages/AgentPage.tsx` (`/agents/:id`) is registered directly in `App.tsx` inside the shell but outside the route table, so it has no nav entry (the sidebar's "Agents" link stays highlighted by prefix match) |
 | `pages/Agents.tsx` + `components/AgentCard.tsx`, `AgentStatusLabel.tsx`, `AgentLifecycleActions.tsx` | Agent list as a PF `Gallery` of cards, not a table: no `@patternfly/react-table` dependency (ADR-013), each card carries multi-line content and several actions, and a user has a handful of agents, not hundreds, so a table's sorting/density benefits do not apply (sardeenz card pattern). Start/Stop reflect the live projected status (8.4: off/starting/running/stopping/error); Open is enabled only while `running` and navigates to `pages/AgentPage.tsx`, which hosts the terminal (#81) |
-| `pages/AgentPage.tsx` | `/agents/:id`. Terminal tab: the live per-agent terminal (`term/Terminal.tsx`) while the store reports `running`, a status-matched `EmptyState` otherwise (off/starting/stopping/error, #81 D10) — shared users get the terminal too, no role gate (ADR-011: the UI is never the only gate, the backend already enforced it at mint and at upgrade). Sharing tab stays owner/admin only |
-| `components/CreateAgentModal.tsx`, `EditAgentModal.tsx`, `DeleteAgentModal.tsx`, `AgentSharingTab.tsx`, `AgentIdentityFields.tsx` | Create/edit/delete and sharing UI for `pages/Agents.tsx` and `pages/AgentPage.tsx`. Role gating (owner/admin vs. shared) only hides these actions in `AgentCard.tsx`/`AgentPage.tsx`; the backend enforces authorization on every request (ADR-011) |
+| `pages/AgentPage.tsx` | `/agents/:id`. Terminal tab: the live per-agent terminal (`term/Terminal.tsx`) while the store reports `running`, a status-matched `EmptyState` otherwise (off/starting/stopping/error, #81 D10) — shared users get the terminal too, no role gate (ADR-011: the UI is never the only gate, the backend already enforced it at mint and at upgrade). Sharing tab stays owner/admin only. Configuration tab (#89): third tab, all roles — the allowed-hosts/env single draft + Save, the restart banner from `restartRequired`, and the credentials list |
+| `components/CreateAgentModal.tsx`, `EditAgentModal.tsx`, `DeleteAgentModal.tsx`, `AgentSharingTab.tsx`, `AgentIdentityFields.tsx`, `AgentConfigTab.tsx`, `AgentAllowedHostsSection.tsx`, `AgentEnvSection.tsx`, `AgentCredentialsSection.tsx`, `CredentialModal.tsx` | Create/edit/delete, sharing and configuration UI for `pages/Agents.tsx` and `pages/AgentPage.tsx`. Role gating (owner/admin vs. shared) only hides these actions in `AgentCard.tsx`/`AgentPage.tsx`; the backend enforces authorization on every request (ADR-011). The Configuration tab is visible read-only to shared users; the backend enforces every write (ADR-011) |
 | `lib/api.ts` | Fetch wrapper (`apiFetch`/`apiJson`) used by every agent API call, including the per-agent terminal ticket mint (#81); any 401 dispatches the `auth:unauthorized` window event, which `AuthContext` listens for to end the session |
-| `lib/agentApi.ts`, `lib/agentStore.ts`, `lib/agentValidation.ts`, `lib/agentNotifications.ts` | `agentApi.ts` wraps the agent REST endpoints, including `getAgentTermTicket` (#81); `agentStore.ts` polls `GET /api/agents` every 5 s with no overlapping requests and resets on teardown; `agentValidation.ts` mirrors the backend's name/description/principal limits client-side; `agentNotifications.ts` toasts on agent status transitions detected by the store |
+| `lib/agentApi.ts`, `lib/agentStore.ts`, `lib/agentValidation.ts`, `lib/agentNotifications.ts` | `agentApi.ts` wraps the agent REST endpoints, including `getAgentTermTicket` (#81); `agentStore.ts` polls `GET /api/agents` every 5 s with no overlapping requests and resets on teardown; `agentValidation.ts` mirrors the backend's name/description/principal limits client-side, plus #85's config and #87's credential bounds; `agentNotifications.ts` toasts on agent status transitions detected by the store |
 | `term/Terminal.tsx` | xterm.js host for the agent bridge via `TerminalProps` (`agentId`/`label`, #81): mints the per-agent ticket, opens the websocket, forwards keystrokes/resize, and runs an exponential-backoff reconnect state machine on an unexpected close (1 s base, doubling, capped at 15 s, 5 attempts — see § Terminal frame protocol) |
 
 Login is a single redirect to `/api/auth/login`; the Keycloak code-flow

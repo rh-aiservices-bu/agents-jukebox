@@ -2,10 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AGENT_BUSY_MESSAGE,
   AGENT_GONE_MESSAGE,
+  CREDENTIAL_NAME_TAKEN_MESSAGE,
   createAgent,
   deleteAgent,
   getAgentTermTicket,
   mapAgentFormError,
+  mapConfigError,
+  mapCredentialError,
   mapLifecycleError,
   NAME_TAKEN_MESSAGE,
   OWNER_REQUIRED_MESSAGE,
@@ -162,5 +165,72 @@ describe('mapAgentFormError', () => {
   });
   it('maps a non-ApiError to the generic text', () => {
     expect(mapAgentFormError(new Error('boom'))).toEqual({ form: 'Unexpected error. Try again.' });
+  });
+});
+
+describe('#89 error mapping', () => {
+  it('mapConfigError routes host errors to the host field', () => {
+    expect(mapConfigError(new ApiError(400, 'invalid_host', 'exact hostnames only'))).toEqual({
+      host: 'exact hostnames only',
+    });
+  });
+
+  it.each(['invalid_env_name', 'reserved_env_name', 'invalid_env_value', 'secret_value_rejected'])(
+    'mapConfigError routes %s to the env field',
+    (code) => {
+      expect(mapConfigError(new ApiError(400, code, 'key names only'))).toEqual({
+        env: 'key names only',
+      });
+    },
+  );
+
+  it('mapConfigError keeps invalid_body, ownership and 404 on the form slot', () => {
+    expect(mapConfigError(new ApiError(400, 'invalid_body', 'bad body'))).toEqual({
+      form: 'bad body',
+    });
+    expect(mapConfigError(new ApiError(403, 'agent_owner_required', 'no'))).toEqual({
+      form: OWNER_REQUIRED_MESSAGE,
+    });
+    expect(mapConfigError(new ApiError(404, 'agent_not_found', 'gone'))).toEqual({
+      form: AGENT_GONE_MESSAGE,
+    });
+  });
+
+  it('mapConfigError falls back to the server message and then to the generic text', () => {
+    expect(mapConfigError(new ApiError(502, 'agent_runtime_failed', 'runtime failed'))).toEqual({
+      form: 'runtime failed',
+    });
+    expect(mapConfigError(new Error('boom'))).toEqual({ form: 'Unexpected error. Try again.' });
+  });
+
+  it('mapCredentialError buckets each credential code', () => {
+    expect(mapCredentialError(new ApiError(400, 'invalid_credential_name', 'm'))).toEqual({
+      name: 'm',
+    });
+    expect(mapCredentialError(new ApiError(409, 'credential_name_taken', 'x'))).toEqual({
+      name: CREDENTIAL_NAME_TAKEN_MESSAGE,
+    });
+    expect(
+      mapCredentialError(new ApiError(400, 'reserved_env_var', 'envVar is reserved: HOME')),
+    ).toEqual({ envVar: 'envVar is reserved: HOME' });
+    expect(mapCredentialError(new ApiError(400, 'invalid_hosts', 'hosts'))).toEqual({
+      hosts: 'hosts',
+    });
+    expect(mapCredentialError(new ApiError(400, 'invalid_value', 'bounds only'))).toEqual({
+      value: 'bounds only',
+    });
+    expect(mapCredentialError(new ApiError(502, 'credential_provider_failed', 'provider'))).toEqual(
+      { form: 'provider' },
+    );
+    expect(mapCredentialError(new ApiError(404, 'credential_not_found', 'gone'))).toEqual({
+      form: 'This credential no longer exists.',
+    });
+  });
+
+  it('mapCredentialError never echoes anything but the server message', () => {
+    const sentinel = 'sentinel-value';
+    expect(
+      JSON.stringify(mapCredentialError(new ApiError(400, 'invalid_value', 'bounds only'))),
+    ).not.toContain(sentinel);
   });
 });

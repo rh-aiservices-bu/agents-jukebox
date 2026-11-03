@@ -85,6 +85,14 @@ spec:
             - name: AGENT_SANDBOX_DELETE_TIMEOUT_MS
               value: {{ $runtime.deleteTimeoutMs | int | quote }}
             {{- end }}
+            # #86: nil-safe like agentLimits above — a release predating
+            # this key renders nothing, so the backend's compiled-in ['*']
+            # default applies.
+            {{- $networkPolicy := .Values.networkPolicy | default dict }}
+            {{- if not (kindIs "invalid" $networkPolicy.globalAllow) }}
+            - name: AGENT_NETWORK_GLOBAL_ALLOW
+              value: {{ $networkPolicy.globalAllow | toJson | quote }}
+            {{- end }}
             # File PATHS only — the console reads each path to a Buffer;
             # secret material never transits env (invariant 6).
             - name: OPENSHELL_CLIENT_CERT

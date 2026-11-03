@@ -15,6 +15,7 @@ describe('composeAgentPolicy', () => {
         readWrite: ['/sandbox', ...S2_BASELINE_READWRITE],
       },
       landlock: { compatibility: 'hard_requirement' },
+      networkPolicies: {},
     });
     expect('includeWorkdir' in result.filesystem).toBe(false);
   });

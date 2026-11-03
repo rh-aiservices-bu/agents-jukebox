@@ -36,6 +36,7 @@ function makeConfig(overrides: Partial<BackendConfig>): BackendConfig {
     sharedEnvConfigMap: 'agents-jukebox-shared-env',
     harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },
+    networkGlobalAllow: ['*'],
     port: 3000,
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,
@@ -82,6 +83,7 @@ describe('createGatewayClient with oidc config (real transport)', () => {
           runtime: config.harnessCatalog.ccbox,
           environment: {},
           providers: [],
+          networkPolicy: [],
           requestId: 'r-1',
         }),
       );

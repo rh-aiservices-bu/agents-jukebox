@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
+import { HARNESS_NAMES, type Harness, normalizeAgentHost } from '@agents-jukebox/shared';
 
 // Provider names only, never values (invariant 3). Empty entries are
 // rejected by the pattern; '' as a stored per-harness value means opt-out.
@@ -21,6 +21,7 @@ export interface BackendConfig {
   sharedEnvNamespace?: string; // SHARED_ENV_NAMESPACE, optional, no default — in-cluster consumer falls back to the SA namespace file; host-side operator flows set it explicitly
   harnessCatalog: Record<Harness, HarnessRuntimeConfig>; // D8 defaults (image/resources only, #80: templates removed)
   providers: Record<Harness, string>; // D6 defaults (DEFAULT_PROVIDERS); LAUNCH_PROVIDER_<HARNESS> env-overridable per harness; '' = attach none
+  networkGlobalAllow: readonly string[]; // AGENT_NETWORK_GLOBAL_ALLOW — JSON array; ['*'] default = open ceiling
   port: number; // PORT, default 3000
   termMaxFrameBytes: number; // TERM_MAX_FRAME_BYTES, default 65536 — ws maxPayload + JSON-level frame bound
   termStdinWatermarkBytes: number; // TERM_STDIN_WATERMARK_BYTES, default 4194304 — supervisor's 4 MiB pending-stdin bound
@@ -134,6 +135,69 @@ function readPemFile(env: Record<string, string | undefined>, name: string): Buf
   return Buffer.from(content);
 }
 
+/** #86 — the admin ceiling for agent egress, `AGENT_NETWORK_GLOBAL_ALLOW`
+ * (a JSON array; config values are not secrets, the offending value is
+ * included in the message — the PORT/LAUNCH_PROVIDER_* fail-loud shape).
+ * absent/'' → ['*'] (the open ceiling, the compiled-in default identical
+ * to the Helm default). Throws: a JSON parse failure, a non-array, `[]`
+ * (an empty ceiling would silently deny every host — a deploy error, not
+ * a policy), a non-string member, a member failing `normalizeAgentHost`
+ * (a bare `*` is legal ALONE — special-cased, the pattern rejects it),
+ * or `*` mixed with other entries (the composer refuses the mix). */
+export function loadNetworkGlobalAllow(env: Record<string, string | undefined>): readonly string[] {
+  const raw = env.AGENT_NETWORK_GLOBAL_ALLOW;
+  if (raw === undefined || raw.trim().length === 0) {
+    return ['*'];
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`AGENT_NETWORK_GLOBAL_ALLOW value ${raw} is not valid JSON`);
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error(`AGENT_NETWORK_GLOBAL_ALLOW value ${raw} is not a JSON array`);
+  }
+  if (parsed.length === 0) {
+    throw new Error(
+      'AGENT_NETWORK_GLOBAL_ALLOW value [] is an empty ceiling — it would deny every host',
+    );
+  }
+  const entries: string[] = [];
+  for (const member of parsed) {
+    if (typeof member !== 'string') {
+      throw new Error(
+        `AGENT_NETWORK_GLOBAL_ALLOW carries a non-string member: ${JSON.stringify(member)}`,
+      );
+    }
+    entries.push(member);
+  }
+  const hasStar = entries.includes('*');
+  if (hasStar && entries.length > 1) {
+    throw new Error(
+      `AGENT_NETWORK_GLOBAL_ALLOW value ${raw} mixes * with other entries — a bare * must be alone`,
+    );
+  }
+  if (!hasStar) {
+    // Normalize each entry (trim + lowercase) into the stored ceiling: the
+    // composer compares composed hosts (already lowercase) exactly, so a
+    // mixed-case ceiling entry would silently deny its host instead of
+    // admitting it.
+    const normalized: string[] = [];
+    for (const entry of entries) {
+      const host = normalizeAgentHost(entry);
+      if (host === undefined) {
+        throw new Error(
+          `AGENT_NETWORK_GLOBAL_ALLOW entry ${JSON.stringify(entry)} is not a hostname or *.domain pattern`,
+        );
+      }
+      normalized.push(host);
+    }
+    return normalized;
+  }
+  return entries;
+}
+
 export function loadConfig(env: Record<string, string | undefined>): BackendConfig {
   const portRaw = env.PORT ?? '3000';
   const port = Number(portRaw);
@@ -200,6 +264,7 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     oidcAudience: env.OIDC_AUDIENCE || undefined,
     harnessCatalog,
     providers,
+    networkGlobalAllow: loadNetworkGlobalAllow(env),
     port,
     termMaxFrameBytes,
     termStdinWatermarkBytes,

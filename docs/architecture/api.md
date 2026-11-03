@@ -45,7 +45,8 @@ Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
 `PUT /api/agents/:id/config`, `POST /api/agents/:id/credentials`,
 `DELETE /api/agents/:id/credentials/:credId`. Shared principals may
 `GET /api/agents/:id`, `GET /api/agents/:id/config`,
-`GET /api/agents/:id/credentials` and see the agent in
+`GET /api/agents/:id/credentials`,
+`GET /api/agents/:id/effective-policy` (#86) and see the agent in
 `GET /api/agents`; they may never rename, delete, re-share,
 reconfigure it or relay a credential.
 `POST /api/agents/:id/{start,stop,recreate}` are `requireOwner: false`
@@ -109,6 +110,30 @@ arbitrary users by UUID.
 
 Errors: 401; 404 `agent_not_found`; 500.
 
+### `GET /api/agents/:id/effective-policy` (#86)
+
+Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner:
+false })` — the same six-row matrix as GET-by-id. Read-only report, no
+gateway call: what the console WOULD compose for this agent right now,
+plus per-host provenance.
+
+Success: 200 `EffectivePolicy` (`packages/shared/src/network-policy.ts`):
+`harness`; `network.mode` (`open` when the ceiling is `['*']`, else
+`allowlist`); `network.globalAllow` echoed; `network.binaries` (the
+`HARNESS_BINARIES` list the rules were built with); `network.rules` (the
+composed allowlist — baseline ∪ agent ∪ approved filtered by the admin
+ceiling, 443/baseline-agent ports, chunk ports for approved); and
+`network.hosts[]` carrying `sources` (every contributor, order baseline →
+agent → approved), `allowed` and `blockedByAdmin` — a host outside the
+ceiling is provenance-only, never a rule. `apply` is
+`{ mode: 'live', runningHarnessPicksUp: 'immediately' }` (S11 Q2/Q3
+verdict: host additions and removals apply live; a running harness's
+next connection picks the change up immediately).
+
+Errors: 401; 404 `agent_not_found`; 502 `agent_runtime_failed` (a stored
+pre-#86 wildcard host cannot compose — sanitized, the cause is logged,
+never echoed); 500.
+
 ### `PATCH /api/agents/:id`
 
 Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
@@ -131,14 +156,28 @@ Success: 200 `AgentConfig` (`{ allowedHosts, env, configVersion,
 appliedGeneration, restartRequired, updatedAt }`). A missing row reads
 as the empty config (version 0, `restartRequired: false`, `updatedAt:
 null`). `restartRequired = configVersion > appliedConfigVersion`,
-derived on every read, never stored; a sandbox restart/recreate
-(`POST /api/agents/:id/recreate`) plus the composer's
-`markConfigApplied` call (issue #86/#88) clears it. Only an `env`
-change bumps `configVersion`: host policy changes apply live (S11 Q2
-verdict, 2026-11-02) and do NOT mark restart required; env, credential
-and approved-rule changes do (those are NOT live — #87/#111 still bump
-via `bumpAgentConfigVersion`). `GET /api/agents/:id` and `GET
-/api/agents` do not carry the flag.
+derived on every read, never stored. It is cleared by a sandbox
+recreate (`POST /api/agents/:id/recreate`) plus the composer's
+`markConfigApplied` call (issue #86/#88), and — for a running sandbox —
+by the `PUT /api/agents/:id/config` live apply, but only when that write
+left nothing pending (`replaceConfig`'s derived `restartRequired` is
+false: a hosts-only write on a fully-applied row). An `env` change is
+create-time only, so it is never stamped by the PUT and stays pending
+until the next recreate; a failed live apply always bumps `configVersion`
+to keep the flag honest, while a PUT whose status projection degrades
+bumps only when the request's hosts changed (an unchanged-hosts write
+has nothing to apply). Bump ownership: the *store* bumps
+`configVersion`/`updatedAt` only for an `env` change
+(`agent-config-store.ts` CONFIG_CHANGED); the *route* additionally
+bumps when the request's hosts changed and the sandbox is not running
+(off/starting/stopping/error; row existence gates the update leg — a
+fresh no-row insert is already version 1 over applied 0), so a stopped
+sandbox's `restartRequired` reports the pending recreate (see the PUT
+below). Host policy changes apply live on a running sandbox (S11 Q2
+verdict, 2026-11-02); env, credential and approved-rule changes are NOT
+live (credentials/approved rules still bump via `bumpAgentConfigVersion`
+— #87/#111). `GET /api/agents/:id` and `GET /api/agents` do not carry
+the flag.
 
 Errors: 401; 404 `agent_not_found`; 500.
 
@@ -150,16 +189,28 @@ gate covers PUT (no route-local CSRF).
 
 Request JSON: `{ allowedHosts, env }` (`UpdateAgentConfigRequest`),
 both required, replaced wholesale. Hosts are normalized (trim +
-lowercase), de-duplicated and sorted; only an `env` change bumps
-`configVersion` — host policy changes apply live (S11 Q2 verdict,
-2026-11-02) and do NOT mark restart required; env, credential and
-approved-rule changes do (those are NOT live — #87/#111 still bump via
-`bumpAgentConfigVersion`). `env` keys must match
+lowercase), de-duplicated and sorted. Bump ownership: the *store* bumps
+`configVersion` only for an `env` change; the *route* additionally
+bumps when the request's hosts changed and the sandbox is not running
+(off/starting/stopping/error; row existence gates the update leg — a
+fresh no-row insert is already pending) so `restartRequired`
+reports the pending recreate — host policy changes apply live on a
+running sandbox (S11 Q2 verdict, 2026-11-02) and do NOT mark restart
+required there; env, credential and approved-rule changes are NOT live
+(#87/#111 still bump via `bumpAgentConfigVersion`). `env` keys must match
 `^[A-Z_][A-Z0-9_]*$` (≤ 128 chars), must not be reserved
 (`HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, the derived inference
 keys), and values must be strings of at most 4096 characters without
 control characters and must not start with `openshell:`; a schema-level
-guard rejects credential-shaped names and values.
+guard rejects credential-shaped names and values. A `*.domain` host is
+rejected (`400 invalid_host` — wildcard hosts are not supported; list
+exact hostnames; S11 Q1 probes 4/5): the sandbox policy composer cannot
+represent a wildcard. When the hosts change and the live apply does not
+happen (the sandbox is not running), the route bumps `configVersion` so
+`restartRequired` reports the pending change (#86 round 2): a stopped
+sandbox is resumed by `start()` without recomposing, and an absent
+sandbox's next `createSandbox` composes the hosts and clears the flag
+via `markConfigApplied`.
 
 Success: 200 — the same `AgentConfig` shape as GET.
 

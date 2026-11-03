@@ -3,8 +3,9 @@
 Status: decided (2026-10-22, Phase 3 redirection) · amends ADR-006
 (channels) · **amended 2026-10-22** (§ Amendment: pending-rule review,
 policy advisor, exposed services) · **amended 2026-10-23** (§ Amendment:
-credential env var names and profile binaries, #70) · to be live-verified in M9 (plan
-items 9.3–9.5, 9.8) and M10 (10.6, 10.7)
+credential env var names and profile binaries, #70) · **live-verified
+2026-11-02** (spike S11 on 0.1.5: § Amendment 2026-11-02); M10 verification
+remains for 10.6/10.7
 
 ## Context
 
@@ -48,8 +49,17 @@ Options 3 and b.
   the value.
 - **Allowed websites.** Effective allowlist = harness baseline (ccbox
   firewall domains) ∪ agent list, ∩ admin global allowlist. Composed
-  into the OpenShell network policy; applied live if `policy update`
-  supports it (spike S11), otherwise at the next recreate.
+  into the OpenShell network policy; **applied live** — spike S11
+  verified `UpdatePolicy` applies host additions/removals without a
+  restart (0.1.5, 2026-11-02), so no recreate is needed for network
+  changes. The chart value `networkPolicy.globalAllow`
+  (`AGENT_NETWORK_GLOBAL_ALLOW`) is the admin ceiling — provisional
+  until M10 10.2, which replaces it with the DB-backed global policy
+  behind the same `globalAllow` input. Composed agent rules reject
+  wildcard hosts per S11 Q1 probes 4/5 (a wildcard never matches
+  through the supervisor DNS-mapping path on 0.1.5), while ceiling
+  wildcards match subdomains only (apex excluded, stricter = the safe
+  failure mode).
 - **Environment variables.** Admin shared env (ConfigMap, ADR-006
   channel 1) merged with agent env (non-secret, agent wins except
   reserved names), injected through the inline spec `environment` —
@@ -132,6 +142,48 @@ Consequences: items 9.8, 10.6 and 10.7 in the Phase 3 plan; spikes S11
 (questions 4–5) and S12; the credential profile's authorized hosts
 remain distinct from all three allowlist sources. The composition
 formula in § Decision reads with "∪ approved chunks" inserted.
+
+## Amendment 2026-11-02 — S11 verdicts on 0.1.5
+
+Context: spike S11 ran against the fresh dev gateway on 0.1.5 (cluster
+`cluster-mbml9`, release `openshell` in ns `aj-fresh`, 2026-11-02) and
+replaces the "to be live-verified" state of the three clauses this ADR
+carried for M9: the relay's draft-surface (§ Decision "composed onto the
+sandbox"), the live-update clause in § Decision "Allowed websites", and
+the advisor enablement mechanics (§ Amendment 2026-10-22).
+
+Decision:
+
+- **The relay's approval loop is a backend API, confirmed.** The gateway
+  service client (`agents-jukebox-gateway`, not the public console
+  client) drives `getDraftPolicy` → `approveDraftChunk`/`rejectDraftChunk`
+  end-to-end; an approved chunk becomes a live rule proven by an
+  in-sandbox re-connect (`[policy:allow_github_com_80 engine:opa]`).
+  Stale tokens fail closed with `FAILED_PRECONDITION` ("refetch and
+  review again"); raw RPCs require `workspaceScope`. 9.8 (#111) has its
+  backend API.
+- **Network allowlists apply live.** `UpdatePolicy` applies host
+  additions and removals without a restart; the filesystem/Landlock
+  block stays startup-only (ADR-003 stands). The "restart to apply"
+  behaviour 9.2/9.6 gated on does not exist for network changes.
+- **The advisor's in-sandbox surface is a 0.1.6+ expectation.** On
+  0.1.5 the drafts are gateway-side only: `policy.local` routes return
+  404 and the skills file is absent. 10.6 (#112) enables the advisor
+  gateway-wide via the per-sandbox setting
+  `agent_policy_proposals_enabled` (confirmed key), but the agent-facing
+  HTTP surface does not ship on 0.1.5.
+- **In-cluster exposure is DNS-limited.** The supervisor policy DNS does
+  not forward `*.svc` names upstream, so in-cluster service-CA TLS
+  endpoints are unreachable even with a matching rule
+  (`policy_dns_upstream_nxdomain`); in-cluster model endpoints need
+  plain HTTP + an L4 rule + an upstream-resolvable name, or a public-CA
+  Route.
+
+Consequences: items 9.3 (#86), 9.8 (#111) and 10.6 (#112) unblocked; the
+composed allowlist must keep homogeneous rule sets (one inspected rest
+rule or L4-only endpoints per rule) because prover 0.1.5 rejects
+mixed-protocol rules, and must never set `allowedIps` (it replaces the
+SSRF internal-IP check).
 
 ## Amendment 2026-10-23 — credential env var names and profile binaries (#70)
 

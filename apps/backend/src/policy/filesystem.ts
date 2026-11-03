@@ -1,11 +1,13 @@
 import { NAME_MAX_LENGTH, NAME_PATTERN } from '@agents-jukebox/shared';
 import { SHARED_MOUNT_ROOT } from '../driver-config.js';
+import type { NetworkEnforcementMode, NetworkTlsMode } from '../gateway/client.js'; // type-only — erased, no runtime cycle
 
 const MAX_TOTAL_PATHS = 256;
 
 /** Local structural shape of the per-agent sandbox policy (#79): the
  *  proto policy shape the raw create RPC accepts. `composeAgentPolicy`
- *  below is the only policy composer. */
+ *  below is the filesystem composer; the network side is `policy/network.ts`
+ *  (composition + ceiling) and `gateway/client.ts` (proto mapping). */
 export interface AgentPolicy {
   version: number; // 1 = the S2-verified revision
   filesystem: {
@@ -15,6 +17,20 @@ export interface AgentPolicy {
   landlock: {
     compatibility: string; // 'hard_requirement'
   };
+  networkPolicies: Record<
+    string,
+    {
+      name: string;
+      endpoints: {
+        host: string;
+        port: number;
+        protocol: string;
+        enforcement: NetworkEnforcementMode;
+        tls?: NetworkTlsMode;
+      }[];
+      binaries: { path: string }[];
+    }
+  >;
 }
 
 /** Compose the per-agent filesystem policy (#79): the agent's whole
@@ -91,5 +107,6 @@ export function composeAgentPolicy(input: { sharedName?: string }): AgentPolicy 
     version: 1,
     filesystem: { readOnly, readWrite },
     landlock: { compatibility: 'hard_requirement' },
+    networkPolicies: {},
   };
 }

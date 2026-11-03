@@ -5,7 +5,7 @@
 // route-layer fake this file does NOT use (this file fakes the gateway
 // instead, one layer down).
 import type { Agent, AgentConfig, Harness } from '@agents-jukebox/shared';
-import { agentSandboxName } from '@agents-jukebox/shared';
+import { agentSandboxName, HARNESS_BINARIES } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import type { AgentRuntimeGateway } from '../agents/runtime.js';
@@ -251,6 +251,7 @@ describe('composeAgentCreateRequest', () => {
       runtime,
       environment: { HOME: '/sandbox/home' },
       providers: [],
+      networkPolicy: [],
       requestId: 'req-1',
     });
     expect(req).toEqual({
@@ -266,7 +267,7 @@ describe('composeAgentCreateRequest', () => {
           driverConfig: composeAgentDriverConfig({ agentClaim: agent.volumeName }),
         },
         environment: { HOME: '/sandbox/home' },
-        policy: composeAgentPolicy({}),
+        policy: { ...composeAgentPolicy({}), networkPolicies: {} },
         providers: [],
         command: [],
         tty: true,
@@ -287,6 +288,7 @@ describe('composeAgentCreateRequest', () => {
       runtime: harnessCatalogFixture().ccbox,
       environment: {},
       providers: [],
+      networkPolicy: [],
       requestId: 'req-1',
     });
     expect(req.spec.providers).toEqual([]);
@@ -303,6 +305,12 @@ function makeGateway(overrides: Partial<AgentRuntimeGateway> = {}): AgentRuntime
     startSandbox: vi.fn(async () => {}),
     stopSandbox: vi.fn(async () => {}),
     deleteAndWait: vi.fn(async () => {}),
+    updateNetworkPolicy: vi.fn(async () => ({
+      version: 1,
+      policyHash: 'h',
+      settingsRevision: 'r',
+      deleted: false,
+    })),
     ...overrides,
   };
 }
@@ -316,6 +324,8 @@ function makeRuntimeDeps(opts?: {
   markConfigApplied?: (id: string, generation: number) => Promise<AgentConfig | undefined>;
   // #87: per-harness static provider names under test (defaults to all-empty).
   providers?: Record<Harness, string>;
+  // #86: the admin ceiling under test (defaults to the open ceiling).
+  networkGlobalAllow?: readonly string[];
 }) {
   const gateway = makeGateway(opts?.gateway);
   const bumpGeneration =
@@ -350,6 +360,7 @@ function makeRuntimeDeps(opts?: {
       workspace: 'default',
       harnessCatalog: harnessCatalogFixture(),
       providers: opts?.providers ?? { ccbox: '', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      networkGlobalAllow: opts?.networkGlobalAllow ?? ['*'],
     },
     readSharedEnv,
     listCredentialProviders,
@@ -1067,5 +1078,90 @@ describe('AgentRuntimeError', () => {
   it.each(codes)('%s never embeds the cause message in .message (CWE-209)', (code) => {
     const err = new AgentRuntimeError(code, new Error('sensitive detail: secret-token-xyz'));
     expect(err.message).not.toContain('secret-token-xyz');
+  });
+});
+
+// #86 — the effective network policy at create: the composed rules ride
+// the inline spec's policy.networkPolicies, mapped by the gateway mapper;
+// a stored wildcard host (a pre-#86 row) is a sanitized 502 with the
+// cause attached, never a silently unenforced host; the PUT live-apply
+// wraps a gateway failure in AgentRuntimeError('agent_runtime_failed').
+describe('network policy at create (#86)', () => {
+  it('the create request carries the composed rule for an allowed agent host', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      getConfig: vi.fn(async () => ({
+        allowedHosts: ['pypi.org'],
+        env: {},
+        configVersion: 1,
+        appliedGeneration: 0,
+        restartRequired: true,
+        updatedAt: null,
+      })),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    const entries = Object.entries(req.spec.policy.networkPolicies);
+    expect(entries).toHaveLength(1);
+    const [name, policy] = entries[0] as [
+      string,
+      {
+        name: string;
+        endpoints: Array<{ host: string; port: number; protocol: string; enforcement: number }>;
+        binaries: Array<{ path: string }>;
+      },
+    ];
+    expect(name).toBe('agent-allow');
+    expect(policy.name).toBe('agent-allow');
+    expect(policy.endpoints.length).toBeGreaterThanOrEqual(1);
+    const pypi = policy.endpoints.find((e) => e.host === 'pypi.org');
+    expect(pypi).toBeDefined();
+    expect(pypi).toMatchObject({
+      host: 'pypi.org',
+      port: 443,
+      protocol: '',
+      enforcement: 1,
+    });
+    expect(policy.binaries).toEqual([...HARNESS_BINARIES.ccbox].sort().map((path) => ({ path })));
+  });
+
+  it('a stored wildcard host throws agent_runtime_failed before any create', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      getConfig: vi.fn(async () => ({
+        allowedHosts: ['*.example.com'],
+        env: {},
+        configVersion: 1,
+        appliedGeneration: 0,
+        restartRequired: true,
+        updatedAt: null,
+      })),
+    });
+    const caught = await runtime.start(makeAgent()).catch((err: unknown) => err);
+    expect(caught).toBeInstanceOf(AgentRuntimeError);
+    expect((caught as AgentRuntimeError).code).toBe('agent_runtime_failed');
+    expect((caught as AgentRuntimeError).cause).toBeInstanceOf(Error);
+    expect(((caught as AgentRuntimeError).cause as Error).message).toContain('*.example.com');
+    // Fail-closed: the create never ran, so nothing unenforced launched.
+    expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
+  });
+
+  it('applyNetworkPolicy calls updateNetworkPolicy and wraps an SdkError', async () => {
+    const rule = { host: 'pypi.org', port: 443, binaries: ['/usr/bin/curl'] };
+    const { runtime, gateway } = makeRuntimeDeps();
+    await runtime.applyNetworkPolicy(makeAgent(), [rule]);
+    expect(gateway.updateNetworkPolicy).toHaveBeenCalledWith(SANDBOX_NAME, [rule]);
+
+    const failing = makeRuntimeDeps({
+      gateway: {
+        updateNetworkPolicy: vi.fn(async () => {
+          throw new SdkError('rpc', 'setPolicy denied');
+        }),
+      },
+    });
+    const caught = await failing.runtime
+      .applyNetworkPolicy(makeAgent(), [rule])
+      .catch((err: unknown) => err);
+    expect(caught).toBeInstanceOf(AgentRuntimeError);
+    expect((caught as AgentRuntimeError).code).toBe('agent_runtime_failed');
+    expect((caught as AgentRuntimeError).cause).toBeInstanceOf(SdkError);
   });
 });

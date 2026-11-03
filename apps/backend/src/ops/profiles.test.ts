@@ -228,6 +228,7 @@ function makeGateway(fakes: ProfilesGatewayFakes): GatewayClient {
     createProvider: vi.fn(),
     deleteProvider: vi.fn(),
     deleteProviderProfile: vi.fn(),
+    updateNetworkPolicy: vi.fn(),
     listPlatformProfiles: fakes.listPlatformProfiles,
     importPlatformProfiles: fakes.importPlatformProfiles,
     updatePlatformProfile: fakes.updatePlatformProfile,

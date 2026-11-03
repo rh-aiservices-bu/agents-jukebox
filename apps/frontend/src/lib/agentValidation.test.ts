@@ -1,6 +1,18 @@
 import type { ShareGrantRequest } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 import {
+  CRED_HOSTS_REQUIRED,
+  CRED_VALUE_REQUIRED,
+  ENV_NAME_DUPLICATE,
+  ENV_NAME_INVALID,
+  ENV_NAME_REQUIRED,
+  ENV_NAME_RESERVED,
+  ENV_VALUE_CONTROL,
+  ENV_VALUE_PLACEHOLDER,
+  ENV_VALUE_TOO_LONG,
+  HOST_DUPLICATE,
+  HOST_INVALID,
+  HOST_REQUIRED,
   NAME_INVALID,
   NAME_REQUIRED,
   PRINCIPAL_CONTROL,
@@ -10,6 +22,13 @@ import {
   SHARES_FULL,
   validateAgentDescription,
   validateAgentName,
+  validateConfigHost,
+  validateCredentialEnvVar,
+  validateCredentialHosts,
+  validateCredentialName,
+  validateCredentialValue,
+  validateEnvName,
+  validateEnvValue,
   validatePrincipal,
 } from './agentValidation';
 
@@ -71,5 +90,60 @@ describe('validatePrincipal', () => {
       principal: `u${i}`,
     }));
     expect(validatePrincipal('user', '', existing)).toBe(SHARES_FULL);
+  });
+});
+
+describe('#89 config and credential validators', () => {
+  it('validateConfigHost requires a value, rejects wildcards/IPs/schemes and duplicates', () => {
+    expect(validateConfigHost('', [])).toBe(HOST_REQUIRED);
+    expect(validateConfigHost('*.example.com', [])).toBe(HOST_INVALID);
+    expect(validateConfigHost('https://example.com', [])).toBe(HOST_INVALID);
+    expect(validateConfigHost('10.0.0.1', [])).toBe(HOST_INVALID);
+    expect(validateConfigHost('pypi.org', ['pypi.org'])).toBe(HOST_DUPLICATE);
+    expect(validateConfigHost('PyPI.org', [])).toBeUndefined();
+  });
+
+  it('validateEnvName covers required, pattern, duplicates and reserved names', () => {
+    const rows = [{ name: 'FOO' }, { name: 'BAR' }];
+    expect(validateEnvName('', rows, 0)).toBe(ENV_NAME_REQUIRED);
+    expect(validateEnvName('foo', rows, 0)).toBe(ENV_NAME_INVALID);
+    expect(validateEnvName('FOO', rows, 1)).toBe(ENV_NAME_DUPLICATE);
+    expect(validateEnvName('HOME', rows, 0)).toBe(ENV_NAME_RESERVED('HOME'));
+    expect(validateEnvName('TMUX_PANE', rows, 0)).toBe(ENV_NAME_RESERVED('TMUX_PANE'));
+    expect(validateEnvName('SAFE_NAME', rows, 0)).toBeUndefined();
+  });
+
+  it('validateEnvValue allows empty, then checks bounds, control chars and the placeholder prefix', () => {
+    expect(validateEnvValue('')).toBeUndefined();
+    expect(validateEnvValue('a'.repeat(4097))).toBe(ENV_VALUE_TOO_LONG);
+    expect(validateEnvValue('a\tb')).toBe(ENV_VALUE_CONTROL);
+    expect(validateEnvValue('openshell:cred')).toBe(ENV_VALUE_PLACEHOLDER);
+    expect(validateEnvValue('plain')).toBeUndefined();
+  });
+
+  it('the credential validators mirror the credential channel, not the agent-env reservation', () => {
+    expect(validateCredentialName('')).toBe(NAME_REQUIRED);
+    expect(validateCredentialName('Bad Name')).toBe(NAME_INVALID);
+    expect(validateCredentialName('github-token')).toBeUndefined();
+    expect(validateCredentialEnvVar('')).toBe(ENV_NAME_REQUIRED);
+    expect(validateCredentialEnvVar('lower')).toBe(ENV_NAME_INVALID);
+    // The five native CLI names are accepted here (ADR-012 amendment).
+    for (const name of [
+      'ANTHROPIC_AUTH_TOKEN',
+      'OPENAI_API_KEY',
+      'CODEX_API_KEY',
+      'OPENCODE_API_KEY',
+      'AIAND_API_KEY',
+    ]) {
+      expect(validateCredentialEnvVar(name)).toBeUndefined();
+    }
+    // The credential-reserved names still fail the pattern-independent rules.
+    expect(validateCredentialEnvVar('TMUX_PANE')).toBeUndefined();
+    expect(validateCredentialHosts([])).toBe(CRED_HOSTS_REQUIRED);
+    expect(validateCredentialHosts(['pypi.org'])).toBeUndefined();
+    expect(validateCredentialValue('')).toBe(CRED_VALUE_REQUIRED);
+    expect(validateCredentialValue('a'.repeat(4097))).toBe(ENV_VALUE_TOO_LONG);
+    expect(validateCredentialValue('a\tb')).toBe(ENV_VALUE_CONTROL);
+    expect(validateCredentialValue('secret')).toBeUndefined();
   });
 });

@@ -37,6 +37,7 @@ import TerminalIcon from '@patternfly/react-icons/dist/esm/icons/terminal-icon';
 import TrashIcon from '@patternfly/react-icons/dist/esm/icons/trash-icon';
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
+import { AgentConfigTab } from '../components/AgentConfigTab';
 import { AgentLifecycleActions } from '../components/AgentLifecycleActions';
 import { AgentSharingTab } from '../components/AgentSharingTab';
 import { AgentStatusLabel } from '../components/AgentStatusLabel';
@@ -90,7 +91,7 @@ export function AgentPage() {
 
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [reloadKey, setReloadKey] = useState(0);
-  const [activeTab, setActiveTab] = useState<'terminal' | 'sharing'>('terminal');
+  const [activeTab, setActiveTab] = useState<'terminal' | 'sharing' | 'configuration'>('terminal');
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
 
@@ -247,7 +248,7 @@ export function AgentPage() {
       <PageSection isFilled>
         <Tabs
           activeKey={activeTab}
-          onSelect={(_e, k) => setActiveTab(k as 'terminal' | 'sharing')}
+          onSelect={(_e, k) => setActiveTab(k as 'terminal' | 'sharing' | 'configuration')}
           aria-label="Agent sections"
           mountOnEnter
         >
@@ -280,6 +281,14 @@ export function AgentPage() {
               />
             </Tab>
           )}
+          {/* The Configuration tab is not role-gated — shared users see it
+              read-only (ADR-011: the UI hides nothing the backend allows;
+              the backend enforces every write). `mountOnEnter` keeps the
+              config GET lazy; the per-agent reset above unmounts the tab
+              on id change. */}
+          <Tab eventKey="configuration" title={<TabTitleText>Configuration</TabTitleText>}>
+            <AgentConfigTab agent={agent} status={status} canManage={canManage} />
+          </Tab>
         </Tabs>
       </PageSection>
       {isEditOpen && (

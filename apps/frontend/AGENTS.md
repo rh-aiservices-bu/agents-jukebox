@@ -79,6 +79,17 @@
   with a manual Reconnect button. In production the backend serves the
   built SPA (single image, M7).
 
+- Configuration tab: `AgentConfigTab` + its three sections
+  (`AgentAllowedHostsSection`, `AgentEnvSection`,
+  `AgentCredentialsSection`) consume `GET|PUT /api/agents/:id/config`
+  (#85), `GET /api/agents/:id/effective-policy` (#86 — optional; a
+  failure keeps the agent's own hosts) and `GET|POST
+  /api/agents/:id/credentials` + `DELETE …/credentials/:credId` (#87 —
+  `credId` is the credential uuid, fetched by `AgentCredentialsSection`
+  itself). Hosts + env are one draft with one Save (the PUT replaces the
+  document); the credential value is `type="password"`, never
+  pre-filled, cleared on success/close, never rendered (invariant 3).
+
 ## Commands
 
 - `pnpm -C apps/frontend dev` / `build` / `test` / `typecheck` (gate

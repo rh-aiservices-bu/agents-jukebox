@@ -28,6 +28,11 @@ export interface CreateAppOptions {
     volumes: AgentVolumes;
     limits: AgentLimits;
     runtime: AgentRuntime;
+    // #86 — the admin ceiling for agent egress. Optional with `?? ['*']`
+    // in the wiring below (the chart's nil-safe pattern: a release
+    // predating the key renders nothing → the compiled-in open default
+    // applies), so ~25 existing test `createApp` call sites stay unchanged.
+    networkGlobalAllow?: readonly string[];
     // #87 — optional like the rest of the block so DB-free/route-less apps
     // keep working; present = the three /api/agents/:id/credentials routes
     // register.
@@ -84,6 +89,9 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       adminGroup,
       loadAgentForUser: createAgentAccess({ store, adminGroup }),
       tickets: options.auth?.tickets,
+      // #86: nil-safe like the chart — a release predating the key renders
+      // nothing, so the compiled-in ['*'] open default applies.
+      networkGlobalAllow: options.agents.networkGlobalAllow ?? ['*'],
     });
   }
 

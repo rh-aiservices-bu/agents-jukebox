@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
-import type { Agent } from '@agents-jukebox/shared';
+import { type Agent, HARNESS_BINARIES } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentStore } from '../agents/store.js';
@@ -2707,7 +2707,7 @@ describe('PUT /api/agents/:id/config semantics', () => {
     expect(second.json().allowedHosts).toEqual(['a.example.com', 'b.example.com']);
   });
 
-  it('hosts-only PUT: 200, configVersion and restartRequired unchanged, stored hosts updated', async () => {
+  it('hosts-only PUT on a stored row with changed hosts: configVersion bumps (F1 pending signal), restartRequired true, stored hosts updated', async () => {
     const first = await withSession(
       ctx.app,
       OWNER,
@@ -2728,11 +2728,430 @@ describe('PUT /api/agents/:id/config semantics', () => {
       payload: { allowedHosts: ['a.example.com', 'b.example.com'], env: { FOO: 'bar' } },
     });
     expect(second.statusCode).toBe(200);
-    expect(second.json().configVersion).toBe(1);
-    expect(second.json().updatedAt).toBe(updatedAt);
-    // restartRequired mirrors the insert leg: config_version 1 over
-    // applied_config_version 0 — the hosts-only update did not bump it.
+    // #86 round 2 (F1): the hosts changed and the live apply did not
+    // happen (no sandbox in route tests), so the route bumps the version
+    // — the honest pending signal (an 'off' projection covers a stopped
+    // sandbox, which `start()` resumes WITHOUT recomposing; the next
+    // start's createSandbox for an absent sandbox clears the flag via
+    // markConfigApplied). The bump also rewrites updated_at.
+    expect(second.json().configVersion).toBe(2);
+    expect(second.json().updatedAt).not.toBe(updatedAt);
     expect(second.json().restartRequired).toBe(true);
     expect(second.json().allowedHosts).toEqual(['a.example.com', 'b.example.com']);
+  });
+});
+
+// #86 — the effective-policy report: authorization matrix identical to
+// GET-by-id (invariants 4/8), a read-only composition with provenance.
+describe('GET /api/agents/:id/effective-policy', () => {
+  let store: AgentStore;
+  let agentA: Agent;
+  beforeEach(async () => {
+    store = createMemoryAgentStore();
+    ({ agentA } = await seedAgentFixture(store));
+  });
+
+  async function setupWithCeiling(networkGlobalAllow: readonly string[]) {
+    return createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        networkGlobalAllow,
+      },
+    });
+  }
+
+  it.each([
+    ['OWNER', OWNER],
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+    ['ADMIN', ADMIN],
+  ] as const)('%s -> 200', async (_label, principal) => {
+    const app = await setupWithCeiling(['*']);
+    try {
+      const res = await withSession(
+        app,
+        principal,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/effective-policy` });
+      expect(res.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('STRANGER -> 404 agent_not_found', async () => {
+    const app = await setupWithCeiling(['*']);
+    try {
+      const res = await withSession(
+        app,
+        STRANGER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/effective-policy` });
+      expect(res.statusCode).toBe(404);
+      expectErrorBody(res.json(), 'agent_not_found');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('unauthenticated -> 401', async () => {
+    const app = await setupWithCeiling(['*']);
+    try {
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}/effective-policy`,
+      });
+      expect(res.statusCode).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('body: ceiling-blocked host carries provenance and no rule; apply block pinned', async () => {
+    await store.replaceConfig(agentA.id, { allowedHosts: ['pypi.org'], env: {} });
+    const app = await setupWithCeiling(['github.com']);
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/effective-policy` });
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      expect(body.harness).toBe('ccbox');
+      expect(body.network.mode).toBe('allowlist');
+      expect(body.network.globalAllow).toEqual(['github.com']);
+      const pypi = body.network.hosts.find((h: { host: string }) => h.host === 'pypi.org');
+      expect(pypi).toMatchObject({
+        sources: ['baseline', 'agent'],
+        allowed: false,
+        blockedByAdmin: true,
+      });
+      expect(
+        body.network.rules.find((r: { host: string }) => r.host === 'pypi.org'),
+      ).toBeUndefined();
+      const github = body.network.hosts.find((h: { host: string }) => h.host === 'github.com');
+      expect(github).toMatchObject({ allowed: true });
+      expect(
+        body.network.rules.find((r: { host: string }) => r.host === 'github.com'),
+      ).toBeDefined();
+      expect(body.apply).toEqual({ mode: 'live', runningHarnessPicksUp: 'immediately' });
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// #86 — the PUT live apply: ordered fail-closed (compose before persist,
+// live apply for a running sandbox, bump-on-failure, nothing stamped
+// pending), and `markConfigApplied` only when the write left nothing to
+// apply at create time (an env change is never live).
+describe('PUT /api/agents/:id/config live apply (#86)', () => {
+  let store: AgentStore;
+  let agentA: Agent;
+  beforeEach(async () => {
+    store = createMemoryAgentStore();
+    ({ agentA } = await seedAgentFixture(store));
+  });
+
+  async function setup(opts?: {
+    statusOf?: 'running' | 'off';
+    statusOfThrows?: boolean;
+    failApplyNetworkPolicy?: 'agent_runtime_failed';
+    ceiling?: readonly string[];
+  }) {
+    const runtime = createFakeAgentRuntime({
+      statusOf: opts?.statusOf ?? 'off',
+      ...(opts?.statusOfThrows ? { statusOfThrows: true } : {}),
+      ...(opts?.failApplyNetworkPolicy
+        ? {
+            failApplyNetworkPolicy: opts.failApplyNetworkPolicy,
+            failCause: new Error('setPolicy denied'),
+          }
+        : {}),
+    });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        networkGlobalAllow: opts?.ceiling ?? ['*'],
+      },
+    });
+    return { app, runtime };
+  }
+
+  /** A prior create/recreate stamped the row fully applied. */
+  async function seedAppliedConfig(): Promise<void> {
+    await store.replaceConfig(agentA.id, { allowedHosts: ['old.example.com'], env: {} });
+    await store.markConfigApplied(agentA.id, agentA.generation);
+  }
+
+  it('a wildcard body -> 400 invalid_host, store unchanged', async () => {
+    const { app } = await setup();
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['*.example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'invalid_host');
+      // The rejection names the real rule (exact hostnames only) rather
+      // than #85's "or *.domain pattern" text, which advertises the very
+      // value the composer refuses.
+      expect(res.json().error.message).toContain('exact hostnames');
+      expect(res.json().error.message).not.toContain('*.domain pattern');
+      const config = await store.getConfig(agentA.id);
+      expect(config.configVersion).toBe(0);
+      expect(config.allowedHosts).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('running + fully applied: hosts-only PUT -> 200, applied live, restartRequired stays false', async () => {
+    await seedAppliedConfig();
+    const { app, runtime } = await setup({ statusOf: 'running' });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().allowedHosts).toEqual(['example.com']);
+      expect(res.json().restartRequired).toBe(false);
+      // Pin the live apply itself: one call, carrying the composed rule
+      // set (host 443 + the harness binaries) — a deleted apply would
+      // otherwise still pass the response assertions above.
+      const applies = runtime.calls.filter((c) => c.op === 'applyNetworkPolicy');
+      expect(applies).toHaveLength(1);
+      expect(applies[0]?.agentId).toBe(agentA.id);
+      const rules = applies[0]?.rules ?? [];
+      expect(rules.find((r) => r.host === 'example.com')).toMatchObject({
+        host: 'example.com',
+        port: 443,
+      });
+      expect(rules.find((r) => r.host === 'example.com')?.binaries).toEqual(
+        [...HARNESS_BINARIES.ccbox].sort(),
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('running: a restrictive ceiling filters the applied set (baseline host blocked, agent host in)', async () => {
+    await seedAppliedConfig();
+    // github.com and pypi.org are ccbox baseline hosts (the composer
+    // collects them); github.com is listed IN the ceiling (admitted by
+    // equality) so its baseline subdomains (api.github.com etc.) are the
+    // meaningful exclusions, and pypi.org is admitted as the agent's own
+    // host. The applied rule set must carry only the ceiling-admitted
+    // hosts (the round-1 HIGH's live consequence, pinned at the site
+    // that pushes the policy).
+    const { app, runtime } = await setup({
+      statusOf: 'running',
+      ceiling: ['github.com', 'pypi.org', 'files.pythonhosted.org'],
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['pypi.org'], env: {} },
+      });
+      expect(res.statusCode).toBe(200);
+      const applies = runtime.calls.filter((c) => c.op === 'applyNetworkPolicy');
+      expect(applies).toHaveLength(1);
+      const rules = applies[0]?.rules ?? [];
+      const hosts = rules.map((r) => r.host);
+      // In the ceiling: the agent's own host and the baseline's
+      // files.pythonhosted.org. Out (provenance-only, never rules):
+      // github.com itself is the ceiling entry — the baseline's
+      // api.github.com/objects.githubusercontent.com subdomains are NOT
+      // admitted (the apex must be listed), nor npmjs/anthropic/sentry.
+      expect(hosts).toContain('pypi.org');
+      expect(hosts).toContain('files.pythonhosted.org');
+      expect(hosts).not.toContain('api.github.com');
+      expect(hosts).not.toContain('objects.githubusercontent.com');
+      expect(hosts).not.toContain('registry.npmjs.org');
+      expect(hosts).not.toContain('api.anthropic.com');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('running + fresh row: hosts-only PUT leaves restartRequired true (the insert leg is version 1 — safe direction)', async () => {
+    // No prior config row: the first write lands at config_version 1 over
+    // applied 0, so the change stays pending even though the hosts applied
+    // live (the pre-#85-row / first-PUT case; the next create stamps it).
+    const { app, runtime } = await setup({ statusOf: 'running' });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().configVersion).toBe(1);
+      expect(res.json().restartRequired).toBe(true);
+      expect(runtime.calls.filter((c) => c.op === 'applyNetworkPolicy')).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a v0 applied row (create→start→stop): hosts-changing PUT on a stopped sandbox bumps and stays pending', async () => {
+    // markAgentConfigApplied INSERTs a row at the schema-default
+    // config_version 0 (updated_at NOT NULL), so a real, previously
+    // applied row can sit at v0 — the bump gate is ROW EXISTENCE
+    // (`before.updatedAt !== null`), never the version. A hosts-changing
+    // PUT while stopped must bump: start() RESUMES the sandbox without
+    // recomposing, so without the bump the removed host stays allowed
+    // behind restartRequired: false (fail-open).
+    await store.markConfigApplied(agentA.id, agentA.generation);
+    const seeded = await store.getConfig(agentA.id);
+    expect(seeded.configVersion).toBe(0);
+    expect(seeded.updatedAt).not.toBeNull();
+    const { app, runtime } = await setup({ statusOf: 'off' });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(200);
+      // The bump fired over the v0 row (version 0 → 1) even though the
+      // row is not a fresh insert (no hosts/env write happened before).
+      expect(res.json().configVersion).toBe(1);
+      expect(res.json().restartRequired).toBe(true);
+      expect(res.json().allowedHosts).toEqual(['example.com']);
+      // No live apply — the sandbox is stopped; the recreate applies it.
+      expect(runtime.calls.filter((c) => c.op === 'applyNetworkPolicy')).toEqual([]);
+      const reget = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/config` });
+      expect(reget.json().configVersion).toBe(1);
+      expect(reget.json().restartRequired).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('running: an env-change PUT applies the hosts live but leaves restartRequired true (env is create-time only)', async () => {
+    await seedAppliedConfig();
+    const { app, runtime } = await setup({ statusOf: 'running' });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: { FOO: 'bar' } },
+      });
+      expect(res.statusCode).toBe(200);
+      // The env bumped configVersion and was NOT applied to the running
+      // sandbox (the create spec is the only carrier) — the honest
+      // pending signal must survive the successful network apply.
+      expect(res.json().configVersion).toBe(2);
+      expect(res.json().restartRequired).toBe(true);
+      expect(res.json().env).toEqual({ FOO: 'bar' });
+      // The hosts DID apply live (the env skip must not skip the network).
+      expect(runtime.calls.filter((c) => c.op === 'applyNetworkPolicy')).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('running: a failed live apply -> 502 agent_runtime_failed, configVersion bumped, hosts kept', async () => {
+    await seedAppliedConfig();
+    const { app } = await setup({
+      statusOf: 'running',
+      failApplyNetworkPolicy: 'agent_runtime_failed',
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'agent_runtime_failed');
+      expect(JSON.stringify(res.json())).not.toContain('setPolicy denied');
+      const reget = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/config` });
+      expect(reget.json().configVersion).toBe(2);
+      expect(reget.json().restartRequired).toBe(true);
+      expect(reget.json().allowedHosts).toEqual(['example.com']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a degraded status projection -> 200 with the change marked pending (no silent drift)', async () => {
+    await seedAppliedConfig();
+    const { app } = await setup({ statusOfThrows: true });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(200);
+      // The sandbox state is unproven (the projection failed), so the
+      // hosts-only write is not claimed applied: the version is bumped
+      // and restartRequired reports the pending change.
+      expect(res.json().restartRequired).toBe(true);
+      expect(res.json().allowedHosts).toEqual(['example.com']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('off: no applyNetworkPolicy call, 200 with the stored config', async () => {
+    const { app, runtime } = await setup({ statusOf: 'off' });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().allowedHosts).toEqual(['example.com']);
+      expect(runtime.calls.filter((c) => c.op === 'applyNetworkPolicy')).toEqual([]);
+    } finally {
+      await app.close();
+    }
   });
 });
