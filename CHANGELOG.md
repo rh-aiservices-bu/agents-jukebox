@@ -44,6 +44,36 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `api.md` (both routes + the report fields), `overview.md`,
   `deployment.md` (precedence and TTL), ADR-012 amendment; the chart value
   is documented as the seed/fallback.
+- DB-backed quotas and per-harness resources (#94, 10.5): migration `009`
+  adds the `quotas` singleton — `max_agents_per_user` (superseding the
+  deploy-time `AGENT_MAX_PER_USER`, which stays the seed/fallback applied at
+  boot while the row has never been admin-edited, `updated_by IS NULL`) and
+  `max_running_agents_per_user` (no env counterpart, starts at 0 = no cap).
+  `POST /api/agents` reads the count cap from the singleton (the row-locked
+  `createAgentWithinLimit` unchanged, admins exempt); `POST
+  /api/agents/:id/start` — and `/recreate`, which deletes and re-creates
+  the sandbox and is charged like a start — enforces the running cap
+  against the AGENT OWNER's live projection (`running`/`starting` occupy
+  a slot; a shared user's or another admin's start consumes the owner's
+  slots, the exemption covers only an admin's own agents; a redundant start
+  of an already-running agent is allowed through) with the new distinct 409
+  `running_limit_reached` — `quota_exceeded` stays PVC-ResourceQuota-only
+  and `agent_limit_reached` stays the count cap; a failed quotas read or
+  status sweep fails the request (5xx, fail-closed). Admin surface:
+  `GET /api/quotas` (any session,
+  the caller's own owned/running usage from one store read + one
+  `statusMap()` sweep) and `PUT /api/admin/quotas` (`requireAdmin`, integer
+  bounds 0..10000, stamps `updated_by`/`updated_at`; an admin edit survives
+  restarts and a later env change never clobbers it). Per-harness resources:
+  the #90 catalog row's `volume_size` now reaches the PVC manifest
+  (`provision` gains the override, falls back to the global
+  `AGENT_VOLUME_SIZE`, re-validates the pattern) — CPU/memory were already
+  catalog-driven by #90. Frontend: an Administration Quotas section (two
+  numeric inputs, Save PUTs only the changed fields, success/failure toasts,
+  load-failure alert) and a non-admin "N of M agents" header count on the
+  Agents page (admins exempt; `0` = no cap renders the count only);
+  `running_limit_reached` maps to the server's fixed copy in the lifecycle
+  toast.
 
 - Harness catalog in the database with admin CRUD (#90, 10.1): migration
   `008` adds `harnesses` — one row per harness key (the fixed five), the

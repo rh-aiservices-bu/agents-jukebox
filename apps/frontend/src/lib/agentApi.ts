@@ -9,6 +9,7 @@ import {
   type AgentDetail,
   type AgentShare,
   type AgentSummary,
+  adminQuotasPath,
   agentNetworkRequestDecisionPath,
   agentNetworkRequestsPath,
   agentTermTicketPath,
@@ -17,17 +18,34 @@ import {
   type EffectivePolicy,
   type NetworkRequestDecisionResponse,
   type NetworkRequestsResponse,
+  type QuotasSettings,
+  type QuotasUsage,
+  quotasPath,
   type RejectNetworkRequestBody,
   type ReplaceSharesResponse,
   type ShareGrantRequest,
   type TermTicketResponse,
   type UpdateAgentConfigRequest,
   type UpdateAgentRequest,
+  type UpdateQuotasRequest,
 } from '@agents-jukebox/shared';
 import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
 
 export function listAgents(): Promise<AgentSummary[]> {
   return apiJson<AgentSummary[]>('/api/agents');
+}
+
+// #94 — the caller's quotas: the singleton's two limits plus this caller's
+// own owned/running usage (the Agents header count and the admin section's
+// initial values). Through `apiJson`, so a 401 still ends the SPA session.
+export function getQuotas(): Promise<QuotasUsage> {
+  return apiJson<QuotasUsage>(quotasPath());
+}
+
+// #94 — the admin write (the backend's `requireAdmin` is the gate; the
+// Administration route guard only hides the form).
+export function updateQuotas(req: UpdateQuotasRequest): Promise<QuotasSettings> {
+  return apiJson<QuotasSettings>(adminQuotasPath(), jsonRequest('PUT', req));
 }
 
 export function getAgent(id: string): Promise<AgentDetail> {
@@ -200,6 +218,12 @@ export function mapLifecycleError(err: unknown): string {
     }
     if (err.status === 409 && err.code === 'agent_busy') {
       return AGENT_BUSY_MESSAGE;
+    }
+    // #94 — the max-running cap: the backend's fixed copy names the limit and
+    // the remedy (stop an agent); it also covers a shared user's start, which
+    // consumes the OWNER's slots. Server copy only, never a submitted value.
+    if (err.status === 409 && err.code === 'running_limit_reached') {
+      return err.message;
     }
   }
   return UNEXPECTED_ERROR_MESSAGE;

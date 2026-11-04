@@ -200,6 +200,47 @@ taxonomy (`docs/architecture/api.md`); neither reuses or replaces
 `502 volume_provision_failed`, which still covers every other PVC
 provisioning failure.
 
+**Amendment (2026-11-04, #94): DB-backed quotas and per-harness volume
+size.** The two #139 deploy-time bounds gain a database home and a second
+axis:
+
+- **The `quotas` singleton** (migration `009`, `db/stores/quotas-store.ts`)
+  supersedes `AGENT_MAX_PER_USER` as the enforcement source of the per-user
+  agent cap. `POST /api/agents` reads `max_agents_per_user` from the row
+  (the row-locked `createAgentWithinLimit` transaction is unchanged). The
+  env value survives as the SEED/fallback: the boot path
+  (`seedQuotasFromEnv`) assigns it while `updated_by IS NULL` — the
+  sentinel meaning "never admin-edited" — so an admin edit survives every
+  restart and a later env change never clobbers it; `updated_at` records
+  the last admin edit, not the last boot. A DB-free app (tests) keeps the
+  env loader. Admins stay exempt; `0 = no cap`.
+- **The running cap** (`max_running_agents_per_user`, no env counterpart,
+  starts at 0 = no cap): `POST /api/agents/:id/start` — and, since review
+  round 1, `POST /api/agents/:id/recreate`, which deletes and re-creates the
+  sandbox and is therefore charged exactly like a start (an `off`/`error`
+  agent's recreate is not a bypass; the check runs before the delete) —
+  counts the agent OWNER's live projection — `running`/`starting` occupy a
+  slot, everything else does not — and answers `409 running_limit_reached`
+  (a distinct code: `quota_exceeded` stays PVC-ResourceQuota-only,
+  `agent_limit_reached` stays the count cap). The ownership rule mirrors
+  the #139 amendment: the count is the OWNER's, never the caller's, so a
+  shared user's (or another admin's) start consumes the owner's slots; the
+  admin exemption covers only an admin's OWN agents. A start of an agent
+  already `running`/`starting` is the runtime's no-op and is allowed
+  through — it occupies no NEW slot. Unlike the count cap this cannot be
+  row-locked (the count is a live gateway projection), so it is
+  advisory-strength under concurrent starts. A failed quotas read or status
+  sweep fails the request (5xx, fail-closed) — never a silently uncapped
+  start or recreate.
+- **Per-harness volume size**: the `harnesses` catalog row's
+  admin-validated `volume_size` (#90) overrides the global
+  `AGENT_VOLUME_SIZE` for that agent's PVC (`provision({ size })`,
+  re-validated at consumption; NULL = the global default). CPU/memory were
+  already catalog-driven by #90. Admin surface: `GET /api/quotas` (any
+  session, the caller's own usage) and `PUT /api/admin/quotas`
+  (`requireAdmin`). Per-user quota overrides remain #141; orphaned-volume
+  accounting remains #143.
+
 **Amendment (2026-10-23, #80): runtime lifecycle.** `agents/runtime.ts` is
 now the only path that calls the gateway's sandbox RPCs for agents (the
 gateway facade stays the SDK import boundary, ADR-009).

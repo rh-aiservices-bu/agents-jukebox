@@ -90,8 +90,9 @@ Errors (check order): 401; 403 `origin_mismatch`; 400 `invalid_body` /
 deleted; the create form hides both too, invariant 8, and an existing
 agent on either still starts); 400 `shared_volume_not_registered`; 409
 `agent_limit_reached` (caller
-already owns `AGENT_MAX_PER_USER` agents — a deploy-time value until
-issue #141; admins are exempt); 409 `agent_name_taken`; 401
+already owns `max_agents_per_user` agents — #94: the DB `quotas` singleton,
+seeded from the deploy-time `AGENT_MAX_PER_USER`, which stays the
+seed/fallback; `0 = no cap`; admins are exempt); 409 `agent_name_taken`; 401
 `unauthenticated` ("session user is unknown; sign in again" — a stale
 session after a DB rebuild); 502 `volume_provision_failed` (the agent
 volume could not be created or did not reach `Bound`; the agent row is
@@ -385,6 +386,13 @@ Request body: none (empty JSON object).
 Success: 202 `AgentDetail` with the projected post-action `status`.
 
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 409
+`running_limit_reached` (#94 — the agent OWNER's live running count
+(`running`/`starting`) has reached `max_running_agents_per_user`; a
+shared user's or another admin's start consumes the owner's slots, and
+the exemption covers only an admin's OWN agents; a start of an agent
+already `running`/`starting` is the runtime's no-op and is allowed
+through; advisory-strength under concurrent starts — the count is a live
+projection, not a row lock); 409
 `agent_busy` (a conflicting transition is in flight at the gateway, or
 an admitted-but-unresolved requestId recurred after the bump-once
 retry — ADR-009 amendment); 409 `sandbox_name_conflict`; 502
@@ -419,9 +427,15 @@ Request body: none (empty JSON object).
 Success: 202 `AgentDetail` with `generation` incremented and the
 projected post-action `status`.
 
-Errors: same set as `start` above (plus 404 `agent_not_found` if the
-agent row was deleted out-of-band between resolution and the runtime
-call).
+Errors: same set as `start` above — **including `409
+running_limit_reached`**: recreate ends in a sandbox create, so it is
+charged against the agent OWNER's running quota exactly like a start
+(#94 review ruling; a recreate of a stopped agent is not a cap bypass).
+The already-`running`/`starting` short-circuit keeps the legitimate
+running-agent recreate ("restart to apply") passing — it occupies no new
+slot — and the check runs before the delete, so a refused recreate
+leaves the sandbox untouched. Plus 404 `agent_not_found` if the agent
+row was deleted out-of-band between resolution and the runtime call.
 
 ### `POST /api/agents/:id/term/ticket`
 
@@ -690,6 +704,42 @@ Success: 200 the stored `GlobalNetworkPolicy` (with `source: 'database'`).
 Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 `invalid_body` / `invalid_mode` / `invalid_allowed_hosts` /
 `invalid_blocked_hosts`; 500.
+
+### `GET /api/quotas` (#94)
+
+Who: any session (the global gate only). The caller's own view of the
+per-user limits (#94): the `quotas` singleton's two values plus the
+caller's own usage — one `listOwnedAgents` read and one live
+`statusMap()` projection (`running`/`starting` count as running; the
+ADR-010 #80 rule: status is never stored).
+
+Success: 200 `QuotasUsage` (`packages/shared/src/quotas.ts`):
+`maxAgentsPerUser`, `maxRunningAgentsPerUser` (`0 = no cap`), `ownedAgents`
+(rows the caller owns; shared agents never count) and `runningAgents` (the
+caller's owned agents projected `running`/`starting`).
+
+Errors: 401; 500 (a failed quotas read or status sweep — an under-reported
+usage number would be misleading, so this route never degrades).
+
+### `PUT /api/admin/quotas` (#94)
+
+Who: administrator (`preHandler: app.requireAdmin`). Updates the `quotas`
+singleton (migration `009`, the `AGENT_MAX_PER_USER` supersession — the env
+stays the seed/fallback while `updated_by IS NULL`, so an admin edit
+survives restarts and a later env change never clobbers it).
+
+Request JSON `UpdateQuotasRequest`: `maxAgentsPerUser` and/or
+`maxRunningAgentsPerUser`, each an integer 0..10000 (`0 = no cap`; at least
+one field; unknown fields refused).
+
+Success: 200 `QuotasSettings` (the two limits). The write stamps
+`updated_by` with the session's sub and moves `updated_at`; it takes effect
+immediately (the next create/start reads the row — no restart, no
+`restartRequired`, which tracks `agent_config` writes only).
+
+Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
+`invalid_body` / `invalid_max_agents_per_user` /
+`invalid_max_running_agents_per_user`; 500.
 
 ### Websocket `/term/:agentId`
 

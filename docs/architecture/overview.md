@@ -210,7 +210,7 @@ matters for anything that *does* have Unix write permission under it
 | `gateway/` | The only place that imports the OpenShell SDK at runtime; facade with deterministic requestIds and the bump-once retry (ADR-009) |
 | `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog) |
 | `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
-| `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent cap (`limits.ts`, #139), the pending network-request review (`network-requests.ts`, #111) and its badge counts (`network-request-counts.ts`) |
+| `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent caps (the count cap `limits.ts`/`createAgentWithinLimit`, #139; the DB `quotas` singleton + the running cap, #94), the pending network-request review (`network-requests.ts`, #111) and its badge counts (`network-request-counts.ts`) |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
 | `credentials/` | Relay to providers, profile generation per harness, log scrubbing |
 | `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness on first attach (#69, in the agent's `HOME`, #81); the live-revocation registry (`revocation.ts`, #150) |
@@ -222,14 +222,17 @@ Implemented today (M7 + M6, M8 in progress, M9 wave 2): `gateway/`, `db/`
 `agent-credential-store` —
 the `agent_config` + `agent_credentials` reference rows, #85; #77: `agents`
 and `agent_shares`, visibility query, share replacement, admin listing
-`listAllAgents`, the approved pending-rule rows #111 writes — `approved-rules-store` over `agent_approved_rules`; #90: `harness-store` over the
-`harnesses` catalog table; #91: `global-network-policy-store` over the
-`global_network_policy` singleton; migrations `001`–`008` plus `010` —
-`009` is reserved for #94's quota table, which renumbers on integration if it
-lands first), `admin/` (#90: the
+`listAllAgents`, `listOwnedAgents` (#94), the approved pending-rule rows #111 writes — `approved-rules-store` over `agent_approved_rules`; #90: `harness-store` over the
+`harnesses` catalog table; #94: `quotas-store` over the `quotas` singleton; #91:
+`global-network-policy-store` over the `global_network_policy` singleton;
+migrations `001`–`010` (`008` the harness catalog, `009` the quotas singleton,
+`010` the global network policy)), `admin/` (#90: the
 harness catalog — `GET /api/harnesses` (enabled only, the create modal's
 read) plus the four `/api/admin/harnesses` CRUD routes behind
-`requireAdmin`; the table is seeded at boot from `DEFAULT_HARNESS_CATALOG`
+`requireAdmin`; #94: `GET /api/quotas` (any session, the caller's own
+usage) and `PUT /api/admin/quotas` over the `quotas` singleton — the DB
+supersession of the deploy-time `AGENT_MAX_PER_USER`, whose env stays the
+seed/fallback while the row is unedited; the table is seeded at boot from `DEFAULT_HARNESS_CATALOG`
 (`ON CONFLICT DO NOTHING`, so an admin edit survives a restart); deleting a
 referenced row is refused (`harness_in_use`), disabling gates new creates
 only — the create path refuses a disabled row (`400 harness_disabled`) and
@@ -521,7 +524,8 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   `POST /api/agents`). Deleting an agent with `deleteData=false` labels
   its PVC `agents-jukebox.io/orphaned=true` and strips the attachable
   label instead of deleting it, for a cluster admin to reclaim later.
-  Bounded by a per-user agent cap (`agentLimits.maxPerUser`, default 5,
+  Bounded by a per-user agent cap (#94: the DB `quotas` singleton,
+  seeded from `agentLimits.maxPerUser`, default 5,
   admins exempt) and, optionally, a namespace storage `ResourceQuota`
   (`storageQuota.*`, off by default in the chart, turned on by
   dev-install) — #139.

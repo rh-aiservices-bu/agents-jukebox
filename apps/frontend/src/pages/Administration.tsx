@@ -1,12 +1,13 @@
 /**
  * Administration (#75; #90 fills it with the harness catalog; #91 adds the
- * global network policy) — admin-only page. The shell (masthead, nav, route
- * guard) lives in `App.tsx`; later M10 items append their own sections
- * below.
+ * global network policy; #94 adds the quotas section) — admin-only page.
+ * The shell (masthead, nav, route guard) lives in `App.tsx`; later M10
+ * items append their own sections below.
  */
 import { PageSection, Title } from '@patternfly/react-core';
 import { GlobalNetworkPolicySection } from '../components/GlobalNetworkPolicySection';
 import { HarnessCatalogSection } from '../components/HarnessCatalogSection';
+import { QuotasSection } from '../components/QuotasSection';
 
 export function Administration() {
   return (
@@ -19,6 +20,7 @@ export function Administration() {
       </PageSection>
       <PageSection>
         <GlobalNetworkPolicySection />
+        <QuotasSection />
       </PageSection>
     </>
   );

@@ -62,5 +62,8 @@ export * from './network-policy.js';
 // Pending network-request review wire types and path builders (#111).
 // See network-requests.ts for the backend-only review-token rule.
 export * from './network-requests.js';
+// DB-backed quotas singleton wire shapes and bounds (#94, 10.5). See
+// quotas.ts for the seed/sentinel and live-usage rules.
+export * from './quotas.js';
 // Terminal bridge protocol constants (#81).
 export * from './term.js';

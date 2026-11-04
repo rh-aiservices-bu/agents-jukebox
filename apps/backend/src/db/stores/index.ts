@@ -32,6 +32,7 @@ export {
   getAgentWithShares,
   listAgentShares,
   listAllAgents,
+  listOwnedAgents,
   listVisibleAgents,
   replaceShares,
   resolveAgentAccess,
@@ -69,4 +70,12 @@ export {
   deleteExpiredOAuthStates,
   saveOAuthState,
 } from './oauth-state-store.js';
+export {
+  DEFAULT_MAX_RUNNING_AGENTS_PER_USER,
+  getQuotas,
+  type Quotas,
+  seedQuotasFromEnv,
+  type UpdateQuotasInput,
+  updateQuotas,
+} from './quotas-store.js';
 export { getUser, type User, upsertUser } from './user-store.js';

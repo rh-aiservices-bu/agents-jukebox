@@ -26,6 +26,7 @@ import {
   type CreateAgentInput,
   resolveAgentAccess,
 } from '../../db/index.js';
+import type { SandboxSummary } from '../../gateway/client.js';
 
 // #139: a cap of 0 disables the per-user limit; most existing tests do
 // not exercise the cap and pass this explicitly.
@@ -156,6 +157,18 @@ export function createMemoryAgentStore(opts?: {
       for (const id of insertionOrder) {
         const stored = byId.get(id);
         if (stored !== undefined) result.push({ ...stored.agent });
+      }
+      return result;
+    },
+
+    // #94 — mirrors `listOwnedAgents`'s SQL: rows by owner_sub, same order.
+    async listOwnedAgents(ownerSub) {
+      const result: Agent[] = [];
+      for (const id of insertionOrder) {
+        const stored = byId.get(id);
+        if (stored !== undefined && stored.agent.ownerSub === ownerSub) {
+          result.push({ ...stored.agent });
+        }
       }
       return result;
     },
@@ -496,14 +509,42 @@ export function createFakeAgentVolumes(opts?: {
   };
 }
 
+/** #94 — a `statusMap()` projection fixture: one sandbox entry per
+ *  (agent, phase), keyed by sandbox name (what `runtime.statusMap` returns). */
+export function agentStatusMap(
+  entries: ReadonlyArray<{ agent: Agent; phase: SandboxSummary['phase'] }>,
+): Map<string, SandboxSummary> {
+  return new Map(
+    entries.map(({ agent, phase }) => [
+      agent.sandboxName,
+      {
+        id: `sbx-${agent.sandboxName}`,
+        name: agent.sandboxName,
+        workspace: 'default',
+        phase,
+        labels: { 'agents-jukebox.io/agent': agent.id, 'agents-jukebox.io/kind': 'agent' },
+        resourceVersion: '1',
+        serviceUrls: {},
+        restartCount: 0,
+      },
+    ]),
+  );
+}
+
 /** #80 fake `AgentRuntime` for route tests: records every call and
  *  returns fixed/configurable statuses without a gateway. Defaults
  *  project a quiescent 'off' agent everywhere so most route tests never
  *  need to configure it at all. */
 export function createFakeAgentRuntime(opts?: {
   statusOf?: AgentStatus;
-  statusMap?: Map<string, never>;
+  // #94 — a real projection map (keyed by sandbox name) so the running-cap
+  // tests can arrange phases; the pre-#94 callers passed `new Map()` (or
+  // nothing), which stays valid.
+  statusMap?: Map<string, SandboxSummary>;
   statusOfThrows?: boolean;
+  // #94 — the statusMap sweep itself fails (the fail-closed running-cap
+  // contract: a failed sweep must 500, never an uncapped start).
+  statusMapThrows?: boolean;
   startStatus?: AgentStatus;
   stopStatus?: AgentStatus;
   recreateStatus?: AgentStatus;
@@ -529,14 +570,39 @@ export function createFakeAgentRuntime(opts?: {
     // pin them, not only the call's occurrence).
     rules?: readonly NetworkPolicyRule[];
   }>;
+  // #94 — late statusMap injection for the usage/count tests.
+  setStatusMap(next: Map<string, SandboxSummary>): void;
 } {
   const calls: Array<{
     op: 'statusOf' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'remove' | 'applyNetworkPolicy';
     agentId?: string;
     rules?: readonly NetworkPolicyRule[];
   }> = [];
-  return {
+  // #94 — the CURRENT projection map, held locally so late injection works
+  // even when the fake was built without opts (the usage tests call
+  // `setStatusMap` after construction).
+  let currentStatusMap: Map<string, SandboxSummary> | undefined = opts?.statusMap;
+  const runtime: AgentRuntime & {
+    calls: Array<{
+      op:
+        | 'statusOf'
+        | 'statusMap'
+        | 'start'
+        | 'stop'
+        | 'recreate'
+        | 'remove'
+        | 'applyNetworkPolicy';
+      agentId?: string;
+      rules?: readonly NetworkPolicyRule[];
+    }>;
+    setStatusMap(next: Map<string, SandboxSummary>): void;
+  } = {
     calls,
+    // #94 — late statusMap injection for the usage/count tests (the map the
+    // fake returns can be swapped after construction).
+    setStatusMap(next: Map<string, SandboxSummary>): void {
+      currentStatusMap = next;
+    },
     async statusOf(agent) {
       calls.push({ op: 'statusOf', agentId: agent.id });
       if (opts?.statusOfThrows) {
@@ -546,7 +612,10 @@ export function createFakeAgentRuntime(opts?: {
     },
     async statusMap() {
       calls.push({ op: 'statusMap' });
-      return (opts?.statusMap ?? new Map()) as Map<string, never>;
+      if (opts?.statusMapThrows) {
+        throw new Error('fake statusMap failure');
+      }
+      return currentStatusMap ?? new Map();
     },
     async start(agent) {
       calls.push({ op: 'start', agentId: agent.id });
@@ -587,6 +656,7 @@ export function createFakeAgentRuntime(opts?: {
       }
     },
   };
+  return runtime;
 }
 
 export async function seedAgentFixture(

@@ -5,6 +5,7 @@ import type {
   CurrentUserResponse,
   HarnessCatalogEntry,
   NetworkRequest,
+  QuotasUsage,
 } from '@agents-jukebox/shared';
 import { AGENT_ID_PATTERN, agentSandboxName, HARNESS_NAMES } from '@agents-jukebox/shared';
 import { vi } from 'vitest';
@@ -39,12 +40,27 @@ export function authenticatedApi(
     'GET /api/auth/info': { status: 200, body: AUTH_INFO },
     'GET /api/auth/me': { status: 200, body: user },
     'GET /api/agents': { status: 200, body: [] },
+    // #94 — the Agents header (non-admin) reads the caller's quotas.
+    'GET /api/quotas': { status: 200, body: makeQuotasUsage() },
     // #90 — the create modal fetches the enabled harness catalog on mount.
     'GET /api/harnesses': {
       status: 200,
       body: HARNESS_NAMES.map((key) => makeHarnessEntry({ key })),
     },
     ...extra,
+  };
+}
+
+// #94 — one `GET /api/quotas` body for the Agents header and the
+// Administration quota-section tests (the seeded singleton: 5 agents, 2
+// running, no usage yet).
+export function makeQuotasUsage(over: Partial<QuotasUsage> = {}): QuotasUsage {
+  return {
+    maxAgentsPerUser: 5,
+    maxRunningAgentsPerUser: 2,
+    ownedAgents: 0,
+    runningAgents: 0,
+    ...over,
   };
 }
 

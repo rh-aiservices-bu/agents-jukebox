@@ -107,6 +107,24 @@ export function projectAgentStatus(
   }
 }
 
+/** #94 — the max-running cap's count: one projection per agent, `running` and
+ *  `starting` occupy a slot (`off`/`stopping`/`error` do not — the status
+ *  model, api.md § Status projection). Pure so the start route and the
+ *  `GET /api/quotas` usage share one definition. */
+export function countActiveAgents(
+  agents: readonly Agent[],
+  statusMap: Map<string, SandboxSummary>,
+): number {
+  let active = 0;
+  for (const agent of agents) {
+    const status = projectAgentStatus(statusMap.get(agent.sandboxName) ?? null, agent.id);
+    if (status === 'running' || status === 'starting') {
+      active += 1;
+    }
+  }
+  return active;
+}
+
 // --- D4: per-transition requestId -------------------------------------------
 
 export type AgentRequestOp = 'create' | 'start' | 'stop';

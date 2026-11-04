@@ -5,11 +5,13 @@
  * a handful of agents, not hundreds, so a table's sorting/density benefits
  * do not apply (full rationale: `docs/architecture/overview.md`).
  */
-import type { AgentSummary } from '@agents-jukebox/shared';
+import type { AgentSummary, QuotasUsage } from '@agents-jukebox/shared';
 import {
   Alert,
   Bullseye,
   Button,
+  Content,
+  ContentVariants,
   EmptyState,
   EmptyStateActions,
   EmptyStateBody,
@@ -24,22 +26,53 @@ import {
 import CubesIcon from '@patternfly/react-icons/dist/esm/icons/cubes-icon';
 import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
 import PlusCircleIcon from '@patternfly/react-icons/dist/esm/icons/plus-circle-icon';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AgentCard } from '../components/AgentCard';
 import { CreateAgentModal } from '../components/CreateAgentModal';
 import { DeleteAgentModal } from '../components/DeleteAgentModal';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotifications } from '../contexts/NotificationContext';
+import { getQuotas } from '../lib/agentApi';
 import { useAgentStatusNotifications } from '../lib/agentNotifications';
 import { refresh, useAgents } from '../lib/agentStore';
 
 export function Agents() {
   useAgentStatusNotifications();
   const { agents, loading, error } = useAgents();
-  const { user } = useAuth();
+  const { user, isAdmin } = useAuth();
   const { addNotification } = useNotifications();
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<AgentSummary | null>(null);
+  // #94 — the header count for a non-admin: the owned rows come from the
+  // polling store (always fresh), the limit from `GET /api/quotas`, refetched
+  // when the owned count changes (create/delete). The backend is the gate
+  // (invariant 8); a failed load just hides the label — the create modal's
+  // 409 still surfaces the cap.
+  const [quota, setQuota] = useState<QuotasUsage | undefined>(undefined);
+  const ownedCount = agents.filter((a) => a.role === 'owner').length;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: ownedCount is the deliberate refetch trigger.
+  useEffect(() => {
+    if (isAdmin) {
+      return;
+    }
+    let cancelled = false;
+    getQuotas()
+      .then((next) => {
+        if (!cancelled) {
+          setQuota(next);
+        }
+      })
+      .catch((err: unknown) => {
+        // Display-only: hide the count, but never fail silently (the repo
+        // rule) — one warn per failed read, no toast noise.
+        if (!cancelled) {
+          console.warn('quotas read failed; hiding the agent count', err);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, ownedCount]);
   // The deleted card's own "Delete <name>" button (the modal's opener) is
   // gone once `refresh()` drops it, so PF's FocusTrap has nothing of its
   // own to restore focus to and it falls back to `document.body`
@@ -58,7 +91,22 @@ export function Agents() {
           justifyContent={{ default: 'justifyContentSpaceBetween' }}
           alignItems={{ default: 'alignItemsCenter' }}
         >
-          <Title headingLevel="h2">Agents</Title>
+          <Flex
+            spaceItems={{ default: 'spaceItemsSm' }}
+            alignItems={{ default: 'alignItemsCenter' }}
+          >
+            <Title headingLevel="h2">Agents</Title>
+            {/* #94 — owned/limit for a non-admin; admins are exempt and see no
+                count (ADR-011 "admins may do everything"). `max === 0` means no
+                cap, so only the count renders. */}
+            {!isAdmin && quota !== undefined && (
+              <Content component={ContentVariants.small}>
+                {quota.maxAgentsPerUser > 0
+                  ? `${ownedCount} of ${quota.maxAgentsPerUser} agents`
+                  : `${ownedCount} agents`}
+              </Content>
+            )}
+          </Flex>
           {!isEmpty && (
             <Button
               ref={createButtonRef}

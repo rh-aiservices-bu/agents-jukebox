@@ -1,7 +1,11 @@
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import type { Pool } from 'pg';
-import type { HarnessStore, NetworkPolicyRouteDeps } from './admin/index.js';
-import { registerAdminRoutes, registerNetworkPolicyRoutes } from './admin/index.js';
+import type { HarnessStore, NetworkPolicyRouteDeps, QuotasStore } from './admin/index.js';
+import {
+  registerAdminRoutes,
+  registerNetworkPolicyRoutes,
+  registerQuotaRoutes,
+} from './admin/index.js';
 import {
   type AgentLimits,
   type AgentRuntime,
@@ -56,6 +60,13 @@ export interface CreateAppOptions {
     // refuses a harness the admin disabled and the credential relay reads a
     // harness profile template. Production always wires it (index.ts).
     harnessStore?: HarnessStore;
+    // #94 — the DB quotas singleton: present = the create cap reads
+    // `max_agents_per_user`, the start route enforces
+    // `max_running_agents_per_user`, and `GET /api/quotas` +
+    // `PUT /api/admin/quotas` register. Absent = the pre-#94 behavior (env
+    // cap only, no running cap, no quota routes) for DB-free test apps;
+    // production always wires it (index.ts).
+    quotas?: QuotasStore;
     credentials?: {
       store: CredentialStore;
       gateway: Pick<
@@ -116,7 +127,7 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
 
   if (options?.agents) {
     const adminGroup = options.auth?.config.adminGroup;
-    const { store, volumes, limits, runtime } = options.agents;
+    const { store, volumes, limits, runtime, quotas } = options.agents;
     // One `loadAgentForUser` for both registrations (the ADR-012 § Design
     // 9 rule); one resolved ceiling value feeds the ceiling seam and the
     // agent routes. #111: the counts instance is shared by both
@@ -153,7 +164,14 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       pendingNetworkRequestCounts,
       revocation,
       harnessStore,
+      quotas,
     });
+    // #94 — the quotas routes ride the same store the caps read (one wiring
+    // point: `options.agents.quotas`). `GET /api/quotas` needs the agent
+    // store + runtime the block above already resolved.
+    if (quotas !== undefined) {
+      registerQuotaRoutes(app, { quotasStore: quotas, store, runtime });
+    }
     if (drafts !== undefined && pendingNetworkRequestCounts !== undefined) {
       registerNetworkRequestRoutes(app, {
         store,

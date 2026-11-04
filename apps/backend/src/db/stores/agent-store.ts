@@ -302,6 +302,17 @@ export async function listAllAgents(db: Queryable): Promise<Agent[]> {
   return result.rows.map(toAgent);
 }
 
+// #94 — one owner's agents (the running-cap count and GET /api/quotas usage):
+// ownership is the row's owner_sub, never a caller's visibility set, so a
+// shared user's start consumes the OWNER's slots (ADR-010 #139 amendment rule).
+export async function listOwnedAgents(db: Queryable, ownerSub: string): Promise<Agent[]> {
+  const result = await db.query<AgentRow>(
+    'SELECT * FROM agents WHERE owner_sub = $1 ORDER BY created_at, id',
+    [ownerSub],
+  );
+  return result.rows.map(toAgent);
+}
+
 export async function updateAgent(
   db: Queryable,
   id: string,

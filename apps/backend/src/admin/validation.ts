@@ -1,10 +1,11 @@
-// Harness catalog body validation (#90, 10.1): pure parsers for the admin
-// POST/PUT bodies, over the shared bounds and patterns
-// (`packages/shared/src/harness-catalog.ts`, reused by the frontend mirror).
-// Every failure is a 400 with the unified `{ error: { code, message } }`
-// shape (the `agents/validation.ts:29-51` convention). `profile_template` is
-// validated through the shared allow-list parser: no credential value and no
-// request-driven field (`envVars`, `host`, `id`) can pass (invariant 3).
+// Admin body validation (#90, 10.1; #94, 10.5): pure parsers for the admin
+// harness POST/PUT bodies and the quotas PUT body, over the shared bounds and
+// patterns (`packages/shared/src/harness-catalog.ts`, `quotas.ts`, reused by
+// the frontend mirrors). Every failure is a 400 with the unified
+// `{ error: { code, message } }` shape (the `agents/validation.ts:29-51`
+// convention). `profile_template` is validated through the shared allow-list
+// parser: no credential value and no request-driven field (`envVars`, `host`,
+// `id`) can pass (invariant 3).
 import {
   GLOBAL_NETWORK_HOSTS_MAX,
   HARNESS_CPU_PATTERN,
@@ -19,11 +20,14 @@ import {
   HARNESS_VOLUME_SIZE_PATTERN,
   type Harness,
   type HarnessProfileTemplate,
+  isValidQuotaValue,
   normalizeAgentHost,
   parseImagePin,
   parseProfileTemplate,
+  QUOTAS_MAX_VALUE,
   type UpdateGlobalNetworkPolicyRequest,
   type UpdateHarnessRequest,
+  type UpdateQuotasRequest,
 } from '@agents-jukebox/shared';
 
 import { agentError } from '../agents/access.js';
@@ -48,6 +52,9 @@ const CREATE_KEYS = [
 
 // `key` is immutable: it lives in the PUT path, never in the body.
 const UPDATE_KEYS = CREATE_KEYS.filter((key) => key !== 'key');
+
+// #94 — the quotas PUT body's keys (both optional, at least one required).
+const QUOTA_UPDATE_KEYS = ['maxAgentsPerUser', 'maxRunningAgentsPerUser'] as const;
 
 const INVALID_IMAGE_MESSAGE =
   'image must be a pinned reference of the form name:tag@sha256:<digest>';
@@ -540,4 +547,42 @@ export function parseUpdateGlobalNetworkPolicyBody(
     allowedHosts: allowedHosts.value,
     blockedHosts: blockedHosts.value,
   });
+}
+
+/**
+ * `PUT /api/admin/quotas` body (#94, 10.5): at least one of the two limits,
+ * each an integer in `0..QUOTAS_MAX_VALUE` (the `AGENT_MAX_PER_USER`
+ * bound at `agents/limits.ts:11-12`; `0 = no cap`). Unknown keys are refused
+ * (the harness-body rule) so a typo can never silently edit nothing.
+ */
+export function parseUpdateQuotasBody(body: unknown): Validated<UpdateQuotasRequest> {
+  if (!isPlainObject(body)) {
+    return fail('invalid_body', 'request body must be a JSON object');
+  }
+  if (!hasOnlyKeys(body, QUOTA_UPDATE_KEYS)) {
+    return fail('invalid_body', 'request body contains an unsupported field');
+  }
+  const patch: UpdateQuotasRequest = {};
+  if (body.maxAgentsPerUser !== undefined) {
+    if (!isValidQuotaValue(body.maxAgentsPerUser)) {
+      return fail(
+        'invalid_max_agents_per_user',
+        `maxAgentsPerUser must be an integer between 0 and ${QUOTAS_MAX_VALUE} (0 = no cap)`,
+      );
+    }
+    patch.maxAgentsPerUser = body.maxAgentsPerUser;
+  }
+  if (body.maxRunningAgentsPerUser !== undefined) {
+    if (!isValidQuotaValue(body.maxRunningAgentsPerUser)) {
+      return fail(
+        'invalid_max_running_agents_per_user',
+        `maxRunningAgentsPerUser must be an integer between 0 and ${QUOTAS_MAX_VALUE} (0 = no cap)`,
+      );
+    }
+    patch.maxRunningAgentsPerUser = body.maxRunningAgentsPerUser;
+  }
+  if (Object.keys(patch).length === 0) {
+    return fail('invalid_body', 'request body must set at least one field');
+  }
+  return ok(patch);
 }

@@ -38,6 +38,16 @@ export const AGENT_LIMIT_REACHED = (limit: number): AgentErrorBody =>
     'agent_limit_reached',
     `you already own the maximum of ${limit} agents; delete one to create another`,
   );
+// #94 — the max-running cap (409, its own code per the plan's error-code
+// discipline: `quota_exceeded` stays PVC-ResourceQuota-only and
+// `agent_limit_reached` stays the count cap). Counts the AGENT OWNER's live
+// running agents, so a shared user's start is refused the same way — hence
+// "the agent owner", not "you" — and the remedy is stopping an agent.
+export const RUNNING_LIMIT_REACHED = (limit: number): AgentErrorBody =>
+  agentError(
+    'running_limit_reached',
+    `the agent owner has the maximum of ${limit} agents running; stop one to start another`,
+  );
 // #90 — the create-path mirror of the admin's `enabled` curation (invariant
 // 8: the UI hides a disabled harness AND the backend refuses it). Existing
 // agents on a disabled harness still start; only new creates are refused.

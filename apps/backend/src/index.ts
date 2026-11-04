@@ -1,4 +1,4 @@
-import { bindHarnessStore, bindNetworkPolicyStore } from './admin/index.js';
+import { bindHarnessStore, bindNetworkPolicyStore, bindQuotasStore } from './admin/index.js';
 import {
   bindAgentStore,
   createAgentRuntime,
@@ -21,6 +21,7 @@ import {
   loadDatabaseConfig,
   runMigrations,
   seedHarnessCatalog,
+  seedQuotasFromEnv,
   verifyConnection,
 } from './db/index.js';
 import { createGatewayClient } from './gateway/client.js';
@@ -46,11 +47,18 @@ async function run(): Promise<void> {
   await seedHarnessCatalog(db, DEFAULT_HARNESS_CATALOG, {
     log: (line) => console.warn(line),
   });
+  // #94 — the quotas seed: applies the env-derived cap while the row has
+  // never been admin-edited (`updated_by IS NULL`), so an admin edit survives
+  // restarts and a later env change never clobbers it.
+  await seedQuotasFromEnv(db, agentLimits.maxAgentsPerUser);
   const gateway = await createGatewayClient(config);
   const agentStore = bindAgentStore(db);
   // #90 — bound once, shared by the admin routes, the create-path guard and
   // the runtime's harness read (the #87 credentialStore pattern).
   const harnessStore = bindHarnessStore(db);
+  // #94 — the quotas singleton: shared by the agent caps, the quota routes
+  // and the admin write.
+  const quotasStore = bindQuotasStore(db);
   // #87 — the credential relay: built once, passed to both the routes block
   // and the runtime's `listCredentialProviders`.
   const credentialStore = bindCredentialStore(db);
@@ -93,6 +101,9 @@ async function run(): Promise<void> {
       // #90 — the create-path enabled guard and the credential relay's
       // profile-template read.
       harnessStore,
+      // #94 — the DB quotas: the create cap, the running cap and the quota
+      // routes (app.ts registers them from this same field).
+      quotas: quotasStore,
       runtime: createAgentRuntime({
         gateway,
         store: agentStore,

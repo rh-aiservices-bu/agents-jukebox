@@ -160,6 +160,69 @@ describe('createAgentVolumes.provision', () => {
     );
   });
 
+  // #94 — the per-harness `volume_size` override from the harnesses catalog
+  // row: the override wins over the global `AGENT_VOLUME_SIZE`, its absence
+  // falls back to it, and an invalid override fails loudly before any
+  // request (the guard beside the volumeName assertion above).
+  it('a size override reaches composeAgentPvc instead of the global size (#94)', async () => {
+    const { request, calls } = makeFakeRequest((req) => {
+      if (req.method === 'POST') {
+        return { status: 201, body: '' };
+      }
+      return { status: 200, body: JSON.stringify({ status: { phase: 'Bound' } }) };
+    });
+    const volumes = createAgentVolumes({
+      config: config(),
+      workspace: 'default',
+      request,
+      sleep: async () => {},
+    });
+    await volumes.provision({
+      agentId: AGENT_ID,
+      volumeName: agentVolumeName(AGENT_ID),
+      size: '25Gi',
+    });
+    expect(calls[0]?.body).toEqual(
+      composeAgentPvc({
+        agentId: AGENT_ID,
+        workspace: 'default',
+        storageClass: 'ocs-external-storagecluster-cephfs',
+        size: '25Gi',
+      }),
+    );
+  });
+
+  it('no size override falls back to the global size (#94)', async () => {
+    const { request, calls } = makeFakeRequest((req) => {
+      if (req.method === 'POST') {
+        return { status: 201, body: '' };
+      }
+      return { status: 200, body: JSON.stringify({ status: { phase: 'Bound' } }) };
+    });
+    const volumes = createAgentVolumes({
+      config: config(),
+      workspace: 'default',
+      request,
+      sleep: async () => {},
+    });
+    await volumes.provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) });
+    const body = calls[0]?.body as { spec?: { resources?: { requests?: { storage?: string } } } };
+    expect(body.spec?.resources?.requests?.storage).toBe('10Gi');
+  });
+
+  it('an invalid size override throws before any request (#94)', async () => {
+    const { request, calls } = makeFakeRequest(() => ({ status: 201, body: '' }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+    await expect(
+      volumes.provision({
+        agentId: AGENT_ID,
+        volumeName: agentVolumeName(AGENT_ID),
+        size: '10gb',
+      }),
+    ).rejects.toThrow(/not a valid size/);
+    expect(calls).toEqual([]);
+  });
+
   it('create_failed — non-201 on create, message carries no response body', async () => {
     const { request } = makeFakeRequest(() => ({
       status: 409,

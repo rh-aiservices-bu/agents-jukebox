@@ -17,7 +17,7 @@ import type {
   TermTicketResponse,
 } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import type { HarnessStore } from '../admin/index.js';
+import type { HarnessStore, QuotasStore } from '../admin/index.js';
 import type { TicketStore } from '../auth/tickets.js';
 import {
   AgentLimitReachedError,
@@ -40,17 +40,24 @@ import {
   AGENT_RUNTIME_FAILED_ON_DELETE,
   AGENT_RUNTIME_TIMEOUT,
   AGENT_RUNTIME_TIMEOUT_ON_DELETE,
+  type AgentCaller,
   type AgentErrorBody,
   agentError,
   callerFromRequest,
   HARNESS_DISABLED,
   type LoadAgentForUser,
+  RUNNING_LIMIT_REACHED,
   SANDBOX_NAME_CONFLICT,
   STORAGE_QUOTA_EXCEEDED,
 } from './access.js';
 import type { AgentLimits } from './limits.js';
 import type { PendingNetworkRequestCounts } from './network-request-counts.js';
-import { type AgentRuntime, AgentRuntimeError, projectAgentStatus } from './runtime.js';
+import {
+  type AgentRuntime,
+  AgentRuntimeError,
+  countActiveAgents,
+  projectAgentStatus,
+} from './runtime.js';
 import type { AgentStore } from './store.js';
 import {
   parseCreateAgentBody,
@@ -92,6 +99,12 @@ export interface AgentRouteDeps {
   // Absent = the pre-#90 behavior (every HARNESS_NAMES key is accepted) —
   // production always wires it (index.ts).
   harnessStore?: HarnessStore;
+  // #94 — the DB quotas singleton. Present = the create cap reads
+  // `max_agents_per_user` from it and the start route enforces
+  // `max_running_agents_per_user`; absent = the pre-#94 behavior (the env
+  // loader's `limits.maxAgentsPerUser`, no running cap), which is what the
+  // DB-free test apps keep. Production always wires it (index.ts).
+  quotas?: QuotasStore;
 }
 
 // #80 — maps every AgentRuntimeError code to its fixed {code, message, httpStatus}
@@ -205,6 +218,52 @@ async function statusOfOrDegraded(
   }
 }
 
+// #94 — the max-running cap on start (spec 2026-11-03 design). The count is
+// the AGENT OWNER's live projection (`agent.ownerSub`), never the caller's:
+// a shared user's or another admin's start consumes the owner's slots
+// (ADR-010 #139 amendment's ownership rule, the L6 hand-off). The admin
+// exemption therefore covers only an admin's OWN agents — the rule is about
+// the admin's capabilities, not about bypassing another user's quota.
+//
+// Deliberately no try/catch: a failed quota read or status sweep propagates
+// to `agentRouteErrorHandler` (500) — fail-closed, never a silent uncapped
+// start (the runtime.ts philosophy). Unlike the count cap this cannot be
+// row-locked (the count is a live gateway projection), so it is
+// advisory-strength under concurrent starts — the TOCTOU class already noted
+// on the delete/replace routes.
+//
+// An agent already projecting `running`/`starting` is let through: its start
+// is the runtime's idempotent no-op and occupies no NEW slot (api.md: already
+// running → no-op success).
+async function checkRunningCap(input: {
+  agent: Agent;
+  caller: AgentCaller;
+  quotas: Pick<QuotasStore, 'getQuotas'>;
+  store: Pick<AgentStore, 'listOwnedAgents'>;
+  runtime: Pick<AgentRuntime, 'statusMap'>;
+}): Promise<AgentErrorBody | undefined> {
+  const { maxRunningAgentsPerUser } = await input.quotas.getQuotas();
+  if (maxRunningAgentsPerUser <= 0) {
+    return undefined;
+  }
+  if (input.caller.admin && input.agent.ownerSub === input.caller.sub) {
+    return undefined;
+  }
+  const owned = await input.store.listOwnedAgents(input.agent.ownerSub);
+  const statusMap = await input.runtime.statusMap();
+  const ownStatus = projectAgentStatus(
+    statusMap.get(input.agent.sandboxName) ?? null,
+    input.agent.id,
+  );
+  if (ownStatus === 'running' || ownStatus === 'starting') {
+    return undefined;
+  }
+  if (countActiveAgents(owned, statusMap) >= maxRunningAgentsPerUser) {
+    return RUNNING_LIMIT_REACHED(maxRunningAgentsPerUser);
+  }
+  return undefined;
+}
+
 function agentRouteErrorHandler(err: FastifyError, req: FastifyRequest, reply: FastifyReply): void {
   if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
     reply
@@ -230,6 +289,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     pendingNetworkRequestCounts,
     revocation,
     harnessStore,
+    quotas,
   } = deps;
 
   // 1. List — one `statusMap()` call projects every agent's status (D3);
@@ -293,6 +353,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // still start: the runtime read deliberately ignores `enabled` and
       // falls back to the compiled defaults when the row is missing. A
       // DB-free test app (no store wired) keeps the pre-#90 behavior.
+      // #94 — the row's `volume_size` (admin-validated at the write, the
+      // trusted-catalog-value level of the compiled defaults) overrides the
+      // global `AGENT_VOLUME_SIZE` for this agent's PVC.
+      let harnessVolumeSize: string | undefined;
       if (harnessStore !== undefined) {
         const row = await harnessStore.getHarness(fields.harness);
         if (row === undefined) {
@@ -301,6 +365,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         if (!row.enabled) {
           return reply.code(400).send(HARNESS_DISABLED);
         }
+        harnessVolumeSize = row.volumeSize ?? undefined;
       }
       if (fields.storageMode === 'shared') {
         // #92 replaces this with the registry lookup, same code.
@@ -318,8 +383,19 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // #139: admins are exempt from the per-user cap (ADR-011 amendment,
       // "admins may do everything"); the namespace storage quota still
       // bounds everyone. cap === 0 disables the cap entirely.
+      // #94 — the cap's source is the DB `quotas` singleton; the env loader
+      // stays the seed/fallback for a DB-free app (no quotas store wired).
+      // A failed read is a 500 (fail-closed), never an uncapped create. The
+      // read sits INSIDE the non-admin branch (review r1 low): an exempt
+      // admin create pays no DB round-trip and cannot 500 on a DB hiccup.
       const caller = callerFromRequest(req, adminGroup);
-      const cap = caller.admin ? 0 : limits.maxAgentsPerUser;
+      let cap = 0;
+      if (!caller.admin) {
+        cap =
+          quotas === undefined
+            ? limits.maxAgentsPerUser
+            : (await quotas.getQuotas()).maxAgentsPerUser;
+      }
       let agent: Agent;
       // #80: `sandbox_name` is a generated, unique column derived from the
       // id (agentSandboxName — D1); a collision is astronomically rare
@@ -371,7 +447,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       }
 
       try {
-        await volumes.provision({ agentId: id, volumeName });
+        await volumes.provision({ agentId: id, volumeName, size: harnessVolumeSize });
       } catch (err) {
         // #139: a quota rejection is expected capacity exhaustion, not an
         // operational fault — log at warn, not error.
@@ -870,6 +946,26 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
+      // #94 — the max-running cap, checked against the AGENT OWNER's quota
+      // before either start path (stopped → startSandbox, absent → create)
+      // touches the gateway. `checkRunningCap` throws on a failed read/sweep
+      // (→ 500 via the handler): fail-closed, never an uncapped start.
+      if (quotas !== undefined) {
+        const refusal = await checkRunningCap({
+          agent: lookup.agent,
+          caller: callerFromRequest(req, adminGroup),
+          quotas,
+          store,
+          runtime,
+        });
+        if (refusal !== undefined) {
+          req.log.info(
+            { agentId: lookup.agent.id, ownerSub: lookup.agent.ownerSub },
+            'agent start: running cap reached',
+          );
+          return reply.code(409).send(refusal);
+        }
+      }
       try {
         const status = await runtime.start(lookup.agent);
         return reply
@@ -904,7 +1000,13 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   // 12. Recreate — owner / admin / shared (Q4-A: requireOwner: false). Bumps
   // the agent's generation (the sandbox name is stable, Q1-B; the
   // generation only changes the create requestId) — `AgentNotFoundError`
-  // can surface here if the row was deleted concurrently.
+  // can surface here if the row was deleted concurrently. #94 (review r1
+  // M2): recreate ends in `createSandbox` just like start, so the same
+  // running-cap check guards it — without it a stopped agent's recreate is
+  // a cap bypass (start refuses, recreate 202s and runs). The
+  // already-`running`/`starting` short-circuit inside `checkRunningCap`
+  // keeps the legitimate running-agent recreate (the "restart to apply"
+  // flow) unchanged: it occupies no new slot.
   app.post<{ Params: { id: string } }>(
     '/api/agents/:id/recreate',
     { errorHandler: agentRouteErrorHandler },
@@ -912,6 +1014,22 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
+      }
+      if (quotas !== undefined) {
+        const refusal = await checkRunningCap({
+          agent: lookup.agent,
+          caller: callerFromRequest(req, adminGroup),
+          quotas,
+          store,
+          runtime,
+        });
+        if (refusal !== undefined) {
+          req.log.info(
+            { agentId: lookup.agent.id, ownerSub: lookup.agent.ownerSub },
+            'agent recreate: running cap reached',
+          );
+          return reply.code(409).send(refusal);
+        }
       }
       try {
         const { agent, status } = await runtime.recreate(lookup.agent);

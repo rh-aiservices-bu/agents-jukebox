@@ -22,6 +22,7 @@ import {
   getAgentWithShares,
   listAllAgents,
   listApprovedNetworkRules,
+  listOwnedAgents,
   listVisibleAgents,
   markAgentConfigApplied,
   recordApprovedNetworkRule,
@@ -36,6 +37,9 @@ import {
 export interface AgentStore {
   listVisibleAgents(principal: AgentPrincipal): Promise<Agent[]>;
   listAllAgents(): Promise<Agent[]>;
+  // #94 — one owner's rows (the running-cap count and the GET /api/quotas
+  // usage): ownership, not the caller's visibility set.
+  listOwnedAgents(ownerSub: string): Promise<Agent[]>;
   getAgentWithShares(id: string): Promise<AgentWithShares | undefined>;
   createAgent(input: CreateAgentInput): Promise<Agent>;
   // #139: the row-locked, capped create path — only called when a cap
@@ -69,6 +73,7 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
   return {
     listVisibleAgents: (principal) => listVisibleAgents(db, principal),
     listAllAgents: () => listAllAgents(db),
+    listOwnedAgents: (ownerSub) => listOwnedAgents(db, ownerSub),
     getAgentWithShares: (id) => getAgentWithShares(db, id),
     createAgent: (input) => createAgent(db, input),
     createAgentWithinLimit: (input, maxOwnedAgents) =>

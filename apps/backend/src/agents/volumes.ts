@@ -236,7 +236,9 @@ export class AgentVolumeError extends Error {
 }
 
 export interface AgentVolumes {
-  provision(input: { agentId: string; volumeName: string }): Promise<void>;
+  /** #94: `size` overrides the global `AGENT_VOLUME_SIZE` (a harness catalog
+   *  row's admin-validated `volume_size`); absent = `config.size`. */
+  provision(input: { agentId: string; volumeName: string; size?: string }): Promise<void>;
   remove(volumeName: string): Promise<void>;
   orphan(volumeName: string): Promise<void>;
 }
@@ -278,6 +280,17 @@ export function createAgentVolumes(deps: {
         );
       }
       const ns = namespace();
+      // #94 — the per-harness `volume_size` override (validated at the admin
+      // write) wins over the global `AGENT_VOLUME_SIZE`. The effective value
+      // is re-validated here so a row that slipped past the write path (a
+      // hand-edited table) fails loudly instead of rendering an invalid PVC
+      // spec — the same class of guard as the volumeName assertion above.
+      const size = input.size ?? deps.config.size;
+      if (!HARNESS_VOLUME_SIZE_PATTERN.test(size)) {
+        throw new Error(
+          `provision: volume size ${JSON.stringify(size)} is not a valid size (e.g. 10Gi)`,
+        );
+      }
       const createPath = `/api/v1/namespaces/${encodeURIComponent(ns)}/persistentvolumeclaims`;
       const createRes = await sendRequest({
         method: 'POST',
@@ -286,7 +299,7 @@ export function createAgentVolumes(deps: {
           agentId: input.agentId,
           workspace: deps.workspace,
           storageClass: deps.config.storageClass,
-          size: deps.config.size,
+          size,
         }),
         contentType: 'application/json',
       });

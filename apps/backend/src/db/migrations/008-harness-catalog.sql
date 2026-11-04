@@ -3,9 +3,10 @@
 -- is enforced at the API, not by a CHECK: admin CRUD curates the five, it never
 -- introduces a sixth. `image` carries the full invariant-5 pin
 -- (`name:tag@sha256:<digest>`); `tag`/`digest` are metadata parsed from that pin at seed
--- time. Nullable columns have no live per-harness source today: `display_name`,
--- `default_command` (empty = the shared `HARNESS_CLI` fallback), `volume_size` (only the
--- global chart value exists), `profile_template` (a partial provider-profile base, never
+-- time. Nullable columns with no live per-harness source AT SEED TIME: `display_name`,
+-- `default_command` (empty = the shared `HARNESS_CLI` fallback), `volume_size` (#94
+-- consumes it: the admin-set size overrides the global `AGENT_VOLUME_SIZE` per
+-- harness), `profile_template` (a partial provider-profile base, never
 -- a credential value — invariant 3; the write path rejects value-bearing templates) and
 -- the #113 pair `exposed_port`/`service_name`, which ship nullable and unconsumed so #113
 -- needs no migration. Seeded at boot from `DEFAULT_HARNESS_CATALOG` by

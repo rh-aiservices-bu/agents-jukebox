@@ -12,6 +12,7 @@ import { AgentNotFoundError } from '../db/index.js';
 import { buildLoggerOptions } from '../logging.js';
 import type { CeilingState, NetworkCeilingProvider } from '../policy/network-ceiling.js';
 import {
+  agentStatusMap,
   createFakeAgentRuntime,
   createFakeAgentVolumes,
   createMemoryAgentStore,
@@ -24,6 +25,7 @@ import {
 } from './helpers/agents.js';
 import { sessionHeaders, TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
 import { createMemoryHarnessStore } from './helpers/harnesses.js';
+import { createMemoryQuotasStore } from './helpers/quotas.js';
 
 const ADMIN: SessionClaims = TEST_ADMIN;
 
@@ -3554,6 +3556,532 @@ describe('admin network ceiling (#91)', () => {
       expect(runtime.calls.filter((c) => c.op === 'applyNetworkPolicy')).toEqual([]);
       // The pre-persist compose failed, so the stored config is untouched.
       expect((await store.getConfig(agentA.id)).allowedHosts).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// #94 — the DB quotas singleton as the cap source: the create cap reads
+// `max_agents_per_user` from the store (the env loader stays the fallback for
+// a DB-free app, pinned by the #139 cases above), and the start route
+// enforces `max_running_agents_per_user` against the AGENT OWNER's live
+// running count.
+describe('per-user caps over the DB quotas singleton (#94)', () => {
+  it('create cap reads the DB singleton, not the env loader', async () => {
+    const volumes = createFakeAgentVolumes();
+    const store = createMemoryAgentStore();
+    const quotas = createMemoryQuotasStore({ maxAgentsPerUser: 2 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        // A TIGHTER env value that must be ignored while the store is wired.
+        limits: { maxAgentsPerUser: 1 },
+        runtime: createFakeAgentRuntime(),
+        quotas,
+      },
+    });
+    try {
+      const sess = withSession(app, OWNER);
+      const r1 = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'q1', harness: 'ccbox' },
+      });
+      const r2 = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'q2', harness: 'ccbox' },
+      });
+      const r3 = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'q3', harness: 'ccbox' },
+      });
+      expect(r1.statusCode).toBe(201);
+      expect(r2.statusCode).toBe(201);
+      expect(r3.statusCode).toBe(409);
+      expectErrorBody(r3.json(), 'agent_limit_reached');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('admin exemption survives the DB cap: two creates both 201', async () => {
+    const store = createMemoryAgentStore();
+    const quotas = createMemoryQuotasStore({ maxAgentsPerUser: 1 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        quotas,
+      },
+    });
+    try {
+      const sess = withSession(app, ADMIN);
+      const r1 = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'a1', harness: 'ccbox' },
+      });
+      const r2 = await sess({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'a2', harness: 'ccbox' },
+      });
+      expect(r1.statusCode).toBe(201);
+      expect(r2.statusCode).toBe(201);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('start under the running limit -> 202', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 2 });
+    const runtime = createFakeAgentRuntime();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime, quotas },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(202);
+      expect(runtime.calls.some((c) => c.op === 'start' && c.agentId === agentA.id)).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('start at the running limit -> 409 running_limit_reached, zero runtime calls', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    // The owner already has ONE running agent (a second owned row); the cap
+    // is 1, so starting agentA must refuse BEFORE the gateway call.
+    const runningId = 'c0000000-0000-4000-8000-000000000003';
+    const running = await store.createAgent({
+      id: runningId,
+      name: 'running-agent',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${runningId}`,
+      sharedVolumeName: null,
+    });
+    const runtime = createFakeAgentRuntime({
+      statusMap: agentStatusMap([{ agent: running, phase: 'ready' }]),
+    });
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime, quotas },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'running_limit_reached');
+      expect(runtime.calls.some((c) => c.op === 'start')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("a shared user starting the owner's agent consumes the OWNER's quota (L6)", async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store); // agentA: owner OWNER, shared with SHARED_USER
+    // The OWNER's second agent, really in the store, projects `ready`.
+    const runningId = 'c0000000-0000-4000-8000-000000000003';
+    const running = await store.createAgent({
+      id: runningId,
+      name: 'running-agent',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${runningId}`,
+      sharedVolumeName: null,
+    });
+    // The CALLER (SHARED_USER) owns nothing; the OWNER is at the cap.
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime({
+          statusMap: agentStatusMap([
+            { agent: agentA, phase: 'stopped' },
+            { agent: running, phase: 'ready' },
+          ]),
+        }),
+        quotas,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        SHARED_USER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'running_limit_reached');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("an admin starting someone else's agent is subject to the owner's cap; an admin's own agent is exempt", async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store); // owner OWNER
+    // The OWNER's second agent, really in the store, projects `ready`.
+    const runningId = 'c0000000-0000-4000-8000-000000000003';
+    const running = await store.createAgent({
+      id: runningId,
+      name: 'running-agent',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${runningId}`,
+      sharedVolumeName: null,
+    });
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime({
+          statusMap: agentStatusMap([
+            { agent: agentA, phase: 'stopped' },
+            { agent: running, phase: 'ready' },
+          ]),
+        }),
+        quotas,
+      },
+    });
+    try {
+      // Someone else's agent at the owner's cap -> 409 even for an admin.
+      const other = await withSession(
+        app,
+        ADMIN,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(other.statusCode).toBe(409);
+      expectErrorBody(other.json(), 'running_limit_reached');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("an admin's own agent is exempt from the running cap (discriminating: the admin is at cap)", async () => {
+    const store = createMemoryAgentStore();
+    // The admin owns TWO agents: one already running, the stopped one under
+    // start. At cap 1 the count is 1 — a non-admin owner is refused, the
+    // admin is exempt. The old version's empty statusMap (count 0) could
+    // not discriminate (review r1 M4).
+    const stoppedId = randomUUID();
+    const adminAgent = await store.createAgent({
+      id: stoppedId,
+      name: 'admin-stopped',
+      description: '',
+      ownerSub: ADMIN.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${stoppedId}`,
+      sharedVolumeName: null,
+    });
+    const runningId = randomUUID();
+    const running = await store.createAgent({
+      id: runningId,
+      name: 'admin-running',
+      description: '',
+      ownerSub: ADMIN.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${runningId}`,
+      sharedVolumeName: null,
+    });
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime({
+          statusMap: agentStatusMap([{ agent: running, phase: 'ready' }]),
+        }),
+        quotas,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        ADMIN,
+      )({ method: 'POST', url: `/api/agents/${adminAgent.id}/start` });
+      expect(res.statusCode).toBe(202);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('the SAME shape without the exemption refuses (non-admin owner at cap)', async () => {
+    const store = createMemoryAgentStore();
+    const stoppedId = randomUUID();
+    const stopped = await store.createAgent({
+      id: stoppedId,
+      name: 'owner-stopped',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${stoppedId}`,
+      sharedVolumeName: null,
+    });
+    const runningId = randomUUID();
+    const running = await store.createAgent({
+      id: runningId,
+      name: 'owner-running',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${runningId}`,
+      sharedVolumeName: null,
+    });
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime({
+          statusMap: agentStatusMap([{ agent: running, phase: 'ready' }]),
+        }),
+        quotas,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${stopped.id}/start` });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'running_limit_reached');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('max_running = 0 disables the cap', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 0 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        quotas,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(202);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a failed quotas read -> 500, never an uncapped start', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime();
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    quotas.failReads = true;
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        quotas,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      // "never an uncapped start": the quota read fails BEFORE the gateway.
+      expect(runtime.calls.some((c) => c.op === 'start')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a failed status sweep -> 500, never an uncapped start', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({ statusMapThrows: true });
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime, quotas },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      expect(runtime.calls.some((c) => c.op === 'start')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('recreate of a stopped agent at the running cap -> 409 running_limit_reached (review r1 HIGH)', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    // The owner already has one running agent; recreate would end in
+    // createSandbox, so it must be charged like a start.
+    const runningId = randomUUID();
+    const running = await store.createAgent({
+      id: runningId,
+      name: 'running-agent',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${runningId}`,
+      sharedVolumeName: null,
+    });
+    const runtime = createFakeAgentRuntime({
+      statusMap: agentStatusMap([{ agent: running, phase: 'ready' }]),
+    });
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime, quotas },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'running_limit_reached');
+      expect(runtime.calls.some((c) => c.op === 'recreate')).toBe(false);
+      expect(runtime.calls.some((c) => c.op === 'remove')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("a shared user recreating the stopped agent consumes the OWNER's quota too", async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runningId = randomUUID();
+    const running = await store.createAgent({
+      id: runningId,
+      name: 'running-agent',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${runningId}`,
+      sharedVolumeName: null,
+    });
+    const runtime = createFakeAgentRuntime({
+      statusMap: agentStatusMap([{ agent: running, phase: 'ready' }]),
+    });
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime, quotas },
+    });
+    try {
+      const res = await withSession(
+        app,
+        SHARED_USER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'running_limit_reached');
+      expect(runtime.calls.some((c) => c.op === 'recreate')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("a running agent's recreate is still allowed at the cap (no new slot)", async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({
+      statusMap: agentStatusMap([{ agent: agentA, phase: 'ready' }]),
+    });
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime, quotas },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
+      expect(res.statusCode).toBe(202);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("a running agent's redundant start is allowed at the cap (no new slot)", async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime({
+          statusMap: agentStatusMap([{ agent: agentA, phase: 'ready' }]),
+        }),
+        quotas,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(202);
     } finally {
       await app.close();
     }
