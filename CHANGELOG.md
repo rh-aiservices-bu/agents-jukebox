@@ -503,6 +503,32 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- Live terminal sockets are cut when their authorization is revoked
+  (#150). Every socket that completes its `/term/:agentId` upgrade is
+  registered in memory under `(agentId, sub)` with its ticket's principal
+  snapshot and re-checked once against a fresh agent row at registration;
+  `PUT /api/agents/:id/shares` and `DELETE /api/agents/:id` then re-decide
+  that agent's sockets with the connect-time `decideAgentAccess` table and
+  close every socket the fresh row no longer authorizes with the new
+  shared close code `4403` `TERM_CLOSE_REVOKED` before the response — the
+  bound is the revoking request itself, not the next manual reconnect.
+  The re-check covers the DB-derived entitlements (owner, user shares,
+  group share rows; a deleted agent closes every socket of the agent) and
+  not session-derived ones: a `groups` membership change still takes
+  effect at the next login, and an admin whose ticket snapshot carries the
+  flag keeps the bypass for as long as that socket stays open (the
+  snapshot is never refreshed; a reconnect re-mints from the session
+  token), so an admin socket on an agent it does not own
+  is not closed by a shares replacement. Only an OPEN socket may write:
+  frames a peer sends after the `4403` close frame are dropped before the
+  PTY. A re-check whose store read fails closes nothing and logs one warn
+  record (fail-open; the socket then survives until the next
+  shares-changing request or its own close — there is no timer). The
+  browser shows the existing not-shared
+  message with no automatic retry for `4403`. The registry is in memory
+  per pod, like the ticket store (one replica until #101). Documented in
+  `overview.md` § Terminal frame protocol (Live revocation), `api.md` and
+  the ADR-011 closing amendment (D12).
 - A normal terminal detach no longer logs an error (#122). When the
   bridge itself ends a running terminal session (a `detach` frame, the
   idle close, or the client closing or dropping the socket, also after a

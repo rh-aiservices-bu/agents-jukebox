@@ -3,11 +3,15 @@
 // apps/frontend/src/term/Terminal.tsx (client). Change both sides
 // together — see docs/architecture/overview.md § Terminal frame protocol.
 // #81 adds the per-agent ticket path builders and the agent-specific
-// close codes (4409 joins the pre-existing 4400/4404).
+// close codes (4409 joins the pre-existing 4400/4404); #150 adds the live
+// revocation close (4403).
 
 /** Malformed/invalid in-band frame (bad JSON, unknown type, oversized
  *  stdin watermark breach). */
 export const TERM_CLOSE_INVALID_FRAME = 4400;
+/** #150: the principal's authorization was revoked while the socket was
+ *  open (a share removed, the agent deleted) — re-decided from a fresh row. */
+export const TERM_CLOSE_REVOKED = 4403;
 /** The gateway reports the sandbox missing after the handshake. */
 export const TERM_CLOSE_NOT_FOUND = 4404;
 /** #81: the agent is authorized but not `running` at upgrade time. */

@@ -210,7 +210,7 @@ matters for anything that *does* have Unix write permission under it
 | `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent cap (`limits.ts`, #139), the pending network-request review (`network-requests.ts`, #111) and its badge counts (`network-request-counts.ts`) |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
 | `credentials/` | Relay to providers, profile generation per harness, log scrubbing |
-| `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness on first attach (#69, in the agent's `HOME`, #81) |
+| `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness on first attach (#69, in the agent's `HOME`, #81); the live-revocation registry (`revocation.ts`, #150) |
 | `admin/` | Catalog, global network policy, shared providers and volumes, quotas |
 
 Implemented today (M7 + M6, M8 in progress, M9 wave 2): `gateway/`, `db/`
@@ -315,7 +315,10 @@ amendment; realm setup in
   now gets 404 at upgrade too, a re-check that has not finished within
   5 s answers a raw 503 instead (§ Terminal frame protocol), and an
   agent that stopped running between mint and connect gets 4409 after
-  the handshake instead of a bootstrap failure. Tickets live in memory
+  the handshake instead of a bootstrap failure. An attached socket is
+  registered for live revocation: a later share replacement or agent
+  deletion closes it `4403` when the fresh row no longer authorizes it
+  (#150, § Terminal frame protocol). Tickets live in memory
   per pod, so the console runs one replica until #101.
 
 ### Terminal frame protocol
@@ -360,7 +363,10 @@ Close codes: `1000` normal (detach, exit, idle); `1009` a frame exceeded
 `TERM_MAX_FRAME_BYTES` (default 64 KiB); `1011` an in-band `error` frame
 (other than `session_unsupported`) preceded it; `4400`
 `TERM_CLOSE_INVALID_FRAME` — malformed JSON, an unknown `type`, or a
-value out of range; `4404` `TERM_CLOSE_NOT_FOUND` — the gateway
+value out of range; `4403` `TERM_CLOSE_REVOKED` — the principal's
+authorization was revoked while the socket was open (a share
+replacement or an agent deletion, #150 — see *Live revocation* below);
+`4404` `TERM_CLOSE_NOT_FOUND` — the gateway
 reports the sandbox missing after the handshake (the shared
 `handleSocket` catch, `term/term.ts`); `4409` `TERM_CLOSE_AGENT_NOT_RUNNING` —
 agent path only, authorized at mint but not `running` when the upgrade
@@ -385,18 +391,63 @@ answers (no query or statement timeout). A peer that only half-closes
 (FIN without RST) is not noticed before the deadline. The ticket stays
 consumed; the client's retry mints a fresh one.
 
+#### Live revocation (#150)
+
+Every socket that completes its upgrade is registered in memory under
+`(agentId, sub)` with the principal snapshot its ticket bound, and each
+registration is re-checked once against a fresh agent row (the upgrade's
+own decision is one store read earlier; the re-check is what keeps the
+bound below true for a socket whose upgrade raced a revocation). When
+`PUT /api/agents/:id/shares` replaces the share list, or `DELETE
+/api/agents/:id` removes the agent, the route re-decides that agent's
+registered sockets with `decideAgentAccess` — the connect-time table,
+unchanged — and closes every socket it no longer authorizes with `4403`
+before the response. Bound: the revoking request itself, one fresh-row
+read after the write; a later socket cannot slip behind it (its
+registration re-check reads after its own registration). A re-check whose
+store read fails closes nothing and logs one `warn` record — fail-open:
+the socket then stays attached until the next shares-changing request on
+that agent or its own close (there is no timer), while the connect-time
+re-check still governs every new attach. Only an OPEN socket may write:
+frames a peer sends after the bridge's `4403` close frame are dropped
+before the PTY, so ignoring the close grants no extra shell access. The
+registry is in memory per pod, like the ticket
+store (one replica until #101).
+
+The re-check uses the ticket's principal snapshot, so it is live exactly
+for DB-derived entitlements and not for session-derived ones: a removed
+user or group share stops a live socket at once, an agent deletion
+re-decides every socket of the agent (in the usual ordering the sandbox
+removal has already ended the exec, so the exit path closes the socket
+first; the `4403` cut applies to any socket still open), while a
+`groups` membership change reaches the
+console at the next login and an admin whose ticket snapshot carries the
+flag keeps the bypass for as long as that socket stays open — the
+snapshot is never refreshed, and a reconnect re-mints from the session
+token, which itself reflects a Keycloak group change only after the next
+login (the ADR-011 precedent,
+`docs/architecture/adrs/ADR-011-users-ownership-sharing-admin.md`). An
+admin socket on an agent it does not own is therefore never closed by a
+shares replacement — intended, pinned by a test. Agent stop is not a
+revocation event: the exec dies with the sandbox and the existing
+exit/error paths close the socket.
+
 The frontend's retry rule (`term/Terminal.tsx`, D9, condensed): a 1000
 close with reason `idle` or a client-initiated detach shows a banner
 with no automatic retry; `4409` shows a "not running" banner with no
 automatic retry (manual Reconnect only); `4404`, `4400` and `1009` show
-a terminal error banner, same rule (manual Reconnect only); any other close without an
-in-band frame first (1006, 1011, or any other abnormal code — covering
-every raw pre-upgrade rejection above, which the browser only ever sees
-as 1006) schedules a reconnect with exponential backoff (1 s base,
-doubling, capped at 15 s, up to 5 attempts) before giving up with a
-manual Reconnect button; the attempt counter resets only once a socket
-has stayed open for 15 s (`RECONNECT_STABLE_MS`, measured from that
-socket's own `open`). Output, redraws, resizes and keystrokes do not
+a terminal error banner, same rule (manual Reconnect only); `4403` shows
+the same not-shared message as a mint-time 404, also with no automatic
+retry — the branch is keyed on the close code alone (checked before the
+"in-band frame first" rule below, which only exit/closed/error frames
+set) and must never fall through to the retry fallback; any other close
+without an in-band frame first (1006, 1011, or any other abnormal code —
+covering every raw pre-upgrade rejection above, which the browser only
+ever sees as 1006) schedules a reconnect with exponential backoff (1 s
+base, doubling, capped at 15 s, up to 5 attempts) before giving up with
+a manual Reconnect button; the attempt counter resets only once a
+socket has stayed open for 15 s (`RECONNECT_STABLE_MS`, measured from
+that socket's own `open`). Output, redraws, resizes and keystrokes do not
 count, so an attach that redraws and drops keeps spending the budget
 and gives up after five retries (#152). A manual Reconnect click also
 starts a fresh budget.

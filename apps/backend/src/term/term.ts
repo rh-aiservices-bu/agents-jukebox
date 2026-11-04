@@ -60,6 +60,7 @@ import {
   type TermStreamEvent,
 } from '../gateway/client.js';
 import { agentBootstrapRecipe, attachCommand, nameSocket } from './bootstrap.js';
+import type { TermRevocation } from './revocation.js';
 
 export interface TermDeps {
   gateway: GatewayClient;
@@ -73,6 +74,11 @@ export interface TermDeps {
     store: Pick<AgentStore, 'getAgentWithShares'>;
     runtime: Pick<AgentRuntime, 'statusOf'>;
   };
+  // #150 — live revocation: app.ts creates one registry and hands the same
+  // instance to the agent routes (whose share replacement and delete
+  // re-decide it). Absent = no live revocation; the upgrade's own
+  // fresh-row re-check still runs.
+  revocation?: TermRevocation;
 }
 
 const TMUX_NO_SERVER_EXIT = 1;
@@ -331,6 +337,11 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
       const target = agentTarget(lookup.agent, agents.runtime);
       wss.handleUpgrade(req, socket, head, (ws) => {
         ws.on('error', onEarlyWsError);
+        // #150 — the socket becomes revocable the moment it exists. The
+        // registry's one fresh-row re-check (inside `register`) is what
+        // keeps the revocation bound true for a socket whose upgrade
+        // decision raced the revoking request's own re-decide.
+        deps.revocation?.register(consumed.agentId, consumed.principal, ws);
         void handleSocket(ws, target, params, deps);
       });
     } catch (err) {
@@ -688,6 +699,13 @@ function runSession(
   }
 
   ws.on('message', (data) => {
+    // #150 — only an OPEN socket may type. `ws.close()` starts a closing
+    // handshake the peer can ignore, and the socket (and its attached exec)
+    // stays alive until 'close' — ws keeps emitting 'message' for every
+    // frame the peer sends meanwhile. Without this gate a revoked client
+    // that ignores the 4403 close frame would keep shell write access for
+    // up to the close timeout; the dropped frames never reach the PTY.
+    if (ws.readyState !== 1) return;
     resetIdle();
     handleInputFrame(toFrameBuffer(data).toString('utf8'));
   });

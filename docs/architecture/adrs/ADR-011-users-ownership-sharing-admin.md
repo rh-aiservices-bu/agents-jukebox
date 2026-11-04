@@ -191,15 +191,24 @@ until the next ticket. This matches the Keycloak session token's own
 "group change takes effect at the next login" precedent above, and is
 bounded by the ticket TTL; recorded here, not as a separate gap.
 
-**Known gap, tracked as a follow-up (D12, #150):** revoking a share
-(`PUT /api/agents/:id/shares`) does not cut a terminal connection
-already open under the old grant — the re-authorization above only
-runs at *connect* time (ticket mint, and the upgrade), not continuously
-against a live socket. A principal removed from an agent's shares keeps
-any terminal session they already attached until they disconnect or
-the agent restarts. This is a deliberate scope cut for #81, not an
-oversight; closing it is issue #150 ("Cut live terminals on share
-revocation"), labelled `security`, milestone M9 or later.
+**Closed (2026-11-04, #150) — was: known gap, tracked as a follow-up
+(D12, #150).** Revoking a share (`PUT /api/agents/:id/shares`) no longer
+leaves a terminal connection already open under the old grant: every
+socket that completes its upgrade registers in memory under
+`(agentId, sub)` with the principal snapshot its ticket bound, and the
+shares-replacement and agent-deletion routes re-decide that agent's
+sockets against a fresh row (`decideAgentAccess`, unchanged), closing the
+ones that no longer pass with `4403` `TERM_CLOSE_REVOKED` before the
+request returns. The re-check inherits the honesty boundary of the
+paragraph above: it is live for DB-derived entitlements (owner, user
+shares, group share rows) and stays at the mint snapshot for
+session-derived ones (`principal.groups` content and `principal.admin`),
+which therefore bind a live socket until it closes — a reconnect
+re-mints from the session token, which itself reflects a Keycloak change
+only at the next login. The mechanism, its bound (the revoking request
+itself) and the frontend rule are documented in
+`overview.md` § Terminal frame protocol, § Live revocation; the original
+gap is recorded in this ADR's history rather than deleted.
 
 > **Closing note (2026-10-26, #83).** The legacy routes this
 > ADR kept alive until M8 item 8.7 are gone: `/api/repos*`, and the

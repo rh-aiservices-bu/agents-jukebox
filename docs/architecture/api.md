@@ -339,7 +339,14 @@ Success: 204, empty body.
 
 The sandbox is removed first, via `agents/runtime.ts`'s `remove`,
 before the row or the volume is touched (D10, #80): a failure or
-timeout here leaves the agent row and its volume untouched.
+timeout here leaves the agent row and its volume untouched. Once the
+row is gone, the agent's attached `/term/:agentId` sockets are
+re-decided and any still open are closed with `4403`
+`TERM_CLOSE_REVOKED` before the response (#150,
+[`overview.md`](overview.md#terminal-frame-protocol) § Live revocation);
+in the usual ordering the sandbox removal above has already ended the
+exec, so the exit path closes them first and this cut applies only to a
+socket the exec death has not yet reached.
 
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
 `agent_owner_required`; 400 `invalid_delete_data`; 409
@@ -443,6 +450,13 @@ Request JSON: `{ shares: [{ principalType: 'user' | 'group', principal
 
 Success: 200 `{ shares }` (`ReplaceSharesResponse`).
 
+After the write commits, the route re-decides the agent's attached
+`/term/:agentId` sockets against a fresh row and closes every one the new
+list no longer authorizes with `4403` `TERM_CLOSE_REVOKED` before this
+response; a re-check whose store read fails closes nothing and logs one
+warn record ([`overview.md`](overview.md#terminal-frame-protocol) § Live
+revocation, #150).
+
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
 `agent_owner_required`; 400 `invalid_body` / `invalid_shares`; 500.
 
@@ -533,7 +547,9 @@ re-check), 500 `internal`, and 503 `agent_lookup_timeout` when the
 fresh-row re-check has not finished within 5 s (#152). The last is
 distinct from the mint route's 503 `auth_unavailable`. Malformed requests
 and a peer gone during the re-check are dropped without a response. A
-browser cannot read these statuses and sees an abnormal close. Full
+browser cannot read these statuses and sees an abnormal close. An
+attached socket is closed `4403` `TERM_CLOSE_REVOKED` when a share
+replacement or an agent deletion de-authorizes it (#150). Full
 protocol (frames, close codes, the frontend's retry rule):
 [`overview.md`](overview.md#terminal-frame-protocol).
 

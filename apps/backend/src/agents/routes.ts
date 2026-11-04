@@ -26,6 +26,7 @@ import {
   AgentSandboxNameTakenError,
 } from '../db/index.js';
 import { composeEffectiveNetworkPolicy, NETWORK_POLICY_APPLY } from '../policy/network.js';
+import type { TermRevocation } from '../term/revocation.js';
 import {
   AGENT_BUSY,
   AGENT_ENV_INVALID,
@@ -74,6 +75,10 @@ export interface AgentRouteDeps {
   // sites stay unchanged; present = the list handler fills
   // `pendingNetworkRequests` (absent = no badge).
   pendingNetworkRequestCounts?: PendingNetworkRequestCounts;
+  // #150 — optional like `tickets` too; present = a share replacement and
+  // an agent deletion re-decide the agent's attached terminals. Absent =
+  // no live revocation (the connect-time re-check still runs).
+  revocation?: TermRevocation;
 }
 
 // #80 — maps every AgentRuntimeError code to its fixed {code, message, httpStatus}
@@ -209,6 +214,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     tickets,
     networkGlobalAllow,
     pendingNetworkRequestCounts,
+    revocation,
   } = deps;
 
   // 1. List — one `statusMap()` call projects every agent's status (D3);
@@ -765,6 +771,12 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (!deleted) {
         return reply.code(404).send(AGENT_NOT_FOUND);
       }
+      // #150 — the row is gone, so `decideAgentAccess` refuses every
+      // principal: closing before the response means every attached socket
+      // of this agent is cut inside the request (never throws; a failed
+      // re-check logs one warn and leaves them — overview.md § Terminal
+      // frame protocol).
+      await revocation?.redecide(req.params.id);
       return reply.code(204).send();
     },
   );
@@ -785,6 +797,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       try {
         // TOCTOU note: same assumption as the PATCH/DELETE handlers above.
         const shares = await store.replaceShares(req.params.id, v.value, req.user.sub);
+        // #150 — every attached socket the new list no longer authorizes is
+        // re-decided against a fresh row and closed with 4403 before this
+        // response; a re-check failure logs one warn and leaves them
+        // (fail-open, overview.md § Terminal frame protocol).
+        await revocation?.redecide(req.params.id);
         return reply.code(200).send({ shares });
       } catch (err) {
         if (err instanceof AgentNotFoundError) {

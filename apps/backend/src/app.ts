@@ -18,6 +18,7 @@ import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
 import type { GatewayClient } from './gateway/client.js';
 import { registerStatic } from './static.js';
+import { createTermRevocation } from './term/revocation.js';
 import { registerTermRoutes } from './term/term.js';
 
 export interface CreateAppOptions {
@@ -72,6 +73,16 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
     });
   }
 
+  // #150 — the live-terminal revocation registry: the bridge registers its
+  // attached sockets, the agent routes (shares replacement, agent delete)
+  // re-decide them. Built here because this is the only place both
+  // registrations meet; only meaningful when both are wired (a term-only
+  // app has no agent API, so no socket can attach).
+  const revocation =
+    options?.term !== undefined && options.agents !== undefined
+      ? createTermRevocation({ store: options.agents.store, log: app.log })
+      : undefined;
+
   if (options?.term) {
     registerTermRoutes(app, {
       ...options.term,
@@ -83,6 +94,7 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       agents: options.agents
         ? { store: options.agents.store, runtime: options.agents.runtime }
         : undefined,
+      revocation,
     });
   }
 
@@ -114,6 +126,7 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       // nothing, so the compiled-in ['*'] open default applies.
       networkGlobalAllow,
       pendingNetworkRequestCounts,
+      revocation,
     });
     if (drafts !== undefined && pendingNetworkRequestCounts !== undefined) {
       registerNetworkRequestRoutes(app, {

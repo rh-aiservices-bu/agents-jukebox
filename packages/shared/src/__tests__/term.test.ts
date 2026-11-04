@@ -5,11 +5,13 @@ import {
   TERM_CLOSE_AGENT_NOT_RUNNING,
   TERM_CLOSE_INVALID_FRAME,
   TERM_CLOSE_NOT_FOUND,
+  TERM_CLOSE_REVOKED,
 } from '../term.js';
 
-describe('term close codes (#81)', () => {
+describe('term close codes (#81, #150)', () => {
   it('pins the close codes consumers key on', () => {
     expect(TERM_CLOSE_INVALID_FRAME).toBe(4400);
+    expect(TERM_CLOSE_REVOKED).toBe(4403);
     expect(TERM_CLOSE_NOT_FOUND).toBe(4404);
     expect(TERM_CLOSE_AGENT_NOT_RUNNING).toBe(4409);
   });
