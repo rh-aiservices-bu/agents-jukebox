@@ -11,6 +11,7 @@ import {
   upsertUser,
 } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
+import { composeEffectiveNetworkPolicy } from '../policy/network.js';
 import { createTestSchema, describeWithDatabase } from './helpers/test-database.js';
 
 // #111 — DB integration for `agent_approved_rules` (migration 007) and the
@@ -189,6 +190,35 @@ describeWithDatabase('approved network rules store (integration)', () => {
           approvedBy: 'x',
         }),
       ).resolves.toBeUndefined();
+    });
+  });
+
+  // #171 acceptance case: a DIRECT INSERT bypasses the store's endpoint
+  // filter (the column CHECK is port-only), so the row survives — and the
+  // composer must drop it with a report instead of throwing, which is
+  // what keeps the effective-policy report, the PUT live apply and every
+  // recreate alive.
+  it('a directly inserted 8.8.8.8 row is listed and the composer drops it with a report (#171)', async () => {
+    await withAgentsDb(async (pool) => {
+      const agentId = await createTestAgent(pool, 'direct-insert-bad-row');
+      await pool.query(
+        `INSERT INTO agent_approved_rules (agent_id, chunk_id, host, port, binaries, rule_name, approved_by)
+         VALUES ($1, 'manual', '8.8.8.8', 53, '{}', 'manual', 'owner-sub')`,
+        [agentId],
+      );
+      const rows = await listApprovedNetworkRules(pool, agentId);
+      expect(rows).toEqual([{ host: '8.8.8.8', port: 53, binaries: [] }]);
+      const drops: Array<{ host: string; port: number; reason: string }> = [];
+      const composed = composeEffectiveNetworkPolicy({
+        harness: 'ccbox',
+        agentHosts: [],
+        approvedRules: rows,
+        globalAllow: ['*'],
+        onDroppedRule: (drop) => drops.push(drop),
+      });
+      expect(drops).toEqual([{ host: '8.8.8.8', port: 53, reason: 'invalid-host' }]);
+      expect(composed.network.hosts.find((h) => h.host === '8.8.8.8')).toBeUndefined();
+      expect(composed.network.rules.find((r) => r.host === '8.8.8.8')).toBeUndefined();
     });
   });
 });

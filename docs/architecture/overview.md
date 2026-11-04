@@ -239,7 +239,16 @@ response), the badge counts
 warn per failing read per sweep),
 and `agent_approved_rules` (migration `007`, the
 `approved-rules-store.ts`) — the rows #86's composer reads at the
-create compose, the effective-policy report and the PUT live apply), `term/` (with the harness bootstrap in
+create compose, the effective-policy report and the PUT live apply;
+issue #171 hardens that read side: an approved row the composer cannot
+represent (an IP literal, a `*.` wildcard, a port outside 1–65535) is
+dropped and reported through a caller-supplied callback — a warn naming
+the agent and host at each composition site, log-only — instead of
+failing the composition, while the baseline/agent fail-loud throws stay,
+and the approve route refuses with 409
+`network_request_rule_budget_exceeded` any approval whose ceiling-blind
+projected composition would exceed the 512-rule budget, for every caller,
+nothing recorded), `term/` (with the harness bootstrap in
 `term/bootstrap.ts`, #69), `credentials/` (#87: the credential relay —
 `profiles.ts` per-harness provider-profile generation from the shared
 `HARNESS_BINARIES` table, `validation.ts`, `scrub.ts` (the pino log

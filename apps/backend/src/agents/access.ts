@@ -111,6 +111,20 @@ export const NETWORK_REQUEST_UNSUPPORTED_HOST: AgentErrorBody = agentError(
   'network_request_unsupported_host',
   'this request cannot be approved: its host cannot be represented in a network policy (a network policy needs a hostname, not an IP address, a wildcard or an unnamed endpoint)',
 );
+// #171 — the approval budget: the composed policy's `MAX_RULES` budget is
+// a capacity invariant, not an authorization grant, so the refusal binds
+// every caller, admins included (the ceiling bypass is an authorization
+// grant; an over-budget approval would brick the very agent it approves
+// for — the effective-policy report, the PUT live apply and every
+// recreate would 502). 409 — a state conflict with the same "you already
+// own the maximum" semantics as `AGENT_LIMIT_REACHED`; a distinct code
+// per the plan's error-code discipline. The copy states the real
+// constraint (the composed policy's 512-rule budget) and the remedy the
+// caller can act on (removing typed allowed hosts makes room).
+export const NETWORK_REQUEST_RULE_BUDGET_EXCEEDED: AgentErrorBody = agentError(
+  'network_request_rule_budget_exceeded',
+  'this request cannot be approved: the composed network policy would exceed its 512-rule budget; removing allowed hosts on the configuration makes room',
+);
 export const NETWORK_REQUESTS_UNAVAILABLE: AgentErrorBody = agentError(
   'network_requests_unavailable',
   'pending network requests are unavailable',

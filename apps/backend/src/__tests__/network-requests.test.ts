@@ -14,6 +14,7 @@ import type { AgentStore } from '../agents/store.js';
 import type { AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
+import type { ApprovedRuleRowInput } from '../db/index.js';
 import type { DraftChunkView, DraftDecisionResult, DraftPolicyView } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
 import {
@@ -722,6 +723,81 @@ describe('POST …/approve', () => {
     expect(ctx.gateway.calls.length).toBe(before);
   });
 
+  // #171 — the approval budget: a chunk whose ceiling-blind projection
+  // (baseline ∪ typed ∪ stored ∪ candidate) would cross MAX_RULES is
+  // refused 409 for EVERY caller, nothing recorded, no gateway decision.
+  it.each([
+    ['OWNER', OWNER],
+    ['ADMIN', ADMIN],
+  ] as const)(
+    'an approval crossing the rule budget (%s) -> 409 network_request_rule_budget_exceeded, nothing recorded',
+    async (_label, principal) => {
+      // 505 distinct endpoint hosts on a ccbox baseline of 8 common + 6
+      // harness-specific = 519 > 512 (the composer's MAX_RULES fixture).
+      const many = Array.from({ length: 505 }, (_, i) => ({
+        host: `h${i}.example.com`,
+        port: 443,
+      }));
+      ctx = await setup({
+        gateway: { chunks: [draftChunk({ chunkId: 'over-budget', endpoints: many })] },
+      });
+      const res = await withSession(
+        ctx.app,
+        principal,
+      )({
+        method: 'POST',
+        url: decideUrl(ctx.agentA, 'over-budget', 'approve'),
+        payload: {},
+      });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'network_request_rule_budget_exceeded');
+      // The copy is pinned whole: it states the real constraint (the
+      // composed policy's 512-rule budget) and the remedy the caller can
+      // act on.
+      expect(res.json()).toEqual({
+        error: {
+          code: 'network_request_rule_budget_exceeded',
+          message:
+            'this request cannot be approved: the composed network policy would exceed its 512-rule budget; removing allowed hosts on the configuration makes room',
+        },
+      });
+      // No gateway decision call, no row recorded (mirror of the
+      // unsupported-host assertions).
+      expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
+      expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+    },
+  );
+
+  it('an approval within the budget is unaffected by the guard (the ceiling-bypass pin rides it)', async () => {
+    // An admin's approval of a ceiling-blocked, within-budget host still
+    // 200s — the budget must not swallow the ceiling bypass.
+    ctx = await setup({
+      narrowCeiling: true,
+      gateway: {
+        chunks: [
+          draftChunk({ chunkId: 'blocked', endpoints: [{ host: 'api.example.com', port: 443 }] }),
+        ],
+      },
+    });
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'blocked', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().decided).toEqual({
+      chunkId: 'blocked',
+      ruleName: 'allow_blocked',
+      blockedByPolicy: true,
+      blockedHosts: ['api.example.com'],
+    });
+    const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
+    expect(rows).toEqual([{ host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+  });
+
   it('vanished sandbox -> 404 network_request_not_found', async () => {
     ctx = await setup({
       gateway: { failWith: () => new SdkError('not_found', 'sandbox gone') },
@@ -807,6 +883,73 @@ describe('POST …/approve', () => {
     expect(res.json().decision).toBe('approved');
     expect(lines.join('')).toContain('recording the approved rule failed');
     await failing.close();
+  });
+
+  // #171 security round 1: the pre-decision guard cannot see an approval
+  // that lands between its read and the gateway call — the pre-record
+  // re-check must catch it and SKIP the insert (the gateway decision
+  // stands, the composition stays within MAX_RULES). Simulated: the
+  // store's approved list is empty for the pre-decision read and floods
+  // an over-budget set afterwards (the concurrent approval).
+  it('a budget consumed between the guard and the record is re-checked: 200, recording skipped, no brick', async () => {
+    const lines: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        lines.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    ctx = await setup();
+    let reads = 0;
+    let recorded = 0;
+    const base = ctx.store;
+    const racing = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store: {
+          ...base,
+          listApprovedNetworkRules: async (_agentId: string) => {
+            reads += 1;
+            // Call 1 = the pre-decision guard (empty); every later read
+            // (the pre-record re-check) sees the concurrent approval's
+            // over-budget set.
+            if (reads === 1) {
+              return [];
+            }
+            return Array.from({ length: 505 }, (_, i) => ({
+              host: `h${i}.example.com`,
+              port: 443,
+              binaries: ['/usr/bin/curl'],
+            }));
+          },
+          recordApprovedNetworkRule: async (input: ApprovedRuleRowInput) => {
+            recorded += 1;
+            await base.recordApprovedNetworkRule(input);
+          },
+        } as unknown as AgentStore,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        drafts: createFakeDraftPolicyGateway(),
+      },
+      logger: buildLoggerOptions('info', stream),
+    });
+    const res = await withSession(
+      racing,
+      OWNER,
+    )({
+      method: 'POST',
+      url: `/api/agents/${ctx.agentA.id}/network-requests/allow_github_com_80/approve`,
+      payload: {},
+    });
+    // The decision already succeeded gateway-side: success never turns
+    // into an error (the record-failure absorb shape).
+    expect(res.statusCode).toBe(200);
+    expect(res.json().decision).toBe('approved');
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(recorded).toBe(0);
+    expect(lines.join('')).toContain('recording skipped');
+    await racing.close();
   });
 
   it('sentinel: no reviewToken in any response body or captured log line', async () => {

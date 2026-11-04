@@ -425,6 +425,18 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           // composed policy (#111 contract).
           approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
           globalAllow: networkGlobalAllow,
+          // #171: a stored row the composer cannot represent is dropped
+          // with a warn (agent + host) instead of failing the report.
+          onDroppedRule: (drop) =>
+            req.log.warn(
+              {
+                agentId: lookup.agent.id,
+                host: drop.host,
+                port: drop.port,
+                reason: drop.reason,
+              },
+              'agent effective-policy: approved rule dropped (unrepresentable)',
+            ),
         });
       } catch (err) {
         // A stored wildcard host (a pre-#86 row) is a sanitized 502, cause
@@ -568,6 +580,18 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           // (cross-issue contract, blueprint resolved question 2).
           approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
           globalAllow: networkGlobalAllow,
+          // #171: a stored row the composer cannot represent is dropped
+          // with a warn (agent + host) instead of failing the live apply.
+          onDroppedRule: (drop) =>
+            req.log.warn(
+              {
+                agentId: req.params.id,
+                host: drop.host,
+                port: drop.port,
+                reason: drop.reason,
+              },
+              'agent config PUT: approved rule dropped (unrepresentable)',
+            ),
         });
       } catch (err) {
         // A ceiling invariant, a stored row predating #86, an over-limit

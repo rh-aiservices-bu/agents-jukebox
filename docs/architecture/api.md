@@ -213,6 +213,11 @@ included, before the decision RPC, and nothing is recorded); 403
 approving a host the admin policy blocks — an admin may approve, the row
 is recorded and the gateway merges, but #86's ceiling filter keeps the
 composed rule off the sandbox until the admin policy admits the host);
+409 `network_request_rule_budget_exceeded` (approving the chunk would
+push the ceiling-blind projected composition — baseline ∪ typed ∪ stored
+∪ candidate — past the composed policy's 512-rule budget; refused for
+EVERY caller, admins included, before the decision RPC, and nothing is
+recorded; removing allowed hosts on the configuration makes room);
 409 `network_request_stale` (the review token no longer matches the live
 inputs, OR the chunk was decided meanwhile — a gateway
 `FAILED_PRECONDITION`, discriminated on the Connect code, reload and

@@ -14,7 +14,12 @@
 // invariant violation — a server-side composition bug or a stored row
 // that predates #86, mapped to a sanitized 500/502 by the callers, never
 // a client error body (the PUT route's pre-persist compose is the one
-// deliberate 400, at the validation boundary).
+// deliberate 400, at the validation boundary). #171 softens exactly one
+// source: an `approved` row that cannot be represented (a non-normalizing
+// or wildcard host, a port outside 1–65535) is dropped and reported
+// through the caller-supplied `onDroppedRule` callback instead of thrown
+// — fail-loud stays for the baseline and agent sources (user input,
+// validated at the API boundary).
 
 import {
   type ApprovedNetworkRule,
@@ -80,15 +85,31 @@ export function adminCeilingAllows(globalAllow: readonly string[], entry: string
  *    composed wildcard rules would be dead lies on 0.1.5; the check runs
  *    before ceiling filtering, so an unrepresentable entry throws even
  *    when the ceiling would have blocked it);
- *  - a non-integer or out-of-range (1–65535) port on an approved rule;
  *  - more than `MAX_RULES` composed rules.
+ *
+ *  #171: an `approved` rule that cannot be represented — a port that is
+ *  not an integer in 1–65535, a host failing `normalizeAgentHost`, or a
+ *  host normalizing to a `*.` wildcard — is NOT thrown: it is skipped
+ *  and reported through `onDroppedRule` (a bad stored row must not take
+ *  the effective-policy report, the PUT live apply and every recreate
+ *  down with a 502). The baseline and agent sources keep the throws
+ *  above.
  */
 export function composeEffectiveNetworkPolicy(input: {
   harness: Harness;
   agentHosts: readonly string[]; // AgentConfig.allowedHosts (#85)
-  approvedRules: readonly ApprovedNetworkRule[]; // [] until #111
+  approvedRules: readonly ApprovedNetworkRule[]; // agent_approved_rules rows (#111), read at the three composition sites
   globalAllow: readonly string[]; // BackendConfig.networkGlobalAllow
   binaries?: readonly string[]; // default HARNESS_BINARIES[harness]
+  // #171 — receives every dropped `approved` row: the RAW host (the only
+  // representation that exists for an unnormalizable one), its port as
+  // stored, and the reason. Hosts and port numbers only — never a
+  // credential value, never a token (invariant 3).
+  onDroppedRule?: (drop: {
+    host: string;
+    port: number;
+    reason: 'invalid-host' | 'wildcard' | 'invalid-port';
+  }) => void;
 }): Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness } {
   if (input.globalAllow.length === 0) {
     throw new Error('networkGlobalAllow is empty — an empty ceiling denies every host');
@@ -126,12 +147,27 @@ export function composeEffectiveNetworkPolicy(input: {
     collect(host, 'agent');
   }
   for (const rule of input.approvedRules) {
+    // #171: a stored approved row that cannot be represented is dropped
+    // and reported, never thrown — `agent_approved_rules` has no delete
+    // path, so a bad row (a future import, a manual insert, a schema
+    // change) would otherwise 502 the effective-policy report, the PUT
+    // live apply and every recreate with no in-product remedy. The drop
+    // report carries the RAW host (for an unnormalizable entry that is
+    // the only representation that exists) and the port as stored.
     if (!Number.isInteger(rule.port) || rule.port < 1 || rule.port > 65535) {
-      throw new Error(
-        `approved rule port is not an integer in 1-65535: ${JSON.stringify(rule.port)}`,
-      );
+      input.onDroppedRule?.({ host: rule.host, port: rule.port, reason: 'invalid-port' });
+      continue;
     }
-    collect(rule.host, 'approved', rule);
+    const normalized = normalizeAgentHost(rule.host);
+    if (normalized === undefined) {
+      input.onDroppedRule?.({ host: rule.host, port: rule.port, reason: 'invalid-host' });
+      continue;
+    }
+    if (normalized.startsWith('*.')) {
+      input.onDroppedRule?.({ host: rule.host, port: rule.port, reason: 'wildcard' });
+      continue;
+    }
+    collected.push({ host: normalized, source: 'approved', rule });
   }
 
   // 2. Dedupe case-insensitively (normalize lowercases), keeping
@@ -214,4 +250,36 @@ export function composeEffectiveNetworkPolicy(input: {
       hosts,
     },
   };
+}
+
+/** #171 — the approval budget guard (pure): would composing with the
+ *  candidate added stay within `MAX_RULES`? It runs the composer itself
+ *  (never a second matcher — the seam rule) with `globalAllow: ['*']`,
+ *  so the count is the CEILING-BLIND projection: an admin's approval of a
+ *  ceiling-blocked host IS recorded today and becomes a composed rule the
+ *  moment the admin policy admits the host, so blocked rows must be
+ *  budgeted now or a later ceiling widening re-opens the brick. One rule
+ *  per distinct (host, port) across baseline ∪ typed ∪ stored ∪
+ *  candidate — a duplicate approval dedupes, it does not add.
+ *
+ *  Conservative by design: the guard may refuse an approval whose true
+ *  composed count would fit today (accepted trade-off). The `catch`
+ *  covers the composer's fail-loud leftovers reaching this path — a bad
+ *  baseline/agent entry (their callers compose first anyway) and the
+ *  MAX_RULES throw itself: over budget ⇒ false.
+ *
+ *  Approve-path-only by contract: the create/PUT paths keep the
+ *  composer's own MAX_RULES throw as the last-resort 502 invariant.
+ */
+export function withinRuleBudget(input: {
+  harness: Harness;
+  agentHosts: readonly string[];
+  approvedRules: readonly ApprovedNetworkRule[];
+}): boolean {
+  try {
+    const composed = composeEffectiveNetworkPolicy({ ...input, globalAllow: ['*'] });
+    return composed.network.rules.length <= MAX_RULES;
+  } catch {
+    return false;
+  }
 }

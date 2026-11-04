@@ -2924,6 +2924,64 @@ describe('GET /api/agents/:id/effective-policy', () => {
       await app.close();
     }
   });
+
+  // #171 acceptance case 1: a bad stored row (host 8.8.8.8, the shape a
+  // direct INSERT can produce — the column CHECK is port-only) no longer
+  // breaks the report: 200, the row absent from the composed policy, and
+  // one warn naming the agentId + host. The memory store's
+  // `recordApprovedNetworkRule` filters bad endpoints itself, so the
+  // fixture overrides `listApprovedNetworkRules` (a one-line spread).
+  it('a bad stored row (8.8.8.8) is dropped with a warn, not a 502 (#171)', async () => {
+    const lines: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        lines.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const badStore: AgentStore = {
+      ...store,
+      listApprovedNetworkRules: async (agentId: string) =>
+        agentId === agentA.id
+          ? [{ host: '8.8.8.8', port: 53, binaries: ['/usr/bin/curl'] }]
+          : store.listApprovedNetworkRules(agentId),
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store: badStore,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        networkGlobalAllow: ['*'],
+      },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/effective-policy` });
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      expect(
+        body.network.hosts.find((h: { host: string }) => h.host === '8.8.8.8'),
+      ).toBeUndefined();
+      expect(
+        body.network.rules.find((r: { host: string }) => r.host === '8.8.8.8'),
+      ).toBeUndefined();
+      // One warn naming the agentId + host — log-only, no wire surface
+      // (the OQ1 decision): the response carries no dropped count.
+      expect(JSON.stringify(body)).not.toContain('dropped');
+      const warns = lines.filter(
+        (l) => l.includes('approved rule dropped') && l.includes('8.8.8.8'),
+      );
+      expect(warns).toHaveLength(1);
+      expect(warns[0]).toContain(agentA.id);
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 // #86 — the PUT live apply: ordered fail-closed (compose before persist,

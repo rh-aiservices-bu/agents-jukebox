@@ -160,7 +160,13 @@ response, never logged (redact paths + a sentinel test). Approved
 endpoints are recorded in `agent_approved_rules` (migration 007) after
 the gateway confirms, and #86's composer reads the rows at the three
 composition sites (create compose, effective-policy report, PUT live
-apply). The frontend list is the second commit of the same PR. The
+apply). #171 hardens that read side: an approved row the composer cannot
+represent (an IP literal, a `*.` wildcard, a port outside 1–65535) is
+dropped with a caller-supplied warn naming the agent and host instead of
+failing the composition (log-only; the baseline/agent fail-loud throws
+stay), and an approval whose ceiling-blind projection would exceed
+`MAX_RULES` (512) is refused 409 `network_request_rule_budget_exceeded`
+for every caller, nothing recorded. The frontend list is the second commit of the same PR. The
 decision's deterministic `requestId` is a UUIDv5 salted with the
 chunk's `review_token`, so a re-approval of a stale, same-named chunk
 after a recreate is a new intent rather than a replay of the previous

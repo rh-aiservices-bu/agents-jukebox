@@ -361,8 +361,8 @@ export function createAgentRuntime(deps: {
     }
     // #86: compose the effective network policy from the SAME config read
     // as the env above (policy and env stay consistent — the TOCTOU guard
-    // at the applied-marker step is untouched). A stored wildcard host (a
-    // pre-#86 row) surfaces as a sanitized 502 with the cause logged —
+    // at the applied-marker step is untouched). A typed wildcard host (a
+    // pre-#86 config row) surfaces as a sanitized 502 with the cause logged —
     // fail-closed, never a silently unenforced host.
     let networkRules: readonly NetworkPolicyRule[];
     try {
@@ -377,6 +377,15 @@ export function createAgentRuntime(deps: {
           // `agent_runtime_failed` (fail-closed, below).
           approvedRules: await store.listApprovedNetworkRules(agent.id),
           globalAllow: config.networkGlobalAllow,
+          // #171: a stored row the composer cannot represent is dropped
+          // with a console.warn (the composeAgentEnvironment pattern
+          // above) instead of failing the create.
+          onDroppedRule: (drop) =>
+            console.warn(
+              `agent create: approved rule for agent ${agent.id} dropped ` +
+                `(unrepresentable host ${JSON.stringify(drop.host)}, port ${drop.port}, ` +
+                `reason ${drop.reason})`,
+            ),
         });
       networkRules = effective.network.rules;
     } catch (err) {

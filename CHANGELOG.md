@@ -10,6 +10,19 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Composer hardening (#171, 10.4 follow-up): an `agent_approved_rules`
+  row the #86 network composer cannot represent (an IP literal, a `*.`
+  wildcard, or a port outside 1–65535) is now dropped with a
+  caller-supplied report instead of throwing — the effective-policy
+  report, the PUT live apply and every recreate keep working with a warn
+  naming the agent and host (log-only; no wire field) where a directly
+  inserted bad row used to brick all three with a sanitized 502.
+  The baseline/agent fail-loud throws and the composer's own `MAX_RULES`
+  (512) throw are unchanged, and the approve route now refuses with 409
+  `network_request_rule_budget_exceeded` any approval whose ceiling-blind
+  projection (baseline ∪ typed ∪ stored ∪ candidate) would cross the
+  budget — every caller, admins included, before the gateway call and
+  without recording.
 - Pending network-rule review API (#111, 9.8): `GET
   /api/agents/:id/network-requests` and `POST
   /api/agents/:id/network-requests/:chunkId/{approve,reject}` surface the
