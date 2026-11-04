@@ -17,6 +17,7 @@ import type {
   TermTicketResponse,
 } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { HarnessStore } from '../admin/index.js';
 import type { TicketStore } from '../auth/tickets.js';
 import {
   AgentLimitReachedError,
@@ -41,6 +42,7 @@ import {
   type AgentErrorBody,
   agentError,
   callerFromRequest,
+  HARNESS_DISABLED,
   type LoadAgentForUser,
   SANDBOX_NAME_CONFLICT,
   STORAGE_QUOTA_EXCEEDED,
@@ -79,6 +81,11 @@ export interface AgentRouteDeps {
   // an agent deletion re-decide the agent's attached terminals. Absent =
   // no live revocation (the connect-time re-check still runs).
   revocation?: TermRevocation;
+  // #90 — optional like the rest of the block; present = `POST /api/agents`
+  // refuses a harness the admin disabled (invariant 8's server-side half).
+  // Absent = the pre-#90 behavior (every HARNESS_NAMES key is accepted) —
+  // production always wires it (index.ts).
+  harnessStore?: HarnessStore;
 }
 
 // #80 — maps every AgentRuntimeError code to its fixed {code, message, httpStatus}
@@ -215,6 +222,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     networkGlobalAllow,
     pendingNetworkRequestCounts,
     revocation,
+    harnessStore,
   } = deps;
 
   // 1. List — one `statusMap()` call projects every agent's status (D3);
@@ -270,6 +278,23 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         return reply.code(400).send(v.body);
       }
       const fields = v.value;
+      // #90 — the server-side mirror of the create modal's filter
+      // (invariant 8): a row the admin disabled is refused, and so is a key
+      // with no row at all (a deleted harness — the boot seed restores a
+      // deleted key with `enabled` true, so a missing row must never create,
+      // or a delete would silently un-disable). Existing agents on either
+      // still start: the runtime read deliberately ignores `enabled` and
+      // falls back to the compiled defaults when the row is missing. A
+      // DB-free test app (no store wired) keeps the pre-#90 behavior.
+      if (harnessStore !== undefined) {
+        const row = await harnessStore.getHarness(fields.harness);
+        if (row === undefined) {
+          return reply.code(400).send(HARNESS_DISABLED);
+        }
+        if (!row.enabled) {
+          return reply.code(400).send(HARNESS_DISABLED);
+        }
+      }
       if (fields.storageMode === 'shared') {
         // #92 replaces this with the registry lookup, same code.
         return reply

@@ -5,8 +5,8 @@
  * (MenuToggle-driven popup).
  */
 
-import type { AgentDetail } from '@agents-jukebox/shared';
-import { HARNESS_CLI, HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
+import type { AgentDetail, HarnessCatalogEntry } from '@agents-jukebox/shared';
+import { HARNESS_CLI, type Harness } from '@agents-jukebox/shared';
 import {
   Alert,
   Button,
@@ -25,13 +25,15 @@ import {
   SelectList,
   SelectOption,
 } from '@patternfly/react-core';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { listEnabledHarnesses } from '../lib/adminApi';
 import { type AgentFormErrors, createAgent, mapAgentFormError } from '../lib/agentApi';
 import {
   HARNESS_REQUIRED,
   validateAgentDescription,
   validateAgentName,
 } from '../lib/agentValidation';
+import { ApiError } from '../lib/api';
 import { AgentIdentityFields } from './AgentIdentityFields';
 
 export interface CreateAgentModalProps {
@@ -46,6 +48,37 @@ export function CreateAgentModal({ onClose, onCreated }: CreateAgentModalProps) 
   const [isHarnessOpen, setIsHarnessOpen] = useState(false);
   const [errors, setErrors] = useState<AgentFormErrors>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
+  // #90 — the enabled harness catalog (the admin's curation is the list; the
+  // backend re-checks it, invariant 8).
+  const [harnessCatalog, setHarnessCatalog] = useState<HarnessCatalogEntry[] | undefined>(
+    undefined,
+  );
+  const [catalogError, setCatalogError] = useState<string | undefined>(undefined);
+  const [catalogReloadKey, setCatalogReloadKey] = useState(0);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: catalogReloadKey is a deliberate re-fetch trigger, not read in the body.
+  useEffect(() => {
+    let cancelled = false;
+    setCatalogError(undefined);
+    const load = async (): Promise<void> => {
+      try {
+        const rows = await listEnabledHarnesses();
+        if (!cancelled) {
+          setHarnessCatalog(rows);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setCatalogError(
+            err instanceof ApiError ? err.message : 'Failed to load the harness catalog.',
+          );
+        }
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [catalogReloadKey]);
 
   const submit = async (): Promise<void> => {
     const next: AgentFormErrors = {
@@ -152,11 +185,14 @@ export function CreateAgentModal({ onClose, onCreated }: CreateAgentModalProps) 
                 </MenuToggle>
               )}
             >
-              {/* Enabled catalog = HARNESS_NAMES until #90 adds the DB catalog's `enabled` flag. */}
               <SelectList aria-label="Harnesses">
-                {HARNESS_NAMES.map((h) => (
-                  <SelectOption key={h} value={h} description={`CLI: ${HARNESS_CLI[h]}`}>
-                    {h}
+                {(harnessCatalog ?? []).map((entry) => (
+                  <SelectOption
+                    key={entry.key}
+                    value={entry.key}
+                    description={entry.displayName ?? `CLI: ${HARNESS_CLI[entry.key]}`}
+                  >
+                    {entry.key}
                   </SelectOption>
                 ))}
               </SelectList>
@@ -167,8 +203,25 @@ export function CreateAgentModal({ onClose, onCreated }: CreateAgentModalProps) 
                   id="create-agent-harness-helper"
                   variant={errors.harness ? 'error' : undefined}
                 >
-                  {errors.harness ?? 'Every harness in the catalog is available.'}
+                  {errors.harness ??
+                    (catalogError !== undefined
+                      ? catalogError
+                      : harnessCatalog === undefined
+                        ? 'Loading the harness catalog…'
+                        : harnessCatalog.length === 0
+                          ? 'No harnesses are enabled by an administrator.'
+                          : 'Every enabled harness in the catalog is available.')}
                 </HelperTextItem>
+                {catalogError !== undefined && (
+                  <Button
+                    variant="link"
+                    size="sm"
+                    isInline
+                    onClick={() => setCatalogReloadKey((k) => k + 1)}
+                  >
+                    Retry
+                  </Button>
+                )}
               </HelperText>
             </FormHelperText>
           </FormGroup>

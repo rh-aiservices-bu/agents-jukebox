@@ -38,6 +38,13 @@ export const AGENT_LIMIT_REACHED = (limit: number): AgentErrorBody =>
     'agent_limit_reached',
     `you already own the maximum of ${limit} agents; delete one to create another`,
   );
+// #90 — the create-path mirror of the admin's `enabled` curation (invariant
+// 8: the UI hides a disabled harness AND the backend refuses it). Existing
+// agents on a disabled harness still start; only new creates are refused.
+export const HARNESS_DISABLED: AgentErrorBody = agentError(
+  'harness_disabled',
+  'this harness is disabled by an administrator',
+);
 export const STORAGE_QUOTA_EXCEEDED: AgentErrorBody = agentError(
   'storage_quota_exceeded',
   'the platform storage quota is full; ask an administrator',

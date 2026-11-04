@@ -1,9 +1,10 @@
 /**
- * Administration (#75) — admin-only empty page; the harness catalog and
- * platform settings arrive in later milestones.
+ * Administration (#75; #90 fills it with the harness catalog) — admin-only
+ * page. The shell (masthead, nav, route guard) lives in `App.tsx`; later M10
+ * items append their own sections below the catalog.
  */
-import { EmptyState, EmptyStateBody, PageSection, Title } from '@patternfly/react-core';
-import CogIcon from '@patternfly/react-icons/dist/esm/icons/cog-icon';
+import { PageSection, Title } from '@patternfly/react-core';
+import { HarnessCatalogSection } from '../components/HarnessCatalogSection';
 
 export function Administration() {
   return (
@@ -12,11 +13,7 @@ export function Administration() {
         <Title headingLevel="h2">Administration</Title>
       </PageSection>
       <PageSection isFilled>
-        <EmptyState titleText="Nothing to administer yet" headingLevel="h3" icon={CogIcon}>
-          <EmptyStateBody>
-            The harness catalog and platform settings will appear here.
-          </EmptyStateBody>
-        </EmptyState>
+        <HarnessCatalogSection />
       </PageSection>
     </>
   );

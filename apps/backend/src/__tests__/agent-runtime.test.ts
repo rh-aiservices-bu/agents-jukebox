@@ -4,8 +4,14 @@
 // Exemplar: `helpers/agents.ts`'s `createFakeAgentRuntime` is the
 // route-layer fake this file does NOT use (this file fakes the gateway
 // instead, one layer down).
-import type { Agent, AgentConfig, ApprovedNetworkRule, Harness } from '@agents-jukebox/shared';
-import { agentSandboxName, HARNESS_BINARIES } from '@agents-jukebox/shared';
+import type {
+  Agent,
+  AgentConfig,
+  ApprovedNetworkRule,
+  Harness,
+  HarnessCatalogEntry,
+} from '@agents-jukebox/shared';
+import { agentSandboxName, HARNESS_BINARIES, parseImagePin } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import type { AgentRuntimeGateway } from '../agents/runtime.js';
@@ -54,6 +60,30 @@ function harnessCatalogFixture(): Record<Harness, HarnessRuntimeConfig> {
     memory: '4Gi',
   };
   return { ccbox: entry, ocbox: entry, qcbox: entry, cxbox: entry, ompbox: entry };
+}
+
+/** #90 — a catalog row shaped like the boot seed's (pin metadata parsed from
+ *  the compiled fixture, every nullable column unset). */
+function makeCatalogRow(harness: Harness): HarnessCatalogEntry {
+  const seeded = harnessCatalogFixture()[harness];
+  const pin = parseImagePin(seeded.image);
+  return {
+    key: harness,
+    displayName: null,
+    image: seeded.image,
+    tag: pin?.tag ?? null,
+    digest: pin?.digest ?? null,
+    defaultCommand: [],
+    cpu: seeded.cpu,
+    memory: seeded.memory,
+    volumeSize: null,
+    enabled: true,
+    profileTemplate: null,
+    exposedPort: null,
+    serviceName: null,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
 }
 
 function sandbox(overrides: Partial<SandboxSummary> = {}): SandboxSummary {
@@ -326,6 +356,9 @@ function makeRuntimeDeps(opts?: {
   providers?: Record<Harness, string>;
   // #86: the admin ceiling under test (defaults to the open ceiling).
   networkGlobalAllow?: readonly string[];
+  // #90: the catalog row under test; default `undefined` = no row, so every
+  // existing test exercises the compiled-defaults fallback.
+  getHarness?: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
 }) {
   const gateway = makeGateway(opts?.gateway);
   const bumpGeneration =
@@ -357,6 +390,7 @@ function makeRuntimeDeps(opts?: {
   // an empty list; tests may override).
   const listApprovedNetworkRules =
     opts?.listApprovedNetworkRules ?? vi.fn(async (_agentId: string) => []);
+  const getHarness = opts?.getHarness ?? vi.fn(async (_harness: Harness) => undefined);
   const runtime = createAgentRuntime({
     gateway,
     store: { bumpGeneration, getConfig, markConfigApplied, listApprovedNetworkRules },
@@ -368,6 +402,7 @@ function makeRuntimeDeps(opts?: {
     },
     readSharedEnv,
     listCredentialProviders,
+    getHarness,
     deleteTimeoutMs: 45_000,
   });
   return {
@@ -379,6 +414,7 @@ function makeRuntimeDeps(opts?: {
     markConfigApplied,
     listCredentialProviders,
     listApprovedNetworkRules,
+    getHarness,
   };
 }
 
@@ -1033,6 +1069,53 @@ describe('create edges', () => {
       }),
     });
     await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_env_invalid' });
+  });
+
+  it('a catalog row supplies the create spec image/resources (the compiled fixture is the fallback)', async () => {
+    const row: HarnessCatalogEntry = {
+      ...makeCatalogRow('ccbox'),
+      image: `quay.io/guimou/ccbox:9.9.9@sha256:${'c'.repeat(64)}`,
+      cpu: '500m',
+      memory: '2Gi',
+    };
+    const { runtime, gateway, getHarness } = makeRuntimeDeps({
+      getHarness: vi.fn(async () => row),
+    });
+    await runtime.start(makeAgent());
+    expect(getHarness).toHaveBeenCalledWith('ccbox');
+    expect(gatewayCall(gateway).spec?.template).toMatchObject({
+      image: row.image,
+      resources: { limits: { cpu: '500m', memory: '2Gi' } },
+    });
+  });
+
+  it('a disabled catalog row still drives an existing agent create (enabled gates NEW creates only)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      getHarness: vi.fn(async (harness: Harness) => ({
+        ...makeCatalogRow(harness),
+        image: `quay.io/guimou/ccbox:8.8.8@sha256:${'d'.repeat(64)}`,
+        enabled: false,
+      })),
+    });
+    await runtime.start(makeAgent());
+    expect(gatewayCall(gateway).spec?.template?.image).toBe(
+      `quay.io/guimou/ccbox:8.8.8@sha256:${'d'.repeat(64)}`,
+    );
+  });
+
+  it('a missing catalog row falls back to config.harnessCatalog', async () => {
+    const { runtime, gateway, getHarness } = makeRuntimeDeps();
+    await runtime.start(makeAgent());
+    expect(getHarness).toHaveBeenCalledWith('ccbox');
+    expect(gatewayCall(gateway).spec?.template).toMatchObject({
+      image: harnessCatalogFixture().ccbox.image,
+      resources: {
+        limits: {
+          cpu: harnessCatalogFixture().ccbox.cpu,
+          memory: harnessCatalogFixture().ccbox.memory,
+        },
+      },
+    });
   });
 });
 

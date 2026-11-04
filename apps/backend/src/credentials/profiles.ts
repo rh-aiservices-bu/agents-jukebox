@@ -20,7 +20,7 @@
 // and so a divergence from the YAML is a test failure
 // (`profiles-consistency.test.ts`).
 
-import type { Harness } from '@agents-jukebox/shared';
+import type { Harness, HarnessProfileTemplate } from '@agents-jukebox/shared';
 import { HARNESS_BINARIES } from '@agents-jukebox/shared';
 
 import type {
@@ -35,6 +35,12 @@ import {
   NetworkTlsMode,
   ProviderProfileCategory,
 } from '../gateway/client.js';
+import {
+  PROFILE_ACCESS_MAP,
+  PROFILE_CATEGORY_MAP,
+  PROFILE_ENFORCEMENT_MAP,
+  PROFILE_TLS_MAP,
+} from '../ops/profiles.js';
 
 export interface CredentialProfileInput {
   harness: Harness;
@@ -95,5 +101,104 @@ export function generateCredentialProfile(input: CredentialProfileInput): Profil
     binaries,
     inferenceCapable: true,
     discovery: { credentials: ['api_key'] },
+  };
+}
+
+/** The request-driven inputs a catalog profile template cannot override
+ *  (9.4): the provider name is the profile id, the env var is the credential
+ *  placeholder, and the hosts are the endpoint list. */
+export interface ProfileTemplateInputs {
+  providerName: string;
+  envVar: string;
+  hosts: readonly string[];
+}
+
+/** Enum-spelling lookup with the base profile's value as the fallback (the
+ *  template was validated against the same spelling lists). */
+function mapped<T>(map: Record<string, T>, value: string | undefined, fallback: T): T {
+  return value === undefined ? fallback : (map[value] ?? fallback);
+}
+
+/**
+ * Builds the relayed provider profile from a catalog profile template
+ * (#90, 9.4; ADR-010 amendment 2026-11-04). The template is the BASE: its
+ * scalar fields and binaries replace the generated ones when present; the
+ * request still OWNS the credential entry (`envVars` = the request's env
+ * var) and the endpoint list (one endpoint per request host). `id` is always
+ * the provider name. A present-but-empty `credentials`/`endpoints` array
+ * falls back to the generated entries — a relay profile must carry the
+ * credential it was created for.
+ */
+export function applyProfileTemplate(
+  base: ProfileInit,
+  template: HarnessProfileTemplate,
+  inputs: ProfileTemplateInputs,
+): ProfileInit {
+  const credentialDonor = base.credentials[0];
+  const credentials: ProfileCredentialInit[] =
+    template.credentials === undefined || template.credentials.length === 0
+      ? base.credentials
+      : template.credentials.map((entry) => ({
+          name: entry.name ?? credentialDonor?.name ?? 'api_key',
+          description: entry.description ?? credentialDonor?.description ?? '',
+          envVars: [inputs.envVar],
+          required: entry.required ?? credentialDonor?.required ?? true,
+          authStyle: entry.authStyle ?? credentialDonor?.authStyle ?? 'bearer',
+          headerName: entry.headerName ?? credentialDonor?.headerName ?? 'authorization',
+          queryParam: entry.queryParam ?? credentialDonor?.queryParam ?? '',
+          pathTemplate: entry.pathTemplate ?? credentialDonor?.pathTemplate ?? '',
+        }));
+  // Every entry carries the request's env var — including the generated
+  // path, where `generateCredentialProfile` already set it (kept explicit so
+  // the invariant is visible at the merge site).
+  const withEnvVar = credentials.map((credential) => ({
+    ...credential,
+    envVars: [inputs.envVar],
+  }));
+
+  const endpointDonor =
+    template.endpoints === undefined || template.endpoints.length === 0
+      ? undefined
+      : template.endpoints[0];
+  const baseEndpoint = base.endpoints[0];
+  const endpoints: ProfileEndpointInit[] = inputs.hosts.map((host) => ({
+    host,
+    port: endpointDonor?.port ?? baseEndpoint?.port ?? 443,
+    protocol: endpointDonor?.protocol ?? baseEndpoint?.protocol ?? 'rest',
+    access: mapped(
+      PROFILE_ACCESS_MAP,
+      endpointDonor?.access,
+      baseEndpoint?.access ?? NetworkAccessPreset.READ_WRITE,
+    ),
+    enforcement: mapped(
+      PROFILE_ENFORCEMENT_MAP,
+      endpointDonor?.enforcement,
+      baseEndpoint?.enforcement ?? NetworkEnforcementMode.ENFORCE,
+    ),
+    tls: mapped(
+      PROFILE_TLS_MAP,
+      endpointDonor?.tls,
+      baseEndpoint?.tls ?? NetworkTlsMode.UNSPECIFIED,
+    ),
+    path: endpointDonor?.path ?? baseEndpoint?.path ?? '/v1/**',
+    allowUninspectedCredentials:
+      endpointDonor?.allowUninspectedCredentials ??
+      baseEndpoint?.allowUninspectedCredentials ??
+      false,
+  }));
+
+  return {
+    id: inputs.providerName,
+    displayName: template.displayName ?? base.displayName,
+    description: template.description ?? base.description,
+    category: mapped(PROFILE_CATEGORY_MAP, template.category, base.category),
+    credentials: withEnvVar,
+    endpoints,
+    binaries:
+      template.binaries === undefined
+        ? base.binaries
+        : template.binaries.map((binary) => ({ path: binary.path })),
+    inferenceCapable: template.inferenceCapable ?? base.inferenceCapable,
+    discovery: template.discovery ?? base.discovery,
   };
 }

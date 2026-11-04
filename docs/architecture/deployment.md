@@ -456,7 +456,10 @@ number of times: it converges per-resource (create/update/leave alone)
 rather than deleting and re-creating everything on every call.
 
 This is deliberately **operator-invoked, never wired into console
-startup** — `apps/backend/src/index.ts` seeds nothing on boot. An
+startup** — provider profiles and templates are not seeded by
+`apps/backend/src/index.ts` on boot (the harness CATALOG is the one
+exception: its five rows are inserted INSERT-ONLY at boot from
+`DEFAULT_HARNESS_CATALOG`, never updating an existing row). An
 automatic reseed on every pod start would mean a profile edit
 mid-rollout silently changes what's live for in-flight sandboxes with
 no operator in the loop; re-seeding stays a decision someone makes, not
@@ -466,13 +469,21 @@ There is no equivalent step for agent sandboxes (#80, ADR-010
 amendment): an agent's create request is composed inline, from the
 harness catalog and the shared-env ConfigMap, at the moment the sandbox
 is created or recreated (`agents/runtime.ts`'s `createSandbox`) — never
-from a baked template. A harness-catalog image pin or a shared-env
-change (the two optional MaaS inference keys, `JUKEBOX_LLM_BASE_URL`
-and `JUKEBOX_LLM_MODEL` — #70; `overview.md` § Inference wiring; filled
-in by dev-install's `cluster.sh step_console` from
-`MAAS_HOST`/`MAAS_MODEL`) takes effect on the next console rollout with
-no re-seed step at all, and only affects *new* or *recreated* sandboxes
-— ADR-006's existing consequence, unchanged.
+from a baked template. The catalog rows are seeded INSERT-ONLY at boot
+(never clobbering an admin edit), so a release that bumps
+`DEFAULT_HARNESS_CATALOG` does not change an existing deployment's rows:
+apply the new image/resources with `PUT /api/admin/harnesses/:key` (or
+delete the row and restart to re-seed); the pod log warns once per
+divergent key at boot. A harness-catalog image pin bump therefore needs
+the admin PUT above (a rollout alone does not apply it — the insert-only
+seed never updates an existing row), and it only affects *new* or
+*recreated* sandboxes. A shared-env change (the two optional MaaS
+inference keys, `JUKEBOX_LLM_BASE_URL` and `JUKEBOX_LLM_MODEL` — #70;
+`overview.md` § Inference wiring; filled in by dev-install's
+`cluster.sh step_console` from `MAAS_HOST`/`MAAS_MODEL`) takes effect on
+the next console rollout with no re-seed step at all, and only affects
+*new* or *recreated* sandboxes — ADR-006's existing consequence,
+unchanged.
 
 ## Console login (Keycloak)
 

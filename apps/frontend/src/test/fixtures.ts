@@ -3,9 +3,10 @@ import type {
   AgentSummary,
   AuthInfoResponse,
   CurrentUserResponse,
+  HarnessCatalogEntry,
   NetworkRequest,
 } from '@agents-jukebox/shared';
-import { AGENT_ID_PATTERN, agentSandboxName } from '@agents-jukebox/shared';
+import { AGENT_ID_PATTERN, agentSandboxName, HARNESS_NAMES } from '@agents-jukebox/shared';
 import { vi } from 'vitest';
 import type { AuthContextValue } from '../contexts/AuthContext';
 import type { StubReply } from './api';
@@ -38,6 +39,11 @@ export function authenticatedApi(
     'GET /api/auth/info': { status: 200, body: AUTH_INFO },
     'GET /api/auth/me': { status: 200, body: user },
     'GET /api/agents': { status: 200, body: [] },
+    // #90 — the create modal fetches the enabled harness catalog on mount.
+    'GET /api/harnesses': {
+      status: 200,
+      body: HARNESS_NAMES.map((key) => makeHarnessEntry({ key })),
+    },
     ...extra,
   };
 }
@@ -76,6 +82,29 @@ export function makeAgent(over: Partial<AgentDetail> = {}): AgentDetail {
     status: 'off',
     role: 'owner',
     shares: [],
+    ...over,
+  };
+}
+
+// #90 — one harness catalog row for the Administration/create-modal tests:
+// the enabled ccbox entry with the seeded pin and resources.
+export function makeHarnessEntry(over: Partial<HarnessCatalogEntry> = {}): HarnessCatalogEntry {
+  return {
+    key: 'ccbox',
+    displayName: null,
+    image: `quay.io/guimou/ccbox:1@sha256:${'a'.repeat(64)}`,
+    tag: '1',
+    digest: 'a'.repeat(64),
+    defaultCommand: [],
+    cpu: '2',
+    memory: '4Gi',
+    volumeSize: null,
+    enabled: true,
+    profileTemplate: null,
+    exposedPort: null,
+    serviceName: null,
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z',
     ...over,
   };
 }

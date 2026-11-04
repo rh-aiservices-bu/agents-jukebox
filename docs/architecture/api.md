@@ -85,8 +85,11 @@ Success: 201 `AgentDetail` (`role: 'owner'`, `shares: []`, `status: 'off'`).
 
 Errors (check order): 401; 403 `origin_mismatch`; 400 `invalid_body` /
 `invalid_name` / `invalid_description` / `invalid_harness` /
-`invalid_storage_mode` / `invalid_shared_volume`; 400
-`shared_volume_not_registered`; 409 `agent_limit_reached` (caller
+`invalid_storage_mode` / `invalid_shared_volume`; 400 `harness_disabled`
+(#90 — an administrator disabled the harness, or its catalog row was
+deleted; the create form hides both too, invariant 8, and an existing
+agent on either still starts); 400 `shared_volume_not_registered`; 409
+`agent_limit_reached` (caller
 already owns `AGENT_MAX_PER_USER` agents — a deploy-time value until
 issue #141; admins are exempt); 409 `agent_name_taken`; 401
 `unauthenticated` ("session user is unknown; sign in again" — a stale
@@ -537,6 +540,108 @@ for "unknown" and "another agent's credential"); 502
 `credential_delete_failed` ("the credential is still listed" — the row
 is kept); 500.
 
+### `GET /api/harnesses` (#90)
+
+Who: any session (the global gate only; no `requireAdmin`). The create
+modal's harness list: every ENABLED catalog row, ordered by key.
+
+Success: 200 `HarnessCatalogEntry[]` (`packages/shared/src/harness-catalog.ts`):
+`key`, `displayName` (null = show the key), `image` (the invariant-5
+`name:tag@sha256:<digest>` pin), `tag`/`digest` (metadata parsed from the
+pin), `defaultCommand` (empty = the shared `HARNESS_CLI` fallback),
+`cpu`/`memory` (the limits the inline create spec composes, #90's 8.4
+read), `volumeSize` (null = the platform default until #94),
+`enabled`, `exposedPort`/`serviceName` (nullable, reserved for #113) and
+`createdAt`/`updatedAt` (ISO). The admin-only `profileTemplate` is NOT on
+this read (the create modal never needs it); the admin list below carries
+it.
+
+Errors: 401; 500.
+
+### `GET /api/admin/harnesses` (#90)
+
+Who: administrator (`AUTH_ADMIN_GROUP`; the route carries `preHandler:
+app.requireAdmin`, 403 `forbidden` for every other session). Every row,
+disabled included.
+
+Success: 200 `HarnessCatalogEntry[]`, ordered by key.
+
+Errors: 401; 403 `forbidden`; 500.
+
+### `POST /api/admin/harnesses` (#90)
+
+Who: administrator. Request JSON `CreateHarnessRequest`: `key` (one of the
+fixed five — the catalog curates them and never adds a sixth), `image`
+(required; the full `name:tag@sha256:<digest>` pin, invariant 5), `cpu`
+(required; whole cores or millicores, e.g. `2` / `500m`), `memory`
+(required; a `Mi`/`Gi`/`Ti` size) and the optional `displayName` (≤ 63
+characters), `tag`/`digest` (default: parsed from `image`; `digest` is the bare 64
+lowercase hex characters), `defaultCommand`
+(≤ 16 bare lowercase CLI words), `volumeSize` (`Mi`/`Gi`/`Ti`, or null),
+`enabled` (default true), `profileTemplate`, `exposedPort` (integer
+1..65535, or null) and `serviceName` (≤ 63 characters, or null).
+`profileTemplate` is a JSON object validated against the templateable
+`ProfileInit` subset — `displayName`, `description`, `category` (the
+`ops/profiles.ts` spellings), `credentials`, `endpoints`, `binaries`,
+`inferenceCapable`, `discovery`; `id`, `envVars` and `host` are rejected
+(the relay generates the profile id and the credential request drives the
+env var and the hosts), unknown keys are rejected at every level, and no
+credential value can pass (invariant 3).
+
+Only a previously deleted key can be created: the boot seed owns the first
+insert, and an existing row answers 409 (edit it through PUT instead).
+
+Success: 201 the created `HarnessCatalogEntry`.
+
+Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
+`invalid_body` / `invalid_harness` / `invalid_image` / `invalid_display_name`
+/ `invalid_tag` / `invalid_digest` / `invalid_default_command` /
+`invalid_cpu` / `invalid_memory` / `invalid_volume_size` / `invalid_enabled`
+/ `invalid_profile_template` / `invalid_exposed_port` /
+`invalid_service_name`; 409 `harness_exists`; 500.
+
+### `PUT /api/admin/harnesses/:key` (#90)
+
+Who: administrator. The key is immutable (it is the path identity); every
+other column is editable through `UpdateHarnessRequest` — the POST fields
+minus `key`, all optional, at least one required. `tag`/`digest` are the
+pin's metadata: they always follow `image` — a value that contradicts the
+pin (or the stored image, when the body omits `image`) is refused
+(`400 invalid_tag` / `invalid_digest`). With `image` present, `null`/absent
+for `tag`/`digest` means "derive from the new pin"; without `image`, a
+`tag`/`digest` value must match the STORED pin (a `null` there is a mismatch,
+`400`). Every other nullable field accepts an explicit `null` to clear it.
+
+Success: 200 the updated row (`updatedAt` moves).
+
+A catalog edit applies to the agent's NEXT create or recreate: a running
+sandbox keeps its image/resources until it is recreated, and the edit does
+not flip `restartRequired` (that flag tracks `agent_config` writes, not the
+catalog). The `/sandbox` volume is untouched either way.
+
+Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 404
+`harness_not_found` (a key outside the fixed five can never exist); 400
+`invalid_body` (no field at all, or an unknown field such as `key`) and the
+per-field codes above; 500.
+
+### `DELETE /api/admin/harnesses/:key` (#90)
+
+Who: administrator. Refused (`409 harness_in_use`) while agents reference
+the key — disabling is the day-to-day curation, and a hard delete would
+hide the row those agents still run on. An unreferenced row is removed
+(204). While the row is missing, `POST /api/agents` refuses that harness
+(`400 harness_disabled`, the same body a disabled row answers) — a delete must never silently un-disable a harness,
+and existing agents on it still start (the runtime falls back to the
+compiled shape). The boot seed re-creates a deleted key on the next restart
+(`INSERT … ON CONFLICT DO NOTHING`) with `enabled` back at its default
+`true`; a delete-then-POST round trip replaces the row with the posted
+values and survives the restart (the seed's insert then conflicts and is a
+no-op) — POST defaults `enabled` to `true` too, so posting `enabled: false`
+is how a re-created row stays disabled).
+
+Errors: 401; 403 `origin_mismatch`; 403 `forbidden`; 404
+`harness_not_found`; 409 `harness_in_use`; 500.
+
 ### Websocket `/term/:agentId`
 
 Not a Fastify route — the raw `http.Server 'upgrade'` listener, outside
@@ -574,5 +679,3 @@ agent is returned; it is never a stored column.
 
 - `storageMode: 'shared'` always answers `shared_volume_not_registered`
   until the admin shared-volume registry (#92, 10.3).
-- The accepted harness set is the fixed `HARNESS_NAMES` (all five)
-  until the DB catalog with an `enabled` flag (#90, 10.1).

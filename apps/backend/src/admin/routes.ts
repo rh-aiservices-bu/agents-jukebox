@@ -1,0 +1,179 @@
+// Admin harness-catalog routes (#90, 10.1): the enabled-only read the create
+// modal calls, plus the four admin CRUD routes over the `harnesses` table.
+// Every admin route carries `preHandler: app.requireAdmin`
+// (`auth/plugin.ts:92-100` — the decorator is registered on every app
+// instance by `registerAuth`); the enabled-only read needs only the global
+// session gate. Unsafe methods inherit the global Origin/Sec-Fetch-Site
+// check (api.md § Conventions). Error bodies are the unified
+// `{ error: { code, message } }` shape (`agents/access.ts:18`); log lines
+// carry the harness key and the changed field NAMES, never the payload.
+import {
+  HARNESS_NAMES,
+  type Harness,
+  type HarnessCatalogEntry,
+  parseImagePin,
+} from '@agents-jukebox/shared';
+import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+
+import { type AgentErrorBody, agentError } from '../agents/access.js';
+import { HarnessExistsError } from '../db/index.js';
+import type { HarnessStore } from './store.js';
+import { parseCreateHarnessBody, parseUpdateHarnessBody } from './validation.js';
+
+export interface AdminRouteDeps {
+  harnessStore: HarnessStore;
+}
+
+const INVALID_BODY: AgentErrorBody = agentError(
+  'invalid_body',
+  'request body must be a JSON object within the size limit',
+);
+const HARNESS_EXISTS: AgentErrorBody = agentError(
+  'harness_exists',
+  'a catalog row for this harness already exists',
+);
+const HARNESS_NOT_FOUND: AgentErrorBody = agentError('harness_not_found', 'harness not found');
+
+function adminRouteErrorHandler(err: FastifyError, req: FastifyRequest, reply: FastifyReply): void {
+  if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
+    reply.code(err.statusCode).send(INVALID_BODY);
+    return;
+  }
+  req.log.error({ err }, 'admin harness route failed');
+  reply.code(500).send(agentError('internal', 'internal error'));
+}
+
+/** A path key outside the fixed five can never exist in the table (the POST
+ *  route refuses it), so it answers the same 404 as a deleted row. */
+function harnessKeyOrUndefined(key: string): Harness | undefined {
+  return HARNESS_NAMES.includes(key as Harness) ? (key as Harness) : undefined;
+}
+
+export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps): void {
+  const { harnessStore } = deps;
+
+  // 1. Enabled-only read — the create modal's list (any session; invariant 4
+  // is the global gate, which runs before this handler).
+  app.get('/api/harnesses', { errorHandler: adminRouteErrorHandler }, async (_req, reply) => {
+    // The catalog's any-session surface: enabled rows WITHOUT the
+    // admin-only profile template (the create modal needs key/display name;
+    // the admin list below carries the template).
+    const rows = await harnessStore.listEnabledHarnesses();
+    return reply.code(200).send(rows.map((entry) => ({ ...entry, profileTemplate: undefined })));
+  });
+
+  // 2. Admin list — every row, disabled included.
+  app.get(
+    '/api/admin/harnesses',
+    { preHandler: app.requireAdmin, errorHandler: adminRouteErrorHandler },
+    async (_req, reply) => {
+      return reply.code(200).send(await harnessStore.listHarnesses());
+    },
+  );
+
+  // 3. Create — only a key that was deleted earlier can be re-created (the
+  // boot seed owns the first insert; an existing row is a 409 and the admin
+  // edits it instead).
+  app.post<{ Body: unknown }>(
+    '/api/admin/harnesses',
+    { preHandler: app.requireAdmin, errorHandler: adminRouteErrorHandler },
+    async (req, reply) => {
+      const parsed = parseCreateHarnessBody(req.body);
+      if (!parsed.ok) {
+        return reply.code(400).send(parsed.body);
+      }
+      if ((await harnessStore.getHarness(parsed.value.key)) !== undefined) {
+        return reply.code(409).send(HARNESS_EXISTS);
+      }
+      let row: HarnessCatalogEntry;
+      try {
+        row = await harnessStore.insertHarness(parsed.value);
+      } catch (err) {
+        if (err instanceof HarnessExistsError) {
+          return reply.code(409).send(HARNESS_EXISTS);
+        }
+        throw err;
+      }
+      req.log.info({ harness: row.key }, 'harness catalog row created');
+      return reply.code(201).send(row);
+    },
+  );
+
+  // 4. Update — every column except `key` (the path is the identity).
+  app.put<{ Params: { key: string }; Body: unknown }>(
+    '/api/admin/harnesses/:key',
+    { preHandler: app.requireAdmin, errorHandler: adminRouteErrorHandler },
+    async (req, reply) => {
+      const key = harnessKeyOrUndefined(req.params.key);
+      if (key === undefined) {
+        return reply.code(404).send(HARNESS_NOT_FOUND);
+      }
+      const existing = await harnessStore.getHarness(key);
+      if (existing === undefined) {
+        return reply.code(404).send(HARNESS_NOT_FOUND);
+      }
+      const parsed = parseUpdateHarnessBody(req.body);
+      if (!parsed.ok) {
+        return reply.code(400).send(parsed.body);
+      }
+      // tag/digest are the pin's metadata (the parser enforces it when the
+      // body sets `image`); a body that sets them without `image` must match
+      // the stored pin too, so the row can never contradict its own image.
+      if (parsed.value.image === undefined) {
+        const pin = parseImagePin(existing.image);
+        if (parsed.value.tag !== undefined && parsed.value.tag !== (pin?.tag ?? null)) {
+          return reply
+            .code(400)
+            .send(agentError('invalid_tag', 'tag must match the stored image pin'));
+        }
+        if (parsed.value.digest !== undefined && parsed.value.digest !== (pin?.digest ?? null)) {
+          return reply
+            .code(400)
+            .send(agentError('invalid_digest', 'digest must match the stored image pin'));
+        }
+      }
+      const row = await harnessStore.updateHarness(key, parsed.value);
+      if (row === undefined) {
+        return reply.code(404).send(HARNESS_NOT_FOUND);
+      }
+      req.log.info(
+        { harness: key, fields: Object.keys(parsed.value) },
+        'harness catalog row updated',
+      );
+      return reply.code(200).send(row);
+    },
+  );
+
+  // 5. Delete — refused while agents reference the key: disabling is the
+  // day-to-day mechanism, and a hard delete would strand those agents' start
+  // path (the compiled defaults keep them startable, but the reference story
+  // stays explicit). Unknown row → 404.
+  app.delete<{ Params: { key: string } }>(
+    '/api/admin/harnesses/:key',
+    { preHandler: app.requireAdmin, errorHandler: adminRouteErrorHandler },
+    async (req, reply) => {
+      const key = harnessKeyOrUndefined(req.params.key);
+      if (key === undefined) {
+        return reply.code(404).send(HARNESS_NOT_FOUND);
+      }
+      // One statement decides "referenced" and "deleted" (no count-then-delete
+      // window between two round trips).
+      const outcome = await harnessStore.deleteHarnessGuarded(key);
+      if (outcome.agents > 0) {
+        return reply
+          .code(409)
+          .send(
+            agentError(
+              'harness_in_use',
+              `${outcome.agents} agent(s) use this harness; disable it instead of deleting it`,
+            ),
+          );
+      }
+      if (!outcome.deleted) {
+        return reply.code(404).send(HARNESS_NOT_FOUND);
+      }
+      req.log.info({ harness: key }, 'harness catalog row deleted');
+      return reply.code(204).send();
+    },
+  );
+}

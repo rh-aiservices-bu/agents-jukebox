@@ -22,6 +22,7 @@ import {
   seedAgentFixture,
 } from './helpers/agents.js';
 import { sessionHeaders, TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
+import { createMemoryHarnessStore } from './helpers/harnesses.js';
 
 const ADMIN: SessionClaims = TEST_ADMIN;
 
@@ -33,6 +34,8 @@ function expectErrorBody(body: unknown, code: string): void {
 interface Ctx {
   store: AgentStore;
   app: FastifyInstance;
+  // #90 — the harness catalog the create guard reads.
+  harnessStore: ReturnType<typeof createMemoryHarnessStore>;
   agentA: Agent;
   agentB: Agent;
   // #79 round-1: exposed so negative-path tests can assert zero volume
@@ -50,11 +53,12 @@ async function setup(): Promise<Ctx> {
   const { agentA, agentB } = await seedAgentFixture(store);
   const volumes = createFakeAgentVolumes();
   const runtime = createFakeAgentRuntime();
+  const harnessStore = createMemoryHarnessStore();
   const app = await createApp({
     auth: await testAuthDeps(),
-    agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime, harnessStore },
   });
-  return { store, app, agentA, agentB, volumes, runtime };
+  return { store, app, harnessStore, agentA, agentB, volumes, runtime };
 }
 
 let ctx: Ctx;
@@ -2261,7 +2265,7 @@ describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {
 // (a real http+ws server is needed there, not fastify.inject).
 describe('POST /api/agents/:id/term/ticket', () => {
   async function setupRunning(): Promise<
-    Ctx & { runtime: ReturnType<typeof createFakeAgentRuntime> }
+    Omit<Ctx, 'harnessStore'> & { runtime: ReturnType<typeof createFakeAgentRuntime> }
   > {
     const store = createMemoryAgentStore();
     const { agentA, agentB } = await seedAgentFixture(store);
@@ -3332,5 +3336,63 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+describe('POST /api/agents harness catalog guard (#90)', () => {
+  it('a disabled harness -> 400 harness_disabled, zero volume calls (invariant 8)', async () => {
+    await ctx.harnessStore.updateHarness('qcbox', { enabled: false });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'demo', harness: 'qcbox' },
+    });
+    expect(res.statusCode).toBe(400);
+    expectErrorBody(res.json(), 'harness_disabled');
+    expect(ctx.volumes.calls).toHaveLength(0);
+  });
+
+  it('an enabled harness still creates', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'demo', harness: 'ccbox' },
+    });
+    expect(res.statusCode).toBe(201);
+  });
+
+  it('a harness row deleted entirely refuses the create (a delete must not un-disable)', async () => {
+    await ctx.harnessStore.deleteHarness('ccbox');
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'demo', harness: 'ccbox' },
+    });
+    expect(res.statusCode).toBe(400);
+    expectErrorBody(res.json(), 'harness_disabled');
+    expect(ctx.volumes.calls).toHaveLength(0);
+  });
+
+  it('an unknown key -> 400 invalid_harness (the fixed five stays the API rule)', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { name: 'demo', harness: 'foobox' },
+    });
+    expect(res.statusCode).toBe(400);
+    expectErrorBody(res.json(), 'invalid_harness');
+    expect(ctx.volumes.calls).toHaveLength(0);
   });
 });

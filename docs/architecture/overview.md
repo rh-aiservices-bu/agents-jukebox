@@ -39,7 +39,8 @@ short, not the agent's own id, because the gateway caps a routable
 sandbox name at 19 characters, ADR-010 #80 amendment), created through
 `@nvidia/openshell-sdk` from the inline spec — never a template, which
 the gateway rejects for a per-create `environment` — image and
-resources from the harness catalog [M10],
+resources from the harness catalog [M10: the admin-curated `harnesses`
+table; a missing row falls back to the compiled defaults],
 the agent's PVC mounted at `/sandbox/home` (OpenShell 0.1.5 rejects a
 mount at `/sandbox` itself, ADR-010 amendment [#79]) with the inline
 spec pointing `environment.HOME` there, an optional admin-registered
@@ -219,7 +220,16 @@ Implemented today (M7 + M6, M8 in progress, M9 wave 2): `gateway/`, `db/`
 `agent-credential-store` —
 the `agent_config` + `agent_credentials` reference rows, #85; #77: `agents`
 and `agent_shares`, visibility query, share replacement, admin listing
-`listAllAgents`, the approved pending-rule rows #111 writes — `approved-rules-store` over `agent_approved_rules`; migrations `001`–`007`), `auth/`, `agents/` (#78: the
+`listAllAgents`, the approved pending-rule rows #111 writes — `approved-rules-store` over `agent_approved_rules`; #90: `harness-store` over the
+`harnesses` catalog table; migrations `001`–`008`), `admin/` (#90: the
+harness catalog — `GET /api/harnesses` (enabled only, the create modal's
+read) plus the four `/api/admin/harnesses` CRUD routes behind
+`requireAdmin`; the table is seeded at boot from `DEFAULT_HARNESS_CATALOG`
+(`ON CONFLICT DO NOTHING`, so an admin edit survives a restart); deleting a
+referenced row is refused (`harness_in_use`), disabling gates new creates
+only — the create path refuses a disabled row (`400 harness_disabled`) and
+the runtime keeps starting existing agents; the credential relay uses a
+non-NULL `profile_template` as its provider profile's base, 9.4), `auth/`, `agents/` (#78: the
 agent API and its authorization helper `loadAgentForUser`, routes in
 [`api.md`](api.md) — #85 adds `GET`/`PUT /api/agents/:id/config`;
 issue #79: `agents/volumes.ts` — the per-agent PVC
@@ -464,12 +474,12 @@ of the protocol lives in `term/term.ts`, the client side in
 | `contexts/ConnectionContext.tsx` | Polls backend reachability with backoff before anything else renders |
 | `contexts/AuthContext.tsx` | Fetches `/api/auth/info` + `/api/auth/me`, tracks session expiry, exposes `login`/`logout`/`hasRole`; also listens for the `auth:unauthorized` window event (any `lib/api.ts` 401) and ends the session with a `session_expired` notice |
 | `contexts/NotificationContext.tsx` | In-memory notification list and toast queue, deduped |
-| `pages/Login.tsx`, `AccessDenied.tsx`, `Agents.tsx`, `Administration.tsx`, `NotFound.tsx` | Routed pages; `routes.tsx` holds the route table. `pages/AgentPage.tsx` (`/agents/:id`) is registered directly in `App.tsx` inside the shell but outside the route table, so it has no nav entry (the sidebar's "Agents" link stays highlighted by prefix match) |
+| `pages/Login.tsx`, `AccessDenied.tsx`, `Agents.tsx`, `Administration.tsx`, `NotFound.tsx` | Routed pages (`Administration.tsx` hosts the harness catalog, #90); `routes.tsx` holds the route table. `pages/AgentPage.tsx` (`/agents/:id`) is registered directly in `App.tsx` inside the shell but outside the route table, so it has no nav entry (the sidebar's "Agents" link stays highlighted by prefix match) |
 | `pages/Agents.tsx` + `components/AgentCard.tsx`, `AgentStatusLabel.tsx`, `AgentLifecycleActions.tsx` | Agent list as a PF `Gallery` of cards, not a table: no `@patternfly/react-table` dependency (ADR-013), each card carries multi-line content and several actions, and a user has a handful of agents, not hundreds, so a table's sorting/density benefits do not apply (sardeenz card pattern). Start/Stop reflect the live projected status (8.4: off/starting/running/stopping/error); Open is enabled only while `running` and navigates to `pages/AgentPage.tsx`, which hosts the terminal (#81). `AgentCard` also renders the pending network-requests badge (#111) when the list response carries `pendingNetworkRequests` > 0 |
 | `pages/AgentPage.tsx` | `/agents/:id`. Terminal tab: the live per-agent terminal (`term/Terminal.tsx`) while the store reports `running`, a status-matched `EmptyState` otherwise (off/starting/stopping/error, #81 D10) — shared users get the terminal too, no role gate (ADR-011: the UI is never the only gate, the backend already enforced it at mint and at upgrade). Sharing tab stays owner/admin only. Configuration tab (#89): third tab, all roles — the allowed-hosts/env single draft + Save, the restart banner from `restartRequired`, and the credentials list |
-| `components/CreateAgentModal.tsx`, `EditAgentModal.tsx`, `DeleteAgentModal.tsx`, `AgentSharingTab.tsx`, `AgentIdentityFields.tsx`, `AgentConfigTab.tsx`, `AgentAllowedHostsSection.tsx`, `AgentEnvSection.tsx`, `AgentCredentialsSection.tsx`, `NetworkRequestsList.tsx`, `CredentialModal.tsx` | Create/edit/delete, sharing and configuration UI for `pages/Agents.tsx` and `pages/AgentPage.tsx`. Role gating (owner/admin vs. shared) only hides these actions in `AgentCard.tsx`/`AgentPage.tsx`; the backend enforces authorization on every request (ADR-011). The Configuration tab is visible read-only to shared users; the backend enforces every write (ADR-011). `NetworkRequestsList` (#111) is the Configuration tab's pending network-request review list: one direct `Stack` sibling visible to every role (ADR-012 — shared users decide), host:port labels, the prover text verbatim, the red blocked-by-policy label with a disabled Approve + sibling-ref Tooltip for non-admins, the red unsupported-host label whose Approve is disabled for every caller, the `applyNote` info alert and the approved-but-ceiling-blocked note, Approve/Reject through the bounded-reason `TextArea` modal (its own failure surfaces inside it), and a 15 s refetch interval guarded against an in-flight decision — `admin` is the session's flag from `AuthContext`, never the projected agent role |
+| `components/CreateAgentModal.tsx`, `EditAgentModal.tsx`, `DeleteAgentModal.tsx`, `AgentSharingTab.tsx`, `AgentIdentityFields.tsx`, `AgentConfigTab.tsx`, `AgentAllowedHostsSection.tsx`, `AgentEnvSection.tsx`, `AgentCredentialsSection.tsx`, `NetworkRequestsList.tsx`, `CredentialModal.tsx`, `HarnessCatalogSection.tsx`, `HarnessEditModal.tsx` | Create/edit/delete, sharing and configuration UI for `pages/Agents.tsx` and `pages/AgentPage.tsx`; `HarnessCatalogSection`/`HarnessEditModal` (#90) are the Administration page's catalog cards (a PF `Gallery`, ADR-013) and the per-harness edit modal (every column except the immutable `key` and the reserved #113 pair). Role gating (owner/admin vs. shared) only hides these actions in `AgentCard.tsx`/`AgentPage.tsx`; the backend enforces authorization on every request (ADR-011). The Configuration tab is visible read-only to shared users; the backend enforces every write (ADR-011). `NetworkRequestsList` (#111) is the Configuration tab's pending network-request review list: one direct `Stack` sibling visible to every role (ADR-012 — shared users decide), host:port labels, the prover text verbatim, the red blocked-by-policy label with a disabled Approve + sibling-ref Tooltip for non-admins, the red unsupported-host label whose Approve is disabled for every caller, the `applyNote` info alert and the approved-but-ceiling-blocked note, Approve/Reject through the bounded-reason `TextArea` modal (its own failure surfaces inside it), and a 15 s refetch interval guarded against an in-flight decision — `admin` is the session's flag from `AuthContext`, never the projected agent role |
 | `lib/api.ts` | Fetch wrapper (`apiFetch`/`apiJson`) used by every agent API call, including the per-agent terminal ticket mint (#81); any 401 dispatches the `auth:unauthorized` window event, which `AuthContext` listens for to end the session |
-| `lib/agentApi.ts`, `lib/agentStore.ts`, `lib/agentValidation.ts`, `lib/agentNotifications.ts` | `agentApi.ts` wraps the agent REST endpoints, including `getAgentTermTicket` (#81) and the pending network-request read + approve/reject calls (#111); `agentStore.ts` polls `GET /api/agents` every 5 s with no overlapping requests and resets on teardown; `agentValidation.ts` mirrors the backend's name/description/principal limits client-side, plus #85's config and #87's credential bounds; `agentNotifications.ts` toasts on agent status transitions detected by the store |
+| `lib/agentApi.ts`, `lib/agentStore.ts`, `lib/agentValidation.ts`, `lib/agentNotifications.ts`, `lib/adminApi.ts`, `lib/adminValidation.ts` | `agentApi.ts` wraps the agent REST endpoints, including `getAgentTermTicket` (#81) and the pending network-request read + approve/reject calls (#111); `agentStore.ts` polls `GET /api/agents` every 5 s with no overlapping requests and resets on teardown; `agentValidation.ts` mirrors the backend's name/description/principal limits client-side, plus #85's config and #87's credential bounds; `adminApi.ts` wraps the harness catalog routes and `adminValidation.ts` mirrors #90's catalog bounds (the shared patterns and the profile-template parser); `agentNotifications.ts` toasts on agent status transitions detected by the store |
 | `term/Terminal.tsx` | xterm.js host for the agent bridge via `TerminalProps` (`agentId`/`label`, #81): mints the per-agent ticket, opens the websocket, forwards keystrokes/resize, and runs an exponential-backoff reconnect state machine on an unexpected close (1 s base, doubling, capped at 15 s, 5 attempts — see § Terminal frame protocol) |
 
 Login is a single redirect to `/api/auth/login`; the Keycloak code-flow
@@ -511,7 +521,8 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   0777 under `/sandbox` (manifest `/etc/codebox/sandbox-state-dirs`,
   matching `HARNESS_STATE_DIRS`), `claude` and omp natives relocated
   under `/usr/local` (Landlock needs `/home` ungranted), pinned by
-  manifest-list digest in `config.ts`.
+  manifest-list digest in the harness catalog (seeded from `config.ts`
+  `DEFAULT_HARNESS_CATALOG`, #90).
 
 Install runbook (prerequisites, install order, fresh-namespace walk-through): [`deployment.md`](deployment.md).
 Keycloak realm and clients: [`keycloak-configuration.md`](keycloak-configuration.md).

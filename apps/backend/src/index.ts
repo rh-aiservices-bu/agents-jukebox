@@ -1,3 +1,4 @@
+import { bindHarnessStore } from './admin/index.js';
 import {
   bindAgentStore,
   createAgentRuntime,
@@ -13,9 +14,15 @@ import {
   createTicketStore,
   loadAuthConfig,
 } from './auth/index.js';
-import { loadConfig, resolveStaticDir } from './config.js';
+import { DEFAULT_HARNESS_CATALOG, loadConfig, resolveStaticDir } from './config.js';
 import { bindCredentialStore } from './credentials/index.js';
-import { createPool, loadDatabaseConfig, runMigrations, verifyConnection } from './db/index.js';
+import {
+  createPool,
+  loadDatabaseConfig,
+  runMigrations,
+  seedHarnessCatalog,
+  verifyConnection,
+} from './db/index.js';
 import { createGatewayClient } from './gateway/client.js';
 import { buildLoggerOptions, resolveLogLevel } from './logging.js';
 import { readSharedEnv } from './shared-env.js';
@@ -32,8 +39,17 @@ async function run(): Promise<void> {
   const db = createPool(dbConfig);
   await verifyConnection(db, dbConfig.target);
   await runMigrations(db);
+  // #90 — the harness catalog's boot seed: the five rows from the compiled
+  // defaults, ON CONFLICT DO NOTHING (never clobbers an admin edit, safe
+  // under concurrent replicas). The rows exist before the API serves.
+  await seedHarnessCatalog(db, DEFAULT_HARNESS_CATALOG, {
+    log: (line) => console.warn(line),
+  });
   const gateway = await createGatewayClient(config);
   const agentStore = bindAgentStore(db);
+  // #90 — bound once, shared by the admin routes, the create-path guard and
+  // the runtime's harness read (the #87 credentialStore pattern).
+  const harnessStore = bindHarnessStore(db);
   // #87 — the credential relay: built once, passed to both the routes block
   // and the runtime's `listCredentialProviders`.
   const credentialStore = bindCredentialStore(db);
@@ -58,6 +74,9 @@ async function run(): Promise<void> {
         store: credentialStore,
         gateway,
       },
+      // #90 — the create-path enabled guard and the credential relay's
+      // profile-template read.
+      harnessStore,
       runtime: createAgentRuntime({
         gateway,
         store: agentStore,
@@ -69,9 +88,14 @@ async function run(): Promise<void> {
         },
         readSharedEnv: () => readSharedEnv(config),
         listCredentialProviders: (agentId) => credentialStore.listProviderNames(agentId),
+        // #90 — image/cpu/memory from the catalog row; a missing row falls
+        // back to the compiled defaults inside the runtime.
+        getHarness: (harness) => harnessStore.getHarness(harness),
         deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
       }),
     },
+    // #90 — the admin harness catalog API.
+    admin: { harnessStore },
     staticDir: resolveStaticDir(process.env),
     db,
     logger: buildLoggerOptions(resolveLogLevel(process.env)),

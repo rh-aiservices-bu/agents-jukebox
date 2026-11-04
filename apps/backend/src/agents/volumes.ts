@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import { request } from 'node:https';
-import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
+import { AGENT_ID_PATTERN, HARNESS_VOLUME_SIZE_PATTERN } from '@agents-jukebox/shared';
 import { positiveIntEnv } from '../config.js';
 
 /**
@@ -26,8 +26,6 @@ const SA_CA_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt';
 const SA_TOKEN_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/token';
 const SA_NAMESPACE_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/namespace';
 
-const VOLUME_SIZE_PATTERN = /^[1-9][0-9]*(Mi|Gi|Ti)$/;
-
 export interface AgentVolumeConfig {
   // AGENT_VOLUME_STORAGE_CLASS, default '' = omit storageClassName (the
   // cluster's own default class). #79 round-1 boundary F2: on this
@@ -41,7 +39,7 @@ export interface AgentVolumeConfig {
   // most local runs use a fake `KubeRequest` and never reach a real
   // storage class at all.
   storageClass: string;
-  size: string; // AGENT_VOLUME_SIZE, default '10Gi', must match VOLUME_SIZE_PATTERN
+  size: string; // AGENT_VOLUME_SIZE, default '10Gi', must match HARNESS_VOLUME_SIZE_PATTERN
   bindTimeoutMs: number; // AGENT_VOLUME_BIND_TIMEOUT_MS, default 60000
   // AGENT_VOLUME_NAMESPACE, optional; unset/'' = SA namespace file, read
   // lazily at first call. #79 round-1 boundary F5: this MUST equal the
@@ -54,7 +52,7 @@ export interface AgentVolumeConfig {
 
 export function loadAgentVolumeConfig(env: Record<string, string | undefined>): AgentVolumeConfig {
   const size = env.AGENT_VOLUME_SIZE ?? '10Gi';
-  if (!VOLUME_SIZE_PATTERN.test(size)) {
+  if (!HARNESS_VOLUME_SIZE_PATTERN.test(size)) {
     throw new Error(`AGENT_VOLUME_SIZE value ${size} is not a valid size (e.g. 10Gi)`);
   }
   return {

@@ -17,6 +17,7 @@ import type {
   AgentStatus,
   EffectivePolicy,
   Harness,
+  HarnessCatalogEntry,
   NetworkPolicyRule,
 } from '@agents-jukebox/shared';
 import { isReservedAgentEnvName } from '@agents-jukebox/shared';
@@ -320,9 +321,24 @@ export function createAgentRuntime(deps: {
   // sandbox takes effect on the next recreate — exactly what
   // `restartRequired` communicates). Faked by tests like `readSharedEnv`.
   listCredentialProviders: (agentId: string) => Promise<string[]>;
+  // #90 — the DB-backed harness catalog row for one harness: image and
+  // resources come from the admin-curated row, `undefined` falls back to
+  // `config.harnessCatalog` (the compiled defaults). Deliberately NOT
+  // filtered on `enabled` here: disabling gates NEW creates (the route),
+  // never an existing agent's start/recreate. Required — a forgotten
+  // wiring is a compile error, not a silently stale image.
+  getHarness: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
   deleteTimeoutMs: number;
 }): AgentRuntime {
-  const { gateway, store, config, readSharedEnv, listCredentialProviders, deleteTimeoutMs } = deps;
+  const {
+    gateway,
+    store,
+    config,
+    readSharedEnv,
+    listCredentialProviders,
+    getHarness,
+    deleteTimeoutMs,
+  } = deps;
 
   async function getSandboxOrNull(name: string): Promise<SandboxSummary | null> {
     try {
@@ -391,7 +407,16 @@ export function createAgentRuntime(deps: {
     } catch (err) {
       throw new AgentRuntimeError('agent_runtime_failed', err);
     }
-    const runtime = config.harnessCatalog[agent.harness];
+    // #90 — the admin-curated catalog row supplies image/cpu/memory; a
+    // missing row falls back to the compiled defaults (the catalog is a
+    // curation layer, never a blocker for an existing agent). The read stays
+    // OUTSIDE the composition try, like the config read above: a database
+    // failure is the generic 500, never a misleading `agent_env_invalid`.
+    const catalogRow = await getHarness(agent.harness);
+    const runtime: HarnessRuntimeConfig =
+      catalogRow === undefined
+        ? config.harnessCatalog[agent.harness]
+        : { image: catalogRow.image, cpu: catalogRow.cpu, memory: catalogRow.memory };
     // The static per-harness MaaS provider (DEFAULT_PROVIDERS) stays
     // attached; the credential relay's provider names (#87) are additive.
     // Dedupe so a credential accidentally named like the static provider is

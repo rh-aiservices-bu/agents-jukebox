@@ -1,5 +1,7 @@
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import type { Pool } from 'pg';
+import type { HarnessStore } from './admin/index.js';
+import { registerAdminRoutes } from './admin/index.js';
 import {
   type AgentLimits,
   type AgentRuntime,
@@ -45,6 +47,10 @@ export interface CreateAppOptions {
     // /api/agents/:id/network-requests routes register and the badge
     // counts ride the list handler.
     drafts?: Pick<GatewayClient, 'getDraftPolicy' | 'approveDraftChunk' | 'rejectDraftChunk'>;
+    // #90 — optional like the rest of the block; present = `POST /api/agents`
+    // refuses a harness the admin disabled and the credential relay reads a
+    // harness profile template. Production always wires it (index.ts).
+    harnessStore?: HarnessStore;
     credentials?: {
       store: CredentialStore;
       gateway: Pick<
@@ -55,6 +61,10 @@ export interface CreateAppOptions {
   };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
+  // #90 — the harness catalog admin API (`GET /api/harnesses` plus the four
+  // `/api/admin/harnesses` routes). Absent = no catalog routes (DB-free
+  // apps); production always wires it (index.ts).
+  admin?: { harnessStore: HarnessStore };
   auth?: AuthDeps; // #74 — Keycloak OIDC login; absent = every non-public /api/* route 401s (fail-closed)
   logger?: FastifyServerOptions['logger']; // default false, preserving test silence
 }
@@ -107,6 +117,9 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
     // registrations — the list reads what the decisions invalidate.
     const loadAgentForUser = createAgentAccess({ store, adminGroup });
     const networkGlobalAllow = options.agents.networkGlobalAllow ?? ['*'];
+    // #90 — hoisted so the credential block below can narrow it (the
+    // `drafts` pattern).
+    const harnessStore = options.agents.harnessStore;
     // Hoisted so the guard below narrows both `drafts` and the counts
     // instance (a closure over `options.*` loses the narrowing — the
     // same pattern as the credentials block below).
@@ -127,6 +140,7 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       networkGlobalAllow,
       pendingNetworkRequestCounts,
       revocation,
+      harnessStore,
     });
     if (drafts !== undefined && pendingNetworkRequestCounts !== undefined) {
       registerNetworkRequestRoutes(app, {
@@ -149,6 +163,7 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
     // (a closure over `options.*` loses the guard's narrowing).
     const agents = options.agents;
     const credentials = agents.credentials;
+    const harnessStore = agents.harnessStore;
     if (credentials === undefined) {
       return app;
     }
@@ -157,7 +172,15 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       gateway: credentials.gateway,
       loadAgentForUser: createAgentAccess({ store: agents.store, adminGroup }),
       bumpConfigVersion: (agentId) => agents.store.bumpConfigVersion(agentId),
+      // #90 (9.4) — the harness catalog's profile templates.
+      getHarness: harnessStore ? (harness) => harnessStore.getHarness(harness) : undefined,
     });
+  }
+
+  // #90 — the admin harness catalog: the enabled-only read the create modal
+  // needs plus the four admin CRUD routes (`preHandler: app.requireAdmin`).
+  if (options?.admin) {
+    registerAdminRoutes(app, { harnessStore: options.admin.harnessStore });
   }
 
   registerStatic(app, options?.staticDir);

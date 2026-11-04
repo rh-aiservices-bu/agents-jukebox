@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { stubApi } from './test/api';
-import { anonymousApi, authenticatedApi, ME_ADMIN } from './test/fixtures';
+import { anonymousApi, authenticatedApi, ME_ADMIN, makeHarnessEntry } from './test/fixtures';
 import { renderWithProviders } from './test/renderWithProviders';
 
 vi.mock('./term/Terminal', () => {
@@ -89,13 +89,18 @@ describe('App', () => {
   });
 
   it('admin sees Administration nav and can navigate to it', async () => {
-    stubApi(authenticatedApi(ME_ADMIN));
+    // #90 — the Administration page fetches the harness catalog on mount.
+    stubApi(
+      authenticatedApi(ME_ADMIN, {
+        'GET /api/admin/harnesses': { status: 200, body: [makeHarnessEntry()] },
+      }),
+    );
     renderWithProviders(<App />);
     await screen.findByText('No agents yet');
     const adminLink = screen.getByRole('link', { name: 'Administration' });
     expect(adminLink).toBeInTheDocument();
     fireEvent.click(adminLink);
-    expect(await screen.findByText('Nothing to administer yet')).toBeInTheDocument();
+    expect(await screen.findByText('ccbox')).toBeInTheDocument();
     expect(adminLink).toHaveAttribute('aria-current', 'page');
   });
 

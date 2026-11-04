@@ -10,6 +10,32 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Harness catalog in the database with admin CRUD (#90, 10.1): migration
+  `008` adds `harnesses` — one row per harness key (the fixed five), the
+  invariant-5 `name:tag@sha256:<digest>` image pin, `cpu`/`memory` limits,
+  `enabled`, and the nullable `display_name`/`tag`/`digest`/
+  `default_command`/`volume_size`/`profile_template` plus the #113 pair
+  `exposed_port`/`service_name` (unconsumed here). Rows are seeded at boot
+  from `DEFAULT_HARNESS_CATALOG` (`ON CONFLICT DO NOTHING`, so an admin edit
+  survives a restart). `GET /api/harnesses` (any session) lists the enabled
+  rows for the create modal; `GET`/`POST`/`PUT`/`DELETE
+  /api/admin/harnesses` (the `requireAdmin` decorator's first production
+  use) curate them — the write path validates the pin format, the bounds
+  (display name ≤ 63, bare-lowercase `default_command` words, `cpu`
+  cores/millicores, `memory`/`volume_size` sizes, port 1..65535) and the
+  `profile_template` allow-list, so no credential value and no
+  request-driven field (`id`/`envVars`/`host`) can be stored (invariant 3);
+  `DELETE` answers `409 harness_in_use` while agents reference the row. The
+  agent create path resolves image/resources from the row with the compiled
+  defaults as fallback (existing agents on a disabled harness still start),
+  and `POST /api/agents` refuses a disabled row (`400 harness_disabled`) and
+  a key outside the fixed five (`400 invalid_harness`) — the server-side
+  half of invariant 8. The credential relay (9.4) uses a non-NULL
+  `profile_template` as its provider profile's base while the request's env
+  var and hosts still drive the credential entry and endpoints. Frontend:
+  the Administration page lists the catalog as cards with an edit modal, and
+  the create modal fetches the enabled set (loading/error/empty states)
+  instead of the static `HARNESS_NAMES` list.
 - Composer hardening (#171, 10.4 follow-up): an `agent_approved_rules`
   row the #86 network composer cannot represent (an IP literal, a `*.`
   wildcard, or a port outside 1–65535) is now dropped with a

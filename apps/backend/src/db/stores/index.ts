@@ -44,6 +44,21 @@ export {
   recordApprovedNetworkRule,
 } from './approved-rules-store.js';
 export {
+  type CreateHarnessRowInput,
+  countAgentsForHarness,
+  type DeleteHarnessOutcome,
+  deleteHarness,
+  deleteHarnessGuarded,
+  getHarness,
+  HarnessExistsError,
+  insertHarness,
+  listEnabledHarnesses,
+  listHarnesses,
+  seedHarnessCatalog,
+  type UpdateHarnessRowInput,
+  updateHarness,
+} from './harness-store.js';
+export {
   consumeOAuthState,
   deleteExpiredOAuthStates,
   saveOAuthState,

@@ -264,3 +264,46 @@ gateway facade stays the SDK import boundary, ADR-009).
   `REQUEST_OUTCOME_UNCERTAIN` retry were not independently forced live
   (route/unit-tested only, per both verification reports); that is a
   scope limit of the available test user, not an open item in this ADR.
+
+**Amendment (2026-11-04, #90, 10.1): the harness catalog lives in the
+database.** The compiled `DEFAULT_HARNESS_CATALOG` (`config.ts`) is no
+longer the runtime shape source — it is the seed and the fallback:
+
+- Migration `008-harness-catalog.sql` adds `harnesses` (one row per harness
+  key): the invariant-5 `image` pin, `cpu`/`memory` (the limits the inline
+  create spec composes), `display_name`, `tag`/`digest` (parsed from the
+  pin), `default_command` (empty = the shared `HARNESS_CLI`), `volume_size`,
+  `enabled`, `profile_template` and the #113 pair
+  `exposed_port`/`service_name` (nullable, unconsumed until #113). The key
+  set stays the fixed five (`HARNESS_NAMES`): admin CRUD curates them, it
+  never adds a sixth — a new key has no CLI, binaries or network baseline.
+  No `CHECK (key IN …)` and no FK from `agents.harness`; the key set is an
+  API rule, and a referenced row is disabled rather than deleted
+  (`409 harness_in_use`).
+- The rows are seeded at boot from `DEFAULT_HARNESS_CATALOG` with
+  `INSERT … ON CONFLICT (key) DO NOTHING`: an admin edit survives a restart,
+  concurrent replicas are safe, and a deleted key returns to its default row
+  on the next boot (deleting a row is therefore only meaningful as part of a
+  POST round trip that re-creates it with posted values).
+- **A compiled pin bump does not reach an existing deploy by itself.** The
+  seed never touches a row that exists, so a new `DEFAULT_HARNESS_CATALOG`
+  image/resource in a release is inert until an administrator PUTs it or
+  deletes the row and restarts (which re-seeds the compiled values). That is
+  the deliberate trade-off of "never clobber an admin edit"; the release
+  notes for a pin bump must name the PUT. A catalog edit applies to the
+  agent's next create or recreate (a running sandbox keeps its image and
+  resources) and does not flip `restartRequired`, which tracks
+  `agent_config` writes.
+- `agents/runtime.ts` reads image/resources from the row via a required
+  `getHarness` dep and falls back to `config.harnessCatalog` when the row is
+  missing — the catalog is a curation layer, never a blocker. The read
+  deliberately ignores `enabled`: disabling gates NEW creates (the route's
+  `400 harness_disabled`, the server-side half of invariant 8 — the create
+  modal hides the row too), never an existing agent's start or recreate.
+- 9.4: a non-NULL `profile_template` is the base of the relayed provider
+  profile (`applyProfileTemplate`); the credential request's `env_var` and
+  `hosts` still drive the credential entry and the endpoint list, and the
+  profile `id` stays the generated provider name. The template is validated
+  against the templateable `ProfileInit` subset on write (no `id`, no
+  `envVars`, no `host`, no credential value — invariant 3) and re-validated
+  on read (an invalid stored template is ignored with a warn).

@@ -23,6 +23,7 @@ import {
   withSession,
 } from './helpers/auth.js';
 import { createFakeCredentialGateway, createMemoryCredentialStore } from './helpers/credentials.js';
+import { createMemoryHarnessStore } from './helpers/harnesses.js';
 
 // The gate is global today, so these routes never reach a handler — the
 // stub below is never actually called. It exists so EVERY route module is
@@ -74,6 +75,8 @@ async function createEnumerationApp(): Promise<FastifyInstance> {
         gateway: createFakeCredentialGateway(),
       },
     },
+    // #90 — the harness catalog routes register with the in-memory store.
+    admin: { harnessStore: createMemoryHarnessStore() },
   });
 }
 
@@ -91,6 +94,10 @@ const KNOWN_NON_PUBLIC_ROUTES = [
   // #87 — the three credential relay routes.
   '/api/agents/:id/credentials',
   '/api/agents/:id/credentials/:credId',
+  // #90 — the harness catalog: the enabled-only read and the four admin routes.
+  '/api/harnesses',
+  '/api/admin/harnesses',
+  '/api/admin/harnesses/:key',
 ];
 
 describe('auth gate', () => {

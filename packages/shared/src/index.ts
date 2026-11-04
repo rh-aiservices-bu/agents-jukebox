@@ -45,6 +45,11 @@ export * from './auth.js';
 // Per-harness egress binaries for the credential relay (#87, ADR-012
 // § Amendment 2026-10-23). See harness-binaries.ts for provenance.
 export * from './harness-binaries.js';
+// Admin-curated harness catalog wire types, bounds, the invariant-5
+// image-pin rule and the profile-template guard (#90, 10.1). See
+// harness-catalog.ts for the template allow-list and why no credential
+// value can pass through it.
+export * from './harness-catalog.js';
 export * from './network-baselines.js';
 // Composed network-policy shapes (#86, 9.3): the console-side semantic
 // rule/host/policy types the composer and the effective-policy route emit.
