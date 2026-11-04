@@ -34,14 +34,27 @@ const HARNESS_EXISTS: AgentErrorBody = agentError(
 );
 const HARNESS_NOT_FOUND: AgentErrorBody = agentError('harness_not_found', 'harness not found');
 
-function adminRouteErrorHandler(err: FastifyError, req: FastifyRequest, reply: FastifyReply): void {
-  if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
-    reply.code(err.statusCode).send(INVALID_BODY);
-    return;
-  }
-  req.log.error({ err }, 'admin harness route failed');
-  reply.code(500).send(agentError('internal', 'internal error'));
+/** The admin module's one error shape (#90; #91's policy routes reuse it):
+ *  a 4xx from the framework maps to `invalid_body`, everything else is
+ *  logged with the cause and answered as the fixed `internal` body (never
+ *  the message). `label` names the module in the log line so a 500 from the
+ *  network-policy routes is not attributed to the harness catalog (security
+ *  review r1 L3). */
+export function adminRouteErrorHandlerFor(
+  label: string,
+): (err: FastifyError, req: FastifyRequest, reply: FastifyReply) => void {
+  return (err, req, reply) => {
+    if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
+      reply.code(err.statusCode).send(INVALID_BODY);
+      return;
+    }
+    req.log.error({ err }, `${label} route failed`);
+    reply.code(500).send(agentError('internal', 'internal error'));
+  };
 }
+
+/** The harness catalog's handler (the #90 message is unchanged). */
+export const adminRouteErrorHandler = adminRouteErrorHandlerFor('admin harness');
 
 /** A path key outside the fixed five can never exist in the table (the POST
  *  route refuses it), so it answers the same 404 as a deleted row. */

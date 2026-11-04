@@ -7,10 +7,13 @@
 import {
   adminHarnessesPath,
   adminHarnessPath,
+  adminNetworkPolicyPath,
   type CreateHarnessRequest,
+  type GlobalNetworkPolicy,
   type Harness,
   type HarnessCatalogEntry,
   harnessesPath,
+  type UpdateGlobalNetworkPolicyRequest,
   type UpdateHarnessRequest,
 } from '@agents-jukebox/shared';
 import { apiFetch, apiJson, jsonRequest } from './api';
@@ -38,4 +41,17 @@ export function updateHarness(
 
 export async function deleteHarness(key: Harness): Promise<void> {
   await apiFetch(adminHarnessPath(key), { method: 'DELETE' });
+}
+
+/** #91 — the effective admin ceiling (the stored row, or the deployment
+ *  default while no admin has saved one). */
+export function getGlobalNetworkPolicy(): Promise<GlobalNetworkPolicy> {
+  return apiJson<GlobalNetworkPolicy>(adminNetworkPolicyPath());
+}
+
+/** #91 — replace the ceiling (the whole document; last write wins). */
+export function saveGlobalNetworkPolicy(
+  req: UpdateGlobalNetworkPolicyRequest,
+): Promise<GlobalNetworkPolicy> {
+  return apiJson<GlobalNetworkPolicy>(adminNetworkPolicyPath(), jsonRequest('PUT', req));
 }

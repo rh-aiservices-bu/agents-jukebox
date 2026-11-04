@@ -1,4 +1,4 @@
-import { bindHarnessStore } from './admin/index.js';
+import { bindHarnessStore, bindNetworkPolicyStore } from './admin/index.js';
 import {
   bindAgentStore,
   createAgentRuntime,
@@ -25,6 +25,7 @@ import {
 } from './db/index.js';
 import { createGatewayClient } from './gateway/client.js';
 import { buildLoggerOptions, resolveLogLevel } from './logging.js';
+import { ceilingStateFromRow, createNetworkCeilingProvider } from './policy/network-ceiling.js';
 import { readSharedEnv } from './shared-env.js';
 
 async function run(): Promise<void> {
@@ -53,6 +54,18 @@ async function run(): Promise<void> {
   // #87 — the credential relay: built once, passed to both the routes block
   // and the runtime's `listCredentialProviders`.
   const credentialStore = bindCredentialStore(db);
+  // #91 — the DB-backed global network policy: one store + one TTL provider
+  // instance shared by the four consumption sites (routes, runtime, review
+  // projection) and the admin write (which invalidates it). The log sink is
+  // the process console here because the provider is built before
+  // `createApp` (the runtime's own drop reports use `console.warn` too); it
+  // fires once per failed refresh, carrying the error message only.
+  const networkPolicyStore = bindNetworkPolicyStore(db);
+  const networkCeiling = createNetworkCeilingProvider({
+    load: async () =>
+      ceilingStateFromRow(await networkPolicyStore.get(), config.networkGlobalAllow),
+    log: { warn: (obj, msg) => console.warn(msg, obj) },
+  });
   const app = await createApp({
     term: { gateway, config },
     agents: {
@@ -64,6 +77,9 @@ async function run(): Promise<void> {
       // gets below; a forgotten wiring here would silently fall back to
       // the open ['*'] default in app.ts).
       networkGlobalAllow: config.networkGlobalAllow,
+      // #91 — the live ceiling (the same instance the admin write
+      // invalidates); see the four-site comment in policy/network-ceiling.ts.
+      networkCeiling,
       // #111 — the pending network-request drafts: the same gateway client
       // (the service credential) drives the review routes and the badge
       // counts; next to the credentials block above.
@@ -86,6 +102,8 @@ async function run(): Promise<void> {
           providers: config.providers,
           networkGlobalAllow: config.networkGlobalAllow,
         },
+        // #91 — site 3 (create/recreate) reads the same live ceiling.
+        networkCeiling,
         readSharedEnv: () => readSharedEnv(config),
         listCredentialProviders: (agentId) => credentialStore.listProviderNames(agentId),
         // #90 — image/cpu/memory from the catalog row; a missing row falls
@@ -94,8 +112,17 @@ async function run(): Promise<void> {
         deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
       }),
     },
-    // #90 — the admin harness catalog API.
-    admin: { harnessStore },
+    // #90 — the admin harness catalog API. #91 — the DB-backed global
+    // network policy routes (the same store/provider the agents block reads).
+    admin: {
+      harnessStore,
+      networkPolicy: {
+        store: networkPolicyStore,
+        networkCeiling,
+        envGlobalAllow: config.networkGlobalAllow,
+        adminGroup: authConfig.adminGroup,
+      },
+    },
     staticDir: resolveStaticDir(process.env),
     db,
     logger: buildLoggerOptions(resolveLogLevel(process.env)),

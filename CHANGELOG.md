@@ -10,6 +10,41 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Global network policy in the database with an admin API and UI (#91,
+  10.2; ADR-012 amendment 2026-11-04): migration `010` adds the
+  `global_network_policy` singleton (`mode` `allowlist`/`open`,
+  `allowed_hosts`, `blocked_hosts`, `updated_by` = the saving admin's
+  Keycloak sub, `updated_at`). No seed row — the deployment default
+  (`AGENT_NETWORK_GLOBAL_ALLOW`, the chart's `networkPolicy.globalAllow`)
+  stays the fallback until the first admin save, so precedence is saved row
+  > env > compiled-in `["*"]` and an upgrade never silently opens a
+  restricted deployment. `GET`/`PUT /api/admin/network-policy` (both
+  `requireAdmin`) read the effective state (`source: 'database' | 'env'`,
+  `updatedBy`/`updatedAt` null on the fallback) and replace the whole
+  document — entries trimmed/lowercased/deduped, a bare `*` refused (mode
+  `open` is its representation), `allowlist` needing ≥ 1 host, `open`
+  needing an empty allowlist. The blocklist is part of the ceiling with
+  deny precedence: a host in it (or under a blocked `*.domain`) is never a
+  rule, whatever the mode or an allowlist match says, and a host in both
+  lists is blocked. `policy/network-ceiling.ts` is a 15 s TTL provider over
+  the row that all four ceiling consumers read — the effective-policy
+  report, the PUT-config live apply, create/recreate and the
+  pending-review projection — so an admin edit needs no redeploy and the
+  projection no longer disagrees after one (plan-review M1); the admin
+  write invalidates it, a failed refresh serves the last-known ceiling plus
+  one warn, a cold failure fails closed into the callers' sanitized 5xx,
+  and it never falls open to `["*"]`. `EffectivePolicy.network` gains
+  `globalBlock` and `globalAllowSource`, the effective-policy route
+  decorating the source after composing. S11's apply semantics are
+  unchanged (the ceiling composes at the next create, recreate or
+  configuration save; nothing is pushed into a running sandbox). Frontend:
+  the Administration page's Global network policy card — an
+  allow-everything switch, allowed/blocked host chips with add/remove,
+  Save with a success toast, the provenance line and the apply hint. Docs:
+  `api.md` (both routes + the report fields), `overview.md`,
+  `deployment.md` (precedence and TTL), ADR-012 amendment; the chart value
+  is documented as the seed/fallback.
+
 - Harness catalog in the database with admin CRUD (#90, 10.1): migration
   `008` adds `harnesses` — one row per harness key (the fixed five), the
   invariant-5 `name:tag@sha256:<digest>` image pin, `cpu`/`memory` limits,

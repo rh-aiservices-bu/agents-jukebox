@@ -6,6 +6,7 @@
 // validated through the shared allow-list parser: no credential value and no
 // request-driven field (`envVars`, `host`, `id`) can pass (invariant 3).
 import {
+  GLOBAL_NETWORK_HOSTS_MAX,
   HARNESS_CPU_PATTERN,
   HARNESS_DEFAULT_COMMAND_MAX,
   HARNESS_DEFAULT_COMMAND_PATTERN,
@@ -18,8 +19,10 @@ import {
   HARNESS_VOLUME_SIZE_PATTERN,
   type Harness,
   type HarnessProfileTemplate,
+  normalizeAgentHost,
   parseImagePin,
   parseProfileTemplate,
+  type UpdateGlobalNetworkPolicyRequest,
   type UpdateHarnessRequest,
 } from '@agents-jukebox/shared';
 
@@ -442,4 +445,99 @@ export function parseUpdateHarnessBody(body: unknown): Validated<UpdateHarnessRe
   }
 
   return ok(patch);
+}
+
+// #91 — the global network policy body. The whole document is written (last
+// write wins), so unlike the harness PUT every field is required and nothing
+// is optional-but-empty. A bare `*` is refused in either list (mode `open`
+// is its representation); exact hostnames and `*.domain` patterns are legal
+// in BOTH lists (the ceiling matcher applies the same wildcard rule to the
+// allowlist and the blocklist).
+const GLOBAL_NETWORK_POLICY_KEYS = ['mode', 'allowedHosts', 'blockedHosts'] as const;
+
+const INVALID_HOST_MESSAGE = 'entries must be hostnames or *.domain patterns';
+
+function parseNetworkMode(value: unknown): Validated<'allowlist' | 'open'> {
+  if (value === 'allowlist' || value === 'open') {
+    return ok(value);
+  }
+  return fail('invalid_mode', 'mode must be "allowlist" or "open"');
+}
+
+function parseNetworkHostList(
+  value: unknown,
+  field: 'allowedHosts' | 'blockedHosts',
+  code: string,
+): Validated<string[]> {
+  if (!Array.isArray(value)) {
+    return fail(code, `${field} must be an array of hostnames`);
+  }
+  if (value.length > GLOBAL_NETWORK_HOSTS_MAX) {
+    return fail(code, `${field} holds at most ${GLOBAL_NETWORK_HOSTS_MAX} entries`);
+  }
+  const hosts: string[] = [];
+  for (const member of value) {
+    if (typeof member !== 'string' || hasControlChar(member)) {
+      return fail(code, `${field} entries must be plain hostname strings`);
+    }
+    if (member.trim() === '*') {
+      // The open ceiling has its own representation; a bare `*` as an entry
+      // would let the mode and the lists disagree.
+      return fail(code, 'a bare * is not an entry — use mode "open" instead');
+    }
+    const host = normalizeAgentHost(member);
+    if (host === undefined) {
+      return fail(code, `${field} ${INVALID_HOST_MESSAGE}`);
+    }
+    if (!hosts.includes(host)) {
+      hosts.push(host);
+    }
+  }
+  return ok(hosts);
+}
+
+export function parseUpdateGlobalNetworkPolicyBody(
+  body: unknown,
+): Validated<UpdateGlobalNetworkPolicyRequest> {
+  if (!isPlainObject(body)) {
+    return fail('invalid_body', 'request body must be a JSON object');
+  }
+  if (!hasOnlyKeys(body, GLOBAL_NETWORK_POLICY_KEYS)) {
+    return fail('invalid_body', 'request body contains an unsupported field');
+  }
+  const mode = parseNetworkMode(body.mode);
+  if (!mode.ok) {
+    return mode;
+  }
+  const allowedHosts = parseNetworkHostList(
+    body.allowedHosts,
+    'allowedHosts',
+    'invalid_allowed_hosts',
+  );
+  if (!allowedHosts.ok) {
+    return allowedHosts;
+  }
+  const blockedHosts = parseNetworkHostList(
+    body.blockedHosts,
+    'blockedHosts',
+    'invalid_blocked_hosts',
+  );
+  if (!blockedHosts.ok) {
+    return blockedHosts;
+  }
+  if (mode.value === 'allowlist' && allowedHosts.value.length === 0) {
+    // An empty ceiling denies every host: a deploy error, not a policy.
+    return fail('invalid_allowed_hosts', 'allowlist mode needs at least one allowed host');
+  }
+  if (mode.value === 'open' && allowedHosts.value.length > 0) {
+    return fail(
+      'invalid_allowed_hosts',
+      'open mode admits every host — allowedHosts must be empty',
+    );
+  }
+  return ok({
+    mode: mode.value,
+    allowedHosts: allowedHosts.value,
+    blockedHosts: blockedHosts.value,
+  });
 }

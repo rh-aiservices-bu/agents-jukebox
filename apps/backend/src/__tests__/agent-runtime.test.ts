@@ -30,6 +30,7 @@ import { AgentNotFoundError } from '../db/index.js';
 import { composeAgentDriverConfig } from '../driver-config.js';
 import type { AgentCreateRequest, SandboxSummary } from '../gateway/client.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
+import type { CeilingState, NetworkCeilingProvider } from '../policy/network-ceiling.js';
 
 const AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
 const SANDBOX_NAME = agentSandboxName(AGENT_ID);
@@ -359,6 +360,9 @@ function makeRuntimeDeps(opts?: {
   // #90: the catalog row under test; default `undefined` = no row, so every
   // existing test exercises the compiled-defaults fallback.
   getHarness?: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
+  // #91: the live ceiling source; default `undefined` = the static
+  // `networkGlobalAllow` fallback.
+  networkCeiling?: NetworkCeilingProvider;
 }) {
   const gateway = makeGateway(opts?.gateway);
   const bumpGeneration =
@@ -403,6 +407,7 @@ function makeRuntimeDeps(opts?: {
     readSharedEnv,
     listCredentialProviders,
     getHarness,
+    ...(opts?.networkCeiling !== undefined ? { networkCeiling: opts.networkCeiling } : {}),
     deleteTimeoutMs: 45_000,
   });
   return {
@@ -1300,5 +1305,77 @@ describe('network policy at create (#111 approved rows)', () => {
     expect(caught).toBeInstanceOf(AgentRuntimeError);
     expect((caught as AgentRuntimeError).code).toBe('agent_runtime_failed');
     expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
+  });
+});
+
+// #91 site 3 — the create/recreate composition reads the live ceiling through
+// the provider: a blocklisted host never rides the inline spec's
+// `policy.networkPolicies`, and no provider keeps the static
+// `config.networkGlobalAllow` behavior.
+describe('network policy at create — admin ceiling (#91)', () => {
+  function providerWith(state: CeilingState): NetworkCeilingProvider {
+    return { get: async () => state, invalidate: () => {} };
+  }
+
+  function endpointHosts(req: AgentCreateRequest): string[] {
+    return Object.values(req.spec.policy.networkPolicies).flatMap((policy) =>
+      'endpoints' in policy
+        ? (policy.endpoints as Array<{ host?: string }>).flatMap((e) =>
+            typeof e.host === 'string' ? [e.host] : [],
+          )
+        : [],
+    );
+  }
+
+  it('a provider-blocked baseline host is absent from the create request', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      networkCeiling: providerWith({
+        globalAllow: ['*'],
+        globalBlock: ['pypi.org'],
+        source: 'database',
+      }),
+    });
+    await runtime.start(makeAgent());
+    const hosts = endpointHosts(gatewayCall(gateway));
+    expect(hosts).not.toContain('pypi.org');
+    // Unrelated baseline hosts still compose.
+    expect(hosts).toContain('github.com');
+  });
+
+  it('an allowlist provider narrows the composed rules (no baseline outside it)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      networkCeiling: providerWith({
+        globalAllow: ['github.com'],
+        globalBlock: [],
+        source: 'database',
+      }),
+    });
+    await runtime.start(makeAgent());
+    const hosts = endpointHosts(gatewayCall(gateway));
+    expect(hosts).toContain('github.com');
+    expect(hosts).not.toContain('pypi.org');
+  });
+
+  it('a cold provider failure -> agent_runtime_failed before any create', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      networkCeiling: {
+        get: async () => {
+          throw new Error('db down');
+        },
+        invalidate: () => {},
+      },
+    });
+    const caught = await runtime.start(makeAgent()).catch((err: unknown) => err);
+    expect(caught).toBeInstanceOf(AgentRuntimeError);
+    expect((caught as AgentRuntimeError).code).toBe('agent_runtime_failed');
+    expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
+  });
+
+  it('no provider -> the static networkGlobalAllow fallback (pre-#91 behavior)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({ networkGlobalAllow: ['github.com'] });
+    await runtime.start(makeAgent());
+    const hosts = endpointHosts(gatewayCall(gateway));
+    expect(hosts).toContain('github.com');
+    expect(hosts).not.toContain('pypi.org');
   });
 });

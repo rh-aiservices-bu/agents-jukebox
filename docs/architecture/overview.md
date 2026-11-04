@@ -48,7 +48,9 @@ shared PVC at `/sandbox/shared/<name>`,
 a filesystem policy granting exactly those paths under `hard_requirement`
 (invariant 2), a network policy composed from the harness baseline, the
 agent's allowed websites, the pending rules its owner or an admin
-approved, and the admin global allowlist (ADR-012 as amended [M9]),
+approved, and the admin global ceiling (ADR-012 as amended [M9; #91 moved
+it into DB-backed administration: the saved policy, else the deployment
+default]),
 the merged environment — admin shared env → agent env (wins key-for-key
 except #85's reserved names) → derived inference env → `HOME` forced last
 (ADR-012) — and the agent's state and recreated (generation bump) when a
@@ -221,7 +223,10 @@ Implemented today (M7 + M6, M8 in progress, M9 wave 2): `gateway/`, `db/`
 the `agent_config` + `agent_credentials` reference rows, #85; #77: `agents`
 and `agent_shares`, visibility query, share replacement, admin listing
 `listAllAgents`, the approved pending-rule rows #111 writes — `approved-rules-store` over `agent_approved_rules`; #90: `harness-store` over the
-`harnesses` catalog table; migrations `001`–`008`), `admin/` (#90: the
+`harnesses` catalog table; #91: `global-network-policy-store` over the
+`global_network_policy` singleton; migrations `001`–`008` plus `010` —
+`009` is reserved for #94's quota table, which renumbers on integration if it
+lands first), `admin/` (#90: the
 harness catalog — `GET /api/harnesses` (enabled only, the create modal's
 read) plus the four `/api/admin/harnesses` CRUD routes behind
 `requireAdmin`; the table is seeded at boot from `DEFAULT_HARNESS_CATALOG`
@@ -229,7 +234,15 @@ read) plus the four `/api/admin/harnesses` CRUD routes behind
 referenced row is refused (`harness_in_use`), disabling gates new creates
 only — the create path refuses a disabled row (`400 harness_disabled`) and
 the runtime keeps starting existing agents; the credential relay uses a
-non-NULL `profile_template` as its provider profile's base, 9.4), `auth/`, `agents/` (#78: the
+non-NULL `profile_template` as its provider profile's base, 9.4; #91: the
+global network policy — `GET`/`PUT /api/admin/network-policy` over the
+`global_network_policy` singleton behind `requireAdmin`, and
+`policy/network-ceiling.ts`'s TTL provider (15 s, `invalidate()` on the
+admin write) that feeds all four ceiling consumers: the effective-policy
+report, the PUT-config live apply, create/recreate and the pending-review
+projection — so an admin edit needs no redeploy, while the deployment
+default (`AGENT_NETWORK_GLOBAL_ALLOW`, the chart's
+`networkPolicy.globalAllow`) stays the fallback until the first save), `auth/`, `agents/` (#78: the
 agent API and its authorization helper `loadAgentForUser`, routes in
 [`api.md`](api.md) — #85 adds `GET`/`PUT /api/agents/:id/config`;
 issue #79: `agents/volumes.ts` — the per-agent PVC

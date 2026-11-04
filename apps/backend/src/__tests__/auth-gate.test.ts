@@ -17,6 +17,7 @@ import {
 import {
   sessionHeaders,
   TEST_ADMIN,
+  TEST_ADMIN_GROUP,
   TEST_PUBLIC_URL,
   TEST_USER,
   testAuthDeps,
@@ -24,6 +25,7 @@ import {
 } from './helpers/auth.js';
 import { createFakeCredentialGateway, createMemoryCredentialStore } from './helpers/credentials.js';
 import { createMemoryHarnessStore } from './helpers/harnesses.js';
+import { createMemoryNetworkPolicyStore } from './helpers/network-policy.js';
 
 // The gate is global today, so these routes never reach a handler — the
 // stub below is never actually called. It exists so EVERY route module is
@@ -76,7 +78,16 @@ async function createEnumerationApp(): Promise<FastifyInstance> {
       },
     },
     // #90 — the harness catalog routes register with the in-memory store.
-    admin: { harnessStore: createMemoryHarnessStore() },
+    // #91 — the global network policy routes (in-memory store, env fallback)
+    // so the sentinel-url assertion below covers them.
+    admin: {
+      harnessStore: createMemoryHarnessStore(),
+      networkPolicy: {
+        store: createMemoryNetworkPolicyStore(),
+        envGlobalAllow: ['*'],
+        adminGroup: TEST_ADMIN_GROUP,
+      },
+    },
   });
 }
 
@@ -98,6 +109,8 @@ const KNOWN_NON_PUBLIC_ROUTES = [
   '/api/harnesses',
   '/api/admin/harnesses',
   '/api/admin/harnesses/:key',
+  // #91 — the global network policy read/write pair.
+  '/api/admin/network-policy',
 ];
 
 describe('auth gate', () => {

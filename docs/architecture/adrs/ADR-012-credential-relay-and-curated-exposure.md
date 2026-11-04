@@ -4,8 +4,9 @@ Status: decided (2026-10-22, Phase 3 redirection) · amends ADR-006
 (channels) · **amended 2026-10-22** (§ Amendment: pending-rule review,
 policy advisor, exposed services) · **amended 2026-10-23** (§ Amendment:
 credential env var names and profile binaries, #70) · **live-verified
-2026-11-02** (spike S11 on 0.1.5: § Amendment 2026-11-02); M10 verification
-remains for 10.6/10.7
+2026-11-02** (spike S11 on 0.1.5: § Amendment 2026-11-02) · **amended
+2026-11-04** (§ Amendment: DB-backed global network policy, #91) · M10
+verification remains for 10.6/10.7
 
 ## Context
 
@@ -219,6 +220,58 @@ composed allowlist must keep homogeneous rule sets (one inspected rest
 rule or L4-only endpoints per rule) because prover 0.1.5 rejects
 mixed-protocol rules, and must never set `allowedIps` (it replaces the
 SSRF internal-IP check).
+
+## Amendment 2026-11-04 — DB-backed global network policy (#91, 10.2)
+
+Context: § Decision's "Allowed websites" clause marked the chart value
+`networkPolicy.globalAllow` (`AGENT_NETWORK_GLOBAL_ALLOW`) provisional until
+M10 10.2. The env value was parsed once at boot and captured in closures, so
+an operator could not narrow or open the ceiling without a redeploy, and the
+pending-review projection (the `blockedByPolicy`/`blockedHosts` flags) read
+the same boot-time copy — any runtime source would have left the four
+ceiling consumers disagreeing (plan review finding M1).
+
+Decision:
+
+- **The ceiling is a DB-backed singleton** (`global_network_policy`,
+  migration `010`): `mode` (`allowlist` | `open`), `allowed_hosts`,
+  `blocked_hosts`, `updated_by` (the saving admin's Keycloak sub) and
+  `updated_at`. There is NO seed row: an auto-seeded `open` row would
+  silently open a restricted deployment on upgrade, so the env value stays
+  the fallback until the first save. Precedence: saved row > env > the
+  compiled-in `["*"]`.
+- **One provider, four consumers.** `policy/network-ceiling.ts` is a 15 s
+  TTL cache over the row (the `network-request-counts` pattern): the
+  effective-policy report, the PUT-config live apply, create/recreate and
+  the pending-review projection all read it, and the admin write
+  `invalidate()`s it (immediate on the writing replica, TTL-bounded
+  elsewhere — the same order as S11's ~10 s supervisor poll). A failed
+  refresh serves the last-known ceiling plus one warn; a cold failure
+  rejects into the callers' sanitized 5xx mapping. It never falls open to
+  `["*"]`.
+- **Deny precedence and one matcher.** The blocklist is part of the
+  ceiling: a host that matches it is never emitted as a rule, whatever the
+  mode or an allowlist match (`blockedByAdmin: true`, provenance only). An
+  exact host admits only itself and a `*.d` entry admits strictly
+  sub-labels — the SAME rule for the allowlist and the blocklist, and the
+  apex of a wildcard is never covered. A bare `*` is not an entry in either
+  list (`mode: open` is its representation); the write path refuses it.
+- **Admin API and UI.** `GET`/`PUT /api/admin/network-policy`, both behind
+  `requireAdmin`, validating at the boundary (an empty allowlist and a
+  `*` entry are 400s — the composer's empty-ceiling throw stays as
+  belt-and-braces). The effective-policy report gains
+  `network.globalBlock` and `network.globalAllowSource` (`database` |
+  `env`), the groundwork 10.4 (#93) labels build on.
+- **S11 semantics unchanged.** The ceiling is console-side composition: a
+  change is not pushed into a running sandbox, it applies at the agent's
+  next create, recreate or configuration save. `NETWORK_POLICY_APPLY`
+  stays `{ mode: 'live', runningHarnessPicksUp: 'immediately' }`.
+
+Consequences: `networkPolicy.globalAllow` is documented as the
+seed/fallback (deployment.md); the effective ceiling is administered at
+runtime. The blocklist lets an operator deny a host a harness baseline
+would otherwise admit, which the allowlist alone could not express without
+enumerating every other host.
 
 ## Amendment 2026-10-23 — credential env var names and profile binaries (#70)
 

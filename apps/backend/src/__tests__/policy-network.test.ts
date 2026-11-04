@@ -2,7 +2,12 @@
 // composition pipeline (collect → dedupe → ceiling filter → rules →
 // mode) and the proto mapper's grouping contract. Exemplar:
 // `policy-filesystem.test.ts` (flat describe, happy/edge/failure).
-import { HARNESS_BINARIES, HARNESS_NETWORK_BASELINE, type Harness } from '@agents-jukebox/shared';
+import {
+  GLOBAL_NETWORK_HOSTS_MAX,
+  HARNESS_BINARIES,
+  HARNESS_NETWORK_BASELINE,
+  type Harness,
+} from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 
 import { composeNetworkPolicies } from '../gateway/client.js';
@@ -180,6 +185,99 @@ describe('composeEffectiveNetworkPolicy', () => {
       onDroppedRule: (drop) => drops.push(drop),
     });
     expect(drops).toEqual([{ host: 'Not A Host!', port: 443, reason: 'invalid-host' }]);
+  });
+
+  // #91 — the admin blocklist is part of the ceiling (deny precedence).
+  it('blocklist — a blocked baseline host is excluded from rules under ["*"], echo carried', () => {
+    const result = base({ globalBlock: ['pypi.org'] });
+    expect(result.network.mode).toBe('open');
+    expect(result.network.globalBlock).toEqual(['pypi.org']);
+    const pypi = result.network.hosts.find((h) => h.host === 'pypi.org');
+    expect(pypi).toMatchObject({ allowed: false, blockedByAdmin: true });
+    expect(result.network.rules.find((r) => r.host === 'pypi.org')).toBeUndefined();
+    // Everything else still composes.
+    expect(result.network.rules.find((r) => r.host === 'github.com')).toBeDefined();
+  });
+
+  it('deny precedence — a host in BOTH lists is blocked', () => {
+    const result = base({
+      agentHosts: ['github.com'],
+      globalAllow: ['github.com', 'pypi.org'],
+      globalBlock: ['github.com'],
+    });
+    const github = result.network.hosts.find((h) => h.host === 'github.com');
+    expect(github).toMatchObject({ allowed: false, blockedByAdmin: true });
+    expect(result.network.rules.find((r) => r.host === 'github.com')).toBeUndefined();
+    expect(result.network.rules.find((r) => r.host === 'pypi.org')).toBeDefined();
+  });
+
+  it('blocked wildcard *.example.com blocks subdomains (nested too), never the apex', () => {
+    // The matcher itself, then through the composer.
+    expect(adminCeilingAllows(OPEN, 'api.example.com', ['*.example.com'])).toBe(false);
+    expect(adminCeilingAllows(OPEN, 'deep.api.example.com', ['*.example.com'])).toBe(false);
+    expect(adminCeilingAllows(OPEN, 'example.com', ['*.example.com'])).toBe(true);
+    const result = base({
+      agentHosts: ['api.example.com', 'deep.api.example.com', 'example.com'],
+      globalBlock: ['*.example.com'],
+    });
+    for (const blocked of ['api.example.com', 'deep.api.example.com']) {
+      expect(result.network.hosts.find((h) => h.host === blocked)?.blockedByAdmin).toBe(true);
+      expect(result.network.rules.find((r) => r.host === blocked)).toBeUndefined();
+    }
+    const apex = result.network.hosts.find((h) => h.host === 'example.com');
+    expect(apex).toMatchObject({ allowed: true, blockedByAdmin: false });
+  });
+
+  it('a rogue bare * in the blocklist blocks everything (fail-closed)', () => {
+    // The write path and the store both refuse a bare `*` entry; if one
+    // slips through, the matcher must deny, never admit.
+    const result = base({ globalBlock: ['*'] });
+    expect(result.network.rules).toEqual([]);
+    for (const host of result.network.hosts) {
+      expect(host.allowed).toBe(false);
+      expect(host.blockedByAdmin).toBe(true);
+    }
+  });
+
+  it('globalBlock omitted or [] composes byte-identically to pre-#91', () => {
+    const withoutBlock = base({ agentHosts: ['pypi.org'] });
+    const emptyBlock = base({ agentHosts: ['pypi.org'], globalBlock: [] });
+    expect(emptyBlock).toEqual(withoutBlock);
+    expect(withoutBlock.network.globalBlock).toEqual([]);
+  });
+
+  it('the shared ceiling host bound tracks the composer rule budget', () => {
+    // `GLOBAL_NETWORK_HOSTS_MAX` (shared, used by the admin write path)
+    // mirrors the composer's `MAX_RULES`; shared cannot import a backend
+    // constant, so this assertion is the coupling (boundary review r1 L5).
+    expect(GLOBAL_NETWORK_HOSTS_MAX).toBe(MAX_RULES);
+  });
+
+  it('acceptance invariant — no rule is ever emitted for a blocklist-blocked host', () => {
+    for (const fixture of [
+      { globalAllow: OPEN, agentHosts: ['a.example.com'], globalBlock: ['a.example.com'] },
+      {
+        globalAllow: ['github.com', '*.example.com'],
+        agentHosts: ['api.example.com'],
+        globalBlock: ['*.example.com', 'github.com'],
+      },
+      {
+        // Allowlist OPEN, so the blocklist is the only reason this approved
+        // host can be refused (security review r1 L4: the allowlist must not
+        // do the work in a blocklist fixture).
+        globalAllow: OPEN,
+        agentHosts: [],
+        approvedRules: [APPROVED_RULE],
+        globalBlock: ['internal.example.com', 'pypi.org'],
+      },
+    ] as const) {
+      const result = base({ ...fixture });
+      const blocked = result.network.hosts.filter((h) => h.blockedByAdmin).map((h) => h.host);
+      const ruleHosts = result.network.rules.map((r) => r.host);
+      for (const host of blocked) {
+        expect(ruleHosts).not.toContain(host);
+      }
+    }
   });
 });
 

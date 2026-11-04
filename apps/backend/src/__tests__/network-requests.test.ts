@@ -8,7 +8,7 @@ import { Writable } from 'node:stream';
 import type { Agent } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deriveApplyNote } from '../agents/network-requests.js';
 import type { AgentStore } from '../agents/store.js';
 import type { AgentVolumes } from '../agents/volumes.js';
@@ -17,6 +17,7 @@ import type { SessionClaims } from '../auth/session.js';
 import type { ApprovedRuleRowInput } from '../db/index.js';
 import type { DraftChunkView, DraftDecisionResult, DraftPolicyView } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
+import type { CeilingState } from '../policy/network-ceiling.js';
 import {
   createFakeAgentRuntime,
   createFakeAgentVolumes,
@@ -1333,5 +1334,161 @@ describe('deriveApplyNote (#111)', () => {
     expect(deriveApplyNote({ mode: 'live', runningHarnessPicksUp: 'not-until-restart' })).toBe(
       'restart-required',
     );
+  });
+});
+
+// #91 site 4 — M1 regression: the pending-review projection reads the ceiling
+// PER REQUEST through the provider, so an admin edit flips
+// `blockedByPolicy`/`blockedHosts` on the next list call WITHOUT
+// re-registering routes (the boot-time-closure defect the plan review found).
+describe('admin network ceiling in the review projection (#91)', () => {
+  const CHUNK = 'allow_example_com_443';
+
+  function mutableProvider(initial: CeilingState) {
+    let state = initial;
+    return {
+      provider: { get: async () => state, invalidate: () => {} },
+      set(next: CeilingState) {
+        state = next;
+      },
+    };
+  }
+
+  async function setupWithProvider(state: CeilingState, chunkHost = 'example.com') {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const gateway = createFakeDraftPolicyGateway({
+      chunks: [draftChunk({ chunkId: CHUNK, endpoints: [{ host: chunkHost, port: 443 }] })],
+    });
+    const mutable = mutableProvider(state);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        networkGlobalAllow: ['*'],
+        networkCeiling: mutable.provider,
+        drafts: gateway,
+      },
+    });
+    return { app, agentA, mutable, gateway };
+  }
+
+  it('one provider instance feeds both the review list and the effective-policy report', async () => {
+    // app.ts wires the SAME provider into the agent routes and the review
+    // routes (boundary review r1 L3): one instance per app, so an admin
+    // write's invalidate() reaches every surface. Two gets prove both sites
+    // consumed it — a per-site second instance would still pass the state
+    // assertions above but not this call count.
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const provider = vi.fn(async () => ({
+      globalAllow: ['*'] as readonly string[],
+      globalBlock: [] as readonly string[],
+      source: 'env' as const,
+    }));
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        networkGlobalAllow: ['*'],
+        networkCeiling: { get: provider, invalidate: () => {} },
+        drafts: createFakeDraftPolicyGateway({ chunks: [draftChunk({ chunkId: 'c1' })] }),
+      },
+    });
+    try {
+      await withSession(app, OWNER)({ method: 'GET', url: requestsUrl(agentA) });
+      expect(provider).toHaveBeenCalledTimes(1);
+      await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}/effective-policy`,
+      });
+      expect(provider).toHaveBeenCalledTimes(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a ceiling change flips blockedByPolicy on the next list call (no route re-registration)', async () => {
+    const { app, agentA, mutable } = await setupWithProvider({
+      globalAllow: ['*'],
+      globalBlock: [],
+      source: 'env',
+    });
+    try {
+      const first = await withSession(app, OWNER)({ method: 'GET', url: requestsUrl(agentA) });
+      expect(first.statusCode).toBe(200);
+      expect(first.json().requests[0].blockedByPolicy).toBe(false);
+
+      mutable.set({ globalAllow: ['*'], globalBlock: ['example.com'], source: 'database' });
+
+      const second = await withSession(app, OWNER)({ method: 'GET', url: requestsUrl(agentA) });
+      expect(second.statusCode).toBe(200);
+      expect(second.json().requests[0].blockedByPolicy).toBe(true);
+      expect(second.json().requests[0].blockedHosts).toEqual(['example.com']);
+
+      // The ORIGINAL M1 defect was an allowlist change (a boot-time closure
+      // would keep admitting the host); pin that flip too, not only the
+      // blocklist one.
+      mutable.set({ globalAllow: ['github.com'], globalBlock: [], source: 'database' });
+      const third = await withSession(app, OWNER)({ method: 'GET', url: requestsUrl(agentA) });
+      expect(third.statusCode).toBe(200);
+      expect(third.json().requests[0].blockedByPolicy).toBe(true);
+      expect(third.json().requests[0].blockedHosts).toEqual(['example.com']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a blocklisted host: non-admin approve -> 403, admin approve -> 200', async () => {
+    const { app, agentA } = await setupWithProvider({
+      globalAllow: ['*'],
+      globalBlock: ['example.com'],
+      source: 'database',
+    });
+    try {
+      const refused = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: decideUrl(agentA, CHUNK, 'approve'), payload: {} });
+      expect(refused.statusCode).toBe(403);
+      expectErrorBody(refused.json(), 'network_request_blocked_by_policy');
+
+      const allowed = await withSession(
+        app,
+        ADMIN,
+      )({ method: 'POST', url: decideUrl(agentA, CHUNK, 'approve'), payload: {} });
+      expect(allowed.statusCode).toBe(200);
+      expect(allowed.json().decision).toBe('approved');
+      // The decided projection carries the verdict the UI renders.
+      expect(allowed.json().decided.blockedByPolicy).toBe(true);
+      expect(allowed.json().decided.blockedHosts).toEqual(['example.com']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a blocked wildcard covers the chunk subdomain in the projection, not the apex', async () => {
+    const { app, agentA } = await setupWithProvider(
+      { globalAllow: ['*'], globalBlock: ['*.example.com'], source: 'database' },
+      'api.example.com',
+    );
+    try {
+      const res = await withSession(app, OWNER)({ method: 'GET', url: requestsUrl(agentA) });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().requests[0].blockedByPolicy).toBe(true);
+      expect(res.json().requests[0].blockedHosts).toEqual(['api.example.com']);
+    } finally {
+      await app.close();
+    }
   });
 });

@@ -125,13 +125,19 @@ plus per-host provenance.
 
 Success: 200 `EffectivePolicy` (`packages/shared/src/network-policy.ts`):
 `harness`; `network.mode` (`open` when the ceiling is `['*']`, else
-`allowlist`); `network.globalAllow` echoed; `network.binaries` (the
+`allowlist`); `network.globalAllow` echoed; `network.globalBlock` echoed
+(the admin blocklist — a host in it is never a rule, in either mode);
+`network.binaries` (the
 `HARNESS_BINARIES` list the rules were built with); `network.rules` (the
 composed allowlist — baseline ∪ agent ∪ approved filtered by the admin
 ceiling, 443/baseline-agent ports, chunk ports for approved); and
 `network.hosts[]` carrying `sources` (every contributor, order baseline →
 agent → approved), `allowed` and `blockedByAdmin` — a host outside the
-ceiling is provenance-only, never a rule. `apply` is
+ceiling (an allowlist miss OR a blocklist hit) is provenance-only, never a
+rule. `network.globalAllowSource` says where the ceiling came from:
+`database` = the admin-saved global policy (`/api/admin/network-policy`),
+`env` = the deployment default (`AGENT_NETWORK_GLOBAL_ALLOW`) or no wired
+provider. `apply` is
 `{ mode: 'live', runningHarnessPicksUp: 'immediately' }` (S11 Q2/Q3
 verdict: host additions and removals apply live; a running harness's
 next connection picks the change up immediately).
@@ -641,6 +647,49 @@ is how a re-created row stays disabled).
 
 Errors: 401; 403 `origin_mismatch`; 403 `forbidden`; 404
 `harness_not_found`; 409 `harness_in_use`; 500.
+
+### `GET /api/admin/network-policy` (#91)
+
+Who: administrator (`AUTH_ADMIN_GROUP`; the route carries `preHandler:
+app.requireAdmin`, 403 `forbidden` for every other session). The effective
+admin ceiling for agent egress (ADR-012 amendment 2026-11-04): the
+DB-backed singleton when an admin has saved one, otherwise the deployment
+default.
+
+Success: 200 `GlobalNetworkPolicy` (`packages/shared/src/global-network-policy.ts`):
+`mode` (`open` | `allowlist`); `allowedHosts` (empty in `open` mode);
+`blockedHosts` (denied in both modes — a host in both lists is blocked);
+`updatedBy` (the saving admin's Keycloak sub) and `updatedAt` (ISO), both
+`null` while the deployment default is in effect; `source` (`database` |
+`env`). With `source: 'env'` the body is the parsed
+`AGENT_NETWORK_GLOBAL_ALLOW`: `["*"]` → `mode: 'open'`, a host list →
+`mode: 'allowlist'`, and `blockedHosts: []`.
+
+Errors: 401; 403 `forbidden`; 500.
+
+### `PUT /api/admin/network-policy` (#91)
+
+Who: administrator. Replaces the whole document — request JSON
+`UpdateGlobalNetworkPolicyRequest`: `mode` and both host arrays (last write
+wins; the single `INSERT … ON CONFLICT` is atomic across replicas). Entries
+are trimmed, lowercased and deduped; exact hostnames and `*.domain`
+patterns are legal in BOTH lists (a wildcard admits the subdomains, never
+the apex — the same matcher serves the allowlist and the blocklist). A bare
+`*` is never an entry (`mode: 'open'` is its representation); each list
+holds at most 512 entries; `allowlist` mode needs at least one allowed host
+(an empty ceiling would deny every host); `open` mode requires an empty
+`allowedHosts`. `updatedBy` records the caller's Keycloak sub, and the
+write invalidates the in-process ceiling cache, so this replica's four
+consumption sites see it on their next call; other replicas converge within
+the provider's 15 s TTL. The change is not pushed into a running sandbox:
+it applies at the agent's next create, recreate or configuration save (S11
+semantics — the console composes the rules).
+
+Success: 200 the stored `GlobalNetworkPolicy` (with `source: 'database'`).
+
+Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
+`invalid_body` / `invalid_mode` / `invalid_allowed_hosts` /
+`invalid_blocked_hosts`; 500.
 
 ### Websocket `/term/:agentId`
 

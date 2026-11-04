@@ -1,7 +1,7 @@
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import type { Pool } from 'pg';
-import type { HarnessStore } from './admin/index.js';
-import { registerAdminRoutes } from './admin/index.js';
+import type { HarnessStore, NetworkPolicyRouteDeps } from './admin/index.js';
+import { registerAdminRoutes, registerNetworkPolicyRoutes } from './admin/index.js';
 import {
   type AgentLimits,
   type AgentRuntime,
@@ -19,6 +19,7 @@ import type { BackendConfig } from './config.js';
 import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
 import type { GatewayClient } from './gateway/client.js';
+import { type NetworkCeilingProvider, resolveCeiling } from './policy/network-ceiling.js';
 import { registerStatic } from './static.js';
 import { createTermRevocation } from './term/revocation.js';
 import { registerTermRoutes } from './term/term.js';
@@ -39,6 +40,10 @@ export interface CreateAppOptions {
     // predating the key renders nothing → the compiled-in open default
     // applies), so ~25 existing test `createApp` call sites stay unchanged.
     networkGlobalAllow?: readonly string[];
+    // #91 — the live ceiling source (TTL provider over the admin-saved row).
+    // Optional like the rest of the block: absent = `networkGlobalAllow`
+    // above (the pre-#91 behavior), so DB-free test apps stay unchanged.
+    networkCeiling?: NetworkCeilingProvider;
     // #87 — optional like the rest of the block so DB-free/route-less apps
     // keep working; present = the three /api/agents/:id/credentials routes
     // register.
@@ -63,8 +68,9 @@ export interface CreateAppOptions {
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
   // #90 — the harness catalog admin API (`GET /api/harnesses` plus the four
   // `/api/admin/harnesses` routes). Absent = no catalog routes (DB-free
-  // apps); production always wires it (index.ts).
-  admin?: { harnessStore: HarnessStore };
+  // apps); production always wires it (index.ts). #91 — `networkPolicy`
+  // present = the two `/api/admin/network-policy` routes register beside it.
+  admin?: { harnessStore: HarnessStore; networkPolicy?: NetworkPolicyRouteDeps };
   auth?: AuthDeps; // #74 — Keycloak OIDC login; absent = every non-public /api/* route 401s (fail-closed)
   logger?: FastifyServerOptions['logger']; // default false, preserving test silence
 }
@@ -117,6 +123,10 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
     // registrations — the list reads what the decisions invalidate.
     const loadAgentForUser = createAgentAccess({ store, adminGroup });
     const networkGlobalAllow = options.agents.networkGlobalAllow ?? ['*'];
+    // #91 — the live ceiling source shared by the effective-policy report,
+    // the PUT live apply and the pending-review projection (the runtime gets
+    // the same instance from index.ts); absent = the env fallback.
+    const networkCeiling = options.agents.networkCeiling;
     // #90 — hoisted so the credential block below can narrow it (the
     // `drafts` pattern).
     const harnessStore = options.agents.harnessStore;
@@ -138,6 +148,8 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       // #86: nil-safe like the chart — a release predating the key renders
       // nothing, so the compiled-in ['*'] open default applies.
       networkGlobalAllow,
+      // #91 — the live source; absent = the value above.
+      networkCeiling,
       pendingNetworkRequestCounts,
       revocation,
       harnessStore,
@@ -148,7 +160,16 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
         loadAgentForUser,
         adminGroup,
         drafts,
-        ceiling: createNetworkCeiling({ globalAllow: networkGlobalAllow }),
+        // #91 site 4 — one fresh ceiling per request (the TTL provider); the
+        // env fallback when none is wired, so a route-only app behaves as
+        // before.
+        getCeiling: async () => {
+          const ceiling = await resolveCeiling(networkCeiling, networkGlobalAllow);
+          return createNetworkCeiling({
+            globalAllow: ceiling.globalAllow,
+            globalBlock: ceiling.globalBlock,
+          });
+        },
         counts: pendingNetworkRequestCounts,
       });
     }
@@ -179,8 +200,13 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
 
   // #90 — the admin harness catalog: the enabled-only read the create modal
   // needs plus the four admin CRUD routes (`preHandler: app.requireAdmin`).
+  // #91 — the global network policy routes register beside them (same
+  // decorator, same error shape).
   if (options?.admin) {
     registerAdminRoutes(app, { harnessStore: options.admin.harnessStore });
+    if (options.admin.networkPolicy !== undefined) {
+      registerNetworkPolicyRoutes(app, options.admin.networkPolicy);
+    }
   }
 
   registerStatic(app, options?.staticDir);

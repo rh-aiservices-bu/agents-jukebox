@@ -10,6 +10,7 @@ import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
 import { AgentNotFoundError } from '../db/index.js';
 import { buildLoggerOptions } from '../logging.js';
+import type { CeilingState, NetworkCeilingProvider } from '../policy/network-ceiling.js';
 import {
   createFakeAgentRuntime,
   createFakeAgentVolumes,
@@ -3394,5 +3395,167 @@ describe('POST /api/agents harness catalog guard (#90)', () => {
     expect(res.statusCode).toBe(400);
     expectErrorBody(res.json(), 'invalid_harness');
     expect(ctx.volumes.calls).toHaveLength(0);
+  });
+});
+
+// #91 — the live admin ceiling (the TTL provider over the DB-backed policy).
+// Sites 1 (effective-policy report) and 2 (PUT config live apply) read it
+// through the SAME provider instance, so a state change is visible on the
+// next request without re-registering routes.
+describe('admin network ceiling (#91)', () => {
+  let store: AgentStore;
+  let agentA: Agent;
+
+  beforeEach(async () => {
+    store = createMemoryAgentStore();
+    ({ agentA } = await seedAgentFixture(store));
+  });
+
+  /** A mutable provider: `state` can be swapped between calls (the unit
+   *  suite covers the TTL/invalidation mechanics; these tests pin that the
+   *  routes consume the provider rather than a captured value). */
+  function mutableProvider(initial: CeilingState) {
+    let state = initial;
+    return {
+      provider: { get: async () => state, invalidate: () => {} },
+      set(next: CeilingState) {
+        state = next;
+      },
+    };
+  }
+
+  async function setupApp(opts: {
+    provider?: CeilingState;
+    networkCeiling?: NetworkCeilingProvider;
+    statusOf?: 'running' | 'off';
+  }) {
+    const runtime = createFakeAgentRuntime({ statusOf: opts.statusOf ?? 'off' });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        networkGlobalAllow: ['*'],
+        networkCeiling: opts.networkCeiling,
+      },
+    });
+    return { app, runtime };
+  }
+
+  it('site 1: the report follows the provider (blocklist flip, provenance database)', async () => {
+    const mutable = mutableProvider({ globalAllow: ['*'], globalBlock: [], source: 'env' });
+    const { app } = await setupApp({ networkCeiling: mutable.provider });
+    try {
+      const first = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/effective-policy` });
+      expect(first.statusCode).toBe(200);
+      expect(first.json().network.globalAllowSource).toBe('env');
+      expect(first.json().network.globalBlock).toEqual([]);
+      expect(
+        first.json().network.rules.find((r: { host: string }) => r.host === 'pypi.org'),
+      ).toBeDefined();
+
+      // The admin saves a blocklist: no route re-registration, no restart.
+      mutable.set({ globalAllow: ['*'], globalBlock: ['pypi.org'], source: 'database' });
+      const second = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/effective-policy` });
+      expect(second.statusCode).toBe(200);
+      const body = second.json();
+      expect(body.network.globalAllowSource).toBe('database');
+      expect(body.network.globalBlock).toEqual(['pypi.org']);
+      expect(body.network.hosts.find((h: { host: string }) => h.host === 'pypi.org')).toMatchObject(
+        { allowed: false, blockedByAdmin: true },
+      );
+      expect(
+        body.network.rules.find((r: { host: string }) => r.host === 'pypi.org'),
+      ).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('site 2: PUT config composes against the fresh ceiling for the live apply', async () => {
+    const { app, runtime } = await setupApp({
+      statusOf: 'running',
+      networkCeiling: {
+        get: async () => ({ globalAllow: ['*'], globalBlock: ['example.com'], source: 'database' }),
+        invalidate: () => {},
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com', 'allowed.example.org'], env: {} },
+      });
+      expect(res.statusCode).toBe(200);
+      const applies = runtime.calls.filter((c) => c.op === 'applyNetworkPolicy');
+      expect(applies).toHaveLength(1);
+      const rules = applies[0]?.rules ?? [];
+      // The blocked host never reaches the sandbox; the sibling does.
+      expect(rules.find((r) => r.host === 'example.com')).toBeUndefined();
+      expect(rules.find((r) => r.host === 'allowed.example.org')).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a cold provider failure -> 502 on the report (fail-closed, sanitized)', async () => {
+    const { app } = await setupApp({
+      networkCeiling: {
+        get: async () => {
+          throw new Error('db down');
+        },
+        invalidate: () => {},
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/effective-policy` });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'agent_runtime_failed');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a cold provider failure on the PUT config persists nothing (fail-closed)', async () => {
+    const { app, runtime } = await setupApp({
+      statusOf: 'running',
+      networkCeiling: {
+        get: async () => {
+          throw new Error('db down');
+        },
+        invalidate: () => {},
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'agent_runtime_failed');
+      expect(runtime.calls.filter((c) => c.op === 'applyNetworkPolicy')).toEqual([]);
+      // The pre-persist compose failed, so the stored config is untouched.
+      expect((await store.getConfig(agentA.id)).allowedHosts).toEqual([]);
+    } finally {
+      await app.close();
+    }
   });
 });

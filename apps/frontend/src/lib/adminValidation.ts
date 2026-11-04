@@ -14,6 +14,7 @@ import {
   HARNESS_PIN_METADATA_MAX_LENGTH,
   HARNESS_VOLUME_SIZE_PATTERN,
   type HarnessProfileTemplate,
+  normalizeAgentHost,
   parseImagePin,
   parseProfileTemplate,
 } from '@agents-jukebox/shared';
@@ -171,4 +172,30 @@ export function parseHarnessProfileTemplateText(text: string): TemplateTextParse
     return { ok: false, error: result.message };
   }
   return { ok: true, value: result.value };
+}
+
+// #91 — the global network policy's host entries. Unlike the agent config's
+// allowed websites, the ceiling ACCEPTS `*.domain` wildcards (the matcher
+// admits the subdomains, never the apex); a bare `*` is not an entry
+// (mode "open" is its representation).
+export const CEILING_HOST_REQUIRED = 'Enter a hostname.';
+export const CEILING_HOST_INVALID = 'Use a hostname or a *.domain pattern.';
+export const CEILING_HOST_BARE_STAR = 'Use mode "open" instead of a bare * entry.';
+export const CEILING_HOST_DUPLICATE = 'This host is already in the list.';
+
+export function validateCeilingHost(value: string, list: readonly string[]): string | undefined {
+  if (value === '') {
+    return CEILING_HOST_REQUIRED;
+  }
+  const normalized = value.trim().toLowerCase();
+  if (normalized === '*') {
+    return CEILING_HOST_BARE_STAR;
+  }
+  if (normalizeAgentHost(normalized) === undefined) {
+    return CEILING_HOST_INVALID;
+  }
+  if (list.includes(normalized)) {
+    return CEILING_HOST_DUPLICATE;
+  }
+  return undefined;
 }

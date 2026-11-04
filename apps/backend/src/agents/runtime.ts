@@ -36,6 +36,7 @@ import {
 import { harnessEnvironment } from '../launch/inference-env.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 import { composeEffectiveNetworkPolicy } from '../policy/network.js';
+import { type NetworkCeilingProvider, resolveCeiling } from '../policy/network-ceiling.js';
 import type { AgentStore } from './store.js';
 import { AGENT_LABEL_KEY } from './volumes.js';
 
@@ -315,6 +316,11 @@ export function createAgentRuntime(deps: {
     // error, not an open ceiling.
     networkGlobalAllow: readonly string[];
   };
+  // #91 — the live ceiling source (the TTL provider over the admin-saved
+  // row); absent = `config.networkGlobalAllow` above, so the create path
+  // behaves exactly as before for a DB-free app. Deliberately NOT inside
+  // `config`: that bag is plain data, this is an I/O source.
+  networkCeiling?: NetworkCeilingProvider;
   readSharedEnv: () => Promise<Record<string, string>>;
   // #87 — the credential relay's provider names for one agent, read at
   // create/recreate (attach by name; a credential added to a running
@@ -334,6 +340,7 @@ export function createAgentRuntime(deps: {
     gateway,
     store,
     config,
+    networkCeiling,
     readSharedEnv,
     listCredentialProviders,
     getHarness,
@@ -382,6 +389,11 @@ export function createAgentRuntime(deps: {
     // fail-closed, never a silently unenforced host.
     let networkRules: readonly NetworkPolicyRule[];
     try {
+      // #91 site 3 — the live ceiling (TTL provider over the admin-saved
+      // row), read inside the composition try so a cold provider failure is
+      // the sanitized `agent_runtime_failed` below: fail-closed, nothing
+      // unenforced launches.
+      const ceiling = await resolveCeiling(networkCeiling, config.networkGlobalAllow);
       const effective: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness } =
         composeEffectiveNetworkPolicy({
           harness: agent.harness,
@@ -392,7 +404,8 @@ export function createAgentRuntime(deps: {
           // question 2). A failed read surfaces as
           // `agent_runtime_failed` (fail-closed, below).
           approvedRules: await store.listApprovedNetworkRules(agent.id),
-          globalAllow: config.networkGlobalAllow,
+          globalAllow: ceiling.globalAllow,
+          globalBlock: ceiling.globalBlock,
           // #171: a stored row the composer cannot represent is dropped
           // with a console.warn (the composeAgentEnvironment pattern
           // above) instead of failing the create.

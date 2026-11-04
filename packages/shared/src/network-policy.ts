@@ -1,3 +1,4 @@
+import type { GlobalNetworkPolicySource } from './global-network-policy.js';
 import type { Harness } from './index.js';
 
 export type NetworkHostSource = 'baseline' | 'agent' | 'approved';
@@ -30,6 +31,15 @@ export interface EffectivePolicy {
   network: {
     mode: 'open' | 'allowlist';
     globalAllow: readonly string[]; // ['*'] when open
+    // #91 — the ceiling's blocklist echoed back (deny precedence: a host
+    // here is never a rule, whatever the mode or an allowlist match says).
+    // `[]` while the env fallback is in effect.
+    globalBlock: readonly string[];
+    // #91 — where the ceiling came from. Optional because the pure composer
+    // does not know the source; the effective-policy route decorates the
+    // response after composing (`database` = an admin-saved row, `env` =
+    // the deployment default).
+    globalAllowSource?: GlobalNetworkPolicySource;
     binaries: readonly string[]; // the S8 list the rules were built with
     rules: readonly NetworkPolicyRule[];
     hosts: readonly EffectiveNetworkHost[];

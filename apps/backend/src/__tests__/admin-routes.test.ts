@@ -5,17 +5,19 @@
 // anonymous caller gets the global gate's 401. Every refusal pins the
 // unified `{ error: { code, message } }` shape.
 import type { FastifyInstance } from 'fastify';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { DEFAULT_HARNESS_CATALOG } from '../config.js';
 import {
   sessionHeaders,
   TEST_ADMIN,
+  TEST_ADMIN_GROUP,
   TEST_USER,
   testAuthDeps,
   withSession,
 } from './helpers/auth.js';
 import { createMemoryHarnessStore } from './helpers/harnesses.js';
+import { createMemoryNetworkPolicyStore } from './helpers/network-policy.js';
 
 /** Pins the unified error shape and the expected code in one call. */
 function expectErrorBody(body: unknown, code: string): void {
@@ -467,5 +469,244 @@ describe('DELETE /api/admin/harnesses/:key', () => {
     });
     expect(res.statusCode).toBe(404);
     expectErrorBody(res.json(), 'harness_not_found');
+  });
+});
+
+// #91 — `/api/admin/network-policy`: the effective-ceiling read (the stored
+// row, or the deployment default before the first save), the whole-document
+// write, the boundary validation and the provider invalidation. Its own app:
+// the env fallback and the invalidation spy are per-test.
+describe('/api/admin/network-policy (#91)', () => {
+  const PATH = '/api/admin/network-policy';
+
+  async function setup(opts?: { envGlobalAllow?: readonly string[]; withProvider?: boolean }) {
+    const store = createMemoryNetworkPolicyStore();
+    const invalidate = vi.fn();
+    const provider = {
+      get: vi.fn(async () => ({
+        globalAllow: ['*'] as readonly string[],
+        globalBlock: [] as readonly string[],
+        source: 'env' as const,
+      })),
+      invalidate,
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      admin: {
+        harnessStore: createMemoryHarnessStore(),
+        networkPolicy: {
+          store,
+          ...(opts?.withProvider === false ? {} : { networkCeiling: provider }),
+          envGlobalAllow: opts?.envGlobalAllow ?? ['*'],
+          adminGroup: TEST_ADMIN_GROUP,
+        },
+      },
+    });
+    return { app, store, provider, invalidate };
+  }
+
+  it('GET with no row -> the env fallback as an open ceiling, updatedBy null', async () => {
+    const { app } = await setup();
+    try {
+      const res = await withSession(app, TEST_ADMIN)({ method: 'GET', url: PATH });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({
+        mode: 'open',
+        allowedHosts: [],
+        blockedHosts: [],
+        updatedBy: null,
+        updatedAt: null,
+        source: 'env',
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GET with an allowlist env default -> mode allowlist, the parsed entries', async () => {
+    const { app } = await setup({ envGlobalAllow: ['github.com', '*.example.com'] });
+    try {
+      const res = await withSession(app, TEST_ADMIN)({ method: 'GET', url: PATH });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({
+        mode: 'allowlist',
+        allowedHosts: ['github.com', '*.example.com'],
+        source: 'env',
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('PUT stores the document with updatedBy = the admin sub, invalidates the provider, GET then reports database', async () => {
+    const { app, store, invalidate } = await setup();
+    try {
+      const put = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: PATH,
+        payload: {
+          mode: 'allowlist',
+          allowedHosts: ['GitHub.com', 'github.com', '*.example.com'],
+          blockedHosts: ['evil.example.com'],
+        },
+      });
+      expect(put.statusCode).toBe(200);
+      expect(put.json()).toMatchObject({
+        mode: 'allowlist',
+        // normalized + deduped (the trim/lowercase the composer compares on)
+        allowedHosts: ['github.com', '*.example.com'],
+        blockedHosts: ['evil.example.com'],
+        updatedBy: 'admin-sub',
+        source: 'database',
+      });
+      expect(store.current()).toMatchObject({ updatedBy: 'admin-sub' });
+      expect(invalidate).toHaveBeenCalledTimes(1);
+
+      const get = await withSession(app, TEST_ADMIN)({ method: 'GET', url: PATH });
+      expect(get.statusCode).toBe(200);
+      expect(get.json()).toMatchObject({
+        mode: 'allowlist',
+        allowedHosts: ['github.com', '*.example.com'],
+        source: 'database',
+        updatedBy: 'admin-sub',
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('PUT mode open clears the allowlist semantics and keeps the blocklist', async () => {
+    const { app } = await setup();
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: PATH,
+        payload: { mode: 'open', allowedHosts: [], blockedHosts: ['telemetry.example.com'] },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({
+        mode: 'open',
+        allowedHosts: [],
+        blockedHosts: ['telemetry.example.com'],
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    [
+      'an empty allowlist in allowlist mode',
+      { mode: 'allowlist', allowedHosts: [], blockedHosts: [] },
+      'invalid_allowed_hosts',
+    ],
+    [
+      'hosts present in open mode',
+      { mode: 'open', allowedHosts: ['github.com'], blockedHosts: [] },
+      'invalid_allowed_hosts',
+    ],
+    [
+      'a bare * entry',
+      { mode: 'allowlist', allowedHosts: ['*'], blockedHosts: [] },
+      'invalid_allowed_hosts',
+    ],
+    [
+      'an invalid hostname',
+      { mode: 'allowlist', allowedHosts: ['not a host!'], blockedHosts: [] },
+      'invalid_allowed_hosts',
+    ],
+    [
+      'an IP literal in the blocklist',
+      { mode: 'open', allowedHosts: [], blockedHosts: ['8.8.8.8'] },
+      'invalid_blocked_hosts',
+    ],
+    ['an unknown mode', { mode: 'denyall', allowedHosts: [], blockedHosts: [] }, 'invalid_mode'],
+    [
+      'an unknown field',
+      { mode: 'open', allowedHosts: [], blockedHosts: [], extra: 1 },
+      'invalid_body',
+    ],
+    ['a non-object body', [], 'invalid_body'],
+  ])('%s -> 400', async (_label, payload, code) => {
+    const { app, store } = await setup();
+    try {
+      const res = await withSession(app, TEST_ADMIN)({ method: 'PUT', url: PATH, payload });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), code);
+      // Nothing written.
+      expect(store.current()).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('authorization: non-admin 403, anonymous 401 on both methods', async () => {
+    const { app } = await setup();
+    try {
+      for (const method of ['GET', 'PUT'] as const) {
+        const user = await withSession(
+          app,
+          TEST_USER,
+        )({
+          method,
+          url: PATH,
+          payload:
+            method === 'PUT' ? { mode: 'open', allowedHosts: [], blockedHosts: [] } : undefined,
+        });
+        expect(user.statusCode, `${method} non-admin`).toBe(403);
+        expectErrorBody(user.json(), 'forbidden');
+        const anon = await app.inject({
+          method,
+          url: PATH,
+          payload:
+            method === 'PUT' ? { mode: 'open', allowedHosts: [], blockedHosts: [] } : undefined,
+        });
+        expect(anon.statusCode, `${method} anonymous`).toBe(401);
+        expectErrorBody(anon.json(), 'unauthenticated');
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('foreign Origin on the PUT -> 403 origin_mismatch', async () => {
+    const { app } = await setup();
+    try {
+      const { cookie } = sessionHeaders(app, TEST_ADMIN);
+      const res = await app.inject({
+        method: 'PUT',
+        url: PATH,
+        headers: { cookie, origin: 'https://evil.example' },
+        payload: { mode: 'open', allowedHosts: [], blockedHosts: [] },
+      });
+      expect(res.statusCode).toBe(403);
+      expectErrorBody(res.json(), 'origin_mismatch');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('no provider wired: the write still lands and is readable (the TTL applies)', async () => {
+    const { app, store } = await setup({ withProvider: false });
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: PATH,
+        payload: { mode: 'allowlist', allowedHosts: ['github.com'], blockedHosts: [] },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(store.current()).toMatchObject({ allowedHosts: ['github.com'] });
+    } finally {
+      await app.close();
+    }
   });
 });

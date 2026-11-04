@@ -75,14 +75,18 @@ export type DraftPolicyGateway = Pick<
 >;
 
 // The admin ceiling seam: delegates to `adminCeilingAllows`
-// (policy/network.ts) — never a second matcher.
+// (policy/network.ts) — never a second matcher. #91: the blocklist rides the
+// same call (deny precedence is the matcher's, not this route's).
 export interface NetworkCeiling {
   allows(host: string): boolean;
 }
 
-export function createNetworkCeiling(opts: { globalAllow: readonly string[] }): NetworkCeiling {
+export function createNetworkCeiling(opts: {
+  globalAllow: readonly string[];
+  globalBlock?: readonly string[];
+}): NetworkCeiling {
   return {
-    allows: (host) => adminCeilingAllows(opts.globalAllow, host),
+    allows: (host) => adminCeilingAllows(opts.globalAllow, host, opts.globalBlock ?? []),
   };
 }
 
@@ -91,7 +95,11 @@ export interface NetworkRequestRouteDeps {
   loadAgentForUser: LoadAgentForUser;
   adminGroup: string | undefined;
   drafts: DraftPolicyGateway;
-  ceiling: NetworkCeiling;
+  // #91 — read FRESH at every request (the TTL ceiling provider, site 4 of
+  // the four-site resolution): the projection must follow an admin edit
+  // without re-registering routes. A rejection reaches the route error
+  // handler (logged 500 — fail-closed, the callers' sanitized mapping).
+  getCeiling: () => Promise<NetworkCeiling>;
   counts: PendingNetworkRequestCounts;
 }
 
@@ -268,7 +276,7 @@ export function registerNetworkRequestRoutes(
   app: FastifyInstance,
   deps: NetworkRequestRouteDeps,
 ): void {
-  const { store, loadAgentForUser, adminGroup, drafts, ceiling, counts } = deps;
+  const { store, loadAgentForUser, adminGroup, drafts, getCeiling, counts } = deps;
 
   // 1. List — the pending set for one agent. A vanished sandbox
   // (`not_found`) answers 200 with `sandboxPresent: false` (unprobed on a
@@ -302,6 +310,11 @@ export function registerNetworkRequestRoutes(
         );
         return reply.code(502).send(NETWORK_REQUESTS_UNAVAILABLE);
       }
+      // #91 site 4 — the ceiling is read per request (TTL-cached provider),
+      // so a projection follows an admin edit without a restart. A cold
+      // provider failure fails the request closed through the route error
+      // handler rather than projecting against an unknown ceiling.
+      const ceiling = await getCeiling();
       const projected = projectRequests(policy.chunks, ceiling);
       const response: NetworkRequestsResponse = {
         ...projected,
@@ -345,6 +358,9 @@ export function registerNetworkRequestRoutes(
         // nothing leaks.
         return reply.code(404).send(NETWORK_REQUEST_NOT_FOUND);
       }
+      // #91 site 4 — the ceiling decides the 403 refusal below and the
+      // recorded/blocked projection, so it is read before `projectChunk`.
+      const ceiling = await getCeiling();
       // Ceiling + unsupported-host projection (approve only) — the SAME
       // helpers as the list (projectChunk): normalizeAgentHost before the
       // ceiling compare (an exact lowercase compare after trim+lowercase —
@@ -534,6 +550,9 @@ export function registerNetworkRequestRoutes(
       if (chunk === undefined) {
         return reply.code(404).send(NETWORK_REQUEST_NOT_FOUND);
       }
+      // #91 site 4 — the decision response's `decided` projection carries
+      // the ceiling verdict, so the fresh ceiling is read here too.
+      const ceiling = await getCeiling();
       const projectedChunk = projectChunk(chunk, ceiling);
       try {
         await drafts.rejectDraftChunk(

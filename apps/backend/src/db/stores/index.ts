@@ -44,6 +44,12 @@ export {
   recordApprovedNetworkRule,
 } from './approved-rules-store.js';
 export {
+  type GlobalNetworkPolicyRow,
+  getGlobalNetworkPolicy,
+  type UpsertGlobalNetworkPolicyInput,
+  upsertGlobalNetworkPolicy,
+} from './global-network-policy-store.js';
+export {
   type CreateHarnessRowInput,
   countAgentsForHarness,
   type DeleteHarnessOutcome,

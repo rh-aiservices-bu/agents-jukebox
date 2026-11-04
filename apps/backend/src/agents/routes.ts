@@ -27,6 +27,7 @@ import {
   AgentSandboxNameTakenError,
 } from '../db/index.js';
 import { composeEffectiveNetworkPolicy, NETWORK_POLICY_APPLY } from '../policy/network.js';
+import { type NetworkCeilingProvider, resolveCeiling } from '../policy/network-ceiling.js';
 import type { TermRevocation } from '../term/revocation.js';
 import {
   AGENT_BUSY,
@@ -73,6 +74,11 @@ export interface AgentRouteDeps {
   // the opposite of `tickets`): a forgotten wiring is a compile error, not
   // a silently open ceiling in the effective-policy report.
   networkGlobalAllow: readonly string[];
+  // #91 — the live ceiling source (the TTL provider over the admin-saved
+  // `global_network_policy` row). Optional like `tickets`: absent = the
+  // `networkGlobalAllow` fallback above, so the ~25 existing createApp call
+  // sites stay unchanged and a DB-free app behaves exactly as before.
+  networkCeiling?: NetworkCeilingProvider;
   // #111 — optional like `tickets` so the ~25 existing createApp call
   // sites stay unchanged; present = the list handler fills
   // `pendingNetworkRequests` (absent = no badge).
@@ -220,6 +226,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     runtime,
     tickets,
     networkGlobalAllow,
+    networkCeiling,
     pendingNetworkRequestCounts,
     revocation,
     harnessStore,
@@ -446,16 +453,20 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         return reply.code(lookup.status).send(lookup.body);
       }
       const config = await deps.store.getConfig(lookup.agent.id);
-      let composed: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness };
       try {
-        composed = composeEffectiveNetworkPolicy({
+        // #91 site 1 — the live ceiling (TTL provider over the admin-saved
+        // row); a cold provider failure is a sanitized 502 below, never a
+        // report composed against an unknown ceiling.
+        const ceiling = await resolveCeiling(networkCeiling, networkGlobalAllow);
+        const composed = composeEffectiveNetworkPolicy({
           harness: lookup.agent.harness,
           agentHosts: config.allowedHosts,
           // #111: the stored approved rows (the console's copy of what the
           // gateway approved) — the report's provenance matches the
           // composed policy (#111 contract).
           approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
-          globalAllow: networkGlobalAllow,
+          globalAllow: ceiling.globalAllow,
+          globalBlock: ceiling.globalBlock,
           // #171: a stored row the composer cannot represent is dropped
           // with a warn (agent + host) instead of failing the report.
           onDroppedRule: (drop) =>
@@ -469,6 +480,14 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
               'agent effective-policy: approved rule dropped (unrepresentable)',
             ),
         });
+        return reply.code(200).send({
+          ...composed,
+          apply: NETWORK_POLICY_APPLY,
+          // #91 — the provenance the pure composer cannot know: 'database'
+          // when the admin policy is in effect, 'env' for the deployment
+          // default. #93's admin-origin labels read this.
+          network: { ...composed.network, globalAllowSource: ceiling.source },
+        });
       } catch (err) {
         // A stored wildcard host (a pre-#86 row) is a sanitized 502, cause
         // logged — never the composition error in the body.
@@ -478,7 +497,6 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         );
         return reply.code(502).send(AGENT_RUNTIME_FAILED);
       }
-      return reply.code(200).send({ ...composed, apply: NETWORK_POLICY_APPLY });
     },
   );
 
@@ -602,6 +620,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // the composer; anything else it throws is a server-side bug.
       let composed: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness };
       try {
+        // #91 site 2 — the live ceiling (TTL provider over the admin-saved
+        // row), read BEFORE the pre-persist compose: a cold provider failure
+        // is the sanitized 502 below, with nothing persisted and nothing
+        // applied.
+        const ceiling = await resolveCeiling(networkCeiling, networkGlobalAllow);
         composed = composeEffectiveNetworkPolicy({
           harness: lookup.agent.harness,
           agentHosts: v.value.allowedHosts,
@@ -610,7 +633,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           // them would wipe every approved rule off a running sandbox
           // (cross-issue contract, blueprint resolved question 2).
           approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
-          globalAllow: networkGlobalAllow,
+          globalAllow: ceiling.globalAllow,
+          globalBlock: ceiling.globalBlock,
           // #171: a stored row the composer cannot represent is dropped
           // with a warn (agent + host) instead of failing the live apply.
           onDroppedRule: (drop) =>

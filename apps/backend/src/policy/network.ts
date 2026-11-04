@@ -44,33 +44,48 @@ export const NETWORK_POLICY_APPLY = {
   runningHarnessPicksUp: 'immediately',
 } as const;
 
+/** One ceiling entry vs one host — the matcher BOTH lists use (never a
+ *  second matcher, #91): exact equality admits, and a `*.d` entry admits
+ *  `entry` iff `entry` ends with `.d` and has strictly more labels than `d`.
+ *  The apex `d` is NOT covered by `*.d` (stricter = the safe failure mode;
+ *  ops list the apex explicitly). A bare `*` is not an entry in either list
+ *  (`mode: 'open'` is its representation) and never matches here. */
+function ceilingEntryMatches(ceiling: string, entry: string): boolean {
+  if (ceiling === entry) {
+    return true;
+  }
+  if (ceiling.startsWith('*.')) {
+    const labels = ceiling.slice(2).split('.');
+    const entryLabels = entry.split('.');
+    return entry.endsWith(`.${ceiling.slice(2)}`) && entryLabels.length > labels.length;
+  }
+  return false;
+}
+
 /** The admin ceiling check (fail-closed): a host is admitted only when it
  *  is provably inside the ceiling.
- *  - `['*']` (the loader guarantees `*` is alone) admits everything;
- *  - exact equality with a ceiling entry admits;
- *  - a ceiling entry `*.d` admits `entry` iff `entry` ends with `.d` and
- *    has strictly more labels than `d` — `api.example.com` and
- *    `*.api.example.com` are admitted by `*.example.com`; the apex
- *    `example.com` is NOT (stricter = the safe failure mode; ops list
- *    the apex explicitly);
+ *  - #91 deny precedence — a host matching the BLOCKLIST is refused first,
+ *    whatever the mode or an allowlist match says (a host in both lists is
+ *    blocked). A rogue bare `*` in the blocklist blocks everything (the
+ *    write path and the store both refuse it; fail-closed if one slips).
+ *  - `['*']` (the loader guarantees `*` is alone) admits everything else;
+ *  - then `ceilingEntryMatches` over the allowlist entries;
  *  - anything unproven is refused. */
-export function adminCeilingAllows(globalAllow: readonly string[], entry: string): boolean {
+export function adminCeilingAllows(
+  globalAllow: readonly string[],
+  entry: string,
+  globalBlock: readonly string[] = [],
+): boolean {
+  if (
+    globalBlock.includes('*') ||
+    globalBlock.some((blocked) => ceilingEntryMatches(blocked, entry))
+  ) {
+    return false;
+  }
   if (globalAllow[0] === '*') {
     return true;
   }
-  for (const ceiling of globalAllow) {
-    if (ceiling === entry) {
-      return true;
-    }
-    if (ceiling.startsWith('*.')) {
-      const labels = ceiling.slice(2).split('.');
-      const entryLabels = entry.split('.');
-      if (entry.endsWith(`.${ceiling.slice(2)}`) && entryLabels.length > labels.length) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return globalAllow.some((ceiling) => ceilingEntryMatches(ceiling, entry));
 }
 
 /** Compose the effective per-agent network policy: baseline ∪ agent ∪
@@ -99,7 +114,10 @@ export function composeEffectiveNetworkPolicy(input: {
   harness: Harness;
   agentHosts: readonly string[]; // AgentConfig.allowedHosts (#85)
   approvedRules: readonly ApprovedNetworkRule[]; // agent_approved_rules rows (#111), read at the three composition sites
-  globalAllow: readonly string[]; // BackendConfig.networkGlobalAllow
+  globalAllow: readonly string[]; // BackendConfig.networkGlobalAllow / the admin policy's allowlist
+  // #91 — the admin policy's blocklist (deny precedence). Omitted = `[]`
+  // (the env fallback path composes byte-identically to pre-#91).
+  globalBlock?: readonly string[];
   binaries?: readonly string[]; // default HARNESS_BINARIES[harness]
   // #171 — receives every dropped `approved` row: the RAW host (the only
   // representation that exists for an unnormalizable one), its port as
@@ -193,13 +211,16 @@ export function composeEffectiveNetworkPolicy(input: {
   }
 
   // 3. Ceiling filter — a host not provably inside the ceiling is never
-  //    emitted as a rule (the acceptance invariant). A baseline/agent
-  //    host gets the default (port 443, harness binaries) entry; an
+  //    emitted as a rule (the acceptance invariant). #91: the blocklist is
+  //    part of the ceiling (deny precedence), so a blocked host gets
+  //    `blockedByAdmin: true` exactly like an allowlist miss. A baseline/
+  //    agent host gets the default (port 443, harness binaries) entry; an
   //    approved-only host does not (its rule comes from the chunk).
+  const globalBlock = input.globalBlock ?? [];
   const binaries = input.binaries ?? HARNESS_BINARIES[input.harness];
   const allowedEntries: Array<{ host: string; rule?: ApprovedNetworkRule }> = [];
   for (const entry of hosts) {
-    if (adminCeilingAllows(input.globalAllow, entry.host)) {
+    if (adminCeilingAllows(input.globalAllow, entry.host, globalBlock)) {
       entry.allowed = true;
       if (entry.sources.includes('baseline') || entry.sources.includes('agent')) {
         allowedEntries.push({ host: entry.host });
@@ -239,12 +260,14 @@ export function composeEffectiveNetworkPolicy(input: {
     throw new Error(`composed network policy exceeds ${MAX_RULES} rules (${rules.length})`);
   }
 
-  // 5. Mode: `'*'` in the ceiling = open.
+  // 5. Mode: `'*'` in the ceiling = open. #91 echoes the blocklist so every
+  //    report can explain a `blockedByAdmin` host without a second read.
   return {
     harness: input.harness,
     network: {
       mode: hasStar ? 'open' : 'allowlist',
       globalAllow: input.globalAllow,
+      globalBlock,
       binaries,
       rules,
       hosts,

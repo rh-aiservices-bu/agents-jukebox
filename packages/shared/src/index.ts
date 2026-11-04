@@ -39,6 +39,10 @@ export * from './agent-config.js';
 // Agent entity and shares (ADR-010, ADR-011, #77).
 export * from './agents.js';
 export * from './auth.js';
+// Admin global network policy wire types, the list bound and the path
+// builder (#91, 10.2). See global-network-policy.ts for the no-bare-`*`
+// rule and why the ceiling is non-secret.
+export * from './global-network-policy.js';
 // Per-harness network egress baselines (#71), derived from ccbox's
 // firewall-domains*.txt. See network-baselines.ts for provenance and the
 // refresh procedure.
