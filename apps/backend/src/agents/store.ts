@@ -53,7 +53,7 @@ export interface AgentStore {
   // #85: one row per agent; a missing row reads as the empty config (version 0).
   getConfig(id: string): Promise<AgentConfig>;
   replaceConfig(id: string, input: UpdateAgentConfigRequest): Promise<AgentConfig | undefined>;
-  // #87/#111 call this; always bumps.
+  // The #87 credential routes and the PUT-config failure paths call this; always bumps.
   bumpConfigVersion(id: string): Promise<AgentConfig | undefined>;
   // #86/#88's composer calls this after a successful gateway create; #85 ships it unwired.
   markConfigApplied(id: string, generation: number): Promise<AgentConfig | undefined>;
