@@ -397,7 +397,13 @@ function makeRuntimeDeps(opts?: {
   const getHarness = opts?.getHarness ?? vi.fn(async (_harness: Harness) => undefined);
   const runtime = createAgentRuntime({
     gateway,
-    store: { bumpGeneration, getConfig, markConfigApplied, listApprovedNetworkRules },
+    store: {
+      bumpGeneration,
+      getConfig,
+      markConfigApplied,
+      listApprovedNetworkRules,
+      getPolicyOverride: vi.fn(async (_agentId: string) => undefined),
+    },
     config: {
       workspace: 'default',
       harnessCatalog: harnessCatalogFixture(),
@@ -1266,7 +1272,12 @@ describe('network policy at create (#111 approved rows)', () => {
   it('the composed network_policies include an approved row host/port/binaries', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
       listApprovedNetworkRules: vi.fn(async () => [
-        { host: 'internal.example.com', port: 8443, binaries: ['/usr/bin/node-24'] },
+        {
+          host: 'internal.example.com',
+          port: 8443,
+          binaries: ['/usr/bin/node-24'],
+          origin: 'denial' as const,
+        },
       ]),
     });
     await runtime.start(makeAgent());

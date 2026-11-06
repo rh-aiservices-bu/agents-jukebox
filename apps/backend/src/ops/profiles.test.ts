@@ -214,6 +214,9 @@ function makeFakes(): ProfilesGatewayFakes {
 }
 
 function makeGateway(fakes: ProfilesGatewayFakes): GatewayClient {
+  // #93 added `getDraftHistory` to the facade; the profiles CLI never calls
+  // it, so the fake answers an empty list.
+  const getDraftHistory = vi.fn(async () => []);
   return {
     createAgentSandbox: vi.fn(),
     deleteAndWait: vi.fn(),
@@ -234,6 +237,9 @@ function makeGateway(fakes: ProfilesGatewayFakes): GatewayClient {
     getDraftPolicy: vi.fn(),
     approveDraftChunk: vi.fn(),
     rejectDraftChunk: vi.fn(),
+    // #93 — not exercised by the ops CLI tests; the stub satisfies the
+    // widened GatewayClient interface.
+    getDraftHistory,
     listPlatformProfiles: fakes.listPlatformProfiles,
     importPlatformProfiles: fakes.importPlatformProfiles,
     updatePlatformProfile: fakes.updatePlatformProfile,

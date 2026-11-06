@@ -19,7 +19,12 @@ import {
 } from '../policy/network.js';
 
 const OPEN = ['*'];
-const APPROVED_RULE = { host: 'internal.example.com', port: 8443, binaries: ['/usr/bin/node-24'] };
+const APPROVED_RULE = {
+  host: 'internal.example.com',
+  port: 8443,
+  binaries: ['/usr/bin/node-24'],
+  origin: 'denial' as const,
+};
 
 function base(input: Partial<Parameters<typeof composeEffectiveNetworkPolicy>[0]> = {}) {
   return composeEffectiveNetworkPolicy({
@@ -66,7 +71,10 @@ describe('composeEffectiveNetworkPolicy', () => {
       {
         globalAllow: ['github.com'],
         agentHosts: [],
-        approvedRules: [APPROVED_RULE, { host: 'evil.io', port: 80, binaries: ['/usr/bin/curl'] }],
+        approvedRules: [
+          APPROVED_RULE,
+          { host: 'evil.io', port: 80, binaries: ['/usr/bin/curl'], origin: 'denial' as const },
+        ],
       },
     ] as const) {
       const result = base({ ...fixture });
@@ -92,7 +100,9 @@ describe('composeEffectiveNetworkPolicy', () => {
     // Merge: an approved entry on a baseline host becomes ONE rule with
     // the sorted binaries union and both sources kept.
     const merged = base({
-      approvedRules: [{ host: 'pypi.org', port: 443, binaries: ['/usr/bin/node-24'] }],
+      approvedRules: [
+        { host: 'pypi.org', port: 443, binaries: ['/usr/bin/node-24'], origin: 'denial' as const },
+      ],
     });
     const pypiRules = merged.network.rules.filter((r) => r.host === 'pypi.org');
     expect(pypiRules).toHaveLength(1);
@@ -119,7 +129,9 @@ describe('composeEffectiveNetworkPolicy', () => {
     // drop cases below pin the callback); baseline/agent keep throwing.
     const drops: Array<{ host: string; port: number; reason: string }> = [];
     const dropped = base({
-      approvedRules: [{ host: 'x.example.com', port: 0, binaries: ['/usr/bin/curl'] }],
+      approvedRules: [
+        { host: 'x.example.com', port: 0, binaries: ['/usr/bin/curl'], origin: 'denial' as const },
+      ],
       onDroppedRule: (drop) => drops.push(drop),
     });
     expect(drops).toEqual([{ host: 'x.example.com', port: 0, reason: 'invalid-port' }]);
@@ -155,10 +167,25 @@ describe('composeEffectiveNetworkPolicy', () => {
     const drops: Array<{ host: string; port: number; reason: string }> = [];
     const result = base({
       approvedRules: [
-        { host: '8.8.8.8', port: 53, binaries: ['/usr/bin/curl'] }, // IP literal
-        { host: '*.example.com', port: 443, binaries: ['/usr/bin/curl'] }, // wildcard
-        { host: 'port-zero.example.com', port: 0, binaries: ['/usr/bin/curl'] }, // below range
-        { host: 'port-huge.example.com', port: 70000, binaries: ['/usr/bin/curl'] }, // above range
+        { host: '8.8.8.8', port: 53, binaries: ['/usr/bin/curl'], origin: 'denial' as const }, // IP literal
+        {
+          host: '*.example.com',
+          port: 443,
+          binaries: ['/usr/bin/curl'],
+          origin: 'denial' as const,
+        }, // wildcard
+        {
+          host: 'port-zero.example.com',
+          port: 0,
+          binaries: ['/usr/bin/curl'],
+          origin: 'denial' as const,
+        }, // below range
+        {
+          host: 'port-huge.example.com',
+          port: 70000,
+          binaries: ['/usr/bin/curl'],
+          origin: 'denial' as const,
+        }, // above range
         // A valid sibling row still composes — the drop is per-row.
         APPROVED_RULE,
       ],
@@ -181,7 +208,9 @@ describe('composeEffectiveNetworkPolicy', () => {
   it('approved drop reports the RAW host (an unnormalizable entry has no normalized form)', () => {
     const drops: Array<{ host: string; port: number; reason: string }> = [];
     base({
-      approvedRules: [{ host: 'Not A Host!', port: 443, binaries: ['/usr/bin/curl'] }],
+      approvedRules: [
+        { host: 'Not A Host!', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' as const },
+      ],
       onDroppedRule: (drop) => drops.push(drop),
     });
     expect(drops).toEqual([{ host: 'Not A Host!', port: 443, reason: 'invalid-host' }]);
@@ -298,7 +327,14 @@ describe('withinRuleBudget (#171)', () => {
       withinRuleBudget({
         harness: 'ccbox',
         agentHosts: fits,
-        approvedRules: [{ host: 'f0.example.com', port: 443, binaries: ['/usr/bin/curl'] }],
+        approvedRules: [
+          {
+            host: 'f0.example.com',
+            port: 443,
+            binaries: ['/usr/bin/curl'],
+            origin: 'denial' as const,
+          },
+        ],
       }),
     ).toBe(true);
     // A NEW (host, port) does grow it: 513 > 512 → false.
@@ -306,7 +342,14 @@ describe('withinRuleBudget (#171)', () => {
       withinRuleBudget({
         harness: 'ccbox',
         agentHosts: fits,
-        approvedRules: [{ host: 'extra.example.com', port: 443, binaries: ['/usr/bin/curl'] }],
+        approvedRules: [
+          {
+            host: 'extra.example.com',
+            port: 443,
+            binaries: ['/usr/bin/curl'],
+            origin: 'denial' as const,
+          },
+        ],
       }),
     ).toBe(false);
   });

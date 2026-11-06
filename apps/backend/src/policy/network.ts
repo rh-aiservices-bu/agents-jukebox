@@ -185,7 +185,14 @@ export function composeEffectiveNetworkPolicy(input: {
       input.onDroppedRule?.({ host: rule.host, port: rule.port, reason: 'wildcard' });
       continue;
     }
-    collected.push({ host: normalized, source: 'approved', rule });
+    // #93/#112 (c): the rule's own origin is the source label — an
+    // advisor-proposed chunk contributes `'advisor'`, a denial-origin
+    // chunk `'approved'` (the pre-#93 behavior, unchanged).
+    collected.push({
+      host: normalized,
+      source: rule.origin === 'advisor' ? 'advisor' : 'approved',
+      rule,
+    });
   }
 
   // 2. Dedupe case-insensitively (normalize lowercases), keeping

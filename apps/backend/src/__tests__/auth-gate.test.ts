@@ -2,7 +2,7 @@ import net from 'node:net';
 import type { FastifyInstance } from 'fastify';
 import Fastify from 'fastify';
 import { describe, expect, it } from 'vitest';
-
+import { createAgentAccess } from '../agents/index.js';
 import { createApp } from '../app.js';
 import { registerAuth } from '../auth/index.js';
 import { PUBLIC_API_ROUTES } from '../auth/plugin.js';
@@ -62,11 +62,13 @@ async function createEnumerationApp(): Promise<FastifyInstance> {
   const auth = await testAuthDeps();
   const gateway = stubGatewayClient();
   const config = stubConfig();
+  // #93 — one store shared by the agents block and the admin policy routes.
+  const agentsStore = createMemoryAgentStore();
   return createApp({
     auth,
     term: { gateway, config },
     agents: {
-      store: createMemoryAgentStore(),
+      store: agentsStore,
       volumes: createFakeAgentVolumes(),
       limits: NO_AGENT_LIMIT,
       runtime: createFakeAgentRuntime(),
@@ -86,6 +88,17 @@ async function createEnumerationApp(): Promise<FastifyInstance> {
         store: createMemoryNetworkPolicyStore(),
         envGlobalAllow: ['*'],
         adminGroup: TEST_ADMIN_GROUP,
+      },
+      // #93 — the per-agent policy panel routes, same store as the agents
+      // block so the sentinel-url assertion below covers them.
+      policy: {
+        store: agentsStore,
+        loadAgentForUser: createAgentAccess({
+          store: agentsStore,
+          adminGroup: TEST_ADMIN_GROUP,
+        }),
+        adminGroup: TEST_ADMIN_GROUP,
+        envGlobalAllow: ['*'],
       },
     },
   });
@@ -111,6 +124,10 @@ const KNOWN_NON_PUBLIC_ROUTES = [
   '/api/admin/harnesses/:key',
   // #91 — the global network policy read/write pair.
   '/api/admin/network-policy',
+  // #93 — the per-agent policy panel: the composed-policy report and the
+  // override write.
+  '/api/admin/agents/:id/policy',
+  '/api/admin/agents/:id/policy-override',
 ];
 
 describe('auth gate', () => {

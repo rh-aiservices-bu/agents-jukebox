@@ -214,7 +214,7 @@ matters for anything that *does* have Unix write permission under it
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
 | `credentials/` | Relay to providers, profile generation per harness, log scrubbing |
 | `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness on first attach (#69, in the agent's `HOME`, #81); the live-revocation registry (`revocation.ts`, #150) |
-| `admin/` | Catalog, global network policy, shared providers and volumes, quotas |
+| `admin/` | Catalog, global network policy, the per-agent advanced policy panel (report + override), shared providers and volumes, quotas |
 
 Implemented today (M7 + M6, M8 in progress, M9 wave 2): `gateway/`, `db/`
 (stores
@@ -262,7 +262,19 @@ the CALLER's admin flag as the ceiling bypass, a decided-meanwhile
 `FAILED_PRECONDITION` mapped to 409, and `decided` on the decision
 response), the badge counts
 `agents/network-request-counts.ts` (TTL cache over `getDraftPolicy`, one
-warn per failing read per sweep),
+warn per failing read per sweep), #93 (10.4): the admin advanced policy
+panel — `admin/policy.ts`'s `GET /api/admin/agents/:id/policy` (the
+composed fs/landlock + `network_policies` report in one proto-camelCase
+dialect, per-host origins incl. the advisor source, the #91 ceiling-
+provenance block, the gateway-history + console-row audit join, the
+prover verdicts verbatim) and `PUT /api/admin/agents/:id/policy-override`
+(raw YAML validated by the pure `policy/override.ts` against the proto
+shape + the S2 constraints; a `network_policies` section refused — the
+override replaces filesystem/landlock/process only and applies at the
+next recreate; migration `011-agent-policy-overrides.sql` plus the
+additive `agent_approved_rules.origin` column; `gateway/client.ts` gains
+the raw workspace-scoped `getDraftHistory` — no requestId, the proto
+request has none),
 and `agent_approved_rules` (migration `007`, the
 `approved-rules-store.ts`) — the rows #86's composer reads at the
 create compose, the effective-policy report and the PUT live apply;

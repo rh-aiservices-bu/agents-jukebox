@@ -133,10 +133,25 @@ export function createMemoryAgentStore(opts?: {
   }
 
   // #111: the approved-rule rows (agent → rows), mirroring the
-  // agent_approved_rules table.
+  // agent_approved_rules table — with #93's origin column and the
+  // rule_name/approved_by/approved_at trio the audit read returns.
   const approvedRulesByAgent = new Map<
     string,
-    Array<{ chunkId: string; host: string; port: number; binaries: string[] }>
+    Array<{
+      chunkId: string;
+      host: string;
+      port: number;
+      binaries: string[];
+      origin: 'denial' | 'advisor';
+      approvedBy: string;
+      ruleName: string;
+      approvedAt: string;
+    }>
+  >();
+  // #93: one override row per agent, mirroring agent_policy_overrides.
+  const policyOverridesByAgent = new Map<
+    string,
+    { rawYaml: string; createdBy: string; createdAt: string; updatedAt: string }
   >();
 
   return {
@@ -407,12 +422,20 @@ export function createMemoryAgentStore(opts?: {
         return [];
       }
       const rows = approvedRulesByAgent.get(agentId) ?? [];
-      const byHostPort = new Map<string, { host: string; port: number; binaries: string[] }>();
+      const byHostPort = new Map<
+        string,
+        { host: string; port: number; binaries: string[]; origin: 'denial' | 'advisor' }
+      >();
       for (const row of rows) {
         const key = `${row.host}\u0000${row.port}`;
         const existing = byHostPort.get(key);
         if (existing === undefined) {
-          byHostPort.set(key, { host: row.host, port: row.port, binaries: [...row.binaries] });
+          byHostPort.set(key, {
+            host: row.host,
+            port: row.port,
+            binaries: [...row.binaries],
+            origin: row.origin,
+          });
         } else {
           const merged = new Set([...existing.binaries, ...row.binaries]);
           existing.binaries = [...merged];
@@ -421,6 +444,31 @@ export function createMemoryAgentStore(opts?: {
       return [...byHostPort.values()].sort((a, b) =>
         a.host < b.host ? -1 : a.host > b.host ? 1 : a.port - b.port,
       );
+    },
+    // #93 — the audit rows (the panel's WHO half), oldest first, one
+    // entry per chunk (the earliest approval). Every stored row IS an
+    // approval record — no origin filter (mirrors the SQL store).
+    async listApprovedRuleAudit(agentId) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return [];
+      }
+      const rows = approvedRulesByAgent.get(agentId) ?? [];
+      const byChunk = new Map<
+        string,
+        { chunkId: string; ruleName: string; approvedBy: string; approvedAt: string }
+      >();
+      for (const row of rows) {
+        const existing = byChunk.get(row.chunkId);
+        if (existing === undefined || row.approvedAt < existing.approvedAt) {
+          byChunk.set(row.chunkId, {
+            chunkId: row.chunkId,
+            ruleName: row.ruleName,
+            approvedBy: row.approvedBy,
+            approvedAt: row.approvedAt,
+          });
+        }
+      }
+      return [...byChunk.values()].sort((a, b) => (a.approvedAt < b.approvedAt ? -1 : 1));
     },
     async recordApprovedNetworkRule(input) {
       if (!AGENT_ID_PATTERN.test(input.agentId)) {
@@ -453,9 +501,36 @@ export function createMemoryAgentStore(opts?: {
           host: endpoint.host,
           port: endpoint.port,
           binaries: [...input.binaries],
+          origin: input.origin,
+          ruleName: input.ruleName,
+          approvedBy: input.approvedBy,
+          approvedAt: nextTimestamp(),
         });
       }
       approvedRulesByAgent.set(input.agentId, rows);
+    },
+    // #93 — mirrors the agent_policy_overrides table: one row per agent.
+    async getPolicyOverride(agentId) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return undefined;
+      }
+      const row = policyOverridesByAgent.get(agentId);
+      return row === undefined ? undefined : { ...row };
+    },
+    async putPolicyOverride(input) {
+      if (!AGENT_ID_PATTERN.test(input.agentId)) {
+        throw new Error('putPolicyOverride: invalid agent id');
+      }
+      const existing = policyOverridesByAgent.get(input.agentId);
+      const now = nextTimestamp();
+      const row = {
+        rawYaml: input.rawYaml,
+        createdBy: input.createdBy,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+      policyOverridesByAgent.set(input.agentId, row);
+      return { ...row };
     },
   };
 }

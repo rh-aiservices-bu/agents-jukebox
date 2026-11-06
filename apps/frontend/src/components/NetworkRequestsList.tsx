@@ -394,8 +394,13 @@ export function NetworkRequestsList({ agentId, admin }: NetworkRequestsListProps
                             ' · —'
                           )}
                         </Content>
-                        {/* The prover text renders verbatim, never collapsed —
-                            a flagged chunk is impossible to miss (ADR-012). */}
+                        {/* #112 (a) — the chunk's justification renders with the
+                            other prover evidence, verbatim (never collapsed). */}
+                        {req.rationale !== '' && (
+                          <Content component={ContentVariants.small}>
+                            Justification: {req.rationale}
+                          </Content>
+                        )}
                         {req.securityNotes !== '' && (
                           <Content component={ContentVariants.small}>
                             Security notes: {req.securityNotes}

@@ -20,11 +20,15 @@ import {
   deleteAgent,
   getAgentConfig,
   getAgentWithShares,
+  getPolicyOverride,
   listAllAgents,
   listApprovedNetworkRules,
+  listApprovedRuleAudit,
   listOwnedAgents,
   listVisibleAgents,
   markAgentConfigApplied,
+  type PolicyOverrideRow,
+  putPolicyOverride,
   recordApprovedNetworkRule,
   replaceAgentConfig,
   replaceShares,
@@ -67,6 +71,20 @@ export interface AgentStore {
   // agent_config write — no bumpConfigVersion call is added.
   listApprovedNetworkRules(agentId: string): Promise<ApprovedNetworkRule[]>;
   recordApprovedNetworkRule(input: ApprovedRuleRowInput): Promise<void>;
+  // #93 — the approved-rule audit rows (the panel's WHO half): one entry
+  // per approval, oldest first. Read-only; no gateway involvement.
+  listApprovedRuleAudit(
+    agentId: string,
+  ): Promise<Array<{ chunkId: string; ruleName: string; approvedBy: string; approvedAt: string }>>;
+  // #93 — the per-agent policy override (one row or none), read by the
+  // admin panel and by the create compose; written by the PUT-override
+  // route. Applies at the NEXT recreate only — never a live apply.
+  getPolicyOverride(agentId: string): Promise<PolicyOverrideRow | undefined>;
+  putPolicyOverride(input: {
+    agentId: string;
+    rawYaml: string;
+    createdBy: string;
+  }): Promise<PolicyOverrideRow>;
 }
 
 export function bindAgentStore(db: TransactionalDb): AgentStore {
@@ -88,5 +106,8 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     markConfigApplied: (id, generation) => markAgentConfigApplied(db, id, generation),
     listApprovedNetworkRules: (agentId) => listApprovedNetworkRules(db, agentId),
     recordApprovedNetworkRule: (input) => recordApprovedNetworkRule(db, input),
+    listApprovedRuleAudit: (agentId) => listApprovedRuleAudit(db, agentId),
+    getPolicyOverride: (agentId) => getPolicyOverride(db, agentId),
+    putPolicyOverride: (input) => putPolicyOverride(db, input),
   };
 }

@@ -88,6 +88,33 @@ describe('NetworkRequestsList', () => {
     expect(screen.getByRole('list', { name: 'Pending network requests' })).toBeInTheDocument();
   });
 
+  it('#112 (a): a non-empty rationale renders as justification; an empty one does not', async () => {
+    stubApi({
+      [`GET ${LIST_PATH}`]: {
+        status: 200,
+        body: pendingResponse([
+          flaggedRequest({ rationale: 'the harness needs to reach its API' }),
+        ]),
+      },
+    });
+    renderWithProviders(<NetworkRequestsList agentId={AGENT_ID} admin={false} />);
+    expect(
+      await screen.findByText(/Justification: the harness needs to reach its API/),
+    ).toBeInTheDocument();
+  });
+
+  it('#112 (a): an empty rationale renders no justification line', async () => {
+    stubApi({
+      [`GET ${LIST_PATH}`]: {
+        status: 200,
+        body: pendingResponse([flaggedRequest({ rationale: '' })]),
+      },
+    });
+    renderWithProviders(<NetworkRequestsList agentId={AGENT_ID} admin={false} />);
+    await screen.findByText('github.com:443');
+    expect(screen.queryByText(/Justification:/)).not.toBeInTheDocument();
+  });
+
   it('an advisor-origin row carries the Policy advisor label', async () => {
     stubApi({
       [`GET ${LIST_PATH}`]: {

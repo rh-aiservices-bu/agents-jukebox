@@ -2910,6 +2910,7 @@ describe('GET /api/agents/:id/effective-policy', () => {
       endpoints: [{ host: 'api.example.com', port: 8443 }],
       binaries: ['/usr/bin/gh'],
       approvedBy: 'user-1',
+      origin: 'denial',
     });
     const app = await setupWithCeiling(['*']);
     try {
@@ -2950,7 +2951,7 @@ describe('GET /api/agents/:id/effective-policy', () => {
       ...store,
       listApprovedNetworkRules: async (agentId: string) =>
         agentId === agentA.id
-          ? [{ host: '8.8.8.8', port: 53, binaries: ['/usr/bin/curl'] }]
+          ? [{ host: '8.8.8.8', port: 53, binaries: ['/usr/bin/curl'], origin: 'denial' as const }]
           : store.listApprovedNetworkRules(agentId),
     };
     const app = await createApp({
@@ -3111,6 +3112,7 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
       endpoints: [{ host: 'api.example.com', port: 8443 }],
       binaries: ['/usr/bin/gh'],
       approvedBy: 'user-1',
+      origin: 'denial',
     });
     const { app, runtime } = await setup({ statusOf: 'running' });
     try {

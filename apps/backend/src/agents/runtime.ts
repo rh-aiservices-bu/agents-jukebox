@@ -37,6 +37,11 @@ import { harnessEnvironment } from '../launch/inference-env.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 import { composeEffectiveNetworkPolicy } from '../policy/network.js';
 import { type NetworkCeilingProvider, resolveCeiling } from '../policy/network-ceiling.js';
+import {
+  overrideToAgentPolicy,
+  type PolicyOverride,
+  parsePolicyOverrideYaml,
+} from '../policy/override.js';
 import type { AgentStore } from './store.js';
 import { AGENT_LABEL_KEY } from './volumes.js';
 
@@ -208,6 +213,11 @@ export function composeAgentCreateRequest(input: {
   // filtered); mapped to the proto network_policies by the gateway mapper.
   networkPolicy: readonly NetworkPolicyRule[];
   requestId: string;
+  // #93 — the admin's stored policy override (fs/landlock/process only,
+  // OQ1; already validated at the PUT boundary and re-validated
+  // fail-closed by the caller). Absent = the composer's default policy,
+  // byte-identical to pre-#93.
+  policyOverride?: PolicyOverride;
 }): AgentCreateRequest {
   return {
     name: input.agent.sandboxName,
@@ -222,8 +232,12 @@ export function composeAgentCreateRequest(input: {
         driverConfig: composeAgentDriverConfig({ agentClaim: input.agent.volumeName }),
       },
       environment: input.environment,
+      // #93 — an override replaces the fs/landlock/process block only
+      // (OQ1); the networkPolicies map is ALWAYS composer-owned.
       policy: {
-        ...composeAgentPolicy({}),
+        ...(input.policyOverride !== undefined
+          ? overrideToAgentPolicy(input.policyOverride)
+          : composeAgentPolicy({})),
         networkPolicies: composeNetworkPolicies(input.networkPolicy),
       },
       providers: input.providers,
@@ -323,7 +337,11 @@ export function createAgentRuntime(deps: {
   gateway: AgentRuntimeGateway;
   store: Pick<
     AgentStore,
-    'bumpGeneration' | 'getConfig' | 'markConfigApplied' | 'listApprovedNetworkRules'
+    | 'bumpGeneration'
+    | 'getConfig'
+    | 'markConfigApplied'
+    | 'listApprovedNetworkRules'
+    | 'getPolicyOverride'
   >;
   config: {
     workspace: string;
@@ -466,6 +484,27 @@ export function createAgentRuntime(deps: {
     const providers = [
       ...new Set([...(staticProvider ? [staticProvider] : []), ...credentialProviders]),
     ];
+    // #93 — the admin's stored policy override (fs/landlock/process only,
+    // OQ1). Applied at THIS create/recreate only (filesystem policy is
+    // startup-only, S2 §6); the networkPolicies map stays composer-owned.
+    // Fail-closed: a stored row is re-validated before it reaches the
+    // sandbox — a row that slipped past the PUT boundary (or a dialect
+    // change) surfaces as the sanitized `agent_runtime_failed`, never a
+    // silently default-composed sandbox. The read sits OUTSIDE the
+    // network composition try: a database failure is the generic 500,
+    // never a misleading runtime code.
+    const overrideRow = await store.getPolicyOverride(agent.id);
+    let policyOverride: PolicyOverride | undefined;
+    if (overrideRow !== undefined) {
+      const parsed = parsePolicyOverrideYaml(overrideRow.rawYaml);
+      if (!parsed.ok) {
+        throw new AgentRuntimeError(
+          'agent_runtime_failed',
+          new Error(`stored policy override failed validation: ${parsed.reason}`),
+        );
+      }
+      policyOverride = parsed.value;
+    }
     const requestId = agentRequestId({
       workspace: config.workspace,
       agentId: agent.id,
@@ -479,6 +518,7 @@ export function createAgentRuntime(deps: {
       environment,
       providers,
       networkPolicy: networkRules,
+      policyOverride,
       requestId,
     });
     // Recreate deletes, bumps the generation, then calls

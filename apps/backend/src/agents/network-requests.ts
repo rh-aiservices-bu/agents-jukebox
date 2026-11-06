@@ -407,6 +407,10 @@ export function registerNetworkRequestRoutes(
         host: e.host,
         port: e.port,
         binaries: chunk.binaries.length > 0 ? chunk.binaries : [chunk.binary].filter(Boolean),
+        // #93 — the candidate's origin is the chunk's own (the same value
+        // the record below stores): the budget check's composer maps it to
+        // the EffectiveNetworkHost source exactly like a stored row.
+        origin: chunk.origin,
       }));
       if (
         !withinRuleBudget({
@@ -481,6 +485,10 @@ export function registerNetworkRequestRoutes(
             endpoints: projectedChunk.endpoints,
             binaries: chunk.binaries.length > 0 ? chunk.binaries : [chunk.binary].filter(Boolean),
             approvedBy: caller.sub,
+            // #93/#112 (c): the chunk's gateway origin at decide time —
+            // 'advisor' for a policy-advisor proposal, 'denial' otherwise
+            // (the composer maps it to the EffectiveNetworkHost source).
+            origin: chunk.origin,
           });
         }
       } catch (err) {

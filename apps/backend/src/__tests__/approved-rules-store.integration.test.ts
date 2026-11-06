@@ -77,6 +77,7 @@ describeWithDatabase('approved network rules store (integration)', () => {
         ],
         binaries: ['/usr/bin/curl', '/usr/local/bin/claude'],
         approvedBy: 'owner-sub',
+        origin: 'denial',
       });
       // Idempotent re-run (ON CONFLICT DO NOTHING).
       await recordApprovedNetworkRule(pool, {
@@ -86,6 +87,7 @@ describeWithDatabase('approved network rules store (integration)', () => {
         endpoints: [{ host: 'github.com', port: 80 }],
         binaries: ['/usr/bin/curl'],
         approvedBy: 'owner-sub',
+        origin: 'denial',
       });
       const rows = await listApprovedNetworkRules(pool, agentId);
       expect(rows).toEqual([
@@ -105,6 +107,7 @@ describeWithDatabase('approved network rules store (integration)', () => {
         endpoints: [{ host: 'api.example.com', port: 443 }],
         binaries: ['/usr/bin/curl'],
         approvedBy: 'owner-sub',
+        origin: 'denial',
       });
       await recordApprovedNetworkRule(pool, {
         agentId,
@@ -113,6 +116,7 @@ describeWithDatabase('approved network rules store (integration)', () => {
         endpoints: [{ host: 'api.example.com', port: 443 }],
         binaries: ['/usr/local/bin/claude'],
         approvedBy: 'owner-sub',
+        origin: 'denial',
       });
       const rows = await listApprovedNetworkRules(pool, agentId);
       expect(rows).toHaveLength(1);
@@ -140,6 +144,7 @@ describeWithDatabase('approved network rules store (integration)', () => {
         ],
         binaries: ['/usr/bin/curl'],
         approvedBy: 'owner-sub',
+        origin: 'denial',
       });
       const rows = await listApprovedNetworkRules(pool, agentId);
       expect(rows).toEqual([{ host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
@@ -169,6 +174,7 @@ describeWithDatabase('approved network rules store (integration)', () => {
         endpoints: [{ host: 'github.com', port: 80 }],
         binaries: ['/usr/bin/curl'],
         approvedBy: 'owner-sub',
+        origin: 'denial',
       });
       await pool.query('DELETE FROM agents WHERE id = $1', [agentId]);
       const remaining = await listApprovedNetworkRules(pool, agentId);
@@ -188,6 +194,7 @@ describeWithDatabase('approved network rules store (integration)', () => {
           endpoints: [{ host: 'h', port: 80 }],
           binaries: [],
           approvedBy: 'x',
+          origin: 'denial',
         }),
       ).resolves.toBeUndefined();
     });

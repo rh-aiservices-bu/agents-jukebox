@@ -434,7 +434,9 @@ describe('POST …/approve', () => {
     });
     // Row recorded (store assert).
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
-    expect(rows).toEqual([{ host: 'example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+    expect(rows).toEqual([
+      { host: 'example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+    ]);
   });
 
   it('ceiling-blocked host + owner -> 403 network_request_blocked_by_policy', async () => {
@@ -488,7 +490,9 @@ describe('POST …/approve', () => {
       blockedHosts: ['api.example.com'],
     });
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
-    expect(rows).toEqual([{ host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+    expect(rows).toEqual([
+      { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+    ]);
   });
 
   it('an admin WHO OWNS the agent approves a blocked host -> 200 (the caller admin flag, not the projected role)', async () => {
@@ -532,7 +536,9 @@ describe('POST …/approve', () => {
       expect(res.statusCode).toBe(200);
       expect(res.json().decided.blockedByPolicy).toBe(true);
       const rows = await store.listApprovedNetworkRules(adminOwned.id);
-      expect(rows).toEqual([{ host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+      expect(rows).toEqual([
+        { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+      ]);
     } finally {
       await app.close();
     }
@@ -576,7 +582,9 @@ describe('POST …/approve', () => {
       });
       expect(res.statusCode).toBe(200);
       const rows = await store.listApprovedNetworkRules(agentA.id);
-      expect(rows).toEqual([{ host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+      expect(rows).toEqual([
+        { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+      ]);
     } finally {
       await app.close();
     }
@@ -796,7 +804,9 @@ describe('POST …/approve', () => {
       blockedHosts: ['api.example.com'],
     });
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
-    expect(rows).toEqual([{ host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+    expect(rows).toEqual([
+      { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+    ]);
   });
 
   it('vanished sandbox -> 404 network_request_not_found', async () => {
@@ -1024,7 +1034,9 @@ describe('POST …/approve', () => {
       });
       expect(res.statusCode).toBe(200);
       const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
-      expect(rows).toEqual([{ host: 'example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+      expect(rows).toEqual([
+        { host: 'example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+      ]);
     },
   );
 
@@ -1300,12 +1312,13 @@ describe('memory approved-rule store (#111)', () => {
       ],
       binaries: ['/usr/bin/curl'],
       approvedBy: 'user-1',
+      origin: 'denial',
     });
     // The memory twin must mirror the SQL filter exactly (round-2 L5): the
     // case variant collapses onto the normalized row, and the empty-host /
     // zero-port / IP endpoints never become rules.
     expect(await store.listApprovedNetworkRules(agentA.id)).toEqual([
-      { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'] },
+      { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
     ]);
   });
 });

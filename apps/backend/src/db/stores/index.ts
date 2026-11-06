@@ -42,6 +42,7 @@ export {
 export {
   type ApprovedRuleRowInput,
   listApprovedNetworkRules,
+  listApprovedRuleAudit,
   recordApprovedNetworkRule,
 } from './approved-rules-store.js';
 export {
@@ -70,6 +71,12 @@ export {
   deleteExpiredOAuthStates,
   saveOAuthState,
 } from './oauth-state-store.js';
+export {
+  getPolicyOverride,
+  type PolicyOverrideRow,
+  type PutPolicyOverrideInput,
+  putPolicyOverride,
+} from './policy-override-store.js';
 export {
   DEFAULT_MAX_RUNNING_AGENTS_PER_USER,
   getQuotas,

@@ -5,6 +5,7 @@
  * items append their own sections below.
  */
 import { PageSection, Title } from '@patternfly/react-core';
+import { AdvisorIndicator } from '../components/AdvisorIndicator';
 import { GlobalNetworkPolicySection } from '../components/GlobalNetworkPolicySection';
 import { HarnessCatalogSection } from '../components/HarnessCatalogSection';
 import { QuotasSection } from '../components/QuotasSection';
@@ -19,6 +20,7 @@ export function Administration() {
         <HarnessCatalogSection />
       </PageSection>
       <PageSection>
+        <AdvisorIndicator />
         <GlobalNetworkPolicySection />
         <QuotasSection />
       </PageSection>

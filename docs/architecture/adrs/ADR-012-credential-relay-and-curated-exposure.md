@@ -126,7 +126,10 @@ Decision: (iii) and (b).
   authorization as every agent operation, ADR-011); a chunk whose host
   the admin policy blocks is shown but not approvable by a non-admin.
   Approved chunks are recorded on the agent so a recreate keeps them;
-  the gateway's draft history is the audit trail. The UI shows the
+  the audit trail joins the gateway's draft history (when/what — the
+  proto entry carries no approver field) with the console's
+  `agent_approved_rules` rows (who — `approved_by`; amended 2026-11-04
+  by #93, which lands that join). The UI shows the
   prover's risk findings with each chunk and never hides a flagged one.
 - **Policy advisor** is enabled gateway-wide with
   `proposal_approval_mode = manual`. A proposal is a pending chunk

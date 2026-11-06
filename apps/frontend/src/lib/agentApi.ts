@@ -7,17 +7,21 @@ import {
   type AgentConfig,
   type AgentCredential,
   type AgentDetail,
+  type AgentPolicyReport,
   type AgentShare,
   type AgentSummary,
   adminQuotasPath,
   agentNetworkRequestDecisionPath,
   agentNetworkRequestsPath,
+  agentPolicyOverridePath,
+  agentPolicyPath,
   agentTermTicketPath,
   type CreateAgentRequest,
   type CreateCredentialRequest,
   type EffectivePolicy,
   type NetworkRequestDecisionResponse,
   type NetworkRequestsResponse,
+  type PutPolicyOverrideResponse,
   type QuotasSettings,
   type QuotasUsage,
   quotasPath,
@@ -108,6 +112,22 @@ export function putAgentConfig(id: string, req: UpdateAgentConfigRequest): Promi
 
 export function getAgentEffectivePolicy(id: string): Promise<EffectivePolicy> {
   return apiJson<EffectivePolicy>(`/api/agents/${encodeURIComponent(id)}/effective-policy`);
+}
+
+// #93 — the admin advanced policy panel. All through `apiJson` so a 401
+// still ends the SPA session; the PUT body carries the raw YAML string.
+export function getAgentPolicy(id: string): Promise<AgentPolicyReport> {
+  return apiJson<AgentPolicyReport>(agentPolicyPath(id));
+}
+
+export function putAgentPolicyOverride(
+  id: string,
+  yaml: string,
+): Promise<PutPolicyOverrideResponse> {
+  return apiJson<PutPolicyOverrideResponse>(
+    agentPolicyOverridePath(id),
+    jsonRequest('PUT', { yaml }),
+  );
 }
 
 export function listAgentCredentials(id: string): Promise<AgentCredential[]> {
@@ -249,6 +269,25 @@ export function mapNetworkRequestError(err: unknown): string {
       default:
         return err.message;
     }
+  }
+  return UNEXPECTED_ERROR_MESSAGE;
+}
+
+// #93 — the admin policy panel's error mapping. A 400 `invalid_policy_override`
+// carries the backend's fixed validator reason (never a submitted value);
+// 403 means the session lost its admin rights mid-flight (the backend
+// re-decides on every call, invariant 8); a missing agent gets the gone copy.
+export const POLICY_FORBIDDEN_MESSAGE =
+  'Only administrators can view or change the policy override.';
+export function mapPolicyAdminError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 403) {
+      return POLICY_FORBIDDEN_MESSAGE;
+    }
+    if (err.status === 404 && err.code === 'agent_not_found') {
+      return AGENT_GONE_MESSAGE;
+    }
+    return err.message;
   }
   return UNEXPECTED_ERROR_MESSAGE;
 }

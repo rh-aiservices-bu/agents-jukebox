@@ -10,6 +10,39 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Admin advanced policy panel with a per-agent override, the approval
+  audit join and the #112 console deliverables (#93, 10.4; ADR-012
+  amendment): migration `011` adds `agent_policy_overrides` (one row per
+  agent: the raw policy YAML, `created_by` = the saving admin's Keycloak
+  sub) and the additive `agent_approved_rules.origin` column (default
+  `denial`). `GET /api/admin/agents/:id/policy` (`requireAdmin` +
+  `loadAgentForUser`; a non-admin is 403 before any agent lookup) reports
+  the composed fs/landlock + `network_policies` in one proto-camelCase
+  dialect, per-host origins (the composer maps an advisor-origin approved
+  chunk to the new `advisor` source), the #91 ceiling-provenance block
+  (the `admin` origin label), the stored override, the audit trail (the
+  gateway draft history joined on chunk id with the console rows — the
+  console table is authoritative for WHO, the RPC corroborates when/what;
+  the proto entry has no approver field) and the approved chunks' prover
+  `validationResult` verbatim (bounded at 4096, never swallowed); a
+  gateway failure degrades the history/chunks sections to `[]` with one
+  warn and still 200s. `PUT /api/admin/agents/:id/policy-override` stores
+  the raw YAML validated by the pure `policy/override.ts` (proto shape +
+  S2 constraints: absolute paths, no `..`, no duplicates, <= 256 paths,
+  `read_write` never `/`, `hard_requirement` pinned); a
+  `network_policies` section is refused 400 — the override replaces
+  filesystem/landlock/process only (OQ1) and applies at the NEXT recreate
+  (S2 §6: filesystem policy is startup-only); the PUT makes no gateway
+  call. `gateway/client.ts` gains the workspace-scoped raw
+  `getDraftHistory` (no requestId — the proto request has none, so no
+  bump-once). #112 (a): the review list renders each chunk's
+  `rationale` as its justification; (b): the Administration page's policy
+  advisor indicator (manual approval, gateway-wide, the 0.1.5 surface
+  note); (c): origin labels across the panel and the composer. Frontend:
+  the admin-only Policy tab on the agent page (`AgentPolicyPanel` —
+  read-only YAML, editor + confirmed Apply, prover alerts, audit list,
+  origin labels, ceiling block). Docs: `api.md` (both routes + the roles
+  note), `overview.md`, ADR-012 audit-trail amendment.
 - Global network policy in the database with an admin API and UI (#91,
   10.2; ADR-012 amendment 2026-11-04): migration `010` adds the
   `global_network_policy` singleton (`mode` `allowlist`/`open`,

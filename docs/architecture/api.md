@@ -207,10 +207,11 @@ ceiling-blocked host — `decided.blockedByPolicy: true` — must be told
 that #86 keeps the rule off the sandbox). The gateway merges the rule
 live (S11 Q4); `agent_config` is NOT written, `restartRequired`/the
 banner is unaffected, `applyNote` stays `'live'`. The approved endpoints
-are recorded in `agent_approved_rules` (migration 007) after the gateway
-confirms — normalized hosts only, so a stored row is always one the
-composer can read; a failed record is logged and absorbed — success never
-turns into an error.
+are recorded in `agent_approved_rules` (migration 007; #93 adds the
+`origin` column) after the gateway confirms — normalized hosts only, so a
+stored row is always one the composer can read, and `origin` carries the
+chunk's gateway origin (`denial` | `advisor`, #112 c); a failed record is
+logged and absorbed — success never turns into an error.
 
 Errors (check order): 401; 404 `agent_not_found`; 404
 `network_request_not_found` (a malformed or unknown chunk id — one body,
@@ -704,6 +705,68 @@ Success: 200 the stored `GlobalNetworkPolicy` (with `source: 'database'`).
 Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 `invalid_body` / `invalid_mode` / `invalid_allowed_hosts` /
 `invalid_blocked_hosts`; 500.
+
+### `GET /api/admin/agents/:id/policy` (#93)
+
+Who: administrator (`preHandler: app.requireAdmin`; the Roles note below).
+The advanced policy panel's report for one agent: the composed OpenShell
+policy, its provenance, the stored override and the approval audit trail.
+`loadAgentForUser(req, id, { requireOwner: false })` runs inside the
+handler — a non-admin is 403 `forbidden` BEFORE any agent lookup (a
+non-admin learns nothing about id existence), an unknown id is 404
+`agent_not_found` for an admin.
+
+Success: 200 `AgentPolicyReport`
+(`packages/shared/src/policy-admin.ts`): `composedYaml` — the composed
+fs/landlock block plus the composer's `network_policies` map, one
+proto-camelCase dialect (OQ2; the same shape the create request carries);
+`hosts[]` — the composer's per-host provenance (`sources` now include
+`advisor` for an approved advisor-proposed chunk, #112 c); `ceiling` — the
+provenance block from #91 (mode, both lists, `updatedBy`/`updatedAt` null
+while the deployment default is in effect, `source`), which is where the
+amendment's `admin` origin label lives (OQ4 — the ceiling is a filter, not
+a rule source); `override` — the stored raw YAML (null when none);
+`audit[]` — the join: the gateway draft history (when/what; the proto
+entry carries no approver field) left-joined on `chunkId` with the
+console's `agent_approved_rules` rows (WHO — `approvedBy`, the raw Keycloak
+sub, OQ5; `null` = RPC-only corroboration); `chunks[]` — the approved
+chunks' prover `validationResult` verbatim, bounded at 4096 characters
+(OQ3 — displayed, never swallowed; the candidate-level prover verdict does
+not exist on 0.1.5).
+
+Errors: 401; 403 `forbidden`; 404 `agent_not_found`; 502
+`agent_runtime_failed` (a composition failure — sanitized, the cause is
+logged, never echoed); 500. A gateway failure on the history/chunks reads
+degrades BOTH sections to `[]` with one warn and still answers 200 (the
+composed half stays authoritative).
+
+### `PUT /api/admin/agents/:id/policy-override` (#93)
+
+Who: administrator. Stores the agent's policy override — the raw YAML
+validated by the pure `policy/override.ts` against the proto shape (OQ2
+dialect) and the S2 schema constraints (absolute paths, no `..`, no
+duplicates, ≤ 256 paths, `read_write` never contains `/`), with
+`landlock.compatibility` pinned to `hard_requirement`. An override
+carrying `network_policies` is REFUSED (400, nothing stored — OQ1: the
+override replaces filesystem/landlock/process only, so the ceiling-
+governed network surface stays single-source). No gateway call, no live
+apply: the override lands at the agent's NEXT recreate (filesystem policy
+is startup-only, S2 §6). `createdBy` records the caller's Keycloak sub.
+
+Success: 200 `{ saved: true }`.
+
+Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 404
+`agent_not_found`; 400 `invalid_body` (a non-object body or a non-string
+`yaml`); 400 `invalid_policy_override` (the validator's fixed reason —
+malformed YAML, an unknown field, an S2 violation, or the named
+`network_policies` refusal); 500.
+
+### Admin routes and id existence (Roles note)
+
+Both #93 routes (and every `requireAdmin` route) answer 403 `forbidden`
+for a non-admin BEFORE resolving the agent: the error is identical for a
+known and an unknown id, so a non-admin cannot probe id existence through
+the admin surface.
 
 ### `GET /api/quotas` (#94)
 

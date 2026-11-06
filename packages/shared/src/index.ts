@@ -62,6 +62,9 @@ export * from './network-policy.js';
 // Pending network-request review wire types and path builders (#111).
 // See network-requests.ts for the backend-only review-token rule.
 export * from './network-requests.js';
+// Admin advanced policy panel wire types and path builders (#93, 10.4).
+// See policy-admin.ts for the no-token rule and the audit-join shape.
+export * from './policy-admin.js';
 // DB-backed quotas singleton wire shapes and bounds (#94, 10.5). See
 // quotas.ts for the seed/sentinel and live-usage rules.
 export * from './quotas.js';

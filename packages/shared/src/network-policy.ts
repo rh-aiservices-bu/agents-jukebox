@@ -1,7 +1,7 @@
 import type { GlobalNetworkPolicySource } from './global-network-policy.js';
 import type { Harness } from './index.js';
 
-export type NetworkHostSource = 'baseline' | 'agent' | 'approved';
+export type NetworkHostSource = 'baseline' | 'agent' | 'approved' | 'advisor';
 
 /** One composed OpenShell network rule — the console-side semantic shape.
  *  Field set = S11 Q1's verdict (spike branch ff9e6073); the L4 envelope
@@ -17,11 +17,17 @@ export interface ApprovedNetworkRule {
   host: string;
   port: number;
   binaries: readonly string[]; // the drafting chunk's binary list, not re-derived
+  // #93 (migration 011) — where the approval came from: `'denial'` for a
+  // chunk the egress policy denied (the only origin on 0.1.5), `'advisor'`
+  // for a chunk the gateway's policy advisor proposed. Recorded by the
+  // approve route and read back by the composer (an advisor-origin rule
+  // contributes the `'advisor'` source, not `'approved'`).
+  origin: 'denial' | 'advisor';
 }
 
 export interface EffectiveNetworkHost {
   host: string;
-  sources: readonly NetworkHostSource[]; // every contributor, order baseline → agent → approved
+  sources: readonly NetworkHostSource[]; // every contributor, order baseline → agent → approved/advisor
   allowed: boolean; // false = excluded from `rules`
   blockedByAdmin: boolean; // true iff the ceiling is the cause
 }

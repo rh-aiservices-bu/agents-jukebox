@@ -12,6 +12,7 @@ import {
   type UpdateConfigResult,
 } from '@nvidia/openshell-sdk';
 import {
+  type GetDraftHistoryResponse,
   type GetDraftPolicyResponse,
   NetworkAccessPreset,
   NetworkEnforcementMode,
@@ -630,6 +631,34 @@ export interface DraftPolicyView {
   rollingSummary: string;
 }
 
+/**
+ * One `PolicyChunk` (proto openshell_pb.d.ts:6780-6930) projected to the
+ * structural view the route/UI consume — curated-mapped style
+ * (`listSandboxes`): field-for-field, nothing more. `confidence`,
+ * `denialSummaryIds`, the two effective-policy hashes/policies and
+ * `draftVersion` are deliberately absent (no consumer; `draftVersion` is
+ * bigint — JSON-hostile). `reviewToken` is backend-only: the route reads
+ * it to decide, and it is NEVER serialized to the wire (invariant 3).
+ */
+
+/**
+ * #93 — one `DraftHistoryEntry` (proto openshell_pb.d.ts:7509-7537)
+ * projected to the structural view the admin policy panel joins with the
+ * console's approval rows. Field-for-field, nothing more: `eventTime` is
+ * the ISO projection (absent → null), and there is deliberately no
+ * approver field — the proto has none (plan correction 9), so WHO rides
+ * the console table.
+ */
+export interface DraftHistoryEntryView {
+  eventTime: string | null;
+  eventType: string;
+  description: string;
+  chunkId: string;
+}
+
+/**
+ * One `PolicyChunk` (proto openshell_pb.d.ts:6780-6930) projected to the
+
 /** The approve response's decision fields (`ApproveDraftChunkResponse`,
  *  proto :7170-7183; uint32 → number safe). */
 export interface DraftDecisionResult {
@@ -720,6 +749,14 @@ export interface GatewayClient {
     sandbox: string,
     opts?: { statusFilter?: 'pending' | 'approved' | 'rejected' },
   ): Promise<DraftPolicyView>;
+  /**
+   * #93 — workspace-scoped `getDraftHistory` for one sandbox: the draft
+   * decision history (the audit trail's RPC half — when/what; the proto
+   * entry carries NO approver field, openshell_pb.d.ts:7509-7537, so WHO
+   * comes from the console's own table). `NOT_FOUND` propagates as
+   * `SdkError('not_found')` for the route's degradation.
+   */
+  getDraftHistory(sandbox: string): Promise<DraftHistoryEntryView[]>;
   /**
    * Workspace-scoped `approveDraftChunk` with the chunk's `reviewToken`
    * (re-read at decide time — never a stale client-supplied one). Bumps
@@ -1095,6 +1132,35 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         chunks: resp.chunks.map(mapDraftChunk),
         rollingSummary: resp.rollingSummary,
       };
+    },
+
+    /**
+     * #93 — workspace-scoped `getDraftHistory` (the `getDraftPolicy`
+     * implementation copied for scope/error semantics): raw RPC inside
+     * `fromConnect`, response mapping OUTSIDE it (boundary r1 L6 — a
+     * mapping defect is a console bug, not a gateway failure). NO
+     * requestId and NO bump-once retry, deliberately: the proto
+     * `GetDraftHistoryRequest` carries only `workspaceScope` + `sandbox`
+     * (openshell_pb.d.ts:7491-7502) — there is no requestId field, so
+     * there is nothing to replay; a history read is also idempotent and
+     * at-most-once semantics would add nothing.
+     */
+    async getDraftHistory(sandbox) {
+      let resp: GetDraftHistoryResponse;
+      try {
+        resp = await client.sandbox.raw.getDraftHistory({
+          sandbox,
+          workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+        });
+      } catch (err) {
+        throw fromConnect(err);
+      }
+      return resp.entries.map((entry) => ({
+        eventTime: timestampToIso(entry.eventTime),
+        eventType: entry.eventType,
+        description: entry.description,
+        chunkId: entry.chunkId,
+      }));
     },
 
     /**

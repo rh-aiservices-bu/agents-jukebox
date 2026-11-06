@@ -1,6 +1,7 @@
 import { bindHarnessStore, bindNetworkPolicyStore, bindQuotasStore } from './admin/index.js';
 import {
   bindAgentStore,
+  createAgentAccess,
   createAgentRuntime,
   createAgentVolumes,
   loadAgentLimits,
@@ -124,7 +125,11 @@ async function run(): Promise<void> {
       }),
     },
     // #90 — the admin harness catalog API. #91 — the DB-backed global
-    // network policy routes (the same store/provider the agents block reads).
+    // network policy routes (the same store/provider the agents block
+    // reads). #93 — the per-agent advanced policy panel routes: the agent
+    // store (override + audit reads), its own `loadAgentForUser` instance
+    // (the credentials-block pattern — one helper per registration point),
+    // the same ceiling provider and the gateway history slice.
     admin: {
       harnessStore,
       networkPolicy: {
@@ -132,6 +137,18 @@ async function run(): Promise<void> {
         networkCeiling,
         envGlobalAllow: config.networkGlobalAllow,
         adminGroup: authConfig.adminGroup,
+      },
+      policy: {
+        store: agentStore,
+        loadAgentForUser: createAgentAccess({
+          store: agentStore,
+          adminGroup: authConfig.adminGroup,
+        }),
+        adminGroup: authConfig.adminGroup,
+        networkCeiling,
+        envGlobalAllow: config.networkGlobalAllow,
+        networkPolicyStore,
+        drafts: gateway,
       },
     },
     staticDir: resolveStaticDir(process.env),

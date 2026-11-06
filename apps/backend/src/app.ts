@@ -1,9 +1,15 @@
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import type { Pool } from 'pg';
-import type { HarnessStore, NetworkPolicyRouteDeps, QuotasStore } from './admin/index.js';
+import type {
+  HarnessStore,
+  NetworkPolicyRouteDeps,
+  PolicyRouteDeps,
+  QuotasStore,
+} from './admin/index.js';
 import {
   registerAdminRoutes,
   registerNetworkPolicyRoutes,
+  registerPolicyRoutes,
   registerQuotaRoutes,
 } from './admin/index.js';
 import {
@@ -80,8 +86,14 @@ export interface CreateAppOptions {
   // #90 — the harness catalog admin API (`GET /api/harnesses` plus the four
   // `/api/admin/harnesses` routes). Absent = no catalog routes (DB-free
   // apps); production always wires it (index.ts). #91 — `networkPolicy`
-  // present = the two `/api/admin/network-policy` routes register beside it.
-  admin?: { harnessStore: HarnessStore; networkPolicy?: NetworkPolicyRouteDeps };
+  // present = the two `/api/admin/network-policy` routes register beside
+  // it. #93 — `policy` present = the two per-agent advanced-policy-panel
+  // routes register beside both (same decorator, same error shape).
+  admin?: {
+    harnessStore: HarnessStore;
+    networkPolicy?: NetworkPolicyRouteDeps;
+    policy?: PolicyRouteDeps;
+  };
   auth?: AuthDeps; // #74 — Keycloak OIDC login; absent = every non-public /api/* route 401s (fail-closed)
   logger?: FastifyServerOptions['logger']; // default false, preserving test silence
 }
@@ -219,14 +231,17 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
   // #90 — the admin harness catalog: the enabled-only read the create modal
   // needs plus the four admin CRUD routes (`preHandler: app.requireAdmin`).
   // #91 — the global network policy routes register beside them (same
-  // decorator, same error shape).
+  // decorator, same error shape). #93 — the per-agent advanced-policy-panel
+  // routes register beside both.
   if (options?.admin) {
     registerAdminRoutes(app, { harnessStore: options.admin.harnessStore });
     if (options.admin.networkPolicy !== undefined) {
       registerNetworkPolicyRoutes(app, options.admin.networkPolicy);
     }
+    if (options.admin.policy !== undefined) {
+      registerPolicyRoutes(app, options.admin.policy);
+    }
   }
-
   registerStatic(app, options?.staticDir);
 
   return app;

@@ -141,3 +141,23 @@ describe('Administration page Quotas section (#94)', () => {
     expect(screen.queryByLabelText('Maximum agents per user')).not.toBeInTheDocument();
   });
 });
+
+describe('Administration page policy advisor indicator (#112 slice b, riding #93)', () => {
+  it('renders the gateway-wide advisor status card with the manual-approval copy', async () => {
+    stubApi(adminHandlers());
+    renderWithProviders(<App />, { route: '/administration' });
+    expect(await screen.findByText('Policy advisor')).toBeInTheDocument();
+    expect(
+      screen.getByText(/agents may ask for network access; every proposal needs manual approval/),
+    ).toBeInTheDocument();
+    // The static card points at the per-agent review surface.
+    expect(screen.getByText(/pending network requests/)).toBeInTheDocument();
+  });
+
+  it('a non-admin sees Access denied and no advisor card', async () => {
+    stubApi(authenticatedApi());
+    renderWithProviders(<App />, { route: '/administration' });
+    expect(await screen.findByRole('heading', { name: 'Access denied' })).toBeInTheDocument();
+    expect(screen.queryByText('Policy advisor')).not.toBeInTheDocument();
+  });
+});
