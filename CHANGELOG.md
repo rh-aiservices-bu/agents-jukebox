@@ -10,6 +10,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- M12 planning (Agent presence): spike S16
+  (`docs/project/spikes/S16-agent-presence.md`) and plan
+  (`.omp/plans/`, gitignored) — OSC 7501 in-band agent status behind a
+  tmux pipe-pane tap, Herdr-pattern screen-manifest fallback, presence
+  UI, activity stamps and ghostty-grade terminal fonts (items 12.1–12.6).
 - Pending network-rule review API (#111, 9.8): `GET
   /api/agents/:id/network-requests` and `POST
   /api/agents/:id/network-requests/:chunkId/{approve,reject}` surface the
