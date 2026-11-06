@@ -15,6 +15,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   (`.omp/plans/`, gitignored) — OSC 7501 in-band agent status behind a
   tmux pipe-pane tap, Herdr-pattern screen-manifest fallback, presence
   UI, activity stamps and ghostty-grade terminal fonts (items 12.1–12.6).
+  S16 run 2026-11-06 (ompbox leg): tmux `pipe-pane` taps OSC 7501
+  byte-for-byte on the image's 3.7c; omp emits probe-free
+  (idle/working/blocked kind+msg/done/clear; never `error`; `done`
+  survives exit); pane-title state glyphs; transport verdict = 5 s
+  file-offset poll; findings in the spike doc + `lessons.md`.
 - Pending network-rule review API (#111, 9.8): `GET
   /api/agents/:id/network-requests` and `POST
   /api/agents/:id/network-requests/:chunkId/{approve,reject}` surface the

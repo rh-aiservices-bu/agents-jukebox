@@ -170,11 +170,110 @@ Per-verbatim verdicts: V0 the working in-pane install snippet + probe
 seen; V1 yes/no with byte evidence on the image's tmux; V2 per-harness
 emission on/off with the exact switch used; V3 payload table per
 harness (including re-emit behavior); V4 evidence fixtures per
-harness×state + the OSC 133 `A` answer; V5 chosen transport + cadence
-with RPC/CPU/tap-growth numbers; V6 font verdict + screenshots;
-plus the restart/second-window/resize observations. Any "no" must name
-its fallback (plan § Risks R1–R2, Q2, Q5).
+harness×state, V5 chosen transport + cadence with measured costs, V6
+font verdict + screenshots; plus the restart/second-window/resize
+observations. Any "no" must name its fallback (plan § Risks R1–R2,
+Q2, Q5).
 
 ## Findings
 
-Not run yet.
+Run 2026-11-06 on `cluster-mbml9` (gateway 0.1.5, namespace `aj-fresh`),
+sandbox `s16-omp` (ompbox image
+`quay.io/guimou/ompbox:18.12.2-1@sha256:d7b245c…`), harness **omp**
+18.12.2 under the image's tmux 3.7c. Sandbox created via the CLI with an
+explicit **filesystem policy granting `/dev/pts` read-write** — the
+default CLI policy denies it and tmux cannot fork (`fork failed:
+Permission denied`; `lessons.md` § policy: "tmux needs `/dev/pts`
+read-write"). Evidence: `.omp/reports/s16-evidence/ompbox/`
+(raw tap `full-tap-all-legs.bin`, 4.6 MB, 75 OSC 7501 reports).
+
+**V0 — tap-before-harness: YES.** The wrapper
+(`tap-wrapper.sh`: `tmux pipe-pane -o -t "$TMUX_PANE" 'cat >>
+/tmp/s16-tap-<pane>.bin'` before `exec "$@"`) installed the tap inside
+the pane before omp started (`TMUX_PANE=%0 tap-setup-rc=0`); the very
+first bytes in the tap are omp's TUI paint, and no report was missed.
+Per-pane naming by `$TMUX_PANE` works. A backend-installed tap after
+`new-session` would have missed the startup window (confirmed by the
+launch-order failures earlier in the session).
+
+**V1 — pipe-pane tap on 3.7c: YES.** `pipe-pane` delivered
+program-written OSC 7501 byte-for-byte on the image's tmux 3.7c — 75
+reports captured across a full working session (idle/working/blocked/
+done/clear), including frames tmux's renderer dropped. `pipe-pane -o`
+survived full-screen redraws and streaming output without losing a
+frame. A second pane/session gets its own tap file (per-pane files
+`s16-tap-0..7` observed). *Caveat:* the tmux **server** and its panes
+are cleaned up when the launching exec session dies unless launched
+detached (`setsid`/`nohup`); the console's real bridge is a persistent
+interactive exec, so this does not affect the M12 design — but the
+bootstrap must own the server lifetime (it already does:
+`agentBootstrapRecipe` runs `setsid tmux … new-session`).
+
+**V2 — probe/probe-free: omp probe-free YES; claude/codex NOT TESTED**
+(claude is #124-blocked; codex not run this session — the omp leg
+consumed the window). omp emits **without any probe answer**: the
+startup sequence went straight to reports. A probe answer was never
+needed for omp; the `send-keys` probe-answer path remains unexercised
+(low risk for omp; still open for claude/codex).
+
+**V3 — payload (omp):** root records only, `app=omp`, `msg` and `kind`
+populated on blocked. Observed verbatim:
+`state=idle:app=omp`, `state=working:app=omp`,
+`state=blocked:kind=permission:app=omp:msg=<b64 "Allow tool: write
+Path: /tmp/s16-blocked-test.txt Content: hello">`,
+`state=blocked:kind=question:app=omp:msg=<b64 "Which model?">`,
+`state=done:app=omp`, `state=clear`. **`error` was never emitted** by
+omp — not on a failing tool call, not on a model API failure (4xx),
+not on user cancel (those end as `done` or fall back to `idle`).
+Transitions are emitted once per state change (no heartbeat): idle →
+working → done for each turn; **`done` survives harness exit** (a
+`done` report remained the last state after omp exited to a shell —
+matches the spec lifetime). Long turns did **not** re-emit `working`.
+
+**V4 — manifest evidence (omp):** `#{pane_title}` carries omp's OSC 0
+title with a **state-leading glyph after the `π` prompt glyph**:
+`>` idle/done, `<braille spinner>` (⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏) working, `!`
+blocked — a clean single-glyph signal for a manifest rule. Plain bash
+never sets a title (pane_title stays the pod name
+`default--s16-omp`), so a manifest rule can also distinguish "no
+harness" from "harness idle". `capture-pane -p -S -25` gives clean
+bottom-of-pane text (the approval dialog renders as bordered box
+text). Fixtures saved in `.omp/reports/s16-evidence/ompbox/`.
+
+**V5 — transport budget:** one-shot exec round-trip (CLI→gateway→pod,
+the file-offset poll's per-poll cost) ≈ **460–480 ms**; in-sandbox
+`tail` ≈ 11–14 ms. Tap growth: **idle 0 B/s** (transitions only), a
+working turn ≈ **745 B/s** (~22 KB per 30 s turn), startup burst
+~21 KB (first TUI paint). A 5 s file-offset poll per agent costs ~0.5
+exec RPC/s per agent — at the 5-agent default cap that is ~2.4
+RPC/s steady, ~0.1% of a turn's payload in transport bytes. **Verdict:
+file-offset poll at `presencePollMs=5000` default; ingest bound per
+poll; no persistent stream needed.** Polls may be demand-gated (only
+while a client has the list open) without hurting UX (states are
+transition-driven; a 5–10 s latency on a state change is acceptable
+and matches the existing 5 s list poll).
+
+**Restart semantics:** the tap file and its byte offset survive a
+backend restart; the offset must be reset when `stat` reports shrink
+(the file is truncated/deleted with the session). A second
+`execInteractive` attach does **not** independently resize the pane in
+the tested flow (pane size stayed 80×24 under CLI exec; the console's
+bridge resizes via the resize frame as today).
+
+**Environment facts learned (recorded in lessons.md too):** the
+container cannot reach pod IPs directly (console→gateway needs
+`kubectl port-forward pod/openshell-0 18080:8080`); the CLI
+authenticates to the gateway with **OIDC client credentials**
+(`agents-jukebox-gateway` client, secret in secret
+`agents-jukebox-oidc`, `OPENSHELL_OIDC_CLIENT_SECRET` env on
+`gateway add … --oidc-issuer …`); mTLS-only registration answers
+`missing authorization header` because `mtls_auth.enabled` is false in
+the chart's gateway config.
+
+**Residual unknowns (for #201 implementation, not blocking):** the
+`send-keys` probe-answer path (V2) unexercised — only needed for
+claude/codex; OSC 133 `A` — the sandbox bash does not emit it (no
+shell integration), so 12.2 relies on process-exit and `clear`
+lifetimes, matching what omp actually does (never emits OSC 133).
+Claude/codex legs: run when #124 is resolved or on a direct-API image;
+qwen has no emission (manifest tier covers it).

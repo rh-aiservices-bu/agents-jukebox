@@ -812,6 +812,65 @@ annotation prefix always rejected; operator-only provider credential
 retrieval; stable credential placeholders; gRPC reflection; TS SDK
 `watchLogs` and `createdAtMs`.
 
+## Agent presence / OSC 7501 (S16, 2026-11-06)
+
+- **tmux `pipe-pane` taps OSC 7501 byte-for-byte on 3.7c** (image
+  tmux), including frames tmux's renderer drops. The tap must be
+  installed **inside the pane before the harness execs**
+  (`tmux pipe-pane -o -t "$TMUX_PANE" …` from the wrapper;
+  `$TMUX_PANE` is set for pane children) — a backend-installed tap
+  after `new-session` misses the harness's startup emission window.
+- **omp emits OSC 7501 probe-free**: `idle|working|done` per turn,
+  `blocked:kind=permission|question` with a base64 `msg` (the exact
+  approval/question text), `clear` on cancel; `app=omp`; root records
+  only; transitions only (no heartbeat, long turns do not re-emit
+  `working`); **`error` is never emitted** (tool/API failures end as
+  `done` or revert to `idle`); **`done` survives harness exit**.
+  Claude/codex (probe-first harnesses) were not exercised — their
+  startup probe goes unanswered under tmux and they disable emission
+  (upstream tmux #5713 closed without support).
+- **omp's OSC 0 title carries a state glyph after the `π` prompt
+  glyph**: `>` idle/done, a braille spinner working, `!` blocked;
+  plain bash never sets a title (stays the pod name) — a clean
+  manifest-rule signal.
+- **Presence transport economics (S16 V5)**: one-shot exec
+  round-trip ≈ 460–480 ms per poll; in-sandbox `tail` ≈ 11–14 ms;
+  tap growth ≈ 745 B/s during a working turn, 0 B/s idle, ~21 KB
+  startup burst. A 5 s file-offset poll per agent is ~2 RPC/s at the
+  5-agent cap — file-offset poll over a persistent stream.
+- **tmux inside a sandbox needs the policy to grant `/dev/pts`
+  read-write** (already in the console's agent policy; the CLI's
+  default policy denies it and tmux cannot fork). The tmux server's
+  lifetime is owned by the launching exec session: sessions started
+  without `setsid`/nohup die with the exec — the console's
+  `agentBootstrapRecipe` already runs `setsid tmux …`, keep it.
+- **CLI↔gateway access from the ops container (0.1.5 chart
+  defaults)**: pod IPs are not routable from outside; use
+  `kubectl port-forward pod/openshell-0 18080:8080` and register the
+  CLI against `https://127.0.0.1:18080`. Auth is **OIDC client
+  credentials**, not mTLS-only: `openshell gateway add
+  https://127.0.0.1:18080 --local --name <n> --oidc-issuer <realm
+  url> --oidc-client-id agents-jukebox-gateway --oidc-audience
+  agents-jukebox-gateway` with `OPENSHELL_OIDC_CLIENT_SECRET` from
+  secret `agents-jukebox-oidc` (client-cert-only registration fails
+  with `missing authorization header` — `mtls_auth.enabled` is false
+  in the chart's gateway config). Client certs live in
+  `~/.config/openshell/gateways/<name>/mtls/{ca.crt,tls.crt,tls.key}`
+  (from secret `openshell-client-tls`); the token in
+  `…/oidc_token.json` expires (no refresh token for
+  client-credentials) — re-run `gateway login` (client-credentials
+  flow) when RPCs start answering `missing authorization header`
+  again or the CLI warns on refresh.
+- **omp first-turn model setup in a fresh sandbox**: the wizard needs
+  two Ctrl-C skips; set the model explicitly with
+  `--model aiand/<model-id>` or `/model aiand/<model-id>` (bare ids
+  resolve against the wrong provider); `AIAND_BASE_URL` must be set
+  in the pane's env (`https://maas.apps.ocp.cloud.rhai-tmm.dev/v1`).
+  With it set, glm-53-flash works end-to-end in ompbox (MaaS 200,
+  streamed answer); without it omp targets the hardcoded
+  `api.aiand.com` and fails after retries (reported as `done`, not
+  `error`).
+
 ## Process
 
 - Pinning versions and digests in the chart, and bumping them with the
