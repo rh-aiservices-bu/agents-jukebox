@@ -10,6 +10,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- M12 planning (Agent presence): spike S16
+  (`docs/project/spikes/S16-agent-presence.md`) and plan
+  (`.omp/plans/`, gitignored) — OSC 7501 in-band agent status behind a
+  tmux pipe-pane tap, Herdr-pattern screen-manifest fallback, presence
+  UI, activity stamps and ghostty-grade terminal fonts (items 12.1–12.6).
+  S16 run 2026-11-06 (ompbox leg): tmux `pipe-pane` taps OSC 7501
+  byte-for-byte on the image's 3.7c; omp emits probe-free
+  (idle/working/blocked kind+msg/done/clear; never `error`; `done`
+  survives exit); pane-title state glyphs; transport verdict = 5 s
+  file-offset poll; findings in the spike doc + `lessons.md`.
 - Shared provider and shared volume registries with user attachment
   (#92, 10.3; ADR-010 + ADR-012 amendments 2026-11-06): migration `012`
   adds `shared_providers`, `shared_volumes` and the
