@@ -91,8 +91,18 @@ describeWithDatabase('approved network rules store (integration)', () => {
       });
       const rows = await listApprovedNetworkRules(pool, agentId);
       expect(rows).toEqual([
-        { host: 'github.com', port: 80, binaries: ['/usr/bin/curl', '/usr/local/bin/claude'], origin: 'denial' },
-        { host: 'github.com', port: 443, binaries: ['/usr/bin/curl', '/usr/local/bin/claude'], origin: 'denial' },
+        {
+          host: 'github.com',
+          port: 80,
+          binaries: ['/usr/bin/curl', '/usr/local/bin/claude'],
+          origin: 'denial',
+        },
+        {
+          host: 'github.com',
+          port: 443,
+          binaries: ['/usr/bin/curl', '/usr/local/bin/claude'],
+          origin: 'denial',
+        },
       ]);
     });
   });
@@ -148,7 +158,9 @@ describeWithDatabase('approved network rules store (integration)', () => {
         origin: 'denial',
       });
       const rows = await listApprovedNetworkRules(pool, agentId);
-      expect(rows).toEqual([{ host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' }]);
+      expect(rows).toEqual([
+        { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+      ]);
     });
   });
 
