@@ -2,10 +2,14 @@ import type {
   AgentDetail,
   AgentSummary,
   AuthInfoResponse,
+  AvailableProviderProfile,
   CurrentUserResponse,
   HarnessCatalogEntry,
   NetworkRequest,
   QuotasUsage,
+  SharedProvider,
+  SharedVolumeSummary,
+  SharedVolumeWithUsage,
 } from '@agents-jukebox/shared';
 import { AGENT_ID_PATTERN, agentSandboxName, HARNESS_NAMES } from '@agents-jukebox/shared';
 import { vi } from 'vitest';
@@ -147,6 +151,65 @@ export function makeNetworkRequest(over: Partial<NetworkRequest> = {}): NetworkR
     blockedByPolicy: true,
     blockedHosts: ['github.com'],
     unsupportedHosts: [],
+    ...over,
+  };
+}
+
+// #92 — one registered shared provider for the Administration/attach tests:
+// metadata only (invariant 3) — no `value`-shaped field may appear here.
+export function makeSharedProvider(over: Partial<SharedProvider> = {}): SharedProvider {
+  return {
+    providerName: 'm8-ccbox-claude-maas',
+    displayName: 'Claude (MaaS)',
+    harness: 'ccbox',
+    hosts: ['maas.example.com'],
+    envVar: 'ANTHROPIC_AUTH_TOKEN',
+    createdBy: 'admin-1',
+    createdAt: '2026-11-06T00:00:00.000Z',
+    ...over,
+  };
+}
+
+export function makeSharedVolumeSummary(
+  over: Partial<SharedVolumeSummary> = {},
+): SharedVolumeSummary {
+  return {
+    pvcName: 'team-data',
+    displayName: 'Team data',
+    description: 'The team\u2019s shared dataset',
+    ...over,
+  };
+}
+
+export function makeSharedVolumeWithUsage(
+  over: Partial<SharedVolumeWithUsage> = {},
+): SharedVolumeWithUsage {
+  return {
+    ...makeSharedVolumeSummary(over),
+    createdBy: 'admin-1',
+    createdAt: '2026-11-06T00:00:00.000Z',
+    // `over` re-applies last so an `attachedAgents` override wins.
+    attachedAgents: 0,
+    ...over,
+  };
+}
+
+// #92 — one live gateway provider INSTANCE for the registration modal,
+// joined to its platform profile (hosts and env-var NAMES only; a profile
+// never carries a value). `providerName` is the instance name — the
+// submitted registry key (the runbook's `github` from `github-https`).
+export function makeAvailableProfile(
+  over: Partial<AvailableProviderProfile> = {},
+): AvailableProviderProfile {
+  return {
+    providerName: 'm8-ccbox-claude-maas',
+    type: 'm8-ccbox-claude-maas',
+    displayName: 'Claude (MaaS)',
+    category: 'inference',
+    hosts: ['maas.example.com'],
+    envVars: ['ANTHROPIC_AUTH_TOKEN'],
+    profileFound: true,
+    registered: false,
     ...over,
   };
 }

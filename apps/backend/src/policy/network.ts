@@ -1,8 +1,9 @@
 // Effective network policy composition (#86, 9.3, ADR-012): the admin
 // ceiling (`BackendConfig.networkGlobalAllow`) filters the union of the
-// harness baseline (#71), the agent's allowed hosts (#85) and the approved
-// pending-rule chunks (#111) into the composed rule set. Field semantics
-// are pinned by the S11 spike verdict (branch ff9e6073,
+// harness baseline (#71), the agent's allowed hosts (#85), the attached
+// shared providers' declared hosts (#92, source 'shared-provider') and the
+// approved pending-rule chunks (#111) into the composed rule set. Field
+// semantics are pinned by the S11 spike verdict (branch ff9e6073,
 // docs/project/spikes/S11-network-policy.md): a wildcard host never
 // matches through the supervisor DNS-mapping path on 0.1.5 (Q1 probes
 // 4/5), so a `*.` entry is unrepresentable and throws; enforcement unset
@@ -118,6 +119,12 @@ export function composeEffectiveNetworkPolicy(input: {
   // #91 — the admin policy's blocklist (deny precedence). Omitted = `[]`
   // (the env fallback path composes byte-identically to pre-#91).
   globalBlock?: readonly string[];
+  // #92 — the attached shared providers' declared hosts, treated EXACTLY
+  // like 'agent' entries (D4): normalized fail-loud (a wildcard throws, as
+  // everywhere — the registration parser already refuses storing one),
+  // port 443, HARNESS_BINARIES[harness]. Omitted = [] (byte-identical to
+  // pre-#92).
+  sharedHosts?: readonly string[];
   binaries?: readonly string[]; // default HARNESS_BINARIES[harness]
   // #171 — receives every dropped `approved` row: the RAW host (the only
   // representation that exists for an unnormalizable one), its port as
@@ -139,7 +146,8 @@ export function composeEffectiveNetworkPolicy(input: {
     );
   }
 
-  // 1. Collect baseline → agent → approved, normalizing each. A
+  // 1. Collect baseline → agent → shared-provider → approved, normalizing
+  //    each. A
   //    `undefined` normalization or a `*.` result throws (fail-loud; a
   //    sanitized 5xx class, never silent).
   const collected: Array<{ host: string; source: NetworkHostSource; rule?: ApprovedNetworkRule }> =
@@ -163,6 +171,9 @@ export function composeEffectiveNetworkPolicy(input: {
   }
   for (const host of input.agentHosts) {
     collect(host, 'agent');
+  }
+  for (const host of input.sharedHosts ?? []) {
+    collect(host, 'shared-provider');
   }
   for (const rule of input.approvedRules) {
     // #171: a stored approved row that cannot be represented is dropped
@@ -221,15 +232,20 @@ export function composeEffectiveNetworkPolicy(input: {
   //    emitted as a rule (the acceptance invariant). #91: the blocklist is
   //    part of the ceiling (deny precedence), so a blocked host gets
   //    `blockedByAdmin: true` exactly like an allowlist miss. A baseline/
-  //    agent host gets the default (port 443, harness binaries) entry; an
-  //    approved-only host does not (its rule comes from the chunk).
+  //    agent or shared-provider host gets the default (port 443, harness
+  //    binaries) entry; an approved-only host does not (its rule comes
+  //    from the chunk).
   const globalBlock = input.globalBlock ?? [];
   const binaries = input.binaries ?? HARNESS_BINARIES[input.harness];
   const allowedEntries: Array<{ host: string; rule?: ApprovedNetworkRule }> = [];
   for (const entry of hosts) {
     if (adminCeilingAllows(input.globalAllow, entry.host, globalBlock)) {
       entry.allowed = true;
-      if (entry.sources.includes('baseline') || entry.sources.includes('agent')) {
+      if (
+        entry.sources.includes('baseline') ||
+        entry.sources.includes('agent') ||
+        entry.sources.includes('shared-provider')
+      ) {
         allowedEntries.push({ host: entry.host });
       }
     } else {
@@ -305,6 +321,9 @@ export function withinRuleBudget(input: {
   harness: Harness;
   agentHosts: readonly string[];
   approvedRules: readonly ApprovedNetworkRule[];
+  // #92 — the attached shared providers' hosts: the projection must count
+  // what recreate will compose (the seam rule).
+  sharedHosts?: readonly string[];
 }): boolean {
   try {
     const composed = composeEffectiveNetworkPolicy({ ...input, globalAllow: ['*'] });

@@ -25,6 +25,7 @@ import {
   AgentSandboxNameTakenError,
   type CreateAgentInput,
   resolveAgentAccess,
+  SharedVolumeRegistryMissingError,
 } from '../../db/index.js';
 import type { SandboxSummary } from '../../gateway/client.js';
 
@@ -64,6 +65,10 @@ export function createMemoryAgentStore(opts?: {
   // AgentSandboxNameTakenError once (then resets), so the route's one-time
   // id-regeneration retry can be exercised without a real UUID collision.
   collideSandboxNameOnce?: boolean;
+  // #92 r1 M6: when set to a PVC name, a shared-mode create whose
+  // sharedVolumeName matches throws SharedVolumeRegistryMissingError —
+  // the memory mirror of the FOR SHARE read's zero-row outcome.
+  failCreateSharedVolume?: string;
 }): AgentStore {
   // #85: one config row per agent, mirroring the agent_config table.
   const configById = new Map<
@@ -106,6 +111,14 @@ export function createMemoryAgentStore(opts?: {
     if (collideOnce) {
       collideOnce = false;
       throw new AgentSandboxNameTakenError();
+    }
+    // #92 r1 M6: the registry-row check (the FOR SHARE read) refusing a
+    // shared-mode create.
+    if (
+      opts?.failCreateSharedVolume !== undefined &&
+      input.sharedVolumeName === opts.failCreateSharedVolume
+    ) {
+      throw new SharedVolumeRegistryMissingError(input.sharedVolumeName);
     }
     const sandboxName = agentSandboxName(input.id);
     if (bySandboxName.has(sandboxName)) {
@@ -200,6 +213,13 @@ export function createMemoryAgentStore(opts?: {
     },
 
     async createAgent(input) {
+      return createAgentImpl(input);
+    },
+
+    // #92 r1 M6: same semantics as createAgent here — the memory store has
+    // no transaction to hold the lock in; the hook above models the zero-
+    // row FOR SHARE outcome.
+    async createAgentWithSharedVolume(input) {
       return createAgentImpl(input);
     },
 
@@ -549,6 +569,21 @@ export function createFakeAgentVolumes(opts?: {
   failProvisionCode?: AgentVolumeErrorCode;
   failRemove?: boolean;
   failOrphan?: boolean;
+  // #92 — the fake PVC registry the admin shared-volume registration check
+  // GETs: keys are PVC names, values the `openshell.ai/sandbox-attachable`
+  // label (true = attachable). Names absent from the map answer 404.
+  pvcs?: Record<string, boolean>;
+  // #92 r1 M3 — per-PVC admission overrides for the extended PvcSnapshot:
+  // the workspace label, the accessModes and the agent label a name
+  // answers with (defaults mirror composeAgentPvc's stamped labels).
+  // null = the label is explicitly ABSENT (distinguishes it from the
+  // stamped default); agentLabel null == undefined = not agent-owned.
+  pvcMeta?: Record<
+    string,
+    { workspaceLabel?: string | null; accessModes?: string[]; agentLabel?: string | null }
+  >;
+  // #92 — makes the GET itself throw (the fail-closed 500 internal path).
+  failGetPvc?: boolean;
 }): AgentVolumes & {
   calls: Array<{ op: 'provision' | 'remove' | 'orphan'; volumeName: string; agentId?: string }>;
 } {
@@ -557,8 +592,39 @@ export function createFakeAgentVolumes(opts?: {
     volumeName: string;
     agentId?: string;
   }> = [];
+  // #92 — the fake PVC registry (attachability map); absent name = 404.
+  const pvcs = opts?.pvcs ?? {};
+  const pvcMeta = opts?.pvcMeta ?? {};
   return {
     calls,
+    // #92 — the registration check (D3): existence + the admission shape
+    // (r1 M3), binding deliberately unchecked. The defaults mirror what
+    // composeAgentPvc stamps on an agent PVC; a test opts a claim out of
+    // the agent label via pvcMeta.
+    async getPvc(name) {
+      if (opts?.failGetPvc) {
+        throw new AgentVolumeError('pvc_lookup_failed', 'fake PVC lookup failure');
+      }
+      const attachable = pvcs[name];
+      if (attachable === undefined) {
+        return {
+          exists: false,
+          attachable: false,
+          workspaceLabel: undefined,
+          accessModes: [],
+          agentLabel: undefined,
+        };
+      }
+      const meta = pvcMeta[name];
+      return {
+        exists: true,
+        attachable,
+        workspaceLabel:
+          meta?.workspaceLabel === null ? undefined : (meta?.workspaceLabel ?? 'default'),
+        accessModes: meta?.accessModes ?? ['ReadWriteMany'],
+        agentLabel: meta?.agentLabel === null ? undefined : meta?.agentLabel,
+      };
+    },
     async provision(input) {
       calls.push({ op: 'provision', volumeName: input.volumeName, agentId: input.agentId });
       if (opts?.failProvision) {

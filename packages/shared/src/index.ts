@@ -68,5 +68,9 @@ export * from './policy-admin.js';
 // DB-backed quotas singleton wire shapes and bounds (#94, 10.5). See
 // quotas.ts for the seed/sentinel and live-usage rules.
 export * from './quotas.js';
+// Shared provider/volume registries wire types and path builders (#92,
+// 10.3). See shared-registry.ts for the registry-key rule (D1) and the
+// metadata-only rule (invariant 3 — never a credential value).
+export * from './shared-registry.js';
 // Terminal bridge protocol constants (#81).
 export * from './term.js';

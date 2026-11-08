@@ -30,6 +30,7 @@ import {
   seedAgentFixture,
 } from './helpers/agents.js';
 import { TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
+import { createMemorySharedRegistryStore } from './helpers/shared-registry.js';
 
 const ADMIN: SessionClaims = TEST_ADMIN;
 
@@ -807,6 +808,111 @@ describe('POST …/approve', () => {
     expect(rows).toEqual([
       { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
     ]);
+  });
+
+  // #92 (review r1 H1, second leg) — the budget guard must count the
+  // attached shared providers' hosts (the WIRED app path: `createApp`
+  // derives `listSharedProviderHosts` from `agents.sharedRegistry`, the
+  // same producer index.ts wires). Without them in the projection an
+  // approval that fits `typed + approved` alone is accepted and the next
+  // recreate composes `typed + shared + approved` past MAX_RULES — the
+  // brick the guard exists to prevent. With them counted, the same
+  // approval is refused 409; without them (no attached providers) it
+  // would have been accepted.
+  it('an approval that only crosses the budget WITH the attached shared hosts counted -> 409, nothing recorded', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    await registry.insertSharedProvider({
+      providerName: 'budget-shared',
+      displayName: 'Budget shared',
+      harness: null,
+      // 500 shared hosts: ccbox baseline (14) + 500 shared + 1 candidate
+      // = 515 > 512 (MAX_RULES). Without the shared leg the projection
+      // counts 15 and the approval would have been accepted.
+      hosts: Array.from({ length: 500 }, (_, i) => `sh${i}.example.com`),
+      envVar: 'OPENAI_API_KEY',
+      createdBy: 'admin-sub',
+    });
+    registry.agentSharedProviders.set(agentA.id, ['budget-shared']);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        networkGlobalAllow: ['*'],
+        drafts: createFakeDraftPolicyGateway({
+          chunks: [
+            draftChunk({
+              chunkId: 'shared-budget',
+              endpoints: [{ host: 'api.example.com', port: 443 }],
+            }),
+          ],
+        }),
+        // The registries wired exactly like index.ts/app.ts: the guard's
+        // host producer is DERIVED from this store inside createApp.
+        sharedRegistry: registry,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: decideUrl(agentA, 'shared-budget', 'approve'),
+        payload: {},
+      });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'network_request_rule_budget_exceeded');
+      // Nothing recorded (the row would be the brick's evidence).
+      expect(await store.listApprovedNetworkRules(agentA.id)).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('the same approval without the shared-host leg is accepted (the guard did not over-tighten)', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        networkGlobalAllow: ['*'],
+        drafts: createFakeDraftPolicyGateway({
+          chunks: [
+            draftChunk({
+              chunkId: 'no-shared',
+              endpoints: [{ host: 'api.example.com', port: 443 }],
+            }),
+          ],
+        }),
+        sharedRegistry: registry,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: decideUrl(agentA, 'no-shared', 'approve'),
+        payload: {},
+      });
+      expect(res.statusCode).toBe(200);
+      expect(await store.listApprovedNetworkRules(agentA.id)).toEqual([
+        { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+      ]);
+    } finally {
+      await app.close();
+    }
   });
 
   it('vanished sandbox -> 404 network_request_not_found', async () => {

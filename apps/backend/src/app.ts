@@ -5,12 +5,14 @@ import type {
   NetworkPolicyRouteDeps,
   PolicyRouteDeps,
   QuotasStore,
+  SharedRegistryStore,
 } from './admin/index.js';
 import {
   registerAdminRoutes,
   registerNetworkPolicyRoutes,
   registerPolicyRoutes,
   registerQuotaRoutes,
+  registerSharedRegistryRoutes,
 } from './admin/index.js';
 import {
   type AgentLimits,
@@ -29,7 +31,11 @@ import type { BackendConfig } from './config.js';
 import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
 import type { GatewayClient } from './gateway/client.js';
-import { type NetworkCeilingProvider, resolveCeiling } from './policy/network-ceiling.js';
+import {
+  deriveSharedProviderHosts,
+  type NetworkCeilingProvider,
+  resolveCeiling,
+} from './policy/network-ceiling.js';
 import { registerStatic } from './static.js';
 import { createTermRevocation } from './term/revocation.js';
 import { registerTermRoutes } from './term/term.js';
@@ -73,6 +79,17 @@ export interface CreateAppOptions {
     // cap only, no running cap, no quota routes) for DB-free test apps;
     // production always wires it (index.ts).
     quotas?: QuotasStore;
+    // #92 — the shared registries. Present = the registry lookup + the
+    // three user routes + the composer sites; absent = pre-#92 behavior.
+    sharedRegistry?: SharedRegistryStore;
+    // #92 (review r1 H1) — the attached shared providers' declared hosts
+    // for one agent, feeding the #171 budget guard's ceiling-blind
+    // projection. OPTIONAL WITH A DIFFERENT CONTRACT than the rest of the
+    // block: absent = the guard composes `sharedHosts: []` — the pre-#92
+    // shape, honest only because a store-less app also has no shared
+    // providers. When `sharedRegistry` IS wired, `createApp` derives the
+    // producer from it here (below), so production never passes this key.
+    listSharedProviderHosts?: (agentId: string) => Promise<readonly string[]>;
     credentials?: {
       store: CredentialStore;
       gateway: Pick<
@@ -93,6 +110,19 @@ export interface CreateAppOptions {
     harnessStore: HarnessStore;
     networkPolicy?: NetworkPolicyRouteDeps;
     policy?: PolicyRouteDeps;
+    // #92 — the shared provider/volume registries: the store the admin
+    // routes write through plus the registration validations (the live
+    // gateway profile/provider reads, the PVC check on the SAME
+    // AgentVolumes instance the agent routes use) — plus the workspace and
+    // the admin group the PVC-admission and caller contexts need (#92 r1
+    // M3/L3). Absent = no shared-registry routes (DB-free test apps).
+    sharedRegistry?: {
+      store: SharedRegistryStore;
+      gateway: Pick<GatewayClient, 'listPlatformProfiles' | 'listProviders' | 'getProvider'>;
+      volumes: Pick<AgentVolumes, 'getPvc'>;
+      configWorkspace: string;
+      adminGroup: string | undefined;
+    };
   };
   auth?: AuthDeps; // #74 — Keycloak OIDC login; absent = every non-public /api/* route 401s (fail-closed)
   logger?: FastifyServerOptions['logger']; // default false, preserving test silence
@@ -157,6 +187,17 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
     // instance (a closure over `options.*` loses the narrowing — the
     // same pattern as the credentials block below).
     const drafts = options.agents.drafts;
+    // #92 — the shared registries. Hoisted so both consumers below narrow
+    // it (the `drafts` pattern); the network-request block derives the
+    // budget guard's host producer from it (review r1 H1: without the
+    // producer the guard projects `sharedHosts: []` and an approval can
+    // push the real recreate composition past MAX_RULES).
+    const sharedRegistry = options.agents.sharedRegistry;
+    // The attached shared providers' declared hosts for one agent, through
+    // the ONE derivation helper (r2 low — policy/network-ceiling.ts) the
+    // admin.policy block and index.ts share.
+    const listSharedProviderHosts =
+      sharedRegistry === undefined ? undefined : deriveSharedProviderHosts(sharedRegistry);
     const pendingNetworkRequestCounts = drafts
       ? createPendingNetworkRequestCounts({ drafts, log: app.log })
       : undefined;
@@ -177,6 +218,9 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       revocation,
       harnessStore,
       quotas,
+      // #92 — the shared registries (the create lookup + the three user
+      // routes + the composer sites).
+      sharedRegistry: options.agents.sharedRegistry,
     });
     // #94 — the quotas routes ride the same store the caps read (one wiring
     // point: `options.agents.quotas`). `GET /api/quotas` needs the agent
@@ -201,6 +245,10 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
           });
         },
         counts: pendingNetworkRequestCounts,
+        // #92 (review r1 H1) — the budget guard's ceiling-blind projection
+        // counts the attached shared providers' hosts; present exactly when
+        // the registries are wired.
+        listSharedProviderHosts,
       });
     }
   }
@@ -239,7 +287,28 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       registerNetworkPolicyRoutes(app, options.admin.networkPolicy);
     }
     if (options.admin.policy !== undefined) {
-      registerPolicyRoutes(app, options.admin.policy);
+      // #92 (review r1 H1; r2 low) — the report's own composer input: the
+      // attached shared providers' hosts through the SAME store the
+      // attachment routes write, derived here through the ONE helper
+      // (`deriveSharedProviderHosts`) so production wiring (index.ts's
+      // admin.policy block) cannot lose it and a test cannot silently
+      // forget it. The dep stays optional on the deps object: an explicit
+      // key (index.ts passes the helper's result) wins, the store-less
+      // default is [].
+      const agentsSharedRegistry = options.agents?.sharedRegistry;
+      const derived =
+        agentsSharedRegistry === undefined
+          ? undefined
+          : deriveSharedProviderHosts(agentsSharedRegistry);
+      registerPolicyRoutes(app, {
+        ...options.admin.policy,
+        listSharedProviderHosts: options.admin.policy.listSharedProviderHosts ?? derived,
+      });
+    }
+    // #92 — the shared provider/volume registry routes (the same decorator,
+    // the same error shape).
+    if (options.admin.sharedRegistry !== undefined) {
+      registerSharedRegistryRoutes(app, options.admin.sharedRegistry);
     }
   }
   registerStatic(app, options?.staticDir);

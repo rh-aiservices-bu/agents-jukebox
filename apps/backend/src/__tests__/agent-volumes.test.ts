@@ -614,3 +614,167 @@ describe('AgentVolumeError', () => {
     expect(err).toBeInstanceOf(Error);
   });
 });
+
+// #92 r1 M3 — the REAL getPvc over the KubeRequest seam: the admission
+// shape (attachable label, workspace label, accessModes, agent label), the
+// 404 arm, and the fail-closed arms (non-200/404, unparseable body,
+// transport failure). The route tests above the seam fake getPvc; these
+// pin what the real Kubernetes GET decides from.
+describe('createAgentVolumes.getPvc (#92 r1 M3)', () => {
+  it('404 -> exists:false with the empty admission shape', async () => {
+    const { request, calls } = makeFakeRequest(() => ({ status: 404, body: '' }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    const pvc = await volumes.getPvc('team-data');
+    expect(pvc).toEqual({
+      exists: false,
+      attachable: false,
+      workspaceLabel: undefined,
+      accessModes: [],
+      agentLabel: undefined,
+    });
+    expect(calls[0]?.method).toBe('GET');
+    expect(calls[0]?.path).toBe('/api/v1/namespaces/openshell/persistentvolumeclaims/team-data');
+  });
+
+  it('happy path: a fully admission-shaped PVC reports every field', async () => {
+    const { request } = makeFakeRequest(() => ({
+      status: 200,
+      body: JSON.stringify({
+        metadata: {
+          labels: {
+            'openshell.ai/sandbox-attachable': 'true',
+            'openshell.ai/sandbox-attachable-workspace': 'default',
+          },
+        },
+        spec: { accessModes: ['ReadWriteMany'] },
+      }),
+    }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    const pvc = await volumes.getPvc('team-data');
+    expect(pvc).toEqual({
+      exists: true,
+      attachable: true,
+      workspaceLabel: 'default',
+      accessModes: ['ReadWriteMany'],
+      agentLabel: undefined,
+    });
+  });
+
+  it('missing attachable label -> attachable:false', async () => {
+    const { request } = makeFakeRequest(() => ({
+      status: 200,
+      body: JSON.stringify({
+        metadata: {
+          labels: { 'openshell.ai/sandbox-attachable-workspace': 'default' },
+        },
+        spec: { accessModes: ['ReadWriteMany'] },
+      }),
+    }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    const pvc = await volumes.getPvc('team-data');
+    expect(pvc.exists).toBe(true);
+    expect(pvc.attachable).toBe(false);
+  });
+
+  it("attachable label not 'true' (e.g. the orphan patch's null) -> attachable:false", async () => {
+    const { request } = makeFakeRequest(() => ({
+      status: 200,
+      body: JSON.stringify({
+        metadata: {
+          labels: { 'openshell.ai/sandbox-attachable': null },
+        },
+        spec: { accessModes: ['ReadWriteMany'] },
+      }),
+    }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    expect((await volumes.getPvc('team-data')).attachable).toBe(false);
+  });
+
+  it('wrong-workspace label and agent-owned label are reported verbatim for the route to refuse', async () => {
+    const { request } = makeFakeRequest(() => ({
+      status: 200,
+      body: JSON.stringify({
+        metadata: {
+          labels: {
+            'openshell.ai/sandbox-attachable': 'true',
+            'openshell.ai/sandbox-attachable-workspace': 'other-workspace',
+            'agents-jukebox.io/agent': AGENT_ID,
+          },
+        },
+        spec: { accessModes: ['ReadWriteMany'] },
+      }),
+    }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    const pvc = await volumes.getPvc('team-data');
+    expect(pvc.workspaceLabel).toBe('other-workspace');
+    expect(pvc.agentLabel).toBe(AGENT_ID);
+  });
+
+  it('RWO accessModes are reported (the route refuses a non-RWX claim)', async () => {
+    const { request } = makeFakeRequest(() => ({
+      status: 200,
+      body: JSON.stringify({
+        metadata: {
+          labels: { 'openshell.ai/sandbox-attachable': 'true' },
+        },
+        spec: { accessModes: ['ReadWriteOnce'] },
+      }),
+    }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    expect((await volumes.getPvc('team-data')).accessModes).toEqual(['ReadWriteOnce']);
+  });
+
+  it('a body without spec.accessModes -> accessModes [] (the route then refuses)', async () => {
+    const { request } = makeFakeRequest(() => ({
+      status: 200,
+      body: JSON.stringify({
+        metadata: {
+          labels: { 'openshell.ai/sandbox-attachable': 'true' },
+        },
+      }),
+    }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    expect((await volumes.getPvc('team-data')).accessModes).toEqual([]);
+  });
+
+  it.each([500, 403])(
+    'HTTP %s -> pvc_lookup_failed (fail-closed), status carried',
+    async (status) => {
+      const { request } = makeFakeRequest(() => ({ status, body: 'secret api-server text' }));
+      const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+      const err = await volumes.getPvc('team-data').catch((e) => e);
+      expect(err).toMatchObject({ code: 'pvc_lookup_failed', httpStatus: status });
+      // CWE-209: the API server body never reaches the message.
+      expect((err as Error).message).not.toContain('secret api-server text');
+    },
+  );
+
+  it('unparseable 200 body -> pvc_lookup_failed', async () => {
+    const { request } = makeFakeRequest(() => ({ status: 200, body: 'not json' }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    await expect(volumes.getPvc('team-data')).rejects.toMatchObject({
+      code: 'pvc_lookup_failed',
+    });
+  });
+
+  it('transport failure -> pvc_lookup_failed without a status', async () => {
+    const { request } = makeFakeRequest(() => {
+      throw new Error('socket hang up');
+    });
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    const err = await volumes.getPvc('team-data').catch((e) => e);
+    expect(err).toMatchObject({ code: 'pvc_lookup_failed' });
+    expect(err.httpStatus).toBeUndefined();
+    expect((err as Error).message).toContain('socket hang up');
+  });
+});

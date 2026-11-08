@@ -147,6 +147,37 @@ export const NETWORK_REQUESTS_UNAVAILABLE: AgentErrorBody = agentError(
   'pending network requests are unavailable',
 );
 
+// #92 — the shared registries (10.3). The create path keeps the pre-#92 code
+// `shared_volume_not_registered` (D5: no wire churn) — it now means "not in
+// the registry" instead of "always".
+export const SHARED_VOLUME_NOT_REGISTERED = (name: string): AgentErrorBody =>
+  agentError(
+    'shared_volume_not_registered',
+    `shared volume ${name} is not registered by an administrator`,
+  );
+export const SHARED_PROVIDER_NOT_REGISTERED: AgentErrorBody = agentError(
+  'shared_provider_not_registered',
+  'this shared provider is not registered by an administrator',
+);
+export const SHARED_PROVIDER_HARNESS_MISMATCH: AgentErrorBody = agentError(
+  'shared_provider_harness_mismatch',
+  'this shared provider is not available for this agent\u2019s harness',
+);
+export const SHARED_REGISTRY_UNAVAILABLE: AgentErrorBody = agentError(
+  'shared_registry_unavailable',
+  'the shared registries are unavailable',
+);
+// #92 r1 M5 — the attachment PUT's rule-budget guard: the same capacity
+// invariant the #171 approve guard enforces (the composer's MAX_RULES
+// budget binds every caller), at the other surface that grows the composed
+// allowlist. 409 — the caller can shrink the set (detach providers or
+// remove typed hosts); a distinct code per the plan's error-code
+// discipline (`quota_exceeded` stays PVC-ResourceQuota-only).
+export const SHARED_PROVIDER_RULE_BUDGET_EXCEEDED: AgentErrorBody = agentError(
+  'shared_provider_rule_budget_exceeded',
+  'attaching this set would exceed the composed network policy\u2019s 512-rule budget; attach fewer shared providers or remove allowed hosts on the configuration',
+);
+
 export interface AgentCaller extends AgentPrincipal {
   admin: boolean;
 }

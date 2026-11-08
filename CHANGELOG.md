@@ -10,6 +10,52 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Shared provider and shared volume registries with user attachment
+  (#92, 10.3; ADR-010 + ADR-012 amendments 2026-11-06): migration `012`
+  adds `shared_providers`, `shared_volumes` and the
+  `agent_shared_providers` reference table. The registry key IS the
+  handle everywhere: a volume's `pvc_name` is the create body's
+  `sharedVolumeName`, `agents.shared_volume_name` and the
+  `/sandbox/shared/<pvc_name>` mount suffix (DNS-1123 subdomain: dots
+  legal, underscores not); a provider's `provider_name` is the gateway
+  provider instance name (its `type` selects the platform profile the
+  declared hosts and `envVar` are validated against); `display_name`
+  is presentation only. Registration is metadata over something that
+  already exists: a provider must name a live gateway provider instance
+  whose `type` resolves to a platform profile (every declared host one
+  of that profile's endpoint hosts on port 443, `envVar` one of its
+  credential envVars — the console never creates a provider and never
+  touches a value), a volume must be an existing PVC passing the four
+  attachability checks — the `openshell.ai/sandbox-attachable: 'true'`
+  label, the `openshell.ai/sandbox-attachable-workspace` label equal to
+  the console's workspace, `ReadWriteMany` access, and no
+  `agents-jukebox.io/agent` label (binding deliberately unchecked; a
+  failed PVC lookup answers 500 fail-closed). Admin routes
+  (`requireAdmin`): `GET`/`POST /api/admin/shared-providers` (+ `/available`
+  live-instance picker over resolved profiles; 400
+  `invalid_shared_provider`, 409 `shared_provider_unknown` /
+  `shared_provider_exists`), `DELETE /api/admin/shared-providers/:providerName`
+  (409 `shared_provider_in_use` — the `ON DELETE RESTRICT` FK),
+  `GET`/`POST /api/admin/shared-volumes` (400 `shared_volume_pvc_missing`
+  / `shared_volume_not_attachable`) and `DELETE
+  /api/admin/shared-volumes/:pvcName` (409 `shared_volume_in_use`).
+  User surface: `GET /api/shared-volumes` (any session, the create
+  modal's picker), `GET`/`PUT /api/agents/:id/shared-providers` (read
+  shared-visible, write owner/admin; the replace-set is bounded at 50
+  names, validated registered + harness-compatible and rule-budget
+  checked, written in one transaction, then
+  `config_version` ALWAYS bumps → `restartRequired`). Composition: the
+  create/recreate path mounts the shared volume and grants it in the
+  filesystem policy, attaches the provider names to the spec, and
+  admits the declared hosts into the effective network policy as source
+  `shared-provider` (treated like `agent`, ceiling- and blocklist-
+  filtered; provenance in the effective-policy and admin reports). An
+  agent delete never deletes or relabels a registered shared PVC.
+  Frontend: the Administration page's Shared providers / Shared volumes
+  sections with registration modals (instance picker over live gateway
+  providers; server PVC-check messages surfaced), the create modal's
+  shared-volume select, and the Configuration tab's attach chips. Docs:
+  `api.md`, `overview.md`, ADR-010 + ADR-012 amendments.
 - Admin advanced policy panel with a per-agent override, the approval
   audit join and the #112 console deliverables (#93, 10.4; ADR-012
   amendment): migration `011` adds `agent_policy_overrides` (one row per

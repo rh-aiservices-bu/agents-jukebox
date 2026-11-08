@@ -17,6 +17,7 @@ import {
   type CreateAgentInput,
   createAgent,
   createAgentWithinLimit,
+  createAgentWithSharedVolume,
   deleteAgent,
   getAgentConfig,
   getAgentWithShares,
@@ -49,6 +50,11 @@ export interface AgentStore {
   // #139: the row-locked, capped create path — only called when a cap
   // applies (non-admin, cap > 0).
   createAgentWithinLimit(input: CreateAgentInput, maxOwnedAgents: number): Promise<Agent>;
+  // #92 r1 M6: the shared-mode create locks the registry row FOR SHARE for
+  // the insert's duration (the same guarantee the capped path's in-line
+  // FOR SHARE read gives); a private-mode create is the plain INSERT.
+  // Throws SharedVolumeRegistryMissingError when the row vanished.
+  createAgentWithSharedVolume(input: CreateAgentInput): Promise<Agent>;
   updateAgent(id: string, patch: AgentPatch): Promise<Agent | undefined>;
   // #80 D6: recreate's generation bump.
   bumpGeneration(id: string): Promise<Agent | undefined>;
@@ -96,6 +102,7 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     createAgent: (input) => createAgent(db, input),
     createAgentWithinLimit: (input, maxOwnedAgents) =>
       createAgentWithinLimit(db, input, maxOwnedAgents),
+    createAgentWithSharedVolume: (input) => createAgentWithSharedVolume(db, input),
     updateAgent: (id, patch) => updateAgent(db, id, patch),
     bumpGeneration: (id) => bumpAgentGeneration(db, id),
     deleteAgent: (id) => deleteAgent(db, id),

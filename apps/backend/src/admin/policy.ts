@@ -78,6 +78,13 @@ export interface PolicyRouteDeps {
   // audit sections degrade to `[]` — the panel still renders the composed
   // policy and the override.
   drafts?: PolicyReportGateway;
+  // #92 — the attached shared providers' declared hosts for one agent (the
+  // report's own comment pins provenance parity with the create compose).
+  // Optional like `drafts`: absent = no shared hosts in the compose.
+  // Production ALWAYS wires it (index.ts derives it from the shared
+  // registry store — review r1 H1: an unwired producer made the report
+  // under-report egress and the #171 guard under-count rules).
+  listSharedProviderHosts?: (agentId: string) => Promise<readonly string[]>;
 }
 
 /** The free-text bound the review list uses (network-requests.ts): the
@@ -116,6 +123,12 @@ export function registerPolicyRoutes(app: FastifyInstance, deps: PolicyRouteDeps
           harness: lookup.agent.harness,
           agentHosts: config.allowedHosts,
           approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
+          // #92 — the attached shared providers' declared hosts: the
+          // report's provenance matches the create compose (parity).
+          sharedHosts:
+            deps.listSharedProviderHosts === undefined
+              ? []
+              : await deps.listSharedProviderHosts(lookup.agent.id),
           globalAllow: resolved.globalAllow,
           globalBlock: resolved.globalBlock,
           // #171: a stored row the composer cannot represent is dropped

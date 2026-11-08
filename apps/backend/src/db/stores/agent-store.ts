@@ -7,7 +7,7 @@ import {
   type StorageMode,
 } from '@agents-jukebox/shared';
 import type { Pool } from 'pg';
-import type { Queryable } from '../connection.js';
+import type { Queryable, TransactionalDb } from '../connection.js';
 
 interface AgentRow {
   id: string;
@@ -131,6 +131,18 @@ export class AgentSandboxNameTakenError extends Error {
   }
 }
 
+// #92 r1 M6: thrown by the shared-volume create path when the registry row
+// for `sharedVolumeName` vanished between the route's pre-check and the
+// insert (a concurrent admin delete). The route maps it to the same 400
+// `shared_volume_not_registered` as the pre-check — a dangling
+// `agents.shared_volume_name` reference is exactly what the guard prevents.
+export class SharedVolumeRegistryMissingError extends Error {
+  constructor(readonly pvcName: string) {
+    super(`shared volume ${pvcName} is not in the registry`);
+    this.name = 'SharedVolumeRegistryMissingError';
+  }
+}
+
 function isConstraintViolation(err: unknown, code: string, constraint: string): boolean {
   const e = err as { code?: unknown; constraint?: unknown };
   return e?.code === code && e?.constraint === constraint;
@@ -209,6 +221,61 @@ export async function createAgentWithinLimit(
       const n = countResult.rows[0]?.n ?? 0;
       if (n >= maxOwnedAgents) {
         throw new AgentLimitReachedError(maxOwnedAgents);
+      }
+      // #92 r1 M6: the shared-volume row is locked FOR SHARE inside the
+      // create transaction (the boundary review's fix (ii)): a concurrent
+      // admin DELETE on the row must block until this transaction commits,
+      // so an agent row can never reference a registry entry that a delete
+      // erased between the route's pre-check and the insert. Shared locks
+      // conflict with the guarded delete's row DELETE; private-mode creates
+      // skip the read entirely.
+      if (input.sharedVolumeName !== null) {
+        const locked = await client.query(
+          'SELECT 1 FROM shared_volumes WHERE pvc_name = $1 FOR SHARE',
+          [input.sharedVolumeName],
+        );
+        if (locked.rowCount === 0) {
+          throw new SharedVolumeRegistryMissingError(input.sharedVolumeName);
+        }
+      }
+      const agent = await createAgent(client, input);
+      await client.query('COMMIT');
+      return agent;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        destroy = true;
+      }
+      throw err;
+    }
+  } finally {
+    client.release(destroy ? true : undefined);
+  }
+}
+
+// #92 r1 M6: the UNcapped create (admins, or cap === 0) still needs the
+// shared-volume row locked for the insert's duration — the same guarantee
+// createAgentWithinLimit's FOR SHARE read gives the capped path. A private-
+// mode create never enters a transaction here (one INSERT, as before).
+export async function createAgentWithSharedVolume(
+  db: TransactionalDb,
+  input: CreateAgentInput,
+): Promise<Agent> {
+  if (input.sharedVolumeName === null) {
+    return createAgent(db, input);
+  }
+  const client = await db.connect();
+  let destroy = false;
+  try {
+    await client.query('BEGIN');
+    try {
+      const locked = await client.query(
+        'SELECT 1 FROM shared_volumes WHERE pvc_name = $1 FOR SHARE',
+        [input.sharedVolumeName],
+      );
+      if (locked.rowCount === 0) {
+        throw new SharedVolumeRegistryMissingError(input.sharedVolumeName);
       }
       const agent = await createAgent(client, input);
       await client.query('COMMIT');

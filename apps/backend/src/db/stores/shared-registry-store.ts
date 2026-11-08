@@ -1,0 +1,415 @@
+// `shared_providers` / `shared_volumes` / `agent_shared_providers` SQL store
+// (#92, 10.3; ADR-010 + ADR-012 amendments 2026-11-06): migration
+// `012-shared-registries.sql` owns the DDL and the constraint names. Query
+// shape follows `agent-store.ts`/`harness-store.ts`: `Queryable` first arg,
+// `<Entity>Row` interfaces mirroring the snake_case columns, `$n`
+// parameters only, no ORM, no pool singleton. Never stores a credential
+// value (invariant 3): rows carry names, exact hosts and an env-var NAME
+// only. `harness` has no FK to `harnesses` (a harness delete must never
+// orphan registry rows) — the API validates the key against
+// `HARNESS_NAMES`.
+import type {
+  Harness,
+  SharedProvider,
+  SharedProviderSummary,
+  SharedVolume,
+  SharedVolumeSummary,
+  SharedVolumeWithUsage,
+} from '@agents-jukebox/shared';
+
+import type { Queryable, TransactionalDb } from '../connection.js';
+
+interface SharedProviderRow {
+  provider_name: string;
+  display_name: string;
+  harness: string | null;
+  hosts: string[];
+  env_var: string;
+  created_by: string;
+  created_at: Date;
+}
+
+interface SharedVolumeRow {
+  pvc_name: string;
+  display_name: string;
+  description: string;
+  created_by: string;
+  created_at: Date;
+}
+
+/** The insert shape after the API applied its defaults (the route parses
+ *  the wire body into this). */
+export interface CreateSharedProviderRowInput {
+  providerName: string;
+  displayName: string;
+  harness: string | null;
+  hosts: string[];
+  envVar: string;
+  createdBy: string;
+}
+
+export interface CreateSharedVolumeRowInput {
+  pvcName: string;
+  displayName: string;
+  description: string;
+  createdBy: string;
+}
+
+// Thrown by either registry insert on a 23505 unique violation (the
+// provider or PVC key, or either display_name): the caller resolves it by
+// picking another name (409 `*_exists`).
+export class SharedRegistryConflictError extends Error {
+  constructor() {
+    super('a shared registry row with this name or display name already exists');
+    this.name = 'SharedRegistryConflictError';
+  }
+}
+
+// Thrown by `replaceAgentSharedProviders` when the RESTRICT FK
+// (`agent_shared_providers_provider_fk`, 23503) refuses an unknown
+// provider_name — a provider deleted between the route's validation and
+// the write. The route maps it to the same 400 as the pre-check.
+export class SharedProviderMissingError extends Error {
+  constructor() {
+    super('a shared provider in the replace set no longer exists');
+    this.name = 'SharedProviderMissingError';
+  }
+}
+
+function isConstraintViolation(err: unknown, code: string, constraint: string): boolean {
+  const e = err as { code?: unknown; constraint?: unknown };
+  return e?.code === code && e?.constraint === constraint;
+}
+
+function toSharedProvider(row: SharedProviderRow): SharedProvider {
+  return {
+    providerName: row.provider_name,
+    displayName: row.display_name,
+    // Only the API writes this column and it validates against
+    // HARNESS_NAMES (NULL = any harness).
+    harness: row.harness === null ? null : (row.harness as Harness),
+    hosts: row.hosts,
+    envVar: row.env_var,
+    createdBy: row.created_by,
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+function toSharedVolume(row: SharedVolumeRow): SharedVolume {
+  return {
+    pvcName: row.pvc_name,
+    displayName: row.display_name,
+    description: row.description,
+    createdBy: row.created_by,
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+function toSummary(row: SharedProviderRow): SharedProviderSummary {
+  return {
+    providerName: row.provider_name,
+    displayName: row.display_name,
+    harness: row.harness === null ? null : (row.harness as Harness),
+    hosts: row.hosts,
+    envVar: row.env_var,
+  };
+}
+
+const SUMMARY_COLUMNS = 'sp.provider_name, sp.display_name, sp.harness, sp.hosts, sp.env_var';
+
+export async function listSharedProviders(db: Queryable): Promise<SharedProvider[]> {
+  const result = await db.query<SharedProviderRow>(
+    'SELECT * FROM shared_providers ORDER BY display_name',
+  );
+  return result.rows.map(toSharedProvider);
+}
+
+export async function getSharedProvidersByNames(
+  db: Queryable,
+  names: readonly string[],
+): Promise<SharedProvider[]> {
+  const result = await db.query<SharedProviderRow>(
+    'SELECT * FROM shared_providers WHERE provider_name = ANY($1::text[]) ORDER BY provider_name',
+    [[...names]],
+  );
+  return result.rows.map(toSharedProvider);
+}
+
+export async function insertSharedProvider(
+  db: Queryable,
+  input: CreateSharedProviderRowInput,
+): Promise<SharedProvider> {
+  let result: { rows: SharedProviderRow[] };
+  try {
+    result = await db.query<SharedProviderRow>(
+      `INSERT INTO shared_providers (provider_name, display_name, harness, hosts, env_var, created_by)
+       VALUES ($1, $2, $3, $4::text[], $5, $6)
+       RETURNING *`,
+      [
+        input.providerName,
+        input.displayName,
+        input.harness,
+        input.hosts,
+        input.envVar,
+        input.createdBy,
+      ],
+    );
+  } catch (err) {
+    // Either unique (the provider key or the display name) is the caller's
+    // resolve-by-editing conflict (409 `shared_provider_exists`).
+    if (
+      isConstraintViolation(err, '23505', 'shared_providers_pkey') ||
+      isConstraintViolation(err, '23505', 'shared_providers_display_name_unique')
+    ) {
+      throw new SharedRegistryConflictError();
+    }
+    throw err;
+  }
+  const row = result.rows[0];
+  if (row === undefined) {
+    throw new Error('insertSharedProvider: no row returned');
+  }
+  return toSharedProvider(row);
+}
+
+/** The DELETE guard in ONE statement (the `deleteHarnessGuarded` pattern):
+ *  the attachment count and the delete are decided together, so an attach
+ *  cannot slip between a count and a delete — the RESTRICT FK makes the
+ *  refusal honest, and the route maps `attachments > 0` to 409 before
+ *  `deleted` to 404. */
+export interface DeleteSharedProviderOutcome {
+  attachments: number;
+  deleted: boolean;
+}
+
+export async function deleteSharedProviderGuarded(
+  db: Queryable,
+  providerName: string,
+): Promise<DeleteSharedProviderOutcome> {
+  const result = await db.query<{ attachments: number; deleted: boolean }>(
+    `WITH refs AS (SELECT count(*)::int AS n FROM agent_shared_providers WHERE provider_name = $1),
+          gone AS (
+            DELETE FROM shared_providers WHERE provider_name = $1 AND (SELECT n FROM refs) = 0
+            RETURNING provider_name
+          )
+     SELECT (SELECT n FROM refs) AS attachments, EXISTS (SELECT 1 FROM gone) AS deleted`,
+    [providerName],
+  );
+  const row = result.rows[0];
+  return { attachments: row?.attachments ?? 0, deleted: row?.deleted ?? false };
+}
+
+export async function listSharedVolumesWithUsage(db: Queryable): Promise<SharedVolumeWithUsage[]> {
+  const result = await db.query<SharedVolumeRow & { attached_agents: number }>(
+    `SELECT sv.*, (SELECT count(*)::int FROM agents a WHERE a.shared_volume_name = sv.pvc_name)
+       AS attached_agents
+     FROM shared_volumes sv ORDER BY sv.display_name`,
+  );
+  return result.rows.map((row) => ({
+    ...toSharedVolume(row),
+    attachedAgents: row.attached_agents,
+  }));
+}
+
+/** The create modal's read: the summary projection only (no createdBy/
+ *  createdAt — any session sees it). */
+export async function listSharedVolumesForUser(db: Queryable): Promise<SharedVolumeSummary[]> {
+  const result = await db.query<SharedVolumeRow>(
+    'SELECT pvc_name, display_name, description FROM shared_volumes ORDER BY display_name',
+  );
+  return result.rows.map((row) => ({
+    pvcName: row.pvc_name,
+    displayName: row.display_name,
+    description: row.description,
+  }));
+}
+
+export async function getSharedVolume(
+  db: Queryable,
+  pvcName: string,
+): Promise<SharedVolume | undefined> {
+  const result = await db.query<SharedVolumeRow>(
+    'SELECT * FROM shared_volumes WHERE pvc_name = $1',
+    [pvcName],
+  );
+  const row = result.rows[0];
+  return row === undefined ? undefined : toSharedVolume(row);
+}
+
+export async function insertSharedVolume(
+  db: Queryable,
+  input: CreateSharedVolumeRowInput,
+): Promise<SharedVolume> {
+  let result: { rows: SharedVolumeRow[] };
+  try {
+    result = await db.query<SharedVolumeRow>(
+      `INSERT INTO shared_volumes (pvc_name, display_name, description, created_by)
+       VALUES ($1, $2, $3, $4)
+       RETURNING *`,
+      [input.pvcName, input.displayName, input.description, input.createdBy],
+    );
+  } catch (err) {
+    if (
+      isConstraintViolation(err, '23505', 'shared_volumes_pkey') ||
+      isConstraintViolation(err, '23505', 'shared_volumes_display_name_unique')
+    ) {
+      throw new SharedRegistryConflictError();
+    }
+    throw err;
+  }
+  const row = result.rows[0];
+  if (row === undefined) {
+    throw new Error('insertSharedVolume: no row returned');
+  }
+  return toSharedVolume(row);
+}
+
+/** The DELETE guard: NO FK exists from `agents.shared_volume_name` (the
+ *  column predates the registry), so the in-use check is D2's explicit
+ *  EXISTS — one statement still decides "used" and "deleted" together.
+ *  #92 r1 M6 — `existed` is the PRE-statement existence (a read-only CTE
+ *  sees the snapshot before `gone` runs), so the route can answer 404 for
+ *  a missing row BEFORE the in-use 409: a dangling agent reference (a
+ *  create that raced the delete) must not mask a missing registry row. */
+export interface DeleteSharedVolumeOutcome {
+  existed: boolean;
+  inUse: boolean;
+  deleted: boolean;
+}
+
+export async function deleteSharedVolumeGuarded(
+  db: TransactionalDb,
+  pvcName: string,
+): Promise<DeleteSharedVolumeOutcome> {
+  // #92 r1 M6: the delete FIRST locks the registry row FOR UPDATE inside a
+  // transaction. An in-flight shared-mode create holds FOR SHARE on the
+  // same row until its insert commits (createAgentWithSharedVolume / the
+  // capped create path), so this DELETE blocks until the create lands —
+  // the guard then sees the new agents.shared_volume_name and answers
+  // 409 instead of a false 204. Once the row lock is held, the same
+  // one-statement refs+gone decision answers "in use" and "deleted"
+  // together as before. A missing row commits the lock read and answers
+  // existed:false — the route's 404 must not depend on the in-use bit
+  // (a dangling agent reference must not mask a missing row).
+  const client = await db.connect();
+  let destroy = false;
+  try {
+    await client.query('BEGIN');
+    try {
+      const locked = await client.query(
+        'SELECT 1 FROM shared_volumes WHERE pvc_name = $1 FOR UPDATE',
+        [pvcName],
+      );
+      if (locked.rowCount === 0) {
+        await client.query('COMMIT');
+        return { existed: false, inUse: false, deleted: false };
+      }
+      const result = await client.query<{
+        existed: boolean;
+        in_use: boolean;
+        deleted: boolean;
+      }>(
+        `WITH refs AS (SELECT EXISTS (SELECT 1 FROM agents WHERE shared_volume_name = $1) AS in_use),
+          gone AS (
+            DELETE FROM shared_volumes WHERE pvc_name = $1 AND NOT (SELECT in_use FROM refs)
+            RETURNING pvc_name
+          )
+        SELECT (SELECT in_use FROM refs) AS in_use,
+          EXISTS (SELECT 1 FROM gone) AS deleted`,
+        [pvcName],
+      );
+      await client.query('COMMIT');
+      const row = result.rows[0];
+      return {
+        existed: true,
+        inUse: row?.in_use ?? false,
+        deleted: row?.deleted ?? false,
+      };
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        destroy = true;
+      }
+      throw err;
+    }
+  } finally {
+    client.release(destroy ? true : undefined);
+  }
+}
+
+/** One agent's attached shared providers, resolved detail (the chips). */
+export async function listAttachedSharedProviders(
+  db: Queryable,
+  agentId: string,
+): Promise<SharedProviderSummary[]> {
+  const result = await db.query<SharedProviderRow>(
+    `SELECT ${SUMMARY_COLUMNS}
+     FROM agent_shared_providers asp JOIN shared_providers sp
+       ON sp.provider_name = asp.provider_name
+     WHERE asp.agent_id = $1 ORDER BY sp.provider_name`,
+    [agentId],
+  );
+  return result.rows.map(toSummary);
+}
+
+/** Registered ∧ harness-compatible ∧ NOT already attached (resolved
+ *  detail — an attach picker must not list attached rows). */
+export async function listAvailableSharedProviders(
+  db: Queryable,
+  agentId: string,
+  harness: Harness,
+): Promise<SharedProviderSummary[]> {
+  const result = await db.query<SharedProviderRow>(
+    `SELECT ${SUMMARY_COLUMNS}
+     FROM shared_providers sp
+     WHERE (sp.harness IS NULL OR sp.harness = $2)
+       AND NOT EXISTS (SELECT 1 FROM agent_shared_providers asp
+                       WHERE asp.agent_id = $1 AND asp.provider_name = sp.provider_name)
+     ORDER BY sp.provider_name`,
+    [agentId, harness],
+  );
+  return result.rows.map(toSummary);
+}
+
+/** #92 D5 — the replace-set write in one transaction (the
+ *  `createAgentWithinLimit` connect/BEGIN/ROLLBACK pattern): DELETE then
+ *  INSERT, so the set is the PK pair set of `providerNames`. A 23503 on
+ *  the RESTRICT FK (a provider deleted between validation and write)
+ *  surfaces as `SharedProviderMissingError`. */
+export async function replaceAgentSharedProviders(
+  db: TransactionalDb,
+  agentId: string,
+  providerNames: readonly string[],
+): Promise<void> {
+  const client = await db.connect();
+  let destroy = false;
+  try {
+    await client.query('BEGIN');
+    try {
+      await client.query('DELETE FROM agent_shared_providers WHERE agent_id = $1', [agentId]);
+      if (providerNames.length > 0) {
+        await client.query(
+          `INSERT INTO agent_shared_providers (agent_id, provider_name)
+           SELECT $1, x FROM unnest($2::text[]) AS t(x)`,
+          [agentId, [...providerNames]],
+        );
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      if (isConstraintViolation(err, '23503', 'agent_shared_providers_provider_fk')) {
+        throw new SharedProviderMissingError();
+      }
+      throw err;
+    }
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      destroy = true;
+    }
+    throw err;
+  } finally {
+    client.release(destroy ? true : undefined);
+  }
+}

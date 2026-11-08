@@ -5,21 +5,43 @@
 // module-level interface, a `bind` factory delegating to the `db/stores/`
 // SQL functions. The insert/update inputs are the parsed wire bodies (the
 // route validates them; the store writes parameterized `$n` values only).
-import type { Harness, HarnessCatalogEntry } from '@agents-jukebox/shared';
+import type {
+  Harness,
+  HarnessCatalogEntry,
+  SharedProvider,
+  SharedProviderSummary,
+  SharedVolume,
+  SharedVolumeSummary,
+  SharedVolumeWithUsage,
+} from '@agents-jukebox/shared';
 
-import type { Queryable } from '../db/connection.js';
+import type { Queryable, TransactionalDb } from '../db/connection.js';
 import {
   type CreateHarnessRowInput,
+  type CreateSharedProviderRowInput,
+  type CreateSharedVolumeRowInput,
   countAgentsForHarness,
   type DeleteHarnessOutcome,
   deleteHarness,
   deleteHarnessGuarded,
+  deleteSharedProviderGuarded,
+  deleteSharedVolumeGuarded,
   getHarness,
   getQuotas,
+  getSharedProvidersByNames,
+  getSharedVolume,
   insertHarness,
+  insertSharedProvider,
+  insertSharedVolume,
+  listAttachedSharedProviders,
+  listAvailableSharedProviders,
   listEnabledHarnesses,
   listHarnesses,
+  listSharedProviders,
+  listSharedVolumesForUser,
+  listSharedVolumesWithUsage,
   type Quotas,
+  replaceAgentSharedProviders,
   type UpdateHarnessRowInput,
   type UpdateQuotasInput,
   updateHarness,
@@ -68,5 +90,49 @@ export function bindQuotasStore(db: Queryable): QuotasStore {
   return {
     getQuotas: () => getQuotas(db),
     updateQuotas: (input, updatedBy) => updateQuotas(db, input, updatedBy),
+  };
+}
+
+// #92 — the admin module's view of the shared registries (the HarnessStore
+// pattern): the admin routes write through it, the agent create path and the
+// per-agent attachment routes read it. The PVC/gateway checks are NOT part of
+// this seam (they are route deps). Binds the db/stores SQL functions 1:1.
+export interface SharedRegistryStore {
+  listSharedProviders(): Promise<SharedProvider[]>;
+  getSharedProvidersByNames(names: readonly string[]): Promise<SharedProvider[]>;
+  insertSharedProvider(input: CreateSharedProviderRowInput): Promise<SharedProvider>; // SharedRegistryConflictError on 23505
+  deleteSharedProviderGuarded(
+    providerName: string,
+  ): Promise<{ attachments: number; deleted: boolean }>;
+  listSharedVolumesWithUsage(): Promise<SharedVolumeWithUsage[]>;
+  listSharedVolumesForUser(): Promise<SharedVolumeSummary[]>;
+  getSharedVolume(pvcName: string): Promise<SharedVolume | undefined>;
+  insertSharedVolume(input: CreateSharedVolumeRowInput): Promise<SharedVolume>;
+  deleteSharedVolumeGuarded(pvcName: string): Promise<{
+    existed: boolean;
+    inUse: boolean;
+    deleted: boolean;
+  }>;
+  listAttachedSharedProviders(agentId: string): Promise<SharedProviderSummary[]>;
+  listAvailableSharedProviders(agentId: string, harness: Harness): Promise<SharedProviderSummary[]>;
+  replaceAgentSharedProviders(agentId: string, providerNames: readonly string[]): Promise<void>;
+}
+
+export function bindSharedRegistryStore(db: TransactionalDb): SharedRegistryStore {
+  return {
+    listSharedProviders: () => listSharedProviders(db),
+    getSharedProvidersByNames: (names) => getSharedProvidersByNames(db, names),
+    insertSharedProvider: (input) => insertSharedProvider(db, input),
+    deleteSharedProviderGuarded: (providerName) => deleteSharedProviderGuarded(db, providerName),
+    listSharedVolumesWithUsage: () => listSharedVolumesWithUsage(db),
+    listSharedVolumesForUser: () => listSharedVolumesForUser(db),
+    getSharedVolume: (pvcName) => getSharedVolume(db, pvcName),
+    insertSharedVolume: (input) => insertSharedVolume(db, input),
+    deleteSharedVolumeGuarded: (pvcName) => deleteSharedVolumeGuarded(db, pvcName),
+    listAttachedSharedProviders: (agentId) => listAttachedSharedProviders(db, agentId),
+    listAvailableSharedProviders: (agentId, harness) =>
+      listAvailableSharedProviders(db, agentId, harness),
+    replaceAgentSharedProviders: (agentId, providerNames) =>
+      replaceAgentSharedProviders(db, agentId, providerNames),
   };
 }

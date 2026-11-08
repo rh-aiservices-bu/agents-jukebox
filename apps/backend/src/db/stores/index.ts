@@ -27,6 +27,7 @@ export {
   type CreateAgentInput,
   createAgent,
   createAgentWithinLimit,
+  createAgentWithSharedVolume,
   deleteAgent,
   getAgent,
   getAgentWithShares,
@@ -36,6 +37,7 @@ export {
   listVisibleAgents,
   replaceShares,
   resolveAgentAccess,
+  SharedVolumeRegistryMissingError,
   type ShareGrant,
   updateAgent,
 } from './agent-store.js';
@@ -85,4 +87,22 @@ export {
   type UpdateQuotasInput,
   updateQuotas,
 } from './quotas-store.js';
+export {
+  type CreateSharedProviderRowInput,
+  type CreateSharedVolumeRowInput,
+  deleteSharedProviderGuarded,
+  deleteSharedVolumeGuarded,
+  getSharedProvidersByNames,
+  getSharedVolume,
+  insertSharedProvider,
+  insertSharedVolume,
+  listAttachedSharedProviders,
+  listAvailableSharedProviders,
+  listSharedProviders,
+  listSharedVolumesForUser,
+  listSharedVolumesWithUsage,
+  replaceAgentSharedProviders,
+  SharedProviderMissingError,
+  SharedRegistryConflictError,
+} from './shared-registry-store.js';
 export { getUser, type User, upsertUser } from './user-store.js';

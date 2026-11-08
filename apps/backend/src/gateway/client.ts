@@ -21,6 +21,7 @@ import {
   type ProviderProfile,
   ProviderProfileCategory,
   type ProviderProfileDiagnostic,
+  type ProviderResponse,
   SandboxRestartPolicy,
 } from '@nvidia/openshell-sdk/raw';
 
@@ -676,6 +677,16 @@ export interface GatewayClient {
    */
   createProvider(init: ProviderInit): Promise<void>;
   /**
+   * Workspace-scoped `getProvider` by name (#92, review r1 M2 — provider
+   * IDENTITY). Metadata only: the projection is `{ name, type }` from the
+   * response's `Provider` object — NEVER the credentials map (invariant 3;
+   * the raw `GetProviderCredentials` RPC is deliberately not exposed). The
+   * registration route uses it to require a provider INSTANCE (not just a
+   * platform profile) to carry the registered name. `NOT_FOUND` propagates
+   * as `SdkError('not_found')` for the route to map.
+   */
+  getProvider(name: string): Promise<{ name: string; type: string }>;
+  /**
    * Workspace-scoped `deleteProvider` with `allowMissing: true` — a failed
    * create may mean no provider was ever admitted, and a retry converges.
    */
@@ -686,6 +697,13 @@ export interface GatewayClient {
    * `openshell_pb.d.ts:4588-4612`) with `allowMissing: true`.
    */
   deleteProviderProfile(id: string): Promise<void>;
+  /**
+   * Workspace-scoped `listProviders` (#92 r2 — the /available instance
+   * list). Auto-paginates (the raw RPC does not — the
+   * `listPlatformProfiles` precedent) and projects METADATA ONLY
+   * (`metadata.name`, `type`): never the `credentials` map (invariant 3).
+   */
+  listProviders(): Promise<Array<{ name: string; type: string }>>;
   // --- #86 (network allowlist) ---------------------------------------------
   /**
    * Live-applies the composed network policy to a running sandbox (S11 Q2:
@@ -1032,6 +1050,49 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     },
 
     /**
+     * #92 r2 — workspace-scoped `listProviders`
+     * (`ListProvidersRequest` carries `workspaceScope` + paging,
+     * openshell_pb.d.ts:3375-3400; a named workspace selection — the same
+     * scope `getProvider` uses). Auto-paginates with the same loop +
+     * page/token-budget defenses as `listPlatformProfiles` (the raw RPC
+     * does not paginate itself). METADATA-ONLY projection: the response's
+     * `Provider` objects carry a `credentials` map that is read by nobody
+     * here and never leaves the facade (invariant 3).
+     */
+    async listProviders() {
+      try {
+        const out: Array<{ name: string; type: string }> = [];
+        const consumedTokens = new Set<string>();
+        let pages = 0;
+        let pageToken = '';
+        do {
+          if (pages >= PROFILE_LIST_MAX_PAGES) {
+            throw new Error(`provider instance list exceeded ${PROFILE_LIST_MAX_PAGES} pages`);
+          }
+          if (pageToken !== '') {
+            if (consumedTokens.has(pageToken)) {
+              throw new Error('provider instance list received a repeated continuation token');
+            }
+            consumedTokens.add(pageToken);
+          }
+          pages += 1;
+          const resp = await client.raw.listProviders({
+            pageSize: 0,
+            pageToken,
+            workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+          });
+          for (const provider of resp.providers) {
+            out.push({ name: provider.metadata?.name ?? '', type: provider.type });
+          }
+          pageToken = resp.nextPageToken;
+        } while (pageToken !== '');
+        return out;
+      } catch (err) {
+        throw fromConnect(err);
+      }
+    },
+
+    /**
      * #87 — workspace-scoped `createProvider` (only a named workspace
      * selection is accepted, `openshell_pb.d.ts:3249-3260`). The raw RPC is
      * NOT SDK-normalized, so the whole body runs inside `fromConnect`: real
@@ -1057,6 +1118,34 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       } catch (err) {
         throw fromConnect(err);
       }
+    },
+
+    /**
+     * #92 (review r1 M2) — workspace-scoped `getProvider` by name
+     * (`GetProviderRequest` carries `name` + the workspace scope,
+     * openshell_pb.d.ts:3276-3294). The raw RPC is NOT SDK-normalized, so
+     * the call is wrapped in `fromConnect`: `NOT_FOUND` surfaces as
+     * `SdkError('not_found')` for the route to map (no instance carries
+     * the name). The projection is METADATA ONLY (`metadata.name`,
+     * `type` — the profile id the instance was created from); the
+     * response's `credentials` map is read by nobody here and never
+     * leaves the facade (invariant 3).
+     */
+    async getProvider(name) {
+      let resp: ProviderResponse;
+      try {
+        resp = await client.raw.getProvider({
+          name,
+          workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+        });
+      } catch (err) {
+        throw fromConnect(err);
+      }
+      const provider = resp.provider;
+      if (provider === undefined) {
+        throw new SdkError('rpc', 'getProvider response did not contain a provider');
+      }
+      return { name: provider.metadata?.name ?? '', type: provider.type };
     },
 
     /**

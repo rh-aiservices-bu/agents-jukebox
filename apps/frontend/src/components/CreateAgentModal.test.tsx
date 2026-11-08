@@ -2,7 +2,7 @@ import { HARNESS_NAMES } from '@agents-jukebox/shared';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type StubReply, stubApi } from '../test/api';
-import { makeHarnessEntry } from '../test/fixtures';
+import { makeHarnessEntry, makeSharedVolumeSummary } from '../test/fixtures';
 import { CreateAgentModal } from './CreateAgentModal';
 
 afterEach(() => {
@@ -16,6 +16,9 @@ const CATALOG = HARNESS_NAMES.map((key) => makeHarnessEntry({ key }));
 function stubApiWithCatalog(handlers: Record<string, StubReply> = {}) {
   return stubApi({
     'GET /api/harnesses': { status: 200, body: CATALOG },
+    // #92 — the create modal also fetches the shared-volume registry
+    // (any session); tests that don't care pass an empty registry.
+    'GET /api/shared-volumes': { status: 200, body: [] },
     ...handlers,
   });
 }
@@ -163,15 +166,100 @@ describe('CreateAgentModal', () => {
     );
   });
 
-  it('shows private checked, shared disabled with the M10 helper text', () => {
+  it('storage defaults to private; the shared radio reveals the registry picker', async () => {
+    stubApiWithCatalog({
+      'GET /api/shared-volumes': { status: 200, body: [makeSharedVolumeSummary()] },
+    });
+    render(<CreateAgentModal onClose={vi.fn()} onCreated={vi.fn()} />);
+    expect(screen.getByRole('radio', { name: 'Private volume' })).toBeChecked();
+    expect(screen.queryByLabelText(/Select a shared volume/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('radio', { name: 'Shared volume' }));
+    expect(screen.getByRole('radio', { name: 'Private volume' })).not.toBeChecked();
+    expect(screen.getByRole('radio', { name: 'Shared volume' })).toBeChecked();
+    // The registry's display name is the option label; the pvcName is the value.
+    await screen.findByText('Team data');
+    // The FormGroup's "Shared volume" label also lands on the radio input
+    // (both share the text), so query the native select by its fieldId and
+    // assert the option's value/label directly.
+    const select = document.getElementById('create-agent-shared-volume') as HTMLSelectElement;
+    expect(select).not.toBeNull();
+    expect(select).toHaveValue('');
+    expect(select.options[1]?.textContent).toBe('Team data');
+    expect(select.options[1]?.getAttribute('value')).toBe('team-data');
+    expect(
+      screen.getByText('The volume mounts read-write at /sandbox/shared/<name>.'),
+    ).toBeInTheDocument();
+  });
+
+  it('submit sends storageMode shared with the picked pvcName', async () => {
+    const created = { id: 'a2', name: 'shared-agent' };
+    const mock = stubApiWithCatalog({
+      'GET /api/shared-volumes': { status: 200, body: [makeSharedVolumeSummary()] },
+      'POST /api/agents': { status: 201, body: created },
+    });
+    const onCreated = vi.fn();
+    render(<CreateAgentModal onClose={vi.fn()} onCreated={onCreated} />);
+    fireEvent.change(screen.getByLabelText('Name', { exact: false }), {
+      target: { value: 'shared-agent' },
+    });
+    await chooseHarness('ompbox');
+    fireEvent.click(screen.getByRole('radio', { name: 'Shared volume' }));
+    // The registry list arrives asynchronously; wait for the option.
+    await screen.findByText('Team data');
+    fireEvent.change(document.getElementById('create-agent-shared-volume') as HTMLSelectElement, {
+      target: { value: 'team-data' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    await vi.waitFor(() => expect(onCreated).toHaveBeenCalledWith(created));
+    const post = mock.mock.calls.find(([, init]) => init?.method === 'POST');
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({
+      name: 'shared-agent',
+      description: '',
+      harness: 'ompbox',
+      storageMode: 'shared',
+      sharedVolumeName: 'team-data',
+    });
+  });
+
+  it('an empty registry shows the guidance instead of a dead select; a submit still shows the field error', async () => {
     stubApiWithCatalog();
     render(<CreateAgentModal onClose={vi.fn()} onCreated={vi.fn()} />);
-    expect(screen.getByLabelText('Private volume')).toBeChecked();
-    const shared = screen.getByLabelText('Shared volume');
-    expect(shared).toBeDisabled();
+    fireEvent.click(screen.getByRole('radio', { name: 'Shared volume' }));
+    // D7 — the empty registry replaces the dead "Select a shared volume"
+    // control with the guidance text (rendered once the empty list lands).
     expect(
-      screen.getByText("Shared volumes arrive with the administrator's volume list (M10)."),
+      await screen.findByText('No shared volumes are registered by an administrator.'),
     ).toBeInTheDocument();
+    expect(document.getElementById('create-agent-shared-volume')).toBeNull();
+    // The form label (not the Storage radio's) is not a dangling for=
+    // announcing required beside nothing: no fieldId (no element carries
+    // that id) and no isRequired marker.
+    const label = Array.from(
+      document.querySelectorAll('.pf-v6-c-form__label .pf-v6-c-form__label-text'),
+    ).find((el) => el.textContent === 'Shared volume') as HTMLElement | undefined;
+    expect(label).toBeDefined();
+    const formLabel = label?.closest('.pf-v6-c-form__label') as HTMLElement;
+    expect(formLabel).not.toHaveAttribute('for');
+    expect(formLabel.querySelector('.pf-v6-c-form__label-required')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    // The submit-time field error rides the helper (the only text surface
+    // the guidance branch keeps).
+    expect(
+      await screen.findByText('Pick a shared volume, or switch back to a private one.'),
+    ).toBeInTheDocument();
+  });
+
+  it('a shared-volume load failure shows the error with Retry', async () => {
+    stubApiWithCatalog({
+      'GET /api/shared-volumes': {
+        status: 500,
+        body: { error: { code: 'internal', message: 'registry unavailable' } },
+      },
+    });
+    render(<CreateAgentModal onClose={vi.fn()} onCreated={vi.fn()} />);
+    fireEvent.click(screen.getByRole('radio', { name: 'Shared volume' }));
+    expect(await screen.findByText('registry unavailable')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
   });
 
   it('happy path sends the exact POST body and calls onCreated', async () => {

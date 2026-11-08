@@ -1,6 +1,8 @@
 // Agent API routes (#78): GET/POST /api/agents, GET/PATCH/DELETE
 // /api/agents/:id, PUT /api/agents/:id/shares, POST /api/agents/:id/start,
 // /stop, /recreate, /term/ticket (#81 — per-agent terminal ticket mint).
+// #92 adds GET /api/shared-volumes (any session) and the per-agent
+// GET/PUT /api/agents/:id/shared-providers attachment surface.
 // Every by-id route calls `loadAgentForUser` before reading its body
 // (invariant 8, ADR-011 amendment); see docs/architecture/api.md for the
 // route contract.
@@ -10,14 +12,16 @@ import type {
   Agent,
   AgentDetail,
   AgentRole,
+  AgentSharedProvidersResponse,
   AgentStatus,
   AgentSummary,
   EffectivePolicy,
   Harness,
+  SharedVolumeSummary,
   TermTicketResponse,
 } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import type { HarnessStore, QuotasStore } from '../admin/index.js';
+import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/index.js';
 import type { TicketStore } from '../auth/tickets.js';
 import {
   AgentLimitReachedError,
@@ -25,8 +29,14 @@ import {
   AgentNotFoundError,
   AgentOwnerUnknownError,
   AgentSandboxNameTakenError,
+  SharedProviderMissingError,
+  SharedVolumeRegistryMissingError,
 } from '../db/index.js';
-import { composeEffectiveNetworkPolicy, NETWORK_POLICY_APPLY } from '../policy/network.js';
+import {
+  composeEffectiveNetworkPolicy,
+  NETWORK_POLICY_APPLY,
+  withinRuleBudget,
+} from '../policy/network.js';
 import { type NetworkCeilingProvider, resolveCeiling } from '../policy/network-ceiling.js';
 import type { TermRevocation } from '../term/revocation.js';
 import {
@@ -48,6 +58,11 @@ import {
   type LoadAgentForUser,
   RUNNING_LIMIT_REACHED,
   SANDBOX_NAME_CONFLICT,
+  SHARED_PROVIDER_HARNESS_MISMATCH,
+  SHARED_PROVIDER_NOT_REGISTERED,
+  SHARED_PROVIDER_RULE_BUDGET_EXCEEDED,
+  SHARED_REGISTRY_UNAVAILABLE,
+  SHARED_VOLUME_NOT_REGISTERED,
   STORAGE_QUOTA_EXCEEDED,
 } from './access.js';
 import type { AgentLimits } from './limits.js';
@@ -62,6 +77,7 @@ import type { AgentStore } from './store.js';
 import {
   parseCreateAgentBody,
   parseDeleteData,
+  parseReplaceSharedProvidersBody,
   parseReplaceSharesBody,
   parseUpdateAgentBody,
   parseUpdateConfigBody,
@@ -99,6 +115,12 @@ export interface AgentRouteDeps {
   // Absent = the pre-#90 behavior (every HARNESS_NAMES key is accepted) —
   // production always wires it (index.ts).
   harnessStore?: HarnessStore;
+  // #92 — the shared registries. Present = `POST /api/agents` resolves a shared
+  // storageMode against the registry, the user volume list and the two per-agent
+  // shared-provider routes serve, and the effective-policy/PUT-config composers
+  // admit the attached hosts. Absent = the pre-#92 behavior (shared storageMode
+  // → 400 shared_volume_not_registered; the new routes answer 503).
+  sharedRegistry?: SharedRegistryStore;
   // #94 — the DB quotas singleton. Present = the create cap reads
   // `max_agents_per_user` from it and the start route enforces
   // `max_running_agents_per_user`; absent = the pre-#94 behavior (the env
@@ -199,6 +221,21 @@ function toAgentDetail(
   return { ...toAgentSummary(agent, role, status), shares };
 }
 
+/** #92 — the one `{ attached, available }` read pair the GET and PUT
+ *  attachment routes both answer with (review r1 L8: the pair was
+ *  duplicated verbatim; both must stay a fresh read so the UI re-renders
+ *  from the response). */
+async function readSharedProviders(
+  registry: SharedRegistryStore,
+  agent: Agent,
+): Promise<AgentSharedProvidersResponse> {
+  const [attached, available] = await Promise.all([
+    registry.listAttachedSharedProviders(agent.id),
+    registry.listAvailableSharedProviders(agent.id, agent.harness),
+  ]);
+  return { attached, available };
+}
+
 // #80 round-1 fix: `runtime.statusOf` no longer swallows its own error —
 // the get/PATCH routes degrade to `error` and log a `warn` themselves,
 // the same pattern the list route already uses for `statusMap()`
@@ -290,6 +327,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     revocation,
     harnessStore,
     quotas,
+    sharedRegistry,
   } = deps;
 
   // 1. List — one `statusMap()` call projects every agent's status (D3);
@@ -368,15 +406,19 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         harnessVolumeSize = row.volumeSize ?? undefined;
       }
       if (fields.storageMode === 'shared') {
-        // #92 replaces this with the registry lookup, same code.
-        return reply
-          .code(400)
-          .send(
-            agentError(
-              'shared_volume_not_registered',
-              `shared volume ${fields.sharedVolumeName} is not registered by an administrator`,
-            ),
-          );
+        // #92 — the registry lookup replaces the pre-#92 unconditional stub,
+        // same code + message (D5: no wire churn). The agent PVC is still
+        // provisioned unconditionally below (ADR-010: the agent volume is
+        // HOME; a shared volume is additive — `agents.volume_name` stays
+        // NOT NULL).
+        const sharedVolumeName = fields.sharedVolumeName;
+        const registered =
+          sharedVolumeName !== null &&
+          sharedRegistry !== undefined &&
+          (await sharedRegistry.getSharedVolume(sharedVolumeName)) !== undefined;
+        if (!registered) {
+          return reply.code(400).send(SHARED_VOLUME_NOT_REGISTERED(sharedVolumeName ?? ''));
+        }
       }
       let id = randomUUID();
       let volumeName = agentVolumeName(id);
@@ -414,10 +456,16 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           sharedVolumeName: fields.sharedVolumeName,
         };
         try {
+          // #92 r1 M6: shared-mode creates go through the registry-locking
+          // method (FOR SHARE held to COMMIT), so a concurrent admin volume
+          // delete cannot land between the route's pre-check and the insert;
+          // private-mode creates keep the plain path.
           agent =
             cap > 0
               ? await store.createAgentWithinLimit(createInput, cap)
-              : await store.createAgent(createInput);
+              : fields.sharedVolumeName !== null
+                ? await store.createAgentWithSharedVolume(createInput)
+                : await store.createAgent(createInput);
           break;
         } catch (err) {
           if (err instanceof AgentSandboxNameTakenError) {
@@ -435,6 +483,16 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           }
           if (err instanceof AgentNameTakenError) {
             return reply.code(409).send(AGENT_NAME_TAKEN);
+          }
+          // #92 r1 M6: the registry row vanished between the pre-check and
+          // the insert — the same answer the pre-check gives, so the wire
+          // code stays shared_volume_not_registered (D5: no new vocabulary).
+          if (err instanceof SharedVolumeRegistryMissingError) {
+            req.log.info(
+              { pvc: err.pvcName },
+              'agent create: shared volume deregistered mid-create',
+            );
+            return reply.code(400).send(SHARED_VOLUME_NOT_REGISTERED(err.pvcName));
           }
           if (err instanceof AgentOwnerUnknownError) {
             req.log.warn('agent create: session user has no users row');
@@ -541,6 +599,16 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           // gateway approved) — the report's provenance matches the
           // composed policy (#111 contract).
           approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
+          // #92: the attached shared providers' declared hosts — the
+          // composer's fourth source, provenance 'shared-provider' (D4). A
+          // failed read is the try's sanitized 502 (the approvedRules
+          // read's existing mapping).
+          sharedHosts:
+            sharedRegistry === undefined
+              ? []
+              : (await sharedRegistry.listAttachedSharedProviders(lookup.agent.id)).flatMap(
+                  (provider) => provider.hosts,
+                ),
           globalAllow: ceiling.globalAllow,
           globalBlock: ceiling.globalBlock,
           // #171: a stored row the composer cannot represent is dropped
@@ -709,6 +777,16 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           // them would wipe every approved rule off a running sandbox
           // (cross-issue contract, blueprint resolved question 2).
           approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
+          // #92: the attached shared providers' declared hosts — REQUIRED
+          // here: the live apply REPLACES the whole policy, so composing
+          // without the shared hosts would wipe them off a running sandbox
+          // (the exact #111 approved-rules contract).
+          sharedHosts:
+            sharedRegistry === undefined
+              ? []
+              : (await sharedRegistry.listAttachedSharedProviders(lookup.agent.id)).flatMap(
+                  (provider) => provider.hosts,
+                ),
           globalAllow: ceiling.globalAllow,
           globalBlock: ceiling.globalBlock,
           // #171: a stored row the composer cannot represent is dropped
@@ -860,6 +938,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         return sendRuntimeError(req, reply, err, true);
       }
       const volumeName = lookup.agent.volumeName;
+      // #92: a registered shared PVC is NEVER deleted or relabeled here —
+      // it is other agents' storage too; only the agent's own `volume_name`
+      // is touched (ADR-010 delete lifecycle). Pinned by a test in
+      // agent-routes.test.ts.
       try {
         if (v.value) {
           await volumes.remove(volumeName);
@@ -1082,6 +1164,116 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         expiresAt: new Date(expiresAt).toISOString(),
       };
       return reply.code(200).send(response);
+    },
+  );
+
+  // 14. Shared-volume list — any session (invariant 4 is the global gate;
+  //     the `GET /api/harnesses` precedent): the create modal's storage
+  //     picker reads the registry's summary projection only (no createdBy/
+  //     createdAt). Unwired store → 503 `shared_registry_unavailable`.
+  app.get('/api/shared-volumes', { errorHandler: agentRouteErrorHandler }, async (_req, reply) => {
+    if (sharedRegistry === undefined) {
+      return reply.code(503).send(SHARED_REGISTRY_UNAVAILABLE);
+    }
+    const rows: SharedVolumeSummary[] = await sharedRegistry.listSharedVolumesForUser();
+    return reply.code(200).send(rows);
+  });
+
+  // 15. One agent's shared providers — owner / admin / shared (read is
+  //     config-adjacent: `requireOwner: false`, the config-read matrix).
+  //     `available` is registry ∧ harness-compatible ∧ not-attached (the
+  //     store's SQL). Unwired store → 503.
+  app.get<{ Params: { id: string } }>(
+    '/api/agents/:id/shared-providers',
+    { errorHandler: agentRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      if (sharedRegistry === undefined) {
+        return reply.code(503).send(SHARED_REGISTRY_UNAVAILABLE);
+      }
+      return reply.code(200).send(await readSharedProviders(sharedRegistry, lookup.agent));
+    },
+  );
+
+  // 16. Replace one agent's shared providers — owner / admin only
+  //     (`requireOwner: true`); authorization precedes validation (the
+  //     PUT-config discipline). The replace-set write is one transaction;
+  //     the config version ALWAYS bumps after a successful write (the
+  //     #172 discipline: a provider reference is a launch-composition
+  //     input — providers attach at create/recreate, never live, exactly
+  //     like the credential-routes.ts bump). The response body equals a
+  //     fresh GET so the UI re-renders from it. Log line: agentId + count
+  //     only — names/count, never a payload (invariant 3).
+  app.put<{ Params: { id: string }; Body: unknown }>(
+    '/api/agents/:id/shared-providers',
+    { errorHandler: agentRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: true });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      if (sharedRegistry === undefined) {
+        return reply.code(503).send(SHARED_REGISTRY_UNAVAILABLE);
+      }
+      const v = parseReplaceSharedProvidersBody(req.body);
+      if (!v.ok) {
+        return reply.code(400).send(v.body);
+      }
+      const registered = await sharedRegistry.getSharedProvidersByNames(v.value.providerNames);
+      const registeredNames = new Set(registered.map((row) => row.providerName));
+      if (v.value.providerNames.some((name) => !registeredNames.has(name))) {
+        return reply.code(400).send(SHARED_PROVIDER_NOT_REGISTERED);
+      }
+      // D5 — harness compatibility: every name must be harness-compatible
+      // (NULL = any harness) BEFORE the budget guard runs.
+      const mismatched = registered.some(
+        (row) => row.harness !== null && row.harness !== lookup.agent.harness,
+      );
+      if (mismatched) {
+        return reply.code(400).send(SHARED_PROVIDER_HARNESS_MISMATCH);
+      }
+      // #92 r1 M5 — the rule-budget guard (the #171 seam): the candidate
+      // hosts enter the composed allowlist at the next recreate, so the
+      // ceiling-blind projection must count them BEFORE the write — an
+      // owner attaching a large catalogue could otherwise push the real
+      // composition past MAX_RULES and brick every start/recreate with a
+      // sanitized 502. 409, a distinct code (`quota_exceeded` stays
+      // PVC-ResourceQuota-only); the stored set is unchanged.
+      const agentConfig = await store.getConfig(lookup.agent.id);
+      const candidateHosts = registered.flatMap((row) => row.hosts);
+      if (
+        !withinRuleBudget({
+          harness: lookup.agent.harness,
+          agentHosts: agentConfig.allowedHosts,
+          approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
+          sharedHosts: candidateHosts,
+        })
+      ) {
+        return reply.code(409).send(SHARED_PROVIDER_RULE_BUDGET_EXCEEDED);
+      }
+      try {
+        await sharedRegistry.replaceAgentSharedProviders(lookup.agent.id, v.value.providerNames);
+      } catch (err) {
+        // The RESTRICT-FK race: a provider deleted between the validation
+        // above and this write — the same 400 as the pre-check (D5).
+        if (err instanceof SharedProviderMissingError) {
+          return reply.code(400).send(SHARED_PROVIDER_NOT_REGISTERED);
+        }
+        throw err;
+      }
+      // ALWAYS bump (the #172 discipline): `restartRequired` becomes true
+      // (derived config_version > applied_config_version); a fresh row's
+      // insert leg lands at v1 over applied 0 — already pending, no
+      // double-count (the PUT-config comment above).
+      await store.bumpConfigVersion(lookup.agent.id);
+      req.log.info(
+        { agentId: lookup.agent.id, count: v.value.providerNames.length },
+        'agent shared providers replaced',
+      );
+      return reply.code(200).send(await readSharedProviders(sharedRegistry, lookup.agent));
     },
   );
 }

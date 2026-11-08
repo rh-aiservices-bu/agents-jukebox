@@ -14,6 +14,8 @@ import {
   HARNESS_PIN_METADATA_MAX_LENGTH,
   HARNESS_VOLUME_SIZE_PATTERN,
   type HarnessProfileTemplate,
+  NAME_MAX_LENGTH,
+  NAME_PATTERN,
   normalizeAgentHost,
   parseImagePin,
   parseProfileTemplate,
@@ -196,6 +198,41 @@ export function validateCeilingHost(value: string, list: readonly string[]): str
   }
   if (list.includes(normalized)) {
     return CEILING_HOST_DUPLICATE;
+  }
+  return undefined;
+}
+
+// #92 — the shared-volume registration form (D1): `pvcName` becomes the
+// `/sandbox/shared/<name>` mount suffix AND the PVC claim name, so it
+// carries the agent-name pattern AND the DNS-1123 subdomain rule (the
+// backend's `PVC_NAME_PATTERN`, `apps/backend/src/admin/validation.ts` —
+// `_` passes NAME_PATTERN but is not a legal claim label); `displayName`
+// is presentation-only but bounded like the harness display name.
+export const SHARED_VOLUME_NAME_INVALID = `Use 1-${NAME_MAX_LENGTH} chars of [a-z0-9._-], not starting or ending with punctuation, and a DNS-1123 subdomain (no underscores).`;
+export const SHARED_DISPLAY_NAME_TOO_LONG = `Use at most ${NAME_MAX_LENGTH} characters.`;
+
+// The backend's PVC_NAME_PATTERN: dot-separated DNS-1123 labels.
+const PVC_NAME_PATTERN = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/;
+
+export function validateSharedVolumeName(pvcName: string): string | undefined {
+  if (
+    pvcName.length < 1 ||
+    pvcName.length > NAME_MAX_LENGTH ||
+    !NAME_PATTERN.test(pvcName) ||
+    !PVC_NAME_PATTERN.test(pvcName)
+  ) {
+    return SHARED_VOLUME_NAME_INVALID;
+  }
+  return undefined;
+}
+
+export function validateSharedDisplayName(displayName: string): string | undefined {
+  if (
+    displayName.length < 1 ||
+    displayName.length > NAME_MAX_LENGTH ||
+    hasControlChar(displayName)
+  ) {
+    return SHARED_DISPLAY_NAME_TOO_LONG;
   }
   return undefined;
 }

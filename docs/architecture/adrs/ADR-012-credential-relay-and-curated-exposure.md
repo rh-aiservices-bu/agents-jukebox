@@ -5,7 +5,7 @@ Status: decided (2026-10-22, Phase 3 redirection) · amends ADR-006
 policy advisor, exposed services) · **amended 2026-10-23** (§ Amendment:
 credential env var names and profile binaries, #70) · **live-verified
 2026-11-02** (spike S11 on 0.1.5: § Amendment 2026-11-02) · **amended
-2026-11-04** (§ Amendment: DB-backed global network policy, #91) · M10
+2026-11-04** (§ Amendment: DB-backed global network policy, #91) · **amended 2026-11-06** (§ Amendment: shared provider registries, #92) · M10
 verification remains for 10.6/10.7
 
 ## Context
@@ -337,3 +337,48 @@ live-cluster probes (L1–L10) remain gated on a user-run console deploy.
   inference keys are rejected (§ Amendment 2026-10-23; regression test).
 - Rotation stays delete + create; the DELETE removes provider → profile →
   row, row last, so every DELETE is retryable.
+
+## Amendment 2026-11-06 — shared provider registries (#92, 10.3)
+
+Context: § Decision's "Shared providers" clause said admins may create
+providers and register them as shareable, with users attaching by name
+without seeing the value; it did not say what a registration IS; the issue body's "or create through the relay" alternative is out of
+scope: creating a provider through the console would route the value
+through console memory a second way and make the registry a credential
+surface — invariant 3 forbids it. The operator runbook and the per-agent
+relay remain the only two ways a provider is created.
+
+Decision:
+
+- **A shared provider is metadata over a platform provider that already
+  exists on the gateway.** A `shared_providers` row (migration `012`)
+  stores `provider_name` (the gateway provider instance name — the
+  registry key), `display_name` (presentation only, unique), an
+  optional harness restriction, `hosts` (exact hostnames, `*.` refused)
+  and `env_var` (the credential env-var NAME) — never a value.
+  Registration resolves the named provider instance on the gateway and
+  validates the declared subset against the profile that instance was
+  created from (its `type`): an instance with this name must exist
+  (`400 invalid_shared_provider` — the registry key is the provider
+  instance name, not the profile id, so a renamed instance such as
+  `--name github --type github-https` registers as `github`), a live
+  platform profile of that type must exist
+  (`409 shared_provider_unknown`), every host must be an endpoint host of
+  that profile on port 443 and the env var must be one of its
+  credential envVars (`400 invalid_shared_provider`) — an admin can
+  only publish exposure the gateway actually grants. The console never
+  reads, stores or relays a credential value in this flow
+  (`ProfileLive` carries none).
+- **Attachment is a launch-composition input.** `PUT
+  /api/agents/:id/shared-providers` replaces the agent's reference set
+  (owner/admin; the read is shared-visible) and ALWAYS bumps
+  `config_version` — `restartRequired` holds until the next recreate,
+  because providers attach at create/recreate, never live (the
+  credential-reference discipline).
+- **The attached hosts join the composed allowlist** as source
+  `'shared-provider'`, treated exactly like `'agent'` entries (port 443,
+  harness binaries, normalized fail-loud) and still intersected with the
+  admin ceiling and blocklist; provenance is visible in the
+  effective-policy report and the #93 admin report. An owner who never
+  saw the value also never typed the host — without this fourth source
+  the substitution would fail at the network policy.

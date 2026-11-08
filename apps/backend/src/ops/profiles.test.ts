@@ -231,6 +231,10 @@ function makeGateway(fakes: ProfilesGatewayFakes): GatewayClient {
     createProvider: vi.fn(),
     deleteProvider: vi.fn(),
     deleteProviderProfile: vi.fn(),
+    // #92 (review r1 M2 / r2) — not exercised by the ops CLI tests; the
+    // stub satisfies the widened GatewayClient interface.
+    getProvider: vi.fn(),
+    listProviders: vi.fn(async () => []),
     updateNetworkPolicy: vi.fn(),
     // #111 — not exercised by the ops CLI tests; no-op stubs satisfy the
     // widened GatewayClient interface.

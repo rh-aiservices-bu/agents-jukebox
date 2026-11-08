@@ -101,6 +101,14 @@ export interface NetworkRequestRouteDeps {
   // handler (logged 500 — fail-closed, the callers' sanitized mapping).
   getCeiling: () => Promise<NetworkCeiling>;
   counts: PendingNetworkRequestCounts;
+  // #92 — the attached shared providers' declared hosts for one agent: the
+  // ceiling-blind projection must count what recreate will compose, or an
+  // approval could brick the agent the moment a shared provider's hosts push
+  // it over MAX_RULES (the guard's own contract). Optional like the rest of
+  // the block; absent = no shared hosts in the projection. Production
+  // ALWAYS provides it whenever `sharedRegistry` is wired — `createApp`
+  // derives it from that same store (review r1 H1).
+  listSharedProviderHosts?: (agentId: string) => Promise<readonly string[]>;
 }
 
 export function deriveApplyNote(apply: {
@@ -277,6 +285,8 @@ export function registerNetworkRequestRoutes(
   deps: NetworkRequestRouteDeps,
 ): void {
   const { store, loadAgentForUser, adminGroup, drafts, getCeiling, counts } = deps;
+  // #92 — hoisted so both budget guards narrow it (the `drafts` pattern).
+  const { listSharedProviderHosts } = deps;
 
   // 1. List — the pending set for one agent. A vanished sandbox
   // (`not_found`) answers 200 with `sandboxPresent: false` (unprobed on a
@@ -417,6 +427,11 @@ export function registerNetworkRequestRoutes(
           harness: lookup.agent.harness,
           agentHosts: agentConfig.allowedHosts,
           approvedRules: [...storedRules, ...candidateRules],
+          // #92 — the projection counts what recreate will compose.
+          sharedHosts:
+            listSharedProviderHosts === undefined
+              ? []
+              : await listSharedProviderHosts(lookup.agent.id),
         })
       ) {
         return reply.code(409).send(NETWORK_REQUEST_RULE_BUDGET_EXCEEDED);
@@ -467,6 +482,11 @@ export function registerNetworkRequestRoutes(
             harness: lookup.agent.harness,
             agentHosts: beforeRecordConfig.allowedHosts,
             approvedRules: [...beforeRecordStored, ...candidateRules],
+            // #92 — the re-check counts what recreate will compose too.
+            sharedHosts:
+              listSharedProviderHosts === undefined
+                ? []
+                : await listSharedProviderHosts(lookup.agent.id),
           })
         ) {
           req.log.error(

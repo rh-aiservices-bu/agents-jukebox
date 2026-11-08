@@ -159,3 +159,20 @@ export async function resolveCeiling(
   }
   return provider.get();
 }
+
+/** #92 (r2 low) — the attached shared providers' declared hosts for one
+ *  agent, read through the same store the attachment routes write. ONE
+ *  derivation for the three wiring sites (the #171 budget guard's
+ *  `listSharedProviderHosts`, the effective-policy report's producer and
+ *  `index.ts`'s admin.policy closure) so they cannot drift apart. The
+ *  summary rows already carry exactly the `providerName + hosts` shape the
+ *  dep type wants. The store seam is structural — every consumer already
+ *  holds a `listAttachedSharedProviders`. */
+export function deriveSharedProviderHosts(store: {
+  listAttachedSharedProviders(agentId: string): Promise<Array<{ hosts: readonly string[] }>>;
+}): (agentId: string) => Promise<readonly string[]> {
+  return (agentId: string) =>
+    store
+      .listAttachedSharedProviders(agentId)
+      .then((rows) => rows.flatMap((provider) => provider.hosts));
+}

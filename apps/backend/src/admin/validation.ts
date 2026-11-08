@@ -7,6 +7,10 @@
 // parser: no credential value and no request-driven field (`envVars`, `host`,
 // `id`) can pass (invariant 3).
 import {
+  AGENT_DESCRIPTION_MAX_LENGTH,
+  AGENT_ENV_NAME_MAX_LENGTH,
+  AGENT_ENV_NAME_PATTERN,
+  AGENT_HOSTS_MAX,
   GLOBAL_NETWORK_HOSTS_MAX,
   HARNESS_CPU_PATTERN,
   HARNESS_DEFAULT_COMMAND_MAX,
@@ -21,10 +25,13 @@ import {
   type Harness,
   type HarnessProfileTemplate,
   isValidQuotaValue,
+  NAME_MAX_LENGTH,
+  NAME_PATTERN,
   normalizeAgentHost,
   parseImagePin,
   parseProfileTemplate,
   QUOTAS_MAX_VALUE,
+  SHARED_REGISTRY_TEXT_MAX_LENGTH,
   type UpdateGlobalNetworkPolicyRequest,
   type UpdateHarnessRequest,
   type UpdateQuotasRequest,
@@ -55,6 +62,11 @@ const UPDATE_KEYS = CREATE_KEYS.filter((key) => key !== 'key');
 
 // #94 — the quotas PUT body's keys (both optional, at least one required).
 const QUOTA_UPDATE_KEYS = ['maxAgentsPerUser', 'maxRunningAgentsPerUser'] as const;
+// #92 r1 L5 — a legal PVC claim name is a DNS-1123 subdomain (the same
+// grammar `driver-config.ts` asserts at compose time): dot-separated labels
+// of [a-z0-9-]. `NAME_PATTERN` alone admits `_`, which would pass parsing
+// and then fail at the Kubernetes boundary — rejected here instead.
+const PVC_NAME_PATTERN = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/;
 
 const INVALID_IMAGE_MESSAGE =
   'image must be a pinned reference of the form name:tag@sha256:<digest>';
@@ -585,4 +597,158 @@ export function parseUpdateQuotasBody(body: unknown): Validated<UpdateQuotasRequ
     return fail('invalid_body', 'request body must set at least one field');
   }
   return ok(patch);
+}
+
+// #92 — the shared-registry registration bodies (D1/D3, additive). The
+// same ok/fail/bounded-text discipline as the harness parser above;
+// `hosts` reuse the agent-config host bounds and the wildcard refusal
+// follows the PUT-config precedent (a stored wildcard would brick every
+// composition). One 400 code per route; the message disambiguates.
+
+const SHARED_PROVIDER_KEYS = ['providerName', 'displayName', 'harness', 'hosts', 'envVar'] as const;
+const SHARED_VOLUME_KEYS = ['pvcName', 'displayName', 'description'] as const;
+
+export interface ParsedSharedProviderBody {
+  providerName: string;
+  displayName: string;
+  harness: string | null;
+  hosts: string[];
+  envVar: string;
+}
+
+export interface ParsedSharedVolumeBody {
+  pvcName: string;
+  displayName: string;
+  description: string;
+}
+
+export function parseCreateSharedProviderBody(body: unknown): Validated<ParsedSharedProviderBody> {
+  if (!isPlainObject(body)) {
+    return fail('invalid_body', 'request body must be a JSON object');
+  }
+  if (!hasOnlyKeys(body, SHARED_PROVIDER_KEYS)) {
+    return fail('invalid_body', 'request body contains an unsupported field');
+  }
+  if (!isBoundedText(body.providerName, SHARED_REGISTRY_TEXT_MAX_LENGTH)) {
+    return fail(
+      'invalid_shared_provider',
+      `providerName must be 1-${SHARED_REGISTRY_TEXT_MAX_LENGTH} characters without control characters`,
+    );
+  }
+  if (!isBoundedText(body.displayName, NAME_MAX_LENGTH)) {
+    return fail(
+      'invalid_shared_provider',
+      `displayName must be 1-${NAME_MAX_LENGTH} characters without control characters`,
+    );
+  }
+  // D2's parser-side validation, no FK: a harness DELETE must never orphan
+  // or block registry rows.
+  let harness: string | null = null;
+  if (body.harness !== undefined && body.harness !== null) {
+    if (typeof body.harness !== 'string' || !HARNESS_NAMES.includes(body.harness as Harness)) {
+      return fail('invalid_shared_provider', `harness must be one of: ${HARNESS_NAMES.join(', ')}`);
+    }
+    harness = body.harness;
+  }
+  if (
+    !Array.isArray(body.hosts) ||
+    body.hosts.length === 0 ||
+    body.hosts.length > AGENT_HOSTS_MAX
+  ) {
+    return fail(
+      'invalid_shared_provider',
+      `hosts must be a non-empty array of at most ${AGENT_HOSTS_MAX} hostnames`,
+    );
+  }
+  const hosts: string[] = [];
+  for (const member of body.hosts) {
+    if (typeof member !== 'string' || hasControlChar(member)) {
+      return fail('invalid_shared_provider', 'hosts entries must be plain hostname strings');
+    }
+    const host = normalizeAgentHost(member);
+    if (host === undefined) {
+      return fail('invalid_shared_provider', 'hosts entries must be exact hostnames');
+    }
+    if (host.startsWith('*.')) {
+      // The PUT-config wildcard precedent (agents/routes.ts): a stored
+      // wildcard would brick every composition — the composer throws on it.
+      return fail(
+        'invalid_shared_provider',
+        'hosts entries must be exact hostnames; *.domain wildcards are not supported',
+      );
+    }
+    if (!hosts.includes(host)) {
+      hosts.push(host);
+    }
+  }
+  if (
+    typeof body.envVar !== 'string' ||
+    body.envVar.length === 0 ||
+    body.envVar.length > AGENT_ENV_NAME_MAX_LENGTH ||
+    !AGENT_ENV_NAME_PATTERN.test(body.envVar)
+  ) {
+    return fail(
+      'invalid_shared_provider',
+      `envVar must match ^[A-Z_][A-Z0-9_]*$ and be at most ${AGENT_ENV_NAME_MAX_LENGTH} characters`,
+    );
+  }
+  return ok({
+    providerName: body.providerName,
+    displayName: body.displayName,
+    harness,
+    hosts,
+    envVar: body.envVar,
+  });
+}
+
+export function parseCreateSharedVolumeBody(body: unknown): Validated<ParsedSharedVolumeBody> {
+  if (!isPlainObject(body)) {
+    return fail('invalid_body', 'request body must be a JSON object');
+  }
+  if (!hasOnlyKeys(body, SHARED_VOLUME_KEYS)) {
+    return fail('invalid_body', 'request body contains an unsupported field');
+  }
+  // D1 — pvc_name is the registry key AND the mount-name component, so it
+  // must satisfy NAME_PATTERN/NAME_MAX_LENGTH AND be a legal PVC name:
+  // the claimName the driver composes from it is a DNS-1123 subdomain
+  // (driver-config.ts asserts it at compose time), and `_` is not legal
+  // there — `a_b` would pass NAME_PATTERN and then fail (or 404/500)
+  // at the Kubernetes boundary. Dot-separated DNS labels only.
+  if (
+    typeof body.pvcName !== 'string' ||
+    body.pvcName.length < 1 ||
+    body.pvcName.length > NAME_MAX_LENGTH ||
+    !NAME_PATTERN.test(body.pvcName) ||
+    !PVC_NAME_PATTERN.test(body.pvcName)
+  ) {
+    return fail(
+      'invalid_shared_volume',
+      `pvcName must be 1-${NAME_MAX_LENGTH} chars of [a-z0-9._-], not starting or ending with punctuation, and a DNS-1123 subdomain (no underscores; it becomes the /sandbox/shared/<name> mount suffix and the PVC claim name)`,
+    );
+  }
+  if (!isBoundedText(body.displayName, NAME_MAX_LENGTH)) {
+    return fail(
+      'invalid_shared_volume',
+      `displayName must be 1-${NAME_MAX_LENGTH} characters without control characters`,
+    );
+  }
+  let description = '';
+  if (body.description !== undefined) {
+    if (
+      typeof body.description !== 'string' ||
+      body.description.length > AGENT_DESCRIPTION_MAX_LENGTH ||
+      hasControlChar(body.description)
+    ) {
+      return fail(
+        'invalid_shared_volume',
+        `description must be a string of at most ${AGENT_DESCRIPTION_MAX_LENGTH} characters without control characters`,
+      );
+    }
+    description = body.description;
+  }
+  return ok({
+    pvcName: body.pvcName,
+    displayName: body.displayName,
+    description,
+  });
 }

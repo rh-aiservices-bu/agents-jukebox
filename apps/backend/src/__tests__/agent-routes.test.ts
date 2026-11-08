@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
-import { type Agent, HARNESS_BINARIES } from '@agents-jukebox/shared';
+import { type Agent, HARNESS_BINARIES, SHARED_PROVIDERS_MAX } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -26,6 +26,7 @@ import {
 import { sessionHeaders, TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
 import { createMemoryHarnessStore } from './helpers/harnesses.js';
 import { createMemoryQuotasStore } from './helpers/quotas.js';
+import { createMemorySharedRegistryStore } from './helpers/shared-registry.js';
 
 const ADMIN: SessionClaims = TEST_ADMIN;
 
@@ -2191,6 +2192,16 @@ describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {
       async orphan() {
         calls.push('volume-orphan');
       },
+      // #92 — unused by the delete path (a shared PVC is never touched).
+      async getPvc() {
+        return {
+          exists: false,
+          attachable: false,
+          workspaceLabel: undefined,
+          accessModes: [],
+          agentLabel: undefined,
+        };
+      },
     };
     const runtime = createFakeAgentRuntime();
     runtime.remove = async () => {
@@ -4084,6 +4095,640 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
         OWNER,
       )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
       expect(res.statusCode).toBe(202);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// #92 — the shared registries over the agent surface: the create-path
+// registry lookup (the pre-#92 stub's code kept), the any-session volume
+// list and the per-agent attachment matrix. The fake gateway's fake
+// profiles mirror admin-shared-registry-routes.test.ts.
+describe('#92 POST /api/agents storageMode shared', () => {
+  async function setupWithRegistry() {
+    const store = createMemoryAgentStore();
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime();
+    const registry = createMemorySharedRegistryStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        sharedRegistry: registry,
+      },
+    });
+    return { app, store, volumes, registry };
+  }
+
+  it('a registered volume name -> 201; the row carries sharedVolumeName; only the agent PVC provisions', async () => {
+    const { app, store, registry, volumes } = await setupWithRegistry();
+    try {
+      await registry.insertSharedVolume({
+        pvcName: 'team-data',
+        displayName: 'Team data',
+        description: '',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: {
+          name: 'shared-mode',
+          harness: 'ccbox',
+          storageMode: 'shared',
+          sharedVolumeName: 'team-data',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      expect(res.json().sharedVolumeName).toBe('team-data');
+      expect(res.json().storageMode).toBe('shared');
+      expect(volumes.calls).toEqual([
+        {
+          op: 'provision',
+          volumeName: `agent-${res.json().id}`,
+          agentId: res.json().id,
+        },
+      ]);
+      const row = (await store.listAllAgents()).find((a) => a.id === res.json().id);
+      expect(row?.sharedVolumeName).toBe('team-data');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('an unregistered name through the wired store -> 400 shared_volume_not_registered, list unchanged, zero volume calls', async () => {
+    const { app, store, volumes } = await setupWithRegistry();
+    try {
+      const before = await store.listAllAgents();
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: {
+          name: 'shared-miss',
+          harness: 'ccbox',
+          storageMode: 'shared',
+          sharedVolumeName: 'team-data',
+        },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_volume_not_registered');
+      expect(await store.listAllAgents()).toEqual(before);
+      expect(volumes.calls).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('unwired store keeps the pre-#92 behavior (400 shared_volume_not_registered)', async () => {
+    const store = createMemoryAgentStore();
+    const volumes = createFakeAgentVolumes();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime: createFakeAgentRuntime() },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: {
+          name: 'shared-legacy',
+          harness: 'ccbox',
+          storageMode: 'shared',
+          sharedVolumeName: 'team-data',
+        },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_volume_not_registered');
+      expect(volumes.calls).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('delete safety: DELETE with deleteData=true removes only the agent PVC, never the shared claim', async () => {
+    const { app, registry, volumes } = await setupWithRegistry();
+    try {
+      await registry.insertSharedVolume({
+        pvcName: 'team-data',
+        displayName: 'Team data',
+        description: '',
+        createdBy: 'admin-sub',
+      });
+      await registry.insertSharedProvider({
+        providerName: 'm8-ccbox-claude-maas',
+        displayName: 'Claude shared',
+        harness: 'ccbox',
+        hosts: ['maas.example.com'],
+        envVar: 'ANTHROPIC_AUTH_TOKEN',
+        createdBy: 'admin-sub',
+      });
+      const created = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: {
+          name: 'shared-del',
+          harness: 'ccbox',
+          storageMode: 'shared',
+          sharedVolumeName: 'team-data',
+        },
+      });
+      const id = created.json().id as string;
+      registry.agentSharedProviders.set(id, ['m8-ccbox-claude-maas']);
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `/api/agents/${id}?deleteData=true`,
+      });
+      expect(res.statusCode).toBe(204);
+      // Only the agent's own PVC (agent-<id>) is removed/orphaned.
+      const volumeOps = volumes.calls.filter((call) => call.op !== 'provision');
+      expect(volumeOps).toEqual([{ op: 'remove', volumeName: `agent-${id}` }]);
+      // The registry row for the volume still exists. The attachment rows
+      // are gone via the FK CASCADE (migration 012: the SQL side; the
+      // integration suite pins it — the memory mirror deletes explicitly).
+      expect(await registry.getSharedVolume('team-data')).toBeDefined();
+      registry.agentSharedProviders.delete(id);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('#92 GET /api/shared-volumes', () => {
+  async function setupWithRegistry() {
+    const store = createMemoryAgentStore();
+    const registry = createMemorySharedRegistryStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+      },
+    });
+    return { app, registry };
+  }
+
+  it('any session -> 200 with the summary projection only (no createdBy/createdAt)', async () => {
+    const { app, registry } = await setupWithRegistry();
+    try {
+      await registry.insertSharedVolume({
+        pvcName: 'team-data',
+        displayName: 'Team data',
+        description: 'shared',
+        createdBy: 'admin-sub',
+      });
+      for (const principal of [OWNER, SHARED_USER, TEST_ADMIN]) {
+        const res = await withSession(
+          app,
+          principal,
+        )({ method: 'GET', url: '/api/shared-volumes' });
+        expect(res.statusCode).toBe(200);
+        expect(res.json()).toEqual([
+          { pvcName: 'team-data', displayName: 'Team data', description: 'shared' },
+        ]);
+      }
+      const anon = await app.inject({ method: 'GET', url: '/api/shared-volumes' });
+      expect(anon.statusCode).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('unwired store -> 503 shared_registry_unavailable', async () => {
+    const store = createMemoryAgentStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+      },
+    });
+    try {
+      const res = await withSession(app, OWNER)({ method: 'GET', url: '/api/shared-volumes' });
+      expect(res.statusCode).toBe(503);
+      expectErrorBody(res.json(), 'shared_registry_unavailable');
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('#92 per-agent shared providers', () => {
+  async function setupWithRegistry() {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+      },
+    });
+    await registry.insertSharedProvider({
+      providerName: 'ccbox-only',
+      displayName: 'CCbox provider',
+      harness: 'ccbox',
+      hosts: ['maas.example.com'],
+      envVar: 'ANTHROPIC_AUTH_TOKEN',
+      createdBy: 'admin-sub',
+    });
+    await registry.insertSharedProvider({
+      providerName: 'any-harness',
+      displayName: 'Any provider',
+      harness: null,
+      hosts: ['ocbox.example.com'],
+      envVar: 'OPENCODE_API_KEY',
+      createdBy: 'admin-sub',
+    });
+    await registry.insertSharedProvider({
+      providerName: 'ocbox-only',
+      displayName: 'OCbox provider',
+      harness: 'ocbox',
+      hosts: ['ocbox.example.com'],
+      envVar: 'OPENCODE_API_KEY',
+      createdBy: 'admin-sub',
+    });
+    return { app, store, registry, agentA };
+  }
+
+  const url = (id: string) => `/api/agents/${id}/shared-providers`;
+
+  it('GET matrix: owner/admin/shared -> 200; stranger -> 404; unauthenticated -> 401; available is harness-filtered and excludes attached', async () => {
+    const { app, registry, agentA } = await setupWithRegistry();
+    try {
+      for (const principal of [OWNER, TEST_ADMIN, SHARED_USER, GROUP_MEMBER]) {
+        const res = await withSession(app, principal)({ method: 'GET', url: url(agentA.id) });
+        expect(res.statusCode).toBe(200);
+        expect(res.json().attached).toEqual([]);
+        // agentA is ccbox: the NULL-harness provider and the ccbox-locked
+        // one are available; nothing else registers a mismatch here.
+        // Ordered by provider_name (the store's ORDER BY); the ocbox-locked
+        // provider is filtered out (harness mismatch).
+        expect(res.json().available.map((p: { providerName: string }) => p.providerName)).toEqual([
+          'any-harness',
+          'ccbox-only',
+        ]);
+        expect(
+          res.json().available.map((p: { providerName: string }) => p.providerName),
+        ).not.toContain('ocbox-only');
+      }
+      const stranger = await withSession(app, STRANGER)({ method: 'GET', url: url(agentA.id) });
+      expect(stranger.statusCode).toBe(404);
+      expectErrorBody(stranger.json(), 'agent_not_found');
+      const anon = await app.inject({ method: 'GET', url: url(agentA.id) });
+      expect(anon.statusCode).toBe(401);
+      // Attach one; it disappears from available (ccbox-only remains).
+      registry.agentSharedProviders.set(agentA.id, ['any-harness']);
+      const after = await withSession(app, OWNER)({ method: 'GET', url: url(agentA.id) });
+      expect(after.json().attached.map((p: { providerName: string }) => p.providerName)).toEqual([
+        'any-harness',
+      ]);
+      expect(after.json().available.map((p: { providerName: string }) => p.providerName)).toEqual([
+        'ccbox-only',
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GET unwired store -> 503', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+      },
+    });
+    try {
+      const res = await withSession(app, OWNER)({ method: 'GET', url: url(agentA.id) });
+      expect(res.statusCode).toBe(503);
+      expectErrorBody(res.json(), 'shared_registry_unavailable');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('PUT matrix: owner/admin -> 200 and the set replaced; shared user -> 403 agent_owner_required; shared group member -> 403 agent_owner_required; stranger -> 404 (authorization precedes validation); unauthenticated -> 401', async () => {
+    const { app, registry, agentA } = await setupWithRegistry();
+    try {
+      const ownerRes = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['any-harness'] },
+      });
+      expect(ownerRes.statusCode).toBe(200);
+      expect(ownerRes.json().attached.map((p: { providerName: string }) => p.providerName)).toEqual(
+        ['any-harness'],
+      );
+      expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['any-harness']);
+      // restartRequired flipped true (the always-bump).
+      const config = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}/config`,
+      });
+      expect(config.json().restartRequired).toBe(true);
+
+      const sharedRes = await withSession(
+        app,
+        SHARED_USER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: [] },
+      });
+      expect(sharedRes.statusCode).toBe(403);
+      expectErrorBody(sharedRes.json(), 'agent_owner_required');
+
+      // TEST_ADMIN — admins pass `requireOwner` (invariant 8's admin leg;
+      // the quality review r1 L7 gap). The set replaces like the owner's.
+      const adminRes = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['any-harness'] },
+      });
+      expect(adminRes.statusCode).toBe(200);
+      expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['any-harness']);
+
+      // GROUP_MEMBER — a shared-**group** principal is still not an owner
+      // (invariant 8's group leg; the GET matrix above already covers it).
+      const groupRes = await withSession(
+        app,
+        GROUP_MEMBER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: [] },
+      });
+      expect(groupRes.statusCode).toBe(403);
+      expectErrorBody(groupRes.json(), 'agent_owner_required');
+
+      const strangerRes = await withSession(
+        app,
+        STRANGER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: 'not-an-array' },
+      });
+      expect(strangerRes.statusCode).toBe(404);
+      expectErrorBody(strangerRes.json(), 'agent_not_found');
+
+      const anon = await app.inject({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: [] },
+      });
+      expect(anon.statusCode).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('PUT failures: unregistered name -> 400 nothing written; harness mismatch -> 400; duplicates dedupe; empty array detaches all; replace semantics; response equals a fresh GET', async () => {
+    const { app, registry, agentA } = await setupWithRegistry();
+    try {
+      const owner = withSession(app, OWNER);
+      const missing = await owner({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['not-registered'] },
+      });
+      expect(missing.statusCode).toBe(400);
+      expectErrorBody(missing.json(), 'shared_provider_not_registered');
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+
+      const mismatch = await owner({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['ocbox-only'] },
+      });
+      expect(mismatch.statusCode).toBe(400);
+      expectErrorBody(mismatch.json(), 'shared_provider_harness_mismatch');
+
+      const dup = await owner({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['any-harness', 'any-harness'] },
+      });
+      expect(dup.statusCode).toBe(200);
+      expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['any-harness']);
+
+      // Replace semantics: attach A, then PUT [B] -> A gone. The response
+      // body equals a fresh GET.
+      await registry.insertSharedProvider({
+        providerName: 'second-any',
+        displayName: 'Second any',
+        harness: null,
+        hosts: ['second.example.com'],
+        envVar: 'OPENAI_API_KEY',
+        createdBy: 'admin-sub',
+      });
+      const put = await owner({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['second-any'] },
+      });
+      expect(put.statusCode).toBe(200);
+      const fresh = await owner({ method: 'GET', url: url(agentA.id) });
+      expect(put.json()).toEqual(fresh.json());
+
+      const detach = await owner({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: [] },
+      });
+      expect(detach.statusCode).toBe(200);
+      expect(registry.agentSharedProviders.get(agentA.id)).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('effective-policy provenance: an attached provider\u2019s ceiling-admitted host shows sources [\u2018shared-provider\u2019]', async () => {
+    const { app, registry, agentA } = await setupWithRegistry();
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'shared-host',
+        displayName: 'Shared host provider',
+        harness: null,
+        hosts: ['api.example.com'],
+        envVar: 'OPENAI_API_KEY',
+        createdBy: 'admin-sub',
+      });
+      registry.agentSharedProviders.set(agentA.id, ['shared-host']);
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}/effective-policy`,
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json() as { network: { hosts: Array<{ host: string; sources: string[] }> } };
+      const host = body.network.hosts.find((entry) => entry.host === 'api.example.com');
+      expect(host).toMatchObject({ sources: ['shared-provider'], allowed: true });
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #92 r1 M1 — the replace-set parser's array bound (`SHARED_PROVIDERS_MAX`,
+  // the sibling-array discipline of `AGENT_SHARES_MAX`/`AGENT_HOSTS_MAX`):
+  // over-bound -> 400, duplicates collapse in one pass (Set dedupe, first
+  // occurrence wins — the set is a PK pair), unknown keys still rejected.
+  it('PUT body bound: more than SHARED_PROVIDERS_MAX names -> 400 invalid_shared_providers, nothing written', async () => {
+    const { app, registry, agentA } = await setupWithRegistry();
+    try {
+      // 51 distinct names over the bound of 50; only 3 exist in the
+      // registry, but the parser's bound fires before any store read.
+      const names = Array.from({ length: SHARED_PROVIDERS_MAX + 1 }, (_, i) => `prov-${i}`);
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: names },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'invalid_shared_providers');
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+      // Exactly at the bound parses (the names then fail the registry
+      // check instead — a distinct 400).
+      const atBound = Array.from({ length: SHARED_PROVIDERS_MAX }, (_, i) => `prov-${i}`);
+      const res2 = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: atBound },
+      });
+      expect(res2.statusCode).toBe(400);
+      expectErrorBody(res2.json(), 'shared_provider_not_registered');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('PUT body dedupe: duplicate entries collapse to the first occurrence (Set dedupe) and unknown keys are still rejected', async () => {
+    const { app, registry, agentA } = await setupWithRegistry();
+    try {
+      // Many duplicates of one name collapse to one attachment — and the
+      // parse is linear (the review's O(n²) concern is closed by the same
+      // Set). The surviving set is exactly ['any-harness'].
+      const dupes = Array.from({ length: SHARED_PROVIDERS_MAX }, () => 'any-harness');
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: dupes },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['any-harness']);
+      // Unknown keys still rejected (the parser's single-key contract).
+      const unknownKey = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['any-harness'], extra: 1 },
+      });
+      expect(unknownKey.statusCode).toBe(400);
+      expectErrorBody(unknownKey.json(), 'invalid_body');
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #92 r1 M5 — the PUT rule-budget guard: the candidate hosts enter the
+  // composed allowlist at the next recreate, so the ceiling-blind
+  // projection must count them BEFORE the write. Over budget -> 409
+  // shared_provider_rule_budget_exceeded, the stored set unchanged; a
+  // fitting set is accepted.
+  it('PUT over the rule budget -> 409 shared_provider_rule_budget_exceeded, stored set unchanged; a fitting set is accepted', async () => {
+    const { app, registry, agentA } = await setupWithRegistry();
+    try {
+      const owner = withSession(app, OWNER);
+      // A first attach inside the budget — the stored set this test then
+      // proves unchanged after the over-budget refusal.
+      const first = await owner({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['any-harness'] },
+      });
+      expect(first.statusCode).toBe(200);
+      // 505 fresh hosts push the projection over MAX_RULES (512): the
+      // ccbox baseline is 14, + 1 attached provider host = 15, + 505
+      // candidate hosts = 520 distinct (host, port) rules.
+      await registry.insertSharedProvider({
+        providerName: 'budget-buster',
+        displayName: 'Budget buster',
+        harness: null,
+        hosts: Array.from({ length: 505 }, (_, i) => `h${i}.example.com`),
+        envVar: 'OPENAI_API_KEY',
+        createdBy: 'admin-sub',
+      });
+      const over = await owner({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['budget-buster'] },
+      });
+      expect(over.statusCode).toBe(409);
+      expectErrorBody(over.json(), 'shared_provider_rule_budget_exceeded');
+      // The stored set is unchanged (the guard runs before the write).
+      expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['any-harness']);
+      // A fitting set is still accepted after the refusal.
+      const fit = await owner({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['ccbox-only'] },
+      });
+      expect(fit.statusCode).toBe(200);
+      expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['ccbox-only']);
     } finally {
       await app.close();
     }

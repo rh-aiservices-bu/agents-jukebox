@@ -1,7 +1,7 @@
 import type { GlobalNetworkPolicySource } from './global-network-policy.js';
 import type { Harness } from './index.js';
 
-export type NetworkHostSource = 'baseline' | 'agent' | 'approved' | 'advisor';
+export type NetworkHostSource = 'baseline' | 'agent' | 'approved' | 'advisor' | 'shared-provider';
 
 /** One composed OpenShell network rule — the console-side semantic shape.
  *  Field set = S11 Q1's verdict (spike branch ff9e6073); the L4 envelope
@@ -27,7 +27,7 @@ export interface ApprovedNetworkRule {
 
 export interface EffectiveNetworkHost {
   host: string;
-  sources: readonly NetworkHostSource[]; // every contributor, order baseline → agent → approved/advisor
+  sources: readonly NetworkHostSource[]; // every contributor, order baseline → agent → shared-provider → approved/advisor
   allowed: boolean; // false = excluded from `rules`
   blockedByAdmin: boolean; // true iff the ceiling is the cause
 }

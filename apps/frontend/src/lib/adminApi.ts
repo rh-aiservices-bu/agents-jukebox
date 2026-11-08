@@ -5,14 +5,25 @@
  * ends the SPA session (`lib/api.ts`).
  */
 import {
+  type AvailableProviderProfile,
   adminHarnessesPath,
   adminHarnessPath,
   adminNetworkPolicyPath,
+  adminSharedProviderPath,
+  adminSharedProvidersAvailablePath,
+  adminSharedProvidersPath,
+  adminSharedVolumePath,
+  adminSharedVolumesPath,
   type CreateHarnessRequest,
+  type CreateSharedProviderRequest,
+  type CreateSharedVolumeRequest,
   type GlobalNetworkPolicy,
   type Harness,
   type HarnessCatalogEntry,
   harnessesPath,
+  type SharedProvider,
+  type SharedVolume,
+  type SharedVolumeWithUsage,
   type UpdateGlobalNetworkPolicyRequest,
   type UpdateHarnessRequest,
 } from '@agents-jukebox/shared';
@@ -54,4 +65,41 @@ export function saveGlobalNetworkPolicy(
   req: UpdateGlobalNetworkPolicyRequest,
 ): Promise<GlobalNetworkPolicy> {
   return apiJson<GlobalNetworkPolicy>(adminNetworkPolicyPath(), jsonRequest('PUT', req));
+}
+
+// #92 — the shared provider/volume registries (admin only; the backend
+// enforces `requireAdmin`). All through `apiJson`/`apiFetch` so a
+// mid-session 401 still ends the SPA session.
+
+/** Every shared provider registry row, display-name order. */
+export function listSharedProviders(): Promise<SharedProvider[]> {
+  return apiJson<SharedProvider[]>(adminSharedProvidersPath());
+}
+
+/** The live gateway provider instances the registration modal picks from,
+ *  each joined to its resolved platform profile and flagged with whether
+ *  it is already registered. */
+export function listAvailableProviderProfiles(): Promise<AvailableProviderProfile[]> {
+  return apiJson<AvailableProviderProfile[]>(adminSharedProvidersAvailablePath());
+}
+
+export function createSharedProvider(req: CreateSharedProviderRequest): Promise<SharedProvider> {
+  return apiJson<SharedProvider>(adminSharedProvidersPath(), jsonRequest('POST', req));
+}
+
+export async function deleteSharedProvider(providerName: string): Promise<void> {
+  await apiFetch(adminSharedProviderPath(providerName), { method: 'DELETE' });
+}
+
+/** Every shared volume row plus the attachedAgents count. */
+export function listSharedVolumesAdmin(): Promise<SharedVolumeWithUsage[]> {
+  return apiJson<SharedVolumeWithUsage[]>(adminSharedVolumesPath());
+}
+
+export function createSharedVolume(req: CreateSharedVolumeRequest): Promise<SharedVolume> {
+  return apiJson<SharedVolume>(adminSharedVolumesPath(), jsonRequest('POST', req));
+}
+
+export async function deleteSharedVolume(pvcName: string): Promise<void> {
+  await apiFetch(adminSharedVolumePath(pvcName), { method: 'DELETE' });
 }

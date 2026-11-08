@@ -1,4 +1,9 @@
-import { bindHarnessStore, bindNetworkPolicyStore, bindQuotasStore } from './admin/index.js';
+import {
+  bindHarnessStore,
+  bindNetworkPolicyStore,
+  bindQuotasStore,
+  bindSharedRegistryStore,
+} from './admin/index.js';
 import {
   bindAgentStore,
   createAgentAccess,
@@ -27,7 +32,11 @@ import {
 } from './db/index.js';
 import { createGatewayClient } from './gateway/client.js';
 import { buildLoggerOptions, resolveLogLevel } from './logging.js';
-import { ceilingStateFromRow, createNetworkCeilingProvider } from './policy/network-ceiling.js';
+import {
+  ceilingStateFromRow,
+  createNetworkCeilingProvider,
+  deriveSharedProviderHosts,
+} from './policy/network-ceiling.js';
 import { readSharedEnv } from './shared-env.js';
 
 async function run(): Promise<void> {
@@ -63,6 +72,9 @@ async function run(): Promise<void> {
   // #87 — the credential relay: built once, passed to both the routes block
   // and the runtime's `listCredentialProviders`.
   const credentialStore = bindCredentialStore(db);
+  // #92 — the shared registries: one bound store shared by the admin routes,
+  // the agent routes and the runtime read.
+  const sharedRegistryStore = bindSharedRegistryStore(db);
   // #91 — the DB-backed global network policy: one store + one TTL provider
   // instance shared by the four consumption sites (routes, runtime, review
   // projection) and the admin write (which invalidates it). The log sink is
@@ -75,11 +87,18 @@ async function run(): Promise<void> {
       ceilingStateFromRow(await networkPolicyStore.get(), config.networkGlobalAllow),
     log: { warn: (obj, msg) => console.warn(msg, obj) },
   });
+  // #92 — one `AgentVolumes` instance shared by the agents block and the
+  // admin shared-volume registration check (the harnessStore pattern,
+  // index.ts:59).
+  const agentVolumes = createAgentVolumes({
+    config: agentVolumeConfig,
+    workspace: config.workspace,
+  });
   const app = await createApp({
     term: { gateway, config },
     agents: {
       store: agentStore,
-      volumes: createAgentVolumes({ config: agentVolumeConfig, workspace: config.workspace }),
+      volumes: agentVolumes,
       limits: agentLimits,
       // #86 — the admin ceiling for the agent routes' effective-policy
       // report and the PUT live apply (the same loaded value the runtime
@@ -105,6 +124,9 @@ async function run(): Promise<void> {
       // #94 — the DB quotas: the create cap, the running cap and the quota
       // routes (app.ts registers them from this same field).
       quotas: quotasStore,
+      // #92 — the shared registries: the create lookup + the three user
+      // routes + the composer sites.
+      sharedRegistry: sharedRegistryStore,
       runtime: createAgentRuntime({
         gateway,
         store: agentStore,
@@ -118,6 +140,11 @@ async function run(): Promise<void> {
         networkCeiling,
         readSharedEnv: () => readSharedEnv(config),
         listCredentialProviders: (agentId) => credentialStore.listProviderNames(agentId),
+        // #92 — the attached shared providers: names feed the spec's
+        // providers array, hosts feed the composer's fourth source. The
+        // store's summary rows already carry exactly the providerName +
+        // hosts shape the dep type wants.
+        listSharedProviders: (agentId) => sharedRegistryStore.listAttachedSharedProviders(agentId),
         // #90 — image/cpu/memory from the catalog row; a missing row falls
         // back to the compiled defaults inside the runtime.
         getHarness: (harness) => harnessStore.getHarness(harness),
@@ -149,6 +176,24 @@ async function run(): Promise<void> {
         envGlobalAllow: config.networkGlobalAllow,
         networkPolicyStore,
         drafts: gateway,
+        // #92 (review r1 H1; r2 low) — the report's own composer input:
+        // the attached shared providers' hosts through the same store the
+        // attachment routes write, via the ONE shared derivation helper
+        // (the same derivation app.ts's blocks use — no third copy), so
+        // the report's provenance matches the create compose (parity).
+        listSharedProviderHosts: deriveSharedProviderHosts(sharedRegistryStore),
+      },
+      // #92 — the shared provider/volume registries: the store plus the
+      // registration validations (the live profile/provider list, the PVC
+      // check on the SAME AgentVolumes instance the agent routes use), the
+      // workspace the PVC admission compares against (#92 r1 M3) and the
+      // admin group the module's callers resolve with (#92 r1 L3).
+      sharedRegistry: {
+        store: sharedRegistryStore,
+        gateway,
+        volumes: agentVolumes,
+        configWorkspace: config.workspace,
+        adminGroup: authConfig.adminGroup,
       },
     },
     staticDir: resolveStaticDir(process.env),

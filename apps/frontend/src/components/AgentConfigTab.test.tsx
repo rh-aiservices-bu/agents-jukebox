@@ -40,7 +40,12 @@ function configHandlers(
         apply: { mode: 'live', runningHarnessPicksUp: 'immediately' },
       },
     },
-    [`GET /api/agents/${AGENT_OWNED.id}/credentials`]: { status: 200, body: [] },
+    // #92 — the Configuration tab mounts the shared-providers section; the
+    // default is an empty registry (individual cases override this key).
+    [`GET /api/agents/${AGENT_OWNED.id}/shared-providers`]: {
+      status: 200,
+      body: { attached: [], available: [] },
+    },
   };
 }
 
@@ -181,6 +186,10 @@ describe('AgentConfigTab', () => {
         },
       },
       [`GET /api/agents/${shared.id}/credentials`]: { status: 200, body: [] },
+      [`GET /api/agents/${shared.id}/shared-providers`]: {
+        status: 200,
+        body: { attached: [], available: [] },
+      },
     });
     renderWithProviders(
       <AgentConfigTab agent={shared} status="running" canManage={false} isAdmin={false} />,

@@ -19,6 +19,11 @@ function adminHandlers(extra: Record<string, StubReply> = {}): Record<string, St
   return authenticatedApi(ME_ADMIN, {
     'GET /api/admin/harnesses': { status: 200, body: [makeHarnessEntry()] },
     'GET /api/quotas': { status: 200, body: makeQuotasUsage() },
+    // #92 — the page mounts the shared provider/volume registry sections
+    // between the catalog and the policy block; without these stubs every
+    // test mounts them into 404 alerts (the #91 precedent below).
+    'GET /api/admin/shared-providers': { status: 200, body: [] },
+    'GET /api/admin/shared-volumes': { status: 200, body: [] },
     // The page mounts the #91 policy section beside the quotas one; a test
     // that fails only the quotas read must not fail the policy load too
     // (two Retry buttons would defeat getByRole below). The env-open body
@@ -37,6 +42,15 @@ function adminHandlers(extra: Record<string, StubReply> = {}): Record<string, St
     ...extra,
   });
 }
+
+describe('Administration page shared registries (#92)', () => {
+  it('renders both registry section headings for an admin', async () => {
+    stubApi(adminHandlers());
+    renderWithProviders(<App />, { route: '/administration' });
+    expect(await screen.findByText('Shared providers')).toBeInTheDocument();
+    expect(await screen.findByText('Shared volumes')).toBeInTheDocument();
+  });
+});
 
 describe('Administration page Quotas section (#94)', () => {
   /** The page mounts the #91 policy section beside the quotas one; every

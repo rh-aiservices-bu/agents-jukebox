@@ -4,6 +4,7 @@ Status: decided (2026-10-22, Phase 3 redirection) · supersedes ADR-002 and
 ADR-003 · live-verified in M8 (plan item 8.4, 2026-10-23)
 · amended 2026-10-23 (#79): volume at /sandbox/home
 · amended 2026-10-23 (#80): runtime lifecycle, live-verified
+· amended 2026-11-06 (#92): the shared-volume registry and the mount name
 
 ## Context
 
@@ -348,3 +349,37 @@ longer the runtime shape source — it is the seed and the fallback:
   against the templateable `ProfileInit` subset on write (no `id`, no
   `envVars`, no `host`, no credential value — invariant 3) and re-validated
   on read (an invalid stored template is ignored with a warn).
+
+**Amendment (2026-11-06, #92): the shared-volume registry and the mount
+name.** A shared-volume registry row is an administrator-registered
+claim plus presentation metadata (`shared_volumes`, migration `012`):
+`pvc_name`, `display_name` (unique, presentation only), `description`,
+`created_by` and `created_at`. `pvc_name` is simultaneously the registry
+primary key, `agents.shared_volume_name`, the create body's
+`sharedVolumeName`, and the `/sandbox/shared/<pvc_name>` mount suffix
+this ADR's `<name>` — so the API validates it against the DNS-1123
+subdomain grammar and length (dots are legal, underscores are not;
+anything outside the grammar is rejected `400 invalid_shared_volume`
+at registration). The registry is
+the admission gate the 2026-10-22 Decision's "a PVC an administrator
+registered" was waiting for: `POST /api/agents` with
+`storageMode: 'shared'` resolves the name against the registry (400
+`shared_volume_not_registered` when absent) and still creates the
+agent's own PVC — the agent volume remains `HOME` and `volume_name`
+stays NOT NULL; the shared mount is additive (`composeAgentDriverConfig`
+mounts the claim, `composeAgentPolicy` grants the path in `read_write`).
+Registration additionally requires the PVC to exist in the sandbox
+namespace and to pass four attachability checks — the
+`openshell.ai/sandbox-attachable: 'true'` label, the
+`openshell.ai/sandbox-attachable-workspace` label equal to the
+console's workspace, `ReadWriteMany` access, and no
+`agents-jukebox.io/agent` label (a per-agent claim is never registrable
+as shared) — refused as `400 shared_volume_not_attachable` with a
+reason-specific message; binding is deliberately unchecked — an unbound
+claim is the admin's promise, and the create path is where a missing
+claim fails. Deleting an agent
+NEVER deletes or relabels a registered shared PVC: the delete route
+touches only the agent's own `volume_name`, because the shared claim is
+other agents' storage too. The parallel `shared_providers` registry and
+the per-agent attachment table are ADR-012's territory (the amendment
+of the same date).

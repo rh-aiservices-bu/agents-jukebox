@@ -413,3 +413,79 @@ describe('composeNetworkPolicies (gateway mapper)', () => {
     }
   });
 });
+
+// #92 — the composer's fourth source: the attached shared providers'
+// declared hosts, treated exactly like 'agent' entries (D4).
+describe('shared-provider hosts (#92)', () => {
+  it('happy: a shared host composes a port-443 harness-binaries rule with sources [shared-provider]', () => {
+    const result = base({ sharedHosts: ['api.example.com'] });
+    const host = result.network.hosts.find((entry) => entry.host === 'api.example.com');
+    expect(host).toMatchObject({ sources: ['shared-provider'], allowed: true });
+    const rule = result.network.rules.find((entry) => entry.host === 'api.example.com');
+    expect(rule).toMatchObject({ host: 'api.example.com', port: 443 });
+    expect(rule?.binaries).toEqual([...HARNESS_BINARIES.ccbox].sort());
+  });
+
+  it('dedupe: the same host as an agent host merges sources in collection order', () => {
+    const result = base({ agentHosts: ['api.example.com'], sharedHosts: ['api.example.com'] });
+    const host = result.network.hosts.find((entry) => entry.host === 'api.example.com');
+    expect(host).toMatchObject({ sources: ['agent', 'shared-provider'] });
+    expect(result.network.rules.filter((entry) => entry.host === 'api.example.com')).toHaveLength(
+      1,
+    );
+  });
+
+  it('ceiling: a shared host outside the allowlist is blockedByAdmin with no rule; the blocklist denies; a blocked *.domain blocks the shared host', () => {
+    const blocked = base({ sharedHosts: ['evil.io'], globalAllow: ['github.com'] });
+    const evil = blocked.network.hosts.find((entry) => entry.host === 'evil.io');
+    expect(evil).toMatchObject({ allowed: false, blockedByAdmin: true });
+    expect(blocked.network.rules.find((entry) => entry.host === 'evil.io')).toBeUndefined();
+
+    const blocklisted = base({
+      sharedHosts: ['api.example.com'],
+      globalBlock: ['api.example.com'],
+    });
+    const entry = blocklisted.network.hosts.find((host) => host.host === 'api.example.com');
+    expect(entry).toMatchObject({ allowed: false, blockedByAdmin: true });
+    expect(
+      blocklisted.network.rules.find((host) => host.host === 'api.example.com'),
+    ).toBeUndefined();
+
+    const domain = base({ sharedHosts: ['api.example.com'], globalBlock: ['*.example.com'] });
+    const under = domain.network.hosts.find((host) => host.host === 'api.example.com');
+    expect(under).toMatchObject({ blockedByAdmin: true });
+    expect(domain.network.rules.find((host) => host.host === 'api.example.com')).toBeUndefined();
+  });
+
+  it('failure: a wildcard in sharedHosts throws (the collect path, fail-loud)', () => {
+    expect(() => base({ sharedHosts: ['*.example.com'] })).toThrow();
+  });
+
+  it('withinRuleBudget counts sharedHosts (the seam rule)', () => {
+    // 498 typed hosts + the 6-host ccbox baseline = exactly MAX_RULES (the
+    // #171 fixture's boundary, recalculated for ccbox's baseline size); one
+    // NEW host via a shared provider crosses it (the composer's MAX_RULES
+    // throw is the guard's catch -> false).
+    const fits = Array.from({ length: 498 }, (_, i) => `f${i}.example.com`);
+    expect(
+      withinRuleBudget({ harness: 'ccbox', agentHosts: fits, approvedRules: [], sharedHosts: [] }),
+    ).toBe(true);
+    expect(
+      withinRuleBudget({
+        harness: 'ccbox',
+        agentHosts: fits,
+        approvedRules: [],
+        sharedHosts: ['extra.example.com'],
+      }),
+    ).toBe(false);
+    // A shared host duplicating a counted (host, port) dedupes.
+    expect(
+      withinRuleBudget({
+        harness: 'ccbox',
+        agentHosts: fits,
+        approvedRules: [],
+        sharedHosts: ['f0.example.com'],
+      }),
+    ).toBe(true);
+  });
+});

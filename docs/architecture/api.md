@@ -77,9 +77,11 @@ Errors: 401 (gate); 500 `internal`.
 Who: any session (creates an agent they own).
 
 Request JSON: `{ name, description?, harness, storageMode?, sharedVolumeName? }`
-(`CreateAgentRequest`). `description` is a single line: at most 500
-characters, and any control character (including newline and tab)
-gives `invalid_description`. The same rule applies to PATCH.
+(`CreateAgentRequest`). `sharedVolumeName` must be a registered
+shared-volume registry key — the registry is the admission gate (400
+`shared_volume_not_registered`). `description` is a single line: at
+most 500 characters, and any control character (including newline and
+tab) gives `invalid_description`. The same rule applies to PATCH.
 
 Success: 201 `AgentDetail` (`role: 'owner'`, `shares: []`, `status: 'off'`).
 
@@ -130,10 +132,11 @@ Success: 200 `EffectivePolicy` (`packages/shared/src/network-policy.ts`):
 (the admin blocklist — a host in it is never a rule, in either mode);
 `network.binaries` (the
 `HARNESS_BINARIES` list the rules were built with); `network.rules` (the
-composed allowlist — baseline ∪ agent ∪ approved filtered by the admin
-ceiling, 443/baseline-agent ports, chunk ports for approved); and
+composed allowlist — baseline ∪ agent ∪ shared-provider ∪ approved
+filtered by the admin ceiling, 443/baseline-agent/shared-provider ports,
+chunk ports for approved); and
 `network.hosts[]` carrying `sources` (every contributor, order baseline →
-agent → approved), `allowed` and `blockedByAdmin` — a host outside the
+agent → shared-provider → approved/advisor), `allowed` and `blockedByAdmin` — a host outside the
 ceiling (an allowlist miss OR a blocklist hit) is provenance-only, never a
 rule. `network.globalAllowSource` says where the ceiling came from:
 `database` = the admin-saved global policy (`/api/admin/network-policy`),
@@ -344,7 +347,10 @@ Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
 `deleteData` is required, exactly `true` or `false`: `true` deletes the
 agent's PVC; `false` keeps it, labeled `agents-jukebox.io/orphaned=true`
 and stripped of the attachable label, for a cluster admin to reclaim
-later (#79).
+later (#79). A registered shared PVC is NEVER deleted or relabeled by an
+agent delete (#92, the ADR-010 amendment): the volume step touches only
+the agent's own `volume_name` — the shared claim is other agents'
+storage too, and it survives with its registry row.
 
 Success: 204, empty body.
 
@@ -561,6 +567,68 @@ for "unknown" and "another agent's credential"); 502
 `credential_delete_failed` ("the credential is still listed" — the row
 is kept); 500.
 
+### `GET /api/agents/:id/shared-providers` (#92)
+
+Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner:
+false })` — the config-read matrix.
+
+Success: 200 `AgentSharedProvidersResponse`
+(`packages/shared/src/shared-registry.ts`): `attached` — the agent's
+attached shared providers as `SharedProviderSummary[]` (`providerName`,
+`displayName`, `harness` (null = any harness), `hosts`, `envVar` — names
+and hostnames only, never a value); `available` — registered ∧
+harness-compatible ∧ not already attached, so an attach picker never
+lists an attached row. Both ordered by provider name.
+
+Errors: 401; 404 `agent_not_found`; 503 `shared_registry_unavailable`
+(the registries are not wired in this deployment); 500.
+
+### `PUT /api/agents/:id/shared-providers` (#92)
+
+Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`
+— authorization precedes validation (a stranger with an invalid body
+gets 404, not 400).
+
+Request JSON: `{ providerNames }` (`ReplaceSharedProvidersRequest`) —
+the full replace-set, deduped; at most `SHARED_PROVIDERS_MAX` = 50
+names (400 `invalid_shared_providers` beyond the bound); an empty array
+detaches everything.
+
+Every name must be registered (400 `shared_provider_not_registered`) and
+harness-compatible — a row with a non-null `harness` must equal the
+agent's harness (400 `shared_provider_harness_mismatch`). The candidate
+set then runs through the composer's rule budget: if the composed
+network policy would exceed its 512 rules, the write is refused (409
+`shared_provider_rule_budget_exceeded`) with the stored set unchanged —
+detach providers or remove typed hosts to fit. The write is
+one transaction; a provider deleted between the validation and the write
+(the RESTRICT FK) answers the same 400. After a successful write the
+route ALWAYS bumps `config_version` (a provider reference is a
+launch-composition input: providers attach at create/recreate, never
+live), so `restartRequired` becomes true until the next recreate. The
+admin registry writes themselves never bump agent config rows.
+
+Success: 200 `AgentSharedProvidersResponse` — a fresh read of attached +
+available, so the UI re-renders from the response.
+
+Errors (check order): 401; 403 `origin_mismatch`; 404 `agent_not_found`;
+403 `agent_owner_required`; 503 `shared_registry_unavailable`; 400
+`invalid_shared_providers` / `shared_provider_not_registered` /
+`shared_provider_harness_mismatch`; 409
+`shared_provider_rule_budget_exceeded`; 500.
+
+### `GET /api/shared-volumes` (#92)
+
+Who: any session (the global gate only; no `requireAdmin` — the
+`GET /api/harnesses` precedent). The create modal's shared-volume list.
+
+Success: 200 `SharedVolumeSummary[]`
+(`packages/shared/src/shared-registry.ts`): `{ pvcName, displayName,
+description }`, display-name order — the summary projection only, no
+`createdBy`/`createdAt`.
+
+Errors: 401; 503 `shared_registry_unavailable`; 500.
+
 ### `GET /api/harnesses` (#90)
 
 Who: any session (the global gate only; no `requireAdmin`). The create
@@ -720,8 +788,10 @@ Success: 200 `AgentPolicyReport`
 (`packages/shared/src/policy-admin.ts`): `composedYaml` — the composed
 fs/landlock block plus the composer's `network_policies` map, one
 proto-camelCase dialect (OQ2; the same shape the create request carries);
-`hosts[]` — the composer's per-host provenance (`sources` now include
-`advisor` for an approved advisor-proposed chunk, #112 c); `ceiling` — the
+`hosts[]` — the composer's per-host provenance (`sources` include
+`advisor` for an approved advisor-proposed chunk, #112 c, and
+`shared-provider` for an attached shared provider's hosts, #92);
+`ceiling` — the
 provenance block from #91 (mode, both lists, `updatedBy`/`updatedAt` null
 while the deployment default is in effect, `source`), which is where the
 amendment's `admin` origin label lives (OQ4 — the ceiling is a filter, not
@@ -804,6 +874,151 @@ Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 `invalid_body` / `invalid_max_agents_per_user` /
 `invalid_max_running_agents_per_user`; 500.
 
+### `GET /api/admin/shared-providers` (#92)
+
+Who: administrator (`preHandler: app.requireAdmin`; 403 `forbidden`
+before any lookup). Every shared-provider registry row.
+
+Success: 200 `SharedProvider[]`
+(`packages/shared/src/shared-registry.ts`): `providerName` (the gateway
+provider instance name — the registry key; the instance's `type` picks
+the platform profile its hosts and envVar are validated against),
+`displayName` (presentation
+only, unique), `harness` (null = any harness), `hosts` (exact lowercase
+hostnames), `envVar` (the credential env-var NAME — never a value),
+`createdBy` (the registering admin's Keycloak sub) and `createdAt` (ISO).
+Display-name order.
+
+Errors: 401; 403 `forbidden`; 500.
+
+### `GET /api/admin/shared-providers/available` (#92)
+
+Who: administrator. The live gateway provider instances projected for
+the registration modal, each carrying its platform profile's metadata
+and flagged with whether it is already registered.
+
+Success: 200 `AvailableProviderProfile[]`: `providerName` (the gateway
+provider instance name — the submitted registry key), `type` (the
+profile type the instance was created from), `displayName`,
+`category` (the proto enum's snake_case spelling, default
+`unspecified`), `hosts` (the resolved profile's endpoint hosts, deduped
+and sorted), `envVars` (the union of the resolved profile's
+credentials' envVars), `profileFound` (false = no live platform
+profile matches the instance's type — the instance is listed but
+unregistrable, with the POST refusing 409 `shared_provider_unknown`)
+and `registered`. Hosts and env-var names are not secret (ADR-012); no
+credential value exists anywhere in `ProfileLive`.
+
+Errors: 401; 403 `forbidden`; 500 (a gateway failure — honest: the POST
+re-validates against the live instance, fail-safe).
+
+### `POST /api/admin/shared-providers` (#92)
+
+Who: administrator. Registration is metadata over something that already
+exists (ADR-012): the console never creates a provider here — the value
+would have to reach it, which invariant 3 forbids.
+
+Request JSON `CreateSharedProviderRequest`: `providerName` (the gateway
+provider instance name — the registry key; ≤ 255 characters),
+`displayName` (≤ 63),
+`harness` (absent or null = any harness, else one of the fixed five),
+`hosts` (1..100 exact hostnames — `*.domain` wildcards refused;
+normalized and deduped) and `envVar` (`^[A-Z_][A-Z0-9_]*$`, ≤ 128).
+
+The backend resolves the named provider instance on the gateway and
+validates against the profile that instance was created from: an
+instance with this name must exist (400 `invalid_shared_provider` —
+the registry key is the provider instance name, not the profile id, so
+a renamed instance such as `--name github --type github-https`
+registers as `github`); the instance's `type` must match a live
+platform profile (409 `shared_provider_unknown`); every declared host
+must be an endpoint host of that profile on port 443 and `envVar` must
+be one of its credential env vars (400 `invalid_shared_provider`) — an
+admin can only publish exposure the gateway actually grants.
+`createdBy` records the caller's Keycloak sub;
+log lines carry the provider name only (invariant 3).
+
+Success: 201 the created `SharedProvider`.
+
+Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
+`invalid_body` / `invalid_shared_provider` (the parser's bounds); 400
+`invalid_shared_provider` (no provider instance with this name exists
+on the gateway); 409 `shared_provider_unknown` (the instance's type has
+no matching platform profile); 400 `invalid_shared_provider` (a host
+that is not an endpoint host of the profile on port 443, or an env var
+its credentials do not carry); 409 `shared_provider_exists` (either
+unique constraint — provider name or display name); 500.
+
+### `DELETE /api/admin/shared-providers/:providerName` (#92)
+
+Who: administrator. Refused (409 `shared_provider_in_use`, the message
+names the attachment count) while any agent attaches the provider — the
+`ON DELETE RESTRICT` FK makes the guard honest (no attach can slip
+between the count and the delete). An unreferenced row is removed (204);
+unknown → 404. The delete never touches the gateway provider itself.
+
+Errors: 401; 403 `origin_mismatch`; 403 `forbidden`; 409
+`shared_provider_in_use`; 404 `shared_provider_not_found`; 500.
+
+### `GET /api/admin/shared-volumes` (#92)
+
+Who: administrator. Every shared-volume registry row plus its usage.
+
+Success: 200 `SharedVolumeWithUsage[]`: the `SharedVolume` row
+(`pvcName`, `displayName`, `description`, `createdBy`, `createdAt`) plus
+`attachedAgents` (how many agents have this claim as their
+`shared_volume_name`). Display-name order.
+
+Errors: 401; 403 `forbidden`; 500.
+
+### `POST /api/admin/shared-volumes` (#92)
+
+Who: administrator. `pvcName` IS the mounted name (ADR-010 #92
+amendment): it must be a DNS-1123 subdomain — lowercase alphanumeric
+segments joined by dots, each segment starting and ending alphanumeric,
+hyphens allowed inside; dots are legal, underscores are not; ≤ 63
+characters — because it becomes the `/sandbox/shared/<pvcName>` mount
+suffix.
+
+Request JSON `CreateSharedVolumeRequest`: `pvcName`, `displayName`
+(≤ 63), `description` (optional, ≤ 500). The registration checks live
+Kubernetes state through the existing PVC seam: the claim must exist in
+the sandbox namespace (400 `shared_volume_pvc_missing`) and pass the
+four attachability checks under one code (400
+`shared_volume_not_attachable`, reason-specific message): it carries
+`openshell.ai/sandbox-attachable: 'true'`; its
+`openshell.ai/sandbox-attachable-workspace` label equals the console's
+workspace (an absent label and a foreign workspace are distinct
+reasons — the gateway's resource admission rejects both); its
+`spec.accessModes` include `ReadWriteMany` (a RWO claim cannot serve
+two concurrent agents); and it carries no `agents-jukebox.io/agent`
+label (a per-agent claim is somebody's private HOME — never registrable
+as shared). Binding is deliberately unchecked — an unbound claim is the
+admin's promise, the create path is where a missing claim fails. A
+failed PVC lookup (anything other than 200/404, the internal
+`pvc_lookup_failed`) answers 500 fail-closed — never register a volume
+whose existence is unknown. `createdBy` records the caller's Keycloak
+sub.
+
+Success: 201 the created `SharedVolume`.
+
+Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
+`invalid_body` / `invalid_shared_volume`; 400
+`shared_volume_pvc_missing`; 400 `shared_volume_not_attachable`; 409
+`shared_volume_exists` (either unique — PVC name or display name); 500
+(the PVC lookup failed).
+
+### `DELETE /api/admin/shared-volumes/:pvcName` (#92)
+
+Who: administrator. Refused (409 `shared_volume_in_use`) while any agent
+uses the claim as its storage (an explicit EXISTS over
+`agents.shared_volume_name` — the column predates the registry, no FK).
+Otherwise the registry row is removed (204); unknown → 404. The delete
+never deletes or relabels the PVC itself.
+
+Errors: 401; 403 `origin_mismatch`; 403 `forbidden`; 409
+`shared_volume_in_use`; 404 `shared_volume_not_found`; 500.
+
 ### Websocket `/term/:agentId`
 
 Not a Fastify route — the raw `http.Server 'upgrade'` listener, outside
@@ -836,8 +1051,3 @@ agent is returned; it is never a stored column.
 | exists, phase `stopping` or `deleting` | `stopping` |
 | exists, any other phase (e.g. `failed`) | `error` |
 | the status read itself throws | `error` |
-
-## Not yet wired
-
-- `storageMode: 'shared'` always answers `shared_volume_not_registered`
-  until the admin shared-volume registry (#92, 10.3).

@@ -26,7 +26,7 @@ import {
   projectAgentStatus,
 } from '../agents/runtime.js';
 import type { HarnessRuntimeConfig } from '../config.js';
-import { AgentNotFoundError } from '../db/index.js';
+import { AgentNotFoundError, type PolicyOverrideRow } from '../db/index.js';
 import { composeAgentDriverConfig } from '../driver-config.js';
 import type { AgentCreateRequest, SandboxSummary } from '../gateway/client.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
@@ -363,6 +363,14 @@ function makeRuntimeDeps(opts?: {
   // #91: the live ceiling source; default `undefined` = the static
   // `networkGlobalAllow` fallback.
   networkCeiling?: NetworkCeilingProvider;
+  // #92: the attached shared providers (names + hosts); default `undefined`
+  // = the dep unwired (DB-free apps) — the pre-#92 behavior.
+  listSharedProviders?: (
+    agentId: string,
+  ) => Promise<Array<{ providerName: string; hosts: readonly string[] }>>;
+  // #93: the stored policy override row (raw YAML); default `undefined` =
+  // no override (the composer's default policy path).
+  getPolicyOverride?: (agentId: string) => Promise<PolicyOverrideRow | undefined>;
 }) {
   const gateway = makeGateway(opts?.gateway);
   const bumpGeneration =
@@ -402,7 +410,7 @@ function makeRuntimeDeps(opts?: {
       getConfig,
       markConfigApplied,
       listApprovedNetworkRules,
-      getPolicyOverride: vi.fn(async (_agentId: string) => undefined),
+      getPolicyOverride: opts?.getPolicyOverride ?? vi.fn(async (_agentId: string) => undefined),
     },
     config: {
       workspace: 'default',
@@ -413,6 +421,9 @@ function makeRuntimeDeps(opts?: {
     readSharedEnv,
     listCredentialProviders,
     getHarness,
+    ...(opts?.listSharedProviders !== undefined
+      ? { listSharedProviders: opts.listSharedProviders }
+      : {}),
     ...(opts?.networkCeiling !== undefined ? { networkCeiling: opts.networkCeiling } : {}),
     deleteTimeoutMs: 45_000,
   });
@@ -426,6 +437,7 @@ function makeRuntimeDeps(opts?: {
     listCredentialProviders,
     listApprovedNetworkRules,
     getHarness,
+    listSharedProviders: opts?.listSharedProviders,
   };
 }
 
@@ -818,6 +830,182 @@ describe('provider list from the credential store (#87)', () => {
   it('a credential-provider read failure surfaces as agent_runtime_failed, not a silent empty list', async () => {
     const { runtime } = makeRuntimeDeps({
       listCredentialProviders: vi.fn(async () => {
+        throw new Error('db gone');
+      }),
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+    });
+  });
+});
+
+// #92 — the attached shared providers: names join the spec's providers
+// array (deduped, after the credential relay's), the registered shared
+// volume mounts via the driver config and grants in the filesystem policy,
+// and the declared hosts join the composed network rules. A private-mode
+// agent composes byte-identically to pre-#92.
+describe('shared providers and volumes (#92)', () => {
+  it('providers array = static + credential + shared, deduped, stable order', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      listCredentialProviders: vi.fn(async () => ['aj-cred-1']),
+      listSharedProviders: vi.fn(async () => [
+        { providerName: 'shared-prov', hosts: ['shared.example.com'] },
+      ]),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    expect(req.spec.providers).toEqual(['m8-ccbox-claude-maas', 'aj-cred-1', 'shared-prov']);
+  });
+
+  it('a shared-mode agent composes the shared volume in the driver config and the filesystem policy', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      listSharedProviders: vi.fn(async () => []),
+    });
+    await runtime.start(makeAgent({ storageMode: 'shared', sharedVolumeName: 'team' }));
+    const req = gatewayCall(gateway);
+    const driverConfig = req.spec.template.driverConfig as {
+      kubernetes: {
+        volumes: Array<{ name: string; persistent_volume_claim: { claim_name: string } }>;
+        containers: { agent: { volume_mounts: Array<{ mount_path: string }> } };
+      };
+    };
+    const sharedVolume = driverConfig.kubernetes.volumes.find((volume) => volume.name === 'shared');
+    expect(sharedVolume?.persistent_volume_claim.claim_name).toBe('team');
+    expect(driverConfig.kubernetes.containers.agent.volume_mounts).toContainEqual({
+      name: 'shared',
+      mount_path: '/sandbox/shared/team',
+      read_only: false,
+    });
+    const policy = req.spec.policy as { filesystem: { readWrite: string[] } };
+    expect(policy.filesystem.readWrite).toContain('/sandbox/shared/team');
+  });
+
+  // #92 r1 M4 — an admin's #93 policy override replaces the fs block, but
+  // the driver config STILL mounts `/sandbox/shared/<name>` (the mount is
+  // unconditional, startup-only policy): the override's readWrite must
+  // carry the shared grant or the harness gets EACCES on storage the UI
+  // says is attached (invariant 2). Deduped when the admin already listed
+  // the path; a private-mode override is untouched.
+  it('an override on a shared-mode agent keeps the /sandbox/shared/<name> grant in readWrite (unioned, deduped)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      listSharedProviders: vi.fn(async () => []),
+      getPolicyOverride: vi.fn(async (_agentId: string) => ({
+        rawYaml: [
+          'version: 1',
+          'filesystem:',
+          '  includeWorkdir: false',
+          '  readOnly:',
+          '    - /bin',
+          '  readWrite:',
+          '    - /sandbox/home',
+          'landlock:',
+          '  compatibility: hard_requirement',
+        ].join('\n'),
+        createdBy: 'admin-sub',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      })),
+    });
+    await runtime.start(makeAgent({ storageMode: 'shared', sharedVolumeName: 'team' }));
+    const req = gatewayCall(gateway);
+    const policy = req.spec.policy as { filesystem: { readOnly: string[]; readWrite: string[] } };
+    // The override's own paths survive AND the shared mount is granted.
+    expect(policy.filesystem.readOnly).toEqual(['/bin']);
+    expect(policy.filesystem.readWrite).toEqual(['/sandbox/home', '/sandbox/shared/team']);
+  });
+
+  it('an override that already lists the shared path does not duplicate the grant', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      listSharedProviders: vi.fn(async () => []),
+      getPolicyOverride: vi.fn(async (_agentId: string) => ({
+        rawYaml: [
+          'version: 1',
+          'filesystem:',
+          '  includeWorkdir: false',
+          '  readOnly:',
+          '    - /bin',
+          '  readWrite:',
+          '    - /sandbox/home',
+          '    - /sandbox/shared/team',
+          'landlock:',
+          '  compatibility: hard_requirement',
+        ].join('\n'),
+        createdBy: 'admin-sub',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      })),
+    });
+    await runtime.start(makeAgent({ storageMode: 'shared', sharedVolumeName: 'team' }));
+    const req = gatewayCall(gateway);
+    const policy = req.spec.policy as { filesystem: { readWrite: string[] } };
+    expect(policy.filesystem.readWrite).toEqual(['/sandbox/home', '/sandbox/shared/team']);
+  });
+
+  it('an override on a private-mode agent composes without any shared path', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      listSharedProviders: vi.fn(async () => []),
+      getPolicyOverride: vi.fn(async (_agentId: string) => ({
+        rawYaml: [
+          'version: 1',
+          'filesystem:',
+          '  includeWorkdir: false',
+          '  readOnly:',
+          '    - /bin',
+          '  readWrite:',
+          '    - /sandbox/home',
+          'landlock:',
+          '  compatibility: hard_requirement',
+        ].join('\n'),
+        createdBy: 'admin-sub',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      })),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    const policy = req.spec.policy as { filesystem: { readWrite: string[] } };
+    expect(policy.filesystem.readWrite).toEqual(['/sandbox/home']);
+  });
+
+  it('a private-mode agent composes byte-identically to pre-#92 (no shared key)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      listSharedProviders: vi.fn(async () => []),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    const driverConfig = req.spec.template.driverConfig as {
+      kubernetes: { volumes: Array<{ name: string }> };
+    };
+    expect(driverConfig.kubernetes.volumes.map((volume) => volume.name)).toEqual(['agent-home']);
+    const policy = req.spec.policy as { filesystem: { readWrite: string[] } };
+    expect(policy.filesystem.readWrite).not.toContain('/sandbox/shared/team');
+  });
+
+  it('the shared-provider hosts reach the composed networkPolicies rules', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      listSharedProviders: vi.fn(async () => [
+        { providerName: 'shared-prov', hosts: ['shared.example.com'] },
+      ]),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    const policies = req.spec.policy.networkPolicies as Record<
+      string,
+      {
+        endpoints: Array<{ host: string; port: number; protocol: string; enforcement: number }>;
+        binaries: Array<{ path: string }>;
+      }
+    >;
+    const shared = Object.values(policies)
+      .flatMap((entry) => entry.endpoints)
+      .find((endpoint) => endpoint.host === 'shared.example.com');
+    expect(shared).toMatchObject({ host: 'shared.example.com', port: 443 });
+  });
+
+  it('a failing listSharedProviders surfaces as agent_runtime_failed, never a silent empty list', async () => {
+    const { runtime } = makeRuntimeDeps({
+      listSharedProviders: vi.fn(async () => {
         throw new Error('db gone');
       }),
     });
