@@ -4,8 +4,14 @@
 // Exemplar: `helpers/agents.ts`'s `createFakeAgentRuntime` is the
 // route-layer fake this file does NOT use (this file fakes the gateway
 // instead, one layer down).
-import type { Agent, AgentConfig, ApprovedNetworkRule, Harness } from '@agents-jukebox/shared';
-import { agentSandboxName, HARNESS_BINARIES } from '@agents-jukebox/shared';
+import type {
+  Agent,
+  AgentConfig,
+  ApprovedNetworkRule,
+  Harness,
+  HarnessCatalogEntry,
+} from '@agents-jukebox/shared';
+import { agentSandboxName, HARNESS_BINARIES, parseImagePin } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import type { AgentRuntimeGateway } from '../agents/runtime.js';
@@ -20,10 +26,11 @@ import {
   projectAgentStatus,
 } from '../agents/runtime.js';
 import type { HarnessRuntimeConfig } from '../config.js';
-import { AgentNotFoundError } from '../db/index.js';
+import { AgentNotFoundError, type PolicyOverrideRow } from '../db/index.js';
 import { composeAgentDriverConfig } from '../driver-config.js';
 import type { AgentCreateRequest, SandboxSummary } from '../gateway/client.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
+import type { CeilingState, NetworkCeilingProvider } from '../policy/network-ceiling.js';
 
 const AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
 const SANDBOX_NAME = agentSandboxName(AGENT_ID);
@@ -54,6 +61,30 @@ function harnessCatalogFixture(): Record<Harness, HarnessRuntimeConfig> {
     memory: '4Gi',
   };
   return { ccbox: entry, ocbox: entry, qcbox: entry, cxbox: entry, ompbox: entry };
+}
+
+/** #90 — a catalog row shaped like the boot seed's (pin metadata parsed from
+ *  the compiled fixture, every nullable column unset). */
+function makeCatalogRow(harness: Harness): HarnessCatalogEntry {
+  const seeded = harnessCatalogFixture()[harness];
+  const pin = parseImagePin(seeded.image);
+  return {
+    key: harness,
+    displayName: null,
+    image: seeded.image,
+    tag: pin?.tag ?? null,
+    digest: pin?.digest ?? null,
+    defaultCommand: [],
+    cpu: seeded.cpu,
+    memory: seeded.memory,
+    volumeSize: null,
+    enabled: true,
+    profileTemplate: null,
+    exposedPort: null,
+    serviceName: null,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
 }
 
 function sandbox(overrides: Partial<SandboxSummary> = {}): SandboxSummary {
@@ -326,6 +357,20 @@ function makeRuntimeDeps(opts?: {
   providers?: Record<Harness, string>;
   // #86: the admin ceiling under test (defaults to the open ceiling).
   networkGlobalAllow?: readonly string[];
+  // #90: the catalog row under test; default `undefined` = no row, so every
+  // existing test exercises the compiled-defaults fallback.
+  getHarness?: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
+  // #91: the live ceiling source; default `undefined` = the static
+  // `networkGlobalAllow` fallback.
+  networkCeiling?: NetworkCeilingProvider;
+  // #92: the attached shared providers (names + hosts); default `undefined`
+  // = the dep unwired (DB-free apps) — the pre-#92 behavior.
+  listSharedProviders?: (
+    agentId: string,
+  ) => Promise<Array<{ providerName: string; hosts: readonly string[] }>>;
+  // #93: the stored policy override row (raw YAML); default `undefined` =
+  // no override (the composer's default policy path).
+  getPolicyOverride?: (agentId: string) => Promise<PolicyOverrideRow | undefined>;
 }) {
   const gateway = makeGateway(opts?.gateway);
   const bumpGeneration =
@@ -357,9 +402,16 @@ function makeRuntimeDeps(opts?: {
   // an empty list; tests may override).
   const listApprovedNetworkRules =
     opts?.listApprovedNetworkRules ?? vi.fn(async (_agentId: string) => []);
+  const getHarness = opts?.getHarness ?? vi.fn(async (_harness: Harness) => undefined);
   const runtime = createAgentRuntime({
     gateway,
-    store: { bumpGeneration, getConfig, markConfigApplied, listApprovedNetworkRules },
+    store: {
+      bumpGeneration,
+      getConfig,
+      markConfigApplied,
+      listApprovedNetworkRules,
+      getPolicyOverride: opts?.getPolicyOverride ?? vi.fn(async (_agentId: string) => undefined),
+    },
     config: {
       workspace: 'default',
       harnessCatalog: harnessCatalogFixture(),
@@ -368,6 +420,11 @@ function makeRuntimeDeps(opts?: {
     },
     readSharedEnv,
     listCredentialProviders,
+    getHarness,
+    ...(opts?.listSharedProviders !== undefined
+      ? { listSharedProviders: opts.listSharedProviders }
+      : {}),
+    ...(opts?.networkCeiling !== undefined ? { networkCeiling: opts.networkCeiling } : {}),
     deleteTimeoutMs: 45_000,
   });
   return {
@@ -379,6 +436,8 @@ function makeRuntimeDeps(opts?: {
     markConfigApplied,
     listCredentialProviders,
     listApprovedNetworkRules,
+    getHarness,
+    listSharedProviders: opts?.listSharedProviders,
   };
 }
 
@@ -780,6 +839,182 @@ describe('provider list from the credential store (#87)', () => {
   });
 });
 
+// #92 — the attached shared providers: names join the spec's providers
+// array (deduped, after the credential relay's), the registered shared
+// volume mounts via the driver config and grants in the filesystem policy,
+// and the declared hosts join the composed network rules. A private-mode
+// agent composes byte-identically to pre-#92.
+describe('shared providers and volumes (#92)', () => {
+  it('providers array = static + credential + shared, deduped, stable order', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      listCredentialProviders: vi.fn(async () => ['aj-cred-1']),
+      listSharedProviders: vi.fn(async () => [
+        { providerName: 'shared-prov', hosts: ['shared.example.com'] },
+      ]),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    expect(req.spec.providers).toEqual(['m8-ccbox-claude-maas', 'aj-cred-1', 'shared-prov']);
+  });
+
+  it('a shared-mode agent composes the shared volume in the driver config and the filesystem policy', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      listSharedProviders: vi.fn(async () => []),
+    });
+    await runtime.start(makeAgent({ storageMode: 'shared', sharedVolumeName: 'team' }));
+    const req = gatewayCall(gateway);
+    const driverConfig = req.spec.template.driverConfig as {
+      kubernetes: {
+        volumes: Array<{ name: string; persistent_volume_claim: { claim_name: string } }>;
+        containers: { agent: { volume_mounts: Array<{ mount_path: string }> } };
+      };
+    };
+    const sharedVolume = driverConfig.kubernetes.volumes.find((volume) => volume.name === 'shared');
+    expect(sharedVolume?.persistent_volume_claim.claim_name).toBe('team');
+    expect(driverConfig.kubernetes.containers.agent.volume_mounts).toContainEqual({
+      name: 'shared',
+      mount_path: '/sandbox/shared/team',
+      read_only: false,
+    });
+    const policy = req.spec.policy as { filesystem: { readWrite: string[] } };
+    expect(policy.filesystem.readWrite).toContain('/sandbox/shared/team');
+  });
+
+  // #92 r1 M4 — an admin's #93 policy override replaces the fs block, but
+  // the driver config STILL mounts `/sandbox/shared/<name>` (the mount is
+  // unconditional, startup-only policy): the override's readWrite must
+  // carry the shared grant or the harness gets EACCES on storage the UI
+  // says is attached (invariant 2). Deduped when the admin already listed
+  // the path; a private-mode override is untouched.
+  it('an override on a shared-mode agent keeps the /sandbox/shared/<name> grant in readWrite (unioned, deduped)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      listSharedProviders: vi.fn(async () => []),
+      getPolicyOverride: vi.fn(async (_agentId: string) => ({
+        rawYaml: [
+          'version: 1',
+          'filesystem:',
+          '  includeWorkdir: false',
+          '  readOnly:',
+          '    - /bin',
+          '  readWrite:',
+          '    - /sandbox/home',
+          'landlock:',
+          '  compatibility: hard_requirement',
+        ].join('\n'),
+        createdBy: 'admin-sub',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      })),
+    });
+    await runtime.start(makeAgent({ storageMode: 'shared', sharedVolumeName: 'team' }));
+    const req = gatewayCall(gateway);
+    const policy = req.spec.policy as { filesystem: { readOnly: string[]; readWrite: string[] } };
+    // The override's own paths survive AND the shared mount is granted.
+    expect(policy.filesystem.readOnly).toEqual(['/bin']);
+    expect(policy.filesystem.readWrite).toEqual(['/sandbox/home', '/sandbox/shared/team']);
+  });
+
+  it('an override that already lists the shared path does not duplicate the grant', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      listSharedProviders: vi.fn(async () => []),
+      getPolicyOverride: vi.fn(async (_agentId: string) => ({
+        rawYaml: [
+          'version: 1',
+          'filesystem:',
+          '  includeWorkdir: false',
+          '  readOnly:',
+          '    - /bin',
+          '  readWrite:',
+          '    - /sandbox/home',
+          '    - /sandbox/shared/team',
+          'landlock:',
+          '  compatibility: hard_requirement',
+        ].join('\n'),
+        createdBy: 'admin-sub',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      })),
+    });
+    await runtime.start(makeAgent({ storageMode: 'shared', sharedVolumeName: 'team' }));
+    const req = gatewayCall(gateway);
+    const policy = req.spec.policy as { filesystem: { readWrite: string[] } };
+    expect(policy.filesystem.readWrite).toEqual(['/sandbox/home', '/sandbox/shared/team']);
+  });
+
+  it('an override on a private-mode agent composes without any shared path', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      listSharedProviders: vi.fn(async () => []),
+      getPolicyOverride: vi.fn(async (_agentId: string) => ({
+        rawYaml: [
+          'version: 1',
+          'filesystem:',
+          '  includeWorkdir: false',
+          '  readOnly:',
+          '    - /bin',
+          '  readWrite:',
+          '    - /sandbox/home',
+          'landlock:',
+          '  compatibility: hard_requirement',
+        ].join('\n'),
+        createdBy: 'admin-sub',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      })),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    const policy = req.spec.policy as { filesystem: { readWrite: string[] } };
+    expect(policy.filesystem.readWrite).toEqual(['/sandbox/home']);
+  });
+
+  it('a private-mode agent composes byte-identically to pre-#92 (no shared key)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      listSharedProviders: vi.fn(async () => []),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    const driverConfig = req.spec.template.driverConfig as {
+      kubernetes: { volumes: Array<{ name: string }> };
+    };
+    expect(driverConfig.kubernetes.volumes.map((volume) => volume.name)).toEqual(['agent-home']);
+    const policy = req.spec.policy as { filesystem: { readWrite: string[] } };
+    expect(policy.filesystem.readWrite).not.toContain('/sandbox/shared/team');
+  });
+
+  it('the shared-provider hosts reach the composed networkPolicies rules', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      listSharedProviders: vi.fn(async () => [
+        { providerName: 'shared-prov', hosts: ['shared.example.com'] },
+      ]),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    const policies = req.spec.policy.networkPolicies as Record<
+      string,
+      {
+        endpoints: Array<{ host: string; port: number; protocol: string; enforcement: number }>;
+        binaries: Array<{ path: string }>;
+      }
+    >;
+    const shared = Object.values(policies)
+      .flatMap((entry) => entry.endpoints)
+      .find((endpoint) => endpoint.host === 'shared.example.com');
+    expect(shared).toMatchObject({ host: 'shared.example.com', port: 443 });
+  });
+
+  it('a failing listSharedProviders surfaces as agent_runtime_failed, never a silent empty list', async () => {
+    const { runtime } = makeRuntimeDeps({
+      listSharedProviders: vi.fn(async () => {
+        throw new Error('db gone');
+      }),
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+    });
+  });
+});
+
 describe('stop', () => {
   it('absent sandbox -> off, no gateway mutation', async () => {
     const { runtime, gateway } = makeRuntimeDeps();
@@ -1034,6 +1269,53 @@ describe('create edges', () => {
     });
     await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_env_invalid' });
   });
+
+  it('a catalog row supplies the create spec image/resources (the compiled fixture is the fallback)', async () => {
+    const row: HarnessCatalogEntry = {
+      ...makeCatalogRow('ccbox'),
+      image: `quay.io/guimou/ccbox:9.9.9@sha256:${'c'.repeat(64)}`,
+      cpu: '500m',
+      memory: '2Gi',
+    };
+    const { runtime, gateway, getHarness } = makeRuntimeDeps({
+      getHarness: vi.fn(async () => row),
+    });
+    await runtime.start(makeAgent());
+    expect(getHarness).toHaveBeenCalledWith('ccbox');
+    expect(gatewayCall(gateway).spec?.template).toMatchObject({
+      image: row.image,
+      resources: { limits: { cpu: '500m', memory: '2Gi' } },
+    });
+  });
+
+  it('a disabled catalog row still drives an existing agent create (enabled gates NEW creates only)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      getHarness: vi.fn(async (harness: Harness) => ({
+        ...makeCatalogRow(harness),
+        image: `quay.io/guimou/ccbox:8.8.8@sha256:${'d'.repeat(64)}`,
+        enabled: false,
+      })),
+    });
+    await runtime.start(makeAgent());
+    expect(gatewayCall(gateway).spec?.template?.image).toBe(
+      `quay.io/guimou/ccbox:8.8.8@sha256:${'d'.repeat(64)}`,
+    );
+  });
+
+  it('a missing catalog row falls back to config.harnessCatalog', async () => {
+    const { runtime, gateway, getHarness } = makeRuntimeDeps();
+    await runtime.start(makeAgent());
+    expect(getHarness).toHaveBeenCalledWith('ccbox');
+    expect(gatewayCall(gateway).spec?.template).toMatchObject({
+      image: harnessCatalogFixture().ccbox.image,
+      resources: {
+        limits: {
+          cpu: harnessCatalogFixture().ccbox.cpu,
+          memory: harnessCatalogFixture().ccbox.memory,
+        },
+      },
+    });
+  });
 });
 
 describe('statusMap', () => {
@@ -1178,7 +1460,12 @@ describe('network policy at create (#111 approved rows)', () => {
   it('the composed network_policies include an approved row host/port/binaries', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
       listApprovedNetworkRules: vi.fn(async () => [
-        { host: 'internal.example.com', port: 8443, binaries: ['/usr/bin/node-24'] },
+        {
+          host: 'internal.example.com',
+          port: 8443,
+          binaries: ['/usr/bin/node-24'],
+          origin: 'denial' as const,
+        },
       ]),
     });
     await runtime.start(makeAgent());
@@ -1217,5 +1504,77 @@ describe('network policy at create (#111 approved rows)', () => {
     expect(caught).toBeInstanceOf(AgentRuntimeError);
     expect((caught as AgentRuntimeError).code).toBe('agent_runtime_failed');
     expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
+  });
+});
+
+// #91 site 3 — the create/recreate composition reads the live ceiling through
+// the provider: a blocklisted host never rides the inline spec's
+// `policy.networkPolicies`, and no provider keeps the static
+// `config.networkGlobalAllow` behavior.
+describe('network policy at create — admin ceiling (#91)', () => {
+  function providerWith(state: CeilingState): NetworkCeilingProvider {
+    return { get: async () => state, invalidate: () => {} };
+  }
+
+  function endpointHosts(req: AgentCreateRequest): string[] {
+    return Object.values(req.spec.policy.networkPolicies).flatMap((policy) =>
+      'endpoints' in policy
+        ? (policy.endpoints as Array<{ host?: string }>).flatMap((e) =>
+            typeof e.host === 'string' ? [e.host] : [],
+          )
+        : [],
+    );
+  }
+
+  it('a provider-blocked baseline host is absent from the create request', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      networkCeiling: providerWith({
+        globalAllow: ['*'],
+        globalBlock: ['pypi.org'],
+        source: 'database',
+      }),
+    });
+    await runtime.start(makeAgent());
+    const hosts = endpointHosts(gatewayCall(gateway));
+    expect(hosts).not.toContain('pypi.org');
+    // Unrelated baseline hosts still compose.
+    expect(hosts).toContain('github.com');
+  });
+
+  it('an allowlist provider narrows the composed rules (no baseline outside it)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      networkCeiling: providerWith({
+        globalAllow: ['github.com'],
+        globalBlock: [],
+        source: 'database',
+      }),
+    });
+    await runtime.start(makeAgent());
+    const hosts = endpointHosts(gatewayCall(gateway));
+    expect(hosts).toContain('github.com');
+    expect(hosts).not.toContain('pypi.org');
+  });
+
+  it('a cold provider failure -> agent_runtime_failed before any create', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      networkCeiling: {
+        get: async () => {
+          throw new Error('db down');
+        },
+        invalidate: () => {},
+      },
+    });
+    const caught = await runtime.start(makeAgent()).catch((err: unknown) => err);
+    expect(caught).toBeInstanceOf(AgentRuntimeError);
+    expect((caught as AgentRuntimeError).code).toBe('agent_runtime_failed');
+    expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
+  });
+
+  it('no provider -> the static networkGlobalAllow fallback (pre-#91 behavior)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({ networkGlobalAllow: ['github.com'] });
+    await runtime.start(makeAgent());
+    const hosts = endpointHosts(gatewayCall(gateway));
+    expect(hosts).toContain('github.com');
+    expect(hosts).not.toContain('pypi.org');
   });
 });

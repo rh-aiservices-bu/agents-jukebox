@@ -7,6 +7,7 @@ import {
   AGENT_OWNED,
   AGENT_SHARED,
   authenticatedApi,
+  ME_ADMIN,
   toSummary,
 } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
@@ -247,5 +248,74 @@ describe('Agents page', () => {
     await vi.waitFor(() =>
       expect(screen.getByTestId('location')).toHaveTextContent(`/agents/${owned.id}`),
     );
+  });
+});
+
+// #94 — the header quota count: a non-admin sees "N of M agents" (owned rows
+// from the polling store, limit from GET /api/quotas); an admin is exempt and
+// sees no count; `max === 0` (no cap) renders only the count.
+describe('Agents header quota count (#94)', () => {
+  it('non-admin sees owned/limit from the quotas read', async () => {
+    const owned = { ...toSummary(AGENT_OWNED), role: 'owner' as const };
+    const shared = { ...toSummary(AGENT_SHARED), role: 'shared' as const };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': { status: 200, body: [owned, shared] },
+        'GET /api/quotas': {
+          status: 200,
+          body: {
+            maxAgentsPerUser: 5,
+            maxRunningAgentsPerUser: 2,
+            ownedAgents: 1,
+            runningAgents: 0,
+          },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    expect(await screen.findByText('1 of 5 agents')).toBeInTheDocument();
+  });
+
+  it('admin sees no count', async () => {
+    const owned = { ...toSummary(AGENT_OWNED), role: 'owner' as const };
+    stubApi(
+      authenticatedApi(ME_ADMIN, {
+        'GET /api/agents': { status: 200, body: [owned] },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('demo');
+    expect(screen.queryByText(/\d+ of \d+ agents/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\d+ agents/)).not.toBeInTheDocument();
+  });
+
+  it('a cap of 0 (no limit) renders only the count', async () => {
+    // The header count derives from the agent list (empty here), not the
+    // quotas body's ownedAgents.
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/quotas': {
+          status: 200,
+          body: {
+            maxAgentsPerUser: 0,
+            maxRunningAgentsPerUser: 0,
+            ownedAgents: 0,
+            runningAgents: 0,
+          },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    expect(await screen.findByText('0 agents')).toBeInTheDocument();
+  });
+
+  it('a failed quotas load hides the label without breaking the page', async () => {
+    const handlers = authenticatedApi(undefined, {
+      'GET /api/quotas': { status: 500, body: { error: { code: 'internal', message: 'db down' } } },
+    });
+    stubApi(handlers);
+    renderWithProviders(<App />, { route: '/agents' });
+    expect(await screen.findByText('No agents yet')).toBeInTheDocument();
+    expect(screen.queryByText(/^\d+ agents$/)).not.toBeInTheDocument();
   });
 });

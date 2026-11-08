@@ -147,9 +147,11 @@ agentRuntime:
 agentLimits:
   maxPerUser: 5
 
-# Admin ceiling for agent egress (ADR-012 as amended; item 9.3). PROVISIONAL
-# until M10 10.2 (#90), which replaces it with the DB-backed global policy
-# behind the same globalAllow input.
+# Admin ceiling for agent egress (ADR-012 as amended; item 9.3). The
+# seed/fallback ceiling: the DB-backed global policy saved under
+# Administration (#91, 10.2) supersedes this value once an admin saves
+# (precedence: saved DB row > this value > the compiled-in ["*"]). With no
+# saved row the deployment behaves exactly as before.
 #   ["*"]   = open ceiling (default; no host blocked by the admin)
 #   [host…] = allowlist; hosts or *.domain patterns (the apex of a wildcard
 #             must be listed explicitly; a composed agent rule may not be a

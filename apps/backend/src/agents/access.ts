@@ -38,6 +38,23 @@ export const AGENT_LIMIT_REACHED = (limit: number): AgentErrorBody =>
     'agent_limit_reached',
     `you already own the maximum of ${limit} agents; delete one to create another`,
   );
+// #94 — the max-running cap (409, its own code per the plan's error-code
+// discipline: `quota_exceeded` stays PVC-ResourceQuota-only and
+// `agent_limit_reached` stays the count cap). Counts the AGENT OWNER's live
+// running agents, so a shared user's start is refused the same way — hence
+// "the agent owner", not "you" — and the remedy is stopping an agent.
+export const RUNNING_LIMIT_REACHED = (limit: number): AgentErrorBody =>
+  agentError(
+    'running_limit_reached',
+    `the agent owner has the maximum of ${limit} agents running; stop one to start another`,
+  );
+// #90 — the create-path mirror of the admin's `enabled` curation (invariant
+// 8: the UI hides a disabled harness AND the backend refuses it). Existing
+// agents on a disabled harness still start; only new creates are refused.
+export const HARNESS_DISABLED: AgentErrorBody = agentError(
+  'harness_disabled',
+  'this harness is disabled by an administrator',
+);
 export const STORAGE_QUOTA_EXCEEDED: AgentErrorBody = agentError(
   'storage_quota_exceeded',
   'the platform storage quota is full; ask an administrator',
@@ -111,9 +128,54 @@ export const NETWORK_REQUEST_UNSUPPORTED_HOST: AgentErrorBody = agentError(
   'network_request_unsupported_host',
   'this request cannot be approved: its host cannot be represented in a network policy (a network policy needs a hostname, not an IP address, a wildcard or an unnamed endpoint)',
 );
+// #171 — the approval budget: the composed policy's `MAX_RULES` budget is
+// a capacity invariant, not an authorization grant, so the refusal binds
+// every caller, admins included (the ceiling bypass is an authorization
+// grant; an over-budget approval would brick the very agent it approves
+// for — the effective-policy report, the PUT live apply and every
+// recreate would 502). 409 — a state conflict with the same "you already
+// own the maximum" semantics as `AGENT_LIMIT_REACHED`; a distinct code
+// per the plan's error-code discipline. The copy states the real
+// constraint (the composed policy's 512-rule budget) and the remedy the
+// caller can act on (removing typed allowed hosts makes room).
+export const NETWORK_REQUEST_RULE_BUDGET_EXCEEDED: AgentErrorBody = agentError(
+  'network_request_rule_budget_exceeded',
+  'this request cannot be approved: the composed network policy would exceed its 512-rule budget; removing allowed hosts on the configuration makes room',
+);
 export const NETWORK_REQUESTS_UNAVAILABLE: AgentErrorBody = agentError(
   'network_requests_unavailable',
   'pending network requests are unavailable',
+);
+
+// #92 — the shared registries (10.3). The create path keeps the pre-#92 code
+// `shared_volume_not_registered` (D5: no wire churn) — it now means "not in
+// the registry" instead of "always".
+export const SHARED_VOLUME_NOT_REGISTERED = (name: string): AgentErrorBody =>
+  agentError(
+    'shared_volume_not_registered',
+    `shared volume ${name} is not registered by an administrator`,
+  );
+export const SHARED_PROVIDER_NOT_REGISTERED: AgentErrorBody = agentError(
+  'shared_provider_not_registered',
+  'this shared provider is not registered by an administrator',
+);
+export const SHARED_PROVIDER_HARNESS_MISMATCH: AgentErrorBody = agentError(
+  'shared_provider_harness_mismatch',
+  'this shared provider is not available for this agent\u2019s harness',
+);
+export const SHARED_REGISTRY_UNAVAILABLE: AgentErrorBody = agentError(
+  'shared_registry_unavailable',
+  'the shared registries are unavailable',
+);
+// #92 r1 M5 — the attachment PUT's rule-budget guard: the same capacity
+// invariant the #171 approve guard enforces (the composer's MAX_RULES
+// budget binds every caller), at the other surface that grows the composed
+// allowlist. 409 — the caller can shrink the set (detach providers or
+// remove typed hosts); a distinct code per the plan's error-code
+// discipline (`quota_exceeded` stays PVC-ResourceQuota-only).
+export const SHARED_PROVIDER_RULE_BUDGET_EXCEEDED: AgentErrorBody = agentError(
+  'shared_provider_rule_budget_exceeded',
+  'attaching this set would exceed the composed network policy\u2019s 512-rule budget; attach fewer shared providers or remove allowed hosts on the configuration',
 );
 
 export interface AgentCaller extends AgentPrincipal {

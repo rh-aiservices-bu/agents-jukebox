@@ -7,8 +7,9 @@
  * path builders from `@agents-jukebox/shared` (`src/term.ts`).
  *
  * Reconnect state machine (#81, D9): a close without an in-band frame is
- * either terminal (not-running, not-found, protocol error, normal close)
- * or retryable (any other code — bridge restart, network death).
+ * either terminal (not-running, not-found, revoked (#150), protocol error,
+ * normal close) or retryable (any other code — bridge restart, network
+ * death).
  * Retryable closes schedule an automatic reconnect with exponential
  * backoff (`RECONNECT_BASE_MS` doubling up to `RECONNECT_MAX_MS`, capped
  * at `RECONNECT_MAX_ATTEMPTS`); the attempt counter resets only once a
@@ -36,6 +37,7 @@ import {
   TERM_CLOSE_AGENT_NOT_RUNNING,
   TERM_CLOSE_INVALID_FRAME,
   TERM_CLOSE_NOT_FOUND,
+  TERM_CLOSE_REVOKED,
 } from '@agents-jukebox/shared';
 import { Alert, AlertActionLink } from '@patternfly/react-core';
 import { FitAddon } from '@xterm/addon-fit';
@@ -55,6 +57,10 @@ export const RECONNECT_MAX_ATTEMPTS = 5;
 // redraws, resizes and keystrokes never count. Equal to the longest
 // backoff step: a bridge that cannot hold a connection that long is unstable.
 const RECONNECT_STABLE_MS = RECONNECT_MAX_MS;
+
+// #150 — one copy for both revocation surfaces: the mint-time 404 and the
+// live 4403 close below must read identically (no new user-facing string).
+const NOT_SHARED_MESSAGE = 'This agent does not exist, or it is not shared with you.';
 
 type TerminalStatus =
   | { kind: 'reconnecting'; attempt: number }
@@ -289,7 +295,7 @@ export function Terminal(props: TerminalProps) {
             if (err.status === 404 && err.code === 'agent_not_found') {
               setStatus({
                 kind: 'error',
-                message: 'This agent does not exist, or it is not shared with you.',
+                message: NOT_SHARED_MESSAGE,
               });
               return;
             }
@@ -342,10 +348,22 @@ export function Terminal(props: TerminalProps) {
             return;
           }
           clearStableTimer();
+          const code = event.code;
+          // #150 — the close code is the whole frame here: contract
+          // violation, not a protocol error, so it must not fall through to
+          // the automatic-retry fallback below. Checked before the
+          // `sawTerminalFrame` early return (which only exit/closed/error
+          // frames set — output never does) so the status is decided by the
+          // code on any socket. Same copy as the mint-time 404, never an
+          // automatic retry (a fresh mint would 404 too); the manual
+          // Reconnect every terminal error status offers stays available.
+          if (code === TERM_CLOSE_REVOKED) {
+            setStatus({ kind: 'error', message: NOT_SHARED_MESSAGE });
+            return;
+          }
           if (sawTerminalFrame) {
             return;
           }
-          const code = event.code;
           if (code === TERM_CLOSE_AGENT_NOT_RUNNING) {
             setStatus({ kind: 'not-running' });
             return;

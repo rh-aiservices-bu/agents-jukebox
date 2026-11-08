@@ -52,7 +52,7 @@ import {
   type GatewayClient,
   isStaleDraftDecision,
 } from '../gateway/client.js';
-import { adminCeilingAllows, NETWORK_POLICY_APPLY } from '../policy/network.js';
+import { adminCeilingAllows, NETWORK_POLICY_APPLY, withinRuleBudget } from '../policy/network.js';
 import {
   type AgentErrorBody,
   agentError,
@@ -60,6 +60,7 @@ import {
   type LoadAgentForUser,
   NETWORK_REQUEST_BLOCKED_BY_POLICY,
   NETWORK_REQUEST_NOT_FOUND,
+  NETWORK_REQUEST_RULE_BUDGET_EXCEEDED,
   NETWORK_REQUEST_STALE,
   NETWORK_REQUEST_UNSUPPORTED_HOST,
   NETWORK_REQUESTS_UNAVAILABLE,
@@ -74,14 +75,18 @@ export type DraftPolicyGateway = Pick<
 >;
 
 // The admin ceiling seam: delegates to `adminCeilingAllows`
-// (policy/network.ts) — never a second matcher.
+// (policy/network.ts) — never a second matcher. #91: the blocklist rides the
+// same call (deny precedence is the matcher's, not this route's).
 export interface NetworkCeiling {
   allows(host: string): boolean;
 }
 
-export function createNetworkCeiling(opts: { globalAllow: readonly string[] }): NetworkCeiling {
+export function createNetworkCeiling(opts: {
+  globalAllow: readonly string[];
+  globalBlock?: readonly string[];
+}): NetworkCeiling {
   return {
-    allows: (host) => adminCeilingAllows(opts.globalAllow, host),
+    allows: (host) => adminCeilingAllows(opts.globalAllow, host, opts.globalBlock ?? []),
   };
 }
 
@@ -90,8 +95,20 @@ export interface NetworkRequestRouteDeps {
   loadAgentForUser: LoadAgentForUser;
   adminGroup: string | undefined;
   drafts: DraftPolicyGateway;
-  ceiling: NetworkCeiling;
+  // #91 — read FRESH at every request (the TTL ceiling provider, site 4 of
+  // the four-site resolution): the projection must follow an admin edit
+  // without re-registering routes. A rejection reaches the route error
+  // handler (logged 500 — fail-closed, the callers' sanitized mapping).
+  getCeiling: () => Promise<NetworkCeiling>;
   counts: PendingNetworkRequestCounts;
+  // #92 — the attached shared providers' declared hosts for one agent: the
+  // ceiling-blind projection must count what recreate will compose, or an
+  // approval could brick the agent the moment a shared provider's hosts push
+  // it over MAX_RULES (the guard's own contract). Optional like the rest of
+  // the block; absent = no shared hosts in the projection. Production
+  // ALWAYS provides it whenever `sharedRegistry` is wired — `createApp`
+  // derives it from that same store (review r1 H1).
+  listSharedProviderHosts?: (agentId: string) => Promise<readonly string[]>;
 }
 
 export function deriveApplyNote(apply: {
@@ -267,7 +284,9 @@ export function registerNetworkRequestRoutes(
   app: FastifyInstance,
   deps: NetworkRequestRouteDeps,
 ): void {
-  const { store, loadAgentForUser, adminGroup, drafts, ceiling, counts } = deps;
+  const { store, loadAgentForUser, adminGroup, drafts, getCeiling, counts } = deps;
+  // #92 — hoisted so both budget guards narrow it (the `drafts` pattern).
+  const { listSharedProviderHosts } = deps;
 
   // 1. List — the pending set for one agent. A vanished sandbox
   // (`not_found`) answers 200 with `sandboxPresent: false` (unprobed on a
@@ -301,6 +320,11 @@ export function registerNetworkRequestRoutes(
         );
         return reply.code(502).send(NETWORK_REQUESTS_UNAVAILABLE);
       }
+      // #91 site 4 — the ceiling is read per request (TTL-cached provider),
+      // so a projection follows an admin edit without a restart. A cold
+      // provider failure fails the request closed through the route error
+      // handler rather than projecting against an unknown ceiling.
+      const ceiling = await getCeiling();
       const projected = projectRequests(policy.chunks, ceiling);
       const response: NetworkRequestsResponse = {
         ...projected,
@@ -344,6 +368,9 @@ export function registerNetworkRequestRoutes(
         // nothing leaks.
         return reply.code(404).send(NETWORK_REQUEST_NOT_FOUND);
       }
+      // #91 site 4 — the ceiling decides the 403 refusal below and the
+      // recorded/blocked projection, so it is read before `projectChunk`.
+      const ceiling = await getCeiling();
       // Ceiling + unsupported-host projection (approve only) — the SAME
       // helpers as the list (projectChunk): normalizeAgentHost before the
       // ceiling compare (an exact lowercase compare after trim+lowercase —
@@ -369,6 +396,46 @@ export function registerNetworkRequestRoutes(
       if (!caller.admin && projectedChunk.blockedHosts.length > 0) {
         return reply.code(403).send(NETWORK_REQUEST_BLOCKED_BY_POLICY);
       }
+      // Budget (#171, approve only): the composed policy's `MAX_RULES`
+      // budget is a capacity invariant, not an authorization grant — it
+      // binds every caller, admins included (the ceiling bypass above is
+      // an authorization grant; an over-budget approval would brick the
+      // very agent it approves for: the composer would 502 the
+      // effective-policy report, the PUT live apply and every recreate).
+      // The projection is ceiling-blind (`withinRuleBudget` composes with
+      // `globalAllow: ['*']`): an admin's approval of a ceiling-blocked
+      // host IS recorded today and composes the moment the admin policy
+      // admits the host, so blocked rows must be budgeted now.
+      // Conservative by design — the guard may refuse an approval whose
+      // true composed count would fit today (accepted trade-off). 409 +
+      // nothing recorded (the same every-caller shape as the
+      // unsupported-host refusal above). The candidate endpoints are
+      // already normalized (`projectChunk`).
+      const agentConfig = await store.getConfig(lookup.agent.id);
+      const storedRules = await store.listApprovedNetworkRules(lookup.agent.id);
+      const candidateRules = projectedChunk.endpoints.map((e) => ({
+        host: e.host,
+        port: e.port,
+        binaries: chunk.binaries.length > 0 ? chunk.binaries : [chunk.binary].filter(Boolean),
+        // #93 — the candidate's origin is the chunk's own (the same value
+        // the record below stores): the budget check's composer maps it to
+        // the EffectiveNetworkHost source exactly like a stored row.
+        origin: chunk.origin,
+      }));
+      if (
+        !withinRuleBudget({
+          harness: lookup.agent.harness,
+          agentHosts: agentConfig.allowedHosts,
+          approvedRules: [...storedRules, ...candidateRules],
+          // #92 — the projection counts what recreate will compose.
+          sharedHosts:
+            listSharedProviderHosts === undefined
+              ? []
+              : await listSharedProviderHosts(lookup.agent.id),
+        })
+      ) {
+        return reply.code(409).send(NETWORK_REQUEST_RULE_BUDGET_EXCEEDED);
+      }
       let result: DraftDecisionResult;
       try {
         result = await drafts.approveDraftChunk(
@@ -392,19 +459,58 @@ export function registerNetworkRequestRoutes(
       // chunk left the pending set), so success must never turn into an
       // error; the recreate-copy loss is visible in the effective-policy
       // report.
+      //
+      // #171 belt-and-braces (security review round 1): the pre-decision
+      // budget guard is check-then-act across the gateway RPC, so a second
+      // approval racing this one can land between that check and this
+      // insert. Re-checking immediately before the write narrows the
+      // window to one DB round-trip, and an over-budget re-check SKIPS the
+      // insert — the row is the console's copy, so the composed policy
+      // stays within MAX_RULES and the gateway decision stands (the
+      // record-failure path below has the same absorb shape). Residual:
+      // two approvals interleaving inside that one round-trip can still
+      // over-record; closing it fully needs a transactional recount
+      // (a store API change, out of #171's scope) — the console runs a
+      // single replica by design (docs/architecture/deployment.md
+      // § Console topology: `replicaCount: 1`), and the outcome of the
+      // narrow race is bounded by the composer's own MAX_RULES throw.
       try {
-        await store.recordApprovedNetworkRule({
-          agentId: lookup.agent.id,
-          chunkId: req.params.chunkId,
-          ruleName: chunk.ruleName,
-          // The NORMALIZED hosts only (round-1 H3: the raw gateway host is
-          // verbatim for the wire, but the row the composer reads must be
-          // one the composer admits — an unsupported host was already
-          // refused above, so every remaining endpoint normalizes).
-          endpoints: projectedChunk.endpoints,
-          binaries: chunk.binaries.length > 0 ? chunk.binaries : [chunk.binary].filter(Boolean),
-          approvedBy: caller.sub,
-        });
+        const beforeRecordConfig = await store.getConfig(lookup.agent.id);
+        const beforeRecordStored = await store.listApprovedNetworkRules(lookup.agent.id);
+        if (
+          !withinRuleBudget({
+            harness: lookup.agent.harness,
+            agentHosts: beforeRecordConfig.allowedHosts,
+            approvedRules: [...beforeRecordStored, ...candidateRules],
+            // #92 — the re-check counts what recreate will compose too.
+            sharedHosts:
+              listSharedProviderHosts === undefined
+                ? []
+                : await listSharedProviderHosts(lookup.agent.id),
+          })
+        ) {
+          req.log.error(
+            { agentId: lookup.agent.id, chunkId: req.params.chunkId },
+            'network request approve: recording skipped — the composed policy is over its rule budget',
+          );
+        } else {
+          await store.recordApprovedNetworkRule({
+            agentId: lookup.agent.id,
+            chunkId: req.params.chunkId,
+            ruleName: chunk.ruleName,
+            // The NORMALIZED hosts only (round-1 H3: the raw gateway host is
+            // verbatim for the wire, but the row the composer reads must be
+            // one the composer admits — an unsupported host was already
+            // refused above, so every remaining endpoint normalizes).
+            endpoints: projectedChunk.endpoints,
+            binaries: chunk.binaries.length > 0 ? chunk.binaries : [chunk.binary].filter(Boolean),
+            approvedBy: caller.sub,
+            // #93/#112 (c): the chunk's gateway origin at decide time —
+            // 'advisor' for a policy-advisor proposal, 'denial' otherwise
+            // (the composer maps it to the EffectiveNetworkHost source).
+            origin: chunk.origin,
+          });
+        }
       } catch (err) {
         req.log.error(
           { agentId: lookup.agent.id, chunkId: req.params.chunkId, err },
@@ -472,6 +578,9 @@ export function registerNetworkRequestRoutes(
       if (chunk === undefined) {
         return reply.code(404).send(NETWORK_REQUEST_NOT_FOUND);
       }
+      // #91 site 4 — the decision response's `decided` projection carries
+      // the ceiling verdict, so the fresh ceiling is read here too.
+      const ceiling = await getCeiling();
       const projectedChunk = projectChunk(chunk, ceiling);
       try {
         await drafts.rejectDraftChunk(

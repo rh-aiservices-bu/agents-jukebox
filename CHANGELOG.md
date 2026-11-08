@@ -20,6 +20,189 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   (idle/working/blocked kind+msg/done/clear; never `error`; `done`
   survives exit); pane-title state glyphs; transport verdict = 5 s
   file-offset poll; findings in the spike doc + `lessons.md`.
+- Shared provider and shared volume registries with user attachment
+  (#92, 10.3; ADR-010 + ADR-012 amendments 2026-11-06): migration `012`
+  adds `shared_providers`, `shared_volumes` and the
+  `agent_shared_providers` reference table. The registry key IS the
+  handle everywhere: a volume's `pvc_name` is the create body's
+  `sharedVolumeName`, `agents.shared_volume_name` and the
+  `/sandbox/shared/<pvc_name>` mount suffix (DNS-1123 subdomain: dots
+  legal, underscores not); a provider's `provider_name` is the gateway
+  provider instance name (its `type` selects the platform profile the
+  declared hosts and `envVar` are validated against); `display_name`
+  is presentation only. Registration is metadata over something that
+  already exists: a provider must name a live gateway provider instance
+  whose `type` resolves to a platform profile (every declared host one
+  of that profile's endpoint hosts on port 443, `envVar` one of its
+  credential envVars — the console never creates a provider and never
+  touches a value), a volume must be an existing PVC passing the four
+  attachability checks — the `openshell.ai/sandbox-attachable: 'true'`
+  label, the `openshell.ai/sandbox-attachable-workspace` label equal to
+  the console's workspace, `ReadWriteMany` access, and no
+  `agents-jukebox.io/agent` label (binding deliberately unchecked; a
+  failed PVC lookup answers 500 fail-closed). Admin routes
+  (`requireAdmin`): `GET`/`POST /api/admin/shared-providers` (+ `/available`
+  live-instance picker over resolved profiles; 400
+  `invalid_shared_provider`, 409 `shared_provider_unknown` /
+  `shared_provider_exists`), `DELETE /api/admin/shared-providers/:providerName`
+  (409 `shared_provider_in_use` — the `ON DELETE RESTRICT` FK),
+  `GET`/`POST /api/admin/shared-volumes` (400 `shared_volume_pvc_missing`
+  / `shared_volume_not_attachable`) and `DELETE
+  /api/admin/shared-volumes/:pvcName` (409 `shared_volume_in_use`).
+  User surface: `GET /api/shared-volumes` (any session, the create
+  modal's picker), `GET`/`PUT /api/agents/:id/shared-providers` (read
+  shared-visible, write owner/admin; the replace-set is bounded at 50
+  names, validated registered + harness-compatible and rule-budget
+  checked, written in one transaction, then
+  `config_version` ALWAYS bumps → `restartRequired`). Composition: the
+  create/recreate path mounts the shared volume and grants it in the
+  filesystem policy, attaches the provider names to the spec, and
+  admits the declared hosts into the effective network policy as source
+  `shared-provider` (treated like `agent`, ceiling- and blocklist-
+  filtered; provenance in the effective-policy and admin reports). An
+  agent delete never deletes or relabels a registered shared PVC.
+  Frontend: the Administration page's Shared providers / Shared volumes
+  sections with registration modals (instance picker over live gateway
+  providers; server PVC-check messages surfaced), the create modal's
+  shared-volume select, and the Configuration tab's attach chips. Docs:
+  `api.md`, `overview.md`, ADR-010 + ADR-012 amendments.
+- Admin advanced policy panel with a per-agent override, the approval
+  audit join and the #112 console deliverables (#93, 10.4; ADR-012
+  amendment): migration `011` adds `agent_policy_overrides` (one row per
+  agent: the raw policy YAML, `created_by` = the saving admin's Keycloak
+  sub) and the additive `agent_approved_rules.origin` column (default
+  `denial`). `GET /api/admin/agents/:id/policy` (`requireAdmin` +
+  `loadAgentForUser`; a non-admin is 403 before any agent lookup) reports
+  the composed fs/landlock + `network_policies` in one proto-camelCase
+  dialect, per-host origins (the composer maps an advisor-origin approved
+  chunk to the new `advisor` source), the #91 ceiling-provenance block
+  (the `admin` origin label), the stored override, the audit trail (the
+  gateway draft history joined on chunk id with the console rows — the
+  console table is authoritative for WHO, the RPC corroborates when/what;
+  the proto entry has no approver field) and the approved chunks' prover
+  `validationResult` verbatim (bounded at 4096, never swallowed); a
+  gateway failure degrades the history/chunks sections to `[]` with one
+  warn and still 200s. `PUT /api/admin/agents/:id/policy-override` stores
+  the raw YAML validated by the pure `policy/override.ts` (proto shape +
+  S2 constraints: absolute paths, no `..`, no duplicates, <= 256 paths,
+  `read_write` never `/`, `hard_requirement` pinned); a
+  `network_policies` section is refused 400 — the override replaces
+  filesystem/landlock/process only (OQ1) and applies at the NEXT recreate
+  (S2 §6: filesystem policy is startup-only); the PUT makes no gateway
+  call. `gateway/client.ts` gains the workspace-scoped raw
+  `getDraftHistory` (no requestId — the proto request has none, so no
+  bump-once). #112 (a): the review list renders each chunk's
+  `rationale` as its justification; (b): the Administration page's policy
+  advisor indicator (manual approval, gateway-wide, the 0.1.5 surface
+  note); (c): origin labels across the panel and the composer. Frontend:
+  the admin-only Policy tab on the agent page (`AgentPolicyPanel` —
+  read-only YAML, editor + confirmed Apply, prover alerts, audit list,
+  origin labels, ceiling block). Docs: `api.md` (both routes + the roles
+  note), `overview.md`, ADR-012 audit-trail amendment.
+- Global network policy in the database with an admin API and UI (#91,
+  10.2; ADR-012 amendment 2026-11-04): migration `010` adds the
+  `global_network_policy` singleton (`mode` `allowlist`/`open`,
+  `allowed_hosts`, `blocked_hosts`, `updated_by` = the saving admin's
+  Keycloak sub, `updated_at`). No seed row — the deployment default
+  (`AGENT_NETWORK_GLOBAL_ALLOW`, the chart's `networkPolicy.globalAllow`)
+  stays the fallback until the first admin save, so precedence is saved row
+  > env > compiled-in `["*"]` and an upgrade never silently opens a
+  restricted deployment. `GET`/`PUT /api/admin/network-policy` (both
+  `requireAdmin`) read the effective state (`source: 'database' | 'env'`,
+  `updatedBy`/`updatedAt` null on the fallback) and replace the whole
+  document — entries trimmed/lowercased/deduped, a bare `*` refused (mode
+  `open` is its representation), `allowlist` needing ≥ 1 host, `open`
+  needing an empty allowlist. The blocklist is part of the ceiling with
+  deny precedence: a host in it (or under a blocked `*.domain`) is never a
+  rule, whatever the mode or an allowlist match says, and a host in both
+  lists is blocked. `policy/network-ceiling.ts` is a 15 s TTL provider over
+  the row that all four ceiling consumers read — the effective-policy
+  report, the PUT-config live apply, create/recreate and the
+  pending-review projection — so an admin edit needs no redeploy and the
+  projection no longer disagrees after one (plan-review M1); the admin
+  write invalidates it, a failed refresh serves the last-known ceiling plus
+  one warn, a cold failure fails closed into the callers' sanitized 5xx,
+  and it never falls open to `["*"]`. `EffectivePolicy.network` gains
+  `globalBlock` and `globalAllowSource`, the effective-policy route
+  decorating the source after composing. S11's apply semantics are
+  unchanged (the ceiling composes at the next create, recreate or
+  configuration save; nothing is pushed into a running sandbox). Frontend:
+  the Administration page's Global network policy card — an
+  allow-everything switch, allowed/blocked host chips with add/remove,
+  Save with a success toast, the provenance line and the apply hint. Docs:
+  `api.md` (both routes + the report fields), `overview.md`,
+  `deployment.md` (precedence and TTL), ADR-012 amendment; the chart value
+  is documented as the seed/fallback.
+- DB-backed quotas and per-harness resources (#94, 10.5): migration `009`
+  adds the `quotas` singleton — `max_agents_per_user` (superseding the
+  deploy-time `AGENT_MAX_PER_USER`, which stays the seed/fallback applied at
+  boot while the row has never been admin-edited, `updated_by IS NULL`) and
+  `max_running_agents_per_user` (no env counterpart, starts at 0 = no cap).
+  `POST /api/agents` reads the count cap from the singleton (the row-locked
+  `createAgentWithinLimit` unchanged, admins exempt); `POST
+  /api/agents/:id/start` — and `/recreate`, which deletes and re-creates
+  the sandbox and is charged like a start — enforces the running cap
+  against the AGENT OWNER's live projection (`running`/`starting` occupy
+  a slot; a shared user's or another admin's start consumes the owner's
+  slots, the exemption covers only an admin's own agents; a redundant start
+  of an already-running agent is allowed through) with the new distinct 409
+  `running_limit_reached` — `quota_exceeded` stays PVC-ResourceQuota-only
+  and `agent_limit_reached` stays the count cap; a failed quotas read or
+  status sweep fails the request (5xx, fail-closed). Admin surface:
+  `GET /api/quotas` (any session,
+  the caller's own owned/running usage from one store read + one
+  `statusMap()` sweep) and `PUT /api/admin/quotas` (`requireAdmin`, integer
+  bounds 0..10000, stamps `updated_by`/`updated_at`; an admin edit survives
+  restarts and a later env change never clobbers it). Per-harness resources:
+  the #90 catalog row's `volume_size` now reaches the PVC manifest
+  (`provision` gains the override, falls back to the global
+  `AGENT_VOLUME_SIZE`, re-validates the pattern) — CPU/memory were already
+  catalog-driven by #90. Frontend: an Administration Quotas section (two
+  numeric inputs, Save PUTs only the changed fields, success/failure toasts,
+  load-failure alert) and a non-admin "N of M agents" header count on the
+  Agents page (admins exempt; `0` = no cap renders the count only);
+  `running_limit_reached` maps to the server's fixed copy in the lifecycle
+  toast.
+
+- Harness catalog in the database with admin CRUD (#90, 10.1): migration
+  `008` adds `harnesses` — one row per harness key (the fixed five), the
+  invariant-5 `name:tag@sha256:<digest>` image pin, `cpu`/`memory` limits,
+  `enabled`, and the nullable `display_name`/`tag`/`digest`/
+  `default_command`/`volume_size`/`profile_template` plus the #113 pair
+  `exposed_port`/`service_name` (unconsumed here). Rows are seeded at boot
+  from `DEFAULT_HARNESS_CATALOG` (`ON CONFLICT DO NOTHING`, so an admin edit
+  survives a restart). `GET /api/harnesses` (any session) lists the enabled
+  rows for the create modal; `GET`/`POST`/`PUT`/`DELETE
+  /api/admin/harnesses` (the `requireAdmin` decorator's first production
+  use) curate them — the write path validates the pin format, the bounds
+  (display name ≤ 63, bare-lowercase `default_command` words, `cpu`
+  cores/millicores, `memory`/`volume_size` sizes, port 1..65535) and the
+  `profile_template` allow-list, so no credential value and no
+  request-driven field (`id`/`envVars`/`host`) can be stored (invariant 3);
+  `DELETE` answers `409 harness_in_use` while agents reference the row. The
+  agent create path resolves image/resources from the row with the compiled
+  defaults as fallback (existing agents on a disabled harness still start),
+  and `POST /api/agents` refuses a disabled row (`400 harness_disabled`) and
+  a key outside the fixed five (`400 invalid_harness`) — the server-side
+  half of invariant 8. The credential relay (9.4) uses a non-NULL
+  `profile_template` as its provider profile's base while the request's env
+  var and hosts still drive the credential entry and endpoints. Frontend:
+  the Administration page lists the catalog as cards with an edit modal, and
+  the create modal fetches the enabled set (loading/error/empty states)
+  instead of the static `HARNESS_NAMES` list.
+- Composer hardening (#171, 10.4 follow-up): an `agent_approved_rules`
+  row the #86 network composer cannot represent (an IP literal, a `*.`
+  wildcard, or a port outside 1–65535) is now dropped with a
+  caller-supplied report instead of throwing — the effective-policy
+  report, the PUT live apply and every recreate keep working with a warn
+  naming the agent and host (log-only; no wire field) where a directly
+  inserted bad row used to brick all three with a sanitized 502.
+  The baseline/agent fail-loud throws and the composer's own `MAX_RULES`
+  (512) throw are unchanged, and the approve route now refuses with 409
+  `network_request_rule_budget_exceeded` any approval whose ceiling-blind
+  projection (baseline ∪ typed ∪ stored ∪ candidate) would cross the
+  budget — every caller, admins included, before the gateway call and
+  without recording.
 - Pending network-rule review API (#111, 9.8): `GET
   /api/agents/:id/network-requests` and `POST
   /api/agents/:id/network-requests/:chunkId/{approve,reject}` surface the
@@ -500,6 +683,32 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- Live terminal sockets are cut when their authorization is revoked
+  (#150). Every socket that completes its `/term/:agentId` upgrade is
+  registered in memory under `(agentId, sub)` with its ticket's principal
+  snapshot and re-checked once against a fresh agent row at registration;
+  `PUT /api/agents/:id/shares` and `DELETE /api/agents/:id` then re-decide
+  that agent's sockets with the connect-time `decideAgentAccess` table and
+  close every socket the fresh row no longer authorizes with the new
+  shared close code `4403` `TERM_CLOSE_REVOKED` before the response — the
+  bound is the revoking request itself, not the next manual reconnect.
+  The re-check covers the DB-derived entitlements (owner, user shares,
+  group share rows; a deleted agent closes every socket of the agent) and
+  not session-derived ones: a `groups` membership change still takes
+  effect at the next login, and an admin whose ticket snapshot carries the
+  flag keeps the bypass for as long as that socket stays open (the
+  snapshot is never refreshed; a reconnect re-mints from the session
+  token), so an admin socket on an agent it does not own
+  is not closed by a shares replacement. Only an OPEN socket may write:
+  frames a peer sends after the `4403` close frame are dropped before the
+  PTY. A re-check whose store read fails closes nothing and logs one warn
+  record (fail-open; the socket then survives until the next
+  shares-changing request or its own close — there is no timer). The
+  browser shows the existing not-shared
+  message with no automatic retry for `4403`. The registry is in memory
+  per pod, like the ticket store (one replica until #101). Documented in
+  `overview.md` § Terminal frame protocol (Live revocation), `api.md` and
+  the ADR-011 closing amendment (D12).
 - A normal terminal detach no longer logs an error (#122). When the
   bridge itself ends a running terminal session (a `detach` frame, the
   idle close, or the client closing or dropping the socket, also after a

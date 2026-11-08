@@ -1,6 +1,6 @@
 import net from 'node:net';
 import { type Duplex, Writable } from 'node:stream';
-import { agentSandboxName } from '@agents-jukebox/shared';
+import { type Agent, agentSandboxName, TERM_CLOSE_REVOKED } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1887,6 +1887,331 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
       }
     });
   });
+
+  // #150 — a share replacement or an agent deletion closes the attached
+  // sockets it de-authorizes, inside the revoking request. The idle timer is
+  // out of reach in every case here (`termIdleCloseMs` 600 s), so a close is
+  // the revocation's, never an idle close, and no wall-clock wait is needed:
+  // every case is driven by the route response and socket events.
+  describe('live revocation (#150)', () => {
+    const LONG_IDLE: Partial<BackendConfig> = { termIdleCloseMs: 600_000 };
+
+    // Every client socket a case opens: terminated before the suite-level
+    // `afterEach` closes the app (an open upgrade would keep `app.close()`
+    // waiting).
+    const liveSockets: WebSocket[] = [];
+    afterEach(() => {
+      for (const ws of liveSockets.splice(0)) ws.terminate();
+    });
+
+    const nextImmediate = (): Promise<void> =>
+      new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+
+    /** Event ticks only (no wall clock): the client's close event can beat
+     *  the server's own ws 'close' handling (onTerminated → cancel) by a
+     *  tick or two, so the cancel assertions wait for it to catch up. */
+    async function waitForCancels(sessions: FakeSession[], count = 1): Promise<void> {
+      for (let i = 0; i < 200; i += 1) {
+        if (sessions.every((session) => session.cancelCalls === count)) return;
+        await nextImmediate();
+      }
+    }
+
+    /** A running agent A on an app the test fully owns. */
+    async function setupRevocable(
+      fake: FakeGateway,
+      opts?: { logs?: Writable },
+    ): Promise<{
+      app: FastifyInstance;
+      port: number;
+      store: AgentStore;
+      agentA: Agent;
+    }> {
+      const store = createMemoryAgentStore();
+      const { agentA } = await seedAgentFixture(store);
+      const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+      const { app, port } = await startApp(fake, LONG_IDLE, {
+        agents: { store, runtime },
+        logs: opts?.logs,
+      });
+      return { app, port, store, agentA };
+    }
+
+    /** Mint through the real route, connect, and wait for that socket's own
+     * attach — so `fake.sessions[n]` is unambiguously this socket's. */
+    async function attachAs(
+      ctx: { app: FastifyInstance; port: number; agentA: Agent },
+      fake: FakeGateway,
+      user: Parameters<typeof withSession>[1],
+    ): Promise<{ ws: WebSocket; session: FakeSession }> {
+      const before = fake.attachCalls.length;
+      const ticket = await mintAgentTicket(ctx.app, user, ctx.agentA.id);
+      const ws = await connect(ctx.port, `/term/${ctx.agentA.id}`, ticket);
+      liveSockets.push(ws);
+      await fake.waitForAttach(before + 1);
+      const session = fake.sessions[before];
+      if (session === undefined) throw new Error('no session attached');
+      return { ws, session };
+    }
+
+    /** The owner's shares replacement through the real route (Origin from
+     * `withSession`, the unsafe-method gate). */
+    function putShares(
+      ctx: { app: FastifyInstance; agentA: Agent },
+      shares: Array<{ principalType: 'user' | 'group'; principal: string }>,
+    ) {
+      return withSession(
+        ctx.app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${ctx.agentA.id}/shares`,
+        payload: { shares },
+      });
+    }
+
+    /** Connect with both listeners attached from the first tick — a
+     * revocation can close the socket before the caller can attach one. */
+    function connectAwaitingClose(
+      port: number,
+      agentId: string,
+      ticket: string,
+    ): { ws: WebSocket; opened: Promise<void>; closeCode: Promise<number> } {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/term/${agentId}?ticket=${encodeURIComponent(ticket)}`,
+        { headers: { origin: TEST_PUBLIC_URL } },
+      );
+      liveSockets.push(ws);
+      const opened = new Promise<void>((resolve, reject) => {
+        ws.on('open', () => resolve());
+        ws.on('error', reject);
+      });
+      const closeCode = new Promise<number>((resolve) => {
+        ws.on('close', (code: number) => resolve(code));
+      });
+      return { ws, opened, closeCode };
+    }
+
+    it('case 1: a share removal closes the affected live socket 4403 inside the PUT; the cancel stays quiet (#122)', async () => {
+      const fake = new FakeGateway({ lsExit: 0 });
+      const logs = captureLogs();
+      const ctx = await setupRevocable(fake, { logs: logs.stream });
+      const servers = captureServerSockets(ctx.app);
+      const { ws, session } = await attachAs(ctx, fake, SHARED_USER);
+
+      // Mid-session: the socket has already carried output (the frontend
+      // hazard the close-code branch must survive).
+      const output = waitForFrame(ws, 'output');
+      session.push({ stream: 'stdout', data: Buffer.from('working\n', 'utf8') });
+      await output;
+
+      const closeCode = waitForClose(ws);
+      const res = await putShares(ctx, []);
+      expect(res.statusCode).toBe(200);
+      expect(await closeCode).toBe(TERM_CLOSE_REVOKED);
+
+      const server = servers[0];
+      if (server === undefined) throw new Error('upgrade socket not captured');
+      await whenClosed(server);
+      await nextImmediate();
+      await nextImmediate();
+      expect(session.cancelCalls).toBe(1);
+
+      // #122 — the bridge asked for the cancel: one debug record, nothing at
+      // warn or above. #150 adds exactly one info close record, carrying the
+      // agent id, the principal's sub and the close code — no terminal text.
+      const records = logs.records();
+      expect(records.filter(isCanceledRecord).map((record) => record.level)).toEqual([20]);
+      expect(records.filter((record) => record.level >= 40)).toEqual([]);
+      const revocations = records.filter((record) => record.closeCode === TERM_CLOSE_REVOKED);
+      expect(revocations).toHaveLength(1);
+      expect(revocations[0]?.level).toBe(30);
+      expect(revocations[0]?.agentId).toBe(ctx.agentA.id);
+      expect(revocations[0]?.sub).toBe(SHARED_USER.sub);
+    });
+
+    it('case 2: only the de-authorized sockets close — the owner and a still-shared principal stay attached, and a removed group share cuts its member', async () => {
+      const fake = new FakeGateway({ lsExit: 0 });
+      const ctx = await setupRevocable(fake);
+      const owner = await attachAs(ctx, fake, OWNER);
+      const shared = await attachAs(ctx, fake, SHARED_USER);
+      const member = await attachAs(ctx, fake, GROUP_MEMBER);
+      const memberClose = waitForClose(member.ws);
+
+      // [user shared-sub, group team-a] -> [user shared-sub]: the group
+      // share is gone, the user share is not.
+      const res = await putShares(ctx, [{ principalType: 'user', principal: SHARED_USER.sub }]);
+      expect(res.statusCode).toBe(200);
+      expect(await memberClose).toBe(TERM_CLOSE_REVOKED);
+
+      // The owner (owner_sub, never share-based) and the still-shared user
+      // keep working sockets and keep their execs.
+      expect(owner.ws.readyState).toBe(WebSocket.OPEN);
+      expect(shared.ws.readyState).toBe(WebSocket.OPEN);
+      sendJson(owner.ws, { type: 'input', data: 'o' });
+      sendJson(shared.ws, { type: 'input', data: 's' });
+      await owner.session.waitForWrites(1);
+      await shared.session.waitForWrites(1);
+      await waitForCancels([member.session]);
+      expect(owner.session.cancelCalls).toBe(0);
+      expect(shared.session.cancelCalls).toBe(0);
+      expect(member.session.cancelCalls).toBe(1);
+
+      // A later PUT that keeps the shared user is a no-op for it (and the
+      // route still answers 200).
+      const noop = await putShares(ctx, [{ principalType: 'user', principal: SHARED_USER.sub }]);
+      expect(noop.statusCode).toBe(200);
+      expect(shared.ws.readyState).toBe(WebSocket.OPEN);
+      expect(shared.session.cancelCalls).toBe(0);
+    });
+
+    it('case 3: an admin socket on an agent it does not own is NOT closed by a shares PUT (the documented snapshot bound)', async () => {
+      const fake = new FakeGateway({ lsExit: 0 });
+      const ctx = await setupRevocable(fake);
+      const admin = await attachAs(ctx, fake, TEST_ADMIN);
+
+      const res = await putShares(ctx, []);
+      expect(res.statusCode).toBe(200);
+      expect(admin.ws.readyState).toBe(WebSocket.OPEN);
+      sendJson(admin.ws, { type: 'input', data: 'a' });
+      await admin.session.waitForWrites(1);
+      expect(admin.session.cancelCalls).toBe(0);
+    });
+
+    it('case 4: deleting the agent closes every attached socket 4403', async () => {
+      const fake = new FakeGateway({ lsExit: 0 });
+      const ctx = await setupRevocable(fake);
+      const owner = await attachAs(ctx, fake, OWNER);
+      const shared = await attachAs(ctx, fake, SHARED_USER);
+      const ownerClose = waitForClose(owner.ws);
+      const sharedClose = waitForClose(shared.ws);
+
+      // The fake runtime's `remove` does not end the exec, so this pins the
+      // re-decide path deterministically; on a real gateway the sandbox
+      // removal usually ends the exec first and the exit path closes the
+      // socket before this 4403 cut reaches it (api.md, DELETE route).
+      const res = await withSession(
+        ctx.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `/api/agents/${ctx.agentA.id}?deleteData=true`,
+      });
+      expect(res.statusCode).toBe(204);
+      // The row is gone, so decideAgentAccess refuses every principal.
+      expect(await ownerClose).toBe(TERM_CLOSE_REVOKED);
+      expect(await sharedClose).toBe(TERM_CLOSE_REVOKED);
+      await waitForCancels([owner.session, shared.session]);
+      expect(owner.session.cancelCalls).toBe(1);
+      expect(shared.session.cancelCalls).toBe(1);
+    });
+
+    it('case 5: a failing re-check closes nothing and logs one warn; the next PUT still closes', async () => {
+      const fake = new FakeGateway({ lsExit: 0 });
+      const logs = captureLogs();
+      const ctx = await setupRevocable(fake, { logs: logs.stream });
+      const { ws, session } = await attachAs(ctx, fake, SHARED_USER);
+      // Let the registration's own re-check finish before breaking the read.
+      await nextImmediate();
+      await nextImmediate();
+
+      const original = ctx.store.getAgentWithShares;
+      // The route's own authorization read (the first after the patch) must
+      // still succeed; the re-check's read (the second) is the one failing.
+      let reads = 0;
+      ctx.store.getAgentWithShares = (async (id: string) => {
+        reads += 1;
+        if (reads === 2) throw new Error('db blip');
+        return original(id);
+      }) as typeof ctx.store.getAgentWithShares;
+      const res = await putShares(ctx, []);
+      // Fail-open: the write committed, the re-check failed; the route is
+      // still a success and the socket is untouched.
+      expect(res.statusCode).toBe(200);
+      expect(ws.readyState).toBe(WebSocket.OPEN);
+      expect(session.cancelCalls).toBe(0);
+      expect(logs.records().filter((record) => record.level === 40)).toHaveLength(1);
+
+      ctx.store.getAgentWithShares = original;
+      const closeCode = waitForClose(ws);
+      const second = await putShares(ctx, []);
+      expect(second.statusCode).toBe(200);
+      expect(await closeCode).toBe(TERM_CLOSE_REVOKED);
+      await waitForCancels([session]);
+      expect(session.cancelCalls).toBe(1);
+    });
+
+    it('case 6: a socket that registers after the revoking request still closes — the registration re-check sees the fresh row', async () => {
+      const fake = new FakeGateway({ lsExit: 0 });
+      const ctx = await setupRevocable(fake);
+      const ticket = await mintAgentTicket(ctx.app, SHARED_USER, ctx.agentA.id);
+      // The upgrade's read still grants; every later read (the registry's
+      // own registration re-check) returns the post-revocation row — the
+      // interleaving the route's re-decide cannot see, because it ran
+      // before this socket existed.
+      const original = ctx.store.getAgentWithShares;
+      let reads = 0;
+      ctx.store.getAgentWithShares = (async (id: string) => {
+        reads += 1;
+        if (reads > 1) return { agent: ctx.agentA, shares: [] };
+        return original(id);
+      }) as typeof ctx.store.getAgentWithShares;
+
+      const { opened, closeCode } = connectAwaitingClose(ctx.port, ctx.agentA.id, ticket);
+      await opened;
+      expect(await closeCode).toBe(TERM_CLOSE_REVOKED);
+
+      // Nothing leaks: the bootstrap still finishes, and its fresh exec is
+      // cancelled by the post-attach readyState check.
+      await fake.waitForAttach(1);
+      await nextImmediate();
+      await nextImmediate();
+      expect(fake.sessions[0]?.cancelCalls).toBe(1);
+    });
+
+    it('case 7: a peer that ignores the revocation close frame cannot write to the exec (#150 security)', async () => {
+      const fake = new FakeGateway({ lsExit: 0 });
+      const ctx = await setupRevocable(fake);
+      const ticket = await mintAgentTicket(ctx.app, SHARED_USER, ctx.agentA.id);
+      // A raw peer: the `ws` client would echo the close frame, which is the
+      // cooperative case, not the one this case is about.
+      const peer = rawTerminalPeer(
+        ctx.port,
+        `/term/${ctx.agentA.id}?ticket=${encodeURIComponent(ticket)}`,
+      );
+      try {
+        await peer.head;
+        await fake.waitForAttach(1);
+        const session = fake.sessions[0];
+        if (session === undefined) throw new Error('no session attached');
+
+        // Baseline: while OPEN, input reaches the PTY.
+        peer.send(JSON.stringify({ type: 'input', data: 'a' }));
+        await session.waitForWrites(1);
+        expect(session.writes.map((buffer) => buffer.toString('utf8'))).toEqual(['a']);
+
+        const res = await putShares(ctx, []);
+        expect(res.statusCode).toBe(200);
+        // The bridge's 4403 close frame is on the wire; this peer does not
+        // echo it, so the socket (and its exec) stays attached.
+        for (let i = 0; i < 100 && !peer.bytes().includes(REVOKED_CLOSE_FRAME); i += 1) {
+          await nextImmediate();
+        }
+        expect(peer.bytes().includes(REVOKED_CLOSE_FRAME)).toBe(true);
+        expect(peer.socket.destroyed).toBe(false);
+
+        // Frames sent after the close frame are dropped before the PTY.
+        peer.send(JSON.stringify({ type: 'input', data: 'b' }));
+        peer.send(JSON.stringify({ type: 'input', data: 'c' }));
+        for (let i = 0; i < 100; i += 1) await nextImmediate();
+        expect(session.writes.map((buffer) => buffer.toString('utf8'))).toEqual(['a']);
+      } finally {
+        peer.socket.destroy();
+      }
+    });
+  });
 });
 
 const RAW_UPGRADE_HEADERS =
@@ -1914,11 +2239,15 @@ function recordUncaught(): { errors: unknown[]; stop: () => void } {
   };
 }
 
-/** The fields of a captured pino record the #122 cases read. */
+/** The fields of a captured pino record the #122 and #150 cases read. */
 interface LogRecord {
   level: number;
   code?: unknown;
   err?: { code?: unknown; stack?: unknown };
+  // #150 — the revocation close record.
+  agentId?: unknown;
+  sub?: unknown;
+  closeCode?: unknown;
 }
 
 /** #122 — the app's real logger options (`buildLoggerOptions`, the
@@ -2104,6 +2433,55 @@ function upgradeThenSend(port: number, path: string, frame: Buffer): Promise<str
     socket.on('error', () => {});
     socket.on('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
   });
+}
+
+/** One masked client text frame (RFC 6455 §5.3); short payloads only. */
+function maskedTextFrame(text: string): Buffer {
+  const payload = Buffer.from(text, 'utf8');
+  if (payload.length > 125) throw new Error('maskedTextFrame: payload too long');
+  const mask = Buffer.from([0x11, 0x22, 0x33, 0x44]);
+  const masked = Buffer.from(payload);
+  for (let i = 0; i < masked.length; i += 1) {
+    masked[i] = (masked[i] as number) ^ (mask[i % 4] as number);
+  }
+  return Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]);
+}
+
+/** The bridge's close frame for TERM_CLOSE_REVOKED (0x1133). */
+const REVOKED_CLOSE_FRAME = Buffer.from([0x88, 0x02, 0x11, 0x33]);
+
+/** A raw websocket peer that can ignore the bridge's close frame (the `ws`
+ * client always echoes it): it observes bytes and sends masked text frames
+ * on demand, keeping the connection up until the caller destroys it. */
+function rawTerminalPeer(
+  port: number,
+  path: string,
+): {
+  socket: net.Socket;
+  head: Promise<void>;
+  bytes: () => Buffer;
+  send: (text: string) => void;
+} {
+  const chunks: Buffer[] = [];
+  const socket = net.createConnection({ port, host: '127.0.0.1' }, () => {
+    socket.write(`GET ${path} HTTP/1.1\r\n${RAW_UPGRADE_HEADERS}\r\n`);
+  });
+  const bytes = (): Buffer => Buffer.concat(chunks);
+  socket.on('data', (chunk: Buffer) => chunks.push(chunk));
+  socket.on('error', () => {});
+  const head = new Promise<void>((resolve) => {
+    const check = (): void => {
+      if (bytes().includes('\r\n\r\n')) resolve();
+      else setImmediate(check);
+    };
+    check();
+  });
+  return {
+    socket,
+    head,
+    bytes,
+    send: (text: string) => socket.write(maskedTextFrame(text)),
+  };
 }
 
 /** Plain `GET /api/health` over a fresh raw connection; resolves the response. */

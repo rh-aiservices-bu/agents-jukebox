@@ -7,7 +7,7 @@
 // (invariant 3).
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
-import type { Agent } from '@agents-jukebox/shared';
+import type { Agent, HarnessProfileTemplate } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -15,7 +15,14 @@ import type { AgentStore } from '../agents/store.js';
 import type { AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
+import { generateCredentialProfile } from '../credentials/profiles.js';
 import type { CredentialStore } from '../credentials/store.js';
+import {
+  NetworkAccessPreset,
+  NetworkEnforcementMode,
+  NetworkTlsMode,
+  ProviderProfileCategory,
+} from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
 import {
   createFakeAgentRuntime,
@@ -35,6 +42,7 @@ import {
   type FakeCredentialGateway,
   type FakeCredentialGatewayOptions,
 } from './helpers/credentials.js';
+import { createMemoryHarnessStore } from './helpers/harnesses.js';
 
 const ADMIN: SessionClaims = TEST_ADMIN;
 
@@ -77,6 +85,8 @@ interface Ctx {
   credStore: CredentialStore;
   gateway: FakeCredentialGateway;
   app: FastifyInstance;
+  // #90 — the harness catalog the relay reads for a profile template.
+  harnessStore: ReturnType<typeof createMemoryHarnessStore>;
   agentA: Agent;
   agentB: Agent;
   volumes: AgentVolumes & { calls: Array<{ op: string; volumeName: string; agentId?: string }> };
@@ -93,6 +103,7 @@ async function setup(opts?: {
   const runtime = createFakeAgentRuntime();
   const credStore = createMemoryCredentialStore();
   const gateway = createFakeCredentialGateway(opts?.gateway);
+  const harnessStore = createMemoryHarnessStore();
   const app = await createApp({
     auth: await testAuthDeps(),
     agents: {
@@ -101,10 +112,11 @@ async function setup(opts?: {
       limits: NO_AGENT_LIMIT,
       runtime,
       credentials: { store: credStore, gateway },
+      harnessStore,
     },
     logger: opts?.logger ? buildLoggerOptions('info', opts.logStream) : undefined,
   });
-  return { store, credStore, gateway, app, agentA, agentB, volumes };
+  return { store, credStore, gateway, harnessStore, app, agentA, agentB, volumes };
 }
 
 let ctx: Ctx;
@@ -804,5 +816,103 @@ describe('GET ordered rows', () => {
     const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: credUrl(ctx.agentA) });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual([]);
+  });
+});
+
+// #90 (9.4) — a harness catalog profile template is the base of the relayed
+// provider profile; the request's env var and hosts still drive the
+// credential entry and the endpoint list, and `id` stays the provider name.
+describe('harness profile template (#90, 9.4)', () => {
+  const TEMPLATE: HarnessProfileTemplate = {
+    displayName: 'Claude Code profile',
+    description: 'catalog-supplied',
+    category: 'agent',
+    inferenceCapable: false,
+    binaries: [{ path: '/usr/local/bin/claude' }],
+    credentials: [
+      { name: 'api_key', authStyle: 'bearer', headerName: 'authorization', required: true },
+    ],
+    endpoints: [{ port: 8443, path: '/api/**', access: 'read-only' }],
+  };
+
+  it('merges the template as the base, keeping the request-driven entry and endpoints', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', { profileTemplate: TEMPLATE });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'POST', url: credUrl(ctx.agentA), payload: VALID_BODY });
+    expect(res.statusCode).toBe(201);
+
+    const profile = ctx.gateway.imports[0]?.[0]?.profile;
+    expect(profile).toMatchObject({
+      id: expect.stringMatching(/^aj-/),
+      displayName: 'Claude Code profile',
+      description: 'catalog-supplied',
+      category: ProviderProfileCategory.AGENT,
+      inferenceCapable: false,
+      binaries: [{ path: '/usr/local/bin/claude' }],
+    });
+    // The request's env var drives the credential entry ...
+    expect(profile?.credentials).toEqual([
+      {
+        name: 'api_key',
+        description: '',
+        envVars: [VALID_BODY.envVar],
+        required: true,
+        authStyle: 'bearer',
+        headerName: 'authorization',
+        queryParam: '',
+        pathTemplate: '',
+      },
+    ]);
+    // ... and its hosts drive the endpoints (the template supplies attributes).
+    expect(profile?.endpoints).toEqual([
+      {
+        host: VALID_BODY.hosts[0],
+        port: 8443,
+        protocol: 'rest',
+        access: NetworkAccessPreset.READ_ONLY,
+        enforcement: NetworkEnforcementMode.ENFORCE,
+        tls: NetworkTlsMode.UNSPECIFIED,
+        path: '/api/**',
+        allowUninspectedCredentials: false,
+      },
+    ]);
+  });
+
+  it('a NULL template keeps the generated profile unchanged', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'POST', url: credUrl(ctx.agentA), payload: VALID_BODY });
+    expect(res.statusCode).toBe(201);
+    const profile = ctx.gateway.imports[0]?.[0]?.profile;
+    expect(profile).toEqual(
+      generateCredentialProfile({
+        harness: 'ccbox',
+        providerName: String(profile?.id),
+        credentialName: VALID_BODY.name,
+        envVar: VALID_BODY.envVar,
+        hosts: VALID_BODY.hosts,
+      }),
+    );
+  });
+
+  it('an invalid stored template is ignored (warn) and the create still succeeds', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', {
+      // Bypasses the admin write validation on purpose: a row written by an
+      // older/newer build must never block a credential create.
+      profileTemplate: {
+        credentials: [{ envVars: ['OPENAI_API_KEY'] }],
+      } as unknown as HarnessProfileTemplate,
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'POST', url: credUrl(ctx.agentA), payload: VALID_BODY });
+    expect(res.statusCode).toBe(201);
+    expect(ctx.gateway.imports[0]?.[0]?.profile?.displayName).toBe(
+      `agent credential ${VALID_BODY.name}`,
+    );
   });
 });

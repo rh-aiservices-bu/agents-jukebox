@@ -734,3 +734,68 @@ describe('#111 draft policy', () => {
     expect(isStaleDraftDecision(new SdkError('rpc', 'internal', { connectCode: 13 }))).toBe(false);
   });
 });
+
+describe('#93 getDraftHistory', () => {
+  const WORKSPACE = 'default';
+  const SANDBOX = 'agent-0123456789abc';
+
+  it('maps entries to ISO eventTime + eventType/description/chunkId and sends workspaceScope', async () => {
+    const getDraftHistory = vi.fn().mockResolvedValue({
+      entries: [
+        {
+          eventTime: { seconds: 1_790_000_000n, nanos: 500_000_000 },
+          eventType: 'approved',
+          description: 'Approved by user-1',
+          chunkId: 'allow_github_com_80',
+        },
+        {
+          // A gateway-side record with no timestamp maps to null (the
+          // route renders '—').
+          eventTime: undefined,
+          eventType: 'denial_detected',
+          description: 'Draft created',
+          chunkId: 'allow_github_com_80',
+        },
+      ],
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { getDraftHistory } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const entries = await gateway.getDraftHistory(SANDBOX);
+
+    expect(getDraftHistory).toHaveBeenCalledTimes(1);
+    const body = getDraftHistory.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(body.sandbox).toBe(SANDBOX);
+    expect(body.workspaceScope).toEqual({ selection: { case: 'workspace', value: WORKSPACE } });
+    // History reads carry no requestId (the proto has none; reads are
+    // idempotent).
+    expect('requestId' in body).toBe(false);
+
+    expect(entries).toEqual([
+      {
+        eventTime: '2026-09-21T14:13:20.500Z',
+        eventType: 'approved',
+        description: 'Approved by user-1',
+        chunkId: 'allow_github_com_80',
+      },
+      {
+        eventTime: null,
+        eventType: 'denial_detected',
+        description: 'Draft created',
+        chunkId: 'allow_github_com_80',
+      },
+    ]);
+  });
+
+  it('empty history -> []', async () => {
+    const getDraftHistory = vi.fn().mockResolvedValue({ entries: [] });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { getDraftHistory } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    expect(await gateway.getDraftHistory(SANDBOX)).toEqual([]);
+  });
+});

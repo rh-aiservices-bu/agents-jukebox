@@ -7,27 +7,54 @@ import {
   type AgentConfig,
   type AgentCredential,
   type AgentDetail,
+  type AgentPolicyReport,
   type AgentShare,
+  type AgentSharedProvidersResponse,
   type AgentSummary,
+  adminQuotasPath,
   agentNetworkRequestDecisionPath,
   agentNetworkRequestsPath,
+  agentPolicyOverridePath,
+  agentPolicyPath,
+  agentSharedProvidersPath,
   agentTermTicketPath,
   type CreateAgentRequest,
   type CreateCredentialRequest,
   type EffectivePolicy,
   type NetworkRequestDecisionResponse,
   type NetworkRequestsResponse,
+  type PutPolicyOverrideResponse,
+  type QuotasSettings,
+  type QuotasUsage,
+  quotasPath,
   type RejectNetworkRequestBody,
+  type ReplaceSharedProvidersRequest,
   type ReplaceSharesResponse,
+  type SharedVolumeSummary,
   type ShareGrantRequest,
+  sharedVolumesPath,
   type TermTicketResponse,
   type UpdateAgentConfigRequest,
   type UpdateAgentRequest,
+  type UpdateQuotasRequest,
 } from '@agents-jukebox/shared';
 import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
 
 export function listAgents(): Promise<AgentSummary[]> {
   return apiJson<AgentSummary[]>('/api/agents');
+}
+
+// #94 — the caller's quotas: the singleton's two limits plus this caller's
+// own owned/running usage (the Agents header count and the admin section's
+// initial values). Through `apiJson`, so a 401 still ends the SPA session.
+export function getQuotas(): Promise<QuotasUsage> {
+  return apiJson<QuotasUsage>(quotasPath());
+}
+
+// #94 — the admin write (the backend's `requireAdmin` is the gate; the
+// Administration route guard only hides the form).
+export function updateQuotas(req: UpdateQuotasRequest): Promise<QuotasSettings> {
+  return apiJson<QuotasSettings>(adminQuotasPath(), jsonRequest('PUT', req));
 }
 
 export function getAgent(id: string): Promise<AgentDetail> {
@@ -90,6 +117,22 @@ export function putAgentConfig(id: string, req: UpdateAgentConfigRequest): Promi
 
 export function getAgentEffectivePolicy(id: string): Promise<EffectivePolicy> {
   return apiJson<EffectivePolicy>(`/api/agents/${encodeURIComponent(id)}/effective-policy`);
+}
+
+// #93 — the admin advanced policy panel. All through `apiJson` so a 401
+// still ends the SPA session; the PUT body carries the raw YAML string.
+export function getAgentPolicy(id: string): Promise<AgentPolicyReport> {
+  return apiJson<AgentPolicyReport>(agentPolicyPath(id));
+}
+
+export function putAgentPolicyOverride(
+  id: string,
+  yaml: string,
+): Promise<PutPolicyOverrideResponse> {
+  return apiJson<PutPolicyOverrideResponse>(
+    agentPolicyOverridePath(id),
+    jsonRequest('PUT', { yaml }),
+  );
 }
 
 export function listAgentCredentials(id: string): Promise<AgentCredential[]> {
@@ -169,6 +212,7 @@ export interface AgentFormErrors {
   name?: string;
   description?: string;
   harness?: string;
+  sharedVolume?: string;
   form?: string;
 }
 
@@ -183,6 +227,15 @@ export const AGENT_NOT_RUNNING_MESSAGE = 'The agent is not running.';
 // #87 — credential rotation conflict, surfaced on the modal's name field.
 export const CREDENTIAL_NAME_TAKEN_MESSAGE =
   'A credential with this name already exists for this agent.';
+// #92 — the shared registries (the create modal's volume picker and the
+// Configuration tab's attach surface). Server copy only, never a submitted
+// value (invariant 3).
+export const SHARED_PROVIDER_MISMATCH_MESSAGE =
+  'This shared provider is not available for this agent\u2019s harness.';
+export const SHARED_PROVIDER_GONE_MESSAGE =
+  'This shared provider is no longer registered. Pick another.';
+export const SHARED_VOLUME_GONE_MESSAGE =
+  'The selected shared volume is no longer registered. Pick another.';
 
 // #111 — pending network-request review constants + error mapping. The
 // reload copy serves both a stale token (409) and a decided-elsewhere or
@@ -200,6 +253,12 @@ export function mapLifecycleError(err: unknown): string {
     }
     if (err.status === 409 && err.code === 'agent_busy') {
       return AGENT_BUSY_MESSAGE;
+    }
+    // #94 — the max-running cap: the backend's fixed copy names the limit and
+    // the remedy (stop an agent); it also covers a shared user's start, which
+    // consumes the OWNER's slots. Server copy only, never a submitted value.
+    if (err.status === 409 && err.code === 'running_limit_reached') {
+      return err.message;
     }
   }
   return UNEXPECTED_ERROR_MESSAGE;
@@ -229,6 +288,25 @@ export function mapNetworkRequestError(err: unknown): string {
   return UNEXPECTED_ERROR_MESSAGE;
 }
 
+// #93 — the admin policy panel's error mapping. A 400 `invalid_policy_override`
+// carries the backend's fixed validator reason (never a submitted value);
+// 403 means the session lost its admin rights mid-flight (the backend
+// re-decides on every call, invariant 8); a missing agent gets the gone copy.
+export const POLICY_FORBIDDEN_MESSAGE =
+  'Only administrators can view or change the policy override.';
+export function mapPolicyAdminError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 403) {
+      return POLICY_FORBIDDEN_MESSAGE;
+    }
+    if (err.status === 404 && err.code === 'agent_not_found') {
+      return AGENT_GONE_MESSAGE;
+    }
+    return err.message;
+  }
+  return UNEXPECTED_ERROR_MESSAGE;
+}
+
 export function mapAgentFormError(err: unknown): AgentFormErrors {
   if (!(err instanceof ApiError)) {
     return { form: UNEXPECTED_ERROR_MESSAGE };
@@ -246,6 +324,8 @@ export function mapAgentFormError(err: unknown): AgentFormErrors {
       return { form: OWNER_REQUIRED_MESSAGE };
     case 'agent_not_found':
       return { form: AGENT_GONE_MESSAGE };
+    case 'shared_volume_not_registered':
+      return { sharedVolume: SHARED_VOLUME_GONE_MESSAGE };
     default:
       return { form: err.message };
   }
@@ -323,4 +403,25 @@ export function mapCredentialError(err: unknown): CredentialErrors {
     default:
       return { form: err.message };
   }
+}
+
+// #92 — the shared-volume list for the create modal (any session) and the
+// per-agent attachment surface (read shared-visible, write owner/admin).
+export function listSharedVolumes(): Promise<SharedVolumeSummary[]> {
+  return apiJson<SharedVolumeSummary[]>(sharedVolumesPath());
+}
+
+export function getAgentSharedProviders(id: string): Promise<AgentSharedProvidersResponse> {
+  return apiJson<AgentSharedProvidersResponse>(agentSharedProvidersPath(id));
+}
+
+export function putAgentSharedProviders(
+  id: string,
+  providerNames: string[],
+): Promise<AgentSharedProvidersResponse> {
+  const req: ReplaceSharedProvidersRequest = { providerNames };
+  return apiJson<AgentSharedProvidersResponse>(
+    agentSharedProvidersPath(id),
+    jsonRequest('PUT', req),
+  );
 }

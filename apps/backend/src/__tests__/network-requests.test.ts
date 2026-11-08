@@ -8,14 +8,16 @@ import { Writable } from 'node:stream';
 import type { Agent } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deriveApplyNote } from '../agents/network-requests.js';
 import type { AgentStore } from '../agents/store.js';
 import type { AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
+import type { ApprovedRuleRowInput } from '../db/index.js';
 import type { DraftChunkView, DraftDecisionResult, DraftPolicyView } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
+import type { CeilingState } from '../policy/network-ceiling.js';
 import {
   createFakeAgentRuntime,
   createFakeAgentVolumes,
@@ -28,6 +30,7 @@ import {
   seedAgentFixture,
 } from './helpers/agents.js';
 import { TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
+import { createMemorySharedRegistryStore } from './helpers/shared-registry.js';
 
 const ADMIN: SessionClaims = TEST_ADMIN;
 
@@ -432,7 +435,9 @@ describe('POST …/approve', () => {
     });
     // Row recorded (store assert).
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
-    expect(rows).toEqual([{ host: 'example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+    expect(rows).toEqual([
+      { host: 'example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+    ]);
   });
 
   it('ceiling-blocked host + owner -> 403 network_request_blocked_by_policy', async () => {
@@ -486,7 +491,9 @@ describe('POST …/approve', () => {
       blockedHosts: ['api.example.com'],
     });
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
-    expect(rows).toEqual([{ host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+    expect(rows).toEqual([
+      { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+    ]);
   });
 
   it('an admin WHO OWNS the agent approves a blocked host -> 200 (the caller admin flag, not the projected role)', async () => {
@@ -530,7 +537,9 @@ describe('POST …/approve', () => {
       expect(res.statusCode).toBe(200);
       expect(res.json().decided.blockedByPolicy).toBe(true);
       const rows = await store.listApprovedNetworkRules(adminOwned.id);
-      expect(rows).toEqual([{ host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+      expect(rows).toEqual([
+        { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+      ]);
     } finally {
       await app.close();
     }
@@ -574,7 +583,9 @@ describe('POST …/approve', () => {
       });
       expect(res.statusCode).toBe(200);
       const rows = await store.listApprovedNetworkRules(agentA.id);
-      expect(rows).toEqual([{ host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+      expect(rows).toEqual([
+        { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+      ]);
     } finally {
       await app.close();
     }
@@ -722,6 +733,188 @@ describe('POST …/approve', () => {
     expect(ctx.gateway.calls.length).toBe(before);
   });
 
+  // #171 — the approval budget: a chunk whose ceiling-blind projection
+  // (baseline ∪ typed ∪ stored ∪ candidate) would cross MAX_RULES is
+  // refused 409 for EVERY caller, nothing recorded, no gateway decision.
+  it.each([
+    ['OWNER', OWNER],
+    ['ADMIN', ADMIN],
+  ] as const)(
+    'an approval crossing the rule budget (%s) -> 409 network_request_rule_budget_exceeded, nothing recorded',
+    async (_label, principal) => {
+      // 505 distinct endpoint hosts on a ccbox baseline of 8 common + 6
+      // harness-specific = 519 > 512 (the composer's MAX_RULES fixture).
+      const many = Array.from({ length: 505 }, (_, i) => ({
+        host: `h${i}.example.com`,
+        port: 443,
+      }));
+      ctx = await setup({
+        gateway: { chunks: [draftChunk({ chunkId: 'over-budget', endpoints: many })] },
+      });
+      const res = await withSession(
+        ctx.app,
+        principal,
+      )({
+        method: 'POST',
+        url: decideUrl(ctx.agentA, 'over-budget', 'approve'),
+        payload: {},
+      });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'network_request_rule_budget_exceeded');
+      // The copy is pinned whole: it states the real constraint (the
+      // composed policy's 512-rule budget) and the remedy the caller can
+      // act on.
+      expect(res.json()).toEqual({
+        error: {
+          code: 'network_request_rule_budget_exceeded',
+          message:
+            'this request cannot be approved: the composed network policy would exceed its 512-rule budget; removing allowed hosts on the configuration makes room',
+        },
+      });
+      // No gateway decision call, no row recorded (mirror of the
+      // unsupported-host assertions).
+      expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
+      expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+    },
+  );
+
+  it('an approval within the budget is unaffected by the guard (the ceiling-bypass pin rides it)', async () => {
+    // An admin's approval of a ceiling-blocked, within-budget host still
+    // 200s — the budget must not swallow the ceiling bypass.
+    ctx = await setup({
+      narrowCeiling: true,
+      gateway: {
+        chunks: [
+          draftChunk({ chunkId: 'blocked', endpoints: [{ host: 'api.example.com', port: 443 }] }),
+        ],
+      },
+    });
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'blocked', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().decided).toEqual({
+      chunkId: 'blocked',
+      ruleName: 'allow_blocked',
+      blockedByPolicy: true,
+      blockedHosts: ['api.example.com'],
+    });
+    const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
+    expect(rows).toEqual([
+      { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+    ]);
+  });
+
+  // #92 (review r1 H1, second leg) — the budget guard must count the
+  // attached shared providers' hosts (the WIRED app path: `createApp`
+  // derives `listSharedProviderHosts` from `agents.sharedRegistry`, the
+  // same producer index.ts wires). Without them in the projection an
+  // approval that fits `typed + approved` alone is accepted and the next
+  // recreate composes `typed + shared + approved` past MAX_RULES — the
+  // brick the guard exists to prevent. With them counted, the same
+  // approval is refused 409; without them (no attached providers) it
+  // would have been accepted.
+  it('an approval that only crosses the budget WITH the attached shared hosts counted -> 409, nothing recorded', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    await registry.insertSharedProvider({
+      providerName: 'budget-shared',
+      displayName: 'Budget shared',
+      harness: null,
+      // 500 shared hosts: ccbox baseline (14) + 500 shared + 1 candidate
+      // = 515 > 512 (MAX_RULES). Without the shared leg the projection
+      // counts 15 and the approval would have been accepted.
+      hosts: Array.from({ length: 500 }, (_, i) => `sh${i}.example.com`),
+      envVar: 'OPENAI_API_KEY',
+      createdBy: 'admin-sub',
+    });
+    registry.agentSharedProviders.set(agentA.id, ['budget-shared']);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        networkGlobalAllow: ['*'],
+        drafts: createFakeDraftPolicyGateway({
+          chunks: [
+            draftChunk({
+              chunkId: 'shared-budget',
+              endpoints: [{ host: 'api.example.com', port: 443 }],
+            }),
+          ],
+        }),
+        // The registries wired exactly like index.ts/app.ts: the guard's
+        // host producer is DERIVED from this store inside createApp.
+        sharedRegistry: registry,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: decideUrl(agentA, 'shared-budget', 'approve'),
+        payload: {},
+      });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'network_request_rule_budget_exceeded');
+      // Nothing recorded (the row would be the brick's evidence).
+      expect(await store.listApprovedNetworkRules(agentA.id)).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('the same approval without the shared-host leg is accepted (the guard did not over-tighten)', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        networkGlobalAllow: ['*'],
+        drafts: createFakeDraftPolicyGateway({
+          chunks: [
+            draftChunk({
+              chunkId: 'no-shared',
+              endpoints: [{ host: 'api.example.com', port: 443 }],
+            }),
+          ],
+        }),
+        sharedRegistry: registry,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: decideUrl(agentA, 'no-shared', 'approve'),
+        payload: {},
+      });
+      expect(res.statusCode).toBe(200);
+      expect(await store.listApprovedNetworkRules(agentA.id)).toEqual([
+        { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('vanished sandbox -> 404 network_request_not_found', async () => {
     ctx = await setup({
       gateway: { failWith: () => new SdkError('not_found', 'sandbox gone') },
@@ -809,6 +1002,73 @@ describe('POST …/approve', () => {
     await failing.close();
   });
 
+  // #171 security round 1: the pre-decision guard cannot see an approval
+  // that lands between its read and the gateway call — the pre-record
+  // re-check must catch it and SKIP the insert (the gateway decision
+  // stands, the composition stays within MAX_RULES). Simulated: the
+  // store's approved list is empty for the pre-decision read and floods
+  // an over-budget set afterwards (the concurrent approval).
+  it('a budget consumed between the guard and the record is re-checked: 200, recording skipped, no brick', async () => {
+    const lines: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        lines.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    ctx = await setup();
+    let reads = 0;
+    let recorded = 0;
+    const base = ctx.store;
+    const racing = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store: {
+          ...base,
+          listApprovedNetworkRules: async (_agentId: string) => {
+            reads += 1;
+            // Call 1 = the pre-decision guard (empty); every later read
+            // (the pre-record re-check) sees the concurrent approval's
+            // over-budget set.
+            if (reads === 1) {
+              return [];
+            }
+            return Array.from({ length: 505 }, (_, i) => ({
+              host: `h${i}.example.com`,
+              port: 443,
+              binaries: ['/usr/bin/curl'],
+            }));
+          },
+          recordApprovedNetworkRule: async (input: ApprovedRuleRowInput) => {
+            recorded += 1;
+            await base.recordApprovedNetworkRule(input);
+          },
+        } as unknown as AgentStore,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        drafts: createFakeDraftPolicyGateway(),
+      },
+      logger: buildLoggerOptions('info', stream),
+    });
+    const res = await withSession(
+      racing,
+      OWNER,
+    )({
+      method: 'POST',
+      url: `/api/agents/${ctx.agentA.id}/network-requests/allow_github_com_80/approve`,
+      payload: {},
+    });
+    // The decision already succeeded gateway-side: success never turns
+    // into an error (the record-failure absorb shape).
+    expect(res.statusCode).toBe(200);
+    expect(res.json().decision).toBe('approved');
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(recorded).toBe(0);
+    expect(lines.join('')).toContain('recording skipped');
+    await racing.close();
+  });
+
   it('sentinel: no reviewToken in any response body or captured log line', async () => {
     const lines: string[] = [];
     const stream = new Writable({
@@ -880,7 +1140,9 @@ describe('POST …/approve', () => {
       });
       expect(res.statusCode).toBe(200);
       const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
-      expect(rows).toEqual([{ host: 'example.com', port: 443, binaries: ['/usr/bin/curl'] }]);
+      expect(rows).toEqual([
+        { host: 'example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+      ]);
     },
   );
 
@@ -1156,12 +1418,13 @@ describe('memory approved-rule store (#111)', () => {
       ],
       binaries: ['/usr/bin/curl'],
       approvedBy: 'user-1',
+      origin: 'denial',
     });
     // The memory twin must mirror the SQL filter exactly (round-2 L5): the
     // case variant collapses onto the normalized row, and the empty-host /
     // zero-port / IP endpoints never become rules.
     expect(await store.listApprovedNetworkRules(agentA.id)).toEqual([
-      { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'] },
+      { host: 'api.example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
     ]);
   });
 });
@@ -1190,5 +1453,161 @@ describe('deriveApplyNote (#111)', () => {
     expect(deriveApplyNote({ mode: 'live', runningHarnessPicksUp: 'not-until-restart' })).toBe(
       'restart-required',
     );
+  });
+});
+
+// #91 site 4 — M1 regression: the pending-review projection reads the ceiling
+// PER REQUEST through the provider, so an admin edit flips
+// `blockedByPolicy`/`blockedHosts` on the next list call WITHOUT
+// re-registering routes (the boot-time-closure defect the plan review found).
+describe('admin network ceiling in the review projection (#91)', () => {
+  const CHUNK = 'allow_example_com_443';
+
+  function mutableProvider(initial: CeilingState) {
+    let state = initial;
+    return {
+      provider: { get: async () => state, invalidate: () => {} },
+      set(next: CeilingState) {
+        state = next;
+      },
+    };
+  }
+
+  async function setupWithProvider(state: CeilingState, chunkHost = 'example.com') {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const gateway = createFakeDraftPolicyGateway({
+      chunks: [draftChunk({ chunkId: CHUNK, endpoints: [{ host: chunkHost, port: 443 }] })],
+    });
+    const mutable = mutableProvider(state);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        networkGlobalAllow: ['*'],
+        networkCeiling: mutable.provider,
+        drafts: gateway,
+      },
+    });
+    return { app, agentA, mutable, gateway };
+  }
+
+  it('one provider instance feeds both the review list and the effective-policy report', async () => {
+    // app.ts wires the SAME provider into the agent routes and the review
+    // routes (boundary review r1 L3): one instance per app, so an admin
+    // write's invalidate() reaches every surface. Two gets prove both sites
+    // consumed it — a per-site second instance would still pass the state
+    // assertions above but not this call count.
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const provider = vi.fn(async () => ({
+      globalAllow: ['*'] as readonly string[],
+      globalBlock: [] as readonly string[],
+      source: 'env' as const,
+    }));
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        networkGlobalAllow: ['*'],
+        networkCeiling: { get: provider, invalidate: () => {} },
+        drafts: createFakeDraftPolicyGateway({ chunks: [draftChunk({ chunkId: 'c1' })] }),
+      },
+    });
+    try {
+      await withSession(app, OWNER)({ method: 'GET', url: requestsUrl(agentA) });
+      expect(provider).toHaveBeenCalledTimes(1);
+      await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}/effective-policy`,
+      });
+      expect(provider).toHaveBeenCalledTimes(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a ceiling change flips blockedByPolicy on the next list call (no route re-registration)', async () => {
+    const { app, agentA, mutable } = await setupWithProvider({
+      globalAllow: ['*'],
+      globalBlock: [],
+      source: 'env',
+    });
+    try {
+      const first = await withSession(app, OWNER)({ method: 'GET', url: requestsUrl(agentA) });
+      expect(first.statusCode).toBe(200);
+      expect(first.json().requests[0].blockedByPolicy).toBe(false);
+
+      mutable.set({ globalAllow: ['*'], globalBlock: ['example.com'], source: 'database' });
+
+      const second = await withSession(app, OWNER)({ method: 'GET', url: requestsUrl(agentA) });
+      expect(second.statusCode).toBe(200);
+      expect(second.json().requests[0].blockedByPolicy).toBe(true);
+      expect(second.json().requests[0].blockedHosts).toEqual(['example.com']);
+
+      // The ORIGINAL M1 defect was an allowlist change (a boot-time closure
+      // would keep admitting the host); pin that flip too, not only the
+      // blocklist one.
+      mutable.set({ globalAllow: ['github.com'], globalBlock: [], source: 'database' });
+      const third = await withSession(app, OWNER)({ method: 'GET', url: requestsUrl(agentA) });
+      expect(third.statusCode).toBe(200);
+      expect(third.json().requests[0].blockedByPolicy).toBe(true);
+      expect(third.json().requests[0].blockedHosts).toEqual(['example.com']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a blocklisted host: non-admin approve -> 403, admin approve -> 200', async () => {
+    const { app, agentA } = await setupWithProvider({
+      globalAllow: ['*'],
+      globalBlock: ['example.com'],
+      source: 'database',
+    });
+    try {
+      const refused = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: decideUrl(agentA, CHUNK, 'approve'), payload: {} });
+      expect(refused.statusCode).toBe(403);
+      expectErrorBody(refused.json(), 'network_request_blocked_by_policy');
+
+      const allowed = await withSession(
+        app,
+        ADMIN,
+      )({ method: 'POST', url: decideUrl(agentA, CHUNK, 'approve'), payload: {} });
+      expect(allowed.statusCode).toBe(200);
+      expect(allowed.json().decision).toBe('approved');
+      // The decided projection carries the verdict the UI renders.
+      expect(allowed.json().decided.blockedByPolicy).toBe(true);
+      expect(allowed.json().decided.blockedHosts).toEqual(['example.com']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a blocked wildcard covers the chunk subdomain in the projection, not the apex', async () => {
+    const { app, agentA } = await setupWithProvider(
+      { globalAllow: ['*'], globalBlock: ['*.example.com'], source: 'database' },
+      'api.example.com',
+    );
+    try {
+      const res = await withSession(app, OWNER)({ method: 'GET', url: requestsUrl(agentA) });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().requests[0].blockedByPolicy).toBe(true);
+      expect(res.json().requests[0].blockedHosts).toEqual(['api.example.com']);
+    } finally {
+      await app.close();
+    }
   });
 });

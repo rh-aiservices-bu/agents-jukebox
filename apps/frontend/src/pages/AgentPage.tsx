@@ -39,6 +39,7 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { AgentConfigTab } from '../components/AgentConfigTab';
 import { AgentLifecycleActions } from '../components/AgentLifecycleActions';
+import { AgentPolicyPanel } from '../components/AgentPolicyPanel';
 import { AgentSharingTab } from '../components/AgentSharingTab';
 import { AgentStatusLabel } from '../components/AgentStatusLabel';
 import { DeleteAgentModal } from '../components/DeleteAgentModal';
@@ -91,7 +92,9 @@ export function AgentPage() {
 
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [reloadKey, setReloadKey] = useState(0);
-  const [activeTab, setActiveTab] = useState<'terminal' | 'sharing' | 'configuration'>('terminal');
+  const [activeTab, setActiveTab] = useState<'terminal' | 'sharing' | 'configuration' | 'policy'>(
+    'terminal',
+  );
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
 
@@ -248,7 +251,9 @@ export function AgentPage() {
       <PageSection isFilled>
         <Tabs
           activeKey={activeTab}
-          onSelect={(_e, k) => setActiveTab(k as 'terminal' | 'sharing' | 'configuration')}
+          onSelect={(_e, k) =>
+            setActiveTab(k as 'terminal' | 'sharing' | 'configuration' | 'policy')
+          }
           aria-label="Agent sections"
           mountOnEnter
         >
@@ -289,6 +294,14 @@ export function AgentPage() {
           <Tab eventKey="configuration" title={<TabTitleText>Configuration</TabTitleText>}>
             <AgentConfigTab agent={agent} status={status} canManage={canManage} isAdmin={isAdmin} />
           </Tab>
+          {/* #93 — the admin-only advanced policy panel. Session-gated
+              (presentation only); the backend re-decides on every call
+              (invariant 8). */}
+          {isAdmin && (
+            <Tab eventKey="policy" title={<TabTitleText>Policy</TabTitleText>}>
+              <AgentPolicyPanel agentId={agent.id} />
+            </Tab>
+          )}
         </Tabs>
       </PageSection>
       {isEditOpen && (

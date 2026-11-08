@@ -18,6 +18,8 @@ import {
   normalizeAgentHost,
   PRINCIPAL_TYPES,
   type PrincipalType,
+  SHARED_PROVIDERS_MAX,
+  SHARED_REGISTRY_TEXT_MAX_LENGTH,
   STORAGE_MODES,
   type StorageMode,
   type UpdateAgentConfigRequest,
@@ -296,4 +298,46 @@ export function parseUpdateConfigBody(body: unknown): Validated<UpdateAgentConfi
     return v;
   }
   return ok({ allowedHosts: [...new Set(hosts)].sort(), env });
+}
+
+// #92 — the per-agent shared-provider replace-set body: one key, an array
+// bounded by SHARED_PROVIDERS_MAX (the sibling-array discipline —
+// `parseReplaceSharesBody`'s AGENT_SHARES_MAX), of bounded strings, deduped
+// in one pass with a Set (first occurrence wins — the set is a PK pair).
+// Empty array is valid (detach-all).
+export function parseReplaceSharedProvidersBody(
+  body: unknown,
+): Validated<{ providerNames: string[] }> {
+  if (!isPlainObject(body)) {
+    return fail('invalid_body', 'request body must be a JSON object');
+  }
+  if (!hasOnlyKeys(body, ['providerNames'])) {
+    return fail('invalid_body', 'request body contains an unsupported field');
+  }
+  if (!Array.isArray(body.providerNames) || body.providerNames.length > SHARED_PROVIDERS_MAX) {
+    return fail(
+      'invalid_shared_providers',
+      `providerNames must be an array of at most ${SHARED_PROVIDERS_MAX} registered provider names`,
+    );
+  }
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const member of body.providerNames) {
+    if (
+      typeof member !== 'string' ||
+      member.length < 1 ||
+      member.length > SHARED_REGISTRY_TEXT_MAX_LENGTH ||
+      hasControlChar(member)
+    ) {
+      return fail(
+        'invalid_shared_providers',
+        `providerNames entries must be 1-${SHARED_REGISTRY_TEXT_MAX_LENGTH} characters without control characters`,
+      );
+    }
+    if (!seen.has(member)) {
+      seen.add(member);
+      names.push(member);
+    }
+  }
+  return ok({ providerNames: names });
 }

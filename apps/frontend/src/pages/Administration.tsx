@@ -1,9 +1,16 @@
 /**
- * Administration (#75) — admin-only empty page; the harness catalog and
- * platform settings arrive in later milestones.
+ * Administration (#75; #90 fills it with the harness catalog; #91 adds the
+ * global network policy; #94 adds the quotas section; #92 adds the shared
+ * provider/volume registries) — admin-only page. The shell (masthead, nav,
+ * route guard) lives in `App.tsx`.
  */
-import { EmptyState, EmptyStateBody, PageSection, Title } from '@patternfly/react-core';
-import CogIcon from '@patternfly/react-icons/dist/esm/icons/cog-icon';
+import { PageSection, Title } from '@patternfly/react-core';
+import { AdvisorIndicator } from '../components/AdvisorIndicator';
+import { GlobalNetworkPolicySection } from '../components/GlobalNetworkPolicySection';
+import { HarnessCatalogSection } from '../components/HarnessCatalogSection';
+import { QuotasSection } from '../components/QuotasSection';
+import { SharedProvidersSection } from '../components/SharedProvidersSection';
+import { SharedVolumesSection } from '../components/SharedVolumesSection';
 
 export function Administration() {
   return (
@@ -12,11 +19,20 @@ export function Administration() {
         <Title headingLevel="h2">Administration</Title>
       </PageSection>
       <PageSection isFilled>
-        <EmptyState titleText="Nothing to administer yet" headingLevel="h3" icon={CogIcon}>
-          <EmptyStateBody>
-            The harness catalog and platform settings will appear here.
-          </EmptyStateBody>
-        </EmptyState>
+        <HarnessCatalogSection />
+      </PageSection>
+      {/* #92 — the shared provider/volume registries, between the catalog
+          and the policy/quotas sections. */}
+      <PageSection isFilled>
+        <SharedProvidersSection />
+      </PageSection>
+      <PageSection isFilled>
+        <SharedVolumesSection />
+      </PageSection>
+      <PageSection>
+        <AdvisorIndicator />
+        <GlobalNetworkPolicySection />
+        <QuotasSection />
       </PageSection>
     </>
   );

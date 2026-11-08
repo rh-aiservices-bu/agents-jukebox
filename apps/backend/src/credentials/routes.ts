@@ -15,13 +15,23 @@
 
 import { randomUUID } from 'node:crypto';
 
-import type { AgentCredential } from '@agents-jukebox/shared';
+import {
+  type AgentCredential,
+  type Harness,
+  type HarnessCatalogEntry,
+  parseProfileTemplate,
+} from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import { type AgentErrorBody, agentError, type LoadAgentForUser } from '../agents/access.js';
-import type { GatewayClient } from '../gateway/client.js';
+import type { GatewayClient, ProfileInit } from '../gateway/client.js';
 import { errorCode } from '../gateway/client.js';
-import { credentialProviderName, generateCredentialProfile } from './profiles.js';
+import {
+  applyProfileTemplate,
+  credentialProviderName,
+  generateCredentialProfile,
+  type ProfileTemplateInputs,
+} from './profiles.js';
 import { registerSecret } from './scrub.js';
 import type { CredentialStore } from './store.js';
 import { parseCreateCredentialBody } from './validation.js';
@@ -40,6 +50,11 @@ export interface CredentialRouteDeps {
   // #85 § Design 4: always bumps so `restartRequired` becomes true; this
   // issue does not compute or cache the flag.
   bumpConfigVersion: (agentId: string) => Promise<unknown>;
+  // #90 (9.4) — the agent harness's catalog row, read once per create: a
+  // non-NULL `profileTemplate` is the provider profile's base. Optional so
+  // DB-free credential tests stay unchanged; absent = today's generated
+  // profile only.
+  getHarness?: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
 }
 
 export const CREDENTIAL_BODY_MAX_BYTES = 64 * 1024;
@@ -80,8 +95,30 @@ function credentialRouteErrorHandler(
   reply.code(500).send(agentError('internal', 'internal error'));
 }
 
+/** The 9.4 profile-template merge: re-validate the stored template (defence
+ *  in depth — the admin write path already enforced the allow-list) and use
+ *  it as the profile base; an invalid stored template is ignored with a
+ *  warn (field paths only, never a value) so the catalog can never block a
+ *  credential create. */
+function profileWithTemplate(
+  req: FastifyRequest,
+  base: ProfileInit,
+  template: unknown,
+  inputs: ProfileTemplateInputs,
+): ProfileInit {
+  const parsed = parseProfileTemplate(template);
+  if (!parsed.ok) {
+    req.log.warn(
+      { reason: parsed.message },
+      'agent credential: harness profile template ignored (it failed validation)',
+    );
+    return base;
+  }
+  return applyProfileTemplate(base, parsed.value, inputs);
+}
+
 export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialRouteDeps): void {
-  const { store, gateway, loadAgentForUser, bumpConfigVersion } = deps;
+  const { store, gateway, loadAgentForUser, bumpConfigVersion, getHarness } = deps;
 
   // 1. List — shared may read (requireOwner: false). Never `providerName`,
   // never a value.
@@ -139,13 +176,25 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
           }
           throw err;
         }
-        const profile = generateCredentialProfile({
+        const baseProfile = generateCredentialProfile({
           harness: lookup.agent.harness,
           providerName,
           credentialName: fields.name,
           envVar: fields.envVar,
           hosts: fields.hosts,
         });
+        // #90 (9.4): the harness catalog's profile template, when set, is the
+        // profile base — the request's env var and hosts still drive the
+        // credential entry and the endpoint list (applyProfileTemplate).
+        const harnessRow = await getHarness?.(lookup.agent.harness);
+        const profile =
+          harnessRow?.profileTemplate == null
+            ? baseProfile
+            : profileWithTemplate(req, baseProfile, harnessRow.profileTemplate, {
+                providerName,
+                envVar: fields.envVar,
+                hosts: fields.hosts,
+              });
         try {
           const imported = await gateway.importPlatformProfiles([{ profile, source: 'console' }]);
           const failed = imported.diagnostics.some((d) => d.severity === 'error');

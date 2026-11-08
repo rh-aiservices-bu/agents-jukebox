@@ -17,12 +17,17 @@ import type {
   AgentStatus,
   EffectivePolicy,
   Harness,
+  HarnessCatalogEntry,
   NetworkPolicyRule,
 } from '@agents-jukebox/shared';
-import { isReservedAgentEnvName } from '@agents-jukebox/shared';
+import { isReservedAgentEnvName, NAME_MAX_LENGTH, NAME_PATTERN } from '@agents-jukebox/shared';
 import type { HarnessRuntimeConfig } from '../config.js';
 import { AgentNotFoundError } from '../db/index.js';
-import { AGENT_HOME_MOUNT_PATH, composeAgentDriverConfig } from '../driver-config.js';
+import {
+  AGENT_HOME_MOUNT_PATH,
+  composeAgentDriverConfig,
+  SHARED_MOUNT_ROOT,
+} from '../driver-config.js';
 import {
   AGENT_RESTART_POLICY,
   type AgentCreateRequest,
@@ -33,8 +38,14 @@ import {
   type SandboxSummary,
 } from '../gateway/client.js';
 import { harnessEnvironment } from '../launch/inference-env.js';
-import { composeAgentPolicy } from '../policy/filesystem.js';
+import { type AgentPolicy, composeAgentPolicy } from '../policy/filesystem.js';
 import { composeEffectiveNetworkPolicy } from '../policy/network.js';
+import { type NetworkCeilingProvider, resolveCeiling } from '../policy/network-ceiling.js';
+import {
+  overrideToAgentPolicy,
+  type PolicyOverride,
+  parsePolicyOverrideYaml,
+} from '../policy/override.js';
 import type { AgentStore } from './store.js';
 import { AGENT_LABEL_KEY } from './volumes.js';
 
@@ -103,6 +114,24 @@ export function projectAgentStatus(
     default:
       return 'error';
   }
+}
+
+/** #94 — the max-running cap's count: one projection per agent, `running` and
+ *  `starting` occupy a slot (`off`/`stopping`/`error` do not — the status
+ *  model, api.md § Status projection). Pure so the start route and the
+ *  `GET /api/quotas` usage share one definition. */
+export function countActiveAgents(
+  agents: readonly Agent[],
+  statusMap: Map<string, SandboxSummary>,
+): number {
+  let active = 0;
+  for (const agent of agents) {
+    const status = projectAgentStatus(statusMap.get(agent.sandboxName) ?? null, agent.id);
+    if (status === 'running' || status === 'starting') {
+      active += 1;
+    }
+  }
+  return active;
 }
 
 // --- D4: per-transition requestId -------------------------------------------
@@ -178,6 +207,41 @@ export function composeAgentEnvironment(
   return merged;
 }
 
+/**
+ * #92 r1 M4 — the shared-volume mount path must be granted in the
+ * filesystem policy an override replaces: the driver config still mounts
+ * `/sandbox/shared/<name>` (startup-only policy, invariant 2), so an
+ * override whose `readWrite` omits it would launch a sandbox that gets
+ * EACCES on storage the UI says is attached. Unions the mount into
+ * `readWrite` (deduped) and applies the same name assertion
+ * `composeAgentPolicy` does — a stored name outside NAME_PATTERN is a
+ * server-side composition bug, not a client error.
+ */
+function withSharedMountGranted(policy: AgentPolicy, sharedName: string | undefined): AgentPolicy {
+  if (sharedName === undefined) {
+    return policy;
+  }
+  if (
+    sharedName.length === 0 ||
+    sharedName.length > NAME_MAX_LENGTH ||
+    !NAME_PATTERN.test(sharedName)
+  ) {
+    throw new Error(
+      `shared volume name violates the agent name pattern: ${JSON.stringify(sharedName)}`,
+    );
+  }
+  const mount = `${SHARED_MOUNT_ROOT}/${sharedName}`;
+  return {
+    ...policy,
+    filesystem: {
+      ...policy.filesystem,
+      readWrite: policy.filesystem.readWrite.includes(mount)
+        ? policy.filesystem.readWrite
+        : [...policy.filesystem.readWrite, mount],
+    },
+  };
+}
+
 export function composeAgentCreateRequest(input: {
   agent: Agent;
   workspace: string;
@@ -188,6 +252,16 @@ export function composeAgentCreateRequest(input: {
   // filtered); mapped to the proto network_policies by the gateway mapper.
   networkPolicy: readonly NetworkPolicyRule[];
   requestId: string;
+  // #93 — the admin's stored policy override (fs/landlock/process only,
+  // OQ1; already validated at the PUT boundary and re-validated
+  // fail-closed by the caller). Absent = the composer's default policy,
+  // byte-identical to pre-#93.
+  policyOverride?: PolicyOverride;
+  // #92 — the agent's registered shared volume (D6): mounted by
+  // `composeAgentDriverConfig` at `/sandbox/shared/<name>` and granted in
+  // the filesystem policy's `read_write` by `composeAgentPolicy`. Absent =
+  // a private-mode agent, byte-identical to pre-#92.
+  sharedVolumeName?: string;
 }): AgentCreateRequest {
   return {
     name: input.agent.sandboxName,
@@ -199,11 +273,27 @@ export function composeAgentCreateRequest(input: {
       template: {
         image: input.runtime.image,
         resources: { limits: { cpu: input.runtime.cpu, memory: input.runtime.memory } },
-        driverConfig: composeAgentDriverConfig({ agentClaim: input.agent.volumeName }),
+        driverConfig: composeAgentDriverConfig({
+          agentClaim: input.agent.volumeName,
+          ...(input.sharedVolumeName !== undefined
+            ? { shared: { name: input.sharedVolumeName, claimName: input.sharedVolumeName } }
+            : {}),
+        }),
       },
       environment: input.environment,
+      // #93 — an override replaces the fs/landlock/process block only
+      // (OQ1); the networkPolicies map is ALWAYS composer-owned.
+      // #92 r1 M4 — the override must never silently drop the shared-volume
+      // grant while `composeAgentDriverConfig` still mounts the claim: the
+      // mount path is unioned into the override's readWrite (deduped; the
+      // same NAME_PATTERN/length assertion composeAgentPolicy applies).
       policy: {
-        ...composeAgentPolicy({}),
+        ...(input.policyOverride !== undefined
+          ? withSharedMountGranted(
+              overrideToAgentPolicy(input.policyOverride),
+              input.sharedVolumeName,
+            )
+          : composeAgentPolicy({ sharedName: input.sharedVolumeName })),
         networkPolicies: composeNetworkPolicies(input.networkPolicy),
       },
       providers: input.providers,
@@ -303,7 +393,11 @@ export function createAgentRuntime(deps: {
   gateway: AgentRuntimeGateway;
   store: Pick<
     AgentStore,
-    'bumpGeneration' | 'getConfig' | 'markConfigApplied' | 'listApprovedNetworkRules'
+    | 'bumpGeneration'
+    | 'getConfig'
+    | 'markConfigApplied'
+    | 'listApprovedNetworkRules'
+    | 'getPolicyOverride'
   >;
   config: {
     workspace: string;
@@ -314,15 +408,45 @@ export function createAgentRuntime(deps: {
     // error, not an open ceiling.
     networkGlobalAllow: readonly string[];
   };
+  // #91 — the live ceiling source (the TTL provider over the admin-saved
+  // row); absent = `config.networkGlobalAllow` above, so the create path
+  // behaves exactly as before for a DB-free app. Deliberately NOT inside
+  // `config`: that bag is plain data, this is an I/O source.
+  networkCeiling?: NetworkCeilingProvider;
   readSharedEnv: () => Promise<Record<string, string>>;
   // #87 — the credential relay's provider names for one agent, read at
   // create/recreate (attach by name; a credential added to a running
   // sandbox takes effect on the next recreate — exactly what
   // `restartRequired` communicates). Faked by tests like `readSharedEnv`.
   listCredentialProviders: (agentId: string) => Promise<string[]>;
+  // #92 — the agent's attached shared providers: names feed the spec's
+  // providers array, hosts feed the composer's fourth source. Read fail-loud
+  // like listCredentialProviders: a failed read is `agent_runtime_failed`,
+  // never a silent empty list. Optional so DB-free test apps stay unchanged;
+  // production always wires it (index.ts).
+  listSharedProviders?: (
+    agentId: string,
+  ) => Promise<Array<{ providerName: string; hosts: readonly string[] }>>;
+  // #90 — the DB-backed harness catalog row for one harness: image and
+  // resources come from the admin-curated row, `undefined` falls back to
+  // `config.harnessCatalog` (the compiled defaults). Deliberately NOT
+  // filtered on `enabled` here: disabling gates NEW creates (the route),
+  // never an existing agent's start/recreate. Required — a forgotten
+  // wiring is a compile error, not a silently stale image.
+  getHarness: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
   deleteTimeoutMs: number;
 }): AgentRuntime {
-  const { gateway, store, config, readSharedEnv, listCredentialProviders, deleteTimeoutMs } = deps;
+  const {
+    gateway,
+    store,
+    config,
+    networkCeiling,
+    readSharedEnv,
+    listCredentialProviders,
+    listSharedProviders,
+    getHarness,
+    deleteTimeoutMs,
+  } = deps;
 
   async function getSandboxOrNull(name: string): Promise<SandboxSummary | null> {
     try {
@@ -361,11 +485,32 @@ export function createAgentRuntime(deps: {
     }
     // #86: compose the effective network policy from the SAME config read
     // as the env above (policy and env stay consistent — the TOCTOU guard
-    // at the applied-marker step is untouched). A stored wildcard host (a
-    // pre-#86 row) surfaces as a sanitized 502 with the cause logged —
+    // at the applied-marker step is untouched). A typed wildcard host (a
+    // pre-#86 config row) surfaces as a sanitized 502 with the cause logged —
     // fail-closed, never a silently unenforced host.
+    // #92 — the attached shared providers' names and hosts, read BEFORE the
+    // composition try with the `listCredentialProviders` try/catch shape
+    // below: a failed read is `agent_runtime_failed`, never a silent empty
+    // list (the hosts feed the composer's fourth source, the names the spec
+    // providers array).
+    let sharedProviderNames: string[] = [];
+    let sharedHosts: string[] = [];
+    if (listSharedProviders !== undefined) {
+      try {
+        const attached = await listSharedProviders(agent.id);
+        sharedProviderNames = attached.map((p) => p.providerName);
+        sharedHosts = attached.flatMap((p) => [...p.hosts]);
+      } catch (err) {
+        throw mapError(err);
+      }
+    }
     let networkRules: readonly NetworkPolicyRule[];
     try {
+      // #91 site 3 — the live ceiling (TTL provider over the admin-saved
+      // row), read inside the composition try so a cold provider failure is
+      // the sanitized `agent_runtime_failed` below: fail-closed, nothing
+      // unenforced launches.
+      const ceiling = await resolveCeiling(networkCeiling, config.networkGlobalAllow);
       const effective: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness } =
         composeEffectiveNetworkPolicy({
           harness: agent.harness,
@@ -376,13 +521,35 @@ export function createAgentRuntime(deps: {
           // question 2). A failed read surfaces as
           // `agent_runtime_failed` (fail-closed, below).
           approvedRules: await store.listApprovedNetworkRules(agent.id),
-          globalAllow: config.networkGlobalAllow,
+          // #92: the attached shared providers' declared hosts — the
+          // composer's fourth source, treated exactly like 'agent' (D4).
+          sharedHosts,
+          globalAllow: ceiling.globalAllow,
+          globalBlock: ceiling.globalBlock,
+          // #171: a stored row the composer cannot represent is dropped
+          // with a console.warn (the composeAgentEnvironment pattern
+          // above) instead of failing the create.
+          onDroppedRule: (drop) =>
+            console.warn(
+              `agent create: approved rule for agent ${agent.id} dropped ` +
+                `(unrepresentable host ${JSON.stringify(drop.host)}, port ${drop.port}, ` +
+                `reason ${drop.reason})`,
+            ),
         });
       networkRules = effective.network.rules;
     } catch (err) {
       throw new AgentRuntimeError('agent_runtime_failed', err);
     }
-    const runtime = config.harnessCatalog[agent.harness];
+    // #90 — the admin-curated catalog row supplies image/cpu/memory; a
+    // missing row falls back to the compiled defaults (the catalog is a
+    // curation layer, never a blocker for an existing agent). The read stays
+    // OUTSIDE the composition try, like the config read above: a database
+    // failure is the generic 500, never a misleading `agent_env_invalid`.
+    const catalogRow = await getHarness(agent.harness);
+    const runtime: HarnessRuntimeConfig =
+      catalogRow === undefined
+        ? config.harnessCatalog[agent.harness]
+        : { image: catalogRow.image, cpu: catalogRow.cpu, memory: catalogRow.memory };
     // The static per-harness MaaS provider (DEFAULT_PROVIDERS) stays
     // attached; the credential relay's provider names (#87) are additive.
     // Dedupe so a credential accidentally named like the static provider is
@@ -399,8 +566,33 @@ export function createAgentRuntime(deps: {
       throw mapError(err);
     }
     const providers = [
-      ...new Set([...(staticProvider ? [staticProvider] : []), ...credentialProviders]),
+      ...new Set([
+        ...(staticProvider ? [staticProvider] : []),
+        ...credentialProviders,
+        ...sharedProviderNames,
+      ]),
     ];
+    // #93 — the admin's stored policy override (fs/landlock/process only,
+    // OQ1). Applied at THIS create/recreate only (filesystem policy is
+    // startup-only, S2 §6); the networkPolicies map stays composer-owned.
+    // Fail-closed: a stored row is re-validated before it reaches the
+    // sandbox — a row that slipped past the PUT boundary (or a dialect
+    // change) surfaces as the sanitized `agent_runtime_failed`, never a
+    // silently default-composed sandbox. The read sits OUTSIDE the
+    // network composition try: a database failure is the generic 500,
+    // never a misleading runtime code.
+    const overrideRow = await store.getPolicyOverride(agent.id);
+    let policyOverride: PolicyOverride | undefined;
+    if (overrideRow !== undefined) {
+      const parsed = parsePolicyOverrideYaml(overrideRow.rawYaml);
+      if (!parsed.ok) {
+        throw new AgentRuntimeError(
+          'agent_runtime_failed',
+          new Error(`stored policy override failed validation: ${parsed.reason}`),
+        );
+      }
+      policyOverride = parsed.value;
+    }
     const requestId = agentRequestId({
       workspace: config.workspace,
       agentId: agent.id,
@@ -414,6 +606,11 @@ export function createAgentRuntime(deps: {
       environment,
       providers,
       networkPolicy: networkRules,
+      policyOverride,
+      // #92 — the registered shared volume (undefined = private mode): the
+      // mount + policy grant survive recreate/start|stop via this same
+      // composition path (D6).
+      sharedVolumeName: agent.sharedVolumeName ?? undefined,
       requestId,
     });
     // Recreate deletes, bumps the generation, then calls

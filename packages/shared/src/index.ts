@@ -39,12 +39,21 @@ export * from './agent-config.js';
 // Agent entity and shares (ADR-010, ADR-011, #77).
 export * from './agents.js';
 export * from './auth.js';
+// Admin global network policy wire types, the list bound and the path
+// builder (#91, 10.2). See global-network-policy.ts for the no-bare-`*`
+// rule and why the ceiling is non-secret.
+export * from './global-network-policy.js';
 // Per-harness network egress baselines (#71), derived from ccbox's
 // firewall-domains*.txt. See network-baselines.ts for provenance and the
 // refresh procedure.
 // Per-harness egress binaries for the credential relay (#87, ADR-012
 // § Amendment 2026-10-23). See harness-binaries.ts for provenance.
 export * from './harness-binaries.js';
+// Admin-curated harness catalog wire types, bounds, the invariant-5
+// image-pin rule and the profile-template guard (#90, 10.1). See
+// harness-catalog.ts for the template allow-list and why no credential
+// value can pass through it.
+export * from './harness-catalog.js';
 export * from './network-baselines.js';
 // Composed network-policy shapes (#86, 9.3): the console-side semantic
 // rule/host/policy types the composer and the effective-policy route emit.
@@ -53,5 +62,15 @@ export * from './network-policy.js';
 // Pending network-request review wire types and path builders (#111).
 // See network-requests.ts for the backend-only review-token rule.
 export * from './network-requests.js';
+// Admin advanced policy panel wire types and path builders (#93, 10.4).
+// See policy-admin.ts for the no-token rule and the audit-join shape.
+export * from './policy-admin.js';
+// DB-backed quotas singleton wire shapes and bounds (#94, 10.5). See
+// quotas.ts for the seed/sentinel and live-usage rules.
+export * from './quotas.js';
+// Shared provider/volume registries wire types and path builders (#92,
+// 10.3). See shared-registry.ts for the registry-key rule (D1) and the
+// metadata-only rule (invariant 3 — never a credential value).
+export * from './shared-registry.js';
 // Terminal bridge protocol constants (#81).
 export * from './term.js';

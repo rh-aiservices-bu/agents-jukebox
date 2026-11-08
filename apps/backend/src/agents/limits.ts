@@ -1,6 +1,9 @@
-// Per-user agent cap (#139, ADR-010 amendment). `AGENT_MAX_PER_USER` is a
+// Per-user agent caps (#139, ADR-010 amendments). `AGENT_MAX_PER_USER` is a
 // deploy-time value (chart `agentLimits.maxPerUser` / dev-install
-// `AGENT_MAX_PER_USER`); runtime admin adjustment is #141.
+// `AGENT_MAX_PER_USER`) — since #94 it is the SEED/fallback of the DB
+// `quotas` singleton (`db/stores/quotas-store.ts`), which is the enforcement
+// source once an administrator edits it; it still backs a DB-free app and the
+// boot seed (`seedQuotasFromEnv`). Per-user overrides remain #141.
 
 export interface AgentLimits {
   maxAgentsPerUser: number; // 0 = no cap

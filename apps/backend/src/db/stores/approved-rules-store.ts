@@ -1,14 +1,15 @@
-// `agent_approved_rules` SQL store (#111, ADR-012 § Amendment 2026-10-22):
-// the console's copy of what the gateway approved for one agent — one row
-// per (agent, chunk, endpoint) — recomposed on recreate/live-apply by 9.3
-// (the curated setPolicy REPLACES the whole policy, so a composition
-// without the stored rows would wipe every approved rule off a running
-// sandbox). Migration `007-agent-approved-rules.sql` owns the DDL —
-// `(agent_id, chunk_id, host, port)` PK, the agent FK CASCADE, and the
-// port CHECK. This module adds no migration and never stores a credential
-// value (invariant 3). Query shape follows `agent-credential-store.ts`:
-// `Queryable` first arg, a `<Row>` interface, `$n` parameters only, no
-// ORM, no pool singleton.
+// `agent_approved_rules` SQL store (#111, ADR-012 § Amendment 2026-10-22;
+// #93 adds the `origin` column and the audit read): the console's copy of
+// what the gateway approved for one agent — one row per (agent, chunk,
+// endpoint) — recomposed on recreate/live-apply by 9.3 (the curated
+// setPolicy REPLACES the whole policy, so a composition without the stored
+// rows would wipe every approved rule off a running sandbox). Migration
+// `007-agent-approved-rules.sql` owns the base DDL (011 adds `origin`
+// additively — never edit 007) — `(agent_id, chunk_id, host, port)` PK,
+// the agent FK CASCADE, and the port CHECK. This module adds no migration
+// and never stores a credential value (invariant 3). Query shape follows
+// `agent-credential-store.ts`: `Queryable` first arg, a `<Row>` interface,
+// `$n` parameters only, no ORM, no pool singleton.
 
 import {
   AGENT_ID_PATTERN,
@@ -22,6 +23,7 @@ interface ApprovedRuleRow {
   host: string;
   port: number;
   binaries: string[];
+  origin: string;
 }
 
 export interface ApprovedRuleRowInput {
@@ -31,18 +33,30 @@ export interface ApprovedRuleRowInput {
   endpoints: ReadonlyArray<{ host: string; port: number }>;
   binaries: readonly string[];
   approvedBy: string;
+  // #93/#112 (c): the chunk's gateway origin at decide time (`'denial'`
+  // for an egress-denied chunk — every pre-#93 row's DEFAULT — `'advisor'`
+  // for a policy-advisor proposal).
+  origin: 'denial' | 'advisor';
 }
 
 // Merge duplicate (host, port) rows — the PK is chunk-scoped, so two chunk
 // ids may approve the same host:port — by unioning `binaries`. Output is
-// shaped exactly #86's `ApprovedNetworkRule` (shared network-policy.ts).
+// shaped exactly #86's `ApprovedNetworkRule` (shared network-policy.ts);
+// the group's origin is the first-seen row's (a host:port approved by both
+// a denial and an advisor chunk keeps the first read's origin — the merge
+// is ORDER BY host, port, so this is deterministic).
 function mergeRows(rows: ApprovedRuleRow[]): ApprovedNetworkRule[] {
   const byHostPort = new Map<string, ApprovedNetworkRule>();
   for (const row of rows) {
     const key = `${row.host}\u0000${row.port}`;
     const existing = byHostPort.get(key);
     if (existing === undefined) {
-      byHostPort.set(key, { host: row.host, port: row.port, binaries: [...row.binaries] });
+      byHostPort.set(key, {
+        host: row.host,
+        port: row.port,
+        binaries: [...row.binaries],
+        origin: row.origin === 'advisor' ? 'advisor' : 'denial',
+      });
     } else {
       const merged = new Set([...existing.binaries, ...row.binaries]);
       existing.binaries = [...merged];
@@ -59,7 +73,7 @@ export async function listApprovedNetworkRules(
     return [];
   }
   const result = await db.query<ApprovedRuleRow>(
-    'SELECT host, port, binaries FROM agent_approved_rules WHERE agent_id = $1 ORDER BY host, port',
+    'SELECT host, port, binaries, origin FROM agent_approved_rules WHERE agent_id = $1 ORDER BY host, port',
     [agentId],
   );
   return mergeRows(result.rows);
@@ -104,10 +118,17 @@ export async function recordApprovedNetworkRule(
   if (endpoints.length === 0) {
     return;
   }
-  const values: unknown[] = [input.agentId, input.ruleName, input.binaries, input.approvedBy];
+  const values: unknown[] = [
+    input.agentId,
+    input.ruleName,
+    input.binaries,
+    input.approvedBy,
+    input.origin,
+  ];
   const rows: string[] = [];
   // $1 = agentId, $2 = ruleName, $3 = binaries (one array reused),
-  // $4 = approvedBy; each endpoint row binds its own chunkId/host/port.
+  // $4 = approvedBy, $5 = origin (#93); each endpoint row binds its own
+  // chunkId/host/port.
   for (const endpoint of endpoints) {
     const chunkIdParam = `$${values.length + 1}`;
     values.push(input.chunkId);
@@ -115,12 +136,45 @@ export async function recordApprovedNetworkRule(
     values.push(endpoint.host);
     const portParam = `$${values.length + 1}`;
     values.push(endpoint.port);
-    rows.push(`($1, ${chunkIdParam}, ${hostParam}, ${portParam}, $3, $2, $4)`);
+    rows.push(`($1, ${chunkIdParam}, ${hostParam}, ${portParam}, $3, $2, $4, $5)`);
   }
   await db.query(
-    `INSERT INTO agent_approved_rules (agent_id, chunk_id, host, port, binaries, rule_name, approved_by)
+    `INSERT INTO agent_approved_rules (agent_id, chunk_id, host, port, binaries, rule_name, approved_by, origin)
      VALUES ${rows.join(', ')}
      ON CONFLICT DO NOTHING`,
     values,
   );
+}
+
+// #93 — the audit join's console half (WHO approved; the gateway history
+// RPC corroborates when/what and carries no approver field). One row per
+// (chunk, host, port) approval with its rule name, approver sub and
+// timestamp, oldest first — the panel joins it on `chunkId`. Every stored
+// row IS an approval record (denial-origin and advisor-origin alike);
+// read-only, non-secret principal/policy data (invariant 3).
+export async function listApprovedRuleAudit(
+  db: Queryable,
+  agentId: string,
+): Promise<Array<{ chunkId: string; ruleName: string; approvedBy: string; approvedAt: string }>> {
+  if (!AGENT_ID_PATTERN.test(agentId)) {
+    return [];
+  }
+  const result = await db.query<{
+    chunk_id: string;
+    rule_name: string;
+    approved_by: string;
+    approved_at: Date;
+  }>(
+    `SELECT chunk_id, rule_name, approved_by, approved_at
+     FROM agent_approved_rules
+     WHERE agent_id = $1
+     ORDER BY approved_at`,
+    [agentId],
+  );
+  return result.rows.map((row) => ({
+    chunkId: row.chunk_id,
+    ruleName: row.rule_name,
+    approvedBy: row.approved_by,
+    approvedAt: row.approved_at.toISOString(),
+  }));
 }

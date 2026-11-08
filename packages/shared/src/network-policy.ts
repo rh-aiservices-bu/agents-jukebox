@@ -1,6 +1,7 @@
+import type { GlobalNetworkPolicySource } from './global-network-policy.js';
 import type { Harness } from './index.js';
 
-export type NetworkHostSource = 'baseline' | 'agent' | 'approved';
+export type NetworkHostSource = 'baseline' | 'agent' | 'approved' | 'advisor' | 'shared-provider';
 
 /** One composed OpenShell network rule — the console-side semantic shape.
  *  Field set = S11 Q1's verdict (spike branch ff9e6073); the L4 envelope
@@ -16,11 +17,17 @@ export interface ApprovedNetworkRule {
   host: string;
   port: number;
   binaries: readonly string[]; // the drafting chunk's binary list, not re-derived
+  // #93 (migration 011) — where the approval came from: `'denial'` for a
+  // chunk the egress policy denied (the only origin on 0.1.5), `'advisor'`
+  // for a chunk the gateway's policy advisor proposed. Recorded by the
+  // approve route and read back by the composer (an advisor-origin rule
+  // contributes the `'advisor'` source, not `'approved'`).
+  origin: 'denial' | 'advisor';
 }
 
 export interface EffectiveNetworkHost {
   host: string;
-  sources: readonly NetworkHostSource[]; // every contributor, order baseline → agent → approved
+  sources: readonly NetworkHostSource[]; // every contributor, order baseline → agent → shared-provider → approved/advisor
   allowed: boolean; // false = excluded from `rules`
   blockedByAdmin: boolean; // true iff the ceiling is the cause
 }
@@ -30,6 +37,15 @@ export interface EffectivePolicy {
   network: {
     mode: 'open' | 'allowlist';
     globalAllow: readonly string[]; // ['*'] when open
+    // #91 — the ceiling's blocklist echoed back (deny precedence: a host
+    // here is never a rule, whatever the mode or an allowlist match says).
+    // `[]` while the env fallback is in effect.
+    globalBlock: readonly string[];
+    // #91 — where the ceiling came from. Optional because the pure composer
+    // does not know the source; the effective-policy route decorates the
+    // response after composing (`database` = an admin-saved row, `env` =
+    // the deployment default).
+    globalAllowSource?: GlobalNetworkPolicySource;
     binaries: readonly string[]; // the S8 list the rules were built with
     rules: readonly NetworkPolicyRule[];
     hosts: readonly EffectiveNetworkHost[];

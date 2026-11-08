@@ -265,6 +265,11 @@ describe('AgentPage', () => {
           },
         },
         [`GET /api/agents/${AGENT_OWNED.id}/credentials`]: { status: 200, body: [] },
+        // #92 — the Configuration tab mounts the shared-providers section.
+        [`GET /api/agents/${AGENT_OWNED.id}/shared-providers`]: {
+          status: 200,
+          body: { attached: [], available: [] },
+        },
         [`GET /api/agents/${AGENT_OWNED.id}/network-requests`]: {
           status: 200,
           body: {
@@ -307,6 +312,11 @@ describe('AgentPage', () => {
         },
       },
       [`GET /api/agents/${AGENT_OWNED.id}/credentials`]: { status: 200, body: [] },
+      // #92 — the Configuration tab mounts the shared-providers section.
+      [`GET /api/agents/${AGENT_OWNED.id}/shared-providers`]: {
+        status: 200,
+        body: { attached: [], available: [] },
+      },
     });
     const mock = stubApi(handlers);
     renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });

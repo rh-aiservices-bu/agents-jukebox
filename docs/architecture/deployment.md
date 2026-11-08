@@ -141,7 +141,7 @@ console's own ServiceAccount namespace — leave it unset.
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `networkPolicy.globalAllow` | `AGENT_NETWORK_GLOBAL_ALLOW` | `["*"]` | The admin ceiling for agent egress, a JSON array. `["*"]` = open ceiling (no host blocked by the admin); a list of hosts = allowlist — entries may be hostnames or `*.domain` patterns (the ceiling matcher admits a wildcard's subdomains only; the apex must be listed explicitly). A bare `*` must be ALONE; an empty list is refused at backend boot (it would silently deny every host). The composer never emits wildcard rules for the sandbox (S11 Q1 probes 4/5 — a wildcard never matches through the supervisor DNS-mapping path on 0.1.5), so ceiling wildcards only widen what the admin admits. Applied at create/recreate and live on the PUT config path (a failed live apply always bumps `configVersion` so `restartRequired` stays the honest pending signal; a `PUT` whose status projection degrades to `error` — the running state is unproven — bumps when the request's hosts changed, an unchanged-hosts write has nothing to apply and does not bump; an `env` change is never live and also keeps it pending until the next recreate). PROVISIONAL until M10 10.2 (#90), which replaces it with the DB-backed global policy behind the same `globalAllow` input. Nil-safe in the chart: a release predating the key renders nothing and the backend's compiled-in `["*"]` applies. |
+| `networkPolicy.globalAllow` | `AGENT_NETWORK_GLOBAL_ALLOW` | `["*"]` | The seed/fallback admin ceiling for agent egress, a JSON array. Since M10 10.2 (#91) the effective ceiling is the DB-backed global policy an administrator saves under Administration (`/api/admin/network-policy`); precedence is **saved DB row > this value > the compiled-in `["*"]`**, and with no saved row the deployment behaves exactly as before. `["*"]` = open ceiling (no host blocked by the admin); a list of hosts = allowlist — entries may be hostnames or `*.domain` patterns (the ceiling matcher admits a wildcard's subdomains only; the apex must be listed explicitly). The saved policy also carries a blocklist (deny precedence: a host in both lists is blocked). A bare `*` must be ALONE; an empty list is refused at backend boot (it would silently deny every host). The composer never emits wildcard rules for the sandbox (S11 Q1 probes 4/5 — a wildcard never matches through the supervisor DNS-mapping path on 0.1.5), so ceiling wildcards only widen what the admin admits. Read through a 15 s TTL cache (invalidated immediately on the writing replica), so an admin edit reaches the effective-policy report, the PUT-config live apply, create/recreate and the pending-review projection within ~15 s — never a redeploy, and never a push into a running sandbox (the change applies at the agent's next create, recreate or configuration save). Applied at create/recreate and live on the PUT config path (a failed live apply always bumps `configVersion` so `restartRequired` stays the honest pending signal; a `PUT` whose status projection degrades to `error` — the running state is unproven — bumps when the request's hosts changed, an unchanged-hosts write has nothing to apply and does not bump; an `env` change is never live and also keeps it pending until the next recreate). Nil-safe in the chart: a release predating the key renders nothing and the backend's compiled-in `["*"]` applies. |
 
 ### `storageQuota.*` (#139)
 
@@ -456,7 +456,10 @@ number of times: it converges per-resource (create/update/leave alone)
 rather than deleting and re-creating everything on every call.
 
 This is deliberately **operator-invoked, never wired into console
-startup** — `apps/backend/src/index.ts` seeds nothing on boot. An
+startup** — provider profiles and templates are not seeded by
+`apps/backend/src/index.ts` on boot (the harness CATALOG is the one
+exception: its five rows are inserted INSERT-ONLY at boot from
+`DEFAULT_HARNESS_CATALOG`, never updating an existing row). An
 automatic reseed on every pod start would mean a profile edit
 mid-rollout silently changes what's live for in-flight sandboxes with
 no operator in the loop; re-seeding stays a decision someone makes, not
@@ -466,13 +469,21 @@ There is no equivalent step for agent sandboxes (#80, ADR-010
 amendment): an agent's create request is composed inline, from the
 harness catalog and the shared-env ConfigMap, at the moment the sandbox
 is created or recreated (`agents/runtime.ts`'s `createSandbox`) — never
-from a baked template. A harness-catalog image pin or a shared-env
-change (the two optional MaaS inference keys, `JUKEBOX_LLM_BASE_URL`
-and `JUKEBOX_LLM_MODEL` — #70; `overview.md` § Inference wiring; filled
-in by dev-install's `cluster.sh step_console` from
-`MAAS_HOST`/`MAAS_MODEL`) takes effect on the next console rollout with
-no re-seed step at all, and only affects *new* or *recreated* sandboxes
-— ADR-006's existing consequence, unchanged.
+from a baked template. The catalog rows are seeded INSERT-ONLY at boot
+(never clobbering an admin edit), so a release that bumps
+`DEFAULT_HARNESS_CATALOG` does not change an existing deployment's rows:
+apply the new image/resources with `PUT /api/admin/harnesses/:key` (or
+delete the row and restart to re-seed); the pod log warns once per
+divergent key at boot. A harness-catalog image pin bump therefore needs
+the admin PUT above (a rollout alone does not apply it — the insert-only
+seed never updates an existing row), and it only affects *new* or
+*recreated* sandboxes. A shared-env change (the two optional MaaS
+inference keys, `JUKEBOX_LLM_BASE_URL` and `JUKEBOX_LLM_MODEL` — #70;
+`overview.md` § Inference wiring; filled in by dev-install's
+`cluster.sh step_console` from `MAAS_HOST`/`MAAS_MODEL`) takes effect on
+the next console rollout with no re-seed step at all, and only affects
+*new* or *recreated* sandboxes — ADR-006's existing consequence,
+unchanged.
 
 ## Console login (Keycloak)
 

@@ -69,7 +69,7 @@ const ENDPOINT_KEYS = [
 // (snake_case for category, hyphenated for the NetworkAccessPreset shorthand
 // — matching the captured `gateway/profiles/*.yaml` fixtures exactly:
 // `category: source_control`, `access: read-write`, `enforcement: enforce`).
-const CATEGORY_MAP: Record<string, ProviderProfileCategory> = {
+export const PROFILE_CATEGORY_MAP: Record<string, ProviderProfileCategory> = {
   unspecified: ProviderProfileCategory.UNSPECIFIED,
   other: ProviderProfileCategory.OTHER,
   inference: ProviderProfileCategory.INFERENCE,
@@ -80,20 +80,20 @@ const CATEGORY_MAP: Record<string, ProviderProfileCategory> = {
   knowledge: ProviderProfileCategory.KNOWLEDGE,
 };
 
-const ACCESS_MAP: Record<string, NetworkAccessPreset> = {
+export const PROFILE_ACCESS_MAP: Record<string, NetworkAccessPreset> = {
   unspecified: NetworkAccessPreset.UNSPECIFIED,
   'read-only': NetworkAccessPreset.READ_ONLY,
   'read-write': NetworkAccessPreset.READ_WRITE,
   full: NetworkAccessPreset.FULL,
 };
 
-const ENFORCEMENT_MAP: Record<string, NetworkEnforcementMode> = {
+export const PROFILE_ENFORCEMENT_MAP: Record<string, NetworkEnforcementMode> = {
   unspecified: NetworkEnforcementMode.UNSPECIFIED,
   enforce: NetworkEnforcementMode.ENFORCE,
   audit: NetworkEnforcementMode.AUDIT,
 };
 
-const TLS_MAP: Record<string, NetworkTlsMode> = {
+export const PROFILE_TLS_MAP: Record<string, NetworkTlsMode> = {
   unspecified: NetworkTlsMode.UNSPECIFIED,
   skip: NetworkTlsMode.SKIP,
   terminate: NetworkTlsMode.TERMINATE,
@@ -209,14 +209,14 @@ function toEndpointInit(value: unknown, path: string): ProfileEndpointInit {
     port: asNumber(obj.port, childPath(path, 'port')),
     protocol: asOptionalString(obj.protocol, childPath(path, 'protocol'), ''),
     path: asOptionalString(obj.path, childPath(path, 'path'), ''),
-    access: mapEnum(ACCESS_MAP, access, childPath(path, 'access'), 'access'),
+    access: mapEnum(PROFILE_ACCESS_MAP, access, childPath(path, 'access'), 'access'),
     enforcement: mapEnum(
-      ENFORCEMENT_MAP,
+      PROFILE_ENFORCEMENT_MAP,
       enforcement,
       childPath(path, 'enforcement'),
       'enforcement',
     ),
-    tls: mapEnum(TLS_MAP, tls, childPath(path, 'tls'), 'tls'),
+    tls: mapEnum(PROFILE_TLS_MAP, tls, childPath(path, 'tls'), 'tls'),
     allowUninspectedCredentials: asOptionalBoolean(
       obj.allow_uninspected_credentials,
       childPath(path, 'allow_uninspected_credentials'),
@@ -251,7 +251,7 @@ export function toProfileInit(yaml: unknown): ProfileInit {
     id: asString(root.id, 'id'),
     displayName: asOptionalString(root.display_name, 'display_name', ''),
     description: asOptionalString(root.description, 'description', ''),
-    category: mapEnum(CATEGORY_MAP, category, 'category', 'category'),
+    category: mapEnum(PROFILE_CATEGORY_MAP, category, 'category', 'category'),
     credentials: asArray(root.credentials ?? [], 'credentials').map((c, i) =>
       toCredentialInit(c, indexPath('credentials', i)),
     ),

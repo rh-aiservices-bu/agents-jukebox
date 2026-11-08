@@ -1,8 +1,9 @@
 // Effective network policy composition (#86, 9.3, ADR-012): the admin
 // ceiling (`BackendConfig.networkGlobalAllow`) filters the union of the
-// harness baseline (#71), the agent's allowed hosts (#85) and the approved
-// pending-rule chunks (#111) into the composed rule set. Field semantics
-// are pinned by the S11 spike verdict (branch ff9e6073,
+// harness baseline (#71), the agent's allowed hosts (#85), the attached
+// shared providers' declared hosts (#92, source 'shared-provider') and the
+// approved pending-rule chunks (#111) into the composed rule set. Field
+// semantics are pinned by the S11 spike verdict (branch ff9e6073,
 // docs/project/spikes/S11-network-policy.md): a wildcard host never
 // matches through the supervisor DNS-mapping path on 0.1.5 (Q1 probes
 // 4/5), so a `*.` entry is unrepresentable and throws; enforcement unset
@@ -14,7 +15,12 @@
 // invariant violation — a server-side composition bug or a stored row
 // that predates #86, mapped to a sanitized 500/502 by the callers, never
 // a client error body (the PUT route's pre-persist compose is the one
-// deliberate 400, at the validation boundary).
+// deliberate 400, at the validation boundary). #171 softens exactly one
+// source: an `approved` row that cannot be represented (a non-normalizing
+// or wildcard host, a port outside 1–65535) is dropped and reported
+// through the caller-supplied `onDroppedRule` callback instead of thrown
+// — fail-loud stays for the baseline and agent sources (user input,
+// validated at the API boundary).
 
 import {
   type ApprovedNetworkRule,
@@ -39,33 +45,48 @@ export const NETWORK_POLICY_APPLY = {
   runningHarnessPicksUp: 'immediately',
 } as const;
 
+/** One ceiling entry vs one host — the matcher BOTH lists use (never a
+ *  second matcher, #91): exact equality admits, and a `*.d` entry admits
+ *  `entry` iff `entry` ends with `.d` and has strictly more labels than `d`.
+ *  The apex `d` is NOT covered by `*.d` (stricter = the safe failure mode;
+ *  ops list the apex explicitly). A bare `*` is not an entry in either list
+ *  (`mode: 'open'` is its representation) and never matches here. */
+function ceilingEntryMatches(ceiling: string, entry: string): boolean {
+  if (ceiling === entry) {
+    return true;
+  }
+  if (ceiling.startsWith('*.')) {
+    const labels = ceiling.slice(2).split('.');
+    const entryLabels = entry.split('.');
+    return entry.endsWith(`.${ceiling.slice(2)}`) && entryLabels.length > labels.length;
+  }
+  return false;
+}
+
 /** The admin ceiling check (fail-closed): a host is admitted only when it
  *  is provably inside the ceiling.
- *  - `['*']` (the loader guarantees `*` is alone) admits everything;
- *  - exact equality with a ceiling entry admits;
- *  - a ceiling entry `*.d` admits `entry` iff `entry` ends with `.d` and
- *    has strictly more labels than `d` — `api.example.com` and
- *    `*.api.example.com` are admitted by `*.example.com`; the apex
- *    `example.com` is NOT (stricter = the safe failure mode; ops list
- *    the apex explicitly);
+ *  - #91 deny precedence — a host matching the BLOCKLIST is refused first,
+ *    whatever the mode or an allowlist match says (a host in both lists is
+ *    blocked). A rogue bare `*` in the blocklist blocks everything (the
+ *    write path and the store both refuse it; fail-closed if one slips).
+ *  - `['*']` (the loader guarantees `*` is alone) admits everything else;
+ *  - then `ceilingEntryMatches` over the allowlist entries;
  *  - anything unproven is refused. */
-export function adminCeilingAllows(globalAllow: readonly string[], entry: string): boolean {
+export function adminCeilingAllows(
+  globalAllow: readonly string[],
+  entry: string,
+  globalBlock: readonly string[] = [],
+): boolean {
+  if (
+    globalBlock.includes('*') ||
+    globalBlock.some((blocked) => ceilingEntryMatches(blocked, entry))
+  ) {
+    return false;
+  }
   if (globalAllow[0] === '*') {
     return true;
   }
-  for (const ceiling of globalAllow) {
-    if (ceiling === entry) {
-      return true;
-    }
-    if (ceiling.startsWith('*.')) {
-      const labels = ceiling.slice(2).split('.');
-      const entryLabels = entry.split('.');
-      if (entry.endsWith(`.${ceiling.slice(2)}`) && entryLabels.length > labels.length) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return globalAllow.some((ceiling) => ceilingEntryMatches(ceiling, entry));
 }
 
 /** Compose the effective per-agent network policy: baseline ∪ agent ∪
@@ -80,15 +101,40 @@ export function adminCeilingAllows(globalAllow: readonly string[], entry: string
  *    composed wildcard rules would be dead lies on 0.1.5; the check runs
  *    before ceiling filtering, so an unrepresentable entry throws even
  *    when the ceiling would have blocked it);
- *  - a non-integer or out-of-range (1–65535) port on an approved rule;
  *  - more than `MAX_RULES` composed rules.
+ *
+ *  #171: an `approved` rule that cannot be represented — a port that is
+ *  not an integer in 1–65535, a host failing `normalizeAgentHost`, or a
+ *  host normalizing to a `*.` wildcard — is NOT thrown: it is skipped
+ *  and reported through `onDroppedRule` (a bad stored row must not take
+ *  the effective-policy report, the PUT live apply and every recreate
+ *  down with a 502). The baseline and agent sources keep the throws
+ *  above.
  */
 export function composeEffectiveNetworkPolicy(input: {
   harness: Harness;
   agentHosts: readonly string[]; // AgentConfig.allowedHosts (#85)
-  approvedRules: readonly ApprovedNetworkRule[]; // [] until #111
-  globalAllow: readonly string[]; // BackendConfig.networkGlobalAllow
+  approvedRules: readonly ApprovedNetworkRule[]; // agent_approved_rules rows (#111), read at the three composition sites
+  globalAllow: readonly string[]; // BackendConfig.networkGlobalAllow / the admin policy's allowlist
+  // #91 — the admin policy's blocklist (deny precedence). Omitted = `[]`
+  // (the env fallback path composes byte-identically to pre-#91).
+  globalBlock?: readonly string[];
+  // #92 — the attached shared providers' declared hosts, treated EXACTLY
+  // like 'agent' entries (D4): normalized fail-loud (a wildcard throws, as
+  // everywhere — the registration parser already refuses storing one),
+  // port 443, HARNESS_BINARIES[harness]. Omitted = [] (byte-identical to
+  // pre-#92).
+  sharedHosts?: readonly string[];
   binaries?: readonly string[]; // default HARNESS_BINARIES[harness]
+  // #171 — receives every dropped `approved` row: the RAW host (the only
+  // representation that exists for an unnormalizable one), its port as
+  // stored, and the reason. Hosts and port numbers only — never a
+  // credential value, never a token (invariant 3).
+  onDroppedRule?: (drop: {
+    host: string;
+    port: number;
+    reason: 'invalid-host' | 'wildcard' | 'invalid-port';
+  }) => void;
 }): Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness } {
   if (input.globalAllow.length === 0) {
     throw new Error('networkGlobalAllow is empty — an empty ceiling denies every host');
@@ -100,7 +146,8 @@ export function composeEffectiveNetworkPolicy(input: {
     );
   }
 
-  // 1. Collect baseline → agent → approved, normalizing each. A
+  // 1. Collect baseline → agent → shared-provider → approved, normalizing
+  //    each. A
   //    `undefined` normalization or a `*.` result throws (fail-loud; a
   //    sanitized 5xx class, never silent).
   const collected: Array<{ host: string; source: NetworkHostSource; rule?: ApprovedNetworkRule }> =
@@ -125,13 +172,38 @@ export function composeEffectiveNetworkPolicy(input: {
   for (const host of input.agentHosts) {
     collect(host, 'agent');
   }
+  for (const host of input.sharedHosts ?? []) {
+    collect(host, 'shared-provider');
+  }
   for (const rule of input.approvedRules) {
+    // #171: a stored approved row that cannot be represented is dropped
+    // and reported, never thrown — `agent_approved_rules` has no delete
+    // path, so a bad row (a future import, a manual insert, a schema
+    // change) would otherwise 502 the effective-policy report, the PUT
+    // live apply and every recreate with no in-product remedy. The drop
+    // report carries the RAW host (for an unnormalizable entry that is
+    // the only representation that exists) and the port as stored.
     if (!Number.isInteger(rule.port) || rule.port < 1 || rule.port > 65535) {
-      throw new Error(
-        `approved rule port is not an integer in 1-65535: ${JSON.stringify(rule.port)}`,
-      );
+      input.onDroppedRule?.({ host: rule.host, port: rule.port, reason: 'invalid-port' });
+      continue;
     }
-    collect(rule.host, 'approved', rule);
+    const normalized = normalizeAgentHost(rule.host);
+    if (normalized === undefined) {
+      input.onDroppedRule?.({ host: rule.host, port: rule.port, reason: 'invalid-host' });
+      continue;
+    }
+    if (normalized.startsWith('*.')) {
+      input.onDroppedRule?.({ host: rule.host, port: rule.port, reason: 'wildcard' });
+      continue;
+    }
+    // #93/#112 (c): the rule's own origin is the source label — an
+    // advisor-proposed chunk contributes `'advisor'`, a denial-origin
+    // chunk `'approved'` (the pre-#93 behavior, unchanged).
+    collected.push({
+      host: normalized,
+      source: rule.origin === 'advisor' ? 'advisor' : 'approved',
+      rule,
+    });
   }
 
   // 2. Dedupe case-insensitively (normalize lowercases), keeping
@@ -157,15 +229,23 @@ export function composeEffectiveNetworkPolicy(input: {
   }
 
   // 3. Ceiling filter — a host not provably inside the ceiling is never
-  //    emitted as a rule (the acceptance invariant). A baseline/agent
-  //    host gets the default (port 443, harness binaries) entry; an
-  //    approved-only host does not (its rule comes from the chunk).
+  //    emitted as a rule (the acceptance invariant). #91: the blocklist is
+  //    part of the ceiling (deny precedence), so a blocked host gets
+  //    `blockedByAdmin: true` exactly like an allowlist miss. A baseline/
+  //    agent or shared-provider host gets the default (port 443, harness
+  //    binaries) entry; an approved-only host does not (its rule comes
+  //    from the chunk).
+  const globalBlock = input.globalBlock ?? [];
   const binaries = input.binaries ?? HARNESS_BINARIES[input.harness];
   const allowedEntries: Array<{ host: string; rule?: ApprovedNetworkRule }> = [];
   for (const entry of hosts) {
-    if (adminCeilingAllows(input.globalAllow, entry.host)) {
+    if (adminCeilingAllows(input.globalAllow, entry.host, globalBlock)) {
       entry.allowed = true;
-      if (entry.sources.includes('baseline') || entry.sources.includes('agent')) {
+      if (
+        entry.sources.includes('baseline') ||
+        entry.sources.includes('agent') ||
+        entry.sources.includes('shared-provider')
+      ) {
         allowedEntries.push({ host: entry.host });
       }
     } else {
@@ -203,15 +283,52 @@ export function composeEffectiveNetworkPolicy(input: {
     throw new Error(`composed network policy exceeds ${MAX_RULES} rules (${rules.length})`);
   }
 
-  // 5. Mode: `'*'` in the ceiling = open.
+  // 5. Mode: `'*'` in the ceiling = open. #91 echoes the blocklist so every
+  //    report can explain a `blockedByAdmin` host without a second read.
   return {
     harness: input.harness,
     network: {
       mode: hasStar ? 'open' : 'allowlist',
       globalAllow: input.globalAllow,
+      globalBlock,
       binaries,
       rules,
       hosts,
     },
   };
+}
+
+/** #171 — the approval budget guard (pure): would composing with the
+ *  candidate added stay within `MAX_RULES`? It runs the composer itself
+ *  (never a second matcher — the seam rule) with `globalAllow: ['*']`,
+ *  so the count is the CEILING-BLIND projection: an admin's approval of a
+ *  ceiling-blocked host IS recorded today and becomes a composed rule the
+ *  moment the admin policy admits the host, so blocked rows must be
+ *  budgeted now or a later ceiling widening re-opens the brick. One rule
+ *  per distinct (host, port) across baseline ∪ typed ∪ stored ∪
+ *  candidate — a duplicate approval dedupes, it does not add.
+ *
+ *  Conservative by design: the guard may refuse an approval whose true
+ *  composed count would fit today (accepted trade-off). The `catch`
+ *  covers the composer's fail-loud leftovers reaching this path — a bad
+ *  baseline/agent entry (their callers compose first anyway) and the
+ *  MAX_RULES throw itself: over budget ⇒ false.
+ *
+ *  Approve-path-only by contract: the create/PUT paths keep the
+ *  composer's own MAX_RULES throw as the last-resort 502 invariant.
+ */
+export function withinRuleBudget(input: {
+  harness: Harness;
+  agentHosts: readonly string[];
+  approvedRules: readonly ApprovedNetworkRule[];
+  // #92 — the attached shared providers' hosts: the projection must count
+  // what recreate will compose (the seam rule).
+  sharedHosts?: readonly string[];
+}): boolean {
+  try {
+    const composed = composeEffectiveNetworkPolicy({ ...input, globalAllow: ['*'] });
+    return composed.network.rules.length <= MAX_RULES;
+  } catch {
+    return false;
+  }
 }

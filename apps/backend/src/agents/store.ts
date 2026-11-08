@@ -17,13 +17,19 @@ import {
   type CreateAgentInput,
   createAgent,
   createAgentWithinLimit,
+  createAgentWithSharedVolume,
   deleteAgent,
   getAgentConfig,
   getAgentWithShares,
+  getPolicyOverride,
   listAllAgents,
   listApprovedNetworkRules,
+  listApprovedRuleAudit,
+  listOwnedAgents,
   listVisibleAgents,
   markAgentConfigApplied,
+  type PolicyOverrideRow,
+  putPolicyOverride,
   recordApprovedNetworkRule,
   replaceAgentConfig,
   replaceShares,
@@ -36,11 +42,19 @@ import {
 export interface AgentStore {
   listVisibleAgents(principal: AgentPrincipal): Promise<Agent[]>;
   listAllAgents(): Promise<Agent[]>;
+  // #94 — one owner's rows (the running-cap count and the GET /api/quotas
+  // usage): ownership, not the caller's visibility set.
+  listOwnedAgents(ownerSub: string): Promise<Agent[]>;
   getAgentWithShares(id: string): Promise<AgentWithShares | undefined>;
   createAgent(input: CreateAgentInput): Promise<Agent>;
   // #139: the row-locked, capped create path — only called when a cap
   // applies (non-admin, cap > 0).
   createAgentWithinLimit(input: CreateAgentInput, maxOwnedAgents: number): Promise<Agent>;
+  // #92 r1 M6: the shared-mode create locks the registry row FOR SHARE for
+  // the insert's duration (the same guarantee the capped path's in-line
+  // FOR SHARE read gives); a private-mode create is the plain INSERT.
+  // Throws SharedVolumeRegistryMissingError when the row vanished.
+  createAgentWithSharedVolume(input: CreateAgentInput): Promise<Agent>;
   updateAgent(id: string, patch: AgentPatch): Promise<Agent | undefined>;
   // #80 D6: recreate's generation bump.
   bumpGeneration(id: string): Promise<Agent | undefined>;
@@ -53,7 +67,7 @@ export interface AgentStore {
   // #85: one row per agent; a missing row reads as the empty config (version 0).
   getConfig(id: string): Promise<AgentConfig>;
   replaceConfig(id: string, input: UpdateAgentConfigRequest): Promise<AgentConfig | undefined>;
-  // #87/#111 call this; always bumps.
+  // The #87 credential routes and the PUT-config failure paths call this; always bumps.
   bumpConfigVersion(id: string): Promise<AgentConfig | undefined>;
   // #86/#88's composer calls this after a successful gateway create; #85 ships it unwired.
   markConfigApplied(id: string, generation: number): Promise<AgentConfig | undefined>;
@@ -63,16 +77,32 @@ export interface AgentStore {
   // agent_config write — no bumpConfigVersion call is added.
   listApprovedNetworkRules(agentId: string): Promise<ApprovedNetworkRule[]>;
   recordApprovedNetworkRule(input: ApprovedRuleRowInput): Promise<void>;
+  // #93 — the approved-rule audit rows (the panel's WHO half): one entry
+  // per approval, oldest first. Read-only; no gateway involvement.
+  listApprovedRuleAudit(
+    agentId: string,
+  ): Promise<Array<{ chunkId: string; ruleName: string; approvedBy: string; approvedAt: string }>>;
+  // #93 — the per-agent policy override (one row or none), read by the
+  // admin panel and by the create compose; written by the PUT-override
+  // route. Applies at the NEXT recreate only — never a live apply.
+  getPolicyOverride(agentId: string): Promise<PolicyOverrideRow | undefined>;
+  putPolicyOverride(input: {
+    agentId: string;
+    rawYaml: string;
+    createdBy: string;
+  }): Promise<PolicyOverrideRow>;
 }
 
 export function bindAgentStore(db: TransactionalDb): AgentStore {
   return {
     listVisibleAgents: (principal) => listVisibleAgents(db, principal),
     listAllAgents: () => listAllAgents(db),
+    listOwnedAgents: (ownerSub) => listOwnedAgents(db, ownerSub),
     getAgentWithShares: (id) => getAgentWithShares(db, id),
     createAgent: (input) => createAgent(db, input),
     createAgentWithinLimit: (input, maxOwnedAgents) =>
       createAgentWithinLimit(db, input, maxOwnedAgents),
+    createAgentWithSharedVolume: (input) => createAgentWithSharedVolume(db, input),
     updateAgent: (id, patch) => updateAgent(db, id, patch),
     bumpGeneration: (id) => bumpAgentGeneration(db, id),
     deleteAgent: (id) => deleteAgent(db, id),
@@ -83,5 +113,8 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     markConfigApplied: (id, generation) => markAgentConfigApplied(db, id, generation),
     listApprovedNetworkRules: (agentId) => listApprovedNetworkRules(db, agentId),
     recordApprovedNetworkRule: (input) => recordApprovedNetworkRule(db, input),
+    listApprovedRuleAudit: (agentId) => listApprovedRuleAudit(db, agentId),
+    getPolicyOverride: (agentId) => getPolicyOverride(db, agentId),
+    putPolicyOverride: (input) => putPolicyOverride(db, input),
   };
 }

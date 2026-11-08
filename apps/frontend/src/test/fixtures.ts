@@ -2,10 +2,16 @@ import type {
   AgentDetail,
   AgentSummary,
   AuthInfoResponse,
+  AvailableProviderProfile,
   CurrentUserResponse,
+  HarnessCatalogEntry,
   NetworkRequest,
+  QuotasUsage,
+  SharedProvider,
+  SharedVolumeSummary,
+  SharedVolumeWithUsage,
 } from '@agents-jukebox/shared';
-import { AGENT_ID_PATTERN, agentSandboxName } from '@agents-jukebox/shared';
+import { AGENT_ID_PATTERN, agentSandboxName, HARNESS_NAMES } from '@agents-jukebox/shared';
 import { vi } from 'vitest';
 import type { AuthContextValue } from '../contexts/AuthContext';
 import type { StubReply } from './api';
@@ -38,7 +44,27 @@ export function authenticatedApi(
     'GET /api/auth/info': { status: 200, body: AUTH_INFO },
     'GET /api/auth/me': { status: 200, body: user },
     'GET /api/agents': { status: 200, body: [] },
+    // #94 — the Agents header (non-admin) reads the caller's quotas.
+    'GET /api/quotas': { status: 200, body: makeQuotasUsage() },
+    // #90 — the create modal fetches the enabled harness catalog on mount.
+    'GET /api/harnesses': {
+      status: 200,
+      body: HARNESS_NAMES.map((key) => makeHarnessEntry({ key })),
+    },
     ...extra,
+  };
+}
+
+// #94 — one `GET /api/quotas` body for the Agents header and the
+// Administration quota-section tests (the seeded singleton: 5 agents, 2
+// running, no usage yet).
+export function makeQuotasUsage(over: Partial<QuotasUsage> = {}): QuotasUsage {
+  return {
+    maxAgentsPerUser: 5,
+    maxRunningAgentsPerUser: 2,
+    ownedAgents: 0,
+    runningAgents: 0,
+    ...over,
   };
 }
 
@@ -80,6 +106,29 @@ export function makeAgent(over: Partial<AgentDetail> = {}): AgentDetail {
   };
 }
 
+// #90 — one harness catalog row for the Administration/create-modal tests:
+// the enabled ccbox entry with the seeded pin and resources.
+export function makeHarnessEntry(over: Partial<HarnessCatalogEntry> = {}): HarnessCatalogEntry {
+  return {
+    key: 'ccbox',
+    displayName: null,
+    image: `quay.io/guimou/ccbox:1@sha256:${'a'.repeat(64)}`,
+    tag: '1',
+    digest: 'a'.repeat(64),
+    defaultCommand: [],
+    cpu: '2',
+    memory: '4Gi',
+    volumeSize: null,
+    enabled: true,
+    profileTemplate: null,
+    exposedPort: null,
+    serviceName: null,
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z',
+    ...over,
+  };
+}
+
 // #111 — one pending network-request row for the review-list tests. The
 // flagged shape (blocked host) is the default so a test that forgets to
 // assert the red label cannot silently pass an unflagged row. `makeAgent`
@@ -102,6 +151,65 @@ export function makeNetworkRequest(over: Partial<NetworkRequest> = {}): NetworkR
     blockedByPolicy: true,
     blockedHosts: ['github.com'],
     unsupportedHosts: [],
+    ...over,
+  };
+}
+
+// #92 — one registered shared provider for the Administration/attach tests:
+// metadata only (invariant 3) — no `value`-shaped field may appear here.
+export function makeSharedProvider(over: Partial<SharedProvider> = {}): SharedProvider {
+  return {
+    providerName: 'm8-ccbox-claude-maas',
+    displayName: 'Claude (MaaS)',
+    harness: 'ccbox',
+    hosts: ['maas.example.com'],
+    envVar: 'ANTHROPIC_AUTH_TOKEN',
+    createdBy: 'admin-1',
+    createdAt: '2026-11-06T00:00:00.000Z',
+    ...over,
+  };
+}
+
+export function makeSharedVolumeSummary(
+  over: Partial<SharedVolumeSummary> = {},
+): SharedVolumeSummary {
+  return {
+    pvcName: 'team-data',
+    displayName: 'Team data',
+    description: 'The team\u2019s shared dataset',
+    ...over,
+  };
+}
+
+export function makeSharedVolumeWithUsage(
+  over: Partial<SharedVolumeWithUsage> = {},
+): SharedVolumeWithUsage {
+  return {
+    ...makeSharedVolumeSummary(over),
+    createdBy: 'admin-1',
+    createdAt: '2026-11-06T00:00:00.000Z',
+    // `over` re-applies last so an `attachedAgents` override wins.
+    attachedAgents: 0,
+    ...over,
+  };
+}
+
+// #92 — one live gateway provider INSTANCE for the registration modal,
+// joined to its platform profile (hosts and env-var NAMES only; a profile
+// never carries a value). `providerName` is the instance name — the
+// submitted registry key (the runbook's `github` from `github-https`).
+export function makeAvailableProfile(
+  over: Partial<AvailableProviderProfile> = {},
+): AvailableProviderProfile {
+  return {
+    providerName: 'm8-ccbox-claude-maas',
+    type: 'm8-ccbox-claude-maas',
+    displayName: 'Claude (MaaS)',
+    category: 'inference',
+    hosts: ['maas.example.com'],
+    envVars: ['ANTHROPIC_AUTH_TOKEN'],
+    profileFound: true,
+    registered: false,
     ...over,
   };
 }

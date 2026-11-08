@@ -25,9 +25,14 @@ interface AgentConfigRow {
 // bans value interpolation, not constant SQL fragments). Bumps version and
 // updated_at ONLY when `env` changed: host policy changes apply live
 // (S11 Q2 verdict, 2026-11-02, docs/project/spikes/S11-network-policy.md),
-// so a hosts-only write must NOT mark the agent restart-required. #87/#111
-// still bump via `bumpAgentConfigVersion` (credentials/approved rules are
-// NOT live). A fresh row's first write always lands at version 1.
+// so a hosts-only write must NOT mark the agent restart-required. The
+// always-bump path is `bumpAgentConfigVersion` below — the #87 credential
+// routes call it (a credential reference is a launch-composition input:
+// providers attach at create/recreate, not live) and so do the PUT-config
+// failure paths (the honest pending signal, agents/routes.ts:500-504). The
+// #111 approve route deliberately does not call it: an approval is live
+// (S11 Q4) and not an agent_config write — see agents/store.ts:60-63.
+// A fresh row's first write always lands at version 1.
 const CONFIG_CHANGED = '(agent_config.env IS DISTINCT FROM EXCLUDED.env)';
 
 function isConstraintViolation(err: unknown, code: string, constraint: string): boolean {
@@ -76,8 +81,8 @@ export async function replaceAgentConfig(
   }
   // Hosts are still canonicalized (sorted/deduped) on every write — they
   // just no longer participate in the CONFIG_CHANGED bump test (S11 Q2:
-  // host changes apply live). Callers outside the route (#86/#87/#111)
-  // get the same canonical stored array.
+  // host changes apply live). The PUT route (agents/routes.ts:598) is the
+  // only caller; it stores the same canonical array.
   const allowedHosts = [...new Set(input.allowedHosts)].sort();
   let result: { rows: AgentConfigRow[] };
   try {
@@ -106,8 +111,10 @@ export async function replaceAgentConfig(
   return row === undefined ? undefined : toAgentConfig(row);
 }
 
-// Always bumps (#87/#111 call it): a fresh row's first write is version 1,
-// every later call adds one.
+// Always bumps: a fresh row's first write is version 1, every later call
+// adds one. Called by the #87 credential routes and the PUT-config failure
+// paths; the #111 approve route deliberately does not (an approval is live
+// and not an agent_config write).
 export async function bumpAgentConfigVersion(
   db: Queryable,
   agentId: string,

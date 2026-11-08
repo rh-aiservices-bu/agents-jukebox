@@ -42,6 +42,7 @@ import { ApiError } from '../lib/api';
 import { AgentAllowedHostsSection } from './AgentAllowedHostsSection';
 import { AgentCredentialsSection } from './AgentCredentialsSection';
 import { type AgentEnvRow, AgentEnvSection } from './AgentEnvSection';
+import { AgentSharedProvidersSection } from './AgentSharedProvidersSection';
 import { NetworkRequestsList } from './NetworkRequestsList';
 
 export interface AgentConfigTabProps {
@@ -308,6 +309,13 @@ export function AgentConfigTab({ agent, status, canManage, isAdmin }: AgentConfi
         canManage={canManage}
       />
       <AgentCredentialsSection
+        agentId={agent.id}
+        canManage={canManage}
+        onChanged={() => void refreshSavedConfig()}
+      />
+      {/* #92 — the shared-provider attachments ride the same restart-banner
+          contract (the PUT bumps configVersion). */}
+      <AgentSharedProvidersSection
         agentId={agent.id}
         canManage={canManage}
         onChanged={() => void refreshSavedConfig()}

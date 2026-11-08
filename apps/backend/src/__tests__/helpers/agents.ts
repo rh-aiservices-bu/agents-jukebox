@@ -25,7 +25,9 @@ import {
   AgentSandboxNameTakenError,
   type CreateAgentInput,
   resolveAgentAccess,
+  SharedVolumeRegistryMissingError,
 } from '../../db/index.js';
+import type { SandboxSummary } from '../../gateway/client.js';
 
 // #139: a cap of 0 disables the per-user limit; most existing tests do
 // not exercise the cap and pass this explicitly.
@@ -63,6 +65,10 @@ export function createMemoryAgentStore(opts?: {
   // AgentSandboxNameTakenError once (then resets), so the route's one-time
   // id-regeneration retry can be exercised without a real UUID collision.
   collideSandboxNameOnce?: boolean;
+  // #92 r1 M6: when set to a PVC name, a shared-mode create whose
+  // sharedVolumeName matches throws SharedVolumeRegistryMissingError —
+  // the memory mirror of the FOR SHARE read's zero-row outcome.
+  failCreateSharedVolume?: string;
 }): AgentStore {
   // #85: one config row per agent, mirroring the agent_config table.
   const configById = new Map<
@@ -106,6 +112,14 @@ export function createMemoryAgentStore(opts?: {
       collideOnce = false;
       throw new AgentSandboxNameTakenError();
     }
+    // #92 r1 M6: the registry-row check (the FOR SHARE read) refusing a
+    // shared-mode create.
+    if (
+      opts?.failCreateSharedVolume !== undefined &&
+      input.sharedVolumeName === opts.failCreateSharedVolume
+    ) {
+      throw new SharedVolumeRegistryMissingError(input.sharedVolumeName);
+    }
     const sandboxName = agentSandboxName(input.id);
     if (bySandboxName.has(sandboxName)) {
       throw new AgentSandboxNameTakenError();
@@ -132,10 +146,25 @@ export function createMemoryAgentStore(opts?: {
   }
 
   // #111: the approved-rule rows (agent → rows), mirroring the
-  // agent_approved_rules table.
+  // agent_approved_rules table — with #93's origin column and the
+  // rule_name/approved_by/approved_at trio the audit read returns.
   const approvedRulesByAgent = new Map<
     string,
-    Array<{ chunkId: string; host: string; port: number; binaries: string[] }>
+    Array<{
+      chunkId: string;
+      host: string;
+      port: number;
+      binaries: string[];
+      origin: 'denial' | 'advisor';
+      approvedBy: string;
+      ruleName: string;
+      approvedAt: string;
+    }>
+  >();
+  // #93: one override row per agent, mirroring agent_policy_overrides.
+  const policyOverridesByAgent = new Map<
+    string,
+    { rawYaml: string; createdBy: string; createdAt: string; updatedAt: string }
   >();
 
   return {
@@ -160,6 +189,18 @@ export function createMemoryAgentStore(opts?: {
       return result;
     },
 
+    // #94 — mirrors `listOwnedAgents`'s SQL: rows by owner_sub, same order.
+    async listOwnedAgents(ownerSub) {
+      const result: Agent[] = [];
+      for (const id of insertionOrder) {
+        const stored = byId.get(id);
+        if (stored !== undefined && stored.agent.ownerSub === ownerSub) {
+          result.push({ ...stored.agent });
+        }
+      }
+      return result;
+    },
+
     async getAgentWithShares(id) {
       if (!AGENT_ID_PATTERN.test(id)) {
         return undefined;
@@ -172,6 +213,13 @@ export function createMemoryAgentStore(opts?: {
     },
 
     async createAgent(input) {
+      return createAgentImpl(input);
+    },
+
+    // #92 r1 M6: same semantics as createAgent here — the memory store has
+    // no transaction to hold the lock in; the hook above models the zero-
+    // row FOR SHARE outcome.
+    async createAgentWithSharedVolume(input) {
       return createAgentImpl(input);
     },
 
@@ -394,12 +442,20 @@ export function createMemoryAgentStore(opts?: {
         return [];
       }
       const rows = approvedRulesByAgent.get(agentId) ?? [];
-      const byHostPort = new Map<string, { host: string; port: number; binaries: string[] }>();
+      const byHostPort = new Map<
+        string,
+        { host: string; port: number; binaries: string[]; origin: 'denial' | 'advisor' }
+      >();
       for (const row of rows) {
         const key = `${row.host}\u0000${row.port}`;
         const existing = byHostPort.get(key);
         if (existing === undefined) {
-          byHostPort.set(key, { host: row.host, port: row.port, binaries: [...row.binaries] });
+          byHostPort.set(key, {
+            host: row.host,
+            port: row.port,
+            binaries: [...row.binaries],
+            origin: row.origin,
+          });
         } else {
           const merged = new Set([...existing.binaries, ...row.binaries]);
           existing.binaries = [...merged];
@@ -408,6 +464,31 @@ export function createMemoryAgentStore(opts?: {
       return [...byHostPort.values()].sort((a, b) =>
         a.host < b.host ? -1 : a.host > b.host ? 1 : a.port - b.port,
       );
+    },
+    // #93 — the audit rows (the panel's WHO half), oldest first, one
+    // entry per chunk (the earliest approval). Every stored row IS an
+    // approval record — no origin filter (mirrors the SQL store).
+    async listApprovedRuleAudit(agentId) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return [];
+      }
+      const rows = approvedRulesByAgent.get(agentId) ?? [];
+      const byChunk = new Map<
+        string,
+        { chunkId: string; ruleName: string; approvedBy: string; approvedAt: string }
+      >();
+      for (const row of rows) {
+        const existing = byChunk.get(row.chunkId);
+        if (existing === undefined || row.approvedAt < existing.approvedAt) {
+          byChunk.set(row.chunkId, {
+            chunkId: row.chunkId,
+            ruleName: row.ruleName,
+            approvedBy: row.approvedBy,
+            approvedAt: row.approvedAt,
+          });
+        }
+      }
+      return [...byChunk.values()].sort((a, b) => (a.approvedAt < b.approvedAt ? -1 : 1));
     },
     async recordApprovedNetworkRule(input) {
       if (!AGENT_ID_PATTERN.test(input.agentId)) {
@@ -440,9 +521,36 @@ export function createMemoryAgentStore(opts?: {
           host: endpoint.host,
           port: endpoint.port,
           binaries: [...input.binaries],
+          origin: input.origin,
+          ruleName: input.ruleName,
+          approvedBy: input.approvedBy,
+          approvedAt: nextTimestamp(),
         });
       }
       approvedRulesByAgent.set(input.agentId, rows);
+    },
+    // #93 — mirrors the agent_policy_overrides table: one row per agent.
+    async getPolicyOverride(agentId) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return undefined;
+      }
+      const row = policyOverridesByAgent.get(agentId);
+      return row === undefined ? undefined : { ...row };
+    },
+    async putPolicyOverride(input) {
+      if (!AGENT_ID_PATTERN.test(input.agentId)) {
+        throw new Error('putPolicyOverride: invalid agent id');
+      }
+      const existing = policyOverridesByAgent.get(input.agentId);
+      const now = nextTimestamp();
+      const row = {
+        rawYaml: input.rawYaml,
+        createdBy: input.createdBy,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+      policyOverridesByAgent.set(input.agentId, row);
+      return { ...row };
     },
   };
 }
@@ -461,6 +569,21 @@ export function createFakeAgentVolumes(opts?: {
   failProvisionCode?: AgentVolumeErrorCode;
   failRemove?: boolean;
   failOrphan?: boolean;
+  // #92 — the fake PVC registry the admin shared-volume registration check
+  // GETs: keys are PVC names, values the `openshell.ai/sandbox-attachable`
+  // label (true = attachable). Names absent from the map answer 404.
+  pvcs?: Record<string, boolean>;
+  // #92 r1 M3 — per-PVC admission overrides for the extended PvcSnapshot:
+  // the workspace label, the accessModes and the agent label a name
+  // answers with (defaults mirror composeAgentPvc's stamped labels).
+  // null = the label is explicitly ABSENT (distinguishes it from the
+  // stamped default); agentLabel null == undefined = not agent-owned.
+  pvcMeta?: Record<
+    string,
+    { workspaceLabel?: string | null; accessModes?: string[]; agentLabel?: string | null }
+  >;
+  // #92 — makes the GET itself throw (the fail-closed 500 internal path).
+  failGetPvc?: boolean;
 }): AgentVolumes & {
   calls: Array<{ op: 'provision' | 'remove' | 'orphan'; volumeName: string; agentId?: string }>;
 } {
@@ -469,8 +592,39 @@ export function createFakeAgentVolumes(opts?: {
     volumeName: string;
     agentId?: string;
   }> = [];
+  // #92 — the fake PVC registry (attachability map); absent name = 404.
+  const pvcs = opts?.pvcs ?? {};
+  const pvcMeta = opts?.pvcMeta ?? {};
   return {
     calls,
+    // #92 — the registration check (D3): existence + the admission shape
+    // (r1 M3), binding deliberately unchecked. The defaults mirror what
+    // composeAgentPvc stamps on an agent PVC; a test opts a claim out of
+    // the agent label via pvcMeta.
+    async getPvc(name) {
+      if (opts?.failGetPvc) {
+        throw new AgentVolumeError('pvc_lookup_failed', 'fake PVC lookup failure');
+      }
+      const attachable = pvcs[name];
+      if (attachable === undefined) {
+        return {
+          exists: false,
+          attachable: false,
+          workspaceLabel: undefined,
+          accessModes: [],
+          agentLabel: undefined,
+        };
+      }
+      const meta = pvcMeta[name];
+      return {
+        exists: true,
+        attachable,
+        workspaceLabel:
+          meta?.workspaceLabel === null ? undefined : (meta?.workspaceLabel ?? 'default'),
+        accessModes: meta?.accessModes ?? ['ReadWriteMany'],
+        agentLabel: meta?.agentLabel === null ? undefined : meta?.agentLabel,
+      };
+    },
     async provision(input) {
       calls.push({ op: 'provision', volumeName: input.volumeName, agentId: input.agentId });
       if (opts?.failProvision) {
@@ -496,14 +650,42 @@ export function createFakeAgentVolumes(opts?: {
   };
 }
 
+/** #94 — a `statusMap()` projection fixture: one sandbox entry per
+ *  (agent, phase), keyed by sandbox name (what `runtime.statusMap` returns). */
+export function agentStatusMap(
+  entries: ReadonlyArray<{ agent: Agent; phase: SandboxSummary['phase'] }>,
+): Map<string, SandboxSummary> {
+  return new Map(
+    entries.map(({ agent, phase }) => [
+      agent.sandboxName,
+      {
+        id: `sbx-${agent.sandboxName}`,
+        name: agent.sandboxName,
+        workspace: 'default',
+        phase,
+        labels: { 'agents-jukebox.io/agent': agent.id, 'agents-jukebox.io/kind': 'agent' },
+        resourceVersion: '1',
+        serviceUrls: {},
+        restartCount: 0,
+      },
+    ]),
+  );
+}
+
 /** #80 fake `AgentRuntime` for route tests: records every call and
  *  returns fixed/configurable statuses without a gateway. Defaults
  *  project a quiescent 'off' agent everywhere so most route tests never
  *  need to configure it at all. */
 export function createFakeAgentRuntime(opts?: {
   statusOf?: AgentStatus;
-  statusMap?: Map<string, never>;
+  // #94 — a real projection map (keyed by sandbox name) so the running-cap
+  // tests can arrange phases; the pre-#94 callers passed `new Map()` (or
+  // nothing), which stays valid.
+  statusMap?: Map<string, SandboxSummary>;
   statusOfThrows?: boolean;
+  // #94 — the statusMap sweep itself fails (the fail-closed running-cap
+  // contract: a failed sweep must 500, never an uncapped start).
+  statusMapThrows?: boolean;
   startStatus?: AgentStatus;
   stopStatus?: AgentStatus;
   recreateStatus?: AgentStatus;
@@ -529,14 +711,39 @@ export function createFakeAgentRuntime(opts?: {
     // pin them, not only the call's occurrence).
     rules?: readonly NetworkPolicyRule[];
   }>;
+  // #94 — late statusMap injection for the usage/count tests.
+  setStatusMap(next: Map<string, SandboxSummary>): void;
 } {
   const calls: Array<{
     op: 'statusOf' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'remove' | 'applyNetworkPolicy';
     agentId?: string;
     rules?: readonly NetworkPolicyRule[];
   }> = [];
-  return {
+  // #94 — the CURRENT projection map, held locally so late injection works
+  // even when the fake was built without opts (the usage tests call
+  // `setStatusMap` after construction).
+  let currentStatusMap: Map<string, SandboxSummary> | undefined = opts?.statusMap;
+  const runtime: AgentRuntime & {
+    calls: Array<{
+      op:
+        | 'statusOf'
+        | 'statusMap'
+        | 'start'
+        | 'stop'
+        | 'recreate'
+        | 'remove'
+        | 'applyNetworkPolicy';
+      agentId?: string;
+      rules?: readonly NetworkPolicyRule[];
+    }>;
+    setStatusMap(next: Map<string, SandboxSummary>): void;
+  } = {
     calls,
+    // #94 — late statusMap injection for the usage/count tests (the map the
+    // fake returns can be swapped after construction).
+    setStatusMap(next: Map<string, SandboxSummary>): void {
+      currentStatusMap = next;
+    },
     async statusOf(agent) {
       calls.push({ op: 'statusOf', agentId: agent.id });
       if (opts?.statusOfThrows) {
@@ -546,7 +753,10 @@ export function createFakeAgentRuntime(opts?: {
     },
     async statusMap() {
       calls.push({ op: 'statusMap' });
-      return (opts?.statusMap ?? new Map()) as Map<string, never>;
+      if (opts?.statusMapThrows) {
+        throw new Error('fake statusMap failure');
+      }
+      return currentStatusMap ?? new Map();
     },
     async start(agent) {
       calls.push({ op: 'start', agentId: agent.id });
@@ -587,6 +797,7 @@ export function createFakeAgentRuntime(opts?: {
       }
     },
   };
+  return runtime;
 }
 
 export async function seedAgentFixture(

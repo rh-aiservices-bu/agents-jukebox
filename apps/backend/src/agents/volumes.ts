@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import { request } from 'node:https';
-import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
+import { AGENT_ID_PATTERN, HARNESS_VOLUME_SIZE_PATTERN } from '@agents-jukebox/shared';
 import { positiveIntEnv } from '../config.js';
 
 /**
@@ -26,8 +26,6 @@ const SA_CA_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt';
 const SA_TOKEN_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/token';
 const SA_NAMESPACE_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/namespace';
 
-const VOLUME_SIZE_PATTERN = /^[1-9][0-9]*(Mi|Gi|Ti)$/;
-
 export interface AgentVolumeConfig {
   // AGENT_VOLUME_STORAGE_CLASS, default '' = omit storageClassName (the
   // cluster's own default class). #79 round-1 boundary F2: on this
@@ -41,7 +39,7 @@ export interface AgentVolumeConfig {
   // most local runs use a fake `KubeRequest` and never reach a real
   // storage class at all.
   storageClass: string;
-  size: string; // AGENT_VOLUME_SIZE, default '10Gi', must match VOLUME_SIZE_PATTERN
+  size: string; // AGENT_VOLUME_SIZE, default '10Gi', must match HARNESS_VOLUME_SIZE_PATTERN
   bindTimeoutMs: number; // AGENT_VOLUME_BIND_TIMEOUT_MS, default 60000
   // AGENT_VOLUME_NAMESPACE, optional; unset/'' = SA namespace file, read
   // lazily at first call. #79 round-1 boundary F5: this MUST equal the
@@ -54,7 +52,7 @@ export interface AgentVolumeConfig {
 
 export function loadAgentVolumeConfig(env: Record<string, string | undefined>): AgentVolumeConfig {
   const size = env.AGENT_VOLUME_SIZE ?? '10Gi';
-  if (!VOLUME_SIZE_PATTERN.test(size)) {
+  if (!HARNESS_VOLUME_SIZE_PATTERN.test(size)) {
     throw new Error(`AGENT_VOLUME_SIZE value ${size} is not a valid size (e.g. 10Gi)`);
   }
   return {
@@ -205,7 +203,8 @@ export type AgentVolumeErrorCode =
   | 'bind_timeout'
   | 'delete_failed'
   | 'orphan_failed'
-  | 'quota_exceeded';
+  | 'quota_exceeded'
+  | 'pvc_lookup_failed';
 
 // #139: distinguishes a namespace ResourceQuota admission rejection from
 // an RBAC 403 ("cannot create resource ...") or any other 403 body. Pure
@@ -238,9 +237,37 @@ export class AgentVolumeError extends Error {
 }
 
 export interface AgentVolumes {
-  provision(input: { agentId: string; volumeName: string }): Promise<void>;
+  /** #94: `size` overrides the global `AGENT_VOLUME_SIZE` (a harness catalog
+   *  row's admin-validated `volume_size`); absent = `config.size`. */
+  provision(input: { agentId: string; volumeName: string; size?: string }): Promise<void>;
   remove(volumeName: string): Promise<void>;
   orphan(volumeName: string): Promise<void>;
+  /** #92 — the admin shared-volume registration check (D3): a GET through the
+   *  same KubeRequest seam and namespace resolution as provision/remove.
+   *  `attachable` = metadata.labels[ATTACHABLE_LABEL_KEY] === 'true'. Binding
+   *  is deliberately NOT checked (D3: registering an unbound PVC is allowed —
+   *  the claim is the admin's promise). Throws AgentVolumeError('pvc_lookup_failed')
+   *  on any non-200/404 response or request failure (CWE-209: the path/status
+   *  only, never the body — the remove() convention).
+   *  #92 r1 M3 — the full admission shape the registration route needs:
+   *  `workspaceLabel` (the gateway also requires it), `accessModes`
+   *  (RWX only is registrable) and `agentLabel` (an agent-owned claim is
+   *  never registrable). */
+  getPvc(name: string): Promise<PvcSnapshot>;
+}
+
+/** The single-GET read of one PVC's admission-relevant fields (#92 r1 M3):
+ *  everything the shared-volume registration route decides from, in one
+ *  Kubernetes response. */
+export interface PvcSnapshot {
+  exists: boolean;
+  attachable: boolean;
+  /** metadata.labels[ATTACHABLE_WORKSPACE_LABEL_KEY]; undefined = absent. */
+  workspaceLabel: string | undefined;
+  /** spec.accessModes; empty when the body omits it. */
+  accessModes: string[];
+  /** metadata.labels[AGENT_LABEL_KEY]; undefined = not agent-owned. */
+  agentLabel: string | undefined;
 }
 
 const BIND_POLL_MS = 1000;
@@ -280,6 +307,17 @@ export function createAgentVolumes(deps: {
         );
       }
       const ns = namespace();
+      // #94 — the per-harness `volume_size` override (validated at the admin
+      // write) wins over the global `AGENT_VOLUME_SIZE`. The effective value
+      // is re-validated here so a row that slipped past the write path (a
+      // hand-edited table) fails loudly instead of rendering an invalid PVC
+      // spec — the same class of guard as the volumeName assertion above.
+      const size = input.size ?? deps.config.size;
+      if (!HARNESS_VOLUME_SIZE_PATTERN.test(size)) {
+        throw new Error(
+          `provision: volume size ${JSON.stringify(size)} is not a valid size (e.g. 10Gi)`,
+        );
+      }
       const createPath = `/api/v1/namespaces/${encodeURIComponent(ns)}/persistentvolumeclaims`;
       const createRes = await sendRequest({
         method: 'POST',
@@ -288,7 +326,7 @@ export function createAgentVolumes(deps: {
           agentId: input.agentId,
           workspace: deps.workspace,
           storageClass: deps.config.storageClass,
-          size: deps.config.size,
+          size,
         }),
         contentType: 'application/json',
       });
@@ -421,6 +459,74 @@ export function createAgentVolumes(deps: {
         `agent volume orphan failed: PATCH ${path} returned HTTP ${res.status}`,
         res.status,
       );
+    },
+
+    // #92 — the admin shared-volume registration check (D3): existence +
+    // the attachable label only, binding deliberately unchecked (an unbound
+    // claim is the admin's promise; the create path is where a missing
+    // claim fails). No `assertAgentVolumeName` here — shared claims are not
+    // `agent-<uuid>`; the route validated the name against NAME_PATTERN and
+    // `pvcPath` encodes it. Any non-200/404 response or parse failure throws
+    // `pvc_lookup_failed` fail-closed (the route maps it to 500 `internal` —
+    // never register a volume whose existence is unknown).
+    async getPvc(name) {
+      const ns = namespace();
+      const path = pvcPath(ns, name);
+      let res: { status: number; body: string };
+      try {
+        res = await sendRequest({ method: 'GET', path });
+      } catch (err) {
+        throw new AgentVolumeError(
+          'pvc_lookup_failed',
+          `shared volume check failed: GET ${path} failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+      if (res.status === 404) {
+        return {
+          exists: false,
+          attachable: false,
+          workspaceLabel: undefined,
+          accessModes: [],
+          agentLabel: undefined,
+        };
+      }
+      if (res.status !== 200) {
+        throw new AgentVolumeError(
+          'pvc_lookup_failed',
+          `shared volume check failed: GET ${path} returned HTTP ${res.status}`,
+          res.status,
+        );
+      }
+      let parsed: {
+        metadata?: { labels?: Record<string, unknown> };
+        spec?: { accessModes?: unknown };
+      };
+      try {
+        parsed = JSON.parse(res.body) as typeof parsed;
+      } catch {
+        throw new AgentVolumeError(
+          'pvc_lookup_failed',
+          `shared volume check failed: GET ${path} returned an unparseable body`,
+          res.status,
+        );
+      }
+      const labels = parsed.metadata?.labels;
+      const accessModes = Array.isArray(parsed.spec?.accessModes)
+        ? parsed.spec.accessModes.filter((mode): mode is string => typeof mode === 'string')
+        : [];
+      return {
+        exists: true,
+        attachable: labels?.[ATTACHABLE_LABEL_KEY] === 'true',
+        workspaceLabel:
+          typeof labels?.[ATTACHABLE_WORKSPACE_LABEL_KEY] === 'string'
+            ? labels[ATTACHABLE_WORKSPACE_LABEL_KEY]
+            : undefined,
+        accessModes,
+        agentLabel:
+          typeof labels?.[AGENT_LABEL_KEY] === 'string' ? labels[AGENT_LABEL_KEY] : undefined,
+      };
     },
   };
 }

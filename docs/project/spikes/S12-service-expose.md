@@ -1,8 +1,13 @@
 # S12 — Exposing a web UI served by an agent (`service expose`)
 
-Status: **unrun** — added 2026-10-22 after the AgentOps workshop review
-(plan § Amendment 2026-10-22); planned as Phase 3 item 9.7; gates item
-10.7. To be run on OpenShell 0.1.5 after item 6.0.
+Status: **in progress (2026-11-04, #110)** — added 2026-10-22 after the
+AgentOps workshop review (plan § Amendment 2026-10-22); planned as Phase
+3 item 9.7; gates item 10.7. Partial run on `cluster-mbml9` / ns
+`aj-fresh` (gateway 0.1.5): P0, P1 (knob + failure mode), P2, P3, P5,
+P7 and P8 done; **Q2 answered — the raw service URL is unauthenticated
+in both modes, so hypothesis B fails invariant 4 as-is**. The verdict
+waits for two user-side actions (wildcard-SAN Helm upgrade; code-server
+scratch image) and the Route / proxy probes that follow them.
 
 ## Question
 
@@ -83,4 +88,291 @@ phase.
 
 ## Findings
 
-Not run yet.
+### P0 — preconditions (2026-11-04, `cluster-mbml9`)
+
+- Gateway release `openshell` lives in ns **`aj-fresh`** (not
+  `openshell`), chart `helm-chart-0.1.5`; pod `openshell-0`, image
+  `ghcr.io/nvidia/openshell/gateway:0.1.5`. The Service publishes only
+  `8080` (grpc) and `9090` (metrics); `openshell-peer` is headless
+  8080.
+- Console `deploy/agents-jukebox-console`, revision 7, image
+  `quay.io/rh-aiservices-bu/agents-jukebox:feat-m9-agent-configuration-d4af1ba`.
+- `helm -n aj-fresh get values openshell -o json` (before): only
+  `gatewayConfig["openshell.gateway.oidc"]` (issuer realm
+  `agents-jukebox`, audience/`client_id` `agents-jukebox-gateway`),
+  the two `null` security context fields and
+  `server.drivers.kubernetes.{allowDriverConfig,resourceAdmission}`.
+  **No service-domain value exists yet.**
+- Server cert SANs (`openshell-server-tls`, read with python3
+  `cryptography` — no `openssl` in the container): `openshell`,
+  `openshell.openshell.svc(.cluster.local)`, `localhost`,
+  `openshell.localhost`, `*.openshell.localhost`,
+  `host.docker.internal`, `host.containers.internal`,
+  `openshell.aj-fresh.svc(.cluster.local)`. **No `*.apps.<domain>`
+  SAN.**
+- Cluster apps domain `apps.cluster-mbml9.dyn.redhatworkshops.io`;
+  any `<host>.apps.<domain>` resolves (to the router, 52.118.50.64).
+- NetworkPolicies in `aj-fresh`: `openshell-sandbox-ssh`,
+  `openshell-sandbox-supervisors`,
+  `openshell-sandbox-workloads` (unchanged from S11).
+- Routes: only the console's edge Route (`wildcardPolicy: None`); no
+  gateway Route.
+- Gateway config (`openshell-config`): bind `0.0.0.0:8080`,
+  `enable_loopback_service_http = true`,
+  `enable_websocket_tunnel = false`, `disable_tls = false`, OIDC
+  audience `agents-jukebox-gateway`.
+
+### P1 — gateway prerequisites (Q1)
+
+- Chart knobs (`helm show values oci://ghcr.io/nvidia/openshell/helm-chart
+  --version 0.1.5`): the only service-domain knob is
+  `pkiInitJob.serverDnsNames` — "Extra DNS SANs to append to the server
+  certificate", with the comment "Wildcard DNS SANs also enable
+  sandbox service URLs under that domain, for example
+  `*.apps.example.com` enables `<sandbox>--<service>.apps.example.com`".
+  `server.enableLoopbackServiceHttp: true` is already the default.
+  `openshiftRoute.enabled: false` (passthrough Route; `host` must
+  match a SAN; `wildcardPolicy: None`).
+- The certgen template passes each SAN as `--server-san=<name>`; the
+  hook is documented idempotent ("existing secrets are left untouched
+  on upgrade"), so the upgrade may NOT reissue `openshell-server-tls`.
+  The live SANs must be re-read after the upgrade; forcing a reissue
+  means deleting that Secret (user decision, not this run).
+- Prepared for the user (owner-run, single line):
+  `logs/spike-s12/values-s12.yaml` = today's live values plus
+  `pkiInitJob.serverDnsNames: ["*.openshell.localhost",
+  "*.apps.cluster-mbml9.dyn.redhatworkshops.io"]`, and
+  `logs/spike-s12/user-helm-command.txt` =
+  `helm upgrade openshell oci://ghcr.io/nvidia/openshell/helm-chart
+  --version 0.1.5 -n aj-fresh -f
+  /workspace/logs/spike-s12/values-s12.yaml --reset-values`.
+- **Failure mode without the SAN** (measured today): from the
+  container, `curl https://default--s12-http--web.apps.<domain>:8080/`
+  → connection refused (curl exit 7); through the router,
+  `curl https://default--s12-http--web.apps.<domain>/` → **HTTP 503**
+  (router default backend, no Route). So the returned URL is only
+  reachable where `*.openshell.localhost` resolves to the gateway
+  (127.0.0.1 on the host, `::1` in-cluster).
+- **Routing model observed** (matters for the Route design): the
+  service listener is TLS on the same `8080`; the endpoint is selected
+  by the **`Host` header** — `Host` for endpoint A with TLS SNI for
+  endpoint B routes to A (body from A's port). A connection whose TLS
+  handshake carries no SNI (`https://<gateway-ip>:8080` with a service
+  `Host`) answers **502**; plaintext HTTP on 8080 is refused. A
+  **wildcard passthrough** Route (`wildcardPolicy: Subdomain`) is the
+  only Route shape that preserves both the client-validated TLS (which
+  needs the wildcard SAN) and the Host/SNI the gateway routes on — an
+  edge/reencrypt Route terminates TLS and cannot talk to the gateway's
+  TLS port. Not admitted yet (needs cluster-admin writes + the SAN;
+  resumed run).
+
+### P2 — exposure and the URL (Q1/Q2)
+
+- `s12-http` created through the SDK raw `createSandbox` (default
+  image `nvcr.io/nvidia/base/ubuntu:24.04`, command `sleep infinity`)
+  — Ready in ~2 s. The default image has **no `python3`** (perl is
+  present), so the loopback server is a perl `IO::Socket::INET` one
+  -shot on `8081`, started through the SDK `exec` channel (the
+  product's path, not `kubectl exec`).
+- `exposeService {workspaceScope: {workspace: default}, sandbox:
+  "s12-http", name: "web", targetPort: 8081, domain: true,
+  authorizationMode: STRIP, requestId: <uuid>}` returned
+  `url: https://default--s12-http--web.openshell.localhost:8080/`
+  and the endpoint stored `{sandbox: s12-http, name: web,
+  targetPort: 8081, domain: true, authorizationMode: 1}`.
+- `BEARER_PASSTHROUGH` (second name `webbp`, mode 2) returned
+  `url: https://default--s12-http--webbp.openshell.localhost:8080/`,
+  stored mode 2.
+- **SDK trap**: the package-root `ServiceAuthorizationMode` is the
+  *string* enum (`strip` / `bearer_passthrough`); the raw RPC wants
+  the numeric proto enum (`@nvidia/openshell-sdk/raw`: STRIP=1,
+  BEARER_PASSTHROUGH=2). A string yields
+  `[rpc] serialize binary: cannot encode field
+  ...ExposeServiceRequest.authorization_mode ... invalid int32: NaN`;
+  `undefined` silently stores STRIP.
+- Error shapes: no `workspaceScope` → `invalid_config:
+  workspace_scope is required`; mTLS-only (no OIDC bearer) →
+  `auth: missing authorization header`; unknown sandbox → `not_found:
+  sandbox not found`.
+- **Console service credential leg (P2b): OK.** From inside the
+  console pod, using its own env (`OPENSHELL_GATEWAY`, cert paths,
+  `OIDC_CLIENT_SECRET_PATH`), `exposeService` succeeded —
+  `https://default--s12-http--podcred.openshell.localhost:8080/`,
+  mode 1. The console's credential carries the required role.
+- **CLI leg: blocked.** `openshell service list -g k8s-ajfresh` →
+  `list services failed: authentication required`; `whoami` →
+  `missing authorization header`. The CLI's stored gateway metadata is
+  `auth_mode: mtls` and the gateway is in OIDC mode (mTLS-only calls
+  are rejected), and the CLI exposes no token/edge-token flag. Use the
+  SDK with client credentials.
+- `listServices` returns the entries under the `services` key (each
+  `{endpoint: {name, sandbox, targetPort, domain, authorizationMode},
+  url}`), 5 at this point, `nextPageToken` empty.
+
+### P3 — reachability matrix (Q2) — the invariant-4 evidence
+
+All cells measured with `curl -sk` from ns `aj-fresh`, 2026-11-04;
+"body" = the sandbox's own payload (`s12-ok` / `s12-echo`).
+
+| caller | STRIP (`web`) | BEARER_PASSTHROUGH (`webbp`) |
+| --- | --- | --- |
+| cluster pod, no client cert, no bearer | 200, sandbox body | 200, sandbox body |
+| cluster pod, no cert, bogus bearer | 200 | 200 |
+| cluster pod, client cert, correct SNI | 200 | 200 |
+| console pod (service credential), no extra cert | 200 | 200 |
+| container via `kubectl port-forward`, no cert | 200 | 200 |
+| router `https://<svc-host>.apps.<domain>/` | 503 (no Route) | 503 (no Route) |
+| direct `<svc-host>.apps.<domain>:8080` | connection refused | connection refused |
+
+- Header handling, measured with a header-echo server inside the
+  sandbox: **STRIP removes `Authorization`** (absent even when a real
+  realm bearer was sent); **BEARER_PASSTHROUGH forwards it verbatim**
+  (a 17-char bogus bearer and a real 1407-char realm bearer both
+  reached the sandbox). The gateway validates neither, requires
+  neither, and does not demand a client cert on the service listener.
+- Gateway log lines: `OCSF CONFIG:SERVICE_ENDPOINT_CREATED ...
+  Service endpoint exposed s12-http/web -> 127.0.0.1:8081`, and a
+  `INFO request{method=GET path="/" request_id=...}` line per service
+  request on the 8080 listener (no payloads).
+- **Conclusion (Q2):** with either mode, anyone who can reach the
+  gateway's 8080 Service port — any pod in the cluster, and any
+  bearer, or none — fetches the exposed UI. Network access is the only
+  gate; there is no session, bearer or mTLS check. Invariant 4 is not
+  satisfied by the raw URL.
+
+### P5 — hypothesis B (Q4) — discarded
+
+- The gateway never inspects the bearer (BP forwards; STRIP removes);
+  there is no per-user authorization on service URLs. The gateway's
+  OIDC checks apply to gRPC RPCs only (audience
+  `agents-jukebox-gateway`; mTLS-only rejected). A gateway-gated URL
+  would therefore be a *network-reachable* URL for every cluster
+  workload and, once a Route fronts it, for every cluster user with
+  the hostname — not a per-user gate. B is dropped unless the console
+  is in front, which is hypothesis A.
+
+### P4 / P6 — hypothesis A (Q3) — NOT RUN (blocked)
+
+- Blocked on the user-built scratch image carrying `code-server`
+  (decision 2026-11-03): the sandbox egress policy is deny-all, so the
+  binary cannot be installed at runtime.
+- The raw-URL half of A is proven: the console's service credential
+  can expose/list, the exposed URL is reachable from the console pod
+  and from any cluster pod, and the gateway routes by `Host` — so a
+  reverse proxy in the console backend has everything it needs.
+- Still to prove (resumed run): a session-gated proxied route
+  (`isApiPath` covers `/api/*` only, `static.ts` reserves
+  `/api`/`/term`/`/assets`), websocket upgrade survival ≥60 s through
+  the proxy, cookie/path rewriting behaviour, 403 for a non-shared
+  user, 401 for an absent session.
+
+### P7 — lifecycle (Q5)
+
+- Stop (`stopSandbox`): CR `SandboxSuspended`; `listServices` still
+  returns all 5 endpoints with the same URLs; `curl` → **412**.
+- Start (`startSandbox`): endpoints remain; before the workload's
+  server is up → **502**; after the server starts in the new pod →
+  200. The exposure re-adopts automatically; no re-expose needed.
+- **Create-time exposure works**: `createSandbox {..., serviceExposures:
+  [{service: "web", targetPort: 8081, authorizationMode: STRIP}]}`
+  returned `serviceUrls: {"web":
+  "https://default--s12-cre--web.openshell.localhost:8080/"}` and the
+  endpoint routed (200) once ready. The raw wire field is
+  `CreateSandboxRequest.service_exposures` (proto field 9); the
+  curated client maps its `SandboxSpec.serviceExposures` onto it
+  (`client.js`). This is the catalog→create path #113 needs.
+- Recreate (delete + create) NOT run: sandbox deletion needs explicit
+  user permission, and stop/start already answers the re-adoption
+  question.
+
+### P8 — network policy (Q6)
+
+- No NetworkPolicy change was needed. `openshell-sandbox-workloads`
+  is unchanged (ingress from `openshell.ai/boundary-role=supervisor`
+  pods on `5500`; egress `[]`). The gateway reaches the exposed port
+  by dialing **`127.0.0.1:<targetPort>` inside the sandbox** — the
+  OCSF line records `-> 127.0.0.1:8081`, the app receives
+  `Host: 127.0.0.1:8082`, and the gateway log shows `supervisor
+  session: relay opened successfully sandbox_id=...` immediately
+  before each service GET. Listening is not egress, so no egress rule
+  is involved.
+
+### P9 — cleanup state
+
+- Sandboxes `s12-http` and `s12-cre` **stopped** (not deleted); the 5
+  service endpoints persist (P7 shows they survive stop).
+- Gateway values and server-cert SANs unchanged (no upgrade ran).
+- Left behind in `aj-fresh`: pods `s12-curl` (Completed) and
+  `s12-curl2` (Running, `sleep 3600`) created for the caller matrix —
+  this run forbids `kubectl delete`, so the user removes them.
+- Scratch under `logs/spike-s12/` (gitignored): probe scripts, chart
+  values and extracted chart, the values file and
+  `user-helm-command.txt`; client cert/key copies at mode 600 kept for
+  the resumed run and to be removed at spike end.
+
+### What did not work / open
+
+- CLI auth against an OIDC-mode gateway (no token flag; `auth_mode:
+  mtls` metadata) — use the SDK.
+- The returned URL's default domain is the loopback
+  `*.openshell.localhost`, unusable from a browser except on the
+  gateway host; a browser-facing URL needs the wildcard SAN plus a
+  wildcard passthrough Route (or the console proxy).
+- Hypothesis B (gateway-gated URL) is discarded (see P5).
+- Pending: wildcard-SAN upgrade + SAN re-read + Route admission (Q1
+  completion), URL format under the apps domain, router-leg matrix
+  cells, the A prototype incl. websockets (P4/P6).
+
+### Commands used (re-runnable; secrets live in gitignored paths)
+
+Run from `/workspace/apps/backend` (so the SDK resolves), with
+`KUBECONFIG=/workspace/.kubeconfig`; the gateway is reached through
+`kubectl -n aj-fresh port-forward svc/openshell 18080:8080`
+(`https://127.0.0.1:18080`).
+
+- Probe client: `OpenShellClient.connect({gateway, caCert, clientCert,
+  clientKey, oidcTokenProvider: clientCredentials({issuer: <realm URL>,
+  clientId: 'agents-jukebox-gateway', audience:
+  'agents-jukebox-gateway', clientSecret: () => readFileSync(<secret
+  path>)})})`, then `client.raw.exposeService({workspaceScope:
+  {selection: {case: 'workspace', value: 'default'}}, sandbox,
+  name, targetPort, domain: true, authorizationMode: <1|2>,
+  requestId: crypto.randomUUID()})`. Cert material from
+  `openshell-client-tls` and `agents-jukebox-oidc` was extracted to
+  `logs/spike-s12/certs/` (mode 600, gitignored, never printed).
+- Service request (cluster pod): `curl -sk --max-time 6 -H
+  'Host: <svc-host>' https://<gateway-svc-ip>:8080/ -w
+  '%{http_code}'`; bearer variants add `-H 'Authorization: Bearer
+  <token>'` (bogus vs a Keycloak client-credentials token); the cert
+  variant adds `--cert/--key`.
+- Server in the sandbox: a perl `IO::Socket::INET` one-shot written
+  through the SDK `exec` channel (`client.sandbox.exec(name, ['sh',
+  '-c', <script>])`), logging the received `Authorization`/`Host`.
+- Reads: `helm -n aj-fresh get values openshell -o json`; `helm show
+  values oci://ghcr.io/nvidia/openshell/helm-chart --version 0.1.5`;
+  `kubectl -n aj-fresh get secret openshell-server-tls -o
+  jsonpath='{.data.tls\.crt}'` → python3 `cryptography` for the SANs;
+  `kubectl -n aj-fresh get networkpolicy ... -o json`; `kubectl -n
+  aj-fresh logs openshell-0` (OCSF + request lines).
+
+## Design impact
+
+Pending verdict; the evidence so far fixes the shape of #113 (10.7):
+
+- **The raw URL must never reach a browser.** Both modes are
+  network-gated only (P3 matrix). #113's "Open app" is therefore a
+  console-proxied route under the session gate (hypothesis A), or 10.7
+  is removed if the proxy cannot be proven.
+- Reusable gateway facts for #113: the exposure is per sandbox + name
+  with a numeric `authorizationMode` on the raw path; `SandboxRef.
+  serviceUrls` and `ListServices` survive stop/start (412 while
+  stopped, 502 while the workload is down); create-time
+  `serviceExposures` publishes without a second RPC; routing is by
+  `Host`, TLS is mandatory, and an SNI-less connection answers 502.
+- Console changes still to be named by the verdict: the proxied route
+  and its session gate (`auth/plugin.ts` `isApiPath` covers `/api/*`
+  only; `static.ts` `RESERVED_PREFIXES` would swallow a new prefix),
+  the websocket upgrade path (the single `term.ts` listener destroys
+  non-`/term/` upgrades), and the harness-catalog fields
+  (`exposedPort` + `serviceName`) that #90's migration must carry as
+  nullable.

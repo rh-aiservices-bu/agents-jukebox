@@ -529,6 +529,43 @@ describe('Terminal — per-agent', () => {
     expect(FakeWebSocket.instances.length).toBe(1);
   });
 
+  it('case 6b: close 4403 after an output frame shows the not-shared error, no automatic retry, no fresh mint (#150)', async () => {
+    await renderAgent();
+    const ws = FakeWebSocket.instances[0];
+    if (ws === undefined) throw new Error('no socket');
+    ws.open();
+    // A live socket normally has output on screen already; output does not
+    // set `sawTerminalFrame` (only exit/closed/error frames do), so this
+    // case pins the banner + no-retry behaviour on a mid-session socket.
+    ws.receive({ type: 'output', data: Buffer.from('ok', 'utf8').toString('base64') });
+    await act(async () => {
+      ws.serverClose(4403);
+    });
+    // The same copy as the mint-time 404 — one revocation surface, two paths.
+    expect(
+      screen.getByText(/This agent does not exist, or it is not shared with you\./),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Reconnect' })).toBeInTheDocument();
+    await advance(60_000);
+    expect(FakeWebSocket.instances.length).toBe(1);
+    expect(fetchCalls.length).toBe(1);
+  });
+
+  it('case 6c: close 4403 with no prior frame shows the same not-shared error (#150)', async () => {
+    await renderAgent();
+    const ws = FakeWebSocket.instances[0];
+    if (ws === undefined) throw new Error('no socket');
+    ws.open();
+    await act(async () => {
+      ws.serverClose(4403);
+    });
+    expect(
+      screen.getByText(/This agent does not exist, or it is not shared with you\./),
+    ).toBeInTheDocument();
+    await advance(60_000);
+    expect(FakeWebSocket.instances.length).toBe(1);
+  });
+
   it('case 7: mint 409 agent_not_running shows the not-running banner, no socket, no retry', async () => {
     agentFetchStatus = 409;
     agentFetchCode = 'agent_not_running';
