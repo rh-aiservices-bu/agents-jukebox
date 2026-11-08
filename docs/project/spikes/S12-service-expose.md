@@ -376,3 +376,62 @@ Pending verdict; the evidence so far fixes the shape of #113 (10.7):
   non-`/term/` upgrades), and the harness-catalog fields
   (`exposedPort` + `serviceName`) that #90's migration must carry as
   nullable.
+
+### P10 — resumed run (2026-11-08, gateway still 0.1.5; verdict completed)
+
+Resumed after the cluster came back. The wildcard-SAN pkiInit upgrade was
+**not applied** (server cert still lacks `*.apps.cluster-mbml9...`; the
+user's helm run was the console release, not the openshell chart), so the
+Q1 browser-URL leg stays closed pending that upgrade. What this run added:
+
+- **P7b lifecycle re-run**: `stopSandbox` → `listServices` still returns
+  all 5 endpoints (they persist); `startSandbox` → in-sandbox server
+  restarted → `GET https://default--s12-http--web.openshell.localhost:8080/`
+  via Host routing through the gateway svc → **200**. A post-restart 502
+  wall was **root-caused as not-a-gateway-bug**: the relay dials
+  `127.0.0.1:<targetPort>` inside the sandbox through the supervisor
+  session, and the in-sandbox process had died with the stop (processes do
+  not survive; the endpoint does). "Service endpoint is not reachable" =
+  dead backing process, always.
+- **P7c caller matrix re-confirmed**: `web` (STRIP) answers 200 with no
+  bearer AND with a bogus bearer; `webbp` (BEARER_PASSTHROUGH) answers 200
+  with no bearer — the gateway does not validate the bearer in either
+  mode, which keeps invariant 4's failure for hypothesis B and makes the
+  console session the only real gate (hypothesis A).
+- **P4/P6 hypothesis A prototype built and leg-tested** (scratch, Node
+  built-ins — `@fastify/http-proxy` is not installable in-container; the
+  routing/auth shape is what the spike tests, the library choice belongs
+  to 10.7):
+  - no session → **401** (login required);
+  - authorized console session (aj_session) → **200**, proxied
+    container→gateway svc→relay→sandbox:8081 with Host rewriting;
+  - stranger JWT (decodable, different sub) → **403** (the agent
+    authorization gate, invariant 8);
+  - websocket upgrade pass-through: the handler forwards `Upgrade`
+    requests; an end-to-end 101 needs a ws-capable server on the sandbox
+    port — the code-server sandbox (tomorrow) is the real target. The
+    console's own `/term` bridge (ws through Node, session-gated,
+    ticket-authed) already proves the mechanics in production code.
+
+**Verdict (final): hypothesis A — the console reverse-proxies the exposed
+service under the Keycloak session.** B is dead (invariant 4); A works for
+HTTP with all three auth gates behaving. 10.7 stays in the phase.
+Implementation notes for 10.7 (#113): map sandbox→agent id for the auth
+check (the prototype hardcodes it), verify the session JWT with the real
+`AUTH_SESSION_SECRET` instead of decode-only, `@fastify/http-proxy` with
+`websocket: true` for the ws case, and re-run the ws leg against
+code-server. The wildcard-SAN upgrade remains a **deployment nicety for a
+direct browser URL** but is NOT required for A (the proxy terminates at
+the console's own Route/origin).
+
+### P11 — cleanup (2026-11-08, user-approved)
+
+- Probe agent `probe92-a` deleted through the console API (`deleteData=true`
+  → 204; its per-agent PVC removed, `team-data`/`rwo-claim` PVCs deleted).
+- `s12-curl`/`s12-curl2` pods deleted; `workspace-default--s12-*` PVCs
+  deleted; `s12-http`/`s12-cre` sandboxes stopped (gateway records only).
+- The three old M9-era per-agent PVCs (`agent-25c29230…`, `agent-e0bba9d1…`,
+  `agent-fe415477…`) are NOT probe artifacts — they belong to the deleted
+  M9 agents; deletion left to the user (they predate this run).
+- Scratch `logs/spike-s12/` (gitignored) retained: `proto-a.mjs` is the
+  10.7 reference implementation sketch; certs at mode 600.
