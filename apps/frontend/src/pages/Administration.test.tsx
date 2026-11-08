@@ -83,7 +83,7 @@ describe('Administration page Quotas section (#94)', () => {
     const mock = stubApi(handlers);
     renderWithProviders(<App />, { route: '/administration' });
     const section = within(await screen.findByText('Quotas').then(quotasSection));
-    const agents = section.getByLabelText('Maximum agents per user');
+    const agents = await section.findByLabelText('Maximum agents per user');
     fireEvent.change(agents, { target: { value: '9' } });
     handlers['PUT /api/admin/quotas'] = {
       status: 200,
@@ -111,7 +111,7 @@ describe('Administration page Quotas section (#94)', () => {
     stubApi(handlers);
     renderWithProviders(<App />, { route: '/administration' });
     const section = within(await screen.findByText('Quotas').then(quotasSection));
-    const agents = section.getByLabelText('Maximum agents per user');
+    const agents = await section.findByLabelText('Maximum agents per user');
     fireEvent.change(agents, { target: { value: '9' } });
     fireEvent.click(section.getByRole('button', { name: 'Save' }));
     expect(await screen.findByText('db write failed')).toBeInTheDocument();
@@ -137,7 +137,7 @@ describe('Administration page Quotas section (#94)', () => {
     stubApi(adminHandlers());
     renderWithProviders(<App />, { route: '/administration' });
     const section = within(await screen.findByText('Quotas').then(quotasSection));
-    const agents = section.getByLabelText('Maximum agents per user');
+    const agents = await section.findByLabelText('Maximum agents per user');
     fireEvent.change(agents, { target: { value: '-3' } });
     expect(section.getByRole('button', { name: 'Save' })).toBeDisabled();
     fireEvent.change(agents, { target: { value: 'abc' } });
