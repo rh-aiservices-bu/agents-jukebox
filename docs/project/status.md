@@ -4,16 +4,44 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-03. **M9 — Agent configuration: all five build items on
-`dev`** (PRs #168, #170, #173). Nothing of M9 is deployed: the dev cluster
-went away on 2026-11-02 and the first image carrying M9 has not been built.
+Updated: 2026-11-08. **M10 — Administration: 8 of 8 build issues implemented
+on `milestone/m10-administration` @ `dc79ecac`** (local-only, no PR — push
+and PR need the user's explicit grant). Nothing of M9/M10 is deployed: the
+dev cluster went away on 2026-11-02 and no image carries M9 or M10.
 
 ## Current phase / milestone
 
 Phase 3: plan in [`plans/phase-3.md`](plans/phase-3.md), decisions in
 ADR-010 to ADR-014, GitHub milestones M6–M11 with one issue per plan item.
-M6, M7 and M8 are closed; **M9's code is complete on `dev`**, its live
-halves and the issue closures are pending (closure is a user instruction).
+M6, M7 and M8 are closed; **M9's code is on `dev`** (PRs #168/#170/#173),
+**M10's code is on `milestone/m10-administration`** — 8 issues accepted
+(#172 #171 #150 #90 #91 #94 #93 #92, all F5–F8-reviewed, gate-green),
+live halves deferred to the next cluster + image.
+
+M10 state (branch local-only @ `dc79ecac`):
+
+- **#172 #171 #150 #90 #91 #94 #93** — accepted 2026-11-04/06, gate-green
+  at `a4727bd0`.
+- **#92 shared providers + shared volumes** — accepted 2026-11-08 after two
+  review rounds + fix rounds: registry keys are the mounted/handle names;
+  provider key = the gateway provider INSTANCE name (profile resolved via
+  `getProvider().type`, hosts validated against profile endpoints on port
+  443); volume admission = attachable + console-workspace label + RWX + no
+  agent label; composer source `shared-provider` wired into the ceiling,
+  budget guards and the #93 admin report; migration `012`. Verifier PASS
+  7/7 gates, acceptance ACCEPT-WITH-GAPS
+  ([comment](https://github.com/rh-aiservices-bu/agents-jukebox/issues/92#issuecomment-6726522701)).
+  Follow-ups filed: #208 (cache/rate-limit live profile listing), #209
+  (registry listing pagination/bounds).
+- **#110 spike S12** — findings merged (docs-only, `2a658fd8`); the exposed
+  URL serves unauthenticated in BOTH auth modes → console proxy is the only
+  branch (hypothesis B fails invariant 4); blocked on the user's gateway
+  wildcard-SAN upgrade.
+- **#112 (10.6 advisor)** — verification pass deferred: the advisor surface
+  is absent on gateway 0.1.5 (S11 Q5), the cluster is down, and #178 must
+  land first; the #178-derived acceptance criterion is recorded on the issue
+  ([comment](https://github.com/rh-aiservices-bu/agents-jukebox/issues/112#issuecomment-6726527630)).
+  #143 (orphaned volumes) is the one M10 issue not yet implemented.
 
 Merged for M9:
 
@@ -45,55 +73,37 @@ closed.
 
 ## What works today
 
-As of the last reachable cluster (`cluster-mbml9`, 2026-11-02) the console
-did Keycloak SSO, agent create/start/stop/recreate/delete, the tmux
-terminal with authorization re-checked at upgrade, and harness state on the
-agent volume surviving Stop/Start. **That cluster is gone and its console
-image predates M9**, so everything from M9 above is unit-, integration- and
-browser-mock-verified only.
+Nothing is deployed. The last reachable cluster (`cluster-mbml9`,
+2026-11-02) ran the M9-era console: Keycloak SSO, agent
+create/start/stop/recreate/delete, the tmux terminal with authorization
+re-checked at upgrade, harness state surviving Stop/Start. **That cluster
+is gone**, so M9 (on `dev`) and M10 (on `milestone/m10-administration`) are
+unit-, integration- and browser-mock-verified only; the verifier and
+acceptance gates ran in-container with PG suites skipped (CI is the DB
+evidence) and every live probe deferred.
 
 ## What does not work or is not verified
 
-- **M9 live halves, all deferred to the next cluster + image** (probes in
-  the M9 PR bodies): #86's allowlist apply and effective-policy provenance;
-  #89's browser pass against a real deployment; #111's approval loop
-  (denial → drafted chunk → approve → reachable, reject, admin ceiling
-  403/200, badge parity, recreate keeps the host, no token in the pod log).
-- **ccbox cannot answer**: MaaS `/v1/messages` never ends its stream
-  (#124). **cxbox tool calls hang** on `/v1/responses` (#125); bubblewrap
-  cannot run under OpenShell (#119).
-- **#122's 504-on-delete symptom is gone** (204 in 0.5 s through the Route,
-  re-checked 2026-11-02); the genuine-failure log criterion stays
-  unexercised.
-- **A second tmux window loses the harness shim** (#154): a hand-started
-  omp switches to `/tmp`.
-- qwen, codex and claude working directories not probed (#153); Claude
-  still blocked by #160.
-- Sandboxes created outside the agent flow have no in-console remedy; the
-  operator uses the CLI runbook in
-  [`deployment.md`](../architecture/deployment.md) (#156 — the operator
-  check itself was done 2026-11-02 on 0.1.5 and is recorded in the M9 run
-  log).
-- omp's first-run setup wizard appears on every new sandbox; one Ctrl-C
-  skips it (`lessons.md` § ccbox images). omp grammar downloads fail on
-  the read-only natives dir (#117).
-- `pnpm dev` drops `DATABASE_URL` under turbo strict env mode (#103).
-- Not verified live, unit-tested only: the time-expired terminal ticket
-  (401) and the 4409 banner's manual Reconnect (8.5).
+- **All M9 + M10 live halves, deferred to the next cluster + image**:
+  M9's probes (in the PR bodies for #168/#170/#173) and M10's — #92's
+  three mechanism probes (provider substitution with no value in the
+  console; two sandboxes on one RWX claim; policy admission), #93's
+  override round-trip against a real gateway, #91's network-policy
+  enforcement, #90's catalog against real sandboxes, #94's quota
+  backstops live.
 
 ## Dev cluster state
 
 **No reachable cluster.** `cluster-mbml9` (fresh `infra/dev-install`,
-ADR-014) served the 2026-11-02/03 runs and went away on 2026-11-02; the API
-timed out from the container for the rest of the milestone. The next run
-needs, in this order:
+ADR-014) served the 2026-11-02/03 runs and went away on 2026-11-02; the
+user confirmed it is down (2026-11-08). The next run needs, in this order:
 
 1. a fresh cluster via [`infra/dev-install`](../../infra/dev-install/README.md)
-   (gateway `openshell` 0.1.5 in namespace `aj-fresh`, realm
-   `agents-jukebox`, test users `console-user` / `console-user2` /
-   `console-user3`);
-2. a **console image built from `dev`** (the first one carrying M8 and M9)
-   pushed to `quay.io/guimou/...` and pinned in the chart;
+   (gateway `openshell` 0.1.5+, realm `agents-jukebox`, test users
+   `console-user` / `console-user2` / `console-user3`);
+2. a **console image built from `milestone/m10-administration`** (the first
+   one carrying M9 and M10) pushed to `quay.io/guimou/...` and pinned in
+   the chart;
 3. then the deferred live probes, one sandbox at a time.
 
 The Phase 0–2 shared PVC `repos-pvc` is orphaned and kept on purpose
