@@ -158,7 +158,7 @@ describeWithDatabase('shared registry store (integration)', () => {
       });
       await createTestAgent(pool, 'team-data');
       const inUse = await deleteSharedVolumeGuarded(pool, 'team-data');
-      expect(inUse).toEqual({ inUse: true, deleted: false });
+      expect(inUse).toEqual({ existed: true, inUse: true, deleted: false });
       expect(await getSharedVolume(pool, 'team-data')).toBeDefined();
 
       const agents = await pool.query<{ id: string }>('SELECT id FROM agents');
@@ -166,7 +166,7 @@ describeWithDatabase('shared registry store (integration)', () => {
         await pool.query('DELETE FROM agents WHERE id = $1', [row.id]);
       }
       const free = await deleteSharedVolumeGuarded(pool, 'team-data');
-      expect(free).toEqual({ inUse: false, deleted: true });
+      expect(free).toEqual({ existed: true, inUse: false, deleted: true });
     });
   });
 
