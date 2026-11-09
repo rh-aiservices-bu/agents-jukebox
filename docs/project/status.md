@@ -4,25 +4,29 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-09. **M12 — Agent presence: INTEGRATED, local-only.** All
-five build issues (#201–#205) are implemented, reviewed, verified and
-accepted on `milestone/m12-agent-presence` @ `18855407` (squashes:
-`60ce6489` #201, `d325882f` docs fix, `228d9a9e` #205, `3e2004db` #203,
-`a821e347` #202, `18855407` #204). **Nothing pushed; no PR; the deployed
-console image `dev-f440a27` predates M12.** The branch is cut from `dev`
-@ `50be1212` (M10's tip, PR #211).
+Updated: 2026-11-09 (evening). **M12 — Agent presence: MERGED to `dev`
+(`dd3afc46`, PR #213, CI green incl. postgres:16) and DEPLOYED**
+(image `dev-dd3afc4@sha256:0eacdd…`, migration 013 applied). Live
+check PASS (`.omp/reports/live-check-m12.md`) with one new finding:
+**#215** — the wrapper's tap captures to the wrong filename on
+gateway-exec'd sessions, so the reported tier is inert on fresh
+sessions (done/error can never fire; the manifest tier masks
+idle/working/blocked). **#214** filed: create-path admission (a
+registered shared volume whose PVC is missing 502s at start —
+`team-data`'s PVC was deleted in the M10 cleanup while its registry
+row survived; the PVC was recreated out-of-band to unblock).
 
 ## Current phase / milestone
 
 Phase 3: plan in [`plans/phase-3.md`](plans/phase-3.md), decisions in
-ADR-010 to ADR-014. M10 shipped (PR #211 merged to `dev`, all #92 live
-probes PASS, S12 closed verdict A, #110 closed). M12 (Agent presence —
-planned outside the M6–M11 sequence, issues #200–#205) is the current
-milestone: **build complete on the milestone branch, awaiting the user's
-push/PR grant.** Issue #200 (spike S16) closed; #201–#205 stay OPEN until
-the milestone PR merges.
+ADR-010 to ADR-014. M10 shipped (PR #211). **M12 build
+issues #201–#205 are CLOSED** (merged via #213). Remaining M12
+legs: blocked-dialog live leg (unit-pinned), browser both-theme
+passes, #205 glyph screenshots (browser session). **Next: #215 (tap-
+name fix — small; gates done/error notifications) and #214, then
+M10.5 hardening (10 open issues) and M11 — Release 0.4.0.**
 
-## What works (per issue, on the milestone branch)
+## What works (live-verified on `dev-dd3afc4`, 2026-11-09)
 
 - **#201 12.2 — presence foundation**: the harness wrapper installs a
   per-pane tmux `pipe-pane` tap (`/tmp/jukebox-presence-<sb>-<pane>.tap`)
@@ -80,31 +84,38 @@ the milestone PR merges.
 
 ## What does not work / is not verified
 
-- **Every live leg** — the deployed image predates M12:
-  qwen's manifest tier on a real sandbox (its only presence source),
-  claude title glyphs (#124-gated), the ompbox probe path, backend
-  restart offset resume (a same-sandbox tmux-server restart replays ≤
-  256 KiB of a surviving tap — accepted, bounded), and `#{window_created}`
-  behavior on the image's tmux 3.7c (degrades to the same bounded
-  replay). All gate the milestone live check.
-- **PG integration suites** (`presence-store.integration.test.ts`, 11
-  tests) skip in-container — CI's `postgres:16` job at PR time is the
-  evidence.
+- **#215 (tap-name bug)** — the wrapper's pipe-pane captures to
+  `jukebox-presence-<sb>-.tap` (empty pane id) on gateway-exec'd
+  sessions; the reported tier is inert on fresh sessions (done/error
+  can never fire). The full pipeline works when the file name matches
+  (proven live after a manual pipe reinstall).
+- **#214 (create-path admission)** — a registered shared volume whose
+  PVC is missing yields a 201 create and a start-time 502
+  (`team-data` case, PVC recreated out-of-band).
+- **Remaining M12 legs**: blocked-dialog live leg (unit-pinned only),
+  browser both-theme passes, #205 glyph screenshots, #124 claude leg.
+- **PG integration suites** now PROVEN in CI (postgres:16,
+  `presence-store.integration.test.ts` 11/11 passed in PR #213's run
+  42680225838; backend 1497/0).
 - **Browser legs**: both-theme passes for the presence label/banner/toasts
   and #205's glyph screenshots were not run (component tests pin wiring;
   visual fidelity unverified) — live-check or scratchpad leg.
 - **M10 residuals carried**: browser passes for #90/#93 UI + M9 UI
   (HTTP halves verified); #150's revocation close codes unit-pinned
   only.
+- **User**: decide the next milestone — #215 + #214 (small, high-value:
+  tap fix gates done/error notifications; create-path admission closes
+  the 502 gap), then M10.5 hardening (10 open issues), then M11 —
+  Release 0.4.0. The M12 browser legs (both-theme passes + glyph
+  screenshots) ride the next browser session.
 
 ## Next steps
 
-- **User**: grant the push + PR for `milestone/m12-agent-presence` into
-  `dev` (one draft PR per the profile; PG suites go green there), then
-  the milestone live check on a deployed M12 image (launch ompbox →
-  blocked → approve → done on the card; qwen manifest probe; restart
-  resume; both-theme UI pass). Merge needs the user's OK per issue/PR
-  rules.
+- **Next milestone**: #215 + #214 (small, high-value: the tap fix
+  gates done/error notifications; create-path admission closes the
+  shared-volume 502 gap) — then M10.5 hardening (10 open issues), then
+  M11 — Release 0.4.0. The M12 browser legs (both-theme passes + glyph
+  screenshots) ride the next browser session.
 - **#122** (M8 genuine-failure criterion) — its fix follows the #152
   work; still the open M8 follow-up with live impact.
 - Debt below; #143 (orphaned PVCs) stays sized-out.
