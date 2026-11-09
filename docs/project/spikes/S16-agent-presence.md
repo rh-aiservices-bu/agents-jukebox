@@ -1,11 +1,16 @@
 # S16 — Agent presence evidence (OSC 7501 + screen manifests under tmux)
 
-Status: **unrun** — added 2026-11-06 with the M12 plan (rev 2/3,
-`.omp/plans/m12-agent-presence-plan.md`); M12 item 12.1; gates items 12.2
-(in-band tier: needs V0–V3, V5), 12.3 (manifest tier: needs V4), 12.5
-(V5), 12.6 (V6). Requires a dev cluster with the current console image
-(the same prerequisite as every live M9/M10 half) and one sandbox at a
-time.
+Status: **run 2026-11-06 on `cluster-mbml9` — omp leg complete, verdicts
+V0–V5 in § Findings** (#200 CLOSED COMPLETED); claude/codex legs
+deferred (#124-gated) and the qwen leg deferred (no OSC 7501 emission —
+the #202 manifest tier covers it). Findings gated items 12.2 (V0–V3,
+V5), 12.3 (V4), 12.5 (V5); the V6 font leg ran host-side with #205
+(fonts + licences committed, both-metric-face load verified in the
+bundle; both-theme screenshots remain the milestone live check's leg).
+Added 2026-11-06 with the M12 plan (rev 2/3,
+`.omp/plans/m12-agent-presence-plan.md`); M12 item 12.1. Requires a dev
+cluster with the current console image (the same prerequisite as every
+live M9/M10 half) and one sandbox at a time.
 
 ## Question
 

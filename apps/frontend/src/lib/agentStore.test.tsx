@@ -2,8 +2,8 @@ import type { AgentSummary } from '@agents-jukebox/shared';
 import { act, cleanup, render, screen } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { makeAgent, toSummary } from '../test/fixtures';
-import { detectStatusTransitions } from './agentStore';
+import { makeAgent, makePresence, toSummary } from '../test/fixtures';
+import { detectPresenceTransitions, detectStatusTransitions } from './agentStore';
 
 // Reuses `test/fixtures.ts`'s `makeAgent`/`toSummary` (added in this PR) —
 // quality review L9.
@@ -269,6 +269,105 @@ describe('agentStore', () => {
       });
       expect(received).toHaveLength(0);
     });
+
+    it('presence: emits nothing on the first load, then both state words on the second', async () => {
+      const store = await loadStore();
+      const idle = makeSummary({
+        id: '1',
+        presence: makePresence({ state: 'idle', msg: undefined, kind: undefined }),
+      });
+      const blocked = makeSummary({ id: '1', presence: makePresence() });
+      const { mock } = makeFetch([
+        { status: 200, body: [idle] },
+        { status: 200, body: [blocked] },
+      ]);
+      vi.stubGlobal('fetch', mock);
+      const received: unknown[] = [];
+      const unsubscribe = store.subscribePresenceTransitions((ts) => received.push(ts));
+      const Probe = makeProbe(store);
+      render(<Probe />);
+      await act(async () => {
+        await flush();
+      });
+      expect(received).toHaveLength(0);
+      await act(async () => {
+        await store.refresh();
+      });
+      expect(received).toEqual([[{ agent: blocked, from: 'idle', to: 'blocked' }]]);
+      unsubscribe();
+    });
+
+    it('presence: no transition when an agent appears already carrying presence', async () => {
+      const store = await loadStore();
+      const a = makeSummary({ id: '1' });
+      const b = makeSummary({ id: '2', presence: makePresence() });
+      const { mock } = makeFetch([
+        { status: 200, body: [a] },
+        { status: 200, body: [a, b] },
+      ]);
+      vi.stubGlobal('fetch', mock);
+      const received: unknown[] = [];
+      store.subscribePresenceTransitions((ts) => received.push(ts));
+      const Probe = makeProbe(store);
+      render(<Probe />);
+      await act(async () => {
+        await flush();
+      });
+      await act(async () => {
+        await store.refresh();
+      });
+      expect(received).toHaveLength(0);
+    });
+
+    it('presence: explicit null and absent are the same "no live presence"', async () => {
+      const store = await loadStore();
+      const absent = makeSummary({ id: '1' });
+      const nulled = makeSummary({ id: '1', presence: null });
+      const live = makeSummary({
+        id: '1',
+        presence: makePresence({ state: 'done', msg: undefined, kind: undefined }),
+      });
+      const { mock } = makeFetch([
+        { status: 200, body: [absent] },
+        { status: 200, body: [nulled] },
+        { status: 200, body: [live] },
+      ]);
+      vi.stubGlobal('fetch', mock);
+      const received: unknown[] = [];
+      store.subscribePresenceTransitions((ts) => received.push(ts));
+      const Probe = makeProbe(store);
+      render(<Probe />);
+      await act(async () => {
+        await flush();
+      });
+      await act(async () => {
+        await store.refresh();
+      });
+      // absent -> null is NOT a transition; null -> done is. Two refreshes
+      // consume the middle (null) and last (live) scripts.
+      await act(async () => {
+        await store.refresh();
+      });
+      // absent -> null is NOT a transition; null -> done is.
+      expect(received).toEqual([[{ agent: live, from: undefined, to: 'done' }]]);
+    });
+  });
+});
+
+describe('detectPresenceTransitions', () => {
+  it('reports only the changed agent, in next order; drops present->absent', () => {
+    const a = makeSummary({ id: '1', presence: makePresence() });
+    const b = makeSummary({
+      id: '2',
+      presence: makePresence({ state: 'done', msg: undefined, kind: undefined }),
+    });
+    const bChanged = {
+      ...b,
+      presence: makePresence({ state: 'error', msg: 'boom', kind: undefined }),
+    };
+    const bCleared = { ...b, presence: null };
+    const result = detectPresenceTransitions([a, b], [bChanged, bCleared, a]);
+    expect(result).toEqual([{ agent: bChanged, from: 'done', to: 'error' }]);
   });
 });
 

@@ -9,10 +9,12 @@ import {
   createAgentAccess,
   createAgentRuntime,
   createAgentVolumes,
+  createPresenceCollector,
   loadAgentLimits,
   loadAgentRuntimeConfig,
   loadAgentVolumeConfig,
 } from './agents/index.js';
+import { loadPresencePacks } from './agents/presence/index.js';
 import { createApp } from './app.js';
 import {
   bindAuthStores,
@@ -23,11 +25,17 @@ import {
 import { DEFAULT_HARNESS_CATALOG, loadConfig, resolveStaticDir } from './config.js';
 import { bindCredentialStore } from './credentials/index.js';
 import {
+  clearManifestTier,
+  clearReportedTier,
   createPool,
+  getAgent,
+  getAgentStatus,
   loadDatabaseConfig,
   runMigrations,
   seedHarnessCatalog,
   seedQuotasFromEnv,
+  upsertManifest,
+  upsertReported,
   verifyConnection,
 } from './db/index.js';
 import { createGatewayClient } from './gateway/client.js';
@@ -94,6 +102,48 @@ async function run(): Promise<void> {
     config: agentVolumeConfig,
     workspace: config.workspace,
   });
+  // #201 (review r1) — ONE runtime instance shared by the agents block
+  // and the presence collector's statusMap (no duplicated label-selector
+  // literal, no double sweep). Hoisted above the collector so both
+  // consumers see the same instance.
+  const agentRuntime = createAgentRuntime({
+    gateway,
+    store: agentStore,
+    config: {
+      workspace: config.workspace,
+      harnessCatalog: config.harnessCatalog,
+      providers: config.providers,
+      networkGlobalAllow: config.networkGlobalAllow,
+    },
+    networkCeiling,
+    readSharedEnv: () => readSharedEnv(config),
+    listCredentialProviders: (agentId) => credentialStore.listProviderNames(agentId),
+    listSharedProviders: (agentId) => sharedRegistryStore.listAttachedSharedProviders(agentId),
+    getHarness: (harness) => harnessStore.getHarness(harness),
+    deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
+  });
+  // #201 — the presence collector: one background loop beside the server,
+  // fed by the runtime's own statusMap (one labelSelector sweep per tick)
+  // and the SAME bound agent store (pre-bound write fns). Started just
+  // before `app.listen`; pollMs 0 never starts it. No graceful-stop
+  // contract — the process lifetime bounds it (Decision #22).
+  // #202 — the manifest packs compile (and validate) at startup: a
+  // missing/corrupt pack is a deploy error, thrown before .listen().
+  const presencePacks = loadPresencePacks();
+  const presenceCollector = createPresenceCollector({
+    gateway,
+    statusMap: () => agentRuntime.statusMap(),
+    getAgentStatus: (agentId) => getAgentStatus(db, agentId),
+    upsertReported: (agentId, r) => upsertReported(db, agentId, r),
+    clearReportedTier: (agentId) => clearReportedTier(db, agentId),
+    clearManifestTier: (agentId) => clearManifestTier(db, agentId),
+    packs: presencePacks,
+    getAgentHarness: async (agentId) => (await getAgent(db, agentId))?.harness,
+    upsertManifest: (agentId, m) => upsertManifest(db, agentId, m),
+    pollMs: config.presencePollMs,
+    log: (message, fields) => console.warn(message, fields ?? {}),
+  });
+  presenceCollector.start();
   const app = await createApp({
     term: { gateway, config },
     agents: {
@@ -127,29 +177,14 @@ async function run(): Promise<void> {
       // #92 — the shared registries: the create lookup + the three user
       // routes + the composer sites.
       sharedRegistry: sharedRegistryStore,
-      runtime: createAgentRuntime({
-        gateway,
-        store: agentStore,
-        config: {
-          workspace: config.workspace,
-          harnessCatalog: config.harnessCatalog,
-          providers: config.providers,
-          networkGlobalAllow: config.networkGlobalAllow,
-        },
-        // #91 — site 3 (create/recreate) reads the same live ceiling.
-        networkCeiling,
-        readSharedEnv: () => readSharedEnv(config),
-        listCredentialProviders: (agentId) => credentialStore.listProviderNames(agentId),
-        // #92 — the attached shared providers: names feed the spec's
-        // providers array, hosts feed the composer's fourth source. The
-        // store's summary rows already carry exactly the providerName +
-        // hosts shape the dep type wants.
-        listSharedProviders: (agentId) => sharedRegistryStore.listAttachedSharedProviders(agentId),
-        // #90 — image/cpu/memory from the catalog row; a missing row falls
-        // back to the compiled defaults inside the runtime.
-        getHarness: (harness) => harnessStore.getHarness(harness),
-        deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
-      }),
+      // #201 (review r1) — the SAME hoisted instance the presence
+      // collector's statusMap reads (one labelSelector sweep, no
+      // duplicated literal, no double instantiation).
+      runtime: agentRuntime,
+      // #201 (review r1 HIGH 1) — the presence poll interval; WITHOUT
+      // this line production serves `presence` absent from every
+      // response while the collector writes rows.
+      presencePollMs: config.presencePollMs,
     },
     // #90 — the admin harness catalog API. #91 — the DB-backed global
     // network policy routes (the same store/provider the agents block

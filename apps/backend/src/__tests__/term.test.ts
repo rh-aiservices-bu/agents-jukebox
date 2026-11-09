@@ -377,6 +377,7 @@ function makeConfig(): BackendConfig {
     termMaxFrameBytes: 512,
     termStdinWatermarkBytes: 64,
     termIdleCloseMs: 50,
+    presencePollMs: 5000,
   };
 }
 

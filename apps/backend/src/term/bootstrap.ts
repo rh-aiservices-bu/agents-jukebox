@@ -138,16 +138,37 @@ export function harnessCliShim(cli: string): string {
 
 /**
  * The fixed wrapper script run as `bash -lc <script>` inside the tmux pane.
- * Asserts the CLI is a bare lowercase word (defense in depth: this must
- * only ever be called with a `HARNESS_CLI` value) and throws otherwise —
- * never silently accepts a crafted string.
+ * Asserts the CLI is a bare lowercase word and the sandbox name is a valid
+ * agent sandbox name (defense in depth: these must only ever be called
+ * with a `HARNESS_CLI` value and an agent row's own `sandboxName`) and
+ * throws otherwise — never silently accepts a crafted string.
+ * `sandboxName` builds the per-pane OSC 7501 tap path (#201).
  */
-export function harnessWrapperScript(cli: string): string {
+export function harnessWrapperScript(cli: string, sandboxName: string): string {
   if (!HARNESS_CLI_PATTERN.test(cli)) {
     throw new Error(`harnessWrapperScript: invalid cli ${JSON.stringify(cli)}`);
   }
+  if (!AGENT_SANDBOX_NAME_PATTERN.test(sandboxName)) {
+    throw new Error(`harnessWrapperScript: invalid sandbox name ${JSON.stringify(sandboxName)}`);
+  }
   const shim = harnessCliShim(cli);
+  // #201 — the OSC 7501 tap (M12 12.2): a per-pane `pipe-pane` recording
+  // under /tmp, installed BEFORE the CLI execs so a startup probe/frame is
+  // seen (V0 ordering). `-o` makes a re-run a no-op; `|| :` keeps a tap
+  // failure from ever blocking the harness. `$TMUX_PANE` is tmux-set for
+  // pane children. The file is read out of band by the presence collector
+  // (agents/presence/collector.ts, tapFileFor) and NEVER logged raw
+  // (invariant 3). Split across `+` for biome's noTemplateCurlyInString
+  // (the `$$`/`$TMUX_PANE` occurrences are bash, not JS).
+  const tap =
+    'tmux -L ' +
+    nameSocket(sandboxName) +
+    ' pipe-pane -o -t "$TMUX_PANE" ' +
+    "'cat >> /tmp/jukebox-presence-" +
+    sandboxName +
+    "-$TMUX_PANE.tap' 2>/dev/null || :; ";
   return (
+    tap +
     `trap : INT; ${shim}${cli}; rc=$?; ` +
     `printf "\\n[%s exited with status %s; run %s to start it again]\\n" ${cli} "$rc" ${cli}; ` +
     'exec bash -l'
@@ -219,7 +240,7 @@ export function agentBootstrapRecipe(sandboxName: string, harness: string): stri
     '--',
     'bash',
     '-lc',
-    harnessWrapperScript(cli),
+    harnessWrapperScript(cli, sandboxName),
   ];
 }
 

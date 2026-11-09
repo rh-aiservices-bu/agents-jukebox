@@ -1,5 +1,6 @@
 import type {
   AgentDetail,
+  AgentPresence,
   AgentSummary,
   AuthInfoResponse,
   AvailableProviderProfile,
@@ -210,6 +211,21 @@ export function makeAvailableProfile(
     envVars: ['ANTHROPIC_AUTH_TOKEN'],
     profileFound: true,
     registered: false,
+    ...over,
+  };
+}
+
+// #203 — one live presence row for the card-label and banner tests. The
+// default is `blocked` with a kind + msg (the shape that exercises the
+// most UI), so a test that forgets to assert cannot silently pass on an
+// absent presence. `lastActivityAt` is a fixed ISO stamp, not `Date.now()`,
+// so unseen-rule assertions stay deterministic.
+export function makePresence(over: Partial<AgentPresence> = {}): AgentPresence {
+  return {
+    state: 'blocked',
+    kind: 'permission',
+    msg: 'Allow /usr/bin/curl?',
+    lastActivityAt: '2026-11-09T00:00:00.000Z',
     ...over,
   };
 }

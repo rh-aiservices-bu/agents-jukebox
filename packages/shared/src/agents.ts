@@ -14,6 +14,42 @@ export type PrincipalType = (typeof PRINCIPAL_TYPES)[number];
 export const AGENT_STATUSES = ['off', 'starting', 'running', 'stopping', 'error'] as const;
 export type AgentStatus = (typeof AGENT_STATUSES)[number];
 
+// Harness OSC 7501 state (M12 #201); a different axis from AGENT_STATUSES
+// (pod phase) — never merged, never stored as an agent column.
+export const AGENT_PRESENCE_STATES = ['idle', 'working', 'done', 'blocked', 'error'] as const;
+export type AgentPresenceState = (typeof AGENT_PRESENCE_STATES)[number];
+export type AgentPresenceKind = 'permission' | 'question' | 'auth';
+
+export interface AgentPresence {
+  state: AgentPresenceState;
+  kind?: AgentPresenceKind; // blocked only
+  msg?: string; // the harness's own line; UI sanitizes (12.4)
+  progress?: number; // working/blocked only, 0-100
+  // ISO — the 12.5 state-word-change stamp (`agent_status.last_activity_at`,
+  // CASE-guarded in BOTH tier writers, each on its own state word:
+  // `upsertReported` on the reported word, `upsertManifest` on the
+  // manifest one): how long the CURRENT state has held — exact when the
+  // projected tier's word was the most recent state-word change; across
+  // a tier hand-off (a later word change on the OTHER tier moved the
+  // shared stamp) it is a lower bound on that age, never an overstatement
+  // — #204's card age and long-turn pulse read this. NOT the tier's
+  // report time (`reported_at`/`manifest_at`): volatile aging is keyed on
+  // that report freshness in the resolver; a tier's report time is a
+  // DEFENSIVE fallback only, unreachable by construction in the shipped
+  // code — migration 013 shipped the column together with the reported
+  // writer's stamp, both writers stamp a first write, and a `clear`
+  // keeps the stamp and nulls the report time (Decision #10) — so no
+  // writer ever produces a tier state with a NULL stamp.
+  lastActivityAt: string;
+  // Display-only, RESERVED: no shipped path emits it yet. The reported
+  // tier resolves a stale volatile state to `null` (plan :255-259,
+  // "unknown, not falsely idle"), never to a stale object, and the
+  // manifest tier's projection (resolve.ts) does not set the field —
+  // Decision #15 reserves the serialization for a future
+  // manifest-tier presentation; the UI handles it defensively.
+  stale?: boolean;
+}
+
 // Canonical lowercase UUID (crypto.randomUUID output): keeps agent-<id> a
 // valid Kubernetes name and lets callers reject malformed ids before SQL.
 export const AGENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -75,6 +111,12 @@ export interface AgentSummary extends Agent {
   // #111 — pending network requests badge count. Optional: absent = no
   // badge (the counts dep is not wired or the read failed).
   pendingNetworkRequests?: number;
+  // #201 — live presence from the OSC 7501 tap (M12 12.2). Optional,
+  // three-state like `pendingNetworkRequests` above: absent = the
+  // presence layer is not wired or its read failed; `null` = polled, no
+  // live presence (pod not running / no session / nothing fresh);
+  // object = live presence.
+  presence?: AgentPresence | null;
 }
 
 export interface AgentDetail extends AgentSummary {

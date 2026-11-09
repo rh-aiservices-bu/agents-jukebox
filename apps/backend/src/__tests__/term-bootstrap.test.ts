@@ -50,9 +50,21 @@ const SHIM_TABLE: Record<string, string> = {
     'export -f omp; ',
 };
 
+// #201 — the tap path the wrapper installs, mirrored from
+// term/bootstrap.ts's harnessWrapperScript (asserted literally below).
+const TEST_SB = 'agent-0123456789abc';
+
+function tapPrefixFor(sb: string): string {
+  return (
+    `tmux -L jukebox-${sb} pipe-pane -o -t "$TMUX_PANE" ` +
+    `'cat >> /tmp/jukebox-presence-${sb}-$TMUX_PANE.tap' 2>/dev/null || :; `
+  );
+}
+
 function wrapperFor(cli: string): string {
   const shim = SHIM_TABLE[cli] ?? '';
   return (
+    tapPrefixFor(TEST_SB) +
     `trap : INT; ${shim}${cli}; rc=$?; ` +
     `printf "\\n[%s exited with status %s; run %s to start it again]\\n" ${cli} "$rc" ${cli}; ` +
     'exec bash -l'
@@ -68,20 +80,33 @@ function newWindowFor(cli: string): string[] {
 
 describe('harnessWrapperScript', () => {
   it('rejects a non-bare-word cli', () => {
-    expect(() => harnessWrapperScript('claude; rm')).toThrow();
+    expect(() => harnessWrapperScript('claude; rm', TEST_SB)).toThrow();
   });
 
   it('rejects an empty cli', () => {
-    expect(() => harnessWrapperScript('')).toThrow();
+    expect(() => harnessWrapperScript('', TEST_SB)).toThrow();
   });
+
+  for (const bad of ['ccbox-repo', 'agent-XYZ0000000000', 'agent-0123', '']) {
+    it(`rejects an invalid sandbox name ${JSON.stringify(bad)}`, () => {
+      expect(() => harnessWrapperScript('claude', bad)).toThrow();
+    });
+  }
 
   for (const cli of Object.values(HARNESS_CLI_TABLE)) {
     it(`is syntactically valid bash for ${cli}`, () => {
-      const script = harnessWrapperScript(cli);
+      const script = harnessWrapperScript(cli, TEST_SB);
       const result = spawnSync('bash', ['-n', '-c', script]);
       expect(result.status).toBe(0);
     });
   }
+
+  it('installs the OSC 7501 tap before trap : INT (#201)', () => {
+    const script = harnessWrapperScript('claude', TEST_SB);
+    const tap = tapPrefixFor(TEST_SB);
+    expect(script.startsWith(tap)).toBe(true);
+    expect(script.indexOf('pipe-pane -o')).toBeLessThan(script.indexOf('trap : INT'));
+  });
 });
 
 describe('harnessCliShim', () => {

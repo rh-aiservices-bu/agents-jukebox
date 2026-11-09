@@ -1,4 +1,9 @@
 import '@patternfly/patternfly/patternfly.css';
+// PF's utility classes (`.pf-v6-u-*`: text-color-disabled, screen-reader,
+// …) live in the addons bundle, not in `patternfly.css` — without it the
+// classes are silent no-ops.
+import '@patternfly/patternfly/patternfly-addons.css';
+import './assets/fonts/fonts.css';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter } from 'react-router';

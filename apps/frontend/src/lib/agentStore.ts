@@ -5,7 +5,7 @@
  * unsubscribe and resets so a later login never shows a previous session's
  * agents from memory.
  */
-import type { AgentStatus, AgentSummary } from '@agents-jukebox/shared';
+import type { AgentPresenceState, AgentStatus, AgentSummary } from '@agents-jukebox/shared';
 import { useSyncExternalStore } from 'react';
 import { listAgents } from './agentApi';
 import { ApiError } from './api';
@@ -24,10 +24,21 @@ export interface AgentStatusTransition {
   to: AgentStatus;
 }
 
-const INITIAL_STATE: AgentStoreState = { agents: [], loading: true };
+// #203 — presence transitions, a sibling of `AgentStatusTransition` (not a
+// reuse of its detector, review L4). `from` is `undefined` when the agent
+// had no live presence before (absent/null → present); presence state
+// words come from `AGENT_PRESENCE_STATES`.
+export interface AgentPresenceTransition {
+  agent: AgentSummary;
+  from?: AgentPresenceState;
+  to: AgentPresenceState;
+}
 
 const subscribers = new Set<() => void>();
 const transitionListeners = new Set<(transitions: AgentStatusTransition[]) => void>();
+const presenceTransitionListeners = new Set<(transitions: AgentPresenceTransition[]) => void>();
+
+const INITIAL_STATE: AgentStoreState = { agents: [], loading: true };
 
 let state: AgentStoreState = INITIAL_STATE;
 let timer: number | null = null;
@@ -60,6 +71,31 @@ export function detectStatusTransitions(
   }
   return transitions;
 }
+// #203 — the presence sibling of `detectStatusTransitions`: same pure
+// shape, same first-poll rule (an agent absent from `prev` emits nothing,
+// so the first load after login never floods). `presence` normalizes to
+// `undefined`: the field being absent (layer unwired/read failed), an
+// explicit `null` (polled, nothing fresh) and no presence at all are all
+// "no live presence" — only a real state-word change emits.
+export function detectPresenceTransitions(
+  prev: readonly AgentSummary[],
+  next: readonly AgentSummary[],
+): AgentPresenceTransition[] {
+  const prevById = new Map(prev.map((a) => [a.id, a]));
+  const transitions: AgentPresenceTransition[] = [];
+  for (const agent of next) {
+    const before = prevById.get(agent.id);
+    if (before === undefined) {
+      continue;
+    }
+    const from = before.presence?.state;
+    const to = agent.presence?.state;
+    if (from !== to && to !== undefined) {
+      transitions.push({ agent, from, to });
+    }
+  }
+  return transitions;
+}
 
 function load(): Promise<void> {
   if (inFlight !== null) {
@@ -73,11 +109,18 @@ function load(): Promise<void> {
         return;
       }
       const transitions = baseline === null ? [] : detectStatusTransitions(baseline, agents);
+      const presenceTransitions =
+        baseline === null ? [] : detectPresenceTransitions(baseline, agents);
       baseline = agents;
       setState({ agents, loading: false, error: undefined });
       if (transitions.length > 0) {
         for (const listener of transitionListeners) {
           listener(transitions);
+        }
+      }
+      if (presenceTransitions.length > 0) {
+        for (const listener of presenceTransitionListeners) {
+          listener(presenceTransitions);
         }
       }
     } catch (err) {
@@ -160,5 +203,16 @@ export function subscribeTransitions(
   transitionListeners.add(listener);
   return () => {
     transitionListeners.delete(listener);
+  };
+}
+
+// #203 — presence transitions ride the same poll and dispatch to their own
+// listener set (mirrors `subscribeTransitions`).
+export function subscribePresenceTransitions(
+  listener: (transitions: AgentPresenceTransition[]) => void,
+): () => void {
+  presenceTransitionListeners.add(listener);
+  return () => {
+    presenceTransitionListeners.delete(listener);
   };
 }

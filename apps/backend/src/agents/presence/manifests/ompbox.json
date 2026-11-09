@@ -1,0 +1,30 @@
+{
+  "attribution": "Ported from herdrdev/herdr src/detect/manifests/pi.toml (Apache-2.0), upstream version 2026.10.01.1",
+  "version": "2026.10.01.1",
+  "notes": "ompbox ports pi's manifest deliberately: herdr has NO omp screen manifest (Agent::Omp is absent from herdr's SCREEN_MANIFEST_AGENTS — herdr reads omp's state from OSC 7501), and pi is omp's engine whose screen chrome ('Working...', the braille spinner) these two rules match. ompbox normally reports OSC 7501 probe-free (S16 V2), so this pack is the fallback when the tap is missing; pi's whole_recent ports to bottom_lines 25 and bottom_non_empty_lines(12) to bottom_lines 12 (the evaluator implements herdr's blank-skip slice).",
+  "rules": [
+    {
+      "id": "working_literal",
+      "state": "working",
+      "priority": 100,
+      "region": "bottom_lines",
+      "bottomLines": 25,
+      "match": {
+        "anyOf": [{ "contains": ["Working..."] }, { "lineRegex": ["^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Working$"] }]
+      }
+    },
+    {
+      "id": "working_border",
+      "state": "working",
+      "priority": 100,
+      "region": "bottom_lines",
+      "bottomLines": 12,
+      "match": {
+        "anyOf": [
+          { "lineRegex": ["^── [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Working ─+$"] },
+          { "lineRegex": ["^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Working$"] }
+        ]
+      }
+    }
+  ]
+}

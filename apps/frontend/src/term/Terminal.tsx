@@ -31,6 +31,16 @@
  * by whatever superseded it. The stability timer (`stableTimer`) belongs
  * to the current generation and is cleared on that socket's close, on a
  * new `openSocket()` and on unmount.
+ * Presentation (#205): the Herdr font stack (`HERDR_FONT_FAMILY`, JetBrains
+ * Mono primary — see `src/assets/fonts/fonts.css`) drives xterm's cell
+ * metrics. xterm measures at `open()` and re-measures only when the
+ * `fontFamily`/`fontSize` options actually change (or on resize/DPR
+ * change) — `refresh()` repaints with cached dimensions — so once the two
+ * metric faces are loaded (`document.fonts.load`) the option is toggled
+ * and restored to re-reach the measurement, followed by a re-fit so the
+ * bridge receives corrected geometry. The OSC 0/2 pane title is forwarded
+ * through the optional `onTitleChange` prop (the Agent page's Terminal tab
+ * header consumes it; the parent sanitizes).
  */
 import {
   agentTermPath,
@@ -47,7 +57,20 @@ import { useEffect, useRef, useState } from 'react';
 import { AGENT_NOT_RUNNING_MESSAGE, getAgentTermTicket } from '../lib/agentApi';
 import { ApiError } from '../lib/api';
 
-export type TerminalProps = { agentId: string; label: string };
+export type TerminalProps = {
+  agentId: string;
+  label: string;
+  /** OSC 0/2 pane title (#205) — fired with the raw title; the parent
+   *  sanitizes and renders it in the Agent page's Terminal tab header. */
+  onTitleChange?: (title: string) => void;
+};
+
+// DECIDED (issue #205, 2026-11-06): JetBrains Mono primary, Geist Mono
+// fallback — the `@font-face` order in `src/assets/fonts/fonts.css` must
+// match; `monospace` is the generic resilience fallback. Exported for the
+// re-measure toggle in the mount effect below (`'monospace'` ←→ this) and
+// asserted literally in `Terminal.test.tsx`.
+export const HERDR_FONT_FAMILY = "'JetBrains Mono', 'Geist Mono', 'Symbols Nerd Font', monospace";
 
 export const RECONNECT_BASE_MS = 1000;
 export const RECONNECT_MAX_MS = 15_000;
@@ -116,6 +139,11 @@ function showsReconnect(status: TerminalStatus): boolean {
 
 export function Terminal(props: TerminalProps) {
   const { agentId, label } = props;
+  // The effect below runs once per agentId; a ref forwards the latest
+  // `onTitleChange` prop into its handler so a parent re-render never
+  // rewires the xterm listener.
+  const propsRef = useRef(props);
+  propsRef.current = props;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const openSocketRef = useRef<((opts?: { resetAttempts?: boolean }) => void) | null>(null);
@@ -129,11 +157,19 @@ export function Terminal(props: TerminalProps) {
     }
 
     let disposed = false;
-    const term = new XtermTerminal();
+    // #205 — Herdr font stack (DECIDED: JetBrains Mono primary). No
+    // `allowProposedApi`, no renderer/ligature addon (12.6 constraints).
+    const term = new XtermTerminal({ fontFamily: HERDR_FONT_FAMILY });
     term.open(container);
     const fit = new FitAddon();
     term.loadAddon(fit);
     fit.fit();
+
+    // #205 — OSC 0/2 pane title: forward to the parent (raw; the parent
+    // sanitizes before rendering) and dispose with the effect's cleanup.
+    const titleSubscription = term.onTitleChange((title) => {
+      propsRef.current.onTitleChange?.(title);
+    });
 
     let lastCols = 0;
     let lastRows = 0;
@@ -180,6 +216,41 @@ export function Terminal(props: TerminalProps) {
       }
       ws.send(JSON.stringify({ type: 'resize', cols, rows }));
     };
+    // Font-load hazard: xterm measures cell metrics at `open()` and only
+    // re-measures when a size-affecting option actually changes —
+    // verified in the pinned @xterm/xterm 6.0.0 bundle: `refresh()`
+    // repaints with cached dimensions, `document.fonts` has zero
+    // references, and the only reachable re-measure paths are a
+    // `resize()` that changes cols/rows (`_afterResize`), a device-pixel
+    // -ratio change, and the `fontFamily`/`fontSize` option listeners
+    // (`onMultipleOptionChange` → `CharSizeService.measure()`, whose
+    // setter fires only when the value differs). So load the two metric
+    // faces explicitly (fonts.css uses `font-display: block`, so each
+    // `load` resolves as soon as the woff2 bytes land) and, once both
+    // are in, toggle the option to the generic fallback and back — each
+    // value-changing write re-reaches the measurement — then re-fit so
+    // the bridge receives corrected geometry. `document.fonts` is always
+    // present in browsers; the optional chain keeps non-browser test
+    // environments (happy-dom) from throwing.
+    const metricFaces = ['16px JetBrains Mono', '16px Geist Mono'].map((face) =>
+      document.fonts?.load(face),
+    );
+    void Promise.all(metricFaces)
+      .then((loaded) => {
+        if (disposed || loaded.some((faces) => faces === undefined)) {
+          return;
+        }
+        term.options = { fontFamily: 'monospace' };
+        term.options = { fontFamily: HERDR_FONT_FAMILY };
+        fitAndSendGeometry();
+      })
+      .catch((err: unknown) => {
+        // A rejected load (aborted load, or a syntactically invalid
+        // shorthand after a future edit) is an accepted degradation: the
+        // pane keeps the fallback metrics measured at `open()` until the
+        // next resize. Never silent — log it.
+        console.warn('#205 webfont load failed; keeping fallback cell metrics', err);
+      });
 
     const onData = (data: string): void => {
       const ws = wsRef.current;
@@ -421,6 +492,8 @@ export function Terminal(props: TerminalProps) {
         detachAndClose(ws);
       }
       wsRef.current = null;
+      // #205 — stop the OSC 0/2 listener before the terminal itself.
+      titleSubscription.dispose();
       term.dispose();
     };
     // A different agent id is a new target.

@@ -68,7 +68,24 @@ Who: any session. Returns every agent the caller may see, as a bare
 `AgentSummary[]` (200). An admin sees every agent (`listAllAgents`),
 role `owner` on their own agents and `admin` on the rest; anyone else
 sees their own and shared-with agents (`listVisibleAgents`), role
-`owner` or `shared`.
+`owner` or `shared`. Each summary may also carry `presence` (M12 #201):
+absent when the presence layer is unavailable or its read failed, `null`
+when the agent has no live presence (pod not running / no session /
+nothing fresh), an `AgentPresence` object otherwise. The object
+(`packages/shared/src/agents.ts`) carries `state`
+(`idle|working|done|blocked|error`, a separate axis from the pod-phase
+`status`), `kind?` (`permission|question|auth`, blocked only), `msg?`
+(the harness's own line, untrusted — the UI renders it as text and
+strips nothing on the wire), `progress?` (0–100), `lastActivityAt` (ISO
+— the `agent_status.last_activity_at` state-word-change stamp, #204's
+final semantics: CASE-guarded in BOTH tier writers, each on its own
+state word, so it is how long the CURRENT state has held — exact when
+the projected tier's word was the most recent change, a lower bound
+across a tier hand-off, never an overstatement; NOT the tier's report
+time) and `stale?` (display-only, RESERVED — no shipped path emits it
+yet: the reported tier resolves a stale volatile state to `null`,
+never to a stale object, and the manifest tier's projection does not
+set the field; the UI handles it defensively).
 
 Errors: 401 (gate); 500 `internal`.
 
@@ -106,7 +123,9 @@ storage `ResourceQuota` is full; the agent row is rolled back — #139);
 
 Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner: false })`.
 
-Success: 200 `AgentDetail`. The `shares` list is returned in full
+Success: 200 `AgentDetail`. The detail may also carry `presence`
+(M12 #201, the same three-state contract as the list above). The
+`shares` list is returned in full
 (every principal's `sub`/group name and `grantedBy`) to every role
 that can read it, owner and admin and shared alike — a shared
 principal sees who else the agent is shared with, not just their own

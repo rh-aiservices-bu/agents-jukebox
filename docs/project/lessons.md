@@ -870,6 +870,42 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   streamed answer); without it omp targets the hardcoded
   `api.aiand.com` and fails after retries (reported as `done`, not
   `error`).
+- **xterm 6.0.0 measures cell metrics at `open()` and never re-measures
+  on webfont load** (verified in the pinned `@xterm/xterm` bundle,
+  #205 r1): `refresh()` repaints with cached dimensions (zero
+  `document.fonts` references in the bundle), and the reachable
+  re-measure paths are a cols/rows-changing `resize()`
+  (`_afterResize`), a device-pixel-ratio change, and the
+  `fontFamily`/`fontSize` option listeners (`onMultipleOptionChange` →
+  `CharSizeService.measure()`); the option setter fires only when the
+  value actually differs, so a re-measure needs a real value change
+  (the console toggles `'monospace'` ←→ the Herdr stack after
+  `document.fonts.load` resolves both faces) — a same-value write is a
+  silent no-op.
+- **PF6 `Truncate` never truncates inside an auto-sized container**
+  (#205 r1): its width-based detection reads the parent's computed
+  width (NaN for `width: auto` inline spans), so a horizontal tab
+  header just grows; `maxCharsDisplayed` is the container-independent
+  truncation (visible slice + `…` + `.pf-v6-screen-reader` tail). When
+  it truncates the component also emits `tabIndex={0}` on the truncate
+  span — inside an `aria-hidden` subtree that must be overridden with
+  `tabIndex={-1}` (component spreads props after its internal object).
+- **tmux's `pane_current_command` is ALWAYS `bash` for an agent pane
+  in this product** (verified twice — the M6 live capture
+  `.omp/plans/m6-69-live.md:30` records `155 bash … → 212 opencode`, and
+  a local tmux probe of the exact #201 wrapper shape): the
+  multi-command wrapper (`tap; trap; <cli>; …; exec bash -l`) leaves
+  the CLI in bash's process group with no job control, and tmux reports
+  the foreground process group's leader. Any manifest-tier rule keyed on
+  it would classify every real harness pane as shell; the one-command
+  counterexample (`bash -lc 'sleep 30'` → `sleep`) shows it is the
+  wrapper shape, not tmux. #202 r1's shell exclusion built on the false
+  premise and was reverted to an annotation-only counter.
+- **PF6's utility classes live in `patternfly-addons.css`, not
+  `patternfly.css`** (#204 fix r1): `.pf-v6-u-*` helpers (sr-only,
+  `text-color-disabled`, …) are silent no-ops without the addons
+  bundle, which must be imported after `patternfly.css` for the correct
+  cascade order.
 
 ## Process
 

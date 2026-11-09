@@ -5,7 +5,6 @@ import type {
   ApprovedNetworkRule,
   UpdateAgentConfigRequest,
 } from '@agents-jukebox/shared';
-
 import type { TransactionalDb } from '../db/connection.js';
 import {
   type AgentPatch,
@@ -20,6 +19,7 @@ import {
   createAgentWithSharedVolume,
   deleteAgent,
   getAgentConfig,
+  getAgentStatus,
   getAgentWithShares,
   getPolicyOverride,
   listAllAgents,
@@ -36,6 +36,7 @@ import {
   type ShareGrant,
   updateAgent,
 } from '../db/index.js';
+import type { AgentStatusRow } from '../db/stores/agent-status-store.js';
 
 // The agent API's view of the store (#78): bound to a Queryable in
 // production (index.ts), an in-memory fake in route tests.
@@ -67,6 +68,10 @@ export interface AgentStore {
   // #85: one row per agent; a missing row reads as the empty config (version 0).
   getConfig(id: string): Promise<AgentConfig>;
   replaceConfig(id: string, input: UpdateAgentConfigRequest): Promise<AgentConfig | undefined>;
+  // #201 — the agent's `agent_status` row (the presence tiers), or
+  // `undefined` when none is stored (no presence data). Read-only on the
+  // facade: the collector writes through the db-store functions directly.
+  getAgentStatus(id: string): Promise<AgentStatusRow | undefined>;
   // The #87 credential routes and the PUT-config failure paths call this; always bumps.
   bumpConfigVersion(id: string): Promise<AgentConfig | undefined>;
   // #86/#88's composer calls this after a successful gateway create; #85 ships it unwired.
@@ -109,6 +114,9 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     replaceShares: (agentId, grants, grantedBy) => replaceShares(db, agentId, grants, grantedBy),
     getConfig: (id) => getAgentConfig(db, id),
     replaceConfig: (id, input) => replaceAgentConfig(db, id, input),
+    // #201 — the presence tier read (the collector writes through the
+    // db-store functions directly).
+    getAgentStatus: (id) => getAgentStatus(db, id),
     bumpConfigVersion: (id) => bumpAgentConfigVersion(db, id),
     markConfigApplied: (id, generation) => markAgentConfigApplied(db, id, generation),
     listApprovedNetworkRules: (agentId) => listApprovedNetworkRules(db, agentId),

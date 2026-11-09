@@ -1,6 +1,7 @@
 /**
- * Theme persistence (#75) — the only place in `src/` (outside tests) that
- * touches `localStorage`. Ported from sardeenz `App.tsx:81-85,116-124`:
+ * Theme persistence (#75) — one of the two places in `src/` (outside
+ * tests) that touch `localStorage` (the other is `lib/presenceSeen.ts`,
+ * #203). Ported from sardeenz `App.tsx:81-85,116-124`:
  * a stored value wins, else `prefers-color-scheme`, else light. The class
  * toggled on `<html>` is the PatternFly 6 dark-theme marker.
  */

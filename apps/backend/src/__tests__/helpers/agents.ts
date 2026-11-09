@@ -166,6 +166,28 @@ export function createMemoryAgentStore(opts?: {
     string,
     { rawYaml: string; createdBy: string; createdAt: string; updatedAt: string }
   >();
+  // #201: one presence row per agent, mirroring the agent_status table
+  // (the reported/manifest tiers + the stamps). READ-ONLY fake: no
+  // writer is modelled — nothing populates agentStatusById except a test
+  // seeding it directly, and only getAgentStatus plus the delete cascade
+  // touch it. The SQL stamp/CASE writer semantics — upsertReported and
+  // upsertManifest each stamp lastActivity only on their own state-word
+  // change — are pinned by the PG integration suite (CI), not here.
+  const agentStatusById = new Map<
+    string,
+    {
+      reportedState: string | null;
+      reportedKind: string | null;
+      reportedMsg: string | null;
+      reportedProgress: number | null;
+      reportedApp: string | null;
+      reportedAt: string | null;
+      manifestState: string | null;
+      manifestAt: string | null;
+      lastActivityAt: string | null;
+      seenAt: string | null;
+    }
+  >();
 
   return {
     async listVisibleAgents(principal) {
@@ -288,6 +310,8 @@ export function createMemoryAgentStore(opts?: {
       const existed = byId.delete(id);
       // #85: mirrors the ON DELETE CASCADE both config tables carry.
       configById.delete(id);
+      // #201: the agent_status FK CASCADE mirror.
+      agentStatusById.delete(id);
       if (existed) {
         const idx = insertionOrder.indexOf(id);
         if (idx !== -1) insertionOrder.splice(idx, 1);
@@ -551,6 +575,15 @@ export function createMemoryAgentStore(opts?: {
       };
       policyOverridesByAgent.set(input.agentId, row);
       return { ...row };
+    },
+    // #201 — the presence read (the SQL store's `undefined`-when-absent
+    // contract; malformed ids read as absent, like getConfig's guard).
+    async getAgentStatus(id) {
+      if (!AGENT_ID_PATTERN.test(id)) {
+        return undefined;
+      }
+      const row = agentStatusById.get(id);
+      return row === undefined ? undefined : { agentId: id, ...row };
     },
   };
 }
