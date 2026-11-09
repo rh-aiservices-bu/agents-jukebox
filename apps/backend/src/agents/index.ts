@@ -5,6 +5,7 @@
 // loadAgentRuntimeConfig); everything else (access decisions, validation)
 // is imported by its own module path, including from tests — keep it
 // that way rather than re-exporting symbols no one imports from here.
+
 export { createAgentAccess } from './access.js';
 export { type AgentLimits, loadAgentLimits } from './limits.js';
 export {
@@ -17,6 +18,7 @@ export {
   type NetworkRequestRouteDeps,
   registerNetworkRequestRoutes,
 } from './network-requests.js';
+export { createPresenceCollector } from './presence/collector.js';
 export { type AgentRouteDeps, registerAgentRoutes } from './routes.js';
 export {
   type AgentRuntime,

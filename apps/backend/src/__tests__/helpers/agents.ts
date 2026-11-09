@@ -166,6 +166,27 @@ export function createMemoryAgentStore(opts?: {
     string,
     { rawYaml: string; createdBy: string; createdAt: string; updatedAt: string }
   >();
+  // #201: one presence row per agent, mirroring the agent_status table
+  // (the reported/manifest tiers + the stamps). The writers mirror the
+  // SQL semantics the route tests rely on: upsertReported stamps
+  // lastActivity only on a state-word change; clear keeps the manifest
+  // tier and lastActivity; upsertManifest touches only the manifest
+  // columns.
+  const agentStatusById = new Map<
+    string,
+    {
+      reportedState: string | null;
+      reportedKind: string | null;
+      reportedMsg: string | null;
+      reportedProgress: number | null;
+      reportedApp: string | null;
+      reportedAt: string | null;
+      manifestState: string | null;
+      manifestAt: string | null;
+      lastActivityAt: string | null;
+      seenAt: string | null;
+    }
+  >();
 
   return {
     async listVisibleAgents(principal) {
@@ -288,6 +309,8 @@ export function createMemoryAgentStore(opts?: {
       const existed = byId.delete(id);
       // #85: mirrors the ON DELETE CASCADE both config tables carry.
       configById.delete(id);
+      // #201: the agent_status FK CASCADE mirror.
+      agentStatusById.delete(id);
       if (existed) {
         const idx = insertionOrder.indexOf(id);
         if (idx !== -1) insertionOrder.splice(idx, 1);
@@ -551,6 +574,15 @@ export function createMemoryAgentStore(opts?: {
       };
       policyOverridesByAgent.set(input.agentId, row);
       return { ...row };
+    },
+    // #201 — the presence read (the SQL store's `undefined`-when-absent
+    // contract; malformed ids read as absent, like getConfig's guard).
+    async getAgentStatus(id) {
+      if (!AGENT_ID_PATTERN.test(id)) {
+        return undefined;
+      }
+      const row = agentStatusById.get(id);
+      return row === undefined ? undefined : { agentId: id, ...row };
     },
   };
 }

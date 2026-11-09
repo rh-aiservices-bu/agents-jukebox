@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto';
 import type {
   Agent,
   AgentDetail,
+  AgentPresence,
   AgentRole,
   AgentSharedProvidersResponse,
   AgentStatus,
@@ -67,6 +68,7 @@ import {
 } from './access.js';
 import type { AgentLimits } from './limits.js';
 import type { PendingNetworkRequestCounts } from './network-request-counts.js';
+import { resolvePresence } from './presence/resolve.js';
 import {
   type AgentRuntime,
   AgentRuntimeError,
@@ -126,6 +128,11 @@ export interface AgentRouteDeps {
   // `max_running_agents_per_user`; absent = the pre-#94 behavior (the env
   // loader's `limits.maxAgentsPerUser`, no running cap), which is what the
   // DB-free test apps keep. Production always wires it (index.ts).
+  // #201 — the presence poll interval (the volatile window is 3× this,
+  // Decision #6). Optional like the rest of the block; ABSENT = presence
+  // reads are skipped entirely (DB-free test apps keep compiling; the
+  // `presence` field stays absent). Production always wires it (index.ts).
+  presencePollMs?: number;
   quotas?: QuotasStore;
 }
 
@@ -328,8 +335,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     harnessStore,
     quotas,
     sharedRegistry,
+    presencePollMs,
   } = deps;
-
   // 1. List — one `statusMap()` call projects every agent's status (D3);
   // a failed projection degrades every agent to `error` rather than
   // failing the list (the route still answers 200). #111: the pending
@@ -357,6 +364,33 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         ? undefined
         : await pendingNetworkRequestCounts.countsFor(agents);
     const otherRole: AgentRole = caller.admin ? 'admin' : 'shared';
+    // #201 — one presence read for all listed agents, in ONE try/catch:
+    // a failed read omits the field everywhere and keeps the 200 (the
+    // statusMap degradation pattern above). `presencePollMs` absent OR 0
+    // = the presence layer is not wired / polling off ⇒ the field stays
+    // absent (review r1 MED: 0 is documented "off", not "poll always").
+    let presenceById: Map<string, AgentPresence | null> | undefined;
+    if (presencePollMs !== undefined && presencePollMs > 0) {
+      try {
+        const now = new Date();
+        const volatileMs = 3 * presencePollMs;
+        const entries = await Promise.all(
+          agents.map(async (agent) => {
+            const status =
+              statusMap === undefined
+                ? ('error' as const)
+                : projectAgentStatus(statusMap.get(agent.sandboxName) ?? null, agent.id);
+            return [
+              agent.id,
+              resolvePresence(await store.getAgentStatus(agent.id), status, now, volatileMs),
+            ] as const;
+          }),
+        );
+        presenceById = new Map(entries);
+      } catch (err) {
+        req.log.warn({ err }, 'agent list: presence read failed; omitting presence');
+      }
+    }
     return reply.code(200).send(
       agents.map((agent) => {
         const status =
@@ -368,6 +402,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           ...(pendingCounts?.has(agent.id)
             ? { pendingNetworkRequests: pendingCounts.get(agent.id) }
             : {}),
+          ...(presenceById?.has(agent.id) ? { presence: presenceById.get(agent.id) } : {}),
         };
       }),
     );
@@ -572,7 +607,31 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         return reply.code(lookup.status).send(lookup.body);
       }
       const status = await statusOfOrDegraded(req, runtime, lookup.agent);
-      return reply.code(200).send(toAgentDetail(lookup.agent, lookup.role, lookup.shares, status));
+      // #201 — one presence read for the detail view; a failed read omits
+      // the field and keeps the 200 (the list route's degradation
+      // pattern). The three-state wire contract: object = live presence,
+      // `null` = polled, nothing fresh; absent = the layer is unwired or
+      // the read failed.
+      let presence: AgentPresence | null | undefined;
+      if (presencePollMs !== undefined && presencePollMs > 0) {
+        try {
+          presence = resolvePresence(
+            await store.getAgentStatus(lookup.agent.id),
+            status,
+            new Date(),
+            3 * presencePollMs,
+          );
+        } catch (err) {
+          req.log.warn(
+            { agentId: lookup.agent.id, err },
+            'agent detail: presence read failed; omitting presence',
+          );
+        }
+      }
+      return reply.code(200).send({
+        ...toAgentDetail(lookup.agent, lookup.role, lookup.shares, status),
+        ...(presence !== undefined ? { presence } : {}),
+      });
     },
   );
 

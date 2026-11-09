@@ -50,6 +50,7 @@ function stubConfig(): BackendConfig {
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4_194_304,
     termIdleCloseMs: 55_000,
+    presencePollMs: 5000,
   };
 }
 

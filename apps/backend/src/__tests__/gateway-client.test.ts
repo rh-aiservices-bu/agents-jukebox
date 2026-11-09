@@ -51,6 +51,7 @@ function configFixture(): BackendConfig {
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,
     termIdleCloseMs: 55000,
+    presencePollMs: 5000,
   };
 }
 

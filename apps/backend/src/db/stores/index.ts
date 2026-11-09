@@ -14,6 +14,16 @@ export {
   listAgentCredentials,
 } from './agent-credential-store.js';
 export {
+  type AgentStatusRow,
+  clearReportedTier,
+  deleteForAgent,
+  getAgentStatus,
+  type PresenceReportInput,
+  touchSeen,
+  upsertManifest,
+  upsertReported,
+} from './agent-status-store.js';
+export {
   type AgentAccess,
   AgentLimitReachedError,
   AgentNameTakenError,

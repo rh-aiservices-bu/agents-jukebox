@@ -1756,6 +1756,235 @@ describe('GET /api/agents badge fill (#111)', () => {
       expect('pendingNetworkRequests' in item).toBe(false);
     }
   });
+
+  // #201 — presence on the list/detail routes: three-state wire contract
+  // (absent = layer unwired/read failed, null = polled-no-presence,
+  // object = live), per-role reads, and the 200-with-warn degradation.
+  describe('presence on the agent routes (#201)', () => {
+    function storeWithPresence(
+      base: AgentStore,
+      presence: Record<string, Record<string, unknown>>,
+      failIds: readonly string[] = [],
+    ): AgentStore {
+      return {
+        ...base,
+        getAgentStatus: async (id: string) => {
+          if (failIds.includes(id)) throw new Error('presence read failed');
+          const row = presence[id];
+          return row === undefined
+            ? undefined
+            : (row as unknown as Awaited<ReturnType<AgentStore['getAgentStatus']>>);
+        },
+      };
+    }
+
+    function liveRow(agentId: string): Record<string, unknown> {
+      // blocked is volatile: the timestamp must be FRESH or the resolver
+      // flags `stale: true`. `new Date().toISOString()` at fixture time.
+      const iso = new Date().toISOString();
+      return {
+        agentId,
+        reportedState: 'blocked',
+        reportedKind: 'permission',
+        reportedMsg: 'Allow /usr/bin/curl?',
+        reportedProgress: null,
+        reportedApp: 'omp',
+        reportedAt: iso,
+        manifestState: null,
+        manifestAt: null,
+        lastActivityAt: iso,
+        seenAt: iso,
+      };
+    }
+
+    function makeApp(store: AgentStore, runtime: ReturnType<typeof createFakeAgentRuntime>) {
+      return createApp({
+        auth: authPromise,
+        agents: {
+          store,
+          volumes: createFakeAgentVolumes(),
+          limits: NO_AGENT_LIMIT,
+          runtime,
+          presencePollMs: 5000,
+        },
+      });
+    }
+
+    let authPromise: Awaited<ReturnType<typeof testAuthDeps>>;
+
+    beforeEach(async () => {
+      authPromise = await testAuthDeps();
+      // The file-level beforeEach already seeded ctx.store (agentA/agentB);
+      // the tests wrap it with storeWithPresence and a running runtime.
+    });
+
+    it('list carries a live presence object for an owner view', async () => {
+      const { agentA } = ctx;
+      const store = storeWithPresence(ctx.store, { [agentA.id]: liveRow(agentA.id) });
+      const runtime = createFakeAgentRuntime({
+        statusMap: agentStatusMap([{ agent: agentA, phase: 'ready' }]),
+      });
+      const app = await makeApp(store, runtime);
+      try {
+        const res = await withSession(app, OWNER)({ method: 'GET', url: '/api/agents' });
+        expect(res.statusCode).toBe(200);
+        const a = (res.json() as Array<Record<string, unknown>>).find((x) => x.id === agentA.id);
+        expect(a?.presence).toEqual({
+          state: 'blocked',
+          kind: 'permission',
+          msg: 'Allow /usr/bin/curl?',
+          lastActivityAt: expect.any(String),
+        });
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('list carries explicit null when the row is absent (polled, nothing fresh)', async () => {
+      const { agentA } = ctx;
+      const store = storeWithPresence(ctx.store, {});
+      const runtime = createFakeAgentRuntime({
+        statusMap: agentStatusMap([{ agent: agentA, phase: 'ready' }]),
+      });
+      const app = await makeApp(store, runtime);
+      try {
+        const res = await withSession(app, OWNER)({ method: 'GET', url: '/api/agents' });
+        expect(res.statusCode).toBe(200);
+        for (const item of res.json() as Array<Record<string, unknown>>) {
+          expect(item.presence).toBeNull();
+        }
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('list omits presence when the read fails (200 + one warn)', async () => {
+      const { agentA } = ctx;
+      const lines: string[] = [];
+      const stream = new Writable({
+        write(chunk, _enc, cb) {
+          lines.push(chunk.toString('utf8'));
+          cb();
+        },
+      });
+      const store = storeWithPresence(ctx.store, {}, [agentA.id]);
+      const runtime = createFakeAgentRuntime({
+        statusMap: agentStatusMap([{ agent: agentA, phase: 'ready' }]),
+      });
+      const app = await createApp({
+        auth: authPromise,
+        agents: {
+          store,
+          volumes: createFakeAgentVolumes(),
+          limits: NO_AGENT_LIMIT,
+          runtime,
+          presencePollMs: 5000,
+        },
+        logger: buildLoggerOptions('info', stream),
+      });
+      try {
+        const res = await withSession(app, ADMIN)({ method: 'GET', url: '/api/agents' });
+        expect(res.statusCode).toBe(200);
+        for (const item of res.json() as Array<Record<string, unknown>>) {
+          expect('presence' in item).toBe(false);
+        }
+        expect(lines.filter((l) => l.includes('presence read failed'))).toHaveLength(1);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('list omits the field entirely when the dep is not wired (DB-free apps)', async () => {
+      const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
+      expect(res.statusCode).toBe(200);
+      for (const item of res.json() as Array<Record<string, unknown>>) {
+        expect('presence' in item).toBe(false);
+      }
+    });
+
+    it('detail carries the same three-state contract; stranger still 404', async () => {
+      const { agentA, agentB } = ctx;
+      const store = storeWithPresence(ctx.store, { [agentA.id]: liveRow(agentA.id) });
+      const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+      const app = await makeApp(store, runtime);
+      try {
+        const ok = await withSession(
+          app,
+          SHARED_USER,
+        )({
+          method: 'GET',
+          url: `/api/agents/${agentA.id}`,
+        });
+        expect(ok.statusCode).toBe(200);
+        expect((ok.json() as Record<string, unknown>).presence).toMatchObject({ state: 'blocked' });
+
+        // agentB belongs to STRANGER (no shares): its owner reads it, and
+        // the absence of a presence row reads as explicit `null`.
+        const none = await withSession(
+          app,
+          STRANGER,
+        )({
+          method: 'GET',
+          url: `/api/agents/${agentB.id}`,
+        });
+        expect(none.statusCode).toBe(200);
+        expect((none.json() as Record<string, unknown>).presence).toBeNull();
+        const stranger = await withSession(
+          app,
+          STRANGER,
+        )({
+          method: 'GET',
+          url: `/api/agents/${agentA.id}`,
+        });
+        expect(stranger.statusCode).toBe(404);
+
+        const unauth = await app.inject({ method: 'GET', url: `/api/agents/${agentA.id}` });
+        expect(unauth.statusCode).toBe(401);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('detail omits presence and keeps the 200 when the read fails', async () => {
+      const { agentA } = ctx;
+      const lines: string[] = [];
+      const stream = new Writable({
+        write(chunk, _enc, cb) {
+          lines.push(chunk.toString('utf8'));
+          cb();
+        },
+      });
+      const store = storeWithPresence(ctx.store, {}, [agentA.id]);
+      const runtime = createFakeAgentRuntime({
+        statusMap: agentStatusMap([{ agent: agentA, phase: 'ready' }]),
+      });
+      const app = await createApp({
+        auth: authPromise,
+        agents: {
+          store,
+          volumes: createFakeAgentVolumes(),
+          limits: NO_AGENT_LIMIT,
+          runtime,
+          presencePollMs: 5000,
+        },
+        logger: buildLoggerOptions('info', stream),
+      });
+      try {
+        const res = await withSession(
+          app,
+          OWNER,
+        )({
+          method: 'GET',
+          url: `/api/agents/${agentA.id}`,
+        });
+        expect(res.statusCode).toBe(200);
+        expect('presence' in (res.json() as Record<string, unknown>)).toBe(false);
+        expect(lines.filter((l) => l.includes('presence read failed'))).toHaveLength(1);
+      } finally {
+        await app.close();
+      }
+    });
+  });
 });
 
 describe('PATCH /api/agents/:id validation', () => {

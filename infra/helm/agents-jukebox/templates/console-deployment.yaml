@@ -93,6 +93,14 @@ spec:
             - name: AGENT_NETWORK_GLOBAL_ALLOW
               value: {{ $networkPolicy.globalAllow | toJson | quote }}
             {{- end }}
+            # #201: nil-safe like agentLimits above — a release predating
+            # this key renders nothing, so the backend's compiled-in
+            # default (5000) applies. An explicit 0 renders "0" (off).
+            {{- $presence := .Values.presence | default dict }}
+            {{- if not (kindIs "invalid" $presence.pollMs) }}
+            - name: PRESENCE_POLL_MS
+              value: {{ $presence.pollMs | int | quote }}
+            {{- end }}
             # File PATHS only — the console reads each path to a Buffer;
             # secret material never transits env (invariant 6).
             - name: OPENSHELL_CLIENT_CERT

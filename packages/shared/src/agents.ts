@@ -14,6 +14,29 @@ export type PrincipalType = (typeof PRINCIPAL_TYPES)[number];
 export const AGENT_STATUSES = ['off', 'starting', 'running', 'stopping', 'error'] as const;
 export type AgentStatus = (typeof AGENT_STATUSES)[number];
 
+// Harness OSC 7501 state (M12 #201); a different axis from AGENT_STATUSES
+// (pod phase) — never merged, never stored as an agent column.
+export const AGENT_PRESENCE_STATES = ['idle', 'working', 'done', 'blocked', 'error'] as const;
+export type AgentPresenceState = (typeof AGENT_PRESENCE_STATES)[number];
+export type AgentPresenceKind = 'permission' | 'question' | 'auth';
+
+export interface AgentPresence {
+  state: AgentPresenceState;
+  kind?: AgentPresenceKind; // blocked only
+  msg?: string; // the harness's own line; UI sanitizes (12.4)
+  progress?: number; // working/blocked only, 0-100
+  // ISO — the CURRENT TIER's report time (the reported tier's
+  // `reported_at` today; the manifest tier's `manifest_at` once #202
+  // lands). NOT the `agent_status.last_activity_at` COLUMN, which is a
+  // different value: the 12.5 state-word-change stamp, write-only in
+  // this item and read by nobody.
+  lastActivityAt: string;
+  // Display-only. Reachable from the MANIFEST tier only (#202): the
+  // reported tier resolves a stale volatile state to `null` (plan
+  // :255-259, "unknown, not falsely idle"), never to a stale object.
+  stale?: boolean;
+}
+
 // Canonical lowercase UUID (crypto.randomUUID output): keeps agent-<id> a
 // valid Kubernetes name and lets callers reject malformed ids before SQL.
 export const AGENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -75,6 +98,12 @@ export interface AgentSummary extends Agent {
   // #111 — pending network requests badge count. Optional: absent = no
   // badge (the counts dep is not wired or the read failed).
   pendingNetworkRequests?: number;
+  // #201 — live presence from the OSC 7501 tap (M12 12.2). Optional,
+  // three-state like `pendingNetworkRequests` above: absent = the
+  // presence layer is not wired or its read failed; `null` = polled, no
+  // live presence (pod not running / no session / nothing fresh);
+  // object = live presence.
+  presence?: AgentPresence | null;
 }
 
 export interface AgentDetail extends AgentSummary {

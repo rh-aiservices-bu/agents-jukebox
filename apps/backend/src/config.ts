@@ -26,6 +26,8 @@ export interface BackendConfig {
   termMaxFrameBytes: number; // TERM_MAX_FRAME_BYTES, default 65536 — ws maxPayload + JSON-level frame bound
   termStdinWatermarkBytes: number; // TERM_STDIN_WATERMARK_BYTES, default 4194304 — supervisor's 4 MiB pending-stdin bound
   termIdleCloseMs: number; // TERM_IDLE_CLOSE_MS, default 55000 — peer-idle close under the supervisor's 60 s
+  // #201 — the presence poll interval; `0` = presence polling off.
+  presencePollMs: number; // PRESENCE_POLL_MS, default 5000
 }
 
 /** Per-harness sandbox runtime shape (D8 as amended by #80/ADR-014: the
@@ -118,6 +120,23 @@ export function positiveIntEnv(
   return value;
 }
 
+/** #201 — the presence poll interval, `PRESENCE_POLL_MS`. `0` = presence
+ *  polling off (the collector never starts; the API's `presence` field
+ *  stays absent). Deliberately NOT `positiveIntEnv` (which rejects 0):
+ *  the accepted range is 0..1_000_000, pattern
+ *  `/^(0|[1-9][0-9]{0,5})$/`, absent/'' ⇒ 5000 (the V5-verified
+ *  interval). Fail loud on anything else (the limits.ts:17-31 shape). */
+export function loadPresencePollMs(env: Record<string, string | undefined>): number {
+  const raw = env.PRESENCE_POLL_MS;
+  if (raw === undefined || raw === '') {
+    return 5000;
+  }
+  if (!/^(0|[1-9][0-9]{0,5})$/.test(raw) || Number(raw) > 1_000_000) {
+    throw new Error(`PRESENCE_POLL_MS value ${raw} is not an integer between 0 and 1000000`);
+  }
+  return Number(raw);
+}
+
 function readPemFile(env: Record<string, string | undefined>, name: string): Buffer | undefined {
   const path = env[name];
   if (path === undefined || path.trim().length === 0) {
@@ -208,6 +227,7 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   const termMaxFrameBytes = positiveIntEnv(env, 'TERM_MAX_FRAME_BYTES', 65536);
   const termStdinWatermarkBytes = positiveIntEnv(env, 'TERM_STDIN_WATERMARK_BYTES', 4194304);
   const termIdleCloseMs = positiveIntEnv(env, 'TERM_IDLE_CLOSE_MS', 55000);
+  const presencePollMs = loadPresencePollMs(env);
 
   const clientCert = readPemFile(env, 'OPENSHELL_CLIENT_CERT');
   const clientKey = readPemFile(env, 'OPENSHELL_CLIENT_KEY');
@@ -269,5 +289,6 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     termMaxFrameBytes,
     termStdinWatermarkBytes,
     termIdleCloseMs,
+    presencePollMs,
   };
 }

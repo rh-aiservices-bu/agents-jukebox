@@ -78,6 +78,12 @@ owner, every shared principal and an admin attach to the same session
 harness session — `HOME` persists across it, so the CLI's own state
 (history, config) survives even though the tmux session itself does
 not.
+Since #201 the wrapper also installs a per-pane tmux `pipe-pane` tap
+under `/tmp` (`jukebox-presence-<sandbox>-<pane>.tap`) before the
+harness execs — a full session recording that carries the harness's
+OSC 7501 status frames; the tap is never logged raw and is read out of
+band by the presence collector (`agents/presence/`), which derives the
+`agent_status` row the API projects as `presence`.
 
 ### Inference wiring (#70)
 
@@ -219,6 +225,7 @@ matters for anything that *does* have Unix write permission under it
 | `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog) |
 | `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
 | `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent caps (the count cap `limits.ts`/`createAgentWithinLimit`, #139; the DB `quotas` singleton + the running cap, #94), the pending network-request review (`network-requests.ts`, #111) and its badge counts (`network-request-counts.ts`) |
+| `agents/presence/` | OSC 7501 tap parser, per-agent poll collector, read-time presence resolver (#201) |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
 | `credentials/` | Relay to providers, profile generation per harness, log scrubbing |
 | `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness on first attach (#69, in the agent's `HOME`, #81); the live-revocation registry (`revocation.ts`, #150) |
@@ -376,7 +383,8 @@ Once the ticket is consumed and the handshake completes, the bridge
 target (`/term/<agentId>`) speaks the JSON-over-websocket frame
 protocol. The `ticket` query param is the only
 one read; everything else needed for routing comes from the path and the
-consumed ticket's binding.
+consumed ticket's binding. Presence evidence rides the tap file, never
+the term socket — the frame protocol is unchanged (#201).
 
 Client → server frames:
 

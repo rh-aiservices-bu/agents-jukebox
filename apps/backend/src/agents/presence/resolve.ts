@@ -1,0 +1,105 @@
+/**
+ * Read-time presence resolver (#201, M12 12.2): pure — one row + one pod
+ * phase in, the wire shape (or null) out. No DB write, no aging job:
+ * volatile-state aging is computed here per read (Decision #6), and a
+ * non-running pod clears presence read-time (pod-phase liveness).
+ *
+ * Lifetimes (spec-exact, §3 Contracts):
+ *   - working/blocked die on harness exit (the collector's session-end
+ *     clear) and on `clear`; OSC 133 A is not implemented (Decision #9);
+ *   - done/error persist until clear / a new report / session end /
+ *     pod-phase ≠ running — never aged;
+ *   - idle ages with the volatile window: past it the report resolves to
+ *     NULL (plan :255-259 — "unknown, not falsely idle"; review r1 HIGH 3
+ *     reverts the round-1 `stale:true` deviation). The `stale` wire field
+ *     is #202's manifest-tier surface only (Decision #15 pins its
+ *     serialization, not the reported tier's precedence);
+ *   - no session ⇒ null (session end is a `clear`, never an `idle`
+ *     write); pod-phase ≠ running ⇒ read-time null.
+ *
+ * Precedence (12.3's guard, read-time): a FRESH reported tier wins; a
+ * stale or absent reported tier falls through to the manifest tier
+ * (#202 fills it — today the manifest columns are NULL, so the
+ * fall-through reads null).
+ *
+ * Mirror rule (review r1 CONF): DB-sourced state words are routed
+ * through explicit allow-lists over AGENT_PRESENCE_STATES — no
+ * `as AgentPresence['state']` cast on a DB string. A CHECK word the
+ * union does not know resolves to null (executes the CHECK↔type
+ * mirror instead of trusting it); migration 013's manifest 'unknown'
+ * is the live case (pinned decision: unknown ⇒ null this item; #202
+ * owns whether 'unknown' joins the wire union).
+ */
+import {
+  AGENT_PRESENCE_STATES,
+  type AgentPresence,
+  type AgentStatus,
+} from '@agents-jukebox/shared';
+
+import type { AgentStatusRow } from '../../db/stores/agent-status-store.js';
+
+/** The compiled allow-list (the shared union's runtime image) — the
+ *  compiler-level CHECK↔type mirror for DB-sourced state words. */
+const STATE_ALLOWED: Record<string, true> = Object.fromEntries(
+  AGENT_PRESENCE_STATES.map((s) => [s, true as const]),
+);
+
+/** Volatile = ages out past the window. done/error never stale. */
+function isVolatile(state: string): boolean {
+  return state === 'idle' || state === 'working' || state === 'blocked';
+}
+
+/** A DB state word is wire-worthy only if the shared union knows it. */
+function allowedState(state: string): AgentPresence['state'] | undefined {
+  return STATE_ALLOWED[state] === true ? (state as AgentPresence['state']) : undefined;
+}
+
+/**
+ * @param row the agent's `agent_status` row (`undefined` = no presence data)
+ * @param podStatus the agent's projected pod-phase status (runtime's `projectAgentStatus`)
+ * @param now the read instant
+ * @param volatileMs the volatile window — 3 × presencePollMs (Decision #6)
+ * @returns the wire presence, or null when the agent has no live presence
+ *   (pod not running / no row / nothing fresh / manifest tier absent)
+ */
+export function resolvePresence(
+  row: AgentStatusRow | undefined,
+  podStatus: AgentStatus,
+  now: Date,
+  volatileMs: number,
+): AgentPresence | null {
+  if (podStatus !== 'running') {
+    return null;
+  }
+  if (row === undefined) {
+    return null;
+  }
+
+  const reported = row.reportedState === null ? undefined : allowedState(row.reportedState);
+  if (reported !== undefined) {
+    const stale =
+      isVolatile(reported) &&
+      (row.reportedAt === null || now.getTime() - Date.parse(row.reportedAt) > volatileMs);
+    if (!stale) {
+      const presence: AgentPresence = {
+        state: reported,
+        lastActivityAt: row.reportedAt ?? row.lastActivityAt ?? now.toISOString(),
+      };
+      if (row.reportedKind !== null) presence.kind = row.reportedKind as AgentPresence['kind'];
+      if (row.reportedMsg !== null) presence.msg = row.reportedMsg;
+      if (row.reportedProgress !== null) presence.progress = row.reportedProgress;
+      return presence;
+    }
+    // Stale volatile report ⇒ fall through to the manifest tier (12.3).
+  }
+
+  // Reported tier stale or absent ⇒ manifest tier (12.3 fills it).
+  const manifest = row.manifestState === null ? undefined : allowedState(row.manifestState);
+  if (manifest !== undefined) {
+    return {
+      state: manifest,
+      lastActivityAt: row.manifestAt ?? row.lastActivityAt ?? now.toISOString(),
+    };
+  }
+  return null;
+}

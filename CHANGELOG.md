@@ -10,6 +10,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Agent presence foundation (#201, M12 12.2): OSC 7501 tap + collector,
+  `agent_status` migration 013, `AgentSummary.presence`,
+  `PRESENCE_POLL_MS`/`presence.pollMs` (0 = off).
 - M12 planning (Agent presence): spike S16
   (`docs/project/spikes/S16-agent-presence.md`) and plan
   (`.omp/plans/`, gitignored) — OSC 7501 in-band agent status behind a

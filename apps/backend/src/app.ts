@@ -97,6 +97,9 @@ export interface CreateAppOptions {
         'importPlatformProfiles' | 'createProvider' | 'deleteProvider' | 'deleteProviderProfile'
       >;
     };
+    // #201 — the presence poll interval; present = the list/detail routes
+    // read `presence` through the store (absent = the field stays absent).
+    presencePollMs?: number;
   };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
@@ -221,6 +224,8 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       // #92 — the shared registries (the create lookup + the three user
       // routes + the composer sites).
       sharedRegistry: options.agents.sharedRegistry,
+      // #201 — the presence poll interval (absent = presence stays absent).
+      presencePollMs: options.agents.presencePollMs,
     });
     // #94 — the quotas routes ride the same store the caps read (one wiring
     // point: `options.agents.quotas`). `GET /api/quotas` needs the agent

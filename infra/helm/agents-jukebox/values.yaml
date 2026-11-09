@@ -147,6 +147,13 @@ agentRuntime:
 agentLimits:
   maxPerUser: 5
 
+# Agent presence polling (M12 #201): how often the backend polls each
+# running agent's OSC 7501 tap file (one-shot exec per pane per tick).
+# 0 = off (presence stays absent from the API). The backend fails loud on a
+# non-integer or a value above 1000000.
+presence:
+  pollMs: 5000
+
 # Admin ceiling for agent egress (ADR-012 as amended; item 9.3). The
 # seed/fallback ceiling: the DB-backed global policy saved under
 # Administration (#91, 10.2) supersedes this value once an admin saves

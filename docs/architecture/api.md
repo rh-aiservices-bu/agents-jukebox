@@ -68,7 +68,12 @@ Who: any session. Returns every agent the caller may see, as a bare
 `AgentSummary[]` (200). An admin sees every agent (`listAllAgents`),
 role `owner` on their own agents and `admin` on the rest; anyone else
 sees their own and shared-with agents (`listVisibleAgents`), role
-`owner` or `shared`.
+`owner` or `shared`. Each summary may also carry `presence` (M12 #201):
+absent when the presence layer is unavailable or its read failed, `null`
+when the agent has no live presence (pod not running / no session /
+nothing fresh), an `AgentPresence` object otherwise.
+
+Errors: 401 (gate); 500 `internal`.
 
 Errors: 401 (gate); 500 `internal`.
 
@@ -106,7 +111,9 @@ storage `ResourceQuota` is full; the agent row is rolled back — #139);
 
 Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner: false })`.
 
-Success: 200 `AgentDetail`. The `shares` list is returned in full
+Success: 200 `AgentDetail`. The detail may also carry `presence`
+(M12 #201, the same three-state contract as the list above). The
+`shares` list is returned in full
 (every principal's `sub`/group name and `grantedBy`) to every role
 that can read it, owner and admin and shared alike — a shared
 principal sees who else the agent is shared with, not just their own
