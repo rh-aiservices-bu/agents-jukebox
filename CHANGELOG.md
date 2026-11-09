@@ -731,6 +731,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- The presence tap file is now named with the literal pane id (#215):
+  the wrapper's `pipe-pane` cat command was single-quoted, so
+  `$TMUX_PANE` in the path was expanded by the tmux server's pipe child —
+  which on the gateway exec path has no `TMUX_PANE` — leaving
+  `/tmp/jukebox-presence-<sb>-.tap` where the presence collector reads
+  `…-<sb>-%0.tap`: no presence updates from a fresh session without a
+  manual pipe install. The cat command is double-quoted instead, so the
+  wrapper shell (where the `-t` target proves `TMUX_PANE` is set)
+  resolves the pane id at install time and the pipe child cats a fixed
+  literal path. Sessions started before the upgrade keep the old tap
+  until their next Stop/Start.
+
 - PF utility classes were inert on agent cards: the frontend never
   imported `patternfly-addons.css`, so `pf-v6-u-*` helpers (the sr-only
   state-age prefix, `text-color-disabled`) rendered unstyled (#204). The

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -52,12 +52,15 @@ const SHIM_TABLE: Record<string, string> = {
 
 // #201 — the tap path the wrapper installs, mirrored from
 // term/bootstrap.ts's harnessWrapperScript (asserted literally below).
+// #215 — the cat command is DOUBLE-quoted: the wrapper shell resolves
+// $TMUX_PANE at install time (the server's pipe child loses it on the
+// gateway exec path).
 const TEST_SB = 'agent-0123456789abc';
 
 function tapPrefixFor(sb: string): string {
   return (
     `tmux -L jukebox-${sb} pipe-pane -o -t "$TMUX_PANE" ` +
-    `'cat >> /tmp/jukebox-presence-${sb}-$TMUX_PANE.tap' 2>/dev/null || :; `
+    `"cat >> /tmp/jukebox-presence-${sb}-$TMUX_PANE.tap" 2>/dev/null || :; `
   );
 }
 
@@ -106,6 +109,22 @@ describe('harnessWrapperScript', () => {
     const tap = tapPrefixFor(TEST_SB);
     expect(script.startsWith(tap)).toBe(true);
     expect(script.indexOf('pipe-pane -o')).toBeLessThan(script.indexOf('trap : INT'));
+  });
+
+  it('resolves the tap pane id at install time (#215)', () => {
+    const script = harnessWrapperScript('claude', TEST_SB);
+    // The cat command must be inside DOUBLE quotes — the wrapper shell
+    // expands $TMUX_PANE into the literal pane id before tmux records the
+    // pipe command, so the server-spawned pipe child's environment (which
+    // loses TMUX_PANE on the gateway exec path) cannot break the name.
+    expect(script).toContain(
+      'pipe-pane -o -t "$TMUX_PANE" ' +
+        '"cat >> /tmp/jukebox-presence-' +
+        TEST_SB +
+        '-$TMUX_PANE.tap"',
+    );
+    // No single-quoted region around the tap path (the old, broken form).
+    expect(script).not.toContain("'cat >>");
   });
 });
 
@@ -447,6 +466,94 @@ describe.skipIf(!HAS_TMUX && process.env.CI !== 'true')(
           ],
         });
       }
+    }, 30_000);
+  },
+);
+
+// #215 — run the real recipe's tap on a real tmux server and prove the
+// cat file name is resolved at INSTALL time: the tap file on disk must be
+// named with the literal pane id (`-%0.tap`), never the empty-expansion
+// `-.tap` the single-quoted form produced when the server-spawned pipe
+// child has no TMUX_PANE (the gateway exec path). The client env is built
+// from scratch without TMUX/TMUX_PANE — same recipe as the #154 describe
+// — so even this server's pipe child is env-poor; only the wrapper shell
+// (double-quoted cat) can name the file. Byte-capture form: bytes written
+// into the pane must land in the correctly-named file, proving the pipe
+// actually captures there. Self-contained describe: own name, env, root
+// and cleanup.
+describe.skipIf(!HAS_TMUX && process.env.CI !== 'true')(
+  'wrapper tap names the file with the literal pane id (#215, real tmux)',
+  () => {
+    const name = 'agent-0215000000abc';
+    const sock = nameSocket(name);
+    let root = '';
+    let env: Record<string, string> = {};
+
+    afterEach(async () => {
+      // Kills only this test's own server, on its isolated TMUX_TMPDIR socket.
+      spawnSync('tmux', ['-L', sock, 'kill-server'], { env });
+      // kill-server returns before the panes' login bashes have exited;
+      // rm's ENOTEMPTY retry covers their late .bash_history writes
+      // (#154's afterEach).
+      if (root) await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      // The tap lives in the shared /tmp, outside root — remove both the
+      // expected and the old-broken name so a failed run leaves nothing.
+      for (const pane of ['%0', '']) {
+        await rm(`/tmp/jukebox-presence-${name}-${pane}.tap`, { force: true });
+      }
+    });
+
+    it('captures pane bytes into /tmp/jukebox-presence-<sb>-%<paneId>.tap, never -<sb>-.tap', async () => {
+      root = realpathSync(await mkdtemp(join(tmpdir(), 'tmux215-')));
+      const home = join(root, 'home');
+      const bin = join(root, 'bin');
+      const sockDir = join(root, 'sock');
+      for (const dir of [home, bin, sockDir]) await mkdir(dir);
+      // A stub omp keeps the recipe's shim real without launching the CLI.
+      const stub = join(bin, 'omp');
+      await writeFile(stub, '#!/bin/bash\n:');
+      await chmod(stub, 0o755);
+      // Built from scratch so TMUX / TMUX_PANE from a developer's own tmux
+      // are dropped (and the pipe child inherits no pane env either).
+      env = {
+        PATH: `${bin}:${process.env.PATH}`,
+        HOME: home,
+        TMUX_TMPDIR: sockDir,
+        SHELL: '/bin/sh',
+        TERM: 'xterm',
+      };
+      const tmux = (...args: string[]) => spawnSync('tmux', ['-L', sock, ...args], { env });
+
+      // The full ompbox recipe (drop setsid — Linux-only pin, #154; the
+      // -c dir does not exist here, so point it at the scratch home).
+      const recipe = agentBootstrapRecipe(name, 'ompbox');
+      const [cmd = '', ...argv] = recipe.slice(1);
+      argv[argv.indexOf('-c') + 1] = home;
+      expect(spawnSync(cmd, argv, { env, cwd: root }).status).toBe(0);
+
+      // The wrapper shell resolved the id at install time: read the pane
+      // id the way the collector does and assert the tap carries it.
+      const paneId = tmux('display-message', '-p', '-t', `=${name}:`, '#{pane_id}')
+        .stdout?.toString()
+        .trim();
+      expect(paneId).toMatch(/^%\d+$/);
+      if (paneId === undefined) return; // unreachable: toMatch above fails otherwise
+      const tapPath = `/tmp/jukebox-presence-${name}-${paneId}.tap`;
+
+      // Byte-capture: bytes echoed in the pane must flow through the pipe
+      // into the correctly-named file.
+      expect(tmux('send-keys', '-t', `=${name}:`, 'printf __tap215__', 'Enter').status).toBe(0);
+      await vi.waitFor(
+        () => {
+          expect(existsSync(tapPath)).toBe(true);
+          expect(statSync(tapPath).size).toBeGreaterThan(0);
+        },
+        { timeout: 10_000, interval: 50 },
+      );
+
+      // The discriminator: the empty-expansion name from the single-quoted
+      // form must never appear.
+      expect(existsSync(`/tmp/jukebox-presence-${name}-.tap`)).toBe(false);
     }, 30_000);
   },
 );

@@ -155,18 +155,25 @@ export function harnessWrapperScript(cli: string, sandboxName: string): string {
   // #201 — the OSC 7501 tap (M12 12.2): a per-pane `pipe-pane` recording
   // under /tmp, installed BEFORE the CLI execs so a startup probe/frame is
   // seen (V0 ordering). `-o` makes a re-run a no-op; `|| :` keeps a tap
-  // failure from ever blocking the harness. `$TMUX_PANE` is tmux-set for
-  // pane children. The file is read out of band by the presence collector
-  // (agents/presence/collector.ts, tapFileFor) and NEVER logged raw
-  // (invariant 3). Split across `+` for biome's noTemplateCurlyInString
-  // (the `$$`/`$TMUX_PANE` occurrences are bash, not JS).
+  // failure from ever blocking the harness. The cat path is DOUBLE-quoted
+  // so this wrapper shell — where tmux-set `$TMUX_PANE` is proven present
+  // (the `-t` target works live) — expands it into the literal pane id at
+  // install time: tmux's pipe child is spawned by the tmux SERVER, and on
+  // the gateway exec path that child loses `TMUX_PANE`, so single quotes
+  // (#201's original form) left the name empty there and the collector's
+  // tapFileFor(<sb>, '%0') never saw the file (#215). The child now cats a
+  // fixed literal path; its environment is irrelevant. The file is read
+  // out of band by the presence collector (agents/presence/collector.ts,
+  // tapFileFor) and NEVER logged raw (invariant 3). Split across `+` for
+  // biome's noTemplateCurlyInString (the `$TMUX_PANE` occurrences are
+  // bash, not JS).
   const tap =
     'tmux -L ' +
     nameSocket(sandboxName) +
     ' pipe-pane -o -t "$TMUX_PANE" ' +
-    "'cat >> /tmp/jukebox-presence-" +
+    '"cat >> /tmp/jukebox-presence-' +
     sandboxName +
-    "-$TMUX_PANE.tap' 2>/dev/null || :; ";
+    '-$TMUX_PANE.tap" 2>/dev/null || :; ';
   return (
     tap +
     `trap : INT; ${shim}${cli}; rc=$?; ` +
