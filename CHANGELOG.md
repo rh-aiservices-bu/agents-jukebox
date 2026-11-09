@@ -731,6 +731,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- Agent creates on a registered shared volume whose PVC no longer exists
+  (#214) now answer `400 shared_volume_pvc_missing` in milliseconds instead
+  of a start-time gateway 502: the create path re-checks the registered
+  claim's existence (the same lookup the registration route performs) after
+  the registry-row check, fail-closed — a failed PVC lookup answers `500`
+  and no agent row is ever committed against storage of unknown existence.
+  Attachability stays the registration route's check, binding stays
+  deliberately unchecked (the admin's promise), and the gateway's
+  start-time admission owns both at start.
 - The presence tap file is now named with the literal pane id (#215):
   the wrapper's `pipe-pane` cat command was single-quoted, so
   `$TMUX_PANE` in the path was expanded by the tmux server's pipe child —

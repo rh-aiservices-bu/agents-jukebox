@@ -4335,9 +4335,19 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
 // list and the per-agent attachment matrix. The fake gateway's fake
 // profiles mirror admin-shared-registry-routes.test.ts.
 describe('#92 POST /api/agents storageMode shared', () => {
-  async function setupWithRegistry() {
+  // #214 — the fake's PVC map / failGetPvc pass through so a test picks the
+  // registry row's existence (absent name = the fake answers exists: false)
+  // or the lookup failure (the fail-closed 500), like the admin registry
+  // test file's setup({ pvcs }).
+  async function setupWithRegistry(opts?: {
+    pvcs?: Record<string, boolean>;
+    failGetPvc?: boolean;
+  }) {
     const store = createMemoryAgentStore();
-    const volumes = createFakeAgentVolumes();
+    const volumes = createFakeAgentVolumes({
+      pvcs: opts?.pvcs,
+      failGetPvc: opts?.failGetPvc,
+    });
     const runtime = createFakeAgentRuntime();
     const registry = createMemorySharedRegistryStore();
     const app = await createApp({
@@ -4354,7 +4364,9 @@ describe('#92 POST /api/agents storageMode shared', () => {
   }
 
   it('a registered volume name -> 201; the row carries sharedVolumeName; only the agent PVC provisions', async () => {
-    const { app, store, registry, volumes } = await setupWithRegistry();
+    const { app, store, registry, volumes } = await setupWithRegistry({
+      pvcs: { 'team-data': true },
+    });
     try {
       await registry.insertSharedVolume({
         pvcName: 'team-data',
@@ -4387,6 +4399,75 @@ describe('#92 POST /api/agents storageMode shared', () => {
       ]);
       const row = (await store.listAllAgents()).find((a) => a.id === res.json().id);
       expect(row?.sharedVolumeName).toBe('team-data');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#214: a registered volume whose PVC is gone -> 400 shared_volume_pvc_missing, no agent row, zero volume calls', async () => {
+    const { app, store, registry, volumes } = await setupWithRegistry();
+    try {
+      await registry.insertSharedVolume({
+        pvcName: 'team-data',
+        displayName: 'Team data',
+        description: '',
+        createdBy: 'admin-sub',
+      });
+      const before = await store.listAllAgents();
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: {
+          name: 'shared-pvc-gone',
+          harness: 'ccbox',
+          storageMode: 'shared',
+          sharedVolumeName: 'team-data',
+        },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_volume_pvc_missing');
+      // The registration route's exact message (one vocabulary, one copy).
+      expect(res.json().error.message).toBe(
+        'no PersistentVolumeClaim with this name exists in the sandbox namespace',
+      );
+      expect(await store.listAllAgents()).toEqual(before);
+      expect(volumes.calls).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#214: a PVC lookup failure -> 500 fail-closed internal, no agent row, zero volume calls', async () => {
+    const { app, store, registry, volumes } = await setupWithRegistry({ failGetPvc: true });
+    try {
+      await registry.insertSharedVolume({
+        pvcName: 'team-data',
+        displayName: 'Team data',
+        description: '',
+        createdBy: 'admin-sub',
+      });
+      const before = await store.listAllAgents();
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: '/api/agents',
+        payload: {
+          name: 'shared-pvc-lookup-fail',
+          harness: 'ccbox',
+          storageMode: 'shared',
+          sharedVolumeName: 'team-data',
+        },
+      });
+      // The fixed body only — the cause goes to the server log, never the wire.
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      expect(await store.listAllAgents()).toEqual(before);
+      expect(volumes.calls).toEqual([]);
     } finally {
       await app.close();
     }
@@ -4448,7 +4529,9 @@ describe('#92 POST /api/agents storageMode shared', () => {
   });
 
   it('delete safety: DELETE with deleteData=true removes only the agent PVC, never the shared claim', async () => {
-    const { app, registry, volumes } = await setupWithRegistry();
+    const { app, registry, volumes } = await setupWithRegistry({
+      pvcs: { 'team-data': true },
+    });
     try {
       await registry.insertSharedVolume({
         pvcName: 'team-data',

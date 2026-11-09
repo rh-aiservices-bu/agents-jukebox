@@ -107,7 +107,10 @@ Errors (check order): 401; 403 `origin_mismatch`; 400 `invalid_body` /
 `invalid_storage_mode` / `invalid_shared_volume`; 400 `harness_disabled`
 (#90 — an administrator disabled the harness, or its catalog row was
 deleted; the create form hides both too, invariant 8, and an existing
-agent on either still starts); 400 `shared_volume_not_registered`; 409
+agent on either still starts); 400 `shared_volume_not_registered`; 400
+`shared_volume_pvc_missing` (#214 — the registered volume's PVC no longer
+exists in the sandbox namespace; the create answers in milliseconds instead
+of a start-time 502); 409
 `agent_limit_reached` (caller
 already owns `max_agents_per_user` agents — #94: the DB `quotas` singleton,
 seeded from the deploy-time `AGENT_MAX_PER_USER`, which stays the
