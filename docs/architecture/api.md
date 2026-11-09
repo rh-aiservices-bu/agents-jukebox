@@ -82,9 +82,10 @@ final semantics: CASE-guarded in BOTH tier writers, each on its own
 state word, so it is how long the CURRENT state has held — exact when
 the projected tier's word was the most recent change, a lower bound
 across a tier hand-off, never an overstatement; NOT the tier's report
-time) and `stale?` (display-only, reachable from the manifest tier
-only — the reported tier resolves a stale volatile state to `null`,
-never to a stale object).
+time) and `stale?` (display-only, RESERVED — no shipped path emits it
+yet: the reported tier resolves a stale volatile state to `null`,
+never to a stale object, and the manifest tier's projection does not
+set the field; the UI handles it defensively).
 
 Errors: 401 (gate); 500 `internal`.
 

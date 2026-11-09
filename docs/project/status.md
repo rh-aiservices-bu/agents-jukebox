@@ -87,7 +87,7 @@ the milestone PR merges.
   256 KiB of a surviving tap — accepted, bounded), and `#{window_created}`
   behavior on the image's tmux 3.7c (degrades to the same bounded
   replay). All gate the milestone live check.
-- **PG integration suites** (`presence-store.integration.test.ts`, 10
+- **PG integration suites** (`presence-store.integration.test.ts`, 11
   tests) skip in-container — CI's `postgres:16` job at PR time is the
   evidence.
 - **Browser legs**: both-theme passes for the presence label/banner/toasts

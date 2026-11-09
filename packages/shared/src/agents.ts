@@ -41,9 +41,12 @@ export interface AgentPresence {
   // keeps the stamp and nulls the report time (Decision #10) — so no
   // writer ever produces a tier state with a NULL stamp.
   lastActivityAt: string;
-  // Display-only. Reachable from the MANIFEST tier only (#202): the
-  // reported tier resolves a stale volatile state to `null` (plan
-  // :255-259, "unknown, not falsely idle"), never to a stale object.
+  // Display-only, RESERVED: no shipped path emits it yet. The reported
+  // tier resolves a stale volatile state to `null` (plan :255-259,
+  // "unknown, not falsely idle"), never to a stale object, and the
+  // manifest tier's projection (resolve.ts) does not set the field —
+  // Decision #15 reserves the serialization for a future
+  // manifest-tier presentation; the UI handles it defensively.
   stale?: boolean;
 }
 
