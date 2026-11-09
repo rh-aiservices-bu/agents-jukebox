@@ -820,6 +820,14 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   (`tmux pipe-pane -o -t "$TMUX_PANE" …` from the wrapper;
   `$TMUX_PANE` is set for pane children) — a backend-installed tap
   after `new-session` misses the harness's startup emission window.
+  The pipe command's `$TMUX_PANE` expands in the **tmux server's
+  pipe-child shell, not the pane's** — on the gateway exec path that
+  child has no `TMUX_PANE`, so a single-quoted cat path produced an
+  empty pane id in the file name (#215, live-proven 2026-11-09:
+  `…-<sb>-.tap` vs the collector's `…-<sb>-%0.tap`). Resolve the pane
+  id at install time — double-quote the command so the wrapper shell
+  (where `-t` proves `$TMUX_PANE` is set) expands it into the literal
+  path the child then cats.
 - **omp emits OSC 7501 probe-free**: `idle|working|done` per turn,
   `blocked:kind=permission|question` with a base64 `msg` (the exact
   approval/question text), `clear` on cancel; `app=omp`; root records
