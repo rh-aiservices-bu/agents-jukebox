@@ -26,7 +26,7 @@ import type {
 import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
 
-import { callerFromRequest } from '../agents/access.js';
+import { callerFromRequest, SHARED_VOLUME_PVC_MISSING } from '../agents/access.js';
 import { type AgentVolumes, ATTACHABLE_WORKSPACE_LABEL_KEY } from '../agents/volumes.js';
 import { SharedRegistryConflictError } from '../db/index.js';
 import type { GatewayClient, ProviderProfileCategory } from '../gateway/client.js';
@@ -315,12 +315,9 @@ export function registerSharedRegistryRoutes(
           .send({ error: { code: 'internal', message: 'internal error' } } as const);
       }
       if (!pvc.exists) {
-        return reply.code(400).send({
-          error: {
-            code: 'shared_volume_pvc_missing',
-            message: 'no PersistentVolumeClaim with this name exists in the sandbox namespace',
-          },
-        } as const);
+        // #214 — the create path (agents/routes.ts) now answers the same
+        // body; the constant lives in agents/access.ts (one vocabulary).
+        return reply.code(400).send(SHARED_VOLUME_PVC_MISSING);
       }
       // #92 r1 M3 — the registration must be a SUPERSET of what the
       // boundary enforces at attach, not a subset. One error code

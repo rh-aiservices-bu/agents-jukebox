@@ -467,9 +467,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         // only narrows to the milliseconds a create takes.
         let pvcExists: boolean;
         try {
-          // The `registered` conjunction above already refused a null name;
-          // TS narrowing does not cross the extracted boolean, hence the cast.
-          pvcExists = (await volumes.getPvc(sharedVolumeName as string)).exists;
+          pvcExists = (await volumes.getPvc(sharedVolumeName)).exists;
         } catch (err) {
           req.log.error(
             { pvc: sharedVolumeName, err },
