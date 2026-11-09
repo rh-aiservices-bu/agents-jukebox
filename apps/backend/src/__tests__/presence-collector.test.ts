@@ -1,14 +1,56 @@
-// #201 — the presence collector against a fake gateway + fake store:
-// offset semantics (advance by consumed, reset on shrink — review F5),
-// the sweep/install-once behavior, the probe reply, the session-end
-// clear, and the invariant-3 scrubber pin (tap bytes never logged).
+// #201/#202 — the presence collector against a fake gateway + fake
+// store: offset semantics (advance by consumed, reset on shrink —
+// review F5), the sweep/install-once behavior, the probe reply, the
+// session-end clear, and the invariant-3 scrubber pin (tap bytes never
+// logged); #202 adds the manifest-tier tests (freshness gate, capture
+// exec, aggregation, unknown-never-writes, scrubber).
 import { Writable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PresenceCollectorDeps } from '../agents/presence/collector.js';
-import { createPresenceCollector, tapFileFor } from '../agents/presence/collector.js';
+import {
+  createPresenceCollector,
+  normalizedPaneTitle,
+  parseManifestCaptures,
+  tapFileFor,
+} from '../agents/presence/collector.js';
+import { evaluatePresenceDetailed } from '../agents/presence/evaluate.js';
+import { compilePresencePack, loadPresencePacks } from '../agents/presence/packs.js';
+import type { AgentStatusRow } from '../db/stores/agent-status-store.js';
 import type { SandboxSummary } from '../gateway/client.js';
 import { ESC } from './helpers/presence.js';
 
+/** The REAL compiled packs — the runtime's own sets. The r2 HIGH
+ *  discriminator needs the real cxbox title rules (the inline
+ *  WORKING_PACK has none, which is exactly why r1's exclusion test was
+ *  inert). */
+const REAL_PACKS = loadPresencePacks();
+
+/** A pack whose rules never match: the #202 tests build inline packs
+ *  from this base with compilePresencePack (the real compiler — no
+ *  test-only schema drift). */
+const NEVER_PACK = compilePresencePack(
+  'ompbox',
+  JSON.stringify({
+    attribution: 'test never-matching pack',
+    version: 'test',
+    rules: [
+      {
+        id: 'never',
+        state: 'working',
+        priority: 1,
+        region: 'pane_title',
+        match: { contains: ['__never_matches__'] },
+      },
+    ],
+  }),
+);
+const EMPTY_PACKS: PresenceCollectorDeps['packs'] = {
+  ccbox: NEVER_PACK,
+  ocbox: NEVER_PACK,
+  qcbox: NEVER_PACK,
+  cxbox: NEVER_PACK,
+  ompbox: NEVER_PACK,
+};
 const SB = 'agent-0123456789abc';
 const AGENT_ID = '01234567-89ab-cdef-0123-456789abcdef';
 const PANE = '%0';
@@ -18,16 +60,44 @@ interface ExecCall {
   command: string[];
 }
 
-/** Fake execStream: a programmable per-(name,command-prefix) responder. */
+/** Fake execStream: a programmable per-(name,command-prefix) responder.
+ *  `manifestCapture` may return `noExit: true` to stream stdout with NO
+ *  terminal exit event — the real drain()'s byte-cap shape
+ *  (truncated:true, exitCode null; review r2 MED). */
 function fakeGateway(handlers: {
   listPanes?: () => { exitCode: number; stdout: string };
   readFile?: (tailFrom: number) => { exitCode: number; stdout: Buffer };
   sendKeys?: () => { exitCode: number };
+  manifestCapture?: (nonce: string) => { exitCode: number; stdout: string; noExit?: boolean };
 }) {
   const calls: ExecCall[] = [];
   const gateway = {
     async *execStream(name: string, command: string[]) {
       calls.push({ name, command });
+      // The manifest evidence exec FIRST: its snippet embeds the words
+      // `list-panes` AND `capture-pane`, so the loose argv matches below
+      // would swallow it — dispatch on the exact sh -c shape instead.
+      if (command[0] === 'sh' && command[2]?.includes('capture-pane')) {
+        // The nonce is the 6th argv element (sh -c <snippet> _ <socket>
+        // <nonce> <cap>).
+        const r = handlers.manifestCapture?.(command[5] ?? '') ?? { exitCode: 0, stdout: '' };
+        // noExit=true streams the payload in two chunks — the payload
+        // is already over drain()'s byte cap (262144), so the cap
+        // break fires BEFORE any exit event (the real truncation
+        // shape: truncated:true, exitCode null). The split itself is
+        // incidental (r3 LOW): the 1-byte second chunk trips
+        // `total >= maxBytes` on the next event; the outcome is the
+        // cap shape, not the split.
+        if (r.noExit === true) {
+          const all = Buffer.from(r.stdout, 'utf8');
+          yield { stream: 'stdout', data: all.subarray(0, all.length - 1) } as const;
+          yield { stream: 'stdout', data: all.subarray(all.length - 1) } as const;
+          return;
+        }
+        yield { stream: 'stdout', data: Buffer.from(r.stdout, 'utf8') } as const;
+        yield { type: 'exit', exitCode: r.exitCode } as const;
+        return;
+      }
       const argv = command.join(' ');
       if (argv.includes('list-panes')) {
         const r = handlers.listPanes?.() ?? { exitCode: 0, stdout: `${PANE} 0 1900000000\n` };
@@ -78,14 +148,14 @@ function frameBuffer(payload: string): Buffer {
   ]);
 }
 
-function statusMap(phase = 'ready'): Map<string, SandboxSummary> {
+function statusMap(phase = 'ready', workspace = 'default'): Map<string, SandboxSummary> {
   return new Map([
     [
       SB,
       {
         id: `sbx-${SB}`,
         name: SB,
-        workspace: 'default',
+        workspace,
         phase,
         labels: { 'agents-jukebox.io/agent': AGENT_ID, 'agents-jukebox.io/kind': 'agent' },
         resourceVersion: '1',
@@ -105,10 +175,11 @@ interface StoreCalls {
     progress?: number;
   }>;
   cleared: string[];
+  manifestCleared: string[];
 }
 
 function fakeStore() {
-  const calls: StoreCalls = { reported: [], cleared: [] };
+  const calls: StoreCalls = { reported: [], cleared: [], manifestCleared: [] };
   const deps = {
     getAgentStatus: async () => undefined,
     upsertReported: async (agentId: string, r: { state: string }) => {
@@ -117,6 +188,9 @@ function fakeStore() {
     },
     clearReportedTier: async (agentId: string) => {
       calls.cleared.push(agentId);
+    },
+    clearManifestTier: async (agentId: string) => {
+      calls.manifestCleared.push(agentId);
     },
   };
   return { deps, calls };
@@ -140,17 +214,30 @@ function makeCollector(overrides?: {
   pollMs?: number;
   statusMap?: () => Promise<Map<string, SandboxSummary>>;
   log?: PresenceCollectorDeps['log'];
+  packs?: PresenceCollectorDeps['packs'];
+  getAgentHarness?: PresenceCollectorDeps['getAgentHarness'];
+  manifest?: { calls: Array<{ agentId: string; state: string }> };
 }) {
   const { gateway, calls } = fakeGateway(overrides?.gatewayHandlers ?? {});
   const { deps, calls: storeCalls } = fakeStore();
+  const manifest = overrides?.manifest ?? {
+    calls: [] as Array<{ agentId: string; state: string }>,
+  };
   const collector = createPresenceCollector({
     gateway: gateway as unknown as PresenceCollectorDeps['gateway'],
     statusMap: overrides?.statusMap ?? (() => Promise.resolve(statusMap())),
     ...deps,
+    packs: overrides?.packs ?? EMPTY_PACKS,
+    getAgentHarness: overrides?.getAgentHarness ?? (async () => 'ompbox'),
+    clearManifestTier: async () => {},
+    upsertManifest: async (agentId: string, m: { state: string }) => {
+      manifest.calls.push({ agentId, state: m.state });
+      return undefined;
+    },
     pollMs: overrides?.pollMs ?? 5000,
     log: overrides?.log ?? (() => {}),
   });
-  return { collector, calls, storeCalls };
+  return { collector, calls, storeCalls, manifest };
 }
 
 describe('presence collector', () => {
@@ -553,6 +640,10 @@ describe('presence collector — round-2 findings', () => {
         return undefined;
       },
       clearReportedTier: async () => {},
+      clearManifestTier: async () => {},
+      packs: EMPTY_PACKS,
+      getAgentHarness: async () => 'ompbox',
+      upsertManifest: async () => undefined,
       pollMs: 5000,
       log: (m, f) => logged.push(`${m} ${JSON.stringify(f ?? {})}`),
     });
@@ -628,6 +719,10 @@ describe('presence collector — round-3 residuals', () => {
       getAgentStatus: async () => undefined,
       upsertReported: async () => undefined,
       clearReportedTier: async () => {},
+      clearManifestTier: async () => {},
+      packs: EMPTY_PACKS,
+      getAgentHarness: async () => 'ompbox',
+      upsertManifest: async () => undefined,
       pollMs: 5000,
       log,
     });
@@ -688,5 +783,516 @@ describe('presence collector — round-3 residuals', () => {
     await tickOnce();
     collector.stop();
     expect(logged.join('\n')).toContain('exit_1');
+  });
+});
+
+// --- #202 (12.3): the screen-manifest fallback ------------------------------
+
+/** A minimal working-matching pack: `Working...` in the bottom slice. */
+const WORKING_PACK = compilePresencePack(
+  'ompbox',
+  JSON.stringify({
+    attribution: 'test pack',
+    version: 'test',
+    rules: [
+      {
+        id: 'working_literal',
+        state: 'working',
+        priority: 100,
+        region: 'bottom_lines',
+        bottomLines: 25,
+        match: { contains: ['Working...'] },
+      },
+      {
+        id: 'blocked_literal',
+        state: 'blocked',
+        priority: 200,
+        region: 'bottom_lines',
+        bottomLines: 25,
+        match: { contains: ['do you want to proceed?'] },
+      },
+    ],
+  }),
+);
+const WORKING_PACKS: PresenceCollectorDeps['packs'] = {
+  ccbox: WORKING_PACK,
+  ocbox: WORKING_PACK,
+  qcbox: WORKING_PACK,
+  cxbox: WORKING_PACK,
+  ompbox: WORKING_PACK,
+};
+
+/** The manifest exec's output for one working pane + one idle pane. */
+function twoPaneStdout(nonce: string): string {
+  return [
+    `===${nonce}P %0 bash`,
+    'title-irrelevant',
+    `===${nonce}T`,
+    'user@host:~$',
+    `===${nonce}E`,
+    `===${nonce}P %1 omp`,
+    'pi > doc',
+    `===${nonce}T`,
+    '',
+    'Working...',
+    '',
+    `===${nonce}E`,
+    '',
+  ].join('\n');
+}
+
+/** A manifest-deps collector whose gateway serves `manifestStdout` for
+ *  the capture exec; returns the write calls and the log lines.
+ *  `packs` overrides the default WORKING_PACKS (the r2 MED: the
+ *  cxbox title-rule tests need the REAL cxbox pack — the WORKING_PACK
+ *  has no title rule and the discriminator cannot fail without one). */
+function makeManifestCollector(handlers: {
+  manifestCapture?: (nonce: string) => { exitCode: number; stdout: string };
+  getAgentStatus?: PresenceCollectorDeps['getAgentStatus'];
+  getAgentHarness?: PresenceCollectorDeps['getAgentHarness'];
+  packs?: PresenceCollectorDeps['packs'];
+  /** The SandboxSummary.workspace threaded to the collector (r3 MED:
+   *  a non-default workspace changes the pod-name title shape). */
+  workspace?: string;
+}) {
+  const logged: string[] = [];
+  const manifestCalls: Array<{ agentId: string; state: string }> = [];
+  const { gateway, calls } = fakeGateway(handlers);
+  const collector = createPresenceCollector({
+    gateway: gateway as unknown as PresenceCollectorDeps['gateway'],
+    statusMap: async () => statusMap('ready', handlers.workspace ?? 'default'),
+    getAgentStatus: handlers.getAgentStatus ?? (async () => undefined),
+    upsertReported: async () => undefined,
+    clearReportedTier: async () => {},
+    clearManifestTier: async () => {},
+    packs: handlers.packs ?? WORKING_PACKS,
+    getAgentHarness: handlers.getAgentHarness ?? (async () => 'ompbox'),
+    upsertManifest: async (agentId: string, s: { state: string }) => {
+      manifestCalls.push({ agentId, state: s.state });
+      return undefined;
+    },
+    pollMs: 5000,
+    log: (msg, f) => logged.push(`${msg} ${JSON.stringify(f ?? {})}`),
+  });
+  return { collector, calls, manifestCalls, logged };
+}
+
+describe('presence collector — manifest tier (#202)', () => {
+  async function tickOnce(): Promise<void> {
+    await vi.advanceTimersByTimeAsync(5000);
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('skips the manifest exec while the OSC tier is fresh — no write', async () => {
+    const { collector, calls, manifestCalls } = makeManifestCollector({
+      getAgentStatus: async () =>
+        ({ reportedAt: new Date().toISOString() }) as unknown as AgentStatusRow,
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    // NO capture exec ran; no manifest write.
+    expect(calls.filter((c) => c.command.join(' ').includes('capture-pane'))).toEqual([]);
+    expect(manifestCalls).toEqual([]);
+  });
+
+  it('collects when the OSC tier is absent and writes the severity-max state', async () => {
+    const { collector, calls, manifestCalls, logged } = makeManifestCollector({
+      manifestCapture: (nonce) => ({ exitCode: 0, stdout: twoPaneStdout(nonce) }),
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    // ONE capture exec ran (per agent per tick), after the tap loop.
+    const captureCalls = calls.filter((c) => c.command.join(' ').includes('capture-pane'));
+    expect(captureCalls.length).toBe(1);
+    expect(captureCalls[0]?.command[1]).toBe('-c');
+    expect(manifestCalls).toEqual([{ agentId: AGENT_ID, state: 'working' }]);
+    // Invariant 3: verdicts/ids/counts only — never capture text.
+    const text = logged.join('\n');
+    expect(text).not.toContain('Working...');
+    expect(text).not.toContain('user@host');
+    expect(text).toContain('"verdict":"working"');
+    expect(text).toContain('"rules":["working_literal"]');
+  });
+
+  it('aggregates severity-max across panes: blocked second window survives an idle primary', async () => {
+    const { collector, manifestCalls } = makeManifestCollector({
+      manifestCapture: (nonce) => ({
+        exitCode: 0,
+        stdout: [
+          `===${nonce}P %0 bash`,
+          `===${nonce}T`,
+          `===${nonce}E`,
+          `===${nonce}P %1 omp`,
+          `===${nonce}T`,
+          'do you want to proceed?',
+          `===${nonce}E`,
+          '',
+        ].join('\n'),
+      }),
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    expect(manifestCalls).toEqual([{ agentId: AGENT_ID, state: 'blocked' }]);
+  });
+
+  it('unknown (no rule matched) writes nothing and logs the fallback annotation', async () => {
+    const { collector, manifestCalls, logged } = makeManifestCollector({
+      manifestCapture: (nonce) => ({
+        exitCode: 0,
+        stdout: [
+          `===${nonce}P %0 omp`,
+          'pi > doc',
+          `===${nonce}T`,
+          'plain terminal output, nothing matching',
+          `===${nonce}E`,
+          '',
+        ].join('\n'),
+      }),
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    expect(manifestCalls).toEqual([]);
+    expect(logged.join('\n')).toContain('default_known_agent_idle_fallback');
+  });
+
+  it('a failed capture exec (non-zero exit) writes nothing', async () => {
+    const { collector, manifestCalls } = makeManifestCollector({
+      manifestCapture: (nonce) => ({ exitCode: 3, stdout: `===${nonce}P %0 omp\n` }),
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    expect(manifestCalls).toEqual([]);
+  });
+
+  it('an unknown harness skips collection', async () => {
+    const { collector, calls, manifestCalls } = makeManifestCollector({
+      getAgentHarness: async () => undefined,
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    expect(calls.filter((c) => c.command.join(' ').includes('capture-pane'))).toEqual([]);
+    expect(manifestCalls).toEqual([]);
+  });
+
+  it('a truncated capture (byte cap fired, NO exit event) still parses the complete sections (r1/r2 MED)', async () => {
+    // The REAL drain shape (collector.ts cap path): the stream carries
+    // > CAPTURE_MAX_BYTES and NO terminal exit event — drain returns
+    // { truncated: true, exitCode: null }. The fake reproduces that
+    // shape (noExit), unlike r1's inert version that served
+    // exitCode: 0 with an unterminated tail section (the guard's
+    // `!result.truncated` half was never exercised). The complete
+    // sections before the cut must still be parsed and voted. The
+    // split across cap is NOT load-bearing: the whole payload is
+    // ~262 200 B, already over the 262 144 cap, so drain stops after
+    // consuming the first chunk's overage check — the second chunk
+    // (1 B) merely trips the cap check that was already going to fire
+    // on the next event (r3 LOW: comment corrected).
+    const filler = 'x'.repeat(64 * 1024); // 4 fills = 256 KiB + headers > CAPTURE_MAX_BYTES
+    const { collector, manifestCalls, logged } = makeManifestCollector({
+      manifestCapture: (nonce) => ({
+        exitCode: 0, // never observed — the exit event is withheld
+        noExit: true,
+        stdout: [
+          `===${nonce}P %0 omp`,
+          `===${nonce}T`,
+          'Working...',
+          `===${nonce}E`,
+          filler,
+          filler,
+          filler,
+          filler,
+        ].join('\n'),
+      }),
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    // The COMPLETE section's verdict was applied, not discarded.
+    expect(manifestCalls).toEqual([{ agentId: AGENT_ID, state: 'working' }]);
+    // Only a real non-zero exit logs a failure; the truncation is a
+    // readable partial.
+    expect(logged.join('\n')).not.toContain('manifest capture exited non-zero');
+  });
+
+  it('sweep exit 1 (session end) clears BOTH tiers and never runs the manifest exec (r1 MED)', async () => {
+    // A gateway whose list-panes exits 1: the no-server branch returns
+    // BEFORE collectManifestEvidence — no capture exec, no manifest
+    // write, and clearManifestTier fired beside clearReportedTier.
+    const manifestCaptureCalls: string[] = [];
+    const gateway = {
+      async *execStream(_name: string, command: string[]) {
+        const argv = command.join(' ');
+        if (argv.includes('capture-pane')) {
+          manifestCaptureCalls.push(argv);
+          yield { stream: 'stdout', data: Buffer.from('') } as never;
+          yield { type: 'exit', exitCode: 0 } as never;
+          return;
+        }
+        if (argv.includes('list-panes')) {
+          yield { type: 'exit', exitCode: 1 } as never;
+          return;
+        }
+        yield { type: 'exit', exitCode: 0 } as never;
+      },
+    };
+    const manifestCleared: string[] = [];
+    const collector = createPresenceCollector({
+      gateway: gateway as unknown as PresenceCollectorDeps['gateway'],
+      statusMap: async () => statusMap(),
+      getAgentStatus: async () => undefined,
+      upsertReported: async () => undefined,
+      clearReportedTier: async () => {},
+      clearManifestTier: async (agentId: string) => {
+        manifestCleared.push(agentId);
+      },
+      packs: WORKING_PACKS,
+      getAgentHarness: async () => 'ompbox',
+      upsertManifest: async () => undefined,
+      pollMs: 5000,
+      log: () => {},
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    expect(manifestCaptureCalls).toEqual([]); // no manifest exec at all
+    expect(manifestCleared).toEqual([AGENT_ID]);
+  });
+
+  it('the capture snippet exit-9 sentinel writes nothing (no-server race)', async () => {
+    const { collector, manifestCalls, logged } = makeManifestCollector({
+      manifestCapture: (nonce) => ({ exitCode: 9, stdout: `===${nonce}P %0 omp\n` }),
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    expect(manifestCalls).toEqual([]);
+    expect(logged.join('\n')).toContain('manifest capture found no tmux server');
+  });
+
+  it('a pod-name-titled shell pane does NOT vote idle via osc_title_idle; a real OSC title does (r2 HIGH discriminator)', async () => {
+    // The REAL hazard (r2 HIGH): pane_current_command is ALWAYS `bash`
+    // for an agent pane in this product (multi-command wrapper, no job
+    // control — .omp/plans/m6-69-live.md:30), so the r1 exclusion ate
+    // the harness pane itself. The fix is at the EVIDENCE layer: tmux
+    // leaves pane_title at the pod name (`default--<sandbox>`, S16 V4)
+    // where herdr sees an EMPTY osc_title, so the collector presents
+    // that title as null and cxbox's `osc_title_idle` (`\S`) must
+    // ABSTAIN on the shell pane (herdr: absent title = no signal) —
+    // the shell pane still yields `unknown` from its prompt body
+    // (severity 0), never `idle`. Pane %1 is the harness pane whose
+    // CLI set a real title (`codex`) over a matching-nothing screen:
+    // its `osc_title_idle` (severity 1) legitimately out-votes the
+    // %0 unknown and the tier WRITES idle — the two panes
+    // discriminate exactly on the title signal. The pack is the REAL
+    // cxbox pack (the r1 exclusion test was inert because the inline
+    // WORKING_PACK has no title rule — r2 MED).
+    const { collector, manifestCalls, logged } = makeManifestCollector({
+      manifestCapture: (nonce) => ({
+        exitCode: 0,
+        stdout: [
+          `===${nonce}P %0 bash`,
+          'default--agent-0123456789abc',
+          `===${nonce}T`,
+          'user@host:~$ ls',
+          `===${nonce}E`,
+          `===${nonce}P %1 bash`,
+          'codex',
+          `===${nonce}T`,
+          'plain harness output, nothing matching',
+          `===${nonce}E`,
+          '',
+        ].join('\n'),
+      }),
+      getAgentHarness: async () => 'cxbox',
+      packs: REAL_PACKS,
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    // The vote itself discriminates (r3 LOW — not only the log
+    // string): the normalized shell pane yields `unknown` from its
+    // prompt body (severity 0), the real-title pane yields `idle`
+    // (severity 1) — assert each arm directly.
+    const shellPane = evaluatePresenceDetailed(REAL_PACKS.cxbox, {
+      paneTitle: normalizedPaneTitle('default--agent-0123456789abc', 'default', SB),
+      bottomLines: ['user@host:~$ ls'],
+    });
+    expect(shellPane).toEqual({ verdict: 'unknown', ruleId: null });
+    const titledPane = evaluatePresenceDetailed(REAL_PACKS.cxbox, {
+      paneTitle: normalizedPaneTitle('codex', 'default', SB),
+      bottomLines: ['plain harness output, nothing matching'],
+    });
+    expect(titledPane).toEqual({ verdict: 'idle', ruleId: 'osc_title_idle' });
+    // End-to-end: the aggregate is the real-title pane's idle.
+    expect(manifestCalls).toEqual([{ agentId: AGENT_ID, state: 'idle' }]);
+    expect(logged.join('\n')).toContain('"rules":["osc_title_idle"]');
+  });
+
+  it('a non-default workspace pod-name title also abstains (r3 MED: workspace threaded)', async () => {
+    // The workspace is a chart-level knob (values.yaml openshell
+    // workspace): with `console.openshell.workspace: team-a` the pods
+    // are `team-a--<sb>` and tmux's fallback title follows. The fake
+    // statusMap carries workspace 'team-a', so the collector must null
+    // exactly that shape — the r2 hard-coded `default--` would have
+    // passed it through and cxbox's osc_title_idle would over-match.
+    const { collector, manifestCalls, logged } = makeManifestCollector({
+      manifestCapture: (nonce) => ({
+        exitCode: 0,
+        stdout: [
+          `===${nonce}P %0 bash`,
+          'team-a--agent-0123456789abc',
+          `===${nonce}T`,
+          'user@host:~$ ls',
+          `===${nonce}E`,
+          '',
+        ].join('\n'),
+      }),
+      getAgentHarness: async () => 'cxbox',
+      packs: REAL_PACKS,
+      workspace: 'team-a',
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    // The shell pane abstained on the title channel; its prompt body
+    // yields unknown (0) — nothing to write, the fallback annotation logs.
+    expect(manifestCalls).toEqual([]);
+    expect(logged.join('\n')).toContain('default_known_agent_idle_fallback');
+  });
+
+  it('a REAL pane title (the harness set one) still votes idle via osc_title_idle (r2 HIGH discriminator, positive arm)', async () => {
+    // Positive control for the normalization: a title that is NOT the
+    // pod name reaches the pack intact, so cxbox's `osc_title_idle`
+    // still classifies a genuinely idle codex pane. Without this arm a
+    // over-broad normalization (nulling every title) would ship the
+    // idle rule dead — the inverse of the r1 bug.
+    const { collector, manifestCalls } = makeManifestCollector({
+      manifestCapture: (nonce) => ({
+        exitCode: 0,
+        stdout: [
+          `===${nonce}P %0 bash`,
+          'codex — pick a model',
+          `===${nonce}T`,
+          'user@host:~$',
+          `===${nonce}E`,
+          '',
+        ].join('\n'),
+      }),
+      getAgentHarness: async () => 'cxbox',
+      packs: REAL_PACKS,
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    expect(manifestCalls).toEqual([{ agentId: AGENT_ID, state: 'idle' }]);
+  });
+
+  it('an all-abstain tick logs the abstained line (r2 MED: silence must not hide an empty aggregate)', async () => {
+    // A shell-only sandbox where the pane has NO evidence at all: the
+    // pod-name title normalizes to null AND the capture body is empty
+    // (the pane printed nothing) ⇒ isEmptyEvidence abstains (null) ⇒
+    // the aggregate is null. r1's HIGH hid exactly here with NO log
+    // line; the path must stay visible. (A pane with a prompt body
+    // yields `unknown`, which already logs its own annotation.)
+    const { collector, manifestCalls, logged } = makeManifestCollector({
+      manifestCapture: (nonce) => ({
+        exitCode: 0,
+        stdout: [
+          `===${nonce}P %0 bash`,
+          'default--agent-0123456789abc',
+          `===${nonce}T`,
+          `===${nonce}E`,
+          '',
+        ].join('\n'),
+      }),
+      getAgentHarness: async () => 'cxbox',
+      packs: REAL_PACKS,
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    expect(manifestCalls).toEqual([]);
+    expect(logged.join('\n')).toContain('manifest all panes abstained; no write');
+    expect(logged.join('\n')).toContain('"abstained":1');
+  });
+
+  it('a real harness pane still votes beside a shell pane (counters, no exclusion)', async () => {
+    const { collector, manifestCalls, logged } = makeManifestCollector({
+      manifestCapture: (nonce) => ({
+        exitCode: 0,
+        stdout: [
+          `===${nonce}P %0 bash`,
+          'default--agent-0123456789abc',
+          `===${nonce}T`,
+          'user@host:~$',
+          `===${nonce}E`,
+          `===${nonce}P %1 omp`,
+          'pi > doc',
+          `===${nonce}T`,
+          '',
+          'Working...',
+          '',
+          `===${nonce}E`,
+          '',
+        ].join('\n'),
+      }),
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    expect(manifestCalls).toEqual([{ agentId: AGENT_ID, state: 'working' }]);
+    const text = logged.join('\n');
+    expect(text).toContain('"shell_panes":1');
+    expect(text).toContain('"harness_panes":1');
+  });
+
+  it('a 20 KB single-line capture is sliced before evaluation and stays fast (r1 MED-1 bound)', async () => {
+    // The security seat's quadratic shape: ONE wide line carrying the
+    // ocbox `(?i).{0,512}opencode.{0,512}esc …` markers repeated —
+    // unbounded this was O(occurrences × line length) per rule per
+    // pane, synchronous inside the serial tick. The per-line slice
+    // (CAPTURE_LINE_MAX_CHARS) bounds every pattern's input. The cost
+    // pin rides the PARSER directly (the tick itself runs on fake
+    // timers, whose advance is 5 s by construction).
+    const wide = `opencode ${'x'.repeat(20000)} opencode esc to interrupt`;
+    const stdout = ['===abcP %0 ocbox', '===abcT', wide, '===abcE', ''].join('\n');
+    const t0 = performance.now();
+    const captures = parseManifestCaptures(stdout, 'abc');
+    const evaluation = evaluatePresenceDetailed(
+      compilePresencePack(
+        'ocbox',
+        JSON.stringify({
+          attribution: 'test',
+          version: 'test',
+          rules: [
+            {
+              id: 'interrupt_hint_working',
+              state: 'working',
+              priority: 110,
+              region: 'bottom_lines',
+              bottomLines: 25,
+              match: { lineRegex: ['(?i).{0,512}opencode.{0,512}esc (again to )?interrupt'] },
+            },
+          ],
+        }),
+      ),
+      { paneTitle: null, bottomLines: captures[0]?.bottomLines ?? [] },
+    );
+    expect(performance.now() - t0).toBeLessThan(1000);
+    // The sliced line can no longer carry both markers within 1 KiB ⇒
+    // nothing matches ⇒ unknown (the write path would log, not write).
+    expect(evaluation.verdict).toBe('unknown');
   });
 });

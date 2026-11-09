@@ -1,0 +1,24 @@
+
+     Tip: With default keybindings, Ctrl+D deletes the character under the
+     cursor instead of quitting your draft — see /hotkeys for your exit key
+
+
+
+ Create a file /tmp/s16-blocked-test.txt with content hello, then read it back
+
+
+ Simple task: create a file /tmp/s16-blocked-test.txt with content "hello",
+ then read it back. Use write tool, then read tool.
+
+╭─── ✎ Write: 🗒 /tmp/s16-blocked-test.txt · 1 line ────────────────────────────╮
+│   1 hello                                                                    │
+╰──────────────────────────────────────────────────────────────────────────────╯
+
+ ● Read /tmp/s16-blocked-test.txt
+
+ Done. /tmp/s16-blocked-test.txt contains hello (5 bytes, no trailing newline),
+ read back verbatim.
+
+                                           📄 S16: Create and read s16 test file
+ π > ⬢ publishers/prelude-maas/models/glm-53-flash > 📁 ~ > ◫ 8.3K/? ⟲ ▶────────
+╰─

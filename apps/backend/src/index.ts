@@ -14,6 +14,7 @@ import {
   loadAgentRuntimeConfig,
   loadAgentVolumeConfig,
 } from './agents/index.js';
+import { loadPresencePacks } from './agents/presence/index.js';
 import { createApp } from './app.js';
 import {
   bindAuthStores,
@@ -24,13 +25,16 @@ import {
 import { DEFAULT_HARNESS_CATALOG, loadConfig, resolveStaticDir } from './config.js';
 import { bindCredentialStore } from './credentials/index.js';
 import {
+  clearManifestTier,
   clearReportedTier,
   createPool,
+  getAgent,
   getAgentStatus,
   loadDatabaseConfig,
   runMigrations,
   seedHarnessCatalog,
   seedQuotasFromEnv,
+  upsertManifest,
   upsertReported,
   verifyConnection,
 } from './db/index.js';
@@ -123,12 +127,19 @@ async function run(): Promise<void> {
   // and the SAME bound agent store (pre-bound write fns). Started just
   // before `app.listen`; pollMs 0 never starts it. No graceful-stop
   // contract — the process lifetime bounds it (Decision #22).
+  // #202 — the manifest packs compile (and validate) at startup: a
+  // missing/corrupt pack is a deploy error, thrown before .listen().
+  const presencePacks = loadPresencePacks();
   const presenceCollector = createPresenceCollector({
     gateway,
     statusMap: () => agentRuntime.statusMap(),
     getAgentStatus: (agentId) => getAgentStatus(db, agentId),
     upsertReported: (agentId, r) => upsertReported(db, agentId, r),
     clearReportedTier: (agentId) => clearReportedTier(db, agentId),
+    clearManifestTier: (agentId) => clearManifestTier(db, agentId),
+    packs: presencePacks,
+    getAgentHarness: async (agentId) => (await getAgent(db, agentId))?.harness,
+    upsertManifest: (agentId, m) => upsertManifest(db, agentId, m),
     pollMs: config.presencePollMs,
     log: (message, fields) => console.warn(message, fields ?? {}),
   });

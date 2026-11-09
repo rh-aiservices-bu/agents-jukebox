@@ -94,8 +94,22 @@ export function resolvePresence(
   }
 
   // Reported tier stale or absent ⇒ manifest tier (12.3 fills it).
+  // Read-time aging (review r1 MED-2): a manifest verdict describes the
+  // screen AT manifest_at — past the volatile window it is a stale
+  // answer (the harness may have exited, a dialog may have been
+  // dismissed) and resolves to null, the same "unknown, not falsely
+  // <state>" honesty the reported tier's volatile states get. Every
+  // manifest state ages (state-agnostic — the writer only ever
+  // produces idle|working|blocked, but migration 013's CHECK also
+  // admits done/error/unknown for a future writer, and they age the
+  // same way). The session-end clear is the collector's second guard
+  // (clearManifestTier on sweep exit 1).
   const manifest = row.manifestState === null ? undefined : allowedState(row.manifestState);
-  if (manifest !== undefined) {
+  if (
+    manifest !== undefined &&
+    row.manifestAt !== null &&
+    now.getTime() - Date.parse(row.manifestAt) <= volatileMs
+  ) {
     return {
       state: manifest,
       lastActivityAt: row.manifestAt ?? row.lastActivityAt ?? now.toISOString(),

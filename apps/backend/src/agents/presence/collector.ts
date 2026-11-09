@@ -1,35 +1,60 @@
 /**
- * The presence collector (#201, M12 12.2): one background interval loop
- * that, per tick, sweeps the running agents' tmux panes and drains each
- * pane's OSC 7501 tap file through the parser. One execStream RPC per
- * pane per poll (a combined `stat` + `tail -c` in one `sh -c`, Decision
- * #13), one sweep exec per agent per tick, one `send-keys -l` only when a
- * probe was seen — inside the V5 budget (~2 RPC/agent/tick, ≈460–480 ms
- * each). Transport = file-offset poll (V5 verdict); no persistent stream
- * (a non-goal).
+ * The presence collector (#201, M12 12.2; #202, M12 12.3): one
+ * background interval loop that, per tick, sweeps the running agents'
+ * tmux panes and drains each pane's OSC 7501 tap file through the
+ * parser. One execStream RPC per pane per poll (a combined `stat` +
+ * `tail -c` in one `sh -c`, Decision #13), one sweep exec per agent per
+ * tick, one `send-keys -l` only when a probe was seen — inside the V5
+ * budget (~2 RPC/agent/tick, ≈460–480 ms each). Transport = file-offset
+ * poll (V5 verdict); no persistent stream (a non-goal).
+ *
+ * #202 (12.3) appends the screen-manifest fallback: for an agent whose
+ * OSC tier is NOT fresh (no `reported_at` inside the volatile window —
+ * the resolver already owns read-time precedence; this gate saves the
+ * exec RPC), ONE extra exec per agent per tick captures each pane's
+ * title + bottom 25 lines and classifies them against the harness's
+ * compiled rule pack (agents/presence/evaluate.ts). Only a real state
+ * (idle|working|blocked) reaches the store's column-scoped
+ * `upsertManifest`; `unknown` (no matching rule) and `null` (no
+ * evidence) write nothing — `unknown` logs the
+ * `default_known_agent_idle_fallback` annotation instead (M4: a missed
+ * rule must not mask a working agent, and a screen can never prove
+ * done/error).
  *
  * Invariant 3: the tap is a full session recording — it lives strictly
  * under `/tmp` in the sandbox, one file per pane, dies with the sandbox
  * (no rm here; Decision #8), and is NEVER logged raw: log lines carry
  * counts/codes/offsets only. `msg` is untrusted content: it goes nowhere
- * but its DB column (the log-scrubber test pins this).
+ * but its DB column (the log-scrubber test pins this). #202's
+ * `capture-pane` bytes are screen content under the SAME rule: the
+ * manifest log line carries verdicts, matched rule ids, pane and byte
+ * counts — never pane titles, never capture text (the scrubber test
+ * pins this too).
  *
  * Invariant 4/8: execStream (the service credential) is the only
  * transport; no sandbox→console push channel; no new route. The store
  * functions arrive pre-bound to the db (index.ts) — the collector never
  * touches a pool.
  */
-import { AGENT_SANDBOX_NAME_PATTERN } from '@agents-jukebox/shared';
+import { randomBytes } from 'node:crypto';
 
+import { AGENT_SANDBOX_NAME_PATTERN, HARNESS_CLI, type Harness } from '@agents-jukebox/shared';
 import type { AgentStatusRow, PresenceReportInput } from '../../db/stores/agent-status-store.js';
 import type { GatewayClient, SandboxSummary } from '../../gateway/client.js';
+import {
+  aggregateManifestVerdicts,
+  type CompiledPresencePack,
+  evaluatePresenceDetailed,
+  type PresenceEvidence,
+  type PresenceVerdict,
+} from './evaluate.js';
 import { extractFrames } from './parser.js';
 
 /** The collector's own log surface — warn-shape, structured fields only
  *  (the runtime's `console.warn` shape, index.ts). */
 export type PresenceLogger = (message: string, fields?: Record<string, unknown>) => void;
 
-/** Upstream deps; structural so tests fake each slice. The three store
+/** Upstream deps; structural so tests fake each slice. The store
  *  functions are pre-bound to the db by the wiring site (index.ts). */
 export interface PresenceCollectorDeps {
   gateway: Pick<GatewayClient, 'execStream'>;
@@ -39,7 +64,21 @@ export interface PresenceCollectorDeps {
   getAgentStatus: (agentId: string) => Promise<AgentStatusRow | undefined>;
   upsertReported: (agentId: string, r: PresenceReportInput) => Promise<AgentStatusRow | undefined>;
   clearReportedTier: (agentId: string) => Promise<void>;
-  /** 0 = polling off (start() is a no-op). */
+  /** #202 (review r1 MED-2) — the manifest tier's session-end clear:
+   *  fired beside clearReportedTier on the sweep-exit-1 path. */
+  clearManifestTier: (agentId: string) => Promise<void>;
+  /** #202 — the manifest tier: the per-harness rule packs (compiled
+   *  once at startup, packs.ts), the sandbox→harness resolution (the
+   *  agent row's `harness` — never guessed from the template name) and
+   *  the column-scoped manifest writer. */
+  packs: Readonly<Record<Harness, CompiledPresencePack>>;
+  getAgentHarness: (agentId: string) => Promise<Harness | undefined>;
+  upsertManifest: (
+    agentId: string,
+    m: { state: 'idle' | 'working' | 'blocked' },
+  ) => Promise<AgentStatusRow | undefined>;
+  /** The collector's log surface (index.ts console.warn shape) and the
+   *  poll interval — 0 = polling off (start() is a no-op). */
   pollMs: number;
   log: PresenceLogger;
 }
@@ -112,6 +151,232 @@ if (READ_MAX_BYTES <= 4112) {
   throw new Error(
     `READ_MAX_BYTES (${READ_MAX_BYTES}) must exceed REPORT_MAX_BYTES + 16 (4112) — a smaller cap lets a >4 KiB unterminated frame pin the parser's consumed offset forever`,
   );
+}
+
+/** #202 — the manifest evidence exec captures at most this many panes
+ *  (the same per-agent bound as the tap loop: one tenant's window count
+ *  must not set every tenant's refresh; the tick is serial). */
+const MAX_CAPTURE_PANES = MAX_PANES_PER_AGENT;
+/** The manifest exec's own byte cap — 25 lines × 32 panes × generous
+ *  line width is far below this; a pane printing unbounded garbage is
+ *  bounded here and parseManifestCaptures keeps every COMPLETE section
+ *  (only the unterminated tail section is discarded — review r1 MED:
+ *  a truncated capture is a readable partial, not a failure). */
+const CAPTURE_MAX_BYTES = 262_144;
+/** tmux display-message/capture exit 1 covers "no server" AND "no such
+ *  pane"; the evidence exec's own exit-9 sentinel marks the no-server
+ *  race (the sweep succeeded, then the server died before the capture).
+ *  Any other non-zero exit is a failed capture ⇒ no write this tick. */
+const CAPTURE_NO_SERVER_EXIT = 9;
+/** Annotation only (review r2 HIGH — never an exclusion): every agent
+ *  pane in this product reports `pane_current_command` = `bash`,
+ *  because the multi-command wrapper (`tap; trap; <cli>; …; exec bash
+ *  -l`, term/bootstrap.ts) leaves the CLI in bash's process group with
+ *  no job control, so tmux's foreground-pgid lookup answers `bash`
+ *  (repo live evidence .omp/plans/m6-69-live.md:30; a one-command
+ *  `bash -lc 'sleep 30'` DOES report `sleep` — which is how the r1
+ *  seat misread it). An exclusion built on this field ate the real
+ *  harness pane itself and shipped the tier dead: every capture hit
+ *  the exclusion, the aggregate came back empty, and the return was
+ *  silent. It is REVERTED; the shell word is still counted for the
+ *  logs (`shell_panes`). The hazard the exclusion tried to fix (a
+ *  titleless shell pane out-voting an unclassified harness pane) is
+ *  killed at the EVIDENCE layer instead — see the pod-name title
+ *  normalization in collectManifestEvidence. */
+const SHELL_COMMANDS: Readonly<Record<string, true>> = {
+  bash: true,
+  sh: true,
+  zsh: true,
+  dash: true,
+  fish: true,
+};
+
+/**
+ *  Trust model (security review r1 LOW-3): the sandbox already authors
+ *  its own screen and OSC reports, so the evidence is only as honest as
+ *  the agent's own pane — the nonce rides the exec argv (`/proc/<pid>/
+ *  cmdline` is readable in-sandbox), so a pane CAN print a forged
+ *  `===<nonce>T/E` marker or truncate its own capture, and a newline-
+ *  bearing `pane_current_command` could inject a `P` header (the
+ *  `%<digits>` id gate and the marker-equality checks bound the blast
+ *  radius to the pane's own section: no shell injection — every
+ *  interpolation is a quoted argv element; no cross-agent reach — the
+ *  exec sees only its own sandbox's tmux server). The nonce prevents
+ *  confusion ACROSS execs; within one exec the pane is trusted with its
+ *  own section's contents, never with another pane's.
+ *
+ *  The fixed-literal evidence snippet (#202). ONE exec per agent per
+ *  tick lists the panes, then captures each pane's title + bottom 25
+ *  lines, sections delimited by a per-exec random nonce so a pane's
+ *  capture can never be confused with a marker (and the nonce never
+ *  appears in any capture, so a hostile screen cannot forge one —
+ *  `$1` is the socket, `$2` the nonce, `$3` the pane cap).
+ *
+ *  tmux hazards honored (docs/project/lessons.md): the socket name
+ *  carries no `#` (AGENT_SANDBOX_NAME_PATTERN) so no format expansion;
+ *  pane ids arrive as `%<digits>` (validated by the caller before the
+ *  exec — the same PANE_ID_PATTERN as the tap loop — and re-checked to
+ *  the exact all-digits form inside the snippet, below);
+ *  `list-panes -a`
+ *  lists LIVE panes only; `capture-pane -p -S -25` prints without the
+ *  trailing colon. Exit 9 = the no-server sentinel (tmux exit 1 also
+ *  covers "no server", but so does a bad pane — the sentinel keeps the
+ *  two distinguishable). */
+const MANIFEST_SNIPPET = [
+  'n=$3; p=0; i=0;',
+  'panes=$(tmux -L "$1" list-panes -a -F \'#{pane_id} #{pane_current_command} #{pane_dead}\' 2>/dev/null)',
+  'if [ $? -ne 0 ]; then exit 9; fi',
+  'while IFS= read -r line; do',
+  '  id=${' + 'line%% *}; rest=${' + 'line#* }; cmd=${' + 'rest%% *}; dead=${' + 'rest##* }',
+  '  case "$id" in %[0-9]*) ;; *) continue ;; esac',
+  '  digits=${' + 'id#%}; case "$digits" in ""|*[!0-9]*) continue ;; esac',
+  '  [ "$dead" = "1" ] && continue',
+  '  p=$((p + 1)); [ "$p" -gt "$n" ] && break',
+  '  printf "%s\\n" "===${' + '2}P $id $cmd"',
+  '  tmux -L "$1" display-message -t "$id" -p "#{pane_title}" 2>/dev/null',
+  '  printf "%s\\n" "===${' + '2}T"',
+  '  tmux -L "$1" capture-pane -p -t "$id" -S -25 2>/dev/null',
+  '  printf "%s\\n" "===${' + '2}E"',
+  'done <<< "$panes"',
+].join('\n');
+
+/** The parsed evidence exec output: one section per live pane. */
+interface PaneCapture {
+  paneId: string;
+  /** `pane_current_command` — the harness-CLI annotation only (never
+   *  precedence). */
+  command: string;
+  paneTitle: string;
+  bottomLines: string[];
+}
+
+/** Per-line cap (security review r1 MED-1): a rule runs against every
+ *  captured line, so one multi-kilobyte line would multiply its cost by
+ *  the pane count — the console's own geometry stays ≤500 cols (S16),
+ *  an in-sandbox `tmux resize-window -x 20000` is the exposure. Lines
+ *  are SLICED here, before evaluation; `®…` marks the cut so no packed
+ *  `…$`-anchored hint pattern can match across it. */
+const CAPTURE_LINE_MAX_CHARS = 1024;
+
+function sliceCaptureLine(line: string): string {
+  return line.length > CAPTURE_LINE_MAX_CHARS ? `${line.slice(0, CAPTURE_LINE_MAX_CHARS)}®…` : line;
+}
+
+/** Delimiters are exactly four bytes + nonce: `===<nonce>P|T|E`. */
+function nonceTag(nonce: string, kind: 'P' | 'T' | 'E'): string {
+  return `===${nonce}${kind}`;
+}
+
+function randomNonce(): string {
+  // crypto is already in the Node runtime; a short random token is all
+  // the delimiter needs (128 bits over hex keeps it printable).
+  return randomBytes(8).toString('hex');
+}
+
+/** Parse the evidence exec's stdout into per-pane captures. The LAST
+ *  section may be truncated (the byte cap / exec deadline) — an
+ *  unterminated section is DISCARDED, never classified.
+ *
+ *  Review r2 HIGH — evidence-layer title normalization: tmux's
+ *  pane_title falls back to the pod name (`<workspace>--<sandbox>`, the shell
+ *  prompt's host string; S16 V4 / lessons.md "plain bash never sets a
+ *  title (stays the pod name)") where a real OSC 0 title is EMPTY.
+ *  The rule packs are ported from herdr, whose osc_title rules are
+ *  authored for an EMPTY title (herdr treats an absent title as
+ *  no-signal and abstains), so a pod-name title must be presented as
+ *  EMPTY or e.g. cxbox's `osc_title_idle` `\S` over-matches a titleless
+ *  shell pane and lets it out-vote an unclassified harness pane
+ *  (unknown=0 < idle=1). normalizedPaneTitle does that at the evidence
+ *  layer — herdr's abstain-on-absent behavior is preserved exactly,
+ *  and NO pane is excluded from the vote (the r1 command-based
+ *  exclusion ate the real harness pane, whose pane_current_command is
+ *  always `bash` here). It must stay in sync with the pod-name shape
+ *  `<workspace>--<sandbox>`; the caller threads `sandbox.workspace`,
+ *  review r3 MED — the prefix is the chart-level workspace, never a
+ *  hard-coded `default`). */
+/** One pane's raw title, normalized to what herdr would have seen:
+ *  null = "no title signal" (the pod-name fallback or an empty
+ *  title), a non-empty string = a real OSC title. Residual
+ *  false-positive surface (review r3 LOW): a harness DELIBERATELY
+ *  setting its OSC title to the pod-name string abstains on the title
+ *  channel — bounded consequence: no title vote from that pane (body
+ *  rules still run; worst case `unknown`, never a wrong state). */
+export function normalizedPaneTitle(
+  rawTitle: string,
+  workspace: string,
+  sandboxName: string,
+): string | null {
+  const title = rawTitle.trim();
+  // The pod name ALWAYS carries the workspace prefix (S4/S5), so a
+  // bare-sandbox-name title is a real title and passes through (the
+  // r2 bare-sandbox fallback is gone, review r3 MED).
+  if (title === '' || title === `${workspace}--${sandboxName}`) {
+    return null;
+  }
+  return title;
+}
+/** The per-pane sections of the snippet's stdout (the entry point the
+ *  collector calls after the exec). */
+export function parseManifestCaptures(stdout: string, nonce: string): PaneCapture[] {
+  const panes: PaneCapture[] = [];
+  const tagP = nonceTag(nonce, 'P');
+  const tagT = nonceTag(nonce, 'T');
+  const tagE = nonceTag(nonce, 'E');
+  let current: { paneId: string; command: string; title: string[]; lines: string[] } | undefined;
+  let stage: 'title' | 'capture' | 'none' = 'none';
+  for (const rawLine of stdout.split('\n')) {
+    if (rawLine.startsWith(tagP)) {
+      // `===<nonce>P %id command`
+      const rest = rawLine.slice(tagP.length).trimStart();
+      const space = rest.indexOf(' ');
+      const paneId = space === -1 ? rest : rest.slice(0, space);
+      const command = space === -1 ? '' : rest.slice(space + 1).trim();
+      if (/^%\d+$/.test(paneId)) {
+        current = { paneId, command, title: [], lines: [] };
+        stage = 'title';
+        panes.push({
+          paneId,
+          command,
+          paneTitle: '',
+          bottomLines: [],
+        });
+      } else {
+        current = undefined;
+        stage = 'none';
+      }
+      continue;
+    }
+    if (rawLine === tagT) {
+      stage = 'capture';
+      continue;
+    }
+    if (rawLine === tagE) {
+      // Section complete — fold the staged title/capture into the pane.
+      if (current !== undefined) {
+        const entry = panes.find((p) => p.paneId === current?.paneId);
+        if (entry !== undefined) {
+          // The title is ONE display-message line (a multi-line title
+          // would mean forged/expanded input — take the first line).
+          entry.paneTitle = (current.title[0] ?? '').replace(/\r$/, '');
+          // capture-pane -p emits the slice with a trailing newline;
+          // drop the final empty element only (an empty capture stays
+          // empty — blank lines INSIDE the slice are kept; the
+          // evaluator's blank-skip handles them).
+          if (current.lines.length > 0 && current.lines[current.lines.length - 1] === '') {
+            current.lines.pop();
+          }
+          entry.bottomLines = current.lines;
+        }
+      }
+      current = undefined;
+      stage = 'none';
+      continue;
+    }
+    if (current === undefined) continue;
+    if (stage === 'title') current.title.push(sliceCaptureLine(rawLine));
+    else if (stage === 'capture') current.lines.push(sliceCaptureLine(rawLine));
+  }
+  return panes;
 }
 
 class ExecTimeoutError extends Error {
@@ -273,8 +538,11 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
     if (sweep.exitCode === TMUX_NO_SERVER_EXIT) {
       // Session end: working/blocked (and done/error) die here —
       // clearReportedTier, NEVER an `idle` write (Decision #10's
-      // lifetime counterpart).
+      // lifetime counterpart). The manifest tier dies with it (review
+      // r1 MED-2): a screen verdict derived from this tmux server must
+      // not outlive the server.
       await deps.clearReportedTier(agentId);
+      await deps.clearManifestTier(agentId);
       panesByAgent.delete(agentId);
       return;
     }
@@ -429,6 +697,169 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
       }
       await readPane(agentId, sandboxName, paneId, tapFileFor(sandboxName, paneId), paneState);
     }
+    // #202 — the screen-manifest fallback, AFTER the tap loop: the OSC
+    // tier's freshness gate lives inside (it skips its own exec when
+    // fresh). Own try/catch: a manifest failure never aborts the
+    // remaining agents' tick.
+    try {
+      await collectManifestEvidence(agentId, sandboxName, sandbox.workspace);
+    } catch (err) {
+      deps.log('presence: manifest collection failed', {
+        agentId,
+        code: errorCodeOf(err),
+      });
+    }
+  }
+
+  /** #202 (12.3) — the screen-manifest fallback for ONE agent: when the
+   *  OSC tier is not fresh, ONE exec captures every live pane's title +
+   *  bottom 25 lines, the harness's pack classifies each pane, the
+   *  severity-max verdict writes ONLY a real state (idle|working|blocked)
+   *  through upsertManifest; unknown/null write nothing (unknown logs the
+   *  default_known_agent_idle_fallback annotation). */
+  async function collectManifestEvidence(
+    agentId: string,
+    sandboxName: string,
+    workspace: string,
+  ): Promise<void> {
+    // The freshness gate FIRST — a fresh OSC tier means this exec is
+    // skipped entirely (the RPC is the cost this gate exists to save).
+    // A missing row is NOT fresh (nothing reported yet): collect.
+    const status = await deps.getAgentStatus(agentId);
+    if (
+      status?.reportedAt !== undefined &&
+      status.reportedAt !== null &&
+      Date.now() - Date.parse(status.reportedAt) <= 3 * deps.pollMs
+    ) {
+      return;
+    }
+    // Harness identity comes from the agent row — never guessed from
+    // the template name; unknown harness ⇒ skip + count.
+    const harness = await deps.getAgentHarness(agentId);
+    if (harness === undefined) {
+      deps.log('presence: manifest skipped; unknown harness', { agentId });
+      return;
+    }
+    // Object.hasOwn (security review r1 LOW-4): a `__proto__` harness
+    // would pass a bare bracket lookup, then throw on pack.rules — a
+    // per-tick exception log. Own-property only; the harness is
+    // validated at create, this is defense-in-depth.
+    const pack = Object.hasOwn(deps.packs, harness) ? deps.packs[harness] : undefined;
+    if (pack === undefined) {
+      deps.log('presence: manifest skipped; no pack', { agentId, harness });
+      return;
+    }
+    const nonce = randomNonce();
+    let result: { exitCode: number | null; truncated: boolean; stdout: Buffer };
+    try {
+      result = await drain(
+        deps.gateway,
+        sandboxName,
+        [
+          'sh',
+          '-c',
+          MANIFEST_SNIPPET,
+          '_',
+          socketFor(sandboxName),
+          nonce,
+          String(MAX_CAPTURE_PANES),
+        ],
+        CAPTURE_MAX_BYTES,
+      );
+    } catch (err) {
+      deps.log('presence: manifest exec failed', { agentId, code: errorCodeOf(err) });
+      return;
+    }
+    if (result.exitCode === CAPTURE_NO_SERVER_EXIT) {
+      // The sweep succeeded, then the tmux server died: no session ⇒
+      // no evidence ⇒ no write (a session-end clear is the tap loop's
+      // decision, already taken this tick).
+      deps.log('presence: manifest capture found no tmux server', { agentId });
+      return;
+    }
+    // Review r1 MED — a TRUNCATED capture (the CAPTURE_MAX_BYTES cap
+    // fired before the terminal exit event) is a readable PARTIAL, not
+    // a failure: parse the complete sections (the parser discards only
+    // the unterminated tail). Mirrors readPane's `!result.truncated`
+    // guard. Only a REAL non-zero exit discards the capture.
+    if (!result.truncated && result.exitCode !== 0) {
+      deps.log('presence: manifest capture exited non-zero', {
+        agentId,
+        code: result.exitCode === null ? 'no_exit' : `exit_${result.exitCode}`,
+      });
+      return;
+    }
+    const captures = parseManifestCaptures(result.stdout.toString('utf8'), nonce);
+    if (captures.length === 0) {
+      deps.log('presence: manifest capture found no panes', { agentId });
+      return;
+    }
+    const verdicts: PresenceVerdict[] = [];
+    const matchedRules: string[] = [];
+    let harnessPanes = 0;
+    let shellPanes = 0;
+    let bytes = 0;
+    for (const capture of captures) {
+      if (capture.command === HARNESS_CLI[harness]) harnessPanes += 1;
+      // Review r2 HIGH — the shell-command exclusion is REVERTED: in
+      // this launch model EVERY agent pane carries `bash` as
+      // pane_current_command (the multi-command wrapper, no job
+      // control), so the r1 exclusion dropped the real harness pane and
+      // the tier never wrote. The word is only counted now. The hazard
+      // it aimed at (a titleless shell pane out-voting an unclassified
+      // harness pane via a broad idle-title rule) is killed in the
+      // evidence below: a pod-name fallback title is presented as null,
+      // so herdr's osc_title rules abstain on a shell pane exactly as
+      // upstream intends (no title signal).
+      if (SHELL_COMMANDS[capture.command] === true) shellPanes += 1;
+      bytes += capture.bottomLines.reduce((n, line) => n + line.length + 1, 0);
+      const evidence: PresenceEvidence = {
+        paneTitle: normalizedPaneTitle(capture.paneTitle, workspace, sandboxName),
+        bottomLines: capture.bottomLines,
+      };
+      const evaluation = evaluatePresenceDetailed(pack, evidence);
+      verdicts.push(evaluation.verdict);
+      if (evaluation.ruleId !== null) matchedRules.push(evaluation.ruleId);
+    }
+    const verdict = aggregateManifestVerdicts(verdicts);
+    if (verdict === null) {
+      // Every pane abstained (no evidence anywhere) — nothing to write.
+      // Logged (review r2 MED): this silence is exactly how the r2 HIGH
+      // (an empty aggregate from a dead exclusion) hid; an all-abstain
+      // tick must stay visible in the logs.
+      deps.log('presence: manifest all panes abstained; no write', {
+        agentId,
+        panes: captures.length,
+        harness_panes: harnessPanes,
+        shell_panes: shellPanes,
+        abstained: verdicts.filter((v) => v === null).length,
+        bytes,
+      });
+      return;
+    }
+    if (verdict === 'unknown') {
+      // M4 + herdr's fallback honesty label: evidence exists, nothing
+      // matched — log the annotation, never write a tier state.
+      deps.log('presence: manifest unknown; no write', {
+        agentId,
+        fallback: 'default_known_agent_idle_fallback',
+        panes: captures.length,
+        harness_panes: harnessPanes,
+        shell_panes: shellPanes,
+        bytes,
+      });
+      return;
+    }
+    await deps.upsertManifest(agentId, { state: verdict });
+    deps.log('presence: manifest verdict', {
+      agentId,
+      verdict,
+      rules: matchedRules,
+      panes: captures.length,
+      harness_panes: harnessPanes,
+      shell_panes: shellPanes,
+      bytes,
+    });
   }
 
   /** tmux pane ids are `%<digits>` (the format list-panes -F emits);

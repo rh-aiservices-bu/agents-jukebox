@@ -15,6 +15,7 @@ export {
 } from './agent-credential-store.js';
 export {
   type AgentStatusRow,
+  clearManifestTier,
   clearReportedTier,
   deleteForAgent,
   getAgentStatus,

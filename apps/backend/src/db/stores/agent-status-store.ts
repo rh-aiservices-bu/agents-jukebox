@@ -157,6 +157,24 @@ export async function clearReportedTier(db: Queryable, agentId: string): Promise
   );
 }
 
+/** Empties the manifest tier only (#202's session-end leg, review r1
+ *  MED-2: a `working`/`blocked` derived from a dead tmux server must
+ *  not survive it). Keeps reported_* and last_activity_at — the
+ *  manifest tier's end-of-life mirrors clearReportedTier's. A vanished
+ *  agent row simply matches nothing (the FK CASCADE would already have
+ *  removed any row). */
+export async function clearManifestTier(db: Queryable, agentId: string): Promise<void> {
+  if (!AGENT_ID_PATTERN.test(agentId)) {
+    return;
+  }
+  await db.query(
+    `UPDATE agent_status
+     SET manifest_state = NULL, manifest_at = NULL, seen_at = now()
+     WHERE agent_id = $1`,
+    [agentId],
+  );
+}
+
 /** The manifest tier's writer (#202 consumes; shipped column-scoped so
  *  the store API itself cannot leak a manifest write into the reported_*
  *  columns — 12.3's precedence guard). */

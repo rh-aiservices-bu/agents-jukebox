@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import type { Pool } from 'pg';
 import { expect, it } from 'vitest';
 import {
+  clearManifestTier,
   clearReportedTier,
   createAgent,
   deleteForAgent,
@@ -137,7 +138,29 @@ describeWithDatabase('agent status store (integration)', () => {
     });
   });
 
-  it('upsertManifest touches only manifest_* — reported_* stay byte-identical (12.3 guard)', async () => {
+  // The manifest-tier clear mirrors clearReportedTier's end-of-life
+  // (r2 LOW: it shipped with no store test, and the suite skips
+  // in-container, so CI is the only gate on the column list).
+  it('clearManifestTier nulls manifest_* only — reported_* + last_activity_at untouched', async () => {
+    await withAgentsDb(async (pool) => {
+      const id = await createTestAgent(pool, 'clear-manifest');
+      await upsertReported(pool, id, { state: 'working', progress: 3 });
+      await upsertManifest(pool, id, { state: 'blocked' });
+      await clearManifestTier(pool, id);
+      const row = await getAgentStatus(pool, id);
+      expect(row).toMatchObject({
+        manifestState: null,
+        manifestAt: null,
+        reportedState: 'working',
+        reportedProgress: 3,
+      });
+      expect(row?.reportedAt).not.toBeNull();
+      expect(row?.lastActivityAt).not.toBeNull();
+      expect(row?.seenAt).not.toBeNull();
+    });
+  });
+
+  it('upsertManifest touches only manifest_* — reported_* + last_activity_at stay byte-identical (12.3 guard)', async () => {
     await withAgentsDb(async (pool) => {
       const id = await createTestAgent(pool, 'manifest-guard');
       await upsertReported(pool, id, {
@@ -147,18 +170,50 @@ describeWithDatabase('agent status store (integration)', () => {
         app: 'omp',
       });
       const before = await getAgentStatus(pool, id);
+      expect(before?.lastActivityAt).not.toBeNull();
+      // A REAL pause (not fake timers), same as the 12.5 test above: the
+      // stamps are Postgres `now()` — the DB clock is the platform clock
+      // under test, so the pause makes a wrongly-moved stamp visible.
+      await new Promise((r) => setTimeout(r, 5));
       await upsertManifest(pool, id, { state: 'idle' });
       const after = await getAgentStatus(pool, id);
-      expect(after).toMatchObject({
-        reportedState: before?.reportedState,
-        reportedKind: before?.reportedKind,
-        reportedMsg: before?.reportedMsg,
-        reportedProgress: before?.reportedProgress,
-        reportedApp: before?.reportedApp,
-        reportedAt: before?.reportedAt,
+      // The manifest write must not move ANY reported_* column NOR the
+      // 12.5 activity stamp — byte-identical (a screen fallback is not
+      // user activity; only the OSC tier's state-word change stamps it).
+      expect(after).toEqual({
+        ...before,
         manifestState: 'idle',
+        manifestAt: expect.any(String),
+        seenAt: expect.any(String),
       });
+      expect(after?.lastActivityAt).toBe(before?.lastActivityAt);
       expect(after?.manifestAt).not.toBeNull();
+    });
+  });
+
+  it('upsertManifest on a stub-row-less agent creates the row with NULL reported_* (no fabricated columns)', async () => {
+    await withAgentsDb(async (pool) => {
+      const id = await createTestAgent(pool, 'manifest-stub');
+      // No upsertReported, no touchSeen — the manifest write is the
+      // row's first existence: reported_* and last_activity_at must be
+      // NULL, never fabricated defaults.
+      const row = await upsertManifest(pool, id, { state: 'working' });
+      expect(row).toMatchObject({
+        manifestState: 'working',
+        reportedState: null,
+        reportedKind: null,
+        reportedMsg: null,
+        reportedProgress: null,
+        reportedApp: null,
+        reportedAt: null,
+        lastActivityAt: null,
+      });
+      expect(row?.manifestAt).not.toBeNull();
+      // A later OSC report takes over cleanly from the manifest-only row.
+      const stamped = await upsertReported(pool, id, { state: 'blocked', kind: 'permission' });
+      expect(stamped?.reportedState).toBe('blocked');
+      expect(stamped?.manifestState).toBe('working');
+      expect(stamped?.lastActivityAt).not.toBeNull();
     });
   });
 

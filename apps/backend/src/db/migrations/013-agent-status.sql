@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS agent_status (
   reported_progress smallint CHECK (reported_progress IS NULL OR reported_progress BETWEEN 0 AND 100),
   reported_app      text CHECK (reported_app IS NULL OR char_length(reported_app) <= 32),
   reported_at       timestamptz,
-  manifest_state    text CHECK (manifest_state IN ('idle','working','done','blocked','error','unknown')),
+  manifest_state    text CHECK (manifest_state IN ('idle','working','done','blocked','error','unknown')), -- wider than the #202 writer (idle|working|blocked): a future writer may produce the rest; the resolver ages every state the same way
   manifest_at       timestamptz,
   last_activity_at  timestamptz,
   seen_at           timestamptz,

@@ -410,7 +410,7 @@ describe('resolvePresence — lifetimes', () => {
     expect(JSON.stringify(p)).not.toContain('omp');
   });
 
-  it('fresh reported tier wins over the manifest tier; stale/absent falls through (today null)', () => {
+  it('fresh reported tier wins over the manifest tier; the manifest tier ages at the volatile window (r1 MED-2)', () => {
     const both = row({
       reportedState: 'idle',
       reportedAt: FRESH,
@@ -418,17 +418,59 @@ describe('resolvePresence — lifetimes', () => {
       manifestAt: OLD,
     });
     expect(resolvePresence(both, 'running', NOW, VOLATILE_MS)).toMatchObject({ state: 'idle' });
+    // A FRESH manifest verdict still falls through a stale report.
     const staleReported = row({
+      reportedState: 'idle',
+      reportedAt: OLD,
+      manifestState: 'working',
+      manifestAt: FRESH,
+    });
+    expect(resolvePresence(staleReported, 'running', NOW, VOLATILE_MS)).toMatchObject({
+      state: 'working',
+    });
+    // An AGED manifest verdict resolves to null — "unknown, not falsely
+    // working": the screen that produced it is gone (harness exited /
+    // dialog dismissed) and only the session-end clear is faster.
+    const agedManifest = row({
       reportedState: 'idle',
       reportedAt: OLD,
       manifestState: 'working',
       manifestAt: OLD,
     });
-    expect(resolvePresence(staleReported, 'running', NOW, VOLATILE_MS)).toMatchObject({
-      state: 'working',
-    });
+    expect(resolvePresence(agedManifest, 'running', NOW, VOLATILE_MS)).toBeNull();
     const noManifest = row({ reportedState: 'idle', reportedAt: OLD });
     expect(resolvePresence(noManifest, 'running', NOW, VOLATILE_MS)).toBeNull();
+  });
+
+  it('EVERY manifest state ages (no done/error exists here) and a null manifestAt never resurrects', () => {
+    for (const state of ['idle', 'working', 'blocked'] as const) {
+      expect(
+        resolvePresence(
+          row({ manifestState: state, manifestAt: FRESH }),
+          'running',
+          NOW,
+          VOLATILE_MS,
+        ),
+      ).toMatchObject({ state });
+      expect(
+        resolvePresence(
+          row({ manifestState: state, manifestAt: OLD }),
+          'running',
+          NOW,
+          VOLATILE_MS,
+        ),
+      ).toBeNull();
+    }
+    // A manifest row with a null timestamp (stub-written) has no
+    // evidence instant — never wire-worthy.
+    expect(
+      resolvePresence(
+        row({ manifestState: 'working', manifestAt: null }),
+        'running',
+        NOW,
+        VOLATILE_MS,
+      ),
+    ).toBeNull();
   });
 
   it('stale report with null reportedAt resolves to null, not fresh', () => {

@@ -1,0 +1,45 @@
+/*
+ * Herdr terminal fonts (M12 12.6, #205) — lossless TTF→woff2 conversions
+ * (fonttools, no subsetting: a subset could drop powerline/nerd glyphs)
+ * of herdrdev/herdr-app `assets/fonts/` sources, committed together with
+ * their OFL licence texts for provenance.
+ *
+ * DECIDED 2026-11-06 (issue #205): JetBrains Mono is the primary font,
+ * Geist Mono the fallback — the xterm `fontFamily` stack in
+ * `src/term/Terminal.tsx` must match this order.
+ *
+ * `font-display: block` keeps text invisible (fallback metrics never
+ * paint) until the faces load; `Terminal.tsx` awaits both metric faces
+ * via `document.fonts.load` and then toggles the xterm `fontFamily`
+ * option to force a real cell re-measure (xterm 6.0.0 measures at
+ * `open()` only; `refresh()` repaints with cached dimensions).
+ */
+
+/* Variable weight — JetBrains Mono (primary; OFL-JetBrainsMono.txt).
+ * Weight axis 100–800 per the face's `fvar` table. */
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 100 800;
+  font-display: block;
+  src: url("./JetBrainsMono-Variable.woff2") format("woff2");
+}
+
+/* Variable weight — Geist Mono (fallback; OFL.txt). Weight axis 100–900
+ * per the face's `fvar` table. */
+@font-face {
+  font-family: "Geist Mono";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: block;
+  src: url("./GeistMono-Variable.woff2") format("woff2");
+}
+
+/* Symbols Nerd Font (LICENSE-SymbolsNerdFont.txt) — static regular. */
+@font-face {
+  font-family: "Symbols Nerd Font";
+  font-style: normal;
+  font-weight: normal;
+  font-display: block;
+  src: url("./SymbolsNerdFont-Regular.woff2") format("woff2");
+}

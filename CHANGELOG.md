@@ -23,6 +23,33 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - Agent presence foundation (#201, M12 12.2): OSC 7501 tap + collector,
   `agent_status` migration 013, `AgentSummary.presence`,
   `PRESENCE_POLL_MS`/`presence.pollMs` (0 = off).
+- Screen-manifest presence fallback (#202, M12 12.3): when the OSC 7501
+  tier is stale or absent, one bounded exec per agent per tick captures
+  every live pane's title + bottom 25 lines and classifies them against
+  Herdr-derived per-harness rule packs (`agents/presence/manifests/`,
+  Apache-2.0 attribution in-pack); severity-max across panes, writes
+  only `idle|working|blocked`, logs rule ids/counts — never screen
+  text. tmux's pane-title fallback to the pod name (`<workspace>--<sb>`)
+  is presented to the packs as "no title" (herdr's title rules abstain
+  on an absent title),
+  so a titleless shell pane cannot out-vote an unclassified harness
+  pane; the manifest tier ages read-time at the volatile window and is
+  cleared at session end; truncated captures parse their complete
+  sections; capture lines are sliced at 1 KiB before evaluation.
+- Terminal presentation (#205, M12 12.6): the Herdr font stack in xterm.js
+  — self-hosted `JetBrains Mono` (primary, DECIDED 2026-11-06), `Geist Mono`
+  and `Symbols Nerd Font` woff2 files with their OFL licences under
+  `apps/frontend/src/assets/fonts/`. xterm 6.0.0 measures cell metrics at
+  `open()` only, so the client loads both metric faces via
+  `document.fonts.load` and then toggles the `fontFamily` option to force a
+  real re-measure (plus a re-fit so the bridge gets corrected geometry);
+  before the faces land the pane keeps fallback metrics — and the pane's
+  OSC 0/2 title in the Agent page's Terminal tab header (shown while the
+  agent is running, control characters stripped, length-capped, PF
+  `Truncate maxCharsDisplayed` so a long title cannot widen the tab,
+  accessible tab name stays "Terminal"). No ligatures: the
+  `@xterm/addon-ligatures` addon cannot read bundled woff2 (plan review
+  H5/r2 F4) and stays out.
 - M12 planning (Agent presence): spike S16
   (`docs/project/spikes/S16-agent-presence.md`) and plan
   (`.omp/plans/`, gitignored) — OSC 7501 in-band agent status behind a

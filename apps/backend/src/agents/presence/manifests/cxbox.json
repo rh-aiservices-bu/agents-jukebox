@@ -1,0 +1,54 @@
+{
+  "attribution": "Ported from herdrdev/herdr src/detect/manifests/codex.toml (Apache-2.0), upstream version 2026.10.11.1",
+  "version": "2026.10.11.1",
+  "notes": "Regions with no tmux equivalent dropped: transcript_viewer + live_strong_blocker (after_last_prompt_marker), screen_working_fallback (before_current_prompt_marker), weak_blocker (whole_recent_without_current_prompt_marker), trust_directory (top_non_empty_lines). whole_recent ports to bottom_lines 25 (the capture-pane -S -25 slice is our recent screen). herdr's skip_state_update has no manifest-tier meaning here — dropped. startup_update keeps upstream's whole-region regex matchers (\\A→^, \\z→$; the (?m) inline flag becomes a flag) — the footer anchor stays the REGION end, not any line's end. Rust→JS translation: \\A→^, \\z→$, (?s)/(?m) → flags.",
+  "rules": [
+    {
+      "id": "osc_title_blocked",
+      "state": "blocked",
+      "priority": 1100,
+      "region": "pane_title",
+      "match": { "contains": ["Action Required"] }
+    },
+    {
+      "id": "osc_title_working",
+      "state": "working",
+      "priority": 1050,
+      "region": "pane_title",
+      "match": { "regex": ["(?:^| )[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?: |$)"] }
+    },
+    {
+      "id": "startup_update",
+      "state": "blocked",
+      "priority": 950,
+      "region": "bottom_lines",
+      "bottomLines": 20,
+      "match": {
+        "anyOf": [
+          {
+            "allOf": [
+              { "contains": ["update available!", "update now"] },
+              { "regex": ["Skip\\s+until\\s+next\\s+version", "Press enter to continue\\s*$"] }
+            ]
+          },
+          {
+            "allOf": [
+              { "regex": ["(?m)^\\s*Update\\s+available\\s+·"] },
+              { "regex": ["enter\\s+continue\\s+·\\s+esc\\s+skip\\s*$"] }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "osc_title_idle",
+      "state": "idle",
+      "priority": 100,
+      "region": "pane_title",
+      "match": {
+        "regex": ["\\S"],
+        "not": [{ "regex": ["(?:^| )[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?: |$)"] }, { "contains": ["action required"] }]
+      }
+    }
+  ]
+}
