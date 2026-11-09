@@ -33,11 +33,15 @@ import { DeleteAgentModal } from '../components/DeleteAgentModal';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotifications } from '../contexts/NotificationContext';
 import { getQuotas } from '../lib/agentApi';
-import { useAgentStatusNotifications } from '../lib/agentNotifications';
+import {
+  useAgentPresenceNotifications,
+  useAgentStatusNotifications,
+} from '../lib/agentNotifications';
 import { refresh, useAgents } from '../lib/agentStore';
 
 export function Agents() {
   useAgentStatusNotifications();
+  useAgentPresenceNotifications();
   const { agents, loading, error } = useAgents();
   const { user, isAdmin } = useAuth();
   const { addNotification } = useNotifications();

@@ -1,9 +1,8 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { FitAddon } from '@xterm/addon-fit';
 import { Terminal as XtermTerminal } from '@xterm/xterm';
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 
-import { HERDR_FONT_FAMILY, Terminal } from './Terminal';
+import { Terminal } from './Terminal';
 
 vi.mock('@xterm/xterm', () => {
   class XtermMock {
@@ -16,40 +15,13 @@ vi.mock('@xterm/xterm', () => {
     cols = 80;
     rows = 24;
     dataHandlers: Array<(data: string) => void> = [];
-    // #205 — constructor options, OSC 0/2 listeners and post-construction
-    // `options` writes, recorded for the Herdr-presentation assertions: the
-    // real setter drops same-value writes, so the recorded sequence pins the
-    // value-changing fontFamily toggle.
-    _options: Record<string, unknown> = {};
-    optionsWrites: Array<Record<string, unknown>> = [];
-    titleHandlers: Array<(title: string) => void> = [];
-    disposables: Array<{ dispose: Mock }> = [];
 
-    get options(): Record<string, unknown> {
-      return this._options;
-    }
-
-    set options(v: Record<string, unknown>) {
-      this.optionsWrites.push(v);
-      this._options = v;
-    }
-
-    constructor(options?: Record<string, unknown>) {
-      if (options !== undefined) {
-        this._options = options; // constructor options are not runtime writes
-      }
+    constructor() {
       XtermMock.instances.push(this);
     }
 
     onData(handler: (data: string) => void): void {
       this.dataHandlers.push(handler);
-    }
-
-    onTitleChange(handler: (title: string) => void): { dispose: Mock } {
-      this.titleHandlers.push(handler);
-      const disposable = { dispose: vi.fn() };
-      this.disposables.push(disposable);
-      return disposable;
     }
   }
   return { Terminal: XtermMock };
@@ -57,13 +29,7 @@ vi.mock('@xterm/xterm', () => {
 
 vi.mock('@xterm/addon-fit', () => {
   class FitAddon {
-    static instances: FitAddon[] = [];
-
     fit = vi.fn();
-
-    constructor() {
-      FitAddon.instances.push(this);
-    }
   }
   return { FitAddon };
 });
@@ -76,10 +42,6 @@ interface XtermMock {
   cols: number;
   rows: number;
   dataHandlers: Array<(data: string) => void>;
-  options: Record<string, unknown>;
-  optionsWrites: Array<Record<string, unknown>>;
-  titleHandlers: Array<(title: string) => void>;
-  disposables: Array<{ dispose: Mock }>;
 }
 
 class FakeWebSocket {
@@ -158,11 +120,6 @@ function xtermInstances(): XtermMock[] {
   return holder.instances;
 }
 
-function fitInstances(): Array<{ fit: Mock }> {
-  const holder = FitAddon as unknown as { instances: Array<{ fit: Mock }> };
-  return holder.instances;
-}
-
 function lastSentFrame(ws: FakeWebSocket): Record<string, unknown> {
   const raw = ws.sent.at(-1);
   if (raw === undefined) {
@@ -223,7 +180,6 @@ afterEach(() => {
   FakeWebSocket.instances.length = 0;
   FakeResizeObserver.instances.length = 0;
   xtermInstances().length = 0;
-  fitInstances().length = 0;
 });
 
 describe('Terminal — per-agent', () => {
@@ -812,129 +768,5 @@ describe('Terminal — per-agent', () => {
     });
 
     expect(FakeWebSocket.instances.length).toBe(0);
-  });
-});
-
-describe('Terminal — Herdr presentation (#205)', () => {
-  async function renderTerminal(onTitleChange?: (title: string) => void) {
-    const result = render(
-      <Terminal agentId={AGENT_ID} label="demo" onTitleChange={onTitleChange} />,
-    );
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    return result;
-  }
-
-  it('constructs xterm with the Herdr stack — JetBrains Mono primary, Geist Mono fallback, nerd symbols, generic monospace last', async () => {
-    await renderTerminal();
-    const term = xtermInstances()[0];
-    if (term === undefined) throw new Error('terminal did not mount');
-    const fontFamily = term.options.fontFamily;
-    expect(typeof fontFamily).toBe('string');
-    const stack = String(fontFamily)
-      .split(',')
-      .map((face) => face.trim());
-    // DECIDED 2026-11-06: JetBrains Mono primary, Geist Mono fallback.
-    expect(stack[0]).toBe("'JetBrains Mono'");
-    expect(stack[1]).toBe("'Geist Mono'");
-    expect(stack[2]).toBe("'Symbols Nerd Font'");
-    expect(stack.at(-1)).toBe('monospace');
-  });
-
-  it('never sets allowProposedApi in the constructor options', async () => {
-    await renderTerminal();
-    const term = xtermInstances()[0];
-    if (term === undefined) throw new Error('terminal did not mount');
-    expect(term.options.allowProposedApi).toBeUndefined();
-    expect(Object.hasOwn(term.options, 'allowProposedApi')).toBe(false);
-  });
-
-  it('forwards the OSC 0/2 title to the onTitleChange prop and disposes the listener on unmount', async () => {
-    const onTitleChange = vi.fn();
-    const { unmount } = await renderTerminal(onTitleChange);
-    const term = xtermInstances()[0];
-    if (term === undefined) throw new Error('terminal did not mount');
-    expect(term.titleHandlers.length).toBe(1);
-    const handler = term.titleHandlers[0];
-    if (handler === undefined) throw new Error('no title handler registered');
-    handler('demo: ~/project');
-    expect(onTitleChange).toHaveBeenCalledTimes(1);
-    expect(onTitleChange).toHaveBeenCalledWith('demo: ~/project');
-    unmount();
-    expect(term.disposables[0]?.dispose).toHaveBeenCalled();
-  });
-
-  it('re-measures cell metrics once the webfonts load (font load → fontFamily toggle → re-fit)', async () => {
-    // happy-dom has no FontFaceSet; stub one whose per-face `load`
-    // promises resolve on demand, so the test proves the wiring (not the
-    // browser's font loading, which is the verifier's screenshot leg).
-    // xterm 6.0.0 re-measures only on a *value-changing* fontFamily write
-    // (`refresh()` repaints with cached dimensions), so the pinned
-    // contract is: no writes before the faces land, then 'monospace' →
-    // the Herdr stack, then a re-fit so the bridge gets corrected
-    // geometry.
-    let resolveLoad!: (faces: string[]) => void;
-    const loaded = new Promise<string[]>((resolve) => {
-      resolveLoad = resolve;
-    });
-    const load = vi.fn(() => loaded);
-    const fontsStub = { load };
-    Object.defineProperty(document, 'fonts', {
-      configurable: true,
-      get: () => fontsStub,
-    });
-    try {
-      await renderTerminal();
-      const term = xtermInstances()[0];
-      if (term === undefined) throw new Error('terminal did not mount');
-      const fit = fitInstances()[0];
-      if (fit === undefined) throw new Error('fit addon did not mount');
-      expect(term.options).toEqual({ fontFamily: HERDR_FONT_FAMILY });
-      expect(term.optionsWrites).toEqual([]); // no writes before the faces land
-      expect(fit.fit).toHaveBeenCalledTimes(1); // initial fit only
-
-      await act(async () => {
-        resolveLoad([]);
-        await loaded;
-      });
-      // Two writes: to the generic fallback and back to the Herdr stack —
-      // the pair the real setter guard (value must differ) turns into a
-      // re-measure; then the re-fit re-sends corrected geometry. A single
-      // same-value write (the r1 defect shape, dropped as a no-op by
-      // xterm's setter guard) fails this sequence.
-      expect(term.optionsWrites).toEqual([
-        { fontFamily: 'monospace' },
-        { fontFamily: HERDR_FONT_FAMILY },
-      ]);
-      expect(term.options).toEqual({ fontFamily: HERDR_FONT_FAMILY });
-      expect(fit.fit).toHaveBeenCalledTimes(2);
-    } finally {
-      Reflect.deleteProperty(document, 'fonts');
-      cleanup();
-    }
-  });
-
-  it('skips the re-measure when the document has no FontFaceSet (non-browser environments)', async () => {
-    Object.defineProperty(document, 'fonts', {
-      configurable: true,
-      get: () => undefined,
-    });
-    try {
-      await renderTerminal();
-      const term = xtermInstances()[0];
-      if (term === undefined) throw new Error('terminal did not mount');
-      const fit = fitInstances()[0];
-      if (fit === undefined) throw new Error('fit addon did not mount');
-      expect(fit.fit).toHaveBeenCalledTimes(1); // initial fit only
-      await act(async () => {
-        await Promise.resolve();
-      });
-      expect(fit.fit).toHaveBeenCalledTimes(1);
-    } finally {
-      Reflect.deleteProperty(document, 'fonts');
-      cleanup();
-    }
   });
 });

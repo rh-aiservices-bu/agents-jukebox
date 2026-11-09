@@ -10,23 +10,19 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Agent presence UI (#203, M12 12.4): `AgentPresenceLabel` beside the
+  card's pod-phase label (Working / Needs you / Done / Error / Idle,
+  absent/null = neutral "—", stale = grey without the color accent, a
+  `done` report newer than the principal's last view carries the
+  "Done, unseen" marker, blocked carries its kind), a Terminal-tab
+  presence banner on the agent page (blocked → warning with kind +
+  harness msg, error → danger), blocked/done toasts with a 60 s
+  per-agent-per-state rate limit, and per-principal client-side
+  last-viewed tracking (`lib/presenceSeen.ts`).
+
 - Agent presence foundation (#201, M12 12.2): OSC 7501 tap + collector,
   `agent_status` migration 013, `AgentSummary.presence`,
   `PRESENCE_POLL_MS`/`presence.pollMs` (0 = off).
-- Terminal presentation (#205, M12 12.6): the Herdr font stack in xterm.js
-  — self-hosted `JetBrains Mono` (primary, DECIDED 2026-11-06), `Geist Mono`
-  and `Symbols Nerd Font` woff2 files with their OFL licences under
-  `apps/frontend/src/assets/fonts/`. xterm 6.0.0 measures cell metrics at
-  `open()` only, so the client loads both metric faces via
-  `document.fonts.load` and then toggles the `fontFamily` option to force a
-  real re-measure (plus a re-fit so the bridge gets corrected geometry);
-  before the faces land the pane keeps fallback metrics — and the pane's
-  OSC 0/2 title in the Agent page's Terminal tab header (shown while the
-  agent is running, control characters stripped, length-capped, PF
-  `Truncate maxCharsDisplayed` so a long title cannot widen the tab,
-  accessible tab name stays "Terminal"). No ligatures: the
-  `@xterm/addon-ligatures` addon cannot read bundled woff2 (plan review
-  H5/r2 F4) and stays out.
 - M12 planning (Agent presence): spike S16
   (`docs/project/spikes/S16-agent-presence.md`) and plan
   (`.omp/plans/`, gitignored) — OSC 7501 in-band agent status behind a

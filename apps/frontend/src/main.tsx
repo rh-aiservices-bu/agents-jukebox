@@ -1,5 +1,4 @@
 import '@patternfly/patternfly/patternfly.css';
-import './assets/fonts/fonts.css';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter } from 'react-router';

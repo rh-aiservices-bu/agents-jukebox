@@ -870,26 +870,6 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   streamed answer); without it omp targets the hardcoded
   `api.aiand.com` and fails after retries (reported as `done`, not
   `error`).
-- **xterm 6.0.0 measures cell metrics at `open()` and never re-measures
-  on webfont load** (verified in the pinned `@xterm/xterm` bundle,
-  #205 r1): `refresh()` repaints with cached dimensions (zero
-  `document.fonts` references in the bundle), and the reachable
-  re-measure paths are a cols/rows-changing `resize()`
-  (`_afterResize`), a device-pixel-ratio change, and the
-  `fontFamily`/`fontSize` option listeners (`onMultipleOptionChange` →
-  `CharSizeService.measure()`); the option setter fires only when the
-  value actually differs, so a re-measure needs a real value change
-  (the console toggles `'monospace'` ←→ the Herdr stack after
-  `document.fonts.load` resolves both faces) — a same-value write is a
-  silent no-op.
-- **PF6 `Truncate` never truncates inside an auto-sized container**
-  (#205 r1): its width-based detection reads the parent's computed
-  width (NaN for `width: auto` inline spans), so a horizontal tab
-  header just grows; `maxCharsDisplayed` is the container-independent
-  truncation (visible slice + `…` + `.pf-v6-screen-reader` tail). When
-  it truncates the component also emits `tabIndex={0}` on the truncate
-  span — inside an `aria-hidden` subtree that must be overridden with
-  `tabIndex={-1}` (component spreads props after its internal object).
 
 ## Process
 

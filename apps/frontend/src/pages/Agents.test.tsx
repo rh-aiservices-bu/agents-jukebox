@@ -8,6 +8,7 @@ import {
   AGENT_SHARED,
   authenticatedApi,
   ME_ADMIN,
+  makePresence,
   toSummary,
 } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
@@ -239,6 +240,129 @@ describe('Agents page', () => {
     expect(await screen.findByText('demo is running')).toBeInTheDocument();
   });
 
+  // #203 — card vocabulary: every presence state renders its label beside
+  // the pod-phase label; absent/null render the neutral "—".
+  it('presence labels on cards: blocked shows Needs you, absent shows —', async () => {
+    const blocked = { ...toSummary(AGENT_OWNED), presence: makePresence() };
+    const none = { ...toSummary(AGENT_SHARED), presence: null };
+    const working = {
+      ...toSummary(AGENT_ADMIN_VIEW),
+      presence: makePresence({ state: 'working', kind: undefined, msg: undefined }),
+    };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': { status: 200, body: [blocked, none, working] },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('demo');
+    expect(screen.getByText('Needs you')).toBeInTheDocument();
+    expect(screen.getByText('Working')).toBeInTheDocument();
+    expect(screen.getAllByText('—').length).toBeGreaterThanOrEqual(1);
+  });
+
+  // #203 — done-unseen at the card level: a `done` report newer than this
+  // principal's last view carries the "Done, unseen" marker; a seen Done
+  // (or a blocked chip, whatever the view state) does not. localStorage
+  // is empty here, so any done is unseen.
+  it('card done-unseen vs done-seen: the unseen marker rides the last-viewed map', async () => {
+    const doneUnseen = {
+      ...toSummary(AGENT_OWNED),
+      name: 'fresh-done',
+      presence: makePresence({ state: 'done', kind: undefined, msg: undefined }),
+    };
+    const doneSeen = {
+      ...toSummary(AGENT_SHARED),
+      name: 'stale-done',
+      presence: makePresence({ state: 'done', kind: undefined, msg: undefined }),
+    };
+    const key = 'agents-jukebox-presence-viewed-user-1';
+    // The viewer (ME_USER, user-1) has seen stale-done before its report:
+    // pre-seed the principal's map with a view AFTER the report's stamp.
+    localStorage.setItem(
+      key,
+      JSON.stringify({ [doneSeen.id]: Date.parse('2026-11-10T00:00:00.000Z') }),
+    );
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': { status: 200, body: [doneUnseen, doneSeen] },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('fresh-done');
+    expect(screen.getByLabelText('Done, unseen')).toBeInTheDocument();
+    // The seen card's chip is content-named (no aria-label) but its text
+    // node is a plain 'Done'; scope the query to that card's DOM.
+    const seenCardText = screen.getByText('stale-done').closest('.pf-v6-c-card') as HTMLElement;
+    const seenLabel = within(seenCardText)
+      .getByText('Done')
+      .closest('.pf-v6-c-label') as HTMLElement;
+    expect(seenLabel).not.toHaveAttribute('aria-label');
+    expect(seenLabel).not.toHaveAttribute('title');
+    expect(within(seenCardText).queryByText('•')).toBeNull();
+    // Exactly one marker across the whole list.
+    expect(screen.getAllByText('•').length).toBe(1);
+    localStorage.removeItem(key);
+  });
+
+  it('presence toast: entering blocked fires the "waiting for you" warning', async () => {
+    const owned = toSummary(AGENT_OWNED);
+    const handlers = authenticatedApi(undefined, {
+      'GET /api/agents': { status: 200, body: [owned] },
+    });
+    stubApi(handlers);
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('demo');
+    handlers['GET /api/agents'] = {
+      status: 200,
+      body: [{ ...owned, presence: makePresence() }],
+    };
+    const { refresh } = await import('../lib/agentStore');
+    await act(async () => {
+      await refresh();
+    });
+    expect(await screen.findByText('demo needs you')).toBeInTheDocument();
+    expect(await screen.findByText('waiting for you: Allow /usr/bin/curl?')).toBeInTheDocument();
+  });
+
+  // #203 — the rate limit itself (60 s per agent per state, module map) is
+  // unit-tested in `agentNotifications.test.tsx` (pure function, explicit
+  // `now`); here one end-to-end proof that the limiter sits between the
+  // detector and the toast queue: a blocked → idle → blocked flap inside
+  // the window still shows the single original toast, not a second.
+  it('presence toasts rate-limited: a blocked flap inside 60 s does not add a second toast', async () => {
+    const owned = {
+      ...toSummary(AGENT_OWNED),
+      name: 'flap-bot',
+      id: '55555555-5555-4555-8555-555555555555',
+    };
+    const blocked = { ...owned, presence: makePresence() };
+    const handlers = authenticatedApi(undefined, {
+      'GET /api/agents': { status: 200, body: [owned] },
+    });
+    stubApi(handlers);
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('flap-bot');
+    handlers['GET /api/agents'] = { status: 200, body: [blocked] };
+    const { refresh } = await import('../lib/agentStore');
+    await act(async () => {
+      await refresh();
+    });
+    expect(await screen.findByText('flap-bot needs you')).toBeInTheDocument();
+    // Flap: leave blocked and re-enter within the 60 s window.
+    handlers['GET /api/agents'] = { status: 200, body: [owned] };
+    await act(async () => {
+      await refresh();
+    });
+    handlers['GET /api/agents'] = { status: 200, body: [blocked] };
+    await act(async () => {
+      await refresh();
+    });
+    // The limiter drops the second toast synchronously in the same act();
+    // waitFor just rides out the async state propagation instead of a
+    // real sleep (review L5 — no flake surface).
+    await vi.waitFor(() => expect(screen.getAllByText('flap-bot needs you').length).toBe(1));
+  });
   it('clicking the demo link navigates to /agents/<id>', async () => {
     const owned = toSummary(AGENT_OWNED);
     stubApi(authenticatedApi(undefined, { 'GET /api/agents': { status: 200, body: [owned] } }));

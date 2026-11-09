@@ -18,7 +18,9 @@ import {
 } from '@patternfly/react-core';
 import TrashIcon from '@patternfly/react-icons/dist/esm/icons/trash-icon';
 import { Link } from 'react-router';
+import { isPresenceUnseen, readLastViewed } from '../lib/presenceSeen';
 import { AgentLifecycleActions } from './AgentLifecycleActions';
+import { AgentPresenceLabel } from './AgentPresenceLabel';
 import { AgentStatusLabel } from './AgentStatusLabel';
 
 export interface AgentCardProps {
@@ -41,6 +43,15 @@ export function AgentCard({ agent, currentSub, onDelete }: AgentCardProps) {
         )}
         <Flex gap={{ default: 'gapSm' }}>
           <AgentStatusLabel status={agent.status} isCompact />
+          {/* #203 — live presence beside the pod phase: Working / Needs
+              you / Done / Error / Idle; undefined/null = neutral "—".
+              `unseen` marks a `done` report newer than this principal's
+              last view (the marker clears after visiting the page). */}
+          <AgentPresenceLabel
+            presence={agent.presence}
+            unseen={isPresenceUnseen(agent.presence, readLastViewed(currentSub)[agent.id])}
+            isCompact
+          />
           <Label isCompact variant="outline">
             {agent.harness}
           </Label>

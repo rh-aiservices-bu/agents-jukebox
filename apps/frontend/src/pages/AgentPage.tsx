@@ -9,8 +9,14 @@
  * the terminal too (no role gate). Sharing tab is owner/admin only
  * (ADR-011 — role gating comes from the API, never computed client-side).
  */
-import { AGENT_ID_PATTERN, type AgentDetail, type AgentStatus } from '@agents-jukebox/shared';
 import {
+  AGENT_ID_PATTERN,
+  type AgentDetail,
+  type AgentPresence,
+  type AgentStatus,
+} from '@agents-jukebox/shared';
+import {
+  Alert,
   Breadcrumb,
   BreadcrumbItem,
   Bullseye,
@@ -29,7 +35,6 @@ import {
   Tabs,
   TabTitleText,
   Title,
-  Truncate,
 } from '@patternfly/react-core';
 import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
 import ExclamationTriangleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-triangle-icon';
@@ -41,6 +46,7 @@ import { Link, useNavigate, useParams } from 'react-router';
 import { AgentConfigTab } from '../components/AgentConfigTab';
 import { AgentLifecycleActions } from '../components/AgentLifecycleActions';
 import { AgentPolicyPanel } from '../components/AgentPolicyPanel';
+import { PRESENCE_KIND_TEXT } from '../components/AgentPresenceLabel';
 import { AgentSharingTab } from '../components/AgentSharingTab';
 import { AgentStatusLabel } from '../components/AgentStatusLabel';
 import { DeleteAgentModal } from '../components/DeleteAgentModal';
@@ -48,9 +54,13 @@ import { EditAgentModal } from '../components/EditAgentModal';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotifications } from '../contexts/NotificationContext';
 import { getAgent } from '../lib/agentApi';
-import { useAgentStatusNotifications } from '../lib/agentNotifications';
+import {
+  useAgentPresenceNotifications,
+  useAgentStatusNotifications,
+} from '../lib/agentNotifications';
 import { refresh, useAgents } from '../lib/agentStore';
 import { ApiError } from '../lib/api';
+import { markSeen } from '../lib/presenceSeen';
 import { Terminal } from '../term/Terminal';
 
 type View =
@@ -83,41 +93,41 @@ const TERMINAL_EMPTY_STATE: Record<
   },
 };
 
-// #205 — upper bound for the pane title kept in state/DOM (see
-// `sanitizePaneTitle`); comfortably above any real harness title (a
-// terminal title line is itself conventionally capped at 255 bytes).
-const PANE_TITLE_MAX_CHARS = 256;
-
-// #205 — the pane title is untrusted: anything running in the sandbox can
-// set it (OSC 0/2). Strip control characters (C0, C1, DEL) before it
-// reaches state/DOM; React escapes the rest. A length cap bounds the cost
-// of an adversarial multi-KB title independently of rendering (PF's
-// `Truncate maxCharsDisplayed` slices for display, but the full string
-// would still land in state and the DOM's screen-reader span).
-// (Character codes instead of a literal control-char regex —
-// `noControlCharactersInRegex` — and per code point so surrogate pairs
-// survive; the cap is applied after the per-code-point conversion, so an
-// astral char at the boundary is never split into a lone surrogate.)
-export function sanitizePaneTitle(raw: string): string {
-  return (
-    Array.from(raw)
-      .slice(0, PANE_TITLE_MAX_CHARS)
-      .filter((ch) => {
-        const code = ch.codePointAt(0) ?? 0;
-        return code > 0x1f && (code < 0x7f || code > 0x9f);
-      })
-      .join('') || ''
-  ).trim();
+// #203 — the Terminal tab's presence banner. `msg` is untrusted harness
+// text: rendered as React text children only (never
+// `dangerouslySetInnerHTML`, never logged), so the browser treats it as
+// inert content. Module-private: only this page renders it. Banner only —
+// the tab-title strip is #205's.
+function TerminalPresenceBanner({ presence }: { presence?: AgentPresence | null }) {
+  if (!presence || presence.stale === true) {
+    return null;
+  }
+  if (presence.state === 'blocked') {
+    const kind = presence.kind !== undefined ? PRESENCE_KIND_TEXT[presence.kind] : undefined;
+    return (
+      <Alert variant="warning" isInline title={kind ? `Needs you: ${kind}` : 'Needs you'}>
+        {presence.msg}
+      </Alert>
+    );
+  }
+  if (presence.state === 'error') {
+    return (
+      <Alert variant="danger" isInline title="The agent reported an error">
+        {presence.msg}
+      </Alert>
+    );
+  }
+  return null;
 }
 
 export function AgentPage() {
   const { id = '' } = useParams();
   useAgentStatusNotifications();
-  const { agents } = useAgents();
+  useAgentPresenceNotifications();
+  const { agents } = useAgents(); // live presence for the Terminal-tab banner
   const { user, isAdmin } = useAuth();
   const navigate = useNavigate();
   const { addNotification } = useNotifications();
-
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [reloadKey, setReloadKey] = useState(0);
   const [activeTab, setActiveTab] = useState<'terminal' | 'sharing' | 'configuration' | 'policy'>(
@@ -125,25 +135,8 @@ export function AgentPage() {
   );
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
-  // #205 — the Terminal tab header shows the pane's OSC 0/2 title while
-  // the tab body shows the live terminal (store status `running`); the
-  // static `Terminal` text otherwise. Reset with the per-agent block
-  // below, cleared on the leave-running transition by the effect below.
-  const [paneTitle, setPaneTitle] = useState('');
-  // The title belongs to the live pane: when the agent leaves `running`
-  // (stop, or a same-id restart whose new harness never sets a title) the
-  // header must fall back to the static label, matching the tab body's
-  // `status === 'running'` gate. Hooks stay above the early returns; a
-  // null status (loading/not-found/error views) never counts as running.
-  const liveStatus =
-    view.kind === 'ready' ? (agents.find((a) => a.id === id)?.status ?? view.agent.status) : null;
-  useEffect(() => {
-    if (liveStatus !== 'running') {
-      setPaneTitle('');
-    }
-  }, [liveStatus]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger, not read in the body.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger, not read in the body; the mount effect runs once per id — `user` cannot resolve mid-mount here because `App` renders its routes only after `auth.status` is `authenticated`, at which point `user` is already set (batched `setUser`/`setStatus`, `AuthContext.tsx`).
   useEffect(() => {
     let cancelled = false;
     setView({ kind: 'loading' });
@@ -155,10 +148,6 @@ export function AgentPage() {
     setActiveTab('terminal');
     setIsEditOpen(false);
     setIsDeleteOpen(false);
-    // #205 — a pane title minted for the previous agent must not survive
-    // the id change (same reset block as activeTab/modals, quality review
-    // M2).
-    setPaneTitle('');
 
     if (!AGENT_ID_PATTERN.test(id)) {
       setView({ kind: 'not-found' });
@@ -169,6 +158,12 @@ export function AgentPage() {
       try {
         const agent = await getAgent(id);
         if (!cancelled) {
+          // #203 — this browser just looked at the agent for this
+          // principal: anything `done` older than now is seen from here on
+          // (client-side last-viewed, `lib/presenceSeen.ts`).
+          if (user?.sub !== undefined) {
+            markSeen(user.sub, id);
+          }
           setView({ kind: 'ready', agent });
         }
       } catch (err) {
@@ -239,9 +234,7 @@ export function AgentPage() {
   }
 
   const { agent } = view;
-  // Same projection as `liveStatus` above (which the pane-title effect
-  // reads); `view.kind` is `ready` past the early returns.
-  const status = liveStatus ?? agent.status;
+  const status = agents.find((a) => a.id === id)?.status ?? agent.status;
   const canManage = agent.role === 'owner' || agent.role === 'admin';
 
   return (
@@ -265,6 +258,8 @@ export function AgentPage() {
             <Title headingLevel="h2">{agent.name}</Title>
             <Flex gap={{ default: 'gapSm' }}>
               <AgentStatusLabel status={status} />
+              {/* #203 — the presence chip lives on the card list only; the
+                  banner below (Terminal tab) is this page's surface. */}
               <Label variant="outline">{agent.harness}</Label>
               {agent.role === 'shared' && <Label color="blue">Shared with you</Label>}
             </Flex>
@@ -308,46 +303,11 @@ export function AgentPage() {
           aria-label="Agent sections"
           mountOnEnter
         >
-          {/* #205 — the pane's OSC 0/2 title while the tab body shows the
-              live terminal (`status === 'running'`; cleared by the effect
-              above when the agent leaves running, so a stop or a same-id
-              restart falls back to the static label), next to it once one
-              arrives. The accessible name stays "Terminal" (the pane
-              title is untrusted sandbox output, so it renders aria-hidden
-              and React-escaped, control chars already stripped). PF's
-              `Truncate` bounds it by character count — its width-based
-              truncation reads the parent's computed width and never
-              truncates inside an auto-sized inline span, so without
-              `maxCharsDisplayed` a long title would widen the tab
-              header. `tabIndex={-1}` overrides the focusable span PF
-              emits whenever it truncates — a focusable node must not sit
-              inside an `aria-hidden` subtree. */}
-          <Tab
-            eventKey="terminal"
-            title={
-              <TabTitleText>
-                Terminal
-                {paneTitle !== '' && status === 'running' && (
-                  <span className="pf-v6-u-ml-sm" aria-hidden="true">
-                    <Truncate
-                      content={paneTitle}
-                      position="end"
-                      maxCharsDisplayed={40}
-                      tabIndex={-1}
-                    />
-                  </span>
-                )}
-              </TabTitleText>
-            }
-          >
+          <Tab eventKey="terminal" title={<TabTitleText>Terminal</TabTitleText>}>
+            <TerminalPresenceBanner presence={agents.find((a) => a.id === id)?.presence} />
             {status === 'running' ? (
               <div className="pf-v6-u-pt-md" style={{ height: '60vh', minHeight: '20rem' }}>
-                <Terminal
-                  key={agent.id}
-                  agentId={agent.id}
-                  label={agent.name}
-                  onTitleChange={(raw) => setPaneTitle(sanitizePaneTitle(raw))}
-                />
+                <Terminal key={agent.id} agentId={agent.id} label={agent.name} />
               </div>
             ) : (
               <EmptyState
