@@ -75,8 +75,6 @@ nothing fresh), an `AgentPresence` object otherwise.
 
 Errors: 401 (gate); 500 `internal`.
 
-Errors: 401 (gate); 500 `internal`.
-
 ### `POST /api/agents`
 
 Who: any session (creates an agent they own).
