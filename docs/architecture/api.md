@@ -71,7 +71,20 @@ sees their own and shared-with agents (`listVisibleAgents`), role
 `owner` or `shared`. Each summary may also carry `presence` (M12 #201):
 absent when the presence layer is unavailable or its read failed, `null`
 when the agent has no live presence (pod not running / no session /
-nothing fresh), an `AgentPresence` object otherwise.
+nothing fresh), an `AgentPresence` object otherwise. The object
+(`packages/shared/src/agents.ts`) carries `state`
+(`idle|working|done|blocked|error`, a separate axis from the pod-phase
+`status`), `kind?` (`permission|question|auth`, blocked only), `msg?`
+(the harness's own line, untrusted — the UI renders it as text and
+strips nothing on the wire), `progress?` (0–100), `lastActivityAt` (ISO
+— the `agent_status.last_activity_at` state-word-change stamp, #204's
+final semantics: CASE-guarded in BOTH tier writers, each on its own
+state word, so it is how long the CURRENT state has held — exact when
+the projected tier's word was the most recent change, a lower bound
+across a tier hand-off, never an overstatement; NOT the tier's report
+time) and `stale?` (display-only, reachable from the manifest tier
+only — the reported tier resolves a stale volatile state to `null`,
+never to a stale object).
 
 Errors: 401 (gate); 500 `internal`.
 
