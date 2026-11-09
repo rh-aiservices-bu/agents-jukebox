@@ -29,6 +29,7 @@ import {
   Tabs,
   TabTitleText,
   Title,
+  Truncate,
 } from '@patternfly/react-core';
 import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
 import ExclamationTriangleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-triangle-icon';
@@ -82,6 +83,33 @@ const TERMINAL_EMPTY_STATE: Record<
   },
 };
 
+// #205 — upper bound for the pane title kept in state/DOM (see
+// `sanitizePaneTitle`); comfortably above any real harness title (a
+// terminal title line is itself conventionally capped at 255 bytes).
+const PANE_TITLE_MAX_CHARS = 256;
+
+// #205 — the pane title is untrusted: anything running in the sandbox can
+// set it (OSC 0/2). Strip control characters (C0, C1, DEL) before it
+// reaches state/DOM; React escapes the rest. A length cap bounds the cost
+// of an adversarial multi-KB title independently of rendering (PF's
+// `Truncate maxCharsDisplayed` slices for display, but the full string
+// would still land in state and the DOM's screen-reader span).
+// (Character codes instead of a literal control-char regex —
+// `noControlCharactersInRegex` — and per code point so surrogate pairs
+// survive; the cap is applied after the per-code-point conversion, so an
+// astral char at the boundary is never split into a lone surrogate.)
+export function sanitizePaneTitle(raw: string): string {
+  return (
+    Array.from(raw)
+      .slice(0, PANE_TITLE_MAX_CHARS)
+      .filter((ch) => {
+        const code = ch.codePointAt(0) ?? 0;
+        return code > 0x1f && (code < 0x7f || code > 0x9f);
+      })
+      .join('') || ''
+  ).trim();
+}
+
 export function AgentPage() {
   const { id = '' } = useParams();
   useAgentStatusNotifications();
@@ -97,6 +125,23 @@ export function AgentPage() {
   );
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
+  // #205 — the Terminal tab header shows the pane's OSC 0/2 title while
+  // the tab body shows the live terminal (store status `running`); the
+  // static `Terminal` text otherwise. Reset with the per-agent block
+  // below, cleared on the leave-running transition by the effect below.
+  const [paneTitle, setPaneTitle] = useState('');
+  // The title belongs to the live pane: when the agent leaves `running`
+  // (stop, or a same-id restart whose new harness never sets a title) the
+  // header must fall back to the static label, matching the tab body's
+  // `status === 'running'` gate. Hooks stay above the early returns; a
+  // null status (loading/not-found/error views) never counts as running.
+  const liveStatus =
+    view.kind === 'ready' ? (agents.find((a) => a.id === id)?.status ?? view.agent.status) : null;
+  useEffect(() => {
+    if (liveStatus !== 'running') {
+      setPaneTitle('');
+    }
+  }, [liveStatus]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger, not read in the body.
   useEffect(() => {
@@ -110,6 +155,10 @@ export function AgentPage() {
     setActiveTab('terminal');
     setIsEditOpen(false);
     setIsDeleteOpen(false);
+    // #205 — a pane title minted for the previous agent must not survive
+    // the id change (same reset block as activeTab/modals, quality review
+    // M2).
+    setPaneTitle('');
 
     if (!AGENT_ID_PATTERN.test(id)) {
       setView({ kind: 'not-found' });
@@ -190,7 +239,9 @@ export function AgentPage() {
   }
 
   const { agent } = view;
-  const status = agents.find((a) => a.id === id)?.status ?? agent.status;
+  // Same projection as `liveStatus` above (which the pane-title effect
+  // reads); `view.kind` is `ready` past the early returns.
+  const status = liveStatus ?? agent.status;
   const canManage = agent.role === 'owner' || agent.role === 'admin';
 
   return (
@@ -257,10 +308,46 @@ export function AgentPage() {
           aria-label="Agent sections"
           mountOnEnter
         >
-          <Tab eventKey="terminal" title={<TabTitleText>Terminal</TabTitleText>}>
+          {/* #205 — the pane's OSC 0/2 title while the tab body shows the
+              live terminal (`status === 'running'`; cleared by the effect
+              above when the agent leaves running, so a stop or a same-id
+              restart falls back to the static label), next to it once one
+              arrives. The accessible name stays "Terminal" (the pane
+              title is untrusted sandbox output, so it renders aria-hidden
+              and React-escaped, control chars already stripped). PF's
+              `Truncate` bounds it by character count — its width-based
+              truncation reads the parent's computed width and never
+              truncates inside an auto-sized inline span, so without
+              `maxCharsDisplayed` a long title would widen the tab
+              header. `tabIndex={-1}` overrides the focusable span PF
+              emits whenever it truncates — a focusable node must not sit
+              inside an `aria-hidden` subtree. */}
+          <Tab
+            eventKey="terminal"
+            title={
+              <TabTitleText>
+                Terminal
+                {paneTitle !== '' && status === 'running' && (
+                  <span className="pf-v6-u-ml-sm" aria-hidden="true">
+                    <Truncate
+                      content={paneTitle}
+                      position="end"
+                      maxCharsDisplayed={40}
+                      tabIndex={-1}
+                    />
+                  </span>
+                )}
+              </TabTitleText>
+            }
+          >
             {status === 'running' ? (
               <div className="pf-v6-u-pt-md" style={{ height: '60vh', minHeight: '20rem' }}>
-                <Terminal key={agent.id} agentId={agent.id} label={agent.name} />
+                <Terminal
+                  key={agent.id}
+                  agentId={agent.id}
+                  label={agent.name}
+                  onTitleChange={(raw) => setPaneTitle(sanitizePaneTitle(raw))}
+                />
               </div>
             ) : (
               <EmptyState
