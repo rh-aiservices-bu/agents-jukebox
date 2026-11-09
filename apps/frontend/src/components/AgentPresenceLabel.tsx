@@ -20,6 +20,7 @@ import type { AgentPresence, AgentPresenceKind, AgentPresenceState } from '@agen
 import { Label } from '@patternfly/react-core';
 import InProgressIcon from '@patternfly/react-icons/dist/esm/icons/in-progress-icon';
 import type { ReactNode } from 'react';
+import { isLongWorkingTurn } from '../lib/stateAge';
 
 export const AGENT_PRESENCE_PRESENTATION: Record<
   AgentPresenceState,
@@ -46,7 +47,7 @@ export const PRESENCE_KIND_TEXT: Record<AgentPresenceKind, string> = {
 
 export interface AgentPresenceLabelProps {
   presence?: AgentPresence | null;
-  /** done-only (`isPresenceUnseen`): the report is newer than the principal's last view. */
+  /** done-only (`isPresenceUnseen`): the state-word-change stamp is newer than the principal's last view. */
   unseen?: boolean;
   isCompact?: boolean;
 }
@@ -81,8 +82,15 @@ export function AgentPresenceLabel({ presence, unseen, isCompact }: AgentPresenc
       : unseen && presence.state === 'done'
         ? `${presentation.text}, unseen`
         : undefined);
+  // #204 — a long `working` turn (≥ 5 min, `isLongWorkingTurn`) pulses:
+  // PF's token-driven `m-thinking` modifier (box-shadow only, no color
+  // override, both themes) — its animation duration token is 0 outside
+  // `prefers-reduced-motion: no-preference`, so reduced motion is safe
+  // by construction. A stale working chip stays still (grey, untrusted).
+  const pulse = presence.state === 'working' && !presence.stale && isLongWorkingTurn(presence);
   return (
     <Label
+      className={pulse ? 'pf-v6-m-thinking' : undefined}
       color={presence.stale ? 'grey' : presentation.color}
       isCompact={isCompact}
       icon={presentation.icon}

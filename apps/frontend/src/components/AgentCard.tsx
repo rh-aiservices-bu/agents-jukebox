@@ -19,6 +19,7 @@ import {
 import TrashIcon from '@patternfly/react-icons/dist/esm/icons/trash-icon';
 import { Link } from 'react-router';
 import { isPresenceUnseen, readLastViewed } from '../lib/presenceSeen';
+import { formatStateAge } from '../lib/stateAge';
 import { AgentLifecycleActions } from './AgentLifecycleActions';
 import { AgentPresenceLabel } from './AgentPresenceLabel';
 import { AgentStatusLabel } from './AgentStatusLabel';
@@ -30,6 +31,9 @@ export interface AgentCardProps {
 }
 
 export function AgentCard({ agent, currentSub, onDelete }: AgentCardProps) {
+  // #204 — one formatStateAge read per render: the guard and the body
+  // share it (two calls meant two Date.now() reads per render).
+  const age = agent.presence ? formatStateAge(agent.presence.lastActivityAt) : null;
   return (
     <Card isCompact>
       <CardHeader>
@@ -52,6 +56,18 @@ export function AgentCard({ agent, currentSub, onDelete }: AgentCardProps) {
             unseen={isPresenceUnseen(agent.presence, readLastViewed(currentSub)[agent.id])}
             isCompact
           />
+          {/* #204 — the state's age (e.g. `Working · 4m`): the muted
+              sibling of the chip; null presence (no stamp to show) and
+              missing/invalid stamps render nothing. */}
+          {agent.presence && age !== null && (
+            <span className="pf-v6-u-text-color-disabled">
+              {/* sr-only context so the bare "4m" means "state age" out of
+                  visual order; the bullet stays aria-hidden. */}
+              <span className="pf-v6-u-screen-reader">state age </span>
+              <span aria-hidden="true">· </span>
+              {age}
+            </span>
+          )}
           <Label isCompact variant="outline">
             {agent.harness}
           </Label>

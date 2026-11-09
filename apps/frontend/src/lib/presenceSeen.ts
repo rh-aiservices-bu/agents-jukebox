@@ -58,9 +58,9 @@ export function markSeen(sub: string, agentId: string, at: number = Date.now()):
   }
 }
 
-// A `done` presence is unseen when its report is newer than the last time
-// this browser (for this principal) looked at the agent. A missing or
-// unparsable `lastActivityAt` is never unseen.
+// A `done` presence is unseen when its state-word-change stamp is newer
+// than the last time this browser (for this principal) looked at the
+// agent. A missing or unparsable `lastActivityAt` is never unseen.
 export function isPresenceUnseen(
   presence: AgentPresence | null | undefined,
   lastViewedAt?: number,

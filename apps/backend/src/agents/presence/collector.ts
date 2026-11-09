@@ -712,11 +712,14 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
   }
 
   /** #202 (12.3) — the screen-manifest fallback for ONE agent: when the
-   *  OSC tier is not fresh, ONE exec captures every live pane's title +
-   *  bottom 25 lines, the harness's pack classifies each pane, the
-   *  severity-max verdict writes ONLY a real state (idle|working|blocked)
-   *  through upsertManifest; unknown/null write nothing (unknown logs the
-   *  default_known_agent_idle_fallback annotation). */
+   *  OSC tier can lose — not fresh AND not a non-volatile `done`/`error`
+   *  word, which the resolver projects indefinitely (the gate is
+   *  precedence-aware, r3 MED) — ONE exec captures every live pane's
+   *  title + bottom 25 lines, the harness's pack classifies each pane,
+   *  the severity-max verdict writes ONLY a real state
+   *  (idle|working|blocked) through upsertManifest; unknown/null write
+   *  nothing (unknown logs the default_known_agent_idle_fallback
+   *  annotation). */
   async function collectManifestEvidence(
     agentId: string,
     sandboxName: string,
@@ -725,12 +728,21 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
     // The freshness gate FIRST — a fresh OSC tier means this exec is
     // skipped entirely (the RPC is the cost this gate exists to save).
     // A missing row is NOT fresh (nothing reported yet): collect.
+    // The precedence gate SECOND (r3 MED): a non-volatile reported word
+    // (`done`/`error`) is projected indefinitely by the resolver, so no
+    // manifest verdict can ever win precedence there — the sweep would
+    // be pure cost AND pure stamp risk (its word change would move the
+    // shared `last_activity_at` the projected state reads, re-flipping
+    // the card's "Done, unseen"). Skip quietly, like the freshness gate.
     const status = await deps.getAgentStatus(agentId);
     if (
       status?.reportedAt !== undefined &&
       status.reportedAt !== null &&
       Date.now() - Date.parse(status.reportedAt) <= 3 * deps.pollMs
     ) {
+      return;
+    }
+    if (status?.reportedState === 'done' || status?.reportedState === 'error') {
       return;
     }
     // Harness identity comes from the agent row — never guessed from

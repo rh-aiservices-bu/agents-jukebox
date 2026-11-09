@@ -902,6 +902,65 @@ describe('presence collector — manifest tier (#202)', () => {
     expect(manifestCalls).toEqual([]);
   });
 
+  it('a non-volatile reported done skips the sweep — no manifest exec, no write (r3 MED precedence gate)', async () => {
+    // The gate is precedence-aware, not only freshness-aware: done/error
+    // are projected indefinitely by the resolver (never aged), so no
+    // manifest verdict can ever win precedence. Sweeping anyway would be
+    // pure cost AND pure stamp risk: the first post-done verdict (word
+    // changed from NULL) would move the shared last_activity_at the
+    // projected done reads — re-flipping the card's "Done, unseen" and
+    // resetting its age (the exact NEW-1 scenario: done at t0, seen at
+    // t5, sweep at t20). An OLD reportedAt is deliberate: the freshness
+    // gate alone would pass this row and run the exec.
+    const { collector, calls, manifestCalls } = makeManifestCollector({
+      getAgentStatus: async () =>
+        ({
+          reportedState: 'done',
+          reportedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+        }) as unknown as AgentStatusRow,
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    // No capture exec, no manifest write, no stamp-bearing upsert.
+    expect(calls.filter((c) => c.command.join(' ').includes('capture-pane'))).toEqual([]);
+    expect(manifestCalls).toEqual([]);
+  });
+
+  it('a non-volatile reported error skips the sweep too (r3 MED twin)', async () => {
+    const { collector, calls, manifestCalls } = makeManifestCollector({
+      getAgentStatus: async () =>
+        ({
+          reportedState: 'error',
+          reportedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+        }) as unknown as AgentStatusRow,
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    expect(calls.filter((c) => c.command.join(' ').includes('capture-pane'))).toEqual([]);
+    expect(manifestCalls).toEqual([]);
+  });
+
+  it('a volatile reported working still sweeps when stale (the gate excludes only done/error)', async () => {
+    // The positive control: a volatile word past its freshness window
+    // loses precedence, so the manifest tier MUST still collect — the
+    // gate only ever excludes the non-volatile words.
+    const { collector, calls, manifestCalls } = makeManifestCollector({
+      manifestCapture: (nonce) => ({ exitCode: 0, stdout: twoPaneStdout(nonce) }),
+      getAgentStatus: async () =>
+        ({
+          reportedState: 'working',
+          reportedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+        }) as unknown as AgentStatusRow,
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    expect(calls.filter((c) => c.command.join(' ').includes('capture-pane')).length).toBe(1);
+    expect(manifestCalls).toEqual([{ agentId: AGENT_ID, state: 'working' }]);
+  });
+
   it('collects when the OSC tier is absent and writes the severity-max state', async () => {
     const { collector, calls, manifestCalls, logged } = makeManifestCollector({
       manifestCapture: (nonce) => ({ exitCode: 0, stdout: twoPaneStdout(nonce) }),

@@ -83,7 +83,17 @@ export function resolvePresence(
     if (!stale) {
       const presence: AgentPresence = {
         state: reported,
-        lastActivityAt: row.reportedAt ?? row.lastActivityAt ?? now.toISOString(),
+        // #204 (12.5): the wire stamp is the state-word-change stamp
+        // (`last_activity_at`, CASE-guarded in upsertReported) — how long
+        // the state has HELD (a lower bound across a tier hand-off, see
+        // the manifest projection below). Aging above stays keyed on
+        // `reportedAt`: the volatile window measures REPORT freshness, a
+        // different quantity. The report-time fallback is DEFENSIVE,
+        // unreachable by construction in the shipped code — migration 013
+        // shipped the column together with this writer's stamp, the
+        // writer stamps a first write, and a `clear` keeps the stamp but
+        // nulls the report time (Decision #10).
+        lastActivityAt: row.lastActivityAt ?? row.reportedAt ?? now.toISOString(),
       };
       if (row.reportedKind !== null) presence.kind = row.reportedKind as AgentPresence['kind'];
       if (row.reportedMsg !== null) presence.msg = row.reportedMsg;
@@ -112,7 +122,16 @@ export function resolvePresence(
   ) {
     return {
       state: manifest,
-      lastActivityAt: row.manifestAt ?? row.lastActivityAt ?? now.toISOString(),
+      // #204 (12.5): same stamp-first projection as the reported tier —
+      // the freshness check above stays keyed on `manifestAt`. The
+      // manifest tier's stamp is its own: upsertManifest stamps
+      // `last_activity_at` CASE-guarded on the manifest state word (r2),
+      // so when the MANIFEST word was the most recent state-word change
+      // this is its entry time; across a tier hand-off (a later
+      // reported word change moved the shared stamp) the projection is
+      // a LOWER BOUND on the age — never overstated — not a
+      // report-time fallback that always reads fresh.
+      lastActivityAt: row.lastActivityAt ?? row.manifestAt ?? now.toISOString(),
     };
   }
   return null;

@@ -109,10 +109,15 @@ describeWithDatabase('agent status store (integration)', () => {
       await new Promise((r) => setTimeout(r, 5));
       const same = await upsertReported(pool, id, { state: 'working', progress: 40 });
       expect(same?.lastActivityAt).toBe(stamp1);
-      // New word: the stamp moves.
+      // New word: the stamp moves — the row exists (not vacuous on
+      // undefined) and its stamp is a NEW instant, not the old one
+      // (r3 LOW: `not.toBeNull()` alone cannot tell "moved" from
+      // "unchanged").
       await new Promise((r) => setTimeout(r, 5));
       const changed = await upsertReported(pool, id, { state: 'blocked', kind: 'permission' });
-      expect(changed?.lastActivityAt !== null && changed?.lastActivityAt !== stamp1).toBe(true);
+      expect(changed).toBeDefined();
+      expect(changed?.lastActivityAt).toBeTruthy();
+      expect(changed?.lastActivityAt).not.toBe(stamp1);
       expect(changed?.reportedKind).toBe('permission');
     });
   });
@@ -160,7 +165,7 @@ describeWithDatabase('agent status store (integration)', () => {
     });
   });
 
-  it('upsertManifest touches only manifest_* — reported_* + last_activity_at stay byte-identical (12.3 guard)', async () => {
+  it('upsertManifest touches only manifest_* — reported_* stay byte-identical (12.3 guard)', async () => {
     await withAgentsDb(async (pool) => {
       const id = await createTestAgent(pool, 'manifest-guard');
       await upsertReported(pool, id, {
@@ -177,17 +182,50 @@ describeWithDatabase('agent status store (integration)', () => {
       await new Promise((r) => setTimeout(r, 5));
       await upsertManifest(pool, id, { state: 'idle' });
       const after = await getAgentStatus(pool, id);
-      // The manifest write must not move ANY reported_* column NOR the
-      // 12.5 activity stamp — byte-identical (a screen fallback is not
-      // user activity; only the OSC tier's state-word change stamps it).
+      // The manifest write must not move ANY reported_* column — they
+      // stay byte-identical. (last_activity_at DOES move here: the word
+      // changed, see the stamp test below — the 12.3 column scoping
+      // guards reported_*, not the shared stamp.)
       expect(after).toEqual({
         ...before,
         manifestState: 'idle',
         manifestAt: expect.any(String),
         seenAt: expect.any(String),
+        lastActivityAt: expect.any(String),
       });
-      expect(after?.lastActivityAt).toBe(before?.lastActivityAt);
       expect(after?.manifestAt).not.toBeNull();
+    });
+  });
+
+  it('upsertManifest stamps last_activity_at only on a manifest state-word change (12.5, r2)', async () => {
+    await withAgentsDb(async (pool) => {
+      const id = await createTestAgent(pool, 'manifest-stamp');
+      // First manifest verdict: the insert leg stamps (a first verdict
+      // IS a state entry), with NULL reported_* beside it.
+      const first = await upsertManifest(pool, id, { state: 'working' });
+      expect(first?.lastActivityAt).not.toBeNull();
+      expect(first?.reportedState).toBeNull();
+      const stamp1 = first?.lastActivityAt;
+      // Same word re-sweep: the stamp does NOT move (a REAL pause makes
+      // a wrongly-moved stamp visible — Postgres now() under test).
+      await new Promise((r) => setTimeout(r, 5));
+      const same = await upsertManifest(pool, id, { state: 'working' });
+      expect(same?.lastActivityAt).toBe(stamp1);
+      // A different manifest word moves the stamp — and never touches
+      // the reported_* columns (the guard is word-scoped, not tier-blind).
+      // The row must EXIST (not vacuous on undefined, r3 LOW) and the
+      // stamp must be a NEW instant, not the first one.
+      await new Promise((r) => setTimeout(r, 5));
+      const changed = await upsertManifest(pool, id, { state: 'idle' });
+      expect(changed).toBeDefined();
+      expect(changed?.lastActivityAt).toBeTruthy();
+      expect(changed?.lastActivityAt).not.toBe(stamp1);
+      // Same-word again after the change: byte-identical to the new stamp.
+      await new Promise((r) => setTimeout(r, 5));
+      const same2 = await upsertManifest(pool, id, { state: 'idle' });
+      expect(same2?.lastActivityAt).toBe(changed?.lastActivityAt);
+      expect(same2?.reportedState).toBeNull();
+      expect(same2?.reportedAt).toBeNull();
     });
   });
 
@@ -195,8 +233,10 @@ describeWithDatabase('agent status store (integration)', () => {
     await withAgentsDb(async (pool) => {
       const id = await createTestAgent(pool, 'manifest-stub');
       // No upsertReported, no touchSeen — the manifest write is the
-      // row's first existence: reported_* and last_activity_at must be
-      // NULL, never fabricated defaults.
+      // row's first existence: reported_* must be NULL, never
+      // fabricated defaults. last_activity_at is NOT null anymore (r2):
+      // a first manifest verdict IS a state entry, so the insert leg
+      // stamps it.
       const row = await upsertManifest(pool, id, { state: 'working' });
       expect(row).toMatchObject({
         manifestState: 'working',
@@ -206,8 +246,8 @@ describeWithDatabase('agent status store (integration)', () => {
         reportedProgress: null,
         reportedApp: null,
         reportedAt: null,
-        lastActivityAt: null,
       });
+      expect(row?.lastActivityAt).not.toBeNull();
       expect(row?.manifestAt).not.toBeNull();
       // A later OSC report takes over cleanly from the manifest-only row.
       const stamped = await upsertReported(pool, id, { state: 'blocked', kind: 'permission' });

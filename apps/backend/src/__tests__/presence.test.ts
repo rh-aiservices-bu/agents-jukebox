@@ -294,6 +294,7 @@ function row(partial: Partial<AgentStatusRow>): AgentStatusRow {
 const NOW = new Date('2026-11-08T12:00:00.000Z');
 const FRESH = new Date(NOW.getTime() - 1000).toISOString();
 const OLD = new Date(NOW.getTime() - 60_000).toISOString();
+const MID = new Date(NOW.getTime() - 30_000).toISOString();
 
 describe('resolvePresence — lifetimes', () => {
   const VOLATILE_MS = 15_000; // 3 × 5000
@@ -408,6 +409,104 @@ describe('resolvePresence — lifetimes', () => {
       lastActivityAt: FRESH,
     });
     expect(JSON.stringify(p)).not.toContain('omp');
+  });
+
+  // #204 (12.5) — the wire stamp is the STATE-WORD-CHANGE stamp
+  // (`last_activity_at`), not the tier's report time: a row whose stamp
+  // is old while the report is fresh (same word re-reported) surfaces
+  // the stamp on both tiers. Volatile AGING stays keyed on the report
+  // time — the stamp says how long the state has HELD, the window
+  // measures report freshness.
+  it('surfaces the last_activity_at STAMP as lastActivityAt on both tiers (a fresh report does not refresh the age)', () => {
+    const stamped = row({
+      reportedState: 'working',
+      reportedAt: FRESH, // the report keeps arriving (aging input)
+      lastActivityAt: OLD, // the state word has not changed for 60 s
+    });
+    expect(resolvePresence(stamped, 'running', NOW, VOLATILE_MS)).toMatchObject({
+      state: 'working',
+      lastActivityAt: OLD, // the stamp, NOT reportedAt
+    });
+    const manifestStamped = row({
+      reportedState: null, // reported tier absent → manifest tier
+      manifestState: 'working',
+      manifestAt: FRESH, // the manifest verdict is fresh (aging input)
+      lastActivityAt: OLD, // the manifest word has not changed for 60 s
+    });
+    expect(resolvePresence(manifestStamped, 'running', NOW, VOLATILE_MS)).toMatchObject({
+      state: 'working',
+      lastActivityAt: OLD, // the stamp, NOT manifestAt
+    });
+  });
+
+  it("surfaces the MANIFEST tier's own entry time after a tier hand-off (never the always-fresh report time)", () => {
+    // Review r2's live failure scenario: reported `working` stamped t0 →
+    // collector dies → manifest sweep writes `idle` at t−30s. The r2
+    // writer stamps the word change, so the row's shared stamp IS the
+    // manifest verdict's entry time (MID) while every sweep keeps
+    // refreshing `manifestAt` (FRESH). The pre-r2 shapes were the leak
+    // (the dead reported stamp OLD surfaced) or the always-fresh
+    // manifestAt fallback ("just now" forever) — MID discriminates
+    // against both.
+    const handed = row({
+      reportedState: 'working', // stale (60 s > the 15 s window)
+      reportedAt: OLD,
+      lastActivityAt: MID, // the manifest word's OWN entry time (r2 writer)
+      manifestState: 'idle', // the manifest word changed at t−30s
+      manifestAt: FRESH, // the sweep refreshed the report time after
+    });
+    expect(resolvePresence(handed, 'running', NOW, VOLATILE_MS)).toMatchObject({
+      state: 'idle',
+      lastActivityAt: MID, // the stamp — NOT manifestAt's FRESH
+    });
+  });
+
+  it('falls back to the tier report time when the stamp is NULL (rows predating a stamp)', () => {
+    // Pre-12.2 rows carry no stamp: the projection falls back to the
+    // tier's report time (never `now`). A `clear` cannot reach this
+    // path — it keeps the stamp and nulls the report time, and the
+    // reported tier then resolves null anyway (no report = no state).
+    const reportedFallback = row({
+      reportedState: 'done', // non-volatile: no aging gate
+      reportedAt: OLD,
+      lastActivityAt: null,
+    });
+    expect(resolvePresence(reportedFallback, 'running', NOW, VOLATILE_MS)).toMatchObject({
+      state: 'done',
+      lastActivityAt: OLD, // reportedAt, the pre-stamp fallback
+    });
+    const manifestFallback = row({
+      reportedState: null, // reported tier absent → manifest tier
+      manifestState: 'idle', // volatile, so it must be inside the window to surface
+      manifestAt: FRESH,
+      lastActivityAt: null,
+    });
+    expect(resolvePresence(manifestFallback, 'running', NOW, VOLATILE_MS)).toMatchObject({
+      state: 'idle',
+      lastActivityAt: FRESH, // manifestAt, the pre-stamp fallback
+    });
+  });
+
+  it('ages volatile states on the REPORT time even when the stamp is fresh (the stamp never keeps a dead report alive)', () => {
+    // A working state that stopped reporting: reported_at is 60 s past
+    // the window, but the stamp (entered moments ago) is fresh — the
+    // report is dead and must age to null regardless of the stamp.
+    expect(
+      resolvePresence(
+        row({ reportedState: 'working', reportedAt: OLD, lastActivityAt: FRESH }),
+        'running',
+        NOW,
+        VOLATILE_MS,
+      ),
+    ).toBeNull();
+    expect(
+      resolvePresence(
+        row({ reportedState: 'idle', reportedAt: OLD, lastActivityAt: FRESH }),
+        'running',
+        NOW,
+        VOLATILE_MS,
+      ),
+    ).toBeNull();
   });
 
   it('fresh reported tier wins over the manifest tier; the manifest tier ages at the volatile window (r1 MED-2)', () => {

@@ -129,6 +129,22 @@ describe('Agents page', () => {
     expect(screen.queryByLabelText('0 pending network requests')).not.toBeInTheDocument();
   });
 
+  // #204 r1 — the harness chip on every card (restored after the #204
+  // diff dropped it): the card's agent.harness renders as an outline
+  // label beside the pod-phase and presence chips.
+  it('renders the harness chip on cards', async () => {
+    const owned = { ...toSummary(AGENT_OWNED), status: 'off' as const };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': { status: 200, body: [owned] },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('demo');
+    const card = screen.getByText('demo').closest('.pf-v6-c-card') as HTMLElement;
+    expect(within(card).getByText('ompbox')).toBeInTheDocument();
+  });
+
   it('error: shows Could not load agents, Retry re-fetches', async () => {
     const handlers = authenticatedApi(undefined, {
       'GET /api/agents': { status: 500, body: { error: { code: 'internal', message: 'db down' } } },
@@ -259,6 +275,78 @@ describe('Agents page', () => {
     expect(screen.getByText('Needs you')).toBeInTheDocument();
     expect(screen.getByText('Working')).toBeInTheDocument();
     expect(screen.getAllByText('—').length).toBeGreaterThanOrEqual(1);
+  });
+  // #204 — the state age rides beside the presence chip: a working card
+  // with a 4-minute-old stamp renders the muted `· 4m` span in its own
+  // card; a null-presence card renders no age (nothing to stamp).
+  it('activity stamps: working + 4min renders the age; null presence renders none', async () => {
+    const working = {
+      ...toSummary(AGENT_OWNED),
+      name: 'age-worker',
+      presence: makePresence({
+        state: 'working',
+        kind: undefined,
+        msg: undefined,
+        lastActivityAt: new Date(Date.now() - 4 * 60_000).toISOString(),
+      }),
+    };
+    const none = { ...toSummary(AGENT_SHARED), name: 'age-none', presence: null };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': { status: 200, body: [working, none] },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('age-worker');
+    const workingCard = screen.getByText('age-worker').closest('.pf-v6-c-card') as HTMLElement;
+    expect(within(workingCard).getByText('Working')).toBeInTheDocument();
+    expect(within(workingCard).getByText('4m')).toBeInTheDocument();
+    const noneCard = screen.getByText('age-none').closest('.pf-v6-c-card') as HTMLElement;
+    expect(within(noneCard).queryByText('4m')).toBeNull();
+    expect(within(noneCard).getByText('—')).toBeInTheDocument();
+  });
+
+  // #204 — the pulse is a long-turn-only signal: two working cards, the
+  // 10-minute-old turn carries PF's `m-thinking` modifier on its label,
+  // the fresh one does not.
+  it('activity pulse: only a long working turn carries the thinking class', async () => {
+    const long = {
+      ...toSummary(AGENT_OWNED),
+      name: 'pulse-long',
+      presence: makePresence({
+        state: 'working',
+        kind: undefined,
+        msg: undefined,
+        lastActivityAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+      }),
+    };
+    const fresh = {
+      ...toSummary(AGENT_SHARED),
+      name: 'pulse-fresh',
+      presence: makePresence({
+        state: 'working',
+        kind: undefined,
+        msg: undefined,
+        lastActivityAt: new Date(Date.now() - 30_000).toISOString(),
+      }),
+    };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': { status: 200, body: [long, fresh] },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('pulse-long');
+    const longLabel = within(screen.getByText('pulse-long').closest('.pf-v6-c-card') as HTMLElement)
+      .getByText('Working')
+      .closest('.pf-v6-c-label') as HTMLElement;
+    expect(longLabel).toHaveClass('pf-v6-m-thinking');
+    const freshLabel = within(
+      screen.getByText('pulse-fresh').closest('.pf-v6-c-card') as HTMLElement,
+    )
+      .getByText('Working')
+      .closest('.pf-v6-c-label') as HTMLElement;
+    expect(freshLabel).not.toHaveClass('pf-v6-m-thinking');
   });
 
   // #203 — done-unseen at the card level: a `done` report newer than this

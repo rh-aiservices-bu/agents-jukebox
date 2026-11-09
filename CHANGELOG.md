@@ -10,6 +10,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Activity stamps on agent cards (#204, M12 12.5): the state's age
+  (`just now` / `Nm` / `Nh`, muted beside the presence chip from
+  #201's `lastActivityAt`, null on missing/invalid stamps, future
+  stamps clamp to `just now`) and a quiet long-turn pulse — PF's
+  token-driven `m-thinking` modifier on the Working chip after 5 min,
+  reduced-motion-safe by construction
+  (`lib/stateAge.ts`).
+
 - Agent presence UI (#203, M12 12.4): `AgentPresenceLabel` beside the
   card's pod-phase label (Working / Needs you / Done / Error / Idle,
   absent/null = neutral "—", stale = grey without the color accent, a
@@ -722,6 +730,23 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   re-hosts them inside the agent page).
 
 ### Fixed
+
+- PF utility classes were inert on agent cards: the frontend never
+  imported `patternfly-addons.css`, so `pf-v6-u-*` helpers (the sr-only
+  state-age prefix, `text-color-disabled`) rendered unstyled (#204). The
+  addons stylesheet is now imported after `patternfly.css` (correct
+  cascade order) — also enabling previously dead utilities elsewhere
+  (`font-family-monospace` on the policy panel, `ml-sm`/`pt-md` on the
+  agent page); and the harness chip lost with the #203 card rework is
+  restored. The 12.5 `last_activity_at` stamp is now written by BOTH
+  presence-tier writers, each CASE-guarded on its own state word, so a
+  manifest-tier verdict reports its own entry time instead of leaking
+  the reported tier's stamp (or an always-fresh report time). The
+  manifest sweep is also precedence-aware (#204 round 3): a non-volatile
+  reported `done`/`error` is projected indefinitely by the resolver, so
+  the collector skips the sweep for one — a manifest verdict can never
+  win precedence there, and sweeping anyway would move the shared stamp
+  and re-flip the card's "Done, unseen" marker with a reset age.
 
 - Live terminal sockets are cut when their authorization is revoked
   (#150). Every socket that completes its `/term/:agentId` upgrade is

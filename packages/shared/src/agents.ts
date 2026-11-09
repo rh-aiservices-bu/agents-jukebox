@@ -25,11 +25,21 @@ export interface AgentPresence {
   kind?: AgentPresenceKind; // blocked only
   msg?: string; // the harness's own line; UI sanitizes (12.4)
   progress?: number; // working/blocked only, 0-100
-  // ISO — the CURRENT TIER's report time (the reported tier's
-  // `reported_at` today; the manifest tier's `manifest_at` once #202
-  // lands). NOT the `agent_status.last_activity_at` COLUMN, which is a
-  // different value: the 12.5 state-word-change stamp, write-only in
-  // this item and read by nobody.
+  // ISO — the 12.5 state-word-change stamp (`agent_status.last_activity_at`,
+  // CASE-guarded in BOTH tier writers, each on its own state word:
+  // `upsertReported` on the reported word, `upsertManifest` on the
+  // manifest one): how long the CURRENT state has held — exact when the
+  // projected tier's word was the most recent state-word change; across
+  // a tier hand-off (a later word change on the OTHER tier moved the
+  // shared stamp) it is a lower bound on that age, never an overstatement
+  // — #204's card age and long-turn pulse read this. NOT the tier's
+  // report time (`reported_at`/`manifest_at`): volatile aging is keyed on
+  // that report freshness in the resolver; a tier's report time is a
+  // DEFENSIVE fallback only, unreachable by construction in the shipped
+  // code — migration 013 shipped the column together with the reported
+  // writer's stamp, both writers stamp a first write, and a `clear`
+  // keeps the stamp and nulls the report time (Decision #10) — so no
+  // writer ever produces a tier state with a NULL stamp.
   lastActivityAt: string;
   // Display-only. Reachable from the MANIFEST tier only (#202): the
   // reported tier resolves a stale volatile state to `null` (plan

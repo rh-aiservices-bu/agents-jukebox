@@ -167,11 +167,12 @@ export function createMemoryAgentStore(opts?: {
     { rawYaml: string; createdBy: string; createdAt: string; updatedAt: string }
   >();
   // #201: one presence row per agent, mirroring the agent_status table
-  // (the reported/manifest tiers + the stamps). The writers mirror the
-  // SQL semantics the route tests rely on: upsertReported stamps
-  // lastActivity only on a state-word change; clear keeps the manifest
-  // tier and lastActivity; upsertManifest touches only the manifest
-  // columns.
+  // (the reported/manifest tiers + the stamps). READ-ONLY fake: no
+  // writer is modelled — nothing populates agentStatusById except a test
+  // seeding it directly, and only getAgentStatus plus the delete cascade
+  // touch it. The SQL stamp/CASE writer semantics — upsertReported and
+  // upsertManifest each stamp lastActivity only on their own state-word
+  // change — are pinned by the PG integration suite (CI), not here.
   const agentStatusById = new Map<
     string,
     {

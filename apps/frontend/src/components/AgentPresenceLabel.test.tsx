@@ -113,6 +113,57 @@ describe('AgentPresenceLabel', () => {
     expect(idleLabel).not.toHaveAttribute('title');
   });
 
+  // #204 spec — the pulse: a long `working` turn (≥ 5 min) carries PF's
+  // token-driven `m-thinking` modifier; a fresh working chip and a stale
+  // working chip (grey, untrusted report) stay still. One render per `it`
+  // — no getAllByText(.at(-1)) selection against accumulated DOM.
+  it('a long working turn pulses (m-thinking)', () => {
+    render(
+      <AgentPresenceLabel
+        presence={makePresence({
+          state: 'working',
+          kind: undefined,
+          msg: undefined,
+          lastActivityAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+        })}
+      />,
+    );
+    expect(screen.getByText('Working').closest('.pf-v6-c-label')).toHaveClass('pf-v6-m-thinking');
+  });
+
+  it('a fresh working turn does not pulse', () => {
+    render(
+      <AgentPresenceLabel
+        presence={makePresence({
+          state: 'working',
+          kind: undefined,
+          msg: undefined,
+          lastActivityAt: new Date(Date.now() - 30_000).toISOString(),
+        })}
+      />,
+    );
+    expect(screen.getByText('Working').closest('.pf-v6-c-label')).not.toHaveClass(
+      'pf-v6-m-thinking',
+    );
+  });
+
+  it('a stale working turn does not pulse', () => {
+    render(
+      <AgentPresenceLabel
+        presence={makePresence({
+          state: 'working',
+          kind: undefined,
+          msg: undefined,
+          lastActivityAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+          stale: true,
+        })}
+      />,
+    );
+    expect(screen.getByText('Working').closest('.pf-v6-c-label')).not.toHaveClass(
+      'pf-v6-m-thinking',
+    );
+  });
+
   it('the unseen rule: done newer than the last view, never for other states', () => {
     const done = makePresence({ state: 'done', kind: undefined, msg: undefined });
     // lastActivityAt 2026-11-09T00:00:00Z; seen before it → unseen.

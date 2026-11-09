@@ -3,13 +3,15 @@
 // presence collector, agents/presence/collector.ts) and the
 // screen-manifest tier (written by #202; `upsertManifest` ships now,
 // column-scoped so #202 can never touch the reported_* columns through
-// this API). Derived fields only — never tap bytes, never raw pane
-// content (invariant 3); `msg` is untrusted harness content and lives
-// only in its column (the UI sanitizes it, 12.4). Lifetimes (volatile
-// aging, session-end clears) are the resolver's/collector's job: the
-// store writes only what a tier's writer hands it. Precedence between
-// the tiers is read-time (agents/presence/resolve.ts) — no source
-// column. Migration `013-agent-status.sql` owns the DDL.
+// this API). The 12.5 `last_activity_at` stamp is written by BOTH tier
+// writers, each CASE-guarded on its own state word (r2). Derived fields
+// only — never tap bytes, never raw pane content (invariant 3); `msg`
+// is untrusted harness content and lives only in its column (the UI
+// sanitizes it, 12.4). Lifetimes (volatile aging, session-end clears)
+// are the resolver's/collector's job: the store writes only what a
+// tier's writer hands it. Precedence between the tiers is read-time
+// (agents/presence/resolve.ts) — no source column. Migration
+// `013-agent-status.sql` owns the DDL.
 import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
 
 import type { Queryable } from '../connection.js';
@@ -177,7 +179,12 @@ export async function clearManifestTier(db: Queryable, agentId: string): Promise
 
 /** The manifest tier's writer (#202 consumes; shipped column-scoped so
  *  the store API itself cannot leak a manifest write into the reported_*
- *  columns — 12.3's precedence guard). */
+ *  columns — 12.3's precedence guard). The 12.5 stamp follows
+ *  upsertReported's shape (r2): a manifest write stamps
+ *  `last_activity_at` with the same CASE guard keyed on the manifest
+ *  state word — a first verdict IS a state entry (the insert leg's
+ *  `IS DISTINCT FROM` is true against an absent row), a same-word
+ *  re-sweep never moves it. `manifest_at` always moves. */
 export async function upsertManifest(
   db: Queryable,
   agentId: string,
@@ -189,12 +196,14 @@ export async function upsertManifest(
   let result: { rows: AgentStatusDbRow[] };
   try {
     result = await db.query<AgentStatusDbRow>(
-      `INSERT INTO agent_status (agent_id, manifest_state, manifest_at, seen_at)
-       VALUES ($1, $2, now(), now())
+      `INSERT INTO agent_status (agent_id, manifest_state, manifest_at, seen_at, last_activity_at)
+       VALUES ($1, $2, now(), now(), now())
        ON CONFLICT (agent_id) DO UPDATE
          SET manifest_state = EXCLUDED.manifest_state,
              manifest_at = now(),
-             seen_at = now()
+             seen_at = now(),
+             last_activity_at = CASE WHEN agent_status.manifest_state IS DISTINCT FROM EXCLUDED.manifest_state
+               THEN now() ELSE agent_status.last_activity_at END
        RETURNING *`,
       [agentId, m.state],
     );
