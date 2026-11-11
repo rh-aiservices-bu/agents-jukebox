@@ -181,6 +181,21 @@ agentLimits:
 presence:
   pollMs: 5000
 
+# Console readiness DB check (#182): how long GET /api/ready waits for
+# its SELECT 1 before answering 503 not_ready (READY_DB_TIMEOUT_MS).
+# Must stay below the readiness probe's timeoutSeconds (5s, hardcoded in
+# console-deployment.yaml) — the backend FAILS LOUD at boot on a value
+# ≥ 5000, so the self-bound can never degrade into probe timeouts. The
+# backend also fails loud on 0 or a non-integer. The ready leg shares the
+# application pool, so a saturating burst can queue its SELECT 1 and
+# 503 the tick (accepted load-shedding; a dedicated ready pool is a
+# follow-up only if a deployment ever observes the flap). Note: the
+# readiness path /api/ready requires a console image that registers it —
+# pinning an older image against this chart stalls the rollout on 401/404
+# probes (release note: upgrade chart and image together).
+ready:
+  dbTimeoutMs: 2000
+
 # Admin ceiling for agent egress (ADR-012 as amended; item 9.3). The
 # seed/fallback ceiling: the DB-backed global policy saved under
 # Administration (#91, 10.2) supersedes this value once an admin saves

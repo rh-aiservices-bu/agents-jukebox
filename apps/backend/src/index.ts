@@ -239,6 +239,10 @@ async function run(): Promise<void> {
     },
     staticDir: resolveStaticDir(process.env),
     db,
+    // #182 — the readiness DB leg's self-bound timeout. WITHOUT this line a
+    // deployment that lowers READY_DB_TIMEOUT_MS would still run the
+    // compiled-in 2000ms default in app.ts.
+    ready: { dbTimeoutMs: config.readyDbTimeoutMs },
     logger: buildLoggerOptions(resolveLogLevel(process.env)),
     auth: {
       config: authConfig,

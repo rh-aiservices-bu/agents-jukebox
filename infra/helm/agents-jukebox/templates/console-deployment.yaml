@@ -112,6 +112,13 @@ spec:
             {{- if not (kindIs "invalid" $gateway.rpcCreateTimeoutMs) }}
             - name: GATEWAY_RPC_CREATE_TIMEOUT_MS
               value: {{ $gateway.rpcCreateTimeoutMs | int | quote }}
+            # #182: nil-safe like presence above — a release predating this
+            # key renders nothing, so the backend's compiled-in default
+            # (2000) applies.
+            {{- $ready := .Values.ready | default dict }}
+            {{- if not (kindIs "invalid" $ready.dbTimeoutMs) }}
+            - name: READY_DB_TIMEOUT_MS
+              value: {{ $ready.dbTimeoutMs | int | quote }}
             {{- end }}
             # File PATHS only — the console reads each path to a Buffer;
             # secret material never transits env (invariant 6).
@@ -233,8 +240,9 @@ spec:
               readOnly: true
           readinessProbe:
             httpGet:
-              path: /api/health
+              path: /api/ready
               port: http
+            timeoutSeconds: 5
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:

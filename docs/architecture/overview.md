@@ -368,10 +368,10 @@ amendment; realm setup in
   Keycloak ≥ 18 asks for confirmation).
 - **Gate** — one global `onRequest` hook, fail-closed: a request is
   `/api` if its raw path, its percent-decoded path or its matched route
-  is under `/api`; only five exact routes are public (`/api/health`,
-  `/api/auth/{info,login,callback,logout}`), and only when all three
-  forms equal the route. Without auth configured every protected route
-  answers 401 (the backend also refuses to start without a complete
+  is under `/api`; only six exact routes are public (`/api/health`,
+  `/api/ready`, `/api/auth/{info,login,callback,logout}`), and only when
+  all three forms equal the route. Without auth configured every protected
+  route answers 401 (the backend also refuses to start without a complete
   `AUTH_*` block). Unsafe methods additionally need an `Origin` equal to
   `AUTH_PUBLIC_URL` (or `Sec-Fetch-Site: same-origin`), else 403
   `origin_mismatch`.

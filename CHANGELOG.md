@@ -18,6 +18,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   reduced-motion-safe by construction
   (`lib/stateAge.ts`).
 
+- Real readiness probe (#182, M10.5): unauthenticated `GET /api/ready`
+  racing a `SELECT 1` on the pool against a self-bound timeout
+  (`READY_DB_TIMEOUT_MS`, default 2000, fail-loud at ≥ 5000 to stay
+  under the probe's 5 s timeoutSeconds; 200
+  `{status:'ready',checks:{db:'ok'}}` / 503 `not_ready` with a constant
+  body — driver detail goes to the server log, never the anonymous
+  route), the chart's readiness probe moved to it with
+  `timeoutSeconds: 5`; liveness `/api/health` stays constant and
+  DB-free.
+
 - Agent presence UI (#203, M12 12.4): `AgentPresenceLabel` beside the
   card's pod-phase label (Working / Needs you / Done / Error / Idle,
   absent/null = neutral "—", stale = grey without the color accent, a

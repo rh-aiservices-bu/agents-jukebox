@@ -380,6 +380,7 @@ function makeConfig(): BackendConfig {
     presencePollMs: 5000,
     rpcTimeoutMs: 15_000,
     rpcCreateTimeoutMs: 30_000,
+    readyDbTimeoutMs: 2000,
   };
 }
 

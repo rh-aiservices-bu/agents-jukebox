@@ -32,6 +32,9 @@ export interface BackendConfig {
   // and the start/stop/delete admission legs vs create/import/update).
   rpcTimeoutMs: number; // GATEWAY_RPC_TIMEOUT_MS, default 15000
   rpcCreateTimeoutMs: number; // GATEWAY_RPC_CREATE_TIMEOUT_MS, default 30000
+  // #182 — the /api/ready DB leg's self-bound timeout. Must stay below the
+  // chart's readiness probe timeoutSeconds (5s).
+  readyDbTimeoutMs: number; // READY_DB_TIMEOUT_MS, default 2000
 }
 
 /** Per-harness sandbox runtime shape (D8 as amended by #80/ADR-014: the
@@ -237,6 +240,18 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   const rpcTimeoutMs = positiveIntEnv(env, 'GATEWAY_RPC_TIMEOUT_MS', 15_000);
   const rpcCreateTimeoutMs = positiveIntEnv(env, 'GATEWAY_RPC_CREATE_TIMEOUT_MS', 30_000);
 
+  const readyDbTimeoutMs = positiveIntEnv(env, 'READY_DB_TIMEOUT_MS', 2000);
+  // #182 — the ready check must answer with its own 503 verdict, never run
+  // into the kubelet's probe timeout: the chart pins timeoutSeconds: 5
+  // (console-deployment.yaml), so anything ≥ 5000 silently degrades the
+  // documented self-bound into probe timeouts. Fail loud at the same
+  // boundary that already rejects 0/non-integers (values.yaml documents
+  // the enforced ceiling).
+  if (readyDbTimeoutMs >= 5000) {
+    throw new Error(
+      `READY_DB_TIMEOUT_MS value ${readyDbTimeoutMs} must stay below 5000 (the readiness probe's timeoutSeconds)`,
+    );
+  }
   const clientCert = readPemFile(env, 'OPENSHELL_CLIENT_CERT');
   const clientKey = readPemFile(env, 'OPENSHELL_CLIENT_KEY');
   if (clientCert === undefined) {
@@ -300,5 +315,6 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     presencePollMs,
     rpcTimeoutMs,
     rpcCreateTimeoutMs,
+    readyDbTimeoutMs,
   };
 }

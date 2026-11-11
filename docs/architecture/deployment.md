@@ -18,8 +18,9 @@ One namespace `$NS` holds:
   RoleBinding `agents-jukebox-console`; ConfigMap
   `agents-jukebox-shared-env`; Services
   `agents-jukebox-console` (3000) and `agents-jukebox-postgresql` (5432);
-  Deployment `agents-jukebox-console` (container `console`, probes
-  `/api/health`); StatefulSet `agents-jukebox-postgresql`; Route
+  Deployment `agents-jukebox-console` (container `console`, readiness
+  probe `/api/ready`, liveness probe `/api/health`); StatefulSet
+  `agents-jukebox-postgresql`; Route
   `agents-jukebox`; ResourceQuota `agents-jukebox-storage` (optional,
   off by default in the chart, turned on by dev-install —
   `storageQuota.*`, #139) — one image
@@ -148,6 +149,12 @@ console's own ServiceAccount namespace — leave it unset.
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `presence.pollMs` | `PRESENCE_POLL_MS` | `5000` | Per-agent OSC 7501 tap poll interval (one-shot exec per pane per tick). `0` = off. Nil-safe chart key: a release predating it renders nothing (backend default 5000). The backend fails loud on a non-integer or a value above 1000000. |
+
+### `ready.*` (#182)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `ready.dbTimeoutMs` | `READY_DB_TIMEOUT_MS` | `2000` | How long `GET /api/ready` waits for its `SELECT 1` before answering `503 not_ready`. Must stay below the readiness probe's `timeoutSeconds` (5 s, hardcoded in `console-deployment.yaml`): the backend fails loud at boot on `0`, a non-integer, or a value ≥ 5000. Nil-safe chart key: a release predating it renders nothing (backend default 2000). The 503 body is constant (`database check failed` — the route is unauthenticated); the driver detail goes to the server log. The readiness probe needs a console image that registers `/api/ready` — an older image pinned against this chart stalls the rollout on 401/404 probes. |
 
 ### `storageQuota.*` (#139)
 

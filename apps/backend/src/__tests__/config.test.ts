@@ -56,6 +56,27 @@ async function loadWith(overrides: Record<string, string>): Promise<BackendConfi
 }
 
 describe('loadConfig (providers + shared env keys)', () => {
+  it('defaults READY_DB_TIMEOUT_MS to 2000 (#182)', async () => {
+    expect((await loadWith({})).readyDbTimeoutMs).toBe(2000);
+  });
+
+  it('READY_DB_TIMEOUT_MS=0 / abc fails loud with the positive-integer message (#182)', async () => {
+    await expect(loadWith({ READY_DB_TIMEOUT_MS: '0' })).rejects.toThrow(
+      'not a valid positive integer',
+    );
+    await expect(loadWith({ READY_DB_TIMEOUT_MS: 'abc' })).rejects.toThrow(
+      'not a valid positive integer',
+    );
+  });
+
+  it('READY_DB_TIMEOUT_MS at or above the 5000 probe-timeout ceiling fails loud (#182, r1)', async () => {
+    await expect(loadWith({ READY_DB_TIMEOUT_MS: '5000' })).rejects.toThrow('must stay below 5000');
+    await expect(loadWith({ READY_DB_TIMEOUT_MS: '6000' })).rejects.toThrow(
+      /READY_DB_TIMEOUT_MS value 6000 must stay below 5000/,
+    );
+    expect((await loadWith({ READY_DB_TIMEOUT_MS: '4999' })).readyDbTimeoutMs).toBe(4999);
+  });
+
   it('defaults providers to the five ratified D6 ids', async () => {
     const config = await loadWith({});
     expect(config.providers.ccbox).toBe('m8-ccbox-claude-maas');

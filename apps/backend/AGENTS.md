@@ -111,7 +111,8 @@
   gateway's `OIDC_*` service credential).
 - The gate is one global `onRequest` hook in `auth/plugin.ts`, fail-closed.
   A new `/api/*` route is protected by default; never add it to
-  `PUBLIC_API_ROUTES` (exactly `/api/health` + four `/api/auth/*` routes).
+  `PUBLIC_API_ROUTES` (exactly `/api/health`, `/api/ready` + four
+  `/api/auth/*` routes).
   Admin-only routes add `preHandler: app.requireAdmin`. Never gate on the
   raw `request.url` alone: compare the raw, percent-decoded and matched
   route paths (encoded `/%61pi/…` and absolute-form targets bypassed a

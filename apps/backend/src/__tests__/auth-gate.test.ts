@@ -53,6 +53,7 @@ function stubConfig(): BackendConfig {
     presencePollMs: 5000,
     rpcTimeoutMs: 15_000,
     rpcCreateTimeoutMs: 30_000,
+    readyDbTimeoutMs: 2000,
   };
 }
 
@@ -167,6 +168,8 @@ describe('auth gate', () => {
     expect(health.statusCode).toBe(200);
     const info = await app.inject({ method: 'GET', url: '/api/auth/info' });
     expect(info.statusCode).toBe(200);
+    const ready = await app.inject({ method: 'GET', url: '/api/ready' });
+    expect(ready.statusCode).toBe(200);
     await app.close();
   });
 
@@ -233,6 +236,10 @@ describe('auth gate', () => {
     const res = await app.inject({ method: 'GET', url: '/%61pi/auth/me' });
     expect(res.statusCode).toBe(401);
     expect((await res.json()).error.code).toBe('unauthenticated');
+    // #182 — /api/ready is now public; its ENCODED form must stay gated.
+    const ready = await app.inject({ method: 'GET', url: '/%61pi/ready' });
+    expect(ready.statusCode).toBe(401);
+    expect((await ready.json()).error.code).toBe('unauthenticated');
     await app.close();
   });
 

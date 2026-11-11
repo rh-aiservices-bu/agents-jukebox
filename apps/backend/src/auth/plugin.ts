@@ -19,6 +19,7 @@ export interface AuthDeps {
 /** The only `/api/*` routes reachable without a session (exact match). */
 export const PUBLIC_API_ROUTES: ReadonlySet<string> = new Set([
   '/api/health',
+  '/api/ready',
   '/api/auth/info',
   '/api/auth/login',
   '/api/auth/callback',

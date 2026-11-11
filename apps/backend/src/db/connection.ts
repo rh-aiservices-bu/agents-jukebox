@@ -175,3 +175,63 @@ export async function verifyConnection(pool: Queryable, target: string): Promise
     throw new Error(`database unreachable at ${target}: ${describeError(err)}`);
   }
 }
+
+/** #182 — the ready-check timeout marker, so the race's loser (a slow
+ * query) and the timer are distinguishable without string matching. */
+export class DbReadyTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`SELECT 1 timed out after ${timeoutMs}ms`);
+    this.name = 'DbReadyTimeoutError';
+  }
+}
+
+// The project's ES2022 lib has no es2024.promise typings for
+// Promise.withResolvers (see shared-env.ts, agents/volumes.ts) — a typed
+// local equivalent keeps the race's two participants (the SELECT and its
+// self-bound timer) linear.
+function withResolvers<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/** #182 — the /api/ready DB leg: race one SELECT 1 against a self-bound
+ * timer. Unlike verifyConnection (boot-only, connectionTimeoutMillis-
+ * bounded, boot-specific message) this runs every probe tick and must
+ * always settle within timeoutMs. Rejections carry the describeError
+ * detail (secret-free, never the connection string) for the SERVER log:
+ * the route answers the unauthenticated caller with a constant body and
+ * logs this message (app.ts; r1 boundary finding — driver text like an
+ * ECONNREFUSED address or a 28P01 role name never reaches the wire). */
+export async function checkDbReady(pool: Queryable, timeoutMs: number): Promise<void> {
+  try {
+    // Inside the try: a synchronous throw (a Queryable whose query throws —
+    // e.g. a pool ended by the #180 shutdown path) must exit through the
+    // same wrapper as a rejection, never as raw driver text.
+    const query = pool.query('SELECT 1');
+    query.catch(() => {}); // mark handled — if the timer wins, the late query rejection must not surface as an unhandledRejection
+    const { promise: timedOut, reject } = withResolvers<never>();
+    const timer = setTimeout(() => reject(new DbReadyTimeoutError(timeoutMs)), timeoutMs);
+    try {
+      await Promise.race([query, timedOut]);
+    } finally {
+      clearTimeout(timer); // never hold the event loop past the verdict
+    }
+  } catch (err) {
+    if (err instanceof DbReadyTimeoutError) {
+      throw new Error(`database not ready: ${err.message}`);
+    }
+    // describeError's built-in String() fallback keeps the message defined
+    // even for a non-Error throw (and reads code/message off plain objects)
+    // — the route's log line needs a string; the 503 body is constant.
+    throw new Error(`database not ready: ${describeError(err)}`);
+  }
+}

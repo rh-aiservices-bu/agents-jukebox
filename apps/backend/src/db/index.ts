@@ -1,7 +1,9 @@
 export {
   createMigrationPool,
+  checkDbReady,
   createPool,
   type DatabaseConfig,
+  DbReadyTimeoutError,
   describeError,
   describeTarget,
   loadDatabaseConfig,

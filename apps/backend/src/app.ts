@@ -30,6 +30,7 @@ import { registerAuth } from './auth/index.js';
 import type { BackendConfig } from './config.js';
 import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
+import { checkDbReady } from './db/index.js';
 import type { GatewayClient } from './gateway/client.js';
 import {
   deriveSharedProviderHosts,
@@ -103,6 +104,12 @@ export interface CreateAppOptions {
   };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
+  // #182 — the /api/ready DB leg. Optional like every other block: absent =
+  // the compiled-in 2000ms default applies (all existing createApp test call
+  // sites stay unchanged). v1 is DB-only (user decision 2026-11-11); the
+  // later gateway leg adds new OPTIONAL fields here and a new `checks` key,
+  // no migration of this shape.
+  ready?: { dbTimeoutMs?: number };
   // #90 — the harness catalog admin API (`GET /api/harnesses` plus the four
   // `/api/admin/harnesses` routes). Absent = no catalog routes (DB-free
   // apps); production always wires it (index.ts). #91 — `networkPolicy`
@@ -137,6 +144,41 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
   await registerAuth(app, options?.auth);
 
   app.get('/api/health', async () => ({ status: 'ok' }));
+  // #182 — real readiness for the kubelet: a SELECT 1 on the wired pool,
+  // self-bounded strictly below the chart's probe timeoutSeconds (5s).
+  // Liveness (/api/health above) stays constant and DB-free — a hung
+  // database must NotReady the pod, never crash-loop it (that restart
+  // contract is #180's, not a liveness failure's). Unconditional
+  // registration: a DB-free test app is trivially ready and the auth-gate
+  // enumeration sees the full route table.
+  //
+  // The leg shares the application pool (options.db, DATABASE_POOL_MAX):
+  // under a saturating burst the SELECT 1 can queue past its bound and
+  // 503 the tick — accepted load-shedding for v1 (a dedicated ready
+  // connection would decouple readiness from user traffic; a follow-up
+  // only if a deployment ever observes the flap).
+  app.get('/api/ready', async (req, reply) => {
+    const db = options?.db; // hoist — the app.ts:142 narrowing idiom
+    if (db === undefined) {
+      return { status: 'ready', checks: {} }; // no legs enabled → trivially ready
+    }
+    try {
+      await checkDbReady(db, options?.ready?.dbTimeoutMs ?? 2000);
+    } catch (err) {
+      // This route is unauthenticated (PUBLIC_API_ROUTES) and its only
+      // wired-in reader is the kubelet, which discards the body — so the
+      // body carries a CONSTANT message (no driver text: an ECONNREFUSED
+      // address or a 28P01 role name must not reach an anonymous caller).
+      // The describeError-derived detail goes to the server log instead
+      // (r1 boundary finding); checkDbReady rejections are already
+      // secret-free, so the log line needs no extra scrubbing.
+      req.log.warn({ err }, 'readiness check failed');
+      return reply
+        .code(503)
+        .send({ error: { code: 'not_ready', message: 'database check failed' } });
+    }
+    return { status: 'ready', checks: { db: 'ok' } };
+  });
 
   if (options?.db) {
     const db = options.db;
