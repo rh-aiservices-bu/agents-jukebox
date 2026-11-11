@@ -49,7 +49,23 @@ function expectErrorBody(body: unknown, code: string): void {
 interface DraftChunkFixture {
   chunkId: string;
   ruleName?: string;
-  endpoints?: Array<{ host: string; port: number; protocol?: string; advisorProposed?: boolean }>;
+  endpoints?: Array<{
+    host: string;
+    port: number;
+    protocol?: string;
+    advisorProposed?: boolean;
+    // #178 review fields — the factory defaults them to the COMPOSER
+    // default (clean chunk = approvable) so every pre-existing test stays
+    // green unchanged.
+    allowedIps?: string[];
+    enforcement?: string;
+    tls?: string;
+    access?: string;
+    rules?: Array<Record<string, unknown>>;
+    // Round-1 F1: the facade's populated-outside-the-shape names (the
+    // fixture mirrors the DraftChunkEndpoint contract).
+    unapprovableExtras?: string[];
+  }>;
   binary?: string;
   binaries?: string[];
   origin?: 'denial' | 'advisor';
@@ -66,6 +82,14 @@ function draftChunk(fixture: DraftChunkFixture): DraftChunkView {
     port: e.port,
     protocol: e.protocol ?? '',
     advisorProposed: e.advisorProposed ?? false,
+    allowedIps: e.allowedIps ?? [],
+    enforcement: e.enforcement ?? 'ENFORCE',
+    tls: e.tls ?? 'UNSPECIFIED',
+    access: e.access ?? 'UNSPECIFIED',
+    // The fixture option carries rule SHAPES (proto-honest); the facade
+    // view carries the COUNT (#178).
+    rules: (e.rules ?? []).length,
+    unapprovableExtras: e.unapprovableExtras ?? [],
   }));
   const binaries = fixture.binaries ?? (fixture.binary ? [fixture.binary] : ['/usr/bin/curl']);
   return {
@@ -482,8 +506,10 @@ describe('POST …/approve', () => {
     });
     expect(res.statusCode).toBe(200);
     // The decided chunk rides the response (round-1 L4): an admin's
-    // approval of a ceiling-blocked host succeeds but #86 keeps the rule
-    // off the sandbox — the decided row is gone from `requests`.
+    // approval of a ceiling-blocked host succeeds and the rule merges
+    // LIVE on the sandbox at approve time (S11 Q4) — the decided row is
+    // gone from `requests`, and #86's ceiling filter re-applies only at
+    // the next composed apply.
     expect(res.json().decided).toEqual({
       chunkId: 'blocked',
       ruleName: 'allow_blocked',
@@ -666,6 +692,365 @@ describe('POST …/approve', () => {
     expectErrorBody(res.json(), 'network_request_unsupported_host');
     expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
     expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+  });
+
+  // #178 — a proposal carrying composer-unrepresentable review fields is
+  // refused 400 `network_request_unapproved_field` for EVERY caller,
+  // before the budget guard, nothing recorded, no gateway decision call.
+  it('allowedIps on an otherwise-approvable endpoint -> 400 network_request_unapproved_field, nothing recorded, no RPC', async () => {
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({
+            chunkId: 'allowlist',
+            endpoints: [{ host: 'example.com', port: 443, allowedIps: ['10.0.0.0/8'] }],
+          }),
+        ],
+      },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'allowlist', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(400);
+    expectErrorBody(res.json(), 'network_request_unapproved_field');
+    expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
+    expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+  });
+
+  it.each([
+    ['enforcement AUDIT', { enforcement: 'AUDIT' }],
+    // The log-and-allow edge: UNSPECIFIED is a refusal, not a default-to-ENFORCE.
+    ['enforcement UNSPECIFIED', { enforcement: 'UNSPECIFIED' }],
+    ['tls SKIP', { tls: 'SKIP' }],
+    ['access READ_ONLY', { access: 'READ_ONLY' }],
+    ['rules count 2', { rules: [{}, {}] }],
+  ])(
+    'a non-default review field (%s) -> 400 network_request_unapproved_field',
+    async (_label, field) => {
+      ctx = await setup({
+        gateway: {
+          chunks: [
+            draftChunk({
+              chunkId: 'flagged',
+              endpoints: [{ host: 'example.com', port: 443, ...field }],
+            }),
+          ],
+        },
+      });
+      const res = await withSession(
+        ctx.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: decideUrl(ctx.agentA, 'flagged', 'approve'),
+        payload: {},
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'network_request_unapproved_field');
+      expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
+      expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+    },
+  );
+
+  it.each([
+    ['a non-empty protocol (graphql)', { protocol: 'graphql' }],
+    ['a credential binding', { unapprovableExtras: ['credentialBinding'] }],
+    [
+      'the uninspected-credential escape hatch',
+      { unapprovableExtras: ['allowUninspectedCredentials'] },
+    ],
+    ['L7 deny rules', { unapprovableExtras: ['denyRules'] }],
+  ])(
+    'an endpoint outside the composer shape (%s) -> 400 network_request_unapproved_field (round-1 F1/F2)',
+    async (_label, field) => {
+      ctx = await setup({
+        gateway: {
+          chunks: [
+            draftChunk({
+              chunkId: 'allowlist-flagged',
+              endpoints: [{ host: 'example.com', port: 443, ...field }],
+            }),
+          ],
+        },
+      });
+      const res = await withSession(
+        ctx.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: decideUrl(ctx.agentA, 'allowlist-flagged', 'approve'),
+        payload: {},
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'network_request_unapproved_field');
+      expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
+      expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+    },
+  );
+
+  it('a clean chunk still approves after the allowlist verdict (round-1 guard)', async () => {
+    ctx = await setup({
+      gateway: { chunks: [draftChunk({ chunkId: 'clean-approve' })] },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'clean-approve', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().decision).toBe('approved');
+    expect(res.json().decided).toEqual({
+      chunkId: 'clean-approve',
+      ruleName: 'allow_clean-approve',
+      blockedByPolicy: false,
+      blockedHosts: [],
+    });
+    const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
+    expect(rows).toEqual([
+      { host: 'example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+    ]);
+  });
+
+  it('an unapprovableExtras name rides the wire and the refusal (round-1 F1: the verdict is unfiltered)', async () => {
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({
+            chunkId: 'extras-wire',
+            endpoints: [{ host: 'example.com', port: 443, unapprovableExtras: ['path'] }],
+          }),
+        ],
+      },
+    });
+    const listed = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'GET', url: requestsUrl(ctx.agentA) });
+    expect(listed.json().requests[0].unapprovableFields).toEqual(['path']);
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'extras-wire', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(400);
+    expectErrorBody(res.json(), 'network_request_unapproved_field');
+    expect(res.json().error.message).toContain('path');
+    expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
+  });
+
+  it('an allowedIps array over 64 entries is cut to 64 + one ellipsis entry on the wire (round-1 F3)', async () => {
+    const many = Array.from({ length: 70 }, (_, i) => `10.${i}.0.0/24`);
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({
+            chunkId: 'many-cidrs',
+            endpoints: [{ host: 'example.com', port: 443, allowedIps: many }],
+          }),
+        ],
+      },
+    });
+    const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: requestsUrl(ctx.agentA) });
+    const ips = res.json().requests[0].endpoints[0].allowedIps as string[];
+    expect(ips.length).toBe(65);
+    expect(ips.slice(0, 64)).toEqual(many.slice(0, 64));
+    expect(ips[64]).toBe('…');
+  });
+
+  it('a MIXED review chunk (one clean endpoint, one with allowedIps) -> 400', async () => {
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({
+            chunkId: 'mixed-review',
+            endpoints: [
+              { host: 'api.example.com', port: 443 },
+              { host: 'example.com', port: 443, allowedIps: ['10.0.0.0/8'] },
+            ],
+          }),
+        ],
+      },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'mixed-review', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(400);
+    expectErrorBody(res.json(), 'network_request_unapproved_field');
+    expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
+    expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+  });
+
+  it('the review-field refusal precedes the budget check (a refused chunk never 409s)', async () => {
+    // The :822 over-budget shape: 505 hosts would cross MAX_RULES; with an
+    // allowedIps flag the 400 must win over the 409.
+    const many = Array.from({ length: 505 }, (_, i) => ({
+      host: `h${i}.example.com`,
+      port: 443,
+    }));
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({
+            chunkId: 'over-budget-flagged',
+            endpoints: many.map((e, i) => (i === 0 ? { ...e, allowedIps: ['10.0.0.0/8'] } : e)),
+          }),
+        ],
+      },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'over-budget-flagged', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(400);
+    expectErrorBody(res.json(), 'network_request_unapproved_field');
+    expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
+  });
+
+  it('ADMIN + allowedIps chunk (open ceiling) -> 400 — the refusal wins over the admin flag', async () => {
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({
+            chunkId: 'admin-flagged',
+            endpoints: [{ host: 'example.com', port: 443, allowedIps: ['10.0.0.0/8'] }],
+          }),
+        ],
+      },
+    });
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'admin-flagged', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(400);
+    expectErrorBody(res.json(), 'network_request_unapproved_field');
+    expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
+    expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+  });
+
+  it('GET carries the review fields for a flagged chunk (unapprovableFields + all five per-endpoint values, round-1 L2)', async () => {
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({
+            chunkId: 'flagged-get',
+            endpoints: [
+              {
+                host: 'example.com',
+                port: 443,
+                allowedIps: ['10.0.0.0/8'],
+                enforcement: 'AUDIT',
+                tls: 'SKIP',
+                access: 'READ_ONLY',
+                rules: [{ path: '/a' }, { path: '/b' }],
+              },
+            ],
+          }),
+        ],
+      },
+    });
+    const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: requestsUrl(ctx.agentA) });
+    expect(res.statusCode).toBe(200);
+    const request = res.json().requests[0];
+    // Fixed order, all five named criteria (the sixth, protocol, rides its
+    // own refusal family above).
+    expect(request.unapprovableFields).toEqual([
+      'allowedIps',
+      'enforcement',
+      'tls',
+      'access',
+      'rules',
+    ]);
+    // Every wire assignment asserted field-for-field (a swapped assignment
+    // among them must not pass).
+    expect(request.endpoints[0]).toEqual({
+      host: 'example.com',
+      port: 443,
+      allowedIps: ['10.0.0.0/8'],
+      enforcement: 'AUDIT',
+      tls: 'SKIP',
+      access: 'READ_ONLY',
+      rules: 2,
+    });
+  });
+
+  it('a clean chunk lists endpoints with EXACTLY {host, port} keys (wire unchanged)', async () => {
+    ctx = await setup({ gateway: { chunks: [draftChunk({ chunkId: 'clean' })] } });
+    const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: requestsUrl(ctx.agentA) });
+    expect(res.statusCode).toBe(200);
+    const request = res.json().requests[0];
+    expect(request.unapprovableFields).toEqual([]);
+    expect(Object.keys(request.endpoints[0]).sort()).toEqual(['host', 'port']);
+  });
+
+  it('an over-long allowedIps entry is cut with the ellipsis inside the 64-char cap', async () => {
+    const long = `${'f'.repeat(70)}.0/8`;
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({
+            chunkId: 'long-cidr',
+            endpoints: [{ host: 'example.com', port: 443, allowedIps: [long] }],
+          }),
+        ],
+      },
+    });
+    const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: requestsUrl(ctx.agentA) });
+    const request = res.json().requests[0];
+    expect(request.endpoints[0].allowedIps[0].length).toBe(64);
+    expect(request.endpoints[0].allowedIps[0].endsWith('…')).toBe(true);
+  });
+
+  it('a flagged chunk is still REJECTABLE -> 200 (the refusal is approve-only)', async () => {
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({
+            chunkId: 'flagged-rejectable',
+            endpoints: [{ host: 'example.com', port: 443, allowedIps: ['10.0.0.0/8'] }],
+          }),
+        ],
+      },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'flagged-rejectable', 'reject'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().decision).toBe('rejected');
+    expect(res.json().decided).toEqual({
+      chunkId: 'flagged-rejectable',
+      ruleName: 'allow_flagged-rejectable',
+      blockedByPolicy: false,
+      blockedHosts: [],
+    });
   });
 
   it('stale token by CODE (connectCode 9, any message) -> 409 network_request_stale', async () => {

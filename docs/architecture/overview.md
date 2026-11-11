@@ -297,8 +297,12 @@ drafts — endpoint hosts normalized with `normalizeAgentHost` before the
 ceiling check and the record, hosts the composer refuses (IP literals,
 wildcards) listed as `unsupportedHosts` and refused 400 for every caller,
 the CALLER's admin flag as the ceiling bypass, a decided-meanwhile
-`FAILED_PRECONDITION` mapped to 409, and `decided` on the decision
-response), the badge counts
+`FAILED_PRECONDITION` mapped to 409, `decided` on the decision
+response, and #178's every-caller 400 `network_request_unapproved_field`
+when a proposed endpoint carries any field outside the composer's
+emitted shape (the ALLOWLIST verdict — the composer's shape is
+`{host, port(s), protocol '', tls UNSPECIFIED, enforcement ENFORCE,
+access UNSPECIFIED, no rules, no allowedIps, advisorProposed}`)), the badge counts
 `agents/network-request-counts.ts` (TTL cache over `getDraftPolicy`, one
 warn per failing read per sweep), #93 (10.4): the admin advanced policy
 panel — `admin/policy.ts`'s `GET /api/admin/agents/:id/policy` (the

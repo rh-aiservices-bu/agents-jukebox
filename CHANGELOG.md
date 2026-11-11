@@ -785,6 +785,27 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   reports list credential hosts as source `credential`, provenance-only
   (never a composed rule). A blocklisted host is refused even under an
   open `['*']` ceiling (#91 deny precedence).
+- Network-request approval now refuses what the console cannot represent
+  (#178, M10.5): `getDraftPolicy` projects each proposed endpoint's review
+  fields (`allowedIps` verbatim/64-bounded on the wire,
+  `enforcement`/`tls`/`access` as proto enum names with an
+  `unknown_<code>` fail-closed fallback, L7 `rules` as a count) and the
+  approve route answers `400 network_request_unapproved_field` for EVERY
+  caller, admins included, before the decision RPC, nothing recorded (no
+  gateway field filter exists; `agent_approved_rules` has no delete path;
+  S11 Q1 probes 9/10). The refusal is an ALLOWLIST of the composer's
+  emitted shape (round 1): any populated proto field outside
+  `{host, port(s), protocol '', tls UNSPECIFIED, enforcement ENFORCE,
+  access UNSPECIFIED, no rules, no allowedIps, advisorProposed}` refuses
+  — credential bindings, the uninspected-credential escape hatch, SigV4
+  signing, L7 deny rules and path/query controls included — so a new
+  gateway field fails closed instead of riding a live merge unshown; the
+  wire's `allowedIps` list is capped at 64 entries with an `…` marker.
+  The review list carries the fields
+  (`unapprovableFields` + per-endpoint values, omitted when at the
+  composer default) and disables Approve with a naming badge; the approval
+  copy now states the live merge (S11 Q4) instead of the stale
+  ceiling-re-applies claim.
 
 - Agent creates on a registered shared volume whose PVC no longer exists
   (#214) now answer `400 shared_volume_pvc_missing` in milliseconds instead

@@ -14,6 +14,26 @@ export type NetworkApplyNote = 'live' | 'new-connections-only' | 'restart-requir
 export interface NetworkRequestEndpoint {
   host: string;
   port: number;
+  // #178 review fields — the proposed rule's fields beyond the composer's
+  // representable shape, omitted when at the composer default (allowedIps
+  // empty; protocol ''; enforcement 'ENFORCE'; tls/access 'UNSPECIFIED';
+  // rules 0), so the wire is unchanged for every chunk the console could
+  // already approve. ANY of these on any endpoint refuses approval
+  // (`network_request_unapproved_field`); `unapprovableFields` on
+  // NetworkRequest is the derived per-request verdict. The refusal is an
+  // ALLOWLIST: an endpoint is approvable only if it carries nothing
+  // outside the composer's emitted shape (`{host, port(s), protocol '',
+  // tls UNSPECIFIED, enforcement ENFORCE, access UNSPECIFIED, no rules,
+  // no allowedIps, advisorProposed}`), so the verdict names may also
+  // include any other populated proto field outside that shape
+  // (`credentialBinding`, `allowUninspectedCredentials`, `denyRules`,
+  // `path`, … — the composer emits none of them). enforcement/tls/access
+  // carry proto enum-value NAMES; rules is the L7 rule count.
+  allowedIps?: string[]; // each entry bounded at 64 characters (…-cut); at most 64 entries (then one `…` entry)
+  enforcement?: string;
+  tls?: string;
+  access?: string;
+  rules?: number;
 }
 
 // One pending draft chunk projected for the review list. The four free-text
@@ -43,6 +63,15 @@ export interface NetworkRequest {
   // (`network_request_unsupported_host`, 400) for every caller, admins
   // included, and the UI shows it as not approvable.
   unsupportedHosts: string[];
+  // #178 — the deduped review-field names (fixed order: allowedIps,
+  // enforcement, tls, access, rules, then any other populated proto field
+  // outside the composer's emitted shape in proto field order) that make
+  // this request unapprovable. Derived backend-side (invariant 8): the UI
+  // badge, the Approve gating and the approve refusal read the same
+  // value. Empty = no review-field refusal — NOT itself approvable: an
+  // `unsupportedHosts` refusal (and the non-admin ceiling) is independent
+  // and can still refuse approval.
+  unapprovableFields: string[];
 }
 
 export interface NetworkRequestsResponse {
@@ -56,9 +85,11 @@ export interface NetworkRequestsResponse {
 // decided chunk — no second RPC. `policyVersion`/`policyHash` come from the
 // approve result; a rejection is a void RPC, so both are null there.
 // `decided` describes the chunk as it read at decide time: an admin's
-// approval of a ceiling-blocked host succeeds, but #86 keeps the rule off
-// the sandbox until the admin policy admits the host, and the UI must say so
-// (the decided row is gone from `requests`, so it cannot be inferred).
+// approval of a ceiling-blocked host succeeds and merges the rule live
+// (S11 Q4) — the next composed apply (config PUT / recreate) closes the
+// blocked hosts again until the admin policy admits them, and the UI must
+// say so (the decided row is gone from `requests`, so it cannot be
+// inferred).
 export interface NetworkRequestDecided {
   chunkId: string;
   ruleName: string;

@@ -152,6 +152,7 @@ export function makeNetworkRequest(over: Partial<NetworkRequest> = {}): NetworkR
     blockedByPolicy: true,
     blockedHosts: ['github.com'],
     unsupportedHosts: [],
+    unapprovableFields: [],
     ...over,
   };
 }

@@ -16,7 +16,16 @@
 // refuses is collected into the wire `unsupportedHosts` and the decision
 // is refused with 400 `network_request_unsupported_host` for every
 // caller, admins included — the store has no delete path, so a recorded
-// unsupported host would permanently break every composition site.
+// unsupported host would permanently break every composition site. #178:
+// the same every-caller 400 refusal (`network_request_unapproved_field`)
+// covers a proposal carrying composer-unrepresentable review fields
+// before the decision RPC. Round 1 (review F1): the verdict is an
+// ALLOWLIST over the composer's emitted shape (client.ts
+// composeNetworkPolicies) — an endpoint is approvable only if it carries
+// nothing outside `{host, port(s), protocol '', tls UNSPECIFIED,
+// enforcement ENFORCE, access UNSPECIFIED, no rules, no allowedIps,
+// advisorProposed}`; the six named criteria below plus the facade's
+// `unapprovableExtras` (every OTHER populated proto field) refuse.
 //
 // applyNote mapping — one source, `deriveApplyNote()`: derived from #86's
 // shipped `NETWORK_POLICY_APPLY` (policy/network.ts) —
@@ -40,6 +49,7 @@ import {
   type NetworkApplyNote,
   type NetworkRequest,
   type NetworkRequestDecisionResponse,
+  type NetworkRequestEndpoint,
   type NetworkRequestsResponse,
   normalizeAgentHost,
 } from '@agents-jukebox/shared';
@@ -62,6 +72,7 @@ import {
   NETWORK_REQUEST_NOT_FOUND,
   NETWORK_REQUEST_RULE_BUDGET_EXCEEDED,
   NETWORK_REQUEST_STALE,
+  NETWORK_REQUEST_UNAPPROVED_FIELD,
   NETWORK_REQUEST_UNSUPPORTED_HOST,
   NETWORK_REQUESTS_UNAVAILABLE,
 } from './access.js';
@@ -134,6 +145,21 @@ function boundText(v: string, max = 4096): string {
   return v.length > max ? `${v.slice(0, max - 1)}…` : v;
 }
 
+// #178 — the wire bound for a gateway-drafted `allowedIps` CIDR entry
+// (the AGENT_HOST_MAX_LENGTH pattern): an IPv4/IPv6 CIDR tops out at 51
+// characters; 64 leaves headroom, and the cut is marked like every other
+// gateway-authored string.
+const NETWORK_CIDR_MAX_LENGTH = 64;
+
+// #178 r1 (review F3) — the wire bound for a gateway-drafted `allowedIps`
+// ARRAY: each entry is 64-bounded above, but the count is not, and the
+// values ride every GET and both decision responses; `ports[]` expansion
+// multiplies the array per expanded entry (#184 note). The composer never
+// emits allowedIps (a non-empty array is already a refusal), so 64
+// entries + one `…` marker bounds the wire without hiding that the
+// proposal carried more.
+const NETWORK_ALLOWED_IPS_MAX_COUNT = 64;
+
 // Local twin of validation.ts's module-private helpers (validation.ts stays
 // untouched; the loop pattern is validation.ts:69-77 — noControlCharactersInRegex
 // is why it is a loop).
@@ -199,11 +225,14 @@ function projectChunk(chunk: DraftChunkView, ceiling: NetworkCeiling): NetworkRe
   // Normalize every endpoint host once — the SAME helper the #86 composer
   // runs (normalizeAgentHost, shared/src/agent-config.ts) so the flag can
   // never disagree with the composed rule (spec constraint): an exact
-  // lowercase compare only after trim+lowercase.
-  const endpoints = chunk.endpoints.map(({ host, port }) => ({
-    host,
-    port,
-    normalized: normalizeAgentHost(host),
+  // lowercase compare only after trim+lowercase. The raw DraftChunkEndpoint
+  // rides along for the #178 review fields (allowedIps/enforcement/tls/
+  // access/rules/unapprovableExtras — per-endpoint on the facade view).
+  const endpoints = chunk.endpoints.map((e) => ({
+    host: e.host,
+    port: e.port,
+    review: e,
+    normalized: normalizeAgentHost(e.host),
   }));
   // Hosts the console cannot represent in a composed policy — an IP
   // literal, a `*.` wildcard, anything normalizeAgentHost rejects. #86's
@@ -231,10 +260,68 @@ function projectChunk(chunk: DraftChunkView, ceiling: NetworkCeiling): NetworkRe
         .map((e) => e.normalized as string),
     ),
   );
+  // #178 — the review-field verdict over the supported endpoints, in a
+  // fixed order. enforcement ≠ 'ENFORCE' refuses (UNSPECIFIED included:
+  // the proto default is log-and-allow — S11 probe 10); unknown enum
+  // names (`unknown_<code>`) fail closed. Mirrors the blockedHosts
+  // derivation. An unsupported host is refused first, so its fields are
+  // moot — the verdict covers only what the wire lists.
+  // Round 1 (review F1/F2): the verdict is an ALLOWLIST of the composer's
+  // emitted shape — the five criteria below PLUS `protocol` (any non-''
+  // protocol is an L7 surface the console cannot compose; the composer
+  // writes `protocol: ''`) PLUS the facade's `unapprovableExtras` (every
+  // OTHER populated proto field outside the shape — credential binding,
+  // SigV4 signing, the uninspected-credential escape hatch, deny rules,
+  // L7 path/query controls, … — named after the proto field, proto field
+  // order). An endpoint is approvable only if it trips none of these.
+  const unapprovable = new Set<string>();
+  for (const e of supported) {
+    if (e.review.allowedIps.length > 0) unapprovable.add('allowedIps');
+    if (e.review.protocol !== '') unapprovable.add('protocol');
+    if (e.review.enforcement !== 'ENFORCE') unapprovable.add('enforcement');
+    if (e.review.tls !== 'UNSPECIFIED') unapprovable.add('tls');
+    if (e.review.access !== 'UNSPECIFIED') unapprovable.add('access');
+    if (e.review.rules > 0) unapprovable.add('rules');
+    for (const extra of e.review.unapprovableExtras) unapprovable.add(extra);
+  }
+  const unapprovableFields = [
+    'allowedIps',
+    'protocol',
+    'enforcement',
+    'tls',
+    'access',
+    'rules',
+  ].filter((f) => unapprovable.has(f));
+  // Extras ride through AFTER the named criteria, in the facade's proto
+  // field order (unfiltered — a new field family can never be dropped by
+  // an ordering merge).
+  for (const f of unapprovable) {
+    if (!unapprovableFields.includes(f)) unapprovableFields.push(f);
+  }
   const request: NetworkRequest = {
     chunkId: chunk.chunkId,
     ruleName: chunk.ruleName,
-    endpoints: supported.map((e) => ({ host: e.normalized as string, port: e.port })),
+    endpoints: supported.map((e) => {
+      // #178 — the review fields ride the supported subset, omitted when
+      // at the composer default so the wire is byte-identical for every
+      // chunk the console could already approve; each allowedIps entry is
+      // bounded like every other gateway-authored string, and the array
+      // itself is capped at 64 entries with a `…` overflow marker (review
+      // F3: the count was unbounded, and ports[] expansion multiplies it).
+      const endpoint: NetworkRequestEndpoint = { host: e.normalized as string, port: e.port };
+      if (e.review.allowedIps.length > 0) {
+        const ips = e.review.allowedIps.map((ip) => boundText(ip, NETWORK_CIDR_MAX_LENGTH));
+        endpoint.allowedIps =
+          ips.length > NETWORK_ALLOWED_IPS_MAX_COUNT
+            ? [...ips.slice(0, NETWORK_ALLOWED_IPS_MAX_COUNT), '…']
+            : ips;
+      }
+      if (e.review.enforcement !== 'ENFORCE') endpoint.enforcement = e.review.enforcement;
+      if (e.review.tls !== 'UNSPECIFIED') endpoint.tls = e.review.tls;
+      if (e.review.access !== 'UNSPECIFIED') endpoint.access = e.review.access;
+      if (e.review.rules > 0) endpoint.rules = e.review.rules;
+      return endpoint;
+    }),
     binary: chunk.binary,
     origin: chunk.origin,
     stage: chunk.stage,
@@ -248,6 +335,7 @@ function projectChunk(chunk: DraftChunkView, ceiling: NetworkCeiling): NetworkRe
     blockedHosts,
     blockedByPolicy: blockedHosts.length > 0,
     unsupportedHosts,
+    unapprovableFields,
   };
   if (chunk.supersedesChunkId !== '') {
     request.supersedesChunkId = chunk.supersedesChunkId;
@@ -389,12 +477,35 @@ export function registerNetworkRequestRoutes(
       // relationship role — decideAgentAccess projects owner first, so an
       // admin who owns the agent is `role: 'owner'` and a `role !==
       // 'admin'` check would refuse them (round-1 H2). An admin may
-      // approve: the row is recorded and the gateway merges the rule, but
-      // #86's ceiling filter keeps the composed rule off the sandbox until
-      // the admin policy admits the host — no composition special-case.
+      // approve: the row is recorded and the gateway merges the rule
+      // LIVE (S11 Q4) — a ceiling-blocked host OPENS on the sandbox at
+      // approve time; #86's ceiling filter re-applies only at the next
+      // composed apply (config PUT / recreate), which closes it again
+      // until the admin policy admits the host — no composition
+      // special-case.
       const caller = callerFromRequest(req, adminGroup);
       if (!caller.admin && projectedChunk.blockedHosts.length > 0) {
         return reply.code(403).send(NETWORK_REQUEST_BLOCKED_BY_POLICY);
+      }
+      // #178 — a proposal carrying fields the composer cannot represent is
+      // refused for EVERY caller, admins included, BEFORE any gateway call
+      // — `agent_approved_rules` has no delete path, and the gateway's
+      // approve RPC has no field filter (ApproveDraftChunkRequest carries
+      // chunkId + reviewToken only), so approving would merge the FULL
+      // proposed rule live. Round 1 (review F1): the verdict is an
+      // ALLOWLIST of the composer's emitted shape (projectChunk) — any
+      // populated proto field outside it (an allowlist replacing the SSRF
+      // check, S11 probe 9; unset enforcement log-and-allow, probe 10; a
+      // credential binding, the uninspected-credential escape hatch, L7
+      // controls, …) refuses, not a denylist of five names. 400 —
+      // the caller asked the console to store something it cannot
+      // represent. Placement after the ceiling check is the spec's pin
+      // (Decision 7): a non-admin on a blocked host gets the ceiling 403
+      // first; both refuse and record nothing.
+      if (projectedChunk.unapprovableFields.length > 0) {
+        return reply
+          .code(400)
+          .send(NETWORK_REQUEST_UNAPPROVED_FIELD(projectedChunk.unapprovableFields));
       }
       // Budget (#171, approve only): the composed policy's `MAX_RULES`
       // budget is a capacity invariant, not an authorization grant — it
@@ -404,8 +515,9 @@ export function registerNetworkRequestRoutes(
       // effective-policy report, the PUT live apply and every recreate).
       // The projection is ceiling-blind (`withinRuleBudget` composes with
       // `globalAllow: ['*']`): an admin's approval of a ceiling-blocked
-      // host IS recorded today and composes the moment the admin policy
-      // admits the host, so blocked rows must be budgeted now.
+      // host IS recorded today and merges the rule live (S11 Q4) — the
+      // host opens now, before any admin-policy admission — so blocked
+      // rows must be budgeted now.
       // Conservative by design — the guard may refuse an approval whose
       // true composed count would fit today (accepted trade-off). 409 +
       // nothing recorded (the same every-caller shape as the
@@ -520,9 +632,9 @@ export function registerNetworkRequestRoutes(
       // Response computed locally — remaining chunks (fetched set minus
       // the decided one), no second RPC. `decided` carries the decided
       // chunk as it read at decide time (an admin's approval of a
-      // ceiling-blocked host succeeds, but the composed rule stays off the
-      // sandbox until the admin policy admits the host — the decided row
-      // is gone from `requests`, so it cannot be inferred).
+      // ceiling-blocked host succeeds and merges the rule live — the note
+      // above says so; the decided row is gone from `requests`, so it
+      // cannot be inferred).
       const remaining = policy.chunks.filter((c) => c.chunkId !== req.params.chunkId);
       const projected = projectRequests(remaining, ceiling);
       const response: NetworkRequestDecisionResponse = {

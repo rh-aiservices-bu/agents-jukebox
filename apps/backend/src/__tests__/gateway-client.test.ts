@@ -773,8 +773,58 @@ describe('#111 draft policy', () => {
             protocol: 'rest',
             ports: [80, 443],
             advisorProposed: true,
+            // #178 review fields (proto-honest): endpoint 1 is clean.
+            // Round-1 F1: every field the facade reads is materialized
+            // (the raw path decodes a full proto message — implicit
+            // scalars arrive at their zero values, never undefined).
+            allowedIps: [],
+            enforcement: 1,
+            tls: 0,
+            access: 0,
+            rules: [],
+            denyRules: [],
+            allowEncodedSlash: false,
+            persistedQueries: '',
+            graphqlPersistedQueries: {},
+            graphqlMaxBodyBytes: 0,
+            path: '',
+            websocketCredentialRewrite: false,
+            requestBodyCredentialRewrite: false,
+            credentialSigning: '',
+            signingService: '',
+            signingRegion: '',
+            jsonRpcMaxBodyBytes: 0,
+            providerCredentialed: false,
+            tokenGrantOwner: '',
           },
-          { host: 'api.example.com', port: 8443, protocol: '', ports: [], advisorProposed: false },
+          {
+            host: 'api.example.com',
+            port: 8443,
+            protocol: '',
+            ports: [],
+            advisorProposed: false,
+            // Endpoint 2 carries non-default fields so the mapping asserts
+            // verbatim copies (allowedIps) and enum-name mapping.
+            allowedIps: ['10.0.0.0/8', 'fd00::/8'],
+            enforcement: 2,
+            tls: 1,
+            access: 3,
+            rules: [{ path: '/usr/bin/curl' }, { path: '/usr/bin/wget' }],
+            denyRules: [],
+            allowEncodedSlash: false,
+            persistedQueries: '',
+            graphqlPersistedQueries: {},
+            graphqlMaxBodyBytes: 0,
+            path: '',
+            websocketCredentialRewrite: false,
+            requestBodyCredentialRewrite: false,
+            credentialSigning: '',
+            signingService: '',
+            signingRegion: '',
+            jsonRpcMaxBodyBytes: 0,
+            providerCredentialed: false,
+            tokenGrantOwner: '',
+          },
         ],
         binaries: [{ path: '/usr/bin/curl' }],
       },
@@ -980,10 +1030,45 @@ describe('#111 draft policy', () => {
 
     // ports[] non-empty wins over the single port: one entry per port,
     // protocol copied; the ports-empty endpoint falls back to `port`.
+    // #178: the five review fields ride EVERY expanded entry, built fresh
+    // per entry (enums mapped to proto value NAMES, rules as the count,
+    // allowedIps verbatim); round-1 F1 adds `unapprovableExtras` (the
+    // populated-outside-the-shape names — empty for these proto-honest
+    // fixtures, which populate nothing outside the shape).
     expect(chunk.endpoints).toEqual([
-      { host: 'github.com', port: 80, protocol: 'rest' },
-      { host: 'github.com', port: 443, protocol: 'rest' },
-      { host: 'api.example.com', port: 8443, protocol: '' },
+      {
+        host: 'github.com',
+        port: 80,
+        protocol: 'rest',
+        allowedIps: [],
+        enforcement: 'ENFORCE',
+        tls: 'UNSPECIFIED',
+        access: 'UNSPECIFIED',
+        rules: 0,
+        unapprovableExtras: [],
+      },
+      {
+        host: 'github.com',
+        port: 443,
+        protocol: 'rest',
+        allowedIps: [],
+        enforcement: 'ENFORCE',
+        tls: 'UNSPECIFIED',
+        access: 'UNSPECIFIED',
+        rules: 0,
+        unapprovableExtras: [],
+      },
+      {
+        host: 'api.example.com',
+        port: 8443,
+        protocol: '',
+        allowedIps: ['10.0.0.0/8', 'fd00::/8'],
+        enforcement: 'AUDIT',
+        tls: 'SKIP',
+        access: 'FULL',
+        rules: 2,
+        unapprovableExtras: [],
+      },
     ]);
     expect(chunk.origin).toBe('advisor');
     expect(chunk.firstSeen).toBe(new Date(500).toISOString());
@@ -1005,6 +1090,144 @@ describe('#111 draft policy', () => {
     // A plain rpc failure, and a non-FailedPrecondition code, are not stale.
     expect(isStaleDraftDecision(new SdkError('rpc', 'gateway down'))).toBe(false);
     expect(isStaleDraftDecision(new SdkError('rpc', 'internal', { connectCode: 13 }))).toBe(false);
+  });
+  // #178 — per-field enum-name mapping (the `unknown phase code`
+  // precedent): a newer gateway code maps to `unknown_<code>` and fails
+  // the refusal criteria CLOSED.
+  function draftPolicyChunkWithEndpoint(
+    endpoint: Record<string, unknown>,
+  ): Record<string, unknown> {
+    const base = policyChunkFixture() as {
+      proposedRule: Record<string, unknown>;
+    };
+    return {
+      ...base,
+      proposedRule: { ...base.proposedRule, endpoints: [endpoint] },
+    };
+  }
+
+  const ENDPOINT_BASE = {
+    host: 'github.com',
+    port: 443,
+    protocol: '',
+    ports: [] as number[],
+    advisorProposed: false,
+    allowedIps: [] as string[],
+    enforcement: 1,
+    tls: 0,
+    access: 0,
+    rules: [] as Array<{ path: string }>,
+    // Round-1 F1: every field the facade reads is materialized (the raw
+    // path decodes a full proto message — implicit scalars arrive at
+    // their zero values, never undefined).
+    denyRules: [] as Array<{ path: string }>,
+    allowEncodedSlash: false,
+    persistedQueries: '',
+    graphqlPersistedQueries: {},
+    graphqlMaxBodyBytes: 0,
+    path: '',
+    websocketCredentialRewrite: false,
+    requestBodyCredentialRewrite: false,
+    credentialSigning: '',
+    signingService: '',
+    signingRegion: '',
+    jsonRpcMaxBodyBytes: 0,
+    providerCredentialed: false,
+    tokenGrantOwner: '',
+  };
+
+  async function mapSingleEndpoint(endpoint: Record<string, unknown>) {
+    const getDraftPolicy = vi.fn().mockResolvedValue({
+      chunks: [draftPolicyChunkWithEndpoint(endpoint)],
+      rollingSummary: '',
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { getDraftPolicy } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+    const view = await gateway.getDraftPolicy(SANDBOX);
+    return view.chunks[0]?.endpoints[0];
+  }
+
+  it.each([
+    [0, 'UNSPECIFIED'],
+    [1, 'ENFORCE'],
+    [2, 'AUDIT'],
+    [99, 'unknown_99'],
+  ] as const)('enforcement %i maps to %s (fail-closed fallback)', async (code, name) => {
+    const endpoint = await mapSingleEndpoint({ ...ENDPOINT_BASE, enforcement: code });
+    expect(endpoint?.enforcement).toBe(name);
+  });
+
+  it.each([
+    [0, 'UNSPECIFIED'],
+    [1, 'SKIP'],
+  ] as const)('tls %i maps to %s', async (code, name) => {
+    const endpoint = await mapSingleEndpoint({ ...ENDPOINT_BASE, tls: code });
+    expect(endpoint?.tls).toBe(name);
+  });
+
+  it.each([
+    [0, 'UNSPECIFIED'],
+    [3, 'FULL'],
+  ] as const)('access %i maps to %s', async (code, name) => {
+    const endpoint = await mapSingleEndpoint({ ...ENDPOINT_BASE, access: code });
+    expect(endpoint?.access).toBe(name);
+  });
+
+  it('rules map to their count and allowedIps copy verbatim', async () => {
+    const endpoint = await mapSingleEndpoint({
+      ...ENDPOINT_BASE,
+      allowedIps: ['10.0.0.0/8'],
+      rules: [{ path: '/a' }, { path: '/b' }],
+    });
+    expect(endpoint?.rules).toBe(2);
+    expect(endpoint?.allowedIps).toEqual(['10.0.0.0/8']);
+  });
+
+  it('ports-precedence maps one expanded entry with the review fields', async () => {
+    const endpoint = await mapSingleEndpoint({
+      ...ENDPOINT_BASE,
+      port: 0,
+      ports: [80, 443],
+    });
+    expect(endpoint).toEqual({
+      host: 'github.com',
+      port: 80,
+      protocol: '',
+      allowedIps: [],
+      enforcement: 'ENFORCE',
+      tls: 'UNSPECIFIED',
+      access: 'UNSPECIFIED',
+      rules: 0,
+      unapprovableExtras: [],
+    });
+  });
+
+  // Round-1 F1: populated fields outside the composer's emitted shape are
+  // projected as NAMES (proto field order) for the route's allowlist
+  // verdict — the fields themselves stay unprojected.
+  it('unapprovableExtras names every populated field outside the composer shape, in proto field order', async () => {
+    const endpoint = await mapSingleEndpoint({
+      ...ENDPOINT_BASE,
+      denyRules: [{ path: '/x' }],
+      path: '/repos/**',
+      credentialSigning: 'sigv4',
+      credentialBinding: { provider: 'm8-maas' },
+      allowUninspectedCredentials: true,
+    });
+    expect(endpoint?.unapprovableExtras).toEqual([
+      'denyRules',
+      'path',
+      'credentialSigning',
+      'credentialBinding',
+      'allowUninspectedCredentials',
+    ]);
+  });
+
+  it('a composer-clean endpoint projects unapprovableExtras [] (round-1 F1: clean stays approvable)', async () => {
+    const endpoint = await mapSingleEndpoint({ ...ENDPOINT_BASE });
+    expect(endpoint?.unapprovableExtras).toEqual([]);
   });
 });
 

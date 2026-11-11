@@ -128,6 +128,27 @@ export const NETWORK_REQUEST_UNSUPPORTED_HOST: AgentErrorBody = agentError(
   'network_request_unsupported_host',
   'this request cannot be approved: its host cannot be represented in a network policy (a network policy needs a hostname, not an IP address, a wildcard or an unnamed endpoint)',
 );
+// #178 — a proposal carrying fields the console cannot represent in a
+// composed policy is refused: the verdict is an ALLOWLIST of the
+// composer's emitted shape (client.ts composeNetworkPolicies doc) —
+// non-empty allowedIps (replaces the SSRF internal-IP check — S11 probe
+// 9), enforcement ≠ ENFORCE (unset is log-and-allow — S11 probe 10), tls
+// ≠ UNSPECIFIED, an access preset, L7 rules, a non-empty protocol, and
+// ANY other populated proto field outside that shape (credential binding,
+// SigV4 signing, the uninspected-credential escape hatch, deny rules, L7
+// path/query controls, …). Approving one would record a row that
+// breaks every composition path (`agent_approved_rules` has no delete
+// path) and merge a live rule the console cannot model. Refused for
+// EVERY caller, admins included, BEFORE the decision RPC — the same
+// every-caller shape as the unsupported-host refusal above. 400: the
+// caller asked the console to store something it cannot represent. Field
+// NAMES are derived from the gateway's proto fields, not caller input —
+// echoing them is safe (invariant 3).
+export const NETWORK_REQUEST_UNAPPROVED_FIELD = (fields: readonly string[]): AgentErrorBody =>
+  agentError(
+    'network_request_unapproved_field',
+    `this request cannot be approved: the proposal carries ${fields.join(', ')}, which the console cannot represent in a network policy`,
+  );
 // #171 — the approval budget: the composed policy's `MAX_RULES` budget is
 // a capacity invariant, not an authorization grant, so the refusal binds
 // every caller, admins included (the ceiling bypass is an authorization

@@ -170,7 +170,11 @@ dropped with a caller-supplied warn naming the agent and host instead of
 failing the composition (log-only; the baseline/agent fail-loud throws
 stay), and an approval whose ceiling-blind projection would exceed
 `MAX_RULES` (512) is refused 409 `network_request_rule_budget_exceeded`
-for every caller, nothing recorded. The frontend list is the second commit of the same PR. The
+for every caller, nothing recorded; #178's allowlist verdict additionally
+refuses 400 `network_request_unapproved_field` for every caller when a
+proposed endpoint carries any field outside the composer's emitted shape
+(a credential binding, the uninspected-credential escape hatch, SigV4
+signing, L7 controls, …), nothing recorded. The frontend list is the second commit of the same PR. The
 decision's deterministic `requestId` is a UUIDv5 salted with the
 chunk's `review_token`, so a re-approval of a stale, same-named chunk
 after a recreate is a new intent rather than a replay of the previous

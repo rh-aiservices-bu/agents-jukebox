@@ -16,6 +16,7 @@ import {
   type GetDraftHistoryResponse,
   type GetDraftPolicyResponse,
   NetworkAccessPreset,
+  type NetworkEndpoint,
   NetworkEnforcementMode,
   NetworkTlsMode,
   type PolicyChunk,
@@ -182,6 +183,73 @@ const DELETION_OUTCOME_NAMES: Record<DeletionOutcome, string> = {
   [DeletionOutcome.ACCEPTED]: 'accepted',
   [DeletionOutcome.ALREADY_ABSENT]: 'already_absent',
 };
+// #178 — proto enum value → generated NAME for the three NetworkEndpoint
+// review enums (the PHASE_NAME_BY_CODE pattern). Names (not raw values)
+// continue onto the shared network-request wire; `networkEnumName`'s
+// `unknown_<code>` fallback for a newer gateway code fails the #178
+// refusal criteria closed (any name ≠ 'ENFORCE'/'UNSPECIFIED' refuses).
+const ENFORCEMENT_NAME_BY_CODE: Record<NetworkEnforcementMode, string> = {
+  [NetworkEnforcementMode.UNSPECIFIED]: 'UNSPECIFIED',
+  [NetworkEnforcementMode.ENFORCE]: 'ENFORCE',
+  [NetworkEnforcementMode.AUDIT]: 'AUDIT',
+};
+const TLS_NAME_BY_CODE: Record<NetworkTlsMode, string> = {
+  [NetworkTlsMode.UNSPECIFIED]: 'UNSPECIFIED',
+  [NetworkTlsMode.SKIP]: 'SKIP',
+  [NetworkTlsMode.TERMINATE]: 'TERMINATE',
+  [NetworkTlsMode.PASSTHROUGH]: 'PASSTHROUGH',
+};
+const ACCESS_NAME_BY_CODE: Record<NetworkAccessPreset, string> = {
+  [NetworkAccessPreset.UNSPECIFIED]: 'UNSPECIFIED',
+  [NetworkAccessPreset.READ_ONLY]: 'READ_ONLY',
+  [NetworkAccessPreset.READ_WRITE]: 'READ_WRITE',
+  [NetworkAccessPreset.FULL]: 'FULL',
+};
+function networkEnumName<T extends number>(names: Record<T, string>, code: number): string {
+  return names[code as T] ?? `unknown_${code}`;
+}
+
+/**
+ * #178 r1 (review F1) — the ALLOWLIST's facade half: the composer's
+ * emitted endpoint shape is `{host, port(s), protocol '', tls UNSPECIFIED,
+ * enforcement ENFORCE, access UNSPECIFIED, no rules, no allowedIps,
+ * advisorProposed}` (composeNetworkPolicies above), so EVERY other
+ * populated field on a NetworkEndpoint (sandbox_pb fields 10-27 — deny
+ * rules, L7 path/persisted-query controls, the credential rewrites, SigV4
+ * signing, MCP options, the credential binding, the uninspected-credential
+ * escape hatch, the gateway-derived markers) must refuse approval. This
+ * projects WHICH of those fields a drafted endpoint populates, named after
+ * the proto field (the generated camelCase names), in proto field order;
+ * `unknown_fields` covers field numbers this SDK build does not know (a
+ * newer gateway fails closed, the `unknown_<code>` enum precedent). The
+ * route (agents/network-requests.ts) folds the names into the wire's
+ * `unapprovableFields` after its own six criteria (the five review fields
+ * + protocol — those it checks over the fields projected below); anything
+ * this list carries rides through unfiltered, so the merge can never drop
+ * a name.
+ */
+function unapprovableExtras(e: NetworkEndpoint): string[] {
+  const extras: string[] = [];
+  if (e.denyRules.length > 0) extras.push('denyRules');
+  if (e.allowEncodedSlash) extras.push('allowEncodedSlash');
+  if (e.persistedQueries !== '') extras.push('persistedQueries');
+  if (Object.keys(e.graphqlPersistedQueries).length > 0) extras.push('graphqlPersistedQueries');
+  if (e.graphqlMaxBodyBytes !== 0) extras.push('graphqlMaxBodyBytes');
+  if (e.path !== '') extras.push('path');
+  if (e.websocketCredentialRewrite) extras.push('websocketCredentialRewrite');
+  if (e.requestBodyCredentialRewrite) extras.push('requestBodyCredentialRewrite');
+  if (e.credentialSigning !== '') extras.push('credentialSigning');
+  if (e.signingService !== '') extras.push('signingService');
+  if (e.signingRegion !== '') extras.push('signingRegion');
+  if (e.jsonRpcMaxBodyBytes !== 0) extras.push('jsonRpcMaxBodyBytes');
+  if (e.mcp !== undefined) extras.push('mcp');
+  if (e.credentialBinding !== undefined) extras.push('credentialBinding');
+  if (e.allowUninspectedCredentials) extras.push('allowUninspectedCredentials');
+  if (e.providerCredentialed) extras.push('providerCredentialed');
+  if (e.tokenGrantOwner !== '') extras.push('tokenGrantOwner');
+  if ((e.$unknown?.length ?? 0) > 0) extras.push('unknown_fields');
+  return extras;
+}
 
 /** #181 — raw `Sandbox` (openshell_pb.d.ts:464-490) projected to the
  *  structural `SandboxSummary`, field-for-field (the curated-mapped
@@ -264,14 +332,40 @@ function timestampToIso(
  * (proto doc sandbox_pb.d.ts:324-326 — one entry per port, protocol
  * copied; else the port as-is). `origin` is `'advisor'` iff any endpoint
  * carries `advisorProposed` (proto sandbox_pb.d.ts:403).
+ *
+ * #178 — every endpoint additionally carries the five review fields
+ * ALWAYS (structural, field-for-field, `mapProfileLive` style): the raw
+ * `allowedIps`, the three enums as proto value NAMES (`networkEnumName`)
+ * and the L7 rule COUNT. The #178 approve refusal in
+ * `agents/network-requests.ts` reads them; the wire projection there
+ * decides what the shared shape omits. Round 1 (review F1): every
+ * endpoint also carries `unapprovableExtras` (`unapprovableExtras()`
+ * above) — the NAMES of the fields populated outside the composer's
+ * emitted shape, the allowlist's facade half. Those fields themselves
+ * (sandbox_pb 10-17, 19-27) are still not projected in detail — no
+ * consumer beyond the refusal name; #112's enablement must re-check the
+ * proposal schema before enabling advisor proposals.
  */
 function mapDraftChunk(chunk: PolicyChunk): DraftChunkView {
   const proposed = chunk.proposedRule;
-  const endpoints: DraftChunkEndpoint[] = (proposed?.endpoints ?? []).flatMap((e) =>
-    e.ports.length > 0
-      ? e.ports.map((port) => ({ host: e.host, port, protocol: e.protocol }))
-      : [{ host: e.host, port: e.port, protocol: e.protocol }],
-  );
+  const endpoints: DraftChunkEndpoint[] = (proposed?.endpoints ?? []).flatMap((e) => {
+    // Built FRESH per expanded entry — no shared array references
+    // between entries (each wire endpoint is independently mutable).
+    const review = (): Pick<
+      DraftChunkEndpoint,
+      'allowedIps' | 'enforcement' | 'tls' | 'access' | 'rules' | 'unapprovableExtras'
+    > => ({
+      allowedIps: [...e.allowedIps],
+      enforcement: networkEnumName(ENFORCEMENT_NAME_BY_CODE, e.enforcement),
+      tls: networkEnumName(TLS_NAME_BY_CODE, e.tls),
+      access: networkEnumName(ACCESS_NAME_BY_CODE, e.access),
+      rules: e.rules.length,
+      unapprovableExtras: unapprovableExtras(e),
+    });
+    return e.ports.length > 0
+      ? e.ports.map((port) => ({ host: e.host, port, protocol: e.protocol, ...review() }))
+      : [{ host: e.host, port: e.port, protocol: e.protocol, ...review() }];
+  });
   return {
     chunkId: chunk.id,
     status: chunk.status,
@@ -710,11 +804,27 @@ export interface ProviderInit {
 
 /** One proposed endpoint of a draft chunk (`NetworkEndpoint`, proto
  *  sandbox_pb.d.ts:263-331): `ports[]` non-empty takes precedence over the
- *  single `port` (proto doc :324-326), one entry per port. */
+ *  single `port` (proto doc :324-326), one entry per port.
+ *
+ *  #178 review fields, carried ALWAYS (the facade is faithful; the wire
+ *  projection in agents/network-requests.ts decides omission):
+ *  `allowedIps` verbatim, `enforcement`/`tls`/`access` as proto
+ *  enum-value NAMES (`networkEnumName` — unknown gateway codes become
+ *  `unknown_<code>`), `rules` as the L7 rule COUNT (the shapes have no
+ *  console consumer). Round 1 (review F1): `unapprovableExtras` names
+ *  every OTHER populated proto field outside the composer's emitted
+ *  shape (`unapprovableExtras()` above, proto field order) — the
+ *  allowlist verdict's facade half. */
 export interface DraftChunkEndpoint {
   host: string;
   port: number;
   protocol: string;
+  allowedIps: string[];
+  enforcement: string;
+  tls: string;
+  access: string;
+  rules: number;
+  unapprovableExtras: string[];
 }
 
 /**

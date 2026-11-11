@@ -190,8 +190,8 @@ the agent row, never input).
 
 Success: 200 `NetworkRequestsResponse`
 (`packages/shared/src/network-requests.ts`): `requests[]` — one entry per
-pending chunk with `chunkId`, `ruleName`, `endpoints` (`{host, port}`),
-`binary`, `origin` (`denial` | `advisor`), `stage`,
+pending chunk with `chunkId`, `ruleName`, `endpoints`, `binary`,
+`origin` (`denial` | `advisor`), `stage`,
 `supersedesChunkId?` (omitted when empty), the four free-text fields
 `rationale`/`securityNotes`/`validationResult`/`applicationError` (each
 bounded at 4096 characters total, the cut marked with an `…` suffix),
@@ -201,8 +201,10 @@ projection: every endpoint host is normalized with `normalizeAgentHost`
 the composed rule) before the `adminCeilingAllows` compare —
 `blockedHosts` is the deduped normalized subset outside
 `networkPolicy.globalAllow` (fail-closed) and `blockedByPolicy` =
-`blockedHosts.length > 0`. `endpoints` carries the representable,
-normalized subset (`host` and `port` as the composer will read them), so a
+`blockedHosts.length > 0`. `endpoints` (one entry per supported
+endpoint: `host` + `port` as the composer will read them, plus the #178
+review fields below when off their composer default) carries the
+representable, normalized subset, so a
 chunk whose endpoints are all unrepresentable is listed with an empty
 `endpoints` array. Endpoint hosts the console cannot represent in a
 composed policy — an IP literal, a `*.` wildcard, an endpoint without a
@@ -213,6 +215,20 @@ excluded from `blockedHosts`; any such endpoint makes the request not
 approvable (400 on the approve route, see below). `pendingCount` =
 `requests.length`; `applyNote` is derived from #86's shipped
 `NETWORK_POLICY_APPLY` (`'live'` on 0.1.5); `sandboxPresent` is `true`.
+Each endpoint may also carry the #178 review fields — `allowedIps` (each
+entry bounded at 64 characters with an `…` cut), `enforcement`/`tls`/
+`access` (proto enum-value names), `rules` (the L7 rule count) — omitted
+when at the composer default (allowedIps empty, `ENFORCE`, `UNSPECIFIED`,
+`UNSPECIFIED`, 0) so the wire is unchanged for every chunk the console
+could already approve. `unapprovableFields` is the deduped, fixed-order
+list of review-field names that make this request unapprovable
+(`allowedIps`, `protocol`, `enforcement`, `tls`, `access`, `rules`, then
+any other populated proto field outside the composer's emitted shape —
+the ALLOWLIST verdict, named after the proto field); empty = no
+review-field refusal — NOT itself approvable: an `unsupportedHosts`
+refusal (and the non-admin ceiling) is independent and can still refuse
+approval (see below). It is derived backend-side, and the approve
+route refuses on it (see below) — the UI only mirrors it.
 
 Errors (check order): 401; 404 `agent_not_found`; 200 with
 `sandboxPresent: false` when the gateway reports `not_found` (a vanished
@@ -236,10 +252,12 @@ RPC), `decision: 'approved'`, `policyVersion` (string) and `policyHash`
 from the approve result, and `decided: { chunkId, ruleName,
 blockedByPolicy, blockedHosts }` for the decided chunk as it read at
 decide time (the row is gone from `requests`, so an admin approving a
-ceiling-blocked host — `decided.blockedByPolicy: true` — must be told
-that #86 keeps the rule off the sandbox). The gateway merges the rule
-live (S11 Q4); `agent_config` is NOT written, `restartRequired`/the
-banner is unaffected, `applyNote` stays `'live'`. The approved endpoints
+ceiling-blocked host — `decided.blockedByPolicy: true` — must be told the
+approved rule merged live and that the next composed apply (config PUT /
+recreate) will close the blocked hosts again until the admin policy admits
+them). The gateway merges the rule live (S11 Q4); `agent_config` is NOT
+written, `restartRequired`/the banner is unaffected, `applyNote` stays
+`'live'`. The approved endpoints
 are recorded in `agent_approved_rules` (migration 007; #93 adds the
 `origin` column) after the gateway confirms — normalized hosts only, so a
 stored row is always one the composer can read, and `origin` carries the
@@ -254,16 +272,29 @@ chunk endpoint host the console cannot represent in a composed policy —
 an IP literal or a `*.` wildcard; refused for EVERY caller, admins
 included, before the decision RPC, and nothing is recorded); 403
 `network_request_blocked_by_policy` (a caller without the admin flag
-approving a host the admin policy blocks — an admin may approve, the row
-is recorded and the gateway merges, but #86's ceiling filter keeps the
-composed rule off the sandbox until the admin policy admits the host);
-409 `network_request_rule_budget_exceeded` (approving the chunk would
-push the ceiling-blind projected composition — baseline ∪ typed ∪ stored
-∪ candidate — past the composed policy's 512-rule budget; refused for
-EVERY caller, admins included, before the decision RPC, and nothing is
-recorded; removing allowed hosts on the configuration makes room);
-409 `network_request_stale` (the review token no longer matches the live
-inputs, OR the chunk was decided meanwhile — a gateway
+approving a host the admin policy blocks — an admin may approve; the
+gateway merges the rule live (S11 Q4), so a blocked host opens at approve
+time, and #86's ceiling filter closes it again at the next composed apply
+until the admin policy admits the host); 400
+`network_request_unapproved_field` (any proposed endpoint carries a
+field outside the composer's emitted shape — the ALLOWLIST verdict: an
+endpoint is approvable only if it carries nothing beyond `{host, port(s),
+protocol '', tls UNSPECIFIED, enforcement ENFORCE, access UNSPECIFIED,
+no rules, no allowedIps, advisorProposed}`, so non-empty `allowedIps`, a
+non-empty `protocol`, `enforcement` ≠ ENFORCE (UNSPECIFIED included),
+`tls` ≠ UNSPECIFIED, an `access` preset, L7 `rules`, or any OTHER
+populated proto field (a credential binding, SigV4 signing, the
+uninspected-credential escape hatch, deny rules, L7 path/query controls,
+… — named after the proto field) refuses; refused for EVERY caller,
+admins included, before the decision RPC, and nothing is recorded — the
+gateway's approve RPC has no field filter, so the full proposed rule
+would merge live); 409 `network_request_rule_budget_exceeded` (approving
+the chunk would push the ceiling-blind projected composition — baseline ∪
+typed ∪ stored ∪ candidate — past the composed policy's 512-rule budget;
+refused for EVERY caller, admins included, before the decision RPC, and
+nothing is recorded; removing allowed hosts on the configuration makes
+room); 409 `network_request_stale` (the review token no longer matches
+the live inputs, OR the chunk was decided meanwhile — a gateway
 `FAILED_PRECONDITION`, discriminated on the Connect code, reload and
 review again); 502 `network_requests_unavailable`; 500.
 
