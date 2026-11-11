@@ -4,17 +4,17 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-09 (evening). **M12 — Agent presence: MERGED to `dev`
-(`dd3afc46`, PR #213, CI green incl. postgres:16) and DEPLOYED**
-(image `dev-dd3afc4@sha256:0eacdd…`, migration 013 applied). Live
-check PASS (`.omp/reports/live-check-m12.md`) with one new finding:
-**#215** — the wrapper's tap captures to the wrong filename on
-gateway-exec'd sessions, so the reported tier is inert on fresh
-sessions (done/error can never fire; the manifest tier masks
-idle/working/blocked). **#214** filed: create-path admission (a
-registered shared volume whose PVC is missing 502s at start —
-`team-data`'s PVC was deleted in the M10 cleanup while its registry
-row survived; the PVC was recreated out-of-band to unblock).
+Updated: 2026-11-11. **M12 presence fixes #215 + #214 MERGED to `dev`**
+(`4f0bf726`, PR #217, CI green) and LIVE-VALIDATED on the dev cluster
+(2026-11-11, image `fix-215-tap-name-5837b90@sha256:dd41b941…`, report
+`.omp/reports/live-check-215-214.md`): the tap lands with the literal
+pane id (`…-%0.tap`, 1792 bytes from bootstrap, no manual pipe), the
+collector answered claude's `OSC 7501;?` startup probe in-loop, and
+presence projected `working` → `idle` over a driven turn. **#216 filed**
+from the same leg: claude 2.1.303 emits **no** 7501 state frames even
+with the probe answered — ccbox presence rides the manifest tier only
+and `done`/`error` can never fire from the tap (S16's V2 answered
+negatively for ccbox); #124 (MaaS `/v1/messages` 400) reproduced live.
 
 ## Current phase / milestone
 
@@ -22,11 +22,11 @@ Phase 3: plan in [`plans/phase-3.md`](plans/phase-3.md), decisions in
 ADR-010 to ADR-014. M10 shipped (PR #211). **M12 build
 issues #201–#205 are CLOSED** (merged via #213). Remaining M12
 legs: blocked-dialog live leg (unit-pinned), browser both-theme
-passes, #205 glyph screenshots (browser session). **Next: #215 (tap-
-name fix — small; gates done/error notifications) and #214, then
-M10.5 hardening (10 open issues) and M11 — Release 0.4.0.**
+passes, #205 glyph screenshots (browser session). **Next: M10.5
+hardening (10 open issues) and M11 — Release 0.4.0** (plus #216, the
+claude/7501 emission gap).
 
-## What works (live-verified on `dev-dd3afc4`, 2026-11-09)
+## What works (live-verified on the dev cluster, 2026-11-09/11)
 
 - **#201 12.2 — presence foundation**: the harness wrapper installs a
   per-pane tmux `pipe-pane` tap (`/tmp/jukebox-presence-<sb>-<pane>.tap`)
@@ -84,16 +84,15 @@ M10.5 hardening (10 open issues) and M11 — Release 0.4.0.**
 
 ## What does not work / is not verified
 
-- **#215 (tap-name bug)** — the wrapper's pipe-pane captures to
-  `jukebox-presence-<sb>-.tap` (empty pane id) on gateway-exec'd
-  sessions; the reported tier is inert on fresh sessions (done/error
-  can never fire). The full pipeline works when the file name matches
-  (proven live after a manual pipe reinstall).
-- **#214 (create-path admission)** — a registered shared volume whose
-  PVC is missing yields a 201 create and a start-time 502
-  (`team-data` case, PVC recreated out-of-band).
+- **#216 (claude 7501 emission)** — claude 2.1.303 emits no OSC 7501
+  state frames even with the startup probe answered (verified live
+  2026-11-11: tap grew 12 KiB across turns, one 7501 = the probe), so
+  ccbox `done`/`error` can never fire from the tap; the manifest tier
+  carries idle/working/blocked. Also claude's title glyphs (✻/✶) don't
+  match the ccbox pack's braille working rule.
 - **Remaining M12 legs**: blocked-dialog live leg (unit-pinned only),
-  browser both-theme passes, #205 glyph screenshots, #124 claude leg.
+  browser both-theme passes, #205 glyph screenshots, #124 claude leg
+  (MaaS `/v1/messages` 400 reproduced live 2026-11-11).
 - **PG integration suites** now PROVEN in CI (postgres:16,
   `presence-store.integration.test.ts` 11/11 passed in PR #213's run
   42680225838; backend 1497/0).
@@ -103,19 +102,18 @@ M10.5 hardening (10 open issues) and M11 — Release 0.4.0.**
 - **M10 residuals carried**: browser passes for #90/#93 UI + M9 UI
   (HTTP halves verified); #150's revocation close codes unit-pinned
   only.
-- **User**: decide the next milestone — #215 + #214 (small, high-value:
-  tap fix gates done/error notifications; create-path admission closes
-  the 502 gap), then M10.5 hardening (10 open issues), then M11 —
-  Release 0.4.0. The M12 browser legs (both-theme passes + glyph
-  screenshots) ride the next browser session.
+- **User**: decide the path for **#216** (probe-timing investigation vs
+  manifest-pack extension vs ccbox-as-manifest-only) and the next
+  milestone — M10.5 hardening (10 open issues), then M11 — Release
+  0.4.0. The M12 browser legs (both-theme passes + glyph screenshots)
+  ride the next browser session.
 
 ## Next steps
 
-- **Next milestone**: #215 + #214 (small, high-value: the tap fix
-  gates done/error notifications; create-path admission closes the
-  shared-volume 502 gap) — then M10.5 hardening (10 open issues), then
-  M11 — Release 0.4.0. The M12 browser legs (both-theme passes + glyph
-  screenshots) ride the next browser session.
+- **Next milestone**: M10.5 hardening (10 open issues), then M11 —
+  Release 0.4.0. **#216** (claude/7501 emission) needs a decision first
+  (see What does not work). The M12 browser legs (both-theme passes +
+  glyph screenshots) ride the next browser session.
 - **#122** (M8 genuine-failure criterion) — its fix follows the #152
   work; still the open M8 follow-up with live impact.
 - Debt below; #143 (orphaned PVCs) stays sized-out.
@@ -127,7 +125,8 @@ M10.5 hardening (10 open issues) and M11 — Release 0.4.0.**
   wrap-up open question); manifest sweep latency (serial global tick,
   ~0.5 s per pane RPC — a fully capped agent costs ~15 s inside one
   tick); `agent-routes.integration.test.ts` has no presence assertion
-  (coverage lives in the route unit block + the PG suite).
+  (coverage lives in the route unit block + the PG suite); ccbox
+  `done`/`error` depends on #216.
 - **M9 follow-ups**: #169 (`markConfigApplied` TOCTOU).
 - **M8 follow-ups**: #122 (above), #143, #153/#160 (harness probes).
 - **M7 follow-ups**: #99, #100, #101, #103, #105, #106, #107.
