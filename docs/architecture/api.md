@@ -424,7 +424,9 @@ through; advisory-strength under concurrent starts — the count is a live
 projection, not a row lock); 409
 `agent_busy` (a conflicting transition is in flight at the gateway, or
 an admitted-but-unresolved requestId recurred after the bump-once
-retry — ADR-009 amendment); 409 `sandbox_name_conflict`; 502
+retry — ADR-009 amendment, or a bounded requestId-less operation
+(delete/recreate, updateNetworkPolicy) whose deadline expired with the
+outcome unknown — #181); 409 `sandbox_name_conflict`; 502
 `agent_runtime_failed`; 504 `agent_runtime_timeout`; 500
 `agent_env_invalid` (the shared/derived env failed composition — the
 message never embeds the gateway's own cause text, CWE-209); 500.

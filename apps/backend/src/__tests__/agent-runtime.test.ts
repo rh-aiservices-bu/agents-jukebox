@@ -28,7 +28,11 @@ import {
 import type { HarnessRuntimeConfig } from '../config.js';
 import { AgentNotFoundError, type PolicyOverrideRow } from '../db/index.js';
 import { composeAgentDriverConfig } from '../driver-config.js';
-import type { AgentCreateRequest, SandboxSummary } from '../gateway/client.js';
+import {
+  type AgentCreateRequest,
+  MUTATING_ABORT_MESSAGE,
+  type SandboxSummary,
+} from '../gateway/client.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 import type { CeilingState, NetworkCeilingProvider } from '../policy/network-ceiling.js';
 
@@ -1208,7 +1212,77 @@ describe('two stop/start cycles produce four distinct requestIds (F2)', () => {
   });
 });
 
+describe('abort-uncertain classification (#181)', () => {
+  it('createAgentSandbox throws the deadline marker -> agent_busy 409', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('aborted', MUTATING_ABORT_MESSAGE);
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_busy',
+      httpStatus: 409,
+    });
+  });
+
+  it('startSandbox throws the deadline marker (stopped) -> agent_busy', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'stopped' })),
+        startSandbox: vi.fn(async () => {
+          throw new SdkError('aborted', MUTATING_ABORT_MESSAGE);
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
+  });
+
+  it('stopSandbox throws the deadline marker (ready) -> agent_busy', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        stopSandbox: vi.fn(async () => {
+          throw new SdkError('aborted', MUTATING_ABORT_MESSAGE);
+        }),
+      },
+    });
+    await expect(runtime.stop(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
+  });
+
+  it('deleteAndWait throws the deadline marker -> recreate maps agent_busy', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        deleteAndWait: vi.fn(async () => {
+          throw new SdkError('aborted', MUTATING_ABORT_MESSAGE);
+        }),
+      },
+    });
+    await expect(runtime.recreate(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
+  });
+
+  it('a read-path abort stays agent_runtime_failed 502', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          throw new SdkError('canceled', 'the operation timed out');
+        }),
+      },
+    });
+    await expect(runtime.stop(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+      httpStatus: 502,
+    });
+  });
+});
+
 describe('create edges', () => {
+  // Restored verbatim (ca90dbd5:1212-1227): it had been dropped when the
+  // 'abort-uncertain classification (#181)' block was inserted over it. It is
+  // the suite's only assertion that the already_exists recovery leg issues
+  // exactly one create RPC.
   it('already_exists on createAgentSandbox -> success with the projected status', async () => {
     let calls = 0;
     const { runtime, gateway } = makeRuntimeDeps({
@@ -1227,7 +1301,6 @@ describe('create edges', () => {
     expect(status).toBe('starting');
     expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(1);
   });
-
   it('an uncertain outcome -> agent_busy', async () => {
     const { runtime } = makeRuntimeDeps({
       gateway: {

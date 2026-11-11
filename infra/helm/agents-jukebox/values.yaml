@@ -62,9 +62,23 @@ console:
       type: RuntimeDefault
   # PostgreSQL client side (issue #73). The DB Secret is mounted read-only at
   # mountPath; the backend env carries only file PATHS (invariant 6 pattern).
+  # PostgreSQL timeouts (#181, ms): statement_timeout and
+  # idle_in_transaction_session_timeout are server GUCs sent on the
+  # startup packet (statement_timeout also bounds the per-user create
+  # lock's FOR NO KEY UPDATE wait); query_timeout is a client-side read
+  # timer — the backend never pipelines queries, so it is safe (a
+  # pipelined hit would destroy the connection; pg client.js:719-726).
+  # Migrations are exempt: the backend runs them on a dedicated pool with
+  # statement_timeout=0 (startup `options` GUC) so the advisory-lock wait
+  # and migration DDL stay unbounded while workload queries keep the 10 s
+  # bound.
+  # The backend fails loud on a non-positive-integer.
   database:
     mountPath: /etc/agents-jukebox-db
     poolMax: 10
+    statementTimeoutMs: 10000
+    idleTxTimeoutMs: 5000
+    queryTimeoutMs: 30000
   # Keycloak OIDC login for the console UI (issue #74). issuer/publicUrl
   # are non-secret config but have no safe default — empty renders a
   # backend that fails to start (loadAuthConfig requires both); NOTES.txt
@@ -139,6 +153,19 @@ agentVolumes:
 # step).
 agentRuntime:
   deleteTimeoutMs: 45000
+
+# Console→gateway RPC deadlines (#181): every facade call carries a
+# per-call deadline (connect CallOptions.timeoutMs → the wire
+# `Grpc-Timeout` header, which the gateway can enforce server-side).
+# rpcTimeoutMs bounds reads/lists and the start/stop/delete admission
+# legs; rpcCreateTimeoutMs bounds create/import/update (a provider
+# import carries a profile body; a create provisions). The backend
+# fails loud on a non-positive-integer. deleteAndWait's WAIT leg stays
+# under agentRuntime.deleteTimeoutMs (45 s) — these bound the RPCs, not
+# the wait; both stay far under route.timeoutSeconds (90 s).
+agentGateway:
+  rpcTimeoutMs: 15000
+  rpcCreateTimeoutMs: 30000
 
 # Per-user agent cap (#139, ADR-010 amendment): POST /api/agents answers
 # 409 agent_limit_reached once a non-admin user owns this many agents.

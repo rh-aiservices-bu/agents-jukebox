@@ -566,6 +566,25 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- Bounded console→gateway RPCs and PostgreSQL queries (#181, M10.5):
+  every gateway facade call now carries a per-call deadline
+  (`GATEWAY_RPC_TIMEOUT_MS` 15000 for reads/lists and the
+  start/stop/delete admission legs, `GATEWAY_RPC_CREATE_TIMEOUT_MS`
+  30000 for create/import/update; the two interactive exec streams stay
+  unbounded by design) — a deadline abort on a mutating RPC classifies
+  as 409 `agent_busy` (outcome uncertain, no automatic second attempt),
+  and `listSandboxes`/`updateNetworkPolicy` moved to deadline-bounded
+  raw RPCs with per-page loop defenses. The PostgreSQL pool sets
+  `statement_timeout`/`idle_in_transaction_session_timeout`
+  (server-side) and `query_timeout` (client-side) from
+  `DATABASE_STATEMENT_TIMEOUT_MS` (10000) /
+  `DATABASE_IDLE_TX_TIMEOUT_MS` (5000) / `DATABASE_QUERY_TIMEOUT_MS`
+  (30000). Migrations run on a dedicated pool exempted from the workload
+  `statement_timeout` (startup `options` GUC, no client query timer) so
+  the advisory-lock wait and migration DDL stay unbounded. All knobs
+  env/Helm-tunable (`agentGateway.*`, `console.database.*TimeoutMs`),
+  fail-loud on invalid values.
+
 - M8 wrap-up triage (2026-10-30): #150 and #143 moved to the M9
   milestone; #121 and #152 subitem 3 confirmed obsolete (closure
   pending user instruction); #119/#133/#134/#135 stay on the backlog

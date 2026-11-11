@@ -1,4 +1,5 @@
 export {
+  createMigrationPool,
   createPool,
   type DatabaseConfig,
   describeError,

@@ -378,6 +378,8 @@ function makeConfig(): BackendConfig {
     termStdinWatermarkBytes: 64,
     termIdleCloseMs: 50,
     presencePollMs: 5000,
+    rpcTimeoutMs: 15_000,
+    rpcCreateTimeoutMs: 30_000,
   };
 }
 

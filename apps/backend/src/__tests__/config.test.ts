@@ -185,6 +185,36 @@ describe('loadConfig (providers + shared env keys)', () => {
     expect(config.oidcAudience).toBeUndefined();
   });
 });
+
+describe('GATEWAY_RPC_* (#181)', () => {
+  it('defaults when absent', async () => {
+    const config = await loadWith({});
+    expect(config.rpcTimeoutMs).toBe(15_000);
+    expect(config.rpcCreateTimeoutMs).toBe(30_000);
+  });
+
+  it('parses valid values', async () => {
+    const config = await loadWith({
+      GATEWAY_RPC_TIMEOUT_MS: '2000',
+      GATEWAY_RPC_CREATE_TIMEOUT_MS: '4000',
+    });
+    expect(config.rpcTimeoutMs).toBe(2000);
+    expect(config.rpcCreateTimeoutMs).toBe(4000);
+  });
+
+  it.each([['GATEWAY_RPC_TIMEOUT_MS'], ['GATEWAY_RPC_CREATE_TIMEOUT_MS']])(
+    '%s=0 / abc throws positive-integer message naming the env',
+    async (envName) => {
+      await expect(loadWith({ [envName]: '0' })).rejects.toThrow(
+        `${envName} value 0 is not a valid positive integer`,
+      );
+      await expect(loadWith({ [envName]: 'abc' })).rejects.toThrow(
+        `${envName} value abc is not a valid positive integer`,
+      );
+    },
+  );
+});
+
 describe('AGENT_NETWORK_GLOBAL_ALLOW (#86)', () => {
   it('defaults to the open ceiling when absent or empty', async () => {
     expect((await loadWith({})).networkGlobalAllow).toEqual(['*']);

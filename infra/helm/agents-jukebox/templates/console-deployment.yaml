@@ -101,6 +101,18 @@ spec:
             - name: PRESENCE_POLL_MS
               value: {{ $presence.pollMs | int | quote }}
             {{- end }}
+            # #181: nil-safe like agentLimits above — a release predating
+            # this key renders nothing, so the backend's compiled-in
+            # defaults apply (15000/30000).
+            {{- $gateway := .Values.agentGateway | default dict }}
+            {{- if not (kindIs "invalid" $gateway.rpcTimeoutMs) }}
+            - name: GATEWAY_RPC_TIMEOUT_MS
+              value: {{ $gateway.rpcTimeoutMs | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $gateway.rpcCreateTimeoutMs) }}
+            - name: GATEWAY_RPC_CREATE_TIMEOUT_MS
+              value: {{ $gateway.rpcCreateTimeoutMs | int | quote }}
+            {{- end }}
             # File PATHS only — the console reads each path to a Buffer;
             # secret material never transits env (invariant 6).
             - name: OPENSHELL_CLIENT_CERT
@@ -177,6 +189,21 @@ spec:
             {{- end }}
             - name: DATABASE_POOL_MAX
               value: {{ .Values.console.database.poolMax | quote }}
+            # #181: nil-safe — absent keys render nothing and the
+            # backend's compiled-in defaults apply (10000/5000/30000).
+            {{- $dbTimeouts := .Values.console.database | default dict }}
+            {{- if not (kindIs "invalid" $dbTimeouts.statementTimeoutMs) }}
+            - name: DATABASE_STATEMENT_TIMEOUT_MS
+              value: {{ $dbTimeouts.statementTimeoutMs | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $dbTimeouts.idleTxTimeoutMs) }}
+            - name: DATABASE_IDLE_TX_TIMEOUT_MS
+              value: {{ $dbTimeouts.idleTxTimeoutMs | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $dbTimeouts.queryTimeoutMs) }}
+            - name: DATABASE_QUERY_TIMEOUT_MS
+              value: {{ $dbTimeouts.queryTimeoutMs | int | quote }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.console.port }}

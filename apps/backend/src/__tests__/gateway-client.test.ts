@@ -18,9 +18,11 @@ import {
   deterministicChunkDecisionRequestId,
   deterministicStopRequestId,
   errorCode,
+  isMutatingOutcomeUncertain,
   isReplayBumpTrigger,
   isRequestOutcomeUncertain,
   isStaleDraftDecision,
+  MUTATING_ABORT_MESSAGE,
 } from '../gateway/client.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 
@@ -52,6 +54,8 @@ function configFixture(): BackendConfig {
     termStdinWatermarkBytes: 4194304,
     termIdleCloseMs: 55000,
     presencePollMs: 5000,
+    rpcTimeoutMs: 15_000,
+    rpcCreateTimeoutMs: 30_000,
   };
 }
 
@@ -99,6 +103,26 @@ describe('isReplayBumpTrigger / isRequestOutcomeUncertain', () => {
     expect(isReplayBumpTrigger(new SdkError('rpc', 'totally unrelated failure'))).toBe(false);
     expect(isReplayBumpTrigger(new SdkError('not_found', UNCERTAIN_MESSAGE))).toBe(false);
     expect(isReplayBumpTrigger(new Error('plain error, no [code] prefix'))).toBe(false);
+  });
+});
+
+describe('isMutatingOutcomeUncertain (#181)', () => {
+  it('matches the facade deadline marker but NOT a plain server abort', () => {
+    const marker = new SdkError('aborted', MUTATING_ABORT_MESSAGE);
+    expect(isMutatingOutcomeUncertain(marker)).toBe(true);
+    // 'aborted' from a server Code.Aborted (different message) is NOT the
+    // deadline marker.
+    expect(isMutatingOutcomeUncertain(new SdkError('aborted', 'conflict, retry'))).toBe(false);
+    // The existing uncertain outcome still matches (subsumed).
+    expect(isMutatingOutcomeUncertain(new SdkError('rpc', UNCERTAIN_MESSAGE))).toBe(true);
+    // Unrelated errors do not match.
+    expect(isMutatingOutcomeUncertain(new SdkError('rpc', 'totally unrelated'))).toBe(false);
+    expect(isMutatingOutcomeUncertain(new Error('plain'))).toBe(false);
+  });
+
+  it('the marker never matches the bump trigger (D5 as amended)', () => {
+    const marker = new SdkError('aborted', MUTATING_ABORT_MESSAGE);
+    expect(isReplayBumpTrigger(marker)).toBe(false);
   });
 });
 
@@ -272,19 +296,160 @@ describe('stopSandbox / startSandbox bump-once (D5 as amended)', () => {
   });
 });
 
-describe('listSandboxes', () => {
-  it('forwards labelSelector and workspace to the curated listAll call', async () => {
-    const listAll = vi.fn().mockResolvedValue([]);
+describe('listSandboxes (raw per-page rework, #181)', () => {
+  const PHASE_READY = 2;
+  const PHASE_STOPPING = 6;
+
+  /** Mirrors the generated `Sandbox` init shape (openshell_pb.d.ts:464-490):
+   *  metadata (id/name/workspace/labels/resourceVersion) + status subset. */
+  function rawSandbox(
+    name: string,
+    overrides: {
+      phase?: number;
+      resourceVersion?: bigint;
+      restartCount?: number;
+      exitCode?: number;
+      createdFrom?: { name: string; resourceVersion: string };
+    } = {},
+  ): Record<string, unknown> {
+    const status: Record<string, unknown> = {
+      phase: overrides.phase ?? PHASE_READY,
+      restartCount: overrides.restartCount ?? 0,
+    };
+    if (overrides.exitCode !== undefined) {
+      status.exitCode = overrides.exitCode;
+    }
+    const sandbox: Record<string, unknown> = {
+      metadata: {
+        id: `sbx-${name}`,
+        name,
+        workspace: 'default',
+        labels: { 'agents-jukebox.io/kind': 'agent' },
+        resourceVersion: overrides.resourceVersion ?? 1n,
+      },
+      status,
+    };
+    if (overrides.createdFrom !== undefined) {
+      sandbox.createdFromWorkloadTemplate = overrides.createdFrom;
+    }
+    return sandbox;
+  }
+
+  it('per-page raw calls with continuation, per-page timeoutMs, field-for-field mapping', async () => {
+    const listSandboxes = vi
+      .fn()
+      .mockResolvedValueOnce({
+        sandboxes: [
+          rawSandbox('a', {
+            phase: PHASE_READY,
+            resourceVersion: 5n,
+            restartCount: 1,
+            exitCode: 0,
+            createdFrom: { name: 'wt-1', resourceVersion: '2' },
+          }),
+        ],
+        nextPageToken: 't1',
+      })
+      .mockResolvedValueOnce({
+        sandboxes: [rawSandbox('b', { phase: PHASE_STOPPING })],
+        nextPageToken: '',
+      });
     vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
-      sandbox: { listAll },
+      sandbox: { raw: { listSandboxes } },
     } as never);
     const gateway = await createGatewayClient(configFixture());
 
-    await gateway.listSandboxes({ labelSelector: 'agents-jukebox.io/kind=agent' });
-    expect(listAll).toHaveBeenCalledWith({
-      workspace: 'default',
-      labelSelector: 'agents-jukebox.io/kind=agent',
+    const result = await gateway.listSandboxes({ labelSelector: 'k=v' });
+
+    expect(listSandboxes).toHaveBeenCalledTimes(2);
+    const [firstReq, firstOpts] = listSandboxes.mock.calls[0] as unknown as [
+      Record<string, unknown>,
+      { timeoutMs: number },
+    ];
+    const [secondReq, secondOpts] = listSandboxes.mock.calls[1] as unknown as [
+      Record<string, unknown>,
+      { timeoutMs: number },
+    ];
+    expect(firstReq).toEqual({
+      pageSize: 0,
+      pageToken: '',
+      labelSelector: 'k=v',
+      workspaceScope: { selection: { case: 'workspace', value: 'default' } },
     });
+    expect(secondReq).toEqual({
+      pageSize: 0,
+      pageToken: 't1',
+      labelSelector: 'k=v',
+      workspaceScope: { selection: { case: 'workspace', value: 'default' } },
+    });
+    expect(firstOpts).toEqual({ timeoutMs: 15_000 });
+    expect(secondOpts).toEqual({ timeoutMs: 15_000 });
+    expect(result).toEqual([
+      {
+        id: 'sbx-a',
+        name: 'a',
+        workspace: 'default',
+        phase: 'ready',
+        labels: { 'agents-jukebox.io/kind': 'agent' },
+        resourceVersion: '5',
+        serviceUrls: {},
+        restartCount: 1,
+        exitCode: 0,
+        createdFromWorkloadTemplate: { name: 'wt-1', resourceVersion: '2' },
+      },
+      {
+        id: 'sbx-b',
+        name: 'b',
+        workspace: 'default',
+        phase: 'stopping',
+        labels: { 'agents-jukebox.io/kind': 'agent' },
+        resourceVersion: '1',
+        serviceUrls: {},
+        restartCount: 0,
+      },
+    ]);
+  });
+
+  it('an unknown phase code maps to unspecified', async () => {
+    const listSandboxes = vi.fn().mockResolvedValue({
+      sandboxes: [rawSandbox('a', { phase: 99 as never })],
+      nextPageToken: '',
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { listSandboxes } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const result = await gateway.listSandboxes();
+    expect(result[0]?.phase).toBe('unspecified');
+  });
+
+  it('rejects past the page cap', async () => {
+    const listSandboxes = vi.fn();
+    let page = 0;
+    listSandboxes.mockImplementation(() => {
+      page += 1;
+      return Promise.resolve({ sandboxes: [], nextPageToken: `t${page}` });
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { listSandboxes } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await expect(gateway.listSandboxes()).rejects.toThrow('sandbox list exceeded 100 pages');
+  });
+
+  it('rejects a repeated continuation token', async () => {
+    const listSandboxes = vi
+      .fn()
+      .mockResolvedValueOnce({ sandboxes: [], nextPageToken: 't1' })
+      .mockResolvedValueOnce({ sandboxes: [], nextPageToken: 't1' });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { listSandboxes } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await expect(gateway.listSandboxes()).rejects.toThrow('repeated continuation token');
   });
 });
 
@@ -388,19 +553,38 @@ describe('#87 provider instances', () => {
   });
 });
 
-// #86 — the live network-policy facade: the curated `sandbox.setPolicy`
+// #86 — the live network-policy facade: the raw `updateConfig` (#181)
 // carries the FULL policy (fs/landlock byte-identical + the composed
-// map); an SdkError propagates unchanged (the facade adds no mapping).
-describe('#86 updateNetworkPolicy', () => {
-  it('sends the full policy with the composed networkPolicies to the curated setPolicy', async () => {
-    const setPolicy = vi.fn().mockResolvedValue({
+// map), and the facade adds the deadline-uncertain marker on a canceled
+// abort; other SdkErrors propagate unchanged.
+describe('#86 updateNetworkPolicy (raw updateConfig rework, #181)', () => {
+  interface RawPolicy {
+    filesystem: unknown;
+    landlock: unknown;
+    networkPolicies: Record<
+      string,
+      {
+        name: string;
+        endpoints: Array<{ host: string; port: number; protocol: string; enforcement: number }>;
+        binaries: Array<{ path: string }>;
+      }
+    >;
+  }
+  interface RawUpdateConfigRequest {
+    sandbox: string;
+    workspaceScope: { selection: { case: string; value: string } };
+    policy: RawPolicy;
+    global: boolean;
+  }
+  it('sends the full policy with the composed networkPolicies to the raw updateConfig', async () => {
+    const updateConfig = vi.fn().mockResolvedValue({
       version: 2,
       policyHash: 'h',
-      settingsRevision: 'r',
+      settingsRevision: 7n,
       deleted: false,
     });
     vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
-      sandbox: { setPolicy },
+      sandbox: { raw: { updateConfig } },
     } as never);
     const gateway = await createGatewayClient(configFixture());
 
@@ -408,61 +592,53 @@ describe('#86 updateNetworkPolicy', () => {
       { host: 'pypi.org', port: 443, binaries: ['/usr/bin/curl', '/usr/local/bin/claude'] },
       { host: 'example.com', port: 8080, binaries: ['/usr/bin/curl'] },
     ]);
-    expect(result).toEqual({ version: 2, policyHash: 'h', settingsRevision: 'r', deleted: false });
-    expect(setPolicy).toHaveBeenCalledTimes(1);
-    const [name, policy, options] = setPolicy.mock.calls[0] as [
-      string,
-      {
-        filesystem: unknown;
-        landlock: unknown;
-        networkPolicies: Record<
-          string,
-          {
-            name: string;
-            endpoints: Array<{ host: string; port: number; protocol: string; enforcement: number }>;
-            binaries: Array<{ path: string }>;
-          }
-        >;
-      },
-      { workspace: string },
+    expect(result).toEqual({ version: 2, policyHash: 'h', settingsRevision: '7', deleted: false });
+    expect(updateConfig).toHaveBeenCalledTimes(1);
+    const [req, opts] = updateConfig.mock.calls[0] as unknown as [
+      RawUpdateConfigRequest,
+      { timeoutMs: number },
     ];
-    expect(name).toBe('agent-0123456789abc');
-    expect(options).toEqual({ workspace: 'default' });
-    expect(policy.filesystem).toEqual(composeAgentPolicy({}).filesystem);
-    expect(policy.landlock).toEqual(composeAgentPolicy({}).landlock);
+    expect(req.sandbox).toBe('agent-0123456789abc');
+    expect(req.workspaceScope).toEqual({ selection: { case: 'workspace', value: 'default' } });
+    expect(req.global).toBe(false);
+    expect(opts).toEqual({ timeoutMs: 30_000 });
+    expect(req.policy.filesystem).toEqual(composeAgentPolicy({}).filesystem);
+    expect(req.policy.landlock).toEqual(composeAgentPolicy({}).landlock);
     // Two distinct binaries sets → two entries, named in first-seen order.
-    expect(Object.keys(policy.networkPolicies)).toEqual(['agent-allow', 'agent-allow-2']);
-    const first = policy.networkPolicies['agent-allow'];
+    expect(Object.keys(req.policy.networkPolicies)).toEqual(['agent-allow', 'agent-allow-2']);
+    const first = req.policy.networkPolicies['agent-allow'];
     expect(first?.endpoints).toEqual([
       { host: 'pypi.org', port: 443, protocol: '', enforcement: 1 },
     ]);
     expect(first?.binaries).toEqual([{ path: '/usr/bin/curl' }, { path: '/usr/local/bin/claude' }]);
-    const second = policy.networkPolicies['agent-allow-2'];
+    const second = req.policy.networkPolicies['agent-allow-2'];
     expect(second?.endpoints).toEqual([
       { host: 'example.com', port: 8080, protocol: '', enforcement: 1 },
     ]);
   });
 
   it('empty rules compose an empty networkPolicies map', async () => {
-    const setPolicy = vi.fn().mockResolvedValue({
+    const updateConfig = vi.fn().mockResolvedValue({
       version: 2,
       policyHash: 'h',
-      settingsRevision: 'r',
+      settingsRevision: 7n,
       deleted: false,
     });
     vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
-      sandbox: { setPolicy },
+      sandbox: { raw: { updateConfig } },
     } as never);
     const gateway = await createGatewayClient(configFixture());
     await gateway.updateNetworkPolicy('agent-0123456789abc', []);
-    const policy = setPolicy.mock.calls[0]?.[1] as { networkPolicies: Record<string, unknown> };
-    expect(policy.networkPolicies).toEqual({});
+    const req = updateConfig.mock.calls[0]?.[0] as {
+      policy: { networkPolicies: Record<string, unknown> };
+    };
+    expect(req.policy.networkPolicies).toEqual({});
   });
 
-  it('an SdkError from setPolicy propagates unchanged (errorCode discernible)', async () => {
-    const setPolicy = vi.fn().mockRejectedValue(new SdkError('rpc', 'setPolicy denied'));
+  it('an SdkError from updateConfig propagates unchanged (errorCode discernible)', async () => {
+    const updateConfig = vi.fn().mockRejectedValue(new SdkError('rpc', 'setPolicy denied'));
     vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
-      sandbox: { setPolicy },
+      sandbox: { raw: { updateConfig } },
     } as never);
     const gateway = await createGatewayClient(configFixture());
     const caught = await gateway
@@ -470,6 +646,101 @@ describe('#86 updateNetworkPolicy', () => {
       .catch((err: unknown) => err);
     expect(caught).toBeInstanceOf(SdkError);
     expect(errorCode(caught)).toBe('rpc');
+  });
+});
+
+// #181 — per-call deadlines: getSandbox forwards timeoutMs; a mutating
+// abort is marked outcome-uncertain WITHOUT the bump-once retry; a read
+// abort keeps today's classification; the bumped retry carries the same
+// timeoutMs.
+describe('#181 deadline bounds', () => {
+  it('getSandbox forwards timeoutMs alongside workspace', async () => {
+    const get = vi.fn().mockResolvedValue({
+      id: 'sbx-1',
+      name: 'agent-0123456789abc',
+      workspace: 'default',
+      phase: 'ready',
+      labels: {},
+      resourceVersion: '1',
+      serviceUrls: {},
+      restartCount: 0,
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { get },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await gateway.getSandbox('agent-0123456789abc');
+    expect(get).toHaveBeenCalledWith('agent-0123456789abc', {
+      workspace: 'default',
+      timeoutMs: 15_000,
+    });
+  });
+
+  it('a createSandbox deadline abort rethrows the marker and does NOT bump', async () => {
+    const createSandbox = vi
+      .fn()
+      .mockRejectedValue(new SdkError('canceled', 'the operation timed out'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { createSandbox } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const caught = await gateway
+      .createAgentSandbox(agentCreateRequestFixture())
+      .catch((err: unknown) => err);
+    expect(createSandbox).toHaveBeenCalledTimes(1);
+    expect(caught).toMatchObject({ code: 'aborted' });
+    expect((caught as Error).message).toContain(MUTATING_ABORT_MESSAGE);
+  });
+
+  it('a startSandbox deadline abort rethrows the marker (read-bound mutating path)', async () => {
+    const startSandbox = vi
+      .fn()
+      .mockRejectedValue(new SdkError('canceled', 'the operation timed out'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { startSandbox } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const caught = await gateway
+      .startSandbox('agent-0123456789abc', randomUUID())
+      .catch((err: unknown) => err);
+    expect(startSandbox).toHaveBeenCalledTimes(1);
+    expect(caught).toMatchObject({ code: 'aborted' });
+    expect((caught as Error).message).toContain(MUTATING_ABORT_MESSAGE);
+  });
+
+  it('a getSandbox read abort propagates WITHOUT the marker', async () => {
+    const get = vi.fn().mockRejectedValue(new SdkError('canceled', 'the operation timed out'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { get },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const caught = await gateway.getSandbox('agent-0123456789abc').catch((err: unknown) => err);
+    expect(caught).toMatchObject({ code: 'canceled' });
+    expect((caught as Error).message).not.toContain(MUTATING_ABORT_MESSAGE);
+  });
+
+  it('the bumped retry carries the same timeoutMs', async () => {
+    const createSandbox = vi
+      .fn()
+      .mockRejectedValueOnce(new SdkError('rpc', UNCERTAIN_MESSAGE))
+      .mockResolvedValueOnce({ sandbox: { metadata: { id: 'sandbox-id-1' } } });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { createSandbox } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const result = await gateway.createAgentSandbox(agentCreateRequestFixture());
+    expect(result).toEqual({ sandboxId: 'sandbox-id-1' });
+    expect(createSandbox).toHaveBeenCalledTimes(2);
+    for (const call of createSandbox.mock.calls as unknown as Array<
+      [unknown, { timeoutMs: number }]
+    >) {
+      expect(call[1]).toEqual({ timeoutMs: 30_000 });
+    }
   });
 });
 

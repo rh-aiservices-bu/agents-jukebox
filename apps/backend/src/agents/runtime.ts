@@ -34,7 +34,7 @@ import {
   composeNetworkPolicies,
   errorCode,
   type GatewayClient,
-  isRequestOutcomeUncertain,
+  isMutatingOutcomeUncertain,
   type SandboxSummary,
 } from '../gateway/client.js';
 import { harnessEnvironment } from '../launch/inference-env.js';
@@ -354,7 +354,11 @@ function isWaitDeletedTimeout(err: unknown): boolean {
 
 /** Maps any thrown SDK/gateway error to an `AgentRuntimeError`. */
 function mapError(err: unknown): AgentRuntimeError {
-  if (isRequestOutcomeUncertain(err)) {
+  // #181 first: a deadline abort on a mutating RPC (the facade's
+  // 'aborted' marker) or an uncertain gateway outcome → 409 agent_busy.
+  // Subsumes the old isRequestOutcomeUncertain check (one branch, no
+  // behavior change for the old case).
+  if (isMutatingOutcomeUncertain(err)) {
     return new AgentRuntimeError('agent_busy', err);
   }
   if (isWaitDeletedTimeout(err)) {

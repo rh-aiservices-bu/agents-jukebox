@@ -28,6 +28,10 @@ export interface BackendConfig {
   termIdleCloseMs: number; // TERM_IDLE_CLOSE_MS, default 55000 — peer-idle close under the supervisor's 60 s
   // #201 — the presence poll interval; `0` = presence polling off.
   presencePollMs: number; // PRESENCE_POLL_MS, default 5000
+  // #181 — per-call deadlines for every console→gateway RPC (reads/lists
+  // and the start/stop/delete admission legs vs create/import/update).
+  rpcTimeoutMs: number; // GATEWAY_RPC_TIMEOUT_MS, default 15000
+  rpcCreateTimeoutMs: number; // GATEWAY_RPC_CREATE_TIMEOUT_MS, default 30000
 }
 
 /** Per-harness sandbox runtime shape (D8 as amended by #80/ADR-014: the
@@ -228,6 +232,10 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   const termStdinWatermarkBytes = positiveIntEnv(env, 'TERM_STDIN_WATERMARK_BYTES', 4194304);
   const termIdleCloseMs = positiveIntEnv(env, 'TERM_IDLE_CLOSE_MS', 55000);
   const presencePollMs = loadPresencePollMs(env);
+  // #181 — per-call RPC deadlines (the same positive-integer fail-loud
+  // `positiveIntEnv` pattern the TERM_* bounds use).
+  const rpcTimeoutMs = positiveIntEnv(env, 'GATEWAY_RPC_TIMEOUT_MS', 15_000);
+  const rpcCreateTimeoutMs = positiveIntEnv(env, 'GATEWAY_RPC_CREATE_TIMEOUT_MS', 30_000);
 
   const clientCert = readPemFile(env, 'OPENSHELL_CLIENT_CERT');
   const clientKey = readPemFile(env, 'OPENSHELL_CLIENT_KEY');
@@ -290,5 +298,7 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     termStdinWatermarkBytes,
     termIdleCloseMs,
     presencePollMs,
+    rpcTimeoutMs,
+    rpcCreateTimeoutMs,
   };
 }

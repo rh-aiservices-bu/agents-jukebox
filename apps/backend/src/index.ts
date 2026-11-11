@@ -27,6 +27,7 @@ import { bindCredentialStore } from './credentials/index.js';
 import {
   clearManifestTier,
   clearReportedTier,
+  createMigrationPool,
   createPool,
   getAgent,
   getAgentStatus,
@@ -58,7 +59,12 @@ async function run(): Promise<void> {
   const dbConfig = loadDatabaseConfig(process.env);
   const db = createPool(dbConfig);
   await verifyConnection(db, dbConfig.target);
-  await runMigrations(db);
+  // #181 round-1 review — migrations run on a dedicated pool with the
+  // statement_timeout exemption (options GUC, no client query timer): the
+  // advisory-lock wait must outlive a >10 s holder and a migration body may
+  // legitimately exceed the workload knob. The workload pool below keeps
+  // the 10 s bound for runtime queries.
+  await runMigrations(createMigrationPool(dbConfig));
   // #90 — the harness catalog's boot seed: the five rows from the compiled
   // defaults, ON CONFLICT DO NOTHING (never clobbers an admin edit, safe
   // under concurrent replicas). The rows exist before the API serves.
