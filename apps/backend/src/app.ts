@@ -30,6 +30,7 @@ import { registerAuth } from './auth/index.js';
 import type { BackendConfig } from './config.js';
 import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
+import { deriveCredentialHosts } from './credentials/store.js';
 import { checkDbReady } from './db/index.js';
 import type { GatewayClient } from './gateway/client.js';
 import {
@@ -248,6 +249,13 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
     // admin.policy block and index.ts share.
     const listSharedProviderHosts =
       sharedRegistry === undefined ? undefined : deriveSharedProviderHosts(sharedRegistry);
+    // #177 — the credential hosts' producer for the effective-policy
+    // report, through the ONE derivation helper (credentials/store.ts)
+    // shared with index.ts's admin.policy block.
+    const listCredentialHosts =
+      options.agents.credentials === undefined
+        ? undefined
+        : deriveCredentialHosts(options.agents.credentials.store);
     const pendingNetworkRequestCounts = drafts
       ? createPendingNetworkRequestCounts({ drafts, log: app.log })
       : undefined;
@@ -271,6 +279,9 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       // #92 — the shared registries (the create lookup + the three user
       // routes + the composer sites).
       sharedRegistry: options.agents.sharedRegistry,
+      // #177 — the credential hosts' producer (the report's source
+      // 'credential'); absent when the credential block is not wired.
+      listCredentialHosts,
       // #201 — the presence poll interval (absent = presence stays absent).
       presencePollMs: options.agents.presencePollMs,
       // #179 — the per-agent lock's bounded wait (absent = the routes'
@@ -328,6 +339,11 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       bumpConfigVersion: (agentId) => agents.store.bumpConfigVersion(agentId),
       // #90 (9.4) — the harness catalog's profile templates.
       getHarness: harnessStore ? (harness) => harnessStore.getHarness(harness) : undefined,
+      // #177 — the admin ceiling at the create boundary (the same
+      // :223/:227-derived values the agents block passes; inline
+      // re-derivation — the agents-block locals stay in their block).
+      networkGlobalAllow: agents.networkGlobalAllow ?? ['*'],
+      networkCeiling: agents.networkCeiling,
     });
   }
 
@@ -355,9 +371,18 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
         agentsSharedRegistry === undefined
           ? undefined
           : deriveSharedProviderHosts(agentsSharedRegistry);
+      // #177 — the same parity fallback for the relayed credentials'
+      // hosts (the `derived` pattern above): an explicit key wins, the
+      // store-less default is [].
+      const agentsCredentialStore = options.agents?.credentials?.store;
+      const derivedCredentialHosts =
+        agentsCredentialStore === undefined
+          ? undefined
+          : deriveCredentialHosts(agentsCredentialStore);
       registerPolicyRoutes(app, {
         ...options.admin.policy,
         listSharedProviderHosts: options.admin.policy.listSharedProviderHosts ?? derived,
+        listCredentialHosts: options.admin.policy.listCredentialHosts ?? derivedCredentialHosts,
       });
     }
     // #92 — the shared provider/volume registry routes (the same decorator,

@@ -158,9 +158,17 @@ composed allowlist — baseline ∪ agent ∪ shared-provider ∪ approved
 filtered by the admin ceiling, 443/baseline-agent/shared-provider ports,
 chunk ports for approved); and
 `network.hosts[]` carrying `sources` (every contributor, order baseline →
-agent → shared-provider → approved/advisor), `allowed` and `blockedByAdmin` — a host outside the
+agent → shared-provider → credential → approved/advisor), `allowed` and `blockedByAdmin` — a host outside the
 ceiling (an allowlist miss OR a blocklist hit) is provenance-only, never a
-rule. `network.globalAllowSource` says where the ceiling came from:
+rule. A `credential`-source host (the relayed credentials' declared
+hosts, #177) is provenance + `allowed`/`blockedByAdmin` only — never a
+composed rule (its enforcement is the relayed provider profile, which the
+ceiling gates at the credential boundaries). `allowed` = ceiling
+membership; attach is per-row all-or-nothing — a mixed credential row
+reports the admitted host `allowed: true` while recreate drops the whole
+row (#177). Credential rows are re-evaluated at the next recreate; live
+regeneration is #191.
+`network.globalAllowSource` says where the ceiling came from:
 `database` = the admin-saved global policy (`/api/admin/network-policy`),
 `env` = the deployment default (`AGENT_NETWORK_GLOBAL_ALLOW`) or no wired
 provider. `apply` is
@@ -587,6 +595,11 @@ inserted before the gateway calls; any provider failure compensates
 `config_version` so `restartRequired` becomes true until the agent is
 recreated.
 
+Hosts are checked against the administrator's network ceiling at create,
+and again at every recreate when providers attach (a pre-existing row the
+ceiling no longer admits attaches without its provider, with a warn
+(#177)).
+
 Success: 201 `AgentCredential` (`{ id, name, envVar, hosts,
 createdAt }` — no `value`, no `providerName`).
 
@@ -599,7 +612,13 @@ Errors (check order): 401; 403 `origin_mismatch`; 404
 / `invalid_env_var` / `reserved_env_var` / `invalid_hosts` /
 `invalid_host` / `invalid_value` (rejection bodies and log lines name
 the credential name, the env-var name or an index — never a value or a
-value prefix, ADR-012); 409 `credential_name_taken` (the per-agent
+value prefix, ADR-012); 400 `credential_host_refused` (hosts outside the
+administrator's network policy — the body names the refused hosts; a
+blocklisted host is refused even under an open `['*']` ceiling, #91 deny
+precedence; no row is inserted, no provider created, no value
+registered); 502 `credential_ceiling_unavailable` (the ceiling read
+failed before any row or gateway call — fail-closed, never a silently
+unvetted 201); 409 `credential_name_taken` (the per-agent
 label unique); 502 `credential_provider_failed` (the profile import or
 provider create failed; the row and any gateway state are compensated);
 500.
@@ -844,8 +863,10 @@ Success: 200 `AgentPolicyReport`
 fs/landlock block plus the composer's `network_policies` map, one
 proto-camelCase dialect (OQ2; the same shape the create request carries);
 `hosts[]` — the composer's per-host provenance (`sources` include
-`advisor` for an approved advisor-proposed chunk, #112 c, and
-`shared-provider` for an attached shared provider's hosts, #92);
+`advisor` for an approved advisor-proposed chunk, #112 c,
+`shared-provider` for an attached shared provider's hosts, #92, and
+`credential` for a relayed credential's declared hosts (#177,
+provenance only, never a composed rule));
 `ceiling` — the
 provenance block from #91 (mode, both lists, `updatedBy`/`updatedAt` null
 while the deployment default is in effect, `source`), which is where the

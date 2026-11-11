@@ -24,6 +24,7 @@ import {
   seedAgentFixture,
 } from './helpers/agents.js';
 import { sessionHeaders, TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
+import { createFakeCredentialGateway, createMemoryCredentialStore } from './helpers/credentials.js';
 import { createMemoryHarnessStore } from './helpers/harnesses.js';
 import { createMemoryQuotasStore } from './helpers/quotas.js';
 import { createMemorySharedRegistryStore } from './helpers/shared-registry.js';
@@ -4945,6 +4946,115 @@ describe('#92 per-agent shared providers', () => {
       expect(host).toMatchObject({ sources: ['shared-provider'], allowed: true });
     } finally {
       await app.close();
+    }
+  });
+
+  // #177 — the user report carries the relayed credentials' hosts as
+  // source 'credential' (provenance only; the narrow-ceiling case stamps
+  // blockedByAdmin). The credential block rides the SAME createApp.
+  it('effective-policy provenance: a stored credential row shows source [credential], blockedByAdmin under a narrow ceiling', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const credentials = createMemoryCredentialStore();
+    await credentials.insert({
+      id: randomUUID(),
+      agentId: agentA.id,
+      name: 'cred-key',
+      providerName: 'aj-cred-177',
+      hosts: ['cred.example.com'],
+      envVar: 'OPENAI_API_KEY',
+    });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        networkGlobalAllow: ['*'],
+        networkCeiling: {
+          get: async () => ({ globalAllow: ['github.com'], globalBlock: [], source: 'database' }),
+          invalidate: () => {},
+        },
+        credentials: { store: credentials, gateway: createFakeCredentialGateway() },
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}/effective-policy`,
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json() as {
+        network: {
+          hosts: Array<{ host: string; sources: string[]; blockedByAdmin?: boolean }>;
+          rules: Array<{ host: string }>;
+        };
+      };
+      const host = body.network.hosts.find((entry) => entry.host === 'cred.example.com');
+      expect(host).toMatchObject({ sources: ['credential'], blockedByAdmin: true });
+      // Hosts-only provenance: never a composed rule.
+      expect(body.network.rules.find((entry) => entry.host === 'cred.example.com')).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #177 r1 (spec low) — report identity when the credential block is NOT
+  // wired (`listCredentialHosts` undefined): the hosts array must be
+  // length-equal to the same composition with a wired-but-empty store, and
+  // no host may carry a 'credential' source — a stray credential host from
+  // a future default-on wiring cannot pass a `find`-only assertion.
+  it('no credentials block wired -> report hosts identical to a wired-but-empty store, no credential source', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const unwired = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        networkGlobalAllow: ['*'],
+      },
+    });
+    const wiredEmpty = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        networkGlobalAllow: ['*'],
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway: createFakeCredentialGateway(),
+        },
+      },
+    });
+    try {
+      const bodies: Array<{
+        network: { hosts: Array<{ host: string; sources: string[] }> };
+      }> = [];
+      for (const app of [unwired, wiredEmpty]) {
+        const res = await withSession(
+          app,
+          OWNER,
+        )({ method: 'GET', url: `/api/agents/${agentA.id}/effective-policy` });
+        expect(res.statusCode).toBe(200);
+        bodies.push(res.json());
+      }
+      const [unwiredBody, wiredBody] = bodies;
+      expect(unwiredBody).toBeDefined();
+      expect(wiredBody).toBeDefined();
+      expect(unwiredBody?.network.hosts).toEqual(wiredBody?.network.hosts);
+      expect(unwiredBody?.network.hosts.every((h) => !h.sources.includes('credential'))).toBe(true);
+    } finally {
+      await unwired.close();
+      await wiredEmpty.close();
     }
   });
 

@@ -775,6 +775,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   credential bump landing mid-apply is never stamped applied with no
   pending signal, and start/stop answer their 202 bodies from a
   post-lock re-read of the row.
+- Credential `hosts` are now checked against the administrator's network
+  ceiling at both boundaries (#177): `POST /api/agents/:id/credentials`
+  answers `400 credential_host_refused` (or `502
+  credential_ceiling_unavailable` when the ceiling cannot be read) before
+  any row or provider exists, and recreate attaches a stored credential
+  provider only when every one of its hosts is inside the ceiling
+  (all-or-nothing per row, warn on skip); the effective-policy and admin
+  reports list credential hosts as source `credential`, provenance-only
+  (never a composed rule). A blocklisted host is refused even under an
+  open `['*']` ceiling (#91 deny precedence).
+
 - Agent creates on a registered shared volume whose PVC no longer exists
   (#214) now answer `400 shared_volume_pvc_missing` in milliseconds instead
   of a start-time gateway 502: the create path re-checks the registered

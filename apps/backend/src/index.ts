@@ -24,7 +24,8 @@ import {
   loadAuthConfig,
 } from './auth/index.js';
 import { DEFAULT_HARNESS_CATALOG, loadConfig, resolveStaticDir } from './config.js';
-import { bindCredentialStore } from './credentials/index.js';
+import { bindCredentialStore, credentialProviderName } from './credentials/index.js';
+import { deriveCredentialHosts } from './credentials/store.js';
 import {
   clearManifestTier,
   clearReportedTier,
@@ -126,7 +127,15 @@ async function run(): Promise<void> {
     },
     networkCeiling,
     readSharedEnv: () => readSharedEnv(config),
-    listCredentialProviders: (agentId) => credentialStore.listProviderNames(agentId),
+    // #177 — rows carry the declared hosts; the provider name is derived
+    // from the row id (credentialProviderName) because AgentCredential
+    // deliberately carries no providerName (shared/src/agents.ts).
+    listCredentialProviders: (agentId) =>
+      credentialStore
+        .list(agentId)
+        .then((rows) =>
+          rows.map((row) => ({ providerName: credentialProviderName(row.id), hosts: row.hosts })),
+        ),
     listSharedProviders: (agentId) => sharedRegistryStore.listAttachedSharedProviders(agentId),
     getHarness: (harness) => harnessStore.getHarness(harness),
     deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
@@ -232,6 +241,10 @@ async function run(): Promise<void> {
         // (the same derivation app.ts's blocks use — no third copy), so
         // the report's provenance matches the create compose (parity).
         listSharedProviderHosts: deriveSharedProviderHosts(sharedRegistryStore),
+        // #177 — the relayed credentials' declared hosts for the admin
+        // report, through the SAME derivation helper app.ts's blocks use
+        // (parity with listSharedProviderHosts above).
+        listCredentialHosts: deriveCredentialHosts(credentialStore),
       },
       // #92 — the shared provider/volume registries: the store plus the
       // registration validations (the live profile/provider list, the PVC

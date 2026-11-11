@@ -85,6 +85,12 @@ export interface PolicyRouteDeps {
   // registry store — review r1 H1: an unwired producer made the report
   // under-report egress and the #171 guard under-count rules).
   listSharedProviderHosts?: (agentId: string) => Promise<readonly string[]>;
+  // #177 — the relayed credentials' declared hosts for one agent (the
+  // report's own comment pins provenance parity with the create compose
+  // and the effective-policy report). Optional like `listSharedProviderHosts`:
+  // absent = no credential hosts in the compose. Production ALWAYS wires
+  // it (index.ts derives it through `deriveCredentialHosts`).
+  listCredentialHosts?: (agentId: string) => Promise<readonly string[]>;
 }
 
 /** The free-text bound the review list uses (network-requests.ts): the
@@ -129,6 +135,13 @@ export function registerPolicyRoutes(app: FastifyInstance, deps: PolicyRouteDeps
             deps.listSharedProviderHosts === undefined
               ? []
               : await deps.listSharedProviderHosts(lookup.agent.id),
+          // #177 — the relayed credentials' declared hosts: the report's
+          // provenance matches the create compose and the effective-policy
+          // report (parity). A failed read is the try's sanitized path.
+          credentialHosts:
+            deps.listCredentialHosts === undefined
+              ? []
+              : await deps.listCredentialHosts(lookup.agent.id),
           globalAllow: resolved.globalAllow,
           globalBlock: resolved.globalBlock,
           // #171: a stored row the composer cannot represent is dropped

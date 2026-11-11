@@ -133,6 +133,10 @@ export async function deleteAgentCredential(
   return result.rows.length > 0;
 }
 
+// TEST-ONLY since #177: production enumerates provider names from
+// `listAgentCredentials` rows + `credentialProviderName` (agents/runtime.ts);
+// no production caller remains (the route/integration tests use it).
+// Deletion is #185-adjacent cleanup.
 export async function listAgentCredentialProviderNames(
   db: Queryable,
   agentId: string,

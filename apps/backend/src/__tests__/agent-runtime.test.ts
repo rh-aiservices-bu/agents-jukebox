@@ -355,7 +355,10 @@ function makeRuntimeDeps(opts?: {
   gateway?: Partial<AgentRuntimeGateway>;
   bumpGeneration?: (id: string) => Promise<Agent | undefined>;
   readSharedEnv?: () => Promise<Record<string, string>>;
-  listCredentialProviders?: (agentId: string) => Promise<string[]>;
+  // #177 — rows carry the declared hosts (the attach filter reads them);
+  listCredentialProviders?: (
+    agentId: string,
+  ) => Promise<Array<{ providerName: string; hosts: readonly string[] }>>;
   getConfig?: (id: string) => Promise<AgentConfig>;
   markConfigApplied?: (id: string, generation: number) => Promise<AgentConfig | undefined>;
   listApprovedNetworkRules?: (agentId: string) => Promise<ApprovedNetworkRule[]>;
@@ -839,7 +842,10 @@ describe('provider list from the credential store (#87)', () => {
   it('spec.providers = static provider + credential providers, deduped, stable order', async () => {
     const { runtime, gateway, listCredentialProviders } = makeRuntimeDeps({
       providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
-      listCredentialProviders: vi.fn(async () => ['aj-cred-1', 'aj-cred-2']),
+      listCredentialProviders: vi.fn(async () => [
+        { providerName: 'aj-cred-1', hosts: ['maas.example.com'] },
+        { providerName: 'aj-cred-2', hosts: ['maas.example.com'] },
+      ]),
     });
     await runtime.start(makeAgent());
     const req = gatewayCall(gateway);
@@ -850,7 +856,10 @@ describe('provider list from the credential store (#87)', () => {
   it('a credential named like the static provider is attached once (dedupe)', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
       providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
-      listCredentialProviders: vi.fn(async () => ['m8-ccbox-claude-maas', 'aj-cred-1']),
+      listCredentialProviders: vi.fn(async () => [
+        { providerName: 'm8-ccbox-claude-maas', hosts: ['maas.example.com'] },
+        { providerName: 'aj-cred-1', hosts: ['maas.example.com'] },
+      ]),
     });
     await runtime.start(makeAgent());
     const req = gatewayCall(gateway);
@@ -860,7 +869,10 @@ describe('provider list from the credential store (#87)', () => {
   it('absent static provider -> credentials only', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
       providers: { ccbox: '', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
-      listCredentialProviders: vi.fn(async () => ['aj-cred-1', 'aj-cred-2']),
+      listCredentialProviders: vi.fn(async () => [
+        { providerName: 'aj-cred-1', hosts: ['maas.example.com'] },
+        { providerName: 'aj-cred-2', hosts: ['maas.example.com'] },
+      ]),
     });
     await runtime.start(makeAgent());
     const req = gatewayCall(gateway);
@@ -890,6 +902,95 @@ describe('provider list from the credential store (#87)', () => {
   });
 });
 
+// #177 — the admin ceiling gates credential attach at create/recreate:
+// a stored row whose hosts the ceiling refuses attaches ALL-OR-NOTHING
+// (no provider), with one warn naming the provider + refused hosts (never
+// a value — invariant 3). A cold ceiling read is `agent_runtime_failed`
+// (fail-closed, never a partial attach). Open ceiling → byte-identical
+// to the #87 pins above.
+describe('credential hosts under the admin ceiling (#177)', () => {
+  it('a row fully outside the ceiling is omitted from spec.providers; the static provider stays; the warn names provider + host only', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { runtime, gateway } = makeRuntimeDeps({
+        providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+        networkGlobalAllow: ['github.com'],
+        listCredentialProviders: vi.fn(async () => [
+          { providerName: 'aj-cred-1', hosts: ['evil.io'] },
+        ]),
+      });
+      await runtime.start(makeAgent());
+      const req = gatewayCall(gateway);
+      expect(req.spec.providers).toEqual(['m8-ccbox-claude-maas']);
+      const warnText = warnSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(warnText).toContain('aj-cred-1');
+      expect(warnText).toContain('evil.io');
+      // Invariant 3: hosts and provider names only — never a value.
+      expect(warnText).not.toContain('sk-');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('a mixed row (one inside, one outside) is skipped all-or-nothing', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { runtime, gateway } = makeRuntimeDeps({
+        networkGlobalAllow: ['github.com'],
+        listCredentialProviders: vi.fn(async () => [
+          { providerName: 'aj-cred-1', hosts: ['github.com', 'evil.io'] },
+        ]),
+      });
+      await runtime.start(makeAgent());
+      const req = gatewayCall(gateway);
+      expect(req.spec.providers).toEqual([]);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('an open ceiling attaches every row (byte-identical to the #87 pins)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      networkGlobalAllow: ['*'],
+      listCredentialProviders: vi.fn(async () => [
+        { providerName: 'aj-cred-1', hosts: ['anything.example.com'] },
+      ]),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    expect(req.spec.providers).toEqual(['aj-cred-1']);
+  });
+
+  it('the static provider is never filtered (it is not a credential row)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      networkGlobalAllow: ['github.com'],
+      listCredentialProviders: vi.fn(async () => []),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    expect(req.spec.providers).toEqual(['m8-ccbox-claude-maas']);
+  });
+
+  it('a cold ceiling read is agent_runtime_failed, never a partial attach', async () => {
+    const { runtime } = makeRuntimeDeps({
+      networkGlobalAllow: ['*'],
+      networkCeiling: {
+        get: async () => {
+          throw new Error('ceiling store down');
+        },
+        invalidate: () => {},
+      },
+      listCredentialProviders: vi.fn(async () => [
+        { providerName: 'aj-cred-1', hosts: ['maas.example.com'] },
+      ]),
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+    });
+  });
+});
+
 // #92 — the attached shared providers: names join the spec's providers
 // array (deduped, after the credential relay's), the registered shared
 // volume mounts via the driver config and grants in the filesystem policy,
@@ -899,7 +1000,9 @@ describe('shared providers and volumes (#92)', () => {
   it('providers array = static + credential + shared, deduped, stable order', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
       providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
-      listCredentialProviders: vi.fn(async () => ['aj-cred-1']),
+      listCredentialProviders: vi.fn(async () => [
+        { providerName: 'aj-cred-1', hosts: ['maas.example.com'] },
+      ]),
       listSharedProviders: vi.fn(async () => [
         { providerName: 'shared-prov', hosts: ['shared.example.com'] },
       ]),

@@ -40,6 +40,30 @@ describe('AgentPolicyPanel', () => {
     expect(screen.getByText(/Deployment default \(environment\)/)).toBeInTheDocument();
   });
 
+  // #177 — the relayed credentials' hosts arrive as source 'credential';
+  // the panel maps sources generically (the grey label), no logic change.
+  it('renders a credential-source host with the grey credential label and the blocked marker', async () => {
+    stubApi({
+      [`GET ${POLICY_PATH}`]: {
+        status: 200,
+        body: report({
+          hosts: [
+            {
+              host: 'relay.example.com',
+              sources: ['credential'],
+              allowed: false,
+              blockedByAdmin: true,
+            },
+          ],
+        }),
+      },
+    });
+    renderWithProviders(<AgentPolicyPanel agentId={AGENT_ID} />);
+    expect(await screen.findByText('relay.example.com')).toBeInTheDocument();
+    expect(screen.getByText('credential')).toBeInTheDocument();
+    expect(screen.getByLabelText('relay.example.com blocked by the ceiling')).toBeInTheDocument();
+  });
+
   it('Apply opens the confirmation modal and only a confirmed Apply sends the PUT', async () => {
     stubApi({
       [`GET ${POLICY_PATH}`]: { status: 200, body: report() },

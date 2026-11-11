@@ -125,6 +125,13 @@ export interface AgentRouteDeps {
   // admit the attached hosts. Absent = the pre-#92 behavior (shared storageMode
   // → 400 shared_volume_not_registered; the new routes answer 503).
   sharedRegistry?: SharedRegistryStore;
+  // #177 — the relayed credentials' declared hosts for one agent (the
+  // effective-policy report's source-'credential' provenance). Optional
+  // like `sharedRegistry`: present = the report carries credential-host
+  // provenance; absent = the pre-#177 report (no credential hosts).
+  // Production always wires it (app.ts derives it through
+  // `deriveCredentialHosts`).
+  listCredentialHosts?: (agentId: string) => Promise<readonly string[]>;
   // #94 — the DB quotas singleton. Present = the create cap reads
   // `max_agents_per_user` from it and the start route enforces
   // `max_running_agents_per_user`; absent = the pre-#94 behavior (the env
@@ -344,6 +351,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     harnessStore,
     quotas,
     sharedRegistry,
+    listCredentialHosts,
     presencePollMs,
   } = deps;
   // #179 — one resolution for both locked routes (DELETE, config PUT);
@@ -703,6 +711,13 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
               : (await sharedRegistry.listAttachedSharedProviders(lookup.agent.id)).flatMap(
                   (provider) => provider.hosts,
                 ),
+          // #177 — the relayed credentials' declared hosts, source
+          // 'credential': provenance + allowed/blockedByAdmin only, never
+          // a composed rule (the composer's rule-emission condition
+          // excludes it). A failed read is this try's sanitized 502, like
+          // the sharedHosts read.
+          credentialHosts:
+            listCredentialHosts === undefined ? [] : await listCredentialHosts(lookup.agent.id),
           globalAllow: ceiling.globalAllow,
           globalBlock: ceiling.globalBlock,
           // #171: a stored row the composer cannot represent is dropped

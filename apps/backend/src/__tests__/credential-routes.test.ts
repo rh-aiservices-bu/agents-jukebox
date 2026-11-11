@@ -24,6 +24,7 @@ import {
   ProviderProfileCategory,
 } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
+import type { NetworkCeilingProvider } from '../policy/network-ceiling.js';
 import {
   createFakeAgentRuntime,
   createFakeAgentVolumes,
@@ -96,6 +97,13 @@ async function setup(opts?: {
   gateway?: FakeCredentialGatewayOptions;
   logger?: boolean;
   logStream?: Writable;
+  // #177 — an explicit ceiling state for the refusal/unavailable cases;
+  // absent = the open ['*'] env fallback (existing tests unchanged).
+  networkCeiling?: NetworkCeilingProvider;
+  // #177 r1 — the env-fallback path with a NARROW fallback (no wired
+  // provider: `resolveCeiling(undefined, fallback)`); only read when no
+  // `networkCeiling` is given.
+  networkGlobalAllowOnly?: readonly string[];
 }): Promise<Ctx> {
   const store = createMemoryAgentStore();
   const { agentA, agentB } = await seedAgentFixture(store);
@@ -111,6 +119,13 @@ async function setup(opts?: {
       volumes,
       limits: NO_AGENT_LIMIT,
       runtime,
+      // #177 — the ceiling inputs the create boundary reads; the
+      // narrow-ceiling cases pass `networkCeiling` + `networkGlobalAllow`.
+      // #177 r1: with a wired provider the boundary reads the provider
+      // (fallback unused); without one, `networkGlobalAllowOnly` (or
+      // undefined = the open default) IS the env fallback.
+      networkGlobalAllow: opts?.networkCeiling !== undefined ? ['*'] : opts?.networkGlobalAllowOnly,
+      networkCeiling: opts?.networkCeiling,
       credentials: { store: credStore, gateway },
       harnessStore,
     },
@@ -914,5 +929,182 @@ describe('harness profile template (#90, 9.4)', () => {
     expect(ctx.gateway.imports[0]?.[0]?.profile?.displayName).toBe(
       `agent credential ${VALID_BODY.name}`,
     );
+  });
+});
+
+// #177 — the admin ceiling at the create boundary: a host outside the
+// ceiling is refused 400 `credential_host_refused` before any row insert,
+// secret registration or gateway call (fail-closed); a blocklisted host is
+// refused even under an open ['*'] ceiling (#91 deny precedence); a cold
+// ceiling read is 502 `credential_ceiling_unavailable` with the store
+// untouched; and a profile template cannot smuggle hosts past the check.
+describe('admin ceiling at the create boundary (#177)', () => {
+  const NARROW_CEILING: NetworkCeilingProvider = {
+    get: async () => ({ globalAllow: ['github.com'], globalBlock: [], source: 'database' }),
+    invalidate: () => {},
+  };
+
+  it('a host outside a narrow ceiling -> 400 credential_host_refused, no row, no gateway call', async () => {
+    const scoped = await setup({ networkCeiling: NARROW_CEILING });
+    try {
+      const res = await withSession(
+        scoped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(scoped.agentA),
+        payload: { ...VALID_BODY, hosts: ['maas.example.com', 'evil.io'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_host_refused');
+      // The body names the refused host (non-secret) — never the value.
+      expect(res.json().error.message).toContain('evil.io');
+      expect(JSON.stringify(res.json())).not.toContain(SENTINEL_VALUE);
+      expect(await scoped.credStore.listProviderNames(scoped.agentA.id)).toEqual([]);
+      expect(scoped.gateway.calls).toHaveLength(0);
+      // The config version was not bumped (no write happened at all).
+      const config = await scoped.store.getConfig(scoped.agentA.id);
+      expect(config.configVersion).toBe(0);
+    } finally {
+      await scoped.app.close();
+    }
+  });
+
+  it("a blocklisted host under an open ['*'] ceiling -> 400 (deny precedence, #91)", async () => {
+    const scoped = await setup({
+      networkCeiling: {
+        get: async () => ({
+          globalAllow: ['*'],
+          globalBlock: ['evil.io'],
+          source: 'database',
+        }),
+        invalidate: () => {},
+      },
+    });
+    try {
+      const res = await withSession(
+        scoped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(scoped.agentA),
+        payload: { ...VALID_BODY, hosts: ['evil.io'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_host_refused');
+      expect(await scoped.credStore.listProviderNames(scoped.agentA.id)).toEqual([]);
+    } finally {
+      await scoped.app.close();
+    }
+  });
+
+  it('all hosts inside the ceiling -> 201 unchanged', async () => {
+    const scoped = await setup({ networkCeiling: NARROW_CEILING });
+    try {
+      const res = await withSession(
+        scoped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(scoped.agentA),
+        payload: { ...VALID_BODY, hosts: ['github.com'] },
+      });
+      expect(res.statusCode).toBe(201);
+      expect(await scoped.credStore.listProviderNames(scoped.agentA.id)).toHaveLength(1);
+    } finally {
+      await scoped.app.close();
+    }
+  });
+
+  it('a cold ceiling provider -> 502 credential_ceiling_unavailable, store empty, no gateway calls', async () => {
+    const scoped = await setup({
+      networkCeiling: {
+        get: async () => {
+          throw new Error('ceiling store down');
+        },
+        invalidate: () => {},
+      },
+    });
+    try {
+      const res = await withSession(
+        scoped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(scoped.agentA),
+        payload: VALID_BODY,
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_ceiling_unavailable');
+      expect(await scoped.credStore.listProviderNames(scoped.agentA.id)).toEqual([]);
+      expect(scoped.gateway.calls).toHaveLength(0);
+    } finally {
+      await scoped.app.close();
+    }
+  });
+
+  it('a profile template does not bypass the check (the request hosts still drive the endpoints)', async () => {
+    const scoped = await setup({ networkCeiling: NARROW_CEILING });
+    try {
+      await scoped.harnessStore.updateHarness('ccbox', {
+        profileTemplate: {
+          displayName: 'Claude Code profile',
+          description: 'catalog-supplied',
+          category: 'agent',
+          inferenceCapable: false,
+          binaries: [{ path: '/usr/local/bin/claude' }],
+          credentials: [
+            { name: 'api_key', authStyle: 'bearer', headerName: 'authorization', required: true },
+          ],
+          endpoints: [{ port: 8443, path: '/api/**', access: 'read-only' }],
+        } as HarnessProfileTemplate,
+      });
+      const res = await withSession(
+        scoped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(scoped.agentA),
+        payload: { ...VALID_BODY, hosts: ['evil.io'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_host_refused');
+      expect(scoped.gateway.calls).toHaveLength(0);
+    } finally {
+      await scoped.app.close();
+    }
+  });
+
+  it('the env fallback (no wired provider) enforces the narrow ceiling both ways', async () => {
+    const scoped = await setup({ networkGlobalAllowOnly: ['github.com'] });
+    try {
+      // Refused: outside the fallback allowlist, before any row or gateway call.
+      const refused = await withSession(
+        scoped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(scoped.agentA),
+        payload: { ...VALID_BODY, hosts: ['evil.io'] },
+      });
+      expect(refused.statusCode).toBe(400);
+      expectErrorBody(refused.json(), 'credential_host_refused');
+      expect(refused.json().error.message).toContain('evil.io');
+      expect(await scoped.credStore.listProviderNames(scoped.agentA.id)).toEqual([]);
+      expect(scoped.gateway.calls).toHaveLength(0);
+      // Admitted: inside the fallback allowlist (the same resolveCeiling path).
+      const admitted = await withSession(
+        scoped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(scoped.agentA),
+        payload: { ...VALID_BODY, name: 'inside-key', hosts: ['github.com'] },
+      });
+      expect(admitted.statusCode).toBe(201);
+      expect(await scoped.credStore.listProviderNames(scoped.agentA.id)).toHaveLength(1);
+    } finally {
+      await scoped.app.close();
+    }
   });
 });

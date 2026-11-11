@@ -39,8 +39,12 @@ import {
 } from '../gateway/client.js';
 import { harnessEnvironment } from '../launch/inference-env.js';
 import { type AgentPolicy, composeAgentPolicy } from '../policy/filesystem.js';
-import { composeEffectiveNetworkPolicy } from '../policy/network.js';
-import { type NetworkCeilingProvider, resolveCeiling } from '../policy/network-ceiling.js';
+import { adminCeilingAllows, composeEffectiveNetworkPolicy } from '../policy/network.js';
+import {
+  type CeilingState,
+  type NetworkCeilingProvider,
+  resolveCeiling,
+} from '../policy/network-ceiling.js';
 import {
   overrideToAgentPolicy,
   type PolicyOverride,
@@ -421,11 +425,18 @@ export function createAgentRuntime(deps: {
   // `config`: that bag is plain data, this is an I/O source.
   networkCeiling?: NetworkCeilingProvider;
   readSharedEnv: () => Promise<Record<string, string>>;
-  // #87 — the credential relay's provider names for one agent, read at
+  // #87 — the credential relay's rows for one agent, read at
   // create/recreate (attach by name; a credential added to a running
   // sandbox takes effect on the next recreate — exactly what
-  // `restartRequired` communicates). Faked by tests like `readSharedEnv`.
-  listCredentialProviders: (agentId: string) => Promise<string[]>;
+  // `restartRequired` communicates). #177: each row carries its declared
+  // hosts — names feed the spec's providers array, hosts feed the #177
+  // admin-ceiling attach filter (all-or-nothing per row). The provider
+  // name is derived from the row id (credentialProviderName) because
+  // AgentCredential deliberately carries no providerName. Faked by tests
+  // like `readSharedEnv`.
+  listCredentialProviders: (
+    agentId: string,
+  ) => Promise<Array<{ providerName: string; hosts: readonly string[] }>>;
   // #92 — the agent's attached shared providers: names feed the spec's
   // providers array, hosts feed the composer's fourth source. Read fail-loud
   // like listCredentialProviders: a failed read is `agent_runtime_failed`,
@@ -530,13 +541,23 @@ export function createAgentRuntime(deps: {
         throw mapError(err);
       }
     }
+    // #91 site 3 — the live ceiling (TTL provider over the admin-saved
+    // row), resolved ONCE per create/recreate ABOVE the composition try
+    // and shared by both consumers below: the composed rules and the #177
+    // credential attach filter read the same `CeilingState`, so a ceiling
+    // write landing mid-create cannot compose rules from one ceiling
+    // while attaching credentials under another (r1 security S-2 — one
+    // read, no skew window; nothing was hoisted INTO the composition try,
+    // which stays #86/#92's). A cold read failure is the sanitized
+    // `agent_runtime_failed`: fail-closed, nothing unenforced launches.
+    let ceiling: CeilingState;
+    try {
+      ceiling = await resolveCeiling(networkCeiling, config.networkGlobalAllow);
+    } catch (err) {
+      throw new AgentRuntimeError('agent_runtime_failed', err);
+    }
     let networkRules: readonly NetworkPolicyRule[];
     try {
-      // #91 site 3 — the live ceiling (TTL provider over the admin-saved
-      // row), read inside the composition try so a cold provider failure is
-      // the sanitized `agent_runtime_failed` below: fail-closed, nothing
-      // unenforced launches.
-      const ceiling = await resolveCeiling(networkCeiling, config.networkGlobalAllow);
       const effective: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness } =
         composeEffectiveNetworkPolicy({
           harness: agent.harness,
@@ -585,11 +606,43 @@ export function createAgentRuntime(deps: {
     // A failed credential read surfaces as `agent_runtime_failed` (the
     // comment above + issue #87's spec): a silent empty list would launch
     // the sandbox without its authorized providers.
-    let credentialProviders: string[];
+    let credentialRows: Array<{ providerName: string; hosts: readonly string[] }>;
     try {
-      credentialProviders = await listCredentialProviders(agent.id);
+      credentialRows = await listCredentialProviders(agent.id);
     } catch (err) {
       throw mapError(err);
+    }
+    // #177 — the admin ceiling gates credential attach, ALL-OR-NOTHING per
+    // row: a provider profile carries one env var whose endpoints are the
+    // row's hosts, so a partially-attached profile would advertise egress
+    // it refuses. Dropped rows warn with the provider name + refused hosts
+    // only (never a value — invariant 3). The verdicts read the SAME
+    // `CeilingState` the composed rules used (resolved once above) — no
+    // second read, no skew window (r1 security S-2). The static provider
+    // is never filtered (it is not a credential row).
+    let credentialProviders: string[] = credentialRows.map((row) => row.providerName);
+    if (credentialRows.length > 0) {
+      // The refused-host predicate is computed ONCE per row: the attach
+      // verdict derives from the same `refused` list the warn names, so
+      // the two cannot drift (r1 spec low).
+      const verdicts = credentialRows.map((row) => ({
+        row,
+        refused: row.hosts.filter(
+          (h) => !adminCeilingAllows(ceiling.globalAllow, h, ceiling.globalBlock),
+        ),
+      }));
+      for (const { row, refused } of verdicts) {
+        if (refused.length > 0) {
+          console.warn(
+            `agent create: credential provider ${row.providerName} for agent ${agent.id} ` +
+              `not attached: host ${refused.join(', ')} is outside the administrator's ` +
+              `network policy`,
+          );
+        }
+      }
+      credentialProviders = verdicts
+        .filter(({ refused }) => refused.length === 0)
+        .map(({ row }) => row.providerName);
     }
     const providers = [
       ...new Set([
