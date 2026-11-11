@@ -64,6 +64,7 @@ import {
   SHARED_PROVIDER_RULE_BUDGET_EXCEEDED,
   SHARED_REGISTRY_UNAVAILABLE,
   SHARED_VOLUME_NOT_REGISTERED,
+  SHARED_VOLUME_PVC_MISSING,
   STORAGE_QUOTA_EXCEEDED,
 } from './access.js';
 import type { AgentLimits } from './limits.js';
@@ -453,6 +454,29 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           (await sharedRegistry.getSharedVolume(sharedVolumeName)) !== undefined;
         if (!registered) {
           return reply.code(400).send(SHARED_VOLUME_NOT_REGISTERED(sharedVolumeName ?? ''));
+        }
+        // #214 — the row's PVC must still exist: a claim deleted out-of-band
+        // (e.g. an admin cleanup) left the row dangling and surfaced only as
+        // a start-time gateway 502. Same lookup the registration route
+        // performs (`AgentVolumes.getPvc`); fail-closed on lookup error —
+        // never create an agent bound to storage whose existence is unknown.
+        // Binding and the attachability labels stay deliberately unchecked
+        // (ADR-010: the admin's promise; the gateway's start-time admission
+        // owns the labels) and there is no polling: a claim deleted after
+        // this answer still surfaces the start-time 502, which this check
+        // only narrows to the milliseconds a create takes.
+        let pvcExists: boolean;
+        try {
+          pvcExists = (await volumes.getPvc(sharedVolumeName)).exists;
+        } catch (err) {
+          req.log.error(
+            { pvc: sharedVolumeName, err },
+            'agent create: shared volume PVC lookup failed',
+          );
+          return reply.code(500).send(agentError('internal', 'internal error'));
+        }
+        if (!pvcExists) {
+          return reply.code(400).send(SHARED_VOLUME_PVC_MISSING);
         }
       }
       let id = randomUUID();

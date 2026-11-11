@@ -1205,9 +1205,16 @@ describe('log discipline (invariant 3)', () => {
 // shared_volume_not_registered as the pre-check: no dangling
 // agents.shared_volume_name reference is ever committed.
 describe('#92 r1 M6 create-path registry guard', () => {
-  async function setupAgentsApp(failCreateSharedVolume: string, seedRegistryRow: boolean) {
+  // #214 — the seeded-row creates go through POST /api/agents, which now
+  // verifies the registered claim's PVC existence; the tests that must reach
+  // the insert path pass the PVC map so the fake answers exists: true.
+  async function setupAgentsApp(
+    failCreateSharedVolume: string,
+    seedRegistryRow: boolean,
+    pvcs?: Record<string, boolean>,
+  ) {
     const store = createMemoryAgentStore({ failCreateSharedVolume });
-    const volumes = createFakeAgentVolumes();
+    const volumes = createFakeAgentVolumes({ pvcs });
     const runtime = createFakeAgentRuntime();
     const registry = createMemorySharedRegistryStore();
     // #92 r2 M2 — SEED the registry row before createApp, so the route's
@@ -1239,7 +1246,7 @@ describe('#92 r1 M6 create-path registry guard', () => {
   }
 
   it('registry row vanishing mid-create (pre-check passes, the FOR SHARE outcome fires) -> 400 shared_volume_not_registered, no agent row committed', async () => {
-    const { app, store } = await setupAgentsApp('team-data', true);
+    const { app, store } = await setupAgentsApp('team-data', true, { 'team-data': true });
     try {
       const res = await withSession(
         app,
@@ -1270,7 +1277,9 @@ describe('#92 r1 M6 create-path registry guard', () => {
   // what makes the pair a real guard pin, not a pair of 400s from the
   // pre-check).
   it('control: seeded registry row + no vanish -> 201 (the seeded create really reaches the insert)', async () => {
-    const { app, store } = await setupAgentsApp('never-matching-pvc', true);
+    const { app, store } = await setupAgentsApp('never-matching-pvc', true, {
+      'team-data': true,
+    });
     try {
       const res = await withSession(
         app,

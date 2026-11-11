@@ -377,7 +377,10 @@ console's workspace, `ReadWriteMany` access, and no
 as shared) — refused as `400 shared_volume_not_attachable` with a
 reason-specific message; binding is deliberately unchecked — an unbound
 claim is the admin's promise, and the create path is where a missing
-claim fails. Deleting an agent
+claim fails — since #214 the create verifies that the registered claim
+still exists (`400 shared_volume_pvc_missing`; a failed PVC lookup answers
+500 fail-closed), closing the deleted-claim gap the M10 cleanup exposed;
+binding remains unchecked. Deleting an agent
 NEVER deletes or relabels a registered shared PVC: the delete route
 touches only the agent's own `volume_name`, because the shared claim is
 other agents' storage too. The parallel `shared_providers` registry and

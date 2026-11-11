@@ -155,6 +155,14 @@ export const SHARED_VOLUME_NOT_REGISTERED = (name: string): AgentErrorBody =>
     'shared_volume_not_registered',
     `shared volume ${name} is not registered by an administrator`,
   );
+// #214 — the create path verifies a registered shared volume's claim still
+// exists (after the registry-row check passes). Same code + message the
+// registration route answers; a failed lookup is the route's fail-closed
+// 500, never this body.
+export const SHARED_VOLUME_PVC_MISSING: AgentErrorBody = agentError(
+  'shared_volume_pvc_missing',
+  'no PersistentVolumeClaim with this name exists in the sandbox namespace',
+);
 export const SHARED_PROVIDER_NOT_REGISTERED: AgentErrorBody = agentError(
   'shared_provider_not_registered',
   'this shared provider is not registered by an administrator',
