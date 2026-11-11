@@ -112,6 +112,7 @@ spec:
             {{- if not (kindIs "invalid" $gateway.rpcCreateTimeoutMs) }}
             - name: GATEWAY_RPC_CREATE_TIMEOUT_MS
               value: {{ $gateway.rpcCreateTimeoutMs | int | quote }}
+            {{- end }}
             # #182: nil-safe like presence above — a release predating this
             # key renders nothing, so the backend's compiled-in default
             # (2000) applies.
