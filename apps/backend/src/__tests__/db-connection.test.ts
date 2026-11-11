@@ -202,7 +202,7 @@ describe('createPool pool knobs (#181)', () => {
         }),
       );
       expect(PoolCtor).toHaveBeenCalledTimes(1);
-      const props = PoolCtor.mock.calls[0]![0] as Record<string, unknown>;
+      const props = PoolCtor.mock.calls[0]?.[0] as Record<string, unknown>;
       expect(props).toMatchObject({
         max: 10,
         connectionTimeoutMillis: 10_000,
