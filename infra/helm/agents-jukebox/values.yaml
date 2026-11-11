@@ -153,6 +153,18 @@ agentVolumes:
 # step).
 agentRuntime:
   deleteTimeoutMs: 45000
+  # Per-agent lock wait (#179): how long a lifecycle/config operation
+  # (DELETE, start/stop/recreate, config PUT) waits for the agent's
+  # per-agent lock before answering 409 agent_busy; the 409'd operation
+  # is CANCELLED, not deferred (it never runs after the 409).
+  # (AGENT_LOCK_WAIT_TIMEOUT_MS, agents/agent-lock.ts's
+  # `loadAgentLockConfig`.) Accepted range 1000-80000, same fail-loud
+  # contract. Nil-safe like deleteTimeoutMs: a release predating this
+  # key renders nothing, so the backend's compiled-in default (30000)
+  # applies. Raise this together with route.timeoutSeconds above: a
+  # contended lifecycle op adds its full wait in front of the
+  # delete/create steps (the formula in the route block below).
+  lockWaitMs: 30000
 
 # Console→gateway RPC deadlines (#181): every facade call carries a
 # per-call deadline (connect CallOptions.timeoutMs → the wire
@@ -309,4 +321,19 @@ route:
   # under the 90s above without needing their own bump, but if
   # agentRuntime.deleteTimeoutMs is ever raised past ~70s this value must
   # grow with it (same rationale as the POST /api/agents formula).
+  #
+  # #179: a CONTENDED lifecycle op adds its per-agent lock wait in front
+  # of all of the above — the contended worst case (a recreate that gets
+  # the lock at the end of its wait) is roughly:
+  #   lock wait              <= agentRuntime.lockWaitMs/1000 (30s default)
+  # + deleteAndWait          <= agentRuntime.deleteTimeoutMs/1000 (45s)
+  # + createAgentSandbox     <= GATEWAY_RPC_CREATE_TIMEOUT_MS/1000 (30s)
+  # + 2 getSandbox reads     <= 2 x GATEWAY_RPC_TIMEOUT_MS/1000 (2x15s)
+  # ---------------------------------------------
+  #                        ~= 135s worst case — OVER the 90s above.
+  # HAProxy then answers 504 for a request the backend completes (the
+  # same "failed but succeeded" class the POST formula guards). On
+  # recreate-heavy installs (or any install raising lockWaitMs /
+  # deleteTimeoutMs), raise route.timeoutSeconds to cover the summed
+  # formula — it is not scaled automatically from those values.
   timeoutSeconds: 90

@@ -11,6 +11,7 @@ import {
   createAgentVolumes,
   createPresenceCollector,
   loadAgentLimits,
+  loadAgentLockConfig,
   loadAgentRuntimeConfig,
   loadAgentVolumeConfig,
 } from './agents/index.js';
@@ -56,6 +57,8 @@ async function run(): Promise<void> {
   const agentVolumeConfig = loadAgentVolumeConfig(process.env);
   const agentLimits = loadAgentLimits(process.env);
   const agentRuntimeConfig = loadAgentRuntimeConfig(process.env);
+  // #179 — the per-agent lifecycle/config lock's bounded wait.
+  const agentLockConfig = loadAgentLockConfig(process.env);
   const dbConfig = loadDatabaseConfig(process.env);
   const db = createPool(dbConfig);
   await verifyConnection(db, dbConfig.target);
@@ -127,6 +130,9 @@ async function run(): Promise<void> {
     listSharedProviders: (agentId) => sharedRegistryStore.listAttachedSharedProviders(agentId),
     getHarness: (harness) => harnessStore.getHarness(harness),
     deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
+    // #179 — the same loaded value the agents block passes to
+    // registerAgentRoutes (one lock configuration per process).
+    lockWaitMs: agentLockConfig.lockWaitMs,
   });
   // #201 — the presence collector: one background loop beside the server,
   // fed by the runtime's own statusMap (one labelSelector sweep per tick)
@@ -187,6 +193,9 @@ async function run(): Promise<void> {
       // collector's statusMap reads (one labelSelector sweep, no
       // duplicated literal, no double instantiation).
       runtime: agentRuntime,
+      // #179 — the per-agent lock's bounded wait: the routes' DELETE/PUT
+      // spans wait the same bound the runtime's start/stop/recreate do.
+      lockWaitMs: agentLockConfig.lockWaitMs,
       // #201 (review r1 HIGH 1) — the presence poll interval; WITHOUT
       // this line production serves `presence` absent from every
       // response while the collector writes rows.

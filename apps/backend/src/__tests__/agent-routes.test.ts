@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { type Agent, HARNESS_BINARIES, SHARED_PROVIDERS_MAX } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentStore } from '../agents/store.js';
 import type { AgentVolumes } from '../agents/volumes.js';
@@ -2308,6 +2308,30 @@ describe('POST /api/agents/:id/recreate response shape', () => {
     await app.close();
   });
 
+  // #179 fix round 1 (spec L3): the start route maps the runtime's
+  // in-lock AgentNotFoundError (a row deleted while the start waited for
+  // the per-agent lock) to 404 — the same mapping the recreate pin below
+  // carries. Without the branch the vanish would surface as 502.
+  it('start on a row deleted out of band -> 404 agent_not_found', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime();
+    runtime.start = async () => {
+      throw new AgentNotFoundError();
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+    await app.close();
+  });
   it('recreate on a row deleted out of band -> 404 agent_not_found', async () => {
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
@@ -5042,6 +5066,250 @@ describe('#92 per-agent shared providers', () => {
       expect(fit.statusCode).toBe(200);
       expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['ccbox-only']);
     } finally {
+      await app.close();
+    }
+  });
+});
+
+// #179 — per-agent lifecycle/config serialization at the route layer:
+// the DELETE and config PUT spans hold the keyed mutex; a contended op
+// answers 409 agent_busy with the shipped body; the in-lock row re-check
+// answers 404 with zero side effects when the row vanished mid-wait.
+describe('per-agent operation serialization (#179)', () => {
+  /** A manual promise for interleaving control. */
+  function deferred<T = void>(): {
+    promise: Promise<T>;
+    resolve: (v: T) => void;
+    reject: (e: unknown) => void;
+  } {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  // T7 (spec case 5): DELETE while a config PUT is in flight -> one 409,
+  // no partial write, no runtime.remove from the loser. With
+  // cancel-on-timeout (fix round 1) the 409ed DELETE's queued fn is
+  // CANCELLED — the wait bound refuses the mutation outright instead of
+  // deferring it (agent-lock.ts): the delete never runs, so a retried
+  // DELETE succeeds (the row is still there).
+  it('DELETE while a config PUT holds the lock -> 409 agent_busy, no partial write', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const gate = deferred();
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const realApply = runtime.applyNetworkPolicy.bind(runtime);
+    runtime.applyNetworkPolicy = async (agent, rules) => {
+      await realApply(agent, rules);
+      await gate.promise;
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime, lockWaitMs: 200 },
+    });
+    let putPromise!: Promise<LightMyRequestResponse>;
+    try {
+      putPromise = withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      await vi.waitFor(async () => {
+        expect(runtime.calls.some((c) => c.op === 'applyNetworkPolicy')).toBe(true);
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `/api/agents/${agentA.id}?deleteData=true`,
+      });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'agent_busy');
+      // The loser never touched the runtime or the row.
+      expect(runtime.calls.some((c) => c.op === 'remove')).toBe(false);
+      // The winner's config write is complete (not half of A/B).
+      const config = await store.getConfig(agentA.id);
+      expect(config.allowedHosts).toEqual(['example.com']);
+      // Release; the PUT completes. The 409ed DELETE's fn was CANCELLED
+      // (cancel-on-timeout) — the row is still there, the delete never
+      // ran, and the retried DELETE therefore succeeds: a 409 means
+      // "refused", not "deferred".
+      gate.resolve();
+      const putRes = await putPromise;
+      expect(putRes.statusCode).toBe(200);
+      // Flush so the cancelled tail's slot has settled before the retry.
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+      const retry = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `/api/agents/${agentA.id}?deleteData=true`,
+      });
+      expect(retry.statusCode).toBe(204);
+      expect(await store.getAgentWithShares(agentA.id)).toBeUndefined();
+    } finally {
+      // Never leave the gate pending: an unresolved holder would keep the
+      // shared-key lock tail queued past this test (the fixture ids are
+      await putPromise.catch(() => undefined);
+      await app.close();
+    }
+  });
+
+  // T9 (spec case 7, route half): the DELETE span's in-lock re-check —
+  // the row vanished between the auth read and the lock -> 404 with ZERO
+  // volume/runtime side effects.
+  it('DELETE with the row vanished in-lock -> 404, no volume step, no 204', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime();
+    // Hook the re-check's own read: the DELETE span's in-lock
+    // getAgentWithShares (its SECOND call — the first is the pre-lock
+    // auth read) reports the row gone, exactly what a concurrent
+    // delete's commit produces between the auth read and the lock.
+    const realGet = store.getAgentWithShares.bind(store);
+    let reads = 0;
+    store.getAgentWithShares = async (id: string) => {
+      reads += 1;
+      return reads >= 2 ? undefined : realGet(id);
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime, lockWaitMs: 200 },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `/api/agents/${agentA.id}?deleteData=true`,
+      });
+      expect(res.statusCode).toBe(404);
+      expectErrorBody(res.json(), 'agent_not_found');
+      expect(volumes.calls).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // T9b: the same in-lock vanish on the config PUT -> 404, nothing written.
+  it('config PUT with the row vanished in-lock -> 404, nothing written', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime();
+    // Hook the re-check's own read: the PUT span's in-lock
+    // getAgentWithShares (its SECOND call — the first is the pre-lock
+    // auth read) reports the row gone, exactly what a concurrent
+    // delete's commit produces between the auth read and the lock.
+    const realGet = store.getAgentWithShares.bind(store);
+    let reads = 0;
+    store.getAgentWithShares = async (id: string) => {
+      reads += 1;
+      return reads >= 2 ? undefined : realGet(id);
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime, lockWaitMs: 200 },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      // The in-lock re-check (not the pre-lock auth read, which saw the
+      // row) answers 404 before anything is composed, written or applied.
+      expect(res.statusCode).toBe(404);
+      expectErrorBody(res.json(), 'agent_not_found');
+      expect(runtime.calls).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // T8 (spec case 6): two overlapping PUTs — the second queues; the LAST
+  // applied rules equal the composition of the final row.
+  it('two overlapping config PUTs serialize; the last applied matches the final row', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const gate = deferred();
+    let firstArrived = false;
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const realApply = runtime.applyNetworkPolicy.bind(runtime);
+    runtime.applyNetworkPolicy = async (agent, rules) => {
+      if (!firstArrived) {
+        firstArrived = true;
+        await gate.promise;
+      }
+      await realApply(agent, rules);
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime, lockWaitMs: 5_000 },
+    });
+    let putA!: Promise<LightMyRequestResponse>;
+    let putB!: Promise<LightMyRequestResponse>;
+    try {
+      putA = withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['a.example.com'], env: {} },
+      });
+      await vi.waitFor(() => expect(firstArrived).toBe(true));
+      putB = withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['b.example.com'], env: {} },
+      });
+      gate.resolve();
+      const [resA, resB] = await Promise.all([putA, putB]);
+      expect(resA.statusCode).toBe(200);
+      expect(resB.statusCode).toBe(200);
+      const applies = runtime.calls.filter((c) => c.op === 'applyNetworkPolicy');
+      // B's apply strictly follows A's (no interleave).
+      const aIdx = applies.findIndex((c) =>
+        (c.rules ?? []).some((r) => r.host === 'a.example.com'),
+      );
+      const bIdx = applies.findIndex((c) =>
+        (c.rules ?? []).some((r) => r.host === 'b.example.com'),
+      );
+      expect(aIdx).toBeGreaterThanOrEqual(0);
+      expect(bIdx).toBeGreaterThan(aIdx);
+      // The last applied set matches the final row's hosts.
+      const lastRules = applies[applies.length - 1]?.rules ?? [];
+      expect(lastRules.some((r) => r.host === 'b.example.com')).toBe(true);
+      const config = await store.getConfig(agentA.id);
+      expect(config.allowedHosts).toEqual(['b.example.com']);
+    } finally {
+      // Same leak-proofing as T7: never leave the holder or the queued
+      // PUTs unresolved past this test (shared module-stable fixture key).
+      gate.resolve();
+      await Promise.all([putA, putB]).catch(() => undefined);
       await app.close();
     }
   });

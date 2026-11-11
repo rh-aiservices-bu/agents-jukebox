@@ -67,6 +67,7 @@ import {
   SHARED_VOLUME_PVC_MISSING,
   STORAGE_QUOTA_EXCEEDED,
 } from './access.js';
+import { AgentLockWaitTimeoutError, withAgentLock } from './agent-lock.js';
 import type { AgentLimits } from './limits.js';
 import type { PendingNetworkRequestCounts } from './network-request-counts.js';
 import { resolvePresence } from './presence/resolve.js';
@@ -135,6 +136,13 @@ export interface AgentRouteDeps {
   // `presence` field stays absent). Production always wires it (index.ts).
   presencePollMs?: number;
   quotas?: QuotasStore;
+  // #179 — the per-agent lifecycle/config lock's bounded wait
+  // (`AGENT_LOCK_WAIT_TIMEOUT_MS`). Optional-with-default (30000) — the
+  // deliberate asymmetry vs the runtime's required field: ~40
+  // `createApp({ agents: {...} })` literals in route tests omit it, and a
+  // default keeps them compiling; production wires it explicitly
+  // (index.ts).
+  lockWaitMs?: number;
 }
 
 // #80 — maps every AgentRuntimeError code to its fixed {code, message, httpStatus}
@@ -338,6 +346,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     sharedRegistry,
     presencePollMs,
   } = deps;
+  // #179 — one resolution for both locked routes (DELETE, config PUT);
+  // the runtime resolves the same default in production (index.ts).
+  const lockWaitMs = deps.lockWaitMs ?? 30_000;
   // 1. List — one `statusMap()` call projects every agent's status (D3);
   // a failed projection degrades every agent to `error` rather than
   // failing the list (the route still answers 200). #111: the pending
@@ -845,14 +856,18 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // Step 1b — compose BEFORE persisting (fail-closed at the validation
       // boundary). The wildcard case above is the only client error from
       // the composer; anything else it throws is a server-side bug.
-      let composed: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness };
-      try {
+      // #179 — the ONE composition site, extracted so the D2 variant-b
+      // stability loop below re-composes through the identical expression
+      // (approved rows + shared hosts + ceiling, fresh reads each call).
+      const recomposeLocked = async (): Promise<
+        Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness }
+      > => {
         // #91 site 2 — the live ceiling (TTL provider over the admin-saved
         // row), read BEFORE the pre-persist compose: a cold provider failure
         // is the sanitized 502 below, with nothing persisted and nothing
         // applied.
         const ceiling = await resolveCeiling(networkCeiling, networkGlobalAllow);
-        composed = composeEffectiveNetworkPolicy({
+        return composeEffectiveNetworkPolicy({
           harness: lookup.agent.harness,
           agentHosts: v.value.allowedHosts,
           // #111: the stored approved rows — the curated setPolicy
@@ -885,118 +900,204 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
               'agent config PUT: approved rule dropped (unrepresentable)',
             ),
         });
-      } catch (err) {
-        // A ceiling invariant, a stored row predating #86, an over-limit
-        // rule set — server-side states, never a client error: log the
-        // cause (CWE-209: the fixed reply body never carries it) and
-        // answer the fixed 502.
-        req.log.error(
-          { agentId: req.params.id, err },
-          'agent config PUT: network policy composition failed',
-        );
-        return reply.code(502).send(AGENT_RUNTIME_FAILED);
-      }
-      // Read the pre-write row BEFORE replaceConfig. A fresh row (no
-      // prior config) reads as the empty config, so a first hosts write
-      // reports hostsChanged — but its insert leg already lands at
-      // config_version 1 over applied 0 (restartRequired true), which IS
-      // the honest pending signal; bumping again would double-count the
-      // first PUT. The update leg is scoped by ROW EXISTENCE, not the
-      // version (`before.updatedAt !== null`): EMPTY_CONFIG's updatedAt
-      // is null while every real row carries the table's
-      // `updated_at NOT NULL DEFAULT now()` — including the schema-
-      // default v0 row `markAgentConfigApplied` inserts (a create→start
-      // →stop leaves a real, applied row at config_version 0), which the
-      // version gate would wrongly exclude.
-      const before = await store.getConfig(req.params.id);
-      // TOCTOU note: same assumption as the PATCH/DELETE handlers above
-      // (the unconditional-stamp concurrency follow-up is issue #169).
-      const config = await store.replaceConfig(req.params.id, v.value);
-      if (config === undefined) {
-        return reply.code(404).send(AGENT_NOT_FOUND);
-      }
-      // Step 3 — the live apply, only for a running sandbox.
-      const status = await statusOfOrDegraded(req, runtime, lookup.agent);
-      if (status === 'running') {
-        try {
-          await runtime.applyNetworkPolicy(lookup.agent, composed.network.rules);
-        } catch (err) {
-          // Log the cause (CWE-209: the fixed reply body never carries it),
-          // bump the version so restartRequired stays the honest "pending"
-          // signal, then answer 502.
-          req.log.error(
-            { agentId: req.params.id, err },
-            'agent config PUT: live network policy apply failed',
-          );
-          await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
-            req.log.error(
-              { agentId: req.params.id, err: bumpErr },
-              'agent config PUT: bumpConfigVersion after a failed live apply failed',
-            );
-          });
-          return sendRuntimeError(req, reply, err);
-        }
-        // Success: stamp the config applied ONLY when the write left
-        // nothing pending (`replaceConfig`'s derived `restartRequired`
-        // false — a hosts-only write on a fully-applied row). An `env`
-        // change bumps `configVersion` and is NEVER live (the create spec
-        // is the only carrier), so it applies on the next recreate;
-        // stamping here would clear `restartRequired` for a change that
-        // never took effect — a silent drift. A pending env from an
-        // earlier PUT is preserved the same way.
-        if (config.restartRequired === false) {
-          await store.markConfigApplied(lookup.agent.id, lookup.agent.generation);
-        }
-      } else {
-        // The live apply did not happen (off/starting/stopping/error).
-        // Order-insensitive hosts compare (the store canonicalizes to the
-        // same sorted array): when the hosts did not change the stored row
-        // already matches the sandbox's create-time policy and nothing is
-        // pending. When they DID change, the honest pending signal must
-        // fire: a stopped sandbox is RESUMED by `start()` via
-        // `startSandbox`, NOT recreated, so it keeps its create-time
-        // policy until a recreate — and `projectAgentStatus` maps phase
-        // `stopped` to `'off'`, the same bucket as an absent sandbox (for
-        // which the next start's `createSandbox` DOES compose the new
-        // hosts and clears the flag via `markConfigApplied`, so the bump
-        // is harmless there). A fresh row's first write is excluded (its
-        // insert leg is version 1 over applied 0 — already pending).
-        // Hosts-only writes do not bump on their own (CONFIG_CHANGED), so
-        // without this a stopped sandbox would run old rules behind
-        // `restartRequired: false` — a silent drift.
-        // Sets, not arrays: a duplicated input would otherwise report a
-        // change the store's de-dup will not record (the parser already
-        // de-duplicates, so this mirrors its canonical shape). Both
-        // sides are already normalized (lowercase) by the parser.
-        const beforeSet = new Set(before.allowedHosts);
-        const nextSet = new Set(v.value.allowedHosts);
-        const hostsChanged =
-          beforeSet.size !== nextSet.size || [...nextSet].some((h) => !beforeSet.has(h));
-        if (hostsChanged && before.updatedAt !== null) {
-          if (status === 'error') {
-            // The degraded-projection (gateway unreachable) and errored
-            // cases keep their own warning: the sandbox state is unknown.
-            req.log.warn(
-              { agentId: req.params.id },
-              'agent config PUT: status error (degraded projection or errored sandbox); marking the config change pending',
-            );
-          } else {
-            req.log.warn(
-              { agentId: req.params.id, status },
-              'agent config PUT: hosts changed without a live apply (sandbox not running); marking the config change pending',
-            );
+      };
+      // #179 — the whole read→compose→write→apply→stamp span holds the
+      // per-agent lock (same rationale as the DELETE handler): two
+      // overlapping PUTs can no longer interleave their compose/apply
+      // halves, and the last writer's live apply matches the last
+      // writer's row. Authorization already ran above (ADR-011 order
+      // preserved); the in-lock re-check is the same existence liveness
+      // check as DELETE's, NOT an auth re-run.
+      try {
+        return await withAgentLock(req.params.id, lockWaitMs, async () => {
+          // Mandatory in-lock re-check (#179): the loadAgentForUser read
+          // above may predate a concurrent operation's commit — re-verify
+          // the row before composing/writing/applying (the pre-write
+          // replaceConfig 404 below stays as the second net). The fresh
+          // row (fix round 1, boundary L1) carries the current generation
+          // for the stamp below and the status projection.
+          const fresh = await store.getAgentWithShares(req.params.id);
+          if (fresh === undefined) {
+            return reply.code(404).send(AGENT_NOT_FOUND);
           }
-          await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
+          let composed: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness };
+          try {
+            composed = await recomposeLocked();
+          } catch (err) {
+            // A ceiling invariant, a stored row predating #86, an over-limit
+            // rule set — server-side states, never a client error: log the
+            // cause (CWE-209: the fixed reply body never carries it) and
+            // answer the fixed 502.
             req.log.error(
-              { agentId: req.params.id, err: bumpErr },
-              'agent config PUT: bumpConfigVersion after a non-running hosts change failed',
+              { agentId: req.params.id, err },
+              'agent config PUT: network policy composition failed',
             );
-          });
+            return reply.code(502).send(AGENT_RUNTIME_FAILED);
+          }
+          // Read the pre-write row BEFORE replaceConfig. A fresh row (no
+          // prior config) reads as the empty config, so a first hosts write
+          // reports hostsChanged — but its insert leg already lands at
+          // config_version 1 over applied 0 (restartRequired true), which IS
+          // the honest pending signal; bumping again would double-count the
+          // first PUT. The update leg is scoped by ROW EXISTENCE, not the
+          // version (`before.updatedAt !== null`): EMPTY_CONFIG's updatedAt
+          // is null while every real row carries the table's
+          // `updated_at NOT NULL DEFAULT now()` — including the schema-
+          // default v0 row `markAgentConfigApplied` inserts (a create→start
+          // →stop leaves a real, applied row at config_version 0), which the
+          // version gate would wrongly exclude.
+          const before = await store.getConfig(req.params.id);
+          // TOCTOU note: same assumption as the PATCH/DELETE handlers above
+          // (the stamp gate below re-reads the row immediately before the
+          // write; the residual one-round-trip window is issue #169).
+          const config = await store.replaceConfig(req.params.id, v.value);
+          if (config === undefined) {
+            return reply.code(404).send(AGENT_NOT_FOUND);
+          }
+          // Step 3 — the live apply, only for a running sandbox.
+          const status = await statusOfOrDegraded(req, runtime, fresh.agent);
+          if (status === 'running') {
+            try {
+              await runtime.applyNetworkPolicy(lookup.agent, composed.network.rules);
+            } catch (err) {
+              // Log the cause (CWE-209: the fixed reply body never carries it),
+              // bump the version so restartRequired stays the honest "pending"
+              // signal, then answer 502.
+              req.log.error(
+                { agentId: req.params.id, err },
+                'agent config PUT: live network policy apply failed',
+              );
+              await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
+                req.log.error(
+                  { agentId: req.params.id, err: bumpErr },
+                  'agent config PUT: bumpConfigVersion after a failed live apply failed',
+                );
+              });
+              return sendRuntimeError(req, reply, err);
+            }
+            // #179 (D2 variant b): the approval path (network-requests.ts)
+            // mutates approved rows WITHOUT this lock (its only console-side
+            // mutation is the store's record; #178's recommended branch adds
+            // no gateway write on approve). An approval landing between the
+            // compose and the apply would leave the sandbox without it — the
+            // wipe direction (approvals only ADD rows). Re-read + re-compose
+            // + compare against the rules just applied; on drift re-apply,
+            // bounded at 2 extra iterations. Residual: an approval inside
+            // the final round-trip (or any in-loop failure) converges on the
+            // next recreate/PUT — the same one-round-trip class #171
+            // documents; no pending signal is suppressed either way.
+            let appliedRules = composed.network.rules;
+            let driftPersisted = false;
+            for (let attempt = 0; attempt < 2; attempt++) {
+              let recomposed: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness };
+              try {
+                recomposed = await recomposeLocked();
+              } catch (err) {
+                req.log.error(
+                  { agentId: req.params.id, err },
+                  'agent config PUT: approval-drift recompose failed; the next recreate converges',
+                );
+                driftPersisted = false;
+                break;
+              }
+              // Plain stringify equality: the composer's output is
+              // deterministic (stable order), so no createHash is needed.
+              if (JSON.stringify(recomposed.network.rules) === JSON.stringify(appliedRules)) {
+                driftPersisted = false;
+                break;
+              }
+              try {
+                await runtime.applyNetworkPolicy(lookup.agent, recomposed.network.rules);
+              } catch (err) {
+                req.log.error(
+                  { agentId: req.params.id, err },
+                  'agent config PUT: approval-drift re-apply failed; the next recreate converges',
+                );
+                driftPersisted = false;
+                break;
+              }
+              appliedRules = recomposed.network.rules;
+              driftPersisted = true;
+            }
+            if (driftPersisted) {
+              req.log.warn(
+                { agentId: req.params.id },
+                'agent config PUT: approval drift persisted after re-applies; the next recreate converges',
+              );
+            }
+            // Success: stamp the config applied ONLY when the write left
+            // nothing pending. #179 fix round 1 (boundary M3): the gate
+            // re-reads the config row IMMEDIATELY before the stamp (#171's
+            // re-check-before-write pattern, network-requests.ts) — the
+            // replaceConfig snapshot above predates the live apply and the
+            // drift loop (which add up to two extra apply RPCs to this
+            // span), so a `config_version` bump from outside the lock
+            // (credentials create/delete, which hold no per-agent lock)
+            // landing in between must NOT be stamped applied: its env
+            // change is create-time-only and would otherwise be silenced
+            // with no pending signal. The residual one-round-trip window
+            // after this re-read is #169's.
+            const freshConfig = await store.getConfig(req.params.id);
+            if (freshConfig.restartRequired === false) {
+              await store.markConfigApplied(fresh.agent.id, fresh.agent.generation);
+            }
+          } else {
+            // The live apply did not happen (off/starting/stopping/error).
+            // Order-insensitive hosts compare (the store canonicalizes to the
+            // same sorted array): when the hosts did not change the stored row
+            // already matches the sandbox's create-time policy and nothing is
+            // pending. When they DID change, the honest pending signal must
+            // fire: a stopped sandbox is RESUMED by `start()` via
+            // `startSandbox`, NOT recreated, so it keeps its create-time
+            // policy until a recreate — and `projectAgentStatus` maps phase
+            // `stopped` to `'off'`, the same bucket as an absent sandbox (for
+            // which the next start's `createSandbox` DOES compose the new
+            // hosts and clears the flag via `markConfigApplied`, so the bump
+            // is harmless there). A fresh row's first write is excluded (its
+            // insert leg is version 1 over applied 0 — already pending).
+            // Hosts-only writes do not bump on their own (CONFIG_CHANGED), so
+            // without this a stopped sandbox would run old rules behind
+            // `restartRequired: false` — a silent drift.
+            // Sets, not arrays: a duplicated input would otherwise report a
+            // change the store's de-dup will not record (the parser already
+            // de-duplicates, so this mirrors its canonical shape). Both
+            // sides are already normalized (lowercase) by the parser.
+            const beforeSet = new Set(before.allowedHosts);
+            const nextSet = new Set(v.value.allowedHosts);
+            const hostsChanged =
+              beforeSet.size !== nextSet.size || [...nextSet].some((h) => !beforeSet.has(h));
+            if (hostsChanged && before.updatedAt !== null) {
+              if (status === 'error') {
+                // The degraded-projection (gateway unreachable) and errored
+                // cases keep their own warning: the sandbox state is unknown.
+                req.log.warn(
+                  { agentId: req.params.id },
+                  'agent config PUT: status error (degraded projection or errored sandbox); marking the config change pending',
+                );
+              } else {
+                req.log.warn(
+                  { agentId: req.params.id, status },
+                  'agent config PUT: hosts changed without a live apply (sandbox not running); marking the config change pending',
+                );
+              }
+              await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
+                req.log.error(
+                  { agentId: req.params.id, err: bumpErr },
+                  'agent config PUT: bumpConfigVersion after a non-running hosts change failed',
+                );
+              });
+            }
+          }
+          // Step 4/5 — not running (or the apply succeeded): the shipped body.
+          const current = await store.getConfig(req.params.id);
+          return reply.code(200).send(current);
+        });
+      } catch (err) {
+        if (err instanceof AgentLockWaitTimeoutError) {
+          return reply.code(409).send(AGENT_BUSY);
         }
+        throw err;
       }
-      // Step 4/5 — not running (or the apply succeeded): the shipped body.
-      const current = await store.getConfig(req.params.id);
-      return reply.code(200).send(current);
     },
   );
 
@@ -1013,61 +1114,83 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (!v.ok) {
         return reply.code(400).send(v.body);
       }
-      // D10: the sandbox is removed before the volume step — a sandbox
-      // still referencing the volume would otherwise race the PVC delete.
+      // #179 — the whole remove→volume→row→revocation span holds the
+      // per-agent lock, so it cannot interleave a start/recreate/config
+      // PUT on the same agent. Authorization already ran above (ADR-011
+      // order preserved); the in-lock re-check below is an existence
+      // liveness check, NOT an auth re-run (ownership cannot change
+      // mid-request: server-generated UUIDs, no ownership transfer).
       try {
-        await runtime.remove(lookup.agent);
+        return await withAgentLock(req.params.id, lockWaitMs, async () => {
+          // Mandatory in-lock re-check (#179): the loadAgentForUser read
+          // above may predate a concurrent operation's commit — re-verify
+          // the row before removing sandbox/volume/row.
+          if ((await store.getAgentWithShares(req.params.id)) === undefined) {
+            return reply.code(404).send(AGENT_NOT_FOUND);
+          }
+          // D10: the sandbox is removed before the volume step — a sandbox
+          // still referencing the volume would otherwise race the PVC
+          // delete.
+          try {
+            await runtime.remove(lookup.agent);
+          } catch (err) {
+            return sendRuntimeError(req, reply, err, true);
+          }
+          const volumeName = lookup.agent.volumeName;
+          // #92: a registered shared PVC is NEVER deleted or relabeled here —
+          // it is other agents' storage too; only the agent's own `volume_name`
+          // is touched (ADR-010 delete lifecycle). Pinned by a test in
+          // agent-routes.test.ts.
+          try {
+            if (v.value) {
+              await volumes.remove(volumeName);
+            } else {
+              await volumes.orphan(volumeName);
+              req.log.info(
+                { agentId: req.params.id, volumeName },
+                'agent deleted with deleteData=false: volume kept and labeled orphaned',
+              );
+            }
+          } catch (err) {
+            req.log.error(
+              {
+                agentId: req.params.id,
+                volumeName,
+                code: codeOf(err),
+                httpStatus: statusOf(err),
+                diagnostic: diagnosticOf(err),
+              },
+              'agent volume delete failed',
+            );
+            return reply
+              .code(502)
+              .send(
+                agentError(
+                  'volume_delete_failed',
+                  'the agent volume could not be released; the agent was not deleted',
+                ),
+              );
+          }
+          // TOCTOU note: deleted by id only — same assumption as the PATCH
+          // handler above (server-generated UUIDs, no ownership transfer).
+          const deleted = await store.deleteAgent(req.params.id);
+          if (!deleted) {
+            return reply.code(404).send(AGENT_NOT_FOUND);
+          }
+          // #150 — the row is gone, so `decideAgentAccess` refuses every
+          // principal: closing before the response means every attached socket
+          // of this agent is cut inside the request (never throws; a failed
+          // re-check logs one warn and leaves them — overview.md § Terminal
+          // frame protocol).
+          await revocation?.redecide(req.params.id);
+          return reply.code(204).send();
+        });
       } catch (err) {
-        return sendRuntimeError(req, reply, err, true);
-      }
-      const volumeName = lookup.agent.volumeName;
-      // #92: a registered shared PVC is NEVER deleted or relabeled here —
-      // it is other agents' storage too; only the agent's own `volume_name`
-      // is touched (ADR-010 delete lifecycle). Pinned by a test in
-      // agent-routes.test.ts.
-      try {
-        if (v.value) {
-          await volumes.remove(volumeName);
-        } else {
-          await volumes.orphan(volumeName);
-          req.log.info(
-            { agentId: req.params.id, volumeName },
-            'agent deleted with deleteData=false: volume kept and labeled orphaned',
-          );
+        if (err instanceof AgentLockWaitTimeoutError) {
+          return reply.code(409).send(AGENT_BUSY);
         }
-      } catch (err) {
-        req.log.error(
-          {
-            agentId: req.params.id,
-            volumeName,
-            code: codeOf(err),
-            httpStatus: statusOf(err),
-            diagnostic: diagnosticOf(err),
-          },
-          'agent volume delete failed',
-        );
-        return reply
-          .code(502)
-          .send(
-            agentError(
-              'volume_delete_failed',
-              'the agent volume could not be released; the agent was not deleted',
-            ),
-          );
+        throw err;
       }
-      // TOCTOU note: deleted by id only — same assumption as the PATCH
-      // handler above (server-generated UUIDs, no ownership transfer).
-      const deleted = await store.deleteAgent(req.params.id);
-      if (!deleted) {
-        return reply.code(404).send(AGENT_NOT_FOUND);
-      }
-      // #150 — the row is gone, so `decideAgentAccess` refuses every
-      // principal: closing before the response means every attached socket
-      // of this agent is cut inside the request (never throws; a failed
-      // re-check logs one warn and leaves them — overview.md § Terminal
-      // frame protocol).
-      await revocation?.redecide(req.params.id);
-      return reply.code(204).send();
     },
   );
 
@@ -1133,10 +1256,29 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       }
       try {
         const status = await runtime.start(lookup.agent);
+        // #179 fix round 1 (boundary L4): the pre-lock row may be a
+        // generation (or share list) behind what the lock just operated
+        // on — answer the body from a post-lock re-read, falling back to
+        // the pre-lock row only if the read fails (a failed read must not
+        // fail an already-successful start).
+        const detail =
+          (await store.getAgentWithShares(req.params.id).catch((err) => {
+            req.log.warn(
+              { agentId: req.params.id, err },
+              'agent start: post-lock re-read failed; answering from the pre-lock row',
+            );
+            return undefined;
+          })) ?? lookup;
         return reply
           .code(202)
-          .send(toAgentDetail(lookup.agent, lookup.role, lookup.shares, status));
+          .send(toAgentDetail(detail.agent, lookup.role, detail.shares, status));
       } catch (err) {
+        // #179 — the runtime's in-lock re-check can 404 a start whose
+        // pre-lock auth read predates a concurrent DELETE (the same
+        // mapping recreate's route already had).
+        if (err instanceof AgentNotFoundError) {
+          return reply.code(404).send(AGENT_NOT_FOUND);
+        }
         return sendRuntimeError(req, reply, err);
       }
     },
@@ -1153,9 +1295,19 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       }
       try {
         const status = await runtime.stop(lookup.agent);
+        // #179 fix round 1 (boundary L4): a post-lock re-read, as start
+        // above (the pre-lock row may trail the generation the lock saw).
+        const detail =
+          (await store.getAgentWithShares(req.params.id).catch((err) => {
+            req.log.warn(
+              { agentId: req.params.id, err },
+              'agent stop: post-lock re-read failed; answering from the pre-lock row',
+            );
+            return undefined;
+          })) ?? lookup;
         return reply
           .code(202)
-          .send(toAgentDetail(lookup.agent, lookup.role, lookup.shares, status));
+          .send(toAgentDetail(detail.agent, lookup.role, detail.shares, status));
       } catch (err) {
         return sendRuntimeError(req, reply, err);
       }

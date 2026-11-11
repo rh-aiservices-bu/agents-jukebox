@@ -355,13 +355,23 @@ via `markConfigApplied`.
 
 Success: 200 — the same `AgentConfig` shape as GET.
 
+The whole read→compose→write→apply→stamp span of this route is
+serialized per agent behind the lifecycle lock (#179): overlapping
+config PUTs (and a DELETE or lifecycle op) queue instead of
+interleaving, so the last writer's live apply always matches the last
+writer's row.
+
 Errors (check order): 401; 403 `origin_mismatch`; 404
 `agent_not_found` (malformed id, unknown agent, stranger, or the agent
-vanished between lookup and write); 403 `agent_owner_required`; 400
+vanished between lookup and write — including a row deleted while the
+request waited for the lock, #179); 403 `agent_owner_required`; 400
 `invalid_body` / `invalid_host` / `invalid_env_name` /
 `reserved_env_name` / `invalid_env_value` / `secret_value_rejected`
 (rejection bodies and log lines name keys or indexes only, never
-values — ADR-012); 500.
+values — ADR-012); 409 `agent_busy` (another lifecycle/config operation
+held this agent's lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; the request's
+queued work is CANCELLED, not deferred — the config write never runs
+after the 409, and a retry starts fresh — #179); 500.
 
 ### `DELETE /api/agents/:id?deleteData=true|false`
 
@@ -387,8 +397,15 @@ in the usual ordering the sandbox removal above has already ended the
 exec, so the exit path closes them first and this cut applies only to a
 socket the exec death has not yet reached.
 
-Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (unknown
+agent, stranger, or the row vanished between the lookup and the delete
+— including a concurrent lifecycle operation that committed while this
+delete waited for the lock, #179); 403
 `agent_owner_required`; 400 `invalid_delete_data`; 409
+`agent_busy` (another lifecycle/config operation held this agent's
+lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; the delete's queued work is
+CANCELLED, not deferred — a 409 means the delete did not happen and it
+will not run later; a retry starts fresh — #179); 409
 `sandbox_name_conflict` (the sandbox's labels do not match this agent —
 `remove()`'s label guard: an out-of-band sandbox reused the name; the
 owner cannot delete the agent until an operator removes the foreign
@@ -414,7 +431,10 @@ Request body: none (empty JSON object).
 
 Success: 202 `AgentDetail` with the projected post-action `status`.
 
-Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 409
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (unknown
+agent, stranger, or the row vanished between the lookup and the start —
+including a concurrent lifecycle operation that committed while the
+start waited for the per-agent lock, #179); 409
 `running_limit_reached` (#94 — the agent OWNER's live running count
 (`running`/`starting`) has reached `max_running_agents_per_user`; a
 shared user's or another admin's start consumes the owner's slots, and
@@ -426,7 +446,11 @@ projection, not a row lock); 409
 an admitted-but-unresolved requestId recurred after the bump-once
 retry — ADR-009 amendment, or a bounded requestId-less operation
 (delete/recreate, updateNetworkPolicy) whose deadline expired with the
-outcome unknown — #181); 409 `sandbox_name_conflict`; 502
+outcome unknown — #181, or another lifecycle/config operation held this
+agent's per-agent lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; in the
+lock-wait case the queued start is CANCELLED, not deferred, and a retry
+starts fresh — #179); 409
+`sandbox_name_conflict`; 502
 `agent_runtime_failed`; 504 `agent_runtime_timeout`; 500
 `agent_env_invalid` (the shared/derived env failed composition — the
 message never embeds the gateway's own cause text, CWE-209); 500.
@@ -442,7 +466,8 @@ Request body: none (empty JSON object).
 
 Success: 202 `AgentDetail` with the projected post-action `status`.
 
-Errors: same set as `start` above.
+Errors: same set as `start` above — including the `agent_busy`
+lock-wait cause (stop acquires the same per-agent lock; #179).
 
 ### `POST /api/agents/:id/recreate`
 
@@ -462,11 +487,17 @@ Errors: same set as `start` above — **including `409
 running_limit_reached`**: recreate ends in a sandbox create, so it is
 charged against the agent OWNER's running quota exactly like a start
 (#94 review ruling; a recreate of a stopped agent is not a cap bypass).
+
 The already-`running`/`starting` short-circuit keeps the legitimate
 running-agent recreate ("restart to apply") passing — it occupies no new
 slot — and the check runs before the delete, so a refused recreate
 leaves the sandbox untouched. Plus 404 `agent_not_found` if the agent
-row was deleted out-of-band between resolution and the runtime call.
+row was deleted out-of-band between resolution and the runtime call —
+including while the recreate waited for the per-agent lock (#179); the
+`agent_busy` lock-wait cause applies here too (recreate acquires the
+same per-agent lock), and as with start/DELETE/config-PUT the 409'd
+queued work is CANCELLED, not deferred — the recreate never runs after
+the 409, and a retry starts fresh (#179).
 
 ### `POST /api/agents/:id/term/ticket`
 

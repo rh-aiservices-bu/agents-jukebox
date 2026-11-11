@@ -760,6 +760,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- Per-agent lifecycle/config operations (#179) serialize behind a
+  per-agent lock: DELETE, start/stop/recreate and the config PUT can no
+  longer interleave on one agent — a delete racing a start can no longer
+  orphan a sandbox, and overlapping config PUTs can no longer leave the
+  sandbox older than the database. New env `AGENT_LOCK_WAIT_TIMEOUT_MS`
+  (chart value `agentRuntime.lockWaitMs`, default 30000, range
+  1000-80000); a contended operation answers `409 agent_busy` once its
+  wait for the lock exceeds the bound — and the 409'd operation is
+  CANCELLED, not deferred: its queued work never runs after the 409, so
+  the client-visible refusal is authoritative and a retry starts fresh.
+  A config PUT also re-reads the config row immediately before stamping
+  it applied (the #171 re-check-before-write pattern), so a concurrent
+  credential bump landing mid-apply is never stamped applied with no
+  pending signal, and start/stop answer their 202 bodies from a
+  post-lock re-read of the row.
 - Agent creates on a registered shared volume whose PVC no longer exists
   (#214) now answer `400 shared_volume_pvc_missing` in milliseconds instead
   of a start-time gateway 502: the create path re-checks the registered

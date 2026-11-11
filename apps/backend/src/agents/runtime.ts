@@ -46,6 +46,7 @@ import {
   type PolicyOverride,
   parsePolicyOverrideYaml,
 } from '../policy/override.js';
+import { AgentLockWaitTimeoutError, withAgentLock } from './agent-lock.js';
 import type { AgentStore } from './store.js';
 import { AGENT_LABEL_KEY } from './volumes.js';
 
@@ -402,6 +403,8 @@ export function createAgentRuntime(deps: {
     | 'markConfigApplied'
     | 'listApprovedNetworkRules'
     | 'getPolicyOverride'
+    // #179 — the mandatory in-lock row re-check (start/stop/recreate).
+    | 'getAgentWithShares'
   >;
   config: {
     workspace: string;
@@ -439,6 +442,10 @@ export function createAgentRuntime(deps: {
   // wiring is a compile error, not a silently stale image.
   getHarness: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
   deleteTimeoutMs: number;
+  // #179 — the per-agent lock's bounded wait (`AGENT_LOCK_WAIT_TIMEOUT_MS`,
+  // loadAgentLockConfig). Required like `deleteTimeoutMs`: a forgotten
+  // wiring is a compile error, not an unbounded queue.
+  lockWaitMs: number;
 }): AgentRuntime {
   const {
     gateway,
@@ -450,7 +457,20 @@ export function createAgentRuntime(deps: {
     listSharedProviders,
     getHarness,
     deleteTimeoutMs,
+    lockWaitMs,
   } = deps;
+
+  // #179 — the ONE lock wrapping site: a lock-wait expiry becomes the
+  // shipped 409 `agent_busy` (mapError's first branch and sendRuntimeError
+  // already render it); every other error passes through untouched.
+  function withLock<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
+    return withAgentLock(agentId, lockWaitMs, fn).catch((err) => {
+      if (err instanceof AgentLockWaitTimeoutError) {
+        throw new AgentRuntimeError('agent_busy', err);
+      }
+      throw err;
+    });
+  }
 
   async function getSandboxOrNull(name: string): Promise<SandboxSummary | null> {
     try {
@@ -469,6 +489,8 @@ export function createAgentRuntime(deps: {
     }
   }
 
+  // #179 — the caller always holds the per-agent lock (start and recreate
+  // are the only call sites, both wrapped in `withLock`); no lock inside.
   async function createSandbox(agent: Agent): Promise<AgentStatus> {
     // The config read stays OUTSIDE the composition try: a database failure
     // is a 500 from the generic handler, never a misleading
@@ -621,7 +643,9 @@ export function createAgentRuntime(deps: {
     // createSandbox(bumped) — the recreate path therefore reads the CURRENT
     // config version and marks it applied here, in one place; start on an
     // absent sandbox does the same. Nothing outside createSandbox may write
-    // the applied marker.
+    // the applied marker. #179: createSandbox runs only inside the per-agent
+    // lock (agent-lock.ts), so the D5 stale-replay retry below and this
+    // marker write share the caller's locked scope — no separate lock here.
     let specApplied = false;
     try {
       await gateway.createAgentSandbox(req);
@@ -693,98 +717,132 @@ export function createAgentRuntime(deps: {
     return 'starting';
   }
 
+  // #179 — the whole body runs inside the per-agent lock; the FIRST
+  // statement inside is the mandatory in-lock row re-check: the
+  // loadAgentForUser read at the route may predate a concurrent DELETE's
+  // commit, and creating a sandbox for a row that is (about to be) gone is
+  // the orphan-sandbox hole the lock exists to close. Operate on
+  // `fresh.agent` — it carries the current generation for the requestId and
+  // the applied marker.
   async function start(agent: Agent): Promise<AgentStatus> {
-    const sandbox = await getSandboxOrNull(agent.sandboxName);
-    if (sandbox === null) {
-      return createSandbox(agent);
-    }
-    assertOwnedByAgent(sandbox, agent.id);
-    switch (sandbox.phase) {
-      case 'stopped':
-      case 'completed':
-      case 'error':
-      case 'unknown':
-      case 'unspecified': {
-        const requestId = agentRequestId({
-          workspace: config.workspace,
-          agentId: agent.id,
-          generation: agent.generation,
-          op: 'start',
-          sandboxId: sandbox.id,
-          resourceVersion: sandbox.resourceVersion,
-        });
-        try {
-          await gateway.startSandbox(agent.sandboxName, requestId);
-        } catch (err) {
-          throw mapError(err);
-        }
-        return 'starting';
+    return withLock(agent.id, async () => {
+      const fresh = await store.getAgentWithShares(agent.id);
+      if (fresh === undefined) {
+        throw new AgentNotFoundError();
       }
-      case 'provisioning':
-      case 'starting':
-        return 'starting';
-      case 'ready':
-        return 'running';
-      case 'stopping':
-      case 'deleting':
-        throw new AgentRuntimeError('agent_busy');
-      default:
-        return 'error';
-    }
+      const sandbox = await getSandboxOrNull(agent.sandboxName);
+      if (sandbox === null) {
+        return createSandbox(fresh.agent);
+      }
+      assertOwnedByAgent(sandbox, fresh.agent.id);
+      switch (sandbox.phase) {
+        case 'stopped':
+        case 'completed':
+        case 'error':
+        case 'unknown':
+        case 'unspecified': {
+          const requestId = agentRequestId({
+            workspace: config.workspace,
+            agentId: fresh.agent.id,
+            generation: fresh.agent.generation,
+            op: 'start',
+            sandboxId: sandbox.id,
+            resourceVersion: sandbox.resourceVersion,
+          });
+          try {
+            await gateway.startSandbox(agent.sandboxName, requestId);
+          } catch (err) {
+            throw mapError(err);
+          }
+          return 'starting';
+        }
+        case 'provisioning':
+        case 'starting':
+          return 'starting';
+        case 'ready':
+          return 'running';
+        case 'stopping':
+        case 'deleting':
+          throw new AgentRuntimeError('agent_busy');
+        default:
+          return 'error';
+      }
+    });
   }
 
+  // #179 — locked like start, but the re-check is SOFT: a row that
+  // vanished mid-wait does NOT 404 — stop is idempotent (the phase
+  // machine no-ops on a gone sandbox) and the operator flow "stop the
+  // leftover sandbox of a deleted agent" (pre-#179 orphans) keeps
+  // working. `row` feeds assertOwnedByAgent/requestId.
   async function stop(agent: Agent): Promise<AgentStatus> {
-    const sandbox = await getSandboxOrNull(agent.sandboxName);
-    if (sandbox === null) {
-      return 'off';
-    }
-    assertOwnedByAgent(sandbox, agent.id);
-    switch (sandbox.phase) {
-      case 'stopped':
-      case 'completed':
+    return withLock(agent.id, async () => {
+      const fresh = await store.getAgentWithShares(agent.id);
+      const row = fresh?.agent ?? agent;
+      const sandbox = await getSandboxOrNull(row.sandboxName);
+      if (sandbox === null) {
         return 'off';
-      case 'stopping':
-      case 'deleting':
-        return 'stopping';
-      default: {
-        const requestId = agentRequestId({
-          workspace: config.workspace,
-          agentId: agent.id,
-          generation: agent.generation,
-          op: 'stop',
-          sandboxId: sandbox.id,
-          resourceVersion: sandbox.resourceVersion,
-        });
-        try {
-          await gateway.stopSandbox(agent.sandboxName, requestId);
-        } catch (err) {
-          throw mapError(err);
-        }
-        return 'stopping';
       }
-    }
+      assertOwnedByAgent(sandbox, row.id);
+      switch (sandbox.phase) {
+        case 'stopped':
+        case 'completed':
+          return 'off';
+        case 'stopping':
+        case 'deleting':
+          return 'stopping';
+        default: {
+          const requestId = agentRequestId({
+            workspace: config.workspace,
+            agentId: row.id,
+            generation: row.generation,
+            op: 'stop',
+            sandboxId: sandbox.id,
+            resourceVersion: sandbox.resourceVersion,
+          });
+          try {
+            await gateway.stopSandbox(row.sandboxName, requestId);
+          } catch (err) {
+            throw mapError(err);
+          }
+          return 'stopping';
+        }
+      }
+    });
   }
 
+  // #179 — locked; the HARD re-check runs FIRST, before deleteAndWait
+  // (deleting a sandbox whose row is gone is the orphan direction), and
+  // the bump's own undefined → AgentNotFoundError stays as the second net.
   async function recreate(agent: Agent): Promise<{ agent: Agent; status: AgentStatus }> {
-    const sandbox = await getSandboxOrNull(agent.sandboxName);
-    if (sandbox !== null) {
-      assertOwnedByAgent(sandbox, agent.id);
-    }
-    try {
-      await gateway.deleteAndWait(agent.sandboxName, deleteTimeoutMs, sandbox?.id);
-    } catch (err) {
-      // A delete timeout leaves the generation untouched (D6) — thrown
-      // before the bump below.
-      throw mapError(err);
-    }
-    const bumped = await store.bumpGeneration(agent.id);
-    if (bumped === undefined) {
-      throw new AgentNotFoundError();
-    }
-    const status = await createSandbox(bumped);
-    return { agent: bumped, status };
+    return withLock(agent.id, async () => {
+      const fresh = await store.getAgentWithShares(agent.id);
+      if (fresh === undefined) {
+        throw new AgentNotFoundError();
+      }
+      const sandbox = await getSandboxOrNull(agent.sandboxName);
+      if (sandbox !== null) {
+        assertOwnedByAgent(sandbox, agent.id);
+      }
+      try {
+        await gateway.deleteAndWait(agent.sandboxName, deleteTimeoutMs, sandbox?.id);
+      } catch (err) {
+        // A delete timeout leaves the generation untouched (D6) — thrown
+        // before the bump below.
+        throw mapError(err);
+      }
+      const bumped = await store.bumpGeneration(agent.id);
+      if (bumped === undefined) {
+        throw new AgentNotFoundError();
+      }
+      const status = await createSandbox(bumped);
+      return { agent: bumped, status };
+    });
   }
 
+  // #179 — caller must hold the per-agent lock (`withAgentLock`, see
+  // agent-lock.ts): the DELETE route's locked span wraps this; acquiring
+  // here would self-deadlock (the primitive is non-reentrant).
   async function remove(agent: Agent): Promise<void> {
     // #80 round-1 security fix: `start`/`stop`/`recreate` all guard with
     // `assertOwnedByAgent` before touching the sandbox (D1/D6 "defence in
@@ -811,6 +869,9 @@ export function createAgentRuntime(deps: {
   // `assertOwnedByAgent` runs here: the PUT route calls this only on a
   // `running` projection (`projectAgentStatus`, which is `'error'` on a
   // label mismatch), so the sandbox is agent-owned by construction.
+  // #179 — the caller (the PUT route's locked span) must hold the per-agent
+  // lock; acquiring here would self-deadlock (the primitive is
+  // non-reentrant).
   async function applyNetworkPolicy(
     agent: Agent,
     rules: readonly NetworkPolicyRule[],

@@ -85,6 +85,13 @@ spec:
             - name: AGENT_SANDBOX_DELETE_TIMEOUT_MS
               value: {{ $runtime.deleteTimeoutMs | int | quote }}
             {{- end }}
+            {{- if not (kindIs "invalid" $runtime.lockWaitMs) }}
+            # #179: nil-safe like deleteTimeoutMs above — a release
+            # predating this key renders nothing, so the backend's
+            # compiled-in default (30000) applies.
+            - name: AGENT_LOCK_WAIT_TIMEOUT_MS
+              value: {{ $runtime.lockWaitMs | int | quote }}
+            {{- end }}
             # #86: nil-safe like agentLimits above — a release predating
             # this key renders nothing, so the backend's compiled-in ['*']
             # default applies.
