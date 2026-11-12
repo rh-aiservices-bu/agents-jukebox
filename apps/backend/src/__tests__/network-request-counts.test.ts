@@ -185,4 +185,88 @@ describe('pending network-request counts (#111)', () => {
     expect(out.get(b.id)).toBe(0);
     expect(out.has(a.id)).toBe(false);
   });
+
+  // #183 — the bounded draft-read pool: never more than 4 getDraftPolicy
+  // calls in flight, every count still resolved.
+  it('a stale set larger than DRAFT_READ_CONCURRENCY resolves every count with bounded in-flight reads', async () => {
+    vi.useRealTimers();
+    const N = 10;
+    const agents = Array.from({ length: N }, () => makeAgent());
+    let inFlight = 0;
+    let maxInFlight = 0;
+    // Each read parks on its own deferred promise (no real-time sleep);
+    // resolving the previous read releases the next worker, so the pool's
+    // concurrency limit is what paces the reads.
+    let releaseNext: (() => void) | undefined;
+    const drafts2 = {
+      calls: [] as Array<{ sandbox: string }>,
+      getDraftPolicy: async (sandbox: string) => {
+        drafts2.calls.push({ sandbox });
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        const previous = releaseNext;
+        await new Promise<void>((resolve) => {
+          releaseNext = resolve;
+        });
+        previous?.();
+        inFlight -= 1;
+        return { chunks: [{} as DraftChunkView], rollingSummary: '' };
+      },
+    };
+    const counts = createPendingNetworkRequestCounts({ drafts: drafts2, ttlMs: 15_000 });
+    let out: Map<string, number> | undefined;
+    const sweep = counts.countsFor(agents).then((m) => {
+      out = m;
+    });
+    // Settle the reads breadth-first: the workers run concurrently, so
+    // flushing microtasks advances every parked gate round by round.
+    for (let i = 0; i < N * 4; i += 1) {
+      await Promise.resolve();
+      releaseNext?.();
+      await Promise.resolve();
+    }
+    await sweep;
+    expect(drafts2.calls).toHaveLength(N);
+    for (const agent of agents) {
+      expect(out?.get(agent.id)).toBe(1);
+    }
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+  });
+
+  // #183 — the sweep prune: an agent absent from the current list is
+  // evicted, so a later sweep that lists it again re-reads.
+  it("entries for agents absent from countsFor's list are evicted", async () => {
+    // ttlMs maxed so EXPIRY can never cause a re-read — only eviction does.
+    // Four queued one-chunk reads (the fake consumes one entry PER READ):
+    // sweep [a,b] consumes two, sweep [a,c] one (c is stale), and the final
+    // sweep one more for the re-read of the evicted b.
+    drafts.queue.push(async () => ({ chunks: [{} as DraftChunkView], rollingSummary: '' }));
+    drafts.queue.push(async () => ({ chunks: [{} as DraftChunkView], rollingSummary: '' }));
+    drafts.queue.push(async () => ({ chunks: [{} as DraftChunkView], rollingSummary: '' }));
+    drafts.queue.push(async () => ({ chunks: [{} as DraftChunkView], rollingSummary: '' }));
+    const counts = createPendingNetworkRequestCounts({
+      drafts: drafts,
+      ttlMs: Number.MAX_SAFE_INTEGER,
+    });
+    const a = makeAgent();
+    const b = makeAgent();
+    const c = makeAgent();
+
+    await counts.countsFor([a, b]);
+    const afterFirst = drafts.calls.length;
+
+    // Sweep [a, c]: c is stale (the sweep reads, so its prune runs) and b
+    // is absent from THIS caller's list — b's entry is evicted.
+    await counts.countsFor([a, c]);
+    expect(drafts.calls.length).toBe(afterFirst + 1);
+
+    // Sweep [a, b] again: a cached (TTL never expires), b re-read — its
+    // entry was evicted, not expired (the eviction proof).
+    const out = await counts.countsFor([a, b]);
+    expect(drafts.calls.length).toBe(afterFirst + 2);
+    expect(out.get(a.id)).toBe(1);
+    expect(out.get(b.id)).toBe(1);
+    // c is ABSENT from the final sweep's list, so its entry is pruned —
+    // out carries only the listed agents (the eviction is symmetric).
+  });
 });

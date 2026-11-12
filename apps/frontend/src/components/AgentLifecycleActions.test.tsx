@@ -196,7 +196,10 @@ describe('AgentLifecycleActions', () => {
         status: 202,
         body: { id: AGENT_ID, status: 'starting' },
       },
-      'GET /api/agents': { status: 200, body: [] },
+      'GET /api/agents': {
+        status: 200,
+        body: { agents: [], total: 0, truncated: false },
+      },
     });
     renderActions('off');
     fireEvent.click(screen.getByRole('button', { name: 'Start demo' }));

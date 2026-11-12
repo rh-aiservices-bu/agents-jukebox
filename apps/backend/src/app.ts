@@ -1,3 +1,4 @@
+import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import type { Pool } from 'pg';
 import type {
@@ -22,6 +23,7 @@ import {
   createAgentAccess,
   createNetworkCeiling,
   createPendingNetworkRequestCounts,
+  type PendingNetworkRequestCounts,
   registerAgentRoutes,
   registerNetworkRequestRoutes,
 } from './agents/index.js';
@@ -30,6 +32,8 @@ import { registerAuth } from './auth/index.js';
 import type { BackendConfig } from './config.js';
 import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
+import { deriveCredentialHosts } from './credentials/store.js';
+import { checkDbReady } from './db/index.js';
 import type { GatewayClient } from './gateway/client.js';
 import {
   deriveSharedProviderHosts,
@@ -68,6 +72,11 @@ export interface CreateAppOptions {
     // /api/agents/:id/network-requests routes register and the badge
     // counts ride the list handler.
     drafts?: Pick<GatewayClient, 'getDraftPolicy' | 'approveDraftChunk' | 'rejectDraftChunk'>;
+    // #183 r1 — the counts instance as an injectable seam (the
+    // `networkCeiling` pattern): present = used verbatim so route tests
+    // can spy the DELETE hook's invalidate; absent = derived from
+    // `drafts` exactly as before (production never passes it).
+    pendingNetworkRequestCounts?: PendingNetworkRequestCounts;
     // #90 — optional like the rest of the block; present = `POST /api/agents`
     // refuses a harness the admin disabled and the credential relay reads a
     // harness profile template. Production always wires it (index.ts).
@@ -96,13 +105,28 @@ export interface CreateAppOptions {
         GatewayClient,
         'importPlatformProfiles' | 'createProvider' | 'deleteProvider' | 'deleteProviderProfile'
       >;
+      // #184 — the per-agent credential cap (REQUIRED inside the block:
+      // a forgotten wiring is a compile error, not an uncapped deployment;
+      // 0 = the cap is disabled, the limits.ts 0-semantics).
+      credentialMaxPerAgent: number;
     };
     // #201 — the presence poll interval; present = the list/detail routes
     // read `presence` through the store (absent = the field stays absent).
     presencePollMs?: number;
+    // #179 — the per-agent lifecycle/config lock's bounded wait
+    // (`AGENT_LOCK_WAIT_TIMEOUT_MS`). Optional like the rest of the block:
+    // absent = registerAgentRoutes' compiled-in 30000 default; production
+    // always wires it (index.ts).
+    lockWaitMs?: number;
   };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
+  // #182 — the /api/ready DB leg. Optional like every other block: absent =
+  // the compiled-in 2000ms default applies (all existing createApp test call
+  // sites stay unchanged). v1 is DB-only (user decision 2026-11-11); the
+  // later gateway leg adds new OPTIONAL fields here and a new `checks` key,
+  // no migration of this shape.
+  ready?: { dbTimeoutMs?: number };
   // #90 — the harness catalog admin API (`GET /api/harnesses` plus the four
   // `/api/admin/harnesses` routes). Absent = no catalog routes (DB-free
   // apps); production always wires it (index.ts). #91 — `networkPolicy`
@@ -136,7 +160,68 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
 
   await registerAuth(app, options?.auth);
 
+  // #184 — sub-keyed rate limits on the lifecycle + ticket-mint routes
+  // (global:false: only decorated routes are limited). Registered AFTER
+  // registerAuth so the auth gate's onRequest hook has run before the
+  // limiter's preHandler: req.user is then set for every reached route and
+  // the keyGenerator fallback never fires in production (unauthenticated
+  // requests 401 earlier; the fallback only keeps DB-free test apps
+  // alive). The plugin sets the `retry-after` header itself when a bucket
+  // is hit; errorResponseBuilder returns a plain object carrying
+  // statusCode — Fastify hands the thrown value to the route's OWN
+  // errorHandler when one is registered (it is NOT sent verbatim there:
+  // agentRouteErrorHandler recognizes statusCode 429 + an `error` key and
+  // answers the unified rate_limited body — agents/routes.ts D-2), and
+  // only a route WITHOUT a custom errorHandler would hit Fastify's
+  // serializer. Any future limited route must carry the same
+  // recognition (or no custom errorHandler) or its 429 body is rewritten.
+  await app.register(rateLimit, {
+    global: false,
+    hook: 'preHandler',
+    keyGenerator: (req) => req.user?.sub ?? 'anonymous',
+    timeWindow: 60_000,
+    errorResponseBuilder: () => ({
+      statusCode: 429,
+      error: { code: 'rate_limited', message: 'too many requests; retry later' },
+    }),
+  });
+
   app.get('/api/health', async () => ({ status: 'ok' }));
+  // #182 — real readiness for the kubelet: a SELECT 1 on the wired pool,
+  // self-bounded strictly below the chart's probe timeoutSeconds (5s).
+  // Liveness (/api/health above) stays constant and DB-free — a hung
+  // database must NotReady the pod, never crash-loop it (that restart
+  // contract is #180's, not a liveness failure's). Unconditional
+  // registration: a DB-free test app is trivially ready and the auth-gate
+  // enumeration sees the full route table.
+  //
+  // The leg shares the application pool (options.db, DATABASE_POOL_MAX):
+  // under a saturating burst the SELECT 1 can queue past its bound and
+  // 503 the tick — accepted load-shedding for v1 (a dedicated ready
+  // connection would decouple readiness from user traffic; a follow-up
+  // only if a deployment ever observes the flap).
+  app.get('/api/ready', async (req, reply) => {
+    const db = options?.db; // hoist — the app.ts:142 narrowing idiom
+    if (db === undefined) {
+      return { status: 'ready', checks: {} }; // no legs enabled → trivially ready
+    }
+    try {
+      await checkDbReady(db, options?.ready?.dbTimeoutMs ?? 2000);
+    } catch (err) {
+      // This route is unauthenticated (PUBLIC_API_ROUTES) and its only
+      // wired-in reader is the kubelet, which discards the body — so the
+      // body carries a CONSTANT message (no driver text: an ECONNREFUSED
+      // address or a 28P01 role name must not reach an anonymous caller).
+      // The describeError-derived detail goes to the server log instead
+      // (r1 boundary finding); checkDbReady rejections are already
+      // secret-free, so the log line needs no extra scrubbing.
+      req.log.warn({ err }, 'readiness check failed');
+      return reply
+        .code(503)
+        .send({ error: { code: 'not_ready', message: 'database check failed' } });
+    }
+    return { status: 'ready', checks: { db: 'ok' } };
+  });
 
   if (options?.db) {
     const db = options.db;
@@ -201,9 +286,16 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
     // admin.policy block and index.ts share.
     const listSharedProviderHosts =
       sharedRegistry === undefined ? undefined : deriveSharedProviderHosts(sharedRegistry);
-    const pendingNetworkRequestCounts = drafts
-      ? createPendingNetworkRequestCounts({ drafts, log: app.log })
-      : undefined;
+    // #177 — the credential hosts' producer for the effective-policy
+    // report, through the ONE derivation helper (credentials/store.ts)
+    // shared with index.ts's admin.policy block.
+    const listCredentialHosts =
+      options.agents.credentials === undefined
+        ? undefined
+        : deriveCredentialHosts(options.agents.credentials.store);
+    const pendingNetworkRequestCounts =
+      options.agents.pendingNetworkRequestCounts ??
+      (drafts ? createPendingNetworkRequestCounts({ drafts, log: app.log }) : undefined);
     registerAgentRoutes(app, {
       store,
       volumes,
@@ -224,8 +316,14 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       // #92 — the shared registries (the create lookup + the three user
       // routes + the composer sites).
       sharedRegistry: options.agents.sharedRegistry,
+      // #177 — the credential hosts' producer (the report's source
+      // 'credential'); absent when the credential block is not wired.
+      listCredentialHosts,
       // #201 — the presence poll interval (absent = presence stays absent).
       presencePollMs: options.agents.presencePollMs,
+      // #179 — the per-agent lock's bounded wait (absent = the routes'
+      // compiled-in 30000 default; index.ts always wires it in production).
+      lockWaitMs: options.agents.lockWaitMs,
     });
     // #94 — the quotas routes ride the same store the caps read (one wiring
     // point: `options.agents.quotas`). `GET /api/quotas` needs the agent
@@ -278,6 +376,13 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       bumpConfigVersion: (agentId) => agents.store.bumpConfigVersion(agentId),
       // #90 (9.4) — the harness catalog's profile templates.
       getHarness: harnessStore ? (harness) => harnessStore.getHarness(harness) : undefined,
+      // #177 — the admin ceiling at the create boundary (the same
+      // :223/:227-derived values the agents block passes; inline
+      // re-derivation — the agents-block locals stay in their block).
+      networkGlobalAllow: agents.networkGlobalAllow ?? ['*'],
+      networkCeiling: agents.networkCeiling,
+      // #184 — the per-agent credential cap.
+      credentialMaxPerAgent: credentials.credentialMaxPerAgent,
     });
   }
 
@@ -305,9 +410,18 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
         agentsSharedRegistry === undefined
           ? undefined
           : deriveSharedProviderHosts(agentsSharedRegistry);
+      // #177 — the same parity fallback for the relayed credentials'
+      // hosts (the `derived` pattern above): an explicit key wins, the
+      // store-less default is [].
+      const agentsCredentialStore = options.agents?.credentials?.store;
+      const derivedCredentialHosts =
+        agentsCredentialStore === undefined
+          ? undefined
+          : deriveCredentialHosts(agentsCredentialStore);
       registerPolicyRoutes(app, {
         ...options.admin.policy,
         listSharedProviderHosts: options.admin.policy.listSharedProviderHosts ?? derived,
+        listCredentialHosts: options.admin.policy.listCredentialHosts ?? derivedCredentialHosts,
       });
     }
     // #92 — the shared provider/volume registry routes (the same decorator,

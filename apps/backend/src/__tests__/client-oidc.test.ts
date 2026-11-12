@@ -42,6 +42,13 @@ function makeConfig(overrides: Partial<BackendConfig>): BackendConfig {
     termStdinWatermarkBytes: 4194304,
     termIdleCloseMs: 55000,
     presencePollMs: 5000,
+    rpcTimeoutMs: 15_000,
+    rpcCreateTimeoutMs: 30_000,
+    readyDbTimeoutMs: 2000,
+    credentialMaxPerAgent: 20, // #184
+    termMaxSocketsPerAgent: 3,
+    termMaxSocketsPerUser: 8,
+    ticketMaxEntries: 10_000,
     ...overrides,
   };
 }

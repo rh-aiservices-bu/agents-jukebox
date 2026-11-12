@@ -489,3 +489,60 @@ describe('shared-provider hosts (#92)', () => {
     ).toBe(true);
   });
 });
+
+// #177 — the composer's fifth source: the relayed credentials' declared
+// hosts, normalized fail-loud like agent/shared entries, but HOSTS-ONLY
+// provenance — even an admitted credential host never composes a rule
+// (its enforcement is the provider profile, path-scoped `/v1/**` on 443).
+describe('credential hosts (#177)', () => {
+  it('happy: an admitted credential host is provenance-only — sources [credential], allowed, and NO rule', () => {
+    const result = base({ credentialHosts: ['inside.example.com'] });
+    const host = result.network.hosts.find((entry) => entry.host === 'inside.example.com');
+    expect(host).toMatchObject({ sources: ['credential'], allowed: true });
+    expect(
+      result.network.rules.find((entry) => entry.host === 'inside.example.com'),
+    ).toBeUndefined();
+    // Baseline rules still present (the composer is otherwise untouched).
+    expect(result.network.rules.length).toBeGreaterThan(0);
+  });
+
+  it('ceiling: a credential host outside the allowlist is blockedByAdmin with no rule', () => {
+    const result = base({
+      credentialHosts: ['inside.example.com'],
+      globalAllow: ['github.com'],
+    });
+    const host = result.network.hosts.find((entry) => entry.host === 'inside.example.com');
+    expect(host).toMatchObject({ sources: ['credential'], allowed: false, blockedByAdmin: true });
+    expect(
+      result.network.rules.find((entry) => entry.host === 'inside.example.com'),
+    ).toBeUndefined();
+  });
+
+  it('dedupe: the same host via agentHosts AND credentialHosts unions sources; the agent rule is still emitted', () => {
+    const result = base({
+      agentHosts: ['shared.example.com'],
+      credentialHosts: ['shared.example.com'],
+    });
+    const host = result.network.hosts.find((entry) => entry.host === 'shared.example.com');
+    expect(host).toMatchObject({ sources: ['agent', 'credential'], allowed: true });
+    expect(
+      result.network.rules.filter((entry) => entry.host === 'shared.example.com'),
+    ).toHaveLength(1);
+  });
+
+  it('failure: a wildcard in credentialHosts throws (the collect path, fail-loud)', () => {
+    expect(() => base({ credentialHosts: ['*.example.com'] })).toThrow();
+  });
+
+  // r1 (spec low) — report identity: with NO credentialHosts input the
+  // report carries no 'credential' source anywhere, and the host set is
+  // byte-equal to the same composition with the input explicitly empty —
+  // a stray credential-sourced host cannot pass a `find`-only assertion.
+  it('no credentialHosts input -> no host carries the credential source; hosts equal the empty-input compose', () => {
+    const without = base({ agentHosts: ['pypi.org'] });
+    const withEmpty = base({ agentHosts: ['pypi.org'], credentialHosts: [] });
+    expect(without.network.hosts.every((h) => !h.sources.includes('credential'))).toBe(true);
+    expect(withEmpty.network.hosts.every((h) => !h.sources.includes('credential'))).toBe(true);
+    expect(without.network.hosts).toEqual(withEmpty.network.hosts);
+  });
+});

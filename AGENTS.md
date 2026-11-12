@@ -32,8 +32,9 @@ task needs, don't guess.
    in the database, env, logs or chart values. They are relayed once to
    OpenShell providers and referenced by name afterwards (ADR-012).
 4. Nothing is exposed unauthenticated: every `/api/*` route except
-   health and auth, and every `/term` upgrade, requires the Keycloak
-   session; backend to gateway uses the service credential.
+   health, readiness (`/api/ready`, #182) and auth, and every `/term`
+   upgrade, requires the Keycloak session; backend to gateway uses the
+   service credential.
 5. One image per harness, pinned as
    `quay.io/guimou/<box>:<tag>@sha256:<digest>` (all five are built
    from the `guimou/ccbox` GitHub repo for now), never bundled into one

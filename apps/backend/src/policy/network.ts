@@ -1,8 +1,10 @@
 // Effective network policy composition (#86, 9.3, ADR-012): the admin
 // ceiling (`BackendConfig.networkGlobalAllow`) filters the union of the
 // harness baseline (#71), the agent's allowed hosts (#85), the attached
-// shared providers' declared hosts (#92, source 'shared-provider') and the
-// approved pending-rule chunks (#111) into the composed rule set. Field
+// shared providers' declared hosts (#92, source 'shared-provider'), the
+// relayed credentials' declared hosts (#177, source 'credential',
+// hosts-only) and the approved pending-rule chunks (#111) into the
+// composed rule set. Field
 // semantics are pinned by the S11 spike verdict (branch ff9e6073,
 // docs/project/spikes/S11-network-policy.md): a wildcard host never
 // matches through the supervisor DNS-mapping path on 0.1.5 (Q1 probes
@@ -125,6 +127,16 @@ export function composeEffectiveNetworkPolicy(input: {
   // port 443, HARNESS_BINARIES[harness]. Omitted = [] (byte-identical to
   // pre-#92).
   sharedHosts?: readonly string[];
+  // #177 — the relayed credentials' declared hosts, normalized fail-loud
+  // EXACTLY like agent/shared entries (a wildcard throws — the relay
+  // parser already refuses storing one), but HOSTS-ONLY provenance: even
+  // when the ceiling admits one, no rule is composed (the rule-emission
+  // condition below excludes 'credential'). The enforcement point is the
+  // provider profile the relay already creates — path-scoped `/v1/**` on
+  // 443 — and a composed rule would widen that grant to all paths on
+  // 443 at the policy layer. Omitted = `[]` (byte-identical to
+  // pre-#177).
+  credentialHosts?: readonly string[];
   binaries?: readonly string[]; // default HARNESS_BINARIES[harness]
   // #171 — receives every dropped `approved` row: the RAW host (the only
   // representation that exists for an unnormalizable one), its port as
@@ -146,8 +158,8 @@ export function composeEffectiveNetworkPolicy(input: {
     );
   }
 
-  // 1. Collect baseline → agent → shared-provider → approved, normalizing
-  //    each. A
+  // 1. Collect baseline → agent → shared-provider → credential →
+  //    approved, normalizing each. A
   //    `undefined` normalization or a `*.` result throws (fail-loud; a
   //    sanitized 5xx class, never silent).
   const collected: Array<{ host: string; source: NetworkHostSource; rule?: ApprovedNetworkRule }> =
@@ -174,6 +186,9 @@ export function composeEffectiveNetworkPolicy(input: {
   }
   for (const host of input.sharedHosts ?? []) {
     collect(host, 'shared-provider');
+  }
+  for (const host of input.credentialHosts ?? []) {
+    collect(host, 'credential');
   }
   for (const rule of input.approvedRules) {
     // #171: a stored approved row that cannot be represented is dropped

@@ -10,6 +10,34 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Abuse bounds (#184, M10.5): a per-agent credential cap —
+  `CREDENTIAL_MAX_PER_AGENT` (default 20, 0 = off) enforced by a counted
+  insert (`insertAgentCredentialWithinLimit`, the `createAgentWithinLimit`
+  exemplar: BEGIN → the agent row locked `FOR NO KEY UPDATE` → count →
+  insert → COMMIT) at the same row-before-gateway position, answering
+  `409 credential_limit_reached`; terminal websocket connection caps —
+  `TERM_MAX_SOCKETS_PER_AGENT` (3, admins included) and
+  `TERM_MAX_SOCKETS_PER_USER` (8, admins exempt from the per-user bound
+  only, ADR-011) answered as a raw pre-handshake `503
+  terminal_limit_reached`, a closed socket freeing its slot; the in-memory
+  ticket map bounded at `TICKET_MAX_ENTRIES` (10000) with evict-oldest (no
+  refuse-new path, `TicketStore` unchanged); and sub-keyed per-route rate
+  limits (`@fastify/rate-limit`, 60 s buckets: start/stop/recreate 10/min,
+  ticket mint 30/min, credential POST deliberately not limited) answering
+  `429 rate_limited` in the unified error shape with a `Retry-After`
+  header. Chart: the nil-safe `consoleLimits.*` env blocks. Admins are
+  NOT exempt from the rate limits (D3).
+- Agent list scalability (#183, M10.5): `GET /api/agents` returns the
+  envelope `{ agents, total, truncated }` behind a hard cap
+  (`AGENTS_LIST_MAX`, 500) with an optional clamped `?limit=N`
+  (invalid → 400 `invalid_limit`; no offset — a second page is never
+  fetchable); the runtime's `statusMap()` becomes a single-flight 3 s-TTL
+  cache (one gateway sweep per window for the list, the running cap,
+  `GET /api/quotas` and the presence collector) invalidated by every
+  lifecycle mutation and serving the last-known map on a warm refresh
+  failure; the pending-network-request sweep is bounded to 4 concurrent
+  draft reads and evicts entries for agents absent from the list or
+  deleted (the DELETE route now invalidates the agent's count entry).
 - Activity stamps on agent cards (#204, M12 12.5): the state's age
   (`just now` / `Nm` / `Nh`, muted beside the presence chip from
   #201's `lastActivityAt`, null on missing/invalid stamps, future
@@ -17,6 +45,29 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   token-driven `m-thinking` modifier on the Working chip after 5 min,
   reduced-motion-safe by construction
   (`lib/stateAge.ts`).
+
+- Real readiness probe (#182, M10.5): unauthenticated `GET /api/ready`
+  racing a `SELECT 1` on the pool against a self-bound timeout
+  (`READY_DB_TIMEOUT_MS`, default 2000, fail-loud at ≥ 5000 to stay
+  under the probe's 5 s timeoutSeconds; 200
+  `{status:'ready',checks:{db:'ok'}}` / 503 `not_ready` with a constant
+  body — driver detail goes to the server log, never the anonymous
+  route), the chart's readiness probe moved to it with
+  `timeoutSeconds: 5`; liveness `/api/health` stays constant and
+  DB-free.
+
+- Graceful shutdown (#180, M10.5): SIGTERM/SIGINT stop the listener (new
+  requests get 503), close live terminal sockets with RFC 6455 `1001`
+  (the frontend auto-reconnects to the replacement pod), stop the presence
+  collector and drain in-flight work within `SHUTDOWN_GRACE_MS` (default
+  30 s, accepted 1000–120000, fail-loud) before the Fastify `onClose` hooks
+  (pool `end`, `wss.close`); clean drain exits 0, an overrun force-exits 1.
+  Chart: `preStop` 5 s endpoint drain + `terminationGracePeriodSeconds: 45`
+  (`shutdown.graceMs`). `POST /api/agents/:id/start` and `/recreate`
+  self-heal a missing agent PVC (a create cut between the row commit and
+  provisioning) with the create path's size derivation — per-harness
+  catalog `volume_size`, `AGENT_VOLUME_SIZE` fallback; shared claims are
+  never re-provisioned.
 
 - Agent presence UI (#203, M12 12.4): `AgentPresenceLabel` beside the
   card's pod-phase label (Working / Needs you / Done / Error / Idle,
@@ -566,6 +617,25 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- Bounded console→gateway RPCs and PostgreSQL queries (#181, M10.5):
+  every gateway facade call now carries a per-call deadline
+  (`GATEWAY_RPC_TIMEOUT_MS` 15000 for reads/lists and the
+  start/stop/delete admission legs, `GATEWAY_RPC_CREATE_TIMEOUT_MS`
+  30000 for create/import/update; the two interactive exec streams stay
+  unbounded by design) — a deadline abort on a mutating RPC classifies
+  as 409 `agent_busy` (outcome uncertain, no automatic second attempt),
+  and `listSandboxes`/`updateNetworkPolicy` moved to deadline-bounded
+  raw RPCs with per-page loop defenses. The PostgreSQL pool sets
+  `statement_timeout`/`idle_in_transaction_session_timeout`
+  (server-side) and `query_timeout` (client-side) from
+  `DATABASE_STATEMENT_TIMEOUT_MS` (10000) /
+  `DATABASE_IDLE_TX_TIMEOUT_MS` (5000) / `DATABASE_QUERY_TIMEOUT_MS`
+  (30000). Migrations run on a dedicated pool exempted from the workload
+  `statement_timeout` (startup `options` GUC, no client query timer) so
+  the advisory-lock wait and migration DDL stay unbounded. All knobs
+  env/Helm-tunable (`agentGateway.*`, `console.database.*TimeoutMs`),
+  fail-loud on invalid values.
+
 - M8 wrap-up triage (2026-10-30): #150 and #143 moved to the M9
   milestone; #121 and #152 subitem 3 confirmed obsolete (closure
   pending user instruction); #119/#133/#134/#135 stay on the backlog
@@ -730,6 +800,53 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   re-hosts them inside the agent page).
 
 ### Fixed
+
+- Per-agent lifecycle/config operations (#179) serialize behind a
+  per-agent lock: DELETE, start/stop/recreate and the config PUT can no
+  longer interleave on one agent — a delete racing a start can no longer
+  orphan a sandbox, and overlapping config PUTs can no longer leave the
+  sandbox older than the database. New env `AGENT_LOCK_WAIT_TIMEOUT_MS`
+  (chart value `agentRuntime.lockWaitMs`, default 30000, range
+  1000-80000); a contended operation answers `409 agent_busy` once its
+  wait for the lock exceeds the bound — and the 409'd operation is
+  CANCELLED, not deferred: its queued work never runs after the 409, so
+  the client-visible refusal is authoritative and a retry starts fresh.
+  A config PUT also re-reads the config row immediately before stamping
+  it applied (the #171 re-check-before-write pattern), so a concurrent
+  credential bump landing mid-apply is never stamped applied with no
+  pending signal, and start/stop answer their 202 bodies from a
+  post-lock re-read of the row.
+- Credential `hosts` are now checked against the administrator's network
+  ceiling at both boundaries (#177): `POST /api/agents/:id/credentials`
+  answers `400 credential_host_refused` (or `502
+  credential_ceiling_unavailable` when the ceiling cannot be read) before
+  any row or provider exists, and recreate attaches a stored credential
+  provider only when every one of its hosts is inside the ceiling
+  (all-or-nothing per row, warn on skip); the effective-policy and admin
+  reports list credential hosts as source `credential`, provenance-only
+  (never a composed rule). A blocklisted host is refused even under an
+  open `['*']` ceiling (#91 deny precedence).
+- Network-request approval now refuses what the console cannot represent
+  (#178, M10.5): `getDraftPolicy` projects each proposed endpoint's review
+  fields (`allowedIps` verbatim/64-bounded on the wire,
+  `enforcement`/`tls`/`access` as proto enum names with an
+  `unknown_<code>` fail-closed fallback, L7 `rules` as a count) and the
+  approve route answers `400 network_request_unapproved_field` for EVERY
+  caller, admins included, before the decision RPC, nothing recorded (no
+  gateway field filter exists; `agent_approved_rules` has no delete path;
+  S11 Q1 probes 9/10). The refusal is an ALLOWLIST of the composer's
+  emitted shape (round 1): any populated proto field outside
+  `{host, port(s), protocol '', tls UNSPECIFIED, enforcement ENFORCE,
+  access UNSPECIFIED, no rules, no allowedIps, advisorProposed}` refuses
+  — credential bindings, the uninspected-credential escape hatch, SigV4
+  signing, L7 deny rules and path/query controls included — so a new
+  gateway field fails closed instead of riding a live merge unshown; the
+  wire's `allowedIps` list is capped at 64 entries with an `…` marker.
+  The review list carries the fields
+  (`unapprovableFields` + per-endpoint values, omitted when at the
+  composer default) and disables Approve with a naming badge; the approval
+  copy now states the live merge (S11 Q4) instead of the stale
+  ceiling-re-applies claim.
 
 - Agent creates on a registered shared volume whose PVC no longer exists
   (#214) now answer `400 shared_volume_pvc_missing` in milliseconds instead

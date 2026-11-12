@@ -121,10 +121,15 @@ async function setup(opts?: {
   // wires the report's `listSharedProviderHosts` dep. Absent = the dep
   // unwired (the pre-#92 shape the other cases run).
   sharedHosts?: readonly string[];
-  // #91 — an explicit ceiling state for the blocked-shared-host case.
+  // #177 — the relayed credentials' declared hosts: wires the report's
+  // `listCredentialHosts` dep. Absent = the dep unwired (the pre-#177
+  // shape the other cases run).
+  credentialHosts?: readonly string[];
+  // #91 — an explicit ceiling state for the blocked-* cases.
   networkCeiling?: NetworkCeilingProvider;
 }): Promise<Ctx> {
   const sharedHosts = opts?.sharedHosts;
+  const credentialHosts = opts?.credentialHosts;
   const networkCeiling = opts?.networkCeiling;
   const store = createMemoryAgentStore();
   const { agentA } = await seedAgentFixture(store);
@@ -166,6 +171,9 @@ async function setup(opts?: {
         adminGroup: TEST_ADMIN_GROUP,
         envGlobalAllow: ['*'],
         ...(sharedHosts !== undefined ? { listSharedProviderHosts: async () => sharedHosts } : {}),
+        ...(credentialHosts !== undefined
+          ? { listCredentialHosts: async () => credentialHosts }
+          : {}),
         ...(networkCeiling !== undefined ? { networkCeiling } : {}),
         drafts: gateway,
       },
@@ -430,6 +438,37 @@ describe('GET /api/admin/agents/:id/policy', () => {
       blockedByAdmin: true,
     });
     expect(body.composedYaml).not.toContain('api.example.com');
+  });
+
+  it('a credential host the ceiling blocks stays blockedByAdmin and emits no rule (#177)', async () => {
+    ctx = await setup({
+      credentialHosts: ['cred.example.com'],
+      networkCeiling: {
+        get: async () => ({ globalAllow: ['github.com'], globalBlock: [], source: 'database' }),
+        invalidate: () => {},
+      },
+    });
+    const res = await withSession(ctx.app, ADMIN)({ method: 'GET', url: policyUrl(ctx.agentA) });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as AgentPolicyReport;
+    const host = body.hosts.find((entry) => entry.host === 'cred.example.com');
+    expect(host).toMatchObject({
+      sources: ['credential'],
+      allowed: false,
+      blockedByAdmin: true,
+    });
+    // Hosts-only provenance: never a composed rule.
+    expect(body.composedYaml).not.toContain('cred.example.com');
+  });
+
+  it('an admitted credential host shows source credential and still emits no rule (#177)', async () => {
+    ctx = await setup({ credentialHosts: ['cred.example.com'] });
+    const res = await withSession(ctx.app, ADMIN)({ method: 'GET', url: policyUrl(ctx.agentA) });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as AgentPolicyReport;
+    const host = body.hosts.find((entry) => entry.host === 'cred.example.com');
+    expect(host).toMatchObject({ sources: ['credential'], allowed: true });
+    expect(body.composedYaml).not.toContain('cred.example.com');
   });
 });
 

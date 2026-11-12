@@ -12,9 +12,11 @@ import {
   type UpdateConfigResult,
 } from '@nvidia/openshell-sdk';
 import {
+  DeletionOutcome,
   type GetDraftHistoryResponse,
   type GetDraftPolicyResponse,
   NetworkAccessPreset,
+  type NetworkEndpoint,
   NetworkEnforcementMode,
   NetworkTlsMode,
   type PolicyChunk,
@@ -22,6 +24,8 @@ import {
   ProviderProfileCategory,
   type ProviderProfileDiagnostic,
   type ProviderResponse,
+  type Sandbox,
+  SandboxPhase,
   SandboxRestartPolicy,
 } from '@nvidia/openshell-sdk/raw';
 
@@ -67,6 +71,12 @@ export const AGENT_RESTART_POLICY: SandboxRestartPolicy = SandboxRestartPolicy.N
 // budget; 100 pages × the gateway-default page size (100) = 10 000
 // entries, far beyond any realistic profile set.
 const PROFILE_LIST_MAX_PAGES = 100;
+
+// #181 — defense-in-depth page cap for `listSandboxes`'s raw per-page loop
+// (the PROFILE_LIST_MAX_PAGES rationale, #118): otherwise bounded only by
+// the gateway's `nextPageToken`. 100 pages × the gateway-default page
+// size (100) = 10 000 sandboxes, far beyond any realistic workspace.
+const SANDBOX_LIST_MAX_PAGES = 100;
 
 /** Maps composed console rules (#86) to the proto `network_policies` map.
  *  One policy entry per distinct binaries set (least-privilege scoping —
@@ -151,6 +161,135 @@ function mapProfileLive(profile: ProviderProfile): ProfileLive {
   };
 }
 
+/** #181 — raw `SandboxPhase` → the curated lowercase name (the SDK's
+ *  hand-maintained PHASE_NAMES table, client.js:70-85, which the package
+ *  does not re-export; `phaseName`'s `?? 'unspecified'` fallback
+ *  replicated). */
+const PHASE_NAME_BY_CODE: Record<SandboxPhase, SandboxPhaseName> = {
+  [SandboxPhase.UNSPECIFIED]: 'unspecified',
+  [SandboxPhase.PROVISIONING]: 'provisioning',
+  [SandboxPhase.READY]: 'ready',
+  [SandboxPhase.ERROR]: 'error',
+  [SandboxPhase.DELETING]: 'deleting',
+  [SandboxPhase.UNKNOWN]: 'unknown',
+  [SandboxPhase.STOPPING]: 'stopping',
+  [SandboxPhase.STOPPED]: 'stopped',
+  [SandboxPhase.STARTING]: 'starting',
+  [SandboxPhase.COMPLETED]: 'completed',
+};
+const DELETION_OUTCOME_NAMES: Record<DeletionOutcome, string> = {
+  [DeletionOutcome.UNSPECIFIED]: 'unspecified',
+  [DeletionOutcome.COMPLETED]: 'completed',
+  [DeletionOutcome.ACCEPTED]: 'accepted',
+  [DeletionOutcome.ALREADY_ABSENT]: 'already_absent',
+};
+// #178 — proto enum value → generated NAME for the three NetworkEndpoint
+// review enums (the PHASE_NAME_BY_CODE pattern). Names (not raw values)
+// continue onto the shared network-request wire; `networkEnumName`'s
+// `unknown_<code>` fallback for a newer gateway code fails the #178
+// refusal criteria closed (any name ≠ 'ENFORCE'/'UNSPECIFIED' refuses).
+const ENFORCEMENT_NAME_BY_CODE: Record<NetworkEnforcementMode, string> = {
+  [NetworkEnforcementMode.UNSPECIFIED]: 'UNSPECIFIED',
+  [NetworkEnforcementMode.ENFORCE]: 'ENFORCE',
+  [NetworkEnforcementMode.AUDIT]: 'AUDIT',
+};
+const TLS_NAME_BY_CODE: Record<NetworkTlsMode, string> = {
+  [NetworkTlsMode.UNSPECIFIED]: 'UNSPECIFIED',
+  [NetworkTlsMode.SKIP]: 'SKIP',
+  [NetworkTlsMode.TERMINATE]: 'TERMINATE',
+  [NetworkTlsMode.PASSTHROUGH]: 'PASSTHROUGH',
+};
+const ACCESS_NAME_BY_CODE: Record<NetworkAccessPreset, string> = {
+  [NetworkAccessPreset.UNSPECIFIED]: 'UNSPECIFIED',
+  [NetworkAccessPreset.READ_ONLY]: 'READ_ONLY',
+  [NetworkAccessPreset.READ_WRITE]: 'READ_WRITE',
+  [NetworkAccessPreset.FULL]: 'FULL',
+};
+function networkEnumName<T extends number>(names: Record<T, string>, code: number): string {
+  return names[code as T] ?? `unknown_${code}`;
+}
+
+/**
+ * #178 r1 (review F1) — the ALLOWLIST's facade half: the composer's
+ * emitted endpoint shape is `{host, port(s), protocol '', tls UNSPECIFIED,
+ * enforcement ENFORCE, access UNSPECIFIED, no rules, no allowedIps,
+ * advisorProposed}` (composeNetworkPolicies above), so EVERY other
+ * populated field on a NetworkEndpoint (sandbox_pb fields 10-27 — deny
+ * rules, L7 path/persisted-query controls, the credential rewrites, SigV4
+ * signing, MCP options, the credential binding, the uninspected-credential
+ * escape hatch, the gateway-derived markers) must refuse approval. This
+ * projects WHICH of those fields a drafted endpoint populates, named after
+ * the proto field (the generated camelCase names), in proto field order;
+ * `unknown_fields` covers field numbers this SDK build does not know (a
+ * newer gateway fails closed, the `unknown_<code>` enum precedent). The
+ * route (agents/network-requests.ts) folds the names into the wire's
+ * `unapprovableFields` after its own six criteria (the five review fields
+ * + protocol — those it checks over the fields projected below); anything
+ * this list carries rides through unfiltered, so the merge can never drop
+ * a name.
+ */
+function unapprovableExtras(e: NetworkEndpoint): string[] {
+  const extras: string[] = [];
+  if (e.denyRules.length > 0) extras.push('denyRules');
+  if (e.allowEncodedSlash) extras.push('allowEncodedSlash');
+  if (e.persistedQueries !== '') extras.push('persistedQueries');
+  if (Object.keys(e.graphqlPersistedQueries).length > 0) extras.push('graphqlPersistedQueries');
+  if (e.graphqlMaxBodyBytes !== 0) extras.push('graphqlMaxBodyBytes');
+  if (e.path !== '') extras.push('path');
+  if (e.websocketCredentialRewrite) extras.push('websocketCredentialRewrite');
+  if (e.requestBodyCredentialRewrite) extras.push('requestBodyCredentialRewrite');
+  if (e.credentialSigning !== '') extras.push('credentialSigning');
+  if (e.signingService !== '') extras.push('signingService');
+  if (e.signingRegion !== '') extras.push('signingRegion');
+  if (e.jsonRpcMaxBodyBytes !== 0) extras.push('jsonRpcMaxBodyBytes');
+  if (e.mcp !== undefined) extras.push('mcp');
+  if (e.credentialBinding !== undefined) extras.push('credentialBinding');
+  if (e.allowUninspectedCredentials) extras.push('allowUninspectedCredentials');
+  if (e.providerCredentialed) extras.push('providerCredentialed');
+  if (e.tokenGrantOwner !== '') extras.push('tokenGrantOwner');
+  if ((e.$unknown?.length ?? 0) > 0) extras.push('unknown_fields');
+  return extras;
+}
+
+/** #181 — raw `Sandbox` (openshell_pb.d.ts:464-490) projected to the
+ *  structural `SandboxSummary`, field-for-field (the curated-mapped
+ *  style, `mapProfileLive` above). Replicates the curated `sandboxRef`
+ *  projection (SDK client.js:117-156) minus the fields outside the
+ *  summary: phase via PHASE_NAME_BY_CODE (unspecified fallback),
+ *  resourceVersion u64 → string, serviceUrls {} (the raw
+ *  ListSandboxesResponse carries no service URLs — SDK client.js:731-750),
+ *  restartCount default 0, exitCode/createdFromWorkloadTemplate only when
+ *  present. `SandboxSummary`-shaped only; $typeName never crosses. */
+function mapSandboxSummary(sandbox: Sandbox): SandboxSummary {
+  const meta = sandbox.metadata;
+  if (meta === undefined || meta.id.length === 0 || meta.name.length === 0) {
+    throw new SdkError(
+      'invalid_config',
+      'listSandboxes response did not contain a sandbox id/name',
+    );
+  }
+  const summary: SandboxSummary = {
+    id: meta.id,
+    name: meta.name,
+    workspace: meta.workspace,
+    phase: PHASE_NAME_BY_CODE[sandbox.status?.phase ?? SandboxPhase.UNSPECIFIED] ?? 'unspecified',
+    labels: { ...meta.labels },
+    resourceVersion: (meta.resourceVersion ?? 0n).toString(),
+    serviceUrls: {},
+    restartCount: sandbox.status?.restartCount ?? 0,
+  };
+  if (sandbox.status?.exitCode !== undefined) {
+    summary.exitCode = sandbox.status.exitCode;
+  }
+  if (sandbox.createdFromWorkloadTemplate !== undefined) {
+    summary.createdFromWorkloadTemplate = {
+      name: sandbox.createdFromWorkloadTemplate.name,
+      resourceVersion: sandbox.createdFromWorkloadTemplate.resourceVersion,
+    };
+  }
+  return summary;
+}
+
 /** #118 — raw `ProviderProfileDiagnostic` projected to the structural
  * `ProfileDiagnostic` (strips `$typeName`). */
 function mapProfileDiagnostic(diagnostic: ProviderProfileDiagnostic): ProfileDiagnostic {
@@ -193,14 +332,40 @@ function timestampToIso(
  * (proto doc sandbox_pb.d.ts:324-326 — one entry per port, protocol
  * copied; else the port as-is). `origin` is `'advisor'` iff any endpoint
  * carries `advisorProposed` (proto sandbox_pb.d.ts:403).
+ *
+ * #178 — every endpoint additionally carries the five review fields
+ * ALWAYS (structural, field-for-field, `mapProfileLive` style): the raw
+ * `allowedIps`, the three enums as proto value NAMES (`networkEnumName`)
+ * and the L7 rule COUNT. The #178 approve refusal in
+ * `agents/network-requests.ts` reads them; the wire projection there
+ * decides what the shared shape omits. Round 1 (review F1): every
+ * endpoint also carries `unapprovableExtras` (`unapprovableExtras()`
+ * above) — the NAMES of the fields populated outside the composer's
+ * emitted shape, the allowlist's facade half. Those fields themselves
+ * (sandbox_pb 10-17, 19-27) are still not projected in detail — no
+ * consumer beyond the refusal name; #112's enablement must re-check the
+ * proposal schema before enabling advisor proposals.
  */
 function mapDraftChunk(chunk: PolicyChunk): DraftChunkView {
   const proposed = chunk.proposedRule;
-  const endpoints: DraftChunkEndpoint[] = (proposed?.endpoints ?? []).flatMap((e) =>
-    e.ports.length > 0
-      ? e.ports.map((port) => ({ host: e.host, port, protocol: e.protocol }))
-      : [{ host: e.host, port: e.port, protocol: e.protocol }],
-  );
+  const endpoints: DraftChunkEndpoint[] = (proposed?.endpoints ?? []).flatMap((e) => {
+    // Built FRESH per expanded entry — no shared array references
+    // between entries (each wire endpoint is independently mutable).
+    const review = (): Pick<
+      DraftChunkEndpoint,
+      'allowedIps' | 'enforcement' | 'tls' | 'access' | 'rules' | 'unapprovableExtras'
+    > => ({
+      allowedIps: [...e.allowedIps],
+      enforcement: networkEnumName(ENFORCEMENT_NAME_BY_CODE, e.enforcement),
+      tls: networkEnumName(TLS_NAME_BY_CODE, e.tls),
+      access: networkEnumName(ACCESS_NAME_BY_CODE, e.access),
+      rules: e.rules.length,
+      unapprovableExtras: unapprovableExtras(e),
+    });
+    return e.ports.length > 0
+      ? e.ports.map((port) => ({ host: e.host, port, protocol: e.protocol, ...review() }))
+      : [{ host: e.host, port: e.port, protocol: e.protocol, ...review() }];
+  });
   return {
     chunkId: chunk.id,
     status: chunk.status,
@@ -234,6 +399,55 @@ export function isRequestOutcomeUncertain(err: unknown): boolean {
     errorCode(err) === 'rpc' &&
     err instanceof Error &&
     err.message.includes('admitted but has no confirmed replayable success')
+  );
+}
+
+/**
+ * #181 — the fixed SDK-internal marker message a mutating facade method
+ * rethrows its deadline abort with (CWE-209 discipline: a fixed string,
+ * never the gateway's cause text; exported so tests share the literal
+ * instead of restating it). The message is never serialized to an HTTP
+ * body — `mapError` (agents/runtime.ts) turns the marker into the fixed
+ * 409 `agent_busy` body.
+ */
+export const MUTATING_ABORT_MESSAGE = 'rpc deadline reached; outcome uncertain';
+
+/** #181 — mutating methods call this on their fromConnect-mapped catch:
+ *  a deadline abort becomes the distinguished uncertain-outcome marker
+ *  (Decision 4); everything else passes through unchanged. A
+ *  server-issued Code.Canceled (fromConnect -> 'canceled', errors.js:59-61)
+ *  is marked too, deliberately: a server-cancelled mutation is no more
+ *  replayable than a local deadline abort, so its outcome is equally
+ *  uncertain. */
+function markDeadlineUncertain(mapped: SdkError): SdkError {
+  if (mapped.code === 'canceled' && !isRequestOutcomeUncertain(mapped)) {
+    return new SdkError('aborted', MUTATING_ABORT_MESSAGE, { cause: mapped });
+  }
+  return mapped;
+}
+
+/**
+ * #181 — an abort on a MUTATING facade RPC is outcome-uncertain: the
+ * gateway may have admitted and executed the mutation after the client
+ * stopped listening. True for the existing REQUEST_OUTCOME_UNCERTAIN
+ * rpc error AND for the facade's own deadline marker — a mutating method
+ * that caught a deadline abort (`SdkError('canceled')`, the only way a
+ * local CallOptions deadline surfaces — fromConnect maps Canceled and
+ * DeadlineExceeded to 'canceled', errors.js:59-61) rethrows it as
+ * `SdkError('aborted', MUTATING_ABORT_MESSAGE, { cause })`; 'aborted'
+ * otherwise arises only from server Code.Aborted (errors.js:57-58), so
+ * the marker message disambiguates. Read RPCs are idempotent and never
+ * marked: their timeouts keep today's 502/504 classification.
+ * The marker deliberately does NOT match `isReplayBumpTrigger` — a
+ * second mutating attempt after "we don't know" is what the
+ * classification forbids (D5 as amended; body unchanged).
+ */
+export function isMutatingOutcomeUncertain(err: unknown): boolean {
+  return (
+    isRequestOutcomeUncertain(err) ||
+    (err instanceof SdkError &&
+      err.code === 'aborted' &&
+      err.message.includes(MUTATING_ABORT_MESSAGE))
   );
 }
 
@@ -590,11 +804,27 @@ export interface ProviderInit {
 
 /** One proposed endpoint of a draft chunk (`NetworkEndpoint`, proto
  *  sandbox_pb.d.ts:263-331): `ports[]` non-empty takes precedence over the
- *  single `port` (proto doc :324-326), one entry per port. */
+ *  single `port` (proto doc :324-326), one entry per port.
+ *
+ *  #178 review fields, carried ALWAYS (the facade is faithful; the wire
+ *  projection in agents/network-requests.ts decides omission):
+ *  `allowedIps` verbatim, `enforcement`/`tls`/`access` as proto
+ *  enum-value NAMES (`networkEnumName` — unknown gateway codes become
+ *  `unknown_<code>`), `rules` as the L7 rule COUNT (the shapes have no
+ *  console consumer). Round 1 (review F1): `unapprovableExtras` names
+ *  every OTHER populated proto field outside the composer's emitted
+ *  shape (`unapprovableExtras()` above, proto field order) — the
+ *  allowlist verdict's facade half. */
 export interface DraftChunkEndpoint {
   host: string;
   port: number;
   protocol: string;
+  allowedIps: string[];
+  enforcement: string;
+  tls: string;
+  access: string;
+  rules: number;
+  unapprovableExtras: string[];
 }
 
 /**
@@ -711,10 +941,14 @@ export interface GatewayClient {
    * FULL policy — the create-time fs/landlock block (the curated setPolicy
    * rejects a mismatched static block, client.js:1423-1426) plus the
    * composed network_policies; the composition is total, so replace is the
-   * correct semantics. Thin wrapper over the CURATED client.sandbox.setPolicy
-   * (client.d.ts:1338 — workspaceScope injection + fromConnect built in);
-   * no `wait` option (the RPC returns after the gateway-side write; the
-   * supervisor poll is the documented ~10 s live behavior).
+   * correct semantics. Issues the raw `client.sandbox.raw.updateConfig`
+   * (#181) — wire request identical to the retired curated
+   * client.sandbox.setPolicy call (sandboxTarget + policy + global:false);
+   * the facade does its own fromConnect + markDeadlineUncertain (the
+   * method is CREATE-bound, so the marker rides the sanitized cause) under
+   * the create deadline. No `wait` option (the RPC returns after the
+   * gateway-side write; the supervisor poll is the documented ~10 s live
+   * behavior).
    */
   updateNetworkPolicy(
     sandboxName: string,
@@ -802,7 +1036,10 @@ export interface GatewayClient {
   // --- sandbox reads + lifecycle ------------------------------------------
   /** All sandboxes in the workspace. `opts.labelSelector` forwards a
    *  server-side `key=value` selector (`statusMap` in the agent runtime
-   *  passes the kind selector: one call covers every agent sandbox). */
+   *  passes the kind selector: one call covers every agent sandbox).
+   *  #181: the bound is PER PAGE (`rpcTimeoutMs` each) under
+   *  `SANDBOX_LIST_MAX_PAGES` (100) — not a whole-operation budget; #183's
+   *  list-path work owns the operation-level bound. */
   listSandboxes(opts?: { labelSelector?: string }): Promise<SandboxSummary[]>;
   /** Full ref projection of one sandbox (`SandboxDetail`). */
   getSandbox(name: string): Promise<SandboxDetail>;
@@ -899,6 +1136,12 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
   const client = await OpenShellClient.connect(options);
   const workspace = config.workspace;
 
+  // #181 — per-call deadlines (connect CallOptions.timeoutMs → the wire
+  // `Grpc-Timeout` header, protocol-grpc/request-header.js:31-33; the
+  // deadline closes the h2 stream on abort, node-universal-client.js:160-181).
+  const rpcTimeoutMs = config.rpcTimeoutMs;
+  const rpcCreateTimeoutMs = config.rpcCreateTimeoutMs;
+
   return {
     /**
      * Raw createSandbox for an agent sandbox (D7 inline shape) — the
@@ -916,6 +1159,7 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         try {
           const resp = await client.sandbox.raw.createSandbox(
             r as Parameters<typeof client.sandbox.raw.createSandbox>[0],
+            { timeoutMs: rpcCreateTimeoutMs },
           );
           const id = resp.sandbox?.metadata?.id;
           if (id === undefined || id.length === 0) {
@@ -923,7 +1167,11 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
           }
           return { sandboxId: id };
         } catch (err) {
-          const mapped = fromConnect(err);
+          // #181: a deadline abort on this mutating RPC is outcome-uncertain —
+          // mark it BEFORE the bump check: the marker cannot match
+          // `isReplayBumpTrigger`, so it propagates immediately (no second
+          // mutating attempt after "we don't know").
+          const mapped = markDeadlineUncertain(fromConnect(err));
           if (isReplayBumpTrigger(mapped)) {
             return { bump: mapped };
           }
@@ -939,27 +1187,50 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         // The bumped retry hit the trigger again (e.g. two unresolved
         // admissions in a row) — never bump twice; rethrow the retry's own
         // mapped error so the caller still classifies it correctly
-        // (`isRequestOutcomeUncertain` → 409 `agent_busy`, replay-poisoned →
-        // plain `rpc` → 502) instead of masking it behind a synthetic error.
+        // (`isRequestOutcomeUncertain`/the deadline marker → 409
+        // `agent_busy`, replay-poisoned → plain `rpc` → 502) instead of
+        // masking it behind a synthetic error.
         throw second.bump;
       }
       return second;
     },
 
     /**
-     * Curated delete, then wait if the delete was only accepted. Same
-     * workspace on both calls. The delete uses `allowMissing: true` — a failed
-     * create may mean no sandbox was ever admitted (client.js:660 defaults
-     * it false, and waitDeleted errors on a missing sandbox unless this is
-     * set). `expectedSandboxId` is the name-reuse guard (README:46-65): a
-     * caller that knows the sandbox's true id passes it; without the guard,
-     * `waitDeleted` polls until the name is absent, which is strictly
-     * stronger.
+     * Raw `deleteSandbox` (the curated `client.sandbox.delete` sends no
+     * CallOptions and cannot be deadline-bounded), then wait if the delete
+     * was only accepted. Same workspace on both calls. The delete uses
+     * `allowMissing: true` — a failed create may mean no sandbox was ever
+     * admitted (the curated path defaults it false, and waitDeleted errors
+     * on a missing sandbox unless this is set). `expectedSandboxId` is the
+     * name-reuse guard (README:46-65): a caller that knows the sandbox's
+     * true id passes it; without the guard, `waitDeleted` polls until the
+     * name is absent, which is strictly stronger. No `requestId` (Decision
+     * 2): the curated call sent none and the operation is idempotent by
+     * name/allowMissing — adding one would introduce at-most-once admission
+     * where none exists today.
+     *
+     * #181: the delete leg is deadline-bounded (read VALUE, mutating
+     * CLASSIFICATION, Decision 6 — a delete whose stream died mid-flight is
+     * outcome-uncertain; allowMissing + name-idempotence make the caller's
+     * retry converge) and marked through `markDeadlineUncertain`; the wait
+     * leg keeps its existing `waitDeleted` deadline bound.
      */
     async deleteAndWait(sandboxName, timeoutMs, expectedSandboxId) {
-      const result = await client.sandbox.delete(sandboxName, { workspace, allowMissing: true });
-      if (result.outcome === 'completed' || result.outcome === 'already_absent') {
-        return;
+      try {
+        const resp = await client.sandbox.raw.deleteSandbox(
+          {
+            name: sandboxName,
+            workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+            allowMissing: true,
+          },
+          { timeoutMs: rpcTimeoutMs },
+        );
+        const outcome = DELETION_OUTCOME_NAMES[resp.outcome] ?? 'unknown';
+        if (outcome === 'completed' || outcome === 'already_absent') {
+          return;
+        }
+      } catch (err) {
+        throw markDeadlineUncertain(fromConnect(err));
       }
       await client.sandbox.waitDeleted(sandboxName, Math.ceil(timeoutMs / 1000), {
         workspace,
@@ -990,7 +1261,10 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
             consumedTokens.add(pageToken);
           }
           pages += 1;
-          const resp = await client.raw.listProviderProfiles({ pageSize: 0, pageToken });
+          const resp = await client.raw.listProviderProfiles(
+            { pageSize: 0, pageToken },
+            { timeoutMs: rpcTimeoutMs },
+          );
           out.push(...resp.profiles.map(mapProfileLive));
           pageToken = resp.nextPageToken;
         } while (pageToken !== '');
@@ -1007,17 +1281,22 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      */
     async importPlatformProfiles(profiles) {
       try {
-        const resp = await client.raw.importProviderProfiles({
-          profiles: profiles as Parameters<typeof client.raw.importProviderProfiles>[0]['profiles'],
-          requestId: randomUUID(),
-        });
+        const resp = await client.raw.importProviderProfiles(
+          {
+            profiles: profiles as Parameters<
+              typeof client.raw.importProviderProfiles
+            >[0]['profiles'],
+            requestId: randomUUID(),
+          },
+          { timeoutMs: rpcCreateTimeoutMs },
+        );
         return {
           diagnostics: resp.diagnostics.map(mapProfileDiagnostic),
           profiles: resp.profiles.map(mapProfileLive),
           imported: resp.imported,
         };
       } catch (err) {
-        throw fromConnect(err);
+        throw markDeadlineUncertain(fromConnect(err));
       }
     },
 
@@ -1028,14 +1307,17 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      */
     async updatePlatformProfile(id, profile, resourceVersion) {
       try {
-        const resp = await client.raw.updateProviderProfiles({
-          id,
-          expectedResourceVersion: resourceVersion,
-          profile: { profile, source: 'dev-install' } as Parameters<
-            typeof client.raw.updateProviderProfiles
-          >[0]['profile'],
-          requestId: randomUUID(),
-        });
+        const resp = await client.raw.updateProviderProfiles(
+          {
+            id,
+            expectedResourceVersion: resourceVersion,
+            profile: { profile, source: 'dev-install' } as Parameters<
+              typeof client.raw.updateProviderProfiles
+            >[0]['profile'],
+            requestId: randomUUID(),
+          },
+          { timeoutMs: rpcCreateTimeoutMs },
+        );
         const result: ProfileUpdateResult = {
           diagnostics: resp.diagnostics.map(mapProfileDiagnostic),
           updated: resp.updated,
@@ -1045,7 +1327,7 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         }
         return result;
       } catch (err) {
-        throw fromConnect(err);
+        throw markDeadlineUncertain(fromConnect(err));
       }
     },
 
@@ -1076,11 +1358,14 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
             consumedTokens.add(pageToken);
           }
           pages += 1;
-          const resp = await client.raw.listProviders({
-            pageSize: 0,
-            pageToken,
-            workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
-          });
+          const resp = await client.raw.listProviders(
+            {
+              pageSize: 0,
+              pageToken,
+              workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+            },
+            { timeoutMs: rpcTimeoutMs },
+          );
           for (const provider of resp.providers) {
             out.push({ name: provider.metadata?.name ?? '', type: provider.type });
           }
@@ -1104,19 +1389,22 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      */
     async createProvider(init) {
       try {
-        await client.raw.createProvider({
-          provider: {
-            metadata: { name: init.name },
-            type: init.type,
-            credentials: init.credentials,
-            config: {},
-            profileWorkspace: init.profileWorkspace,
+        await client.raw.createProvider(
+          {
+            provider: {
+              metadata: { name: init.name },
+              type: init.type,
+              credentials: init.credentials,
+              config: {},
+              profileWorkspace: init.profileWorkspace,
+            },
+            workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+            requestId: randomUUID(),
           },
-          workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
-          requestId: randomUUID(),
-        });
+          { timeoutMs: rpcCreateTimeoutMs },
+        );
       } catch (err) {
-        throw fromConnect(err);
+        throw markDeadlineUncertain(fromConnect(err));
       }
     },
 
@@ -1134,10 +1422,13 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     async getProvider(name) {
       let resp: ProviderResponse;
       try {
-        resp = await client.raw.getProvider({
-          name,
-          workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
-        });
+        resp = await client.raw.getProvider(
+          {
+            name,
+            workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+          },
+          { timeoutMs: rpcTimeoutMs },
+        );
       } catch (err) {
         throw fromConnect(err);
       }
@@ -1155,37 +1446,60 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      */
     async deleteProvider(name) {
       try {
-        await client.raw.deleteProvider({
-          name,
-          workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
-          allowMissing: true,
-          requestId: randomUUID(),
-        });
+        await client.raw.deleteProvider(
+          {
+            name,
+            workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+            allowMissing: true,
+            requestId: randomUUID(),
+          },
+          { timeoutMs: rpcTimeoutMs },
+        );
       } catch (err) {
-        throw fromConnect(err);
+        throw markDeadlineUncertain(fromConnect(err));
       }
     },
 
     /**
-     * #86 — live-applies the composed network policy over the CURATED
-     * `client.sandbox.setPolicy` (client.d.ts:1338): the curated method
-     * injects `workspaceScope` itself (client.js:225-227) and wraps errors
-     * in `fromConnect`/`SdkError` (client.js:1446-1448), so no error
-     * mapping is added here — the runtime's `mapError` classifies. The
-     * policy carries the FULL block: the create-time fs/landlock shape
-     * byte-identical (`composeAgentPolicy({})`; the curated setPolicy
-     * rejects a mismatched static block, client.js:1423-1426) plus the
-     * composed `network_policies` map ({} when zero rules — proto3 map
-     * semantics make {} == absent). No `wait` option: the RPC returns
-     * after the gateway-side write; the supervisor poll is the documented
-     * ~10 s live behavior (S11 Q2).
+     * #86 — live-applies the composed network policy. #181 rework: the raw
+     * `updateConfig` replaces the curated `client.sandbox.setPolicy`
+     * (client.d.ts:1338), whose `SetPolicyOptions` carries no CallOptions
+     * (client.d.ts:372-378) and therefore cannot be deadline-bounded. The
+     * wire request stays field-identical to today's curated call
+     * (`sandboxTarget` + `policy` + `global:false`; no
+     * `expectedResourceVersion`/`requestId` — Decision 2) and the gateway
+     * applies the same static-block validation. The policy carries the
+     * FULL block: the create-time fs/landlock shape byte-identical
+     * (`composeAgentPolicy({})`; the curated setPolicy rejects a mismatched
+     * static block, client.js:1423-1426) plus the composed
+     * `network_policies` map ({} when zero rules — proto3 map semantics
+     * make {} == absent). No `wait` option: the RPC returns after the
+     * gateway-side write; the supervisor poll is the documented ~10 s live
+     * behavior (S11 Q2). CREATE-bound (mutating with gateway-side
+     * admission, Decision 3) and marked through `markDeadlineUncertain`
+     * (`applyNetworkPolicy` keeps its 502 wrapper — Decision 7 — the marker
+     * propagates as the sanitized cause).
      */
     async updateNetworkPolicy(sandboxName, rules) {
-      return client.sandbox.setPolicy(
-        sandboxName,
-        { ...composeAgentPolicy({}), networkPolicies: composeNetworkPolicies(rules) },
-        { workspace },
-      );
+      try {
+        const resp = await client.sandbox.raw.updateConfig(
+          {
+            sandbox: sandboxName,
+            workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+            policy: { ...composeAgentPolicy({}), networkPolicies: composeNetworkPolicies(rules) },
+            global: false,
+          },
+          { timeoutMs: rpcCreateTimeoutMs },
+        );
+        return {
+          version: resp.version,
+          policyHash: resp.policyHash,
+          settingsRevision: resp.settingsRevision.toString(),
+          deleted: resp.deleted,
+        };
+      } catch (err) {
+        throw markDeadlineUncertain(fromConnect(err));
+      }
     },
 
     /**
@@ -1206,11 +1520,14 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     async getDraftPolicy(sandbox, opts) {
       let resp: GetDraftPolicyResponse;
       try {
-        resp = await client.sandbox.raw.getDraftPolicy({
-          sandbox,
-          statusFilter: opts?.statusFilter ?? 'pending',
-          workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
-        });
+        resp = await client.sandbox.raw.getDraftPolicy(
+          {
+            sandbox,
+            statusFilter: opts?.statusFilter ?? 'pending',
+            workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+          },
+          { timeoutMs: rpcTimeoutMs },
+        );
       } catch (err) {
         throw fromConnect(err);
       }
@@ -1237,10 +1554,13 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     async getDraftHistory(sandbox) {
       let resp: GetDraftHistoryResponse;
       try {
-        resp = await client.sandbox.raw.getDraftHistory({
-          sandbox,
-          workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
-        });
+        resp = await client.sandbox.raw.getDraftHistory(
+          {
+            sandbox,
+            workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+          },
+          { timeoutMs: rpcTimeoutMs },
+        );
       } catch (err) {
         throw fromConnect(err);
       }
@@ -1281,20 +1601,26 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
               reviewToken,
             ),
           ),
+          { timeoutMs: rpcCreateTimeoutMs },
         );
         return { policyVersion: resp.policyVersion, policyHash: resp.policyHash };
       } catch (err) {
-        const mapped = fromConnect(err);
+        // #181: a deadline abort on this mutating RPC is outcome-uncertain —
+        // marked BEFORE the bump check, so it propagates (no second
+        // mutating attempt after "we don't know").
+        const mapped = markDeadlineUncertain(fromConnect(err));
         if (isReplayBumpTrigger(mapped)) {
           // The bumped retry's failure must also go back through
           // `fromConnect` (the stopSandbox rationale, review-80-r2 M2):
           // unmapped it propagates as a numeric ConnectError and the
           // route's stale/rpc discrimination degrades to a generic 502.
           try {
-            const resp = await client.sandbox.raw.approveDraftChunk(buildReq(randomUUID()));
+            const resp = await client.sandbox.raw.approveDraftChunk(buildReq(randomUUID()), {
+              timeoutMs: rpcCreateTimeoutMs,
+            });
             return { policyVersion: resp.policyVersion, policyHash: resp.policyHash };
           } catch (retryErr) {
-            throw fromConnect(retryErr);
+            throw markDeadlineUncertain(fromConnect(retryErr));
           }
         }
         throw mapped;
@@ -1322,15 +1648,20 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
           buildReq(
             deterministicChunkDecisionRequestId(workspace, sandbox, chunkId, 'reject', reviewToken),
           ),
+          { timeoutMs: rpcCreateTimeoutMs },
         );
       } catch (err) {
-        const mapped = fromConnect(err);
+        // #181: a deadline abort is marked BEFORE the bump check (see the
+        // approve twin above) so it propagates without a retry.
+        const mapped = markDeadlineUncertain(fromConnect(err));
         if (isReplayBumpTrigger(mapped)) {
           // See `approveDraftChunk` above — the retry's failure re-maps.
           try {
-            await client.sandbox.raw.rejectDraftChunk(buildReq(randomUUID()));
+            await client.sandbox.raw.rejectDraftChunk(buildReq(randomUUID()), {
+              timeoutMs: rpcCreateTimeoutMs,
+            });
           } catch (retryErr) {
-            throw fromConnect(retryErr);
+            throw markDeadlineUncertain(fromConnect(retryErr));
           }
         } else {
           throw mapped;
@@ -1346,13 +1677,16 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      */
     async deleteProviderProfile(id) {
       try {
-        await client.raw.deleteProviderProfile({
-          id,
-          allowMissing: true,
-          requestId: randomUUID(),
-        });
+        await client.raw.deleteProviderProfile(
+          {
+            id,
+            allowMissing: true,
+            requestId: randomUUID(),
+          },
+          { timeoutMs: rpcTimeoutMs },
+        );
       } catch (err) {
-        throw fromConnect(err);
+        throw markDeadlineUncertain(fromConnect(err));
       }
     },
 
@@ -1444,44 +1778,63 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     },
 
     /**
-     * Curated list, mapped to the structural `SandboxSummary`
-     * field-for-field (the curated-mapped style, exemplar `getSandbox`
-     * below): exactly the summary's fields, nothing more. `SdkError` re-thrown as-is — the route normalizes.
+     * #181 — raw per-page list (the `listPlatformProfiles` loop
+     * exemplar): the curated `listAll` Pager fetches pages without
+     * CallOptions (SDK client.js:734-740), so options pass-through cannot
+     * bound it — the raw RPC carries the per-PAGE `timeoutMs` (never the
+     * whole loop) and the loop reuses the page/token-budget defenses
+     * (`SANDBOX_LIST_MAX_PAGES` + the repeat-token guard). Each raw
+     * `Sandbox` maps through `mapSandboxSummary` (the curated `sandboxRef`
+     * projection, field-for-field). Read — idempotent, no deadline marker;
+     * a per-page timeout keeps today's classification. Facade signature
+     * unchanged (interface :803-806).
      */
     async listSandboxes(opts) {
-      const refs = await client.sandbox.listAll({ workspace, labelSelector: opts?.labelSelector });
-      return refs.map((ref) => {
-        const summary: SandboxSummary = {
-          id: ref.id,
-          name: ref.name,
-          workspace: ref.workspace,
-          phase: ref.phase,
-          labels: { ...ref.labels },
-          resourceVersion: ref.resourceVersion,
-          serviceUrls: { ...ref.serviceUrls },
-          restartCount: ref.restartCount,
-        };
-        if (ref.exitCode !== undefined) {
-          summary.exitCode = ref.exitCode;
-        }
-        if (ref.createdFromWorkloadTemplate !== undefined) {
-          summary.createdFromWorkloadTemplate = {
-            name: ref.createdFromWorkloadTemplate.name,
-            resourceVersion: ref.createdFromWorkloadTemplate.resourceVersion,
-          };
-        }
-        return summary;
-      });
+      try {
+        const out: SandboxSummary[] = [];
+        const consumedTokens = new Set<string>();
+        let pages = 0;
+        let pageToken = '';
+        do {
+          if (pages >= SANDBOX_LIST_MAX_PAGES) {
+            throw new Error(`sandbox list exceeded ${SANDBOX_LIST_MAX_PAGES} pages`);
+          }
+          if (pageToken !== '') {
+            if (consumedTokens.has(pageToken)) {
+              throw new Error('sandbox list received a repeated continuation token');
+            }
+            consumedTokens.add(pageToken);
+          }
+          pages += 1;
+          const resp = await client.sandbox.raw.listSandboxes(
+            {
+              pageSize: 0,
+              pageToken,
+              labelSelector: opts?.labelSelector ?? '',
+              workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+            },
+            { timeoutMs: rpcTimeoutMs },
+          );
+          out.push(...resp.sandboxes.map(mapSandboxSummary));
+          pageToken = resp.nextPageToken;
+        } while (pageToken !== '');
+        return out;
+      } catch (err) {
+        throw fromConnect(err);
+      }
     },
 
     /**
      * Curated get, mapped to `SandboxDetail` (the summary fields plus the
      * two optional restart/provenance timestamps when present).
      * `SdkError` (incl. `not_found`) is re-thrown as-is — callers
-     * normalize; this facade stays a thin transport.
+     * normalize; this facade stays a thin transport. #181: the read
+     * deadline rides `SandboxCallOptions` (= CallOptions & workspace,
+     * client.d.ts:154) — `requestCallOptions` (client.js:231-235) forwards
+     * `timeoutMs` as CallOptions and strips `workspace`.
      */
     async getSandbox(name) {
-      const ref = await client.sandbox.get(name, { workspace });
+      const ref = await client.sandbox.get(name, { workspace, timeoutMs: rpcTimeoutMs });
       const detail: SandboxDetail = {
         id: ref.id,
         name: ref.name,
@@ -1546,9 +1899,12 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       try {
         await client.sandbox.raw.stopSandbox(
           buildReq(requestId ?? deterministicStopRequestId(workspace, name)),
+          { timeoutMs: rpcTimeoutMs },
         );
       } catch (err) {
-        const mapped = fromConnect(err);
+        // #181: a deadline abort on this mutating RPC is outcome-uncertain —
+        // marked BEFORE the bump check so it propagates without a retry.
+        const mapped = markDeadlineUncertain(fromConnect(err));
         if (isReplayBumpTrigger(mapped)) {
           // review-80-r2 M2: the raw RPC is not normalized (same rationale
           // as the first attempt above) — a failure on the bumped retry
@@ -1558,9 +1914,11 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
           // of classifying it (e.g. a second uncertain outcome → 409
           // `agent_busy`, a not_found on the retry → 404).
           try {
-            await client.sandbox.raw.stopSandbox(buildReq(randomUUID()));
+            await client.sandbox.raw.stopSandbox(buildReq(randomUUID()), {
+              timeoutMs: rpcTimeoutMs,
+            });
           } catch (retryErr) {
-            throw fromConnect(retryErr);
+            throw markDeadlineUncertain(fromConnect(retryErr));
           }
         } else {
           throw mapped;
@@ -1596,17 +1954,22 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       try {
         await client.sandbox.raw.startSandbox(
           buildReq(requestId ?? deterministicStartRequestId(workspace, name)),
+          { timeoutMs: rpcTimeoutMs },
         );
       } catch (err) {
-        const mapped = fromConnect(err);
+        // #181: a deadline abort on this mutating RPC is outcome-uncertain —
+        // marked BEFORE the bump check so it propagates without a retry.
+        const mapped = markDeadlineUncertain(fromConnect(err));
         if (isReplayBumpTrigger(mapped)) {
           // review-80-r2 M2: see the matching comment in `stopSandbox` —
           // the bumped retry's failure must also go back through
           // `fromConnect` so it stays string-coded and classifiable.
           try {
-            await client.sandbox.raw.startSandbox(buildReq(randomUUID()));
+            await client.sandbox.raw.startSandbox(buildReq(randomUUID()), {
+              timeoutMs: rpcTimeoutMs,
+            });
           } catch (retryErr) {
-            throw fromConnect(retryErr);
+            throw markDeadlineUncertain(fromConnect(retryErr));
           }
         } else {
           throw mapped;

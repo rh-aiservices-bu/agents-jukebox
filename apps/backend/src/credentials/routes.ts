@@ -26,6 +26,12 @@ import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from
 import { type AgentErrorBody, agentError, type LoadAgentForUser } from '../agents/access.js';
 import type { GatewayClient, ProfileInit } from '../gateway/client.js';
 import { errorCode } from '../gateway/client.js';
+import { adminCeilingAllows } from '../policy/network.js';
+import {
+  type CeilingState,
+  type NetworkCeilingProvider,
+  resolveCeiling,
+} from '../policy/network-ceiling.js';
 import {
   applyProfileTemplate,
   credentialProviderName,
@@ -55,6 +61,18 @@ export interface CredentialRouteDeps {
   // DB-free credential tests stay unchanged; absent = today's generated
   // profile only.
   getHarness?: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
+  // #177 — the admin ceiling at the create boundary. `networkGlobalAllow`
+  // REQUIRED (the `AgentRouteDeps.networkGlobalAllow` precedent): a
+  // forgotten wiring is a compile error, not an open ceiling.
+  networkGlobalAllow: readonly string[];
+  // #91 — the live ceiling source; optional like the agents block's
+  // wiring: absent = the `networkGlobalAllow` fallback above, so DB-free
+  // test apps behave as before.
+  networkCeiling?: NetworkCeilingProvider;
+  // #184 — the per-agent credential cap. REQUIRED (the
+  // `networkGlobalAllow` precedent): a forgotten wiring compiles nowhere.
+  // 0 = the cap is disabled (the limits.ts 0-semantics).
+  credentialMaxPerAgent: number;
 }
 
 export const CREDENTIAL_BODY_MAX_BYTES = 64 * 1024;
@@ -81,6 +99,22 @@ const CREDENTIAL_DELETE_FAILED: AgentErrorBody = agentError(
   'credential_delete_failed',
   'the agent credential could not be deleted; it is still listed',
 );
+const CREDENTIAL_CEILING_UNAVAILABLE: AgentErrorBody = agentError(
+  'credential_ceiling_unavailable',
+  "the administrator's network policy could not be read; the credential was not created",
+);
+// #184 — the per-agent credential cap (409, the caller can resolve it
+// by deleting a credential; the same resolution class as
+// credential_name_taken).
+const CREDENTIAL_LIMIT_REACHED: AgentErrorBody = agentError(
+  'credential_limit_reached',
+  'the agent already has the maximum number of credentials; delete one to add another',
+);
+// #177 — the refused body is built inline per refusal (the message names
+// the refused hosts: hosts are non-secret — the list response already
+// returns them; never a value, invariant 3). The code is a documented
+// literal beside the other constants.
+const CREDENTIAL_HOST_REFUSED_CODE = 'credential_host_refused';
 
 function credentialRouteErrorHandler(
   err: FastifyError,
@@ -118,7 +152,16 @@ function profileWithTemplate(
 }
 
 export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialRouteDeps): void {
-  const { store, gateway, loadAgentForUser, bumpConfigVersion, getHarness } = deps;
+  const {
+    store,
+    gateway,
+    loadAgentForUser,
+    bumpConfigVersion,
+    getHarness,
+    networkGlobalAllow,
+    networkCeiling,
+    credentialMaxPerAgent,
+  } = deps;
 
   // 1. List — shared may read (requireOwner: false). Never `providerName`,
   // never a value.
@@ -150,6 +193,37 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
         return reply.code(400).send(parsed.body);
       }
       const fields = parsed.value;
+      // #177 — the admin ceiling at the create boundary (fail-closed, #91
+      // deny precedence): a blocklisted host is refused even under an open
+      // ['*'] ceiling. Hosts are already normalized/deduped/sorted by the
+      // parser (validation.ts), matching the matcher's lowercase
+      // semantics. The profile template cannot smuggle hosts: the
+      // request's hosts always drive the endpoint list
+      // (applyProfileTemplate + the route comment below), so checking
+      // fields.hosts covers the final profile even with a template. The
+      // check precedes randomUUID()/registerSecret: a refused request
+      // never registers the value, never inserts a row, never calls the
+      // gateway.
+      let ceiling: CeilingState;
+      try {
+        ceiling = await resolveCeiling(networkCeiling, networkGlobalAllow);
+      } catch (err) {
+        req.log.error({ agentId: req.params.id, err }, 'agent credential: ceiling read failed');
+        return reply.code(502).send(CREDENTIAL_CEILING_UNAVAILABLE);
+      }
+      const refused = fields.hosts.filter(
+        (h) => !adminCeilingAllows(ceiling.globalAllow, h, ceiling.globalBlock),
+      );
+      if (refused.length > 0) {
+        return reply
+          .code(400)
+          .send(
+            agentError(
+              CREDENTIAL_HOST_REFUSED_CODE,
+              `hosts outside the administrator's network policy: ${refused.join(', ')}`,
+            ),
+          );
+      }
       // Row-before-gateway ordering is deliberate: a row without a provider
       // is recoverable by DELETE; a provider without a row would be an
       // orphan the user cannot see or remove (ADR-012 § Design 6 step 5).
@@ -162,17 +236,36 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
       try {
         let row: AgentCredential;
         try {
-          row = await store.insert({
-            id: credentialId,
-            agentId: req.params.id,
-            name: fields.name,
-            providerName,
-            hosts: fields.hosts,
-            envVar: fields.envVar,
-          });
+          // #184 — D1: `credentialMaxPerAgent === 0` = the cap is disabled
+          // (the limits.ts 0-semantics); otherwise the counted insert, at
+          // the exact row-before-gateway position (ADR-012 § Design 6).
+          row =
+            credentialMaxPerAgent === 0
+              ? await store.insert({
+                  id: credentialId,
+                  agentId: req.params.id,
+                  name: fields.name,
+                  providerName,
+                  hosts: fields.hosts,
+                  envVar: fields.envVar,
+                })
+              : await store.insertWithinLimit(
+                  {
+                    id: credentialId,
+                    agentId: req.params.id,
+                    name: fields.name,
+                    providerName,
+                    hosts: fields.hosts,
+                    envVar: fields.envVar,
+                  },
+                  credentialMaxPerAgent,
+                );
         } catch (err) {
           if (err instanceof Error && err.name === 'AgentCredentialNameTakenError') {
             return reply.code(409).send(CREDENTIAL_NAME_TAKEN);
+          }
+          if (err instanceof Error && err.name === 'AgentCredentialLimitError') {
+            return reply.code(409).send(CREDENTIAL_LIMIT_REACHED);
           }
           throw err;
         }

@@ -18,8 +18,9 @@ One namespace `$NS` holds:
   RoleBinding `agents-jukebox-console`; ConfigMap
   `agents-jukebox-shared-env`; Services
   `agents-jukebox-console` (3000) and `agents-jukebox-postgresql` (5432);
-  Deployment `agents-jukebox-console` (container `console`, probes
-  `/api/health`); StatefulSet `agents-jukebox-postgresql`; Route
+  Deployment `agents-jukebox-console` (container `console`, readiness
+  probe `/api/ready`, liveness probe `/api/health`); StatefulSet
+  `agents-jukebox-postgresql`; Route
   `agents-jukebox`; ResourceQuota `agents-jukebox-storage` (optional,
   off by default in the chart, turned on by dev-install —
   `storageQuota.*`, #139) — one image
@@ -56,8 +57,12 @@ Mounted Secrets (file paths, invariant 3 — never a value):
 Single-replica: the session is an HttpOnly signed cookie (not
 server-side state) and `/term` upgrade tickets live in an in-memory,
 per-pod store — both are safe only because the console is ONE replica
-(`replicaCount: 1`). Scaling to more than one replica needs a shared
-ticket store (#101); not built here.
+(`replicaCount: 1`); the per-agent lifecycle/config locks (#179) are
+in-process for the same reason. The chart pins no pod update strategy,
+so Kubernetes' default RollingUpdate briefly runs old and new pods side
+by side during a rollout — inside that window the locks serialize only
+per pod; scaling out (or a long-lived two-pod window) needs a shared
+ticket store (#101) and a DB-level lock guard, not built here.
 
 `repos-pvc`: the Phase 0–2 shared claim is no longer rendered (removed in
 M8 item 8.7, #83); an upgraded install keeps it orphaned until an
@@ -130,6 +135,14 @@ console's own ServiceAccount namespace — leave it unset.
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `agentRuntime.deleteTimeoutMs` | `AGENT_SANDBOX_DELETE_TIMEOUT_MS` | `45000` | How long `DELETE /api/agents/:id` and `recreate` wait for the gateway to confirm the sandbox is gone before answering `504 agent_runtime_timeout`. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. `agentRuntime: null` (the chart's nil-safe default) renders nothing, falling back to the backend's compiled-in `45000`. Raising it past roughly 70 s needs `route.timeoutSeconds` raised too (below) — the worst case is one delete wait plus margin. |
+| `agentRuntime.lockWaitMs` | `AGENT_LOCK_WAIT_TIMEOUT_MS` | `30000` | How long a lifecycle/config operation (DELETE, start/stop/recreate, config PUT — #179) waits for the agent's per-agent lock before answering `409 agent_busy`; the 409'd operation is CANCELLED, not deferred — it never runs after the 409. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. 30 s equals the longest mutating facade deadline (`GATEWAY_RPC_CREATE_TIMEOUT_MS`), so a queued op never times out behind a single in-flight RPC; a lifecycle op queued behind a >30 s delete answers `409` — correct (the agent IS busy). Chart-reachable through `agentRuntime.lockWaitMs` (nil-safe like `deleteTimeoutMs`). Route-timeout interaction (#179 fix round 1): a CONTENDED lifecycle op adds its full wait in front of the delete/create steps — the contended recreate worst case is roughly `lockWaitMs + deleteTimeoutMs + GATEWAY_RPC_CREATE_TIMEOUT_MS + 2×GATEWAY_RPC_TIMEOUT_MS` (~135 s at the defaults), which OVERSHOOTS the default `route.timeoutSeconds: 90` and makes HAProxy answer 504 for a request the backend completes; on recreate-heavy installs (or any install raising `lockWaitMs`/`deleteTimeoutMs`) raise `route.timeoutSeconds` to cover the summed formula (the `route.timeoutSeconds` paragraph in the values block below carries the same arithmetic). |
+
+### `agentGateway.*` (#181)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `agentGateway.rpcTimeoutMs` | `GATEWAY_RPC_TIMEOUT_MS` | `15000` | The per-call deadline on the console→gateway facade's read/list calls and the start/stop/delete admission legs (connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout` header, which the gateway can enforce server-side). A deadline abort on a mutating RPC classifies as 409 `agent_busy` (outcome uncertain, no automatic second attempt); on a read it maps to the route's sanitized 5xx. The two interactive exec streams stay unbounded by design. Accepted range: any positive integer — the backend fails loud at boot on `0` or an unparsable value. Nil-safe chart key: a release predating it renders nothing (backend default 15000). |
+| `agentGateway.rpcCreateTimeoutMs` | `GATEWAY_RPC_CREATE_TIMEOUT_MS` | `30000` | The per-call deadline on the facade's create/import/update calls (a provider import carries a profile body; a create provisions). Same contract, fail-loud and nil-safety as `rpcTimeoutMs` (backend default 30000). `deleteAndWait`'s WAIT leg stays under `agentRuntime.deleteTimeoutMs` — these bound the RPCs, not the wait — and both stay far under `route.timeoutSeconds` (90 s). |
 
 ### `agentLimits.*` (#139)
 
@@ -148,6 +161,36 @@ console's own ServiceAccount namespace — leave it unset.
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `presence.pollMs` | `PRESENCE_POLL_MS` | `5000` | Per-agent OSC 7501 tap poll interval (one-shot exec per pane per tick). `0` = off. Nil-safe chart key: a release predating it renders nothing (backend default 5000). The backend fails loud on a non-integer or a value above 1000000. |
+
+### `ready.*` (#182)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `ready.dbTimeoutMs` | `READY_DB_TIMEOUT_MS` | `2000` | How long `GET /api/ready` waits for its `SELECT 1` before answering `503 not_ready`. Must stay below the readiness probe's `timeoutSeconds` (5 s, hardcoded in `console-deployment.yaml`): the backend fails loud at boot on `0`, a non-integer, or a value ≥ 5000. Nil-safe chart key: a release predating it renders nothing (backend default 2000). The 503 body is constant (`database check failed` — the route is unauthenticated); the driver detail goes to the server log. The readiness probe needs a console image that registers `/api/ready` — an older image pinned against this chart stalls the rollout on 401/404 probes. |
+
+### `shutdown.*` (#180)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `shutdown.graceMs` | `SHUTDOWN_GRACE_MS` | `30000` | How long the backend drains after `SIGTERM`/`SIGINT` before force-exiting. On signal: new requests answer `503` (Fastify `return503OnClosing`), live terminal sockets close `1001` (the frontend's retryable close branch auto-reconnects to the replacement pod), the presence collector stops, then the Fastify `onClose` hooks run (DB pool `end()`, `wss.close()`); clean drain exits 0, an overrun force-exits 1. Accepted range 1000–120000 (integer); the backend refuses to start on an out-of-range value. Nil-safe chart key: a release predating it renders nothing (backend default 30000). |
+
+The chart's console container adds `lifecycle.preStop` (`sleep 5` — the
+OpenShift Route/Service stops sending new connections to the pod before
+SIGTERM arrives) and `terminationGracePeriodSeconds: 45` (5 s preStop + the
+30 s default grace + margin; raise it when `shutdown.graceMs` rises). Note
+the #179 interplay: an in-flight agent DELETE can legally run longer than
+the grace (`agentRuntime.deleteTimeoutMs`, 45 s default) — a shutdown cut
+past the bound leaves it outcome-uncertain, and #179's per-agent lock/
+replay semantics own the retry.
+
+### `consoleLimits.*` (#184)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `consoleLimits.credentialMaxPerAgent` | `CREDENTIAL_MAX_PER_AGENT` | `20` | The per-agent credential cap: the counted insert answers `409 credential_limit_reached` (api.md § credential create) once an agent owns this many credentials. `0` = the cap is disabled — the ONLY knob here where 0 is valid. Accepted range 0–1000000 (integer, pattern `^(0&#124;[1-9][0-9]{0,6})$`); the backend fails loud at boot on anything else (a typoed value never silently disables the cap: the chart renders the raw string and the loader pattern-matches it). Nil-safe chart key: a release predating it renders nothing (backend default 20). |
+| `consoleLimits.termMaxSocketsPerAgent` | `TERM_MAX_SOCKETS_PER_AGENT` | `3` | The per-agent terminal websocket cap: the `/term` upgrade answers a raw `503 terminal_limit_reached` once this many live sockets exist on one agent. Accepted range: any positive integer — the backend fails loud at boot on `0` or a non-integer (`positiveIntEnv`). Nil-safe chart key: a release predating it renders nothing (backend default 3). |
+| `consoleLimits.termMaxSocketsPerUser` | `TERM_MAX_SOCKETS_PER_USER` | `8` | The per-user terminal websocket cap across all of a caller's agents; members of `console.auth.adminGroup` are exempt from THIS bound only (the per-agent cap above still stops an admin on a single agent — ADR-011). Same fail-loud contract and nil-safe chart key as `termMaxSocketsPerAgent` (backend default 8). |
+| `consoleLimits.ticketMaxEntries` | `TICKET_MAX_ENTRIES` | `10000` | The in-memory term-ticket map's bound: at capacity the store purges expired entries first, then evicts the oldest live ticket (one warn per eviction in the server log). A positive integer — the backend fails loud at boot on `0` or an unparsable value. Per-pod state: correct while the console runs one replica (#101). The lifecycle/ticket rate limits (start/stop/recreate 10/min, ticket mint 30/min) are compiled-in constants, NOT tunable here. |
 
 ### `storageQuota.*` (#139)
 
@@ -383,7 +426,7 @@ openssl rand -hex 24 | tr -d '\n' | oc -n "$NS" create secret generic agents-juk
   --from-file=password=/dev/stdin
 ```
 
-Values (all under `postgresql.*` unless noted):
+Values (all under `postgresql.*` unless noted; the last row is console keys):
 
 | Key | Meaning |
 |---|---|
@@ -394,6 +437,7 @@ Values (all under `postgresql.*` unless noted):
 | `postgresql.persistence.{size,storageClass}` | PVC size/class (`volumeClaimTemplate data`) |
 | `postgresql.externalUrlSecret.{name,key}` | Pre-created Secret holding the full `postgresql://` URL (external case only) |
 | `console.database.{mountPath,poolMax}` | Where the console mounts the DB Secret; `DATABASE_POOL_MAX` |
+| `console.database.{statementTimeoutMs,idleTxTimeoutMs,queryTimeoutMs}` | The workload pool's timeouts (#181, `DATABASE_STATEMENT_TIMEOUT_MS` 10000 / `DATABASE_IDLE_TX_TIMEOUT_MS` 5000 / `DATABASE_QUERY_TIMEOUT_MS` 30000): `statement_timeout`/`idle_in_transaction_session_timeout` ride the startup packet as server GUCs (`statement_timeout` also bounds the per-user create lock's `FOR NO KEY UPDATE` wait), `query_timeout` is a client-side read timer — safe because the backend never pipelines queries. Migrations are exempt: the backend runs them on a dedicated pool with `statement_timeout=0` (startup `options` GUC, no client query timer) so the advisory-lock wait and migration DDL stay unbounded. All three fail loud on a non-positive-integer; nil-safe chart keys (absent → the backend defaults). |
 
 External alternative: set `postgresql.enabled=false` and
 `postgresql.externalUrlSecret.name` to a Secret whose `key` (default

@@ -15,6 +15,7 @@ export const POLL_INTERVAL_MS = 5_000;
 export interface AgentStoreState {
   agents: AgentSummary[];
   loading: boolean;
+  truncated: boolean;
   error?: string;
 }
 
@@ -38,7 +39,7 @@ const subscribers = new Set<() => void>();
 const transitionListeners = new Set<(transitions: AgentStatusTransition[]) => void>();
 const presenceTransitionListeners = new Set<(transitions: AgentPresenceTransition[]) => void>();
 
-const INITIAL_STATE: AgentStoreState = { agents: [], loading: true };
+const INITIAL_STATE: AgentStoreState = { agents: [], loading: true, truncated: false };
 
 let state: AgentStoreState = INITIAL_STATE;
 let timer: number | null = null;
@@ -104,7 +105,8 @@ function load(): Promise<void> {
   const myEpoch = epoch;
   const run = async (): Promise<void> => {
     try {
-      const agents = await listAgents();
+      const res = await listAgents();
+      const agents = res.agents;
       if (myEpoch !== epoch) {
         return;
       }
@@ -112,7 +114,7 @@ function load(): Promise<void> {
       const presenceTransitions =
         baseline === null ? [] : detectPresenceTransitions(baseline, agents);
       baseline = agents;
-      setState({ agents, loading: false, error: undefined });
+      setState({ agents, loading: false, error: undefined, truncated: res.truncated });
       if (transitions.length > 0) {
         for (const listener of transitionListeners) {
           listener(transitions);

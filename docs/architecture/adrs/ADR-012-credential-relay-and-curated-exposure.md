@@ -170,7 +170,11 @@ dropped with a caller-supplied warn naming the agent and host instead of
 failing the composition (log-only; the baseline/agent fail-loud throws
 stay), and an approval whose ceiling-blind projection would exceed
 `MAX_RULES` (512) is refused 409 `network_request_rule_budget_exceeded`
-for every caller, nothing recorded. The frontend list is the second commit of the same PR. The
+for every caller, nothing recorded; #178's allowlist verdict additionally
+refuses 400 `network_request_unapproved_field` for every caller when a
+proposed endpoint carries any field outside the composer's emitted shape
+(a credential binding, the uninspected-credential escape hatch, SigV4
+signing, L7 controls, …), nothing recorded. The frontend list is the second commit of the same PR. The
 decision's deterministic `requestId` is a UUIDv5 salted with the
 chunk's `review_token`, so a re-approval of a stale, same-named chunk
 after a recreate is a new intent rather than a replay of the previous
@@ -382,3 +386,50 @@ Decision:
   effective-policy report and the #93 admin report. An owner who never
   saw the value also never typed the host — without this fourth source
   the substitution would fail at the network policy.
+
+## Amendment 2026-11-11 — credential hosts under the admin network ceiling (#177, 10.5)
+
+Context: the § Consequences bullet "A credential's authorized hosts and
+the allowed-websites list are distinct: the first is where a value may be
+substituted, the second is where the agent may connect at all" assumed
+profile hosts were substitution-only. The verified spike evidence says
+otherwise: S15 (`docs/project/spikes/S15-maas-first-call.md` — qwen got
+`connect EACCES` until the provider profile admitted the host), S8
+(`S8-provider-profiles.md` "profile-derived network policy") and S9
+(`policy=true`) show the provider profile governs **connect-time egress**,
+not only value substitution — an unchecked credential host is real egress
+silently outside the admin ceiling.
+
+Decision:
+
+- **Create-time:** `POST /api/agents/:id/credentials` refuses (400
+  `credential_host_refused`) any request host outside the admin ceiling,
+  before any row or provider exists; a cold ceiling read is 502
+  `credential_ceiling_unavailable` (fail-closed). #91 deny precedence: a
+  blocklisted host is refused even under an open `['*']` ceiling.
+- **Compose-time:** at create/recreate a stored credential row whose
+  hosts the (possibly tightened) ceiling refuses attaches **all-or-nothing**
+  — the provider is skipped with a warn (provider + host names only).
+  #191's profile regeneration inherits both boundaries as its contract.
+- **Report:** credential hosts appear in the effective-policy and admin
+  reports as source `'credential'`, hosts-only — never a composed rule (a
+  rule would widen the profile's path-scoped `/v1/**` grant to all paths
+  on 443 at the policy layer); the profile remains the enforcement point.
+  `allowed` on a report is ceiling membership only, and attach is
+  all-or-nothing per ROW: a stored row mixing an admitted and a refused
+  host reports the admitted host `allowed: true` while recreate drops the
+  whole row (the report cannot represent row grouping) — an operator must
+  read `allowed` as "the ceiling admits this host", never as "this
+  credential's provider is attached".
+  Credential rows are re-evaluated at the next recreate; a running sandbox
+  keeps its last-attached provider until then, and live regeneration is
+  #191 (deferred) — tightening the ceiling does not revoke an
+  already-attached provider.
+Note (probe): the live-probe verdict (deferred, user-assisted) adjusts
+only the emphasis of this amendment and api.md's hosts-only note — the
+checks land unchanged under either reading (defense-in-depth if the
+profile were substitution-only after all).
+
+Consequences: parity with Amendment 2026-11-06 (shared hosts intersect
+the same ceiling); `adminCeilingAllows` stays the ONE matcher — no second
+ceiling helper was added.

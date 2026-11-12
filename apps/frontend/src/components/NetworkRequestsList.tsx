@@ -15,9 +15,12 @@
  * decide too); `admin` rides the session (`AuthContext.isAdmin`), never
  * `agent.role` — the backend projects an admin who owns the agent as
  * `owner`. The backend still refuses on every call (invariant 8 — the UI
- * is never the only gate); an unsupported host disables Approve for
- * everyone, admins included (the console cannot compose it into a
- * policy).
+ * is never the only gate); Approve is disabled for everyone, admins
+ * included, on a row whose host the console cannot compose into a policy
+ * OR whose proposal carries fields outside the composer's emitted shape
+ * (#178 — `unapprovableFields`, the allowlist verdict, naming the
+ * offending fields), while a merely ceiling-blocked row stays approvable
+ * by an admin.
  */
 import {
   NETWORK_REQUEST_REASON_MAX_LENGTH,
@@ -219,11 +222,11 @@ export function NetworkRequestsList({ agentId, admin }: NetworkRequestsListProps
       decisionEpoch.current = ++loadSeq.current;
       setData(next);
       setLoadError(undefined);
-      // An admin's approval of a ceiling-blocked host succeeds, but the
-      // composed rule stays off the sandbox until the admin policy admits
-      // the host — say so once, above the list. Set on EVERY successful
-      // decision (undefined when the decided chunk was not blocked): the
-      // note describes exactly one decision, so it must not outlive it.
+      // An admin's approval of a ceiling-blocked host succeeds and merges
+      // the rule live (S11 Q4) — say so once, above the list. Set on EVERY
+      // successful decision (undefined when the decided chunk was not
+      // blocked): the note describes exactly one decision, so it must not
+      // outlive it.
       setPolicyNote(
         decision === 'approve' && next.decided.blockedByPolicy ? next.decided : undefined,
       );
@@ -311,9 +314,9 @@ export function NetworkRequestsList({ agentId, admin }: NetworkRequestsListProps
       )}
       {policyNote !== undefined && (
         <Alert variant="info" isInline isLiveRegion title="Network policy note">
-          {`The request was approved, but the administrator\u2019s policy keeps ${policyNote.blockedHosts.join(
+          {`The request was approved and the rule is live now; the administrator\u2019s policy does not admit ${policyNote.blockedHosts.join(
             ', ',
-          )} off the sandbox until the ceiling admits it.`}
+          )}, so the next configuration change or recreate will close them again until the ceiling admits them.`}
         </Alert>
       )}
       {loadError !== undefined && (
@@ -379,6 +382,14 @@ export function NetworkRequestsList({ agentId, admin }: NetworkRequestsListProps
                             )} in a network policy (for example an IP address), so the request cannot be approved.`}
                           </Label>
                         )}
+                        {req.unapprovableFields.length > 0 && (
+                          <Label
+                            color="orange"
+                            aria-label={`the proposal carries ${req.unapprovableFields.join(', ')}, which cannot be approved`}
+                          >
+                            {`Cannot be approved: the proposal carries ${req.unapprovableFields.join(', ')}`}
+                          </Label>
+                        )}
                       </DataListCell>,
                       <DataListCell key="evidence" width={2}>
                         <Content component={ContentVariants.small}>
@@ -428,6 +439,7 @@ export function NetworkRequestsList({ agentId, admin }: NetworkRequestsListProps
                       chunkId={req.chunkId}
                       blocked={req.blockedByPolicy}
                       unsupported={req.unsupportedHosts.length > 0}
+                      unapprovableFields={req.unapprovableFields}
                       admin={admin}
                       busy={busyChunkId === req.chunkId}
                       locked={isDeciding}
@@ -498,16 +510,19 @@ export function NetworkRequestsList({ agentId, admin }: NetworkRequestsListProps
 }
 
 // The Approve button plus its gating: a non-admin approving an
-// administrator-blocked host is refused by the backend (invariant 8), and an
+// administrator-blocked host is refused by the backend (invariant 8), an
 // unsupported host (an IP literal the console cannot compose into a policy)
 // is refused for every caller — the route answers
-// `network_request_unsupported_host` before any RPC. Either disabled state
-// explains itself through a sibling-ref Tooltip (never child-cloning — the
-// `AgentAllowedHostsSection` pattern).
+// `network_request_unsupported_host` before any RPC — and a proposal
+// carrying composer-unrepresentable review fields (#178) is refused for
+// every caller too (`network_request_unapproved_field`). Every disabled
+// state explains itself through a sibling-ref Tooltip (never
+// child-cloning — the `AgentAllowedHostsSection` pattern).
 function ApproveAction({
   chunkId,
   blocked,
   unsupported,
+  unapprovableFields,
   admin,
   busy,
   locked,
@@ -516,16 +531,19 @@ function ApproveAction({
   chunkId: string;
   blocked: boolean;
   unsupported: boolean;
+  unapprovableFields: string[];
   admin: boolean;
   busy: boolean;
   locked: boolean;
   onApprove: (chunkId: string) => Promise<void>;
 }) {
   const triggerRef = useRef<HTMLSpanElement>(null);
-  const disabled = unsupported || (blocked && !admin);
+  const disabled = unsupported || unapprovableFields.length > 0 || (blocked && !admin);
   const reason = unsupported
     ? 'The console cannot put this host in a network policy (for example an IP address), so the request cannot be approved.'
-    : 'Only an administrator can approve a host blocked by the network policy.';
+    : unapprovableFields.length > 0
+      ? `The proposal carries ${unapprovableFields.join(', ')} — the console cannot represent them in a network policy, so the request cannot be approved.`
+      : 'Only an administrator can approve a host blocked by the network policy.';
   const button = (
     <Button
       variant="primary"

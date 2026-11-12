@@ -28,6 +28,21 @@ export interface BackendConfig {
   termIdleCloseMs: number; // TERM_IDLE_CLOSE_MS, default 55000 — peer-idle close under the supervisor's 60 s
   // #201 — the presence poll interval; `0` = presence polling off.
   presencePollMs: number; // PRESENCE_POLL_MS, default 5000
+  // #181 — per-call deadlines for every console→gateway RPC (reads/lists
+  // and the start/stop/delete admission legs vs create/import/update).
+  rpcTimeoutMs: number; // GATEWAY_RPC_TIMEOUT_MS, default 15000
+  rpcCreateTimeoutMs: number; // GATEWAY_RPC_CREATE_TIMEOUT_MS, default 30000
+  // #182 — the /api/ready DB leg's self-bound timeout. Must stay below the
+  // chart's readiness probe timeoutSeconds (5s).
+  readyDbTimeoutMs: number; // READY_DB_TIMEOUT_MS, default 2000
+  // #184 — abuse bounds. credentialMaxPerAgent 0 = the cap is disabled;
+  // termMaxSocketsPerAgent / termMaxSocketsPerUser and ticketMaxEntries
+  // are positive ints (a terminal/ticket bound of 0 would be nonsense —
+  // those loaders REJECT 0 via positiveIntEnv).
+  credentialMaxPerAgent: number; // CREDENTIAL_MAX_PER_AGENT, default 20, 0 = off
+  termMaxSocketsPerAgent: number; // TERM_MAX_SOCKETS_PER_AGENT, default 3
+  termMaxSocketsPerUser: number; // TERM_MAX_SOCKETS_PER_USER, default 8
+  ticketMaxEntries: number; // TICKET_MAX_ENTRIES, default 10000
 }
 
 /** Per-harness sandbox runtime shape (D8 as amended by #80/ADR-014: the
@@ -137,6 +152,24 @@ export function loadPresencePollMs(env: Record<string, string | undefined>): num
   return Number(raw);
 }
 
+/** #184 — the per-agent credential cap, `CREDENTIAL_MAX_PER_AGENT`.
+ *  `0` = the cap is disabled (the AGENT_MAX_PER_USER 0-semantics,
+ *  agents/limits.ts). NOT positiveIntEnv (which rejects 0): the accepted
+ *  range is 0..1_000_000, pattern `/^(0|[1-9][0-9]{0,6})$/`, absent/'' ⇒ 20.
+ *  Fail loud on anything else (the loadPresencePollMs shape). */
+export function loadCredentialMaxPerAgent(env: Record<string, string | undefined>): number {
+  const raw = env.CREDENTIAL_MAX_PER_AGENT;
+  if (raw === undefined || raw === '') {
+    return 20;
+  }
+  if (!/^(0|[1-9][0-9]{0,6})$/.test(raw) || Number(raw) > 1_000_000) {
+    throw new Error(
+      `CREDENTIAL_MAX_PER_AGENT value ${raw} is not an integer between 0 and 1000000`,
+    );
+  }
+  return Number(raw);
+}
+
 function readPemFile(env: Record<string, string | undefined>, name: string): Buffer | undefined {
   const path = env[name];
   if (path === undefined || path.trim().length === 0) {
@@ -228,7 +261,30 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   const termStdinWatermarkBytes = positiveIntEnv(env, 'TERM_STDIN_WATERMARK_BYTES', 4194304);
   const termIdleCloseMs = positiveIntEnv(env, 'TERM_IDLE_CLOSE_MS', 55000);
   const presencePollMs = loadPresencePollMs(env);
+  // #181 — per-call RPC deadlines (the same positive-integer fail-loud
+  // `positiveIntEnv` pattern the TERM_* bounds use).
+  const rpcTimeoutMs = positiveIntEnv(env, 'GATEWAY_RPC_TIMEOUT_MS', 15_000);
+  const rpcCreateTimeoutMs = positiveIntEnv(env, 'GATEWAY_RPC_CREATE_TIMEOUT_MS', 30_000);
 
+  const readyDbTimeoutMs = positiveIntEnv(env, 'READY_DB_TIMEOUT_MS', 2000);
+  // #184 — abuse-bound knobs: the credential cap allows 0 (= off, the
+  // loadCredentialMaxPerAgent pattern); the three terminal/ticket bounds
+  // are positive ints (positiveIntEnv rejects 0).
+  const credentialMaxPerAgent = loadCredentialMaxPerAgent(env);
+  const termMaxSocketsPerAgent = positiveIntEnv(env, 'TERM_MAX_SOCKETS_PER_AGENT', 3);
+  const termMaxSocketsPerUser = positiveIntEnv(env, 'TERM_MAX_SOCKETS_PER_USER', 8);
+  const ticketMaxEntries = positiveIntEnv(env, 'TICKET_MAX_ENTRIES', 10_000);
+  // #182 — the ready check must answer with its own 503 verdict, never run
+  // into the kubelet's probe timeout: the chart pins timeoutSeconds: 5
+  // (console-deployment.yaml), so anything ≥ 5000 silently degrades the
+  // documented self-bound into probe timeouts. Fail loud at the same
+  // boundary that already rejects 0/non-integers (values.yaml documents
+  // the enforced ceiling).
+  if (readyDbTimeoutMs >= 5000) {
+    throw new Error(
+      `READY_DB_TIMEOUT_MS value ${readyDbTimeoutMs} must stay below 5000 (the readiness probe's timeoutSeconds)`,
+    );
+  }
   const clientCert = readPemFile(env, 'OPENSHELL_CLIENT_CERT');
   const clientKey = readPemFile(env, 'OPENSHELL_CLIENT_KEY');
   if (clientCert === undefined) {
@@ -290,5 +346,12 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     termStdinWatermarkBytes,
     termIdleCloseMs,
     presencePollMs,
+    rpcTimeoutMs,
+    rpcCreateTimeoutMs,
+    readyDbTimeoutMs,
+    credentialMaxPerAgent,
+    termMaxSocketsPerAgent,
+    termMaxSocketsPerUser,
+    ticketMaxEntries,
   };
 }

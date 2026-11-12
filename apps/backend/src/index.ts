@@ -11,6 +11,7 @@ import {
   createAgentVolumes,
   createPresenceCollector,
   loadAgentLimits,
+  loadAgentLockConfig,
   loadAgentRuntimeConfig,
   loadAgentVolumeConfig,
 } from './agents/index.js';
@@ -23,10 +24,12 @@ import {
   loadAuthConfig,
 } from './auth/index.js';
 import { DEFAULT_HARNESS_CATALOG, loadConfig, resolveStaticDir } from './config.js';
-import { bindCredentialStore } from './credentials/index.js';
+import { bindCredentialStore, credentialProviderName } from './credentials/index.js';
+import { deriveCredentialHosts } from './credentials/store.js';
 import {
   clearManifestTier,
   clearReportedTier,
+  createMigrationPool,
   createPool,
   getAgent,
   getAgentStatus,
@@ -46,6 +49,7 @@ import {
   deriveSharedProviderHosts,
 } from './policy/network-ceiling.js';
 import { readSharedEnv } from './shared-env.js';
+import { createShutdownHandler, loadShutdownConfig } from './shutdown.js';
 
 async function run(): Promise<void> {
   const config = loadConfig(process.env);
@@ -55,10 +59,19 @@ async function run(): Promise<void> {
   const agentVolumeConfig = loadAgentVolumeConfig(process.env);
   const agentLimits = loadAgentLimits(process.env);
   const agentRuntimeConfig = loadAgentRuntimeConfig(process.env);
+  // #179 — the per-agent lifecycle/config lock's bounded wait.
+  const agentLockConfig = loadAgentLockConfig(process.env);
+  // #180 — the bounded drain before force-exit.
+  const shutdownConfig = loadShutdownConfig(process.env);
   const dbConfig = loadDatabaseConfig(process.env);
   const db = createPool(dbConfig);
   await verifyConnection(db, dbConfig.target);
-  await runMigrations(db);
+  // #181 round-1 review — migrations run on a dedicated pool with the
+  // statement_timeout exemption (options GUC, no client query timer): the
+  // advisory-lock wait must outlive a >10 s holder and a migration body may
+  // legitimately exceed the workload knob. The workload pool below keeps
+  // the 10 s bound for runtime queries.
+  await runMigrations(createMigrationPool(dbConfig));
   // #90 — the harness catalog's boot seed: the five rows from the compiled
   // defaults, ON CONFLICT DO NOTHING (never clobbers an admin edit, safe
   // under concurrent replicas). The rows exist before the API serves.
@@ -117,16 +130,28 @@ async function run(): Promise<void> {
     },
     networkCeiling,
     readSharedEnv: () => readSharedEnv(config),
-    listCredentialProviders: (agentId) => credentialStore.listProviderNames(agentId),
+    // #177 — rows carry the declared hosts; the provider name is derived
+    // from the row id (credentialProviderName) because AgentCredential
+    // deliberately carries no providerName (shared/src/agents.ts).
+    listCredentialProviders: (agentId) =>
+      credentialStore
+        .list(agentId)
+        .then((rows) =>
+          rows.map((row) => ({ providerName: credentialProviderName(row.id), hosts: row.hosts })),
+        ),
     listSharedProviders: (agentId) => sharedRegistryStore.listAttachedSharedProviders(agentId),
     getHarness: (harness) => harnessStore.getHarness(harness),
     deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
+    // #179 — the same loaded value the agents block passes to
+    // registerAgentRoutes (one lock configuration per process).
+    lockWaitMs: agentLockConfig.lockWaitMs,
   });
   // #201 — the presence collector: one background loop beside the server,
   // fed by the runtime's own statusMap (one labelSelector sweep per tick)
   // and the SAME bound agent store (pre-bound write fns). Started just
-  // before `app.listen`; pollMs 0 never starts it. No graceful-stop
-  // contract — the process lifetime bounds it (Decision #22).
+  // before `app.listen`; pollMs 0 never starts it. Stopped at shutdown by
+  // the #180 handler (the process lifetime still bounds an in-flight
+  // tick's DB writes — accepted residual).
   // #202 — the manifest packs compile (and validate) at startup: a
   // missing/corrupt pack is a deploy error, thrown before .listen().
   const presencePacks = loadPresencePacks();
@@ -167,6 +192,8 @@ async function run(): Promise<void> {
       credentials: {
         store: credentialStore,
         gateway,
+        // #184 — the per-agent credential cap (0 = disabled).
+        credentialMaxPerAgent: config.credentialMaxPerAgent,
       },
       // #90 — the create-path enabled guard and the credential relay's
       // profile-template read.
@@ -181,6 +208,9 @@ async function run(): Promise<void> {
       // collector's statusMap reads (one labelSelector sweep, no
       // duplicated literal, no double instantiation).
       runtime: agentRuntime,
+      // #179 — the per-agent lock's bounded wait: the routes' DELETE/PUT
+      // spans wait the same bound the runtime's start/stop/recreate do.
+      lockWaitMs: agentLockConfig.lockWaitMs,
       // #201 (review r1 HIGH 1) — the presence poll interval; WITHOUT
       // this line production serves `presence` absent from every
       // response while the collector writes rows.
@@ -217,6 +247,10 @@ async function run(): Promise<void> {
         // (the same derivation app.ts's blocks use — no third copy), so
         // the report's provenance matches the create compose (parity).
         listSharedProviderHosts: deriveSharedProviderHosts(sharedRegistryStore),
+        // #177 — the relayed credentials' declared hosts for the admin
+        // report, through the SAME derivation helper app.ts's blocks use
+        // (parity with listSharedProviderHosts above).
+        listCredentialHosts: deriveCredentialHosts(credentialStore),
       },
       // #92 — the shared provider/volume registries: the store plus the
       // registration validations (the live profile/provider list, the PVC
@@ -233,15 +267,39 @@ async function run(): Promise<void> {
     },
     staticDir: resolveStaticDir(process.env),
     db,
+    // #182 — the readiness DB leg's self-bound timeout. WITHOUT this line a
+    // deployment that lowers READY_DB_TIMEOUT_MS would still run the
+    // compiled-in 2000ms default in app.ts.
+    ready: { dbTimeoutMs: config.readyDbTimeoutMs },
     logger: buildLoggerOptions(resolveLogLevel(process.env)),
     auth: {
       config: authConfig,
       oidc: createOidcClient(authConfig),
       stores: bindAuthStores(db),
-      tickets: createTicketStore(),
+      // #184 — the ticket map's bound (evict-oldest); the SIGTERM/listen
+      // region is untouched. The warn sink is the process console (the
+      // networkCeiling provider pattern above): the store is built before
+      // createApp, so the pino instance does not exist yet — pino receives
+      // its OPTIONS here, not an instance to borrow.
+      tickets: createTicketStore({
+        maxEntries: config.ticketMaxEntries,
+        log: { warn: (obj, msg) => console.warn(msg, obj) },
+      }),
     },
   });
   await app.listen({ port: config.port, host: '0.0.0.0' });
+  // #180 — signal handlers registered only AFTER the listener is up: a
+  // signal during boot falls through to the default terminate (a
+  // half-wired app must never half-drain). `process.on` + the factory's
+  // guard: the second signal force-exits 1 instead of re-entering
+  // app.close().
+  const onShutdown = createShutdownHandler({
+    app,
+    presenceCollector,
+    graceMs: shutdownConfig.graceMs,
+  });
+  process.on('SIGTERM', onShutdown);
+  process.on('SIGINT', onShutdown);
 }
 
 run().catch((err: unknown) => {

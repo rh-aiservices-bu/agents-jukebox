@@ -6,6 +6,7 @@ import {
   createAgent,
   deleteAgent,
   getAgentTermTicket,
+  listAgents,
   mapAgentFormError,
   mapConfigError,
   mapCredentialError,
@@ -75,6 +76,17 @@ describe('agentApi', () => {
     expect(url).toBe('/api/agents');
     expect(init.method).toBe('POST');
     expect(result).toEqual(agent);
+  });
+
+  // #183 — listAgents returns the { agents, total, truncated } envelope.
+  it('listAgents GETs /api/agents and returns the envelope', async () => {
+    const envelope = { agents: [{ id: 'a1', name: 'demo' }], total: 5, truncated: true };
+    const mock = vi.fn(async (_url: string, _init?: RequestInit) => json(200, envelope));
+    vi.stubGlobal('fetch', mock);
+    const result = await listAgents();
+    const [url] = mock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/agents');
+    expect(result).toEqual(envelope);
   });
 
   // #80 — start/stop/recreate share the same shape: POST, empty JSON body,

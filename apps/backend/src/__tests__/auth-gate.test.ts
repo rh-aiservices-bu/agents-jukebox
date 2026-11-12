@@ -51,6 +51,13 @@ function stubConfig(): BackendConfig {
     termStdinWatermarkBytes: 4_194_304,
     termIdleCloseMs: 55_000,
     presencePollMs: 5000,
+    rpcTimeoutMs: 15_000,
+    rpcCreateTimeoutMs: 30_000,
+    readyDbTimeoutMs: 2000,
+    credentialMaxPerAgent: 20, // #184
+    termMaxSocketsPerAgent: 3,
+    termMaxSocketsPerUser: 8,
+    ticketMaxEntries: 10_000,
   };
 }
 
@@ -78,6 +85,7 @@ async function createEnumerationApp(): Promise<FastifyInstance> {
       credentials: {
         store: createMemoryCredentialStore(),
         gateway: createFakeCredentialGateway(),
+        credentialMaxPerAgent: 20,
       },
     },
     // #90 — the harness catalog routes register with the in-memory store.
@@ -165,6 +173,8 @@ describe('auth gate', () => {
     expect(health.statusCode).toBe(200);
     const info = await app.inject({ method: 'GET', url: '/api/auth/info' });
     expect(info.statusCode).toBe(200);
+    const ready = await app.inject({ method: 'GET', url: '/api/ready' });
+    expect(ready.statusCode).toBe(200);
     await app.close();
   });
 
@@ -231,6 +241,10 @@ describe('auth gate', () => {
     const res = await app.inject({ method: 'GET', url: '/%61pi/auth/me' });
     expect(res.statusCode).toBe(401);
     expect((await res.json()).error.code).toBe('unauthenticated');
+    // #182 — /api/ready is now public; its ENCODED form must stay gated.
+    const ready = await app.inject({ method: 'GET', url: '/%61pi/ready' });
+    expect(ready.statusCode).toBe(401);
+    expect((await ready.json()).error.code).toBe('unauthenticated');
     await app.close();
   });
 

@@ -10,6 +10,7 @@ import {
   mapNetworkRequestError,
   NETWORK_REQUEST_BLOCKED_MESSAGE,
   NETWORK_REQUEST_STALE_MESSAGE,
+  NETWORK_REQUEST_UNAPPROVED_MESSAGE,
 } from '../lib/agentApi';
 import { ApiError } from '../lib/api';
 import { stubApi } from '../test/api';
@@ -197,7 +198,7 @@ describe('NetworkRequestsList', () => {
       await screen.findByText('Requests appear here when a connection is denied.'),
     ).toBeInTheDocument();
     // A plain approval is not blocked by the ceiling — no policy note.
-    expect(screen.queryByText(/keeps github.com off the sandbox/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/the rule is live now/)).not.toBeInTheDocument();
   });
 
   it('a 403 ceiling refusal maps to the blocked message (mapNetworkRequestError)', async () => {
@@ -212,6 +213,20 @@ describe('NetworkRequestsList', () => {
         ),
       ),
     ).toBe(NETWORK_REQUEST_BLOCKED_MESSAGE);
+  });
+
+  it('a 400 unapproved-field refusal maps to its fixed message (mapNetworkRequestError)', async () => {
+    // The UI disables Approve on flagged rows, so the 400 is reached only
+    // through a racing decision; the mapper carries the copy.
+    expect(
+      mapNetworkRequestError(
+        new ApiError(
+          400,
+          'network_request_unapproved_field',
+          'this request cannot be approved: the proposal carries allowedIps, which the console cannot represent in a network policy',
+        ),
+      ),
+    ).toBe(NETWORK_REQUEST_UNAPPROVED_MESSAGE);
   });
 
   it('a 409 stale answer shows the reload copy and refetches', async () => {
@@ -506,7 +521,66 @@ describe('NetworkRequestsList', () => {
     );
   });
 
-  it('an approval of a ceiling-blocked host says the rule stays off the sandbox', async () => {
+  it('a flagged review row shows the orange badge, disables Approve for an admin, with the reachable tooltip', async () => {
+    stubApi({
+      [`GET ${LIST_PATH}`]: {
+        status: 200,
+        body: pendingResponse([
+          makeNetworkRequest({
+            unapprovableFields: ['allowedIps'],
+            endpoints: [{ host: 'github.com', port: 443, allowedIps: ['10.0.0.0/8'] }],
+            blockedByPolicy: false,
+            blockedHosts: [],
+          }),
+        ]),
+      },
+    });
+    renderWithProviders(<NetworkRequestsList agentId={AGENT_ID} admin={true} />);
+    await screen.findByText('github.com:443');
+    // The warning badge names the offending fields.
+    expect(
+      screen.getByText('Cannot be approved: the proposal carries allowedIps'),
+    ).toBeInTheDocument();
+    // An admin gets no bypass: the route refuses this for every caller.
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+    // The sibling-ref trigger is focusable; keyboard focus shows why.
+    const trigger = document.querySelector('[tabindex="0"]') as HTMLElement | null;
+    expect(trigger).not.toBeNull();
+    assert(trigger !== null);
+    trigger.focus();
+    expect(trigger).toHaveFocus();
+    // Popper resolves `triggerRef.current` in an effect and attaches its
+    // trigger listeners one render later, so the first focus dispatch can
+    // land before the listener exists. Re-dispatch inside `waitFor` (real
+    // timers, no fixed sleep) until the tooltip is open.
+    const tooltip = await waitFor(() => {
+      fireEvent.focus(trigger);
+      return screen.getByRole('tooltip');
+    });
+    expect(tooltip).toHaveTextContent(
+      'The proposal carries allowedIps — the console cannot represent them in a network policy, so the request cannot be approved.',
+    );
+  });
+
+  it('an unflagged row renders no badge and an enabled Approve', async () => {
+    stubApi({
+      [`GET ${LIST_PATH}`]: {
+        status: 200,
+        body: pendingResponse([
+          makeNetworkRequest({
+            blockedByPolicy: false,
+            blockedHosts: [],
+          }),
+        ]),
+      },
+    });
+    renderWithProviders(<NetworkRequestsList agentId={AGENT_ID} admin={false} />);
+    await screen.findByText('github.com:443');
+    expect(screen.queryByText(/Cannot be approved/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Approve' })).not.toBeDisabled();
+  });
+
+  it('an approval of a ceiling-blocked host says the rule is live and what will close it', async () => {
     const handlers: Record<string, { status: number; body: unknown }> = {
       [`GET ${LIST_PATH}`]: { status: 200, body: pendingResponse([flaggedRequest()]) },
       [`POST ${APPROVE_PATH}`]: {
@@ -525,10 +599,10 @@ describe('NetworkRequestsList', () => {
     renderWithProviders(<NetworkRequestsList agentId={AGENT_ID} admin={true} />);
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
     // The decided row is gone, so the note is the only signal that the
-    // approved rule is not on the sandbox yet.
+    // rule merged live (S11 Q4) and that the next composed apply closes it.
     expect(
       await screen.findByText(
-        'The request was approved, but the administrator\u2019s policy keeps github.com off the sandbox until the ceiling admits it.',
+        'The request was approved and the rule is live now; the administrator\u2019s policy does not admit github.com, so the next configuration change or recreate will close them again until the ceiling admits them.',
       ),
     ).toBeInTheDocument();
   });
@@ -577,14 +651,14 @@ describe('NetworkRequestsList', () => {
     assert(firstApprove !== undefined);
     fireEvent.click(firstApprove);
     expect(
-      await screen.findByText(/keeps github\.com off the sandbox until the ceiling admits it/),
+      await screen.findByText(/the rule is live now.*does not admit github\.com/s),
     ).toBeInTheDocument();
     // A later decision describes a different chunk: the note must not
     // outlive the decision that produced it.
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
     await vi.waitFor(() => {
       expect(
-        screen.queryByText(/keeps github\.com off the sandbox until the ceiling admits it/),
+        screen.queryByText(/the rule is live now.*does not admit github\.com/s),
       ).not.toBeInTheDocument();
     });
   });

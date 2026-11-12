@@ -5,11 +5,13 @@ export {
   replaceAgentConfig,
 } from './agent-config-store.js';
 export {
+  AgentCredentialLimitError,
   AgentCredentialNameTakenError,
   type AgentCredentialRowInput,
   deleteAgentCredential,
   getAgentCredential,
   insertAgentCredential,
+  insertAgentCredentialWithinLimit,
   listAgentCredentialProviderNames,
   listAgentCredentials,
 } from './agent-credential-store.js';
@@ -36,6 +38,8 @@ export {
   type AgentWithShares,
   bumpAgentGeneration,
   type CreateAgentInput,
+  countAllAgents,
+  countVisibleAgents,
   createAgent,
   createAgentWithinLimit,
   createAgentWithSharedVolume,

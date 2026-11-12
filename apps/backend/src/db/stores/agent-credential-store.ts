@@ -9,6 +9,7 @@
 
 import { AGENT_ID_PATTERN, type AgentCredential } from '@agents-jukebox/shared';
 
+import type { Pool } from 'pg';
 import type { Queryable } from '../connection.js';
 
 interface AgentCredentialRow {
@@ -88,6 +89,77 @@ export async function insertAgentCredential(
   return toAgentCredential(row);
 }
 
+// Thrown by insertAgentCredentialWithinLimit when the agent already has
+// `maxPerAgent` rows — the caller can resolve it by deleting a credential
+// (409 `credential_limit_reached`; the same resolution class as
+// AgentCredentialNameTakenError, name-discriminated like it).
+export class AgentCredentialLimitError extends Error {
+  constructor(maxPerAgent: number) {
+    super(`an agent may have at most ${maxPerAgent} credentials`);
+    this.name = 'AgentCredentialLimitError';
+  }
+}
+
+/** #184 — the per-agent credential cap as a counted insert (the
+ *  `createAgentWithinLimit` exemplar, agent-store.ts): count-then-insert
+ *  under READ COMMITTED is otherwise racy, so the AGENT row is locked
+ *  first. `db` needs `connect()` (a real pool) for the dedicated
+ *  transaction client; the plain insert runs on it unchanged. */
+export async function insertAgentCredentialWithinLimit(
+  db: Pick<Pool, 'connect'>,
+  input: AgentCredentialRowInput,
+  maxPerAgent: number,
+): Promise<AgentCredential> {
+  if (maxPerAgent < 1) {
+    throw new Error('insertAgentCredentialWithinLimit: maxPerAgent must be >= 1');
+  }
+  const client = await db.connect();
+  let destroy = false;
+  try {
+    await client.query('BEGIN');
+    try {
+      // Row lock on the AGENT row serializes same-agent counted inserts
+      // (count-then-insert under READ COMMITTED is otherwise racy). FOR NO
+      // KEY UPDATE (not FOR UPDATE): two NO KEY UPDATE locks conflict (the
+      // serialization we need) without blocking other transactions' FK KEY
+      // SHARE checks (a concurrent credential read in another tx). A
+      // concurrent agent DELETE conflicts with this lock — the insert then
+      // fails (its FK would be dead anyway): the safe direction. No users
+      // lock here: the count is per-agent, not per-user.
+      const agentLock = await client.query('SELECT 1 FROM agents WHERE id = $1 FOR NO KEY UPDATE', [
+        input.agentId,
+      ]);
+      if (agentLock.rowCount === 0) {
+        // The agent vanished between the route's authorization read and
+        // this insert (a concurrent DELETE): a plain Error — the route's
+        // fallback 500, correct for a row that died mid-flight — instead
+        // of inventing a new error class.
+        throw new Error('insertAgentCredentialWithinLimit: agent row missing');
+      }
+      const countResult = await client.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM agent_credentials WHERE agent_id = $1',
+        [input.agentId],
+      );
+      const n = countResult.rows[0]?.n ?? 0;
+      if (n >= maxPerAgent) {
+        throw new AgentCredentialLimitError(maxPerAgent);
+      }
+      const row = await insertAgentCredential(client, input); // Queryable: client satisfies it
+      await client.query('COMMIT');
+      return row;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        destroy = true;
+      }
+      throw err;
+    }
+  } finally {
+    client.release(destroy ? true : undefined);
+  }
+}
+
 export async function listAgentCredentials(
   db: Queryable,
   agentId: string,
@@ -133,6 +205,10 @@ export async function deleteAgentCredential(
   return result.rows.length > 0;
 }
 
+// TEST-ONLY since #177: production enumerates provider names from
+// `listAgentCredentials` rows + `credentialProviderName` (agents/runtime.ts);
+// no production caller remains (the route/integration tests use it).
+// Deletion is #185-adjacent cleanup.
 export async function listAgentCredentialProviderNames(
   db: Queryable,
   agentId: string,

@@ -44,7 +44,7 @@ export function authenticatedApi(
     'GET /api/health': { status: 200, body: { status: 'ok' } },
     'GET /api/auth/info': { status: 200, body: AUTH_INFO },
     'GET /api/auth/me': { status: 200, body: user },
-    'GET /api/agents': { status: 200, body: [] },
+    'GET /api/agents': { status: 200, body: { agents: [], total: 0, truncated: false } },
     // #94 — the Agents header (non-admin) reads the caller's quotas.
     'GET /api/quotas': { status: 200, body: makeQuotasUsage() },
     // #90 — the create modal fetches the enabled harness catalog on mount.
@@ -152,6 +152,7 @@ export function makeNetworkRequest(over: Partial<NetworkRequest> = {}): NetworkR
     blockedByPolicy: true,
     blockedHosts: ['github.com'],
     unsupportedHosts: [],
+    unapprovableFields: [],
     ...over,
   };
 }

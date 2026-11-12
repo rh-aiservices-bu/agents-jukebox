@@ -113,6 +113,111 @@ describe('loadDatabaseConfig', () => {
   });
 });
 
+describe('loadDatabaseConfig timeouts (#181)', () => {
+  const base = { DATABASE_URL: 'postgresql://u:p@db:5432/app' };
+
+  it('defaults when unset', () => {
+    const config = loadDatabaseConfig({ ...base });
+    expect(config.statementTimeoutMs).toBe(10_000);
+    expect(config.idleInTxTimeoutMs).toBe(5_000);
+    expect(config.queryTimeoutMs).toBe(30_000);
+  });
+
+  it('valid values parsed', () => {
+    const config = loadDatabaseConfig({
+      ...base,
+      DATABASE_STATEMENT_TIMEOUT_MS: '2000',
+      DATABASE_IDLE_TX_TIMEOUT_MS: '1000',
+      DATABASE_QUERY_TIMEOUT_MS: '4000',
+    });
+    expect(config.statementTimeoutMs).toBe(2000);
+    expect(config.idleInTxTimeoutMs).toBe(1000);
+    expect(config.queryTimeoutMs).toBe(4000);
+  });
+
+  it.each([
+    ['DATABASE_STATEMENT_TIMEOUT_MS'],
+    ['DATABASE_IDLE_TX_TIMEOUT_MS'],
+    ['DATABASE_QUERY_TIMEOUT_MS'],
+  ])('%s=0 / abc throws positive-integer message naming the env', (envName) => {
+    expect(() => loadDatabaseConfig({ ...base, [envName]: '0' })).toThrow(
+      `${envName} value 0 is not a valid positive integer`,
+    );
+    expect(() => loadDatabaseConfig({ ...base, [envName]: 'abc' })).toThrow(
+      `${envName} value abc is not a valid positive integer`,
+    );
+  });
+});
+
+describe('createPool pool knobs (#181)', () => {
+  // The static `pg` import at the top of this file must stay REAL (the
+  // verifyConnection suite drives a live Pool to a closed port). This test
+  // intentionally exercises the module-mock boundary — it re-imports the
+  // module after `vi.doMock('pg')`, and a dynamic `import()` is the only
+  // way vitest re-resolves the mocked module inside one file.
+  it('forwards statement_timeout / idle_in_transaction_session_timeout / query_timeout to Pool', async () => {
+    const PoolCtor = vi.fn().mockImplementation(() => ({ on: vi.fn() }));
+    vi.resetModules();
+    vi.doMock('pg', () => ({ Pool: PoolCtor }));
+    try {
+      const mod = await import('../db/connection.js');
+      mod.createPool(
+        loadDatabaseConfig({
+          DATABASE_URL: 'postgresql://u:p@db:5432/app',
+          DATABASE_POOL_MAX: '10',
+        }),
+      );
+      expect(PoolCtor).toHaveBeenCalledWith(
+        expect.objectContaining({
+          max: 10,
+          connectionTimeoutMillis: 10_000,
+          statement_timeout: 10_000,
+          idle_in_transaction_session_timeout: 5_000,
+          query_timeout: 30_000,
+        }),
+      );
+    } finally {
+      vi.doUnmock('pg');
+      vi.resetModules();
+    }
+  });
+
+  // #181 round-1 review — the migration pool exempts the workload
+  // statement_timeout so runMigrations' advisory-lock wait and DDL bodies
+  // are unbounded (options startup GUC), and carries no client-side
+  // query_timeout read timer; idle_in_transaction_session_timeout stays.
+  // Dynamic import is required here: the module must re-resolve under
+  // vi.doMock('pg'), which a static import cannot (same module-mock
+  // boundary as the createPool test above).
+  it('createMigrationPool passes options statement_timeout=0 and omits the workload timers', async () => {
+    const PoolCtor = vi.fn().mockImplementation(() => ({ on: vi.fn() }));
+    vi.resetModules();
+    vi.doMock('pg', () => ({ Pool: PoolCtor }));
+    try {
+      const mod = await import('../db/connection.js');
+      mod.createMigrationPool(
+        loadDatabaseConfig({
+          DATABASE_URL: 'postgresql://u:p@db:5432/app',
+          DATABASE_POOL_MAX: '10',
+        }),
+      );
+      expect(PoolCtor).toHaveBeenCalledTimes(1);
+      const props = PoolCtor.mock.calls[0]?.[0] as Record<string, unknown>;
+      expect(props).toMatchObject({
+        max: 10,
+        connectionTimeoutMillis: 10_000,
+        options: '-c statement_timeout=0',
+        idle_in_transaction_session_timeout: 5_000,
+      });
+      expect(props).not.toHaveProperty('statement_timeout');
+      expect(props).not.toHaveProperty('query_timeout');
+    } finally {
+      vi.doUnmock('pg');
+      vi.resetModules();
+    }
+  });
+});
+
 describe('describeError', () => {
   it('AggregateError with code ECONNREFUSED and empty message', () => {
     const err = new AggregateError([], '');

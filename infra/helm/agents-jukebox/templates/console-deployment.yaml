@@ -37,6 +37,10 @@ spec:
         {{- toYaml .Values.console.podSecurityContext | nindent 8 }}
       # Reads the shared-env ConfigMap (console-role: get on the one ConfigMap).
       serviceAccountName: {{ include "agents-jukebox.fullname" . }}-console
+      # #180 — must exceed preStop (5s) + shutdown.graceMs (30s default) +
+      # margin: the kubelet SIGKILLs the container when the total grace
+      # expires.
+      terminationGracePeriodSeconds: 45
       containers:
         - name: console
           # console.image.tag has no default (G1): the chart has no safe
@@ -85,6 +89,13 @@ spec:
             - name: AGENT_SANDBOX_DELETE_TIMEOUT_MS
               value: {{ $runtime.deleteTimeoutMs | int | quote }}
             {{- end }}
+            {{- if not (kindIs "invalid" $runtime.lockWaitMs) }}
+            # #179: nil-safe like deleteTimeoutMs above — a release
+            # predating this key renders nothing, so the backend's
+            # compiled-in default (30000) applies.
+            - name: AGENT_LOCK_WAIT_TIMEOUT_MS
+              value: {{ $runtime.lockWaitMs | int | quote }}
+            {{- end }}
             # #86: nil-safe like agentLimits above — a release predating
             # this key renders nothing, so the backend's compiled-in ['*']
             # default applies.
@@ -100,6 +111,61 @@ spec:
             {{- if not (kindIs "invalid" $presence.pollMs) }}
             - name: PRESENCE_POLL_MS
               value: {{ $presence.pollMs | int | quote }}
+            {{- end }}
+            # #181: nil-safe like agentLimits above — a release predating
+            # this key renders nothing, so the backend's compiled-in
+            # defaults apply (15000/30000).
+            {{- $gateway := .Values.agentGateway | default dict }}
+            {{- if not (kindIs "invalid" $gateway.rpcTimeoutMs) }}
+            - name: GATEWAY_RPC_TIMEOUT_MS
+              value: {{ $gateway.rpcTimeoutMs | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $gateway.rpcCreateTimeoutMs) }}
+            - name: GATEWAY_RPC_CREATE_TIMEOUT_MS
+              value: {{ $gateway.rpcCreateTimeoutMs | int | quote }}
+            {{- end }}
+            # #182: nil-safe like presence above — a release predating this
+            # key renders nothing, so the backend's compiled-in default
+            # (2000) applies.
+            {{- $ready := .Values.ready | default dict }}
+            {{- if not (kindIs "invalid" $ready.dbTimeoutMs) }}
+            - name: READY_DB_TIMEOUT_MS
+              value: {{ $ready.dbTimeoutMs | int | quote }}
+            {{- end }}
+            # #180: nil-safe like ready above — a release predating this
+            # key renders nothing, so the backend's compiled-in default
+            # (30000) applies.
+            {{- $shutdown := .Values.shutdown | default dict }}
+            {{- if not (kindIs "invalid" $shutdown.graceMs) }}
+            - name: SHUTDOWN_GRACE_MS
+              value: {{ $shutdown.graceMs | int | quote }}
+            {{- end }}
+            # #184: nil-safe like ready above — a release predating this
+            # key renders nothing, so the backend's compiled-in defaults
+            # apply (20 / 3 / 8 / 10000). The credential cap and the
+            # ticket bound render the RAW value (quoted): their loaders
+            # pattern-match the raw string, so a typo fails the boot
+            # instead of an `int` coercion deciding for it (a coerced 0
+            # would silently DISABLE the credential cap). The two term
+            # socket caps keep `| int`: their loader (positiveIntEnv)
+            # rejects the coerced 0 at boot. An explicit 0 is valid ONLY
+            # for CREDENTIAL_MAX_PER_AGENT (renders "0" = the cap off).
+            {{- $limits184 := .Values.consoleLimits | default dict }}
+            {{- if not (kindIs "invalid" $limits184.credentialMaxPerAgent) }}
+            - name: CREDENTIAL_MAX_PER_AGENT
+              value: {{ $limits184.credentialMaxPerAgent | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $limits184.termMaxSocketsPerAgent) }}
+            - name: TERM_MAX_SOCKETS_PER_AGENT
+              value: {{ $limits184.termMaxSocketsPerAgent | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $limits184.termMaxSocketsPerUser) }}
+            - name: TERM_MAX_SOCKETS_PER_USER
+              value: {{ $limits184.termMaxSocketsPerUser | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $limits184.ticketMaxEntries) }}
+            - name: TICKET_MAX_ENTRIES
+              value: {{ $limits184.ticketMaxEntries | quote }}
             {{- end }}
             # File PATHS only — the console reads each path to a Buffer;
             # secret material never transits env (invariant 6).
@@ -177,6 +243,21 @@ spec:
             {{- end }}
             - name: DATABASE_POOL_MAX
               value: {{ .Values.console.database.poolMax | quote }}
+            # #181: nil-safe — absent keys render nothing and the
+            # backend's compiled-in defaults apply (10000/5000/30000).
+            {{- $dbTimeouts := .Values.console.database | default dict }}
+            {{- if not (kindIs "invalid" $dbTimeouts.statementTimeoutMs) }}
+            - name: DATABASE_STATEMENT_TIMEOUT_MS
+              value: {{ $dbTimeouts.statementTimeoutMs | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $dbTimeouts.idleTxTimeoutMs) }}
+            - name: DATABASE_IDLE_TX_TIMEOUT_MS
+              value: {{ $dbTimeouts.idleTxTimeoutMs | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $dbTimeouts.queryTimeoutMs) }}
+            - name: DATABASE_QUERY_TIMEOUT_MS
+              value: {{ $dbTimeouts.queryTimeoutMs | int | quote }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.console.port }}
@@ -206,8 +287,9 @@ spec:
               readOnly: true
           readinessProbe:
             httpGet:
-              path: /api/health
+              path: /api/ready
               port: http
+            timeoutSeconds: 5
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
@@ -216,6 +298,13 @@ spec:
               port: http
             initialDelaySeconds: 15
             periodSeconds: 20
+          # #180 — endpoint drain: sleep before SIGTERM so the OpenShift
+          # Route/Service stops sending new connections to this pod while
+          # in-flight requests finish.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
           resources:
             {{- toYaml .Values.console.resources | nindent 12 }}
       volumes:

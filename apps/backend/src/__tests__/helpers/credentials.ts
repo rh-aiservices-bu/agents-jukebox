@@ -50,6 +50,22 @@ export function createMemoryCredentialStore(): CredentialStore {
       return { ...row, hosts: [...row.hosts] };
     },
 
+    async insertWithinLimit(
+      input: AgentCredentialRowInput,
+      maxPerAgent: number,
+    ): Promise<AgentCredential> {
+      // #184 — the counted insert's SQL semantics, mirrored: count rows by
+      // agentId, throw the name-discriminated error at/over the cap. max 0
+      // is "never throws limit" for symmetry (the route never calls it
+      // with 0 — it uses plain insert there).
+      if (maxPerAgent >= 1 && rowsOf(input.agentId).length >= maxPerAgent) {
+        const err = new Error(`an agent may have at most ${maxPerAgent} credentials`);
+        err.name = 'AgentCredentialLimitError';
+        throw err;
+      }
+      return this.insert(input);
+    },
+
     async list(agentId: string): Promise<AgentCredential[]> {
       if (!AGENT_ID_PATTERN.test(agentId)) {
         return [];

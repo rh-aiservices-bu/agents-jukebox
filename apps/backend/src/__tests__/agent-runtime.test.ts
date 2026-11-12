@@ -14,7 +14,8 @@ import type {
 import { agentSandboxName, HARNESS_BINARIES, parseImagePin } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import { describe, expect, it, vi } from 'vitest';
-import type { AgentRuntimeGateway } from '../agents/runtime.js';
+import { loadAgentLockConfig, withAgentLock } from '../agents/agent-lock.js';
+import type { AgentRuntime, AgentRuntimeGateway } from '../agents/runtime.js';
 import {
   AgentRuntimeError,
   type AgentRuntimeErrorCode,
@@ -28,7 +29,11 @@ import {
 import type { HarnessRuntimeConfig } from '../config.js';
 import { AgentNotFoundError, type PolicyOverrideRow } from '../db/index.js';
 import { composeAgentDriverConfig } from '../driver-config.js';
-import type { AgentCreateRequest, SandboxSummary } from '../gateway/client.js';
+import {
+  type AgentCreateRequest,
+  MUTATING_ABORT_MESSAGE,
+  type SandboxSummary,
+} from '../gateway/client.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 import type { CeilingState, NetworkCeilingProvider } from '../policy/network-ceiling.js';
 
@@ -350,7 +355,10 @@ function makeRuntimeDeps(opts?: {
   gateway?: Partial<AgentRuntimeGateway>;
   bumpGeneration?: (id: string) => Promise<Agent | undefined>;
   readSharedEnv?: () => Promise<Record<string, string>>;
-  listCredentialProviders?: (agentId: string) => Promise<string[]>;
+  // #177 — rows carry the declared hosts (the attach filter reads them);
+  listCredentialProviders?: (
+    agentId: string,
+  ) => Promise<Array<{ providerName: string; hosts: readonly string[] }>>;
   getConfig?: (id: string) => Promise<AgentConfig>;
   markConfigApplied?: (id: string, generation: number) => Promise<AgentConfig | undefined>;
   listApprovedNetworkRules?: (agentId: string) => Promise<ApprovedNetworkRule[]>;
@@ -371,6 +379,17 @@ function makeRuntimeDeps(opts?: {
   // #93: the stored policy override row (raw YAML); default `undefined` =
   // no override (the composer's default policy path).
   getPolicyOverride?: (agentId: string) => Promise<PolicyOverrideRow | undefined>;
+  // #179: the in-lock row re-check source; default resolves the fixture
+  // agent — override (or throw) to simulate a concurrent delete. Also
+  // returned so tests can flip it mid-test (the deferred T2/T5 cases).
+  getAgentWithShares?: (id: string) => Promise<{ agent: Agent; shares: never[] } | undefined>;
+  // #179: the lock's bounded wait; default 5s keeps contention tests fast
+  // while no test relies on a longer queue.
+  lockWaitMs?: number;
+  // #183 — the statusMap cache's TTL; default (absent) = the compiled-in
+  // 3000, so the pre-#183 call-count expectations inside the TTL keep
+  // passing unchanged only where they never called statusMap twice.
+  statusMapCacheMs?: number;
 }) {
   const gateway = makeGateway(opts?.gateway);
   const bumpGeneration =
@@ -403,6 +422,16 @@ function makeRuntimeDeps(opts?: {
   const listApprovedNetworkRules =
     opts?.listApprovedNetworkRules ?? vi.fn(async (_agentId: string) => []);
   const getHarness = opts?.getHarness ?? vi.fn(async (_harness: Harness) => undefined);
+  // #179 — the in-lock re-check source. The default mirrors the production
+  // store for a single-agent fixture: it returns the agent the runtime was
+  // last called with (each public method registers it), so per-test
+  // overrides (sharedVolumeName, storageMode, generation) flow through.
+  // A test overrides the fn itself to simulate a row deleted between the
+  // route's auth read and the lock.
+  let lastAgent: Agent | undefined;
+  const getAgentWithShares =
+    opts?.getAgentWithShares ??
+    vi.fn(async (id: string) => ({ agent: lastAgent ?? makeAgent({ id }), shares: [] }));
   const runtime = createAgentRuntime({
     gateway,
     store: {
@@ -411,6 +440,7 @@ function makeRuntimeDeps(opts?: {
       markConfigApplied,
       listApprovedNetworkRules,
       getPolicyOverride: opts?.getPolicyOverride ?? vi.fn(async (_agentId: string) => undefined),
+      getAgentWithShares,
     },
     config: {
       workspace: 'default',
@@ -426,9 +456,37 @@ function makeRuntimeDeps(opts?: {
       : {}),
     ...(opts?.networkCeiling !== undefined ? { networkCeiling: opts.networkCeiling } : {}),
     deleteTimeoutMs: 45_000,
+    lockWaitMs: opts?.lockWaitMs ?? 5_000,
+    ...(opts?.statusMapCacheMs !== undefined ? { statusMapCacheMs: opts.statusMapCacheMs } : {}),
   });
+  // #179 — record the agent each locked public method receives so the
+  // default getAgentWithShares re-read mirrors the caller's row (the
+  // production store returns the row by id).
+  const tracked: AgentRuntime = {
+    ...runtime,
+    start: async (agent) => {
+      lastAgent = agent;
+      return runtime.start(agent);
+    },
+    stop: async (agent) => {
+      lastAgent = agent;
+      return runtime.stop(agent);
+    },
+    recreate: async (agent) => {
+      lastAgent = agent;
+      return runtime.recreate(agent);
+    },
+    remove: async (agent) => {
+      lastAgent = agent;
+      return runtime.remove(agent);
+    },
+    applyNetworkPolicy: async (agent, rules) => {
+      lastAgent = agent;
+      return runtime.applyNetworkPolicy(agent, rules);
+    },
+  };
   return {
-    runtime,
+    runtime: tracked,
     gateway,
     bumpGeneration,
     readSharedEnv,
@@ -438,6 +496,7 @@ function makeRuntimeDeps(opts?: {
     listApprovedNetworkRules,
     getHarness,
     listSharedProviders: opts?.listSharedProviders,
+    getAgentWithShares,
   };
 }
 
@@ -788,7 +847,10 @@ describe('provider list from the credential store (#87)', () => {
   it('spec.providers = static provider + credential providers, deduped, stable order', async () => {
     const { runtime, gateway, listCredentialProviders } = makeRuntimeDeps({
       providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
-      listCredentialProviders: vi.fn(async () => ['aj-cred-1', 'aj-cred-2']),
+      listCredentialProviders: vi.fn(async () => [
+        { providerName: 'aj-cred-1', hosts: ['maas.example.com'] },
+        { providerName: 'aj-cred-2', hosts: ['maas.example.com'] },
+      ]),
     });
     await runtime.start(makeAgent());
     const req = gatewayCall(gateway);
@@ -799,7 +861,10 @@ describe('provider list from the credential store (#87)', () => {
   it('a credential named like the static provider is attached once (dedupe)', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
       providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
-      listCredentialProviders: vi.fn(async () => ['m8-ccbox-claude-maas', 'aj-cred-1']),
+      listCredentialProviders: vi.fn(async () => [
+        { providerName: 'm8-ccbox-claude-maas', hosts: ['maas.example.com'] },
+        { providerName: 'aj-cred-1', hosts: ['maas.example.com'] },
+      ]),
     });
     await runtime.start(makeAgent());
     const req = gatewayCall(gateway);
@@ -809,7 +874,10 @@ describe('provider list from the credential store (#87)', () => {
   it('absent static provider -> credentials only', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
       providers: { ccbox: '', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
-      listCredentialProviders: vi.fn(async () => ['aj-cred-1', 'aj-cred-2']),
+      listCredentialProviders: vi.fn(async () => [
+        { providerName: 'aj-cred-1', hosts: ['maas.example.com'] },
+        { providerName: 'aj-cred-2', hosts: ['maas.example.com'] },
+      ]),
     });
     await runtime.start(makeAgent());
     const req = gatewayCall(gateway);
@@ -839,6 +907,95 @@ describe('provider list from the credential store (#87)', () => {
   });
 });
 
+// #177 — the admin ceiling gates credential attach at create/recreate:
+// a stored row whose hosts the ceiling refuses attaches ALL-OR-NOTHING
+// (no provider), with one warn naming the provider + refused hosts (never
+// a value — invariant 3). A cold ceiling read is `agent_runtime_failed`
+// (fail-closed, never a partial attach). Open ceiling → byte-identical
+// to the #87 pins above.
+describe('credential hosts under the admin ceiling (#177)', () => {
+  it('a row fully outside the ceiling is omitted from spec.providers; the static provider stays; the warn names provider + host only', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { runtime, gateway } = makeRuntimeDeps({
+        providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+        networkGlobalAllow: ['github.com'],
+        listCredentialProviders: vi.fn(async () => [
+          { providerName: 'aj-cred-1', hosts: ['evil.io'] },
+        ]),
+      });
+      await runtime.start(makeAgent());
+      const req = gatewayCall(gateway);
+      expect(req.spec.providers).toEqual(['m8-ccbox-claude-maas']);
+      const warnText = warnSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(warnText).toContain('aj-cred-1');
+      expect(warnText).toContain('evil.io');
+      // Invariant 3: hosts and provider names only — never a value.
+      expect(warnText).not.toContain('sk-');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('a mixed row (one inside, one outside) is skipped all-or-nothing', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { runtime, gateway } = makeRuntimeDeps({
+        networkGlobalAllow: ['github.com'],
+        listCredentialProviders: vi.fn(async () => [
+          { providerName: 'aj-cred-1', hosts: ['github.com', 'evil.io'] },
+        ]),
+      });
+      await runtime.start(makeAgent());
+      const req = gatewayCall(gateway);
+      expect(req.spec.providers).toEqual([]);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('an open ceiling attaches every row (byte-identical to the #87 pins)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      networkGlobalAllow: ['*'],
+      listCredentialProviders: vi.fn(async () => [
+        { providerName: 'aj-cred-1', hosts: ['anything.example.com'] },
+      ]),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    expect(req.spec.providers).toEqual(['aj-cred-1']);
+  });
+
+  it('the static provider is never filtered (it is not a credential row)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      networkGlobalAllow: ['github.com'],
+      listCredentialProviders: vi.fn(async () => []),
+    });
+    await runtime.start(makeAgent());
+    const req = gatewayCall(gateway);
+    expect(req.spec.providers).toEqual(['m8-ccbox-claude-maas']);
+  });
+
+  it('a cold ceiling read is agent_runtime_failed, never a partial attach', async () => {
+    const { runtime } = makeRuntimeDeps({
+      networkGlobalAllow: ['*'],
+      networkCeiling: {
+        get: async () => {
+          throw new Error('ceiling store down');
+        },
+        invalidate: () => {},
+      },
+      listCredentialProviders: vi.fn(async () => [
+        { providerName: 'aj-cred-1', hosts: ['maas.example.com'] },
+      ]),
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+    });
+  });
+});
+
 // #92 — the attached shared providers: names join the spec's providers
 // array (deduped, after the credential relay's), the registered shared
 // volume mounts via the driver config and grants in the filesystem policy,
@@ -848,7 +1005,9 @@ describe('shared providers and volumes (#92)', () => {
   it('providers array = static + credential + shared, deduped, stable order', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
       providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
-      listCredentialProviders: vi.fn(async () => ['aj-cred-1']),
+      listCredentialProviders: vi.fn(async () => [
+        { providerName: 'aj-cred-1', hosts: ['maas.example.com'] },
+      ]),
       listSharedProviders: vi.fn(async () => [
         { providerName: 'shared-prov', hosts: ['shared.example.com'] },
       ]),
@@ -1208,7 +1367,77 @@ describe('two stop/start cycles produce four distinct requestIds (F2)', () => {
   });
 });
 
+describe('abort-uncertain classification (#181)', () => {
+  it('createAgentSandbox throws the deadline marker -> agent_busy 409', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('aborted', MUTATING_ABORT_MESSAGE);
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_busy',
+      httpStatus: 409,
+    });
+  });
+
+  it('startSandbox throws the deadline marker (stopped) -> agent_busy', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'stopped' })),
+        startSandbox: vi.fn(async () => {
+          throw new SdkError('aborted', MUTATING_ABORT_MESSAGE);
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
+  });
+
+  it('stopSandbox throws the deadline marker (ready) -> agent_busy', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        stopSandbox: vi.fn(async () => {
+          throw new SdkError('aborted', MUTATING_ABORT_MESSAGE);
+        }),
+      },
+    });
+    await expect(runtime.stop(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
+  });
+
+  it('deleteAndWait throws the deadline marker -> recreate maps agent_busy', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        deleteAndWait: vi.fn(async () => {
+          throw new SdkError('aborted', MUTATING_ABORT_MESSAGE);
+        }),
+      },
+    });
+    await expect(runtime.recreate(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
+  });
+
+  it('a read-path abort stays agent_runtime_failed 502', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          throw new SdkError('canceled', 'the operation timed out');
+        }),
+      },
+    });
+    await expect(runtime.stop(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+      httpStatus: 502,
+    });
+  });
+});
+
 describe('create edges', () => {
+  // Restored verbatim (ca90dbd5:1212-1227): it had been dropped when the
+  // 'abort-uncertain classification (#181)' block was inserted over it. It is
+  // the suite's only assertion that the already_exists recovery leg issues
+  // exactly one create RPC.
   it('already_exists on createAgentSandbox -> success with the projected status', async () => {
     let calls = 0;
     const { runtime, gateway } = makeRuntimeDeps({
@@ -1227,7 +1456,6 @@ describe('create edges', () => {
     expect(status).toBe('starting');
     expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(1);
   });
-
   it('an uncertain outcome -> agent_busy', async () => {
     const { runtime } = makeRuntimeDeps({
       gateway: {
@@ -1330,6 +1558,251 @@ describe('statusMap', () => {
     });
     expect(map.get(SANDBOX_NAME)?.id).toBe('sbx-1');
   });
+
+  // #183 — the single-flight TTL cache over the sweep.
+  it('two statusMap calls inside the TTL make one listSandboxes call', async () => {
+    vi.useFakeTimers();
+    try {
+      const { runtime, gateway } = makeRuntimeDeps({
+        gateway: { listSandboxes: vi.fn(async () => [sandbox()]) },
+        statusMapCacheMs: 3000,
+      });
+      const first = await runtime.statusMap();
+      const second = await runtime.statusMap();
+      expect(gateway.listSandboxes).toHaveBeenCalledTimes(1);
+      expect(second).toBe(first);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('TTL expiry re-reads the gateway', async () => {
+    vi.useFakeTimers();
+    try {
+      const { runtime, gateway } = makeRuntimeDeps({
+        gateway: { listSandboxes: vi.fn(async () => [sandbox()]) },
+        statusMapCacheMs: 3000,
+      });
+      await runtime.statusMap();
+      vi.advanceTimersByTime(3001);
+      await runtime.statusMap();
+      expect(gateway.listSandboxes).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('concurrent callers share one in-flight sweep', async () => {
+    let release: ((value: SandboxSummary[]) => void) | undefined;
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        listSandboxes: vi.fn(
+          () =>
+            new Promise<SandboxSummary[]>((resolve) => {
+              release = resolve;
+            }),
+        ),
+      },
+      statusMapCacheMs: 3000,
+    });
+    const first = runtime.statusMap();
+    const second = runtime.statusMap();
+    release?.([sandbox()]);
+    const [a, b] = await Promise.all([first, second]);
+    expect(gateway.listSandboxes).toHaveBeenCalledTimes(1);
+    expect(a.get(SANDBOX_NAME)?.id).toBe('sbx-1');
+    expect(b).toBe(a);
+  });
+
+  it.each(['start', 'stop', 'recreate', 'remove'] as const)(
+    'lifecycle mutations invalidate: %s',
+    async (op) => {
+      const agent = makeAgent();
+      const phases: SandboxSummary['phase'][] =
+        op === 'start' ? ['stopped', 'ready'] : ['ready', 'stopped'];
+      let call = 0;
+      const { runtime, gateway } = makeRuntimeDeps({
+        gateway: {
+          listSandboxes: vi.fn(async () => [sandbox({ phase: phases[call] ?? 'ready' })]),
+          getSandbox: vi.fn(async () => sandbox({ phase: phases[call] ?? 'ready' })),
+          startSandbox: vi.fn(async () => {}),
+          stopSandbox: vi.fn(async () => {}),
+          deleteAndWait: vi.fn(async () => {}),
+        },
+        statusMapCacheMs: 3000,
+      });
+      const before = await runtime.statusMap();
+      call = 1;
+      if (op === 'start') await runtime.start(agent);
+      else if (op === 'stop') await runtime.stop(agent);
+      else if (op === 'recreate') await runtime.recreate(agent);
+      else await runtime.remove(agent);
+      const after = await runtime.statusMap();
+      expect(gateway.listSandboxes).toHaveBeenCalledTimes(2);
+      expect(after.get(SANDBOX_NAME)?.phase).not.toBe(before.get(SANDBOX_NAME)?.phase);
+    },
+  );
+
+  it('a warm refresh failure serves the last-known map, warns once, and does not throw', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      let reject = false;
+      const { runtime, gateway } = makeRuntimeDeps({
+        gateway: {
+          listSandboxes: vi.fn(async () => {
+            if (reject) throw new SdkError('rpc', 'gateway down');
+            return [sandbox()];
+          }),
+        },
+        statusMapCacheMs: 3000,
+      });
+      const first = await runtime.statusMap();
+      vi.advanceTimersByTime(3001);
+      reject = true;
+      const second = await runtime.statusMap();
+      expect(second).toBe(first);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(gateway.listSandboxes).toHaveBeenCalledTimes(2);
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  // #183 r1 MED — the single-flight slot holds the WRAPPED promise, so a
+  // JOINER of a failing sweep shares the warm-failure stale-serve instead
+  // of receiving the raw rejection (the pre-fix behavior degraded every
+  // agent to 'error' on the list route and 500'd /api/quotas joiners).
+  it('a joiner of a warm-failing sweep is served the last-known map with one warn, not a rejection', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      let gate: ((value: SandboxSummary[]) => void) | undefined;
+      let fail = false;
+      const { runtime, gateway } = makeRuntimeDeps({
+        gateway: {
+          listSandboxes: vi.fn(
+            () =>
+              new Promise<SandboxSummary[]>((resolve, rejectPromise) => {
+                if (fail) {
+                  rejectPromise(new SdkError('rpc', 'gateway down'));
+                  return;
+                }
+                gate = resolve;
+              }),
+          ),
+        },
+        statusMapCacheMs: 3000,
+      });
+      // The initiator warms the cache (one resolved sweep).
+      const warm = runtime.statusMap();
+      gate?.([sandbox()]);
+      gate = undefined;
+      await warm;
+      vi.advanceTimersByTime(3001);
+      fail = true;
+      // The initiator starts the failing sweep; a joiner arrives before
+      // it settles and must share its (stale-serve) resolution.
+      const initiator = runtime.statusMap();
+      const joiner = runtime.statusMap();
+      const [a, b] = await Promise.all([initiator, joiner]);
+      expect(a).toBe(b); // one resolution shared — and no rejection
+      expect(a.get(SANDBOX_NAME)?.id).toBe('sbx-1');
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(gateway.listSandboxes).toHaveBeenCalledTimes(2);
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  // #183 r2 — a SUPERSEDED sweep (generation moved under it) must not
+  // clear the newer sweep's slot when it settles: sweep A is held open,
+  // invalidate() → gen 2, sweep B starts, A settles LAST, and the third
+  // statusMap() caller must join B (2 listSandboxes calls, not 3).
+  // Coverage pin for the superseded interleave: against an unconditional
+  // clear, A's settle would free B's slot and
+  // the third caller would start a third concurrent sweep.
+  it('a superseded sweep settling after a newer sweep does not clear its slot', async () => {
+    const gates: Array<((value: SandboxSummary[]) => void) | undefined> = [];
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        listSandboxes: vi.fn(
+          () =>
+            new Promise<SandboxSummary[]>((resolve) => {
+              gates.push(resolve);
+            }),
+        ),
+      },
+      statusMapCacheMs: 3000,
+    });
+    // Sweep A (gen 1), held open at the gateway.
+    const a = runtime.statusMap();
+    // A lifecycle mutation bumps the generation; sweep B (gen 2) starts.
+    await runtime.stop(makeAgent());
+    const b = runtime.statusMap();
+    // A settles after B is in the slot — its clear must be a no-op.
+    gates[0]?.([sandbox({ id: 'sbx-a' })]);
+    await a;
+    // A third caller arrives while B is still in flight: joins B.
+    const c = runtime.statusMap();
+    gates[1]?.([sandbox()]);
+    const [bMap, cMap] = await Promise.all([b, c]);
+    expect(gateway.listSandboxes).toHaveBeenCalledTimes(2);
+    expect(cMap).toBe(bMap);
+    expect(cMap.get(SANDBOX_NAME)?.id).toBe('sbx-1');
+  });
+
+  it('a cold failure throws', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        listSandboxes: vi.fn(async () => {
+          throw new SdkError('rpc', 'gateway down');
+        }),
+      },
+      statusMapCacheMs: 3000,
+    });
+    await expect(runtime.statusMap()).rejects.toThrow();
+  });
+
+  // #183 r1 LOW (boundary) — the lifecycle wrappers invalidate in a
+  // finally: start can throw after the gateway created the sandbox and
+  // recreate after deleteAndWait+bump, and the stale map must still
+  // expire (checkRunningCap / /api/quotas must not count a pre-mutation
+  // map for the whole TTL).
+  it.each(['start', 'stop', 'recreate', 'remove'] as const)(
+    'a FAILED lifecycle mutation still invalidates the cache: %s',
+    async (op) => {
+      const agent = makeAgent();
+      const { runtime, gateway } = makeRuntimeDeps({
+        gateway: {
+          listSandboxes: vi.fn(async () => [sandbox()]),
+          // stop only calls stopSandbox from a ready sandbox (stopped
+          // short-circuits to 'off'); everything else reads 'stopped'.
+          getSandbox: vi.fn(async () => sandbox({ phase: op === 'stop' ? 'ready' : 'stopped' })),
+          startSandbox: vi.fn(async () => {
+            throw new SdkError('rpc', 'gateway down');
+          }),
+          stopSandbox: vi.fn(async () => {
+            throw new SdkError('rpc', 'gateway down');
+          }),
+          deleteAndWait: vi.fn(async () => {
+            throw new SdkError('rpc', 'gateway down');
+          }),
+        },
+        statusMapCacheMs: 3000,
+      });
+      await runtime.statusMap(); // warms the cache
+      if (op === 'start') await expect(runtime.start(agent)).rejects.toThrow();
+      else if (op === 'stop') await expect(runtime.stop(agent)).rejects.toThrow();
+      else if (op === 'recreate') await expect(runtime.recreate(agent)).rejects.toThrow();
+      else await expect(runtime.remove(agent)).rejects.toThrow();
+      // The invalidation expired the entry: the next read sweeps again.
+      await runtime.statusMap();
+      expect(gateway.listSandboxes).toHaveBeenCalledTimes(2);
+    },
+  );
 });
 
 describe('loadAgentRuntimeConfig', () => {
@@ -1576,5 +2049,254 @@ describe('network policy at create — admin ceiling (#91)', () => {
     const hosts = endpointHosts(gatewayCall(gateway));
     expect(hosts).toContain('github.com');
     expect(hosts).not.toContain('pypi.org');
+  });
+});
+
+// #179 — per-agent lifecycle serialization: the keyed mutex orders
+// start/stop/recreate per agent, the in-lock row re-check kills the
+// orphan direction (a start whose auth read predates a DELETE), and the
+// bounded wait answers agent_busy instead of queueing forever. The D5
+// stale-replay retry and markConfigApplied share the caller's locked
+// scope by construction (createSandbox only runs inside the lock).
+describe('per-agent lifecycle serialization (#179)', () => {
+  /** A manual promise (the deferred pattern) for interleaving control. */
+  function deferred<T = void>(): {
+    promise: Promise<T>;
+    resolve: (v: T) => void;
+    reject: (e: unknown) => void;
+  } {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  // T1 (spec case 1): concurrent recreate + start serialize — start's
+  // first gateway read happens strictly after recreate's create, and the
+  // second op observes the post-state.
+  it('concurrent recreate + start serialize with zero gateway interleaving', async () => {
+    const order: string[] = [];
+    const recreateDone = deferred();
+    let recreated = false;
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          order.push(recreated ? 'start-read' : 'recreate-read');
+          return recreated ? sandbox({ phase: 'stopped' }) : sandbox({ phase: 'ready' });
+        }),
+        deleteAndWait: vi.fn(async () => {
+          order.push('delete');
+          await recreateDone.promise;
+          recreated = true;
+        }),
+        createAgentSandbox: vi.fn(async () => {
+          order.push('create');
+          return { sandboxId: 'sbx-2' };
+        }),
+        startSandbox: vi.fn(async () => {
+          order.push('start');
+        }),
+      },
+    });
+    const recreateCall = runtime.recreate(makeAgent());
+    const startCall = runtime.start(makeAgent());
+    // Let recreate reach its deleteAndWait gate before resolving it.
+    await vi.waitFor(() => expect(order).toContain('delete'));
+    recreateDone.resolve();
+    const [, startStatus] = await Promise.all([recreateCall, startCall]);
+    expect(startStatus).toBe('starting');
+    // start's first gateway read strictly follows recreate's create.
+    expect(order.indexOf('start-read')).toBeGreaterThan(order.indexOf('create'));
+  });
+
+  // T2 (spec case 2): the DELETE route's locked span (remove is a
+  // holder-callee — the ROUTE holds the lock) vs a start that queues
+  // behind it: the start re-reads the row in-lock and refuses instead of
+  // creating the orphan sandbox.
+  it('a start queued behind a DELETE span re-reads the row in-lock and refuses (orphan kill)', async () => {
+    const removeDone = deferred();
+    let rowGone = false;
+    const { runtime, gateway, getAgentWithShares } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          if (rowGone) {
+            throw new SdkError('not_found', 'no sandbox');
+          }
+          return sandbox({ phase: 'ready' });
+        }),
+        deleteAndWait: vi.fn(async () => {
+          await removeDone.promise;
+          rowGone = true;
+        }),
+      },
+    });
+    (getAgentWithShares as ReturnType<typeof vi.fn>).mockImplementation(async () =>
+      rowGone ? undefined : { agent: makeAgent(), shares: [] },
+    );
+    // The DELETE route's shape: loadAgentForUser ran before this point;
+    // the lock wraps remove → volume → deleteAgent.
+    const deleteSpan = withAgentLock(AGENT_ID, 10_000, () => runtime.remove(makeAgent()));
+    const startCall = runtime.start(makeAgent());
+    removeDone.resolve();
+    await deleteSpan;
+    await expect(startCall).rejects.toBeInstanceOf(AgentNotFoundError);
+    expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
+  });
+  // T3 (spec case 3): a lock-wait timeout -> agent_busy to op 2; the
+  // holder completes (no deadlock). With cancel-on-timeout (fix round 1)
+  // op 2's queued fn is CANCELLED — the zombie tail no longer runs, so
+  // the read it would have pushed never lands: exactly one read, from
+  // the holder.
+  it('lock-wait timeout -> agent_busy; the holder completes and the timed-out op is cancelled', async () => {
+    const gate = deferred();
+    let holderDone = false;
+    const order: string[] = [];
+    const { runtime } = makeRuntimeDeps({
+      lockWaitMs: 5,
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          order.push('read');
+          return sandbox({ phase: 'stopped' });
+        }),
+        startSandbox: vi.fn(async () => {
+          await gate.promise;
+          order.push('holder-start');
+          holderDone = true;
+        }),
+      },
+    });
+    const holder = runtime.start(makeAgent());
+    await vi.waitFor(() => expect(order).toContain('read'));
+    // The second start queues behind the holder's lock and times out.
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
+    gate.resolve();
+    await holder;
+    expect(holderDone).toBe(true);
+    // The cancelled op's fn never ran: its read never happens (the
+    // cancel-on-timeout contract, agent-lock.ts).
+    await new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    });
+    expect(order).toEqual(['read', 'holder-start']);
+  });
+
+  // T4 (spec case 4): two concurrent starts on an absent sandbox — the
+  // lock serializes them so exactly ONE createAgentSandbox + ONE
+  // markConfigApplied run, and the second start's read happens strictly
+  // after the first's marker step (the D5 staleness re-read + stamp are
+  // the first start's last store writes).
+  it('two concurrent starts on an absent sandbox create once and stamp once', async () => {
+    let created = false;
+    const order: string[] = [];
+    const { runtime, gateway, markConfigApplied, getConfig } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          order.push('read');
+          if (!created) {
+            throw new SdkError('not_found', 'no sandbox');
+          }
+          return sandbox({ phase: 'stopped' });
+        }),
+        createAgentSandbox: vi.fn(async () => {
+          order.push('create');
+          created = true;
+          return { sandboxId: 'sbx-1' };
+        }),
+        startSandbox: vi.fn(async () => {
+          order.push('start');
+        }),
+      },
+    });
+    // Pin the marker-vs-second-read order: mark the D5 staleness re-read
+    // (the marker gate's own getConfig) in the order stream.
+    let configReads = 0;
+    (getConfig as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      configReads += 1;
+      // createSandbox's FIRST getConfig composes the env; the SECOND is
+      // the D5 staleness re-read that gates markConfigApplied.
+      if (configReads >= 2) {
+        order.push('marker-gate-read');
+      }
+      return {
+        allowedHosts: [],
+        env: {},
+        configVersion: 0,
+        appliedGeneration: 0,
+        restartRequired: false,
+        updatedAt: null,
+      };
+    });
+    const [first, second] = await Promise.all([
+      runtime.start(makeAgent()),
+      runtime.start(makeAgent()),
+    ]);
+    expect(first).toBe('starting');
+    expect(second).toBe('starting');
+    expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(1);
+    expect(markConfigApplied).toHaveBeenCalledTimes(1);
+    // The first start reads (absent), creates once; the second start's
+    // read happens strictly after that create and finds a sandbox (the
+    // D5 confirm-read), so it takes the startSandbox path — no second
+    // create, no second marker.
+    expect(order.indexOf('create')).toBeLessThan(order.indexOf('start'));
+    expect(order.filter((entry) => entry === 'create')).toHaveLength(1);
+    expect(order[order.length - 1]).toBe('start');
+    // The comment-only claims now pinned: the marker's gate read (the D5
+    // staleness re-read) happens BEFORE the second start's read, and the
+    // marker itself ran exactly once (asserted above).
+    expect(order).toContain('marker-gate-read');
+    expect(order.indexOf('marker-gate-read')).toBeLessThan(order.lastIndexOf('read'));
+  });
+
+  // T5: recreate after a completed remove — the hard re-check fires
+  // BEFORE deleteAndWait/createAgentSandbox (route maps to 404).
+  it('recreate after a completed remove -> AgentNotFoundError before any gateway write', async () => {
+    const { runtime, gateway, getAgentWithShares } = makeRuntimeDeps({
+      gateway: {
+        deleteAndWait: vi.fn(async () => {}),
+      },
+    });
+    (getAgentWithShares as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+    await expect(runtime.recreate(makeAgent())).rejects.toBeInstanceOf(AgentNotFoundError);
+    expect(gateway.deleteAndWait).not.toHaveBeenCalled();
+    expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
+  });
+
+  // T5b: stop's soft re-check — a vanished row does NOT 404; the stop
+  // no-ops to 'off' on the (now unowned) leftover sandbox.
+  it('stop with a vanished row degrades to the passed-in agent and no-ops on an absent sandbox', async () => {
+    const { runtime, getAgentWithShares } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          throw new SdkError('not_found', 'no sandbox');
+        }),
+      },
+    });
+    (getAgentWithShares as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+    await expect(runtime.stop(makeAgent())).resolves.toBe('off');
+  });
+
+  // T6: loadAgentLockConfig — defaults/pattern/clamp, mirroring the
+  // loadAgentRuntimeConfig block above.
+  it('loadAgentLockConfig defaults, accepts a valid value, throws on junk', () => {
+    // (static import — the module specifier is author-time-known)
+    expect(loadAgentLockConfig({}).lockWaitMs).toBe(30_000);
+    expect(loadAgentLockConfig({ AGENT_LOCK_WAIT_TIMEOUT_MS: '' }).lockWaitMs).toBe(30_000);
+    expect(loadAgentLockConfig({ AGENT_LOCK_WAIT_TIMEOUT_MS: '40000' }).lockWaitMs).toBe(40_000);
+    expect(() => loadAgentLockConfig({ AGENT_LOCK_WAIT_TIMEOUT_MS: '0' })).toThrow(
+      /AGENT_LOCK_WAIT_TIMEOUT_MS/,
+    );
+    expect(() => loadAgentLockConfig({ AGENT_LOCK_WAIT_TIMEOUT_MS: '999' })).toThrow(
+      /AGENT_LOCK_WAIT_TIMEOUT_MS/,
+    );
+    expect(() => loadAgentLockConfig({ AGENT_LOCK_WAIT_TIMEOUT_MS: '80001' })).toThrow(
+      /AGENT_LOCK_WAIT_TIMEOUT_MS/,
+    );
+    expect(() => loadAgentLockConfig({ AGENT_LOCK_WAIT_TIMEOUT_MS: 'abc' })).toThrow(
+      /AGENT_LOCK_WAIT_TIMEOUT_MS/,
+    );
   });
 });

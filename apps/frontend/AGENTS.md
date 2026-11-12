@@ -41,7 +41,8 @@
   (`ME_USER`, `ME_ADMIN`, `AUTH_INFO`, `authenticatedApi()`,
   `anonymousApi()`, `makeAgent()`, `AGENT_OWNED`, `AGENT_SHARED`,
   `AGENT_ADMIN_VIEW` — `authenticatedApi()` defaults `GET /api/agents` to
-  `[]`), `renderWithProviders.tsx` (wraps a component in the full
+  the empty `{ agents, total, truncated }` envelope),
+  `renderWithProviders.tsx` (wraps a component in the full
   provider stack plus a location probe for route assertions).
 - PatternFly 6 rules: `pf-v6-` class prefix only, semantic `--pf-t--`
   tokens only, never hardcoded colors or spacing, test both themes

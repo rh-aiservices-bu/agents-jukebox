@@ -19,7 +19,8 @@ import { parseUpdateQuotasBody } from './validation.js';
 export interface QuotaRouteDeps {
   quotasStore: QuotasStore;
   // #94 — the usage side of `GET /api/quotas`: the caller's owned rows (the
-  // count) and one live gateway status sweep (the running/starting count).
+  // count) and one `statusMap()` projection (the running/starting count, a
+  // ≤ 3 s cached sweep — see the route comment below).
   store: Pick<AgentStore, 'listOwnedAgents'>;
   runtime: Pick<AgentRuntime, 'statusMap'>;
 }
@@ -29,8 +30,10 @@ export function registerQuotaRoutes(app: FastifyInstance, deps: QuotaRouteDeps):
 
   // 1. Usage + limits — any session (the global gate is the authorization;
   // the caller reads only their OWN numbers, so there is no admin branch).
-  // A failed quotas read or status sweep is a 500: an under-reported usage
-  // number would be misleading, and this route never gates anything.
+  // A failed quotas read, or a status sweep with no cached map (cold), is a
+  // 500: an unknown usage number would be misleading. A WARM refresh
+  // failure (#183's single-flight cache) serves the last-known map — the
+  // 200 may under-report `runningAgents` until the next successful sweep.
   app.get('/api/quotas', { errorHandler: adminRouteErrorHandler }, async (req, reply) => {
     const quotas = await quotasStore.getQuotas();
     const owned = await store.listOwnedAgents(req.user.sub);

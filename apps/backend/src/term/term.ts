@@ -277,9 +277,58 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
   wss.on('error', (err) => {
     app.log.error(err, 'term websocket server error');
   });
+
+  // #184 — connection caps: each socket is tracked ONCE in each of two
+  // DISTINCT maps — `socketsByAgent` under the agent id (the per-agent
+  // bound) and `socketsBySub` under the caller's sub (the per-user bound).
+  // The two keys are equal by construction (the lookup runs BY the
+  // ticket's agentId and term.ts's upgrade listener refuses a path !=
+  // ticket id), but they index different maps. A socket is added in the
+  // handleUpgrade callback and removed by its own 'close' listener (own
+  // bookkeeping — the revocation registry is entitlement-driven and
+  // optional, never a counter).
+  const socketsByAgent = new Map<string, Set<WebSocket>>();
+  const socketsBySub = new Map<string, Set<WebSocket>>();
+  function trackSocket(sub: string, agentId: string, ws: WebSocket): void {
+    for (const [map, key] of [
+      [socketsByAgent, agentId],
+      [socketsBySub, sub],
+    ] as const) {
+      let set = map.get(key);
+      if (set === undefined) {
+        set = new Set<WebSocket>();
+        map.set(key, set);
+      }
+      set.add(ws);
+    }
+    ws.once('close', () => {
+      for (const [map, key] of [
+        [socketsByAgent, agentId],
+        [socketsBySub, sub],
+      ] as const) {
+        const set = map.get(key);
+        if (set === undefined) continue;
+        set.delete(ws);
+        if (set.size === 0) map.delete(key);
+      }
+    });
+  }
   app.addHook('onClose', (_instance, done) => {
     wss.close();
     done();
+  });
+  // #180 — graceful shutdown: close every attached client with the bare
+  // RFC 6455 Going Away code (1001) BEFORE the server stops. The frontend's
+  // close-code ladder treats 1001 as the retryable abnormal-close branch
+  // (Terminal.tsx) and auto-reconnects to the replacement pod with a fresh
+  // ticket mint. `wss.close()` (the onClose hook above) only removes
+  // listeners — ws keeps `clients` populated in noServer mode — so this
+  // explicit loop is the only thing that sends a close frame at all.
+  // preClose hooks are invoked with no arguments and auto-done when sync
+  // (fastify@5.12.5 lib/hooks.js wrap) — NOT the onClose (instance, done)
+  // signature; the two-arg form throws `done is not a function` at close.
+  app.addHook('preClose', () => {
+    for (const ws of wss.clients) ws.close(1001);
   });
 
   // A WebSocket emits 'error' for a protocol violation by the peer (bad
@@ -334,6 +383,22 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
         socket.destroy();
         return;
       }
+      // #184 — connection caps (raw pre-handshake rejection; the browser
+      // cannot read it and the frontend's reconnect budget applies).
+      // Admin exempt from the per-user bound ONLY (ADR-011, D2); the
+      // per-agent cap applies to admins too.
+      const agentSet = socketsByAgent.get(lookup.agent.id);
+      if (agentSet !== undefined && agentSet.size >= config.termMaxSocketsPerAgent) {
+        rejectUpgrade(socket, 503, 'terminal_limit_reached');
+        return;
+      }
+      if (!consumed.principal.admin) {
+        const subSet = socketsBySub.get(consumed.principal.sub);
+        if (subSet !== undefined && subSet.size >= config.termMaxSocketsPerUser) {
+          rejectUpgrade(socket, 503, 'terminal_limit_reached');
+          return;
+        }
+      }
       const target = agentTarget(lookup.agent, agents.runtime);
       wss.handleUpgrade(req, socket, head, (ws) => {
         ws.on('error', onEarlyWsError);
@@ -342,6 +407,10 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
         // keeps the revocation bound true for a socket whose upgrade
         // decision raced the revoking request's own re-decide.
         deps.revocation?.register(consumed.agentId, consumed.principal, ws);
+        // #184 — tracked in both maps; the socket's own 'close' listener
+        // (trackSocket) does the removal. No await between the cap check
+        // above and this tracked insert: the cap is exact.
+        trackSocket(consumed.principal.sub, consumed.agentId, ws);
         void handleSocket(ws, target, params, deps);
       });
     } catch (err) {

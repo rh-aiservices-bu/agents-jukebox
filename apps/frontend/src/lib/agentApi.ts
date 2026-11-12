@@ -7,10 +7,10 @@ import {
   type AgentConfig,
   type AgentCredential,
   type AgentDetail,
+  type AgentListResponse,
   type AgentPolicyReport,
   type AgentShare,
   type AgentSharedProvidersResponse,
-  type AgentSummary,
   adminQuotasPath,
   agentNetworkRequestDecisionPath,
   agentNetworkRequestsPath,
@@ -40,8 +40,8 @@ import {
 } from '@agents-jukebox/shared';
 import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
 
-export function listAgents(): Promise<AgentSummary[]> {
-  return apiJson<AgentSummary[]>('/api/agents');
+export function listAgents(): Promise<AgentListResponse> {
+  return apiJson<AgentListResponse>('/api/agents');
 }
 
 // #94 — the caller's quotas: the singleton's two limits plus this caller's
@@ -241,10 +241,22 @@ export const SHARED_VOLUME_GONE_MESSAGE =
 // reload copy serves both a stale token (409) and a decided-elsewhere or
 // vanished request (404 `network_request_not_found`): the remedy is the
 // same — reload the live inputs and review again.
+// Round 1 (security L1): the 403 no longer promises an admin remedy
+// unconditionally — a chunk that is ALSO flagged (`unapprovableFields`
+// non-empty) is refused for every caller, admins included, and the UI's
+// reason precedence already shows the cannot-be-approved copy first for
+// such a row, so the blocked copy must not claim approval is possible.
 export const NETWORK_REQUEST_BLOCKED_MESSAGE =
-  'This host is blocked by the administrator\u2019s network policy. An administrator can approve it.';
+  'This host is blocked by the administrator\u2019s network policy.';
 export const NETWORK_REQUEST_STALE_MESSAGE =
   'The request changed since it was loaded. Reload the list and review again.';
+// #178 — the every-caller refusal for a proposal carrying fields the
+// console cannot represent; reachable only via a racing decision (the UI
+// disables Approve on flagged rows). The cannot-be-approved reason also
+// wins the row's tooltip precedence over the blocked-host copy (security
+// L1: no caller can approve such a chunk).
+export const NETWORK_REQUEST_UNAPPROVED_MESSAGE =
+  'This request cannot be approved: its proposal carries network-policy fields the console cannot represent.';
 
 export function mapLifecycleError(err: unknown): string {
   if (err instanceof ApiError) {
@@ -275,6 +287,8 @@ export function mapNetworkRequestError(err: unknown): string {
     switch (err.code) {
       case 'network_request_blocked_by_policy':
         return NETWORK_REQUEST_BLOCKED_MESSAGE;
+      case 'network_request_unapproved_field':
+        return NETWORK_REQUEST_UNAPPROVED_MESSAGE;
       case 'network_request_stale':
         return NETWORK_REQUEST_STALE_MESSAGE;
       case 'network_request_not_found':

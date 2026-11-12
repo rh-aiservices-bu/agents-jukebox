@@ -62,9 +62,23 @@ console:
       type: RuntimeDefault
   # PostgreSQL client side (issue #73). The DB Secret is mounted read-only at
   # mountPath; the backend env carries only file PATHS (invariant 6 pattern).
+  # PostgreSQL timeouts (#181, ms): statement_timeout and
+  # idle_in_transaction_session_timeout are server GUCs sent on the
+  # startup packet (statement_timeout also bounds the per-user create
+  # lock's FOR NO KEY UPDATE wait); query_timeout is a client-side read
+  # timer — the backend never pipelines queries, so it is safe (a
+  # pipelined hit would destroy the connection; pg client.js:719-726).
+  # Migrations are exempt: the backend runs them on a dedicated pool with
+  # statement_timeout=0 (startup `options` GUC) so the advisory-lock wait
+  # and migration DDL stay unbounded while workload queries keep the 10 s
+  # bound.
+  # The backend fails loud on a non-positive-integer.
   database:
     mountPath: /etc/agents-jukebox-db
     poolMax: 10
+    statementTimeoutMs: 10000
+    idleTxTimeoutMs: 5000
+    queryTimeoutMs: 30000
   # Keycloak OIDC login for the console UI (issue #74). issuer/publicUrl
   # are non-secret config but have no safe default — empty renders a
   # backend that fails to start (loadAuthConfig requires both); NOTES.txt
@@ -139,6 +153,31 @@ agentVolumes:
 # step).
 agentRuntime:
   deleteTimeoutMs: 45000
+  # Per-agent lock wait (#179): how long a lifecycle/config operation
+  # (DELETE, start/stop/recreate, config PUT) waits for the agent's
+  # per-agent lock before answering 409 agent_busy; the 409'd operation
+  # is CANCELLED, not deferred (it never runs after the 409).
+  # (AGENT_LOCK_WAIT_TIMEOUT_MS, agents/agent-lock.ts's
+  # `loadAgentLockConfig`.) Accepted range 1000-80000, same fail-loud
+  # contract. Nil-safe like deleteTimeoutMs: a release predating this
+  # key renders nothing, so the backend's compiled-in default (30000)
+  # applies. Raise this together with route.timeoutSeconds above: a
+  # contended lifecycle op adds its full wait in front of the
+  # delete/create steps (the formula in the route block below).
+  lockWaitMs: 30000
+
+# Console→gateway RPC deadlines (#181): every facade call carries a
+# per-call deadline (connect CallOptions.timeoutMs → the wire
+# `Grpc-Timeout` header, which the gateway can enforce server-side).
+# rpcTimeoutMs bounds reads/lists and the start/stop/delete admission
+# legs; rpcCreateTimeoutMs bounds create/import/update (a provider
+# import carries a profile body; a create provisions). The backend
+# fails loud on a non-positive-integer. deleteAndWait's WAIT leg stays
+# under agentRuntime.deleteTimeoutMs (45 s) — these bound the RPCs, not
+# the wait; both stay far under route.timeoutSeconds (90 s).
+agentGateway:
+  rpcTimeoutMs: 15000
+  rpcCreateTimeoutMs: 30000
 
 # Per-user agent cap (#139, ADR-010 amendment): POST /api/agents answers
 # 409 agent_limit_reached once a non-admin user owns this many agents.
@@ -153,6 +192,51 @@ agentLimits:
 # non-integer or a value above 1000000.
 presence:
   pollMs: 5000
+
+# Console readiness DB check (#182): how long GET /api/ready waits for
+# its SELECT 1 before answering 503 not_ready (READY_DB_TIMEOUT_MS).
+# Must stay below the readiness probe's timeoutSeconds (5s, hardcoded in
+# console-deployment.yaml) — the backend FAILS LOUD at boot on a value
+# ≥ 5000, so the self-bound can never degrade into probe timeouts. The
+# backend also fails loud on 0 or a non-integer. The ready leg shares the
+# application pool, so a saturating burst can queue its SELECT 1 and
+# 503 the tick (accepted load-shedding; a dedicated ready pool is a
+# follow-up only if a deployment ever observes the flap). Note: the
+# readiness path /api/ready requires a console image that registers it —
+# pinning an older image against this chart stalls the rollout on 401/404
+# probes (release note: upgrade chart and image together).
+ready:
+  dbTimeoutMs: 2000
+
+# Graceful shutdown (#180): how long the backend drains after SIGTERM/SIGINT
+# before force-exiting (SHUTDOWN_GRACE_MS, src/shutdown.ts's
+# loadShutdownConfig). While draining, new requests get 503, live terminal
+# sockets close 1001 (the frontend auto-reconnects) and the Fastify onClose
+# hooks (DB pool end, wss close) run. Accepted range 1000-120000; the backend
+# fails loud on a non-integer or an out-of-range value. An in-flight agent
+# DELETE (agentRuntime.deleteTimeoutMs, 45 s default) can legally outlive the
+# 30 s bound — a cut past it is outcome-uncertain and #179's per-agent lock/
+# replay semantics own the retry. If you raise graceMs past ~40 s, raise the
+# hardcoded terminationGracePeriodSeconds (45) in console-deployment.yaml to
+# match (preStop 5 s + graceMs + margin).
+shutdown:
+  graceMs: 30000
+
+# Abuse bounds (#184): per-agent credential cap (CREDENTIAL_MAX_PER_AGENT,
+# 0 = the cap is disabled), terminal websocket caps per agent and per
+# non-admin user (TERM_MAX_SOCKETS_PER_AGENT / TERM_MAX_SOCKETS_PER_USER,
+# admins exempt from the per-user bound only, ADR-011) and the in-memory
+# ticket map's bound with evict-oldest (TICKET_MAX_ENTRIES). The backend
+# fails loud on a non-integer (0 is valid ONLY for
+# CREDENTIAL_MAX_PER_AGENT). Per-pod in-memory state — correct while the
+# console runs one replica (#101). The lifecycle/ticket rate limits
+# (start/stop/recreate 10/min, ticket mint 30/min, 60 s per-user buckets)
+# are compiled-in constants, NOT tunable here.
+consoleLimits:
+  credentialMaxPerAgent: 20
+  termMaxSocketsPerAgent: 3
+  termMaxSocketsPerUser: 8
+  ticketMaxEntries: 10000
 
 # Admin ceiling for agent egress (ADR-012 as amended; item 9.3). The
 # seed/fallback ceiling: the DB-backed global policy saved under
@@ -267,4 +351,19 @@ route:
   # under the 90s above without needing their own bump, but if
   # agentRuntime.deleteTimeoutMs is ever raised past ~70s this value must
   # grow with it (same rationale as the POST /api/agents formula).
+  #
+  # #179: a CONTENDED lifecycle op adds its per-agent lock wait in front
+  # of all of the above — the contended worst case (a recreate that gets
+  # the lock at the end of its wait) is roughly:
+  #   lock wait              <= agentRuntime.lockWaitMs/1000 (30s default)
+  # + deleteAndWait          <= agentRuntime.deleteTimeoutMs/1000 (45s)
+  # + createAgentSandbox     <= GATEWAY_RPC_CREATE_TIMEOUT_MS/1000 (30s)
+  # + 2 getSandbox reads     <= 2 x GATEWAY_RPC_TIMEOUT_MS/1000 (2x15s)
+  # ---------------------------------------------
+  #                        ~= 135s worst case — OVER the 90s above.
+  # HAProxy then answers 504 for a request the backend completes (the
+  # same "failed but succeeded" class the POST formula guards). On
+  # recreate-heavy installs (or any install raising lockWaitMs /
+  # deleteTimeoutMs), raise route.timeoutSeconds to cover the summed
+  # formula — it is not scaled automatically from those values.
   timeoutSeconds: 90
