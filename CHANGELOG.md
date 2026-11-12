@@ -6,7 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
-## [Unreleased]
+## [0.4.0] — 2026-11-12
+
+First release of the Phase 3 portal. Agents are persistent records — a
+PostgreSQL row, a private volume, a harness sandbox — created, configured,
+shared and observed from the console, with per-agent network and
+credential policies enforced by the gateway behind admin ceilings.
+Keycloak OIDC login, agent presence and activity stamps in the UI, and
+the M10.5 hardening bounds (abuse limits, real readiness probe, graceful
+shutdown) complete the phase. The docs in this release describe this
+shape as current (#96).
 
 ### Added
 
@@ -1015,9 +1024,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   § Verify on cluster / host.
 - `pnpm dev` does not pass `DATABASE_URL` to the backend under turbo strict
   env mode (#103); start the backend outside the root dev task.
-- `/term` tickets live in memory per pod: the console must run one replica
-  (#101). Any authenticated user may mint a ticket for any sandbox until
-  per-agent authorization lands (M8).
+- `/term` tickets live in memory per pod: the console must run one
+  replica (#101).
 - Sessions are stateless JWTs with no server-side revocation; logout
   without `id_token_hint` shows Keycloak's logout confirmation page;
   `/api/auth/login` is not rate-limited (#105).
