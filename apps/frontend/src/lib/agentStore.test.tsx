@@ -43,12 +43,13 @@ async function loadStore(): Promise<StoreModule> {
 
 function makeProbe(store: StoreModule) {
   function Probe(): ReactElement {
-    const { agents, loading, error } = store.useAgents();
+    const { agents, loading, error, truncated } = store.useAgents();
     return (
       <div>
         <span data-testid="count">{agents.length}</span>
         <span data-testid="loading">{String(loading)}</span>
         <span data-testid="error">{error ?? ''}</span>
+        <span data-testid="truncated">{String(truncated)}</span>
       </div>
     );
   }
@@ -74,7 +75,9 @@ describe('agentStore', () => {
   it('fetches once on the first subscribe', async () => {
     const store = await loadStore();
     const a = makeSummary({ id: '1' });
-    const { mock } = makeFetch([{ status: 200, body: [a] }]);
+    const { mock } = makeFetch([
+      { status: 200, body: { agents: [a], total: 1, truncated: false } },
+    ]);
     vi.stubGlobal('fetch', mock);
     const Probe = makeProbe(store);
     render(<Probe />);
@@ -91,8 +94,8 @@ describe('agentStore', () => {
     const a = makeSummary({ id: '1' });
     const b = makeSummary({ id: '2' });
     const { mock, calls } = makeFetch([
-      { status: 200, body: [a] },
-      { status: 200, body: [a, b] },
+      { status: 200, body: { agents: [a], total: 1, truncated: false } },
+      { status: 200, body: { agents: [a, b], total: 2, truncated: false } },
     ]);
     vi.stubGlobal('fetch', mock);
     const Probe = makeProbe(store);
@@ -128,8 +131,8 @@ describe('agentStore', () => {
     const store = await loadStore();
     const a = makeSummary({ id: '1' });
     const { mock, calls } = makeFetch([
-      { status: 200, body: [a] },
-      { status: 200, body: [a] },
+      { status: 200, body: { agents: [a], total: 1, truncated: false } },
+      { status: 200, body: { agents: [a], total: 1, truncated: false } },
     ]);
     vi.stubGlobal('fetch', mock);
     const Probe = makeProbe(store);
@@ -146,9 +149,9 @@ describe('agentStore', () => {
     const a = makeSummary({ id: '1' });
     const { mock } = makeFetch([
       { status: 500, body: { error: { code: 'internal', message: 'db down' } } },
-      { status: 200, body: [a] },
+      { status: 200, body: { agents: [a], total: 1, truncated: false } },
       { status: 500, body: { error: { code: 'internal', message: 'db down again' } } },
-      { status: 200, body: [a] },
+      { status: 200, body: { agents: [a], total: 1, truncated: false } },
     ]);
     vi.stubGlobal('fetch', mock);
     const Probe = makeProbe(store);
@@ -213,7 +216,7 @@ describe('agentStore', () => {
     expect(screen.getByTestId('count').textContent).toBe('0');
     // Resolve the FIRST (torn-down) cycle's request; it must not apply.
     await act(async () => {
-      resolvers[0]?.(json(200, [a]));
+      resolvers[0]?.(json(200, { agents: [a], total: 1, truncated: false }));
       await flush();
     });
     expect(screen.getByTestId('count').textContent).toBe('0');
@@ -225,8 +228,8 @@ describe('agentStore', () => {
       const off = makeSummary({ id: '1', status: 'off' });
       const running = makeSummary({ id: '1', status: 'running' });
       const { mock } = makeFetch([
-        { status: 200, body: [off] },
-        { status: 200, body: [running] },
+        { status: 200, body: { agents: [off], total: 1, truncated: false } },
+        { status: 200, body: { agents: [running], total: 1, truncated: false } },
       ]);
       vi.stubGlobal('fetch', mock);
       const received: unknown[] = [];
@@ -253,8 +256,8 @@ describe('agentStore', () => {
       const a = makeSummary({ id: '1', status: 'off' });
       const b = makeSummary({ id: '2', status: 'off' });
       const { mock } = makeFetch([
-        { status: 200, body: [a] },
-        { status: 200, body: [a, b] },
+        { status: 200, body: { agents: [a], total: 1, truncated: false } },
+        { status: 200, body: { agents: [a, b], total: 2, truncated: false } },
       ]);
       vi.stubGlobal('fetch', mock);
       const received: unknown[] = [];
@@ -278,8 +281,8 @@ describe('agentStore', () => {
       });
       const blocked = makeSummary({ id: '1', presence: makePresence() });
       const { mock } = makeFetch([
-        { status: 200, body: [idle] },
-        { status: 200, body: [blocked] },
+        { status: 200, body: { agents: [idle], total: 1, truncated: false } },
+        { status: 200, body: { agents: [blocked], total: 1, truncated: false } },
       ]);
       vi.stubGlobal('fetch', mock);
       const received: unknown[] = [];
@@ -302,8 +305,8 @@ describe('agentStore', () => {
       const a = makeSummary({ id: '1' });
       const b = makeSummary({ id: '2', presence: makePresence() });
       const { mock } = makeFetch([
-        { status: 200, body: [a] },
-        { status: 200, body: [a, b] },
+        { status: 200, body: { agents: [a], total: 1, truncated: false } },
+        { status: 200, body: { agents: [a, b], total: 2, truncated: false } },
       ]);
       vi.stubGlobal('fetch', mock);
       const received: unknown[] = [];
@@ -328,9 +331,9 @@ describe('agentStore', () => {
         presence: makePresence({ state: 'done', msg: undefined, kind: undefined }),
       });
       const { mock } = makeFetch([
-        { status: 200, body: [absent] },
-        { status: 200, body: [nulled] },
-        { status: 200, body: [live] },
+        { status: 200, body: { agents: [absent], total: 1, truncated: false } },
+        { status: 200, body: { agents: [nulled], total: 1, truncated: false } },
+        { status: 200, body: { agents: [live], total: 1, truncated: false } },
       ]);
       vi.stubGlobal('fetch', mock);
       const received: unknown[] = [];
@@ -350,6 +353,45 @@ describe('agentStore', () => {
       });
       // absent -> null is NOT a transition; null -> done is.
       expect(received).toEqual([[{ agent: live, from: undefined, to: 'done' }]]);
+    });
+
+    // #183 — the store unwraps the { agents, total, truncated } envelope.
+    it('unwraps the envelope and carries truncated', async () => {
+      const store = await loadStore();
+      const a = makeSummary({ id: '1' });
+      const { mock } = makeFetch([
+        { status: 200, body: { agents: [a], total: 5, truncated: true } },
+      ]);
+      vi.stubGlobal('fetch', mock);
+      const Probe = makeProbe(store);
+      render(<Probe />);
+      await act(async () => {
+        await flush();
+      });
+      expect(screen.getByTestId('count').textContent).toBe('1');
+      expect(screen.getByTestId('truncated').textContent).toBe('true');
+    });
+
+    it('transition detection still works on the unwrapped list', async () => {
+      const store = await loadStore();
+      const off = makeSummary({ id: '1', status: 'off' });
+      const running = makeSummary({ id: '1', status: 'running' });
+      const { mock } = makeFetch([
+        { status: 200, body: { agents: [off], total: 1, truncated: false } },
+        { status: 200, body: { agents: [running], total: 1, truncated: false } },
+      ]);
+      vi.stubGlobal('fetch', mock);
+      const received: unknown[] = [];
+      store.subscribeTransitions((ts) => received.push(ts));
+      const Probe = makeProbe(store);
+      render(<Probe />);
+      await act(async () => {
+        await flush();
+      });
+      await act(async () => {
+        await store.refresh();
+      });
+      expect(received).toEqual([[{ agent: running, from: 'off', to: 'running' }]]);
     });
   });
 });

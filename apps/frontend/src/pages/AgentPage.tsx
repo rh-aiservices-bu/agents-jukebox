@@ -173,6 +173,10 @@ export function AgentPage() {
   // header must fall back to the static label, matching the tab body's
   // `status === 'running'` gate. Hooks stay above the early returns; a
   // null status (loading/not-found/error views) never counts as running.
+  // #183 — beyond the list cap (any caller's list can truncate: shared-with
+  // visibility is not quota-bounded) this polled-list lookup misses and
+  // falls back to the detail view's status (view.agent.status) — no new
+  // per-agent fetch (decision 2026-11-12).
   const liveStatus =
     view.kind === 'ready' ? (agents.find((a) => a.id === id)?.status ?? view.agent.status) : null;
   useEffect(() => {

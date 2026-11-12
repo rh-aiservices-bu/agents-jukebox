@@ -38,6 +38,8 @@ export {
   type AgentWithShares,
   bumpAgentGeneration,
   type CreateAgentInput,
+  countAllAgents,
+  countVisibleAgents,
   createAgent,
   createAgentWithinLimit,
   createAgentWithSharedVolume,

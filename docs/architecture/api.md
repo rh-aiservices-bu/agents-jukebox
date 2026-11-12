@@ -64,14 +64,38 @@ why.
 
 ### `GET /api/agents`
 
-Who: any session. Returns every agent the caller may see, as a bare
-`AgentSummary[]` (200). An admin sees every agent (`listAllAgents`),
-role `owner` on their own agents and `admin` on the rest; anyone else
-sees their own and shared-with agents (`listVisibleAgents`), role
-`owner` or `shared`. Each summary may also carry `presence` (M12 #201):
-absent when the presence layer is unavailable or its read failed, `null`
-when the agent has no live presence (pod not running / no session /
-nothing fresh), an `AgentPresence` object otherwise. The object
+Who: any session. Returns the agents the caller may see as the
+`AgentListResponse` envelope (`packages/shared/src/agents.ts`):
+`{ agents, total, truncated }` (200). `agents` is the same
+`AgentSummary[]` as before — every per-item field is unchanged
+(`status`, `role`, `pendingNetworkRequests?`, `presence?` included).
+An admin sees every agent (`listAllAgents`), role `owner` on their own
+agents and `admin` on the rest; anyone else sees their own and
+shared-with agents (`listVisibleAgents`), role `owner` or `shared`.
+`total` is the untruncated count of agents the caller may see (a
+`SELECT COUNT` over the same visibility predicate); `truncated` is
+`total > agents.length`.
+
+The list is capped at `AGENTS_LIST_MAX` (500). `?limit=N` may lower it:
+absent → the server cap; a value above the cap clamps to it; a
+non-integer, zero or negative value → 400 `invalid_limit`. There is NO
+offset or cursor — a second page is never fetchable; the cap is a load
+bound, not a browsing surface. Any caller's list can truncate: the
+user quota (`maxAgentsPerUser`, default 5) bounds only the agents a
+user OWNS, but shared-with visibility is not quota-bounded — an owner
+(or a group share) can make an unbounded number of agents visible to a
+non-admin, so a non-admin list can exceed the cap and truncate too
+(`truncated: true`, the same notice). When the cap bites, the OLDEST
+500 agents (ascending `created_at, id`, the spec-pinned order) are
+kept; a newly created agent sorts last and may be absent from the list
+— its card is reachable through its detail view
+(`GET /api/agents/:id` / the agent page URL), which exists precisely
+for that.
+
+Each summary may also carry `presence` (M12 #201): absent when the
+presence layer is unavailable or its read failed, `null` when the agent
+has no live presence (pod not running / no session / nothing fresh), an
+`AgentPresence` object otherwise. The object
 (`packages/shared/src/agents.ts`) carries `state`
 (`idle|working|done|blocked|error`, a separate axis from the pod-phase
 `status`), `kind?` (`permission|question|auth`, blocked only), `msg?`
@@ -87,7 +111,12 @@ yet: the reported tier resolves a stale volatile state to `null`,
 never to a stale object, and the manifest tier's projection does not
 set the field; the UI handles it defensively).
 
-Errors: 401 (gate); 500 `internal`.
+Errors: 401 (gate); 400 `invalid_limit`; 500 `internal`. The
+200-never-fails degradation is unchanged: a failed status projection
+answers 200 — with the last-known statuses when the cache holds one
+(a warm refresh failure, ≤ 3 s stale nominally, stale for the whole
+outage otherwise) and every agent `error` when no cached map exists
+(a cold failure).
 
 ### `POST /api/agents`
 
@@ -474,13 +503,14 @@ Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (unknown
 agent, stranger, or the row vanished between the lookup and the start —
 including a concurrent lifecycle operation that committed while the
 start waited for the per-agent lock, #179); 409
-`running_limit_reached` (#94 — the agent OWNER's live running count
-(`running`/`starting`) has reached `max_running_agents_per_user`; a
+`running_limit_reached` (#94 — the agent OWNER's running count
+(`running`/`starting`, a ≤ 3 s cached projection, or the last-known map
+for the whole outage) has reached `max_running_agents_per_user`; a
 shared user's or another admin's start consumes the owner's slots, and
 the exemption covers only an admin's OWN agents; a start of an agent
 already `running`/`starting` is the runtime's no-op and is allowed
-through; advisory-strength under concurrent starts — the count is a live
-projection, not a row lock); 409
+through; advisory-strength under concurrent starts — the count is a
+cached projection, not a row lock); 409
 `agent_busy` (a conflicting transition is in flight at the gateway, or
 an admitted-but-unresolved requestId recurred after the bump-once
 retry — ADR-009 amendment, or a bounded requestId-less operation
@@ -989,17 +1019,24 @@ the admin surface.
 
 Who: any session (the global gate only). The caller's own view of the
 per-user limits (#94): the `quotas` singleton's two values plus the
-caller's own usage — one `listOwnedAgents` read and one live
-`statusMap()` projection (`running`/`starting` count as running; the
-ADR-010 #80 rule: status is never stored).
+caller's own usage — one `listOwnedAgents` read and one `statusMap()`
+projection (a ≤ 3 s cache; see [Status projection](#status-projection-80);
+`running`/`starting` count as running; the ADR-010 #80 rule: status is
+never stored).
 
 Success: 200 `QuotasUsage` (`packages/shared/src/quotas.ts`):
 `maxAgentsPerUser`, `maxRunningAgentsPerUser` (`0 = no cap`), `ownedAgents`
 (rows the caller owns; shared agents never count) and `runningAgents` (the
 caller's owned agents projected `running`/`starting`).
 
-Errors: 401; 500 (a failed quotas read or status sweep — an under-reported
-usage number would be misleading, so this route never degrades).
+Errors: 401; 500 (a failed quotas read, or a status sweep with no
+cached map — a cold failure is fail-loud: an unknown usage number would
+be misleading). A WARM refresh failure (a cached map exists) answers 200
+with the last-known projection, so `runningAgents` may be under-reported
+for up to the sweep's duration. There is no poll: the next
+`GET /api/quotas` — on page load, or when the owned count changes —
+sweeps fresh as soon as the gateway recovers; until then the label can
+stay stale (#183's single-flight cache).
 
 ### `PUT /api/admin/quotas` (#94)
 
@@ -1190,9 +1227,16 @@ protocol (frames, close codes, the frontend's retry rule):
 
 ## Status projection (#80)
 
-`status` on every `AgentSummary`/`AgentDetail` is read live from the
-gateway (`projectAgentStatus`, `agents/runtime.ts`) each time the
-agent is returned; it is never a stored column.
+`status` on every `AgentSummary`/`AgentDetail` is projected live from
+the gateway (`projectAgentStatus`, `agents/runtime.ts`); it is never a
+stored column. The detail path reads the sandbox live on every request.
+The list path rides the #183 single-flight cache: the kind-selector
+sweep runs at most once per 3 s TTL (shared by the list, the running
+cap, `GET /api/quotas` and the presence collector), so a listed
+agent's status may be up to 3 s old; every lifecycle mutation
+(start/stop/recreate/remove) invalidates the cache immediately, and a
+WARM refresh failure (a cached map exists) serves the last-known map
+with one warning instead of failing.
 
 | Gateway-observed sandbox | `status` |
 |---|---|

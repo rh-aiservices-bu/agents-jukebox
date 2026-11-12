@@ -347,26 +347,62 @@ export function resolveAgentAccess(
 export async function listVisibleAgents(
   db: Queryable,
   principal: AgentPrincipal,
+  limit?: number,
 ): Promise<Agent[]> {
-  const result = await db.query<AgentRow>(
-    `SELECT a.* FROM agents a
+  let text = `SELECT a.* FROM agents a
+   WHERE a.owner_sub = $1
+      OR EXISTS (
+        SELECT 1 FROM agent_shares s
+        WHERE s.agent_id = a.id
+          AND ((s.principal_type = 'user' AND s.principal = $1)
+            OR (s.principal_type = 'group' AND s.principal = ANY($2::text[])))
+      )
+   ORDER BY a.created_at, a.id`;
+  const params: unknown[] = [principal.sub, [...principal.groups]];
+  if (limit !== undefined) {
+    text += ' LIMIT $3';
+    params.push(limit);
+  }
+  const result = await db.query<AgentRow>(text, params);
+  return result.rows.map(toAgent);
+}
+
+// Admin listing (#78): every agent, same order as listVisibleAgents.
+export async function listAllAgents(db: Queryable, limit?: number): Promise<Agent[]> {
+  let text = 'SELECT * FROM agents ORDER BY created_at, id';
+  const params: unknown[] = [];
+  if (limit !== undefined) {
+    text += ' LIMIT $1';
+    params.push(limit);
+  }
+  const result = await db.query<AgentRow>(text, params);
+  return result.rows.map(toAgent);
+}
+
+// #183 — the paired untruncated counts for the list envelope's `total`
+// (decision 2026-11-12: total = SELECT COUNT over the same visibility
+// predicate; truncated = total > returned length).
+export async function countVisibleAgents(
+  db: Queryable,
+  principal: AgentPrincipal,
+): Promise<number> {
+  const result = await db.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM agents a
      WHERE a.owner_sub = $1
         OR EXISTS (
           SELECT 1 FROM agent_shares s
           WHERE s.agent_id = a.id
             AND ((s.principal_type = 'user' AND s.principal = $1)
               OR (s.principal_type = 'group' AND s.principal = ANY($2::text[])))
-        )
-     ORDER BY a.created_at, a.id`,
+        )`,
     [principal.sub, [...principal.groups]],
   );
-  return result.rows.map(toAgent);
+  return result.rows[0]?.n ?? 0;
 }
 
-// Admin listing (#78): every agent, same order as listVisibleAgents.
-export async function listAllAgents(db: Queryable): Promise<Agent[]> {
-  const result = await db.query<AgentRow>('SELECT * FROM agents ORDER BY created_at, id');
-  return result.rows.map(toAgent);
+export async function countAllAgents(db: Queryable): Promise<number> {
+  const result = await db.query<{ n: number }>('SELECT count(*)::int AS n FROM agents');
+  return result.rows[0]?.n ?? 0;
 }
 
 // #94 — one owner's agents (the running-cap count and GET /api/quotas usage):

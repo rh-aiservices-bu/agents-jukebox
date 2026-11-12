@@ -9,6 +9,7 @@ import {
   AGENT_HOSTS_MAX,
   AGENT_PRINCIPAL_MAX_LENGTH,
   AGENT_SHARES_MAX,
+  AGENTS_LIST_MAX,
   findSecretLikeEnvKeys,
   HARNESS_NAMES,
   type Harness,
@@ -232,6 +233,25 @@ export function parseDeleteData(query: unknown): Validated<boolean> {
     return ok(false);
   }
   return fail('invalid_delete_data', 'deleteData must be true or false');
+}
+
+// #183 — the list route's `limit` query param (decision 2026-11-12):
+// absent → the AGENTS_LIST_MAX cap; a valid integer above the cap clamps
+// to it; anything else (non-numeric, zero, negative, non-string) is a
+// 400 `invalid_limit`. No OFFSET — a second page is never fetchable.
+export function parseListLimit(query: unknown): Validated<number> {
+  if (!isPlainObject(query) || query.limit === undefined) {
+    return ok(AGENTS_LIST_MAX);
+  }
+  const raw = query.limit;
+  if (typeof raw !== 'string' || !/^[0-9]+$/.test(raw)) {
+    return fail('invalid_limit', 'limit must be a positive integer');
+  }
+  const value = Number(raw);
+  if (value < 1) {
+    return fail('invalid_limit', 'limit must be a positive integer');
+  }
+  return ok(Math.min(value, AGENTS_LIST_MAX));
 }
 
 // #85: `PUT /api/agents/:id/config`. First failure wins; all codes are 400

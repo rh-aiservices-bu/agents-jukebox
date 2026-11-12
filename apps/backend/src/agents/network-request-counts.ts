@@ -21,6 +21,11 @@ import { errorCode, type GatewayClient } from '../gateway/client.js';
 
 const PENDING_COUNT_TTL_MS = 15_000;
 
+// #183 — the draft-read pool's width (hand-rolled, no p-limit): N workers
+// pull from the stale array so an expiry never fires one getDraftPolicy
+// per visible agent at once.
+const DRAFT_READ_CONCURRENCY = 4;
+
 export interface PendingNetworkRequestCounts {
   /** One entry per agent with a readable pending count; never rejects. */
   countsFor(agents: readonly Agent[]): Promise<Map<string, number>>;
@@ -70,13 +75,32 @@ export function createPendingNetworkRequestCounts(deps: {
       if (stale.length === 0) {
         return out;
       }
-      const settled = await Promise.allSettled(stale.map((agent) => readOne(agent)));
-      for (const outcome of settled) {
-        if (outcome.status !== 'fulfilled') {
-          // readOne never rejects; this arm is defense-in-depth.
-          continue;
+      // #183 — a bounded pool (no p-limit): N workers pull from the stale
+      // array so an expiry never fires one getDraftPolicy per visible
+      // agent at once.
+      const reads: Array<
+        { id: string; count: number } | { id: string; failed: true; code: string | null }
+      > = [];
+      let cursor = 0;
+      const worker = async (): Promise<void> => {
+        while (cursor < stale.length) {
+          const agent = stale[cursor];
+          cursor += 1;
+          if (agent === undefined) {
+            break; // noUncheckedIndexedAccess guard; unreachable by the loop bound
+          }
+          try {
+            reads.push(await readOne(agent));
+          } catch {
+            // readOne never rejects; this arm is defense-in-depth (the old
+            // allSettled skip): a rejected read omits the agent, never throws.
+          }
         }
-        const read = outcome.value;
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(DRAFT_READ_CONCURRENCY, stale.length) }, () => worker()),
+      );
+      for (const read of reads) {
         if ('failed' in read) {
           // One warn per failing agent per sweep — the code only, never
           // the gateway message (the gateway text could echo a token).
@@ -88,6 +112,16 @@ export function createPendingNetworkRequestCounts(deps: {
         }
         cache.set(read.id, { value: read.count, expiresAt: Date.now() + ttlMs });
         out.set(read.id, read.count);
+      }
+      // #183 — sweep prune: entries for agents absent from THIS caller's
+      // list are evicted (deleted agents, or a narrower non-admin list).
+      // Eviction is cache hygiene, never correctness: a pruned entry
+      // another caller still needs is re-read on its next sweep.
+      const listed = new Set(agents.map((agent) => agent.id));
+      for (const id of cache.keys()) {
+        if (!listed.has(id)) {
+          cache.delete(id);
+        }
       }
       return out;
     },

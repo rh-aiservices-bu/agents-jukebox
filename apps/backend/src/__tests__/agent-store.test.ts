@@ -6,11 +6,14 @@ import {
   AgentNotFoundError,
   AgentOwnerUnknownError,
   type AgentPrincipal,
+  countAllAgents,
+  countVisibleAgents,
   createAgent,
   deleteAgent,
   getAgent,
   listAgentShares,
   listAllAgents,
+  listVisibleAgents,
   replaceShares,
   resolveAgentAccess,
   updateAgent,
@@ -211,5 +214,82 @@ describe('listAllAgents', () => {
         updatedAt: '2026-01-01T00:00:00.000Z',
       },
     ]);
+  });
+
+  // #183 — the LIMIT param: appended AFTER the load-bearing ORDER BY.
+  it('limit is forwarded as LIMIT $1', async () => {
+    const fake = { query: vi.fn().mockResolvedValue({ rows: [] }) };
+    await listAllAgents(fake, 3);
+    const [text, params] = fake.query.mock.calls[0] as [string, unknown[]];
+    expect(text.endsWith('ORDER BY created_at, id LIMIT $1')).toBe(true);
+    expect(params).toEqual([3]);
+  });
+
+  it('limit absent -> no LIMIT clause', async () => {
+    const fake = { query: vi.fn().mockResolvedValue({ rows: [] }) };
+    await listAllAgents(fake);
+    const [text, params] = fake.query.mock.calls[0] as [string, unknown[]];
+    expect(text.includes('LIMIT')).toBe(false);
+    expect(params).toEqual([]);
+  });
+});
+
+// #183 r1 MED — the LIMIT param on the visible path: appended AFTER the
+// ORDER BY and as $3 (sub + groups fill $1/$2), so a param-order slip or a
+// dropped append cannot ship green.
+describe('listVisibleAgents', () => {
+  it('limit is forwarded as LIMIT $3 after the visibility predicate', async () => {
+    const fake = { query: vi.fn().mockResolvedValue({ rows: [] }) };
+    const principal: AgentPrincipal = { sub: 'alice', groups: ['team-a'] };
+    await listVisibleAgents(fake, principal, 3);
+    const [text, params] = fake.query.mock.calls[0] as [string, unknown[]];
+    expect(text.endsWith('ORDER BY a.created_at, a.id LIMIT $3')).toBe(true);
+    expect(params).toEqual(['alice', ['team-a'], 3]);
+  });
+
+  it('limit absent -> no LIMIT clause', async () => {
+    const fake = { query: vi.fn().mockResolvedValue({ rows: [] }) };
+    const principal: AgentPrincipal = { sub: 'alice', groups: [] };
+    await listVisibleAgents(fake, principal);
+    const [text, params] = fake.query.mock.calls[0] as [string, unknown[]];
+    expect(text.includes('LIMIT')).toBe(false);
+    expect(params).toEqual(['alice', []]);
+  });
+});
+
+// #183 — the paired untruncated counts for the list envelope's `total`.
+describe('countAllAgents', () => {
+  it('runs count(*)::int and maps rows[0].n', async () => {
+    const fake = { query: vi.fn().mockResolvedValue({ rows: [{ n: 3 }] }) };
+    const n = await countAllAgents(fake);
+    expect(fake.query.mock.calls[0]?.[0]).toBe('SELECT count(*)::int AS n FROM agents');
+    expect(n).toBe(3);
+  });
+
+  it('maps an empty result to 0', async () => {
+    const fake = { query: vi.fn().mockResolvedValue({ rows: [] }) };
+    expect(await countAllAgents(fake)).toBe(0);
+  });
+});
+
+describe('countVisibleAgents', () => {
+  it('uses the same visibility predicate as listVisibleAgents', async () => {
+    const fake = { query: vi.fn().mockResolvedValue({ rows: [{ n: 2 }] }) };
+    const principal: AgentPrincipal = { sub: 'alice', groups: ['team-a'] };
+    const n = await countVisibleAgents(fake, principal);
+    const [text, params] = fake.query.mock.calls[0] as [string, unknown[]];
+    expect(text.startsWith('SELECT count(*)::int AS n FROM agents a')).toBe(true);
+    expect(text).toContain('a.owner_sub = $1');
+    expect(text).toContain("principal_type = 'user'");
+    expect(text).toContain("principal_type = 'group'");
+    expect(text).toContain('ANY($2::text[])');
+    expect(params).toEqual(['alice', ['team-a']]);
+    expect(n).toBe(2);
+  });
+
+  it('maps an empty result to 0', async () => {
+    const fake = { query: vi.fn().mockResolvedValue({ rows: [] }) };
+    const principal: AgentPrincipal = { sub: 'alice', groups: [] };
+    expect(await countVisibleAgents(fake, principal)).toBe(0);
   });
 });

@@ -7,10 +7,10 @@ import {
   type AgentConfig,
   type AgentCredential,
   type AgentDetail,
+  type AgentListResponse,
   type AgentPolicyReport,
   type AgentShare,
   type AgentSharedProvidersResponse,
-  type AgentSummary,
   adminQuotasPath,
   agentNetworkRequestDecisionPath,
   agentNetworkRequestsPath,
@@ -40,8 +40,8 @@ import {
 } from '@agents-jukebox/shared';
 import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
 
-export function listAgents(): Promise<AgentSummary[]> {
-  return apiJson<AgentSummary[]>('/api/agents');
+export function listAgents(): Promise<AgentListResponse> {
+  return apiJson<AgentListResponse>('/api/agents');
 }
 
 // #94 — the caller's quotas: the singleton's two limits plus this caller's

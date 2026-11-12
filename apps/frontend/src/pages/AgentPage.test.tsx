@@ -130,7 +130,7 @@ describe('AgentPage', () => {
     const summary = { ...toSummary(running), status: 'running' as const };
     stubApi(
       authenticatedApi(undefined, {
-        'GET /api/agents': { status: 200, body: [summary] },
+        'GET /api/agents': { status: 200, body: { agents: [summary], total: 1, truncated: false } },
         [`GET /api/agents/${AGENT_SHARED.id}`]: { status: 200, body: running },
       }),
     );
@@ -159,7 +159,7 @@ describe('AgentPage', () => {
     const summary = { ...toSummary(AGENT_OWNED), status: 'running' as const };
     stubApi(
       authenticatedApi(undefined, {
-        'GET /api/agents': { status: 200, body: [summary] },
+        'GET /api/agents': { status: 200, body: { agents: [summary], total: 1, truncated: false } },
         [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
       }),
     );
@@ -177,7 +177,7 @@ describe('AgentPage', () => {
     const summary = { ...toSummary(AGENT_OWNED), status: 'starting' as const };
     stubApi(
       authenticatedApi(undefined, {
-        'GET /api/agents': { status: 200, body: [summary] },
+        'GET /api/agents': { status: 200, body: { agents: [summary], total: 1, truncated: false } },
         [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
       }),
     );
@@ -214,7 +214,7 @@ describe('AgentPage', () => {
     await screen.findByRole('heading', { name: 'demo', level: 2 });
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
     handlers[`DELETE /api/agents/${AGENT_OWNED.id}?deleteData=false`] = { status: 204 };
-    handlers['GET /api/agents'] = { status: 200, body: [] };
+    handlers['GET /api/agents'] = { status: 200, body: { agents: [], total: 0, truncated: false } };
     // Scoped to the dialog (quality review L9): relies on the modal's own
     // "Delete" button, not on the header one being hidden behind it.
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
@@ -387,7 +387,7 @@ describe('AgentPage', () => {
     stubApi(
       authenticatedApi(undefined, {
         [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: running },
-        'GET /api/agents': { status: 200, body: [summary] },
+        'GET /api/agents': { status: 200, body: { agents: [summary], total: 1, truncated: false } },
       }),
     );
     renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
@@ -427,7 +427,7 @@ describe('AgentPage', () => {
     stubApi(
       authenticatedApi(undefined, {
         [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: running },
-        'GET /api/agents': { status: 200, body: [summary] },
+        'GET /api/agents': { status: 200, body: { agents: [summary], total: 1, truncated: false } },
       }),
     );
     renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
@@ -464,7 +464,10 @@ describe('AgentPage', () => {
       [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
     });
     const runningSummary = { ...toSummary(AGENT_OWNED), status: 'running' as const };
-    handlers['GET /api/agents'] = { status: 200, body: [runningSummary] };
+    handlers['GET /api/agents'] = {
+      status: 200,
+      body: { agents: [runningSummary], total: 1, truncated: false },
+    };
     stubApi(handlers);
     renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
     await screen.findByTestId('mock-terminal');
@@ -479,7 +482,11 @@ describe('AgentPage', () => {
     // the EmptyState and the header must drop the title with it.
     handlers['GET /api/agents'] = {
       status: 200,
-      body: [{ ...toSummary(AGENT_OWNED), status: 'off' as const }],
+      body: {
+        agents: [{ ...toSummary(AGENT_OWNED), status: 'off' as const }],
+        total: 1,
+        truncated: false,
+      },
     };
     await act(async () => {
       await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
@@ -490,7 +497,10 @@ describe('AgentPage', () => {
 
     // A same-id restart (no id change, so no reset block) starts empty:
     // the old title must not re-appear with the new pane.
-    handlers['GET /api/agents'] = { status: 200, body: [runningSummary] };
+    handlers['GET /api/agents'] = {
+      status: 200,
+      body: { agents: [runningSummary], total: 1, truncated: false },
+    };
     await act(async () => {
       await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
     });
@@ -506,7 +516,7 @@ describe('AgentPage', () => {
       authenticatedApi(undefined, {
         [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: running },
         [`GET /api/agents/${AGENT_SHARED.id}`]: { status: 200, body: AGENT_SHARED },
-        'GET /api/agents': { status: 200, body: [summary] },
+        'GET /api/agents': { status: 200, body: { agents: [summary], total: 1, truncated: false } },
       }),
     );
     function Harness() {
@@ -578,7 +588,7 @@ describe('AgentPage presence (#203)', () => {
     };
     stubApi(
       authenticatedApi(undefined, {
-        'GET /api/agents': { status: 200, body: [summary] },
+        'GET /api/agents': { status: 200, body: { agents: [summary], total: 1, truncated: false } },
         [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
       }),
     );
@@ -596,7 +606,7 @@ describe('AgentPage presence (#203)', () => {
     };
     stubApi(
       authenticatedApi(undefined, {
-        'GET /api/agents': { status: 200, body: [summary] },
+        'GET /api/agents': { status: 200, body: { agents: [summary], total: 1, truncated: false } },
         [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
       }),
     );
@@ -615,7 +625,10 @@ describe('AgentPage presence (#203)', () => {
       };
       stubApi(
         authenticatedApi(undefined, {
-          'GET /api/agents': { status: 200, body: [summary] },
+          'GET /api/agents': {
+            status: 200,
+            body: { agents: [summary], total: 1, truncated: false },
+          },
           [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
         }),
       );
@@ -637,7 +650,7 @@ describe('AgentPage presence (#203)', () => {
     };
     stubApi(
       authenticatedApi(undefined, {
-        'GET /api/agents': { status: 200, body: [summary] },
+        'GET /api/agents': { status: 200, body: { agents: [summary], total: 1, truncated: false } },
         [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
       }),
     );

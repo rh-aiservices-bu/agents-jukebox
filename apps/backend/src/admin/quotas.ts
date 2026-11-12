@@ -29,8 +29,10 @@ export function registerQuotaRoutes(app: FastifyInstance, deps: QuotaRouteDeps):
 
   // 1. Usage + limits — any session (the global gate is the authorization;
   // the caller reads only their OWN numbers, so there is no admin branch).
-  // A failed quotas read or status sweep is a 500: an under-reported usage
-  // number would be misleading, and this route never gates anything.
+  // A failed quotas read, or a status sweep with no cached map (cold), is a
+  // 500: an unknown usage number would be misleading. A WARM refresh
+  // failure (#183's single-flight cache) serves the last-known map — the
+  // 200 may under-report `runningAgents` until the next successful sweep.
   app.get('/api/quotas', { errorHandler: adminRouteErrorHandler }, async (req, reply) => {
     const quotas = await quotasStore.getQuotas();
     const owned = await store.listOwnedAgents(req.user.sub);

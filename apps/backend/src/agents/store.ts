@@ -14,6 +14,8 @@ import {
   bumpAgentConfigVersion,
   bumpAgentGeneration,
   type CreateAgentInput,
+  countAllAgents,
+  countVisibleAgents,
   createAgent,
   createAgentWithinLimit,
   createAgentWithSharedVolume,
@@ -41,8 +43,12 @@ import type { AgentStatusRow } from '../db/stores/agent-status-store.js';
 // The agent API's view of the store (#78): bound to a Queryable in
 // production (index.ts), an in-memory fake in route tests.
 export interface AgentStore {
-  listVisibleAgents(principal: AgentPrincipal): Promise<Agent[]>;
-  listAllAgents(): Promise<Agent[]>;
+  listVisibleAgents(principal: AgentPrincipal, limit?: number): Promise<Agent[]>;
+  listAllAgents(limit?: number): Promise<Agent[]>;
+  // #183 — the paired untruncated counts for the list envelope's `total`;
+  // the SAME visibility predicate as the list methods above.
+  countVisibleAgents(principal: AgentPrincipal): Promise<number>;
+  countAllAgents(): Promise<number>;
   // #94 — one owner's rows (the running-cap count and the GET /api/quotas
   // usage): ownership, not the caller's visibility set.
   listOwnedAgents(ownerSub: string): Promise<Agent[]>;
@@ -100,8 +106,10 @@ export interface AgentStore {
 
 export function bindAgentStore(db: TransactionalDb): AgentStore {
   return {
-    listVisibleAgents: (principal) => listVisibleAgents(db, principal),
-    listAllAgents: () => listAllAgents(db),
+    listVisibleAgents: (principal, limit) => listVisibleAgents(db, principal, limit),
+    listAllAgents: (limit) => listAllAgents(db, limit),
+    countVisibleAgents: (principal) => countVisibleAgents(db, principal),
+    countAllAgents: () => countAllAgents(db),
     listOwnedAgents: (ownerSub) => listOwnedAgents(db, ownerSub),
     getAgentWithShares: (id) => getAgentWithShares(db, id),
     createAgent: (input) => createAgent(db, input),

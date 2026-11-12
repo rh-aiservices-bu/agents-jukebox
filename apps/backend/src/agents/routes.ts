@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto';
 import type {
   Agent,
   AgentDetail,
+  AgentListResponse,
   AgentPresence,
   AgentRole,
   AgentSharedProvidersResponse,
@@ -81,6 +82,7 @@ import type { AgentStore } from './store.js';
 import {
   parseCreateAgentBody,
   parseDeleteData,
+  parseListLimit,
   parseReplaceSharedProvidersBody,
   parseReplaceSharesBody,
   parseUpdateAgentBody,
@@ -290,12 +292,15 @@ async function statusOfOrDegraded(
 // exemption therefore covers only an admin's OWN agents — the rule is about
 // the admin's capabilities, not about bypassing another user's quota.
 //
-// Deliberately no try/catch: a failed quota read or status sweep propagates
-// to `agentRouteErrorHandler` (500) — fail-closed, never a silent uncapped
-// start (the runtime.ts philosophy). Unlike the count cap this cannot be
-// row-locked (the count is a live gateway projection), so it is
-// advisory-strength under concurrent starts — the TOCTOU class already noted
-// on the delete/replace routes.
+// Deliberately no try/catch: a failed quota read propagates to
+// `agentRouteErrorHandler` (500) — fail-closed, never a silent uncapped
+// start (the runtime.ts philosophy); a status sweep failure is
+// fail-loud only COLD (no cached map — 500), while a warm failure
+// serves the ≤ 3 s-cached last-known map (#183's single-flight cache).
+// Unlike the count cap this cannot be row-locked (the count is a cached
+// gateway projection, last-known for a whole outage), so it is
+// advisory-strength under concurrent starts — the TOCTOU class already
+// noted on the delete/replace routes.
 //
 // An agent already projecting `running`/`starting` is let through: its start
 // is the runtime's idempotent no-op and occupies no NEW slot (api.md: already
@@ -481,12 +486,27 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   // sweep, never rejects — no try/catch); an agent without a map entry
   // (the dep absent, or the sweep's read failed) gets NO
   // `pendingNetworkRequests` field → no badge (the statusOfOrDegraded
-  // degradation philosophy above).
+  // degradation philosophy above). #183: the response is the
+  // `{ agents, total, truncated }` envelope behind the AGENTS_LIST_MAX
+  // cap; visibility semantics unchanged.
   app.get('/api/agents', { errorHandler: agentRouteErrorHandler }, async (req, reply) => {
+    const lv = parseListLimit(req.query);
+    if (!lv.ok) {
+      return reply.code(400).send(lv.body);
+    }
     const caller = callerFromRequest(req, adminGroup);
     const agents = caller.admin
-      ? await store.listAllAgents()
-      : await store.listVisibleAgents(caller);
+      ? await store.listAllAgents(lv.value)
+      : await store.listVisibleAgents(caller, lv.value);
+    // The list and this count are two autocommit reads, not one snapshot
+    // (boundary r1 LOW): a delete landing between them yields
+    // `total < agents.length` on a capped list (transient, display-only —
+    // the 5 s poll re-reads; a create flipping the other way merely shows
+    // the notice on a complete list). The `truncated` flag is advisory by
+    // design; a REPEATABLE READ wrapper was rejected as not worth it.
+    const total = caller.admin
+      ? await store.countAllAgents()
+      : await store.countVisibleAgents(caller);
     let statusMap: Awaited<ReturnType<AgentRuntime['statusMap']>> | undefined;
     try {
       statusMap = await runtime.statusMap();
@@ -528,8 +548,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         req.log.warn({ err }, 'agent list: presence read failed; omitting presence');
       }
     }
-    return reply.code(200).send(
-      agents.map((agent) => {
+    return reply.code(200).send({
+      agents: agents.map((agent) => {
         const status =
           statusMap === undefined
             ? 'error'
@@ -542,7 +562,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           ...(presenceById?.has(agent.id) ? { presence: presenceById.get(agent.id) } : {}),
         };
       }),
-    );
+      total,
+      truncated: total > agents.length,
+    } satisfies AgentListResponse);
   });
 
   // 2. Create
@@ -1309,6 +1331,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           if (!deleted) {
             return reply.code(404).send(AGENT_NOT_FOUND);
           }
+          // #183 — the row is gone; drop the agent's pending-network-request
+          // count entry so no later sweep resurrects a count for a deleted
+          // agent (mirrors the two decide handlers' invalidate calls).
+          pendingNetworkRequestCounts?.invalidate(req.params.id);
           // #150 — the row is gone, so `decideAgentAccess` refuses every
           // principal: closing before the response means every attached socket
           // of this agent is cut inside the request (never throws; a failed

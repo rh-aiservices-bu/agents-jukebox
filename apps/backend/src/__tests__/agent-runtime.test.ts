@@ -386,6 +386,10 @@ function makeRuntimeDeps(opts?: {
   // #179: the lock's bounded wait; default 5s keeps contention tests fast
   // while no test relies on a longer queue.
   lockWaitMs?: number;
+  // #183 — the statusMap cache's TTL; default (absent) = the compiled-in
+  // 3000, so the pre-#183 call-count expectations inside the TTL keep
+  // passing unchanged only where they never called statusMap twice.
+  statusMapCacheMs?: number;
 }) {
   const gateway = makeGateway(opts?.gateway);
   const bumpGeneration =
@@ -453,6 +457,7 @@ function makeRuntimeDeps(opts?: {
     ...(opts?.networkCeiling !== undefined ? { networkCeiling: opts.networkCeiling } : {}),
     deleteTimeoutMs: 45_000,
     lockWaitMs: opts?.lockWaitMs ?? 5_000,
+    ...(opts?.statusMapCacheMs !== undefined ? { statusMapCacheMs: opts.statusMapCacheMs } : {}),
   });
   // #179 — record the agent each locked public method receives so the
   // default getAgentWithShares re-read mirrors the caller's row (the
@@ -1553,6 +1558,250 @@ describe('statusMap', () => {
     });
     expect(map.get(SANDBOX_NAME)?.id).toBe('sbx-1');
   });
+
+  // #183 — the single-flight TTL cache over the sweep.
+  it('two statusMap calls inside the TTL make one listSandboxes call', async () => {
+    vi.useFakeTimers();
+    try {
+      const { runtime, gateway } = makeRuntimeDeps({
+        gateway: { listSandboxes: vi.fn(async () => [sandbox()]) },
+        statusMapCacheMs: 3000,
+      });
+      const first = await runtime.statusMap();
+      const second = await runtime.statusMap();
+      expect(gateway.listSandboxes).toHaveBeenCalledTimes(1);
+      expect(second).toBe(first);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('TTL expiry re-reads the gateway', async () => {
+    vi.useFakeTimers();
+    try {
+      const { runtime, gateway } = makeRuntimeDeps({
+        gateway: { listSandboxes: vi.fn(async () => [sandbox()]) },
+        statusMapCacheMs: 3000,
+      });
+      await runtime.statusMap();
+      vi.advanceTimersByTime(3001);
+      await runtime.statusMap();
+      expect(gateway.listSandboxes).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('concurrent callers share one in-flight sweep', async () => {
+    let release: ((value: SandboxSummary[]) => void) | undefined;
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        listSandboxes: vi.fn(
+          () =>
+            new Promise<SandboxSummary[]>((resolve) => {
+              release = resolve;
+            }),
+        ),
+      },
+      statusMapCacheMs: 3000,
+    });
+    const first = runtime.statusMap();
+    const second = runtime.statusMap();
+    release?.([sandbox()]);
+    const [a, b] = await Promise.all([first, second]);
+    expect(gateway.listSandboxes).toHaveBeenCalledTimes(1);
+    expect(a.get(SANDBOX_NAME)?.id).toBe('sbx-1');
+    expect(b).toBe(a);
+  });
+
+  it.each(['start', 'stop', 'recreate', 'remove'] as const)(
+    'lifecycle mutations invalidate: %s',
+    async (op) => {
+      const agent = makeAgent();
+      const phases: SandboxSummary['phase'][] =
+        op === 'start' ? ['stopped', 'ready'] : ['ready', 'stopped'];
+      let call = 0;
+      const { runtime, gateway } = makeRuntimeDeps({
+        gateway: {
+          listSandboxes: vi.fn(async () => [sandbox({ phase: phases[call] ?? 'ready' })]),
+          getSandbox: vi.fn(async () => sandbox({ phase: phases[call] ?? 'ready' })),
+          startSandbox: vi.fn(async () => {}),
+          stopSandbox: vi.fn(async () => {}),
+          deleteAndWait: vi.fn(async () => {}),
+        },
+        statusMapCacheMs: 3000,
+      });
+      const before = await runtime.statusMap();
+      call = 1;
+      if (op === 'start') await runtime.start(agent);
+      else if (op === 'stop') await runtime.stop(agent);
+      else if (op === 'recreate') await runtime.recreate(agent);
+      else await runtime.remove(agent);
+      const after = await runtime.statusMap();
+      expect(gateway.listSandboxes).toHaveBeenCalledTimes(2);
+      expect(after.get(SANDBOX_NAME)?.phase).not.toBe(before.get(SANDBOX_NAME)?.phase);
+    },
+  );
+
+  it('a warm refresh failure serves the last-known map, warns once, and does not throw', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      let reject = false;
+      const { runtime, gateway } = makeRuntimeDeps({
+        gateway: {
+          listSandboxes: vi.fn(async () => {
+            if (reject) throw new SdkError('rpc', 'gateway down');
+            return [sandbox()];
+          }),
+        },
+        statusMapCacheMs: 3000,
+      });
+      const first = await runtime.statusMap();
+      vi.advanceTimersByTime(3001);
+      reject = true;
+      const second = await runtime.statusMap();
+      expect(second).toBe(first);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(gateway.listSandboxes).toHaveBeenCalledTimes(2);
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  // #183 r1 MED — the single-flight slot holds the WRAPPED promise, so a
+  // JOINER of a failing sweep shares the warm-failure stale-serve instead
+  // of receiving the raw rejection (the pre-fix behavior degraded every
+  // agent to 'error' on the list route and 500'd /api/quotas joiners).
+  it('a joiner of a warm-failing sweep is served the last-known map with one warn, not a rejection', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      let gate: ((value: SandboxSummary[]) => void) | undefined;
+      let fail = false;
+      const { runtime, gateway } = makeRuntimeDeps({
+        gateway: {
+          listSandboxes: vi.fn(
+            () =>
+              new Promise<SandboxSummary[]>((resolve, rejectPromise) => {
+                if (fail) {
+                  rejectPromise(new SdkError('rpc', 'gateway down'));
+                  return;
+                }
+                gate = resolve;
+              }),
+          ),
+        },
+        statusMapCacheMs: 3000,
+      });
+      // The initiator warms the cache (one resolved sweep).
+      const warm = runtime.statusMap();
+      gate?.([sandbox()]);
+      gate = undefined;
+      await warm;
+      vi.advanceTimersByTime(3001);
+      fail = true;
+      // The initiator starts the failing sweep; a joiner arrives before
+      // it settles and must share its (stale-serve) resolution.
+      const initiator = runtime.statusMap();
+      const joiner = runtime.statusMap();
+      const [a, b] = await Promise.all([initiator, joiner]);
+      expect(a).toBe(b); // one resolution shared — and no rejection
+      expect(a.get(SANDBOX_NAME)?.id).toBe('sbx-1');
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(gateway.listSandboxes).toHaveBeenCalledTimes(2);
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  // #183 r2 — a SUPERSEDED sweep (generation moved under it) must not
+  // clear the newer sweep's slot when it settles: sweep A is held open,
+  // invalidate() → gen 2, sweep B starts, A settles LAST, and the third
+  // statusMap() caller must join B (2 listSandboxes calls, not 3).
+  // Pre-fix (an unconditional clear), A's settle would free B's slot and
+  // the third caller would start a third concurrent sweep.
+  it('a superseded sweep settling after a newer sweep does not clear its slot', async () => {
+    const gates: Array<((value: SandboxSummary[]) => void) | undefined> = [];
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        listSandboxes: vi.fn(
+          () =>
+            new Promise<SandboxSummary[]>((resolve) => {
+              gates.push(resolve);
+            }),
+        ),
+      },
+      statusMapCacheMs: 3000,
+    });
+    // Sweep A (gen 1), held open at the gateway.
+    const a = runtime.statusMap();
+    // A lifecycle mutation bumps the generation; sweep B (gen 2) starts.
+    await runtime.stop(makeAgent());
+    const b = runtime.statusMap();
+    // A settles after B is in the slot — its clear must be a no-op.
+    gates[0]?.([sandbox({ id: 'sbx-a' })]);
+    await a;
+    // A third caller arrives while B is still in flight: joins B.
+    const c = runtime.statusMap();
+    gates[1]?.([sandbox()]);
+    const [bMap, cMap] = await Promise.all([b, c]);
+    expect(gateway.listSandboxes).toHaveBeenCalledTimes(2);
+    expect(cMap).toBe(bMap);
+    expect(cMap.get(SANDBOX_NAME)?.id).toBe('sbx-1');
+  });
+
+  it('a cold failure throws', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        listSandboxes: vi.fn(async () => {
+          throw new SdkError('rpc', 'gateway down');
+        }),
+      },
+      statusMapCacheMs: 3000,
+    });
+    await expect(runtime.statusMap()).rejects.toThrow();
+  });
+
+  // #183 r1 LOW (boundary) — the lifecycle wrappers invalidate in a
+  // finally: start can throw after the gateway created the sandbox and
+  // recreate after deleteAndWait+bump, and the stale map must still
+  // expire (checkRunningCap / /api/quotas must not count a pre-mutation
+  // map for the whole TTL).
+  it.each(['start', 'stop', 'recreate', 'remove'] as const)(
+    'a FAILED lifecycle mutation still invalidates the cache: %s',
+    async (op) => {
+      const agent = makeAgent();
+      const { runtime, gateway } = makeRuntimeDeps({
+        gateway: {
+          listSandboxes: vi.fn(async () => [sandbox()]),
+          // stop only calls stopSandbox from a ready sandbox (stopped
+          // short-circuits to 'off'); everything else reads 'stopped'.
+          getSandbox: vi.fn(async () => sandbox({ phase: op === 'stop' ? 'ready' : 'stopped' })),
+          startSandbox: vi.fn(async () => {
+            throw new SdkError('rpc', 'gateway down');
+          }),
+          stopSandbox: vi.fn(async () => {
+            throw new SdkError('rpc', 'gateway down');
+          }),
+          deleteAndWait: vi.fn(async () => {
+            throw new SdkError('rpc', 'gateway down');
+          }),
+        },
+        statusMapCacheMs: 3000,
+      });
+      await runtime.statusMap(); // warms the cache
+      if (op === 'start') await expect(runtime.start(agent)).rejects.toThrow();
+      else if (op === 'stop') await expect(runtime.stop(agent)).rejects.toThrow();
+      else if (op === 'recreate') await expect(runtime.recreate(agent)).rejects.toThrow();
+      else await expect(runtime.remove(agent)).rejects.toThrow();
+      // The invalidation expired the entry: the next read sweeps again.
+      await runtime.statusMap();
+      expect(gateway.listSandboxes).toHaveBeenCalledTimes(2);
+    },
+  );
 });
 
 describe('loadAgentRuntimeConfig', () => {

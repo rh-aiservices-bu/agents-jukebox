@@ -1,10 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
-import { type Agent, HARNESS_BINARIES, SHARED_PROVIDERS_MAX } from '@agents-jukebox/shared';
+import {
+  AGENTS_LIST_MAX,
+  type Agent,
+  HARNESS_BINARIES,
+  SHARED_PROVIDERS_MAX,
+} from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentStore } from '../agents/store.js';
+import { parseListLimit } from '../agents/validation.js';
 import type { AgentVolumeErrorCode, AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
@@ -84,7 +90,7 @@ describe('GET /api/agents', () => {
   ] as const)('%s sees agent A with the right role', async (_label, principal) => {
     const res = await withSession(ctx.app, principal)({ method: 'GET', url: '/api/agents' });
     expect(res.statusCode).toBe(200);
-    const body = res.json();
+    const body = res.json().agents;
     const a = body.find((x: { id: string }) => x.id === ctx.agentA.id);
     expect(a).toBeDefined();
     expect(a.role).toBe(principal === OWNER ? 'owner' : 'shared');
@@ -93,7 +99,7 @@ describe('GET /api/agents', () => {
   it('ADMIN sees every agent, role owner on their own and admin on the rest', async () => {
     const res = await withSession(ctx.app, ADMIN)({ method: 'GET', url: '/api/agents' });
     expect(res.statusCode).toBe(200);
-    const body = res.json();
+    const body = res.json().agents;
     const a = body.find((x: { id: string }) => x.id === ctx.agentA.id);
     const b = body.find((x: { id: string }) => x.id === ctx.agentB.id);
     expect(a.role).toBe('admin');
@@ -103,7 +109,7 @@ describe('GET /api/agents', () => {
   it('STRANGER sees only agent B, not agent A', async () => {
     const res = await withSession(ctx.app, STRANGER)({ method: 'GET', url: '/api/agents' });
     expect(res.statusCode).toBe(200);
-    const body = res.json();
+    const body = res.json().agents;
     expect(body.some((x: { id: string }) => x.id === ctx.agentA.id)).toBe(false);
     expect(body.some((x: { id: string }) => x.id === ctx.agentB.id)).toBe(true);
     const b = body.find((x: { id: string }) => x.id === ctx.agentB.id);
@@ -1692,14 +1698,14 @@ describe('GET /api/agents list behavior', () => {
   it('every item has status off', async () => {
     const res = await withSession(ctx.app, ADMIN)({ method: 'GET', url: '/api/agents' });
     expect(res.statusCode).toBe(200);
-    for (const item of res.json()) {
+    for (const item of res.json().agents) {
       expect(item.status).toBe('off');
     }
   });
 
   it('ordering follows insertion', async () => {
     const res = await withSession(ctx.app, ADMIN)({ method: 'GET', url: '/api/agents' });
-    const ids = res.json().map((a: { id: string }) => a.id);
+    const ids = res.json().agents.map((a: { id: string }) => a.id);
     expect(ids).toEqual([ctx.agentA.id, ctx.agentB.id]);
   });
 
@@ -1708,6 +1714,110 @@ describe('GET /api/agents list behavior', () => {
     const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
     expect(res.statusCode).toBe(500);
     expect(res.json()).toEqual({ error: { code: 'internal', message: 'internal error' } });
+  });
+
+  // #183 — the { agents, total, truncated } envelope (decision 2026-11-12).
+  it('no limit param -> 200 envelope with total = listed count and truncated false', async () => {
+    const res = await withSession(ctx.app, ADMIN)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(Object.keys(body).sort()).toEqual(['agents', 'total', 'truncated']);
+    expect(body.agents).toHaveLength(2);
+    expect(body.total).toBe(2);
+    expect(body.truncated).toBe(false);
+  });
+
+  it('limit=1 -> 200 with one agent, total 2, truncated true', async () => {
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'GET',
+      url: '/api/agents?limit=1',
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.agents).toHaveLength(1);
+    expect(body.total).toBe(2);
+    expect(body.truncated).toBe(true);
+  });
+
+  it.each(['abc', '0', '-1', ''])('limit=%s -> 400 invalid_limit', async (raw) => {
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'GET',
+      url: `/api/agents?limit=${encodeURIComponent(raw)}`,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('invalid_limit');
+    expect(res.json().error.message).toBe('limit must be a positive integer');
+  });
+
+  it('limit above the cap clamps (999999 behaves as the cap)', async () => {
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'GET',
+      url: '/api/agents?limit=999999',
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.agents).toHaveLength(2);
+    expect(body.total).toBe(2);
+    expect(body.truncated).toBe(false);
+  });
+
+  describe('parseListLimit (direct)', () => {
+    it('absent -> the AGENTS_LIST_MAX cap', () => {
+      const v = parseListLimit({});
+      expect(v.ok).toBe(true);
+      if (v.ok) expect(v.value).toBe(AGENTS_LIST_MAX);
+    });
+
+    it('a value above the cap clamps to it', () => {
+      const v = parseListLimit({ limit: '501' });
+      expect(v.ok).toBe(true);
+      if (v.ok) expect(v.value).toBe(AGENTS_LIST_MAX);
+    });
+
+    it('a valid value passes through', () => {
+      const v = parseListLimit({ limit: '1' });
+      expect(v.ok).toBe(true);
+      if (v.ok) expect(v.value).toBe(1);
+    });
+
+    it('zero -> invalid_limit', () => {
+      const v = parseListLimit({ limit: '0' });
+      expect(v.ok).toBe(false);
+      if (!v.ok) expect(v.body.error.code).toBe('invalid_limit');
+    });
+  });
+
+  // #183 r1 MED — the LIMIT path on the NON-admin branch (the cases above
+  // all run as ADMIN, i.e. listAllAgents): `?limit=1` as a non-admin
+  // truncates the visible list too. SHARED_USER sees both agents (the
+  // fixture shares agentA with them; agentB gets a user share here).
+  it('limit=1 as a non-admin -> one visible agent, total 2, truncated true', async () => {
+    await ctx.store.replaceShares(
+      ctx.agentB.id,
+      [{ principalType: 'user', principal: SHARED_USER.sub }],
+      STRANGER.sub,
+    );
+    const res = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({
+      method: 'GET',
+      url: '/api/agents?limit=1',
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.agents).toHaveLength(1);
+    expect(body.total).toBe(2);
+    expect(body.truncated).toBe(true);
   });
 });
 
@@ -1740,7 +1850,7 @@ describe('GET /api/agents badge fill (#111)', () => {
     try {
       const res = await withSession(app, ADMIN)({ method: 'GET', url: '/api/agents' });
       expect(res.statusCode).toBe(200);
-      const list = res.json() as Array<Record<string, unknown>>;
+      const list = res.json().agents as Array<Record<string, unknown>>;
       const a = list.find((item) => item.id === agentA.id);
       const b = list.find((item) => item.id === agentB.id);
       expect(a?.pendingNetworkRequests).toBe(2);
@@ -1753,8 +1863,51 @@ describe('GET /api/agents badge fill (#111)', () => {
   it('no agent carries the field when the counts dep is not wired', async () => {
     const res = await withSession(ctx.app, ADMIN)({ method: 'GET', url: '/api/agents' });
     expect(res.statusCode).toBe(200);
-    for (const item of res.json() as Array<Record<string, unknown>>) {
+    for (const item of res.json().agents as Array<Record<string, unknown>>) {
       expect('pendingNetworkRequests' in item).toBe(false);
+    }
+  });
+
+  // #183 r1 MED — the DELETE route's `pendingNetworkRequestCounts.invalidate`
+  // hook. The injected counts seam (the `networkCeiling` pattern) spies the
+  // hook directly: the hook line itself is wire-unobservable (the sweep
+  // prune backstops it in every reachable scenario — a deleted agent is
+  // never listed again), so a read-count test cannot discriminate; the
+  // badge-cache shape below still pins the list → DELETE → list ordering.
+  it('DELETE invalidates the deleted agent badge entry (the counts hook fires with the id)', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const invalidated = vi.fn();
+    const countsFor = vi.fn(async () => new Map<string, number>());
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        drafts: {
+          getDraftPolicy: async () => ({ chunks: [], rollingSummary: '' }),
+          approveDraftChunk: async () => ({ policyVersion: 1, policyHash: 'h' }),
+          rejectDraftChunk: async () => undefined,
+        },
+        pendingNetworkRequestCounts: { countsFor, invalidate: invalidated },
+      },
+    });
+    try {
+      // List once (the badge sweep counted), then DELETE.
+      await withSession(app, ADMIN)({ method: 'GET', url: '/api/agents' });
+      expect(countsFor).toHaveBeenCalledTimes(1);
+      expect(invalidated).not.toHaveBeenCalled();
+      const del = await withSession(
+        app,
+        ADMIN,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=false` });
+      expect(del.statusCode).toBe(204);
+      expect(invalidated).toHaveBeenCalledTimes(1);
+      expect(invalidated).toHaveBeenCalledWith(agentA.id);
+    } finally {
+      await app.close();
     }
   });
 
@@ -1829,7 +1982,9 @@ describe('GET /api/agents badge fill (#111)', () => {
       try {
         const res = await withSession(app, OWNER)({ method: 'GET', url: '/api/agents' });
         expect(res.statusCode).toBe(200);
-        const a = (res.json() as Array<Record<string, unknown>>).find((x) => x.id === agentA.id);
+        const a = (res.json().agents as Array<Record<string, unknown>>).find(
+          (x) => x.id === agentA.id,
+        );
         expect(a?.presence).toEqual({
           state: 'blocked',
           kind: 'permission',
@@ -1851,7 +2006,7 @@ describe('GET /api/agents badge fill (#111)', () => {
       try {
         const res = await withSession(app, OWNER)({ method: 'GET', url: '/api/agents' });
         expect(res.statusCode).toBe(200);
-        for (const item of res.json() as Array<Record<string, unknown>>) {
+        for (const item of res.json().agents as Array<Record<string, unknown>>) {
           expect(item.presence).toBeNull();
         }
       } finally {
@@ -1886,7 +2041,7 @@ describe('GET /api/agents badge fill (#111)', () => {
       try {
         const res = await withSession(app, ADMIN)({ method: 'GET', url: '/api/agents' });
         expect(res.statusCode).toBe(200);
-        for (const item of res.json() as Array<Record<string, unknown>>) {
+        for (const item of res.json().agents as Array<Record<string, unknown>>) {
           expect('presence' in item).toBe(false);
         }
         expect(lines.filter((l) => l.includes('presence read failed'))).toHaveLength(1);
@@ -1898,7 +2053,7 @@ describe('GET /api/agents badge fill (#111)', () => {
     it('list omits the field entirely when the dep is not wired (DB-free apps)', async () => {
       const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
       expect(res.statusCode).toBe(200);
-      for (const item of res.json() as Array<Record<string, unknown>>) {
+      for (const item of res.json().agents as Array<Record<string, unknown>>) {
         expect('presence' in item).toBe(false);
       }
     });
@@ -2376,7 +2531,7 @@ describe('GET /api/agents status projection (#80)', () => {
     });
     const res = await withSession(app, ADMIN)({ method: 'GET', url: '/api/agents' });
     expect(res.statusCode).toBe(200);
-    const body = res.json();
+    const body = res.json().agents;
     expect(body.find((a: { id: string }) => a.id === agentA.id)?.status).toBe('running');
     expect(body.find((a: { id: string }) => a.id === agentB.id)?.status).toBe('off');
     await app.close();
@@ -2396,7 +2551,7 @@ describe('GET /api/agents status projection (#80)', () => {
     });
     const res = await withSession(app, ADMIN)({ method: 'GET', url: '/api/agents' });
     expect(res.statusCode).toBe(200);
-    const body = res.json();
+    const body = res.json().agents;
     expect(body.find((a: { id: string }) => a.id === agentA.id)?.status).toBe('error');
     expect(body.find((a: { id: string }) => a.id === agentB.id)?.status).toBe('error');
     await app.close();

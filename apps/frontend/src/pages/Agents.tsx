@@ -5,7 +5,7 @@
  * a handful of agents, not hundreds, so a table's sorting/density benefits
  * do not apply (full rationale: `docs/architecture/overview.md`).
  */
-import type { AgentSummary, QuotasUsage } from '@agents-jukebox/shared';
+import { AGENTS_LIST_MAX, type AgentSummary, type QuotasUsage } from '@agents-jukebox/shared';
 import {
   Alert,
   Bullseye,
@@ -42,7 +42,7 @@ import { refresh, useAgents } from '../lib/agentStore';
 export function Agents() {
   useAgentStatusNotifications();
   useAgentPresenceNotifications();
-  const { agents, loading, error } = useAgents();
+  const { agents, loading, error, truncated } = useAgents();
   const { user, isAdmin } = useAuth();
   const { addNotification } = useNotifications();
   const [isCreateOpen, setIsCreateOpen] = useState(false);
@@ -167,6 +167,12 @@ export function Agents() {
                 title="Could not refresh the agent list"
               >
                 {error}
+              </Alert>
+            )}
+            {truncated && (
+              <Alert variant="info" isInline title="Agent list truncated">
+                Showing the first {AGENTS_LIST_MAX} agents; more agents are visible to you than fit
+                in this list. Beyond-cap agents remain fully available via their own pages.
               </Alert>
             )}
             <Gallery hasGutter>

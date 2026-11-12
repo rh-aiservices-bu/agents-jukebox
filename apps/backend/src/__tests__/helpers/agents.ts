@@ -22,6 +22,7 @@ import {
   AgentNameTakenError,
   AgentNotFoundError,
   AgentOwnerUnknownError,
+  type AgentPrincipal,
   AgentSandboxNameTakenError,
   type CreateAgentInput,
   resolveAgentAccess,
@@ -189,26 +190,46 @@ export function createMemoryAgentStore(opts?: {
     }
   >();
 
-  return {
-    async listVisibleAgents(principal) {
-      const result: Agent[] = [];
-      for (const id of insertionOrder) {
-        const stored = byId.get(id);
-        if (stored === undefined) continue;
-        if (resolveAgentAccess(stored.agent, stored.shares, principal) !== 'none') {
-          result.push({ ...stored.agent });
-        }
+  // #183 — the list bodies factored into local closures so the paired
+  // count methods share the exact same visibility loops.
+  const visibleTo = (principal: AgentPrincipal): Agent[] => {
+    const result: Agent[] = [];
+    for (const id of insertionOrder) {
+      const stored = byId.get(id);
+      if (stored === undefined) continue;
+      if (resolveAgentAccess(stored.agent, stored.shares, principal) !== 'none') {
+        result.push({ ...stored.agent });
       }
-      return result;
+    }
+    return result;
+  };
+  const allAgents = (): Agent[] => {
+    const result: Agent[] = [];
+    for (const id of insertionOrder) {
+      const stored = byId.get(id);
+      if (stored !== undefined) result.push({ ...stored.agent });
+    }
+    return result;
+  };
+
+  return {
+    async listVisibleAgents(principal, limit) {
+      const result = visibleTo(principal);
+      return limit === undefined ? result : result.slice(0, limit);
     },
 
-    async listAllAgents() {
-      const result: Agent[] = [];
-      for (const id of insertionOrder) {
-        const stored = byId.get(id);
-        if (stored !== undefined) result.push({ ...stored.agent });
-      }
-      return result;
+    async listAllAgents(limit) {
+      const result = allAgents();
+      return limit === undefined ? result : result.slice(0, limit);
+    },
+
+    // #183 — the paired untruncated counts for the list envelope's `total`.
+    async countVisibleAgents(principal) {
+      return visibleTo(principal).length;
+    },
+
+    async countAllAgents() {
+      return allAgents().length;
     },
 
     // #94 — mirrors `listOwnedAgents`'s SQL: rows by owner_sub, same order.

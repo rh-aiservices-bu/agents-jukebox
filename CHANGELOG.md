@@ -27,6 +27,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `429 rate_limited` in the unified error shape with a `Retry-After`
   header. Chart: the nil-safe `consoleLimits.*` env blocks. Admins are
   NOT exempt from the rate limits (D3).
+- Agent list scalability (#183, M10.5): `GET /api/agents` returns the
+  envelope `{ agents, total, truncated }` behind a hard cap
+  (`AGENTS_LIST_MAX`, 500) with an optional clamped `?limit=N`
+  (invalid → 400 `invalid_limit`; no offset — a second page is never
+  fetchable); the runtime's `statusMap()` becomes a single-flight 3 s-TTL
+  cache (one gateway sweep per window for the list, the running cap,
+  `GET /api/quotas` and the presence collector) invalidated by every
+  lifecycle mutation and serving the last-known map on a warm refresh
+  failure; the pending-network-request sweep is bounded to 4 concurrent
+  draft reads and evicts entries for agents absent from the list or
+  deleted (the DELETE route now invalidates the agent's count entry).
 - Activity stamps on agent cards (#204, M12 12.5): the state's age
   (`just now` / `Nm` / `Nh`, muted beside the presence chip from
   #201's `lastActivityAt`, null on missing/invalid stamps, future

@@ -102,7 +102,7 @@ describeWithDatabase('agent API (integration)', () => {
 
       const adminList = await withSession(app, ADMIN)({ method: 'GET', url: '/api/agents' });
       expect(adminList.statusCode).toBe(200);
-      expect(adminList.json().some((a: { id: string }) => a.id === id)).toBe(true);
+      expect(adminList.json().agents.some((a: { id: string }) => a.id === id)).toBe(true);
     });
   });
 

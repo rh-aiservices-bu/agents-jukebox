@@ -23,6 +23,7 @@ import {
   createAgentAccess,
   createNetworkCeiling,
   createPendingNetworkRequestCounts,
+  type PendingNetworkRequestCounts,
   registerAgentRoutes,
   registerNetworkRequestRoutes,
 } from './agents/index.js';
@@ -71,6 +72,11 @@ export interface CreateAppOptions {
     // /api/agents/:id/network-requests routes register and the badge
     // counts ride the list handler.
     drafts?: Pick<GatewayClient, 'getDraftPolicy' | 'approveDraftChunk' | 'rejectDraftChunk'>;
+    // #183 r1 — the counts instance as an injectable seam (the
+    // `networkCeiling` pattern): present = used verbatim so route tests
+    // can spy the DELETE hook's invalidate; absent = derived from
+    // `drafts` exactly as before (production never passes it).
+    pendingNetworkRequestCounts?: PendingNetworkRequestCounts;
     // #90 — optional like the rest of the block; present = `POST /api/agents`
     // refuses a harness the admin disabled and the credential relay reads a
     // harness profile template. Production always wires it (index.ts).
@@ -287,9 +293,9 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       options.agents.credentials === undefined
         ? undefined
         : deriveCredentialHosts(options.agents.credentials.store);
-    const pendingNetworkRequestCounts = drafts
-      ? createPendingNetworkRequestCounts({ drafts, log: app.log })
-      : undefined;
+    const pendingNetworkRequestCounts =
+      options.agents.pendingNetworkRequestCounts ??
+      (drafts ? createPendingNetworkRequestCounts({ drafts, log: app.log }) : undefined);
     registerAgentRoutes(app, {
       store,
       volumes,

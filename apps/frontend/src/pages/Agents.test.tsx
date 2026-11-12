@@ -55,7 +55,10 @@ describe('Agents page', () => {
     const admin = { ...toSummary(AGENT_ADMIN_VIEW), status: 'error' as const };
     stubApi(
       authenticatedApi(undefined, {
-        'GET /api/agents': { status: 200, body: [owned, shared, admin] },
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [owned, shared, admin], total: 3, truncated: false },
+        },
       }),
     );
     renderWithProviders(<App />, { route: '/agents' });
@@ -106,6 +109,35 @@ describe('Agents page', () => {
     }
   });
 
+  // #183 — the truncation notice: rendered iff the envelope says truncated.
+  it('a truncated response renders the truncation notice', async () => {
+    const owned = toSummary(AGENT_OWNED);
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [owned], total: 3, truncated: true },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    expect(await screen.findByText('Agent list truncated')).toBeInTheDocument();
+  });
+
+  it('a non-truncated response renders no truncation notice', async () => {
+    const owned = toSummary(AGENT_OWNED);
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [owned], total: 1, truncated: false },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('demo');
+    expect(screen.queryByText('Agent list truncated')).not.toBeInTheDocument();
+  });
   it('a pendingNetworkRequests count renders the card badge; absent/0 renders none (#111)', async () => {
     const withBadge = {
       ...toSummary(AGENT_OWNED),
@@ -119,7 +151,10 @@ describe('Agents page', () => {
     };
     stubApi(
       authenticatedApi(undefined, {
-        'GET /api/agents': { status: 200, body: [withBadge, zero] },
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [withBadge, zero], total: 2, truncated: false },
+        },
       }),
     );
     renderWithProviders(<App />, { route: '/agents' });
@@ -136,7 +171,7 @@ describe('Agents page', () => {
     const owned = { ...toSummary(AGENT_OWNED), status: 'off' as const };
     stubApi(
       authenticatedApi(undefined, {
-        'GET /api/agents': { status: 200, body: [owned] },
+        'GET /api/agents': { status: 200, body: { agents: [owned], total: 1, truncated: false } },
       }),
     );
     renderWithProviders(<App />, { route: '/agents' });
@@ -153,14 +188,20 @@ describe('Agents page', () => {
     renderWithProviders(<App />, { route: '/agents' });
     expect(await screen.findByText('Could not load agents')).toBeInTheDocument();
     expect(screen.getByText('db down')).toBeInTheDocument();
-    handlers['GET /api/agents'] = { status: 200, body: [toSummary(AGENT_OWNED)] };
+    handlers['GET /api/agents'] = {
+      status: 200,
+      body: { agents: [toSummary(AGENT_OWNED)], total: 1, truncated: false },
+    };
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByText('demo')).toBeInTheDocument();
   });
 
   it('refresh error keeps the cards and shows a warning alert', async () => {
     const handlers = authenticatedApi(undefined, {
-      'GET /api/agents': { status: 200, body: [toSummary(AGENT_OWNED)] },
+      'GET /api/agents': {
+        status: 200,
+        body: { agents: [toSummary(AGENT_OWNED)], total: 1, truncated: false },
+      },
     });
     stubApi(handlers);
     renderWithProviders(<App />, { route: '/agents' });
@@ -194,7 +235,10 @@ describe('Agents page', () => {
       ),
     );
     handlers['POST /api/agents'] = { status: 201, body: created };
-    handlers['GET /api/agents'] = { status: 200, body: [created] };
+    handlers['GET /api/agents'] = {
+      status: 200,
+      body: { agents: [created], total: 1, truncated: false },
+    };
     fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(await screen.findByText('demo created')).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Create agent' })).not.toBeInTheDocument();
@@ -203,7 +247,7 @@ describe('Agents page', () => {
   it('delete flow: switch on, confirm sends ?deleteData=true and toasts', async () => {
     const owned = toSummary(AGENT_OWNED);
     const handlers = authenticatedApi(undefined, {
-      'GET /api/agents': { status: 200, body: [owned] },
+      'GET /api/agents': { status: 200, body: { agents: [owned], total: 1, truncated: false } },
     });
     stubApi(handlers);
     renderWithProviders(<App />, { route: '/agents' });
@@ -211,7 +255,7 @@ describe('Agents page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Delete demo' }));
     fireEvent.click(screen.getByLabelText("Also delete the agent's data"));
     handlers[`DELETE /api/agents/${owned.id}?deleteData=true`] = { status: 204 };
-    handlers['GET /api/agents'] = { status: 200, body: [] };
+    handlers['GET /api/agents'] = { status: 200, body: { agents: [], total: 0, truncated: false } };
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
     expect(await screen.findByText('demo deleted')).toBeInTheDocument();
     // Proves `refresh()` actually re-renders the list, not just the toast
@@ -224,14 +268,20 @@ describe('Agents page', () => {
     const owned = toSummary(AGENT_OWNED);
     const shared = toSummary(AGENT_SHARED);
     const handlers = authenticatedApi(undefined, {
-      'GET /api/agents': { status: 200, body: [owned, shared] },
+      'GET /api/agents': {
+        status: 200,
+        body: { agents: [owned, shared], total: 2, truncated: false },
+      },
     });
     stubApi(handlers);
     renderWithProviders(<App />, { route: '/agents' });
     await screen.findByText('demo');
     fireEvent.click(screen.getByRole('button', { name: 'Delete demo' }));
     handlers[`DELETE /api/agents/${owned.id}?deleteData=false`] = { status: 204 };
-    handlers['GET /api/agents'] = { status: 200, body: [shared] };
+    handlers['GET /api/agents'] = {
+      status: 200,
+      body: { agents: [shared], total: 1, truncated: false },
+    };
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
     await screen.findByText('demo deleted');
     expect(screen.queryByText('demo')).not.toBeInTheDocument();
@@ -243,12 +293,15 @@ describe('Agents page', () => {
   it('transition toast: a status change on refresh shows the running toast', async () => {
     const owned = toSummary(AGENT_OWNED);
     const handlers = authenticatedApi(undefined, {
-      'GET /api/agents': { status: 200, body: [owned] },
+      'GET /api/agents': { status: 200, body: { agents: [owned], total: 1, truncated: false } },
     });
     stubApi(handlers);
     renderWithProviders(<App />, { route: '/agents' });
     await screen.findByText('demo');
-    handlers['GET /api/agents'] = { status: 200, body: [{ ...owned, status: 'running' }] };
+    handlers['GET /api/agents'] = {
+      status: 200,
+      body: { agents: [{ ...owned, status: 'running' }], total: 1, truncated: false },
+    };
     const { refresh } = await import('../lib/agentStore');
     await act(async () => {
       await refresh();
@@ -267,7 +320,10 @@ describe('Agents page', () => {
     };
     stubApi(
       authenticatedApi(undefined, {
-        'GET /api/agents': { status: 200, body: [blocked, none, working] },
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [blocked, none, working], total: 3, truncated: false },
+        },
       }),
     );
     renderWithProviders(<App />, { route: '/agents' });
@@ -293,7 +349,10 @@ describe('Agents page', () => {
     const none = { ...toSummary(AGENT_SHARED), name: 'age-none', presence: null };
     stubApi(
       authenticatedApi(undefined, {
-        'GET /api/agents': { status: 200, body: [working, none] },
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [working, none], total: 2, truncated: false },
+        },
       }),
     );
     renderWithProviders(<App />, { route: '/agents' });
@@ -332,7 +391,10 @@ describe('Agents page', () => {
     };
     stubApi(
       authenticatedApi(undefined, {
-        'GET /api/agents': { status: 200, body: [long, fresh] },
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [long, fresh], total: 2, truncated: false },
+        },
       }),
     );
     renderWithProviders(<App />, { route: '/agents' });
@@ -373,7 +435,10 @@ describe('Agents page', () => {
     );
     stubApi(
       authenticatedApi(undefined, {
-        'GET /api/agents': { status: 200, body: [doneUnseen, doneSeen] },
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [doneUnseen, doneSeen], total: 2, truncated: false },
+        },
       }),
     );
     renderWithProviders(<App />, { route: '/agents' });
@@ -396,14 +461,14 @@ describe('Agents page', () => {
   it('presence toast: entering blocked fires the "waiting for you" warning', async () => {
     const owned = toSummary(AGENT_OWNED);
     const handlers = authenticatedApi(undefined, {
-      'GET /api/agents': { status: 200, body: [owned] },
+      'GET /api/agents': { status: 200, body: { agents: [owned], total: 1, truncated: false } },
     });
     stubApi(handlers);
     renderWithProviders(<App />, { route: '/agents' });
     await screen.findByText('demo');
     handlers['GET /api/agents'] = {
       status: 200,
-      body: [{ ...owned, presence: makePresence() }],
+      body: { agents: [{ ...owned, presence: makePresence() }], total: 1, truncated: false },
     };
     const { refresh } = await import('../lib/agentStore');
     await act(async () => {
@@ -426,23 +491,32 @@ describe('Agents page', () => {
     };
     const blocked = { ...owned, presence: makePresence() };
     const handlers = authenticatedApi(undefined, {
-      'GET /api/agents': { status: 200, body: [owned] },
+      'GET /api/agents': { status: 200, body: { agents: [owned], total: 1, truncated: false } },
     });
     stubApi(handlers);
     renderWithProviders(<App />, { route: '/agents' });
     await screen.findByText('flap-bot');
-    handlers['GET /api/agents'] = { status: 200, body: [blocked] };
+    handlers['GET /api/agents'] = {
+      status: 200,
+      body: { agents: [blocked], total: 1, truncated: false },
+    };
     const { refresh } = await import('../lib/agentStore');
     await act(async () => {
       await refresh();
     });
     expect(await screen.findByText('flap-bot needs you')).toBeInTheDocument();
     // Flap: leave blocked and re-enter within the 60 s window.
-    handlers['GET /api/agents'] = { status: 200, body: [owned] };
+    handlers['GET /api/agents'] = {
+      status: 200,
+      body: { agents: [owned], total: 1, truncated: false },
+    };
     await act(async () => {
       await refresh();
     });
-    handlers['GET /api/agents'] = { status: 200, body: [blocked] };
+    handlers['GET /api/agents'] = {
+      status: 200,
+      body: { agents: [blocked], total: 1, truncated: false },
+    };
     await act(async () => {
       await refresh();
     });
@@ -453,7 +527,14 @@ describe('Agents page', () => {
   });
   it('clicking the demo link navigates to /agents/<id>', async () => {
     const owned = toSummary(AGENT_OWNED);
-    stubApi(authenticatedApi(undefined, { 'GET /api/agents': { status: 200, body: [owned] } }));
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [owned], total: 1, truncated: false },
+        },
+      }),
+    );
     renderWithProviders(<App />, { route: '/agents' });
     await screen.findByText('demo');
     fireEvent.click(screen.getByRole('link', { name: 'demo' }));
@@ -472,7 +553,10 @@ describe('Agents header quota count (#94)', () => {
     const shared = { ...toSummary(AGENT_SHARED), role: 'shared' as const };
     stubApi(
       authenticatedApi(undefined, {
-        'GET /api/agents': { status: 200, body: [owned, shared] },
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [owned, shared], total: 2, truncated: false },
+        },
         'GET /api/quotas': {
           status: 200,
           body: {
@@ -492,7 +576,7 @@ describe('Agents header quota count (#94)', () => {
     const owned = { ...toSummary(AGENT_OWNED), role: 'owner' as const };
     stubApi(
       authenticatedApi(ME_ADMIN, {
-        'GET /api/agents': { status: 200, body: [owned] },
+        'GET /api/agents': { status: 200, body: { agents: [owned], total: 1, truncated: false } },
       }),
     );
     renderWithProviders(<App />, { route: '/agents' });

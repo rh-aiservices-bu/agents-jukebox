@@ -105,6 +105,11 @@ export const AGENT_DESCRIPTION_MAX_LENGTH = 500;
 export const AGENT_PRINCIPAL_MAX_LENGTH = 255;
 export const AGENT_SHARES_MAX = 100;
 
+// #183 — the hard cap on GET /api/agents results (decision 2026-11-12):
+// a load bound, not a browsing surface — no offset, no second page.
+// The default `limit` IS this cap; larger values clamp to it.
+export const AGENTS_LIST_MAX = 500;
+
 export interface AgentSummary extends Agent {
   status: AgentStatus;
   role: AgentRole;
@@ -117,6 +122,16 @@ export interface AgentSummary extends Agent {
   // live presence (pod not running / no session / nothing fresh);
   // object = live presence.
   presence?: AgentPresence | null;
+}
+
+// #183 — the GET /api/agents envelope (decision 2026-11-12): `agents` is
+// the same per-item shape as before (AgentSummary[]); `total` is the
+// untruncated count of agents the caller may see (SELECT COUNT over the
+// same visibility predicate); `truncated` = total > agents.length.
+export interface AgentListResponse {
+  agents: AgentSummary[];
+  total: number;
+  truncated: boolean;
 }
 
 export interface AgentDetail extends AgentSummary {

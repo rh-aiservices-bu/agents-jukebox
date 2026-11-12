@@ -58,6 +58,12 @@ export { AGENT_LABEL_KEY };
 export const AGENT_KIND_LABEL_KEY = 'agents-jukebox.io/kind';
 export const AGENT_KIND_LABEL_VALUE = 'agent';
 
+// #183 — the statusMap cache's TTL (decision 2026-11-12: 3000 ms, inside the
+// issue's stated 2–5 s window; code constant, no Helm knob). The 5 s list
+// poll, the collector's 5 s tick, checkRunningCap and GET /api/quotas then
+// collapse to ≤1 gateway sweep per 3 s window.
+const STATUS_MAP_TTL_MS = 3_000;
+
 // --- loadAgentRuntimeConfig (AGENT_SANDBOX_DELETE_TIMEOUT_MS) --------------
 
 export interface AgentRuntimeConfig {
@@ -457,6 +463,10 @@ export function createAgentRuntime(deps: {
   // loadAgentLockConfig). Required like `deleteTimeoutMs`: a forgotten
   // wiring is a compile error, not an unbounded queue.
   lockWaitMs: number;
+  // #183 — the statusMap cache's TTL, test-injectable like
+  // network-request-counts.ts's ttlMs. Optional with the compiled-in
+  // 3000 default; production never passes it (index.ts unchanged).
+  statusMapCacheMs?: number;
 }): AgentRuntime {
   const {
     gateway,
@@ -469,6 +479,7 @@ export function createAgentRuntime(deps: {
     getHarness,
     deleteTimeoutMs,
     lockWaitMs,
+    statusMapCacheMs,
   } = deps;
 
   // #179 — the ONE lock wrapping site: a lock-wait expiry becomes the
@@ -936,6 +947,94 @@ export function createAgentRuntime(deps: {
     }
   }
 
+  // #183 — single-flight short-TTL cache over the curated kind-selector
+  // sweep. One entry + generation counter (the network-ceiling.ts pattern):
+  // invalidate() keeps the value but expires it, and a read that started
+  // before an invalidate is discarded rather than cached. Beyond the
+  // exemplar: single-flight promise dedup — the WRAPPED promise (the
+  // warm-failure stale-serve catch included, review r1 MED) is what
+  // same-generation callers share, so a joiner of a failing sweep is
+  // served the last-known map instead of the rejection — and a caller
+  // arriving during a SUPERSEDED sweep starts a fresh one instead of
+  // joining the stale promise (so checkRunningCap after a start never
+  // joins a pre-start map).
+  const statusMapTtlMs = statusMapCacheMs ?? STATUS_MAP_TTL_MS;
+  let statusMapEntry: { value: Map<string, SandboxSummary>; expiresAt: number } | undefined;
+  let statusMapGeneration = 0;
+  let statusMapInFlight: Promise<Map<string, SandboxSummary>> | null = null;
+  let statusMapInFlightGeneration = 0;
+
+  function invalidateStatusMapCache(): void {
+    statusMapGeneration += 1;
+    // Keep the value, expire it (network-ceiling.ts invalidate): a transient
+    // read failure right after a lifecycle mutation serves the last-known
+    // map (warm failure) instead of a cold throw.
+    if (statusMapEntry !== undefined) {
+      statusMapEntry = { value: statusMapEntry.value, expiresAt: 0 };
+    }
+  }
+  async function cachedStatusMap(): Promise<Map<string, SandboxSummary>> {
+    const now = Date.now();
+    const entry = statusMapEntry;
+    if (entry !== undefined && entry.expiresAt > now) {
+      return entry.value;
+    }
+    if (statusMapInFlight !== null && statusMapInFlightGeneration === statusMapGeneration) {
+      return statusMapInFlight; // same-generation callers share one resolution
+    }
+    const startedAt = statusMapGeneration;
+    // The WRAPPED promise goes in the single-flight slot (review r1 MED:
+    // joiners of a failing sweep must share the warm-failure stale-serve,
+    // not receive the raw rejection). The slot clear lives OUTSIDE the
+    // body, attached to the settled promise AFTER the assignment (review
+    // r2 LOW): a clear inside the body would run before the assignment
+    // if listSandboxes ever threw synchronously, and the slot would keep
+    // the permanently-rejected promise for the whole generation (every
+    // later caller joins it; 500s until the next lifecycle mutation).
+    const wrapped = (async (): Promise<Map<string, SandboxSummary>> => {
+      try {
+        const list = await gateway.listSandboxes({
+          labelSelector: `${AGENT_KIND_LABEL_KEY}=${AGENT_KIND_LABEL_VALUE}`,
+        });
+        const value = new Map(list.map((s) => [s.name, s]));
+        if (startedAt === statusMapGeneration) {
+          statusMapEntry = { value, expiresAt: Date.now() + statusMapTtlMs };
+        }
+        // Superseded mid-flight: return the answer to THIS caller, never
+        // cache it (the network-ceiling race rule) — the next caller sweeps.
+        return value;
+      } catch (err) {
+        const prior = statusMapEntry;
+        if (prior === undefined) {
+          throw err; // cold failure — the list route's try/catch degrades to 'error' per agent
+        }
+        // Warm failure: serve the last-known map, one warn, never a throw
+        // (console.warn — runtime.ts has no injected logger; same convention
+        // as createSandbox's warns).
+        console.warn(
+          `agent statusMap refresh failed — serving the last-known map: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+        return prior.value;
+      }
+    })();
+    statusMapInFlight = wrapped;
+    statusMapInFlightGeneration = startedAt;
+    // Identity-gated clear: a superseded sweep never clears a newer
+    // sweep's slot. `.catch(() => {})` silences only the DERIVED promise
+    // (unhandledRejection — the client.ts convention); real awaiters of
+    // `wrapped` still receive the rejection.
+    void wrapped
+      .finally(() => {
+        if (statusMapInFlightGeneration === startedAt) {
+          statusMapInFlight = null;
+        }
+      })
+      .catch(() => {});
+    return wrapped;
+  }
+
   return {
     async statusOf(agent) {
       // #80 round-1 fix: no longer swallows the error here (it used to
@@ -946,16 +1045,40 @@ export function createAgentRuntime(deps: {
       const sandbox = await getSandboxOrNull(agent.sandboxName);
       return projectAgentStatus(sandbox, agent.id);
     },
-    async statusMap() {
-      const list = await gateway.listSandboxes({
-        labelSelector: `${AGENT_KIND_LABEL_KEY}=${AGENT_KIND_LABEL_VALUE}`,
-      });
-      return new Map(list.map((s) => [s.name, s]));
+    statusMap: () => cachedStatusMap(),
+    // #183 — every wrapper invalidates in a `finally` (boundary r1 LOW):
+    // `start` can throw after the gateway created the sandbox and
+    // `recreate` after deleteAndWait+bumpGeneration — the map must expire
+    // on the failure path too, not only on success. Invalidate is cheap
+    // and idempotent (over-invalidating costs one extra sweep at worst).
+    start: async (agent) => {
+      try {
+        return await start(agent);
+      } finally {
+        invalidateStatusMapCache();
+      }
     },
-    start,
-    stop,
-    recreate,
-    remove,
+    stop: async (agent) => {
+      try {
+        return await stop(agent);
+      } finally {
+        invalidateStatusMapCache();
+      }
+    },
+    recreate: async (agent) => {
+      try {
+        return await recreate(agent);
+      } finally {
+        invalidateStatusMapCache();
+      }
+    },
+    remove: async (agent) => {
+      try {
+        await remove(agent);
+      } finally {
+        invalidateStatusMapCache();
+      }
+    },
     applyNetworkPolicy,
   };
 }
