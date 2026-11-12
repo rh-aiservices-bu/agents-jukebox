@@ -236,6 +236,85 @@ describe('GATEWAY_RPC_* (#181)', () => {
   );
 });
 
+describe('abuse bounds (#184)', () => {
+  it('each knob parses a valid value', async () => {
+    const config = await loadWith({
+      CREDENTIAL_MAX_PER_AGENT: '25',
+      TERM_MAX_SOCKETS_PER_AGENT: '5',
+      TERM_MAX_SOCKETS_PER_USER: '12',
+      TICKET_MAX_ENTRIES: '20000',
+    });
+    expect(config.credentialMaxPerAgent).toBe(25);
+    expect(config.termMaxSocketsPerAgent).toBe(5);
+    expect(config.termMaxSocketsPerUser).toBe(12);
+    expect(config.ticketMaxEntries).toBe(20_000);
+  });
+
+  it('defaults apply when absent (20/3/8/10000)', async () => {
+    const absent = await loadWith({});
+    expect(absent.credentialMaxPerAgent).toBe(20);
+    expect(absent.termMaxSocketsPerAgent).toBe(3);
+    expect(absent.termMaxSocketsPerUser).toBe(8);
+    expect(absent.ticketMaxEntries).toBe(10_000);
+  });
+
+  it("'' defaults the 0-allowed loader and fails loud on the positiveIntEnv knobs", async () => {
+    // loadCredentialMaxPerAgent: absent/'' ⇒ 20 (the loadPresencePollMs contract).
+    const empty = await loadWith({ CREDENTIAL_MAX_PER_AGENT: '' });
+    expect(empty.credentialMaxPerAgent).toBe(20);
+    // positiveIntEnv (UNCHANGED, shared with TERM_MAX_FRAME_BYTES/GATEWAY_RPC_*):
+    // '' is Number('') = 0 → not a valid positive integer. Defaults come from
+    // the unset case only.
+    await expect(loadWith({ TERM_MAX_SOCKETS_PER_AGENT: '' })).rejects.toThrow(
+      'TERM_MAX_SOCKETS_PER_AGENT value  is not a valid positive integer',
+    );
+    await expect(loadWith({ TERM_MAX_SOCKETS_PER_USER: '' })).rejects.toThrow(
+      'TERM_MAX_SOCKETS_PER_USER value  is not a valid positive integer',
+    );
+    await expect(loadWith({ TICKET_MAX_ENTRIES: '' })).rejects.toThrow(
+      'TICKET_MAX_ENTRIES value  is not a valid positive integer',
+    );
+  });
+
+  it('CREDENTIAL_MAX_PER_AGENT=0 parses to 0 (the disabled value)', async () => {
+    const config = await loadWith({ CREDENTIAL_MAX_PER_AGENT: '0' });
+    expect(config.credentialMaxPerAgent).toBe(0);
+  });
+
+  it('the positive-int knobs reject 0 (a terminal/ticket bound of 0 is nonsense)', async () => {
+    await expect(loadWith({ TERM_MAX_SOCKETS_PER_AGENT: '0' })).rejects.toThrow(
+      'TERM_MAX_SOCKETS_PER_AGENT value 0 is not a valid positive integer',
+    );
+    await expect(loadWith({ TERM_MAX_SOCKETS_PER_USER: '0' })).rejects.toThrow(
+      'TERM_MAX_SOCKETS_PER_USER value 0 is not a valid positive integer',
+    );
+    await expect(loadWith({ TICKET_MAX_ENTRIES: '0' })).rejects.toThrow(
+      'TICKET_MAX_ENTRIES value 0 is not a valid positive integer',
+    );
+  });
+
+  it('garbage fails loud with the exact message shapes', async () => {
+    // The 0-allowed loader (the loadPresencePollMs shape).
+    for (const bad of ['-1', 'abc', '1.5']) {
+      await expect(loadWith({ CREDENTIAL_MAX_PER_AGENT: bad })).rejects.toThrow(
+        `CREDENTIAL_MAX_PER_AGENT value ${bad} is not an integer between 0 and 1000000`,
+      );
+    }
+    // The three positiveIntEnv knobs (the GATEWAY_RPC_* shape).
+    for (const bad of ['-1', 'abc', '1.5']) {
+      await expect(loadWith({ TERM_MAX_SOCKETS_PER_AGENT: bad })).rejects.toThrow(
+        `TERM_MAX_SOCKETS_PER_AGENT value ${bad} is not a valid positive integer`,
+      );
+      await expect(loadWith({ TERM_MAX_SOCKETS_PER_USER: bad })).rejects.toThrow(
+        `TERM_MAX_SOCKETS_PER_USER value ${bad} is not a valid positive integer`,
+      );
+      await expect(loadWith({ TICKET_MAX_ENTRIES: bad })).rejects.toThrow(
+        `TICKET_MAX_ENTRIES value ${bad} is not a valid positive integer`,
+      );
+    }
+  });
+});
+
 describe('AGENT_NETWORK_GLOBAL_ALLOW (#86)', () => {
   it('defaults to the open ceiling when absent or empty', async () => {
     expect((await loadWith({})).networkGlobalAllow).toEqual(['*']);

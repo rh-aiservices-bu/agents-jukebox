@@ -489,18 +489,25 @@ outcome unknown — #181, or another lifecycle/config operation held this
 agent's per-agent lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; in the
 lock-wait case the queued start is CANCELLED, not deferred, and a retry
 starts fresh — #179); 409
-`sandbox_name_conflict`; 500 `agent_env_invalid` (the shared/derived env
-failed composition — the message never embeds the gateway's own cause
-text, CWE-209); 500 `internal` (the route's generic catch-all for any
-unexpected handler failure — including the agent PVC's existence lookup
-failing, which is fail-closed: the sandbox is never admitted against
-unknown
-storage); 502 `volume_provision_failed` (the agent PVC was missing — a
-create cut between the row commit and the provision, #180 — and the
-re-provision attempt failed; the PVC is re-provisioned from the
-per-harness catalog `volume_size`, `AGENT_VOLUME_SIZE` fallback); 507
+`sandbox_name_conflict`; 502
+`agent_runtime_failed`; 504 `agent_runtime_timeout`; 500
+`agent_env_invalid` (the shared/derived env failed composition — the
+message never embeds the gateway's own cause text, CWE-209); 500
+`internal` (the route's generic catch-all for any unexpected handler
+failure — including the agent PVC's existence lookup failing, which is
+fail-closed: the sandbox is never admitted against unknown storage);
+502 `volume_provision_failed` (the agent PVC was missing — a create cut
+between the row commit and the provision, #180 — and the re-provision
+attempt failed; the PVC is re-provisioned from the per-harness catalog
+`volume_size`, `AGENT_VOLUME_SIZE` fallback); 507
 `storage_quota_exceeded` (the namespace storage `ResourceQuota` refused
-the re-provision). Unlike the create route, the agent row PREDATES the
+the re-provision); 429
+`rate_limited` (#184 — the caller's `sub`-keyed bucket, 10 requests per
+60 s window per route, admins included; every counted response carries
+`x-ratelimit-limit` (the bucket max), `x-ratelimit-remaining` and
+`x-ratelimit-reset` (window remainder in seconds), and a refused one
+adds `Retry-After` in seconds; the body is the unified shape).
+Unlike the create route, the agent row PREDATES the
 request and is never rolled back — a failed start leaves the agent
 startable-retryable; a 409 `create_failed` from the API server means a
 concurrent start healed the PVC first and the request proceeds. The
@@ -517,13 +524,12 @@ Request body: none (empty JSON object).
 
 Success: 202 `AgentDetail` with the projected post-action `status`.
 
-Errors: 409 `agent_busy` when another lifecycle/config operation holds the
-per-agent lock past `AGENT_LOCK_WAIT_TIMEOUT_MS` (stop acquires the same
-per-agent lock; #179), plus the generic failure set shared by every
-authenticated agent route (the auth gate's 401/403/404, the catch-all
-500 `internal`); the PVC-heal codes (502 `volume_provision_failed`,
-507 `storage_quota_exceeded`) do NOT apply — stop never provisions (the
-self-heal runs on start and recreate only).
+Errors: same set as `start` above — including the `agent_busy` lock-wait
+cause (stop acquires the same per-agent lock; #179) and the 429
+`rate_limited` bucket (10/60 s, #184; the `x-ratelimit-*` headers as on
+`start`) — EXCEPT the PVC-heal codes (502 `volume_provision_failed`,
+507 `storage_quota_exceeded`): stop never provisions (the #180 self-heal
+runs on start and recreate only).
 
 ### `POST /api/agents/:id/recreate`
 
@@ -558,7 +564,9 @@ including while the recreate waited for the per-agent lock (#179); the
 `agent_busy` lock-wait cause applies here too (recreate acquires the
 same per-agent lock), and as with start/DELETE/config-PUT the 409'd
 queued work is CANCELLED, not deferred — the recreate never runs after
-the 409, and a retry starts fresh (#179).
+the 409, and a retry starts fresh (#179). Recreate is also rate-limited
+(429 `rate_limited`, 10/60 s, #184; the `x-ratelimit-*` headers as on
+`start`).
 
 ### `POST /api/agents/:id/term/ticket`
 
@@ -582,7 +590,11 @@ Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (malformed id,
 unknown agent, or a stranger); 409 `agent_not_running` (resolved and
 authorized, but `status !== 'running'` at mint time); 502
 `agent_runtime_failed` (the live status projection itself threw); 503
-`auth_unavailable` (tickets not configured for this deployment). A
+`auth_unavailable` (tickets not configured for this deployment); 429
+`rate_limited` (#184 — the caller's `sub`-keyed bucket, 30 mints per
+60 s, admins included; the response carries a `Retry-After` header in
+seconds and the body is the unified shape — the `x-ratelimit-*` headers
+as on `start`). A
 successful mint does not guarantee the agent is still `running` by the
 time the websocket upgrades — the upgrade re-checks and answers 4409
 after the handshake if it is not (overview.md § Websocket).
@@ -672,7 +684,13 @@ precedence; no row is inserted, no provider created, no value
 registered); 502 `credential_ceiling_unavailable` (the ceiling read
 failed before any row or gateway call — fail-closed, never a silently
 unvetted 201); 409 `credential_name_taken` (the per-agent
-label unique); 502 `credential_provider_failed` (the profile import or
+label unique); 409 `credential_limit_reached` (the per-agent count cap,
+`CREDENTIAL_MAX_PER_AGENT`, default 20, 0 = off — #184; the caller
+resolves it by deleting a credential). Order at create: the admin
+ceiling check FIRST (fail-closed, nothing written), then the counted
+insert (count checked inside the same transaction that inserts the
+row), and only then the gateway calls — ADR-012's row-before-gateway
+ordering holds; 502 `credential_provider_failed` (the profile import or
 provider create failed; the row and any gateway state are compensated);
 500.
 
@@ -1154,9 +1172,15 @@ Not a Fastify route — the raw `http.Server 'upgrade'` listener, outside
 the session gate. Takes the ticket minted above in the `ticket` query
 param. Pre-upgrade HTTP rejections are raw responses with no 101:
 401/403 (Origin, ticket, path binding), 404 `agent_not_found` (fresh-row
-re-check), 500 `internal`, and 503 `agent_lookup_timeout` when the
-fresh-row re-check has not finished within 5 s (#152). The last is
-distinct from the mint route's 503 `auth_unavailable`. Malformed requests
+re-check), 500 `internal`, 503 `agent_lookup_timeout` when the
+fresh-row re-check has not finished within 5 s (#152), and 503
+`terminal_limit_reached` when a connection cap is full (#184 —
+`TERM_MAX_SOCKETS_PER_AGENT` per agent, admins included;
+`TERM_MAX_SOCKETS_PER_USER` per non-admin user, admins exempt from the
+per-user bound only, ADR-011; a closed socket frees its slot). The
+lookup-timeout 503 is distinct from the mint route's 503
+`auth_unavailable`; both 503s are distinct rejections on the same raw
+path. Malformed requests
 and a peer gone during the re-check are dropped without a response. A
 browser cannot read these statuses and sees an abnormal close. An
 attached socket is closed `4403` `TERM_CLOSE_REVOKED` when a share

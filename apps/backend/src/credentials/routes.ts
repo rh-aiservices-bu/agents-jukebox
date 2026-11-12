@@ -69,6 +69,10 @@ export interface CredentialRouteDeps {
   // wiring: absent = the `networkGlobalAllow` fallback above, so DB-free
   // test apps behave as before.
   networkCeiling?: NetworkCeilingProvider;
+  // #184 — the per-agent credential cap. REQUIRED (the
+  // `networkGlobalAllow` precedent): a forgotten wiring compiles nowhere.
+  // 0 = the cap is disabled (the limits.ts 0-semantics).
+  credentialMaxPerAgent: number;
 }
 
 export const CREDENTIAL_BODY_MAX_BYTES = 64 * 1024;
@@ -98,6 +102,13 @@ const CREDENTIAL_DELETE_FAILED: AgentErrorBody = agentError(
 const CREDENTIAL_CEILING_UNAVAILABLE: AgentErrorBody = agentError(
   'credential_ceiling_unavailable',
   "the administrator's network policy could not be read; the credential was not created",
+);
+// #184 — the per-agent credential cap (409, the caller can resolve it
+// by deleting a credential; the same resolution class as
+// credential_name_taken).
+const CREDENTIAL_LIMIT_REACHED: AgentErrorBody = agentError(
+  'credential_limit_reached',
+  'the agent already has the maximum number of credentials; delete one to add another',
 );
 // #177 — the refused body is built inline per refusal (the message names
 // the refused hosts: hosts are non-secret — the list response already
@@ -149,6 +160,7 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
     getHarness,
     networkGlobalAllow,
     networkCeiling,
+    credentialMaxPerAgent,
   } = deps;
 
   // 1. List — shared may read (requireOwner: false). Never `providerName`,
@@ -224,17 +236,36 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
       try {
         let row: AgentCredential;
         try {
-          row = await store.insert({
-            id: credentialId,
-            agentId: req.params.id,
-            name: fields.name,
-            providerName,
-            hosts: fields.hosts,
-            envVar: fields.envVar,
-          });
+          // #184 — D1: `credentialMaxPerAgent === 0` = the cap is disabled
+          // (the limits.ts 0-semantics); otherwise the counted insert, at
+          // the exact row-before-gateway position (ADR-012 § Design 6).
+          row =
+            credentialMaxPerAgent === 0
+              ? await store.insert({
+                  id: credentialId,
+                  agentId: req.params.id,
+                  name: fields.name,
+                  providerName,
+                  hosts: fields.hosts,
+                  envVar: fields.envVar,
+                })
+              : await store.insertWithinLimit(
+                  {
+                    id: credentialId,
+                    agentId: req.params.id,
+                    name: fields.name,
+                    providerName,
+                    hosts: fields.hosts,
+                    envVar: fields.envVar,
+                  },
+                  credentialMaxPerAgent,
+                );
         } catch (err) {
           if (err instanceof Error && err.name === 'AgentCredentialNameTakenError') {
             return reply.code(409).send(CREDENTIAL_NAME_TAKEN);
+          }
+          if (err instanceof Error && err.name === 'AgentCredentialLimitError') {
+            return reply.code(409).send(CREDENTIAL_LIMIT_REACHED);
           }
           throw err;
         }

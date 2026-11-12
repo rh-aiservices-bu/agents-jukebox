@@ -10,6 +10,23 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- Abuse bounds (#184, M10.5): a per-agent credential cap —
+  `CREDENTIAL_MAX_PER_AGENT` (default 20, 0 = off) enforced by a counted
+  insert (`insertAgentCredentialWithinLimit`, the `createAgentWithinLimit`
+  exemplar: BEGIN → the agent row locked `FOR NO KEY UPDATE` → count →
+  insert → COMMIT) at the same row-before-gateway position, answering
+  `409 credential_limit_reached`; terminal websocket connection caps —
+  `TERM_MAX_SOCKETS_PER_AGENT` (3, admins included) and
+  `TERM_MAX_SOCKETS_PER_USER` (8, admins exempt from the per-user bound
+  only, ADR-011) answered as a raw pre-handshake `503
+  terminal_limit_reached`, a closed socket freeing its slot; the in-memory
+  ticket map bounded at `TICKET_MAX_ENTRIES` (10000) with evict-oldest (no
+  refuse-new path, `TicketStore` unchanged); and sub-keyed per-route rate
+  limits (`@fastify/rate-limit`, 60 s buckets: start/stop/recreate 10/min,
+  ticket mint 30/min, credential POST deliberately not limited) answering
+  `429 rate_limited` in the unified error shape with a `Retry-After`
+  header. Chart: the nil-safe `consoleLimits.*` env blocks. Admins are
+  NOT exempt from the rate limits (D3).
 - Activity stamps on agent cards (#204, M12 12.5): the state's age
   (`just now` / `Nm` / `Nh`, muted beside the presence chip from
   #201's `lastActivityAt`, null on missing/invalid stamps, future

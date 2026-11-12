@@ -382,7 +382,9 @@ amendment; realm setup in
   `origin_mismatch`.
 - **Websocket** — one in-memory, single-use, 30 s ticket store
   (`auth/tickets.ts`, a `TermTicketBinding` with the single variant
-  `kind: 'agent'`), minted only by `POST /api/agents/:id/term/ticket`
+  `kind: 'agent'`, bounded at `TICKET_MAX_ENTRIES` with evict-oldest —
+  #184; a full map costs the oldest ticket one re-mint), minted only by
+  `POST /api/agents/:id/term/ticket`
   (`requireOwner: false` — owner, shared principal or admin; 404 for a
   stranger or a missing agent, 409 `agent_not_running` unless the agent
   is `running`, both at mint time) opens `/term/<agentId>?ticket=…`
@@ -462,7 +464,10 @@ failed handshake's status, so the mint route, which does answer a plain
 409, is the only HTTP-readable gate for it): a bad Origin or a
 missing/expired/reused/mismatched ticket answer a raw 401/403; a
 stranger, an unknown id, or an agent deleted or unshared since the mint
-(re-checked against a fresh row at upgrade) answer a raw 404; an
+(re-checked against a fresh row at upgrade) answer a raw 404; a full
+connection cap answers a raw 503 `terminal_limit_reached` (#184 —
+per-agent and per-user socket caps, the admin exempt from the per-user
+bound only, ADR-011); an
 unexpected failure during that re-check answers a raw 500; a re-check
 still pending 5 s after the upgrade reached it (`AGENT_LOOKUP_TIMEOUT_MS`,
 `term/term.ts`, #152) answers a raw 503 `agent_lookup_timeout` and closes

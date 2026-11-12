@@ -176,6 +176,15 @@ the grace (`agentRuntime.deleteTimeoutMs`, 45 s default) — a shutdown cut
 past the bound leaves it outcome-uncertain, and #179's per-agent lock/
 replay semantics own the retry.
 
+### `consoleLimits.*` (#184)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `consoleLimits.credentialMaxPerAgent` | `CREDENTIAL_MAX_PER_AGENT` | `20` | The per-agent credential cap: the counted insert answers `409 credential_limit_reached` (api.md § credential create) once an agent owns this many credentials. `0` = the cap is disabled — the ONLY knob here where 0 is valid. Accepted range 0–1000000 (integer, pattern `^(0&#124;[1-9][0-9]{0,6})$`); the backend fails loud at boot on anything else (a typoed value never silently disables the cap: the chart renders the raw string and the loader pattern-matches it). Nil-safe chart key: a release predating it renders nothing (backend default 20). |
+| `consoleLimits.termMaxSocketsPerAgent` | `TERM_MAX_SOCKETS_PER_AGENT` | `3` | The per-agent terminal websocket cap: the `/term` upgrade answers a raw `503 terminal_limit_reached` once this many live sockets exist on one agent. Accepted range: any positive integer — the backend fails loud at boot on `0` or a non-integer (`positiveIntEnv`). Nil-safe chart key: a release predating it renders nothing (backend default 3). |
+| `consoleLimits.termMaxSocketsPerUser` | `TERM_MAX_SOCKETS_PER_USER` | `8` | The per-user terminal websocket cap across all of a caller's agents; members of `console.auth.adminGroup` are exempt from THIS bound only (the per-agent cap above still stops an admin on a single agent — ADR-011). Same fail-loud contract and nil-safe chart key as `termMaxSocketsPerAgent` (backend default 8). |
+| `consoleLimits.ticketMaxEntries` | `TICKET_MAX_ENTRIES` | `10000` | The in-memory term-ticket map's bound: at capacity the store purges expired entries first, then evicts the oldest live ticket (one warn per eviction in the server log). A positive integer — the backend fails loud at boot on `0` or a non-integer. Per-pod state: correct while the console runs one replica (#101). The lifecycle/ticket rate limits (start/stop/recreate 10/min, ticket mint 30/min) are compiled-in constants, NOT tunable here. |
+
 ### `storageQuota.*` (#139)
 
 | Value | Env var | Default | Notes |

@@ -14,7 +14,13 @@ import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
 import { bindCredentialStore } from '../credentials/index.js';
 import type { AgentCredentialRowInput } from '../db/index.js';
-import { AgentCredentialNameTakenError, insertAgentCredential, upsertUser } from '../db/index.js';
+import {
+  AgentCredentialLimitError,
+  AgentCredentialNameTakenError,
+  insertAgentCredential,
+  insertAgentCredentialWithinLimit,
+  upsertUser,
+} from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
 import {
   createFakeAgentRuntime,
@@ -185,6 +191,96 @@ describeWithDatabase('agent credential store (integration)', () => {
     });
   });
 
+  // #184 — the counted insert (the createAgentWithinLimit exemplar
+  // agent-store.integration.test.ts's race/boundary shape).
+  it('counted insert under the cap returns the row; at the cap throws AgentCredentialLimitError with no row added', async () => {
+    await withCredentialsDb(async (pool) => {
+      const agentId = randomUUID();
+      await pool.query(
+        `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name)
+         VALUES ($1, 'cred-agent', '', 'owner-sub', 'ccbox', 'private', $2)`,
+        [agentId, `agent-${agentId}`],
+      );
+      const first = await insertAgentCredentialWithinLimit(
+        pool,
+        newCredentialInput({ agentId, name: 'one' }),
+        2,
+      );
+      expect(first.name).toBe('one');
+      const second = await insertAgentCredentialWithinLimit(
+        pool,
+        newCredentialInput({ agentId, name: 'two' }),
+        2,
+      );
+      expect(second.name).toBe('two');
+      // AT the cap: the next insert throws (name-discriminated) and adds nothing.
+      await expect(
+        insertAgentCredentialWithinLimit(pool, newCredentialInput({ agentId, name: 'three' }), 2),
+      ).rejects.toMatchObject({ name: 'AgentCredentialLimitError' });
+      const listed = await pool.query(
+        'SELECT count(*)::int AS n FROM agent_credentials WHERE agent_id = $1',
+        [agentId],
+      );
+      expect(listed.rows[0]?.n).toBe(2);
+    });
+  });
+
+  it('counted insert boundary: maxPerAgent=1 admits one and rejects the second', async () => {
+    await withCredentialsDb(async (pool) => {
+      const agentId = randomUUID();
+      await pool.query(
+        `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name)
+         VALUES ($1, 'cred-agent', '', 'owner-sub', 'ccbox', 'private', $2)`,
+        [agentId, `agent-${agentId}`],
+      );
+      await insertAgentCredentialWithinLimit(pool, newCredentialInput({ agentId, name: 'one' }), 1);
+      await expect(
+        insertAgentCredentialWithinLimit(pool, newCredentialInput({ agentId, name: 'two' }), 1),
+      ).rejects.toBeInstanceOf(AgentCredentialLimitError);
+    });
+  });
+
+  it('counted insert on a MISSING agent row rejects and the pool stays usable', async () => {
+    await withCredentialsDb(async (pool) => {
+      // No agents row at all: the lock query finds nothing → the plain-Error
+      // branch fires before any insert (fail-safe direction).
+      await expect(
+        insertAgentCredentialWithinLimit(pool, newCredentialInput({ agentId: randomUUID() }), 5),
+      ).rejects.toSatisfy(
+        (err: unknown) => !(err instanceof AgentCredentialLimitError) && err instanceof Error,
+      );
+      expect((await pool.query('SELECT 1')).rows.length).toBe(1);
+    });
+  });
+
+  it('concurrent counted inserts serialize: exactly one fulfils at cap 1', async () => {
+    await withCredentialsDb(async (pool) => {
+      const agentId = randomUUID();
+      await pool.query(
+        `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name)
+         VALUES ($1, 'cred-agent', '', 'owner-sub', 'ccbox', 'private', $2)`,
+        [agentId, `agent-${agentId}`],
+      );
+      const results = await Promise.allSettled([
+        insertAgentCredentialWithinLimit(pool, newCredentialInput({ agentId, name: 'r-one' }), 1),
+        insertAgentCredentialWithinLimit(pool, newCredentialInput({ agentId, name: 'r-two' }), 1),
+      ]);
+      const fulfilled = results.filter((r) => r.status === 'fulfilled');
+      const rejected = results.filter(
+        (r) =>
+          r.status === 'rejected' &&
+          (r.reason as { name?: string }).name === 'AgentCredentialLimitError',
+      );
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      const listed = await pool.query(
+        'SELECT count(*)::int AS n FROM agent_credentials WHERE agent_id = $1',
+        [agentId],
+      );
+      expect(listed.rows[0]?.n).toBe(1);
+    });
+  });
+
   it('DB absence (the anti-leak test): the relayed value never at rest over EVERY table/column', async () => {
     const s = await createTestSchema();
     try {
@@ -198,7 +294,11 @@ describeWithDatabase('agent credential store (integration)', () => {
           volumes: createFakeAgentVolumes(),
           limits: NO_AGENT_LIMIT,
           runtime: createFakeAgentRuntime(),
-          credentials: { store: bindCredentialStore(pool), gateway: createFakeCredentialGateway() },
+          credentials: {
+            store: bindCredentialStore(pool),
+            gateway: createFakeCredentialGateway(),
+            credentialMaxPerAgent: 20,
+          },
         },
       });
       try {

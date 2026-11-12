@@ -1,3 +1,4 @@
+import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import type { Pool } from 'pg';
 import type {
@@ -98,6 +99,10 @@ export interface CreateAppOptions {
         GatewayClient,
         'importPlatformProfiles' | 'createProvider' | 'deleteProvider' | 'deleteProviderProfile'
       >;
+      // #184 — the per-agent credential cap (REQUIRED inside the block:
+      // a forgotten wiring is a compile error, not an uncapped deployment;
+      // 0 = the cap is disabled, the limits.ts 0-semantics).
+      credentialMaxPerAgent: number;
     };
     // #201 — the presence poll interval; present = the list/detail routes
     // read `presence` through the store (absent = the field stays absent).
@@ -148,6 +153,32 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
   const app = Fastify({ logger: options?.logger ?? false });
 
   await registerAuth(app, options?.auth);
+
+  // #184 — sub-keyed rate limits on the lifecycle + ticket-mint routes
+  // (global:false: only decorated routes are limited). Registered AFTER
+  // registerAuth so the auth gate's onRequest hook has run before the
+  // limiter's preHandler: req.user is then set for every reached route and
+  // the keyGenerator fallback never fires in production (unauthenticated
+  // requests 401 earlier; the fallback only keeps DB-free test apps
+  // alive). The plugin sets the `retry-after` header itself when a bucket
+  // is hit; errorResponseBuilder returns a plain object carrying
+  // statusCode — Fastify hands the thrown value to the route's OWN
+  // errorHandler when one is registered (it is NOT sent verbatim there:
+  // agentRouteErrorHandler recognizes statusCode 429 + an `error` key and
+  // answers the unified rate_limited body — agents/routes.ts D-2), and
+  // only a route WITHOUT a custom errorHandler would hit Fastify's
+  // serializer. Any future limited route must carry the same
+  // recognition (or no custom errorHandler) or its 429 body is rewritten.
+  await app.register(rateLimit, {
+    global: false,
+    hook: 'preHandler',
+    keyGenerator: (req) => req.user?.sub ?? 'anonymous',
+    timeWindow: 60_000,
+    errorResponseBuilder: () => ({
+      statusCode: 429,
+      error: { code: 'rate_limited', message: 'too many requests; retry later' },
+    }),
+  });
 
   app.get('/api/health', async () => ({ status: 'ok' }));
   // #182 — real readiness for the kubelet: a SELECT 1 on the wired pool,
@@ -344,6 +375,8 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       // re-derivation — the agents-block locals stay in their block).
       networkGlobalAllow: agents.networkGlobalAllow ?? ['*'],
       networkCeiling: agents.networkCeiling,
+      // #184 — the per-agent credential cap.
+      credentialMaxPerAgent: credentials.credentialMaxPerAgent,
     });
   }
 

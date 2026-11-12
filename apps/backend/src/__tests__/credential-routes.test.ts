@@ -104,6 +104,9 @@ async function setup(opts?: {
   // provider: `resolveCeiling(undefined, fallback)`); only read when no
   // `networkCeiling` is given.
   networkGlobalAllowOnly?: readonly string[];
+  // #184 — the per-agent credential cap; default 20 (the compiled-in
+  // production default).
+  credentialMaxPerAgent?: number;
 }): Promise<Ctx> {
   const store = createMemoryAgentStore();
   const { agentA, agentB } = await seedAgentFixture(store);
@@ -126,7 +129,11 @@ async function setup(opts?: {
       // undefined = the open default) IS the env fallback.
       networkGlobalAllow: opts?.networkCeiling !== undefined ? ['*'] : opts?.networkGlobalAllowOnly,
       networkCeiling: opts?.networkCeiling,
-      credentials: { store: credStore, gateway },
+      credentials: {
+        store: credStore,
+        gateway,
+        credentialMaxPerAgent: opts?.credentialMaxPerAgent ?? 20,
+      },
       harnessStore,
     },
     logger: opts?.logger ? buildLoggerOptions('info', opts.logStream) : undefined,
@@ -938,6 +945,129 @@ describe('harness profile template (#90, 9.4)', () => {
 // refused even under an open ['*'] ceiling (#91 deny precedence); a cold
 // ceiling read is 502 `credential_ceiling_unavailable` with the store
 // untouched; and a profile template cannot smuggle hosts past the check.
+describe('per-agent credential cap (#184)', () => {
+  const CAP = 2;
+
+  it('201 at cap-1 (the store filled to cap-1, the POST is the last allowed)', async () => {
+    const capped = await setup({ credentialMaxPerAgent: CAP });
+    try {
+      for (const name of ['pre-1']) {
+        const seeded = await withSession(
+          capped.app,
+          OWNER,
+        )({
+          method: 'POST',
+          url: credUrl(capped.agentA),
+          payload: { ...VALID_BODY, name },
+        });
+        expect(seeded.statusCode).toBe(201);
+      }
+      // cap-1 rows seeded; the boundary POST is the last allowed insert.
+      const boundary = await withSession(
+        capped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(capped.agentA),
+        payload: { ...VALID_BODY, name: 'boundary' },
+      });
+      expect(boundary.statusCode).toBe(201);
+      expect(await capped.credStore.list(capped.agentA.id)).toHaveLength(CAP);
+    } finally {
+      await capped.app.close();
+    }
+  });
+
+  it('409 credential_limit_reached at the cap, no gateway call, no row', async () => {
+    const capped = await setup({ credentialMaxPerAgent: CAP });
+    try {
+      for (const name of ['pre-1', 'pre-2']) {
+        const seeded = await withSession(
+          capped.app,
+          OWNER,
+        )({
+          method: 'POST',
+          url: credUrl(capped.agentA),
+          payload: { ...VALID_BODY, name },
+        });
+        expect(seeded.statusCode).toBe(201);
+      }
+      const res = await withSession(
+        capped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(capped.agentA),
+        payload: { ...VALID_BODY, name: 'over' },
+      });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'credential_limit_reached');
+      // The 2 seeded creates made import+create each; the refused POST
+      // added nothing (no import, no delete/compensation).
+      expect(capped.gateway.calls).toHaveLength(4);
+      expect(capped.gateway.calls.filter((c) => c.op === 'deleteProvider')).toHaveLength(0);
+      expect(await capped.credStore.list(capped.agentA.id)).toHaveLength(2);
+    } finally {
+      await capped.app.close();
+    }
+  });
+
+  it('cap 0 = disabled (uncapped)', async () => {
+    const uncapped = await setup({ credentialMaxPerAgent: 0 });
+    try {
+      for (const name of ['u-1', 'u-2', 'u-3']) {
+        const res = await withSession(
+          uncapped.app,
+          OWNER,
+        )({
+          method: 'POST',
+          url: credUrl(uncapped.agentA),
+          payload: { ...VALID_BODY, name },
+        });
+        expect(res.statusCode).toBe(201);
+      }
+      expect(await uncapped.credStore.list(uncapped.agentA.id)).toHaveLength(3);
+    } finally {
+      await uncapped.app.close();
+    }
+  });
+
+  it('the gateway-failure-after-counted-insert compensation still answers 502 (contract unchanged)', async () => {
+    const capped = await setup({
+      credentialMaxPerAgent: 1,
+      gateway: { failCreateProvider: true },
+    });
+    try {
+      // Fill the single slot with a row the memory store seeded directly
+      // (cap-1 = 0 slots): the counted insert throws BEFORE the gateway is
+      // ever reached, so compensation cannot run — assert the 409 instead.
+      // The compensation contract is proven at cap-1 slots by the seeded
+      // store: seed 0 rows, cap 1 → the POST inserts row 1 (inside the
+      // limit) and the gateway create fails → full compensation.
+      const res = await withSession(
+        capped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(capped.agentA),
+        payload: VALID_BODY,
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_provider_failed');
+      const ops = capped.gateway.calls.map((c) => c.op);
+      expect(ops).toEqual([
+        'importPlatformProfiles',
+        'createProvider',
+        'deleteProvider',
+        'deleteProviderProfile',
+      ]);
+      expect(await capped.credStore.list(capped.agentA.id)).toHaveLength(0);
+    } finally {
+      await capped.app.close();
+    }
+  });
+});
+
 describe('admin ceiling at the create boundary (#177)', () => {
   const NARROW_CEILING: NetworkCeilingProvider = {
     get: async () => ({ globalAllow: ['github.com'], globalBlock: [], source: 'database' }),

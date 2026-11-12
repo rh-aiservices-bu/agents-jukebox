@@ -2704,6 +2704,121 @@ describe('POST /api/agents/:id/term/ticket', () => {
   });
 });
 
+// #184 — sub-keyed per-route rate limits on the four lifecycle/mint
+// routes (60 s buckets; start/stop/recreate 10/min, mint 30/min; D3).
+// Each describe builds its own app: the limiter store is per-app, so
+// bucket state cannot leak between describes.
+describe('rate limits (#184)', () => {
+  async function setupRateApp(): Promise<{ app: FastifyInstance; agentA: Agent }> {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    return { app, agentA };
+  }
+
+  it('the 31st mint within the window answers 429 rate_limited with a retry-after header', async () => {
+    const c = await setupRateApp();
+    try {
+      for (let i = 0; i < 30; i++) {
+        const res = await withSession(
+          c.app,
+          OWNER,
+        )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket`, payload: {} });
+        expect(res.statusCode).toBe(200);
+      }
+      const over = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket`, payload: {} });
+      expect(over.statusCode).toBe(429);
+      expectErrorBody(over.json(), 'rate_limited');
+      expect(over.headers['retry-after']).toBeDefined();
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('two subs never share a bucket (keyGenerator = req.user.sub)', async () => {
+    const c = await setupRateApp();
+    try {
+      for (let i = 0; i < 30; i++) {
+        const res = await withSession(
+          c.app,
+          OWNER,
+        )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket`, payload: {} });
+        expect(res.statusCode).toBe(200);
+      }
+      // The SAME sub is now over the bucket; a DIFFERENT sub is not.
+      const other = await withSession(
+        c.app,
+        ADMIN,
+      )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket`, payload: {} });
+      expect(other.statusCode).toBe(200);
+      const over = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket`, payload: {} });
+      expect(over.statusCode).toBe(429);
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('admin is NOT exempt from the rate limit (D3: 31 admin mints -> 429)', async () => {
+    const c = await setupRateApp();
+    try {
+      for (let i = 0; i < 30; i++) {
+        const res = await withSession(
+          c.app,
+          ADMIN,
+        )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket`, payload: {} });
+        expect(res.statusCode).toBe(200);
+      }
+      const over = await withSession(
+        c.app,
+        ADMIN,
+      )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket`, payload: {} });
+      expect(over.statusCode).toBe(429);
+      expectErrorBody(over.json(), 'rate_limited');
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('below the window all four routes behave unchanged (one 202/202/202 + 200, no 429)', async () => {
+    const c = await setupRateApp();
+    try {
+      const start = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${c.agentA.id}/start`, payload: {} });
+      expect(start.statusCode).toBe(202);
+      const stop = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${c.agentA.id}/stop`, payload: {} });
+      expect(stop.statusCode).toBe(202);
+      const recreate = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${c.agentA.id}/recreate`, payload: {} });
+      expect(recreate.statusCode).toBe(202);
+      const mint = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket`, payload: {} });
+      expect(mint.statusCode).toBe(200);
+    } finally {
+      await c.app.close();
+    }
+  });
+});
+
 describe('GET /api/agents/:id/config', () => {
   const DEFAULT_CONFIG = {
     allowedHosts: [],
@@ -4976,7 +5091,11 @@ describe('#92 per-agent shared providers', () => {
           get: async () => ({ globalAllow: ['github.com'], globalBlock: [], source: 'database' }),
           invalidate: () => {},
         },
-        credentials: { store: credentials, gateway: createFakeCredentialGateway() },
+        credentials: {
+          store: credentials,
+          gateway: createFakeCredentialGateway(),
+          credentialMaxPerAgent: 20,
+        },
       },
     });
     try {
@@ -5032,6 +5151,7 @@ describe('#92 per-agent shared providers', () => {
         credentials: {
           store: createMemoryCredentialStore(),
           gateway: createFakeCredentialGateway(),
+          credentialMaxPerAgent: 20,
         },
       },
     });

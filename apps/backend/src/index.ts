@@ -192,6 +192,8 @@ async function run(): Promise<void> {
       credentials: {
         store: credentialStore,
         gateway,
+        // #184 — the per-agent credential cap (0 = disabled).
+        credentialMaxPerAgent: config.credentialMaxPerAgent,
       },
       // #90 — the create-path enabled guard and the credential relay's
       // profile-template read.
@@ -274,7 +276,15 @@ async function run(): Promise<void> {
       config: authConfig,
       oidc: createOidcClient(authConfig),
       stores: bindAuthStores(db),
-      tickets: createTicketStore(),
+      // #184 — the ticket map's bound (evict-oldest); the SIGTERM/listen
+      // region is untouched. The warn sink is the process console (the
+      // networkCeiling provider pattern above): the store is built before
+      // createApp, so the pino instance does not exist yet — pino receives
+      // its OPTIONS here, not an instance to borrow.
+      tickets: createTicketStore({
+        maxEntries: config.ticketMaxEntries,
+        log: { warn: (obj, msg) => console.warn(msg, obj) },
+      }),
     },
   });
   await app.listen({ port: config.port, host: '0.0.0.0' });

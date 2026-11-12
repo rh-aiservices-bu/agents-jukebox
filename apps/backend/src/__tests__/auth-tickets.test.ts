@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { createTicketStore } from '../auth/tickets.js';
 
@@ -88,6 +88,72 @@ describe('createTicketStore', () => {
     });
     now += 1_001;
     expect(store.consume(ticket)).toBeUndefined();
+  });
+
+  // #184 — the bounded map, evict-oldest (dated decision 2026-11-12:
+  // never refuse-new, no mint-route 503 path exists).
+  describe('maxEntries bound (#184)', () => {
+    const binding = {
+      kind: 'agent' as const,
+      agentId: 'a',
+      principal: { sub: 's', groups: [], admin: false },
+    };
+
+    it('fills to maxEntries and stays at the bound after further mints', () => {
+      let now = 0;
+      const store = createTicketStore({ now: () => now, ttlMs: 30_000, maxEntries: 3 });
+      const t1 = store.issue(binding).ticket;
+      const t2 = store.issue(binding).ticket;
+      const t3 = store.issue(binding).ticket;
+      // Two further mints: the two oldest live tickets are evicted.
+      const t4 = store.issue(binding).ticket;
+      const t5 = store.issue(binding).ticket;
+      now += 1; // all still live (TTL 30s)
+      expect(store.consume(t1)).toBeUndefined();
+      expect(store.consume(t2)).toBeUndefined();
+      expect(store.consume(t3)).toBeDefined(); // still live: t4 evicts t1, t5 evicts t2
+      expect(store.consume(t4)).toBeDefined();
+      expect(store.consume(t5)).toBeDefined();
+    });
+
+    it('evicts the OLDEST ticket first and a mid-TTL fresh ticket still consumes', () => {
+      let now = 0;
+      const store = createTicketStore({ now: () => now, ttlMs: 30_000, maxEntries: 2 });
+      const oldest = store.issue(binding).ticket;
+      now += 1;
+      const middle = store.issue(binding).ticket;
+      now += 1;
+      const fresh = store.issue(binding).ticket; // evicts `oldest`
+      expect(store.consume(oldest)).toBeUndefined();
+      expect(store.consume(middle)).toBeDefined();
+      expect(store.consume(fresh)).toBeDefined();
+    });
+
+    it('purges expired entries BEFORE evicting (no eviction when expiry frees room)', () => {
+      let now = 0;
+      const warns: unknown[] = [];
+      const store = createTicketStore({
+        now: () => now,
+        ttlMs: 1_000,
+        maxEntries: 2,
+        log: { warn: (obj, msg) => warns.push({ obj, msg }) },
+      });
+      store.issue(binding);
+      store.issue(binding);
+      now += 2_000; // both expired
+      const third = store.issue(binding).ticket; // purge frees room; no eviction
+      expect(store.consume(third)).toBeDefined();
+      expect(warns).toEqual([]);
+    });
+
+    it('the injected log sink warns once per eviction', () => {
+      const warn = vi.fn();
+      const store = createTicketStore({ ttlMs: 30_000, maxEntries: 1, log: { warn } });
+      store.issue(binding);
+      store.issue(binding); // evicts the first
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0]?.[0]).toEqual({ evicted: true });
+    });
   });
 
   it('a reused agent ticket is rejected', () => {

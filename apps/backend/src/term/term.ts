@@ -277,6 +277,42 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
   wss.on('error', (err) => {
     app.log.error(err, 'term websocket server error');
   });
+
+  // #184 — connection caps: each socket is tracked ONCE in each of two
+  // DISTINCT maps — `socketsByAgent` under the agent id (the per-agent
+  // bound) and `socketsBySub` under the caller's sub (the per-user bound).
+  // The two keys are equal by construction (the lookup runs BY the
+  // ticket's agentId and term.ts's upgrade listener refuses a path !=
+  // ticket id), but they index different maps. A socket is added in the
+  // handleUpgrade callback and removed by its own 'close' listener (own
+  // bookkeeping — the revocation registry is entitlement-driven and
+  // optional, never a counter).
+  const socketsByAgent = new Map<string, Set<WebSocket>>();
+  const socketsBySub = new Map<string, Set<WebSocket>>();
+  function trackSocket(sub: string, agentId: string, ws: WebSocket): void {
+    for (const [map, key] of [
+      [socketsByAgent, agentId],
+      [socketsBySub, sub],
+    ] as const) {
+      let set = map.get(key);
+      if (set === undefined) {
+        set = new Set<WebSocket>();
+        map.set(key, set);
+      }
+      set.add(ws);
+    }
+    ws.once('close', () => {
+      for (const [map, key] of [
+        [socketsByAgent, agentId],
+        [socketsBySub, sub],
+      ] as const) {
+        const set = map.get(key);
+        if (set === undefined) continue;
+        set.delete(ws);
+        if (set.size === 0) map.delete(key);
+      }
+    });
+  }
   app.addHook('onClose', (_instance, done) => {
     wss.close();
     done();
@@ -347,6 +383,22 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
         socket.destroy();
         return;
       }
+      // #184 — connection caps (raw pre-handshake rejection; the browser
+      // cannot read it and the frontend's reconnect budget applies).
+      // Admin exempt from the per-user bound ONLY (ADR-011, D2); the
+      // per-agent cap applies to admins too.
+      const agentSet = socketsByAgent.get(lookup.agent.id);
+      if (agentSet !== undefined && agentSet.size >= config.termMaxSocketsPerAgent) {
+        rejectUpgrade(socket, 503, 'terminal_limit_reached');
+        return;
+      }
+      if (!consumed.principal.admin) {
+        const subSet = socketsBySub.get(consumed.principal.sub);
+        if (subSet !== undefined && subSet.size >= config.termMaxSocketsPerUser) {
+          rejectUpgrade(socket, 503, 'terminal_limit_reached');
+          return;
+        }
+      }
       const target = agentTarget(lookup.agent, agents.runtime);
       wss.handleUpgrade(req, socket, head, (ws) => {
         ws.on('error', onEarlyWsError);
@@ -355,6 +407,10 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
         // keeps the revocation bound true for a socket whose upgrade
         // decision raced the revoking request's own re-decide.
         deps.revocation?.register(consumed.agentId, consumed.principal, ws);
+        // #184 — tracked in both maps; the socket's own 'close' listener
+        // (trackSocket) does the removal. No await between the cap check
+        // above and this tracked insert: the cap is exact.
+        trackSocket(consumed.principal.sub, consumed.agentId, ws);
         void handleSocket(ws, target, params, deps);
       });
     } catch (err) {

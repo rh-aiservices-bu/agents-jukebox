@@ -57,6 +57,10 @@ function configFixture(): BackendConfig {
     rpcTimeoutMs: 15_000,
     rpcCreateTimeoutMs: 30_000,
     readyDbTimeoutMs: 2000,
+    credentialMaxPerAgent: 20, // #184
+    termMaxSocketsPerAgent: 3,
+    termMaxSocketsPerUser: 8,
+    ticketMaxEntries: 10_000,
   };
 }
 

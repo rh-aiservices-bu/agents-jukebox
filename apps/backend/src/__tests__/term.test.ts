@@ -22,6 +22,7 @@ import {
   NO_AGENT_LIMIT,
   OWNER,
   SHARED_USER,
+  STRANGER,
   seedAgentFixture,
 } from './helpers/agents.js';
 import { TEST_ADMIN, TEST_PUBLIC_URL, testAuthDeps, withSession } from './helpers/auth.js';
@@ -382,6 +383,10 @@ function makeConfig(): BackendConfig {
     rpcTimeoutMs: 15_000,
     rpcCreateTimeoutMs: 30_000,
     readyDbTimeoutMs: 2000,
+    credentialMaxPerAgent: 20, // #184
+    termMaxSocketsPerAgent: 3,
+    termMaxSocketsPerUser: 8,
+    ticketMaxEntries: 10_000,
   };
 }
 
@@ -1199,7 +1204,13 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
     const store = createMemoryAgentStore();
     const { agentA, agentB } = await seedAgentFixture(store);
     const runtime = createFakeAgentRuntime({ statusOf: 'running' });
-    const { app, port, tickets } = await startApp(fake, {}, { agents: { store, runtime } });
+    // #184 — the caps describe below overrides these; this setup opens up
+    // to 4 sockets on ONE agent (case 2), so the caps are lifted here.
+    const { app, port, tickets } = await startApp(
+      fake,
+      { termMaxSocketsPerAgent: 4, termMaxSocketsPerUser: 8 },
+      { agents: { store, runtime } },
+    );
     return { app, port, tickets, store, runtime, agentA, agentB };
   }
 
@@ -2524,3 +2535,112 @@ function rawHealth(port: number): Promise<string> {
     socket.on('error', reject);
   });
 }
+// #184 — connection caps: per-agent (admins included) and per-user
+// (admins exempt, ADR-011/D2). Config overrides keep the counts tiny.
+describe('term connection caps (#184)', () => {
+  it('the (N+1)th socket on ONE agent answers raw 503 terminal_limit_reached, no 101; close frees the slot', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const { app, port } = await startApp(
+      fake,
+      { termMaxSocketsPerAgent: 1, termMaxSocketsPerUser: 8 },
+      { agents: { store, runtime } },
+    );
+    const t1 = await mintAgentTicket(app, OWNER, agentA.id);
+    const ws1 = await connect(port, `/term/${agentA.id}`, t1);
+    const t2 = await mintAgentTicket(app, SHARED_USER, agentA.id);
+    await expect(connect(port, `/term/${agentA.id}`, t2)).rejects.toThrow(
+      /Unexpected server response: 503/,
+    );
+    expect(fake.attachCalls.length).toBe(1);
+    // Closing the tracked socket frees the slot.
+    ws1.close();
+    await waitForClose(ws1);
+    const t3 = await mintAgentTicket(app, SHARED_USER, agentA.id);
+    const ws3 = await connect(port, `/term/${agentA.id}`, t3);
+    await fake.waitForAttach(2);
+    expect(fake.attachCalls.length).toBe(2);
+    ws3.close();
+  });
+
+  it('the (N+1)th socket for ONE sub across TWO agents 503s (per-user bound)', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const { app, port } = await startApp(
+      fake,
+      { termMaxSocketsPerAgent: 3, termMaxSocketsPerUser: 1 },
+      { agents: { store, runtime } },
+    );
+    // agentB is STRANGER-owned; share it with SHARED_USER so ONE sub
+    // (shared-sub) can open sockets on TWO agents — the per-user bound's
+    // cross-agent shape.
+    await store.replaceShares(
+      agentB.id,
+      [{ principalType: 'user', principal: SHARED_USER.sub }],
+      STRANGER.sub,
+    );
+    const tA = await mintAgentTicket(app, SHARED_USER, agentA.id);
+    const wsA = await connect(port, `/term/${agentA.id}`, tA);
+    const tB = await mintAgentTicket(app, SHARED_USER, agentB.id);
+    await expect(connect(port, `/term/${agentB.id}`, tB)).rejects.toThrow(
+      /Unexpected server response: 503/,
+    );
+    expect(fake.attachCalls.length).toBe(1);
+    wsA.close();
+  });
+
+  it('admin is exempt from the per-user bound ONLY: cross-agent sockets pass, the per-agent cap still stops them', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const { app, port } = await startApp(
+      fake,
+      { termMaxSocketsPerAgent: 1, termMaxSocketsPerUser: 1 },
+      { agents: { store, runtime } },
+    );
+    // Two sockets for one admin sub on two agents: the per-user bound would
+    // refuse a non-admin, the admin exemption admits both.
+    const tA = await mintAgentTicket(app, TEST_ADMIN, agentA.id);
+    const wsA = await connect(port, `/term/${agentA.id}`, tA);
+    const tB = await mintAgentTicket(app, TEST_ADMIN, agentB.id);
+    const wsB = await connect(port, `/term/${agentB.id}`, tB);
+    await fake.waitForAttach(2);
+    // The per-agent cap (1) still applies to the admin on the SAME agent.
+    const tA2 = await mintAgentTicket(app, TEST_ADMIN, agentA.id);
+    await expect(connect(port, `/term/${agentA.id}`, tA2)).rejects.toThrow(
+      /Unexpected server response: 503/,
+    );
+    wsA.close();
+    wsB.close();
+  });
+
+  it('a non-admin in the same cross-agent shape is refused by the per-user bound', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const { app, port } = await startApp(
+      fake,
+      { termMaxSocketsPerAgent: 3, termMaxSocketsPerUser: 1 },
+      { agents: { store, runtime } },
+    );
+    await store.replaceShares(
+      agentB.id,
+      [{ principalType: 'user', principal: SHARED_USER.sub }],
+      STRANGER.sub,
+    );
+    const tA = await mintAgentTicket(app, SHARED_USER, agentA.id);
+    const wsA = await connect(port, `/term/${agentA.id}`, tA);
+    const tB = await mintAgentTicket(app, SHARED_USER, agentB.id);
+    await expect(connect(port, `/term/${agentB.id}`, tB)).rejects.toThrow(
+      /Unexpected server response: 503/,
+    );
+    expect(fake.attachCalls.length).toBe(1);
+    wsA.close();
+  });
+});

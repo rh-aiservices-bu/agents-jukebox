@@ -54,6 +54,10 @@ function stubConfig(): BackendConfig {
     rpcTimeoutMs: 15_000,
     rpcCreateTimeoutMs: 30_000,
     readyDbTimeoutMs: 2000,
+    credentialMaxPerAgent: 20, // #184
+    termMaxSocketsPerAgent: 3,
+    termMaxSocketsPerUser: 8,
+    ticketMaxEntries: 10_000,
   };
 }
 
@@ -81,6 +85,7 @@ async function createEnumerationApp(): Promise<FastifyInstance> {
       credentials: {
         store: createMemoryCredentialStore(),
         gateway: createFakeCredentialGateway(),
+        credentialMaxPerAgent: 20,
       },
     },
     // #90 — the harness catalog routes register with the in-memory store.

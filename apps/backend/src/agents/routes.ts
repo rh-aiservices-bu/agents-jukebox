@@ -329,7 +329,26 @@ async function checkRunningCap(input: {
   return undefined;
 }
 
+// #184 — the rate limiter's thrown plain object (its errorResponseBuilder)
+// carries statusCode 429 and the unified body already; send it VERBATIM —
+// mapping it through the invalid_body branch would rewrite the code.
+const RATE_LIMIT_BODY: AgentErrorBody = agentError(
+  'rate_limited',
+  'too many requests; retry later',
+);
+
 function agentRouteErrorHandler(err: FastifyError, req: FastifyRequest, reply: FastifyReply): void {
+  if (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { statusCode?: unknown }).statusCode === 429 &&
+    (err as { error?: unknown }).error !== undefined
+  ) {
+    // The limiter's thrown plain object (errorResponseBuilder result):
+    // Fastify hands it to the route's errorHandler, not the serializer.
+    reply.code(429).send(RATE_LIMIT_BODY);
+    return;
+  }
   if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
     reply
       .code(err.statusCode)
@@ -1341,7 +1360,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   // 10. Start — owner / admin / shared (Q4-A: requireOwner: false)
   app.post<{ Params: { id: string } }>(
     '/api/agents/:id/start',
-    { errorHandler: agentRouteErrorHandler },
+    // #184 — per-route sub-keyed bucket (per-user sub via keyGenerator).
+    {
+      errorHandler: agentRouteErrorHandler,
+      config: { rateLimit: { max: 10, timeWindow: 60_000 } },
+    },
     async (req, reply) => {
       const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
       if (!lookup.ok) {
@@ -1411,7 +1434,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   // 11. Stop — owner / admin / shared (Q4-A: requireOwner: false)
   app.post<{ Params: { id: string } }>(
     '/api/agents/:id/stop',
-    { errorHandler: agentRouteErrorHandler },
+    // #184 — per-route sub-keyed bucket (per-user sub via keyGenerator).
+    {
+      errorHandler: agentRouteErrorHandler,
+      config: { rateLimit: { max: 10, timeWindow: 60_000 } },
+    },
     async (req, reply) => {
       const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
       if (!lookup.ok) {
@@ -1450,7 +1477,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   // flow) unchanged: it occupies no new slot.
   app.post<{ Params: { id: string } }>(
     '/api/agents/:id/recreate',
-    { errorHandler: agentRouteErrorHandler },
+    // #184 — per-route sub-keyed bucket (per-user sub via keyGenerator).
+    {
+      errorHandler: agentRouteErrorHandler,
+      config: { rateLimit: { max: 10, timeWindow: 60_000 } },
+    },
     async (req, reply) => {
       const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
       if (!lookup.ok) {
@@ -1494,7 +1525,12 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   // runtime status call. The body is ignored (the SPA sends `{}`).
   app.post<{ Params: { id: string } }>(
     '/api/agents/:id/term/ticket',
-    { errorHandler: agentRouteErrorHandler },
+    // #184 — per-route sub-keyed bucket (per-user sub via keyGenerator);
+    // 30/min: mint is cheap but a flood starves the bounded ticket map.
+    {
+      errorHandler: agentRouteErrorHandler,
+      config: { rateLimit: { max: 30, timeWindow: 60_000 } },
+    },
     async (req, reply) => {
       const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
       if (!lookup.ok) {

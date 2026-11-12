@@ -222,6 +222,22 @@ ready:
 shutdown:
   graceMs: 30000
 
+# Abuse bounds (#184): per-agent credential cap (CREDENTIAL_MAX_PER_AGENT,
+# 0 = the cap is disabled), terminal websocket caps per agent and per
+# non-admin user (TERM_MAX_SOCKETS_PER_AGENT / TERM_MAX_SOCKETS_PER_USER,
+# admins exempt from the per-user bound only, ADR-011) and the in-memory
+# ticket map's bound with evict-oldest (TICKET_MAX_ENTRIES). The backend
+# fails loud on a non-integer (0 is valid ONLY for
+# CREDENTIAL_MAX_PER_AGENT). Per-pod in-memory state — correct while the
+# console runs one replica (#101). The lifecycle/ticket rate limits
+# (start/stop/recreate 10/min, ticket mint 30/min, 60 s per-user buckets)
+# are compiled-in constants, NOT tunable here.
+consoleLimits:
+  credentialMaxPerAgent: 20
+  termMaxSocketsPerAgent: 3
+  termMaxSocketsPerUser: 8
+  ticketMaxEntries: 10000
+
 # Admin ceiling for agent egress (ADR-012 as amended; item 9.3). The
 # seed/fallback ceiling: the DB-backed global policy saved under
 # Administration (#91, 10.2) supersedes this value once an admin saves
