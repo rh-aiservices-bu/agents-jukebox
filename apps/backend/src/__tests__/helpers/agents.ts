@@ -617,8 +617,19 @@ export function createFakeAgentVolumes(opts?: {
   >;
   // #92 — makes the GET itself throw (the fail-closed 500 internal path).
   failGetPvc?: boolean;
+  // #180 — when true, an agent-<uuid>-shaped name absent from `pvcs`
+  // answers the exists:false snapshot (the start/recreate self-heal's
+  // trigger); shared names keep today's absent → exists:false answer.
+  // When false/absent, agent-shaped unknown names answer `exists: true`
+  // — what keeps every pre-#180 start/recreate case green (no stray
+  // provision call).
+  missingAgentPvc?: boolean;
 }): AgentVolumes & {
   calls: Array<{ op: 'provision' | 'remove' | 'orphan'; volumeName: string; agentId?: string }>;
+  // #180 — additive provision record beside `calls` (extending `calls`
+  // itself would break the exact-`toEqual` assertions the create-path
+  // tests pin): what the self-heal asked for, size included.
+  provisionCalls: Array<{ agentId: string; volumeName: string; size?: string }>;
 } {
   const calls: Array<{
     op: 'provision' | 'remove' | 'orphan';
@@ -628,8 +639,11 @@ export function createFakeAgentVolumes(opts?: {
   // #92 — the fake PVC registry (attachability map); absent name = 404.
   const pvcs = opts?.pvcs ?? {};
   const pvcMeta = opts?.pvcMeta ?? {};
+  // #180 — the additive provision record (see the return type above).
+  const provisionCalls: Array<{ agentId: string; volumeName: string; size?: string }> = [];
   return {
     calls,
+    provisionCalls,
     // #92 — the registration check (D3): existence + the admission shape
     // (r1 M3), binding deliberately unchecked. The defaults mirror what
     // composeAgentPvc stamps on an agent PVC; a test opts a claim out of
@@ -640,6 +654,23 @@ export function createFakeAgentVolumes(opts?: {
       }
       const attachable = pvcs[name];
       if (attachable === undefined) {
+        // #180 — an agent-<uuid>-shaped name with no registry entry is an
+        // agent claim: the pre-#180 fake answered exists:false and no
+        // route ever read an agent's own claim, so the default here is
+        // exists:true (no start/recreate case provisions spuriously);
+        // `missingAgentPvc` opts the self-heal cases into the exists:false
+        // trigger. A NON-agent-shaped absent name (a shared claim) keeps
+        // today's exists:false — the #92/#214 registration semantics are
+        // untouched.
+        if (opts?.missingAgentPvc !== true && name.startsWith('agent-')) {
+          return {
+            exists: true,
+            attachable: true,
+            workspaceLabel: 'default',
+            accessModes: ['ReadWriteMany'],
+            agentLabel: name,
+          };
+        }
         return {
           exists: false,
           attachable: false,
@@ -660,6 +691,11 @@ export function createFakeAgentVolumes(opts?: {
     },
     async provision(input) {
       calls.push({ op: 'provision', volumeName: input.volumeName, agentId: input.agentId });
+      provisionCalls.push({
+        agentId: input.agentId,
+        volumeName: input.volumeName,
+        ...(input.size !== undefined ? { size: input.size } : {}),
+      });
       if (opts?.failProvision) {
         throw new AgentVolumeError(
           opts.failProvisionCode ?? 'create_failed',

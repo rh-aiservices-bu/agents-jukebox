@@ -13,6 +13,7 @@ import { type BackendConfig, DEFAULT_HARNESS_CATALOG, DEFAULT_PROVIDERS } from '
 import type { AgentWithShares } from '../db/index.js';
 import type { GatewayClient, TermSessionControl, TermStreamEvent } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
+import { createShutdownHandler } from '../shutdown.js';
 import {
   createFakeAgentRuntime,
   createFakeAgentVolumes,
@@ -558,6 +559,29 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
       `=${AGENT_SANDBOX}:`,
     ]);
     expect(attach?.options).toEqual({ tty: true, cols: 0, rows: 0 });
+  });
+
+  // #180 — graceful shutdown: the term bridge's preClose hook closes every
+  // attached socket with the bare RFC 6455 Going Away code, which the
+  // frontend's close-code ladder treats as retryable (auto-reconnect).
+  it('#180: graceful shutdown closes attached sockets with 1001', async () => {
+    const fake = new FakeGateway({ lsExit: 0 });
+    const { app, port } = await startApp(fake);
+    const ws = await connect(port);
+    const code = waitForClose(ws); // registered FIRST: no close event missed
+    const exitSpy = vi.fn();
+    const onShutdown = createShutdownHandler({
+      app,
+      presenceCollector: { stop() {} },
+      graceMs: 500,
+      exit: exitSpy,
+    });
+    // Capture the first invocation's promise; re-invoking onShutdown would
+    // take the re-entrancy guard and exit(1).
+    const draining = onShutdown('SIGTERM');
+    expect(await code).toBe(1001);
+    await draining;
+    expect(exitSpy).toHaveBeenCalledWith(0);
   });
 
   it('case 3: a gateway not_found after the handshake closes 4404', async () => {

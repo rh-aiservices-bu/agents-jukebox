@@ -489,10 +489,22 @@ outcome unknown — #181, or another lifecycle/config operation held this
 agent's per-agent lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; in the
 lock-wait case the queued start is CANCELLED, not deferred, and a retry
 starts fresh — #179); 409
-`sandbox_name_conflict`; 502
-`agent_runtime_failed`; 504 `agent_runtime_timeout`; 500
-`agent_env_invalid` (the shared/derived env failed composition — the
-message never embeds the gateway's own cause text, CWE-209); 500.
+`sandbox_name_conflict`; 500 `agent_env_invalid` (the shared/derived env
+failed composition — the message never embeds the gateway's own cause
+text, CWE-209); 500 `internal` (the route's generic catch-all for any
+unexpected handler failure — including the agent PVC's existence lookup
+failing, which is fail-closed: the sandbox is never admitted against
+unknown
+storage); 502 `volume_provision_failed` (the agent PVC was missing — a
+create cut between the row commit and the provision, #180 — and the
+re-provision attempt failed; the PVC is re-provisioned from the
+per-harness catalog `volume_size`, `AGENT_VOLUME_SIZE` fallback); 507
+`storage_quota_exceeded` (the namespace storage `ResourceQuota` refused
+the re-provision). Unlike the create route, the agent row PREDATES the
+request and is never rolled back — a failed start leaves the agent
+startable-retryable; a 409 `create_failed` from the API server means a
+concurrent start healed the PVC first and the request proceeds. The
+shared claim (`sharedVolumeName`) is never re-provisioned here.
 
 ### `POST /api/agents/:id/stop`
 
@@ -505,8 +517,13 @@ Request body: none (empty JSON object).
 
 Success: 202 `AgentDetail` with the projected post-action `status`.
 
-Errors: same set as `start` above — including the `agent_busy`
-lock-wait cause (stop acquires the same per-agent lock; #179).
+Errors: 409 `agent_busy` when another lifecycle/config operation holds the
+per-agent lock past `AGENT_LOCK_WAIT_TIMEOUT_MS` (stop acquires the same
+per-agent lock; #179), plus the generic failure set shared by every
+authenticated agent route (the auth gate's 401/403/404, the catch-all
+500 `internal`); the PVC-heal codes (502 `volume_provision_failed`,
+507 `storage_quota_exceeded`) do NOT apply — stop never provisions (the
+self-heal runs on start and recreate only).
 
 ### `POST /api/agents/:id/recreate`
 
@@ -526,6 +543,11 @@ Errors: same set as `start` above — **including `409
 running_limit_reached`**: recreate ends in a sandbox create, so it is
 charged against the agent OWNER's running quota exactly like a start
 (#94 review ruling; a recreate of a stopped agent is not a cap bypass).
+
+Like start, recreate first self-heals a missing agent PVC (the #180
+create-cut heal: re-provision from the catalog `volume_size`, row kept,
+shared claim never re-provisioned — see start's Errors for the 500/502/507
+shapes).
 
 The already-`running`/`starting` short-circuit keeps the legitimate
 running-agent recreate ("restart to apply") passing — it occupies no new

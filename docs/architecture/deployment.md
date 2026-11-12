@@ -161,6 +161,21 @@ console's own ServiceAccount namespace — leave it unset.
 | --- | --- | --- | --- |
 | `ready.dbTimeoutMs` | `READY_DB_TIMEOUT_MS` | `2000` | How long `GET /api/ready` waits for its `SELECT 1` before answering `503 not_ready`. Must stay below the readiness probe's `timeoutSeconds` (5 s, hardcoded in `console-deployment.yaml`): the backend fails loud at boot on `0`, a non-integer, or a value ≥ 5000. Nil-safe chart key: a release predating it renders nothing (backend default 2000). The 503 body is constant (`database check failed` — the route is unauthenticated); the driver detail goes to the server log. The readiness probe needs a console image that registers `/api/ready` — an older image pinned against this chart stalls the rollout on 401/404 probes. |
 
+### `shutdown.*` (#180)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `shutdown.graceMs` | `SHUTDOWN_GRACE_MS` | `30000` | How long the backend drains after `SIGTERM`/`SIGINT` before force-exiting. On signal: new requests answer `503` (Fastify `return503OnClosing`), live terminal sockets close `1001` (the frontend's retryable close branch auto-reconnects to the replacement pod), the presence collector stops, then the Fastify `onClose` hooks run (DB pool `end()`, `wss.close()`); clean drain exits 0, an overrun force-exits 1. Accepted range 1000–120000 (integer); the backend refuses to start on an out-of-range value. Nil-safe chart key: a release predating it renders nothing (backend default 30000). |
+
+The chart's console container adds `lifecycle.preStop` (`sleep 5` — the
+OpenShift Route/Service stops sending new connections to the pod before
+SIGTERM arrives) and `terminationGracePeriodSeconds: 45` (5 s preStop + the
+30 s default grace + margin; raise it when `shutdown.graceMs` rises). Note
+the #179 interplay: an in-flight agent DELETE can legally run longer than
+the grace (`agentRuntime.deleteTimeoutMs`, 45 s default) — a shutdown cut
+past the bound leaves it outcome-uncertain, and #179's per-agent lock/
+replay semantics own the retry.
+
 ### `storageQuota.*` (#139)
 
 | Value | Env var | Default | Notes |

@@ -28,6 +28,19 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `timeoutSeconds: 5`; liveness `/api/health` stays constant and
   DB-free.
 
+- Graceful shutdown (#180, M10.5): SIGTERM/SIGINT stop the listener (new
+  requests get 503), close live terminal sockets with RFC 6455 `1001`
+  (the frontend auto-reconnects to the replacement pod), stop the presence
+  collector and drain in-flight work within `SHUTDOWN_GRACE_MS` (default
+  30 s, accepted 1000–120000, fail-loud) before the Fastify `onClose` hooks
+  (pool `end`, `wss.close`); clean drain exits 0, an overrun force-exits 1.
+  Chart: `preStop` 5 s endpoint drain + `terminationGracePeriodSeconds: 45`
+  (`shutdown.graceMs`). `POST /api/agents/:id/start` and `/recreate`
+  self-heal a missing agent PVC (a create cut between the row commit and
+  provisioning) with the create path's size derivation — per-harness
+  catalog `volume_size`, `AGENT_VOLUME_SIZE` fallback; shared claims are
+  never re-provisioned.
+
 - Agent presence UI (#203, M12 12.4): `AgentPresenceLabel` beside the
   card's pod-phase label (Working / Needs you / Done / Error / Idle,
   absent/null = neutral "—", stale = grey without the color accent, a

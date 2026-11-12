@@ -49,6 +49,7 @@ import {
   deriveSharedProviderHosts,
 } from './policy/network-ceiling.js';
 import { readSharedEnv } from './shared-env.js';
+import { createShutdownHandler, loadShutdownConfig } from './shutdown.js';
 
 async function run(): Promise<void> {
   const config = loadConfig(process.env);
@@ -60,6 +61,8 @@ async function run(): Promise<void> {
   const agentRuntimeConfig = loadAgentRuntimeConfig(process.env);
   // #179 — the per-agent lifecycle/config lock's bounded wait.
   const agentLockConfig = loadAgentLockConfig(process.env);
+  // #180 — the bounded drain before force-exit.
+  const shutdownConfig = loadShutdownConfig(process.env);
   const dbConfig = loadDatabaseConfig(process.env);
   const db = createPool(dbConfig);
   await verifyConnection(db, dbConfig.target);
@@ -146,8 +149,9 @@ async function run(): Promise<void> {
   // #201 — the presence collector: one background loop beside the server,
   // fed by the runtime's own statusMap (one labelSelector sweep per tick)
   // and the SAME bound agent store (pre-bound write fns). Started just
-  // before `app.listen`; pollMs 0 never starts it. No graceful-stop
-  // contract — the process lifetime bounds it (Decision #22).
+  // before `app.listen`; pollMs 0 never starts it. Stopped at shutdown by
+  // the #180 handler (the process lifetime still bounds an in-flight
+  // tick's DB writes — accepted residual).
   // #202 — the manifest packs compile (and validate) at startup: a
   // missing/corrupt pack is a deploy error, thrown before .listen().
   const presencePacks = loadPresencePacks();
@@ -274,6 +278,18 @@ async function run(): Promise<void> {
     },
   });
   await app.listen({ port: config.port, host: '0.0.0.0' });
+  // #180 — signal handlers registered only AFTER the listener is up: a
+  // signal during boot falls through to the default terminate (a
+  // half-wired app must never half-drain). `process.on` + the factory's
+  // guard: the second signal force-exits 1 instead of re-entering
+  // app.close().
+  const onShutdown = createShutdownHandler({
+    app,
+    presenceCollector,
+    graceMs: shutdownConfig.graceMs,
+  });
+  process.on('SIGTERM', onShutdown);
+  process.on('SIGINT', onShutdown);
 }
 
 run().catch((err: unknown) => {

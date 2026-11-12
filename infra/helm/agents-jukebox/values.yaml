@@ -208,6 +208,20 @@ presence:
 ready:
   dbTimeoutMs: 2000
 
+# Graceful shutdown (#180): how long the backend drains after SIGTERM/SIGINT
+# before force-exiting (SHUTDOWN_GRACE_MS, src/shutdown.ts's
+# loadShutdownConfig). While draining, new requests get 503, live terminal
+# sockets close 1001 (the frontend auto-reconnects) and the Fastify onClose
+# hooks (DB pool end, wss close) run. Accepted range 1000-120000; the backend
+# fails loud on a non-integer or an out-of-range value. An in-flight agent
+# DELETE (agentRuntime.deleteTimeoutMs, 45 s default) can legally outlive the
+# 30 s bound — a cut past it is outcome-uncertain and #179's per-agent lock/
+# replay semantics own the retry. If you raise graceMs past ~40 s, raise the
+# hardcoded terminationGracePeriodSeconds (45) in console-deployment.yaml to
+# match (preStop 5 s + graceMs + margin).
+shutdown:
+  graceMs: 30000
+
 # Admin ceiling for agent egress (ADR-012 as amended; item 9.3). The
 # seed/fallback ceiling: the DB-backed global policy saved under
 # Administration (#91, 10.2) supersedes this value once an admin saves

@@ -5,7 +5,7 @@ import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentStore } from '../agents/store.js';
-import type { AgentVolumes } from '../agents/volumes.js';
+import type { AgentVolumeErrorCode, AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
 import { AgentNotFoundError } from '../db/index.js';
@@ -5420,6 +5420,305 @@ describe('per-agent operation serialization (#179)', () => {
       // PUTs unresolved past this test (shared module-stable fixture key).
       gate.resolve();
       await Promise.all([putA, putB]).catch(() => undefined);
+      await app.close();
+    }
+  });
+});
+
+// #180 — start/recreate self-heal: a rollout cut between the create row
+// commit and the PVC provision left a row whose claim can never bind; the
+// next start/recreate re-provisions the agent's OWN claim (create-path
+// size derivation) before the runtime call. Shared claims are NEVER
+// re-provisioned here (#214/#92-registry invariant).
+describe('#180 start/recreate PVC self-heal', () => {
+  /** The seeded agent A's own claim name (agentVolumeName shape). */
+  const AGENT_CLAIM = 'agent-a0000000-0000-4000-8000-000000000001';
+
+  async function setup(opts?: {
+    missingAgentPvc?: boolean;
+    failGetPvc?: boolean;
+    failProvision?: boolean;
+    failProvisionCode?: AgentVolumeErrorCode;
+    failProvisionStatus?: number;
+    harnessVolumeSize?: string | null;
+    sharedMode?: boolean;
+  }) {
+    const store = createMemoryAgentStore();
+    let agentA: Agent;
+    if (opts?.sharedMode === true) {
+      agentA = await store.createAgent({
+        id: 'a0000000-0000-4000-8000-000000000001',
+        name: 'shared-agent',
+        description: '',
+        ownerSub: OWNER.sub,
+        harness: 'ccbox',
+        storageMode: 'shared',
+        volumeName: AGENT_CLAIM,
+        sharedVolumeName: 'team-data',
+      });
+    } else {
+      agentA = (await seedAgentFixture(store)).agentA;
+    }
+    const volumes = createFakeAgentVolumes({
+      missingAgentPvc: opts?.missingAgentPvc,
+      failGetPvc: opts?.failGetPvc,
+      failProvision: opts?.failProvision,
+      failProvisionCode: opts?.failProvisionCode,
+      failProvisionStatus: opts?.failProvisionStatus,
+    });
+    const runtime = createFakeAgentRuntime();
+    // The per-harness catalog row: the create-path size source. Seeded
+    // rows carry volumeSize null (helpers/harnesses.ts) — updateHarness
+    // pins the admin-validated override the case needs.
+    const harnessStore = createMemoryHarnessStore();
+    if (opts?.harnessVolumeSize !== undefined) {
+      await harnessStore.updateHarness('ccbox', { volumeSize: opts.harnessVolumeSize });
+    }
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime, harnessStore },
+    });
+    return { app, store, volumes, runtime, agentA, harnessStore };
+  }
+
+  it('happy: start heals a missing PVC with the catalog volume_size', async () => {
+    const { app, volumes, runtime, agentA } = await setup({
+      missingAgentPvc: true,
+      harnessVolumeSize: '20Gi',
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/start`,
+      });
+      expect(res.statusCode).toBe(202);
+      expect(volumes.provisionCalls).toEqual([
+        { agentId: agentA.id, volumeName: AGENT_CLAIM, size: '20Gi' },
+      ]);
+      expect(runtime.calls.some((c) => c.op === 'start' && c.agentId === agentA.id)).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('edge: an existing PVC never provisions (the pre-#180 tripwire)', async () => {
+    const { app, volumes, runtime, agentA } = await setup();
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/start`,
+      });
+      expect(res.statusCode).toBe(202);
+      expect(volumes.calls).toEqual([]);
+      expect(volumes.provisionCalls).toEqual([]);
+      expect(runtime.calls.some((c) => c.op === 'start')).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('edge: a shared-mode agent never provisions its shared claim', async () => {
+    const { app, volumes, runtime, agentA } = await setup({
+      missingAgentPvc: true, // BOTH claims absent from the fake registry
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/start`,
+      });
+      expect(res.statusCode).toBe(202);
+      // Only the agent's OWN claim was provisioned — `team-data` (the
+      // shared claim, absent from the fake's map) is never named.
+      expect(volumes.provisionCalls).toEqual([{ agentId: agentA.id, volumeName: AGENT_CLAIM }]);
+      expect(JSON.stringify(volumes.provisionCalls)).not.toContain('team-data');
+      expect(runtime.calls.some((c) => c.op === 'start')).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('failure: PVC lookup fails -> 500 internal, no runtime start', async () => {
+    const { app, volumes, runtime, agentA } = await setup({ failGetPvc: true });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/start`,
+      });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      expect(volumes.calls).toEqual([]);
+      expect(runtime.calls.some((c) => c.op === 'start')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('failure: re-provision fails -> 502, the row is kept (no rollback)', async () => {
+    const { app, store, volumes, runtime, agentA } = await setup({
+      missingAgentPvc: true,
+      failProvision: true,
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/start`,
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'volume_provision_failed');
+      // The anti-create-path pin: the row PREDATES this request, so a
+      // failed re-provision rolls back NOTHING.
+      expect((await store.listAllAgents()).some((a) => a.id === agentA.id)).toBe(true);
+      expect(volumes.calls.map((c) => c.op)).toEqual(['provision']);
+      expect(runtime.calls.some((c) => c.op === 'start')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('failure: quota rejection -> 507 storage_quota_exceeded, row kept', async () => {
+    const { app, store, volumes, agentA } = await setup({
+      missingAgentPvc: true,
+      failProvision: true,
+      failProvisionCode: 'quota_exceeded',
+      failProvisionStatus: 403,
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/start`,
+      });
+      expect(res.statusCode).toBe(507);
+      expectErrorBody(res.json(), 'storage_quota_exceeded');
+      expect((await store.listAllAgents()).some((a) => a.id === agentA.id)).toBe(true);
+      expect(volumes.calls.map((c) => c.op)).toEqual(['provision']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('edge: a 409 create_failed is treated as healed-by-racer -> 202', async () => {
+    const { app, volumes, runtime, agentA } = await setup({
+      missingAgentPvc: true,
+      failProvision: true,
+      failProvisionCode: 'create_failed',
+      failProvisionStatus: 409,
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/start`,
+      });
+      expect(res.statusCode).toBe(202);
+      expect(volumes.calls.map((c) => c.op)).toEqual(['provision']);
+      expect(runtime.calls.some((c) => c.op === 'start' && c.agentId === agentA.id)).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('edge: a null catalog volume_size falls back (size undefined = AGENT_VOLUME_SIZE inside provision)', async () => {
+    const { app, volumes, agentA } = await setup({
+      missingAgentPvc: true,
+      harnessVolumeSize: null,
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/start`,
+      });
+      expect(res.statusCode).toBe(202);
+      expect(volumes.provisionCalls).toEqual([{ agentId: agentA.id, volumeName: AGENT_CLAIM }]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('happy: recreate heals too', async () => {
+    const { app, volumes, runtime, agentA } = await setup({
+      missingAgentPvc: true,
+      harnessVolumeSize: '20Gi',
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/recreate`,
+      });
+      expect(res.statusCode).toBe(202);
+      expect(volumes.provisionCalls).toEqual([
+        { agentId: agentA.id, volumeName: AGENT_CLAIM, size: '20Gi' },
+      ]);
+      expect(runtime.calls.some((c) => c.op === 'recreate')).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('ordering: the running-cap refusal answers before ANY volume call', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    // The owner already has one running agent; the cap is 1.
+    const runningId = 'c0000000-0000-4000-8000-000000000003';
+    const running = await store.createAgent({
+      id: runningId,
+      name: 'running-agent',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${runningId}`,
+      sharedVolumeName: null,
+    });
+    const runtime = createFakeAgentRuntime({
+      statusMap: agentStatusMap([{ agent: running, phase: 'ready' }]),
+    });
+    const volumes = createFakeAgentVolumes({ missingAgentPvc: true });
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime, quotas },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/recreate`,
+      });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'running_limit_reached');
+      // A capped refusal must stay zero-volume (the ensure runs AFTER the
+      // cap block).
+      expect(volumes.calls).toEqual([]);
+      expect(volumes.provisionCalls).toEqual([]);
+    } finally {
       await app.close();
     }
   });

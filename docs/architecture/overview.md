@@ -249,6 +249,7 @@ matters for anything that *does* have Unix write permission under it
 | `credentials/` | Relay to providers, profile generation per harness, log scrubbing |
 | `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness on first attach (#69, in the agent's `HOME`, #81); the live-revocation registry (`revocation.ts`, #150) |
 | `admin/` | Catalog, global network policy, the per-agent advanced policy panel (report + override), shared providers and volumes, quotas |
+| `shutdown.ts` | Cross-cutting: the SIGTERM/SIGINT handler (bounded drain, force-exit on overrun, #180) and `SHUTDOWN_GRACE_MS` — registered by `index.ts` after the listener is up |
 
 Implemented today (M7 + M6, M8 in progress, M9 wave 2): `gateway/`, `db/`
 (stores
@@ -451,7 +452,9 @@ replacement or an agent deletion, #150 — see *Live revocation* below);
 reports the sandbox missing after the handshake (the shared
 `handleSocket` catch, `term/term.ts`); `4409` `TERM_CLOSE_AGENT_NOT_RUNNING` —
 agent path only, authorized at mint but not `running` when the upgrade
-re-checks after the handshake completes (#81). Pre-upgrade HTTP-level
+re-checks after the handshake completes (#81). `1001` (RFC 6455 Going
+Away) closes every attached socket at pod shutdown (#180) — the client's
+retryable close branch reconnects automatically. Pre-upgrade HTTP-level
 rejections never complete the handshake, carry no close code, and never
 include a raw 409 (there is no raw "not running" — that case is only
 ever the post-handshake `4409` above, per F1: the browser cannot read a

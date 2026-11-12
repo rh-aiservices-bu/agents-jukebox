@@ -281,6 +281,19 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
     wss.close();
     done();
   });
+  // #180 — graceful shutdown: close every attached client with the bare
+  // RFC 6455 Going Away code (1001) BEFORE the server stops. The frontend's
+  // close-code ladder treats 1001 as the retryable abnormal-close branch
+  // (Terminal.tsx) and auto-reconnects to the replacement pod with a fresh
+  // ticket mint. `wss.close()` (the onClose hook above) only removes
+  // listeners — ws keeps `clients` populated in noServer mode — so this
+  // explicit loop is the only thing that sends a close frame at all.
+  // preClose hooks are invoked with no arguments and auto-done when sync
+  // (fastify@5.12.5 lib/hooks.js wrap) — NOT the onClose (instance, done)
+  // signature; the two-arg form throws `done is not a function` at close.
+  app.addHook('preClose', () => {
+    for (const ws of wss.clients) ws.close(1001);
+  });
 
   // A WebSocket emits 'error' for a protocol violation by the peer (bad
   // opcode, oversized frame, ...) as soon as the handshake completes — while

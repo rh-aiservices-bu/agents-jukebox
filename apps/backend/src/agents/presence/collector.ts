@@ -1074,8 +1074,10 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
     start() {
       if (deps.pollMs === 0) return; // presence polling off
       if (timer !== undefined) return;
-      // First tick after pollMs (Decision #22); no graceful-stop
-      // contract — stop() exists for tests.
+      // First tick after pollMs (Decision #22); `stop()` is called by the
+      // #180 shutdown handler before `app.close()` (an in-flight tick's
+      // DB writes may still be cut at pool close — accepted: rows are
+      // idempotent upserts, the next pod re-derives from the taps).
       timer = setInterval(() => {
         void tick();
       }, deps.pollMs);

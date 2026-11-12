@@ -86,7 +86,12 @@ import {
   parseUpdateAgentBody,
   parseUpdateConfigBody,
 } from './validation.js';
-import { AgentVolumeError, type AgentVolumes, agentVolumeName } from './volumes.js';
+import {
+  AgentVolumeError,
+  type AgentVolumes,
+  agentVolumeName,
+  type PvcSnapshot,
+} from './volumes.js';
 export interface AgentRouteDeps {
   store: AgentStore;
   loadAgentForUser: LoadAgentForUser;
@@ -357,6 +362,99 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   // #179 — one resolution for both locked routes (DELETE, config PUT);
   // the runtime resolves the same default in production (index.ts).
   const lockWaitMs = deps.lockWaitMs ?? 30_000;
+  // #180 — the create-path cut healed: a rollout that killed the pod
+  // between the agent row commit (the create route above) and the PVC
+  // provision left a row whose claim can never bind. The next
+  // start/recreate re-provisions the agent's OWN claim before touching
+  // the runtime. The shared claim (sharedVolumeName) is NEVER
+  // re-provisioned here — creating a PVC under a shared registry name
+  // would be a #214/#92-registry violation; its absence still fails
+  // gateway admission as today. MUST NOT wrap withAgentLock: the
+  // primitive is non-reentrant (agent-lock.ts) and runtime.start/
+  // recreate acquire it internally — a route-level lock here
+  // self-deadlocks.
+  //
+  // Returns TRUE when it has already replied (the caller must return
+  // immediately), FALSE to proceed. The reply object itself is NOT
+  // returned: a Fastify Reply is thenable and `await` unwraps it to
+  // undefined (verified), which would make the caller's reply-check dead
+  // code and let a failed lookup fall through to the runtime call.
+  async function ensureAgentPvc(
+    req: FastifyRequest,
+    reply: FastifyReply,
+    agent: Agent,
+  ): Promise<boolean> {
+    let snapshot: PvcSnapshot;
+    try {
+      snapshot = await volumes.getPvc(agent.volumeName);
+    } catch (err) {
+      // Fail-closed, the #214 create-path shape: a lookup whose outcome
+      // is unknown must never admit a sandbox against missing storage.
+      req.log.error(
+        { agentId: agent.id, pvc: agent.volumeName, err },
+        'agent start: agent PVC lookup failed',
+      );
+      reply.code(500).send(agentError('internal', 'internal error'));
+      return true;
+    }
+    if (snapshot.exists) return false; // proceed
+    // Size derivation mirrors the create path: the per-harness catalog
+    // row's admin-validated volume_size, falling back to
+    // AGENT_VOLUME_SIZE inside provision (volumes.ts). The `enabled`
+    // flag is deliberately ignored — the runtime read for existing
+    // agents ignores it too.
+    let size: string | undefined;
+    if (harnessStore !== undefined) {
+      size = (await harnessStore.getHarness(agent.harness))?.volumeSize ?? undefined;
+    }
+    req.log.warn(
+      {
+        agentId: agent.id,
+        volumeName: agent.volumeName,
+        size: size ?? 'AGENT_VOLUME_SIZE fallback',
+      },
+      'agent PVC missing; re-provisioning on start',
+    );
+    try {
+      await volumes.provision({ agentId: agent.id, volumeName: agent.volumeName, size });
+    } catch (err) {
+      // 409 create_failed = the API server answered the name already
+      // exists — the claim exists (a racer healed it); proceed (the
+      // create path's 409-rollback-skip comment for the meaning).
+      if (
+        err instanceof AgentVolumeError &&
+        err.code === 'create_failed' &&
+        err.httpStatus === 409
+      ) {
+        return false; // healed by a racer — proceed
+      }
+      const quota = err instanceof AgentVolumeError && err.code === 'quota_exceeded';
+      req.log[quota ? 'warn' : 'error'](
+        {
+          agentId: agent.id,
+          volumeName: agent.volumeName,
+          code: codeOf(err),
+          httpStatus: statusOf(err),
+          diagnostic: diagnosticOf(err),
+        },
+        'agent PVC re-provision failed',
+      );
+      // NO row rollback and NO remove() rollback: the row predates this
+      // request (unlike the create path, nothing here was created by
+      // it), and a timed-out provision that actually succeeded
+      // server-side must not be deleted. A failed re-provision leaves
+      // the agent startable-retryable.
+      if (quota) {
+        reply.code(507).send(STORAGE_QUOTA_EXCEEDED);
+        return true;
+      }
+      reply
+        .code(502)
+        .send(agentError('volume_provision_failed', 'the agent volume could not be provisioned'));
+      return true;
+    }
+    return false; // provisioned (or already existed) — proceed
+  }
   // 1. List — one `statusMap()` call projects every agent's status (D3);
   // a failed projection degrades every agent to `error` rather than
   // failing the list (the route still answers 200). #111: the pending
@@ -1269,6 +1367,17 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           return reply.code(409).send(refusal);
         }
       }
+      // #180 — heal a create cut between the row commit and the PVC
+      // provision BEFORE the runtime call (after the cap block: a capped
+      // refusal must stay zero-volume). The ensure runs OUTSIDE the
+      // per-agent lock (the primitive is non-reentrant; runtime.* acquires
+      // it), so a concurrent DELETE can remove the volume between the
+      // ensure's getPvc and its provision POST: the result is one orphan
+      // attachable PVC with no agent row — it counts against the storage
+      // quota and no sweep op exists to reclaim it. Accepted residual, the
+      // same class the create path accepted (review-180-boundary-r1).
+      const replied = await ensureAgentPvc(req, reply, lookup.agent);
+      if (replied) return; // the ensure already answered (500/502/507)
       try {
         const status = await runtime.start(lookup.agent);
         // #179 fix round 1 (boundary L4): the pre-lock row may be a
@@ -1363,6 +1472,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           return reply.code(409).send(refusal);
         }
       }
+      // #180 — the same heal as start above (after the cap block; the
+      // start site's comment carries the shared out-of-lock race note).
+      const replied = await ensureAgentPvc(req, reply, lookup.agent);
+      if (replied) return; // the ensure already answered
       try {
         const { agent, status } = await runtime.recreate(lookup.agent);
         return reply.code(202).send(toAgentDetail(agent, lookup.role, lookup.shares, status));
