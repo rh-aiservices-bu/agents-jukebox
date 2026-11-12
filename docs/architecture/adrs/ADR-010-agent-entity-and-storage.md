@@ -220,7 +220,9 @@ axis:
   round 1, `POST /api/agents/:id/recreate`, which deletes and re-creates the
   sandbox and is therefore charged exactly like a start (an `off`/`error`
   agent's recreate is not a bypass; the check runs before the delete) —
-  counts the agent OWNER's live projection — `running`/`starting` occupy a
+  counts the agent OWNER's live projection (superseded by Amendment
+  2026-11-12: a ≤ 3 s single-flight cached projection, see below) —
+  `running`/`starting` occupy a
   slot, everything else does not — and answers `409 running_limit_reached`
   (a distinct code: `quota_exceeded` stays PVC-ResourceQuota-only,
   `agent_limit_reached` stays the count cap). The ownership rule mirrors
@@ -229,7 +231,8 @@ axis:
   admin exemption covers only an admin's OWN agents. A start of an agent
   already `running`/`starting` is the runtime's no-op and is allowed
   through — it occupies no NEW slot. Unlike the count cap this cannot be
-  row-locked (the count is a live gateway projection), so it is
+  row-locked (the count is a cached gateway projection — Amendment
+  2026-11-12 below), so it is
   advisory-strength under concurrent starts. A failed quotas read or status
   sweep fails the request (5xx, fail-closed) — never a silently uncapped
   start or recreate.
@@ -386,3 +389,16 @@ touches only the agent's own `volume_name`, because the shared claim is
 other agents' storage too. The parallel `shared_providers` registry and
 the per-agent attachment table are ADR-012's territory (the amendment
 of the same date).
+
+Amendment (2026-11-12, #183): the running cap's gateway projection is no
+longer read live on every check — it is a single-flight, 3 s TTL cached
+`statusMap()` sweep shared by the agents list route, the running cap,
+`GET /api/quotas` and the presence collector (one process-wide cache in
+`agents/runtime.ts`). Every lifecycle mutation (create/start/stop/
+recreate/remove) invalidates it, so a cap check never counts against a
+pre-mutation map; a cold cache failure fails closed (5xx) exactly as
+before, while a warm refresh failure serves the last-known map (200) —
+on the quotas read this can under-report `runningAgents` until the next
+sweep. The advisory-strength classification above is unchanged; the
+contract home for the freshness semantics is
+`docs/architecture/api.md` § Status projection.
