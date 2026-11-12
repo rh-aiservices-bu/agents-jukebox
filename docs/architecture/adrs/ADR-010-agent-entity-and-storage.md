@@ -5,6 +5,8 @@ ADR-003 · live-verified in M8 (plan item 8.4, 2026-10-23)
 · amended 2026-10-23 (#79): volume at /sandbox/home
 · amended 2026-10-23 (#80): runtime lifecycle, live-verified
 · amended 2026-11-06 (#92): the shared-volume registry and the mount name
+· amended 2026-11-12 (#183): the running cap reads the single-flight
+  3 s TTL status sweep, not a live count
 
 ## Context
 

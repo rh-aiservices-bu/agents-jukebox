@@ -42,8 +42,8 @@ task needs, don't guess.
 6. Secrets never go through `--env` or volume mounts; the Kubernetes
    driver does not support caller-selected ConfigMap/Secret mounts — do
    not add them. Shared non-secret env and the derived inference env
-   are injected by the backend: baked into the templates until M8, then
-   in the inline create spec (ADR-006 as amended).
+   are injected by the backend into every inline create spec (ADR-006
+   as amended).
 7. Never push directly to `main` or `dev`; everything goes through PRs.
 8. Authorization is enforced in the backend for every agent operation
    (owner, shared-with, admin). The UI is never the only gate (ADR-011).

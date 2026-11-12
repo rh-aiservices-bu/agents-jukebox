@@ -617,6 +617,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- Docs sweep (#96, M11): the current prose now describes the shipped
+  system — the `[M6]`–`[M10]` milestone markers stripped from
+  `docs/architecture/overview.md` (including its header paragraph and
+  the S12-settled service-exposure wording, now "once #113 wires it"), the
+  backend AGENTS.md module layout stated as implemented instead of
+  target, invariant 6's template-era clause replaced with the inline
+  create spec, and CONTRIBUTING § Quality gate no longer claiming a
+  CI docs gate (the pre-commit hook plus the local markdownlint run
+  are the backstop). ADR-010/ADR-012 status lines carry the #183 /
+  #177 amendments and the 2026-11-12 post-probe verdict; ADR-011 and
+  ADR-013 gained their live-verified dates.
 - Bounded console→gateway RPCs and PostgreSQL queries (#181, M10.5):
   every gateway facade call now carries a per-call deadline
   (`GATEWAY_RPC_TIMEOUT_MS` 15000 for reads/lists and the

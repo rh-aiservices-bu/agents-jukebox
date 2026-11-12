@@ -29,7 +29,7 @@
   `withSession(app)` wraps `app.inject` with a signed session cookie +
   matching Origin header — `withSession(app)({ method, url, ... })` in
   place of `app.inject({ ... })`.
-- Target module layout (Phase 3, `docs/architecture/overview.md`
+- Module layout (`docs/architecture/overview.md`
   § Backend modules): `gateway/`, `db/` (pool, `migrations/*.sql`,
   stores), `auth/`, `agents/`, `policy/`, `credentials/`, `term/`,
   `admin/`, plus `ops/` (the dev-install operator CLI, below). The Phase 0–2 modules

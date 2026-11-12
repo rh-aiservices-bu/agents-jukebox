@@ -78,7 +78,7 @@
   attempts; the budget resets only after a socket stays open 15 s —
   output, resizes and keystrokes never count, #152) before giving up
   with a manual Reconnect button. In production the backend serves the
-  built SPA (single image, M7).
+  built SPA (single image).
 
 - Configuration tab: `AgentConfigTab` + its three sections
   (`AgentAllowedHostsSection`, `AgentEnvSection`,

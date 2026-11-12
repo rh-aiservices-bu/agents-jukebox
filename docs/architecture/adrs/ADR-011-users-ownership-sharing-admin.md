@@ -1,7 +1,10 @@
 # ADR-011 — Users: Keycloak login on the console, owner + shared-with on every agent, one admin group
 
 Status: decided (2026-10-22, Phase 3 redirection) · supersedes the
-single-user scope of ADR-005 · builds on ADR-007 (Keycloak as issuer)
+single-user scope of ADR-005 · builds on ADR-007 (Keycloak as issuer) ·
+live-verified 2026-10-23 (real Keycloak logins and a full agent
+lifecycle on the dev cluster; `.omp/reports/verify-80-r3.md`,
+`.omp/reports/verify-81-r1.md`)
 
 ## Context
 
