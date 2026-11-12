@@ -111,8 +111,8 @@ legs.
 - **User**: push/PR decision for `milestone/m10.5-hardening` (8 squash
   commits + 3 small fixes + this docs commit, `c7ab9624` + docs); the
   ADR/context-file proposals in `.omp/reports/m105/sync-m105.md`;
-  worktree/branch deletion is user-side (worktrees issue-177…issue-183
-  and `feat/m10.5-*` branches left intact).
+  worktree/branch deletion is user-side (worktrees issue-177/178/179/
+  180/183/184 and `feat/m10.5-*` branches left intact).
 - **Next milestone**: M11 — Release 0.4.0 (#95–#97). #216 needs a
   decision first. The M12 browser legs ride the next browser session.
 - **Deferred issues**: #185 and #191 stay OPEN with spec comments for a
