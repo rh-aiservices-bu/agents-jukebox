@@ -1721,7 +1721,8 @@ describe('statusMap', () => {
   // clear the newer sweep's slot when it settles: sweep A is held open,
   // invalidate() → gen 2, sweep B starts, A settles LAST, and the third
   // statusMap() caller must join B (2 listSandboxes calls, not 3).
-  // Pre-fix (an unconditional clear), A's settle would free B's slot and
+  // Coverage pin for the superseded interleave: against an unconditional
+  // clear, A's settle would free B's slot and
   // the third caller would start a third concurrent sweep.
   it('a superseded sweep settling after a newer sweep does not clear its slot', async () => {
     const gates: Array<((value: SandboxSummary[]) => void) | undefined> = [];

@@ -286,7 +286,7 @@ async function statusOfOrDegraded(
 }
 
 // #94 — the max-running cap on start (spec 2026-11-03 design). The count is
-// the AGENT OWNER's live projection (`agent.ownerSub`), never the caller's:
+// the AGENT OWNER's projected count (`agent.ownerSub`), never the caller's:
 // a shared user's or another admin's start consumes the owner's slots
 // (ADR-010 #139 amendment's ownership rule, the L6 hand-off). The admin
 // exemption therefore covers only an admin's OWN agents — the rule is about
@@ -296,7 +296,8 @@ async function statusOfOrDegraded(
 // `agentRouteErrorHandler` (500) — fail-closed, never a silent uncapped
 // start (the runtime.ts philosophy); a status sweep failure is
 // fail-loud only COLD (no cached map — 500), while a warm failure
-// serves the ≤ 3 s-cached last-known map (#183's single-flight cache).
+// serves the last-known map (≤ 3 s old in normal operation, stale for
+// the whole outage) — #183's single-flight cache.
 // Unlike the count cap this cannot be row-locked (the count is a cached
 // gateway projection, last-known for a whole outage), so it is
 // advisory-strength under concurrent starts — the TOCTOU class already
@@ -334,9 +335,10 @@ async function checkRunningCap(input: {
   return undefined;
 }
 
-// #184 — the rate limiter's thrown plain object (its errorResponseBuilder)
-// carries statusCode 429 and the unified body already; send it VERBATIM —
-// mapping it through the invalid_body branch would rewrite the code.
+// #184 — the rate limiter's thrown plain object (its errorResponseBuilder
+// result) carries statusCode 429; the branch below answers the static
+// unified body — mapping it through the invalid_body branch would rewrite
+// the code.
 const RATE_LIMIT_BODY: AgentErrorBody = agentError(
   'rate_limited',
   'too many requests; retry later',

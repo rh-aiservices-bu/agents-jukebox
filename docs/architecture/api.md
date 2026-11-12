@@ -622,7 +622,7 @@ authorized, but `status !== 'running'` at mint time); 502
 `agent_runtime_failed` (the live status projection itself threw); 503
 `auth_unavailable` (tickets not configured for this deployment); 429
 `rate_limited` (#184 — the caller's `sub`-keyed bucket, 30 mints per
-60 s, admins included; the response carries a `Retry-After` header in
+60 s, admins included; a refused one adds a `Retry-After` header in
 seconds and the body is the unified shape — the `x-ratelimit-*` headers
 as on `start`). A
 successful mint does not guarantee the agent is still `running` by the
@@ -1035,8 +1035,8 @@ be misleading). A WARM refresh failure (a cached map exists) answers 200
 with the last-known projection, so `runningAgents` may be under-reported
 for up to the sweep's duration. There is no poll: the next
 `GET /api/quotas` — on page load, or when the owned count changes —
-sweeps fresh as soon as the gateway recovers; until then the label can
-stay stale (#183's single-flight cache).
+sweeps fresh as soon as the gateway recovers; until then the served
+`runningAgents` can stay stale (#183's single-flight cache).
 
 ### `PUT /api/admin/quotas` (#94)
 

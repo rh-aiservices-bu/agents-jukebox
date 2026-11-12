@@ -1085,6 +1085,34 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   (`transparent_tcp_policy_denied` / `transparent_tcp_mapping_denied`).
   In-cluster model endpoints need plain HTTP with an L4 rule and a name
   that resolves upstream, or a public-CA Route.
+- **The provider profile governs connect-time egress — a credential host
+  outside the admin ceiling is a REAL egress path (#177 live probe,
+  2026-11-12, cluster `cluster-mbml9`, gateway 0.1.5).** With the ceiling
+  an allowlist that excluded `example.com`, a relayed credential whose
+  declared hosts carried `example.com` still let the sandbox reach it:
+  the provider profile's own path-scoped rule owned the admission
+  (`curl https://example.com/` → 403 `policy_denied` naming the
+  `_provider_*` policy at layer `l7`; `curl https://example.com/v1/models`
+  → 404 from upstream — the `/v1/**` grant went through end-to-end).
+  Non-credential out-of-ceiling hosts stay blocked at connect time
+  (rc=7). The profile adds a path scope but never enforces the admin
+  ceiling, so #177's console-side checks (create-time 400,
+  compose-time all-or-nothing attach) are load-bearing enforcement, not
+  defense-in-depth. Cross-reference ADR-012 Amendment 2026-11-11 and
+  `.omp/reports/m105/live-probe-177-egress.md`.
+- **Denial-drafted chunks on 0.1.5 never carry `allowedIps`; the
+  `enforcement ≠ ENFORCE` refusal is the live protection (#178 live
+  inspection, 2026-11-12, gateway 0.1.5).** Two real denial-aggregator
+  chunks read through `getDraftPolicy` (via the console's own facade)
+  both carried `allowedIps: []` and `enforcement: UNSPECIFIED` — so
+  #178's `allowedIps` criterion cannot fire on denial-origin chunks on
+  this gateway version (it exists for a future gateway version or the
+  advisor-origin path once #112 enables it), while every observed chunk
+  carrying UNSPECIFIED means approving it would have merged a
+  log-and-allow rule (S11 probe 10) — the refusal criterion that is
+  LIVE today. Probe via in-sandbox `perl IO::Socket::SSL` denials;
+  nothing approved/rejected; full record
+  `.omp/reports/m105/live-probe-178-denial-chunks.md`.
 - **The advisor's in-sandbox surface is not shipped on 0.1.5.**
   `/etc/openshell/skills/policy_advisor.md` is absent and every
   documented `policy.local` route (`GET /`, `GET /v1/policy`,

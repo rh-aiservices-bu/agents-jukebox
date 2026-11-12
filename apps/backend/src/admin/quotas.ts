@@ -19,7 +19,8 @@ import { parseUpdateQuotasBody } from './validation.js';
 export interface QuotaRouteDeps {
   quotasStore: QuotasStore;
   // #94 — the usage side of `GET /api/quotas`: the caller's owned rows (the
-  // count) and one live gateway status sweep (the running/starting count).
+  // count) and one `statusMap()` projection (the running/starting count, a
+  // ≤ 3 s cached sweep — see the route comment below).
   store: Pick<AgentStore, 'listOwnedAgents'>;
   runtime: Pick<AgentRuntime, 'statusMap'>;
 }

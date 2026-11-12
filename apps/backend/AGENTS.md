@@ -75,12 +75,21 @@
   | `DATABASE_PASSWORD_PATH` | optional; overrides the URL's password | — |
   | `DATABASE_POOL_MAX` | optional | 10 |
   | `DATABASE_CONNECT_TIMEOUT_MS` | optional | 10000 |
+  | `DATABASE_STATEMENT_TIMEOUT_MS` | optional (#181) | 10000 |
+  | `DATABASE_IDLE_TX_TIMEOUT_MS` | optional (#181) | 5000 |
+  | `DATABASE_QUERY_TIMEOUT_MS` | optional (#181) | 30000 |
 
 - Startup order (`src/index.ts`): `loadConfig` → `loadAuthConfig` →
-  `loadDatabaseConfig` → `createPool` → `verifyConnection` → `runMigrations`
-  → `createGatewayClient` → `createApp` → `listen`. `loadAuthConfig` runs
-  right after `loadConfig` and before any DB/gateway I/O, so a
-  misconfigured `AUTH_*` block fails fast. A single top-level `.catch` wraps
+  `loadDatabaseConfig` → `createPool` → `verifyConnection` →
+  `runMigrations(createMigrationPool(dbConfig))` → `createGatewayClient`
+  → `createApp` → `listen` → register the `SIGTERM`/`SIGINT` handlers
+  (`createShutdownHandler`, `src/shutdown.ts` — only AFTER the listener
+  is up: a signal during boot falls through to the default terminate).
+  `loadAuthConfig` runs right after `loadConfig` and before any
+  DB/gateway I/O, so a misconfigured `AUTH_*` block fails fast, and
+  migrations run on `createMigrationPool`'s dedicated pool (exempt from
+  the workload `statement_timeout`, #181). A single
+  top-level `.catch` wraps
   the whole sequence and prints `ERR: <message>` (never the connection
   string) before `process.exit(1)` — the message differs by failing step:
   a missing/invalid env var reports its own `required environment variable
