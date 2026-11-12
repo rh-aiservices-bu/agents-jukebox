@@ -639,7 +639,8 @@ Follow [`infra/dev-install/README.md`](../../infra/dev-install/README.md):
 `./infra/dev-install/install.sh all`, then the providers (step 9), then
 its § Manual acceptance. `install.sh verify` covers the automated checks
 (pods Ready, Route admitted, gateway OIDC log line, `/api/health` 200,
-`/api/auth/me` 401, `/api/auth/login` 302 to the realm, profiles
+`/api/ready` 200 (readiness: the DB answers, #182), `/api/auth/me` 401,
+`/api/auth/login` 302 to the realm, profiles
 6/6). The recipe was trialled end to end on a fresh namespace
 in 2026-10 (#118, PR #127; `docs/project/status.md`).
 

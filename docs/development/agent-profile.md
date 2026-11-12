@@ -390,8 +390,10 @@ Map to the generic list in `implement-milestone`:
   the moment a spike or a deploy proves it.
 - **Decision records:** `docs/architecture/adrs/ADR-00N-<slug>.md`, status
   vocabulary `decided` / `provisional` / `superseded by ADR-X`.
-- **Changelog:** `CHANGELOG.md`, one `### Added/Changed/Fixed` block per
-  milestone under `[Unreleased]`, moved to the version on release.
+- **Changelog:** `CHANGELOG.md`, one global `### Added/Changed/Fixed`
+  set under `[Unreleased]` with the milestone tagged inline per entry
+  (e.g. "(#184, M10.5)"), moved to the version on release (DECIDED
+  2026-11-12: the per-milestone-block reading was rejected).
 - **PR draft:** `.omp/plans/<milestone>-pr.md`.
 
 ## Content hazards

@@ -462,6 +462,9 @@ step_verify() {
   code=$(curl -s -o /dev/null -w '%{http_code}' "${PUBLIC_URL}/api/health" 2>/dev/null)
   [ "$code" = "200" ] || failures+=("GET /api/health = ${code:-<no response>}, want 200")
 
+  code=$(curl -s -o /dev/null -w '%{http_code}' "${PUBLIC_URL}/api/ready" 2>/dev/null)
+  [ "$code" = "200" ] || failures+=("GET /api/ready = ${code:-<no response>}, want 200 (readiness: the DB must answer, #182)")
+
   code=$(curl -s -o /dev/null -w '%{http_code}' "${PUBLIC_URL}/api/auth/me" 2>/dev/null)
   [ "$code" = "401" ] || failures+=("GET /api/auth/me = ${code:-<no response>}, want 401")
 

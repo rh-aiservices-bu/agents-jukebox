@@ -191,8 +191,12 @@ agent → shared-provider → credential → approved/advisor), `allowed` and `b
 ceiling (an allowlist miss OR a blocklist hit) is provenance-only, never a
 rule. A `credential`-source host (the relayed credentials' declared
 hosts, #177) is provenance + `allowed`/`blockedByAdmin` only — never a
-composed rule (its enforcement is the relayed provider profile, which the
-ceiling gates at the credential boundaries). `allowed` = ceiling
+composed rule. LIVE-PROBE VERDICT (2026-11-12, 0.1.5): the relayed
+provider profile governs connect-time egress — the ceiling does NOT gate
+the wire by itself; the console-side checks at the credential boundaries
+(create-time 400, compose-time all-or-nothing attach) are the
+load-bearing enforcement of the admin policy on credential hosts, not
+defense-in-depth (ADR-012 Amendment 2026-11-12). `allowed` = ceiling
 membership; attach is per-row all-or-nothing — a mixed credential row
 reports the admitted host `allowed: true` while recreate drops the whole
 row (#177). Credential rows are re-evaluated at the next recreate; live

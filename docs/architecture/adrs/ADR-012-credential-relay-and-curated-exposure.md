@@ -425,10 +425,19 @@ Decision:
   keeps its last-attached provider until then, and live regeneration is
   #191 (deferred) — tightening the ceiling does not revoke an
   already-attached provider.
-Note (probe): the live-probe verdict (deferred, user-assisted) adjusts
-only the emphasis of this amendment and api.md's hosts-only note — the
-checks land unchanged under either reading (defense-in-depth if the
-profile were substitution-only after all).
+Amendment (2026-11-12, post-probe): the live probe (cluster session
+2026-11-12, gateway 0.1.5, report
+`.omp/reports/m105/live-probe-177-egress.md`) answered the deferred
+question: the provider profile GOVERNS connect-time egress — a relayed
+credential whose profile carried a `/v1/**` grant reached
+`example.com` (404 from upstream through the profile grant) while the
+admin ceiling was an allowlist that excluded it; the denial for
+non-granted paths names policy `_provider_aj_*` at layer `l7`. The
+profile is the substitution + path-scope mechanism, NEVER the
+admin-policy enforcement point: the console-side ceiling checks this
+amendment adds (create-time 400, compose-time all-or-nothing attach)
+are load-bearing enforcement of the admin policy on credential hosts,
+not defense-in-depth. api.md's hosts-only note states the same.
 
 Consequences: parity with Amendment 2026-11-06 (shared hosts intersect
 the same ceiling); `adminCeilingAllows` stays the ONE matcher — no second
