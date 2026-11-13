@@ -153,6 +153,9 @@ main() {
     params_file="$(params_file_path "$AJ_NS")"
   fi
   load_params "$params_file"
+  # Every step below talks to the cluster; fail loud now rather than
+  # answering with misleading per-item failures (#95).
+  require_cluster_session
 
   case "$cmd" in
     all)

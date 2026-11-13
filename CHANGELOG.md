@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
+## [Unreleased]
+
+### Fixed
+
+- dev-install: `install.sh check` and every cluster-facing step now
+  fail loud with a single clear message when `KUBECONFIG` is unset and
+  `oc` is not already logged in to the target cluster — previously the
+  check step answered with misleading per-item failures (missing
+  cluster-admin, missing storage classes) against whatever default
+  session `oc` picked up (#95, M11).
+
 ## [0.4.0] — 2026-11-12
 
 First release of the Phase 3 portal. Agents are persistent records — a
