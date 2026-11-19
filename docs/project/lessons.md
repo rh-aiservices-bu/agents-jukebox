@@ -919,6 +919,12 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
 
 - Pinning versions and digests in the chart, and bumping them with the
   code, avoided "which image is live" confusion; keep doing it.
+- A tag push (`vX.Y.Z`) is the only path that builds a release image; the
+  digest to record is the pushed manifest-list digest (`containerimage.digest`
+  in the build log, quay's `manifest_digest`), never an intermediate
+  `Digest:` line. The `v0.4.0` build printed `sha256:c5f8862f…` at the
+  Buildx setup step while the pushed index was `sha256:2d1cfbf8…`; the run
+  job summary carried the right one.
 - Subagents drift into the main checkout even when briefed with absolute
   worktree paths: five M9 incidents wrote tracked files into `/workspace`
   (usually a relative `edit` path). Two cheap guards: every agent brief
