@@ -1,0 +1,13 @@
+**/node_modules
+**/dist
+**/.turbo
+**/*.tsbuildinfo
+logs
+.omp
+.git
+.env
+.env.*
+.envrc
+.kubeconfig
+.kube
+.pnpm-store

@@ -1,0 +1,113 @@
+import { positiveIntEnv } from '../config.js';
+import { readSecretFile } from '../db/connection.js';
+
+export interface AuthConfig {
+  issuer: string; // AUTH_ISSUER, no trailing slash
+  clientId: string; // AUTH_CLIENT_ID
+  clientSecret?: string; // from AUTH_CLIENT_SECRET_PATH — confidential client when set
+  adminGroup: string; // AUTH_ADMIN_GROUP
+  sessionSecret: string; // from AUTH_SESSION_SECRET_PATH — never logged
+  sessionHours: number; // AUTH_SESSION_HOURS, default 8, range 1..24
+  publicUrl: string; // AUTH_PUBLIC_URL, origin only, no trailing slash
+  publicOrigin: string; // new URL(publicUrl).origin
+  secureCookies: boolean; // publicUrl is https:
+}
+
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+function requiredEnv(env: Record<string, string | undefined>, name: string): string {
+  const value = env[name];
+  if (value === undefined || value.trim().length === 0) {
+    throw new Error(`required environment variable ${name} is missing or empty`);
+  }
+  return value.trim();
+}
+
+function parseIssuer(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error('AUTH_ISSUER is not a valid URL');
+  }
+  if (url.protocol === 'https:') {
+    // ok
+  } else if (url.protocol === 'http:' && LOOPBACK_HOSTNAMES.has(url.hostname)) {
+    // ok — local dev / tests only
+  } else {
+    throw new Error('AUTH_ISSUER must use https:, or http: on a loopback host');
+  }
+  return url.toString().replace(/\/+$/, '');
+}
+
+function parsePublicUrl(raw: string): {
+  publicUrl: string;
+  publicOrigin: string;
+  secureCookies: boolean;
+} {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error('AUTH_PUBLIC_URL is not a valid URL');
+  }
+  if (url.pathname !== '/' && url.pathname !== '') {
+    throw new Error('AUTH_PUBLIC_URL must be an origin, with no path');
+  }
+  if (url.search !== '' || url.hash !== '') {
+    throw new Error('AUTH_PUBLIC_URL must be an origin, with no query or fragment');
+  }
+  if (url.protocol === 'https:') {
+    // ok
+  } else if (url.protocol === 'http:' && LOOPBACK_HOSTNAMES.has(url.hostname)) {
+    // ok — local dev / tests only
+  } else {
+    throw new Error('AUTH_PUBLIC_URL must use https:, or http: on a loopback host');
+  }
+  return {
+    publicUrl: url.origin,
+    publicOrigin: url.origin,
+    secureCookies: url.protocol === 'https:',
+  };
+}
+
+export function loadAuthConfig(env: Record<string, string | undefined>): AuthConfig {
+  const issuer = parseIssuer(requiredEnv(env, 'AUTH_ISSUER'));
+  const clientId = requiredEnv(env, 'AUTH_CLIENT_ID');
+  const adminGroup = requiredEnv(env, 'AUTH_ADMIN_GROUP');
+
+  let clientSecret: string | undefined;
+  if (env.AUTH_CLIENT_SECRET_PATH?.trim()) {
+    clientSecret = readSecretFile(env, 'AUTH_CLIENT_SECRET_PATH');
+  }
+
+  requiredEnv(env, 'AUTH_SESSION_SECRET_PATH');
+  const sessionSecret = readSecretFile(env, 'AUTH_SESSION_SECRET_PATH');
+  if (sessionSecret.length < 32) {
+    throw new Error('AUTH_SESSION_SECRET_PATH must contain at least 32 characters');
+  }
+
+  const sessionHours = positiveIntEnv(env, 'AUTH_SESSION_HOURS', 8);
+  if (sessionHours > 24) {
+    throw new Error('AUTH_SESSION_HOURS value must be between 1 and 24');
+  }
+
+  const { publicUrl, publicOrigin, secureCookies } = parsePublicUrl(
+    requiredEnv(env, 'AUTH_PUBLIC_URL'),
+  );
+
+  const config: AuthConfig = {
+    issuer,
+    clientId,
+    adminGroup,
+    sessionSecret,
+    sessionHours,
+    publicUrl,
+    publicOrigin,
+    secureCookies,
+  };
+  if (clientSecret !== undefined) {
+    config.clientSecret = clientSecret;
+  }
+  return config;
+}

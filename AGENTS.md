@@ -1,79 +1,80 @@
 # AGENTS.md — agents-jukebox
 
-OpenShift-native web console for launching AI coding harnesses (the ccbox
-images) as OpenShell sandboxes, replacing the workstation-only ccbox flow with
-a browser UI. Read `docs/architecture.md` before designing anything — it
-records every decision and rejected alternative from the founding brainstorm
-(2026-10-09).
+OpenShift-native portal where users log in, create and share AI agents
+(ccbox harness images running as OpenShell sandboxes) and work with them
+in the browser. Lean index: knowledge lives in the docs — read what the
+task needs, don't guess.
 
-## What this project does
+## Index
 
-- Authenticates the user via OIDC.
-- Lists repositories on a shared RWX PVC and clones new ones via a one-shot
-  OpenShell sandbox (git provider credentials injected per endpoint).
-- Launches any ccbox harness (`ccbox`, `ocbox`, `qcbox`, `cxbox`, `ompbox`)
-  as an OpenShell sandbox pinned to one repository.
-- Renders the harness terminal (tmux inside the sandbox) in the browser via
-  xterm.js.
-- Manages sandbox lifecycle (status, logs, stop, delete) and deep-links
-  editors (VS Code / Cursor) using OpenShell's SSH editor integration.
+| Read | When |
+|---|---|
+| [`.omp/RULES.md`](.omp/RULES.md) | Hard behavior rules: commit freely, but ALWAYS ask before pushing or creating PRs |
+| [`docs/project/status.md`](docs/project/status.md) | Where we are right now — read first every session |
+| [`docs/project/overall-plan.md`](docs/project/overall-plan.md) | What we build, in what order; the user decisions that shape Phase 3 |
+| [`docs/project/plans/phase-3.md`](docs/project/plans/phase-3.md) | The current phase in detail: milestones M6–M11, one item per GitHub issue |
+| [`docs/project/lessons.md`](docs/project/lessons.md) | Verified facts about the gateway, the cluster and the images — rely on them, don't re-discover them |
+| [`docs/architecture/overview.md`](docs/architecture/overview.md) | How the target system works: topology, agent model, modules |
+| [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |
+| [`infra/dev-install/README.md`](infra/dev-install/README.md) | Installing or rebuilding a dev environment; the only path for platform profiles, templates and the realm (ADR-014) |
+| [`docs/project/spikes/`](docs/project/spikes/) | Unverified assumptions; do not build gated surfaces before the spike lands |
+| [`docs/README.md`](docs/README.md) | Documentation rules: lean context, admission-gated ADRs, recorded spikes |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Workflow: `dev` integration branch, milestone branches, PRs, quality gate, releases |
 
-## Hard invariants — do not weaken
+## Invariants — never violate
 
-- Workers are OpenShell sandboxes via its Kubernetes driver. Never
-  Apptainer-in-container, never plain pods bypassing OpenShell. No
-  nested-container topology.
-- Every worker sandbox mounts the repos PVC at `/sandbox/repos` AND carries a
-  per-sandbox OpenShell filesystem policy pinning the working repository.
-  No launch path may skip the policy.
-- The console backend reads a ConfigMap of shared non-secret env vars (TZ,
-  proxy, tool defaults) via its own ServiceAccount and injects them into
-  every sandbox via `--env` at create time. Secrets never go through env:
-  they attach per create via OpenShell providers only. The Kubernetes
-  driver does not support caller-selected ConfigMap/Secret volume mounts —
-  do not try to add them.
-- Central per-harness instruction files (AGENTS.md/CLAUDE.md/...) live on
-  the repos PVC at `/sandbox/repos/.config/`, maintained once, wired into
-  each repo (mechanism: spike S7). Never redefine them per project.
-- Two workers on the same repo are allowed; git worktrees are the intended
-  conflict-avoidance mechanism. The console may warn on a second worker for
-  a repo that already has one running.
-- Harness/LLM credentials never live in the console backend or in sandbox
-  environment. They attach per create via OpenShell providers (git,
-  inference). The backend holds only its own service credential to the
-  gateway.
-- The gateway is never exposed unauthenticated: browser sessions
-  authenticate via OIDC; the backend authenticates to the gateway with a
-  service credential (client-credentials flow).
-- One image per harness: harness images come from sandbox templates
-  (`quay.io/guimou/<box>:<tag>`), never bundled into a single console image.
+1. Agents run as OpenShell sandboxes (Kubernetes driver). Never
+   Apptainer-in-container, never plain pods bypassing OpenShell.
+2. Every agent sandbox mounts its agent volume AND carries a per-sandbox
+   filesystem policy granting exactly its volumes under
+   `hard_requirement`. No create path skips the policy.
+3. Harness/LLM/tool credentials are never persisted by the console: not
+   in the database, env, logs or chart values. They are relayed once to
+   OpenShell providers and referenced by name afterwards (ADR-012).
+4. Nothing is exposed unauthenticated: every `/api/*` route except
+   health, readiness (`/api/ready`, #182) and auth, and every `/term`
+   upgrade, requires the Keycloak session; backend to gateway uses the
+   service credential.
+5. One image per harness, pinned as
+   `quay.io/guimou/<box>:<tag>@sha256:<digest>` (all five are built
+   from the `guimou/ccbox` GitHub repo for now), never bundled into one
+   image.
+6. Secrets never go through `--env` or volume mounts; the Kubernetes
+   driver does not support caller-selected ConfigMap/Secret mounts — do
+   not add them. Shared non-secret env and the derived inference env
+   are injected by the backend into every inline create spec (ADR-006
+   as amended).
+7. Never push directly to `main` or `dev`; everything goes through PRs.
+8. Authorization is enforced in the backend for every agent operation
+   (owner, shared-with, admin). The UI is never the only gate (ADR-011).
 
-## Stack
+## Instructions
 
-- Frontend: React + **PatternFly** (not shadcn/ui), xterm.js for terminals.
-- Backend: Node/TypeScript, `@nvidia/openshell-sdk` for every gateway call.
-- Terminal bridging: the backend proxies
-  `openshell sandbox exec --tty -- tmux attach` (interactive exec stream)
-  to browser websockets, including resize events.
-- Deployment target: OpenShift. OpenShell gateway via Helm
-  (`compute_driver = "kubernetes"`, `allow_driver_config = true`), the
-  [Agent Sandbox](https://agent-sandbox.sigs.k8s.io) controller installed
-  once per cluster. OVN-Kubernetes enforces `NetworkPolicy` — a hard
-  OpenShell requirement.
+- Verification: lint + typecheck + tests before completing work; UI
+  changes verified in the browser in both themes; sandbox behavior
+  changes exercised against a real gateway, not mocked only
+  (gate commands: `CONTRIBUTING.md` § Quality gate). Live check: a
+  Keycloak login, a launch through the API, then `/term` over a
+  WebSocket; one sandbox at a time, and no deletes in unattended runs.
+- UI follows the sardeenz pattern (ADR-013): PatternFly 6 only,
+  `pf-v6-` classes, `--pf-t--` tokens, no hardcoded colors; port
+  sardeenz components rather than inventing new shells.
+- Documentation is the project's memory: update
+  `docs/architecture/`, `docs/project/status.md`, `lessons.md` and ADRs
+  whenever behavior or design changes; remove obsolete docs.
+- Per-area `AGENTS.md` files (`apps/frontend/`, `apps/backend/`) hold
+  only that area's specifics; keep this file lean — derivable content
+  moves to docs.
 
-## Repo relationship
+<!-- markdownlint-disable MD025 -- turbo-managed block below, re-added automatically -->
 
-`guimou/ccbox` is a separate project and is NOT modified here. This project
-consumes its published images. The ccbox k8s/Apptainer mode stays the manual
-fallback path; this console is the productized layer on top.
+<!-- BEGIN:turborepo-agent-rules -->
 
-## Verification
+# This is NOT the Turborepo you know
 
-Run lint + typecheck + tests before completing work; verify UI changes in
-the browser, not by tests alone. Sandbox behavior changes must be exercised
-against a real gateway, not mocked only.
+Turborepo configuration, task behavior, and CLI commands can vary between installed versions and may differ from your training data. Resolve the `turbo` package from this file's directory or relevant workspace; in monorepos, it may not be visible from the repository root. For example, run `node -p "require.resolve('turbo/package.json')"` from a workspace that depends on `turbo`.
 
-## Open questions / spikes
+Read `docs/README.md` inside that installed package first, then read the relevant pages from its `docs/` directory before changing Turborepo configuration or commands. Heed deprecation notices. These bundled docs match the installed package version and are available without network access.
 
-Tracked in `docs/architecture.md` § "Open questions". Do not build the
-affected surfaces before the relevant spike lands.
+This block is written and re-added by `turbo` before repository-scoped commands when an AI agent is detected. In the Turborepo source repository, its template is defined in `crates/turborepo-cli/src/cli/agent_guidance.rs`. Removing the managed block while updates are enabled means a later qualifying invocation will add it again. Set `"agentGuidance": false` in the root `turbo.json` or `turbo.jsonc` to opt out; this does not remove an existing block. Keep the block committed with your work to avoid an uncommitted change on the next agent invocation.
+<!-- END:turborepo-agent-rules -->

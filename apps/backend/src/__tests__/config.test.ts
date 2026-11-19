@@ -1,0 +1,365 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import {
+  type BackendConfig,
+  DEFAULT_HARNESS_CATALOG,
+  DEFAULT_PROVIDERS,
+  DEFAULT_STATIC_DIR,
+  loadConfig,
+  resolveStaticDir,
+} from '../config.js';
+
+// Invariant 5 (AGENTS.md): one image per harness, pinned by digest.
+const PINNED_IMAGE_PATTERN = /^quay\.io\/guimou\/(cc|oc|qc|cx|omp)box:[\w.-]+@sha256:[0-9a-f]{64}$/;
+
+describe('DEFAULT_HARNESS_CATALOG images (invariant 5)', () => {
+  it.each(HARNESS_NAMES)('pins %s by tag@digest', (harness: Harness) => {
+    expect(DEFAULT_HARNESS_CATALOG[harness].image).toMatch(PINNED_IMAGE_PATTERN);
+  });
+});
+
+const tempRoots: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), prefix));
+  tempRoots.push(root);
+  return root;
+}
+
+afterEach(async () => {
+  await Promise.all(tempRoots.map((root) => rm(root, { recursive: true, force: true })));
+  tempRoots.length = 0;
+});
+
+// loadConfig reads the mTLS PEMs from disk, so each case writes temp PEM
+// files and points the env at them (the blueprint's assumed side effect).
+// Module scope: shared by the loadConfig and AGENT_NETWORK_GLOBAL_ALLOW
+// describes below.
+async function loadWith(overrides: Record<string, string>): Promise<BackendConfig> {
+  const dir = await makeTempDir('cfg-');
+  const cert = join(dir, 'client.crt');
+  const key = join(dir, 'client.key');
+  await writeFile(cert, 'CERT\n');
+  await writeFile(key, 'KEY\n');
+  const env: Record<string, string | undefined> = {
+    OPENSHELL_GATEWAY: 'https://127.0.0.1:18080',
+    OPENSHELL_CLIENT_CERT: cert,
+    OPENSHELL_CLIENT_KEY: key,
+    ...overrides,
+  };
+  return loadConfig(env);
+}
+
+describe('loadConfig (providers + shared env keys)', () => {
+  it('defaults READY_DB_TIMEOUT_MS to 2000 (#182)', async () => {
+    expect((await loadWith({})).readyDbTimeoutMs).toBe(2000);
+  });
+
+  it('READY_DB_TIMEOUT_MS=0 / abc fails loud with the positive-integer message (#182)', async () => {
+    await expect(loadWith({ READY_DB_TIMEOUT_MS: '0' })).rejects.toThrow(
+      'not a valid positive integer',
+    );
+    await expect(loadWith({ READY_DB_TIMEOUT_MS: 'abc' })).rejects.toThrow(
+      'not a valid positive integer',
+    );
+  });
+
+  it('READY_DB_TIMEOUT_MS at or above the 5000 probe-timeout ceiling fails loud (#182, r1)', async () => {
+    await expect(loadWith({ READY_DB_TIMEOUT_MS: '5000' })).rejects.toThrow('must stay below 5000');
+    await expect(loadWith({ READY_DB_TIMEOUT_MS: '6000' })).rejects.toThrow(
+      /READY_DB_TIMEOUT_MS value 6000 must stay below 5000/,
+    );
+    expect((await loadWith({ READY_DB_TIMEOUT_MS: '4999' })).readyDbTimeoutMs).toBe(4999);
+  });
+
+  it('defaults providers to the five ratified D6 ids', async () => {
+    const config = await loadWith({});
+    expect(config.providers.ccbox).toBe('m8-ccbox-claude-maas');
+    expect(config.providers.ocbox).toBe('m8-ocbox-opencode-maas');
+    expect(config.providers.qcbox).toBe('m8-qcbox-qwen-maas');
+    expect(config.providers.cxbox).toBe('m8-cxbox-codex-maas');
+    expect(config.providers.ompbox).toBe('m8-ompbox-omp-maas');
+    expect(config.sharedEnvConfigMap).toBe('agents-jukebox-shared-env');
+    expect(config.sharedEnvNamespace).toBeUndefined();
+  });
+
+  it('LAUNCH_PROVIDER_<HARNESS> overrides only the named harness', async () => {
+    const config = await loadWith({ LAUNCH_PROVIDER_QCBOX: 'custom-qwen' });
+    expect(config.providers.qcbox).toBe('custom-qwen');
+    // No other harness is touched by the override.
+    for (const harness of HARNESS_NAMES) {
+      if (harness === 'qcbox') {
+        continue;
+      }
+      expect(config.providers[harness]).toBe(DEFAULT_PROVIDERS[harness]);
+      expect(config.harnessCatalog[harness].image).toBe(DEFAULT_HARNESS_CATALOG[harness].image);
+    }
+  });
+
+  it('an empty or whitespace-only override stores "" (opt-out)', async () => {
+    const empty = await loadWith({ LAUNCH_PROVIDER_CCBOX: '' });
+    expect(empty.providers.ccbox).toBe('');
+    const whitespace = await loadWith({ LAUNCH_PROVIDER_CCBOX: ' ' });
+    expect(whitespace.providers.ccbox).toBe('');
+  });
+
+  it('SHARED_ENV_CONFIGMAP / SHARED_ENV_NAMESPACE override', async () => {
+    const config = await loadWith({
+      SHARED_ENV_CONFIGMAP: 'my-env',
+      SHARED_ENV_NAMESPACE: 'openshell',
+    });
+    expect(config.sharedEnvConfigMap).toBe('my-env');
+    expect(config.sharedEnvNamespace).toBe('openshell');
+  });
+
+  it('a provider name failing the pattern throws at load', async () => {
+    await expect(loadWith({ LAUNCH_PROVIDER_CCBOX: 'Bad Name' })).rejects.toThrow(
+      'LAUNCH_PROVIDER_CCBOX',
+    );
+    const tooLong = 'a'.repeat(129);
+    await expect(loadWith({ LAUNCH_PROVIDER_CCBOX: tooLong })).rejects.toThrow(
+      'LAUNCH_PROVIDER_CCBOX',
+    );
+  });
+
+  it('an unknown LAUNCH_PROVIDER_* key is ignored', async () => {
+    const config = await loadWith({ LAUNCH_PROVIDER_FOOBOX: 'foo-provider' });
+    for (const harness of HARNESS_NAMES) {
+      expect(config.providers[harness]).toBe(DEFAULT_PROVIDERS[harness]);
+    }
+  });
+
+  it('loadConfig no longer requires GIT_PROVIDER_NAME', async () => {
+    const dir = await makeTempDir('cfg-');
+    const cert = join(dir, 'client.crt');
+    const key = join(dir, 'client.key');
+    await writeFile(cert, 'CERT\n');
+    await writeFile(key, 'KEY\n');
+    const env: Record<string, string | undefined> = {
+      OPENSHELL_GATEWAY: 'https://127.0.0.1:18080',
+      OPENSHELL_CLIENT_CERT: cert,
+      OPENSHELL_CLIENT_KEY: key,
+    };
+    expect(env.GIT_PROVIDER_NAME).toBeUndefined();
+    expect(() => loadConfig(env)).not.toThrow();
+  });
+
+  it('leaves the oidc fields unset by default', async () => {
+    const config = await loadWith({});
+    expect(config.oidcIssuer).toBeUndefined();
+    expect(config.oidcClientId).toBeUndefined();
+    expect(config.oidcClientSecretPath).toBeUndefined();
+    expect(config.oidcAudience).toBeUndefined();
+  });
+
+  it('parses the four OIDC_* keys when set together', async () => {
+    const dir = await makeTempDir('oidc-');
+    const secretPath = join(dir, 'client-secret');
+    await writeFile(secretPath, 'SECRET');
+    const config = await loadWith({
+      OIDC_ISSUER: 'https://sso.example.test/realms/agents-jukebox',
+      OIDC_CLIENT_ID: 'agents-jukebox-gateway',
+      OIDC_CLIENT_SECRET_PATH: secretPath,
+      OIDC_AUDIENCE: 'agents-jukebox-gateway',
+    });
+    expect(config.oidcIssuer).toBe('https://sso.example.test/realms/agents-jukebox');
+    expect(config.oidcClientId).toBe('agents-jukebox-gateway');
+    expect(config.oidcClientSecretPath).toBe(secretPath);
+    expect(config.oidcAudience).toBe('agents-jukebox-gateway');
+  });
+
+  it('fails loud when only some of issuer/clientId/secretPath are set', async () => {
+    const dir = await makeTempDir('oidc-');
+    const secretPath = join(dir, 'client-secret');
+    await writeFile(secretPath, 'SECRET');
+    await expect(
+      loadWith({
+        OIDC_ISSUER: 'https://sso.example.test/realms/agents-jukebox',
+      }),
+    ).rejects.toThrow('OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET_PATH');
+    await expect(
+      loadWith({
+        OIDC_CLIENT_ID: 'agents-jukebox-gateway',
+      }),
+    ).rejects.toThrow('OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET_PATH');
+    await expect(
+      loadWith({
+        OIDC_CLIENT_SECRET_PATH: secretPath,
+      }),
+    ).rejects.toThrow('OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET_PATH');
+  });
+
+  it('treats empty OIDC_* env values as unset', async () => {
+    const config = await loadWith({
+      OIDC_ISSUER: '',
+      OIDC_CLIENT_ID: '',
+      OIDC_CLIENT_SECRET_PATH: '',
+    });
+    expect(config.oidcIssuer).toBeUndefined();
+    expect(config.oidcClientId).toBeUndefined();
+    expect(config.oidcClientSecretPath).toBeUndefined();
+    expect(config.oidcAudience).toBeUndefined();
+  });
+});
+
+describe('GATEWAY_RPC_* (#181)', () => {
+  it('defaults when absent', async () => {
+    const config = await loadWith({});
+    expect(config.rpcTimeoutMs).toBe(15_000);
+    expect(config.rpcCreateTimeoutMs).toBe(30_000);
+  });
+
+  it('parses valid values', async () => {
+    const config = await loadWith({
+      GATEWAY_RPC_TIMEOUT_MS: '2000',
+      GATEWAY_RPC_CREATE_TIMEOUT_MS: '4000',
+    });
+    expect(config.rpcTimeoutMs).toBe(2000);
+    expect(config.rpcCreateTimeoutMs).toBe(4000);
+  });
+
+  it.each([['GATEWAY_RPC_TIMEOUT_MS'], ['GATEWAY_RPC_CREATE_TIMEOUT_MS']])(
+    '%s=0 / abc throws positive-integer message naming the env',
+    async (envName) => {
+      await expect(loadWith({ [envName]: '0' })).rejects.toThrow(
+        `${envName} value 0 is not a valid positive integer`,
+      );
+      await expect(loadWith({ [envName]: 'abc' })).rejects.toThrow(
+        `${envName} value abc is not a valid positive integer`,
+      );
+    },
+  );
+});
+
+describe('abuse bounds (#184)', () => {
+  it('each knob parses a valid value', async () => {
+    const config = await loadWith({
+      CREDENTIAL_MAX_PER_AGENT: '25',
+      TERM_MAX_SOCKETS_PER_AGENT: '5',
+      TERM_MAX_SOCKETS_PER_USER: '12',
+      TICKET_MAX_ENTRIES: '20000',
+    });
+    expect(config.credentialMaxPerAgent).toBe(25);
+    expect(config.termMaxSocketsPerAgent).toBe(5);
+    expect(config.termMaxSocketsPerUser).toBe(12);
+    expect(config.ticketMaxEntries).toBe(20_000);
+  });
+
+  it('defaults apply when absent (20/3/8/10000)', async () => {
+    const absent = await loadWith({});
+    expect(absent.credentialMaxPerAgent).toBe(20);
+    expect(absent.termMaxSocketsPerAgent).toBe(3);
+    expect(absent.termMaxSocketsPerUser).toBe(8);
+    expect(absent.ticketMaxEntries).toBe(10_000);
+  });
+
+  it("'' defaults the 0-allowed loader and fails loud on the positiveIntEnv knobs", async () => {
+    // loadCredentialMaxPerAgent: absent/'' ⇒ 20 (the loadPresencePollMs contract).
+    const empty = await loadWith({ CREDENTIAL_MAX_PER_AGENT: '' });
+    expect(empty.credentialMaxPerAgent).toBe(20);
+    // positiveIntEnv (UNCHANGED, shared with TERM_MAX_FRAME_BYTES/GATEWAY_RPC_*):
+    // '' is Number('') = 0 → not a valid positive integer. Defaults come from
+    // the unset case only.
+    await expect(loadWith({ TERM_MAX_SOCKETS_PER_AGENT: '' })).rejects.toThrow(
+      'TERM_MAX_SOCKETS_PER_AGENT value  is not a valid positive integer',
+    );
+    await expect(loadWith({ TERM_MAX_SOCKETS_PER_USER: '' })).rejects.toThrow(
+      'TERM_MAX_SOCKETS_PER_USER value  is not a valid positive integer',
+    );
+    await expect(loadWith({ TICKET_MAX_ENTRIES: '' })).rejects.toThrow(
+      'TICKET_MAX_ENTRIES value  is not a valid positive integer',
+    );
+  });
+
+  it('CREDENTIAL_MAX_PER_AGENT=0 parses to 0 (the disabled value)', async () => {
+    const config = await loadWith({ CREDENTIAL_MAX_PER_AGENT: '0' });
+    expect(config.credentialMaxPerAgent).toBe(0);
+  });
+
+  it('the positive-int knobs reject 0 (a terminal/ticket bound of 0 is nonsense)', async () => {
+    await expect(loadWith({ TERM_MAX_SOCKETS_PER_AGENT: '0' })).rejects.toThrow(
+      'TERM_MAX_SOCKETS_PER_AGENT value 0 is not a valid positive integer',
+    );
+    await expect(loadWith({ TERM_MAX_SOCKETS_PER_USER: '0' })).rejects.toThrow(
+      'TERM_MAX_SOCKETS_PER_USER value 0 is not a valid positive integer',
+    );
+    await expect(loadWith({ TICKET_MAX_ENTRIES: '0' })).rejects.toThrow(
+      'TICKET_MAX_ENTRIES value 0 is not a valid positive integer',
+    );
+  });
+
+  it('garbage fails loud with the exact message shapes', async () => {
+    // The 0-allowed loader (the loadPresencePollMs shape).
+    for (const bad of ['-1', 'abc', '1.5']) {
+      await expect(loadWith({ CREDENTIAL_MAX_PER_AGENT: bad })).rejects.toThrow(
+        `CREDENTIAL_MAX_PER_AGENT value ${bad} is not an integer between 0 and 1000000`,
+      );
+    }
+    // The three positiveIntEnv knobs (the GATEWAY_RPC_* shape).
+    for (const bad of ['-1', 'abc', '1.5']) {
+      await expect(loadWith({ TERM_MAX_SOCKETS_PER_AGENT: bad })).rejects.toThrow(
+        `TERM_MAX_SOCKETS_PER_AGENT value ${bad} is not a valid positive integer`,
+      );
+      await expect(loadWith({ TERM_MAX_SOCKETS_PER_USER: bad })).rejects.toThrow(
+        `TERM_MAX_SOCKETS_PER_USER value ${bad} is not a valid positive integer`,
+      );
+      await expect(loadWith({ TICKET_MAX_ENTRIES: bad })).rejects.toThrow(
+        `TICKET_MAX_ENTRIES value ${bad} is not a valid positive integer`,
+      );
+    }
+  });
+});
+
+describe('AGENT_NETWORK_GLOBAL_ALLOW (#86)', () => {
+  it('defaults to the open ceiling when absent or empty', async () => {
+    expect((await loadWith({})).networkGlobalAllow).toEqual(['*']);
+    expect((await loadWith({ AGENT_NETWORK_GLOBAL_ALLOW: '' })).networkGlobalAllow).toEqual(['*']);
+  });
+
+  it('parses a JSON array of valid hosts and a bare * alone', async () => {
+    expect(
+      (await loadWith({ AGENT_NETWORK_GLOBAL_ALLOW: '["github.com"]' })).networkGlobalAllow,
+    ).toEqual(['github.com']);
+    expect((await loadWith({ AGENT_NETWORK_GLOBAL_ALLOW: '["*"]' })).networkGlobalAllow).toEqual([
+      '*',
+    ]);
+  });
+
+  it('normalizes ceiling entries (trim + lowercase) so the exact matcher still admits them', async () => {
+    // The composer compares composed hosts (already lowercase) exactly; a
+    // mixed-case ceiling entry kept verbatim would silently deny its host.
+    expect(
+      (await loadWith({ AGENT_NETWORK_GLOBAL_ALLOW: '["GitHub.com", " *.Example.COM "]' }))
+        .networkGlobalAllow,
+    ).toEqual(['github.com', '*.example.com']);
+  });
+
+  it.each(['[]', '["github.com",.x]', '["*","github.com"]', '[1]', '["not a host!"]'])(
+    'throws on %s with the offending value in the message',
+    async (value) => {
+      await expect(loadWith({ AGENT_NETWORK_GLOBAL_ALLOW: value })).rejects.toThrow(
+        /AGENT_NETWORK_GLOBAL_ALLOW/,
+      );
+    },
+  );
+});
+
+describe('resolveStaticDir', () => {
+  it('defaults to DEFAULT_STATIC_DIR, which resolves to apps/frontend/dist', () => {
+    expect(resolveStaticDir({})).toBe(DEFAULT_STATIC_DIR);
+    expect(DEFAULT_STATIC_DIR.endsWith(join('apps', 'frontend', 'dist'))).toBe(true);
+  });
+
+  it('STATIC_DIR overrides the default', () => {
+    expect(resolveStaticDir({ STATIC_DIR: '/srv/spa' })).toBe('/srv/spa');
+  });
+
+  it('an empty or whitespace-only STATIC_DIR falls back to the default', () => {
+    expect(resolveStaticDir({ STATIC_DIR: '  ' })).toBe(DEFAULT_STATIC_DIR);
+  });
+});

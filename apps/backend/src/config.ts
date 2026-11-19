@@ -1,0 +1,357 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+import { HARNESS_NAMES, type Harness, normalizeAgentHost } from '@agents-jukebox/shared';
+
+// Provider names only, never values (invariant 3). Empty entries are
+// rejected by the pattern; '' as a stored per-harness value means opt-out.
+export const PROVIDER_PATTERN = /^[a-z0-9._-]{1,128}$/;
+
+export interface BackendConfig {
+  gateway: string; // OPENSHELL_GATEWAY, required, e.g. https://127.0.0.1:18080
+  clientCert: Buffer; // OPENSHELL_CLIENT_CERT — PEM file PATH, read to Buffer
+  clientKey: Buffer; // OPENSHELL_CLIENT_KEY — PEM file PATH, read to Buffer
+  caCert?: Buffer; // OPENSHELL_CA_CERT — optional PEM file PATH
+  oidcIssuer?: string; // OIDC_ISSUER — optional; presence (with clientId + secretPath) enables the gateway bearer credential
+  oidcClientId?: string; // OIDC_CLIENT_ID — optional; non-secret identifier
+  oidcClientSecretPath?: string; // OIDC_CLIENT_SECRET_PATH — optional; mounted-Secret file PATH, never the material (invariant 6)
+  oidcAudience?: string; // OIDC_AUDIENCE — optional; the gateway's resource-server client name (ADR-007)
+  workspace: string; // OPENSHELL_WORKSPACE, default 'default'
+  sharedEnvConfigMap: string; // SHARED_ENV_CONFIGMAP, default 'agents-jukebox-shared-env' — ConfigMap NAME only, read by M3-c via the backend SA (ADR-006 channel 1)
+  sharedEnvNamespace?: string; // SHARED_ENV_NAMESPACE, optional, no default — in-cluster consumer falls back to the SA namespace file; host-side operator flows set it explicitly
+  harnessCatalog: Record<Harness, HarnessRuntimeConfig>; // D8 defaults (image/resources only, #80: templates removed)
+  providers: Record<Harness, string>; // D6 defaults (DEFAULT_PROVIDERS); LAUNCH_PROVIDER_<HARNESS> env-overridable per harness; '' = attach none
+  networkGlobalAllow: readonly string[]; // AGENT_NETWORK_GLOBAL_ALLOW — JSON array; ['*'] default = open ceiling
+  port: number; // PORT, default 3000
+  termMaxFrameBytes: number; // TERM_MAX_FRAME_BYTES, default 65536 — ws maxPayload + JSON-level frame bound
+  termStdinWatermarkBytes: number; // TERM_STDIN_WATERMARK_BYTES, default 4194304 — supervisor's 4 MiB pending-stdin bound
+  termIdleCloseMs: number; // TERM_IDLE_CLOSE_MS, default 55000 — peer-idle close under the supervisor's 60 s
+  // #201 — the presence poll interval; `0` = presence polling off.
+  presencePollMs: number; // PRESENCE_POLL_MS, default 5000
+  // #181 — per-call deadlines for every console→gateway RPC (reads/lists
+  // and the start/stop/delete admission legs vs create/import/update).
+  rpcTimeoutMs: number; // GATEWAY_RPC_TIMEOUT_MS, default 15000
+  rpcCreateTimeoutMs: number; // GATEWAY_RPC_CREATE_TIMEOUT_MS, default 30000
+  // #182 — the /api/ready DB leg's self-bound timeout. Must stay below the
+  // chart's readiness probe timeoutSeconds (5s).
+  readyDbTimeoutMs: number; // READY_DB_TIMEOUT_MS, default 2000
+  // #184 — abuse bounds. credentialMaxPerAgent 0 = the cap is disabled;
+  // termMaxSocketsPerAgent / termMaxSocketsPerUser and ticketMaxEntries
+  // are positive ints (a terminal/ticket bound of 0 would be nonsense —
+  // those loaders REJECT 0 via positiveIntEnv).
+  credentialMaxPerAgent: number; // CREDENTIAL_MAX_PER_AGENT, default 20, 0 = off
+  termMaxSocketsPerAgent: number; // TERM_MAX_SOCKETS_PER_AGENT, default 3
+  termMaxSocketsPerUser: number; // TERM_MAX_SOCKETS_PER_USER, default 8
+  ticketMaxEntries: number; // TICKET_MAX_ENTRIES, default 10000
+}
+
+/** Per-harness sandbox runtime shape (D8 as amended by #80/ADR-014: the
+ * gateway workload template is gone — image/resources ride the inline
+ * create spec, `agents/runtime.ts` `composeAgentCreateRequest`). Code
+ * constants only, no per-harness env override (the old
+ * `LAUNCH_TEMPLATE_<HARNESS>` templateName override went with the
+ * template it named). */
+export interface HarnessRuntimeConfig {
+  image: string;
+  cpu: string;
+  memory: string;
+}
+
+// D8 five-entry catalog (ratified Decision 2026-10-13), pins updated for
+// #68 (invariant 5: `tag@sha256` manifest-list digest, not a bare tag).
+export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessRuntimeConfig> = {
+  ccbox: {
+    image:
+      'quay.io/guimou/ccbox:2.1.303-1@sha256:ece8da7e84dac5c2a91941633ae2c78de56d2a03a5f86c6602b054c56fa51b34',
+    cpu: '2',
+    memory: '4Gi',
+  },
+  ocbox: {
+    image:
+      'quay.io/guimou/ocbox:1.19.3-1@sha256:da104761057380af557dd4c36b8bac52045b07486e8adf012d1cfe1a01583e95',
+    cpu: '2',
+    memory: '4Gi',
+  },
+  qcbox: {
+    image:
+      'quay.io/guimou/qcbox:0.25.3-1@sha256:fd20e896b2b4e2904bc190825670b68cbfff58652f4a6f0611956fe191762319',
+    cpu: '2',
+    memory: '4Gi',
+  },
+  cxbox: {
+    image:
+      'quay.io/guimou/cxbox:0.163.0-1@sha256:ccb605df68cc76f0edfb6fe2e28ff33e81f7083ba32aab9e824eabb4c7c3101b',
+    cpu: '2',
+    memory: '4Gi',
+  },
+  ompbox: {
+    image:
+      'quay.io/guimou/ompbox:18.12.2-1@sha256:d7b245c93a57ae67a9415e83f47a4a99c5be991e999387fc22d8f327a7692f60',
+    cpu: '2',
+    memory: '4Gi',
+  },
+};
+
+// M3-b (D6, ratified Decision 2026-10-15): per-harness inference provider
+// INSTANCE names on the gateway (== profile ids, S8 §4/§5 flow). Names
+// only — never values (invariant 3). Instance name == profile id.
+export const DEFAULT_PROVIDERS: Record<Harness, string> = {
+  ccbox: 'm8-ccbox-claude-maas',
+  ocbox: 'm8-ocbox-opencode-maas',
+  qcbox: 'm8-qcbox-qwen-maas',
+  cxbox: 'm8-cxbox-codex-maas',
+  ompbox: 'm8-ompbox-omp-maas',
+};
+
+/** The built SPA, resolved relative to this module: apps/backend/{src,dist}/config.* → apps/frontend/dist
+ * (in the image: /app/apps/frontend/dist). STATIC_DIR overrides; empty = default. */
+export const DEFAULT_STATIC_DIR = fileURLToPath(new URL('../../frontend/dist', import.meta.url));
+
+export function resolveStaticDir(env: Record<string, string | undefined>): string {
+  const raw = env.STATIC_DIR?.trim();
+  return raw ? raw : DEFAULT_STATIC_DIR;
+}
+
+function requiredEnv(env: Record<string, string | undefined>, name: string): string {
+  const value = env[name];
+  if (value === undefined || value.trim().length === 0) {
+    throw new Error(`required environment variable ${name} is missing or empty`);
+  }
+  return value;
+}
+
+/** Positive-integer env with a default — the `PORT` fail-loud pattern
+ * generalized (same message shape); used by the three `TERM_*` bounds. */
+export function positiveIntEnv(
+  env: Record<string, string | undefined>,
+  name: string,
+  defaultValue: number,
+): number {
+  const raw = env[name] ?? String(defaultValue);
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`${name} value ${raw} is not a valid positive integer`);
+  }
+  return value;
+}
+
+/** #201 — the presence poll interval, `PRESENCE_POLL_MS`. `0` = presence
+ *  polling off (the collector never starts; the API's `presence` field
+ *  stays absent). Deliberately NOT `positiveIntEnv` (which rejects 0):
+ *  the accepted range is 0..1_000_000, pattern
+ *  `/^(0|[1-9][0-9]{0,5})$/`, absent/'' ⇒ 5000 (the V5-verified
+ *  interval). Fail loud on anything else (the limits.ts:17-31 shape). */
+export function loadPresencePollMs(env: Record<string, string | undefined>): number {
+  const raw = env.PRESENCE_POLL_MS;
+  if (raw === undefined || raw === '') {
+    return 5000;
+  }
+  if (!/^(0|[1-9][0-9]{0,5})$/.test(raw) || Number(raw) > 1_000_000) {
+    throw new Error(`PRESENCE_POLL_MS value ${raw} is not an integer between 0 and 1000000`);
+  }
+  return Number(raw);
+}
+
+/** #184 — the per-agent credential cap, `CREDENTIAL_MAX_PER_AGENT`.
+ *  `0` = the cap is disabled (the AGENT_MAX_PER_USER 0-semantics,
+ *  agents/limits.ts). NOT positiveIntEnv (which rejects 0): the accepted
+ *  range is 0..1_000_000, pattern `/^(0|[1-9][0-9]{0,6})$/`, absent/'' ⇒ 20.
+ *  Fail loud on anything else (the loadPresencePollMs shape). */
+export function loadCredentialMaxPerAgent(env: Record<string, string | undefined>): number {
+  const raw = env.CREDENTIAL_MAX_PER_AGENT;
+  if (raw === undefined || raw === '') {
+    return 20;
+  }
+  if (!/^(0|[1-9][0-9]{0,6})$/.test(raw) || Number(raw) > 1_000_000) {
+    throw new Error(
+      `CREDENTIAL_MAX_PER_AGENT value ${raw} is not an integer between 0 and 1000000`,
+    );
+  }
+  return Number(raw);
+}
+
+function readPemFile(env: Record<string, string | undefined>, name: string): Buffer | undefined {
+  const path = env[name];
+  if (path === undefined || path.trim().length === 0) {
+    return undefined;
+  }
+  let content: string;
+  try {
+    content = readFileSync(path, 'utf8');
+  } catch (err) {
+    throw new Error(`${name} file ${path} is not readable: ${(err as Error).message}`);
+  }
+  if (content.trim().length === 0) {
+    throw new Error(`${name} file ${path} is empty`);
+  }
+  return Buffer.from(content);
+}
+
+/** #86 — the admin ceiling for agent egress, `AGENT_NETWORK_GLOBAL_ALLOW`
+ * (a JSON array; config values are not secrets, the offending value is
+ * included in the message — the PORT/LAUNCH_PROVIDER_* fail-loud shape).
+ * absent/'' → ['*'] (the open ceiling, the compiled-in default identical
+ * to the Helm default). Throws: a JSON parse failure, a non-array, `[]`
+ * (an empty ceiling would silently deny every host — a deploy error, not
+ * a policy), a non-string member, a member failing `normalizeAgentHost`
+ * (a bare `*` is legal ALONE — special-cased, the pattern rejects it),
+ * or `*` mixed with other entries (the composer refuses the mix). */
+export function loadNetworkGlobalAllow(env: Record<string, string | undefined>): readonly string[] {
+  const raw = env.AGENT_NETWORK_GLOBAL_ALLOW;
+  if (raw === undefined || raw.trim().length === 0) {
+    return ['*'];
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`AGENT_NETWORK_GLOBAL_ALLOW value ${raw} is not valid JSON`);
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error(`AGENT_NETWORK_GLOBAL_ALLOW value ${raw} is not a JSON array`);
+  }
+  if (parsed.length === 0) {
+    throw new Error(
+      'AGENT_NETWORK_GLOBAL_ALLOW value [] is an empty ceiling — it would deny every host',
+    );
+  }
+  const entries: string[] = [];
+  for (const member of parsed) {
+    if (typeof member !== 'string') {
+      throw new Error(
+        `AGENT_NETWORK_GLOBAL_ALLOW carries a non-string member: ${JSON.stringify(member)}`,
+      );
+    }
+    entries.push(member);
+  }
+  const hasStar = entries.includes('*');
+  if (hasStar && entries.length > 1) {
+    throw new Error(
+      `AGENT_NETWORK_GLOBAL_ALLOW value ${raw} mixes * with other entries — a bare * must be alone`,
+    );
+  }
+  if (!hasStar) {
+    // Normalize each entry (trim + lowercase) into the stored ceiling: the
+    // composer compares composed hosts (already lowercase) exactly, so a
+    // mixed-case ceiling entry would silently deny its host instead of
+    // admitting it.
+    const normalized: string[] = [];
+    for (const entry of entries) {
+      const host = normalizeAgentHost(entry);
+      if (host === undefined) {
+        throw new Error(
+          `AGENT_NETWORK_GLOBAL_ALLOW entry ${JSON.stringify(entry)} is not a hostname or *.domain pattern`,
+        );
+      }
+      normalized.push(host);
+    }
+    return normalized;
+  }
+  return entries;
+}
+
+export function loadConfig(env: Record<string, string | undefined>): BackendConfig {
+  const portRaw = env.PORT ?? '3000';
+  const port = Number(portRaw);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    throw new Error(`PORT value ${portRaw} is not a valid port number`);
+  }
+
+  const termMaxFrameBytes = positiveIntEnv(env, 'TERM_MAX_FRAME_BYTES', 65536);
+  const termStdinWatermarkBytes = positiveIntEnv(env, 'TERM_STDIN_WATERMARK_BYTES', 4194304);
+  const termIdleCloseMs = positiveIntEnv(env, 'TERM_IDLE_CLOSE_MS', 55000);
+  const presencePollMs = loadPresencePollMs(env);
+  // #181 — per-call RPC deadlines (the same positive-integer fail-loud
+  // `positiveIntEnv` pattern the TERM_* bounds use).
+  const rpcTimeoutMs = positiveIntEnv(env, 'GATEWAY_RPC_TIMEOUT_MS', 15_000);
+  const rpcCreateTimeoutMs = positiveIntEnv(env, 'GATEWAY_RPC_CREATE_TIMEOUT_MS', 30_000);
+
+  const readyDbTimeoutMs = positiveIntEnv(env, 'READY_DB_TIMEOUT_MS', 2000);
+  // #184 — abuse-bound knobs: the credential cap allows 0 (= off, the
+  // loadCredentialMaxPerAgent pattern); the three terminal/ticket bounds
+  // are positive ints (positiveIntEnv rejects 0).
+  const credentialMaxPerAgent = loadCredentialMaxPerAgent(env);
+  const termMaxSocketsPerAgent = positiveIntEnv(env, 'TERM_MAX_SOCKETS_PER_AGENT', 3);
+  const termMaxSocketsPerUser = positiveIntEnv(env, 'TERM_MAX_SOCKETS_PER_USER', 8);
+  const ticketMaxEntries = positiveIntEnv(env, 'TICKET_MAX_ENTRIES', 10_000);
+  // #182 — the ready check must answer with its own 503 verdict, never run
+  // into the kubelet's probe timeout: the chart pins timeoutSeconds: 5
+  // (console-deployment.yaml), so anything ≥ 5000 silently degrades the
+  // documented self-bound into probe timeouts. Fail loud at the same
+  // boundary that already rejects 0/non-integers (values.yaml documents
+  // the enforced ceiling).
+  if (readyDbTimeoutMs >= 5000) {
+    throw new Error(
+      `READY_DB_TIMEOUT_MS value ${readyDbTimeoutMs} must stay below 5000 (the readiness probe's timeoutSeconds)`,
+    );
+  }
+  const clientCert = readPemFile(env, 'OPENSHELL_CLIENT_CERT');
+  const clientKey = readPemFile(env, 'OPENSHELL_CLIENT_KEY');
+  if (clientCert === undefined) {
+    throw new Error('required environment variable OPENSHELL_CLIENT_CERT is missing or empty');
+  }
+  if (clientKey === undefined) {
+    throw new Error('required environment variable OPENSHELL_CLIENT_KEY is missing or empty');
+  }
+
+  const harnessCatalog = {} as Record<Harness, HarnessRuntimeConfig>;
+  for (const harness of HARNESS_NAMES) {
+    harnessCatalog[harness] = { ...DEFAULT_HARNESS_CATALOG[harness] };
+  }
+
+  const providers = {} as Record<Harness, string>;
+  for (const harness of HARNESS_NAMES) {
+    const envName = `LAUNCH_PROVIDER_${harness.toUpperCase()}`;
+    const raw = env[envName];
+    const value = raw === undefined ? DEFAULT_PROVIDERS[harness] : raw.trim();
+    // '' (opt-out) passes; anything else must be a valid provider name —
+    // the PORT fail-loud pattern (config.ts:108-112).
+    if (value !== '' && !PROVIDER_PATTERN.test(value)) {
+      throw new Error(`${envName} value ${raw} is not a valid provider name`);
+    }
+    providers[harness] = value;
+  }
+
+  // #51 — the OIDC triple must arrive together; a partial set is a deploy
+  // error, fail loud at boot (the requiredEnv message shape, generalized
+  // across the three vars). audience is deliberately out of the guard —
+  // the SDK treats it as optional (oidc.d.ts:10); it rides along when the
+  // triple is set.
+  const oidcSet = [env.OIDC_ISSUER, env.OIDC_CLIENT_ID, env.OIDC_CLIENT_SECRET_PATH].filter(
+    (v) => v !== undefined && v.trim().length > 0,
+  ).length;
+  if (oidcSet > 0 && oidcSet < 3) {
+    throw new Error(
+      `OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET_PATH must be set together (got ${oidcSet} of 3)`,
+    );
+  }
+
+  return {
+    gateway: requiredEnv(env, 'OPENSHELL_GATEWAY'),
+    clientCert,
+    clientKey,
+    caCert: readPemFile(env, 'OPENSHELL_CA_CERT'),
+    workspace: env.OPENSHELL_WORKSPACE ?? 'default',
+    sharedEnvConfigMap: env.SHARED_ENV_CONFIGMAP ?? 'agents-jukebox-shared-env',
+    sharedEnvNamespace: env.SHARED_ENV_NAMESPACE || undefined, // empty = unset — SA-namespace fallback still fires (fix r1)
+    oidcIssuer: env.OIDC_ISSUER || undefined,
+    oidcClientId: env.OIDC_CLIENT_ID || undefined,
+    oidcClientSecretPath: env.OIDC_CLIENT_SECRET_PATH || undefined,
+    oidcAudience: env.OIDC_AUDIENCE || undefined,
+    harnessCatalog,
+    providers,
+    networkGlobalAllow: loadNetworkGlobalAllow(env),
+    port,
+    termMaxFrameBytes,
+    termStdinWatermarkBytes,
+    termIdleCloseMs,
+    presencePollMs,
+    rpcTimeoutMs,
+    rpcCreateTimeoutMs,
+    readyDbTimeoutMs,
+    credentialMaxPerAgent,
+    termMaxSocketsPerAgent,
+    termMaxSocketsPerUser,
+    ticketMaxEntries,
+  };
+}

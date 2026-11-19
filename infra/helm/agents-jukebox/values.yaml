@@ -1,0 +1,369 @@
+replicaCount: 1
+
+# Renamed from `backend:` in #72 (single image); a values overlay
+# still using `backend:` or `frontend:` fails the render.
+console:
+  image:
+    # Built from the repo-root `Dockerfile` (build context = repo root; see
+    # CONTRIBUTING § Versioning) — the one image serving API, websocket and
+    # SPA.
+    repository: quay.io/rh-aiservices-bu/agents-jukebox
+    # required; set the CI-built tag (CONTRIBUTING § Versioning)
+    tag: ""
+    # Optional: pin the exact digest alongside the tag (repo:tag@digest).
+    # Empty = tag-only reference.
+    digest: ""
+  port: 3000
+  resources: {}
+  # OpenShell gateway connection (ADR-008 live facts: gRPC on 8080 h2+TLS,
+  # NOT 443). File PATHS below — the chart never templates credential
+  # material (invariant 6); `clientTlsSecretName` is an existing-secret
+  # reference — the secret originates in the release namespace (the
+  # namespace this release's gateway and console both live in) and is
+  # never copied.
+  openshell:
+    # Service `openshell` of the gateway release in the release namespace: https://openshell.<namespace>.svc.cluster.local:8080.
+    gatewayUrl: https://openshell.openshell.svc.cluster.local:8080
+    workspace: default
+    clientTlsSecretName: openshell-client-tls
+    clientTlsCrtPath: tls.crt
+    clientTlsKeyPath: tls.key
+    # Optional CA override; omit to trust the system pool.
+    caCrtPath: ca.crt
+    # OIDC bearer credential for the gateway (client `agents-jukebox-gateway`;
+    # docs/architecture/deployment.md § Gateway service credential).
+    # issuer/clientId/audience are non-secret config; the client secret is
+    # NEVER a value — it rides the existing Secret `secretName` as a file at
+    # `mountPath`/`secretKey`, and the backend env carries only the PATH
+    # (invariant 6, the mTLS pattern above).
+    oidc:
+      issuer: ""
+      clientId: ""
+      audience: ""
+      secretName: "" # existing Secret in the release namespace (agents-jukebox-oidc, created per install namespace); secretName empty = no OIDC env and no Secret mount (mTLS-only gateway calls, which a gateway in OIDC mode rejects)
+      secretKey: "" # key inside that Secret holding the client secret
+      mountPath: /etc/openshell-oidc
+  # fsGroup gives the console pod the namespace SCC range group for its
+  # projected Secret volumes (the group read bit on the mounted files).
+  # The RELEASE namespace's SCC range is the source: the release namespace
+  # is the gateway sandbox namespace `openshell`, range 1000790000/10000
+  # (S5's SCC gotcha, docs/project/spikes/S5-openshift-admission.md:81-92).
+  podSecurityContext:
+    fsGroup: 1000790000
+  # restricted-v2 requirements (the release namespace carries
+  # pod-security audit/warn=restricted — S5's SCC gotcha): non-root,
+  # no privilege escalation, all capabilities dropped, runtime seccomp.
+  containerSecurityContext:
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+    seccompProfile:
+      type: RuntimeDefault
+  # PostgreSQL client side (issue #73). The DB Secret is mounted read-only at
+  # mountPath; the backend env carries only file PATHS (invariant 6 pattern).
+  # PostgreSQL timeouts (#181, ms): statement_timeout and
+  # idle_in_transaction_session_timeout are server GUCs sent on the
+  # startup packet (statement_timeout also bounds the per-user create
+  # lock's FOR NO KEY UPDATE wait); query_timeout is a client-side read
+  # timer — the backend never pipelines queries, so it is safe (a
+  # pipelined hit would destroy the connection; pg client.js:719-726).
+  # Migrations are exempt: the backend runs them on a dedicated pool with
+  # statement_timeout=0 (startup `options` GUC) so the advisory-lock wait
+  # and migration DDL stay unbounded while workload queries keep the 10 s
+  # bound.
+  # The backend fails loud on a non-positive-integer.
+  database:
+    mountPath: /etc/agents-jukebox-db
+    poolMax: 10
+    statementTimeoutMs: 10000
+    idleTxTimeoutMs: 5000
+    queryTimeoutMs: 30000
+  # Keycloak OIDC login for the console UI (issue #74). issuer/publicUrl
+  # are non-secret config but have no safe default — empty renders a
+  # backend that fails to start (loadAuthConfig requires both); NOTES.txt
+  # warns when either is empty. The session signing secret and the
+  # (optional, confidential-client) IdP client secret are NEVER values:
+  # both ride existing-Secret references only (invariant 6), mounted
+  # read-only at mountPath as session-secret / client-secret.
+  auth:
+    issuer: "" # e.g. https://keycloak.example.com/realms/agents-jukebox
+    clientId: agents-jukebox-console
+    publicUrl: "" # e.g. https://agents-jukebox-<namespace>.apps.<cluster> — origin only, no path
+    adminGroup: agents-jukebox-admins
+    sessionHours: 8
+    sessionSecret:
+      secretName: agents-jukebox-session # oc create secret generic agents-jukebox-session --from-literal=session-secret="$(openssl rand -base64 48)"
+      secretKey: session-secret
+    clientSecret:
+      secretName: "" # existing Secret in the release namespace; empty = public client (no client secret)
+      secretKey: client-secret
+    mountPath: /etc/agents-jukebox-auth
+  # Backend pino log level; redaction of cookie/authorization headers is
+  # unconditional regardless of level (src/logging.ts).
+  logLevel: info
+# Shared NON-SECRET env (ADR-006 channel 1): the console reads this
+# ConfigMap via its own ServiceAccount and composes the entries into
+# every new agent sandbox's inline create spec at the moment the
+# sandbox is created or recreated (#80: `agents/runtime.ts`'s
+# `createSandbox`, never a baked workload template) — new or recreated
+# sandboxes only; an already-running sandbox keeps whatever env it was
+# created with. Secrets NEVER ride this channel (invariant 6; ADR-006
+# channel 2 = providers, issue #38).
+# Baked defaults: TZ (deterministic, non-secret, needed by every harness).
+# Operator fill-ins (cluster-specific, NOT baked): HTTPS_PROXY / HTTP_PROXY /
+# NO_PROXY, and any harness tool defaults — values here take effect for the
+# next agent sandbox created or recreated, with no separate re-seed step.
+# Two optional keys drive the MaaS inference wiring (#70,
+# docs/architecture/overview.md § Inference wiring):
+#   JUKEBOX_LLM_BASE_URL — the MaaS OpenAI-compatible base, ending in /v1
+#     (e.g. https://maas.apps.example.invalid/v1).
+#   JUKEBOX_LLM_MODEL — the full served model id (e.g.
+#     publishers/prelude-maas/models/gemma4), NOT a bare model name.
+# Either both are set or neither is (the backend fails loud on a single
+# key, apps/backend/src/launch/inference-env.ts D3). Neither set = today's
+# behaviour (no inference env baked). The backend derives each harness's
+# native env var names from these two generic keys at create time —
+# dev-install's `cluster.sh step_console` fills them in from
+# MAAS_HOST/MAAS_MODEL.
+sharedEnv:
+  configMapName: agents-jukebox-shared-env
+  # Optional namespace override; empty = the console pod's own ServiceAccount
+  # namespace (the release namespace — correct by construction since M3-a).
+  namespace: ""
+  data:
+    TZ: "UTC"
+# Per-agent volumes (#79, ADR-010 as amended): one RWX PVC `agent-<id>`
+# per agent, created by the backend. The class must bind Immediately —
+# the backend waits for Bound before answering POST /api/agents, and a
+# WaitForFirstConsumer class never binds without a pod.
+agentVolumes:
+  storageClass: ocs-external-storagecluster-cephfs
+  size: 10Gi
+  bindTimeoutMs: 60000
+
+# Agent sandbox runtime (#80, ADR-010 amendment): how long DELETE
+# /api/agents/:id and recreate wait for the gateway's `deleteAndWait`
+# before answering 504 agent_runtime_timeout
+# (apps/backend/src/agents/runtime.ts's `loadAgentRuntimeConfig`,
+# AGENT_SANDBOX_DELETE_TIMEOUT_MS). Accepted range 1000-80000; the
+# backend fails loud on a value outside it or a non-integer. Raising
+# this past ~70000 also means raising route.timeoutSeconds above (the
+# DELETE/recreate worst case is this value plus a fast volume/create
+# step).
+agentRuntime:
+  deleteTimeoutMs: 45000
+  # Per-agent lock wait (#179): how long a lifecycle/config operation
+  # (DELETE, start/stop/recreate, config PUT) waits for the agent's
+  # per-agent lock before answering 409 agent_busy; the 409'd operation
+  # is CANCELLED, not deferred (it never runs after the 409).
+  # (AGENT_LOCK_WAIT_TIMEOUT_MS, agents/agent-lock.ts's
+  # `loadAgentLockConfig`.) Accepted range 1000-80000, same fail-loud
+  # contract. Nil-safe like deleteTimeoutMs: a release predating this
+  # key renders nothing, so the backend's compiled-in default (30000)
+  # applies. Raise this together with route.timeoutSeconds above: a
+  # contended lifecycle op adds its full wait in front of the
+  # delete/create steps (the formula in the route block below).
+  lockWaitMs: 30000
+
+# Console→gateway RPC deadlines (#181): every facade call carries a
+# per-call deadline (connect CallOptions.timeoutMs → the wire
+# `Grpc-Timeout` header, which the gateway can enforce server-side).
+# rpcTimeoutMs bounds reads/lists and the start/stop/delete admission
+# legs; rpcCreateTimeoutMs bounds create/import/update (a provider
+# import carries a profile body; a create provisions). The backend
+# fails loud on a non-positive-integer. deleteAndWait's WAIT leg stays
+# under agentRuntime.deleteTimeoutMs (45 s) — these bound the RPCs, not
+# the wait; both stay far under route.timeoutSeconds (90 s).
+agentGateway:
+  rpcTimeoutMs: 15000
+  rpcCreateTimeoutMs: 30000
+
+# Per-user agent cap (#139, ADR-010 amendment): POST /api/agents answers
+# 409 agent_limit_reached once a non-admin user owns this many agents.
+# 0 = no cap. Admins (console.auth.adminGroup) are exempt. Adjustable at
+# runtime by the portal admin later (#141).
+agentLimits:
+  maxPerUser: 5
+
+# Agent presence polling (M12 #201): how often the backend polls each
+# running agent's OSC 7501 tap file (one-shot exec per pane per tick).
+# 0 = off (presence stays absent from the API). The backend fails loud on a
+# non-integer or a value above 1000000.
+presence:
+  pollMs: 5000
+
+# Console readiness DB check (#182): how long GET /api/ready waits for
+# its SELECT 1 before answering 503 not_ready (READY_DB_TIMEOUT_MS).
+# Must stay below the readiness probe's timeoutSeconds (5s, hardcoded in
+# console-deployment.yaml) — the backend FAILS LOUD at boot on a value
+# ≥ 5000, so the self-bound can never degrade into probe timeouts. The
+# backend also fails loud on 0 or a non-integer. The ready leg shares the
+# application pool, so a saturating burst can queue its SELECT 1 and
+# 503 the tick (accepted load-shedding; a dedicated ready pool is a
+# follow-up only if a deployment ever observes the flap). Note: the
+# readiness path /api/ready requires a console image that registers it —
+# pinning an older image against this chart stalls the rollout on 401/404
+# probes (release note: upgrade chart and image together).
+ready:
+  dbTimeoutMs: 2000
+
+# Graceful shutdown (#180): how long the backend drains after SIGTERM/SIGINT
+# before force-exiting (SHUTDOWN_GRACE_MS, src/shutdown.ts's
+# loadShutdownConfig). While draining, new requests get 503, live terminal
+# sockets close 1001 (the frontend auto-reconnects) and the Fastify onClose
+# hooks (DB pool end, wss close) run. Accepted range 1000-120000; the backend
+# fails loud on a non-integer or an out-of-range value. An in-flight agent
+# DELETE (agentRuntime.deleteTimeoutMs, 45 s default) can legally outlive the
+# 30 s bound — a cut past it is outcome-uncertain and #179's per-agent lock/
+# replay semantics own the retry. If you raise graceMs past ~40 s, raise the
+# hardcoded terminationGracePeriodSeconds (45) in console-deployment.yaml to
+# match (preStop 5 s + graceMs + margin).
+shutdown:
+  graceMs: 30000
+
+# Abuse bounds (#184): per-agent credential cap (CREDENTIAL_MAX_PER_AGENT,
+# 0 = the cap is disabled), terminal websocket caps per agent and per
+# non-admin user (TERM_MAX_SOCKETS_PER_AGENT / TERM_MAX_SOCKETS_PER_USER,
+# admins exempt from the per-user bound only, ADR-011) and the in-memory
+# ticket map's bound with evict-oldest (TICKET_MAX_ENTRIES). The backend
+# fails loud on a non-integer (0 is valid ONLY for
+# CREDENTIAL_MAX_PER_AGENT). Per-pod in-memory state — correct while the
+# console runs one replica (#101). The lifecycle/ticket rate limits
+# (start/stop/recreate 10/min, ticket mint 30/min, 60 s per-user buckets)
+# are compiled-in constants, NOT tunable here.
+consoleLimits:
+  credentialMaxPerAgent: 20
+  termMaxSocketsPerAgent: 3
+  termMaxSocketsPerUser: 8
+  ticketMaxEntries: 10000
+
+# Admin ceiling for agent egress (ADR-012 as amended; item 9.3). The
+# seed/fallback ceiling: the DB-backed global policy saved under
+# Administration (#91, 10.2) supersedes this value once an admin saves
+# (precedence: saved DB row > this value > the compiled-in ["*"]). With no
+# saved row the deployment behaves exactly as before.
+#   ["*"]   = open ceiling (default; no host blocked by the admin)
+#   [host…] = allowlist; hosts or *.domain patterns (the apex of a wildcard
+#             must be listed explicitly; a composed agent rule may not be a
+#             wildcard — S11 Q1 probes 4/5)
+# A bare "*" must be alone; an empty list is refused at backend boot.
+networkPolicy:
+  globalAllow: ["*"]
+
+# Namespace ResourceQuota on PVC count and requested storage (#139).
+# Counts EVERY PVC in the release namespace — the gateway's and
+# PostgreSQL's too, and immediately (a freshly created quota counts
+# pre-existing PVCs on its first render). Off by default: writing
+# resourcequotas needs more than the namespace `admin` role. The
+# console's Role never gets quota access. Size:
+#   persistentVolumeClaims = 2 infra + maxPerUser × users + headroom
+#   requestsStorage = 2Gi infra + maxPerUser × users × agentVolumes.size + headroom
+# (infra = data-agents-jukebox-postgresql-0 1Gi, openshell-data-openshell-0
+#  1Gi). Defaults: 5 users × 5 agents × 10Gi + headroom.
+# An install upgraded from a release that still rendered `repos-pvc`
+# (charts before #83) keeps that orphaned claim (10Gi), which still
+# counts until an operator deletes it.
+# requestsStorage MUST carry a quantity suffix (Mi/Gi/Ti) — a bare
+# number like `300` is bytes, not gigabytes; the template below fails
+# the render rather than silently accepting one.
+#
+# The per-user cap above bounds agent ROWS, not PVCs: deleting an agent
+# with deleteData=false frees the owner's cap slot but only orphans the
+# PVC (it keeps counting here until a cluster admin reclaims it) — see
+# ADR-010's #139 amendment and issue #143. Any multi-user install that
+# relies on the cap for storage safety should keep storageQuota.enabled
+# true; the cap alone does not bound total storage.
+storageQuota:
+  enabled: false
+  persistentVolumeClaims: 30
+  requestsStorage: 300Gi
+
+# PostgreSQL (ADR-013, issue #73). Exactly ONE of:
+#  - enabled: true — in-cluster StatefulSet + Service + PVC (volumeClaimTemplate
+#    `data`, retained on uninstall). The password is NEVER a value: it lives in
+#    the pre-created Secret `existingSecret` under `existingSecretPasswordKey`
+#    (docs/architecture/deployment.md § PostgreSQL).
+#  - enabled: false + externalUrlSecret.name — an existing Secret whose `key`
+#    holds the full postgresql:// URL of an external database.
+postgresql:
+  enabled: true
+  # Red Hat sclorg image: runs under the arbitrary uid restricted-v2 assigns
+  # (no runAsUser/fsGroup set); POSTGRESQL_* env; data in /var/lib/pgsql/data.
+  image:
+    repository: registry.redhat.io/rhel9/postgresql-16
+    tag: "9.8-1791974013"
+    digest: "sha256:791a6f14563178d1bbcd3515bc7dc80c1ae0788a829ff26551cdedbf8f50f0d2"
+  database: agents_jukebox
+  username: agents_jukebox
+  existingSecret: agents-jukebox-postgresql # Secret NAME only; chart never templates it
+  existingSecretPasswordKey: password
+  persistence:
+    size: 1Gi
+    storageClass: "" # empty = cluster default class (RWO)
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: 500m, memory: 512Mi }
+  containerSecurityContext:
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+    seccompProfile:
+      type: RuntimeDefault
+  externalUrlSecret:
+    name: "" # existing Secret holding the full URL (used only when enabled=false)
+    key: url
+
+# OpenShift Route exposing the console: publicly-trusted edge
+# termination in front of the plain-HTTP console Service — the cluster
+# wildcard cert terminates TLS at the router, the console keeps serving
+# HTTP on `console.port` (3000). `spec.host` is OMITTED so OpenShift auto-assigns
+# `<route-name>-<namespace>.<apps-domain>`; with the pinned name the
+# deployed host matches the Keycloak console client's redirect URI
+# pattern `https://agents-jukebox-<namespace>.apps.<cluster>/api/auth/callback`
+# (issue #74; see docs/architecture/keycloak-configuration.md). The name
+# is a value (route.name) so a colliding release name can override it.
+route:
+  enabled: true
+  name: agents-jukebox
+  # #79 round-1 boundary F1 / round-2 L2: this sets HAProxy's *server*
+  # timeout (`timeout server`, not HAProxy's own default client timeout),
+  # which is how long the router waits on the console backend for a
+  # response. It must stay above the worst case for POST /api/agents:
+  #   create POST          <= 10s (backend socket timeout)
+  # + Bound wait deadline   <= agentVolumes.bindTimeoutMs/1000 (60s default)
+  # + one in-flight GET     <= 10s (backend socket timeout)
+  # + rollback DELETE       <= 10s (backend socket timeout, failure path only)
+  # ----------------------------------------------------------------------
+  #                        ~= 90s worst case
+  # A slow CephFS bind would otherwise return the browser a 504 for a
+  # POST /api/agents that the backend keeps processing and that still
+  # succeeds server-side (the user's retry then sees 409 agent_name_taken
+  # for an agent that already exists). Keep this at or above the formula
+  # above; it is not scaled automatically from agentVolumes.bindTimeoutMs.
+  #
+  # #80: the agent lifecycle routes (DELETE /api/agents/:id, and
+  # start/stop/recreate) are bounded the same way by
+  # agentRuntime.deleteTimeoutMs (default 45s) — DELETE's worst case is
+  # that wait plus the volume-removal step (<= 10s) = ~55s; recreate's
+  # worst case is the same delete wait plus a fast create call. Both stay
+  # under the 90s above without needing their own bump, but if
+  # agentRuntime.deleteTimeoutMs is ever raised past ~70s this value must
+  # grow with it (same rationale as the POST /api/agents formula).
+  #
+  # #179: a CONTENDED lifecycle op adds its per-agent lock wait in front
+  # of all of the above — the contended worst case (a recreate that gets
+  # the lock at the end of its wait) is roughly:
+  #   lock wait              <= agentRuntime.lockWaitMs/1000 (30s default)
+  # + deleteAndWait          <= agentRuntime.deleteTimeoutMs/1000 (45s)
+  # + createAgentSandbox     <= GATEWAY_RPC_CREATE_TIMEOUT_MS/1000 (30s)
+  # + 2 getSandbox reads     <= 2 x GATEWAY_RPC_TIMEOUT_MS/1000 (2x15s)
+  # ---------------------------------------------
+  #                        ~= 135s worst case — OVER the 90s above.
+  # HAProxy then answers 504 for a request the backend completes (the
+  # same "failed but succeeded" class the POST formula guards). On
+  # recreate-heavy installs (or any install raising lockWaitMs /
+  # deleteTimeoutMs), raise route.timeoutSeconds to cover the summed
+  # formula — it is not scaled automatically from those values.
+  timeoutSeconds: 90

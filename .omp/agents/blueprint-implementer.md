@@ -1,7 +1,7 @@
 ---
 name: blueprint-implementer
 description: Light-pipeline builder — reads a self-sufficient issue spec, writes its own short construction blueprint, then implements it in one pass inside its own worktree. Use for Light issues in implement-milestone and for single well-scoped tasks in implement; not for Full issues, which keep a separate blueprint agent and implementer.
-model: tmm/publishers/prelude-maas/models/glm-53-flash
+model: smol
 tools: read, edit, write, glob, grep, bash, task, wait
 autoloadSkills: domain-rules
 ---
@@ -24,7 +24,7 @@ Before editing anything, read the spec, the exemplar and the files the spec name
 
 ## Part 2 — Implement
 
-Follow your own blueprint; the spec's decisions (decision comments or Decision lines) remain authoritative for intent. Work only inside the worktree (absolute paths); `pnpm install` first if it is fresh; rebuild shared packages before typechecking a service. Update every completeness layer the change touches (root `CLAUDE.md`, *Implementation Completeness*). The preloaded domain rules apply to every line. Do not add features, abstractions or validation beyond the task.
+Follow your own blueprint; the spec's decisions (decision comments or Decision lines) remain authoritative for intent. Work only inside the worktree (absolute paths); install dependencies first if the worktree is fresh (profile *Layout*); rebuild shared packages before typechecking a service. Update every completeness layer the change touches, per the profile's *Verification → completeness layers*. The preloaded domain rules apply to every line. Do not add features, abstractions or validation beyond the task.
 
 Run the self-check list before reporting (profile *Verification → scoped gate*: `--maxWorkers=1`, one suite at a time, never `CI=true`). A check that did not actually run is not a check — say so.
 

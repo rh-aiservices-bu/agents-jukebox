@@ -1,0 +1,213 @@
+# Backend — agents-jukebox
+
+## Context
+
+- Node 22 + TypeScript (ESM, `module: NodeNext`) + Fastify 5.
+- `src/app.ts` exports `createApp()` (the injection point for all routes);
+  `src/index.ts` is the only file that calls `.listen()`.
+- **Gotcha:** NodeNext ESM requires the `.js` extension on relative
+  imports (`import { createApp } from './app.js'`).
+- Port: `PORT` env, default 3000; listens on `0.0.0.0`; logs teed to
+  `logs/backend.log`.
+- Production serves the built SPA: `registerStatic` (`src/static.ts`) mounts `@fastify/static` on
+  `STATIC_DIR` (default `apps/frontend/dist`, resolved from the module) with an SPA fallback for GET/HEAD
+  outside `/api`, `/term`, `/assets`; hashed `assets/*` are `immutable`, everything else `no-cache`; an
+  absent dir disables it. Unknown routes return `{ error: { code: 'route_not_found', … } }`. Health is
+  `GET /api/health`.
+- `@nvidia/openshell-sdk` runtime imports live ONLY in `src/gateway/`
+  (single integration point; other modules import SDK types only).
+- Tests use `fastify.inject` (in-memory, no sockets) — never start a
+  server in a test (the one exception is `term.test.ts`, which
+  legitimately needs a real HTTP+WS server to exercise the upgrade
+  handshake). Store tests run against a real PostgreSQL when
+  `TEST_DATABASE_URL` is set and skip otherwise (Phase 3, M7) — use
+  `src/__tests__/helpers/test-database.ts` (`describeWithDatabase`,
+  `createTestSchema`). Any route behind the auth gate needs a session:
+  `src/__tests__/helpers/auth.ts` exports `testAuthDeps()` (an
+  `AuthDeps` wired to a fake in-process IdP, `src/__tests__/helpers/fake-idp.ts`)
+  to pass as `createApp({ auth: await testAuthDeps() })`, and
+  `withSession(app)` wraps `app.inject` with a signed session cookie +
+  matching Origin header — `withSession(app)({ method, url, ... })` in
+  place of `app.inject({ ... })`.
+- Module layout (`docs/architecture/overview.md`
+  § Backend modules): `gateway/`, `db/` (pool, `migrations/*.sql`,
+  stores), `auth/`, `agents/`, `policy/`, `credentials/`, `term/`,
+  `admin/`, plus `ops/` (the dev-install operator CLI, below). The Phase 0–2 modules
+  (repositories, git fetch flow, sandbox routes, legacy terminal) are retired as of
+  #83; `launch/templates.ts` itself went in #80 (ADR-014 amended: there is no gateway workload
+  template anymore — every agent sandbox is created inline,
+  `agents/runtime.ts`).
+- Patterns to lift from `rh-aiservices-bu/sardeenz`
+  (`apps/backend/src/`): `db/migrate.ts` (advisory lock, numbered SQL),
+  `plugins/auth.ts` (`authenticate` / `requireRole` decorators, public
+  route prefixes), `routes/auth.ts` (OAuth state in the DB). Adapt role
+  resolution to the Keycloak groups claim, not Kubernetes RBAC.
+- Credentials: a relay route holds a secret value for one request only;
+  its body is never logged (invariant 3, ADR-012). Add a log-scrubber
+  test whenever a route receives a secret.
+- Composed-policy inputs are validated before they are stored: any route
+  or store that writes a host destined for `policy/network.ts` must pass
+  it through `normalizeAgentHost` and refuse what the composer refuses
+  (IP literals, `*.` wildcards). The composer throws loudly on those, the
+  store has no delete path, and one bad row breaks the agent's
+  effective-policy report, its config PUT and every recreate (#111:
+  400 `network_request_unsupported_host`, plus a store-side filter).
+- A decision API that carries a gateway `review_token` keeps it inside
+  `gateway/` and the route: never in a response, never in a log line
+  (`logging.ts` redact paths are belt-and-braces), and never in a
+  caller-supplied requestId — salt the deterministic id with it instead
+  (#111).
+- Error bodies: one structured shape, `{ error: { code, message } }`.
+
+## Database
+
+- Layout under `src/db/`: `connection.ts` (env loader + `Pool` factory +
+  `verifyConnection`), `migrate.ts` (advisory-locked runner),
+  `migrations/NNN-name.sql` (numbered SQL files), `stores/` (one module per
+  aggregate; first stores `user-store.ts` and `oauth-state-store.ts`
+  arrived with #74; `agent-store.ts` (agents + shares) with #77).
+- Env (loaded by `loadDatabaseConfig`, never `loadConfig`):
+
+  | Var | Required | Default |
+  |---|---|---|
+  | `DATABASE_URL` | exactly one of this or `DATABASE_URL_PATH` | — |
+  | `DATABASE_URL_PATH` | exactly one of this or `DATABASE_URL` | — |
+  | `DATABASE_PASSWORD_PATH` | optional; overrides the URL's password | — |
+  | `DATABASE_POOL_MAX` | optional | 10 |
+  | `DATABASE_CONNECT_TIMEOUT_MS` | optional | 10000 |
+  | `DATABASE_STATEMENT_TIMEOUT_MS` | optional (#181) | 10000 |
+  | `DATABASE_IDLE_TX_TIMEOUT_MS` | optional (#181) | 5000 |
+  | `DATABASE_QUERY_TIMEOUT_MS` | optional (#181) | 30000 |
+
+- Startup order (`src/index.ts`): `loadConfig` → `loadAuthConfig` →
+  `loadDatabaseConfig` → `createPool` → `verifyConnection` →
+  `runMigrations(createMigrationPool(dbConfig))` → `createGatewayClient`
+  → `createApp` → `listen` → register the `SIGTERM`/`SIGINT` handlers
+  (`createShutdownHandler`, `src/shutdown.ts` — only AFTER the listener
+  is up: a signal during boot falls through to the default terminate).
+  `loadAuthConfig` runs right after `loadConfig` and before any
+  DB/gateway I/O, so a misconfigured `AUTH_*` block fails fast, and
+  migrations run on `createMigrationPool`'s dedicated pool (exempt from
+  the workload `statement_timeout`, #181). A single
+  top-level `.catch` wraps
+  the whole sequence and prints `ERR: <message>` (never the connection
+  string) before `process.exit(1)` — the message differs by failing step:
+  a missing/invalid env var reports its own `required environment variable
+  … is missing or empty` (or similar) message, a DB connectivity failure
+  from `verifyConnection` reports `database unreachable at <host>:<port>/<db>:
+  <code>: <message>`, and a migration failure reports `runMigrations`'s own
+  message (e.g. `migrations directory not found: …`).
+- Migration rules: next free 3-digit number (`NNN-name.sql`, lowercase
+  kebab-case name); never edit an already-applied file — add a new one;
+  transaction-safe SQL only (no `CREATE INDEX CONCURRENTLY`, no own
+  `BEGIN`/`COMMIT` — the runner wraps each file); idempotent where cheap
+  (`CREATE TABLE IF NOT EXISTS`, etc.).
+- The `build` script copies `src/db/migrations` → `dist/db/migrations` (the
+  Dockerfile ships whatever lands in `dist/`) — `tsc` alone does not copy
+  `.sql` files.
+- Store convention: one module per aggregate, `src/db/stores/<aggregate>-store.ts`;
+  every function takes a `Queryable` (a `Pool` or a transaction `PoolClient`)
+  as its first argument — no module-level pool singleton; a
+  `<Aggregate>Row` interface mirrors the table's snake_case columns and is
+  mapped to the camelCase domain type; parameterised `$n` queries only
+  (never interpolate values into SQL); no ORM.
+
+## Auth and `/term`
+
+- Flow, session and gate are described in
+  `docs/architecture/overview.md` § Console authentication; the code is
+  `src/auth/` (`config.ts` loads the `AUTH_*` block, separate from the
+  gateway's `OIDC_*` service credential).
+- The gate is one global `onRequest` hook in `auth/plugin.ts`, fail-closed.
+  A new `/api/*` route is protected by default; never add it to
+  `PUBLIC_API_ROUTES` (exactly `/api/health`, `/api/ready` + four
+  `/api/auth/*` routes).
+  Admin-only routes add `preHandler: app.requireAdmin`. Never gate on the
+  raw `request.url` alone: compare the raw, percent-decoded and matched
+  route paths (encoded `/%61pi/…` and absolute-form targets bypassed a
+  raw-url check in #74 review).
+- Every route module is covered by the route-enumeration test
+  (`auth-gate.test.ts` over `app.authRouteTable`); wire a new module into
+  that app.
+- Agent routes (`src/agents/`): every by-id route calls
+  `loadAgentForUser(req, id, { requireOwner })` first and sends its
+  404 `agent_not_found` / 403 `agent_owner_required` unchanged (ADR-011
+  amendment, #78); never call a by-id store function from a route
+  without it. Each agent route gets the six-principal matrix in
+  `src/__tests__/agent-routes.test.ts` (memory store:
+  `src/__tests__/helpers/agents.ts`). Agent create/delete go through
+  `agents/volumes.ts` (#79) for the per-agent PVC; its Kubernetes REST
+  seam is `KubeRequest` (`node:https`, no `@kubernetes/client-node`).
+  Create goes through `store.createAgentWithinLimit` (row-locked count,
+  `AGENT_MAX_PER_USER` / `agents/limits.ts`, #139) unless the caller is
+  admin or the cap is 0; never count-then-insert outside that
+  transaction. `POST /api/agents/:id/term/ticket` (#81) is one of these
+  by-id routes too (`requireOwner: false`): it calls
+  `loadAgentForUser` like every other, then mints the agent ticket only
+  once that resolves and the agent is `running`.
+- Never log a token, cookie, code or secret: log `OidcError.code` and claim
+  names only (invariant 3).
+- The raw `http.Server 'upgrade'` listener in `term/term.ts` runs outside
+  Fastify (no gate, no error handler). Rules for it and for any future
+  websocket route:
+  1. attach `socket.on('error', …)` (log the code, destroy) as the first
+     statement, before any write;
+  2. guard every parse (`new URL`, `decodeURIComponent`) and destroy on
+     failure;
+  3. authenticate before `handleUpgrade` (Origin, then ticket, then the
+     agent ticket's binding; the path must match its agent id) and
+     reject with a raw HTTP 401/403 via `rejectUpgrade`, which destroys
+     instead of writing when the socket is no longer writable; for an
+     agent ticket, re-run the access decision against the current agent
+     row before attaching (#81 — closes the #74 TOCTOU gap for this
+     path), closing 4409 after the handshake if it is no longer
+     `running`. Bound that re-check (#152) with `AGENT_LOOKUP_TIMEOUT_MS`
+     (5 s): the first of lookup settlement, deadline or socket `'close'`
+     owns the socket. On the deadline answer a raw 503
+     `agent_lookup_timeout`; ignore any later result and absorb a late
+     rejection. Retire the timer and the lookup-only `'close'` listener
+     on every path, but never remove the step-1 `'error'` listener. The
+     deadline does not cancel the query;
+  4. destroy sockets for paths the listener does not own (Node stops doing
+     it once any upgrade listener exists);
+  5. attach an `'error'` listener on every accepted `ws`;
+  6. test with real sockets: malformed target, missing/expired/reused
+     ticket, wrong Origin, `resetAndDestroy()` mid-handshake, a hanging
+     authorization lookup (deadline, late result, reset racing the
+     rejection).
+- Tickets are in memory per pod (`auth/tickets.ts`, 30 s, single use,
+  deleted before the expiry check); more than one replica needs #101.
+  `TermTicketBinding` has the single variant `kind: 'agent'` (#81, #83):
+  the agent id plus a snapshot of the minting principal (`sub`, groups,
+  admin flag) for the upgrade's re-authorization.
+
+## Ops CLI, term bootstrap, harness wiring
+
+- `src/ops/` (`cli.ts profiles|status`) is a one-shot operator CLI run
+  inside the console pod by `infra/dev-install`. It never starts the HTTP
+  server, opens the database pool or runs migrations, and it prints ids
+  and counts only: never a profile body, config value or env value;
+  errors are message-only, exit 2 (ADR-014). The `templates` command
+  went with the gateway workload template (#80).
+- `src/term/bootstrap.ts` builds the tmux bootstrap and the harness
+  wrapper script from fixed literals only: names travel as separate argv
+  elements, and the per-CLI shims (`HARNESS_CLI_SHIM`) read config
+  through double-quoted env expansions at run time, never by pasting a
+  value into the script (ADR-004 as amended).
+- Adding a harness, or wiring one to a new inference endpoint:
+  1. its inference env: derived template env in
+     `src/launch/inference-env.ts`, or a shim in `term/bootstrap.ts` when
+     the CLI needs flags;
+  2. its derived keys are reserved (`derivedKeysFor`): a shared env that
+     sets one fails loud, naming the key only; keep it that way and test
+     the collision;
+  3. a committed profile under `infra/openshell/profiles/` whose
+     credential env var is the one the CLI reads natively and whose
+     `binaries` list the real egress executable (ADR-012 as amended);
+  4. its rows in `src/__tests__/profiles-consistency.test.ts`
+     (`EXPECTED_CREDENTIAL_ENV`, `EXPECTED_PROFILE_ID`).
+
+## Commands
+
+- `pnpm -C apps/backend dev` / `build` / `test` / `typecheck` (gate
+  commands: `CONTRIBUTING.md` § Quality gate).

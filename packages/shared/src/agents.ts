@@ -1,0 +1,186 @@
+// Agent entity (ADR-010) and shares (ADR-011), #77. Wire shapes shared by the
+// backend agent store/API and the frontend; dates are ISO-8601 strings.
+// The string lists mirror the CHECK constraints in
+// apps/backend/src/db/migrations/004-agents.sql — change both together.
+import type { Harness } from './index.js';
+
+export const STORAGE_MODES = ['private', 'shared'] as const;
+export type StorageMode = (typeof STORAGE_MODES)[number];
+
+export const PRINCIPAL_TYPES = ['user', 'group'] as const;
+export type PrincipalType = (typeof PRINCIPAL_TYPES)[number];
+
+// Runtime status projected onto an agent by 8.4; never stored.
+export const AGENT_STATUSES = ['off', 'starting', 'running', 'stopping', 'error'] as const;
+export type AgentStatus = (typeof AGENT_STATUSES)[number];
+
+// Harness OSC 7501 state (M12 #201); a different axis from AGENT_STATUSES
+// (pod phase) — never merged, never stored as an agent column.
+export const AGENT_PRESENCE_STATES = ['idle', 'working', 'done', 'blocked', 'error'] as const;
+export type AgentPresenceState = (typeof AGENT_PRESENCE_STATES)[number];
+export type AgentPresenceKind = 'permission' | 'question' | 'auth';
+
+export interface AgentPresence {
+  state: AgentPresenceState;
+  kind?: AgentPresenceKind; // blocked only
+  msg?: string; // the harness's own line; UI sanitizes (12.4)
+  progress?: number; // working/blocked only, 0-100
+  // ISO — the 12.5 state-word-change stamp (`agent_status.last_activity_at`,
+  // CASE-guarded in BOTH tier writers, each on its own state word:
+  // `upsertReported` on the reported word, `upsertManifest` on the
+  // manifest one): how long the CURRENT state has held — exact when the
+  // projected tier's word was the most recent state-word change; across
+  // a tier hand-off (a later word change on the OTHER tier moved the
+  // shared stamp) it is a lower bound on that age, never an overstatement
+  // — #204's card age and long-turn pulse read this. NOT the tier's
+  // report time (`reported_at`/`manifest_at`): volatile aging is keyed on
+  // that report freshness in the resolver; a tier's report time is a
+  // DEFENSIVE fallback only, unreachable by construction in the shipped
+  // code — migration 013 shipped the column together with the reported
+  // writer's stamp, both writers stamp a first write, and a `clear`
+  // keeps the stamp and nulls the report time (Decision #10) — so no
+  // writer ever produces a tier state with a NULL stamp.
+  lastActivityAt: string;
+  // Display-only, RESERVED: no shipped path emits it yet. The reported
+  // tier resolves a stale volatile state to `null` (plan :255-259,
+  // "unknown, not falsely idle"), never to a stale object, and the
+  // manifest tier's projection (resolve.ts) does not set the field —
+  // Decision #15 reserves the serialization for a future
+  // manifest-tier presentation; the UI handles it defensively.
+  stale?: boolean;
+}
+
+// Canonical lowercase UUID (crypto.randomUUID output): keeps agent-<id> a
+// valid Kubernetes name and lets callers reject malformed ids before SQL.
+export const AGENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export interface Agent {
+  id: string;
+  name: string;
+  description: string;
+  ownerSub: string;
+  harness: Harness;
+  storageMode: StorageMode;
+  volumeName: string;
+  sharedVolumeName: string | null;
+  generation: number;
+  // The gateway sandbox name (#80, ADR-010 amendment), <= 19 chars — a
+  // generated DB column (migration 005), never written by the app.
+  sandboxName: string;
+  createdAt: string; // ISO
+  updatedAt: string; // ISO
+}
+
+// #80: `agent-` + the first 13 hex digits of the uuid (no hyphens) = 19
+// chars, matching the gateway's DNS-1123 sandbox-name cap
+// (openshell-server grpc/mod.rs:149, v0.1.5: 19 + 2 + 19 + 2 + 19 = 61 for
+// `<workspace>--<sandbox>--<service>`, under the 63-char DNS label limit).
+export const AGENT_SANDBOX_NAME_PATTERN = /^agent-[0-9a-f]{13}$/;
+export const SANDBOX_NAME_MAX_LENGTH = 19;
+
+/** Mirrors the SQL generated column (migration 005) for the in-memory
+ *  store and tests — SQL is authoritative, this is a pinned duplicate. */
+export function agentSandboxName(agentId: string): string {
+  if (!AGENT_ID_PATTERN.test(agentId)) {
+    throw new Error(
+      `agentSandboxName: agentId is not a canonical UUID: ${JSON.stringify(agentId)}`,
+    );
+  }
+  return `agent-${agentId.replaceAll('-', '').slice(0, 13)}`;
+}
+
+export interface AgentShare {
+  principalType: PrincipalType;
+  principal: string; // a user `sub` or a Keycloak group name
+  grantedBy: string; // sub of the owner or admin who granted it
+  createdAt: string; // ISO
+}
+
+// Agent API (#78). Role of the caller on one agent; precedence owner > admin
+// > shared. A caller with no role never sees the agent (404, ADR-011 amendment).
+export type AgentRole = 'owner' | 'admin' | 'shared';
+
+// Input bounds enforced by the API (the DB columns are unbounded text).
+export const AGENT_DESCRIPTION_MAX_LENGTH = 500;
+export const AGENT_PRINCIPAL_MAX_LENGTH = 255;
+export const AGENT_SHARES_MAX = 100;
+
+// #183 — the hard cap on GET /api/agents results (decision 2026-11-12):
+// a load bound, not a browsing surface — no offset, no second page.
+// The default `limit` IS this cap; larger values clamp to it.
+export const AGENTS_LIST_MAX = 500;
+
+export interface AgentSummary extends Agent {
+  status: AgentStatus;
+  role: AgentRole;
+  // #111 — pending network requests badge count. Optional: absent = no
+  // badge (the counts dep is not wired or the read failed).
+  pendingNetworkRequests?: number;
+  // #201 — live presence from the OSC 7501 tap (M12 12.2). Optional,
+  // three-state like `pendingNetworkRequests` above: absent = the
+  // presence layer is not wired or its read failed; `null` = polled, no
+  // live presence (pod not running / no session / nothing fresh);
+  // object = live presence.
+  presence?: AgentPresence | null;
+}
+
+// #183 — the GET /api/agents envelope (decision 2026-11-12): `agents` is
+// the same per-item shape as before (AgentSummary[]); `total` is the
+// untruncated count of agents the caller may see (SELECT COUNT over the
+// same visibility predicate); `truncated` = total > agents.length.
+export interface AgentListResponse {
+  agents: AgentSummary[];
+  total: number;
+  truncated: boolean;
+}
+
+export interface AgentDetail extends AgentSummary {
+  shares: AgentShare[];
+}
+
+export interface CreateAgentRequest {
+  name: string;
+  description?: string; // default ''
+  harness: Harness;
+  storageMode?: StorageMode; // default 'private'
+  sharedVolumeName?: string | null; // only with storageMode 'shared'
+}
+
+export interface UpdateAgentRequest {
+  name?: string;
+  description?: string;
+}
+
+export interface ShareGrantRequest {
+  principalType: PrincipalType;
+  principal: string; // a user `sub` or a Keycloak group name
+}
+
+export interface ReplaceSharesRequest {
+  shares: ShareGrantRequest[];
+}
+
+export interface ReplaceSharesResponse {
+  shares: AgentShare[];
+}
+
+// Credential relay wire shapes (#87, ADR-012): the SPA's read surface for
+// one agent's relayed credentials. There is deliberately no providerName
+// and no value field in AgentCredential: the gateway-side reference stays
+// server-side, and `value` is write-only in the POST request (never in any
+// response type). Pinned by a unit test (JSON.stringify of a response
+// contains no `value` key).
+export interface AgentCredential {
+  id: string; // uuid; the DELETE key
+  name: string; // user label, unique per agent
+  envVar: string; // placeholder env var the harness sees
+  hosts: string[]; // exact hostnames, lowercase
+  createdAt: string; // ISO
+}
+
+export interface CreateCredentialRequest {
+  name: string;
+  envVar: string;
+  hosts: string[];
+  value: string; // write-only; never in any response type
+}

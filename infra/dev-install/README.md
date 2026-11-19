@@ -1,0 +1,208 @@
+# infra/dev-install — reproducible dev-environment install recipe
+
+Brings up one namespace holding a Keycloak realm, an OpenShell gateway
+release, the agents-jukebox console release and six platform provider
+profiles — the full stack behind
+`docs/architecture/overview.md`, reproducibly, on a fresh OpenShift
+cluster or a fresh namespace on an existing one.
+
+Every step converges: it reads the live state, diffs it against what
+this recipe wants, and either changes nothing (prints `unchanged`) or
+makes the minimal change (a realm-resource `PUT`, a `helm upgrade
+--install`, …). Running `./install.sh all` twice in a row with nothing
+else changed is the idempotency check — the second run should print
+`unchanged` at every step.
+
+## Prerequisites
+
+- An OpenShift cluster, with an `oc` session that passes `oc auth can-i
+  '*' '*' --all-namespaces` (the gateway chart creates a cluster-scoped
+  ClusterRole/ClusterRoleBinding — a project-admin session is not
+  enough), and a Keycloak instance already running somewhere reachable
+  from your shell and from the cluster (this recipe never deploys
+  Keycloak — ADR-007, amended).
+  The session must be reachable from the shell that runs
+  `install.sh`: export `KUBECONFIG=<path>` or run `oc login` first —
+  every step fails loud up front if neither is true (#95).
+- `oc`, `helm` (>=3.14), `jq`, `yq` (v4), `curl`, `base64`, `sha256sum`,
+  `diff` — `install.sh check` verifies these are present and fails
+  closed if any are missing. `shellcheck` is a CI-only requirement
+  (quality gate), not something `install.sh` itself needs.
+- The `openshell` CLI, for the one step this script cannot do itself
+  (see Providers below).
+
+## 1. Params file
+
+Copy `params.env.example` to `logs/dev-install/<ns>.env` (gitignored —
+see `.gitignore`'s `logs/` entry) and fill in your values, or point
+`-p` at your own copy anywhere on disk. Every key is documented in the
+example file.
+
+```bash
+mkdir -p logs/dev-install
+cp infra/dev-install/params.env.example logs/dev-install/my-ns.env
+# edit logs/dev-install/my-ns.env
+export AJ_NS=my-ns   # so install.sh finds logs/dev-install/my-ns.env by default
+```
+
+## 2. Preflight
+
+```bash
+./infra/dev-install/install.sh check
+```
+
+Lists every failure it finds (tools, cluster access, storage classes —
+including that the RWX class binds Immediately, required by the #79
+per-agent volumes — disk pressure, the console image tag, Keycloak
+reachability) and exits 1 if there's anything to fix. Fully read-only.
+
+## 3. Bring up the stack
+
+```bash
+./infra/dev-install/install.sh all
+```
+
+Runs, in order: `check`, `namespace`, `controller` (Agent Sandbox
+controller CRD/Deployment), `gateway` (OpenShell gateway chart, no
+OIDC yet), `realm` (Keycloak realm/clients/mappers/groups, reconciled
+through the admin API — never `partialImport`, which would regenerate
+the gateway client's secret), `oidc-secret` (relays the gateway
+client's secret into a Kubernetes Secret), `oidc-enable` (re-converges
+the gateway chart with OIDC turned on), `console-secrets` (generates
+the PostgreSQL and session secrets if absent), `console` (the
+agents-jukebox console chart).
+
+The `console` step also renders a per-user agent cap and, by default,
+a namespace storage `ResourceQuota` named `agents-jukebox-storage`
+(#139): `AGENT_MAX_PER_USER` (default 5, 0 = no cap; admins are
+exempt) and `STORAGE_QUOTA_ENABLED`/`STORAGE_QUOTA_PVCS`/
+`STORAGE_QUOTA_STORAGE` (default enabled, 30 PVCs, 300Gi) in your
+params file — see `params.env.example` for the sizing formula, which
+must account for the PostgreSQL and gateway PVCs as well as
+agent volumes. Set `STORAGE_QUOTA_ENABLED=false` to skip the quota
+entirely; re-running `install.sh console` after lowering it, disabling
+it, or rolling back the release removes or shrinks the quota object
+(it is chart-owned, so `helm uninstall` removes it too).
+
+It then continues straight through `profiles` and `verify` — neither
+needs provider credentials to exist — and always prints a pointer to
+`providers.md` at the end, as a reminder of where to add providers if
+you haven't yet. This script never touches a provider credential
+itself (invariant 3, ADR-012).
+
+## 4. Providers (user-only)
+
+Follow **[`providers.md`](providers.md)** yourself, in your own shell.
+This script never creates, reads or relays a provider credential.
+
+## 5. Finish and verify
+
+```bash
+./infra/dev-install/install.sh all
+# or, equivalently once providers exist:
+./infra/dev-install/install.sh profiles verify
+```
+
+`verify` checks pods are Ready, the console Route is Admitted, the
+gateway log shows OIDC enabled, `/api/health` is 200, `/api/auth/me` is
+401 unauthenticated, `/api/auth/login` redirects to Keycloak, and
+`profiles` are reported 6/6 in sync (via the console's own ops CLI —
+`./install.sh` never talks to the gateway's SDK directly).
+It exits 1 and lists everything outstanding if anything is off.
+
+On an install from before #80, the gateway still holds the six retired
+sandbox templates (`ccbox-worker`, `ocbox-worker`, `qcbox-worker`,
+`cxbox-worker`, `ompbox-worker`, `repos-clone`) — agents now create
+their sandboxes inline, so nothing references them, but no automated
+step prunes them (ADR-014 amended, D8: the dev cluster this landed on
+was torn down the same week, so a prune step was not worth adding).
+On a long-lived install, delete them once by hand:
+
+```bash
+for t in ccbox-worker ocbox-worker qcbox-worker cxbox-worker ompbox-worker repos-clone; do
+  openshell sandbox template delete "$t"
+done
+```
+
+A namespace upgraded from a release that still rendered `repos-pvc` also
+keeps that orphaned claim; its cleanup is in
+`docs/architecture/deployment.md` (Upgrading a release that rendered
+`repos-pvc`).
+
+### Manual acceptance (not automated)
+
+- Log in through the console's Route in a browser as the Keycloak test
+  user (or your own admin-group user) and confirm the SSO round trip.
+- To live-verify owner/shared-user/stranger paths (runtime-action 403s, stranger 404s — 8.5/#81), set
+  `TEST_USERS_NONADMIN` and log in as one of those usernames too: it is
+  a non-admin member of `agents-jukebox-users` only, so it exercises
+  the 403/404 paths a `TEST_USER` admin never hits.
+- Create an agent for each of the five harnesses, Start it, and confirm
+  it reaches `running` (#80 — agents replace the launch-flow sandboxes
+  this step used to create).
+- Confirm a sandbox can reach `github.com` (git over HTTPS) and the MaaS host
+  for its own harness, and nothing else (filesystem/network policy —
+  invariant 2).
+- One prompt per harness, typed in the browser terminal. Run them one
+  harness at a time, not concurrently (DiskPressure on a single dev
+  node with five ~5 GB images, `docs/project/lessons.md`). The M6 live
+  acceptance log is on
+  [#70](https://github.com/rh-aiservices-bu/agents-jukebox/issues/70).
+  Expected results:
+  - **ompbox:** omp opens a 5-step first-run setup wizard before the
+    prompt. Press Ctrl-C (or Esc) once to skip it; the MaaS model is
+    already selected. Anything typed while the wizard is up lands in
+    its provider search box.
+  - **ocbox:** answers and runs a tool call.
+  - **cxbox:** codex first asks whether to trust the repo folder
+    (Enter). A plain prompt answers, but a tool-call turn hangs
+    (MaaS `/v1/responses`,
+    [#125](https://github.com/rh-aiservices-bu/agents-jukebox/issues/125));
+    press Esc to interrupt.
+  - **qcbox:** its provider must expose `OPENAI_API_KEY`
+    ([`providers.md`](providers.md) §4; §4b when upgrading a pre-#70
+    install, where it was `QWEN_API_KEY`). Verified live on
+    2026-10-23: the interactive `qwen --auth-type openai` path answers
+    a prompt and runs a tool call.
+  - **ccbox is expected to hang**: MaaS's `/v1/messages` stream never
+    sends its terminating chunk, so Claude Code waits past any
+    reasonable timeout (#70, spike S-C). This is a known limitation,
+    not an install failure — see `docs/project/lessons.md`; follow-up
+    [#124](https://github.com/rh-aiservices-bu/agents-jukebox/issues/124).
+
+## Re-running
+
+Every step is safe to re-run, any number of times, in any combination
+(as long as you run them in the documented order — `realm` before
+`oidc-secret`, `console-secrets` before `console`, and so on).
+`./install.sh all` itself is the normal way to pick back up after
+fixing something `check` or `verify` flagged.
+
+## Upgrading from a 0.3.x install
+
+The chart's `console` release is converged with `helm upgrade --install
+--reset-values` (not `--reuse-values`), so a change to any
+`console-values.yaml` key this recipe sets always takes effect — it
+never silently keeps a stale value from a previous install. If you've
+been running a pre-dev-install 0.3.x deployment by hand with different
+values, review `logs/dev-install/console-values.yaml` after running
+`console` once and reconcile anything you were relying on that this
+recipe doesn't set.
+
+## What this never does
+
+- Never prints, logs, or writes a secret value anywhere but the
+  gitignored 0600 test-user password files (ADR-014): one for
+  `TEST_USER`, keyed on the namespace (one admin test user per
+  namespace per checkout), plus one per `TEST_USERS_NONADMIN` username,
+  keyed on namespace and username (#147). Changing `TEST_USER` and
+  re-running `realm` against the same namespace creates the new
+  Keycloak user but then dies writing the password, because the old
+  namespace's password file is still there; see the `TEST_USER` and
+  `TEST_USERS_NONADMIN` comments in `params.env.example`.
+- Never deploys or manages Keycloak itself (ADR-007, amended) — only
+  configures the one realm, through its admin API.
+- Never creates provider credentials (invariant 3, ADR-012) — see
+  `providers.md`.
+- Never touches anything outside the namespace(s) named in your params
+  file plus `agent-sandbox-system` (the controller's fixed namespace).

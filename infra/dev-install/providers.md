@@ -1,0 +1,163 @@
+# Providers — user-only steps
+
+Provider credentials are never created, read or relayed by `install.sh`
+(invariant 3, ADR-012). The script only prints a pointer to this file —
+run everything below yourself, in your own shell, against the namespace
+you installed into (`$NS`).
+
+These steps assume `./install.sh all` has already brought up the
+namespace, gateway, realm, console and profiles — it runs
+all the way through `verify` and always prints a pointer to this file
+at the end, as a reminder, since none of those steps need a provider
+credential to exist.
+
+## 1. Port-forward to the gateway
+
+The gateway's `openshell` Service is in the release namespace, on the
+gRPC port (8080 h2+TLS — `docs/architecture/deployment.md`):
+
+```bash
+oc -n "$NS" port-forward svc/openshell 18080:8080
+```
+
+Leave this running in its own terminal for the next step.
+
+## 2. Add the gateway and log in
+
+In a second terminal:
+
+```bash
+OPENSHELL_NO_BROWSER=1 openshell gateway add https://127.0.0.1:18080 \
+  --gateway-insecure \
+  --oidc-issuer "$KEYCLOAK_URL/realms/$REALM" \
+  --oidc-client-id agents-jukebox-console \
+  --oidc-audience agents-jukebox-gateway
+```
+
+Follow the device-code prompt (open the URL it prints, in a browser,
+and log in as your Keycloak admin-group user). `--gateway-insecure`
+also disables TLS verification toward the issuer — fine for a
+port-forwarded dev gateway, never for a real deployment.
+
+## 3. GitHub token provider (`github`)
+
+```bash
+read -rsp 'GitHub token: ' GIT_TOKEN; echo; export GIT_TOKEN
+openshell provider create --name github --type github-https --credential GIT_TOKEN
+unset GIT_TOKEN
+```
+
+No console create path attaches this provider automatically: the console
+carries no git provider name any more. An agent gets it only if a future
+per-agent provider binding adds it (ADR-012). An existing `github-clone`
+provider on an upgraded gateway is harmless and may be deleted with
+`openshell provider delete github-clone`.
+
+`export` is a shell builtin — the token value never appears as a
+process argument, so it never shows up in `ps` or in another user's
+view of the process table. **Never run `env GIT_TOKEN=... cmd`** —
+that form puts the secret directly in argv.
+
+Idempotency: if `github` already exists, `provider create` fails.
+Check first:
+
+```bash
+openshell provider get github >/dev/null 2>&1 || \
+  openshell provider create --name github --type github-https --credential GIT_TOKEN
+```
+
+To rotate an existing token, use `openshell provider update` if your
+gateway CLI build has it (check `openshell provider update --help`;
+0.1.5's `main.rs` is the reference if the flag set is unclear).
+
+## 4. MaaS providers (five inference profiles)
+
+All five inference profiles take the same MaaS API key, each under its
+own provider id and credential env var name:
+
+```bash
+read -rsp 'MaaS key: ' MAAS_KEY; echo
+
+for p in \
+  m8-ccbox-claude-maas:ANTHROPIC_AUTH_TOKEN \
+  m8-cxbox-codex-maas:CODEX_API_KEY \
+  m8-ocbox-opencode-maas:OPENCODE_API_KEY \
+  m8-qcbox-qwen-maas:OPENAI_API_KEY \
+  m8-ompbox-omp-maas:AIAND_API_KEY \
+; do
+  id=${p%%:*}
+  key=${p#*:}
+  if openshell provider get "$id" >/dev/null 2>&1; then
+    echo "provider $id already exists — skipping (see 'update' below to rotate)"
+    continue
+  fi
+  ( export "$key=$MAAS_KEY"; openshell provider create --name "$id" --type "$id" --credential "$key" )
+done
+
+unset MAAS_KEY
+```
+
+The subshell `( export "$key=$MAAS_KEY"; ... )` keeps the exported env
+var scoped to that one `provider create` call. `export "$key=$value"`
+is a shell builtin — unlike `env KEY=value cmd`, it never puts the
+secret value in argv, so it never shows up in `ps` or in another
+user's view of the process table. As in step 3, **never `env
+KEY=value cmd`**.
+
+To rotate a MaaS key for a profile that already has a provider, use
+`openshell provider update <id> --credential <KEY>` (same env-var
+convention) if your CLI build supports it; otherwise delete and
+re-create.
+
+## 4b. After a credential env var rename (upgrading a pre-#70 install)
+
+Issue #70 renamed two of the five profiles' credential env vars to match what
+the CLI actually reads natively: `m8-ccbox-claude-maas` moved from
+`MAAS_API_KEY` to `ANTHROPIC_AUTH_TOKEN`, and `m8-qcbox-qwen-maas` from
+`QWEN_API_KEY` to `OPENAI_API_KEY`. The other three are unchanged.
+
+A provider stores its credential under the env-var name it was created
+with. A profile rename does not migrate it, so a provider created
+before the rename keeps injecting the old name into the sandbox — the
+rename alone does not fix a stale provider (ASSUMPTION; confirm live by
+checking the `env | grep -E 'KEY|TOKEN|SECRET|AUTH|CRED'` output in a
+launched sandbox, as the #70 live-acceptance plan does).
+
+Recovery is delete and re-create, by the user only, one provider at a
+time. If the CLI's token has expired since §2, log in again with the
+device-code flow first: `OPENSHELL_NO_BROWSER=1 openshell gateway
+login`. Without `OPENSHELL_NO_BROWSER=1` the CLI opens a browser on a
+`127.0.0.1` callback, which the `agents-jukebox-console` client
+rejects.
+
+```bash
+read -rsp 'MaaS key: ' MAAS_KEY; echo
+openshell provider delete m8-ccbox-claude-maas
+( export "ANTHROPIC_AUTH_TOKEN=$MAAS_KEY"; openshell provider create --name m8-ccbox-claude-maas --type m8-ccbox-claude-maas --credential ANTHROPIC_AUTH_TOKEN )
+openshell provider delete m8-qcbox-qwen-maas
+( export "OPENAI_API_KEY=$MAAS_KEY"; openshell provider create --name m8-qcbox-qwen-maas --type m8-qcbox-qwen-maas --credential OPENAI_API_KEY )
+unset MAAS_KEY
+```
+
+Order matters: run `./install.sh profiles` first, so the profile
+carries the new env-var name, and only then re-create the provider —
+re-creating against a stale profile just recreates the old mismatch.
+
+Sandboxes created before the provider is re-created keep the old
+provider binding; delete and relaunch them to pick up the fix.
+
+If `openshell provider delete` refuses because the provider is still
+attached to something, delete the sandboxes using it first.
+
+This is a one-time migration step, not a rotation — rotating the key
+itself afterward is `openshell provider update` (ADR-012: rotation =
+delete + create, if the CLI build lacks `update`).
+
+## 5. Next
+
+Nothing else to re-run on the `install.sh` side — `profiles` and
+`verify` already ran as part of `all` and don't depend on providers
+existing. With the gateway added and all six providers
+created, you're ready for the manual acceptance pass in the main
+`README.md` (sign in through the console, create a sandbox from each
+harness).

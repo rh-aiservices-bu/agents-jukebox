@@ -1,0 +1,406 @@
+# ADR-010 — The agent is the unit: persistent record, private volume, optional shared volume
+
+Status: decided (2026-10-22, Phase 3 redirection) · supersedes ADR-002 and
+ADR-003 · live-verified in M8 (plan item 8.4, 2026-10-23)
+· amended 2026-10-23 (#79): volume at /sandbox/home
+· amended 2026-10-23 (#80): runtime lifecycle, live-verified
+· amended 2026-11-06 (#92): the shared-volume registry and the mount name
+· amended 2026-11-12 (#183): the running cap reads the single-flight
+  3 s TTL status sweep, not a live count
+
+## Context
+
+Phases 0–2 modelled a **launch**: a stateless `<harness>-<repo>` sandbox
+over one shared repos PVC, isolated by a per-sandbox filesystem policy
+pinning one repo (ADR-002, ADR-003). The user's actual goal is a portal
+where people own and share **agents** that persist across sessions and
+carry their own configuration, storage and credentials. A stateless
+launch has nowhere to hang that state, and a shared repos PVC makes
+"my agent's data" a policy artefact rather than a volume.
+
+## Options considered
+
+1. Keep the shared repos PVC and add an agent record pointing at a repo
+   directory.
+2. **Agent record in PostgreSQL + one console-owned PVC per agent, mounted
+   at `/sandbox`; optional admin-registered shared PVC mounted at
+   `/sandbox/shared/<name>`.**
+3. Rely on OpenShell's default per-sandbox workspace PVC as the agent's
+   storage.
+
+## Decision
+
+Option 2.
+
+- An **agent** is a row: id, name, owner, harness, storage mode, volume
+  names, generation, plus configuration (ADR-012) and shares (ADR-011).
+- The agent's **sandbox** is its runtime, named `agent-<id>`, created
+  from the inline spec (image and resources from the harness catalog),
+  stopped and resumed without losing state, **recreated** (generation
+  bump) when a startup-only setting changes.
+- The agent's **volume** is a PVC the backend creates through the
+  Kubernetes API with the admission labels, mounted at `/sandbox`: it is
+  `HOME`, the harness state and the workspace at once. It lives as long
+  as the agent; deleting the agent deletes it after explicit
+  confirmation.
+- A **shared volume** is a PVC an administrator registered; a user may
+  attach one at creation, mounted read-write at `/sandbox/shared/<name>`.
+- The per-sandbox **filesystem policy** stays mandatory (invariant 2):
+  `read_write` grants `/sandbox` (and the shared mount), `/tmp`,
+  `/dev/pts`; `hard_requirement`; nothing else from the cluster is
+  visible.
+
+## Why
+
+- Option 1 keeps every Phase 0–2 constraint (byte-identical prover
+  boundaries, policy-as-isolation between neighbours on one volume,
+  clone-as-entry) for no product gain.
+- Option 3 ties data to the sandbox: a recreate (needed for any
+  filesystem-policy change, see `lessons.md`) would destroy it.
+- Driver `HOME` is `/sandbox` on the Kubernetes path and any mount under
+  `/sandbox` replaces the default workspace PVC (S2, S4), so mounting the
+  agent volume there needs no image or driver change.
+- Isolation becomes a volume boundary first and a policy second: two
+  agents never share a filesystem unless an admin volume is attached on
+  purpose.
+
+## Consequences
+
+- The backend needs RBAC on `persistentvolumeclaims` in the sandbox
+  namespace; the chart grants it. Volumes are CephFS RWX (what the
+  cluster offers; RWO would also work but hides the volume from the
+  console).
+- The repo list, clone flow, clone sweeper, `<harness>-<repo>` naming,
+  worker labels and the second-worker warning are retired (plan item
+  8.7). Cloning is something the agent does inside its volume with its
+  own git credentials (ADR-012).
+- Sandbox templates are retired: the inline path is required for
+  per-agent env (template path rejects `spec.environment`), and S6 showed
+  it equivalent. The harness catalog (M10) replaces the template set.
+- The requestId derivation changes to (workspace, agent id, generation);
+  the bump-once retry on poisoned ids stays (ADR-009 amendment).
+- Shared agents share the volume, the credentials and the tmux session.
+  Accepted for Phase 3; per-user sessions are later work.
+- Open verification: the full inline spec (image + mounts + env +
+  providers + network policy) in one create request has not been sent
+  live yet; item 8.4 does it first.
+
+> **Note (2026-10-22, #68):** M6 6.1 bridges state ephemerally ahead of
+> this ADR's agent volume: each harness image now pre-creates its exact
+> state dirs under `/sandbox` at 0777 (manifest
+> `/etc/codebox/sandbox-state-dirs`, matching `HARNESS_STATE_DIRS`), plus
+> relocates `claude` and omp natives under `/usr/local`. When M8 mounts
+> the per-agent volume at `/sandbox` (above), that mount hides the
+> image's baked-in dirs — harmless, since by then `/sandbox` is granted
+> read-write wholesale. The binary relocations and the `profile.d` env
+> restoration stay regardless of the storage model.
+>
+> **Amendment (2026-10-23, #79):** The agent volume cannot mount at
+> `/sandbox` itself. OpenShell 0.1.5's `validate_workspace_mount_target`
+> (`crates/openshell-core/src/driver_mounts.rs:200-208`; upstream test
+> `driver.rs:9590`) rejects any caller mount that is or contains the
+> workspace root (`/sandbox`, `DEFAULT_WORKSPACE_ROOT`) with "mount
+> target '/sandbox' is reserved for the OpenShell workspace"; a mount
+> strictly below it is accepted and disables the default workspace PVC.
+>
+> Chosen path: the PVC `agent-<id>` mounts at `/sandbox/home` instead;
+> 8.4's inline create spec sets `environment.HOME=/sandbox/home` — the
+> supervisor lets spec env override `HOME` for the main process and exec
+> sessions (`crates/openshell-sandbox/src/process.rs:182-202,232-247`;
+> `boundary_exec.rs:155-173`) — so no image change is needed (every
+> harness image derives its state paths from `$HOME`,
+> `CLAUDE_CONFIG_DIR:=${HOME}/.claude` and similar). The per-sandbox
+> filesystem policy keeps `/sandbox` (not just `/sandbox/home`) in
+> `read_write`, so it still covers the agent-home mount and the shared
+> mount at `/sandbox/shared/<name>`.
+>
+> What persists: `HOME` on the agent volume. Any harness state written
+> to an absolute `/sandbox/...` path outside `HOME` (the image-baked
+> `/sandbox/.<harness>` dirs from #68's `HARNESS_STATE_DIRS`) stays on
+> the image's ephemeral filesystem, not the volume; 8.4 owns making each
+> harness's state land under `HOME` instead.
+>
+> Volume lifecycle (refines the Decision above, now implemented by #79):
+> created on `POST /api/agents` (the backend waits for Bound before
+> answering, rolling back the PVC and the agent row on failure — except
+> a 409 on create, which means nothing was created by this request and
+> is left alone), deleted on `deleteData=true`, otherwise labeled
+> `agents-jukebox.io/orphaned=true` and stripped of
+> `openshell.ai/sandbox-attachable` for a cluster admin to reclaim later
+> (`kubectl delete pvc -l agents-jukebox.io/orphaned=true`). The Decision
+> above only said "deleting the agent deletes it after explicit
+> confirmation" — the `deleteData=false` orphan branch, the Bound wait
+> and the rollback are new in #79, not merely an implementation of what
+> was already decided.
+>
+> **Security note (round-1 review, #79):** the console Role grants
+> `get/create/delete/patch` on `persistentvolumeclaims`
+> namespace-wide (`create` cannot be scoped by `resourceNames`); `remove`
+> and `orphan` guard against acting on anything other than an exact
+> `agent-<uuid>` name, but the namespace also holds the gateway's and
+> the database's own PVCs. Volume creation is now bounded (#139, see
+> the amendment below).
+> Separately: `read_write: ['/sandbox']` in the per-sandbox policy grants
+> the whole image tree under `/sandbox`, not just the agent-home and
+> shared mounts — deliberate for Phase 3 (the container is the agent's
+> own), but worth tightening to `/sandbox/home` + the shared mount once
+> 8.4 confirms harness state lands under `HOME`. The orphan relabel
+> removes `openshell.ai/sandbox-attachable` but keeps the workspace
+> label; under the gateway's default `required_labels` config that is
+> sufficient to make the orphan unattachable (live-verified, #79 round
+> 1), but a gateway configured with only the workspace label as its
+> required-labels set would still admit it.
+
+**Amendment (2026-10-23, #139): Bounding volume creation.** The round-1
+security note above flagged that nothing capped how many PVCs one user
+could create. Two independent bounds now apply, both deploy-time
+values (chart `values.yaml` / dev-install `params.env`, not yet
+runtime-adjustable — that is #141):
+
+- **Per-user agent cap** (`AGENT_MAX_PER_USER`, default 5, 0 = no cap).
+  Enforced in the same database transaction that counts and creates
+  the agent row (`agent-store.ts`'s `createAgentWithinLimit`, a
+  row-locked `SELECT ... FOR NO KEY UPDATE` on the user row followed by
+  a `count(*)` of owned agents, not an advisory lock or a trigger
+  counter — chosen so the invariant lives in one transaction instead of
+  being spread across a lock manager and a counter column). Counts only
+  *owned* agents; agents shared with the caller never count against
+  their own cap. Admins (`console.auth.adminGroup`) are exempt from
+  this cap — an application of the existing "admins may do everything"
+  rule (ADR-011), not a new authorization rule. Exceeding it answers
+  `409 agent_limit_reached` before any PVC is touched.
+- **Namespace storage `ResourceQuota`** (`storageQuota.*`, off by
+  default in the chart, turned on by dev-install, chart-owned via
+  `storage-quota.yaml`). A backstop below the
+  per-user cap: it bounds the namespace's total PVC count and requested
+  storage regardless of per-user caps, and also catches the
+  infrastructure PVCs (PostgreSQL, the gateway's own data PVC, the
+  shared repos PVC) sharing the same namespace. The console's Role
+  never gains `resourcequotas` access (writing one needs more than the
+  namespace `admin` role the console's ServiceAccount holds); the quota
+  object's lifecycle is Helm's, not the backend's. A create that the
+  per-user cap allows but the namespace quota rejects (Kubernetes
+  returns `403 Forbidden` with a `.status.message` containing "exceeded
+  quota" on the PVC `create`) answers `507 storage_quota_exceeded` —
+  distinct from `409 agent_limit_reached` because the caller cannot
+  self-resolve a full quota by deleting their own agent (someone else's
+  PVCs may be what filled it), unlike their own per-user cap.
+
+The per-user cap bounds *rows*, not PVCs: deleting an agent with
+`deleteData=false` removes its row (freeing a cap slot) but only
+relabels the PVC orphaned (see above) — it keeps counting against the
+namespace quota until a cluster admin reclaims it. A user can loop
+create/orphan-delete to accumulate orphaned PVCs forever without ever
+exceeding their own cap. `storageQuota.enabled: true` is therefore the
+only bound on that storage; any install that relies on the per-user
+cap alone, with the quota left at its chart default of `false`, is not
+actually bounded. Tracked for a code fix (counting orphaned PVCs
+toward their owner, or disabling `deleteData=false` for non-admins) as
+issue #143.
+
+Both codes are new entries in the existing agent-creation error
+taxonomy (`docs/architecture/api.md`); neither reuses or replaces
+`502 volume_provision_failed`, which still covers every other PVC
+provisioning failure.
+
+**Amendment (2026-11-04, #94): DB-backed quotas and per-harness volume
+size.** The two #139 deploy-time bounds gain a database home and a second
+axis:
+
+- **The `quotas` singleton** (migration `009`, `db/stores/quotas-store.ts`)
+  supersedes `AGENT_MAX_PER_USER` as the enforcement source of the per-user
+  agent cap. `POST /api/agents` reads `max_agents_per_user` from the row
+  (the row-locked `createAgentWithinLimit` transaction is unchanged). The
+  env value survives as the SEED/fallback: the boot path
+  (`seedQuotasFromEnv`) assigns it while `updated_by IS NULL` — the
+  sentinel meaning "never admin-edited" — so an admin edit survives every
+  restart and a later env change never clobbers it; `updated_at` records
+  the last admin edit, not the last boot. A DB-free app (tests) keeps the
+  env loader. Admins stay exempt; `0 = no cap`.
+- **The running cap** (`max_running_agents_per_user`, no env counterpart,
+  starts at 0 = no cap): `POST /api/agents/:id/start` — and, since review
+  round 1, `POST /api/agents/:id/recreate`, which deletes and re-creates the
+  sandbox and is therefore charged exactly like a start (an `off`/`error`
+  agent's recreate is not a bypass; the check runs before the delete) —
+  counts the agent OWNER's live projection (superseded by Amendment
+  2026-11-12: a ≤ 3 s single-flight cached projection, see below) —
+  `running`/`starting` occupy a
+  slot, everything else does not — and answers `409 running_limit_reached`
+  (a distinct code: `quota_exceeded` stays PVC-ResourceQuota-only,
+  `agent_limit_reached` stays the count cap). The ownership rule mirrors
+  the #139 amendment: the count is the OWNER's, never the caller's, so a
+  shared user's (or another admin's) start consumes the owner's slots; the
+  admin exemption covers only an admin's OWN agents. A start of an agent
+  already `running`/`starting` is the runtime's no-op and is allowed
+  through — it occupies no NEW slot. Unlike the count cap this cannot be
+  row-locked (the count is a cached gateway projection — Amendment
+  2026-11-12 below), so it is
+  advisory-strength under concurrent starts. A failed quotas read or status
+  sweep fails the request (5xx, fail-closed) — never a silently uncapped
+  start or recreate.
+- **Per-harness volume size**: the `harnesses` catalog row's
+  admin-validated `volume_size` (#90) overrides the global
+  `AGENT_VOLUME_SIZE` for that agent's PVC (`provision({ size })`,
+  re-validated at consumption; NULL = the global default). CPU/memory were
+  already catalog-driven by #90. Admin surface: `GET /api/quotas` (any
+  session, the caller's own usage) and `PUT /api/admin/quotas`
+  (`requireAdmin`). Per-user quota overrides remain #141; orphaned-volume
+  accounting remains #143.
+
+**Amendment (2026-10-23, #80): runtime lifecycle.** `agents/runtime.ts` is
+now the only path that calls the gateway's sandbox RPCs for agents (the
+gateway facade stays the SDK import boundary, ADR-009).
+
+- **Name and cap source.** The sandbox name is `agent-<13 hex>` (the
+  `sandbox_name` generated column), not `agent-<id>` — the gateway's
+  own 19-character routable-name cap (`MAX_ROUTABLE_NAME_LEN`,
+  `crates/openshell-server/src/grpc/mod.rs:149`, enforced on both the
+  inline and template create paths by
+  `grpc/validation.rs:241-251`) forces a short id segment, not a UUID.
+  The earlier status.md "69-char /term rejects" note was the console's
+  own `/term` length check (`term/term.ts`), not a gateway fact, and is
+  superseded.
+- **Inline create spec is the only create path** (D7, `composeAgentCreateRequest`):
+  `spec.template` (image + resources from the harness catalog) +
+  `environment` (shared env, then `HOME=/sandbox/home` forced last) +
+  the per-sandbox filesystem policy (8.3) + providers; `workloadTemplate`
+  is never set. Verified live in #79 for the general shape; 8.4's own
+  live runs (console rev 22 and 23 on
+  `cluster-7cvpm`, 2026-10-23) confirmed it end to end for an agent
+  record: the full inline shape (image, resources, forced `HOME`,
+  per-sandbox policy, providers) was accepted by the gateway, and the
+  pod carried no `workspace` volume, only `agent-home`.
+- **Status is projected, never stored**: `projectAgentStatus` derives
+  `off|starting|running|stopping|error` from the gateway's own
+  `listSandboxes`/`getSandbox` phase plus a label check
+  (`agents-jukebox.io/agent=<id>`), each time it is read. No status
+  column exists on the `agents` table.
+- **Recreate** bumps `generation`, deletes the existing sandbox (waiting
+  on the configured timeout, `agentRuntime.deleteTimeoutMs`), then
+  creates a new one at the bumped generation — never the reverse order,
+  so a stuck delete cannot leave two sandboxes answering to one agent.
+- **Delete order**: `DELETE /api/agents/:id` removes the sandbox first,
+  via `runtime.remove`, before touching the agent row or its volume;
+  a runtime failure answers `502 agent_runtime_failed`, a timeout
+  `504 agent_runtime_timeout`, and the row/volume are left untouched in
+  either case.
+- **State under HOME** (F3): with `environment.HOME=/sandbox/home` set
+  by the inline spec, every harness (ccbox, opencode, qwen, codex, omp)
+  writes its state under the agent volume with no image change, because
+  each already follows `$HOME`/XDG defaults. Live-confirmed for one
+  harness (`ompbox`, rev 22 live run: `HOME=/sandbox/home`,
+  a marker file survived stop/start and recreate); the other four were
+  not separately run live, consistent with F3's design (no per-harness
+  code path difference) rather than left open.
+- **Live-verified (closes the line above, 2026-10-23).** The full inline
+  create spec and the HOME-based state behavior were exercised against
+  a real gateway twice (console rev 22 and rev 23,
+  `cluster-7cvpm`): create → start → running → stop → off →
+  start again (HOME data persisted) → recreate (new gateway sandbox id,
+  HOME data survived) → delete, plus the no-op double-start leaving the
+  CR `resourceVersion` unchanged. Two observations from the same runs,
+  not defects in this change: the Sandbox CR's own Kubernetes
+  `metadata.labels` carry only `openshell.ai/*` keys — the
+  `agents-jukebox.io/*` labels sent on create are not mirrored onto the
+  CR object, though the gateway still honors them internally for
+  `listSandboxes`' label-selector filtering, so `GET /api/agents`
+  status projection is unaffected; and `/sandbox` itself is root-owned
+  `0:0 755` and not writable by the non-root harness uid, only
+  `/sandbox/home` (`0:<fsGroup> 2775`) is, matching the pre-existing #79
+  finding. Non-admin authorization paths and the forced
+  `REQUEST_OUTCOME_UNCERTAIN` retry were not independently forced live
+  (route/unit-tested only, per both verification reports); that is a
+  scope limit of the available test user, not an open item in this ADR.
+
+**Amendment (2026-11-04, #90, 10.1): the harness catalog lives in the
+database.** The compiled `DEFAULT_HARNESS_CATALOG` (`config.ts`) is no
+longer the runtime shape source — it is the seed and the fallback:
+
+- Migration `008-harness-catalog.sql` adds `harnesses` (one row per harness
+  key): the invariant-5 `image` pin, `cpu`/`memory` (the limits the inline
+  create spec composes), `display_name`, `tag`/`digest` (parsed from the
+  pin), `default_command` (empty = the shared `HARNESS_CLI`), `volume_size`,
+  `enabled`, `profile_template` and the #113 pair
+  `exposed_port`/`service_name` (nullable, unconsumed until #113). The key
+  set stays the fixed five (`HARNESS_NAMES`): admin CRUD curates them, it
+  never adds a sixth — a new key has no CLI, binaries or network baseline.
+  No `CHECK (key IN …)` and no FK from `agents.harness`; the key set is an
+  API rule, and a referenced row is disabled rather than deleted
+  (`409 harness_in_use`).
+- The rows are seeded at boot from `DEFAULT_HARNESS_CATALOG` with
+  `INSERT … ON CONFLICT (key) DO NOTHING`: an admin edit survives a restart,
+  concurrent replicas are safe, and a deleted key returns to its default row
+  on the next boot (deleting a row is therefore only meaningful as part of a
+  POST round trip that re-creates it with posted values).
+- **A compiled pin bump does not reach an existing deploy by itself.** The
+  seed never touches a row that exists, so a new `DEFAULT_HARNESS_CATALOG`
+  image/resource in a release is inert until an administrator PUTs it or
+  deletes the row and restarts (which re-seeds the compiled values). That is
+  the deliberate trade-off of "never clobber an admin edit"; the release
+  notes for a pin bump must name the PUT. A catalog edit applies to the
+  agent's next create or recreate (a running sandbox keeps its image and
+  resources) and does not flip `restartRequired`, which tracks
+  `agent_config` writes.
+- `agents/runtime.ts` reads image/resources from the row via a required
+  `getHarness` dep and falls back to `config.harnessCatalog` when the row is
+  missing — the catalog is a curation layer, never a blocker. The read
+  deliberately ignores `enabled`: disabling gates NEW creates (the route's
+  `400 harness_disabled`, the server-side half of invariant 8 — the create
+  modal hides the row too), never an existing agent's start or recreate.
+- 9.4: a non-NULL `profile_template` is the base of the relayed provider
+  profile (`applyProfileTemplate`); the credential request's `env_var` and
+  `hosts` still drive the credential entry and the endpoint list, and the
+  profile `id` stays the generated provider name. The template is validated
+  against the templateable `ProfileInit` subset on write (no `id`, no
+  `envVars`, no `host`, no credential value — invariant 3) and re-validated
+  on read (an invalid stored template is ignored with a warn).
+
+**Amendment (2026-11-06, #92): the shared-volume registry and the mount
+name.** A shared-volume registry row is an administrator-registered
+claim plus presentation metadata (`shared_volumes`, migration `012`):
+`pvc_name`, `display_name` (unique, presentation only), `description`,
+`created_by` and `created_at`. `pvc_name` is simultaneously the registry
+primary key, `agents.shared_volume_name`, the create body's
+`sharedVolumeName`, and the `/sandbox/shared/<pvc_name>` mount suffix
+this ADR's `<name>` — so the API validates it against the DNS-1123
+subdomain grammar and length (dots are legal, underscores are not;
+anything outside the grammar is rejected `400 invalid_shared_volume`
+at registration). The registry is
+the admission gate the 2026-10-22 Decision's "a PVC an administrator
+registered" was waiting for: `POST /api/agents` with
+`storageMode: 'shared'` resolves the name against the registry (400
+`shared_volume_not_registered` when absent) and still creates the
+agent's own PVC — the agent volume remains `HOME` and `volume_name`
+stays NOT NULL; the shared mount is additive (`composeAgentDriverConfig`
+mounts the claim, `composeAgentPolicy` grants the path in `read_write`).
+Registration additionally requires the PVC to exist in the sandbox
+namespace and to pass four attachability checks — the
+`openshell.ai/sandbox-attachable: 'true'` label, the
+`openshell.ai/sandbox-attachable-workspace` label equal to the
+console's workspace, `ReadWriteMany` access, and no
+`agents-jukebox.io/agent` label (a per-agent claim is never registrable
+as shared) — refused as `400 shared_volume_not_attachable` with a
+reason-specific message; binding is deliberately unchecked — an unbound
+claim is the admin's promise, and the create path is where a missing
+claim fails — since #214 the create verifies that the registered claim
+still exists (`400 shared_volume_pvc_missing`; a failed PVC lookup answers
+500 fail-closed), closing the deleted-claim gap the M10 cleanup exposed;
+binding remains unchecked. Deleting an agent
+NEVER deletes or relabels a registered shared PVC: the delete route
+touches only the agent's own `volume_name`, because the shared claim is
+other agents' storage too. The parallel `shared_providers` registry and
+the per-agent attachment table are ADR-012's territory (the amendment
+of the same date).
+
+Amendment (2026-11-12, #183): the running cap's gateway projection is no
+longer read live on every check — it is a single-flight, 3 s TTL cached
+`statusMap()` sweep shared by the agents list route, the running cap,
+`GET /api/quotas` and the presence collector (one process-wide cache in
+`agents/runtime.ts`). Every lifecycle mutation (create/start/stop/
+recreate/remove) invalidates it, so a cap check never counts against a
+pre-mutation map; a cold cache failure fails closed (5xx) exactly as
+before, while a warm refresh failure serves the last-known map (200) —
+on the quotas read this can under-report `runningAgents` until the next
+sweep. The advisory-strength classification above is unchanged; the
+contract home for the freshness semantics is
+`docs/architecture/api.md` § Status projection.

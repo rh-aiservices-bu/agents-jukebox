@@ -1,0 +1,448 @@
+# ADR-012 — Credentials are relayed, never stored; OpenShell exposure is a curated subset intersected with the admin policy
+
+Status: decided (2026-10-22, Phase 3 redirection) · amends ADR-006
+(channels) · **amended 2026-10-22** (§ Amendment: pending-rule review,
+policy advisor, exposed services) · **amended 2026-10-23** (§ Amendment:
+credential env var names and profile binaries, #70) · **live-verified
+2026-11-02** (spike S11 on 0.1.5: § Amendment 2026-11-02) · **amended
+2026-11-04** (§ Amendment: DB-backed global network policy, #91) · **amended 2026-11-06** (§ Amendment: shared provider registries, #92) ·
+**amended 2026-11-11** (§ Amendment: credential hosts under the admin
+network ceiling, #177) · **amended 2026-11-12** (post-probe verdict: the
+provider profile governs connect-time egress; the console ceiling
+checks are load-bearing enforcement) · verification remains open for
+10.6/10.7 (#112, #113)
+
+## Context
+
+In Phases 0–2 an operator created providers with the CLI and the console
+referenced them by name. Users of a portal must be able to give an agent
+an API key or a tool credential themselves, and to say which websites
+the agent may reach and which environment variables it gets, without
+touching OpenShell. Invariant 3 said credentials "never live in the
+console backend"; a relay necessarily holds the value for the duration
+of one request.
+
+## Options considered
+
+1. Keep the CLI-only provider workflow; users ask an operator.
+2. Store credentials encrypted in PostgreSQL and attach them at create.
+3. **Relay: the backend receives the value once, creates the OpenShell
+   provider (and the harness-adapted profile) in the same request,
+   stores only the reference, and never logs or persists the value.**
+
+Exposure:
+
+- a. Raw OpenShell policy editor for everyone.
+- b. **Curated fields (allowed websites, env vars, credentials) composed
+  into the policy by the backend, intersected with an admin global
+  allowlist; raw policy override for admins only.**
+
+## Decision
+
+Options 3 and b.
+
+- **Credential relay.** `POST /api/agents/:id/credentials` carries name,
+  env var, authorized hosts and the value. The backend generates a
+  provider profile from the per-harness adaptation table (S8: binary
+  paths per image) plus the hosts, creates the provider with the value,
+  and records `{name, provider_name, hosts, env_var}`. The value is never
+  a column, never in a log line (a scrubber test enforces it), never in
+  the pod spec or sandbox env (the supervisor substitutes placeholders
+  at authorized endpoints only). Rotation is delete + create.
+- **Shared providers.** Admins may create providers (CLI or relay) and
+  register them as shareable; users attach them by name without seeing
+  the value.
+- **Allowed websites.** Effective allowlist = harness baseline (ccbox
+  firewall domains) ∪ agent list, ∩ admin global allowlist. Composed
+  into the OpenShell network policy; **applied live** — spike S11
+  verified `UpdatePolicy` applies host additions/removals without a
+  restart (0.1.5, 2026-11-02), so no recreate is needed for network
+  changes. The chart value `networkPolicy.globalAllow`
+  (`AGENT_NETWORK_GLOBAL_ALLOW`) is the admin ceiling — provisional
+  until M10 10.2, which replaces it with the DB-backed global policy
+  behind the same `globalAllow` input. Composed agent rules reject
+  wildcard hosts per S11 Q1 probes 4/5 (a wildcard never matches
+  through the supervisor DNS-mapping path on 0.1.5), while ceiling
+  wildcards match subdomains only (apex excluded, stricter = the safe
+  failure mode).
+- **Environment variables.** Admin shared env (ConfigMap, ADR-006
+  channel 1) merged with agent env (non-secret, agent wins except
+  reserved names), injected through the inline spec `environment` —
+  fixed order: shared env → agent env → derived inference env → forced
+  `HOME`; the reserved names are #85's `isReservedAgentEnvName` list.
+- **Advanced panel.** Admins see the composed policy and may set a raw
+  override applied at the next recreate, with the prover result shown.
+
+Invariant 3 is reworded: harness and LLM credentials are **never
+persisted** by the console (database, env, logs, chart values); they are
+relayed once to OpenShell providers and referenced by name afterwards.
+
+## Why
+
+- Option 1 is not a portal. Option 2 makes the console a secret store
+  with all the duties that implies, duplicating what OpenShell already
+  does safely.
+- Option a exposes OpenShell's schema to users who should not need to
+  know OpenShell exists, and lets a user grant themselves anything.
+- The relay keeps the single security property that matters: a running
+  agent, and anyone reading the console's state, cannot obtain the value.
+
+## Consequences
+
+- The relay request is the one moment the value is in the backend's
+  memory; TLS to the console is mandatory (the Route is edge TLS), and
+  request logging must exclude the body for that route.
+- ADR-006 channels: channel 1 moves from template-baked env to inline
+  spec env; channel 2 is unchanged in mechanism and gains the relay as
+  its creation path; channel 3 (central `.config/AGENTS.md` by clone-time
+  symlink) is retired with the shared repos PVC — a per-agent
+  instruction file lives on the agent volume if needed.
+- Profile generation per harness depends on the S8 adaptation table
+  staying accurate per image tag; the harness catalog (M10) carries the
+  profile template next to the image.
+- A credential's authorized hosts and the allowed-websites list are
+  distinct: the first is where a value may be substituted, the second is
+  where the agent may connect at all. The UI explains both.
+
+## Amendment 2026-10-22 — pending-rule review, policy advisor, exposed services
+
+Context: the AgentOps workshop review (plan § Amendment 2026-10-22)
+showed two gateway features the curated model had not accounted for.
+The gateway **drafts a pending network rule** for every blocked
+binary → host:port (`GetDraftPolicy` / `ApproveDraftChunk` /
+`RejectDraftChunk`, with prover risk findings and a `review_token`),
+and the **policy advisor** lets the agent itself propose a rule from
+inside the sandbox (`http://policy.local`, approval mode `manual` or
+`auto`). Both are callable from the SDK the console already uses.
+
+Options considered for pending rules: (i) ignore them, typed list only;
+(ii) admins only review them; (iii) **owners and admins review them,
+with the admin global allowlist as the ceiling**, beside the typed
+list. For the advisor: (a) off; (b) **on gateway-wide, manual approval
+only**; (c) auto mode offered per agent.
+
+Decision: (iii) and (b).
+
+- **Pending-rule review** is a third source of allowed hosts next to
+  the harness baseline and the typed list: effective allowlist =
+  baseline ∪ typed hosts ∪ approved chunks, ∩ admin allowlist. Owner,
+  shared-with users and admins may approve or reject (the same
+  authorization as every agent operation, ADR-011); a chunk whose host
+  the admin policy blocks is shown but not approvable by a non-admin.
+  Approved chunks are recorded on the agent so a recreate keeps them;
+  the audit trail joins the gateway's draft history (when/what — the
+  proto entry carries no approver field) with the console's
+  `agent_approved_rules` rows (who — `approved_by`; amended 2026-11-04
+  by #93, which lands that join). The UI shows the
+  prover's risk findings with each chunk and never hides a flagged one.
+- **Policy advisor** is enabled gateway-wide with
+  `proposal_approval_mode = manual`. A proposal is a pending chunk
+  with a justification and flows through the same review; the console
+  offers no auto mode and never passes `--approval-mode auto`. The
+  reason is the same as for option b above: an agent that can grant
+  itself network access makes the curated allowlist meaningless.
+- **Exposed services** (`ExposeService`) are wanted for harnesses that
+  serve a web UI, but only behind the Keycloak session (invariant 4).
+  How that gate is built — console reverse proxy or gateway-gated URL —
+  is spike S12's question; nothing is exposed before it lands.
+
+Landed in 9.8 (#111): the gateway service client drives
+`getDraftPolicy` → `approveDraftChunk`/`rejectDraftChunk` through
+`apps/backend/src/gateway/client.ts` (workspace-scoped raw RPCs with
+`workspaceScope`); `GET/POST /api/agents/:id/network-requests…` surface
+the pending chunks to owner/admin/shared callers with the admin ceiling
+as the non-admin refusal — keyed on the CALLER's admin flag, not the
+projected relationship role, so an admin who owns the agent keeps the
+bypass; endpoint hosts are normalized with `normalizeAgentHost` before
+the ceiling compare and before recording, and a host the #86 composer
+cannot represent (an IP literal, a `*.` wildcard — surfaced as
+`unsupportedHosts` on the list wire) is refused with 400
+`network_request_unsupported_host` for every caller, admins included, so
+no stored row can break the agent's composition surface; a decided
+meanwhile `FAILED_PRECONDITION` (matched on the Connect code, not only
+the recorded message) answers 409 `network_request_stale`; the decision
+response carries `decided` (the decided chunk's `blockedByPolicy` /
+`blockedHosts`, which is how an admin's approval of a blocked host is
+reported). The review token is backend-only — never serialized to a
+response, never logged (redact paths + a sentinel test). Approved
+endpoints are recorded in `agent_approved_rules` (migration 007) after
+the gateway confirms, and #86's composer reads the rows at the three
+composition sites (create compose, effective-policy report, PUT live
+apply). #171 hardens that read side: an approved row the composer cannot
+represent (an IP literal, a `*.` wildcard, a port outside 1–65535) is
+dropped with a caller-supplied warn naming the agent and host instead of
+failing the composition (log-only; the baseline/agent fail-loud throws
+stay), and an approval whose ceiling-blind projection would exceed
+`MAX_RULES` (512) is refused 409 `network_request_rule_budget_exceeded`
+for every caller, nothing recorded; #178's allowlist verdict additionally
+refuses 400 `network_request_unapproved_field` for every caller when a
+proposed endpoint carries any field outside the composer's emitted shape
+(a credential binding, the uninspected-credential escape hatch, SigV4
+signing, L7 controls, …), nothing recorded. The frontend list is the second commit of the same PR. The
+decision's deterministic `requestId` is a UUIDv5 salted with the
+chunk's `review_token`, so a re-approval of a stale, same-named chunk
+after a recreate is a new intent rather than a replay of the previous
+success inside the gateway's 24 h window (S11's chunk names are
+host:port-derived and stable across a recreate).
+
+Consequences: items 9.8, 10.6 and 10.7 in the Phase 3 plan; spikes S11
+(questions 4–5) and S12; the credential profile's authorized hosts
+remain distinct from all three allowlist sources. The composition
+formula in § Decision reads with "∪ approved chunks" inserted.
+
+## Amendment 2026-11-02 — S11 verdicts on 0.1.5
+
+Context: spike S11 ran against the fresh dev gateway on 0.1.5 (cluster
+`cluster-mbml9`, release `openshell` in ns `aj-fresh`, 2026-11-02) and
+replaces the "to be live-verified" state of the three clauses this ADR
+carried for M9: the relay's draft-surface (§ Decision "composed onto the
+sandbox"), the live-update clause in § Decision "Allowed websites", and
+the advisor enablement mechanics (§ Amendment 2026-10-22).
+
+Decision:
+
+- **The relay's approval loop is a backend API, confirmed.** The gateway
+  service client (`agents-jukebox-gateway`, not the public console
+  client) drives `getDraftPolicy` → `approveDraftChunk`/`rejectDraftChunk`
+  end-to-end; an approved chunk becomes a live rule proven by an
+  in-sandbox re-connect (`[policy:allow_github_com_80 engine:opa]`).
+  Stale tokens fail closed with `FAILED_PRECONDITION` ("refetch and
+  review again"); raw RPCs require `workspaceScope`. 9.8 (#111) has its
+  backend API.
+- **Network allowlists apply live.** `UpdatePolicy` applies host
+  additions and removals without a restart; the filesystem/Landlock
+  block stays startup-only (ADR-003 stands). The "restart to apply"
+  behaviour 9.2/9.6 gated on does not exist for network changes.
+- **The advisor's in-sandbox surface is a 0.1.6+ expectation.** On
+  0.1.5 the drafts are gateway-side only: `policy.local` routes return
+  404 and the skills file is absent. 10.6 (#112) enables the advisor
+  gateway-wide via the per-sandbox setting
+  `agent_policy_proposals_enabled` (confirmed key), but the agent-facing
+  HTTP surface does not ship on 0.1.5.
+- **In-cluster exposure is DNS-limited.** The supervisor policy DNS does
+  not forward `*.svc` names upstream, so in-cluster service-CA TLS
+  endpoints are unreachable even with a matching rule
+  (`policy_dns_upstream_nxdomain`); in-cluster model endpoints need
+  plain HTTP + an L4 rule + an upstream-resolvable name, or a public-CA
+  Route.
+
+Consequences: items 9.3 (#86), 9.8 (#111) and 10.6 (#112) unblocked; the
+composed allowlist must keep homogeneous rule sets (one inspected rest
+rule or L4-only endpoints per rule) because prover 0.1.5 rejects
+mixed-protocol rules, and must never set `allowedIps` (it replaces the
+SSRF internal-IP check).
+
+## Amendment 2026-11-04 — DB-backed global network policy (#91, 10.2)
+
+Context: § Decision's "Allowed websites" clause marked the chart value
+`networkPolicy.globalAllow` (`AGENT_NETWORK_GLOBAL_ALLOW`) provisional until
+M10 10.2. The env value was parsed once at boot and captured in closures, so
+an operator could not narrow or open the ceiling without a redeploy, and the
+pending-review projection (the `blockedByPolicy`/`blockedHosts` flags) read
+the same boot-time copy — any runtime source would have left the four
+ceiling consumers disagreeing (plan review finding M1).
+
+Decision:
+
+- **The ceiling is a DB-backed singleton** (`global_network_policy`,
+  migration `010`): `mode` (`allowlist` | `open`), `allowed_hosts`,
+  `blocked_hosts`, `updated_by` (the saving admin's Keycloak sub) and
+  `updated_at`. There is NO seed row: an auto-seeded `open` row would
+  silently open a restricted deployment on upgrade, so the env value stays
+  the fallback until the first save. Precedence: saved row > env > the
+  compiled-in `["*"]`.
+- **One provider, four consumers.** `policy/network-ceiling.ts` is a 15 s
+  TTL cache over the row (the `network-request-counts` pattern): the
+  effective-policy report, the PUT-config live apply, create/recreate and
+  the pending-review projection all read it, and the admin write
+  `invalidate()`s it (immediate on the writing replica, TTL-bounded
+  elsewhere — the same order as S11's ~10 s supervisor poll). A failed
+  refresh serves the last-known ceiling plus one warn; a cold failure
+  rejects into the callers' sanitized 5xx mapping. It never falls open to
+  `["*"]`.
+- **Deny precedence and one matcher.** The blocklist is part of the
+  ceiling: a host that matches it is never emitted as a rule, whatever the
+  mode or an allowlist match (`blockedByAdmin: true`, provenance only). An
+  exact host admits only itself and a `*.d` entry admits strictly
+  sub-labels — the SAME rule for the allowlist and the blocklist, and the
+  apex of a wildcard is never covered. A bare `*` is not an entry in either
+  list (`mode: open` is its representation); the write path refuses it.
+- **Admin API and UI.** `GET`/`PUT /api/admin/network-policy`, both behind
+  `requireAdmin`, validating at the boundary (an empty allowlist and a
+  `*` entry are 400s — the composer's empty-ceiling throw stays as
+  belt-and-braces). The effective-policy report gains
+  `network.globalBlock` and `network.globalAllowSource` (`database` |
+  `env`), the groundwork 10.4 (#93) labels build on.
+- **S11 semantics unchanged.** The ceiling is console-side composition: a
+  change is not pushed into a running sandbox, it applies at the agent's
+  next create, recreate or configuration save. `NETWORK_POLICY_APPLY`
+  stays `{ mode: 'live', runningHarnessPicksUp: 'immediately' }`.
+
+Consequences: `networkPolicy.globalAllow` is documented as the
+seed/fallback (deployment.md); the effective ceiling is administered at
+runtime. The blocklist lets an operator deny a host a harness baseline
+would otherwise admit, which the allowlist alone could not express without
+enumerating every other host.
+
+## Amendment 2026-10-23 — credential env var names and profile binaries (#70)
+
+Context: wiring the five harnesses to MaaS (#70, spike
+[S15](../../project/spikes/S15-maas-first-call.md), "S-C") showed three
+constraints on the per-harness profile that § Decision's "adaptation
+table" did not spell out. Each one fails closed and silently: the CLI
+gets no key, or its connection is denied.
+
+Decision:
+
+- **The credential env var is named exactly what the CLI reads
+  natively** (`ANTHROPIC_AUTH_TOKEN` for Claude Code, `OPENAI_API_KEY`
+  for qwen, `CODEX_API_KEY`, `OPENCODE_API_KEY`, `AIAND_API_KEY`).
+  Template env cannot alias one variable to another
+  (`OPENAI_API_KEY="$QWEN_API_KEY"` stays a literal string), so the
+  provider must inject the placeholder under the CLI's own name. The
+  name must also match the profile's `auth_style`: `bearer` substitutes
+  only into the `Authorization` header.
+- **The profile's `binaries` list the real egress executable**, the
+  process that opens the connection, not the CLI's entry point. qwen is
+  a node script, so its profile lists `/usr/bin/node-24`; a glob on
+  `/usr/local/bin/qwen` never matches. This widens the grant to any
+  node process in that sandbox, bounded by the profile's endpoint.
+- **A rename is profile update, then provider delete and re-create.**
+  A provider keeps the env var name it was created with; updating the
+  profile does not migrate it. Run `install.sh profiles` first, then
+  delete and re-create the provider (by the user,
+  `infra/dev-install/providers.md` §4b); sandboxes created before that
+  keep the old binding until they are recreated.
+
+Consequences: `profiles-consistency.test.ts` checks that each committed
+profile's credential env var is the one the harness wiring reads; a
+new harness adds its profile and its row there (`apps/backend/AGENTS.md`).
+The relay (§ Decision) generates profiles from the same rules.
+
+## Verified live (2026-11-02, #87 implementation)
+
+The code half of the relay (#87) landed on `milestone/m9-agent-configuration`
+and the facts below are proven by the implementation and its tests; the
+live-cluster probes (L1–L10) remain gated on a user-run console deploy.
+
+- The relay exists as specified: `POST /api/agents/:id/credentials` parses
+  `{name, envVar, hosts[], value}`, generates the provider profile from the
+  shared `HARNESS_BINARIES` table (`packages/shared/src/harness-binaries.ts`,
+  the exact `binaries:` blocks of `infra/openshell/profiles/*.yaml`,
+  qcbox listing the real egress executable `/usr/bin/node-24`), imports it
+  platform-scoped with `source: 'console'`, creates the workspace-scoped
+  provider with `profileWorkspace: ''`, and stores only
+  `{name, provider_name, hosts, env_var}` in `agent_credentials`.
+- The value is never a column (whole-schema DB-absence test),
+  never a log line (pino `hooks.logMethod` scrubber installed
+  unconditionally in `logging.ts`, belt-and-braces release discipline in
+  the route), never in a response (`AgentCredential` carries no `value`
+  and no `providerName`; pinned by a unit test).
+- Hosts are exact hostnames only — `*.domain` is rejected here even though
+  #85 accepts it for `allowedHosts` (the profile must name each host,
+  § Amendment on profiles).
+- The five native credential env names are accepted and the derived
+  inference keys are rejected (§ Amendment 2026-10-23; regression test).
+- Rotation stays delete + create; the DELETE removes provider → profile →
+  row, row last, so every DELETE is retryable.
+
+## Amendment 2026-11-06 — shared provider registries (#92, 10.3)
+
+Context: § Decision's "Shared providers" clause said admins may create
+providers and register them as shareable, with users attaching by name
+without seeing the value; it did not say what a registration IS; the issue body's "or create through the relay" alternative is out of
+scope: creating a provider through the console would route the value
+through console memory a second way and make the registry a credential
+surface — invariant 3 forbids it. The operator runbook and the per-agent
+relay remain the only two ways a provider is created.
+
+Decision:
+
+- **A shared provider is metadata over a platform provider that already
+  exists on the gateway.** A `shared_providers` row (migration `012`)
+  stores `provider_name` (the gateway provider instance name — the
+  registry key), `display_name` (presentation only, unique), an
+  optional harness restriction, `hosts` (exact hostnames, `*.` refused)
+  and `env_var` (the credential env-var NAME) — never a value.
+  Registration resolves the named provider instance on the gateway and
+  validates the declared subset against the profile that instance was
+  created from (its `type`): an instance with this name must exist
+  (`400 invalid_shared_provider` — the registry key is the provider
+  instance name, not the profile id, so a renamed instance such as
+  `--name github --type github-https` registers as `github`), a live
+  platform profile of that type must exist
+  (`409 shared_provider_unknown`), every host must be an endpoint host of
+  that profile on port 443 and the env var must be one of its
+  credential envVars (`400 invalid_shared_provider`) — an admin can
+  only publish exposure the gateway actually grants. The console never
+  reads, stores or relays a credential value in this flow
+  (`ProfileLive` carries none).
+- **Attachment is a launch-composition input.** `PUT
+  /api/agents/:id/shared-providers` replaces the agent's reference set
+  (owner/admin; the read is shared-visible) and ALWAYS bumps
+  `config_version` — `restartRequired` holds until the next recreate,
+  because providers attach at create/recreate, never live (the
+  credential-reference discipline).
+- **The attached hosts join the composed allowlist** as source
+  `'shared-provider'`, treated exactly like `'agent'` entries (port 443,
+  harness binaries, normalized fail-loud) and still intersected with the
+  admin ceiling and blocklist; provenance is visible in the
+  effective-policy report and the #93 admin report. An owner who never
+  saw the value also never typed the host — without this fourth source
+  the substitution would fail at the network policy.
+
+## Amendment 2026-11-11 — credential hosts under the admin network ceiling (#177, 10.5)
+
+Context: the § Consequences bullet "A credential's authorized hosts and
+the allowed-websites list are distinct: the first is where a value may be
+substituted, the second is where the agent may connect at all" assumed
+profile hosts were substitution-only. The verified spike evidence says
+otherwise: S15 (`docs/project/spikes/S15-maas-first-call.md` — qwen got
+`connect EACCES` until the provider profile admitted the host), S8
+(`S8-provider-profiles.md` "profile-derived network policy") and S9
+(`policy=true`) show the provider profile governs **connect-time egress**,
+not only value substitution — an unchecked credential host is real egress
+silently outside the admin ceiling.
+
+Decision:
+
+- **Create-time:** `POST /api/agents/:id/credentials` refuses (400
+  `credential_host_refused`) any request host outside the admin ceiling,
+  before any row or provider exists; a cold ceiling read is 502
+  `credential_ceiling_unavailable` (fail-closed). #91 deny precedence: a
+  blocklisted host is refused even under an open `['*']` ceiling.
+- **Compose-time:** at create/recreate a stored credential row whose
+  hosts the (possibly tightened) ceiling refuses attaches **all-or-nothing**
+  — the provider is skipped with a warn (provider + host names only).
+  #191's profile regeneration inherits both boundaries as its contract.
+- **Report:** credential hosts appear in the effective-policy and admin
+  reports as source `'credential'`, hosts-only — never a composed rule (a
+  rule would widen the profile's path-scoped `/v1/**` grant to all paths
+  on 443 at the policy layer); the profile remains the enforcement point.
+  `allowed` on a report is ceiling membership only, and attach is
+  all-or-nothing per ROW: a stored row mixing an admitted and a refused
+  host reports the admitted host `allowed: true` while recreate drops the
+  whole row (the report cannot represent row grouping) — an operator must
+  read `allowed` as "the ceiling admits this host", never as "this
+  credential's provider is attached".
+  Credential rows are re-evaluated at the next recreate; a running sandbox
+  keeps its last-attached provider until then, and live regeneration is
+  #191 (deferred) — tightening the ceiling does not revoke an
+  already-attached provider.
+Amendment (2026-11-12, post-probe): the live probe (cluster session
+2026-11-12, gateway 0.1.5, report
+`.omp/reports/m105/live-probe-177-egress.md`) answered the deferred
+question: the provider profile GOVERNS connect-time egress — a relayed
+credential whose profile carried a `/v1/**` grant reached
+`example.com` (404 from upstream through the profile grant) while the
+admin ceiling was an allowlist that excluded it; the denial for
+non-granted paths names policy `_provider_aj_*` at layer `l7`. The
+profile is the substitution + path-scope mechanism, NEVER the
+admin-policy enforcement point: the console-side ceiling checks this
+amendment adds (create-time 400, compose-time all-or-nothing attach)
+are load-bearing enforcement of the admin policy on credential hosts,
+not defense-in-depth. api.md's hosts-only note states the same.
+
+Consequences: parity with Amendment 2026-11-06 (shared hosts intersect
+the same ceiling); `adminCeilingAllows` stays the ONE matcher — no second
+ceiling helper was added.

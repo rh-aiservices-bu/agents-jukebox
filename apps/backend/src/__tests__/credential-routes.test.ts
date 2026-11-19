@@ -1,0 +1,1240 @@
+// #87 — route tests for the credential relay over a memory credential
+// store and a fake gateway (no database, no cluster). Exemplars:
+// `agent-routes.test.ts` (six-principal matrix, CSRF pattern, unified
+// error shape) and the scrubber discipline (no log call in `credentials/`
+// may receive the body, the parsed fields or the value). The sentinel
+// value below must never appear in any captured log line or response
+// (invariant 3).
+import { randomUUID } from 'node:crypto';
+import { Writable } from 'node:stream';
+import type { Agent, HarnessProfileTemplate } from '@agents-jukebox/shared';
+import { SdkError } from '@nvidia/openshell-sdk';
+import type { FastifyInstance } from 'fastify';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { AgentStore } from '../agents/store.js';
+import type { AgentVolumes } from '../agents/volumes.js';
+import { createApp } from '../app.js';
+import type { SessionClaims } from '../auth/session.js';
+import { generateCredentialProfile } from '../credentials/profiles.js';
+import type { CredentialStore } from '../credentials/store.js';
+import {
+  NetworkAccessPreset,
+  NetworkEnforcementMode,
+  NetworkTlsMode,
+  ProviderProfileCategory,
+} from '../gateway/client.js';
+import { buildLoggerOptions } from '../logging.js';
+import type { NetworkCeilingProvider } from '../policy/network-ceiling.js';
+import {
+  createFakeAgentRuntime,
+  createFakeAgentVolumes,
+  createMemoryAgentStore,
+  GROUP_MEMBER,
+  NO_AGENT_LIMIT,
+  OWNER,
+  SHARED_USER,
+  STRANGER,
+  seedAgentFixture,
+} from './helpers/agents.js';
+import { sessionHeaders, TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
+import {
+  createFakeCredentialGateway,
+  createMemoryCredentialStore,
+  type FakeCredentialGateway,
+  type FakeCredentialGatewayOptions,
+} from './helpers/credentials.js';
+import { createMemoryHarnessStore } from './helpers/harnesses.js';
+
+const ADMIN: SessionClaims = TEST_ADMIN;
+
+// A value known only to the tests: no rejection message, log line or error
+// body may ever carry it or a prefix (invariant 3).
+const SENTINEL_VALUE = 'sk-relay-sentinel-9f8e7d6c5b4a';
+
+const VALID_BODY = {
+  name: 'my-key',
+  envVar: 'OPENAI_API_KEY',
+  hosts: ['maas.example.com'],
+  value: SENTINEL_VALUE,
+};
+
+/** Pins the unified error shape and the expected code in one call. */
+function expectErrorBody(body: unknown, code: string): void {
+  expect(body).toEqual({ error: { code, message: expect.any(String) } });
+}
+
+function credUrl(agent: Agent): string {
+  return `/api/agents/${agent.id}/credentials`;
+}
+
+function captureStream(): { stream: Writable; text: () => string } {
+  const chunks: string[] = [];
+  const stream = new Writable({
+    write(chunk, _enc, cb) {
+      chunks.push(chunk.toString('utf8'));
+      cb();
+    },
+  });
+  return {
+    stream,
+    text: () => chunks.join(''),
+  };
+}
+
+interface Ctx {
+  store: AgentStore;
+  credStore: CredentialStore;
+  gateway: FakeCredentialGateway;
+  app: FastifyInstance;
+  // #90 — the harness catalog the relay reads for a profile template.
+  harnessStore: ReturnType<typeof createMemoryHarnessStore>;
+  agentA: Agent;
+  agentB: Agent;
+  volumes: AgentVolumes & { calls: Array<{ op: string; volumeName: string; agentId?: string }> };
+}
+
+async function setup(opts?: {
+  gateway?: FakeCredentialGatewayOptions;
+  logger?: boolean;
+  logStream?: Writable;
+  // #177 — an explicit ceiling state for the refusal/unavailable cases;
+  // absent = the open ['*'] env fallback (existing tests unchanged).
+  networkCeiling?: NetworkCeilingProvider;
+  // #177 r1 — the env-fallback path with a NARROW fallback (no wired
+  // provider: `resolveCeiling(undefined, fallback)`); only read when no
+  // `networkCeiling` is given.
+  networkGlobalAllowOnly?: readonly string[];
+  // #184 — the per-agent credential cap; default 20 (the compiled-in
+  // production default).
+  credentialMaxPerAgent?: number;
+}): Promise<Ctx> {
+  const store = createMemoryAgentStore();
+  const { agentA, agentB } = await seedAgentFixture(store);
+  const volumes = createFakeAgentVolumes();
+  const runtime = createFakeAgentRuntime();
+  const credStore = createMemoryCredentialStore();
+  const gateway = createFakeCredentialGateway(opts?.gateway);
+  const harnessStore = createMemoryHarnessStore();
+  const app = await createApp({
+    auth: await testAuthDeps(),
+    agents: {
+      store,
+      volumes,
+      limits: NO_AGENT_LIMIT,
+      runtime,
+      // #177 — the ceiling inputs the create boundary reads; the
+      // narrow-ceiling cases pass `networkCeiling` + `networkGlobalAllow`.
+      // #177 r1: with a wired provider the boundary reads the provider
+      // (fallback unused); without one, `networkGlobalAllowOnly` (or
+      // undefined = the open default) IS the env fallback.
+      networkGlobalAllow: opts?.networkCeiling !== undefined ? ['*'] : opts?.networkGlobalAllowOnly,
+      networkCeiling: opts?.networkCeiling,
+      credentials: {
+        store: credStore,
+        gateway,
+        credentialMaxPerAgent: opts?.credentialMaxPerAgent ?? 20,
+      },
+      harnessStore,
+    },
+    logger: opts?.logger ? buildLoggerOptions('info', opts.logStream) : undefined,
+  });
+  return { store, credStore, gateway, harnessStore, app, agentA, agentB, volumes };
+}
+
+let ctx: Ctx;
+
+beforeEach(async () => {
+  ctx = await setup();
+});
+
+afterEach(async () => {
+  await ctx.app.close();
+});
+
+describe('six-principal matrix', () => {
+  it.each([
+    ['OWNER', OWNER],
+    ['ADMIN', ADMIN],
+  ] as const)('POST: %s (owner/admin) creates -> 201', async (_label, principal) => {
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(res.statusCode).toBe(201);
+  });
+
+  it.each([
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+  ] as const)('POST: %s (shared) -> 403 agent_owner_required', async (_label, principal) => {
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(res.statusCode).toBe(403);
+    expectErrorBody(res.json(), 'agent_owner_required');
+  });
+
+  it('POST: stranger -> 404 agent_not_found', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+  });
+
+  it('POST: unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it.each([
+    ['SHARED_USER', SHARED_USER],
+    ['GROUP_MEMBER', GROUP_MEMBER],
+  ] as const)('DELETE: %s (shared) -> 403 agent_owner_required', async (_label, principal) => {
+    const created = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(created.statusCode).toBe(201);
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({
+      method: 'DELETE',
+      url: `${credUrl(ctx.agentA)}/${created.json().id}`,
+    });
+    expect(res.statusCode).toBe(403);
+    expectErrorBody(res.json(), 'agent_owner_required');
+  });
+
+  it('DELETE: stranger -> 404 agent_not_found', async () => {
+    const created = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'DELETE',
+      url: `${credUrl(ctx.agentA)}/${created.json().id}`,
+    });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+  });
+
+  it('DELETE: unauthenticated -> 401', async () => {
+    const res = await ctx.app.inject({
+      method: 'DELETE',
+      url: `${credUrl(ctx.agentA)}/${randomUUID()}`,
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it.each([
+    ['OWNER', OWNER, 200],
+    ['SHARED_USER', SHARED_USER, 200],
+    ['GROUP_MEMBER', GROUP_MEMBER, 200],
+    ['ADMIN', ADMIN, 200],
+  ] as const)('GET: %s (shared-visible) -> %i', async (_label, principal, expected) => {
+    const res = await withSession(
+      ctx.app,
+      principal,
+    )({
+      method: 'GET',
+      url: credUrl(ctx.agentA),
+    });
+    expect(res.statusCode).toBe(expected);
+  });
+
+  it('GET: stranger -> 404 agent_not_found; unauthenticated -> 401', async () => {
+    const stranger = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'GET',
+      url: credUrl(ctx.agentA),
+    });
+    expect(stranger.statusCode).toBe(404);
+    expectErrorBody(stranger.json(), 'agent_not_found');
+    const anon = await ctx.app.inject({ method: 'GET', url: credUrl(ctx.agentA) });
+    expect(anon.statusCode).toBe(401);
+  });
+
+  it('malformed agent id -> 404 on every route', async () => {
+    for (const [method, url] of [
+      ['GET', '/api/agents/not-a-uuid/credentials'],
+      ['POST', '/api/agents/not-a-uuid/credentials'],
+      ['DELETE', `/api/agents/not-a-uuid/credentials/${randomUUID()}`],
+    ] as const) {
+      const res = await withSession(
+        ctx.app,
+        OWNER,
+      )({
+        method,
+        url,
+        ...(method === 'POST' ? { payload: VALID_BODY } : {}),
+      });
+      expect(res.statusCode, `${method} ${url}`).toBe(404);
+      expectErrorBody(res.json(), 'agent_not_found');
+    }
+  });
+
+  it('authorization precedes validation: stranger + invalid body -> 404, not 400', async () => {
+    const res = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: { name: '', envVar: 'nope', hosts: [], value: '' },
+    });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+  });
+});
+
+describe('CSRF', () => {
+  // withSession always sets its own same-origin header, so a foreign Origin
+  // must be injected directly (same pattern as agent-routes.test.ts),
+  // reusing only the signed session cookie.
+  function evilHeaders(): { cookie: string; origin: string } {
+    const { cookie } = sessionHeaders(ctx.app, OWNER);
+    return { cookie, origin: 'https://evil.example.com' };
+  }
+
+  it('POST with a foreign Origin -> 403 origin_mismatch, gateway and store untouched', async () => {
+    const res = await ctx.app.inject({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      headers: evilHeaders(),
+      payload: VALID_BODY,
+    });
+    expect(res.statusCode).toBe(403);
+    expect(res.json().error.code).toBe('origin_mismatch');
+    expect(ctx.gateway.calls).toHaveLength(0);
+    expect(await ctx.credStore.list(ctx.agentA.id)).toHaveLength(0);
+  });
+
+  it('DELETE with a foreign Origin -> 403, row still listed', async () => {
+    const created = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(created.statusCode).toBe(201);
+    const res = await ctx.app.inject({
+      method: 'DELETE',
+      url: `${credUrl(ctx.agentA)}/${created.json().id}`,
+      headers: evilHeaders(),
+    });
+    expect(res.statusCode).toBe(403);
+    expect(res.json().error.code).toBe('origin_mismatch');
+    expect(await ctx.credStore.list(ctx.agentA.id)).toHaveLength(1);
+  });
+});
+
+describe('POST happy path', () => {
+  it('201 body deep-equals AgentCredential; no providerName, no value key, no sentinel', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(res.statusCode).toBe(201);
+    const row = res.json();
+    expect(row).toEqual({
+      id: expect.any(String),
+      name: 'my-key',
+      envVar: 'OPENAI_API_KEY',
+      hosts: ['maas.example.com'],
+      createdAt: expect.any(String),
+    });
+    const text = JSON.stringify(row);
+    expect(text).not.toContain('providerName');
+    expect(text).not.toContain('provider_name');
+    expect(text).not.toContain('"value"');
+    expect(text).not.toContain(SENTINEL_VALUE);
+  });
+
+  it('the fake gateway recorded importPlatformProfiles then createProvider with the relayed value', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(res.statusCode).toBe(201);
+    expect(ctx.gateway.calls).toHaveLength(2);
+    expect(ctx.gateway.imports).toHaveLength(1);
+    expect(ctx.gateway.imports[0]).toHaveLength(1);
+    expect(ctx.gateway.imports[0]?.[0]).toEqual({
+      profile: expect.objectContaining({
+        id: expect.stringMatching(/^aj-/),
+        displayName: 'agent credential my-key',
+      }),
+      source: 'console',
+    });
+    expect(ctx.gateway.creates).toHaveLength(1);
+    const created = ctx.gateway.creates[0];
+    expect(created).toBeDefined();
+    if (created === undefined) {
+      return;
+    }
+    expect(created.type).toBe(created.name);
+    expect(created.credentials).toEqual({ OPENAI_API_KEY: SENTINEL_VALUE });
+    expect(created.profileWorkspace).toBe('');
+    // import and create share the provider name; the row carries it too.
+    const profileId = ctx.gateway.imports[0]?.[0]?.profile.id;
+    expect(created.name).toBe(profileId);
+    const listed = await ctx.credStore.listProviderNames(ctx.agentA.id);
+    expect(listed).toEqual([profileId]);
+  });
+
+  it('store.bumpConfigVersion called once — restartRequired becomes true', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(res.statusCode).toBe(201);
+    const config = await ctx.store.getConfig(ctx.agentA.id);
+    expect(config.configVersion).toBe(1);
+    expect(config.restartRequired).toBe(true);
+  });
+});
+
+describe('POST duplicate name', () => {
+  it('409 credential_name_taken, no gateway call', async () => {
+    const first = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(first.statusCode).toBe(201);
+    const gatewayCallsAfterFirst = ctx.gateway.calls.length;
+    const second = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: { ...VALID_BODY, envVar: 'ANTHROPIC_AUTH_TOKEN' },
+    });
+    expect(second.statusCode).toBe(409);
+    expectErrorBody(second.json(), 'credential_name_taken');
+    expect(ctx.gateway.calls).toHaveLength(gatewayCallsAfterFirst);
+  });
+
+  it('the same name on ANOTHER agent is fine', async () => {
+    const first = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(first.statusCode).toBe(201);
+    const second = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentB),
+      payload: VALID_BODY,
+    });
+    expect(second.statusCode).toBe(201);
+  });
+});
+
+describe('POST profile error diagnostic', () => {
+  it('502 credential_provider_failed + full compensation (provider -> profile -> row), no row left', async () => {
+    const failing = await setup({ gateway: { importErrorDiagnostics: true } });
+    try {
+      const res = await withSession(
+        failing.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(failing.agentA),
+        payload: VALID_BODY,
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_provider_failed');
+      const ops = failing.gateway.calls.map((c) => c.op);
+      expect(ops).toEqual(['importPlatformProfiles', 'deleteProvider', 'deleteProviderProfile']);
+      expect(await failing.credStore.list(failing.agentA.id)).toHaveLength(0);
+    } finally {
+      await failing.app.close();
+    }
+  });
+});
+
+describe('POST provider throws (compensation)', () => {
+  it('a createProvider throw -> 502 + deleteProvider/deleteProviderProfile/row delete, no row left', async () => {
+    const failing = await setup({ gateway: { failCreateProvider: true } });
+    try {
+      const res = await withSession(
+        failing.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(failing.agentA),
+        payload: VALID_BODY,
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_provider_failed');
+      const ops = failing.gateway.calls.map((c) => c.op);
+      expect(ops).toEqual([
+        'importPlatformProfiles',
+        'createProvider',
+        'deleteProvider',
+        'deleteProviderProfile',
+      ]);
+      expect(await failing.credStore.list(failing.agentA.id)).toHaveLength(0);
+      // The row delete is the compensation's last step: the gateway never
+      // saw a create, but the delete calls still run (allowMissing) and the
+      // row is gone either way.
+      expect(await failing.credStore.listProviderNames(failing.agentA.id)).toEqual([]);
+    } finally {
+      await failing.app.close();
+    }
+  });
+
+  it('an uncertain-outcome SdkError compensates exactly like any throw', async () => {
+    const failing = await setup();
+    // Swap in a createProvider that rejects with REQUEST_OUTCOME_UNCERTAIN.
+    failing.gateway.createProvider = async () => {
+      throw new SdkError(
+        'rpc',
+        'REQUEST_OUTCOME_UNCERTAIN: admitted but has no confirmed replayable success',
+      );
+    };
+    try {
+      const res = await withSession(
+        failing.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(failing.agentA),
+        payload: VALID_BODY,
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_provider_failed');
+      const ops = failing.gateway.calls.map((c) => c.op);
+      expect(ops).toContain('deleteProvider');
+      expect(ops).toContain('deleteProviderProfile');
+      expect(await failing.credStore.list(failing.agentA.id)).toHaveLength(0);
+    } finally {
+      await failing.app.close();
+    }
+  });
+
+  it('a failing compensation still answers 502 with the fixed body', async () => {
+    const failing = await setup({
+      gateway: { failCreateProvider: true, failDeleteProvider: true },
+    });
+    try {
+      const res = await withSession(
+        failing.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(failing.agentA),
+        payload: VALID_BODY,
+      });
+      // The compensation failure is an error log naming what is left over;
+      // the response is still the fixed 502 (ADR-012 § Design 6 step 8).
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_provider_failed');
+      expect(await failing.credStore.list(failing.agentA.id)).toHaveLength(0);
+    } finally {
+      await failing.app.close();
+    }
+  });
+});
+
+describe('POST route log scrubber', () => {
+  it('captured log stream never contains the sentinel value across success and failures', async () => {
+    const { stream, text } = captureStream();
+    const failing = await setup({ logger: true, logStream: stream });
+    try {
+      const ok = await withSession(
+        failing.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(failing.agentA),
+        payload: VALID_BODY,
+      });
+      expect(ok.statusCode).toBe(201);
+
+      const invalid = await withSession(
+        failing.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(failing.agentA),
+        payload: { ...VALID_BODY, name: 'second-key', envVar: 'HOME' },
+      });
+      expect(invalid.statusCode).toBe(400);
+
+      // Swap createProvider to throw AFTER the happy-path request: the
+      // provider-error leg must reach the gateway and get a 502.
+      failing.gateway.createProvider = async () => {
+        throw new Error('fake createProvider failure');
+      };
+      const providerError = await withSession(
+        failing.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(failing.agentA),
+        payload: { ...VALID_BODY, name: 'third-key', envVar: 'CODEX_API_KEY' },
+      });
+      expect(providerError.statusCode).toBe(502);
+      expect(providerError.json().error.code).toBe('credential_provider_failed');
+
+      // A validation error carrying the value verbatim must still never
+      // surface: the 400 body itself names the bounds only.
+      expect(text()).not.toContain(SENTINEL_VALUE);
+      // The success line carries the credential name, provider name and
+      // env-var NAME only — never a value.
+      expect(text()).toContain('"credentialName":"my-key"');
+      expect(text()).toContain('aj-');
+      expect(text()).toContain('"envVar":"OPENAI_API_KEY"');
+      expect(text()).not.toContain('OPENAI_API_KEY=');
+    } finally {
+      await failing.app.close();
+    }
+  });
+
+  it('the 400 validation-error body never embeds the value', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: { ...VALID_BODY, value: `bad-${SENTINEL_VALUE}\u0000` },
+    });
+    expect(res.statusCode).toBe(400);
+    const body = JSON.stringify(res.json());
+    // The rejection message carries only the bounds — never the value or
+    // a value prefix (invariant 3).
+    expect(body).not.toContain(SENTINEL_VALUE);
+    expect(body).not.toContain('bad-');
+  });
+});
+
+describe('DELETE happy path', () => {
+  it('204; call order provider -> profile -> row; bump called', async () => {
+    const created = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(created.statusCode).toBe(201);
+    const providerName = (await ctx.credStore.listProviderNames(ctx.agentA.id))[0];
+    ctx.gateway.calls.length = 0;
+
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `${credUrl(ctx.agentA)}/${created.json().id}`,
+    });
+    expect(res.statusCode).toBe(204);
+    const ops = ctx.gateway.calls.map((c) => c.op);
+    expect(ops).toEqual(['deleteProvider', 'deleteProviderProfile']);
+    expect(ctx.gateway.providerDeletes).toEqual([providerName]);
+    expect(ctx.gateway.profileDeletes).toEqual([providerName]);
+    expect(await ctx.credStore.list(ctx.agentA.id)).toHaveLength(0);
+    // The bump after a delete flips restartRequired too.
+    const config = await ctx.store.getConfig(ctx.agentA.id);
+    expect(config.restartRequired).toBe(true);
+  });
+});
+
+describe('DELETE unknown/foreign credential id', () => {
+  it('unknown id -> 404 credential_not_found, no gateway call', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `${credUrl(ctx.agentA)}/${randomUUID()}`,
+    });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'credential_not_found');
+    expect(ctx.gateway.calls).toHaveLength(0);
+  });
+
+  it("another agent's credential id -> the SAME 404 body (no existence leak)", async () => {
+    const foreign = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentB),
+      payload: VALID_BODY,
+    });
+    expect(foreign.statusCode).toBe(201);
+    const asOwner = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `${credUrl(ctx.agentA)}/${foreign.json().id}`,
+    });
+    expect(asOwner.statusCode).toBe(404);
+    const unknown = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `${credUrl(ctx.agentA)}/${randomUUID()}`,
+    });
+    expect(asOwner.json()).toEqual(unknown.json());
+    // The foreign row is untouched.
+    expect(await ctx.credStore.list(ctx.agentB.id)).toHaveLength(1);
+  });
+});
+
+describe('DELETE gateway failures', () => {
+  it('deleteProvider throws -> 502 credential_delete_failed, row still listed, no profile delete', async () => {
+    const failing = await setup({ gateway: { failDeleteProvider: true } });
+    try {
+      const created = await withSession(
+        failing.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(failing.agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      failing.gateway.calls.length = 0;
+      const res = await withSession(
+        failing.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(failing.agentA)}/${created.json().id}`,
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_delete_failed');
+      expect(failing.gateway.calls.map((c) => c.op)).toEqual(['deleteProvider']);
+      expect(await failing.credStore.list(failing.agentA.id)).toHaveLength(1);
+    } finally {
+      await failing.app.close();
+    }
+  });
+
+  it('deleteProviderProfile throws -> 502, provider delete already attempted, row kept (retry converges)', async () => {
+    const failing = await setup({ gateway: { failDeleteProviderProfile: true } });
+    try {
+      const created = await withSession(
+        failing.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(failing.agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      failing.gateway.calls.length = 0;
+      const res = await withSession(
+        failing.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(failing.agentA)}/${created.json().id}`,
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_delete_failed');
+      expect(failing.gateway.calls.map((c) => c.op)).toEqual([
+        'deleteProvider',
+        'deleteProviderProfile',
+      ]);
+      expect(await failing.credStore.list(failing.agentA.id)).toHaveLength(1);
+    } finally {
+      await failing.app.close();
+    }
+  });
+});
+
+describe('GET ordered rows', () => {
+  it('returns rows ordered created_at, name with exactly the read-surface keys', async () => {
+    for (const [i, envVar] of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENCODE_API_KEY'].entries()) {
+      const res = await withSession(
+        ctx.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(ctx.agentA),
+        payload: { ...VALID_BODY, name: `key-${i}`, envVar },
+      });
+      expect(res.statusCode).toBe(201);
+    }
+    const res = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({ method: 'GET', url: credUrl(ctx.agentA) });
+    expect(res.statusCode).toBe(200);
+    const rows = res.json();
+    expect(rows.map((r: { name: string }) => r.name)).toEqual(['key-0', 'key-1', 'key-2']);
+    for (const row of rows) {
+      expect(Object.keys(row).sort()).toEqual(['createdAt', 'envVar', 'hosts', 'id', 'name']);
+    }
+  });
+
+  it('an agent with no credentials -> 200 []', async () => {
+    const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: credUrl(ctx.agentA) });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual([]);
+  });
+});
+
+// #90 (9.4) — a harness catalog profile template is the base of the relayed
+// provider profile; the request's env var and hosts still drive the
+// credential entry and the endpoint list, and `id` stays the provider name.
+describe('harness profile template (#90, 9.4)', () => {
+  const TEMPLATE: HarnessProfileTemplate = {
+    displayName: 'Claude Code profile',
+    description: 'catalog-supplied',
+    category: 'agent',
+    inferenceCapable: false,
+    binaries: [{ path: '/usr/local/bin/claude' }],
+    credentials: [
+      { name: 'api_key', authStyle: 'bearer', headerName: 'authorization', required: true },
+    ],
+    endpoints: [{ port: 8443, path: '/api/**', access: 'read-only' }],
+  };
+
+  it('merges the template as the base, keeping the request-driven entry and endpoints', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', { profileTemplate: TEMPLATE });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'POST', url: credUrl(ctx.agentA), payload: VALID_BODY });
+    expect(res.statusCode).toBe(201);
+
+    const profile = ctx.gateway.imports[0]?.[0]?.profile;
+    expect(profile).toMatchObject({
+      id: expect.stringMatching(/^aj-/),
+      displayName: 'Claude Code profile',
+      description: 'catalog-supplied',
+      category: ProviderProfileCategory.AGENT,
+      inferenceCapable: false,
+      binaries: [{ path: '/usr/local/bin/claude' }],
+    });
+    // The request's env var drives the credential entry ...
+    expect(profile?.credentials).toEqual([
+      {
+        name: 'api_key',
+        description: '',
+        envVars: [VALID_BODY.envVar],
+        required: true,
+        authStyle: 'bearer',
+        headerName: 'authorization',
+        queryParam: '',
+        pathTemplate: '',
+      },
+    ]);
+    // ... and its hosts drive the endpoints (the template supplies attributes).
+    expect(profile?.endpoints).toEqual([
+      {
+        host: VALID_BODY.hosts[0],
+        port: 8443,
+        protocol: 'rest',
+        access: NetworkAccessPreset.READ_ONLY,
+        enforcement: NetworkEnforcementMode.ENFORCE,
+        tls: NetworkTlsMode.UNSPECIFIED,
+        path: '/api/**',
+        allowUninspectedCredentials: false,
+      },
+    ]);
+  });
+
+  it('a NULL template keeps the generated profile unchanged', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'POST', url: credUrl(ctx.agentA), payload: VALID_BODY });
+    expect(res.statusCode).toBe(201);
+    const profile = ctx.gateway.imports[0]?.[0]?.profile;
+    expect(profile).toEqual(
+      generateCredentialProfile({
+        harness: 'ccbox',
+        providerName: String(profile?.id),
+        credentialName: VALID_BODY.name,
+        envVar: VALID_BODY.envVar,
+        hosts: VALID_BODY.hosts,
+      }),
+    );
+  });
+
+  it('an invalid stored template is ignored (warn) and the create still succeeds', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', {
+      // Bypasses the admin write validation on purpose: a row written by an
+      // older/newer build must never block a credential create.
+      profileTemplate: {
+        credentials: [{ envVars: ['OPENAI_API_KEY'] }],
+      } as unknown as HarnessProfileTemplate,
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'POST', url: credUrl(ctx.agentA), payload: VALID_BODY });
+    expect(res.statusCode).toBe(201);
+    expect(ctx.gateway.imports[0]?.[0]?.profile?.displayName).toBe(
+      `agent credential ${VALID_BODY.name}`,
+    );
+  });
+});
+
+// #177 — the admin ceiling at the create boundary: a host outside the
+// ceiling is refused 400 `credential_host_refused` before any row insert,
+// secret registration or gateway call (fail-closed); a blocklisted host is
+// refused even under an open ['*'] ceiling (#91 deny precedence); a cold
+// ceiling read is 502 `credential_ceiling_unavailable` with the store
+// untouched; and a profile template cannot smuggle hosts past the check.
+describe('per-agent credential cap (#184)', () => {
+  const CAP = 2;
+
+  it('201 at cap-1 (the store filled to cap-1, the POST is the last allowed)', async () => {
+    const capped = await setup({ credentialMaxPerAgent: CAP });
+    try {
+      for (const name of ['pre-1']) {
+        const seeded = await withSession(
+          capped.app,
+          OWNER,
+        )({
+          method: 'POST',
+          url: credUrl(capped.agentA),
+          payload: { ...VALID_BODY, name },
+        });
+        expect(seeded.statusCode).toBe(201);
+      }
+      // cap-1 rows seeded; the boundary POST is the last allowed insert.
+      const boundary = await withSession(
+        capped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(capped.agentA),
+        payload: { ...VALID_BODY, name: 'boundary' },
+      });
+      expect(boundary.statusCode).toBe(201);
+      expect(await capped.credStore.list(capped.agentA.id)).toHaveLength(CAP);
+    } finally {
+      await capped.app.close();
+    }
+  });
+
+  it('409 credential_limit_reached at the cap, no gateway call, no row', async () => {
+    const capped = await setup({ credentialMaxPerAgent: CAP });
+    try {
+      for (const name of ['pre-1', 'pre-2']) {
+        const seeded = await withSession(
+          capped.app,
+          OWNER,
+        )({
+          method: 'POST',
+          url: credUrl(capped.agentA),
+          payload: { ...VALID_BODY, name },
+        });
+        expect(seeded.statusCode).toBe(201);
+      }
+      const res = await withSession(
+        capped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(capped.agentA),
+        payload: { ...VALID_BODY, name: 'over' },
+      });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'credential_limit_reached');
+      // The 2 seeded creates made import+create each; the refused POST
+      // added nothing (no import, no delete/compensation).
+      expect(capped.gateway.calls).toHaveLength(4);
+      expect(capped.gateway.calls.filter((c) => c.op === 'deleteProvider')).toHaveLength(0);
+      expect(await capped.credStore.list(capped.agentA.id)).toHaveLength(2);
+    } finally {
+      await capped.app.close();
+    }
+  });
+
+  it('cap 0 = disabled (uncapped)', async () => {
+    const uncapped = await setup({ credentialMaxPerAgent: 0 });
+    try {
+      for (const name of ['u-1', 'u-2', 'u-3']) {
+        const res = await withSession(
+          uncapped.app,
+          OWNER,
+        )({
+          method: 'POST',
+          url: credUrl(uncapped.agentA),
+          payload: { ...VALID_BODY, name },
+        });
+        expect(res.statusCode).toBe(201);
+      }
+      expect(await uncapped.credStore.list(uncapped.agentA.id)).toHaveLength(3);
+    } finally {
+      await uncapped.app.close();
+    }
+  });
+
+  it('the gateway-failure-after-counted-insert compensation still answers 502 (contract unchanged)', async () => {
+    const capped = await setup({
+      credentialMaxPerAgent: 1,
+      gateway: { failCreateProvider: true },
+    });
+    try {
+      // Fill the single slot with a row the memory store seeded directly
+      // (cap-1 = 0 slots): the counted insert throws BEFORE the gateway is
+      // ever reached, so compensation cannot run — assert the 409 instead.
+      // The compensation contract is proven at cap-1 slots by the seeded
+      // store: seed 0 rows, cap 1 → the POST inserts row 1 (inside the
+      // limit) and the gateway create fails → full compensation.
+      const res = await withSession(
+        capped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(capped.agentA),
+        payload: VALID_BODY,
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_provider_failed');
+      const ops = capped.gateway.calls.map((c) => c.op);
+      expect(ops).toEqual([
+        'importPlatformProfiles',
+        'createProvider',
+        'deleteProvider',
+        'deleteProviderProfile',
+      ]);
+      expect(await capped.credStore.list(capped.agentA.id)).toHaveLength(0);
+    } finally {
+      await capped.app.close();
+    }
+  });
+});
+
+describe('admin ceiling at the create boundary (#177)', () => {
+  const NARROW_CEILING: NetworkCeilingProvider = {
+    get: async () => ({ globalAllow: ['github.com'], globalBlock: [], source: 'database' }),
+    invalidate: () => {},
+  };
+
+  it('a host outside a narrow ceiling -> 400 credential_host_refused, no row, no gateway call', async () => {
+    const scoped = await setup({ networkCeiling: NARROW_CEILING });
+    try {
+      const res = await withSession(
+        scoped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(scoped.agentA),
+        payload: { ...VALID_BODY, hosts: ['maas.example.com', 'evil.io'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_host_refused');
+      // The body names the refused host (non-secret) — never the value.
+      expect(res.json().error.message).toContain('evil.io');
+      expect(JSON.stringify(res.json())).not.toContain(SENTINEL_VALUE);
+      expect(await scoped.credStore.listProviderNames(scoped.agentA.id)).toEqual([]);
+      expect(scoped.gateway.calls).toHaveLength(0);
+      // The config version was not bumped (no write happened at all).
+      const config = await scoped.store.getConfig(scoped.agentA.id);
+      expect(config.configVersion).toBe(0);
+    } finally {
+      await scoped.app.close();
+    }
+  });
+
+  it("a blocklisted host under an open ['*'] ceiling -> 400 (deny precedence, #91)", async () => {
+    const scoped = await setup({
+      networkCeiling: {
+        get: async () => ({
+          globalAllow: ['*'],
+          globalBlock: ['evil.io'],
+          source: 'database',
+        }),
+        invalidate: () => {},
+      },
+    });
+    try {
+      const res = await withSession(
+        scoped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(scoped.agentA),
+        payload: { ...VALID_BODY, hosts: ['evil.io'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_host_refused');
+      expect(await scoped.credStore.listProviderNames(scoped.agentA.id)).toEqual([]);
+    } finally {
+      await scoped.app.close();
+    }
+  });
+
+  it('all hosts inside the ceiling -> 201 unchanged', async () => {
+    const scoped = await setup({ networkCeiling: NARROW_CEILING });
+    try {
+      const res = await withSession(
+        scoped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(scoped.agentA),
+        payload: { ...VALID_BODY, hosts: ['github.com'] },
+      });
+      expect(res.statusCode).toBe(201);
+      expect(await scoped.credStore.listProviderNames(scoped.agentA.id)).toHaveLength(1);
+    } finally {
+      await scoped.app.close();
+    }
+  });
+
+  it('a cold ceiling provider -> 502 credential_ceiling_unavailable, store empty, no gateway calls', async () => {
+    const scoped = await setup({
+      networkCeiling: {
+        get: async () => {
+          throw new Error('ceiling store down');
+        },
+        invalidate: () => {},
+      },
+    });
+    try {
+      const res = await withSession(
+        scoped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(scoped.agentA),
+        payload: VALID_BODY,
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_ceiling_unavailable');
+      expect(await scoped.credStore.listProviderNames(scoped.agentA.id)).toEqual([]);
+      expect(scoped.gateway.calls).toHaveLength(0);
+    } finally {
+      await scoped.app.close();
+    }
+  });
+
+  it('a profile template does not bypass the check (the request hosts still drive the endpoints)', async () => {
+    const scoped = await setup({ networkCeiling: NARROW_CEILING });
+    try {
+      await scoped.harnessStore.updateHarness('ccbox', {
+        profileTemplate: {
+          displayName: 'Claude Code profile',
+          description: 'catalog-supplied',
+          category: 'agent',
+          inferenceCapable: false,
+          binaries: [{ path: '/usr/local/bin/claude' }],
+          credentials: [
+            { name: 'api_key', authStyle: 'bearer', headerName: 'authorization', required: true },
+          ],
+          endpoints: [{ port: 8443, path: '/api/**', access: 'read-only' }],
+        } as HarnessProfileTemplate,
+      });
+      const res = await withSession(
+        scoped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(scoped.agentA),
+        payload: { ...VALID_BODY, hosts: ['evil.io'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_host_refused');
+      expect(scoped.gateway.calls).toHaveLength(0);
+    } finally {
+      await scoped.app.close();
+    }
+  });
+
+  it('the env fallback (no wired provider) enforces the narrow ceiling both ways', async () => {
+    const scoped = await setup({ networkGlobalAllowOnly: ['github.com'] });
+    try {
+      // Refused: outside the fallback allowlist, before any row or gateway call.
+      const refused = await withSession(
+        scoped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(scoped.agentA),
+        payload: { ...VALID_BODY, hosts: ['evil.io'] },
+      });
+      expect(refused.statusCode).toBe(400);
+      expectErrorBody(refused.json(), 'credential_host_refused');
+      expect(refused.json().error.message).toContain('evil.io');
+      expect(await scoped.credStore.listProviderNames(scoped.agentA.id)).toEqual([]);
+      expect(scoped.gateway.calls).toHaveLength(0);
+      // Admitted: inside the fallback allowlist (the same resolveCeiling path).
+      const admitted = await withSession(
+        scoped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(scoped.agentA),
+        payload: { ...VALID_BODY, name: 'inside-key', hosts: ['github.com'] },
+      });
+      expect(admitted.statusCode).toBe(201);
+      expect(await scoped.credStore.listProviderNames(scoped.agentA.id)).toHaveLength(1);
+    } finally {
+      await scoped.app.close();
+    }
+  });
+});

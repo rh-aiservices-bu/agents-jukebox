@@ -1,0 +1,58 @@
+agents-jukebox deployed.
+
+Console (one image — API, /term websocket and the SPA):
+  Service {{ include "agents-jukebox.fullname" . }}-console  (ClusterIP, port {{ .Values.console.port }})
+{{- if .Values.route.enabled }}
+  Route   {{ .Values.route.name }}  (edge TLS; host auto-assigned: oc get route {{ .Values.route.name }})
+{{- end }}
+
+Try it:
+  kubectl port-forward svc/{{ include "agents-jukebox.fullname" . }}-console {{ .Values.console.port }}:{{ .Values.console.port }}
+  then open http://localhost:{{ .Values.console.port }}/api/health (JSON) — health only.
+  Signing in (#74) needs the Route host, not the port-forward: the OIDC
+  Origin check and the post-login redirect both require
+  console.auth.publicUrl to equal the browser origin the console is
+  actually loaded from, which the port-forward's localhost URL is not.
+  Use the Route (oc get route {{ .Values.route.name }}) for the SPA and login.
+
+Upgrading a release that still rendered repos-pvc (charts before #83):
+  The retired shared claim repos-pvc is no longer rendered. It carried
+  helm.sh/resource-policy: keep, so Helm leaves it in the namespace
+  (orphaned, still counted by storageQuota). Deleting it destroys the
+  shared repositories, and a pod listing cannot show it is unused: a
+  stopped sandbox has no pod but mounts its volumes again on Start.
+  Follow docs/architecture/deployment.md, "Upgrading a release that
+  rendered repos-pvc", before deleting it.
+
+Image: built from the repo-root Dockerfile (build context = repo root) and
+pushed to {{ .Values.console.image.repository }}:{{ .Values.console.image.tag }} before deploying.
+
+Values rename (issue #72): backend.* is now console.*; frontend.* is gone.
+An overlay still carrying either key fails the render — move or drop it.
+
+Database:
+{{- if .Values.postgresql.enabled }}
+  StatefulSet/Service {{ include "agents-jukebox.fullname" . }}-postgresql, password from Secret
+  {{ .Values.postgresql.existingSecret }} (key {{ .Values.postgresql.existingSecretPasswordKey }}) — must exist
+  before install; the PVC data-{{ include "agents-jukebox.fullname" . }}-postgresql-0 is retained on uninstall.
+{{- else }}
+  URL from Secret {{ .Values.postgresql.externalUrlSecret.name }} (key {{ .Values.postgresql.externalUrlSecret.key }}).
+{{- end }}
+  The console pod may restart until PostgreSQL is ready — it refuses to start without a reachable DB.
+
+Console login (issue #74):
+{{- if or (not .Values.console.auth.issuer) (not .Values.console.auth.publicUrl) }}
+  WARNING: console.auth.issuer and/or console.auth.publicUrl is empty —
+  the console will refuse to start (loadAuthConfig requires both). Set
+  both, and create the session secret before install:
+    oc create secret generic {{ .Values.console.auth.sessionSecret.secretName }} \
+      --from-literal={{ .Values.console.auth.sessionSecret.secretKey }}="$(openssl rand -base64 48)"
+{{- else }}
+  Keycloak issuer: {{ .Values.console.auth.issuer }}
+  Session secret from Secret {{ .Values.console.auth.sessionSecret.secretName }} (key {{ .Values.console.auth.sessionSecret.secretKey }}) — must exist before install.
+{{- if .Values.console.auth.clientSecret.secretName }}
+  Confidential client secret from Secret {{ .Values.console.auth.clientSecret.secretName }} (key {{ .Values.console.auth.clientSecret.secretKey }}).
+{{- else }}
+  Public client (no client secret configured).
+{{- end }}
+{{- end }}

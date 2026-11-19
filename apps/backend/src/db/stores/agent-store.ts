@@ -1,0 +1,511 @@
+import {
+  AGENT_ID_PATTERN,
+  type Agent,
+  type AgentShare,
+  type Harness,
+  type PrincipalType,
+  type StorageMode,
+} from '@agents-jukebox/shared';
+import type { Pool } from 'pg';
+import type { Queryable, TransactionalDb } from '../connection.js';
+
+interface AgentRow {
+  id: string;
+  name: string;
+  description: string;
+  owner_sub: string;
+  harness: string;
+  storage_mode: StorageMode;
+  volume_name: string;
+  shared_volume_name: string | null;
+  generation: number;
+  sandbox_name: string;
+  created_at: Date;
+  updated_at: Date;
+}
+
+interface AgentShareRow {
+  principal_type: PrincipalType;
+  principal: string;
+  granted_by: string;
+  created_at: Date;
+}
+
+function toAgent(row: AgentRow): Agent {
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description,
+    ownerSub: row.owner_sub,
+    // Only createAgent writes this column and it takes a Harness.
+    harness: row.harness as Harness,
+    storageMode: row.storage_mode,
+    volumeName: row.volume_name,
+    sharedVolumeName: row.shared_volume_name,
+    generation: row.generation,
+    sandboxName: row.sandbox_name,
+    createdAt: row.created_at.toISOString(),
+    updatedAt: row.updated_at.toISOString(),
+  };
+}
+
+function toAgentShare(row: AgentShareRow): AgentShare {
+  return {
+    principalType: row.principal_type,
+    principal: row.principal,
+    grantedBy: row.granted_by,
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+export interface AgentPrincipal {
+  sub: string;
+  groups: readonly string[];
+}
+
+export type AgentAccess = 'owner' | 'shared' | 'none';
+
+export interface AgentWithShares {
+  agent: Agent;
+  shares: AgentShare[];
+}
+
+export interface CreateAgentInput {
+  id: string; // caller-generated randomUUID()
+  name: string;
+  description: string;
+  ownerSub: string;
+  harness: Harness;
+  storageMode: StorageMode;
+  volumeName: string;
+  sharedVolumeName: string | null;
+}
+
+export interface AgentPatch {
+  name?: string;
+  description?: string;
+}
+
+export interface ShareGrant {
+  principalType: PrincipalType;
+  principal: string;
+}
+
+export class AgentNameTakenError extends Error {
+  constructor(name: string) {
+    super(`an agent named ${name} already exists for this owner`);
+    this.name = 'AgentNameTakenError';
+  }
+}
+
+export class AgentOwnerUnknownError extends Error {
+  constructor() {
+    super('agent owner has no users row');
+    this.name = 'AgentOwnerUnknownError';
+  }
+}
+
+// #139: thrown by createAgentWithinLimit when the caller already owns
+// `limit` agents. Copies AgentNameTakenError's shape.
+export class AgentLimitReachedError extends Error {
+  constructor(readonly limit: number) {
+    super(`caller already owns the maximum of ${limit} agents`);
+    this.name = 'AgentLimitReachedError';
+  }
+}
+
+export class AgentNotFoundError extends Error {
+  constructor() {
+    super('agent not found');
+    this.name = 'AgentNotFoundError';
+  }
+}
+
+// #80: thrown when the generated sandbox_name column collides (two ids
+// sharing the first 13 hex digits) — caught before any PVC exists; the
+// route regenerates the id and retries the insert once (D1).
+export class AgentSandboxNameTakenError extends Error {
+  constructor() {
+    super('agent sandbox name already exists');
+    this.name = 'AgentSandboxNameTakenError';
+  }
+}
+
+// #92 r1 M6: thrown by the shared-volume create path when the registry row
+// for `sharedVolumeName` vanished between the route's pre-check and the
+// insert (a concurrent admin delete). The route maps it to the same 400
+// `shared_volume_not_registered` as the pre-check — a dangling
+// `agents.shared_volume_name` reference is exactly what the guard prevents.
+export class SharedVolumeRegistryMissingError extends Error {
+  constructor(readonly pvcName: string) {
+    super(`shared volume ${pvcName} is not in the registry`);
+    this.name = 'SharedVolumeRegistryMissingError';
+  }
+}
+
+function isConstraintViolation(err: unknown, code: string, constraint: string): boolean {
+  const e = err as { code?: unknown; constraint?: unknown };
+  return e?.code === code && e?.constraint === constraint;
+}
+
+export async function createAgent(db: Queryable, input: CreateAgentInput): Promise<Agent> {
+  let result: { rows: AgentRow[] };
+  try {
+    result = await db.query<AgentRow>(
+      `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name, shared_volume_name)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING *`,
+      [
+        input.id,
+        input.name,
+        input.description,
+        input.ownerSub,
+        input.harness,
+        input.storageMode,
+        input.volumeName,
+        input.sharedVolumeName,
+      ],
+    );
+  } catch (err) {
+    if (isConstraintViolation(err, '23505', 'agents_owner_name_unique')) {
+      throw new AgentNameTakenError(input.name);
+    }
+    if (isConstraintViolation(err, '23503', 'agents_owner_fk')) {
+      throw new AgentOwnerUnknownError();
+    }
+    if (isConstraintViolation(err, '23505', 'agents_sandbox_name_unique')) {
+      throw new AgentSandboxNameTakenError();
+    }
+    throw err;
+  }
+  const row = result.rows[0];
+  if (row === undefined) {
+    throw new Error('createAgent: no row returned');
+  }
+  return toAgent(row);
+}
+
+// #139 D6: one transaction per capped create. A row lock on the caller's
+// `users` row serializes concurrent creates by the SAME user (count-then-
+// insert under READ COMMITTED is otherwise racy); concurrent deletes only
+// lower the count (safe direction). No Kubernetes I/O happens inside this
+// transaction — the PVC is provisioned by the route after COMMIT — so the
+// lock is held for milliseconds. `FOR NO KEY UPDATE` (not `FOR UPDATE`):
+// two NO KEY UPDATE locks conflict (the serialization we need) without
+// blocking other transactions' FK `KEY SHARE` checks on the same users row
+// (e.g. a concurrent login upsert).
+export async function createAgentWithinLimit(
+  db: Pick<Pool, 'connect'>,
+  input: CreateAgentInput,
+  maxOwnedAgents: number,
+): Promise<Agent> {
+  if (maxOwnedAgents < 1) {
+    throw new Error('createAgentWithinLimit: maxOwnedAgents must be >= 1');
+  }
+  const client = await db.connect();
+  let destroy = false;
+  try {
+    await client.query('BEGIN');
+    try {
+      const ownerResult = await client.query(
+        'SELECT 1 FROM users WHERE sub = $1 FOR NO KEY UPDATE',
+        [input.ownerSub],
+      );
+      if (ownerResult.rowCount === 0) {
+        throw new AgentOwnerUnknownError();
+      }
+      const countResult = await client.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM agents WHERE owner_sub = $1',
+        [input.ownerSub],
+      );
+      const n = countResult.rows[0]?.n ?? 0;
+      if (n >= maxOwnedAgents) {
+        throw new AgentLimitReachedError(maxOwnedAgents);
+      }
+      // #92 r1 M6: the shared-volume row is locked FOR SHARE inside the
+      // create transaction (the boundary review's fix (ii)): a concurrent
+      // admin DELETE on the row must block until this transaction commits,
+      // so an agent row can never reference a registry entry that a delete
+      // erased between the route's pre-check and the insert. Shared locks
+      // conflict with the guarded delete's row DELETE; private-mode creates
+      // skip the read entirely.
+      if (input.sharedVolumeName !== null) {
+        const locked = await client.query(
+          'SELECT 1 FROM shared_volumes WHERE pvc_name = $1 FOR SHARE',
+          [input.sharedVolumeName],
+        );
+        if (locked.rowCount === 0) {
+          throw new SharedVolumeRegistryMissingError(input.sharedVolumeName);
+        }
+      }
+      const agent = await createAgent(client, input);
+      await client.query('COMMIT');
+      return agent;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        destroy = true;
+      }
+      throw err;
+    }
+  } finally {
+    client.release(destroy ? true : undefined);
+  }
+}
+
+// #92 r1 M6: the UNcapped create (admins, or cap === 0) still needs the
+// shared-volume row locked for the insert's duration — the same guarantee
+// createAgentWithinLimit's FOR SHARE read gives the capped path. A private-
+// mode create never enters a transaction here (one INSERT, as before).
+export async function createAgentWithSharedVolume(
+  db: TransactionalDb,
+  input: CreateAgentInput,
+): Promise<Agent> {
+  if (input.sharedVolumeName === null) {
+    return createAgent(db, input);
+  }
+  const client = await db.connect();
+  let destroy = false;
+  try {
+    await client.query('BEGIN');
+    try {
+      const locked = await client.query(
+        'SELECT 1 FROM shared_volumes WHERE pvc_name = $1 FOR SHARE',
+        [input.sharedVolumeName],
+      );
+      if (locked.rowCount === 0) {
+        throw new SharedVolumeRegistryMissingError(input.sharedVolumeName);
+      }
+      const agent = await createAgent(client, input);
+      await client.query('COMMIT');
+      return agent;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        destroy = true;
+      }
+      throw err;
+    }
+  } finally {
+    client.release(destroy ? true : undefined);
+  }
+}
+
+export async function getAgent(db: Queryable, id: string): Promise<Agent | undefined> {
+  if (!AGENT_ID_PATTERN.test(id)) {
+    return undefined;
+  }
+  const result = await db.query<AgentRow>('SELECT * FROM agents WHERE id = $1', [id]);
+  const row = result.rows[0];
+  return row === undefined ? undefined : toAgent(row);
+}
+
+export async function listAgentShares(db: Queryable, agentId: string): Promise<AgentShare[]> {
+  if (!AGENT_ID_PATTERN.test(agentId)) {
+    return [];
+  }
+  const result = await db.query<AgentShareRow>(
+    `SELECT principal_type, principal, granted_by, created_at
+     FROM agent_shares WHERE agent_id = $1 ORDER BY principal_type, principal`,
+    [agentId],
+  );
+  return result.rows.map(toAgentShare);
+}
+
+export async function getAgentWithShares(
+  db: Queryable,
+  id: string,
+): Promise<AgentWithShares | undefined> {
+  const agent = await getAgent(db, id);
+  if (agent === undefined) {
+    return undefined;
+  }
+  return { agent, shares: await listAgentShares(db, id) };
+}
+
+export function resolveAgentAccess(
+  agent: Agent,
+  shares: readonly AgentShare[],
+  principal: AgentPrincipal,
+): AgentAccess {
+  if (agent.ownerSub === principal.sub) {
+    return 'owner';
+  }
+  for (const share of shares) {
+    if (share.principalType === 'user' && share.principal === principal.sub) {
+      return 'shared';
+    }
+    if (share.principalType === 'group' && principal.groups.includes(share.principal)) {
+      return 'shared';
+    }
+  }
+  return 'none';
+}
+
+export async function listVisibleAgents(
+  db: Queryable,
+  principal: AgentPrincipal,
+  limit?: number,
+): Promise<Agent[]> {
+  let text = `SELECT a.* FROM agents a
+   WHERE a.owner_sub = $1
+      OR EXISTS (
+        SELECT 1 FROM agent_shares s
+        WHERE s.agent_id = a.id
+          AND ((s.principal_type = 'user' AND s.principal = $1)
+            OR (s.principal_type = 'group' AND s.principal = ANY($2::text[])))
+      )
+   ORDER BY a.created_at, a.id`;
+  const params: unknown[] = [principal.sub, [...principal.groups]];
+  if (limit !== undefined) {
+    text += ' LIMIT $3';
+    params.push(limit);
+  }
+  const result = await db.query<AgentRow>(text, params);
+  return result.rows.map(toAgent);
+}
+
+// Admin listing (#78): every agent, same order as listVisibleAgents.
+export async function listAllAgents(db: Queryable, limit?: number): Promise<Agent[]> {
+  let text = 'SELECT * FROM agents ORDER BY created_at, id';
+  const params: unknown[] = [];
+  if (limit !== undefined) {
+    text += ' LIMIT $1';
+    params.push(limit);
+  }
+  const result = await db.query<AgentRow>(text, params);
+  return result.rows.map(toAgent);
+}
+
+// #183 — the paired untruncated counts for the list envelope's `total`
+// (decision 2026-11-12: total = SELECT COUNT over the same visibility
+// predicate; truncated = total > returned length).
+export async function countVisibleAgents(
+  db: Queryable,
+  principal: AgentPrincipal,
+): Promise<number> {
+  const result = await db.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM agents a
+     WHERE a.owner_sub = $1
+        OR EXISTS (
+          SELECT 1 FROM agent_shares s
+          WHERE s.agent_id = a.id
+            AND ((s.principal_type = 'user' AND s.principal = $1)
+              OR (s.principal_type = 'group' AND s.principal = ANY($2::text[])))
+        )`,
+    [principal.sub, [...principal.groups]],
+  );
+  return result.rows[0]?.n ?? 0;
+}
+
+export async function countAllAgents(db: Queryable): Promise<number> {
+  const result = await db.query<{ n: number }>('SELECT count(*)::int AS n FROM agents');
+  return result.rows[0]?.n ?? 0;
+}
+
+// #94 — one owner's agents (the running-cap count and GET /api/quotas usage):
+// ownership is the row's owner_sub, never a caller's visibility set, so a
+// shared user's start consumes the OWNER's slots (ADR-010 #139 amendment rule).
+export async function listOwnedAgents(db: Queryable, ownerSub: string): Promise<Agent[]> {
+  const result = await db.query<AgentRow>(
+    'SELECT * FROM agents WHERE owner_sub = $1 ORDER BY created_at, id',
+    [ownerSub],
+  );
+  return result.rows.map(toAgent);
+}
+
+export async function updateAgent(
+  db: Queryable,
+  id: string,
+  patch: AgentPatch,
+): Promise<Agent | undefined> {
+  if (!AGENT_ID_PATTERN.test(id)) {
+    return undefined;
+  }
+  if (patch.name === undefined && patch.description === undefined) {
+    // Nothing to change: skip the write so an empty patch does not bump
+    // updated_at or touch a row it was never asked to modify.
+    return getAgent(db, id);
+  }
+  let result: { rows: AgentRow[] };
+  try {
+    result = await db.query<AgentRow>(
+      `UPDATE agents
+       SET name = COALESCE($2, name), description = COALESCE($3, description), updated_at = now()
+       WHERE id = $1
+       RETURNING *`,
+      [id, patch.name ?? null, patch.description ?? null],
+    );
+  } catch (err) {
+    if (isConstraintViolation(err, '23505', 'agents_owner_name_unique')) {
+      // Only a defined patch.name can collide with another of the owner's
+      // agents (an unchanged name can't conflict with its own row).
+      throw new AgentNameTakenError(patch.name ?? '');
+    }
+    throw err;
+  }
+  const row = result.rows[0];
+  return row === undefined ? undefined : toAgent(row);
+}
+
+// #80 D6: recreate bumps the generation before the create call, so the
+// new sandbox's requestId (agentRequestId) differs from the prior one.
+export async function bumpAgentGeneration(db: Queryable, id: string): Promise<Agent | undefined> {
+  if (!AGENT_ID_PATTERN.test(id)) {
+    return undefined;
+  }
+  const result = await db.query<AgentRow>(
+    `UPDATE agents SET generation = generation + 1, updated_at = now() WHERE id = $1 RETURNING *`,
+    [id],
+  );
+  const row = result.rows[0];
+  return row === undefined ? undefined : toAgent(row);
+}
+
+export async function deleteAgent(db: Queryable, id: string): Promise<boolean> {
+  if (!AGENT_ID_PATTERN.test(id)) {
+    return false;
+  }
+  const result = await db.query('DELETE FROM agents WHERE id = $1', [id]);
+  return (result.rowCount ?? 0) > 0;
+}
+
+export async function replaceShares(
+  db: Queryable,
+  agentId: string,
+  grants: readonly ShareGrant[],
+  grantedBy: string,
+): Promise<AgentShare[]> {
+  if (!AGENT_ID_PATTERN.test(agentId)) {
+    throw new Error('replaceShares: invalid agent id');
+  }
+  const principalTypes = grants.map((g) => g.principalType);
+  const principals = grants.map((g) => g.principal);
+  try {
+    await db.query(
+      `WITH wanted AS (
+         SELECT DISTINCT u.principal_type, u.principal
+         FROM unnest($2::text[], $3::text[]) AS u(principal_type, principal)
+       ), removed AS (
+         DELETE FROM agent_shares s
+         WHERE s.agent_id = $1
+           AND NOT EXISTS (
+             SELECT 1 FROM wanted w
+             WHERE w.principal_type = s.principal_type AND w.principal = s.principal
+           )
+       )
+       INSERT INTO agent_shares (agent_id, principal_type, principal, granted_by)
+       SELECT $1, w.principal_type, w.principal, $4 FROM wanted w
+       ON CONFLICT (agent_id, principal_type, principal) DO NOTHING`,
+      [agentId, principalTypes, principals, grantedBy],
+    );
+  } catch (err) {
+    if (isConstraintViolation(err, '23503', 'agent_shares_agent_fk')) {
+      throw new AgentNotFoundError();
+    }
+    throw err;
+  }
+  return listAgentShares(db, agentId);
+}

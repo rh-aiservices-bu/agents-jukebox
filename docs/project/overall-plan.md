@@ -1,0 +1,105 @@
+# Overall plan — agents-jukebox
+
+Phases and milestones with goals and rough scope. Only the current phase
+is planned in detail (`docs/project/plans/phase-<N>.md`, revised with the
+user before execution); the rest is coarse and will be reshaped by what
+we learn.
+
+Read with: [`status.md`](status.md) (where we are),
+[`lessons.md`](lessons.md) (what Phases 0–2 taught us),
+[`../architecture/overview.md`](../architecture/overview.md) (how it
+works), [`../architecture/adrs/`](../architecture/adrs/) (why),
+[`spikes/`](spikes/) (what is unverified).
+
+## The goal
+
+Let anyone in an organization provision and work with AI agents from a
+browser: log in, pick or create an agent, work with it, without knowing
+harness names, models or API keys. agents-jukebox is the technical
+foundation: an OpenShift-native console that runs each agent as an
+NVIDIA OpenShell sandbox with a harness image, persistent storage,
+governed network access and credentials substituted outside the agent's
+reach. Scenario helpers ("an agent for my accounting tasks") come once
+the foundation stands.
+
+## Phases 0–2 — Foundations and the launcher (2026-10-09 → 2026-10-22, closed)
+
+M0–M5 built and live-validated the plumbing: OpenShell-native workers on
+OpenShift, caller PVC mounts, per-sandbox filesystem policy, the tmux +
+xterm terminal bridge, provider-based credential substitution, a Helm
+chart, a Keycloak realm, CI, and nine spikes. They also built a product
+shape we are not keeping: a stateless launcher of `<harness>-<repo>`
+sandboxes over one shared repos PVC, with a clone flow as the entry
+point, no console authentication, and a harness that never actually
+started (image uid issue, S8 gotcha 1).
+
+What we keep: the gateway facade and its contracts, the policy composer
+pattern, the terminal bridge, provider wiring, the chart skeleton, the
+Keycloak configuration, the spikes, and the facts in
+[`lessons.md`](lessons.md). What we retire is listed in
+[`plans/phase-3.md`](plans/phase-3.md) item 8.7. GitHub milestones M1,
+M3, M4, M5 were closed on 2026-10-22 with a pointer here.
+
+## Phase 3 — Agent portal (current)
+
+Detailed plan: [`plans/phase-3.md`](plans/phase-3.md). Decisions:
+ADR-010 (agent and storage model), ADR-011 (users, ownership, sharing,
+admin), ADR-012 (credential relay and curated exposure), ADR-013
+(single image, PostgreSQL, sardeenz UI pattern).
+
+| Milestone | Goal |
+|---|---|
+| **M6 — Harness runs** | OpenShell 0.1.5 on the dev cluster and in the SDK; images usable by the sandbox uid; the harness starts at launch; first real LLM answer through provider substitution. |
+| **M7 — Platform** | One image serving API + SPA; PostgreSQL with migrations; Keycloak login on every route; sardeenz UI shell. |
+| **M8 — Agents** | Persistent agent entity with private volume, owner and sharing; lifecycle (start/stop/resume/recreate); terminal per agent; legacy retired. |
+| **M9 — Agent configuration** | Allowed websites, env vars and credentials per agent, relayed never stored, intersected with the admin policy; review of the gateway's pending network rules by owners and admins; spikes S11 (network policy, drafts, advisor) and S12 (exposing a web UI). |
+| **M10 — Administration** | Harness catalog, global network policy, shared providers and volumes, advanced policy panel, quotas; policy advisor on, manual approval only; exposed services for web-UI harnesses if S12 allows. |
+| **M11 — Release 0.4.0** | From-scratch deployment run, docs sweep, first tag, `main` advanced. |
+
+User decisions that shape this phase (2026-10-21/22):
+
+1. Storage: private volume per agent by default; attaching an
+   admin-provided shared volume is optional.
+2. Credentials: the backend relays user-entered secrets to OpenShell
+   providers in one request and never persists them; admins may
+   pre-create shared providers.
+3. Users: Keycloak OIDC login; an agent has an owner and a shared-with
+   list (users and groups); one Keycloak group grants admin; one gateway
+   workspace; the backend enforces access. Shared agents share storage,
+   credentials and session; full tenancy is deferred.
+4. Medium: browser terminal now, with room for a per-harness chat mode
+   later.
+5. Exposure: a curated subset (websites, env vars, credentials)
+   intersected with the admin's global allowlist, plus an admin-only
+   advanced raw-policy panel.
+6. Store: PostgreSQL.
+7. Images: the user owns `guimou/ccbox`; images are adapted for this
+   project rather than worked around.
+8. UI: follow `rh-aiservices-bu/sardeenz` (PatternFly 6, masthead, left
+   nav, dark/light, user menu, notifications); one image serving the
+   SPA from the backend.
+
+Added 2026-10-22 after the AgentOps workshop review
+(`plans/phase-3.md` § Amendment 2026-10-22):
+
+- **(9)** Pending network rules drafted by the gateway are reviewed by
+  the agent's owner and by admins, beside the typed hostname list; the
+  admin global allowlist is the ceiling.
+- **(10)** The OpenShell policy advisor is enabled gateway-wide in
+  manual approval mode; no auto mode is offered.
+- **(11)** Agents may serve a web UI (a tweaked VS Code harness)
+  exposed through the gateway, but only behind the Keycloak session;
+  spike S12 decides how before anything is built.
+- **(12)** OpenShell is upgraded to 0.1.5 before the live M6 work;
+  the upstream Agent Sandbox controller stays the dev-cluster pin, the
+  Red Hat build is the recorded alternative.
+
+## Later (coarse, will change)
+
+- Scenario helpers: pick a harness, model and credentials from a task
+  description; agent templates.
+- Chat-mode UI per harness next to the terminal.
+- Per-user sessions inside a shared agent; namespace-per-user tenancy
+  using the gateway's `roles_claim=groups` mode.
+- Agent metrics and cost.
+- Omnigent gap analysis (S10, PR #33): pursue, don't adopt.

@@ -1,0 +1,220 @@
+# ADR-011 — Users: Keycloak login on the console, owner + shared-with on every agent, one admin group
+
+Status: decided (2026-10-22, Phase 3 redirection) · supersedes the
+single-user scope of ADR-005 · builds on ADR-007 (Keycloak as issuer) ·
+live-verified 2026-10-23 (real Keycloak logins and a full agent
+lifecycle on the dev cluster; `.omp/reports/verify-80-r3.md`,
+`.omp/reports/verify-81-r1.md`)
+
+## Context
+
+ADR-005 scoped v1 to a single user and left the console API
+unauthenticated (only the gateway leg was to be secured). The portal
+goal needs real users: a person logs in, sees their agents, shares one
+with colleagues, and an administrator curates the catalog. Full tenancy
+(namespace per user, per-user gateway workspaces) is more than the
+foundation needs now.
+
+## Options considered
+
+1. Gateway-side identity only (the console forwards the user's token to
+   the gateway; the gateway's workspaces and RBAC do the rest).
+2. **Console-side identity and authorization: Keycloak OIDC login, agent
+   records with owner and shared-with principals, one admin group; one
+   gateway workspace and one service credential.**
+3. Namespace-per-user tenancy from the start.
+
+## Decision
+
+Option 2.
+
+- **Login:** OIDC Authorization Code flow with PKCE against the Keycloak
+  realm's console client, run by the backend. The backend issues its own
+  session JWT (sub, username, email, groups) and keeps it out of
+  `localStorage` (sessionStorage or cookie; sardeenz pattern). Websocket
+  routes authenticate with a short-lived ticket minted from the session.
+- **Every** `/api/*` route except health and auth, and every `/term`
+  upgrade, requires authentication (invariant 4 now covers the console).
+- **Authorization** lives in the backend: an agent is visible and
+  operable to its owner, to any principal in its shared-with list (a
+  user `sub` or a Keycloak group), and to admins. The UI never is the
+  only gate (invariant 8).
+- **Admin** = membership of one configured Keycloak group
+  (`groups` claim, mapper documented in `keycloak-configuration.md`).
+- **Users table** is upserted at login for display names and the last
+  groups snapshot; it is not an identity store.
+- One gateway workspace; the backend talks to the gateway with its own
+  service credential (M5 #51). Gateway-side RBAC is not used for
+  per-user isolation in this phase.
+
+## Why
+
+- Option 1 makes every console feature a gateway feature and pushes
+  sharing into gateway workspace management the user never sees.
+- Option 3 multiplies namespaces, PVC admission labels and provider
+  scopes before there is a product to protect.
+- The sardeenz project already runs this shape (JWT plugin, decorators,
+  role check, login/callback pages) and is the mandated UI pattern.
+
+## Consequences
+
+- Threat model: the backend is the policy enforcement point for agent
+  access; a backend bug is a cross-user leak. Route tests must cover the
+  stranger / shared / owner / admin matrix for every agent route.
+- Shared agents share storage, credentials and the live session; the
+  UI says so when sharing.
+- Groups are read at login; a group change takes effect at the next
+  login (session lifetime bounded to hours).
+- The Keycloak console client needs the console's redirect URI and a
+  groups mapper; the gateway client (ADR-007) is unchanged.
+- Later tenancy can map Keycloak groups to gateway workspaces without
+  changing the agent model.
+
+## Amendment (2026-10-22, issue #74 — login implemented)
+
+This ADR left "sessionStorage or cookie" open. Implementing #74 settled
+the three choices this decision deferred:
+
+- **Session transport is an HttpOnly cookie**, not sessionStorage + a
+  `#token=` URL fragment — it keeps the token out of JS and out of
+  URLs/logs. CSRF is handled with `SameSite=Lax` plus an Origin check
+  on unsafe `/api/*` methods, not a double-submit token. The session
+  itself is a stateless signed JWT (HS256, `iss=agents-jukebox`,
+  `aud=agents-jukebox-session`), default lifetime 8h (range 1..24,
+  `AUTH_SESSION_HOURS`) — no refresh and no server-side revocation list
+  in this phase; expiry forces re-login.
+- **Admin is computed from the `groups` claim** on the verified ID
+  token, checked against one configured group
+  (`AUTH_ADMIN_GROUP`, default `agents-jukebox-admins`) at request
+  time — never trusted from the client, matching the `admin_role`
+  shape this ADR already named.
+- **Websocket (`/term`) tickets are single-use, short-lived and held in
+  an in-memory per-pod store**, minted by an authenticated
+  `POST /api/term/ticket` and bound to the sandbox name; the ticket
+  also records the minting session's `sub`, but the upgrade handler
+  does not re-verify it against anything (there is no per-agent
+  ownership model yet — any authenticated user may mint a ticket for
+  any sandbox name, same as every other route today). The recorded
+  `sub` is for the per-agent authorization work in M8 (8.2/8.5), not a
+  guarantee enforced by #74. This is correct only because the console
+  runs `replicaCount: 1` (`docs/architecture/deployment.md` § Console
+  login); a multi-replica console needs a shared ticket store, tracked
+  as #101.
+
+No option considered above changes; this records the transport/storage
+details the original decision left to the implementation.
+
+## Amendment (2026-10-23, issue #78 — agent authorization responses)
+
+The decision makes an agent "visible and operable" to its owner, its
+shared-with principals and admins, but did not say what everyone else
+sees or which actions sharing leaves to the owner. The agent API (#78)
+settles both:
+
+- **One resolution point.** Every agent route resolves the agent and the
+  caller's role through `loadAgentForUser(req, id, { requireOwner })`
+  (`apps/backend/src/agents/access.ts`) before it reads the request
+  body. Roles, in precedence order: `owner` (the agent's `owner_sub`),
+  `admin` (member of `AUTH_ADMIN_GROUP`, computed per request), `shared`
+  (a `user` share on the caller's `sub` or a `group` share on one of the
+  session's groups). Admins may do everything.
+- **Strangers get 404.** A caller with no role receives
+  `404 agent_not_found` on every agent route, with the same body as an
+  unknown or malformed id: the API never confirms that an agent exists.
+  403 for strangers was rejected because it turns any leaked id (URL,
+  log, screenshot) into an existence oracle. The list returns only the
+  agents the caller may see; for an admin that is every agent.
+- **Owner-only actions get 403 for shared principals.** Renaming or
+  re-describing (`PATCH`), deleting and replacing the shares of an agent
+  answer `403 agent_owner_required` to a shared principal. "Operable"
+  means the runtime (start, stop, terminal, and the pending network
+  requests of 9.8), not the agent's identity. `PATCH` is owner-only also
+  because names are unique per owner: a shared user's rename could hit a
+  409 that reveals another of the owner's agents.
+- **Authorization before validation.** A stranger or shared user never
+  gets a 400 that depends on the agent.
+- Later agent routes (8.4 lifecycle, 8.5 terminal ticket, M9
+  configuration and network requests) call the same helper and state
+  `requireOwner` explicitly; a new owner-only action is listed here.
+
+The options and the decision above are unchanged; this records the
+response contract the decision left open.
+
+## Amendment (2026-10-23, #80 — agent lifecycle routes and legacy admin-only)
+
+`POST /api/agents/:id/start`, `.../stop` and `.../recreate` (8.4) join
+the "operable" set from the amendment above: all three call
+`loadAgentForUser(req, id, { requireOwner: false })`, so owner, shared
+(`user` or `group`) and admin callers may all trigger them — recreate
+included, since it replaces the runtime without changing the agent's
+identity, shares or configuration. A stranger gets `404 agent_not_found`
+like every other agent route.
+
+The legacy `/api/sandboxes*` routes (list, get, logs, stop, start,
+delete) and `POST /api/term/ticket` are the opposite case: they operate
+on a raw sandbox name with no agent-level ownership or share model
+behind them at all (F5 — before #80 no agent sandbox existed, so this
+was latent). Making them admin-only (`AUTH_ADMIN_GROUP`, 403
+`forbidden` otherwise) closes that gap without building a second
+ownership model for a surface the product no longer calls (no frontend
+code reaches these routes since the #75 shell change). This is a
+ratified decision, not a known bug.
+
+## Amendment (2026-10-23, #81 — per-agent terminal)
+
+`POST /api/agents/:id/term/ticket` joins the "operable" set too
+(`requireOwner: false`): owner, shared and admin callers may all open a
+terminal. The ticket it mints is a discriminated `kind: 'agent'`
+binding — the agent id plus a snapshot of the caller's principal
+(`sub`, groups, admin flag) at mint time — distinct from the legacy
+`kind: 'sandbox'` ticket the #80 amendment above made admin-only. A
+stranger or an unknown/malformed agent id gets `404 agent_not_found` at
+mint, same as every other agent route; an agent that is not `running`
+gets `409 agent_not_running`.
+
+Unlike every other agent route, this one has a second enforcement
+point: the `/term` websocket upgrade re-runs `decideAgentAccess`
+against the agent's *current* row before attaching, using the
+principal snapshot recorded in the ticket. This supersedes the #74
+amendment's "the upgrade handler does not re-verify it against
+anything" for the agent path specifically — that gap is closed here: a
+shared principal whose share was revoked between mint and connect, or
+an agent deleted in that window, gets 404 at upgrade too, not just at
+mint; an agent that stopped running in that window gets `4409` after
+the handshake instead of a bootstrap failure against a sandbox that no
+longer exists. The legacy sandbox-name ticket is unchanged by this —
+it still has no per-agent model to re-check against, which is exactly
+why it stays admin-only until 8.7 (#83) retires it.
+
+The re-check above is against a fresh *agent* row (shares, owner), not
+a fresh *caller*: `principal.groups`/`principal.admin` are the snapshot
+taken at mint, not re-read from the session at upgrade, so a group or
+admin-flag change inside the ≤30 s mint→connect window is not reflected
+until the next ticket. This matches the Keycloak session token's own
+"group change takes effect at the next login" precedent above, and is
+bounded by the ticket TTL; recorded here, not as a separate gap.
+
+**Closed (2026-11-04, #150) — was: known gap, tracked as a follow-up
+(D12, #150).** Revoking a share (`PUT /api/agents/:id/shares`) no longer
+leaves a terminal connection already open under the old grant: every
+socket that completes its upgrade registers in memory under
+`(agentId, sub)` with the principal snapshot its ticket bound, and the
+shares-replacement and agent-deletion routes re-decide that agent's
+sockets against a fresh row (`decideAgentAccess`, unchanged), closing the
+ones that no longer pass with `4403` `TERM_CLOSE_REVOKED` before the
+request returns. The re-check inherits the honesty boundary of the
+paragraph above: it is live for DB-derived entitlements (owner, user
+shares, group share rows) and stays at the mint snapshot for
+session-derived ones (`principal.groups` content and `principal.admin`),
+which therefore bind a live socket until it closes — a reconnect
+re-mints from the session token, which itself reflects a Keycloak change
+only at the next login. The mechanism, its bound (the revoking request
+itself) and the frontend rule are documented in
+`overview.md` § Terminal frame protocol, § Live revocation; the original
+gap is recorded in this ADR's history rather than deleted.
+
+> **Closing note (2026-10-26, #83).** The legacy routes this
+> ADR kept alive until M8 item 8.7 are gone: `/api/repos*`, and the
+> admin-only `/api/sandboxes*`, `POST /api/term/ticket` and the `/term/<name>`
+> upgrade no longer exist, so the only terminal path is the per-agent
+> ticket and `/term/:agentId`, authorized by the owner/shared/admin rule.

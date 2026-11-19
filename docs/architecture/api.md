@@ -1,0 +1,1254 @@
+# Console API — agents
+
+## Conventions
+
+Every route below requires the session cookie (401 `unauthenticated` when
+absent or invalid; see [`overview.md`](overview.md#console-authentication)).
+Unsafe methods (`POST`, `PATCH`, `PUT`, `DELETE`) additionally need
+`Origin` equal to `AUTH_PUBLIC_URL`, or `Sec-Fetch-Site: same-origin`
+when no `Origin` header is sent (403 `origin_mismatch` otherwise).
+
+Every non-2xx response has the body `{ "error": { "code": "...",
+"message": "..." } }`. Agent ids are lowercase UUIDs
+(`AGENT_ID_PATTERN`); a malformed id behaves exactly like an unknown
+one. Wire types live in `packages/shared/src/agents.ts`; the agent-config
+wire types and validators live in `packages/shared/src/agent-config.ts`
+(#85). A 413 (body
+too large) or 415 (wrong content type) from Fastify's body parser —
+which runs before any route handler — also answers with `invalid_body`
+at its own status code; it never depends on the agent (a stranger and
+an owner get the same 413/415 on the same oversized or mistyped
+request).
+
+Every `Agent` (and so every `AgentSummary`/`AgentDetail`) carries
+`sandboxName`: the gateway sandbox name (`agent-<13 hex>`,
+`AGENT_SANDBOX_NAME_PATTERN`, ≤ 19 characters — the gateway's own
+routable-name cap, ADR-010 #80 amendment), a generated DB column, never
+written by the app.
+
+## Roles
+
+Every by-id route resolves the caller's role on the agent before doing
+anything else, in this order:
+
+| Caller / agent state | `requireOwner: false` | `requireOwner: true` |
+|---|---|---|
+| id malformed, or unknown | 404 `agent_not_found` | 404 `agent_not_found` |
+| owner (`ownerSub === sub`), admin or not | ok, role `owner` | ok, role `owner` |
+| admin, not owner (shared or not) | ok, role `admin` | ok, role `admin` |
+| shared by a `user` share on `sub` or a `group` share on a session group, not admin | ok, role `shared` | **403 `agent_owner_required`** |
+| stranger (none of the above) | **404 `agent_not_found`** | **404 `agent_not_found`** |
+| unauthenticated | 401 `unauthenticated` (global gate, before the handler) | same |
+
+Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
+`DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`,
+`PUT /api/agents/:id/config`, `POST /api/agents/:id/credentials`,
+`DELETE /api/agents/:id/credentials/:credId`. Shared principals may
+`GET /api/agents/:id`, `GET /api/agents/:id/config`,
+`GET /api/agents/:id/credentials`,
+`GET /api/agents/:id/effective-policy` (#86),
+`GET /api/agents/:id/network-requests` (#111),
+`POST /api/agents/:id/network-requests/:chunkId/approve` (#111),
+`POST /api/agents/:id/network-requests/:chunkId/reject` (#111) and see
+the agent in `GET /api/agents`; they may never rename, delete, re-share,
+reconfigure it or relay a credential.
+`POST /api/agents/:id/{start,stop,recreate}` are `requireOwner: false`
+("operable" per the ADR-011 amendment below): owner, shared and admin
+callers may all trigger them, recreate included.
+`POST /api/agents/:id/term/ticket` is also `requireOwner: false` (#81):
+opening a terminal is an operable action, not a management one. See the
+[ADR-011 amendment](adrs/ADR-011-users-ownership-sharing-admin.md) for
+why.
+
+## Routes
+
+### `GET /api/agents`
+
+Who: any session. Returns the agents the caller may see as the
+`AgentListResponse` envelope (`packages/shared/src/agents.ts`):
+`{ agents, total, truncated }` (200). `agents` is the same
+`AgentSummary[]` as before — every per-item field is unchanged
+(`status`, `role`, `pendingNetworkRequests?`, `presence?` included).
+An admin sees every agent (`listAllAgents`), role `owner` on their own
+agents and `admin` on the rest; anyone else sees their own and
+shared-with agents (`listVisibleAgents`), role `owner` or `shared`.
+`total` is the untruncated count of agents the caller may see (a
+`SELECT COUNT` over the same visibility predicate); `truncated` is
+`total > agents.length`.
+
+The list is capped at `AGENTS_LIST_MAX` (500). `?limit=N` may lower it:
+absent → the server cap; a value above the cap clamps to it; a
+non-integer, zero or negative value → 400 `invalid_limit`. There is NO
+offset or cursor — a second page is never fetchable; the cap is a load
+bound, not a browsing surface. Any caller's list can truncate: the
+user quota (`maxAgentsPerUser`, default 5) bounds only the agents a
+user OWNS, but shared-with visibility is not quota-bounded — an owner
+(or a group share) can make an unbounded number of agents visible to a
+non-admin, so a non-admin list can exceed the cap and truncate too
+(`truncated: true`, the same notice). When the cap bites, the OLDEST
+500 agents (ascending `created_at, id`, the spec-pinned order) are
+kept; a newly created agent sorts last and may be absent from the list
+— its card is reachable through its detail view
+(`GET /api/agents/:id` / the agent page URL), which exists precisely
+for that.
+
+Each summary may also carry `presence` (M12 #201): absent when the
+presence layer is unavailable or its read failed, `null` when the agent
+has no live presence (pod not running / no session / nothing fresh), an
+`AgentPresence` object otherwise. The object
+(`packages/shared/src/agents.ts`) carries `state`
+(`idle|working|done|blocked|error`, a separate axis from the pod-phase
+`status`), `kind?` (`permission|question|auth`, blocked only), `msg?`
+(the harness's own line, untrusted — the UI renders it as text and
+strips nothing on the wire), `progress?` (0–100), `lastActivityAt` (ISO
+— the `agent_status.last_activity_at` state-word-change stamp, #204's
+final semantics: CASE-guarded in BOTH tier writers, each on its own
+state word, so it is how long the CURRENT state has held — exact when
+the projected tier's word was the most recent change, a lower bound
+across a tier hand-off, never an overstatement; NOT the tier's report
+time) and `stale?` (display-only, RESERVED — no shipped path emits it
+yet: the reported tier resolves a stale volatile state to `null`,
+never to a stale object, and the manifest tier's projection does not
+set the field; the UI handles it defensively).
+
+Errors: 401 (gate); 400 `invalid_limit`; 500 `internal`. The
+200-never-fails degradation is unchanged: a failed status projection
+answers 200 — with the last-known statuses when the cache holds one
+(a warm refresh failure, ≤ 3 s stale nominally, stale for the whole
+outage otherwise) and every agent `error` when no cached map exists
+(a cold failure).
+
+### `POST /api/agents`
+
+Who: any session (creates an agent they own).
+
+Request JSON: `{ name, description?, harness, storageMode?, sharedVolumeName? }`
+(`CreateAgentRequest`). `sharedVolumeName` must be a registered
+shared-volume registry key — the registry is the admission gate (400
+`shared_volume_not_registered`). `description` is a single line: at
+most 500 characters, and any control character (including newline and
+tab) gives `invalid_description`. The same rule applies to PATCH.
+
+Success: 201 `AgentDetail` (`role: 'owner'`, `shares: []`, `status: 'off'`).
+
+Errors (check order): 401; 403 `origin_mismatch`; 400 `invalid_body` /
+`invalid_name` / `invalid_description` / `invalid_harness` /
+`invalid_storage_mode` / `invalid_shared_volume`; 400 `harness_disabled`
+(#90 — an administrator disabled the harness, or its catalog row was
+deleted; the create form hides both too, invariant 8, and an existing
+agent on either still starts); 400 `shared_volume_not_registered`; 400
+`shared_volume_pvc_missing` (#214 — the registered volume's PVC no longer
+exists in the sandbox namespace; the create answers in milliseconds instead
+of a start-time 502); 409
+`agent_limit_reached` (caller
+already owns `max_agents_per_user` agents — #94: the DB `quotas` singleton,
+seeded from the deploy-time `AGENT_MAX_PER_USER`, which stays the
+seed/fallback; `0 = no cap`; admins are exempt); 409 `agent_name_taken`; 401
+`unauthenticated` ("session user is unknown; sign in again" — a stale
+session after a DB rebuild); 502 `volume_provision_failed` (the agent
+volume could not be created or did not reach `Bound`; the agent row is
+rolled back — #79); 507 `storage_quota_exceeded` (the namespace
+storage `ResourceQuota` is full; the agent row is rolled back — #139);
+500.
+
+### `GET /api/agents/:id`
+
+Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner: false })`.
+
+Success: 200 `AgentDetail`. The detail may also carry `presence`
+(M12 #201, the same three-state contract as the list above). The
+`shares` list is returned in full
+(every principal's `sub`/group name and `grantedBy`) to every role
+that can read it, owner and admin and shared alike — a shared
+principal sees who else the agent is shared with, not just their own
+grant. Accepted for now (collaborators already share the volume,
+credentials and live session; subs and group names are opaque or
+already Keycloak-visible); a future consumer that resolves subs to
+display names should only resolve subs already present in a share
+list the caller can read, so this does not turn into a lookup of
+arbitrary users by UUID.
+
+Errors: 401; 404 `agent_not_found`; 500.
+
+### `GET /api/agents/:id/effective-policy` (#86)
+
+Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner:
+false })` — the same six-row matrix as GET-by-id. Read-only report, no
+gateway call: what the console WOULD compose for this agent right now,
+plus per-host provenance.
+
+Success: 200 `EffectivePolicy` (`packages/shared/src/network-policy.ts`):
+`harness`; `network.mode` (`open` when the ceiling is `['*']`, else
+`allowlist`); `network.globalAllow` echoed; `network.globalBlock` echoed
+(the admin blocklist — a host in it is never a rule, in either mode);
+`network.binaries` (the
+`HARNESS_BINARIES` list the rules were built with); `network.rules` (the
+composed allowlist — baseline ∪ agent ∪ shared-provider ∪ approved
+filtered by the admin ceiling, 443/baseline-agent/shared-provider ports,
+chunk ports for approved); and
+`network.hosts[]` carrying `sources` (every contributor, order baseline →
+agent → shared-provider → credential → approved/advisor), `allowed` and `blockedByAdmin` — a host outside the
+ceiling (an allowlist miss OR a blocklist hit) is provenance-only, never a
+rule. A `credential`-source host (the relayed credentials' declared
+hosts, #177) is provenance + `allowed`/`blockedByAdmin` only — never a
+composed rule. LIVE-PROBE VERDICT (2026-11-12, 0.1.5): the relayed
+provider profile governs connect-time egress — the ceiling does NOT gate
+the wire by itself; the console-side checks at the credential boundaries
+(create-time 400, compose-time all-or-nothing attach) are the
+load-bearing enforcement of the admin policy on credential hosts, not
+defense-in-depth (ADR-012 Amendment 2026-11-12). `allowed` = ceiling
+membership; attach is per-row all-or-nothing — a mixed credential row
+reports the admitted host `allowed: true` while recreate drops the whole
+row (#177). Credential rows are re-evaluated at the next recreate; live
+regeneration is #191.
+`network.globalAllowSource` says where the ceiling came from:
+`database` = the admin-saved global policy (`/api/admin/network-policy`),
+`env` = the deployment default (`AGENT_NETWORK_GLOBAL_ALLOW`) or no wired
+provider. `apply` is
+`{ mode: 'live', runningHarnessPicksUp: 'immediately' }` (S11 Q2/Q3
+verdict: host additions and removals apply live; a running harness's
+next connection picks the change up immediately).
+
+Errors: 401; 404 `agent_not_found`; 502 `agent_runtime_failed` (a stored
+pre-#86 wildcard host cannot compose — sanitized, the cause is logged,
+never echoed); 500.
+
+### `GET /api/agents/:id/network-requests` (#111)
+
+Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner:
+false })` — the same six-row matrix as GET-by-id. The gateway service
+client reads the pending draft chunks for the agent's sandbox
+(`getDraftPolicy`, `statusFilter: 'pending'`; the sandbox name comes from
+the agent row, never input).
+
+Success: 200 `NetworkRequestsResponse`
+(`packages/shared/src/network-requests.ts`): `requests[]` — one entry per
+pending chunk with `chunkId`, `ruleName`, `endpoints`, `binary`,
+`origin` (`denial` | `advisor`), `stage`,
+`supersedesChunkId?` (omitted when empty), the four free-text fields
+`rationale`/`securityNotes`/`validationResult`/`applicationError` (each
+bounded at 4096 characters total, the cut marked with an `…` suffix),
+`hitCount`, `firstSeen`/`lastSeen` (ISO or null), and the ceiling
+projection: every endpoint host is normalized with `normalizeAgentHost`
+(the same helper #86's composer runs, so the flag can never contradict
+the composed rule) before the `adminCeilingAllows` compare —
+`blockedHosts` is the deduped normalized subset outside
+`networkPolicy.globalAllow` (fail-closed) and `blockedByPolicy` =
+`blockedHosts.length > 0`. `endpoints` (one entry per supported
+endpoint: `host` + `port` as the composer will read them, plus the #178
+review fields below when off their composer default) carries the
+representable, normalized subset, so a
+chunk whose endpoints are all unrepresentable is listed with an empty
+`endpoints` array. Endpoint hosts the console cannot represent in a
+composed policy — an IP literal, a `*.` wildcard, an endpoint without a
+host name, anything `normalizeAgentHost` rejects — ride `unsupportedHosts`
+(the raw drafted strings, deduped, each bounded to 253 characters with an
+`…` cut; an empty entry is an endpoint that carries no host name) and are
+excluded from `blockedHosts`; any such endpoint makes the request not
+approvable (400 on the approve route, see below). `pendingCount` =
+`requests.length`; `applyNote` is derived from #86's shipped
+`NETWORK_POLICY_APPLY` (`'live'` on 0.1.5); `sandboxPresent` is `true`.
+Each endpoint may also carry the #178 review fields — `allowedIps` (each
+entry bounded at 64 characters with an `…` cut), `enforcement`/`tls`/
+`access` (proto enum-value names), `rules` (the L7 rule count) — omitted
+when at the composer default (allowedIps empty, `ENFORCE`, `UNSPECIFIED`,
+`UNSPECIFIED`, 0) so the wire is unchanged for every chunk the console
+could already approve. `unapprovableFields` is the deduped, fixed-order
+list of review-field names that make this request unapprovable
+(`allowedIps`, `protocol`, `enforcement`, `tls`, `access`, `rules`, then
+any other populated proto field outside the composer's emitted shape —
+the ALLOWLIST verdict, named after the proto field); empty = no
+review-field refusal — NOT itself approvable: an `unsupportedHosts`
+refusal (and the non-admin ceiling) is independent and can still refuse
+approval (see below). It is derived backend-side, and the approve
+route refuses on it (see below) — the UI only mirrors it.
+
+Errors (check order): 401; 404 `agent_not_found`; 200 with
+`sandboxPresent: false` when the gateway reports `not_found` (a vanished
+sandbox; unprobed on a stopped sandbox → the documented empty
+behaviour); 502 `network_requests_unavailable` (any other gateway
+failure — sanitized, the gateway code is logged, never echoed); 500.
+
+### `POST /api/agents/:id/network-requests/:chunkId/approve` (#111)
+
+Who: owner, admin or shared (`requireOwner: false` — the ADR-012
+amendment governs). The ceiling refusal below keys on the CALLER's admin
+flag, not the projected relationship role — `decideAgentAccess` projects
+owner first, so an admin who owns the agent is `role: 'owner'` and keeps
+the bypass. Body ignored (the SPA sends `{}`). The chunk is re-read from
+the gateway's pending set at decide time; the `reviewToken` is
+backend-only (never serialized to a response, never logged).
+
+Success: 200 `NetworkRequestDecisionResponse` computed locally — the
+fetched set minus the decided chunk re-projected as in GET (no second
+RPC), `decision: 'approved'`, `policyVersion` (string) and `policyHash`
+from the approve result, and `decided: { chunkId, ruleName,
+blockedByPolicy, blockedHosts }` for the decided chunk as it read at
+decide time (the row is gone from `requests`, so an admin approving a
+ceiling-blocked host — `decided.blockedByPolicy: true` — must be told the
+approved rule merged live and that the next composed apply (config PUT /
+recreate) will close the blocked hosts again until the admin policy admits
+them). The gateway merges the rule live (S11 Q4); `agent_config` is NOT
+written, `restartRequired`/the banner is unaffected, `applyNote` stays
+`'live'`. The approved endpoints
+are recorded in `agent_approved_rules` (migration 007; #93 adds the
+`origin` column) after the gateway confirms — normalized hosts only, so a
+stored row is always one the composer can read, and `origin` carries the
+chunk's gateway origin (`denial` | `advisor`, #112 c); a failed record is
+logged and absorbed — success never turns into an error.
+
+Errors (check order): 401; 404 `agent_not_found`; 404
+`network_request_not_found` (a malformed or unknown chunk id — one body,
+the caller can't tell the two apart; a chunk already left the pending
+set; or a vanished sandbox); 400 `network_request_unsupported_host` (a
+chunk endpoint host the console cannot represent in a composed policy —
+an IP literal or a `*.` wildcard; refused for EVERY caller, admins
+included, before the decision RPC, and nothing is recorded); 403
+`network_request_blocked_by_policy` (a caller without the admin flag
+approving a host the admin policy blocks — an admin may approve; the
+gateway merges the rule live (S11 Q4), so a blocked host opens at approve
+time, and #86's ceiling filter closes it again at the next composed apply
+until the admin policy admits the host); 400
+`network_request_unapproved_field` (any proposed endpoint carries a
+field outside the composer's emitted shape — the ALLOWLIST verdict: an
+endpoint is approvable only if it carries nothing beyond `{host, port(s),
+protocol '', tls UNSPECIFIED, enforcement ENFORCE, access UNSPECIFIED,
+no rules, no allowedIps, advisorProposed}`, so non-empty `allowedIps`, a
+non-empty `protocol`, `enforcement` ≠ ENFORCE (UNSPECIFIED included),
+`tls` ≠ UNSPECIFIED, an `access` preset, L7 `rules`, or any OTHER
+populated proto field (a credential binding, SigV4 signing, the
+uninspected-credential escape hatch, deny rules, L7 path/query controls,
+… — named after the proto field) refuses; refused for EVERY caller,
+admins included, before the decision RPC, and nothing is recorded — the
+gateway's approve RPC has no field filter, so the full proposed rule
+would merge live); 409 `network_request_rule_budget_exceeded` (approving
+the chunk would push the ceiling-blind projected composition — baseline ∪
+typed ∪ stored ∪ candidate — past the composed policy's 512-rule budget;
+refused for EVERY caller, admins included, before the decision RPC, and
+nothing is recorded; removing allowed hosts on the configuration makes
+room); 409 `network_request_stale` (the review token no longer matches
+the live inputs, OR the chunk was decided meanwhile — a gateway
+`FAILED_PRECONDITION`, discriminated on the Connect code, reload and
+review again); 502 `network_requests_unavailable`; 500.
+
+### `POST /api/agents/:id/network-requests/:chunkId/reject` (#111)
+
+Who: owner, admin or shared (`requireOwner: false`). Request JSON:
+`{ reason? }` — unknown keys, control characters or a reason over 500
+characters (`NETWORK_REQUEST_REASON_MAX_LENGTH`) give `invalid_body`.
+
+Success: 200 `NetworkRequestDecisionResponse` computed locally as in
+approve, `decision: 'rejected'`, `policyVersion: null`/`policyHash:
+null` (the reject RPC is void), plus `decided` as in approve. Nothing is
+recorded and `agent_config` is untouched.
+
+Errors (check order): 401; 404 `agent_not_found`; 400 `invalid_body`;
+404 `network_request_not_found` (as in approve); 409
+`network_request_stale` (stale token or decided meanwhile); 502
+`network_requests_unavailable`; 500.
+
+### `PATCH /api/agents/:id`
+
+Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
+
+Request JSON: `{ name?, description? }` (`UpdateAgentRequest`), at
+least one field.
+
+Success: 200 `AgentDetail` with the updated fields.
+
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
+`agent_owner_required`; 400 `invalid_body` / `invalid_name` /
+`invalid_description`; 409 `agent_name_taken`; 500.
+
+### `GET /api/agents/:id/config`
+
+Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner:
+false })`.
+
+Success: 200 `AgentConfig` (`{ allowedHosts, env, configVersion,
+appliedGeneration, restartRequired, updatedAt }`). A missing row reads
+as the empty config (version 0, `restartRequired: false`, `updatedAt:
+null`). `restartRequired = configVersion > appliedConfigVersion`,
+derived on every read, never stored. It is cleared by a sandbox
+recreate (`POST /api/agents/:id/recreate`) plus the composer's
+`markConfigApplied` call (issue #86/#88), and — for a running sandbox —
+by the `PUT /api/agents/:id/config` live apply, but only when that write
+left nothing pending (`replaceConfig`'s derived `restartRequired` is
+false: a hosts-only write on a fully-applied row). An `env` change is
+create-time only, so it is never stamped by the PUT and stays pending
+until the next recreate; a failed live apply always bumps `configVersion`
+to keep the flag honest, while a PUT whose status projection degrades
+bumps only when the request's hosts changed (an unchanged-hosts write
+has nothing to apply). Bump ownership: the *store* bumps
+`configVersion`/`updatedAt` only for an `env` change
+(`agent-config-store.ts` CONFIG_CHANGED); the *route* additionally
+bumps when the request's hosts changed and the sandbox is not running
+(off/starting/stopping/error; row existence gates the update leg — a
+fresh no-row insert is already version 1 over applied 0), so a stopped
+sandbox's `restartRequired` reports the pending recreate (see the PUT
+below). Host policy changes apply live on a running sandbox (S11 Q2
+verdict, 2026-11-02); env, credential and approved-rule changes are NOT
+live (credentials/approved rules still bump via `bumpAgentConfigVersion`
+— #87/#111). `GET /api/agents/:id` and `GET /api/agents` do not carry
+the flag.
+
+Errors: 401; 404 `agent_not_found`; 500.
+
+### `PUT /api/agents/:id/config`
+
+Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`
+— authorization precedes validation; the global Origin/Sec-Fetch-Site
+gate covers PUT (no route-local CSRF).
+
+Request JSON: `{ allowedHosts, env }` (`UpdateAgentConfigRequest`),
+both required, replaced wholesale. Hosts are normalized (trim +
+lowercase), de-duplicated and sorted. Bump ownership: the *store* bumps
+`configVersion` only for an `env` change; the *route* additionally
+bumps when the request's hosts changed and the sandbox is not running
+(off/starting/stopping/error; row existence gates the update leg — a
+fresh no-row insert is already pending) so `restartRequired`
+reports the pending recreate — host policy changes apply live on a
+running sandbox (S11 Q2 verdict, 2026-11-02) and do NOT mark restart
+required there; env, credential and approved-rule changes are NOT live
+(#87/#111 still bump via `bumpAgentConfigVersion`). `env` keys must match
+`^[A-Z_][A-Z0-9_]*$` (≤ 128 chars), must not be reserved
+(`HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, the derived inference
+keys), and values must be strings of at most 4096 characters without
+control characters and must not start with `openshell:`; a schema-level
+guard rejects credential-shaped names and values. A `*.domain` host is
+rejected (`400 invalid_host` — wildcard hosts are not supported; list
+exact hostnames; S11 Q1 probes 4/5): the sandbox policy composer cannot
+represent a wildcard. When the hosts change and the live apply does not
+happen (the sandbox is not running), the route bumps `configVersion` so
+`restartRequired` reports the pending change (#86 round 2): a stopped
+sandbox is resumed by `start()` without recomposing, and an absent
+sandbox's next `createSandbox` composes the hosts and clears the flag
+via `markConfigApplied`.
+
+Success: 200 — the same `AgentConfig` shape as GET.
+
+The whole read→compose→write→apply→stamp span of this route is
+serialized per agent behind the lifecycle lock (#179): overlapping
+config PUTs (and a DELETE or lifecycle op) queue instead of
+interleaving, so the last writer's live apply always matches the last
+writer's row.
+
+Errors (check order): 401; 403 `origin_mismatch`; 404
+`agent_not_found` (malformed id, unknown agent, stranger, or the agent
+vanished between lookup and write — including a row deleted while the
+request waited for the lock, #179); 403 `agent_owner_required`; 400
+`invalid_body` / `invalid_host` / `invalid_env_name` /
+`reserved_env_name` / `invalid_env_value` / `secret_value_rejected`
+(rejection bodies and log lines name keys or indexes only, never
+values — ADR-012); 409 `agent_busy` (another lifecycle/config operation
+held this agent's lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; the request's
+queued work is CANCELLED, not deferred — the config write never runs
+after the 409, and a retry starts fresh — #179); 500.
+
+### `DELETE /api/agents/:id?deleteData=true|false`
+
+Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
+`deleteData` is required, exactly `true` or `false`: `true` deletes the
+agent's PVC; `false` keeps it, labeled `agents-jukebox.io/orphaned=true`
+and stripped of the attachable label, for a cluster admin to reclaim
+later (#79). A registered shared PVC is NEVER deleted or relabeled by an
+agent delete (#92, the ADR-010 amendment): the volume step touches only
+the agent's own `volume_name` — the shared claim is other agents'
+storage too, and it survives with its registry row.
+
+Success: 204, empty body.
+
+The sandbox is removed first, via `agents/runtime.ts`'s `remove`,
+before the row or the volume is touched (D10, #80): a failure or
+timeout here leaves the agent row and its volume untouched. Once the
+row is gone, the agent's attached `/term/:agentId` sockets are
+re-decided and any still open are closed with `4403`
+`TERM_CLOSE_REVOKED` before the response (#150,
+[`overview.md`](overview.md#terminal-frame-protocol) § Live revocation);
+in the usual ordering the sandbox removal above has already ended the
+exec, so the exit path closes them first and this cut applies only to a
+socket the exec death has not yet reached.
+
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (unknown
+agent, stranger, or the row vanished between the lookup and the delete
+— including a concurrent lifecycle operation that committed while this
+delete waited for the lock, #179); 403
+`agent_owner_required`; 400 `invalid_delete_data`; 409
+`agent_busy` (another lifecycle/config operation held this agent's
+lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; the delete's queued work is
+CANCELLED, not deferred — a 409 means the delete did not happen and it
+will not run later; a retry starts fresh — #179); 409
+`sandbox_name_conflict` (the sandbox's labels do not match this agent —
+`remove()`'s label guard: an out-of-band sandbox reused the name; the
+owner cannot delete the agent until an operator removes the foreign
+sandbox with the `openshell` CLI, following the
+[operator runbook](deployment.md#operator-runbook-foreign-or-legacy-gateway-sandboxes);
+the console has no sandbox route outside the agent routes); 502
+`agent_runtime_failed` (the sandbox could not be removed — #80); 504
+`agent_runtime_timeout` (the removal did not finish inside
+`agentRuntime.deleteTimeoutMs` — #80); 502 `volume_delete_failed`
+(issue #79: the volume could not be deleted or relabeled; the agent is
+not deleted); 500.
+
+### `POST /api/agents/:id/start`
+
+Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`.
+
+Starts the agent's sandbox from the state machine keyed by its observed
+gateway phase (absent → create; stopped → `startSandbox`; already
+running → no-op success; `error`/conflict → mapped per the table
+below).
+
+Request body: none (empty JSON object).
+
+Success: 202 `AgentDetail` with the projected post-action `status`.
+
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (unknown
+agent, stranger, or the row vanished between the lookup and the start —
+including a concurrent lifecycle operation that committed while the
+start waited for the per-agent lock, #179); 409
+`running_limit_reached` (#94 — the agent OWNER's running count
+(`running`/`starting`, a ≤ 3 s cached projection, or the last-known map
+for the whole outage) has reached `max_running_agents_per_user`; a
+shared user's or another admin's start consumes the owner's slots, and
+the exemption covers only an admin's OWN agents; a start of an agent
+already `running`/`starting` is the runtime's no-op and is allowed
+through; advisory-strength under concurrent starts — the count is a
+cached projection, not a row lock); 409
+`agent_busy` (a conflicting transition is in flight at the gateway, or
+an admitted-but-unresolved requestId recurred after the bump-once
+retry — ADR-009 amendment, or a bounded requestId-less operation
+(delete/recreate, updateNetworkPolicy) whose deadline expired with the
+outcome unknown — #181, or another lifecycle/config operation held this
+agent's per-agent lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; in the
+lock-wait case the queued start is CANCELLED, not deferred, and a retry
+starts fresh — #179); 409
+`sandbox_name_conflict`; 502
+`agent_runtime_failed`; 504 `agent_runtime_timeout`; 500
+`agent_env_invalid` (the shared/derived env failed composition — the
+message never embeds the gateway's own cause text, CWE-209); 500
+`internal` (the route's generic catch-all for any unexpected handler
+failure — including the agent PVC's existence lookup failing, which is
+fail-closed: the sandbox is never admitted against unknown storage);
+502 `volume_provision_failed` (the agent PVC was missing — a create cut
+between the row commit and the provision, #180 — and the re-provision
+attempt failed; the PVC is re-provisioned from the per-harness catalog
+`volume_size`, `AGENT_VOLUME_SIZE` fallback); 507
+`storage_quota_exceeded` (the namespace storage `ResourceQuota` refused
+the re-provision); 429
+`rate_limited` (#184 — the caller's `sub`-keyed bucket, 10 requests per
+60 s window per route, admins included; every counted response carries
+`x-ratelimit-limit` (the bucket max), `x-ratelimit-remaining` and
+`x-ratelimit-reset` (window remainder in seconds), and a refused one
+adds `Retry-After` in seconds; the body is the unified shape).
+Unlike the create route, the agent row PREDATES the
+request and is never rolled back — a failed start leaves the agent
+startable-retryable; a 409 `create_failed` from the API server means a
+concurrent start healed the PVC first and the request proceeds. The
+shared claim (`sharedVolumeName`) is never re-provisioned here.
+
+### `POST /api/agents/:id/stop`
+
+Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`.
+
+Stops the agent's sandbox (`stopSandbox`) if it is running; a no-op
+success if already stopped or absent.
+
+Request body: none (empty JSON object).
+
+Success: 202 `AgentDetail` with the projected post-action `status`.
+
+Errors: same set as `start` above — including the `agent_busy` lock-wait
+cause (stop acquires the same per-agent lock; #179) and the 429
+`rate_limited` bucket (10/60 s, #184; the `x-ratelimit-*` headers as on
+`start`) — EXCEPT the PVC-heal codes (502 `volume_provision_failed`,
+507 `storage_quota_exceeded`): stop never provisions (the #180 self-heal
+runs on start and recreate only).
+
+### `POST /api/agents/:id/recreate`
+
+Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`.
+
+Bumps `generation`, deletes the existing sandbox (waiting up to
+`agentRuntime.deleteTimeoutMs`), then creates a fresh one at the bumped
+generation — never the reverse order. Used when a startup-only setting
+changed and a stop/start cannot pick it up.
+
+Request body: none (empty JSON object).
+
+Success: 202 `AgentDetail` with `generation` incremented and the
+projected post-action `status`.
+
+Errors: same set as `start` above — **including `409
+running_limit_reached`**: recreate ends in a sandbox create, so it is
+charged against the agent OWNER's running quota exactly like a start
+(#94 review ruling; a recreate of a stopped agent is not a cap bypass).
+
+Like start, recreate first self-heals a missing agent PVC (the #180
+create-cut heal: re-provision from the catalog `volume_size`, row kept,
+shared claim never re-provisioned — see start's Errors for the 500/502/507
+shapes).
+
+The already-`running`/`starting` short-circuit keeps the legitimate
+running-agent recreate ("restart to apply") passing — it occupies no new
+slot — and the check runs before the delete, so a refused recreate
+leaves the sandbox untouched. Plus 404 `agent_not_found` if the agent
+row was deleted out-of-band between resolution and the runtime call —
+including while the recreate waited for the per-agent lock (#179); the
+`agent_busy` lock-wait cause applies here too (recreate acquires the
+same per-agent lock), and as with start/DELETE/config-PUT the 409'd
+queued work is CANCELLED, not deferred — the recreate never runs after
+the 409, and a retry starts fresh (#179). Recreate is also rate-limited
+(429 `rate_limited`, 10/60 s, #184; the `x-ratelimit-*` headers as on
+`start`).
+
+### `POST /api/agents/:id/term/ticket`
+
+Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`
+(#81) — opening a terminal is an operable action, not a management one.
+
+Mints a single-use, 30 s ticket bound to this agent id and the caller's
+principal snapshot (`sub`, groups, admin flag at mint time), for the
+SPA to open `/term/:agentId?ticket=…` (see
+[`overview.md`](overview.md#console-authentication) and its § Terminal
+frame protocol). Authorization resolves before anything agent-dependent
+(D2): a stranger or malformed id never reaches the runtime status call.
+The request body is ignored (the SPA sends `{}`).
+
+Request body: none (empty JSON object).
+
+Success: 200 `TermTicketResponse` — `{ ticket, expiresAt }`
+(`expiresAt` an ISO timestamp).
+
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (malformed id,
+unknown agent, or a stranger); 409 `agent_not_running` (resolved and
+authorized, but `status !== 'running'` at mint time); 502
+`agent_runtime_failed` (the live status projection itself threw); 503
+`auth_unavailable` (tickets not configured for this deployment); 429
+`rate_limited` (#184 — the caller's `sub`-keyed bucket, 30 mints per
+60 s, admins included; a refused one adds a `Retry-After` header in
+seconds and the body is the unified shape — the `x-ratelimit-*` headers
+as on `start`). A
+successful mint does not guarantee the agent is still `running` by the
+time the websocket upgrades — the upgrade re-checks and answers 4409
+after the handshake if it is not (overview.md § Websocket).
+
+### `PUT /api/agents/:id/shares`
+
+Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
+
+Request JSON: `{ shares: [{ principalType: 'user' | 'group', principal
+}] }` (`ReplaceSharesRequest`) — replaces the full share list.
+
+Success: 200 `{ shares }` (`ReplaceSharesResponse`).
+
+After the write commits, the route re-decides the agent's attached
+`/term/:agentId` sockets against a fresh row and closes every one the new
+list no longer authorizes with `4403` `TERM_CLOSE_REVOKED` before this
+response; a re-check whose store read fails closes nothing and logs one
+warn record ([`overview.md`](overview.md#terminal-frame-protocol) § Live
+revocation, #150).
+
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
+`agent_owner_required`; 400 `invalid_body` / `invalid_shares`; 500.
+
+### `GET /api/agents/:id/credentials`
+
+Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner:
+false })`.
+
+Success: 200 `AgentCredential[]` (`packages/shared/src/agents.ts`) —
+`{ id, name, envVar, hosts, createdAt }`, ordered `createdAt, name`.
+The list is the reference rows only: the gateway-side provider name and
+the credential value are never returned (`AgentCredential` carries no
+`providerName` and no `value` field — pinned by a unit test).
+
+Errors: 401; 404 `agent_not_found`; 500.
+
+### `POST /api/agents/:id/credentials`
+
+Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`
+— authorization precedes validation.
+
+Request JSON: `{ name, envVar, hosts[], value }`
+(`CreateCredentialRequest`). `envVar` must match
+`^[A-Z_][A-Z0-9_]*$` (≤ 128 chars) and must not be reserved: exact
+`HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, and every derived inference
+key (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, …) are rejected. The five
+native credential names (`ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`,
+`CODEX_API_KEY`, `OPENCODE_API_KEY`, `AIAND_API_KEY`) are ACCEPTED
+(ADR-012 amendment 2026-10-23). `hosts` are exact hostnames only (no
+`*.domain`, no IP literals), normalized, de-duplicated, sorted, ≤ 100.
+`value` is relayed byte-exact: ≤ 4096 chars, no control characters,
+never trimmed.
+
+The backend generates an OpenShell provider profile for the agent's
+harness (binaries from the shared `HARNESS_BINARIES` table, endpoints
+from the request's hosts, `bearer`/`authorization` auth style), imports
+it platform-scoped, creates the workspace-scoped provider with the
+value, and stores only `{name, provider_name, hosts, env_var}` in
+`agent_credentials` — the value is never a column, never in a log line
+(a scrubber test enforces it), never in any response. The row is
+inserted before the gateway calls; any provider failure compensates
+(provider → profile → row) and answers a fixed 502. The write bumps
+`config_version` so `restartRequired` becomes true until the agent is
+recreated.
+
+Hosts are checked against the administrator's network ceiling at create,
+and again at every recreate when providers attach (a pre-existing row the
+ceiling no longer admits attaches without its provider, with a warn
+(#177)).
+
+Success: 201 `AgentCredential` (`{ id, name, envVar, hosts,
+createdAt }` — no `value`, no `providerName`).
+
+Rotation = delete + create (no rotate endpoint, no provider update
+path — `infra/dev-install/providers.md` § 4b is operator-only).
+
+Errors (check order): 401; 403 `origin_mismatch`; 404
+`agent_not_found` (malformed id, unknown agent, stranger); 403
+`agent_owner_required`; 400 `invalid_body` / `invalid_credential_name`
+/ `invalid_env_var` / `reserved_env_var` / `invalid_hosts` /
+`invalid_host` / `invalid_value` (rejection bodies and log lines name
+the credential name, the env-var name or an index — never a value or a
+value prefix, ADR-012); 400 `credential_host_refused` (hosts outside the
+administrator's network policy — the body names the refused hosts; a
+blocklisted host is refused even under an open `['*']` ceiling, #91 deny
+precedence; no row is inserted, no provider created, no value
+registered); 502 `credential_ceiling_unavailable` (the ceiling read
+failed before any row or gateway call — fail-closed, never a silently
+unvetted 201); 409 `credential_name_taken` (the per-agent
+label unique); 409 `credential_limit_reached` (the per-agent count cap,
+`CREDENTIAL_MAX_PER_AGENT`, default 20, 0 = off — #184; the caller
+resolves it by deleting a credential). Order at create: the admin
+ceiling check FIRST (fail-closed, nothing written), then the counted
+insert (count checked inside the same transaction that inserts the
+row), and only then the gateway calls — ADR-012's row-before-gateway
+ordering holds; 502 `credential_provider_failed` (the profile import or
+provider create failed; the row and any gateway state are compensated);
+500.
+
+### `DELETE /api/agents/:id/credentials/:credId`
+
+Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
+
+Removes provider → profile → row, in that order: the row is deleted
+last, so any failure leaves it and every DELETE is retryable (both
+gateway deletes are allowMissing, so a retry after a recreate
+converges). The write bumps `config_version` so `restartRequired`
+becomes true.
+
+Success: 204, empty body.
+
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
+`agent_owner_required`; 404 `credential_not_found` (one constant body
+for "unknown" and "another agent's credential"); 502
+`credential_delete_failed` ("the credential is still listed" — the row
+is kept); 500.
+
+### `GET /api/agents/:id/shared-providers` (#92)
+
+Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner:
+false })` — the config-read matrix.
+
+Success: 200 `AgentSharedProvidersResponse`
+(`packages/shared/src/shared-registry.ts`): `attached` — the agent's
+attached shared providers as `SharedProviderSummary[]` (`providerName`,
+`displayName`, `harness` (null = any harness), `hosts`, `envVar` — names
+and hostnames only, never a value); `available` — registered ∧
+harness-compatible ∧ not already attached, so an attach picker never
+lists an attached row. Both ordered by provider name.
+
+Errors: 401; 404 `agent_not_found`; 503 `shared_registry_unavailable`
+(the registries are not wired in this deployment); 500.
+
+### `PUT /api/agents/:id/shared-providers` (#92)
+
+Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`
+— authorization precedes validation (a stranger with an invalid body
+gets 404, not 400).
+
+Request JSON: `{ providerNames }` (`ReplaceSharedProvidersRequest`) —
+the full replace-set, deduped; at most `SHARED_PROVIDERS_MAX` = 50
+names (400 `invalid_shared_providers` beyond the bound); an empty array
+detaches everything.
+
+Every name must be registered (400 `shared_provider_not_registered`) and
+harness-compatible — a row with a non-null `harness` must equal the
+agent's harness (400 `shared_provider_harness_mismatch`). The candidate
+set then runs through the composer's rule budget: if the composed
+network policy would exceed its 512 rules, the write is refused (409
+`shared_provider_rule_budget_exceeded`) with the stored set unchanged —
+detach providers or remove typed hosts to fit. The write is
+one transaction; a provider deleted between the validation and the write
+(the RESTRICT FK) answers the same 400. After a successful write the
+route ALWAYS bumps `config_version` (a provider reference is a
+launch-composition input: providers attach at create/recreate, never
+live), so `restartRequired` becomes true until the next recreate. The
+admin registry writes themselves never bump agent config rows.
+
+Success: 200 `AgentSharedProvidersResponse` — a fresh read of attached +
+available, so the UI re-renders from the response.
+
+Errors (check order): 401; 403 `origin_mismatch`; 404 `agent_not_found`;
+403 `agent_owner_required`; 503 `shared_registry_unavailable`; 400
+`invalid_shared_providers` / `shared_provider_not_registered` /
+`shared_provider_harness_mismatch`; 409
+`shared_provider_rule_budget_exceeded`; 500.
+
+### `GET /api/shared-volumes` (#92)
+
+Who: any session (the global gate only; no `requireAdmin` — the
+`GET /api/harnesses` precedent). The create modal's shared-volume list.
+
+Success: 200 `SharedVolumeSummary[]`
+(`packages/shared/src/shared-registry.ts`): `{ pvcName, displayName,
+description }`, display-name order — the summary projection only, no
+`createdBy`/`createdAt`.
+
+Errors: 401; 503 `shared_registry_unavailable`; 500.
+
+### `GET /api/harnesses` (#90)
+
+Who: any session (the global gate only; no `requireAdmin`). The create
+modal's harness list: every ENABLED catalog row, ordered by key.
+
+Success: 200 `HarnessCatalogEntry[]` (`packages/shared/src/harness-catalog.ts`):
+`key`, `displayName` (null = show the key), `image` (the invariant-5
+`name:tag@sha256:<digest>` pin), `tag`/`digest` (metadata parsed from the
+pin), `defaultCommand` (empty = the shared `HARNESS_CLI` fallback),
+`cpu`/`memory` (the limits the inline create spec composes, #90's 8.4
+read), `volumeSize` (null = the platform default until #94),
+`enabled`, `exposedPort`/`serviceName` (nullable, reserved for #113) and
+`createdAt`/`updatedAt` (ISO). The admin-only `profileTemplate` is NOT on
+this read (the create modal never needs it); the admin list below carries
+it.
+
+Errors: 401; 500.
+
+### `GET /api/admin/harnesses` (#90)
+
+Who: administrator (`AUTH_ADMIN_GROUP`; the route carries `preHandler:
+app.requireAdmin`, 403 `forbidden` for every other session). Every row,
+disabled included.
+
+Success: 200 `HarnessCatalogEntry[]`, ordered by key.
+
+Errors: 401; 403 `forbidden`; 500.
+
+### `POST /api/admin/harnesses` (#90)
+
+Who: administrator. Request JSON `CreateHarnessRequest`: `key` (one of the
+fixed five — the catalog curates them and never adds a sixth), `image`
+(required; the full `name:tag@sha256:<digest>` pin, invariant 5), `cpu`
+(required; whole cores or millicores, e.g. `2` / `500m`), `memory`
+(required; a `Mi`/`Gi`/`Ti` size) and the optional `displayName` (≤ 63
+characters), `tag`/`digest` (default: parsed from `image`; `digest` is the bare 64
+lowercase hex characters), `defaultCommand`
+(≤ 16 bare lowercase CLI words), `volumeSize` (`Mi`/`Gi`/`Ti`, or null),
+`enabled` (default true), `profileTemplate`, `exposedPort` (integer
+1..65535, or null) and `serviceName` (≤ 63 characters, or null).
+`profileTemplate` is a JSON object validated against the templateable
+`ProfileInit` subset — `displayName`, `description`, `category` (the
+`ops/profiles.ts` spellings), `credentials`, `endpoints`, `binaries`,
+`inferenceCapable`, `discovery`; `id`, `envVars` and `host` are rejected
+(the relay generates the profile id and the credential request drives the
+env var and the hosts), unknown keys are rejected at every level, and no
+credential value can pass (invariant 3).
+
+Only a previously deleted key can be created: the boot seed owns the first
+insert, and an existing row answers 409 (edit it through PUT instead).
+
+Success: 201 the created `HarnessCatalogEntry`.
+
+Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
+`invalid_body` / `invalid_harness` / `invalid_image` / `invalid_display_name`
+/ `invalid_tag` / `invalid_digest` / `invalid_default_command` /
+`invalid_cpu` / `invalid_memory` / `invalid_volume_size` / `invalid_enabled`
+/ `invalid_profile_template` / `invalid_exposed_port` /
+`invalid_service_name`; 409 `harness_exists`; 500.
+
+### `PUT /api/admin/harnesses/:key` (#90)
+
+Who: administrator. The key is immutable (it is the path identity); every
+other column is editable through `UpdateHarnessRequest` — the POST fields
+minus `key`, all optional, at least one required. `tag`/`digest` are the
+pin's metadata: they always follow `image` — a value that contradicts the
+pin (or the stored image, when the body omits `image`) is refused
+(`400 invalid_tag` / `invalid_digest`). With `image` present, `null`/absent
+for `tag`/`digest` means "derive from the new pin"; without `image`, a
+`tag`/`digest` value must match the STORED pin (a `null` there is a mismatch,
+`400`). Every other nullable field accepts an explicit `null` to clear it.
+
+Success: 200 the updated row (`updatedAt` moves).
+
+A catalog edit applies to the agent's NEXT create or recreate: a running
+sandbox keeps its image/resources until it is recreated, and the edit does
+not flip `restartRequired` (that flag tracks `agent_config` writes, not the
+catalog). The `/sandbox` volume is untouched either way.
+
+Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 404
+`harness_not_found` (a key outside the fixed five can never exist); 400
+`invalid_body` (no field at all, or an unknown field such as `key`) and the
+per-field codes above; 500.
+
+### `DELETE /api/admin/harnesses/:key` (#90)
+
+Who: administrator. Refused (`409 harness_in_use`) while agents reference
+the key — disabling is the day-to-day curation, and a hard delete would
+hide the row those agents still run on. An unreferenced row is removed
+(204). While the row is missing, `POST /api/agents` refuses that harness
+(`400 harness_disabled`, the same body a disabled row answers) — a delete must never silently un-disable a harness,
+and existing agents on it still start (the runtime falls back to the
+compiled shape). The boot seed re-creates a deleted key on the next restart
+(`INSERT … ON CONFLICT DO NOTHING`) with `enabled` back at its default
+`true`; a delete-then-POST round trip replaces the row with the posted
+values and survives the restart (the seed's insert then conflicts and is a
+no-op) — POST defaults `enabled` to `true` too, so posting `enabled: false`
+is how a re-created row stays disabled).
+
+Errors: 401; 403 `origin_mismatch`; 403 `forbidden`; 404
+`harness_not_found`; 409 `harness_in_use`; 500.
+
+### `GET /api/admin/network-policy` (#91)
+
+Who: administrator (`AUTH_ADMIN_GROUP`; the route carries `preHandler:
+app.requireAdmin`, 403 `forbidden` for every other session). The effective
+admin ceiling for agent egress (ADR-012 amendment 2026-11-04): the
+DB-backed singleton when an admin has saved one, otherwise the deployment
+default.
+
+Success: 200 `GlobalNetworkPolicy` (`packages/shared/src/global-network-policy.ts`):
+`mode` (`open` | `allowlist`); `allowedHosts` (empty in `open` mode);
+`blockedHosts` (denied in both modes — a host in both lists is blocked);
+`updatedBy` (the saving admin's Keycloak sub) and `updatedAt` (ISO), both
+`null` while the deployment default is in effect; `source` (`database` |
+`env`). With `source: 'env'` the body is the parsed
+`AGENT_NETWORK_GLOBAL_ALLOW`: `["*"]` → `mode: 'open'`, a host list →
+`mode: 'allowlist'`, and `blockedHosts: []`.
+
+Errors: 401; 403 `forbidden`; 500.
+
+### `PUT /api/admin/network-policy` (#91)
+
+Who: administrator. Replaces the whole document — request JSON
+`UpdateGlobalNetworkPolicyRequest`: `mode` and both host arrays (last write
+wins; the single `INSERT … ON CONFLICT` is atomic across replicas). Entries
+are trimmed, lowercased and deduped; exact hostnames and `*.domain`
+patterns are legal in BOTH lists (a wildcard admits the subdomains, never
+the apex — the same matcher serves the allowlist and the blocklist). A bare
+`*` is never an entry (`mode: 'open'` is its representation); each list
+holds at most 512 entries; `allowlist` mode needs at least one allowed host
+(an empty ceiling would deny every host); `open` mode requires an empty
+`allowedHosts`. `updatedBy` records the caller's Keycloak sub, and the
+write invalidates the in-process ceiling cache, so this replica's four
+consumption sites see it on their next call; other replicas converge within
+the provider's 15 s TTL. The change is not pushed into a running sandbox:
+it applies at the agent's next create, recreate or configuration save (S11
+semantics — the console composes the rules).
+
+Success: 200 the stored `GlobalNetworkPolicy` (with `source: 'database'`).
+
+Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
+`invalid_body` / `invalid_mode` / `invalid_allowed_hosts` /
+`invalid_blocked_hosts`; 500.
+
+### `GET /api/admin/agents/:id/policy` (#93)
+
+Who: administrator (`preHandler: app.requireAdmin`; the Roles note below).
+The advanced policy panel's report for one agent: the composed OpenShell
+policy, its provenance, the stored override and the approval audit trail.
+`loadAgentForUser(req, id, { requireOwner: false })` runs inside the
+handler — a non-admin is 403 `forbidden` BEFORE any agent lookup (a
+non-admin learns nothing about id existence), an unknown id is 404
+`agent_not_found` for an admin.
+
+Success: 200 `AgentPolicyReport`
+(`packages/shared/src/policy-admin.ts`): `composedYaml` — the composed
+fs/landlock block plus the composer's `network_policies` map, one
+proto-camelCase dialect (OQ2; the same shape the create request carries);
+`hosts[]` — the composer's per-host provenance (`sources` include
+`advisor` for an approved advisor-proposed chunk, #112 c,
+`shared-provider` for an attached shared provider's hosts, #92, and
+`credential` for a relayed credential's declared hosts (#177,
+provenance only, never a composed rule));
+`ceiling` — the
+provenance block from #91 (mode, both lists, `updatedBy`/`updatedAt` null
+while the deployment default is in effect, `source`), which is where the
+amendment's `admin` origin label lives (OQ4 — the ceiling is a filter, not
+a rule source); `override` — the stored raw YAML (null when none);
+`audit[]` — the join: the gateway draft history (when/what; the proto
+entry carries no approver field) left-joined on `chunkId` with the
+console's `agent_approved_rules` rows (WHO — `approvedBy`, the raw Keycloak
+sub, OQ5; `null` = RPC-only corroboration); `chunks[]` — the approved
+chunks' prover `validationResult` verbatim, bounded at 4096 characters
+(OQ3 — displayed, never swallowed; the candidate-level prover verdict does
+not exist on 0.1.5).
+
+Errors: 401; 403 `forbidden`; 404 `agent_not_found`; 502
+`agent_runtime_failed` (a composition failure — sanitized, the cause is
+logged, never echoed); 500. A gateway failure on the history/chunks reads
+degrades BOTH sections to `[]` with one warn and still answers 200 (the
+composed half stays authoritative).
+
+### `PUT /api/admin/agents/:id/policy-override` (#93)
+
+Who: administrator. Stores the agent's policy override — the raw YAML
+validated by the pure `policy/override.ts` against the proto shape (OQ2
+dialect) and the S2 schema constraints (absolute paths, no `..`, no
+duplicates, ≤ 256 paths, `read_write` never contains `/`), with
+`landlock.compatibility` pinned to `hard_requirement`. An override
+carrying `network_policies` is REFUSED (400, nothing stored — OQ1: the
+override replaces filesystem/landlock/process only, so the ceiling-
+governed network surface stays single-source). No gateway call, no live
+apply: the override lands at the agent's NEXT recreate (filesystem policy
+is startup-only, S2 §6). `createdBy` records the caller's Keycloak sub.
+
+Success: 200 `{ saved: true }`.
+
+Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 404
+`agent_not_found`; 400 `invalid_body` (a non-object body or a non-string
+`yaml`); 400 `invalid_policy_override` (the validator's fixed reason —
+malformed YAML, an unknown field, an S2 violation, or the named
+`network_policies` refusal); 500.
+
+### Admin routes and id existence (Roles note)
+
+Both #93 routes (and every `requireAdmin` route) answer 403 `forbidden`
+for a non-admin BEFORE resolving the agent: the error is identical for a
+known and an unknown id, so a non-admin cannot probe id existence through
+the admin surface.
+
+### `GET /api/quotas` (#94)
+
+Who: any session (the global gate only). The caller's own view of the
+per-user limits (#94): the `quotas` singleton's two values plus the
+caller's own usage — one `listOwnedAgents` read and one `statusMap()`
+projection (a ≤ 3 s cache; see [Status projection](#status-projection-80);
+`running`/`starting` count as running; the ADR-010 #80 rule: status is
+never stored).
+
+Success: 200 `QuotasUsage` (`packages/shared/src/quotas.ts`):
+`maxAgentsPerUser`, `maxRunningAgentsPerUser` (`0 = no cap`), `ownedAgents`
+(rows the caller owns; shared agents never count) and `runningAgents` (the
+caller's owned agents projected `running`/`starting`).
+
+Errors: 401; 500 (a failed quotas read, or a status sweep with no
+cached map — a cold failure is fail-loud: an unknown usage number would
+be misleading). A WARM refresh failure (a cached map exists) answers 200
+with the last-known projection, so `runningAgents` may be under-reported
+for up to the sweep's duration. There is no poll: the next
+`GET /api/quotas` — on page load, or when the owned count changes —
+sweeps fresh as soon as the gateway recovers; until then the served
+`runningAgents` can stay stale (#183's single-flight cache).
+
+### `PUT /api/admin/quotas` (#94)
+
+Who: administrator (`preHandler: app.requireAdmin`). Updates the `quotas`
+singleton (migration `009`, the `AGENT_MAX_PER_USER` supersession — the env
+stays the seed/fallback while `updated_by IS NULL`, so an admin edit
+survives restarts and a later env change never clobbers it).
+
+Request JSON `UpdateQuotasRequest`: `maxAgentsPerUser` and/or
+`maxRunningAgentsPerUser`, each an integer 0..10000 (`0 = no cap`; at least
+one field; unknown fields refused).
+
+Success: 200 `QuotasSettings` (the two limits). The write stamps
+`updated_by` with the session's sub and moves `updated_at`; it takes effect
+immediately (the next create/start reads the row — no restart, no
+`restartRequired`, which tracks `agent_config` writes only).
+
+Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
+`invalid_body` / `invalid_max_agents_per_user` /
+`invalid_max_running_agents_per_user`; 500.
+
+### `GET /api/admin/shared-providers` (#92)
+
+Who: administrator (`preHandler: app.requireAdmin`; 403 `forbidden`
+before any lookup). Every shared-provider registry row.
+
+Success: 200 `SharedProvider[]`
+(`packages/shared/src/shared-registry.ts`): `providerName` (the gateway
+provider instance name — the registry key; the instance's `type` picks
+the platform profile its hosts and envVar are validated against),
+`displayName` (presentation
+only, unique), `harness` (null = any harness), `hosts` (exact lowercase
+hostnames), `envVar` (the credential env-var NAME — never a value),
+`createdBy` (the registering admin's Keycloak sub) and `createdAt` (ISO).
+Display-name order.
+
+Errors: 401; 403 `forbidden`; 500.
+
+### `GET /api/admin/shared-providers/available` (#92)
+
+Who: administrator. The live gateway provider instances projected for
+the registration modal, each carrying its platform profile's metadata
+and flagged with whether it is already registered.
+
+Success: 200 `AvailableProviderProfile[]`: `providerName` (the gateway
+provider instance name — the submitted registry key), `type` (the
+profile type the instance was created from), `displayName`,
+`category` (the proto enum's snake_case spelling, default
+`unspecified`), `hosts` (the resolved profile's endpoint hosts, deduped
+and sorted), `envVars` (the union of the resolved profile's
+credentials' envVars), `profileFound` (false = no live platform
+profile matches the instance's type — the instance is listed but
+unregistrable, with the POST refusing 409 `shared_provider_unknown`)
+and `registered`. Hosts and env-var names are not secret (ADR-012); no
+credential value exists anywhere in `ProfileLive`.
+
+Errors: 401; 403 `forbidden`; 500 (a gateway failure — honest: the POST
+re-validates against the live instance, fail-safe).
+
+### `POST /api/admin/shared-providers` (#92)
+
+Who: administrator. Registration is metadata over something that already
+exists (ADR-012): the console never creates a provider here — the value
+would have to reach it, which invariant 3 forbids.
+
+Request JSON `CreateSharedProviderRequest`: `providerName` (the gateway
+provider instance name — the registry key; ≤ 255 characters),
+`displayName` (≤ 63),
+`harness` (absent or null = any harness, else one of the fixed five),
+`hosts` (1..100 exact hostnames — `*.domain` wildcards refused;
+normalized and deduped) and `envVar` (`^[A-Z_][A-Z0-9_]*$`, ≤ 128).
+
+The backend resolves the named provider instance on the gateway and
+validates against the profile that instance was created from: an
+instance with this name must exist (400 `invalid_shared_provider` —
+the registry key is the provider instance name, not the profile id, so
+a renamed instance such as `--name github --type github-https`
+registers as `github`); the instance's `type` must match a live
+platform profile (409 `shared_provider_unknown`); every declared host
+must be an endpoint host of that profile on port 443 and `envVar` must
+be one of its credential env vars (400 `invalid_shared_provider`) — an
+admin can only publish exposure the gateway actually grants.
+`createdBy` records the caller's Keycloak sub;
+log lines carry the provider name only (invariant 3).
+
+Success: 201 the created `SharedProvider`.
+
+Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
+`invalid_body` / `invalid_shared_provider` (the parser's bounds); 400
+`invalid_shared_provider` (no provider instance with this name exists
+on the gateway); 409 `shared_provider_unknown` (the instance's type has
+no matching platform profile); 400 `invalid_shared_provider` (a host
+that is not an endpoint host of the profile on port 443, or an env var
+its credentials do not carry); 409 `shared_provider_exists` (either
+unique constraint — provider name or display name); 500.
+
+### `DELETE /api/admin/shared-providers/:providerName` (#92)
+
+Who: administrator. Refused (409 `shared_provider_in_use`, the message
+names the attachment count) while any agent attaches the provider — the
+`ON DELETE RESTRICT` FK makes the guard honest (no attach can slip
+between the count and the delete). An unreferenced row is removed (204);
+unknown → 404. The delete never touches the gateway provider itself.
+
+Errors: 401; 403 `origin_mismatch`; 403 `forbidden`; 409
+`shared_provider_in_use`; 404 `shared_provider_not_found`; 500.
+
+### `GET /api/admin/shared-volumes` (#92)
+
+Who: administrator. Every shared-volume registry row plus its usage.
+
+Success: 200 `SharedVolumeWithUsage[]`: the `SharedVolume` row
+(`pvcName`, `displayName`, `description`, `createdBy`, `createdAt`) plus
+`attachedAgents` (how many agents have this claim as their
+`shared_volume_name`). Display-name order.
+
+Errors: 401; 403 `forbidden`; 500.
+
+### `POST /api/admin/shared-volumes` (#92)
+
+Who: administrator. `pvcName` IS the mounted name (ADR-010 #92
+amendment): it must be a DNS-1123 subdomain — lowercase alphanumeric
+segments joined by dots, each segment starting and ending alphanumeric,
+hyphens allowed inside; dots are legal, underscores are not; ≤ 63
+characters — because it becomes the `/sandbox/shared/<pvcName>` mount
+suffix.
+
+Request JSON `CreateSharedVolumeRequest`: `pvcName`, `displayName`
+(≤ 63), `description` (optional, ≤ 500). The registration checks live
+Kubernetes state through the existing PVC seam: the claim must exist in
+the sandbox namespace (400 `shared_volume_pvc_missing`) and pass the
+four attachability checks under one code (400
+`shared_volume_not_attachable`, reason-specific message): it carries
+`openshell.ai/sandbox-attachable: 'true'`; its
+`openshell.ai/sandbox-attachable-workspace` label equals the console's
+workspace (an absent label and a foreign workspace are distinct
+reasons — the gateway's resource admission rejects both); its
+`spec.accessModes` include `ReadWriteMany` (a RWO claim cannot serve
+two concurrent agents); and it carries no `agents-jukebox.io/agent`
+label (a per-agent claim is somebody's private HOME — never registrable
+as shared). Binding is deliberately unchecked — an unbound claim is the
+admin's promise, the create path is where a missing claim fails. A
+failed PVC lookup (anything other than 200/404, the internal
+`pvc_lookup_failed`) answers 500 fail-closed — never register a volume
+whose existence is unknown. `createdBy` records the caller's Keycloak
+sub.
+
+Success: 201 the created `SharedVolume`.
+
+Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
+`invalid_body` / `invalid_shared_volume`; 400
+`shared_volume_pvc_missing`; 400 `shared_volume_not_attachable`; 409
+`shared_volume_exists` (either unique — PVC name or display name); 500
+(the PVC lookup failed).
+
+### `DELETE /api/admin/shared-volumes/:pvcName` (#92)
+
+Who: administrator. Refused (409 `shared_volume_in_use`) while any agent
+uses the claim as its storage (an explicit EXISTS over
+`agents.shared_volume_name` — the column predates the registry, no FK).
+Otherwise the registry row is removed (204); unknown → 404. The delete
+never deletes or relabels the PVC itself.
+
+Errors: 401; 403 `origin_mismatch`; 403 `forbidden`; 409
+`shared_volume_in_use`; 404 `shared_volume_not_found`; 500.
+
+### Websocket `/term/:agentId`
+
+Not a Fastify route — the raw `http.Server 'upgrade'` listener, outside
+the session gate. Takes the ticket minted above in the `ticket` query
+param. Pre-upgrade HTTP rejections are raw responses with no 101:
+401/403 (Origin, ticket, path binding), 404 `agent_not_found` (fresh-row
+re-check), 500 `internal`, 503 `agent_lookup_timeout` when the
+fresh-row re-check has not finished within 5 s (#152), and 503
+`terminal_limit_reached` when a connection cap is full (#184 —
+`TERM_MAX_SOCKETS_PER_AGENT` per agent, admins included;
+`TERM_MAX_SOCKETS_PER_USER` per non-admin user, admins exempt from the
+per-user bound only, ADR-011; a closed socket frees its slot). The
+lookup-timeout 503 is distinct from the mint route's 503
+`auth_unavailable`; both 503s are distinct rejections on the same raw
+path. Malformed requests
+and a peer gone during the re-check are dropped without a response. A
+browser cannot read these statuses and sees an abnormal close. An
+attached socket is closed `4403` `TERM_CLOSE_REVOKED` when a share
+replacement or an agent deletion de-authorizes it (#150). Full
+protocol (frames, close codes, the frontend's retry rule):
+[`overview.md`](overview.md#terminal-frame-protocol).
+
+## Status projection (#80)
+
+`status` on every `AgentSummary`/`AgentDetail` is projected live from
+the gateway (`projectAgentStatus`, `agents/runtime.ts`); it is never a
+stored column. The detail path reads the sandbox live on every request.
+The list path rides the #183 single-flight cache: the kind-selector
+sweep runs at most once per 3 s TTL (shared by the list, the running
+cap, `GET /api/quotas` and the presence collector), so a listed
+agent's status may be up to 3 s old; every lifecycle mutation
+(start/stop/recreate/remove) invalidates the cache immediately, and a
+WARM refresh failure (a cached map exists) serves the last-known map
+with one warning instead of failing.
+
+| Gateway-observed sandbox | `status` |
+|---|---|
+| no sandbox (never created, or removed) | `off` |
+| exists, labels don't match this agent's id | `error` |
+| exists, phase `stopped` or `completed` | `off` |
+| exists, phase `provisioning` or `starting` | `starting` |
+| exists, phase `ready` | `running` |
+| exists, phase `stopping` or `deleting` | `stopping` |
+| exists, any other phase (e.g. `failed`) | `error` |
+| the status read itself throws | `error` |

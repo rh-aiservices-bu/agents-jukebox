@@ -1,0 +1,180 @@
+// #179 — the per-agent lifecycle/config lock: an in-process keyed mutex.
+//
+// Grounding: the console is ONE replica (docs/architecture/deployment.md
+// § Console topology, `replicaCount: 1`); every racing operation is a
+// closure in this same Node event loop, so a FIFO promise chain per key
+// orders them all. The chart pins no pod update strategy, so Kubernetes'
+// default RollingUpdate runs the old and new pods concurrently during a
+// rollout window — one replica at steady state, two during that window —
+// and a lock held on one pod does not serialize operations landing on
+// the other (a DB-level guard, #101, would; documented residual, not
+// built here). Pinning `strategy: Recreate` in the chart is the literal
+// alternative if a rollout ever shows a cross-pod race.
+//
+// Contract (hard):
+// - FIFO: a caller chains onto the key's current tail; queued fns run in
+//   acquisition order.
+// - NON-REENTRANT: a locked fn must NEVER call withAgentLock with the same
+//   key — the inner call chains behind the outer tail that is waiting for
+//   it and deadlocks until the wait bound expires. Exactly ONE acquisition
+//   per HTTP operation (#179 deadlock audit): DELETE and the config PUT
+//   acquire at the route layer, start/stop/recreate inside runtime.ts, and
+//   remove/applyNetworkPolicy are holder-callees that never acquire.
+// - Bounded wait: a caller whose wait exceeds `waitMs` rejects with
+//   AgentLockWaitTimeoutError and its queued fn is CANCELLED, not run
+//   (fix round 1: the tail replaces the fn with the same rejection) —
+//   a 409 `agent_busy` refuses the queued operation outright; it never
+//   executes later.
+
+export interface AgentLockConfig {
+  lockWaitMs: number;
+}
+
+/** The `AGENT_LOCK_WAIT_TIMEOUT_MS` knob (the `loadAgentRuntimeConfig`
+ *  shape: unset/empty → default, pattern miss → throw naming the env). */
+
+const LOCK_WAIT_MS_DEFAULT = 30_000;
+const LOCK_WAIT_MS_MIN = 1000;
+const LOCK_WAIT_MS_MAX = 80_000;
+// Matches a plain decimal integer of 4-5 digits (1000-99999); the range
+// check below narrows it to the accepted 1000-80000 window. Exemplar:
+// agents/runtime.ts's DELETE_TIMEOUT_MS_PATTERN.
+const LOCK_WAIT_MS_PATTERN = /^[1-9][0-9]{3,4}$/;
+
+export function loadAgentLockConfig(env: Record<string, string | undefined>): AgentLockConfig {
+  const raw = env.AGENT_LOCK_WAIT_TIMEOUT_MS;
+  if (raw === undefined || raw === '') {
+    return { lockWaitMs: LOCK_WAIT_MS_DEFAULT };
+  }
+  const value = Number(raw);
+  if (!LOCK_WAIT_MS_PATTERN.test(raw) || value < LOCK_WAIT_MS_MIN || value > LOCK_WAIT_MS_MAX) {
+    throw new Error(
+      `AGENT_LOCK_WAIT_TIMEOUT_MS value ${raw} is not an integer between ${LOCK_WAIT_MS_MIN} and ${LOCK_WAIT_MS_MAX}`,
+    );
+  }
+  return { lockWaitMs: value };
+}
+
+/** Distinguished so each acquisition site can map it to the shipped 409
+ *  `agent_busy` body (withLock in runtime.ts; the DELETE/PUT route
+ *  catches). Lives here to avoid an import cycle with runtime.ts. */
+export class AgentLockWaitTimeoutError extends Error {
+  constructor(waitMs: number) {
+    super(`agent lock wait timed out after ${waitMs}ms`);
+    this.name = 'AgentLockWaitTimeoutError';
+  }
+}
+
+// Module-local chain registry: key → the tail promise of everything queued
+// for that key so far. An entry disappears once its tail settles (identity
+// guard below), so quiescent keys cost nothing.
+const locks = new Map<string, Promise<unknown>>();
+
+/** #179 fix round 1 (boundary L3) — TEST HOOK: how many keys currently
+ *  hold a registered (not yet settled) tail in the map. Read-only; lets
+ *  agent-lock.test.ts pin delete-on-idle directly. Not part of the
+ *  lock's contract; production code must not call it. */
+export function lockEntryCount(): number {
+  return locks.size;
+}
+
+/**
+ * Runs `fn` serialized against every other `withAgentLock(key, …)` call:
+ * the first caller runs immediately, later callers queue FIFO behind the
+ * current tail. The WAIT is bounded — a queue wait past `waitMs` rejects
+ * with AgentLockWaitTimeoutError (the #181 facade's bound shape; the
+ * signal's timer does not keep the event loop alive).
+ *
+ * Cancel-on-timeout (#179 fix round 1): a caller whose QUEUE WAIT
+ * exceeds `waitMs` rejects with AgentLockWaitTimeoutError AND its queued
+ * fn is cancelled — the tail replaces the fn with the same rejection
+ * instead of running it. The tail still settles in its FIFO position
+ * (successors chain on it; their `prev.then(noop, noop)` slots consume
+ * the rejection), so serialization and the identity-guarded settle-time
+ * cleanup below are unchanged, and a 409 `agent_busy` now means the
+ * queued mutation was REFUSED, never deferred — it will not execute
+ * later. The bound covers the WAIT only, never a legitimate holder's own
+ * execution: a caller whose slot arrives before its wait expires owns
+ * the lock for as long as its facade RPCs need (each deadline-bounded by
+ * #181).
+ * Implementation: the timeout races the slot (the wait for the
+ * predecessor's tail to settle) and sets a `waitExpired` flag the tail's
+ * callback checks; the tail registration itself stays synchronous so
+ * same-tick callers serialize.
+ */
+export async function withAgentLock<T>(
+  key: string,
+  waitMs: number,
+  fn: () => Promise<T>,
+): Promise<T> {
+  // SYNCHRONOUS tail registration: every caller chains its slot behind
+  // the registered tail in the same tick it calls withAgentLock — two
+  // callers in one tick can never observe the same predecessor (the
+  // serialization invariant), even though the fn only runs after the
+  // wait below.
+  const prev = locks.get(key) ?? Promise.resolve();
+  const noop = (): void => {};
+  // `fn, fn` keeps a predecessor rejection from rejecting the slot chain;
+  // the slot resolves when the predecessor's fn has SETTLED (success or
+  // failure), not when our fn has run.
+  const slot: Promise<void> = prev.then(noop, noop);
+  // #179 fix round 1 (boundary M1) — CANCEL-ON-TIMEOUT: when this
+  // caller's own wait expires, its queued fn is replaced by the same
+  // AgentLockWaitTimeoutError rejection (no zombie tail). `waitExpired`
+  // is set by the abort listener below and checked when the slot
+  // arrives; the tail still settles in its FIFO position, so
+  // serialization and the settle-time cleanup are unchanged, and a 409
+  // `agent_busy` refuses the queued mutation outright instead of
+  // deferring it.
+  let waitExpired = false;
+  const tail: Promise<T> = slot.then(() => {
+    if (waitExpired) {
+      throw new AgentLockWaitTimeoutError(waitMs);
+    }
+    return fn();
+  });
+  // The fn's own rejection — or a cancelled tail's timeout rejection —
+  // must not become an unhandled rejection just because the waiter is
+  // already gone: the waiter (below) or the test that awaited the result
+  // consumes it, and when nobody does, this keeps the chain's settle-
+  // time cleanup running all the same.
+  tail.catch(() => {});
+  locks.set(key, tail);
+  // Settle-time delete-on-idle: only the still-registered tail removes
+  // itself, and only once it has fully settled (a successor has replaced
+  // the entry by then, or the map is genuinely idle).
+  const settled = (): void => {
+    if (locks.get(key) === tail) {
+      locks.delete(key);
+    }
+  };
+  tail.then(settled, settled);
+  // The WAIT bound races the slot (the queue wait), never the fn's own
+  // execution: once the slot resolves the caller owns the lock for as
+  // long as its facade RPCs need (each deadline-bounded by #181). The
+  // executor form (not `Promise.withResolvers` — the repo's ES2022 lib
+  // predates it): the abort fires at most once, sets the cancellation
+  // flag, and the rejection is consumed by the race below (or swallowed
+  // when the slot wins).
+  const timeout = new Promise<never>((_, reject) => {
+    AbortSignal.timeout(waitMs).addEventListener(
+      'abort',
+      () => {
+        waitExpired = true;
+        reject(new AgentLockWaitTimeoutError(waitMs));
+      },
+      { once: true },
+    );
+  });
+  timeout.catch(() => {});
+  // WAIT-THEN-RUN: the race covers ONLY the wait for the slot (a plain
+  // void resolution — tail is deliberately NOT chained here, or the
+  // flatten would extend the wait over the fn's own execution and time
+  // out a legitimate holder). Once the slot wins the race the caller owns
+  // the lock; its fn's result (and any rejection) flows through the tail
+  // alone — consumed by the caller's await (the normal path). A caller
+  // the race already rejected hears the same error again from its tail
+  // slot; that rejection is consumed by the `tail.catch` above.
+  await Promise.race([slot, timeout]);
+  return tail;
+}

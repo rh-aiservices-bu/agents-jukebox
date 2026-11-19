@@ -1,0 +1,1084 @@
+// Agent runtime lifecycle (#80, ADR-010 amendment): start/stop/recreate/
+// remove/statusOf/statusMap over the gateway facade. The ONLY create path
+// for an agent sandbox (invariant 2: the agent volume + filesystem policy
+// always ride the inline spec, R1) — never a template.
+//
+// Status is projected live from the gateway, never stored (R5, D3). Every
+// mutating gateway call carries a per-transition requestId (agentRequestId,
+// D4) built from the observed sandbox's id + resourceVersion — a stop or
+// start id derived only from (workspace, agentId, generation) would replay
+// the PRIOR transition's success for 24 h (the gateway's at-most-once
+// admission window, F2) and silently no-op the second stop/start of the
+// same generation.
+
+import { createHash, randomUUID } from 'node:crypto';
+import type {
+  Agent,
+  AgentStatus,
+  EffectivePolicy,
+  Harness,
+  HarnessCatalogEntry,
+  NetworkPolicyRule,
+} from '@agents-jukebox/shared';
+import { isReservedAgentEnvName, NAME_MAX_LENGTH, NAME_PATTERN } from '@agents-jukebox/shared';
+import type { HarnessRuntimeConfig } from '../config.js';
+import { AgentNotFoundError } from '../db/index.js';
+import {
+  AGENT_HOME_MOUNT_PATH,
+  composeAgentDriverConfig,
+  SHARED_MOUNT_ROOT,
+} from '../driver-config.js';
+import {
+  AGENT_RESTART_POLICY,
+  type AgentCreateRequest,
+  composeNetworkPolicies,
+  errorCode,
+  type GatewayClient,
+  isMutatingOutcomeUncertain,
+  type SandboxSummary,
+} from '../gateway/client.js';
+import { harnessEnvironment } from '../launch/inference-env.js';
+import { type AgentPolicy, composeAgentPolicy } from '../policy/filesystem.js';
+import { adminCeilingAllows, composeEffectiveNetworkPolicy } from '../policy/network.js';
+import {
+  type CeilingState,
+  type NetworkCeilingProvider,
+  resolveCeiling,
+} from '../policy/network-ceiling.js';
+import {
+  overrideToAgentPolicy,
+  type PolicyOverride,
+  parsePolicyOverrideYaml,
+} from '../policy/override.js';
+import { AgentLockWaitTimeoutError, withAgentLock } from './agent-lock.js';
+import type { AgentStore } from './store.js';
+import { AGENT_LABEL_KEY } from './volumes.js';
+
+export { AGENT_LABEL_KEY };
+export const AGENT_KIND_LABEL_KEY = 'agents-jukebox.io/kind';
+export const AGENT_KIND_LABEL_VALUE = 'agent';
+
+// #183 — the statusMap cache's TTL (decision 2026-11-12: 3000 ms, inside the
+// issue's stated 2–5 s window; code constant, no Helm knob). The 5 s list
+// poll, the collector's 5 s tick, checkRunningCap and GET /api/quotas then
+// collapse to ≤1 gateway sweep per 3 s window.
+const STATUS_MAP_TTL_MS = 3_000;
+
+// --- loadAgentRuntimeConfig (AGENT_SANDBOX_DELETE_TIMEOUT_MS) --------------
+
+export interface AgentRuntimeConfig {
+  deleteTimeoutMs: number;
+}
+
+const DELETE_TIMEOUT_MS_DEFAULT = 45_000;
+const DELETE_TIMEOUT_MS_MIN = 1000;
+const DELETE_TIMEOUT_MS_MAX = 80_000;
+// Matches a plain decimal integer of 4-5 digits (1000-99999); the range
+// check below narrows it to the accepted 1000-80000 window. Exemplar:
+// agents/limits.ts's AGENT_MAX_PER_USER_PATTERN.
+const DELETE_TIMEOUT_MS_PATTERN = /^[1-9][0-9]{3,4}$/;
+
+export function loadAgentRuntimeConfig(
+  env: Record<string, string | undefined>,
+): AgentRuntimeConfig {
+  const raw = env.AGENT_SANDBOX_DELETE_TIMEOUT_MS;
+  if (raw === undefined || raw === '') {
+    return { deleteTimeoutMs: DELETE_TIMEOUT_MS_DEFAULT };
+  }
+  const value = Number(raw);
+  if (
+    !DELETE_TIMEOUT_MS_PATTERN.test(raw) ||
+    value < DELETE_TIMEOUT_MS_MIN ||
+    value > DELETE_TIMEOUT_MS_MAX
+  ) {
+    throw new Error(
+      `AGENT_SANDBOX_DELETE_TIMEOUT_MS value ${raw} is not an integer between ${DELETE_TIMEOUT_MS_MIN} and ${DELETE_TIMEOUT_MS_MAX}`,
+    );
+  }
+  return { deleteTimeoutMs: value };
+}
+
+// --- D3: status projection --------------------------------------------------
+
+export function projectAgentStatus(
+  sandbox: Pick<SandboxSummary, 'phase' | 'labels'> | null,
+  agentId: string,
+): AgentStatus {
+  if (sandbox === null) {
+    return 'off';
+  }
+  if (sandbox.labels[AGENT_LABEL_KEY] !== agentId) {
+    return 'error';
+  }
+  switch (sandbox.phase) {
+    case 'stopped':
+    case 'completed':
+      return 'off';
+    case 'provisioning':
+    case 'starting':
+      return 'starting';
+    case 'ready':
+      return 'running';
+    case 'stopping':
+    case 'deleting':
+      return 'stopping';
+    default:
+      return 'error';
+  }
+}
+
+/** #94 — the max-running cap's count: one projection per agent, `running` and
+ *  `starting` occupy a slot (`off`/`stopping`/`error` do not — the status
+ *  model, api.md § Status projection). Pure so the start route and the
+ *  `GET /api/quotas` usage share one definition. */
+export function countActiveAgents(
+  agents: readonly Agent[],
+  statusMap: Map<string, SandboxSummary>,
+): number {
+  let active = 0;
+  for (const agent of agents) {
+    const status = projectAgentStatus(statusMap.get(agent.sandboxName) ?? null, agent.id);
+    if (status === 'running' || status === 'starting') {
+      active += 1;
+    }
+  }
+  return active;
+}
+
+// --- D4: per-transition requestId -------------------------------------------
+
+export type AgentRequestOp = 'create' | 'start' | 'stop';
+
+export interface AgentRequestIdInput {
+  workspace: string;
+  agentId: string;
+  generation: number;
+  op: AgentRequestOp;
+  sandboxId?: string;
+  resourceVersion?: string;
+}
+
+/**
+ * UUIDv5-formatted sha256 over the op's payload (the
+ * `deterministicStopRequestId` byte recipe, gateway/client.ts). The
+ * `agent\n` domain prefix keeps these apart from every legacy payload
+ * (deterministicStopRequestId/deterministicStartRequestId). `start`/`stop`
+ * fold in the observed sandbox's id + resourceVersion, so a retry of the
+ * SAME request in the SAME observed state keeps the id (replays), while a
+ * phase change (which bumps resourceVersion) gets a fresh identity — the
+ * F2 fix.
+ */
+export function agentRequestId(input: AgentRequestIdInput): string {
+  if (
+    (input.op === 'start' || input.op === 'stop') &&
+    (input.sandboxId === undefined || input.resourceVersion === undefined)
+  ) {
+    throw new Error(`agentRequestId: op ${input.op} requires sandboxId and resourceVersion`);
+  }
+  const parts = ['agent', input.workspace, input.agentId, String(input.generation), input.op];
+  if (input.op !== 'create') {
+    parts.push(input.sandboxId as string, input.resourceVersion as string);
+  }
+  const bytes = Array.from(createHash('sha256').update(parts.join('\n')).digest().subarray(0, 16));
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50; // version 5
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80; // variant 10xx
+  const hex = bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+// --- D7: inline create shape -------------------------------------------------
+
+/** Composed sandbox env, merged in a FIXED order (ADR-012 § Decision):
+ *  admin shared env → agent env (wins key-for-key except reserved names)
+ *  → derived inference env (wins over both; a collision still throws,
+ *  inference-env.ts:149-155) → `HOME` forced last. `log` receives each
+ *  dropped reserved key and the forced `HOME` — key names only, never
+ *  values (invariant 3). The compose-time drop is defence in depth for
+ *  agent_config rows that predate #85's PUT rejection; the API-level
+ *  rejection (400 `reserved_env_name`) stays #85's (validation.ts:272). */
+export function composeAgentEnvironment(
+  harness: Harness,
+  sharedEnv: Record<string, string>,
+  agentEnv: Record<string, string> = {},
+  log?: (key: string) => void,
+): Record<string, string> {
+  const filteredAgentEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(agentEnv)) {
+    if (isReservedAgentEnvName(key)) {
+      log?.(key);
+      continue;
+    }
+    filteredAgentEnv[key] = value;
+  }
+  const merged = harnessEnvironment(harness, { ...sharedEnv, ...filteredAgentEnv });
+  if (Object.hasOwn(merged, 'HOME')) {
+    log?.('HOME');
+  }
+  merged.HOME = AGENT_HOME_MOUNT_PATH;
+  return merged;
+}
+
+/**
+ * #92 r1 M4 — the shared-volume mount path must be granted in the
+ * filesystem policy an override replaces: the driver config still mounts
+ * `/sandbox/shared/<name>` (startup-only policy, invariant 2), so an
+ * override whose `readWrite` omits it would launch a sandbox that gets
+ * EACCES on storage the UI says is attached. Unions the mount into
+ * `readWrite` (deduped) and applies the same name assertion
+ * `composeAgentPolicy` does — a stored name outside NAME_PATTERN is a
+ * server-side composition bug, not a client error.
+ */
+function withSharedMountGranted(policy: AgentPolicy, sharedName: string | undefined): AgentPolicy {
+  if (sharedName === undefined) {
+    return policy;
+  }
+  if (
+    sharedName.length === 0 ||
+    sharedName.length > NAME_MAX_LENGTH ||
+    !NAME_PATTERN.test(sharedName)
+  ) {
+    throw new Error(
+      `shared volume name violates the agent name pattern: ${JSON.stringify(sharedName)}`,
+    );
+  }
+  const mount = `${SHARED_MOUNT_ROOT}/${sharedName}`;
+  return {
+    ...policy,
+    filesystem: {
+      ...policy.filesystem,
+      readWrite: policy.filesystem.readWrite.includes(mount)
+        ? policy.filesystem.readWrite
+        : [...policy.filesystem.readWrite, mount],
+    },
+  };
+}
+
+export function composeAgentCreateRequest(input: {
+  agent: Agent;
+  workspace: string;
+  runtime: HarnessRuntimeConfig;
+  environment: Record<string, string>;
+  providers: string[];
+  // #86 — the composed network rules (baseline ∪ agent ∪ approved, ceiling
+  // filtered); mapped to the proto network_policies by the gateway mapper.
+  networkPolicy: readonly NetworkPolicyRule[];
+  requestId: string;
+  // #93 — the admin's stored policy override (fs/landlock/process only,
+  // OQ1; already validated at the PUT boundary and re-validated
+  // fail-closed by the caller). Absent = the composer's default policy,
+  // byte-identical to pre-#93.
+  policyOverride?: PolicyOverride;
+  // #92 — the agent's registered shared volume (D6): mounted by
+  // `composeAgentDriverConfig` at `/sandbox/shared/<name>` and granted in
+  // the filesystem policy's `read_write` by `composeAgentPolicy`. Absent =
+  // a private-mode agent, byte-identical to pre-#92.
+  sharedVolumeName?: string;
+}): AgentCreateRequest {
+  return {
+    name: input.agent.sandboxName,
+    labels: {
+      [AGENT_LABEL_KEY]: input.agent.id,
+      [AGENT_KIND_LABEL_KEY]: AGENT_KIND_LABEL_VALUE,
+    },
+    spec: {
+      template: {
+        image: input.runtime.image,
+        resources: { limits: { cpu: input.runtime.cpu, memory: input.runtime.memory } },
+        driverConfig: composeAgentDriverConfig({
+          agentClaim: input.agent.volumeName,
+          ...(input.sharedVolumeName !== undefined
+            ? { shared: { name: input.sharedVolumeName, claimName: input.sharedVolumeName } }
+            : {}),
+        }),
+      },
+      environment: input.environment,
+      // #93 — an override replaces the fs/landlock/process block only
+      // (OQ1); the networkPolicies map is ALWAYS composer-owned.
+      // #92 r1 M4 — the override must never silently drop the shared-volume
+      // grant while `composeAgentDriverConfig` still mounts the claim: the
+      // mount path is unioned into the override's readWrite (deduped; the
+      // same NAME_PATTERN/length assertion composeAgentPolicy applies).
+      policy: {
+        ...(input.policyOverride !== undefined
+          ? withSharedMountGranted(
+              overrideToAgentPolicy(input.policyOverride),
+              input.sharedVolumeName,
+            )
+          : composeAgentPolicy({ sharedName: input.sharedVolumeName })),
+        networkPolicies: composeNetworkPolicies(input.networkPolicy),
+      },
+      providers: input.providers,
+      command: [],
+      tty: true,
+      restartPolicy: AGENT_RESTART_POLICY,
+    },
+    workspaceScope: { selection: { case: 'workspace', value: input.workspace } },
+    requestId: input.requestId,
+  };
+}
+
+// --- Errors ------------------------------------------------------------------
+
+export type AgentRuntimeErrorCode =
+  | 'agent_busy'
+  | 'sandbox_name_conflict'
+  | 'agent_runtime_failed'
+  | 'agent_runtime_timeout'
+  | 'agent_env_invalid';
+
+const HTTP_STATUS_BY_CODE: Record<AgentRuntimeErrorCode, 409 | 500 | 502 | 504> = {
+  agent_busy: 409,
+  sandbox_name_conflict: 409,
+  agent_runtime_failed: 502,
+  agent_runtime_timeout: 504,
+  agent_env_invalid: 500,
+};
+
+// Fixed, never the gateway/Kubernetes message (CWE-209, as in #79) — the
+// route logs the cause via `req.log`, the body never carries it.
+const MESSAGE_BY_CODE: Record<AgentRuntimeErrorCode, string> = {
+  agent_busy: 'a lifecycle operation is in progress; try again shortly',
+  sandbox_name_conflict: 'the agent sandbox name is owned by another resource',
+  agent_runtime_failed: 'the agent runtime operation failed',
+  agent_runtime_timeout: 'the agent runtime operation timed out',
+  agent_env_invalid: 'the agent environment could not be composed',
+};
+
+export class AgentRuntimeError extends Error {
+  readonly code: AgentRuntimeErrorCode;
+  readonly httpStatus: 409 | 500 | 502 | 504;
+
+  constructor(code: AgentRuntimeErrorCode, cause?: unknown) {
+    super(MESSAGE_BY_CODE[code]);
+    this.name = 'AgentRuntimeError';
+    this.code = code;
+    this.httpStatus = HTTP_STATUS_BY_CODE[code];
+    if (cause !== undefined) {
+      this.cause = cause;
+    }
+  }
+}
+
+function isWaitDeletedTimeout(err: unknown): boolean {
+  return err instanceof Error && /timed out waiting for sandbox '.*' to delete/.test(err.message);
+}
+
+/** Maps any thrown SDK/gateway error to an `AgentRuntimeError`. */
+function mapError(err: unknown): AgentRuntimeError {
+  // #181 first: a deadline abort on a mutating RPC (the facade's
+  // 'aborted' marker) or an uncertain gateway outcome → 409 agent_busy.
+  // Subsumes the old isRequestOutcomeUncertain check (one branch, no
+  // behavior change for the old case).
+  if (isMutatingOutcomeUncertain(err)) {
+    return new AgentRuntimeError('agent_busy', err);
+  }
+  if (isWaitDeletedTimeout(err)) {
+    return new AgentRuntimeError('agent_runtime_timeout', err);
+  }
+  return new AgentRuntimeError('agent_runtime_failed', err);
+}
+
+// --- Runtime -----------------------------------------------------------------
+
+export type AgentRuntimeGateway = Pick<
+  GatewayClient,
+  | 'createAgentSandbox'
+  | 'getSandbox'
+  | 'listSandboxes'
+  | 'startSandbox'
+  | 'stopSandbox'
+  | 'deleteAndWait'
+  | 'updateNetworkPolicy'
+>;
+
+export interface AgentRuntime {
+  statusOf(agent: Agent): Promise<AgentStatus>;
+  statusMap(): Promise<Map<string, SandboxSummary>>;
+  start(agent: Agent): Promise<AgentStatus>;
+  stop(agent: Agent): Promise<AgentStatus>;
+  recreate(agent: Agent): Promise<{ agent: Agent; status: AgentStatus }>;
+  remove(agent: Agent): Promise<void>;
+  // #86 — live-applies the composed network policy to the running sandbox
+  // (S11 Q2: additions and removals apply live). Throws
+  // AgentRuntimeError('agent_runtime_failed') on a gateway failure.
+  applyNetworkPolicy(agent: Agent, rules: readonly NetworkPolicyRule[]): Promise<void>;
+}
+
+export function createAgentRuntime(deps: {
+  gateway: AgentRuntimeGateway;
+  store: Pick<
+    AgentStore,
+    | 'bumpGeneration'
+    | 'getConfig'
+    | 'markConfigApplied'
+    | 'listApprovedNetworkRules'
+    | 'getPolicyOverride'
+    // #179 — the mandatory in-lock row re-check (start/stop/recreate).
+    | 'getAgentWithShares'
+  >;
+  config: {
+    workspace: string;
+    harnessCatalog: Record<Harness, HarnessRuntimeConfig>;
+    providers: Record<Harness, string>;
+    // #86 — the admin ceiling for agent egress (BackendConfig
+    // .networkGlobalAllow). Required — a forgotten wiring is a compile
+    // error, not an open ceiling.
+    networkGlobalAllow: readonly string[];
+  };
+  // #91 — the live ceiling source (the TTL provider over the admin-saved
+  // row); absent = `config.networkGlobalAllow` above, so the create path
+  // behaves exactly as before for a DB-free app. Deliberately NOT inside
+  // `config`: that bag is plain data, this is an I/O source.
+  networkCeiling?: NetworkCeilingProvider;
+  readSharedEnv: () => Promise<Record<string, string>>;
+  // #87 — the credential relay's rows for one agent, read at
+  // create/recreate (attach by name; a credential added to a running
+  // sandbox takes effect on the next recreate — exactly what
+  // `restartRequired` communicates). #177: each row carries its declared
+  // hosts — names feed the spec's providers array, hosts feed the #177
+  // admin-ceiling attach filter (all-or-nothing per row). The provider
+  // name is derived from the row id (credentialProviderName) because
+  // AgentCredential deliberately carries no providerName. Faked by tests
+  // like `readSharedEnv`.
+  listCredentialProviders: (
+    agentId: string,
+  ) => Promise<Array<{ providerName: string; hosts: readonly string[] }>>;
+  // #92 — the agent's attached shared providers: names feed the spec's
+  // providers array, hosts feed the composer's fourth source. Read fail-loud
+  // like listCredentialProviders: a failed read is `agent_runtime_failed`,
+  // never a silent empty list. Optional so DB-free test apps stay unchanged;
+  // production always wires it (index.ts).
+  listSharedProviders?: (
+    agentId: string,
+  ) => Promise<Array<{ providerName: string; hosts: readonly string[] }>>;
+  // #90 — the DB-backed harness catalog row for one harness: image and
+  // resources come from the admin-curated row, `undefined` falls back to
+  // `config.harnessCatalog` (the compiled defaults). Deliberately NOT
+  // filtered on `enabled` here: disabling gates NEW creates (the route),
+  // never an existing agent's start/recreate. Required — a forgotten
+  // wiring is a compile error, not a silently stale image.
+  getHarness: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
+  deleteTimeoutMs: number;
+  // #179 — the per-agent lock's bounded wait (`AGENT_LOCK_WAIT_TIMEOUT_MS`,
+  // loadAgentLockConfig). Required like `deleteTimeoutMs`: a forgotten
+  // wiring is a compile error, not an unbounded queue.
+  lockWaitMs: number;
+  // #183 — the statusMap cache's TTL, test-injectable like
+  // network-request-counts.ts's ttlMs. Optional with the compiled-in
+  // 3000 default; production never passes it (index.ts unchanged).
+  statusMapCacheMs?: number;
+}): AgentRuntime {
+  const {
+    gateway,
+    store,
+    config,
+    networkCeiling,
+    readSharedEnv,
+    listCredentialProviders,
+    listSharedProviders,
+    getHarness,
+    deleteTimeoutMs,
+    lockWaitMs,
+    statusMapCacheMs,
+  } = deps;
+
+  // #179 — the ONE lock wrapping site: a lock-wait expiry becomes the
+  // shipped 409 `agent_busy` (mapError's first branch and sendRuntimeError
+  // already render it); every other error passes through untouched.
+  function withLock<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
+    return withAgentLock(agentId, lockWaitMs, fn).catch((err) => {
+      if (err instanceof AgentLockWaitTimeoutError) {
+        throw new AgentRuntimeError('agent_busy', err);
+      }
+      throw err;
+    });
+  }
+
+  async function getSandboxOrNull(name: string): Promise<SandboxSummary | null> {
+    try {
+      return await gateway.getSandbox(name);
+    } catch (err) {
+      if (errorCode(err) === 'not_found') {
+        return null;
+      }
+      throw mapError(err);
+    }
+  }
+
+  function assertOwnedByAgent(sandbox: SandboxSummary, agentId: string): void {
+    if (sandbox.labels[AGENT_LABEL_KEY] !== agentId) {
+      throw new AgentRuntimeError('sandbox_name_conflict');
+    }
+  }
+
+  // #179 — the caller always holds the per-agent lock (start and recreate
+  // are the only call sites, both wrapped in `withLock`); no lock inside.
+  async function createSandbox(agent: Agent): Promise<AgentStatus> {
+    // The config read stays OUTSIDE the composition try: a database failure
+    // is a 500 from the generic handler, never a misleading
+    // `agent_env_invalid`. getConfig never returns undefined (#85): no row
+    // yields the empty config.
+    const agentConfig = await store.getConfig(agent.id);
+    let environment: Record<string, string>;
+    try {
+      const sharedEnv = await readSharedEnv();
+      environment = composeAgentEnvironment(agent.harness, sharedEnv, agentConfig.env, (key) => {
+        // Key name only, never a value (invariant 3). Source-neutral: this
+        // callback fires for a dropped agent env key AND for a shared-env
+        // HOME caught by the forced-last branch.
+        console.warn(`agent create: env key ${key} is reserved and was dropped`);
+      });
+    } catch (err) {
+      throw new AgentRuntimeError('agent_env_invalid', err);
+    }
+    // #86: compose the effective network policy from the SAME config read
+    // as the env above (policy and env stay consistent — the TOCTOU guard
+    // at the applied-marker step is untouched). A typed wildcard host (a
+    // pre-#86 config row) surfaces as a sanitized 502 with the cause logged —
+    // fail-closed, never a silently unenforced host.
+    // #92 — the attached shared providers' names and hosts, read BEFORE the
+    // composition try with the `listCredentialProviders` try/catch shape
+    // below: a failed read is `agent_runtime_failed`, never a silent empty
+    // list (the hosts feed the composer's fourth source, the names the spec
+    // providers array).
+    let sharedProviderNames: string[] = [];
+    let sharedHosts: string[] = [];
+    if (listSharedProviders !== undefined) {
+      try {
+        const attached = await listSharedProviders(agent.id);
+        sharedProviderNames = attached.map((p) => p.providerName);
+        sharedHosts = attached.flatMap((p) => [...p.hosts]);
+      } catch (err) {
+        throw mapError(err);
+      }
+    }
+    // #91 site 3 — the live ceiling (TTL provider over the admin-saved
+    // row), resolved ONCE per create/recreate ABOVE the composition try
+    // and shared by both consumers below: the composed rules and the #177
+    // credential attach filter read the same `CeilingState`, so a ceiling
+    // write landing mid-create cannot compose rules from one ceiling
+    // while attaching credentials under another (r1 security S-2 — one
+    // read, no skew window; nothing was hoisted INTO the composition try,
+    // which stays #86/#92's). A cold read failure is the sanitized
+    // `agent_runtime_failed`: fail-closed, nothing unenforced launches.
+    let ceiling: CeilingState;
+    try {
+      ceiling = await resolveCeiling(networkCeiling, config.networkGlobalAllow);
+    } catch (err) {
+      throw new AgentRuntimeError('agent_runtime_failed', err);
+    }
+    let networkRules: readonly NetworkPolicyRule[];
+    try {
+      const effective: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness } =
+        composeEffectiveNetworkPolicy({
+          harness: agent.harness,
+          agentHosts: agentConfig.allowedHosts,
+          // #111: the stored approved rows — the create spec carries the
+          // FULL policy, so a create without them would drop every
+          // approved rule (cross-issue contract, blueprint resolved
+          // question 2). A failed read surfaces as
+          // `agent_runtime_failed` (fail-closed, below).
+          approvedRules: await store.listApprovedNetworkRules(agent.id),
+          // #92: the attached shared providers' declared hosts — the
+          // composer's fourth source, treated exactly like 'agent' (D4).
+          sharedHosts,
+          globalAllow: ceiling.globalAllow,
+          globalBlock: ceiling.globalBlock,
+          // #171: a stored row the composer cannot represent is dropped
+          // with a console.warn (the composeAgentEnvironment pattern
+          // above) instead of failing the create.
+          onDroppedRule: (drop) =>
+            console.warn(
+              `agent create: approved rule for agent ${agent.id} dropped ` +
+                `(unrepresentable host ${JSON.stringify(drop.host)}, port ${drop.port}, ` +
+                `reason ${drop.reason})`,
+            ),
+        });
+      networkRules = effective.network.rules;
+    } catch (err) {
+      throw new AgentRuntimeError('agent_runtime_failed', err);
+    }
+    // #90 — the admin-curated catalog row supplies image/cpu/memory; a
+    // missing row falls back to the compiled defaults (the catalog is a
+    // curation layer, never a blocker for an existing agent). The read stays
+    // OUTSIDE the composition try, like the config read above: a database
+    // failure is the generic 500, never a misleading `agent_env_invalid`.
+    const catalogRow = await getHarness(agent.harness);
+    const runtime: HarnessRuntimeConfig =
+      catalogRow === undefined
+        ? config.harnessCatalog[agent.harness]
+        : { image: catalogRow.image, cpu: catalogRow.cpu, memory: catalogRow.memory };
+    // The static per-harness MaaS provider (DEFAULT_PROVIDERS) stays
+    // attached; the credential relay's provider names (#87) are additive.
+    // Dedupe so a credential accidentally named like the static provider is
+    // attached once. A failed credential read surfaces as
+    // `agent_runtime_failed`, never a silent empty list.
+    const staticProvider = config.providers[agent.harness];
+    // A failed credential read surfaces as `agent_runtime_failed` (the
+    // comment above + issue #87's spec): a silent empty list would launch
+    // the sandbox without its authorized providers.
+    let credentialRows: Array<{ providerName: string; hosts: readonly string[] }>;
+    try {
+      credentialRows = await listCredentialProviders(agent.id);
+    } catch (err) {
+      throw mapError(err);
+    }
+    // #177 — the admin ceiling gates credential attach, ALL-OR-NOTHING per
+    // row: a provider profile carries one env var whose endpoints are the
+    // row's hosts, so a partially-attached profile would advertise egress
+    // it refuses. Dropped rows warn with the provider name + refused hosts
+    // only (never a value — invariant 3). The verdicts read the SAME
+    // `CeilingState` the composed rules used (resolved once above) — no
+    // second read, no skew window (r1 security S-2). The static provider
+    // is never filtered (it is not a credential row).
+    let credentialProviders: string[] = credentialRows.map((row) => row.providerName);
+    if (credentialRows.length > 0) {
+      // The refused-host predicate is computed ONCE per row: the attach
+      // verdict derives from the same `refused` list the warn names, so
+      // the two cannot drift (r1 spec low).
+      const verdicts = credentialRows.map((row) => ({
+        row,
+        refused: row.hosts.filter(
+          (h) => !adminCeilingAllows(ceiling.globalAllow, h, ceiling.globalBlock),
+        ),
+      }));
+      for (const { row, refused } of verdicts) {
+        if (refused.length > 0) {
+          console.warn(
+            `agent create: credential provider ${row.providerName} for agent ${agent.id} ` +
+              `not attached: host ${refused.join(', ')} is outside the administrator's ` +
+              `network policy`,
+          );
+        }
+      }
+      credentialProviders = verdicts
+        .filter(({ refused }) => refused.length === 0)
+        .map(({ row }) => row.providerName);
+    }
+    const providers = [
+      ...new Set([
+        ...(staticProvider ? [staticProvider] : []),
+        ...credentialProviders,
+        ...sharedProviderNames,
+      ]),
+    ];
+    // #93 — the admin's stored policy override (fs/landlock/process only,
+    // OQ1). Applied at THIS create/recreate only (filesystem policy is
+    // startup-only, S2 §6); the networkPolicies map stays composer-owned.
+    // Fail-closed: a stored row is re-validated before it reaches the
+    // sandbox — a row that slipped past the PUT boundary (or a dialect
+    // change) surfaces as the sanitized `agent_runtime_failed`, never a
+    // silently default-composed sandbox. The read sits OUTSIDE the
+    // network composition try: a database failure is the generic 500,
+    // never a misleading runtime code.
+    const overrideRow = await store.getPolicyOverride(agent.id);
+    let policyOverride: PolicyOverride | undefined;
+    if (overrideRow !== undefined) {
+      const parsed = parsePolicyOverrideYaml(overrideRow.rawYaml);
+      if (!parsed.ok) {
+        throw new AgentRuntimeError(
+          'agent_runtime_failed',
+          new Error(`stored policy override failed validation: ${parsed.reason}`),
+        );
+      }
+      policyOverride = parsed.value;
+    }
+    const requestId = agentRequestId({
+      workspace: config.workspace,
+      agentId: agent.id,
+      generation: agent.generation,
+      op: 'create',
+    });
+    const req = composeAgentCreateRequest({
+      agent,
+      workspace: config.workspace,
+      runtime,
+      environment,
+      providers,
+      networkPolicy: networkRules,
+      policyOverride,
+      // #92 — the registered shared volume (undefined = private mode): the
+      // mount + policy grant survive recreate/start|stop via this same
+      // composition path (D6).
+      sharedVolumeName: agent.sharedVolumeName ?? undefined,
+      requestId,
+    });
+    // Recreate deletes, bumps the generation, then calls
+    // createSandbox(bumped) — the recreate path therefore reads the CURRENT
+    // config version and marks it applied here, in one place; start on an
+    // absent sandbox does the same. Nothing outside createSandbox may write
+    // the applied marker. #179: createSandbox runs only inside the per-agent
+    // lock (agent-lock.ts), so the D5 stale-replay retry below and this
+    // marker write share the caller's locked scope — no separate lock here.
+    let specApplied = false;
+    try {
+      await gateway.createAgentSandbox(req);
+      specApplied = true;
+    } catch (err) {
+      if (errorCode(err) !== 'already_exists') {
+        throw mapError(err);
+      }
+      // already_exists: our composition was NOT what the gateway accepted —
+      // leave the applied marker untouched; restartRequired stays true, the
+      // safe direction.
+    }
+    // D5 stale-replay guard: a replayed create "success" for a sandbox
+    // that was deleted out of band shows up as not_found right after.
+    const after = await getSandboxOrNull(agent.sandboxName);
+    if (after === null) {
+      try {
+        await gateway.createAgentSandbox({ ...req, requestId: randomUUID() });
+        specApplied = true;
+      } catch (err) {
+        if (errorCode(err) !== 'already_exists') {
+          throw mapError(err);
+        }
+      }
+    }
+    if (specApplied) {
+      // TOCTOU guard: the env above was composed from the config version
+      // read at the top of this function. Re-read the row now; if a config
+      // PUT bumped the version while the create was in flight, the sandbox
+      // runs the OLDER env — do not stamp the newer version as applied.
+      // Leaving the marker untouched keeps restartRequired true, the safe
+      // direction (the newer env applies on a later recreate).
+      try {
+        const current = await store.getConfig(agent.id);
+        if (current.configVersion !== agentConfig.configVersion) {
+          console.warn(
+            `agent create: applied marker skipped for agent ${agent.id}: ` +
+              `config version moved during create (composed v${agentConfig.configVersion}, ` +
+              `now v${current.configVersion})`,
+          );
+        } else {
+          try {
+            const applied = await store.markConfigApplied(agent.id, agent.generation);
+            if (applied === undefined) {
+              // A no-op write (stale agent row) returns undefined without
+              // throwing — warn so the under-report is visible;
+              // restartRequired stays true, the safe direction.
+              console.warn(`agent create: markConfigApplied wrote no row for agent ${agent.id}`);
+            }
+          } catch (err) {
+            // Never fail the start the sandbox already got; the marker under-
+            // reports (restartRequired stays true) which is the safe direction.
+            console.warn(
+              `agent create: markConfigApplied failed for agent ${agent.id}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+          }
+        }
+      } catch (err) {
+        // A failed staleness re-read must not fail the start either and is
+        // NOT a markConfigApplied failure — warn with the error message only.
+        console.warn(
+          `agent create: applied marker not written for agent ${agent.id}: ` +
+            `staleness re-read failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    return 'starting';
+  }
+
+  // #179 — the whole body runs inside the per-agent lock; the FIRST
+  // statement inside is the mandatory in-lock row re-check: the
+  // loadAgentForUser read at the route may predate a concurrent DELETE's
+  // commit, and creating a sandbox for a row that is (about to be) gone is
+  // the orphan-sandbox hole the lock exists to close. Operate on
+  // `fresh.agent` — it carries the current generation for the requestId and
+  // the applied marker.
+  async function start(agent: Agent): Promise<AgentStatus> {
+    return withLock(agent.id, async () => {
+      const fresh = await store.getAgentWithShares(agent.id);
+      if (fresh === undefined) {
+        throw new AgentNotFoundError();
+      }
+      const sandbox = await getSandboxOrNull(agent.sandboxName);
+      if (sandbox === null) {
+        return createSandbox(fresh.agent);
+      }
+      assertOwnedByAgent(sandbox, fresh.agent.id);
+      switch (sandbox.phase) {
+        case 'stopped':
+        case 'completed':
+        case 'error':
+        case 'unknown':
+        case 'unspecified': {
+          const requestId = agentRequestId({
+            workspace: config.workspace,
+            agentId: fresh.agent.id,
+            generation: fresh.agent.generation,
+            op: 'start',
+            sandboxId: sandbox.id,
+            resourceVersion: sandbox.resourceVersion,
+          });
+          try {
+            await gateway.startSandbox(agent.sandboxName, requestId);
+          } catch (err) {
+            throw mapError(err);
+          }
+          return 'starting';
+        }
+        case 'provisioning':
+        case 'starting':
+          return 'starting';
+        case 'ready':
+          return 'running';
+        case 'stopping':
+        case 'deleting':
+          throw new AgentRuntimeError('agent_busy');
+        default:
+          return 'error';
+      }
+    });
+  }
+
+  // #179 — locked like start, but the re-check is SOFT: a row that
+  // vanished mid-wait does NOT 404 — stop is idempotent (the phase
+  // machine no-ops on a gone sandbox) and the operator flow "stop the
+  // leftover sandbox of a deleted agent" (pre-#179 orphans) keeps
+  // working. `row` feeds assertOwnedByAgent/requestId.
+  async function stop(agent: Agent): Promise<AgentStatus> {
+    return withLock(agent.id, async () => {
+      const fresh = await store.getAgentWithShares(agent.id);
+      const row = fresh?.agent ?? agent;
+      const sandbox = await getSandboxOrNull(row.sandboxName);
+      if (sandbox === null) {
+        return 'off';
+      }
+      assertOwnedByAgent(sandbox, row.id);
+      switch (sandbox.phase) {
+        case 'stopped':
+        case 'completed':
+          return 'off';
+        case 'stopping':
+        case 'deleting':
+          return 'stopping';
+        default: {
+          const requestId = agentRequestId({
+            workspace: config.workspace,
+            agentId: row.id,
+            generation: row.generation,
+            op: 'stop',
+            sandboxId: sandbox.id,
+            resourceVersion: sandbox.resourceVersion,
+          });
+          try {
+            await gateway.stopSandbox(row.sandboxName, requestId);
+          } catch (err) {
+            throw mapError(err);
+          }
+          return 'stopping';
+        }
+      }
+    });
+  }
+
+  // #179 — locked; the HARD re-check runs FIRST, before deleteAndWait
+  // (deleting a sandbox whose row is gone is the orphan direction), and
+  // the bump's own undefined → AgentNotFoundError stays as the second net.
+  async function recreate(agent: Agent): Promise<{ agent: Agent; status: AgentStatus }> {
+    return withLock(agent.id, async () => {
+      const fresh = await store.getAgentWithShares(agent.id);
+      if (fresh === undefined) {
+        throw new AgentNotFoundError();
+      }
+      const sandbox = await getSandboxOrNull(agent.sandboxName);
+      if (sandbox !== null) {
+        assertOwnedByAgent(sandbox, agent.id);
+      }
+      try {
+        await gateway.deleteAndWait(agent.sandboxName, deleteTimeoutMs, sandbox?.id);
+      } catch (err) {
+        // A delete timeout leaves the generation untouched (D6) — thrown
+        // before the bump below.
+        throw mapError(err);
+      }
+      const bumped = await store.bumpGeneration(agent.id);
+      if (bumped === undefined) {
+        throw new AgentNotFoundError();
+      }
+      const status = await createSandbox(bumped);
+      return { agent: bumped, status };
+    });
+  }
+
+  // #179 — caller must hold the per-agent lock (`withAgentLock`, see
+  // agent-lock.ts): the DELETE route's locked span wraps this; acquiring
+  // here would self-deadlock (the primitive is non-reentrant).
+  async function remove(agent: Agent): Promise<void> {
+    // #80 round-1 security fix: `start`/`stop`/`recreate` all guard with
+    // `assertOwnedByAgent` before touching the sandbox (D1/D6 "defence in
+    // depth" against a label mismatch); `remove` skipped it and deleted by
+    // name alone. A sandbox named `agent-<13hex>` that collides with this
+    // agent's name but carries another agent's (or an out-of-band
+    // `openshell sandbox create`'s) label would otherwise be deleted by
+    // this agent's owner. `expectedSandboxId` additionally makes
+    // `waitDeleted` exact on name reuse.
+    const sandbox = await getSandboxOrNull(agent.sandboxName);
+    if (sandbox !== null) {
+      assertOwnedByAgent(sandbox, agent.id);
+    }
+    try {
+      await gateway.deleteAndWait(agent.sandboxName, deleteTimeoutMs, sandbox?.id);
+    } catch (err) {
+      throw mapError(err);
+    }
+  }
+
+  // #86 — the PUT live-apply: gateway failure is a sanitized
+  // agent_runtime_failed (the cause rides `err.cause` for the log), never
+  // a raw SDK error to the route. Unlike start/stop/recreate/remove, no
+  // `assertOwnedByAgent` runs here: the PUT route calls this only on a
+  // `running` projection (`projectAgentStatus`, which is `'error'` on a
+  // label mismatch), so the sandbox is agent-owned by construction.
+  // #179 — the caller (the PUT route's locked span) must hold the per-agent
+  // lock; acquiring here would self-deadlock (the primitive is
+  // non-reentrant).
+  async function applyNetworkPolicy(
+    agent: Agent,
+    rules: readonly NetworkPolicyRule[],
+  ): Promise<void> {
+    try {
+      await gateway.updateNetworkPolicy(agent.sandboxName, rules);
+    } catch (err) {
+      throw new AgentRuntimeError('agent_runtime_failed', err);
+    }
+  }
+
+  // #183 — single-flight short-TTL cache over the curated kind-selector
+  // sweep. One entry + generation counter (the network-ceiling.ts pattern):
+  // invalidate() keeps the value but expires it, and a read that started
+  // before an invalidate is discarded rather than cached. Beyond the
+  // exemplar: single-flight promise dedup — the WRAPPED promise (the
+  // warm-failure stale-serve catch included, review r1 MED) is what
+  // same-generation callers share, so a joiner of a failing sweep is
+  // served the last-known map instead of the rejection — and a caller
+  // arriving during a SUPERSEDED sweep starts a fresh one instead of
+  // joining the stale promise (so checkRunningCap after a start never
+  // joins a pre-start map).
+  const statusMapTtlMs = statusMapCacheMs ?? STATUS_MAP_TTL_MS;
+  let statusMapEntry: { value: Map<string, SandboxSummary>; expiresAt: number } | undefined;
+  let statusMapGeneration = 0;
+  let statusMapInFlight: Promise<Map<string, SandboxSummary>> | null = null;
+  let statusMapInFlightGeneration = 0;
+
+  function invalidateStatusMapCache(): void {
+    statusMapGeneration += 1;
+    // Keep the value, expire it (network-ceiling.ts invalidate): a transient
+    // read failure right after a lifecycle mutation serves the last-known
+    // map (warm failure) instead of a cold throw.
+    if (statusMapEntry !== undefined) {
+      statusMapEntry = { value: statusMapEntry.value, expiresAt: 0 };
+    }
+  }
+  async function cachedStatusMap(): Promise<Map<string, SandboxSummary>> {
+    const now = Date.now();
+    const entry = statusMapEntry;
+    if (entry !== undefined && entry.expiresAt > now) {
+      return entry.value;
+    }
+    if (statusMapInFlight !== null && statusMapInFlightGeneration === statusMapGeneration) {
+      return statusMapInFlight; // same-generation callers share one resolution
+    }
+    const startedAt = statusMapGeneration;
+    // The WRAPPED promise goes in the single-flight slot (review r1 MED:
+    // joiners of a failing sweep must share the warm-failure stale-serve,
+    // not receive the raw rejection). The slot clear lives OUTSIDE the
+    // body, attached to the settled promise AFTER the assignment (review
+    // r2 LOW): a clear inside the body would run before the assignment
+    // if listSandboxes ever threw synchronously, and the slot would keep
+    // the permanently-rejected promise for the whole generation (every
+    // later caller joins it; 500s until the next lifecycle mutation).
+    const wrapped = (async (): Promise<Map<string, SandboxSummary>> => {
+      try {
+        const list = await gateway.listSandboxes({
+          labelSelector: `${AGENT_KIND_LABEL_KEY}=${AGENT_KIND_LABEL_VALUE}`,
+        });
+        const value = new Map(list.map((s) => [s.name, s]));
+        if (startedAt === statusMapGeneration) {
+          statusMapEntry = { value, expiresAt: Date.now() + statusMapTtlMs };
+        }
+        // Superseded mid-flight: return the answer to THIS caller, never
+        // cache it (the network-ceiling race rule) — the next caller sweeps.
+        return value;
+      } catch (err) {
+        const prior = statusMapEntry;
+        if (prior === undefined) {
+          throw err; // cold failure — the list route's try/catch degrades to 'error' per agent
+        }
+        // Warm failure: serve the last-known map, one warn, never a throw
+        // (console.warn — runtime.ts has no injected logger; same convention
+        // as createSandbox's warns).
+        console.warn(
+          `agent statusMap refresh failed — serving the last-known map: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+        return prior.value;
+      }
+    })();
+    statusMapInFlight = wrapped;
+    statusMapInFlightGeneration = startedAt;
+    // Identity-gated clear: a superseded sweep never clears a newer
+    // sweep's slot. `.catch(() => {})` silences only the DERIVED promise
+    // (unhandledRejection — the client.ts convention); real awaiters of
+    // `wrapped` still receive the rejection.
+    void wrapped
+      .finally(() => {
+        if (statusMapInFlightGeneration === startedAt) {
+          statusMapInFlight = null;
+        }
+      })
+      .catch(() => {});
+    return wrapped;
+  }
+
+  return {
+    async statusOf(agent) {
+      // #80 round-1 fix: no longer swallows the error here (it used to
+      // `catch { return 'error' }` with no signal at all) — the caller
+      // (the get/PATCH routes) logs a `warn` and degrades to `error`
+      // itself, the same pattern `statusMap`'s caller already uses
+      // (`routes.ts` list route).
+      const sandbox = await getSandboxOrNull(agent.sandboxName);
+      return projectAgentStatus(sandbox, agent.id);
+    },
+    statusMap: () => cachedStatusMap(),
+    // #183 — every wrapper invalidates in a `finally` (boundary r1 LOW):
+    // `start` can throw after the gateway created the sandbox and
+    // `recreate` after deleteAndWait+bumpGeneration — the map must expire
+    // on the failure path too, not only on success. Invalidate is cheap
+    // and idempotent (over-invalidating costs one extra sweep at worst).
+    start: async (agent) => {
+      try {
+        return await start(agent);
+      } finally {
+        invalidateStatusMapCache();
+      }
+    },
+    stop: async (agent) => {
+      try {
+        return await stop(agent);
+      } finally {
+        invalidateStatusMapCache();
+      }
+    },
+    recreate: async (agent) => {
+      try {
+        return await recreate(agent);
+      } finally {
+        invalidateStatusMapCache();
+      }
+    },
+    remove: async (agent) => {
+      try {
+        await remove(agent);
+      } finally {
+        invalidateStatusMapCache();
+      }
+    },
+    applyNetworkPolicy,
+  };
+}

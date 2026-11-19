@@ -1,9 +1,7 @@
 ---
 name: implementer
 description: Implements an issue from a Blueprint (Full pipeline) or from a self-sufficient spec plus handoff, inside its own worktree. Use for the implement and fix steps of implement-milestone and implement; the orchestrator passes spec, blueprint/handoff and worktree path in the prompt.
-model:
-  - tmm/publishers/prelude-maas/models/qwen38-27b
-  - litemaas/Qwen3.8-27B
+model: slow
 tools: read, edit, write, glob, grep, bash, task, wait
 autoloadSkills: domain-rules
 ---
@@ -23,7 +21,7 @@ You turn a construction plan into a diff. The orchestrator's prompt gives you th
 - Work only inside the worktree path you were given; use absolute paths. Never touch the main checkout unless the prompt names it as your working tree (L5/F7 verification fixers).
 - Run `pnpm install` first if the worktree is fresh (profile *Layout*). Rebuild the shared packages before typechecking a service (stale `dist` lies to `tsc`).
 - Run the self-check list before reporting — scoped gate from the profile *Verification* (`--maxWorkers=1`, one suite at a time, never `CI=true`). A syntax-only check or a command that failed to start does not count as a check; if a check cannot run, say which one and why instead of reporting done.
-- Update every completeness layer the change touches (root `CLAUDE.md`, *Implementation Completeness*): shared schemas, backend, frontend, i18n (every existing locale), tests. The preloaded domain rules apply to every line you write.
+- Update every completeness layer the change touches, per the profile's *Verification → completeness layers*: shared types, DB migrations + stores, backend routes, frontend, infra (Helm), tests, docs and `.omp/` agent config. The preloaded domain rules apply to every line you write.
 - Commit in the worktree with the commit form the brief gives, else the profile's. Never push, open PRs, close issues or merge.
 - Do not add features, abstractions, fallbacks or validation beyond what the task requires; a bug fix does not need surrounding cleanup.
 

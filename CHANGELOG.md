@@ -1,0 +1,1838 @@
+# Changelog — agents-jukebox
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
+
+## [Unreleased]
+
+### Fixed
+
+- dev-install: `install.sh check` and every cluster-facing step now
+  fail loud with a single clear message when `KUBECONFIG` is unset and
+  `oc` is not already logged in to the target cluster — previously the
+  check step answered with misleading per-item failures (missing
+  cluster-admin, missing storage classes) against whatever default
+  session `oc` picked up (#95, M11).
+
+## [0.4.0] — 2026-11-12
+
+First release of the Phase 3 portal. Agents are persistent records — a
+PostgreSQL row, a private volume, a harness sandbox — created, configured,
+shared and observed from the console, with per-agent network and
+credential policies enforced by the gateway behind admin ceilings.
+Keycloak OIDC login, agent presence and activity stamps in the UI, and
+the M10.5 hardening bounds (abuse limits, real readiness probe, graceful
+shutdown) complete the phase. The docs in this release describe this
+shape as current (#96).
+
+### Added
+
+- Abuse bounds (#184, M10.5): a per-agent credential cap —
+  `CREDENTIAL_MAX_PER_AGENT` (default 20, 0 = off) enforced by a counted
+  insert (`insertAgentCredentialWithinLimit`, the `createAgentWithinLimit`
+  exemplar: BEGIN → the agent row locked `FOR NO KEY UPDATE` → count →
+  insert → COMMIT) at the same row-before-gateway position, answering
+  `409 credential_limit_reached`; terminal websocket connection caps —
+  `TERM_MAX_SOCKETS_PER_AGENT` (3, admins included) and
+  `TERM_MAX_SOCKETS_PER_USER` (8, admins exempt from the per-user bound
+  only, ADR-011) answered as a raw pre-handshake `503
+  terminal_limit_reached`, a closed socket freeing its slot; the in-memory
+  ticket map bounded at `TICKET_MAX_ENTRIES` (10000) with evict-oldest (no
+  refuse-new path, `TicketStore` unchanged); and sub-keyed per-route rate
+  limits (`@fastify/rate-limit`, 60 s buckets: start/stop/recreate 10/min,
+  ticket mint 30/min, credential POST deliberately not limited) answering
+  `429 rate_limited` in the unified error shape with a `Retry-After`
+  header. Chart: the nil-safe `consoleLimits.*` env blocks. Admins are
+  NOT exempt from the rate limits (D3).
+- Agent list scalability (#183, M10.5): `GET /api/agents` returns the
+  envelope `{ agents, total, truncated }` behind a hard cap
+  (`AGENTS_LIST_MAX`, 500) with an optional clamped `?limit=N`
+  (invalid → 400 `invalid_limit`; no offset — a second page is never
+  fetchable); the runtime's `statusMap()` becomes a single-flight 3 s-TTL
+  cache (one gateway sweep per window for the list, the running cap,
+  `GET /api/quotas` and the presence collector) invalidated by every
+  lifecycle mutation and serving the last-known map on a warm refresh
+  failure; the pending-network-request sweep is bounded to 4 concurrent
+  draft reads and evicts entries for agents absent from the list or
+  deleted (the DELETE route now invalidates the agent's count entry).
+- Activity stamps on agent cards (#204, M12 12.5): the state's age
+  (`just now` / `Nm` / `Nh`, muted beside the presence chip from
+  #201's `lastActivityAt`, null on missing/invalid stamps, future
+  stamps clamp to `just now`) and a quiet long-turn pulse — PF's
+  token-driven `m-thinking` modifier on the Working chip after 5 min,
+  reduced-motion-safe by construction
+  (`lib/stateAge.ts`).
+
+- Real readiness probe (#182, M10.5): unauthenticated `GET /api/ready`
+  racing a `SELECT 1` on the pool against a self-bound timeout
+  (`READY_DB_TIMEOUT_MS`, default 2000, fail-loud at ≥ 5000 to stay
+  under the probe's 5 s timeoutSeconds; 200
+  `{status:'ready',checks:{db:'ok'}}` / 503 `not_ready` with a constant
+  body — driver detail goes to the server log, never the anonymous
+  route), the chart's readiness probe moved to it with
+  `timeoutSeconds: 5`; liveness `/api/health` stays constant and
+  DB-free.
+
+- Graceful shutdown (#180, M10.5): SIGTERM/SIGINT stop the listener (new
+  requests get 503), close live terminal sockets with RFC 6455 `1001`
+  (the frontend auto-reconnects to the replacement pod), stop the presence
+  collector and drain in-flight work within `SHUTDOWN_GRACE_MS` (default
+  30 s, accepted 1000–120000, fail-loud) before the Fastify `onClose` hooks
+  (pool `end`, `wss.close`); clean drain exits 0, an overrun force-exits 1.
+  Chart: `preStop` 5 s endpoint drain + `terminationGracePeriodSeconds: 45`
+  (`shutdown.graceMs`). `POST /api/agents/:id/start` and `/recreate`
+  self-heal a missing agent PVC (a create cut between the row commit and
+  provisioning) with the create path's size derivation — per-harness
+  catalog `volume_size`, `AGENT_VOLUME_SIZE` fallback; shared claims are
+  never re-provisioned.
+
+- Agent presence UI (#203, M12 12.4): `AgentPresenceLabel` beside the
+  card's pod-phase label (Working / Needs you / Done / Error / Idle,
+  absent/null = neutral "—", stale = grey without the color accent, a
+  `done` report newer than the principal's last view carries the
+  "Done, unseen" marker, blocked carries its kind), a Terminal-tab
+  presence banner on the agent page (blocked → warning with kind +
+  harness msg, error → danger), blocked/done toasts with a 60 s
+  per-agent-per-state rate limit, and per-principal client-side
+  last-viewed tracking (`lib/presenceSeen.ts`).
+
+- Agent presence foundation (#201, M12 12.2): OSC 7501 tap + collector,
+  `agent_status` migration 013, `AgentSummary.presence`,
+  `PRESENCE_POLL_MS`/`presence.pollMs` (0 = off).
+- Screen-manifest presence fallback (#202, M12 12.3): when the OSC 7501
+  tier is stale or absent, one bounded exec per agent per tick captures
+  every live pane's title + bottom 25 lines and classifies them against
+  Herdr-derived per-harness rule packs (`agents/presence/manifests/`,
+  Apache-2.0 attribution in-pack); severity-max across panes, writes
+  only `idle|working|blocked`, logs rule ids/counts — never screen
+  text. tmux's pane-title fallback to the pod name (`<workspace>--<sb>`)
+  is presented to the packs as "no title" (herdr's title rules abstain
+  on an absent title),
+  so a titleless shell pane cannot out-vote an unclassified harness
+  pane; the manifest tier ages read-time at the volatile window and is
+  cleared at session end; truncated captures parse their complete
+  sections; capture lines are sliced at 1 KiB before evaluation.
+- Terminal presentation (#205, M12 12.6): the Herdr font stack in xterm.js
+  — self-hosted `JetBrains Mono` (primary, DECIDED 2026-11-06), `Geist Mono`
+  and `Symbols Nerd Font` woff2 files with their OFL licences under
+  `apps/frontend/src/assets/fonts/`. xterm 6.0.0 measures cell metrics at
+  `open()` only, so the client loads both metric faces via
+  `document.fonts.load` and then toggles the `fontFamily` option to force a
+  real re-measure (plus a re-fit so the bridge gets corrected geometry);
+  before the faces land the pane keeps fallback metrics — and the pane's
+  OSC 0/2 title in the Agent page's Terminal tab header (shown while the
+  agent is running, control characters stripped, length-capped, PF
+  `Truncate maxCharsDisplayed` so a long title cannot widen the tab,
+  accessible tab name stays "Terminal"). No ligatures: the
+  `@xterm/addon-ligatures` addon cannot read bundled woff2 (plan review
+  H5/r2 F4) and stays out.
+- M12 planning (Agent presence): spike S16
+  (`docs/project/spikes/S16-agent-presence.md`) and plan
+  (`.omp/plans/`, gitignored) — OSC 7501 in-band agent status behind a
+  tmux pipe-pane tap, Herdr-pattern screen-manifest fallback, presence
+  UI, activity stamps and ghostty-grade terminal fonts (items 12.1–12.6).
+  S16 run 2026-11-06 (ompbox leg): tmux `pipe-pane` taps OSC 7501
+  byte-for-byte on the image's 3.7c; omp emits probe-free
+  (idle/working/blocked kind+msg/done/clear; never `error`; `done`
+  survives exit); pane-title state glyphs; transport verdict = 5 s
+  file-offset poll; findings in the spike doc + `lessons.md`.
+- Shared provider and shared volume registries with user attachment
+  (#92, 10.3; ADR-010 + ADR-012 amendments 2026-11-06): migration `012`
+  adds `shared_providers`, `shared_volumes` and the
+  `agent_shared_providers` reference table. The registry key IS the
+  handle everywhere: a volume's `pvc_name` is the create body's
+  `sharedVolumeName`, `agents.shared_volume_name` and the
+  `/sandbox/shared/<pvc_name>` mount suffix (DNS-1123 subdomain: dots
+  legal, underscores not); a provider's `provider_name` is the gateway
+  provider instance name (its `type` selects the platform profile the
+  declared hosts and `envVar` are validated against); `display_name`
+  is presentation only. Registration is metadata over something that
+  already exists: a provider must name a live gateway provider instance
+  whose `type` resolves to a platform profile (every declared host one
+  of that profile's endpoint hosts on port 443, `envVar` one of its
+  credential envVars — the console never creates a provider and never
+  touches a value), a volume must be an existing PVC passing the four
+  attachability checks — the `openshell.ai/sandbox-attachable: 'true'`
+  label, the `openshell.ai/sandbox-attachable-workspace` label equal to
+  the console's workspace, `ReadWriteMany` access, and no
+  `agents-jukebox.io/agent` label (binding deliberately unchecked; a
+  failed PVC lookup answers 500 fail-closed). Admin routes
+  (`requireAdmin`): `GET`/`POST /api/admin/shared-providers` (+ `/available`
+  live-instance picker over resolved profiles; 400
+  `invalid_shared_provider`, 409 `shared_provider_unknown` /
+  `shared_provider_exists`), `DELETE /api/admin/shared-providers/:providerName`
+  (409 `shared_provider_in_use` — the `ON DELETE RESTRICT` FK),
+  `GET`/`POST /api/admin/shared-volumes` (400 `shared_volume_pvc_missing`
+  / `shared_volume_not_attachable`) and `DELETE
+  /api/admin/shared-volumes/:pvcName` (409 `shared_volume_in_use`).
+  User surface: `GET /api/shared-volumes` (any session, the create
+  modal's picker), `GET`/`PUT /api/agents/:id/shared-providers` (read
+  shared-visible, write owner/admin; the replace-set is bounded at 50
+  names, validated registered + harness-compatible and rule-budget
+  checked, written in one transaction, then
+  `config_version` ALWAYS bumps → `restartRequired`). Composition: the
+  create/recreate path mounts the shared volume and grants it in the
+  filesystem policy, attaches the provider names to the spec, and
+  admits the declared hosts into the effective network policy as source
+  `shared-provider` (treated like `agent`, ceiling- and blocklist-
+  filtered; provenance in the effective-policy and admin reports). An
+  agent delete never deletes or relabels a registered shared PVC.
+  Frontend: the Administration page's Shared providers / Shared volumes
+  sections with registration modals (instance picker over live gateway
+  providers; server PVC-check messages surfaced), the create modal's
+  shared-volume select, and the Configuration tab's attach chips. Docs:
+  `api.md`, `overview.md`, ADR-010 + ADR-012 amendments.
+- Admin advanced policy panel with a per-agent override, the approval
+  audit join and the #112 console deliverables (#93, 10.4; ADR-012
+  amendment): migration `011` adds `agent_policy_overrides` (one row per
+  agent: the raw policy YAML, `created_by` = the saving admin's Keycloak
+  sub) and the additive `agent_approved_rules.origin` column (default
+  `denial`). `GET /api/admin/agents/:id/policy` (`requireAdmin` +
+  `loadAgentForUser`; a non-admin is 403 before any agent lookup) reports
+  the composed fs/landlock + `network_policies` in one proto-camelCase
+  dialect, per-host origins (the composer maps an advisor-origin approved
+  chunk to the new `advisor` source), the #91 ceiling-provenance block
+  (the `admin` origin label), the stored override, the audit trail (the
+  gateway draft history joined on chunk id with the console rows — the
+  console table is authoritative for WHO, the RPC corroborates when/what;
+  the proto entry has no approver field) and the approved chunks' prover
+  `validationResult` verbatim (bounded at 4096, never swallowed); a
+  gateway failure degrades the history/chunks sections to `[]` with one
+  warn and still 200s. `PUT /api/admin/agents/:id/policy-override` stores
+  the raw YAML validated by the pure `policy/override.ts` (proto shape +
+  S2 constraints: absolute paths, no `..`, no duplicates, <= 256 paths,
+  `read_write` never `/`, `hard_requirement` pinned); a
+  `network_policies` section is refused 400 — the override replaces
+  filesystem/landlock/process only (OQ1) and applies at the NEXT recreate
+  (S2 §6: filesystem policy is startup-only); the PUT makes no gateway
+  call. `gateway/client.ts` gains the workspace-scoped raw
+  `getDraftHistory` (no requestId — the proto request has none, so no
+  bump-once). #112 (a): the review list renders each chunk's
+  `rationale` as its justification; (b): the Administration page's policy
+  advisor indicator (manual approval, gateway-wide, the 0.1.5 surface
+  note); (c): origin labels across the panel and the composer. Frontend:
+  the admin-only Policy tab on the agent page (`AgentPolicyPanel` —
+  read-only YAML, editor + confirmed Apply, prover alerts, audit list,
+  origin labels, ceiling block). Docs: `api.md` (both routes + the roles
+  note), `overview.md`, ADR-012 audit-trail amendment.
+- Global network policy in the database with an admin API and UI (#91,
+  10.2; ADR-012 amendment 2026-11-04): migration `010` adds the
+  `global_network_policy` singleton (`mode` `allowlist`/`open`,
+  `allowed_hosts`, `blocked_hosts`, `updated_by` = the saving admin's
+  Keycloak sub, `updated_at`). No seed row — the deployment default
+  (`AGENT_NETWORK_GLOBAL_ALLOW`, the chart's `networkPolicy.globalAllow`)
+  stays the fallback until the first admin save, so precedence is saved row
+  > env > compiled-in `["*"]` and an upgrade never silently opens a
+  restricted deployment. `GET`/`PUT /api/admin/network-policy` (both
+  `requireAdmin`) read the effective state (`source: 'database' | 'env'`,
+  `updatedBy`/`updatedAt` null on the fallback) and replace the whole
+  document — entries trimmed/lowercased/deduped, a bare `*` refused (mode
+  `open` is its representation), `allowlist` needing ≥ 1 host, `open`
+  needing an empty allowlist. The blocklist is part of the ceiling with
+  deny precedence: a host in it (or under a blocked `*.domain`) is never a
+  rule, whatever the mode or an allowlist match says, and a host in both
+  lists is blocked. `policy/network-ceiling.ts` is a 15 s TTL provider over
+  the row that all four ceiling consumers read — the effective-policy
+  report, the PUT-config live apply, create/recreate and the
+  pending-review projection — so an admin edit needs no redeploy and the
+  projection no longer disagrees after one (plan-review M1); the admin
+  write invalidates it, a failed refresh serves the last-known ceiling plus
+  one warn, a cold failure fails closed into the callers' sanitized 5xx,
+  and it never falls open to `["*"]`. `EffectivePolicy.network` gains
+  `globalBlock` and `globalAllowSource`, the effective-policy route
+  decorating the source after composing. S11's apply semantics are
+  unchanged (the ceiling composes at the next create, recreate or
+  configuration save; nothing is pushed into a running sandbox). Frontend:
+  the Administration page's Global network policy card — an
+  allow-everything switch, allowed/blocked host chips with add/remove,
+  Save with a success toast, the provenance line and the apply hint. Docs:
+  `api.md` (both routes + the report fields), `overview.md`,
+  `deployment.md` (precedence and TTL), ADR-012 amendment; the chart value
+  is documented as the seed/fallback.
+- DB-backed quotas and per-harness resources (#94, 10.5): migration `009`
+  adds the `quotas` singleton — `max_agents_per_user` (superseding the
+  deploy-time `AGENT_MAX_PER_USER`, which stays the seed/fallback applied at
+  boot while the row has never been admin-edited, `updated_by IS NULL`) and
+  `max_running_agents_per_user` (no env counterpart, starts at 0 = no cap).
+  `POST /api/agents` reads the count cap from the singleton (the row-locked
+  `createAgentWithinLimit` unchanged, admins exempt); `POST
+  /api/agents/:id/start` — and `/recreate`, which deletes and re-creates
+  the sandbox and is charged like a start — enforces the running cap
+  against the AGENT OWNER's live projection (`running`/`starting` occupy
+  a slot; a shared user's or another admin's start consumes the owner's
+  slots, the exemption covers only an admin's own agents; a redundant start
+  of an already-running agent is allowed through) with the new distinct 409
+  `running_limit_reached` — `quota_exceeded` stays PVC-ResourceQuota-only
+  and `agent_limit_reached` stays the count cap; a failed quotas read or
+  status sweep fails the request (5xx, fail-closed). Admin surface:
+  `GET /api/quotas` (any session,
+  the caller's own owned/running usage from one store read + one
+  `statusMap()` sweep) and `PUT /api/admin/quotas` (`requireAdmin`, integer
+  bounds 0..10000, stamps `updated_by`/`updated_at`; an admin edit survives
+  restarts and a later env change never clobbers it). Per-harness resources:
+  the #90 catalog row's `volume_size` now reaches the PVC manifest
+  (`provision` gains the override, falls back to the global
+  `AGENT_VOLUME_SIZE`, re-validates the pattern) — CPU/memory were already
+  catalog-driven by #90. Frontend: an Administration Quotas section (two
+  numeric inputs, Save PUTs only the changed fields, success/failure toasts,
+  load-failure alert) and a non-admin "N of M agents" header count on the
+  Agents page (admins exempt; `0` = no cap renders the count only);
+  `running_limit_reached` maps to the server's fixed copy in the lifecycle
+  toast.
+
+- Harness catalog in the database with admin CRUD (#90, 10.1): migration
+  `008` adds `harnesses` — one row per harness key (the fixed five), the
+  invariant-5 `name:tag@sha256:<digest>` image pin, `cpu`/`memory` limits,
+  `enabled`, and the nullable `display_name`/`tag`/`digest`/
+  `default_command`/`volume_size`/`profile_template` plus the #113 pair
+  `exposed_port`/`service_name` (unconsumed here). Rows are seeded at boot
+  from `DEFAULT_HARNESS_CATALOG` (`ON CONFLICT DO NOTHING`, so an admin edit
+  survives a restart). `GET /api/harnesses` (any session) lists the enabled
+  rows for the create modal; `GET`/`POST`/`PUT`/`DELETE
+  /api/admin/harnesses` (the `requireAdmin` decorator's first production
+  use) curate them — the write path validates the pin format, the bounds
+  (display name ≤ 63, bare-lowercase `default_command` words, `cpu`
+  cores/millicores, `memory`/`volume_size` sizes, port 1..65535) and the
+  `profile_template` allow-list, so no credential value and no
+  request-driven field (`id`/`envVars`/`host`) can be stored (invariant 3);
+  `DELETE` answers `409 harness_in_use` while agents reference the row. The
+  agent create path resolves image/resources from the row with the compiled
+  defaults as fallback (existing agents on a disabled harness still start),
+  and `POST /api/agents` refuses a disabled row (`400 harness_disabled`) and
+  a key outside the fixed five (`400 invalid_harness`) — the server-side
+  half of invariant 8. The credential relay (9.4) uses a non-NULL
+  `profile_template` as its provider profile's base while the request's env
+  var and hosts still drive the credential entry and endpoints. Frontend:
+  the Administration page lists the catalog as cards with an edit modal, and
+  the create modal fetches the enabled set (loading/error/empty states)
+  instead of the static `HARNESS_NAMES` list.
+- Composer hardening (#171, 10.4 follow-up): an `agent_approved_rules`
+  row the #86 network composer cannot represent (an IP literal, a `*.`
+  wildcard, or a port outside 1–65535) is now dropped with a
+  caller-supplied report instead of throwing — the effective-policy
+  report, the PUT live apply and every recreate keep working with a warn
+  naming the agent and host (log-only; no wire field) where a directly
+  inserted bad row used to brick all three with a sanitized 502.
+  The baseline/agent fail-loud throws and the composer's own `MAX_RULES`
+  (512) throw are unchanged, and the approve route now refuses with 409
+  `network_request_rule_budget_exceeded` any approval whose ceiling-blind
+  projection (baseline ∪ typed ∪ stored ∪ candidate) would cross the
+  budget — every caller, admins included, before the gateway call and
+  without recording.
+- Pending network-rule review API (#111, 9.8): `GET
+  /api/agents/:id/network-requests` and `POST
+  /api/agents/:id/network-requests/:chunkId/{approve,reject}` surface the
+  gateway's pending draft chunks to owner/admin/shared callers — the
+  admin ceiling is the non-admin refusal, keyed on the CALLER's admin
+  flag (an admin who owns the agent keeps the bypass); endpoint hosts are
+  normalized with `normalizeAgentHost` before the ceiling check and the
+  record, a host the #86 composer refuses (an IP literal, a `*.` wildcard
+  — `unsupportedHosts` on the list wire) is refused 400
+  `network_request_unsupported_host` for every caller, admins included,
+  and the store filters unrepresentable endpoints instead of aborting the
+  insert. The gateway service client drives the drafts via
+  workspace-scoped raw RPCs with a deterministic chunk-decision
+  `requestId` (mixed with the chunk's `reviewToken`, so a re-decide after
+  a recreate is new intent, not a replay) and the bump-once retry; stale
+  tokens and a chunk decided meanwhile answer 409
+  `network_request_stale`. The review token is backend-only — never
+  serialized to a response, never logged (redact paths + a sentinel
+  test). Approved endpoints are recorded in `agent_approved_rules`
+  (migration `007`, `approved-rules-store.ts`) after the gateway
+  confirms — a failed record is absorbed, success never turns into an
+  error — and the composer feeds the stored rows at the three
+  composition sites (create spec, effective-policy report, PUT live
+  apply). The decision response carries `decided` (the decided chunk's
+  ceiling projection). The agent list carries `pendingNetworkRequests`
+  (badge count, 15 s TTL cache with `Promise.allSettled`; `not_found`
+  counts 0, a failing read omits the agent and warns once per sweep). An
+  approval is a host change: the gateway merges the rule live,
+  `agent_config` is not written and `restartRequired` is unaffected.
+- Pending network-request review UI (#111, 9.8): the Configuration tab's
+  `NetworkRequestsList` — one `Stack` sibling visible to every role
+  (shared users decide too; the backend still refuses a non-admin's
+  blocked-host Approve, invariant 8) — renders host:port labels, the
+  drafting binary, the origin label, hit count/last seen (an em dash,
+  never the current time, when the gateway never flushed a denial
+  counter) and the prover text verbatim (never collapsed), the red
+  blocked-by-policy label with a disabled Approve + sibling-ref Tooltip
+  for non-admins, the red unsupported-host label whose Approve is
+  disabled for every caller (the composer cannot represent it — an IP
+  literal, a wildcard) and the `applyNote` info alert. `admin` rides the
+  session (`AuthContext.isAdmin`) through `AgentPage` → `AgentConfigTab`,
+  never the projected `agent.role` (an admin who owns the agent is
+  projected `owner`). Approve POSTs immediately and adopts the computed
+  decision response without a refetch — a request-sequence guard drops
+  any poll that resolves after a decision, every row's buttons disable
+  while one is in flight, and an approval whose `decided.blockedByPolicy`
+  is true says the rule stays off the sandbox until the ceiling admits
+  the host. Reject opens the bounded-reason `TextArea` modal (500-char
+  ceiling) and surfaces its own failure inside the modal; a stale or
+  decided-elsewhere (404) answer shows the reload copy and refetches,
+  and an unmapped error falls back to the server's fixed message. The
+  list refetches on mount and on a 15 s interval; the agent card carries
+  the `pendingNetworkRequests` badge.
+- Configuration tab (#89): allowed-website chips (harness baseline
+  read-only from the effective-policy route, administrator-blocked
+  entries disabled with a tooltip and blocked accessible name), env
+  key/value rows with inline validation (reserved names rejected), the
+  credential reference list with add/replace(delete+create)/remove and a
+  write-only value that is never rendered, and the "Restart to apply"
+  banner (Restart = recreate, owner/admin) driven by `restartRequired`.
+- Credential relay (#87): `POST`/`GET`/`DELETE /api/agents/:id/credentials`
+  relay an API key once to an OpenShell provider — the backend generates a
+  harness-adapted provider profile (binaries from the shared
+  `HARNESS_BINARIES` table, endpoints from the request's exact hosts, the
+  request's env var as the placeholder name), imports it platform-scoped,
+  creates the workspace-scoped provider with the value, and stores only the
+  reference row in `agent_credentials` — the value is never a column, a log
+  line (pino log scrubber), a pod spec or a response field; hostnames are
+  exact (no wildcards), the five native CLI credential names are accepted,
+  and writes bump `config_version` so `restartRequired` marks the next
+  recreate, which attaches the provider by name.
+- Agent env (`agent_config.env`) is merged into the sandbox environment at
+  create/recreate (#88): shared env first, agent env wins except #85's
+  reserved names (compose-time drop for pre-rule rows, key names only in
+  logs), derived inference env and forced `HOME` last; a successful create
+  marks the config applied via `markConfigApplied` — on `already_exists` the
+  marker is left untouched so `restartRequired` stays true.
+- Network allowlist composition into the OpenShell policy (#86, 9.3): a
+  pure composer (`apps/backend/src/policy/network.ts`) merges the harness
+  baseline (#71), the agent's allowed hosts (#85) and the approved-rule
+  chunks (#111 feeds `approvedRules`; `[]` until then) under the admin
+  ceiling (`AGENT_NETWORK_GLOBAL_ALLOW` / `networkPolicy.globalAllow`,
+  default `["*"]` = open), and the result rides the inline create spec's
+  `network_policies` (always emitted, `{}` when zero rules) and live
+  applies on a running sandbox via the curated `sandbox.setPolicy`
+  wrapper (`GatewayClient.updateNetworkPolicy`, full policy — S11 Q2:
+  additions and removals apply live). `GET /api/agents/:id/effective-policy`
+  (owner/admin/shared, matrix identical to GET-by-id) reports the composed
+  policy with per-host provenance (`sources`/`allowed`/`blockedByAdmin`);
+  hosts outside the ceiling are provenance-only, never rules (fail-closed).
+  The PUT config path composes before persisting (a wildcard host is
+  rejected `400 invalid_host`, nothing written) and live-applies to a
+  running sandbox — success marks the config applied only when nothing is
+  left pending (an `env` change is create-time only and keeps
+  `restartRequired` true), a failure always bumps `configVersion`, and a
+  PUT whose status projection degrades bumps when the request's hosts
+  changed — so `restartRequired` stays honest. When the hosts changed
+  and the sandbox is not running (a stopped sandbox is resumed by
+  `start()` without recomposing; `projectAgentStatus` maps `stopped` to
+  `off`), the route bumps `configVersion` too — the honest pending
+  signal; the update leg is gated by row existence (a fresh no-row
+  insert is already version 1 over applied 0), while a v0 row created by
+  `markConfigApplied` still bumps.
+  Composed rules reject wildcard hosts (S11 Q1 probes 4/5 — a wildcard
+  never matches through the supervisor DNS-mapping path on 0.1.5);
+  ceiling wildcards match subdomains only, apex excluded. Provisional
+  ceiling until M10 10.2 (#90). Helm: `networkPolicy.globalAllow` +
+  nil-safe `AGENT_NETWORK_GLOBAL_ALLOW` env.
+- Spike S11 network-policy verdicts on 0.1.5 (#84): network rules apply
+  live (filesystem/Landlock stay startup-only); the gateway service
+  client drives the full pending-rule draft lifecycle (approve → live
+  rule, stale tokens `FAILED_PRECONDITION`); in-cluster service names
+  are DNS-ineligible from a sandbox; the advisor's in-sandbox surface is
+  not shipped on 0.1.5; prover 0.1.5 needs homogeneous network rule sets
+  (`docs/project/spikes/S11-network-policy.md`).
+- Agent configuration storage and API (#85): migration `006` adds
+  `agent_config` (allowed hosts, non-secret env, config/applied versions)
+  and `agent_credentials` (reference rows only — never a credential value);
+  `GET`/`PUT /api/agents/:id/config` (shared may read, owner/admin write)
+  with strict validation — hostname/`*.domain` patterns, `^[A-Z_][A-Z0-9_]*$`
+  env names, reserved names rejected, size limits, and a schema-level guard
+  that rejects secret-shaped values; the response carries
+  `configVersion`/`appliedGeneration`/`restartRequired`. Host policy
+  changes apply live (S11 Q2, 2026-11-02); the store bumps
+  `configVersion`/`restartRequired` only for an `env` change
+  (credentials/approved rules are NOT live and still bump via
+  `bumpAgentConfigVersion` — #85 amendment). The #86 route below is the
+  exception: it additionally bumps when the hosts changed and the
+  sandbox is not running.
+- Agent definitions reference role aliases instead of pinned models:
+  `.omp/agents/*` frontmatter now names `slow`, `plan` or `smol` roles
+  (implementer, boundary-reviewer and acceptance: `slow`; reviewer and
+  verifier: `plan`; blueprint-implementer: `smol`), resolved through the
+  active config or `--config` routing profile. Switching profiles re-points
+  every agent without editing agent definitions.
+- `EnMaaS-free` and `EnMaaS-standard` model-routing overlays: a
+  provider-independent picker-free pool with explicit agent overrides and
+  free-only recovery, plus a restorable original mixed free/paid lineup.
+  Normal defaults and authentication stores remain unchanged.
+- Project-scoped omp model roles and issue-agent defaults for the approved
+  cost-aware gateway trial; a pre-tool safety hook blocks destructive shell
+  operations, agent-run Helm deploys, and direct edits to protected files.
+- Agent runtime lifecycle (#80): `POST /api/agents/:id/{start,stop,recreate}`,
+  all three `requireOwner: false` (owner, shared or admin may trigger
+  them). `agents/runtime.ts` is the only path that creates an agent's
+  gateway sandbox, from the inline create spec (`composeAgentCreateRequest`
+  — image/resources from the harness catalog, merged shared+derived env
+  with `HOME=/sandbox/home` forced last, the 8.3 filesystem policy,
+  providers by reference; `workloadTemplate` is never set). `status`
+  (`off`/`starting`/`running`/`stopping`/`error`) is now projected live
+  from the gateway on every read (`projectAgentStatus`), never stored.
+  `recreate` bumps `generation`, deletes the sandbox, then creates a
+  fresh one — never the reverse order. Agent requestIds add a
+  per-transition discriminator on top of (workspace, agent id,
+  generation) so a repeated stop/start is not silently replayed stale
+  from the gateway's 24 h success cache (ADR-009 amended); a bump-once
+  retry and a stale-replay guard cover a poisoned or stale-replayed
+  create. `DELETE /api/agents/:id` now removes the sandbox first (new
+  `502 agent_runtime_failed` / `504 agent_runtime_timeout`, row and
+  volume left untouched on either). New generated column `sandbox_name`
+  (`agent-<13 hex>`, ≤ 19 chars — the gateway's own routable-name cap)
+  and chart value `agentRuntime.deleteTimeoutMs` /
+  `AGENT_SANDBOX_DELETE_TIMEOUT_MS` (default 45000 ms).
+- Per-agent terminal (#81): `POST /api/agents/:id/term/ticket`
+  (`requireOwner: false`) mints a single-use, 30 s ticket bound to the
+  agent id and the caller's principal snapshot; opens
+  `/term/:agentId?ticket=…`, which re-authorizes against the agent's
+  current row at upgrade (closing the #74 TOCTOU gap for this path) and
+  closes `4409` if the agent is no longer `running`. The harness
+  bootstraps in the agent's `HOME` (omp is started with `--allow-home`,
+  otherwise it moves itself to `/tmp`), in a tmux session named from the
+  agent's stored `sandboxName` and shared by every authorized principal
+  (ADR-004 amended). Frontend: the Open action on an agent card/page
+  navigates to `/agents/:id` (enabled only while `running`) instead of
+  staying permanently disabled; the Terminal tab there hosts the live
+  terminal, with a status-matched empty state otherwise; `Terminal.tsx`
+  gained an exponential-backoff reconnect state machine (1 s base,
+  doubling, capped at 15 s, 5 attempts; its reset rule is corrected
+  by #152, see Fixed).
+- Agents UI (#82): agent list as cards with 5 s polling, empty/loading/error
+  states and status-transition toasts; create, edit and delete modals (the
+  delete data switch maps to `deleteData`). Agent page `/agents/:id` with a
+  Terminal tab (empty until 8.5) and a Sharing tab for owner/admin (user
+  `sub` or group). Start/Stop/Open were disabled pending #80, which wires
+  them up (see above). Any mid-session 401 from the agent API now returns
+  to the login page (`auth:unauthorized`, #106 item 1).
+- Private volume per agent (#79): the backend creates one RWX PVC
+  `agent-<id>` through the Kubernetes API on `POST /api/agents` (waits
+  for `Bound`, rolls back the PVC and the agent row on failure), mounted
+  at `/sandbox/home` by `composeAgentDriverConfig` (OpenShell 0.1.5
+  rejects a mount at `/sandbox` itself — ADR-010 amended), with a
+  per-agent filesystem policy from `composeAgentPolicy`. `DELETE
+  /api/agents/:id` now acts on `deleteData`: `true` deletes the PVC,
+  `false` labels it `agents-jukebox.io/orphaned=true` for a cluster
+  admin to reclaim later. New errors `502 volume_provision_failed` /
+  `volume_delete_failed`. Chart: Role grants `get/create/delete/patch`
+  (no `list`) on `persistentvolumeclaims` for the console ServiceAccount,
+  `agentVolumes.*` values, a new Route `haproxy.router.openshift.io/timeout`
+  annotation (`route.timeoutSeconds`, default 90s) sized to the worst
+  case of create + Bound wait + one GET + rollback, dev-install requires
+  the RWX storage class to bind Immediately.
+- Per-user agent cap and namespace storage quota (#139): `POST
+  /api/agents` now answers `409 agent_limit_reached` once a non-admin
+  caller owns `agentLimits.maxPerUser`/`AGENT_MAX_PER_USER` agents
+  (default 5, 0 = no cap, admins exempt), enforced by a row-locked
+  count-then-create inside the same database transaction
+  (`createAgentWithinLimit`). An optional, chart-owned namespace
+  `ResourceQuota` (`storageQuota.*`, on by default in dev-install)
+  backstops the cap across all users and the infra PVCs sharing the
+  namespace; a create a quota rejects now answers `507
+  storage_quota_exceeded` instead of the generic `502
+  volume_provision_failed`. Runtime adjustment of the cap by a portal
+  admin is tracked separately as #141.
+- Agent API (#78): `GET`/`POST /api/agents`, `GET`/`PATCH`/`DELETE
+  /api/agents/:id`, `PUT /api/agents/:id/shares` behind the session
+  gate. Every by-id route goes through `loadAgentForUser` (owner, admin,
+  shared): strangers and malformed ids get 404, and shared principals
+  get 403 on rename/description, delete and shares. `status` is `off`
+  until 8.4; `deleteData` is required and acted on by 8.3;
+  `storageMode: shared` answers `shared_volume_not_registered` until the
+  registry (#92). Store: `listAllAgents`, `AgentNotFoundError`. Routes
+  in `docs/architecture/api.md`; ADR-011 amended.
+- Migration `004-agents.sql` (`agents`, `agent_shares`), `agent-store`
+  (create/get/update/delete, single-query visibility for owner ∪ user
+  share ∪ group share, atomic `replaceShares`), shared types `Agent`,
+  `AgentShare`, `StorageMode`, `PrincipalType`, `AgentStatus`,
+  `AGENT_ID_PATTERN` (#77).
+- Spike records S13, S14 and S15 (`docs/project/spikes/`), the M6
+  spikes S-A (harness images under the launch path), S-B (Stop/Start
+  continuity) and S-C (first MaaS call per harness), copied from the
+  gitignored plans with their verdicts; code comments and S8 now point
+  at them, and the dev-install scripts cite ADR-014 instead of a
+  gitignored blueprint.
+- M6 decision records: ADR-014, the dev environment is code — platform
+  profiles and templates change only through `infra/dev-install` and the
+  backend ops CLI, the Keycloak realm is reconciled per resource (never
+  `partialImport`), secrets move by pipe only, and the ops CLI prints ids
+  and counts only. ADR-004 amended: the #70 CLI shims are compile-time
+  literal shell functions that read the inference env at run time and
+  fall back to the bare CLI. ADR-012 amended: a credential env var is
+  named what the CLI reads natively, profile `binaries` list the real
+  egress executable (`/usr/bin/node-24` for qwen), and a rename needs
+  the provider deleted and re-created after the profile update.
+  ADR-013 amended: the console image is built by CI only (#115), the
+  registry token is a BuildKit secret, and `console.image.tag` has no
+  default.
+- MaaS inference wiring per harness (#70): two optional shared-env keys
+  (`JUKEBOX_LLM_BASE_URL`, `JUKEBOX_LLM_MODEL`, `MAAS_MODEL` in
+  dev-install) drive a backend-derived per-harness template env
+  (`apps/backend/src/launch/inference-env.ts`) and fixed CLI shims in
+  the term bootstrap's wrapper script for qwen, codex and omp
+  (`apps/backend/src/term/bootstrap.ts`). The six provider profiles are
+  committed under `infra/openshell/profiles/` (no secret values).
+  Verified live with gemma4: ompbox, ocbox and qcbox answer and run
+  tool calls (qcbox after its provider was recreated with
+  `OPENAI_API_KEY`); cxbox answers but its tool-call turn hangs (#125); ccbox is
+  wired but deferred to #124 (MaaS's `/v1/messages` stream never
+  terminates, `docs/project/lessons.md`).
+- Dev-environment install recipe (#118): `infra/dev-install/install.sh`
+  converges a namespace through `check`/`namespace`/`controller`/
+  `gateway`/`realm`/`oidc-secret`/`oidc-enable`/`console-secrets`/
+  `console`/`profiles`/`templates`/`verify`, reconciling the Keycloak
+  realm per resource (never `partialImport`) and the six provider
+  profiles/templates through a new backend ops CLI
+  (`apps/backend/src/ops/`), run inside the console pod. No secret
+  value is ever an argument, printed, or written under the repo.
+  `shellcheck -x` on the recipe scripts joins the quality gate, and CI
+  runs the recipe's unit tests (`infra/dev-install/lib/*.test.sh`).
+- Console image CI (#115): `console-image.yml` builds and pushes
+  `quay.io/rh-aiservices-bu/agents-jukebox` on `vX.Y.Z` tags and on branch
+  dispatch (`<branch-slug>-<shortsha>`), registry token as BuildKit
+  secret only, digest in the job summary.
+- Per-harness network baselines (#71): `packages/shared` exports
+  `HARNESS_NETWORK_BASELINE`, `HARNESS_NETWORK_BASELINE_COMMON` and a
+  `harnessNetworkBaseline()` helper, derived from ccbox's
+  `firewall-domains*.txt` (provenance commit recorded in
+  `network-baselines.ts`), with a documented refresh script. Data only —
+  M9 (9.3) composes it into the effective policy.
+- PostgreSQL store (#73): `pg` pool, `DATABASE_*` env, advisory-locked
+  numbered migrations at startup (fails loud), `postgresql.*` chart values
+  (StatefulSet + PVC + Service, existing-Secret password, `externalUrlSecret`
+  alternative), CI Postgres service container.
+- Keycloak login on the console (#74): OIDC Authorization Code + PKCE
+  flow (`src/auth/`), an HttpOnly signed session cookie (`@fastify/jwt`,
+  8h default, `AUTH_SESSION_HOURS`), `GET /api/auth/{info,login,callback,me}`
+  and `POST /api/auth/logout`, a single global gate rejecting every
+  `/api/*` route except health and the four public auth routes plus an
+  Origin/CSRF check on unsafe methods, admin role from the
+  `AUTH_ADMIN_GROUP` groups claim, and short-lived single-use tickets
+  (`POST /api/term/ticket`, 30 s, in memory) authenticating `/term`
+  websocket upgrades before the handshake. Migrations `002-users.sql`
+  (upserted at login) and `003-oauth-states.sql` (login state + PKCE
+  verifier, consumed once). The backend refuses to start without a
+  complete `AUTH_*` block.
+  `console.auth.*` chart values (existing-Secret session/client secret
+  references only), `docs/architecture/keycloak-configuration.md` and
+  `deployment.md` updated for the console client's redirect/post-logout
+  URIs and web origin.
+- sardeenz-pattern UI shell (#75): `App.tsx` gates on connection and auth
+  state, then renders the masthead (theme toggle, notification badge,
+  user menu) and sidebar nav over `react-router` 7 (declarative mode),
+  with `ProtectedRoute` guarding `/agents` and the admin-only
+  `/administration`, a `Login` page driving `/api/auth/login` and
+  surfacing every `auth_error` notice, a full-page `AccessDenied` for a
+  403 session and a section one for a role mismatch, and `NotFound` for
+  unmatched paths. Ported `ConnectionContext` (backoff health polling),
+  `AuthContext` (session/expiry tracking against `/api/auth/*`) and
+  `NotificationContext` (deduped notifications and toasts,
+  `NotificationDrawer`, `AlertToastGroup`) from sardeenz onto React 19 +
+  `fetch`. Theme preference is the SPA's only `localStorage` key
+  (`agents-jukebox-theme`); the session stays solely in the HttpOnly
+  cookie.
+
+### Changed
+
+- Docs sweep (#96, M11): the current prose now describes the shipped
+  system — the `[M6]`–`[M10]` milestone markers stripped from
+  `docs/architecture/overview.md` (including its header paragraph and
+  the S12-settled service-exposure wording, now "once #113 wires it"), the
+  backend AGENTS.md module layout stated as implemented instead of
+  target, invariant 6's template-era clause replaced with the inline
+  create spec, and CONTRIBUTING § Quality gate no longer claiming a
+  CI docs gate (the pre-commit hook plus the local markdownlint run
+  are the backstop). ADR-010/ADR-012 status lines carry the #183 /
+  #177 amendments and the 2026-11-12 post-probe verdict; ADR-011 and
+  ADR-013 gained their live-verified dates.
+- Bounded console→gateway RPCs and PostgreSQL queries (#181, M10.5):
+  every gateway facade call now carries a per-call deadline
+  (`GATEWAY_RPC_TIMEOUT_MS` 15000 for reads/lists and the
+  start/stop/delete admission legs, `GATEWAY_RPC_CREATE_TIMEOUT_MS`
+  30000 for create/import/update; the two interactive exec streams stay
+  unbounded by design) — a deadline abort on a mutating RPC classifies
+  as 409 `agent_busy` (outcome uncertain, no automatic second attempt),
+  and `listSandboxes`/`updateNetworkPolicy` moved to deadline-bounded
+  raw RPCs with per-page loop defenses. The PostgreSQL pool sets
+  `statement_timeout`/`idle_in_transaction_session_timeout`
+  (server-side) and `query_timeout` (client-side) from
+  `DATABASE_STATEMENT_TIMEOUT_MS` (10000) /
+  `DATABASE_IDLE_TX_TIMEOUT_MS` (5000) / `DATABASE_QUERY_TIMEOUT_MS`
+  (30000). Migrations run on a dedicated pool exempted from the workload
+  `statement_timeout` (startup `options` GUC, no client query timer) so
+  the advisory-lock wait and migration DDL stay unbounded. All knobs
+  env/Helm-tunable (`agentGateway.*`, `console.database.*TimeoutMs`),
+  fail-loud on invalid values.
+
+- M8 wrap-up triage (2026-10-30): #150 and #143 moved to the M9
+  milestone; #121 and #152 subitem 3 confirmed obsolete (closure
+  pending user instruction); #119/#133/#134/#135 stay on the backlog
+  per the 2026-10-27 decisions; #153 stays open (qwen and codex proven,
+  Claude blocked by #160). PR #161 merged: the #156 operator runbook is
+  now on `milestone/m8-agents`.
+- CI's Test job installs tmux for the term-bootstrap tmux test (#154).
+- Docs only (#153, open): `lessons.md` and phase-3 row 8.5 record the
+  first-run harness-cwd probe on console rev 32 — qwen passed, codex
+  cwd-only (file unproved), claude exited 1 (cwd and file unproved) —
+  plus the bounded #119 Codex package observation, the #122 normal-detach
+  ERROR baseline and the sandbox CR surviving Stop.
+- Record corrected Codex cwd/file proof; Claude remains blocked (#153).
+- Documentation (#156): operator CLI runbook in
+  `docs/architecture/deployment.md` for read-only discovery and the
+  manually approved single-name delete of foreign-name-conflicting and
+  pre-agent legacy gateway sandboxes, with a storage check of each
+  sandbox's `Sandbox` resource; deleting `repos-pvc` now also requires
+  every gateway sandbox's stored volumes to be readable and clear, not
+  only running pods, and the chart's `NOTES.txt` points to that
+  procedure instead of printing a pod-only recipe;
+  `docs/architecture/api.md` links the agent-delete 409
+  `sandbox_name_conflict` error to the runbook.
+- Legacy sandbox routes are admin-only (#80, ADR-011 amended):
+  `/api/sandboxes*` (list, get, logs, stop, start, delete) and `POST
+  /api/term/ticket` now require `AUTH_ADMIN_GROUP` membership (403
+  `forbidden` otherwise) — before #80 these operated on any sandbox
+  name with only a session check, harmless while no agent sandbox
+  existed, but an authorization gap (invariant 8) once #80 creates them.
+  No frontend code calls these routes.
+- The legacy name-based terminal (`POST /api/term/ticket` +
+  `/term/<name>`) stays admin-only until 8.7 (#83) retires it; the
+  per-agent terminal (#81, above) is the one regular users reach now.
+  `Terminal.tsx`'s props are now a discriminated union (`agentId` +
+  `label` for the agent path, `sandboxName` for the legacy path — the
+  `wsUrl` prop is gone, the component builds the URL itself from the
+  target).
+- ADR-010 amended (#79): the agent volume mounts at `/sandbox/home`,
+  not `/sandbox` itself — OpenShell 0.1.5 rejects a caller mount at the
+  workspace root; the inline create spec (8.4) sets
+  `environment.HOME=/sandbox/home` instead.
+- CI runs on PRs into `milestone/**` branches too (`ci.yml`); until now
+  only PRs into `dev` and `main` were gated, and milestone PRs relied on
+  the local gate or a manual `workflow_dispatch`.
+- Root `AGENTS.md` (M6 wrap-up): invariant 5 pins harness images as
+  `<box>:<tag>@sha256:<digest>`, invariant 6 covers the derived inference
+  env and its template baking until M8, the index lists
+  `infra/dev-install/README.md`, and the instructions name the live-check
+  method (Keycloak login, API launch, `/term` over a WebSocket; one
+  sandbox at a time, no deletes in unattended runs).
+- The `m8-ccbox-claude-maas` and `m8-qcbox-qwen-maas` provider profiles'
+  credential env var renamed to `ANTHROPIC_AUTH_TOKEN` and
+  `OPENAI_API_KEY` (#70), matching what Claude Code and qwen read
+  natively. This **requires re-creating those two providers** on any
+  install that already has them (`infra/dev-install/providers.md` §4b);
+  the qcbox profile also now allows `/usr/bin/node-24` (qwen is a node
+  script, so that is the executable that actually opens the egress
+  connection).
+- Helm chart `console.image.tag` is now required (#118): no default —
+  rendering or upgrading without it fails loudly instead of resolving
+  to the stale, nonexistent `"0.3.3"` placeholder. Added an optional
+  `console.image.digest` pin (renders `repo:tag@digest`), and the repos
+  PVC now carries `helm.sh/resource-policy: keep` so it survives a
+  `helm uninstall`.
+- Launch starts the harness in the terminal's tmux session (#69). The
+  term bootstrap starts a worker sandbox's harness CLI (via a fixed
+  per-harness wrapper script, cwd'd into the repo) instead of a bare
+  login shell; on harness exit the pane drops to a login shell, with no
+  auto-restart. The attach target becomes `=<name>:`, fixing terminal
+  attach for a repo name containing `.`. Non-worker sandbox names are
+  unaffected.
+- Harness images usable by the arbitrary sandbox uid (#68, M6 6.1).
+  `guimou/ccbox#86` pre-creates each harness's exact state dirs under
+  `/sandbox` at 0777 (manifest `/etc/codebox/sandbox-state-dirs`,
+  matching `HARNESS_STATE_DIRS`, now ocbox's full four-dir XDG set and
+  ompbox's whole `~/.omp`), relocates `claude` and omp natives under
+  `/usr/local` (Landlock needs `/home` ungranted), and restores
+  sandbox-only env via `/etc/profile.d` (`CLAUDE_CONFIG_DIR`,
+  `PI_NATIVES_DIR`, the autoupdater opt-outs) behind the
+  `OPENSHELL_SANDBOX` guard. `DEFAULT_HARNESS_TEMPLATES` and
+  `DEFAULT_CLONE_TEMPLATE` (`config.ts`) now pin all five images by
+  `tag@sha256` digest (invariant 5, regex-tested): ccbox 2.1.303-1,
+  ocbox 1.19.3-1, qcbox 0.25.3-1, cxbox 0.163.0-1, ompbox 18.12.2-1.
+  `deployment.md` documents the re-seed one-liner for bumping a pin on
+  an already-deployed console. omp's tree-sitter grammar downloads now
+  soft-fail against the read-only natives dir (tracked follow-up, #117).
+- OpenShell upgraded to 0.1.5 (#109): `@nvidia/openshell-sdk` `^0.1.5`;
+  `deployment.md` step 3 installs chart 0.1.5 with the gateway's
+  `fsGroup`/`runAsUser` nulled so `restricted-v2` assigns the namespace
+  uid; deployment, Keycloak, overview and lessons docs pinned to 0.1.5.
+  No console code change: the console sets no template pod labels or
+  annotations, which 0.1.5 now rejects unless allowlisted.
+- **Project redirection to the agent portal (Phase 3).** The product is
+  an organizational portal where users log in, create, share and work
+  with persistent agents, not a stateless `<harness>-<repo>` launcher.
+  New decisions ADR-010 (agent entity + private volume), ADR-011 (users,
+  ownership, sharing, admin group), ADR-012 (credential relay, curated
+  exposure), ADR-013 (single image, PostgreSQL, sardeenz UI pattern);
+  ADR-002/003/005/008 superseded, ADR-006/009 amended. Plan in
+  `docs/project/plans/phase-3.md` (M6–M11), roadmap and status
+  rewritten, verified platform facts collected in
+  `docs/project/lessons.md`, invariants 2–4 reworded and invariant 8
+  added in `AGENTS.md`. No code changes in this entry.
+- **Single console image (#72, ADR-013).** The backend serves the built SPA with
+  `@fastify/static` (SPA fallback outside `/api`, `/term`, `/assets`; hashed assets
+  `immutable`, `index.html` `no-cache`; `STATIC_DIR` override); unknown routes return
+  `{ error: { code: 'route_not_found' } }`; health moved from `/health` to `/api/health`.
+  One repo-root `Dockerfile` (pnpm + turbo, registry token as a build secret mount) builds
+  `quay.io/rh-aiservices-bu/agents-jukebox:<version>`. Chart: one Deployment/Service
+  (`<release>-console`) and the Route pointing at it; values `backend.*` renamed
+  `console.*` (a stale `backend:`/`frontend:` overlay fails the render); `NOTES.txt`
+  moved under `templates/` so Helm renders it.
+- **Deployment docs for the single release (#76).** `deployment.md` =
+  fresh-namespace runbook (one namespace = gateway + console, install
+  order as copy-paste steps, console topology, gateway service
+  credential, login symptoms, gotchas with the clone-era ones dropped,
+  walk-through + record + teardown); `keycloak-configuration.md` =
+  backend code flow (redirect/post-logout URIs per origin incl. local
+  dev, public or confidential client, groups mapper *Add to ID token*,
+  `agents-jukebox-admins`, Keycloak logout confirmation), ADR links
+  fixed; CONTRIBUTING local login (`AUTH_PUBLIC_URL=http://localhost:5173`,
+  redirect URI, session secret outside the repo, #103 workaround); chart
+  description/comments and NOTES repos-PVC text refreshed (#99 items 17,
+  20–23).
+
+### Removed
+
+- The repo-centric code (#83, M8 item 8.7): `GET /api/repos`,
+  `POST /api/repos/clone` and its status route, the orphan-clone sweeper,
+  `/api/sandboxes*`, `POST /api/term/ticket` and the `/term/<name>`
+  upgrade (all 404 now; the ticket binding has the single `kind: 'agent'`
+  variant); the `repos-pvc` template, the console's repos mount, the
+  `GIT_PROVIDER_NAME`/`REPOS_ROOT` env and the `reposPvc`,
+  `console.repos` and `console.openshell.gitProviderName` values; the
+  dev-install `seed-repos` step; the frontend `TerminalPage`
+  (`/terminal/:name`), `SandboxPanel`/`SandboxDetail`, `sandboxStore`
+  and `workers.ts`; and the shared `REPOS_MOUNT_PATH`, `RepoSummary`,
+  `*_LABEL_KEY` and worker/clone naming exports. The console no longer
+  reaches legacy Phase 0-2 sandboxes; remove them with the `openshell`
+  CLI.
+- Sandbox templates (#80, ADR-014 amended): `seedHarnessTemplates` and
+  the six console-owned templates (five harnesses + `repos-clone`) are
+  gone — every agent sandbox is now created inline. `POST
+  /api/sandboxes/launch` and `GET /api/sandboxes/:name/status`
+  (`launch/launch.ts`) are deleted (404). The ops CLI drops its
+  `templates` subcommand (`<profiles|status>` only) and the dev-install
+  `templates` install step is removed (`ALL_STEPS`/`VALID_STEPS`/
+  `verify` no longer mention it). Note: the clone flow
+  (`repos/clone.ts`) still references the removed `repos-clone`
+  template and is broken on a fresh install until 8.7 removes it; not
+  reachable from the current UI.
+- The `command` launch body field (#69, ADR-009 as amended): a body
+  carrying a `command` key at all (including `null` or `[]`) now gets
+  400 `invalid_command`. `deterministicLaunchRequestId` drops to 4
+  hashed fields (workspace, sandboxName, harness, repo) — every launch
+  requestId changed once at this deploy.
+- nginx frontend image (`apps/frontend/Dockerfile`, `apps/frontend/nginx.conf.template`),
+  `apps/backend/Dockerfile`, the `frontend-*` chart templates and `frontend.*` values.
+- `components/ConsoleShell.tsx` (#75): replaced by the sardeenz-pattern
+  shell built into `App.tsx`/`AppBrand.tsx`. `SandboxPanel`/`SandboxDetail`
+  are no longer mounted by `App.tsx` (kept with their tests; M8 item 8.6
+  re-hosts them inside the agent page).
+
+### Fixed
+
+- Per-agent lifecycle/config operations (#179) serialize behind a
+  per-agent lock: DELETE, start/stop/recreate and the config PUT can no
+  longer interleave on one agent — a delete racing a start can no longer
+  orphan a sandbox, and overlapping config PUTs can no longer leave the
+  sandbox older than the database. New env `AGENT_LOCK_WAIT_TIMEOUT_MS`
+  (chart value `agentRuntime.lockWaitMs`, default 30000, range
+  1000-80000); a contended operation answers `409 agent_busy` once its
+  wait for the lock exceeds the bound — and the 409'd operation is
+  CANCELLED, not deferred: its queued work never runs after the 409, so
+  the client-visible refusal is authoritative and a retry starts fresh.
+  A config PUT also re-reads the config row immediately before stamping
+  it applied (the #171 re-check-before-write pattern), so a concurrent
+  credential bump landing mid-apply is never stamped applied with no
+  pending signal, and start/stop answer their 202 bodies from a
+  post-lock re-read of the row.
+- Credential `hosts` are now checked against the administrator's network
+  ceiling at both boundaries (#177): `POST /api/agents/:id/credentials`
+  answers `400 credential_host_refused` (or `502
+  credential_ceiling_unavailable` when the ceiling cannot be read) before
+  any row or provider exists, and recreate attaches a stored credential
+  provider only when every one of its hosts is inside the ceiling
+  (all-or-nothing per row, warn on skip); the effective-policy and admin
+  reports list credential hosts as source `credential`, provenance-only
+  (never a composed rule). A blocklisted host is refused even under an
+  open `['*']` ceiling (#91 deny precedence).
+- Network-request approval now refuses what the console cannot represent
+  (#178, M10.5): `getDraftPolicy` projects each proposed endpoint's review
+  fields (`allowedIps` verbatim/64-bounded on the wire,
+  `enforcement`/`tls`/`access` as proto enum names with an
+  `unknown_<code>` fail-closed fallback, L7 `rules` as a count) and the
+  approve route answers `400 network_request_unapproved_field` for EVERY
+  caller, admins included, before the decision RPC, nothing recorded (no
+  gateway field filter exists; `agent_approved_rules` has no delete path;
+  S11 Q1 probes 9/10). The refusal is an ALLOWLIST of the composer's
+  emitted shape (round 1): any populated proto field outside
+  `{host, port(s), protocol '', tls UNSPECIFIED, enforcement ENFORCE,
+  access UNSPECIFIED, no rules, no allowedIps, advisorProposed}` refuses
+  — credential bindings, the uninspected-credential escape hatch, SigV4
+  signing, L7 deny rules and path/query controls included — so a new
+  gateway field fails closed instead of riding a live merge unshown; the
+  wire's `allowedIps` list is capped at 64 entries with an `…` marker.
+  The review list carries the fields
+  (`unapprovableFields` + per-endpoint values, omitted when at the
+  composer default) and disables Approve with a naming badge; the approval
+  copy now states the live merge (S11 Q4) instead of the stale
+  ceiling-re-applies claim.
+
+- Agent creates on a registered shared volume whose PVC no longer exists
+  (#214) now answer `400 shared_volume_pvc_missing` in milliseconds instead
+  of a start-time gateway 502: the create path re-checks the registered
+  claim's existence (the same lookup the registration route performs) after
+  the registry-row check, fail-closed — a failed PVC lookup answers `500`
+  and no agent row is ever committed against storage of unknown existence.
+  Attachability stays the registration route's check, binding stays
+  deliberately unchecked (the admin's promise), and the gateway's
+  start-time admission owns both at start.
+- The presence tap file is now named with the literal pane id (#215):
+  the wrapper's `pipe-pane` cat command was single-quoted, so
+  `$TMUX_PANE` in the path was expanded by the tmux server's pipe child —
+  which on the gateway exec path has no `TMUX_PANE` — leaving
+  `/tmp/jukebox-presence-<sb>-.tap` where the presence collector reads
+  `…-<sb>-%0.tap`: no presence updates from a fresh session without a
+  manual pipe install. The cat command is double-quoted instead, so the
+  wrapper shell (where the `-t` target proves `TMUX_PANE` is set)
+  resolves the pane id at install time and the pipe child cats a fixed
+  literal path. Sessions started before the upgrade keep the old tap
+  until their next Stop/Start.
+
+- PF utility classes were inert on agent cards: the frontend never
+  imported `patternfly-addons.css`, so `pf-v6-u-*` helpers (the sr-only
+  state-age prefix, `text-color-disabled`) rendered unstyled (#204). The
+  addons stylesheet is now imported after `patternfly.css` (correct
+  cascade order) — also enabling previously dead utilities elsewhere
+  (`font-family-monospace` on the policy panel, `ml-sm`/`pt-md` on the
+  agent page); and the harness chip lost with the #203 card rework is
+  restored. The 12.5 `last_activity_at` stamp is now written by BOTH
+  presence-tier writers, each CASE-guarded on its own state word, so a
+  manifest-tier verdict reports its own entry time instead of leaking
+  the reported tier's stamp (or an always-fresh report time). The
+  manifest sweep is also precedence-aware (#204 round 3): a non-volatile
+  reported `done`/`error` is projected indefinitely by the resolver, so
+  the collector skips the sweep for one — a manifest verdict can never
+  win precedence there, and sweeping anyway would move the shared stamp
+  and re-flip the card's "Done, unseen" marker with a reset age.
+
+- Live terminal sockets are cut when their authorization is revoked
+  (#150). Every socket that completes its `/term/:agentId` upgrade is
+  registered in memory under `(agentId, sub)` with its ticket's principal
+  snapshot and re-checked once against a fresh agent row at registration;
+  `PUT /api/agents/:id/shares` and `DELETE /api/agents/:id` then re-decide
+  that agent's sockets with the connect-time `decideAgentAccess` table and
+  close every socket the fresh row no longer authorizes with the new
+  shared close code `4403` `TERM_CLOSE_REVOKED` before the response — the
+  bound is the revoking request itself, not the next manual reconnect.
+  The re-check covers the DB-derived entitlements (owner, user shares,
+  group share rows; a deleted agent closes every socket of the agent) and
+  not session-derived ones: a `groups` membership change still takes
+  effect at the next login, and an admin whose ticket snapshot carries the
+  flag keeps the bypass for as long as that socket stays open (the
+  snapshot is never refreshed; a reconnect re-mints from the session
+  token), so an admin socket on an agent it does not own
+  is not closed by a shares replacement. Only an OPEN socket may write:
+  frames a peer sends after the `4403` close frame are dropped before the
+  PTY. A re-check whose store read fails closes nothing and logs one warn
+  record (fail-open; the socket then survives until the next
+  shares-changing request or its own close — there is no timer). The
+  browser shows the existing not-shared
+  message with no automatic retry for `4403`. The registry is in memory
+  per pod, like the ticket store (one replica until #101). Documented in
+  `overview.md` § Terminal frame protocol (Live revocation), `api.md` and
+  the ADR-011 closing amendment (D12).
+- A normal terminal detach no longer logs an error (#122). When the
+  bridge itself ends a running terminal session (a `detach` frame, the
+  idle close, or the client closing or dropping the socket, also after a
+  websocket error), the resulting `canceled` is logged at debug, with
+  the code and without the error object or stack. Every other rejected
+  `done` the bridge observes on a running terminal session is still
+  logged at error level with the error, also when it arrives after the
+  socket closed, and so is a `canceled` the bridge did not ask for (a
+  gateway-side cancel or deadline). A dedicated regression case preserves
+  that error record on its own, for a failure only `done` reports
+  before the client leaves, while the output pump has not read it yet
+  and so cannot report it. The websocket error itself stays at
+  error level; frames, close codes and the tmux session are unchanged.
+  At `b2efde5` (2026-10-29), host checks passed 46 terminal cases and an
+  isolated backend/WebSocket/Pino smoke with a fake gateway and IdP.
+  This is not deployed or PostgreSQL-CI proof: the last live measurement
+  (2026-10-27, before this change) logged 19 of 19 normal detaches at
+  error level with a stack.
+- Terminal reconnect and upgrade bounds (#152): an attach that redraws
+  and then drops no longer refills the automatic reconnect budget. The
+  attempt counter now resets only after a socket has stayed open for
+  15 s, and output, resizes and keystrokes do not count, so a flapping
+  bridge reaches the give-up banner after five retries. A manual
+  Reconnect still starts a fresh budget. The `/term/:agentId` upgrade now
+  waits at most 5 s for its fresh-row authorization read, then answers a
+  raw `503 agent_lookup_timeout` and closes the socket; a late result is
+  ignored and the ticket stays consumed. This bounds the socket only, not
+  the database work: the lookup is not cancelled, the pool sets no query
+  or statement timeout, and a lookup still waiting for a pool client is
+  bounded only by the pool's connection-acquire timeout. The legacy-page
+  item of #152 is obsolete: #83 removed that page and its mint route.
+- A window or pane opened later in an agent terminal (`C-b c`, `C-b %`)
+  now gets the harness CLI shim (#154): the bootstrap sets the per-agent
+  tmux server's `default-command` to define the same compile-time-literal
+  function before the login shell. Before, a hand-started omp there
+  lacked `--allow-home`/`--model` and moved to `/tmp`, off the agent
+  volume. Sessions started before the upgrade get it at their next
+  Stop/Start.
+- Terminal attach for a repo name containing `.` (#69): the attach
+  target was `-t <name>`, which tmux 3.7c parses as a pane reference for
+  a dotted name and fails; it is now `-t '=<name>:'` (exact match,
+  session only). Such a repo still cannot be launched: the gateway
+  rejects `.` in sandbox names (#121).
+- `/term` upgrade listener no longer crashes the console (#102, fixed by
+  #74): request-target parsing is guarded, every upgrade socket gets an
+  `'error'` listener before any write, a rejected socket is destroyed
+  instead of written when the peer is gone, and a bad frame or a reset
+  during the exec bootstrap no longer crashes or leaks the exec.
+- Vite dev proxy key is `/term/` (trailing slash) instead of `/term`:
+  Vite matches proxy keys by prefix, so the bare key also sent the SPA
+  route `/terminal/<name>` to the backend in `pnpm dev` (#75).
+- Dev-install trial findings (#118), from a fresh-namespace run on a live
+  cluster: the SCC uid-range jsonpath never matched on oc 4.22.18
+  (escaped-dot form), `grep -q` on the gateway log died under
+  `set -o pipefail` on SIGPIPE from a still-writing `oc logs` even when
+  the match was found, `_ensure_console_secret` (and three similar
+  lookups) died under `set -e` the moment the looked-up resource
+  legitimately didn't exist yet, `controller` never reported `unchanged`
+  and re-wrote the live controller's managedFields on every run (now
+  gated on a read-only `oc diff --server-side`), and the Keycloak test
+  user was created without a name, forcing Keycloak's "Update Account
+  Information" prompt at first login. A re-verify on the fix branch
+  found four more: the test user's name still tripped Keycloak's
+  person-name validator on a stray `(`/`)`, the new `oc diff
+  --server-side` gate died instead of skipping on a fresh cluster
+  where `agent-sandbox-system` doesn't exist yet, `helm pull`'s own
+  "Pulled:"/"Digest:" stdout (helm 4) corrupted the captured gateway
+  chart path and broke `gateway` with "invalid chart URL format", and
+  `check` didn't require `diff`, which `oc diff` now needs.
+
+### Upgrade notes
+
+- Upgrading a release that still rendered `repos-pvc` (#83): the `repos-pvc` template
+  is gone, but the live claim carries `helm.sh/resource-policy: keep`, so
+  it stays in the namespace, untracked and still counted by
+  `storageQuota`. Delete it by hand once no legacy sandbox mounts it (see
+  `docs/architecture/deployment.md`, "Upgrading a release that rendered
+  `repos-pvc`"). Verified live: the upgrade kept the claim's UID, and a
+  `helm rollback` re-adopted the same claim.
+  Old overlays still carrying `reposPvc`, `console.repos` or
+  `gitProviderName` are ignored. The `github-clone` provider on an
+  existing gateway is harmless and may be deleted.
+
+### Known issues
+
+- The single-release deploy, the Keycloak login round-trip and admin
+  detection ran on the dev cluster during M6. Still pending: the #118
+  install on a new cluster (which replaces the #76 fresh-namespace
+  walk-through) and the remaining checks in `docs/project/status.md`
+  § Verify on cluster / host.
+- `pnpm dev` does not pass `DATABASE_URL` to the backend under turbo strict
+  env mode (#103); start the backend outside the root dev task.
+- `/term` tickets live in memory per pod: the console must run one
+  replica (#101).
+- Sessions are stateless JWTs with no server-side revocation; logout
+  without `id_token_hint` shows Keycloak's logout confirmation page;
+  `/api/auth/login` is not rate-limited (#105).
+- The SPA does not yet react to a mid-session 401 (only the expiry timer
+  returns to login) and responses carry no CSP header (#106).
+- A PostgreSQL server with a private CA cannot be verified: the chart has
+  no CA bundle mount (#107).
+- ccbox cannot get an answer from MaaS: `/v1/messages` never ends its
+  stream and Claude Code hangs (#124).
+- cxbox tool-call turns hang on MaaS `/v1/responses` (#125); codex's
+  bubblewrap sandbox cannot run under OpenShell and it copies ~430 MB
+  per start (#119).
+- omp's tree-sitter grammar downloads fail against the read-only natives
+  dir (#117).
+- Launch returns 500 for a repo name with `.` or `_` (#121); a sandbox
+  delete through the Route can return 504 although it completes (#122).
+- Harness state and the tmux session do not survive Stop/Start (agent
+  volume, M8 8.3).
+- M7 hardening and doc lows from the #72/#73 reviews and the drift checks
+  (#99): items 1–29, partly fixed (14 and 17–23 fixed, by #74–#76 and
+  later doc fixes; the rest open).
+- PostgreSQL has no NetworkPolicy restricting ingress to the console pod
+  (#100).
+
+## [0.3.3] — 2026-10-22
+
+### Added
+
+- Sandbox resume (#64): a stopped sandbox's Kubernetes CR persists
+  (`SandboxSuspended`) and the gateway exposes a `startSandbox` RPC —
+  the console now surfaces it end to end: a `startSandbox` facade
+  member (the #61/#62 bump-once pattern on a poisoned requestId), a
+  `POST /api/sandboxes/:name/start` route (202), and a Start button on
+  `stopped` rows (confirmation modal, Start renders only on stopped
+  rows). ADR-009 §4 (D7) AMENDED: `stopped` is resumable; delete
+  remains the fresh-sandbox/recovery path.
+
+### Changed
+
+- Version 0.3.3 across all four surfaces (Chart.yaml
+  `version`/`appVersion`, the three workspace package.json versions,
+  both image tags): the live 0.3.2 backend image predates the resume
+  feature (#66 merged after the 0.3.2 build), so the tag is not
+  reused — the Start button ships in a fresh 0.3.3 backend build.
+
+## [0.3.2] — 2026-10-21
+
+### Fixed
+
+- Stop button on previously-stopped pairs: the facade's `stopSandbox`
+  now retries once with a fresh non-deterministic requestId on the
+  gateway's `no longer replayable` rejection (the launch twin of the
+  #60 fix, #61 covered the launch surface) — clicking Stop no longer
+  fails silently.
+- Deployments never rescheduled on a rebuilt image: both Deployments
+  now carry a per-upgrade `agents-jukebox.io/deploy-rollout`
+  annotation (`randAlphaNum`) and `imagePullPolicy: Always` — the quay
+  tags are mutable (a rebuild + push at the same tag changes the
+  digest under an unchanged image string), so `IfNotPresent` + an
+  unchanged template never triggered a rollout. Every `helm upgrade`
+  now reschedules the pods with the new digest.
+
+### Changed
+
+- Version 0.3.2 across all four surfaces (Chart.yaml
+  `version`/`appVersion`, the three workspace package.json versions,
+  both image tags): the quay `backend:0.3.1` tag predates the stop
+  fix, so the tag is not reused — the fix ships in a fresh 0.3.2
+  backend build.
+
+## [0.3.1] — 2026-10-21
+
+### Fixed
+
+- Launch-form Selects (UI findings from the wave-3 launch-flow
+  validation): the Harness and Editor toggles were `variant="plain"`
+  Buttons rendering as floating bare text — both are now PatternFly
+  `MenuToggle` components (controlled `isOpen`/`onOpenChange`,
+  `isExpanded`, `aria-haspopup=listbox`; the editor stays disabled
+  while the command field is empty), and the Harness menu's five
+  options now carry their names as children (they rendered empty
+  rows). Verified in a real browser against the dev server + live
+  gateway.
+
+### Changed
+
+- Version 0.3.1 across all four surfaces (Chart.yaml
+  `version`/`appVersion`, the three workspace package.json versions,
+  both image tags): the quay `frontend:0.3.0` tag predates the Select
+  fix, so the tag is not reused — the fix ships in a fresh 0.3.1
+  frontend build.
+
+## [0.3.0] — 2026-10-21
+
+### Added
+
+- M5 wave 2 (issue #52) — OIDC enable on the dev gateway: the `openshell`
+  release flipped to OIDC auth mode against the realm `agents-jukebox`
+  (the S1 §7 `--set-string` command with the three explicit-empty role
+  keys), the backend 0.3.0 image carrying the #51 bearer credential
+  deployed BEFORE the enable, and every leg verified live — console
+  end-to-end through the new bearer credential (repos/sandboxes/launch/
+  poll/stop all 200/202, zero status-16 rejections after the in-run
+  audience fix), the Route browser path (SPA 200), `/healthz` 200, and
+  the authenticated CLI `whoami` (device grant, `Provider: oidc`); the
+  revert leg recorded, not executed; the run-notes checklist fully
+  ticked.
+- M5 wave 3 (release prep, issue #53) — version 0.3.0 across all four
+  surfaces: Chart.yaml `version`/`appVersion` 0.1.0 → 0.3.0, the three
+  workspace package.json versions 0.0.0 → 0.3.0 (the footer reads the
+  frontend's at build time via the `__APP_VERSION__` Vite define), and
+  both image tags → 0.3.0 (`backend.image.tag` was still 0.2.4 in the
+  chart — the wave-2 0.3.0 image deployed via `--set`, the repo bump
+  never landed); CHANGELOG `[Unreleased]` → `[0.3.0]` restructured into
+  Added/Fixed/Changed blocks (Keep-a-Changelog convention).
+- M5 wave 1 (issues #48/#49/#50/#51/#13/#14) — console UI shell,
+  sharedEnv default, OpenShift Route, backend OIDC credential plumbing,
+  Keycloak configuration guide, cluster prerequisites deployment
+  document (entries below).
+
+- M4 wave 3 (issue #44) — git-worktree guidance on the launch form: one
+  plain-text line inside the #43 second-worker warning Alert ("Multiple
+  workers on this repo — use git worktrees to avoid conflicts."; no link —
+  the frontend has no anchor usage) — the conflict-avoidance mechanism
+  ADR-003 names; the same `workersOnRepo` condition drives warning and
+  guidance; `SandboxPanel.tsx`, the launch POST body and `lib/workers.ts`
+  unchanged.
+- M4 wave 2 (issue #43) — second-worker warning per repo in the launch form:
+  `workersOnRepo` in the new `apps/frontend/src/lib/workers.ts` (exact
+  `agents-jukebox.io/launch` label-value match `<harness>-<repo>` across all
+  five harnesses, no prefix/suffix parsing; clone rows excluded by label
+  absence; running = provisioning/starting/ready, terminal phases never
+  warn) plus the HARNESSES mirror rehomed from `App.tsx` (frontend keeps no
+  `@agents-jukebox/shared` dependency); `App.tsx` renders the advisory
+  inline warning Alert above Launch and calls the store's `refresh()`
+  immediately before the launch POST; backend unchanged (ADR-009 stateless
+  launch; ADR-003 warn-not-block).
+- M4 wave 1 (issue #45) — sandbox naming conventions documented and
+  single-sourced: `workerSandboxName`/`cloneSandboxName` helpers plus
+  `WORKER_LABEL_KEY`/`CLONE_LABEL_KEY`/`NAME_PATTERN`/`NAME_MAX_LENGTH` move
+  to `packages/shared` (launch label value = the full sandbox name, clone
+  label value = the bare repo name); both launch composition sites, the
+  clone composition and the panel-route name-pattern import re-point;
+  `docs/architecture/overview.md` gains the "Sandbox naming conventions"
+  section (shape table, exact key=value labelSelector contract, requestId
+  cross-refs to ADR-008/ADR-009).
+- M3 wave 1 (issue #38) — per-harness provider attachments by reference:
+  the launch route composes the per-harness inference provider INSTANCE
+  name from `config.providers` into the create overlay's `providers`
+  array when the body omits it (body `providers` remains a
+  full-replacement override; explicit `[]` = no-provider); config gains
+  the per-harness table `DEFAULT_PROVIDERS` (five ratified D6 ids:
+  m8-ccbox-claude-maas / m8-ocbox-opencode-maas / m8-qcbox-qwen-maas /
+  m8-cxbox-codex-maas / m8-ompbox-omp-maas) with `LAUNCH_PROVIDER_<HARNESS>`
+  per-harness env override (`` '' `` = opt-out, pattern-gated fail-loud
+  at load) plus the M3-c env-source keys `SHARED_ENV_CONFIGMAP` (default
+  `agents-jukebox-shared-env`) / `SHARED_ENV_NAMESPACE` (optional);
+  `PROVIDER_PATTERN` moved to config.ts as the single source of truth.
+- M3 (Credentials + editor links) wave 1 (issue #39) — shared env
+  ConfigMap (ADR-006 channel 1): `shared-env.ts` in-cluster ConfigMap
+  read (SA token, 404→empty, 403 fail-loud, credential-looking keys
+  warn+include, reserved Object.prototype keys and non-string values
+  skipped), `seedHarnessTemplates` re-creates SIX templates (five
+  harness + `config.cloneTemplate`) with `spec.workload.environment`
+  baked in, `DEFAULT_CLONE_TEMPLATE` (ccbox D8 image), the chart's
+  FIRST SA/Role/RoleBinding + the ConfigMap template,
+  `SHARED_ENV_CONFIGMAP`/`SHARED_ENV_NAMESPACE` wiring; secrets never
+  ride this channel (invariant 6).
+- M3 wave 1 (issue #41) — frontend container image: new
+  `apps/frontend/Dockerfile` (node:22-slim builder with the pnpm
+  workspace install — `--filter @agents-jukebox/frontend...` links the
+  workspace tsconfig devDep; token-less, no frontend dep resolves under
+  `@nvidia` — and `nginxinc/nginx-unprivileged:1.30.6` runtime) serving
+  the vite SPA at `/usr/share/nginx/html` with `try_files $uri
+  /index.html` (the `/terminal/:name` SPA fallback), and
+  `apps/frontend/nginx.conf.template` (baked at
+  `/etc/nginx/templates/default.conf.template`, envsubst-rendered at
+  container start) reverse-proxying `/api/` (http;
+  `proxy_read_timeout 130s` — `DELETE /api/sandboxes/:name` blocks up to
+  the backend's 120 s drain) and `/term/` (websocket:
+  `proxy_http_version 1.1` + `Upgrade`/`Connection` headers +
+  `proxy_read_timeout 3600s` — the term bridge idles clients itself at
+  `TERM_IDLE_CLOSE_MS` 55000) to `${BACKEND_SERVICE_URL}` (the image's
+  `ENV` default `http://localhost:3000` for bare runs; the frontend
+  Deployment's env overrides it in-cluster with the release's backend
+  Service, in-namespace DNS). Chart: `frontend.image.repository`
+  → `quay.io/rh-aiservices-bu/agents-jukebox-frontend` (tag `0.1.0`
+  unchanged) + the `BACKEND_SERVICE_URL` env on the frontend Deployment;
+  `replicaCount: 1` re-renders the previously scaled-to-0 Deployment at
+  the next `helm upgrade`.
+- M3 wave 1 (issue #31) — clone-registry eviction + orphan-sandbox
+  sweeper: the clone status route evicts its registry entry when a poll
+  observes `not_found` (the documented terminal → `deleted` → 404 poll
+  sequence is preserved — eviction lands one observation after the
+  terminal one, and the terminal arm's fire-and-forget cleanup delete is
+  unchanged); new `repos/sweeper.ts` (`sweepOnce` + `startCloneSweeper`)
+  deletes clone-labeled (`agents-jukebox.io/clone`) sandboxes in a
+  terminal phase older than `CLONE_ORPHAN_AGE_MS` (default `600000`) on a
+  `CLONE_SWEEP_INTERVAL_MS` tick (default `60000`), each delete riding
+  `deleteAndWait` with the listed sandbox id as `expectedSandboxId`
+  (at-most-once + the delete-vs-recreate guard — a second, additive
+  cleanup channel to the pull-driven path, ADR-008 decision 1); new
+  raw-RPC facade member `listCloneSweepCandidates` (server-side label
+  selector, `pageSize: 0` + `nextPageToken` pagination, numeric-enum
+  phase mapping, `metadata.createdTime` → ms projection); two
+  `positiveIntEnv` config knobs `cloneSweepIntervalMs` /
+  `cloneOrphanAgeMs` (fail-loud, env-overridable, chart untouched per the
+  `TERM_*` precedent).
+- M3 (Credentials + editor links) wave 2 (issue #40) — launch-form
+  editor Select (`vscode | cursor`, optional, empty default): the
+  choice appends `--editor <value>` as a non-first suffix into the
+  launch body's `command` tokens (frontend-local; the backend command
+  validation already admits non-first `-` entries); the Select is
+  disabled while the command field is empty.
+- M2 (Launch + terminal) wave 3 (issue #28) — sandbox lifecycle
+  console: new `apps/frontend/src/lib/sandboxStore.ts`, a plain
+  `useSyncExternalStore` module (no state library) that polls
+  `GET /api/sandboxes` every 5 s while any component is subscribed and
+  drives Stop/Delete through the #28 proxies; a stop `404` without a
+  structured `error.code === 'sandbox_not_found'` latches
+  `stopUnavailable` (the D7 fallback — a removed stop route) and skips
+  the refresh, while a genuine `sandbox_not_found` still refreshes to
+  drop the stale row. The summary/detail/log types are documented
+  structural mirrors of the backend facade (the frontend package has no
+  backend dependency). New `components/SandboxPanel.tsx` renders every
+  sandbox as a `DataList` row (no router, no state library): the colored
+  phase chip is a `Label` (PF6 `Badge` has no color prop), clone/launch
+  labels render as grey chips — NO filter (D6; the orphan sweeper is
+  #31's follow-up), `exit {code}` on error rows and `restarts {n}` when
+  non-zero, and Stop/Delete gated by confirmation modals (open → no
+  request; confirm → request). D7a presentation: `stopped` is terminal —
+  the stopped row's delete confirmation offers "no resume — delete to
+  clear" and NO start/resume control exists; Stop is disabled for
+  terminal/deleting phases (and when `stopUnavailable`), Delete only for
+  `deleting` (terminal rows keep a working Delete — the recovery path).
+  New `components/SandboxDetail.tsx` is the per-sandbox drill-down:
+  Status (the detail fetch, a `DescriptionList` of phase/exit/restarts/
+  template/service URLs/optional restart+process-start timestamps),
+  Logs (fetched once on first tab entry, `bufferTotal` shown), and
+  Terminal (mounts #27's `Terminal` with the same wsUrl the
+  `/terminal/:name` host route computes); `Tabs` uses `mountOnEnter` so
+  the terminal websocket opens on first tab visit only. `App.tsx` hosts
+  the console shell — the `/terminal/<name>` host route stays
+  byte-for-byte, and the stub `PageSection` becomes a minimal launch
+  form (harness `Select` over the five fixed harnesses, repo
+  `TextInput` populated from `GET /api/repos`, optional whitespace-split
+  command, `POST /api/sandboxes/launch` on submit; on `202` the panel
+  highlights the new sandbox's row until the next interaction) plus the
+  panel itself. Tests: `sandboxStore.test.tsx` (subscribe/interrupt
+  polling, stop/remove call order, both 404 arms, phase colors) and
+  `SandboxPanel.test.tsx` (badge colors, D7a copy + no-start,
+  confirm-gated actions, the disable matrix, exit-code and D6 chip
+  rendering). No new dependencies; `vite.config.ts`, `main.tsx` and
+  `Terminal.tsx` are untouched.
+- M2 (Launch + terminal) wave 3 (issue #28, review round 1) — gate +
+  conformance fixes: re-added `execStream` to the `GatewayClient` mocks in
+  `clone.test.ts`/`launch.test.ts` (the wave-3 mock-completeness edit had
+  dropped it — TS2741), added the required `message` field to the
+  `sandboxes.test.ts` log fixture, and completed the pre-existing
+  `templates.test.ts` mock with the five #28 members. `App.tsx` computes
+  the `/terminal/<name>` host route before any hook (9 rules-of-hooks
+  violations on the early-return branch); the panel's launch highlight
+  derives from a `highlightedName` state (a conforming reset effect;
+  cleared on the next row interaction); log lines key off the
+  field-only `eventTime-target-message` composite (no stable id; biome's
+  noArrayIndexKey rejects any index inside the key); the Stop confirmation
+  now states the truth — a stop stops the sandbox's main process, the
+  session is NOT preserved; the store surfaces a non-204 DELETE as its
+  error text. Round 2 also added `role="application"` to the xterm
+  container (`Terminal.tsx`, the #27 a11y residual) and enabled RTL
+  `afterEach(cleanup)` in `src/test/setup.ts` (duplicate host-route text
+  without it).
+- M2 (Launch + terminal) wave 3 (issue #28) — sandbox lifecycle
+  proxies: new `apps/backend/src/sandboxes/index.ts` with five REST
+  routes over the GatewayClient — `GET /api/sandboxes` (bare summary
+  array), `GET /api/sandboxes/:name` (full detail), `GET
+  /api/sandboxes/:name/logs` (`?lines=` integer 0-100000, absent =
+  gateway default), `DELETE /api/sandboxes/:name` (idempotent 204),
+  `POST /api/sandboxes/:name/stop` (202 accepted; the phase moves
+  stopping → stopped, the panel polls). All five adopt the clone
+  route's `{ error: { code, message } }` shape (D5); `GET /api/repos`
+  keeps its bare shape until #32. `:name` (1-63, `[a-z0-9._-]`) and
+  `lines` are validated before any gateway call; non-SDK errors map to
+  a fixed 500 message with the full detail in the server log only.
+  The facade's three pre-declared optional members are filled and
+  tightened to required — `stop` → `stopSandbox` and `getLogs` →
+  `getSandboxLogs` (renamed; zero consumers) plus `listSandboxes` —
+  alongside new `getSandbox`/`deleteSandbox`. `stopSandbox` uses the
+  raw `stopSandbox` RPC (its `StopSandboxRequest` carries the required
+  at-most-once `requestId`) with a new exported
+  `deterministicStopRequestId` — UUIDv5 over `<workspace>\n<name>`,
+  same pattern as `deterministicCloneRequestId` but a separate helper
+  (a stop has no clone url; a sentinel would corrupt the payload
+  domain). `getSandboxLogs` uses the raw RPC via fromConnect with
+  `eventTime` (wire `Timestamp`) converted to ISO 8601; `deleteSandbox`
+  is the curated delete + wait sans the clone's id guard (the panel has
+  no registry). `SandboxDetail`/`LogLine` structural types added; the
+  four constants `DELETE_TIMEOUT_MS`, `NAME_PATTERN`,
+  `NAME_MAX_LENGTH`, `TERMINAL_PHASES` are exported from
+  `apps/backend/src/repos/clone.ts` for reuse.
+- M2 (Launch + terminal) wave 2 (issue #26) — per-sandbox filesystem
+  policy on every launch: new `apps/backend/src/policy.ts` with the
+  structural `LaunchPolicy` shape and a pure `composePolicy` composer
+  (S2 candidate.yaml translated to the proto's camelCase, plus the backend
+  deltas — `.config` read-only, per-harness state dirs, and `/dev/pts`
+  read-write for tmux per the 2026-10-13 S3 re-run root-cause; state
+  dirs deduped against the rw baseline) with
+  fail-loud invariants. The launch route composes the policy inside its
+  create try (a composition throw maps to the sanitized 500 `internal`
+  arm) and `LaunchCreateRequest.spec` gains `policy`; `composePolicy` is
+  unit-covered in `apps/backend/src/__tests__/policy.test.ts`.
+- M2 (Launch + terminal) wave 1 (issue #25) — shared harness table: new
+  `Harness` type, `HARNESS_NAMES` (the five fixed harnesses in order) and
+  `HARNESS_STATE_DIRS` (per-harness state dirs each worker needs in
+  `read_write`, S2/S8-quoted paths; the cxbox dir is marked `[INFERENCE]`)
+  in `@agents-jukebox/shared`. `packages/shared` gains a `vitest` test home
+  (`vitest.config.ts` + `harness-state-dirs.test.ts`, workspace-existing
+  `vitest` devDep only — no new third-party dependency).
+- M2 (Launch + terminal) wave 1 (issue #25) — backend image + in-cluster
+  deployment: multi-stage `apps/backend/Dockerfile` (build context = repo
+  root; the GitHub-Packages `NPM_TOKEN` is a `--build-arg` consumed and
+  scrubbed in a single RUN layer; `pnpm deploy --prod` prunes dev tooling;
+  non-root `node` user) and root `.dockerignore`. The Helm backend
+  deployment now renders the full M2 env (gateway URL, workspace,
+  `GIT_PROVIDER_NAME` by name, `REPOS_ROOT=/sandbox/repos`, mTLS PEM file
+  PATHS — never secret material via env, invariant 6), mounts the
+  `openshell-client-tls` secret (existing-secret reference, name + key
+  paths only) and the shared repos PVC at `/sandbox/repos`, and sets pod
+  `fsGroup 1000790000` for cross-pod ownership on the shared CephFS PVC.
+- M2 (Launch + terminal) wave 1 (issue #25) — sandbox launch: `POST
+  /api/sandboxes/launch` and `GET /api/sandboxes/:name/status`. A launch
+  composes a raw `createSandbox` against the per-harness workload template
+  with the S6 overlay `{providers, command, tty, restartPolicy}` (the
+  gateway hard-rejects template+inline composition of anything else); `tty`
+  is fixed `true` (ADR-004), `restartPolicy` is the raw-path numeric enum
+  `NEVER`, and a deterministic UUIDv5 `requestId` (sha256 over
+  `workspace/sandboxName/harness/repo/JSON.stringify(command)`) gives
+  at-most-once admission. Launch is stateless (no in-memory registry) —
+  the `agents-jukebox.io/launch` label is the discovery surface. A failed
+  create best-effort deletes the same-named sandbox (no id guard — create
+  never returns one). The status route is read-only: a launched worker is
+  not one-shot and stays `ready` until #28 stops/deletes it.
+- M2 (Launch + terminal) wave 1 (issue #25) — five sandbox workload
+  templates: `DEFAULT_HARNESS_TEMPLATES` (the D8 table — image, 2 CPU,
+  4Gi memory per harness; `LAUNCH_TEMPLATE_<HARNESS>` env overrides the
+  template name only) and `seedHarnessTemplates` (operator-invoked
+  delete+re-create per template in `HARNESS_NAMES` order; the maintenance
+  path — there is no template Update RPC). Each template carries the
+  `repos-clone` driver config (S4-verified repos-PVC mount).
+- M2 (Launch + terminal) wave 1 (issue #25) — the gateway client gains the
+  full M2 surface: required `createLaunch` / `createTemplate` /
+  `deleteTemplate` / `listTemplates` and the pre-declared (declare-only,
+  filled by #27/#28) `listSandboxes` / `execInteractive` / `stop` /
+  `getLogs` members. `REPOS_PVC_CLAIM` config key (default `repos-pvc`)
+  carries the claim name to the template seeding.
+- M2 (Launch + terminal) wave 1 (issue #25, review round 1) — test + chart
+  hardening: launch tests now use light-my-request's `res.body` (the
+  non-existent `res.text()` was a TS2339 + runtime TypeError), cover the
+  `loadConfig` env overrides (per-harness `LAUNCH_TEMPLATE_*`, unknown-key
+  ignore, `REPOS_PVC_CLAIM` default + override) and the route-level
+  two-identical-POSTs `requestId` determinism; the Helm backend deployment
+  single-sources the repos claim from `reposPvc.name` (dead
+  `backend.repos.claimName` value removed) and the in-cluster runbook
+  documents the `GIT_PROVIDER_NAME` / `gitProviderName` override (live
+  fixture `github-clone`).
+- M2 (Launch + terminal) wave 2 (issue #27) — terminal bridge: `ws://<backend>/term/<sandboxName>`
+  maps the gRPC `ExecSandboxInteractive` stream to the browser. Idempotent
+  tmux bootstrap (`tmux -L jukebox-<name> ls` first; the `setsid`
+  new-session recipe only on the not-running exit, `-f /dev/null` config —
+  the Step-0 root cause: tmux PTY allocation needs `/dev/pts` in the
+  per-sandbox policy, which is #26's job); attach via `attach-session`.
+  Frame protocol: browser → `input`/`resize`/`detach`/`session`; bridge →
+  `output` (base64)/`exit`/`closed`/`error`. Close codes: `4400` invalid
+  frame / stdin watermark, `4404` unknown or shape-invalid name, `1011`
+  exec failure (after the in-band error frame), `1009` oversized frame (ws
+  `maxPayload`), `1000` exit/idle/detach. The bridge catches
+  `session.cancel()`'s control-object rejection (the SDK rejects the output
+  queue uncaught — Step-0 observation) so planned closes emit no in-band
+  error. The facade gains the two terminal members `execInteractive` /
+  `execStream` (two-phase `fromConnect`: control-object errors rethrown
+  through the same mapping).
+  Three config bounds: `TERM_MAX_FRAME_BYTES` (65536),
+  `TERM_STDIN_WATERMARK_BYTES` (4 MiB → exit 74 `stdin-overflow`),
+  `TERM_IDLE_CLOSE_MS` (55000 → in-band `closed` + cancel). The frontend
+  gains the xterm host route `/terminal/:name` (`Terminal.tsx`:
+  fit-propagated resize, keystroke relay, exit/closed/error banner +
+  Reconnect) and the vite dev proxy for `/term` (ws). New exact pins:
+  `@xterm/xterm` 6.0.0 + `@xterm/addon-fit` 0.11.0 (frontend), `ws`
+  8.22.0 + `@types/ws` 8.18.2 (backend). Integration + gate fixes
+  (`d7ac0bad`): the term-mock harness attaches frame/close listeners
+  before the handshake completes (the bridge can close during the
+  handshake race), the policy dedupe baseline, biome format/types.
+  `/dev/pts` for tmux rides #26's `composePolicy` (term.ts documents the
+  dependency, never adds the field).
+
+- AGENTS.md bootstrap (issue #24): the clone command is composed as a
+  `sh -c` script — `git clone` into the repos tree, then the S7-verified
+  never-clobber `wire()` loop symlinks `AGENTS.md` (plus optional
+  `CLAUDE.md`/`QWEN.md`) to the central `/sandbox/repos/.config/` seed
+  (`|| true`: an absent optional file is a no-op, not a failure). The URL
+  and destination ride as quoted positional parameters — never interpolated
+  into the script text — and the command carries no `--` token (S7 gotcha
+  #1).
+- Clone flow API (issue #23): `POST /api/repos/clone` and
+  `GET /api/repos/clone/:name/status` launch one-shot clone sandboxes on
+  the `repos-clone` template with a deterministic UUIDv5 `requestId`
+  (at-most-once admission). New structural gateway client in
+  `src/gateway/client.ts` — the single runtime `@nvidia/openshell-sdk`
+  import point (raw `createSandbox` for the `requestId`; curated
+  get/delete/waitDeleted). The git provider is referenced by NAME only
+  (`GIT_PROVIDER_NAME` — ADR-006, invariant 3). The `repos-clone`
+  template is a one-time cluster fixture (procedure in
+  `docs/project/status.md`); `apps/backend/AGENTS.md` SDK rule updated.
+- Repo list API (issue #22): new `@agents-jukebox/shared` workspace package
+  (`REPOS_MOUNT_PATH`, `RepoSummary`), backend `listRepos` scan helper
+  (directory + `.git` dir/file worktree + bare detection, `defaultBranch`
+  via the `HEAD` file only, metadata-only) and `GET /api/repos` (bare array
+  sorted by name, `REPOS_ROOT` env default `/sandbox/repos`, 503 on a
+  missing root, no cache — the scan is the source at request time).
+- Shared repos PVC wiring (issue #21): Helm PVC template + `reposPvc` values
+  (admission-labeled, ODF CephFS RWX 10Gi, applied into the gateway's sandbox
+  namespace), backend `composeReposMount` driver-config helper
+  (`REPOS_MOUNT_PATH`, S4-verified mount shape), and the central
+  `.config/AGENTS.md` seed source (`infra/repos/.config/`).
+- M1 integration housekeeping (issue #23 follow-ups): `pnpm-lock.yaml`
+  restored with the `packages/shared` workspace links, and the
+  repos-tree env unified on `REPOS_ROOT` — the clone flow's
+  `REPOS_TREE_DIR` folded into #22's `REPOS_ROOT` (same
+  `/sandbox/repos` default), `apps/backend/AGENTS.md` SDK import rule
+  made precise (runtime imports in `src/gateway/` only; tests may
+  import the SDK error classes). `driver-config.ts` re-exports the
+  shared `REPOS_MOUNT_PATH` constant (single definition source).
+- Founding documentation: architecture overview, ADR-001…ADR-006, overall
+  plan (Phases 0–2), spike records S1–S8, project status, CONTRIBUTING
+  workflow (dev/main branch model, milestone branches, release tagging),
+  agent project profile (`docs/development/agent-profile.md`), spike S9
+  (Kata runtime class under OpenShell, optional per-create hardening;
+  ADR-001 addendum).
+- ADR-007: OIDC source = Keycloak (platform-side RHBK) — OpenShift OAuth
+  cannot serve the gateway's OIDC mode (opaque tokens, no JWKS discovery);
+  console client = public PKCE + audience mapper, gateway client =
+  `client_credentials`; ratified as part of the M0 wrap-up.
+- GitHub repo `rh-aiservices-bu/agents-jukebox` (private); `dev` default
+  integration branch; branch protection on `main`/`dev`.
+- `.gitignore` for agent reports/plans/worktrees, logs and node artifacts.
+- M0 wrap-up sync: status page rewritten (M0 complete; per-spike M1
+  handoff bullets), Phase 0 closed in `overall-plan.md` (M1 next),
+  `architecture/overview.md` pinned to the verified environment
+  (Agent Sandbox v1.0.6, OpenShell 0.1.3, OpenShift 4.21.35, ODF
+  CephFS RWX) with the dev-gateway auth state noted, pnpm lockfile
+  committed after the host-side install.
+- M0 skeleton: pnpm workspace (Node 22, pnpm 9 via `pnpm/action-setup` in CI, Corepack on host shells), `apps/frontend` (React 19 + PatternFly 6 + Vite) and `apps/backend` (Fastify) stubs, `packages/tsconfig`, Biome lint gate, Vitest, `.github/workflows/ci.yml` (quality + test), Helm chart at `infra/helm/agents-jukebox`, per-area `AGENTS.md`.
+- Spike S8 (issue #8) findings: per-harness OpenShell provider profiles
+  verified **go** end-to-end on the same OpenShift 4.21.35 cluster
+  (OpenShell 0.1.3 k8s driver, gateway `k8s-s5`) — the placeholder/
+  substitution model confirmed live: the sandbox env holds an opaque
+  placeholder (`openshell:resolve:env:v15…`), the proxy substitutes the
+  real credential only at profile-authorized endpoints, `provider list`
+  exposes key names only. Per-harness discovery: the real CLI binaries
+  and API hosts per ccbox image were read read-only via the quay.io
+  registry API (no container engine on the host; ccbox=claude under
+  `/home/coder/.local`, ocbox=opencode, qcbox=qwen, cxbox=codex,
+  ompbox=omp; per-image hosts from each image's `firewall-domains-*.txt`
+  layers). One complete profile `m8-ccbox-claude-maas` (binaries curl +
+  claude paths; endpoint MaaS host:443 `/v1/**` — RHOAI MaaS
+  OpenAI-compatible gateway) linted, imported, provider created on the
+  gateway from the real credential file (value never printed), sandbox
+  from `quay.io/guimou/ccbox:latest` with `--provider`; effective policy
+  `_provider_m8_claude_maas` verified. E2E: in-sandbox `GET /v1/models`
+  with placeholder-only env → upstream-authenticated HTTP 200 ×3;
+  negative tests deny closed (non-authorized host → connection denied;
+  wrong path → 403 `policy_denied`; non-authorized binary (node) →
+  denied; junk placeholder → 401 upstream); key never in env/files
+  inside the sandbox. Adaptation table for the remaining four harnesses
+  recorded (one profile per harness — never shared blindly). Gotchas:
+  ccbox claude binary not exec-readable by the sandbox uid (0700 coder
+  vs the SCC range, no sudo) → curl carried the attribution proof;
+  upstream MaaS catalog empty (chat 404 — auth fine, no deployments
+  published); `--credential KEY` bare form expands through the shell
+  (use exported env); `profile import` is create-only.
+  `docs/project/spikes/S8-provider-profiles.md` filled, ADR-005 S8
+  consequence updated, status page updated.
+- Spike S6 (issue #5) findings: template-vs-inline create composition
+  **settled** on the same OpenShift 4.21.35 cluster (OpenShell 0.1.3 k8s
+  driver, S4's `spike-s4-repos` PVC, S2 policy) — the SDK surface answers
+  the spec question **yes**: one `CreateSandboxRequest` carries template
+  reference + policy + provider attachments together (`SandboxFromTemplateSpec`,
+  `createFromTemplate` builds a single createSandbox RPC); but no
+  driver-config field exists on either curated interface — the driver
+  config lives on `SandboxWorkloadTemplateSpec.driver_config` (template
+  path) or via the `rawSpec` shallow override (inline path, escape hatch
+  for proto-only fields e.g. Kata S9 runtime class). Equivalence verified
+  live: template-created vs inline sandbox (same image, cpu/mem, S4 PVC
+  driver config, S2 policy) → identical pod spec, resources, PVC mount,
+  effective policy, live enforcement — only the provenance annotation
+  (`created_from_workload_template`) differs; template+inline composition
+  is impossible by design (CLI `--template` arg conflicts + server
+  `invalid_argument` governance validation, `sandbox.rs:787-812`). No
+  template Update RPC (exactly Create/Get/List/Delete) — template changes
+  are delete + re-create. Per-create attachments verified on both paths:
+  `--policy` composes with `--template` and with `--driver-config-json`
+  (S2 create-time-only rule stands); provider attachment by reference
+  verified end-to-end with credential audit (pod env carries only
+  placeholder; the raw credential value is absent from the create
+  request, pod spec, and sandbox env — invariant #3 holds);
+  `request_id` (at-most-once UUID) available for durable admission from
+  M2. Settled composition: backend composes `createFromTemplate` — one
+  `SandboxWorkloadTemplate` per harness image (invariant #5) owning
+  image/resources/driverConfig, per-create policy (invariant #2),
+  provider names only (invariant #3), non-secret env only (invariant
+  #6).
+  `docs/project/spikes/S6-template-composition.md` filled,
+  ADR-002/ADR-006 composition consequences settled, status page updated.
+- Spike S7 (issue #7) findings: central AGENTS.md wiring verified
+  **go** on the same OpenShift 4.21.35 cluster (OpenShell 0.1.3 k8s
+  driver, S4's `spike-s4-repos` PVC) — the mechanism is **clone-time
+  symlink bootstrap** from `/sandbox/repos/.config/`: `AGENTS.md` is
+  the single canonical name because all five harnesses read a repo-root
+  `AGENTS.md` natively (Claude Code since v2.1.277, Qwen reads an
+  existing one, OpenCode/Codex/omp as primary), per-harness files
+  (`CLAUDE.md`/`QWEN.md`) optional for harness-specific content. The
+  never-clobber guard (`-e || -L`, repo file always wins) verified
+  byte-identical (sha256 before/after) on pre-existing per-repo files;
+  fresh clones pick up the central file; absolute symlink targets are
+  portable because every sandbox mounts the PVC at the identical path
+  `/sandbox/repos` (verified across two sandboxes). Live facts recorded
+  for the console: the default worker policy (no `--policy`) already
+  reaches `.config/` via `include_workdir: true`, so clone/wiring
+  sandboxes need no custom policy, while the pinned-repo S2 worker
+  shape needs one extra `read_only: [/sandbox/repos/.config]` entry
+  (prover-unverifiable, `unresolved_filesystem_path`); harness
+  `@`-imports are the documented no-symlink fallback for Windows
+  checkouts, and the Claude Code external-import approval dialog on
+  out-of-repo absolute imports is the one interop hazard the
+  `AGENTS.md` symlink wiring avoids. Unobserved on this cluster (no
+  harness binaries in any reachable image, outbound net denied): the
+  end-to-end harness-load check — recorded as doc-derived. Console
+  gotchas: never commit the wiring symlinks (Windows `core.symlinks`),
+  Claude Edit/Write refuse symlink writes (central files stay
+  console-owned), and a stray `--` token in `sandbox create` becomes
+  the canonical main process → silent 300 s `ProvisioningTimedOut`
+  with the policy revision stuck `Pending`.
+  `docs/project/spikes/S7-central-agentsmd-wiring.md` filled,
+  ADR-006 channel 3 settled, status page updated.
+- Spike S2 (issue #3) findings: filesystem policy viability verified
+  **go** on the same OpenShift 4.21.35 cluster (OpenShell 0.1.3 k8s
+  driver) — a per-sandbox policy pins `/sandbox/repos/repo-a` read-write,
+  denies every read/write outside it (sibling repo, PVC root,
+  `/.openshell`), keeps `/tmp` (tmux socket dir) writable, and enforces
+  under `landlock.compatibility: hard_requirement` (fail-closed verified;
+  `best_effort` control showed identical enforcement on a healthy kernel
+  with no silent drop, so `hard_requirement` stays settled per invariant
+  #2); passes the prover as `within_boundary`. Live facts recorded for
+  the console: `--policy` composes with `--driver-config-json` per
+  create, filesystem policy can never change live (`policy set`
+  additions save but do not take effect; removals/Landlock rejected) so
+  any pin change requires sandbox recreate, driver HOME is `/sandbox`
+  with harness state dirs not pre-existing (list them or first-run
+  fails), and prover 0.1.3 returns `unsupported`
+  (`unresolved_filesystem_path`) on any non-identical boundary-vs-
+  candidate path pair — never `exceeds_boundary` for filesystem
+  additions. `/sandbox/repos/.config/` (central AGENTS.md, S7) is
+  unreadable under the settled shape.
+  `docs/project/spikes/S2-filesystem-policy-viability.md` filled,
+  ADR-003 spike-verified go, status page updated.
+- Spike S5 (issue #1) findings: Agent Sandbox controller v1.0.6 + OpenShell
+  0.1.3 Kubernetes-driver admission verified go on the target OpenShift
+  4.21.35 cluster — sandbox pod pairs pass `restricted-v2` with zero
+  privileged settings and OVN-Kubernetes enforces the per-sandbox
+  `NetworkPolicy` (verified denial + control); gateway values snapshot with
+  `allowDriverConfig=true` recorded; OpenShift SCC gotcha (chart's default
+  `fsGroup`/`runAsUser` 1000 rejected by `restricted-v2` against the
+  namespace UID range `1000790000/10000`) documented for #2/#11;
+  `docs/project/spikes/S5-openshift-admission.md` filled, ADR-001 spike
+  outcome recorded, status page updated.
+- Spike S4 (issue #2) findings: caller PVC mounts + admission labels
+  verified go on the same OpenShift 4.21.35 cluster — labeled CephFS RWX
+  repos PVC (`spike-s4-repos`, 10Gi, `openshell.ai/sandbox-attachable`
+  labels) mounts at `/sandbox/repos` via
+  `--driver-config-json` `volumes[]`/`volume_mounts[]`, replacing the
+  per-sandbox workspace PVC; RW persistence across sandbox stop/start;
+  two concurrent workers on the one PVC with no cross-writes and correct
+  ownership (namespace SCC UID range 1000790000, no `sandbox_uid`
+  override; CephFS honors `fsGroup`); unlabeled PVCs rejected by
+  required-label admission with `resource_admission` left ON (read-only
+  mounts also require approval); caller PVCs resolve in the sandbox
+  namespace (release namespace when unset); `sub_path` variant untested.
+  `docs/project/spikes/S4-pvc-mounts-admission.md` filled, ADR-002 spike
+  outcome recorded, status page updated.
+- Spike S3 (issue #4) findings: the SDK terminal path verified go with
+  three conditions — `ExecSandboxInteractive` (PTY, binary
+  streams) works end-to-end behind a Node websocket bridge to xterm.js
+  against the deployed OpenShell 0.1.3 gateway (sandbox `s3-term`, ccbox
+  image, `tmux 3.7c`); interactive echo loop + tmux bootstrap/attach
+  exercised, resize/Ctrl-b scenarios wired but not observed to
+  completion (M2 re-run residual, flagged not claimed); conditions: grant `read:packages` and
+  install/verify the actual `@nvidia/openshell-sdk` package (the spike
+  validated the confirmed surface from the v0.1.3 source — the GitHub
+  Packages token lacked `read:packages`); the console backend proxies
+  gRPC (gateway 0.1.3 exposes no Connect-protocol/WebSocket RPC
+  endpoints); ADR-004's bootstrap consequence amended to durable setsid
+  daemonization of the tmux server (an exec-channel child server dies
+  with the channel). Pre-auth boundary held: bridge bound to `127.0.0.1`
+  only, gateway reached solely by the bridge process.
+  `docs/project/spikes/S3-terminal-streaming.md` filled, ADR-004
+  updated, status page updated.
+- Spike S9 (issue #11) findings: `pod.runtime_class_name` acceptance,
+  fail-closed RuntimeClass validation, admission-label composition, and
+  the full OpenShell policy stack on the runtime-class path verified go
+  with a probe RuntimeClass (`runc` handler) under per-create
+  `--driver-config-json`; Kata runtime **no-go on the target cluster** —
+  node is a KubeVirt VM and the sandboxed-containers operator is
+  bare-metal-only (install would reboot the only node, R13); guest-kernel
+  Landlock/seccomp verdict deferred to a Kata-capable cluster (OpenShell
+  fails closed, never silently weakened); provider-profile import +
+  placeholder-injection fact base recorded; M2 UX fact base added;
+  `docs/project/spikes/S9-kata-runtime-class.md` filled, ADR-001
+  runtime-class addendum updated, status page updated.
+- Spike S1 (issue #6) findings: **Keycloak (the platform-side RHBK
+  instance) chosen as the OIDC source** for the console session and the
+  gateway's OIDC auth mode — OpenShift OAuth fails the gateway's OIDC mode
+  (opaque `sha256~…` tokens, no `jwks_uri` in the
+  `oauth-authorization-server` metadata, route 404s the well-known paths;
+  the body's fallback trigger fired); full authenticated flow verified go
+  against a throwaway realm on the existing RHBK operator install
+  (`v26.4.16-opr.1`) — browser → console PKCE (S256) redirect → token
+  (900 s lifetime, `groups` claim present) → gateway API accepted, CLI
+  device-flow login + `sandbox list` go, unauthenticated requests rejected
+  (`missing authorization header`) while OIDC was on; gateway auth-only
+  mode requires `--set-string` with explicit empty roles (the chart omits
+  empty `--set` values from the rendered TOML, so compiled RBAC defaults
+  applied instead); **gateway reverted to #1's unauthenticated state and
+  verified** (mTLS registration works, zero OIDC lines in the rendered
+  config, throwaway OAuthClients + realm + CLI registration deleted);
+  configuration documentation tracked in #13.
+  `docs/project/spikes/S1-oidc-source.md` filled, ADR-005 IdP decision
+  recorded, status page updated.
+
+- M3 wave 1/2 (issue #32) — unified error-body shape on `GET /api/repos`:
+  the route's bare `{ error: string }` 503 arm becomes the D5 structured
+  `{ error: { code: 'repos_root_unavailable', message } }` — every
+  backend route now speaks the one shape; the frontend `App.tsx` comment
+  and `sandboxStore.ts` `errorText` comment updated (the structured arm
+  is the only shape; no second parser), `repos.test.ts` pins the new
+  body.
+- M3 wave 2 (issue #40, merged `af14ab1a`): launch-form editor Select —
+  see the Added entry above.
+
+- M5 wave 1 (issue #49) — Helm sharedEnv polish: the console chart bakes
+  `TZ: "UTC"` as the default under `values.sharedEnv.data` (ADR-006
+  channel 1), so the six sandbox templates carry a deterministic timezone
+  at the next re-seed (the M3-c fresh-cluster finding: empty `data` → 0
+  env entries); proxy and tool-default keys stay operator fill-ins
+  (cluster-specific, deliberately not defaulted), noted under ADR-006's
+  channel-1 Decision text; chart version/appVersion unchanged (release
+  issue 8 owns it), `templates/` untouched.
+- M5 wave 1 (issue #50) — OpenShift Route template: new
+  `infra/helm/agents-jukebox/templates/route.yaml` exposing the frontend
+  Service (targetRef `{{ fullname }}-frontend`, targetPort the Service's named
+  port `http`) with `spec.tls.termination: edge` (the cluster wildcard cert is
+  publicly trusted per S1:67-68; the frontend stays plain HTTP on 8080) and
+  `spec.host` OMITTED — OpenShift auto-assigns
+  `<route-name>-<namespace>.<apps-domain>`, which matches #13's redirect-URI
+  pattern under the pinned `metadata.name: agents-jukebox`; values keys
+  `route.enabled` (default true, `--set route.enabled=false` renders no Route)
+  and `route.name` (override for a colliding release name) under the existing
+  values structure; Chart.yaml version/appVersion unchanged (release issue 8
+  owns it); CONTRIBUTING.md's Helm gate line renders the Route in its
+  expectation.
+- M5 wave 1 (issue #14) — cluster prerequisites deployment document: new
+  `docs/architecture/deployment.md` — the one document a cluster admin
+  follows to stand up everything agents-jukebox needs platform-side: the
+  OLM operators table (cert-manager `v1.20.1`, RHBK `v26.4.16-opr.1`, ODF
+  `v4.20.19-rhodf`, OLM built-in) and the NOT-OLM components table (Agent
+  Sandbox controller v1.0.6 via kubectl manifest, OpenShell gateway chart
+  0.1.3 via Helm) in separate sections, the optional Kata/sandboxed-
+  containers path (S9/#11-gated), the install order (storage before PVC
+  work, cert-manager before routes, Keycloak before OIDC registration,
+  console release last), the `ocs-external-storagecluster-cephfs` RWX
+  storage class, and the fresh-cluster gotchas (the SCC range 1000790000,
+  PVC adoption via `--take-ownership`, fsGroup/CephFS ownership); versions
+  are the 2026-10-10 observed baseline; `overview.md`'s issue-pointer line
+  now links the doc (topology cross-linked, not duplicated); no operator
+  YAML in the repo — deployment stays platform-side.
+
+- M5 wave 1 (issue #13) — Keycloak (RHBK) configuration guide: new
+  `docs/architecture/keycloak-configuration.md` consolidating the S1
+  spike's platform-side OIDC configuration — realm `agents-jukebox`
+  (access 900 s / refresh 1800 s / `sslRequired=external`), the two
+  clients (`agents-jukebox-console` public PKCE + device-grant
+  attribute + audience and groups mappers; `agents-jukebox-gateway`
+  confidential `client_credentials` seeding the `agents-jukebox-oidc`
+  Secret, names/keys only), issuer/JWKS (publicly trusted route cert,
+  no private-CA ConfigMap), the `groups`-claim mapping path with its
+  ADR-005 rationale, the OpenShell-chart enable command with explicit
+  `--set-string` empties (the TOML empty-string omission gotcha) and
+  the CrashLoopBackOff recovery path; `docs/architecture/overview.md`
+  Deployment topology points at the guide instead of the #13 issue
+  pointer.
+
+### Fixed
+
+- M5 wave 3 (issue #46) — stale `clone.ts` line references in
+  `apps/backend/src/repos/sweeper.ts` comments updated to the post-#45
+  numbers (`clone.ts:96` → `:100`; `clone.ts:233-235` → `:237-241`);
+  comment-only, zero behavior impact (the M4 drift-check residue).
+- M5 wave 3 — Keycloak configuration guide corrected from the #52 live
+  runs: the gateway client's OWN audience mapper is required (a
+  mapper-less service-account token carries `aud: account` only → the
+  gateway rejects `InvalidAudience`; backend pod restart needed — the
+  SDK caches the minted token), and the CLI browser flow needs
+  localhost wildcard redirect URIs on the console client (the headless
+  device grant needs none and is the working path).
+
+- M4 wrap-up (drift check): `sandboxStore.ts` comment updated — the
+  `TERMINAL_UI_PHASES` reference to the backend's `TERMINAL_PHASES` now
+  points at `clone.ts:19` (wave 1 moved the constant); comment-only.
+  Residual stale `clone.ts` line references in `sweeper.ts` comments filed
+  as issue #46 (not M4-caused, comment-only).
+
+- M3-a console topology (issue #37): one release into the `openshell`
+  sandbox namespace — the backend now reads the same `repos-pvc` the
+  sandboxes mount (the namespace-scoped PVC finding, the M2 LIVE
+  FINDING's root cause); `podSecurityContext.fsGroup` 1000800000 →
+  1000790000 (the `openshell` SCC range); the chart keeps rendering the
+  PVC (spec unchanged) and adopts the pre-existing bound claim via
+  `helm --take-ownership`; the runbook drops the mTLS secret-copy step
+  (`openshell-client-tls` originates in `openshell`) and gains teardown and
+  PVC pre-flight steps; NOTES.txt, overview.md and status.md updated;
+  no backend/frontend code change.
+- M0 skeleton review round 1 (issue #9): CI installs pnpm via `pnpm/action-setup` before `setup-node` caches it (setup-node's `cache: pnpm` requires pnpm on PATH); frontend `index.html` moved to `apps/frontend/index.html` (Vite default entry); Helm chart uses the `fullname` helper for resource names (honors `--release-name`) and `PORT` from `values.yaml`; dead root `@types/node` dep, dead turbo `lint`/`format` tasks and inert root vitest `include`/`exclude` removed; `CONTRIBUTING.md` quality-gate wording names the actual CI job order and the raw Biome command.
+- M0 drift findings: `docs/development/agent-profile.md` layout/verification/runtime sections updated to reflect landed M0 (pnpm workspace live, dependency install user host-side, scoped gate wording, dev-runtime host-side with log-based verification); `CONTRIBUTING.md` spike list corrected to S1–S9 (nine records) and the toolchain claim corrected (host shells install pnpm 9 directly, no Corepack).
+
+### Changed
+
+- M4 wrap-up (docs sync) — `status.md` rewritten for M4 (current-phase
+  table with the three issues and SHAs; the M3 fresh-cluster session,
+  spike-handoff bullets and runbook consolidated under Done); M3 marked
+  merged and M4 marked done in `overall-plan.md` (M5 next); the
+  second-worker warning added to `overview.md` § System description;
+  ADR-003's two-workers consequence updated from "may warn" to the
+  implemented advisory Alert; `docs/development/agent-profile.md` ADR
+  count corrected to 9.
+
+- M2 (Launch + terminal) wave 1 (issue #25) — docs: `status.md` rewritten
+  for M2 wave 1 (M2 is current; M1 table preserved under `Done`); added
+  the five-harness-template seeding procedure (operator snippet calling
+  `seedHarnessTemplates`, delete + re-create as the only maintenance path
+  — no template Update RPC), the D8 ratified tag table with index digests
+  recorded for the audit trail, and the in-cluster deployment runbook
+  (image build/push, mTLS secret copy by name + key paths only, `fsGroup`
+  cross-pod CephFS ownership rationale, deploy-only verification, and the
+  real-gateway legs including the M1-deferred 4e/4f/4g).
+- M2 (Launch + terminal) wave 1 (issue #25) — `REPOS_MOUNT_PATH` dedup:
+  the constant is now imported from `@agents-jukebox/shared` in
+  `repos/clone.ts` (previously the re-export through
+  `driver-config.js`); `driver-config.ts` no longer re-exports it.
+- Documentation restructured for progressive disclosure: `AGENTS.md`
+  reduced to index + invariants + instructions; knowledge moved to
+  `docs/architecture/overview.md`; decisions split into
+  `docs/architecture/adrs/`; spikes moved from a bullet list to
+  `docs/project/spikes/` records; roadmap and status pages added.
+- Skills and agents adapted from the emauria project rewritten for this
+  repository: `plan-milestone` body restored, `verify`/`domain-rules`/
+  `test-ui`/`boundary-reviewer` rewritten, `implement` harness paths fixed;
+  emauria-only skills removed (`build-frontend`, `design-schema`,
+  `scaffold-endpoint`, `build-adapter`, `translate-files`).
+- `CONTRIBUTING.md` spike list link fixed to `docs/project/spikes/`;
+  `AGENTS.md` index table merged.
+- `CONTRIBUTING.md` gained a § Quality gate; root `AGENTS.md` points to it; `docs/architecture/overview.md` documents the M0 chart.
+- Spike S8 landing: `docs/project/spikes/S8-provider-profiles.md`
+  Findings filled (mechanism confirmation, per-harness discovery table,
+  the complete adapted profile, the four-harness adaptation path,
+  negative-test results, gotchas), ADR-005's S8 consequence updated with
+  the verified per-harness profile path and the go decision, status page
+  S8 row closed (M0 spikes complete).
+- M5 wave 1 (issue #51) — Backend OIDC service credential: four optional
+  backend config keys (`oidcIssuer`/`oidcClientId`/`oidcClientSecretPath`/
+  `oidcAudience`, env `OIDC_*`, partial set fails loud at load), an
+  `oidcTokenProvider` wire into `createGatewayClient` (SDK `clientCredentials`,
+  the client secret read lazily from the mounted file per token exchange —
+  PATH in env only, invariant 6), and the values-gated Secret volume +
+  mount + env block on the backend Deployment (all-empty defaults render the
+  manifest byte-identical); chart version/appVersion unchanged (release
+  issue 8 owns it). The gateway auth-mode enable stays wave 2 (issue #52);
+  this issue is code-only.
+
+- M5 wave 1 (issue #48) — console UI shell: one PatternFly v6 `Page` with a
+  masthead (brand, static user pill, theme-toggle placeholder), a vertical
+  left nav (Launch, Sandboxes) with active-item highlight (client-side view
+  switching, `useState` — no router lib, ADR-005), and a footer with the
+  build-time version (`__APP_VERSION__` Vite `define` from
+  `apps/frontend/package.json`) + the GitHub source link; the launch form
+  and sandbox panel move into the shell's content area unchanged (POST
+  bodies, refresh-before-POST, second-worker warning and 409 rendering
+  behavior-locked); `/terminal/<name>` stays the bare full-page terminal
+  (rules-of-hooks guard untouched); `@patternfly/react-core` 6.6.1 exports
+  dist-verified (`Masthead*`, `Nav*`, `Page*`; no `PageFooter` in 6.6.1 —
+  plain `<footer>`).

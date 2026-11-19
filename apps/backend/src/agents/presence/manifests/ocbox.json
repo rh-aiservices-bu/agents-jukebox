@@ -1,0 +1,57 @@
+{
+  "attribution": "Ported from herdrdev/herdr src/detect/manifests/opencode.toml (Apache-2.0), upstream version 2026.06.10.1",
+  "version": "2026.06.10.1",
+  "notes": "All three upstream rules port whole: their region is whole_recent, which ports to bottom_lines 25 (the capture-pane -S -25 slice is our recent screen). The contains matchers are case-insensitive (herdr lowercases both sides), so upstream's '△ Permission required' needles keep their exact glyphs while matching case-insensitively. interrupt_hint_working's (?i).*opencode.*esc … run is bounded .{0,512} each (security review r1: two unbounded .* in one pattern is quadratic on JS engines; a 20 KB line of 'opencode opencode …' no longer stalls the tick).",
+  "rules": [
+    {
+      "id": "permission_required",
+      "state": "blocked",
+      "priority": 300,
+      "region": "bottom_lines",
+      "bottomLines": 25,
+      "match": {
+        "anyOf": [
+          { "contains": ["△ permission required"] },
+          {
+            "allOf": [
+              { "contains": ["esc dismiss"] },
+              {
+                "anyOf": [
+                  { "contains": ["enter confirm"] },
+                  { "contains": ["enter submit"] },
+                  { "contains": ["enter toggle"] }
+                ]
+              },
+              {
+                "anyOf": [{ "contains": ["↑↓ select"] }, { "contains": ["⇆ tab"] }]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "interrupt_hint_working",
+      "state": "working",
+      "priority": 110,
+      "region": "bottom_lines",
+      "bottomLines": 25,
+      "match": {
+        "anyOf": [
+          { "contains": ["esc to interrupt"] },
+          { "contains": ["ctrl+c to interrupt"] },
+          { "contains": ["press esc to interrupt"] },
+          { "lineRegex": ["(?i).{0,512}opencode.{0,512}esc (again to )?interrupt"] }
+        ]
+      }
+    },
+    {
+      "id": "progress_bar_working",
+      "state": "working",
+      "priority": 100,
+      "region": "bottom_lines",
+      "bottomLines": 25,
+      "match": { "regex": ["(■|⬝){4,}"] }
+    }
+  ]
+}

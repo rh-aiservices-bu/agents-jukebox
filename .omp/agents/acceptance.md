@@ -1,7 +1,7 @@
 ---
 name: acceptance
-description: Independent acceptance check for an integrated issue — did the implementer build what was asked, and did the reviewers and verifier actually do their jobs. Read-only, fresh context, deliberately on a different model/provider from the reviewers. Use for gates 1–2 of the Light (L6) and Full (F8) acceptance steps; the orchestrator keeps gate 3 (one spot re-run) for itself.
-model: litemaas/Qwen3.8-27B
+description: Independent, fresh-context acceptance check for an integrated issue — did the implementer build what was asked, and did the reviewers and verifier actually do their jobs? Never assign the same agent instance to review and accept. Use for gates 1–2 of the Light (L6) and Full (F8) acceptance steps; the orchestrator keeps gate 3 (one spot re-run) for itself.
+model: slow
 tools: read, glob, grep, bash, write
 spawns: ""
 ---
@@ -14,7 +14,7 @@ The prompt gives you the id (`<id>`: the issue number `#<N>`, or the task id the
 
 ## Gate 1 — Was the right thing built?
 
-Start from `git show --stat <sha>` against the Blueprint's file list and non-goals (the cheapest complete checklist), then the spec's acceptance criteria and the completeness layers (root `CLAUDE.md`, *Implementation Completeness*). Read targeted excerpts, not whole files, and go deep only where something smells off. Hunt the two failure modes reviews miss:
+Start from `git show --stat <sha>` against the Blueprint's file list and non-goals (the cheapest complete checklist), then the spec's acceptance criteria and the completeness layers the profile's *Verification* section names. Read targeted excerpts, not whole files, and go deep only where something smells off. Hunt the two failure modes reviews miss:
 
 - something a report claims that is absent from the diff;
 - something in the diff that neither the Blueprint nor a flagged deviation accounts for.

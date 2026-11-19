@@ -1,0 +1,47 @@
+# Reports scratchpad — agent reports, never committed
+.omp/reports/
+
+# Plans, notes and PR drafts from milestone runs
+.omp/plans/
+
+# Worktrees for issue branches
+.omp/worktrees/
+
+# OMP profiles
+.omp/profiles
+
+# Runtime logs
+logs/
+
+# Node
+node_modules/
+dist/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Cluster credentials (user-supplied, never committed)
+.kubeconfig
+
+# direnv environment (user-specific paths)
+.envrc
+
+# Turborepo cache
+.turbo/
+
+# pnpm store (in-container runs)
+.pnpm-store/
+# TypeScript incremental build info
+tsconfig.tsbuildinfo
+*.tsbuildinfo
+
+# kube CLI cache (user-specific, may contain credentials)
+.kube/
+
+# user-supplied LLM credential source (S8/Q13) — never commit
+/logs/credentials
+
+# Claude Code per-user local settings
+.claude/settings.local.json

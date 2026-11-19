@@ -1,0 +1,441 @@
+/**
+ * Typed agent API routes (#82) plus form-error mapping. Wire types come
+ * only from `@agents-jukebox/shared` — see `docs/architecture/api.md` for
+ * the route contracts this mirrors.
+ */
+import {
+  type AgentConfig,
+  type AgentCredential,
+  type AgentDetail,
+  type AgentListResponse,
+  type AgentPolicyReport,
+  type AgentShare,
+  type AgentSharedProvidersResponse,
+  adminQuotasPath,
+  agentNetworkRequestDecisionPath,
+  agentNetworkRequestsPath,
+  agentPolicyOverridePath,
+  agentPolicyPath,
+  agentSharedProvidersPath,
+  agentTermTicketPath,
+  type CreateAgentRequest,
+  type CreateCredentialRequest,
+  type EffectivePolicy,
+  type NetworkRequestDecisionResponse,
+  type NetworkRequestsResponse,
+  type PutPolicyOverrideResponse,
+  type QuotasSettings,
+  type QuotasUsage,
+  quotasPath,
+  type RejectNetworkRequestBody,
+  type ReplaceSharedProvidersRequest,
+  type ReplaceSharesResponse,
+  type SharedVolumeSummary,
+  type ShareGrantRequest,
+  sharedVolumesPath,
+  type TermTicketResponse,
+  type UpdateAgentConfigRequest,
+  type UpdateAgentRequest,
+  type UpdateQuotasRequest,
+} from '@agents-jukebox/shared';
+import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
+
+export function listAgents(): Promise<AgentListResponse> {
+  return apiJson<AgentListResponse>('/api/agents');
+}
+
+// #94 — the caller's quotas: the singleton's two limits plus this caller's
+// own owned/running usage (the Agents header count and the admin section's
+// initial values). Through `apiJson`, so a 401 still ends the SPA session.
+export function getQuotas(): Promise<QuotasUsage> {
+  return apiJson<QuotasUsage>(quotasPath());
+}
+
+// #94 — the admin write (the backend's `requireAdmin` is the gate; the
+// Administration route guard only hides the form).
+export function updateQuotas(req: UpdateQuotasRequest): Promise<QuotasSettings> {
+  return apiJson<QuotasSettings>(adminQuotasPath(), jsonRequest('PUT', req));
+}
+
+export function getAgent(id: string): Promise<AgentDetail> {
+  return apiJson<AgentDetail>(`/api/agents/${encodeURIComponent(id)}`);
+}
+
+export function createAgent(req: CreateAgentRequest): Promise<AgentDetail> {
+  return apiJson<AgentDetail>('/api/agents', jsonRequest('POST', req));
+}
+
+export function updateAgent(id: string, req: UpdateAgentRequest): Promise<AgentDetail> {
+  return apiJson<AgentDetail>(`/api/agents/${encodeURIComponent(id)}`, jsonRequest('PATCH', req));
+}
+
+export async function deleteAgent(id: string, deleteData: boolean): Promise<void> {
+  await apiFetch(
+    `/api/agents/${encodeURIComponent(id)}?deleteData=${deleteData ? 'true' : 'false'}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
+// #80 — agent runtime lifecycle. All three answer 202 with the projected
+// post-action `AgentDetail` (D12); the body is always `{}` (no payload).
+export function startAgent(id: string): Promise<AgentDetail> {
+  return apiJson<AgentDetail>(
+    `/api/agents/${encodeURIComponent(id)}/start`,
+    jsonRequest('POST', {}),
+  );
+}
+
+export function stopAgent(id: string): Promise<AgentDetail> {
+  return apiJson<AgentDetail>(
+    `/api/agents/${encodeURIComponent(id)}/stop`,
+    jsonRequest('POST', {}),
+  );
+}
+
+export function recreateAgent(id: string): Promise<AgentDetail> {
+  return apiJson<AgentDetail>(
+    `/api/agents/${encodeURIComponent(id)}/recreate`,
+    jsonRequest('POST', {}),
+  );
+}
+
+// #89 — the Configuration tab's read/write surfaces (#85 config, #86
+// effective policy, #87 credential relay). All through `apiJson`/`apiFetch`
+// so a 401 still ends the SPA session (`lib/api.ts`).
+export function getAgentConfig(id: string): Promise<AgentConfig> {
+  return apiJson<AgentConfig>(`/api/agents/${encodeURIComponent(id)}/config`);
+}
+
+export function putAgentConfig(id: string, req: UpdateAgentConfigRequest): Promise<AgentConfig> {
+  return apiJson<AgentConfig>(
+    `/api/agents/${encodeURIComponent(id)}/config`,
+    jsonRequest('PUT', req),
+  );
+}
+
+export function getAgentEffectivePolicy(id: string): Promise<EffectivePolicy> {
+  return apiJson<EffectivePolicy>(`/api/agents/${encodeURIComponent(id)}/effective-policy`);
+}
+
+// #93 — the admin advanced policy panel. All through `apiJson` so a 401
+// still ends the SPA session; the PUT body carries the raw YAML string.
+export function getAgentPolicy(id: string): Promise<AgentPolicyReport> {
+  return apiJson<AgentPolicyReport>(agentPolicyPath(id));
+}
+
+export function putAgentPolicyOverride(
+  id: string,
+  yaml: string,
+): Promise<PutPolicyOverrideResponse> {
+  return apiJson<PutPolicyOverrideResponse>(
+    agentPolicyOverridePath(id),
+    jsonRequest('PUT', { yaml }),
+  );
+}
+
+export function listAgentCredentials(id: string): Promise<AgentCredential[]> {
+  return apiJson<AgentCredential[]>(`/api/agents/${encodeURIComponent(id)}/credentials`);
+}
+
+export function createAgentCredential(
+  id: string,
+  req: CreateCredentialRequest,
+): Promise<AgentCredential> {
+  return apiJson<AgentCredential>(
+    `/api/agents/${encodeURIComponent(id)}/credentials`,
+    jsonRequest('POST', req),
+  );
+}
+
+// Bare init: a DELETE must NOT carry `Content-Type` (Fastify 400 with that
+// header + an empty body — `lib/api.ts`), and the 204's empty body must be
+// read with `apiFetch`, never `apiJson`.
+export async function deleteAgentCredential(id: string, credId: string): Promise<void> {
+  await apiFetch(
+    `/api/agents/${encodeURIComponent(id)}/credentials/${encodeURIComponent(credId)}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
+// #81 — mints the per-agent terminal ticket through `apiJson`: a 401 here
+// also ends the SPA session via `auth:unauthorized`.
+export function getAgentTermTicket(id: string): Promise<TermTicketResponse> {
+  return apiJson<TermTicketResponse>(agentTermTicketPath(id), jsonRequest('POST', {}));
+}
+
+// #111 — pending network-request review (#89's Configuration tab). All
+// through `apiJson`/`jsonRequest` so a 401 still ends the SPA session;
+// the approve body is ignored (`{}`, the term/ticket precedent) and the
+// reject carries the optional reason.
+export function listNetworkRequests(id: string): Promise<NetworkRequestsResponse> {
+  return apiJson<NetworkRequestsResponse>(agentNetworkRequestsPath(id));
+}
+
+export function approveNetworkRequest(
+  id: string,
+  chunkId: string,
+): Promise<NetworkRequestDecisionResponse> {
+  return apiJson<NetworkRequestDecisionResponse>(
+    agentNetworkRequestDecisionPath(id, chunkId, 'approve'),
+    jsonRequest('POST', {}),
+  );
+}
+
+export function rejectNetworkRequest(
+  id: string,
+  chunkId: string,
+  reason?: string,
+): Promise<NetworkRequestDecisionResponse> {
+  const body: RejectNetworkRequestBody = reason === undefined ? {} : { reason };
+  return apiJson<NetworkRequestDecisionResponse>(
+    agentNetworkRequestDecisionPath(id, chunkId, 'reject'),
+    jsonRequest('POST', body),
+  );
+}
+
+export async function replaceShares(
+  id: string,
+  shares: ShareGrantRequest[],
+): Promise<AgentShare[]> {
+  const res = await apiJson<ReplaceSharesResponse>(
+    `/api/agents/${encodeURIComponent(id)}/shares`,
+    jsonRequest('PUT', { shares }),
+  );
+  return res.shares;
+}
+
+export interface AgentFormErrors {
+  name?: string;
+  description?: string;
+  harness?: string;
+  sharedVolume?: string;
+  form?: string;
+}
+
+export const NAME_TAKEN_MESSAGE = 'An agent with this name already exists for this owner.';
+export const OWNER_REQUIRED_MESSAGE = 'Only the owner or an administrator can change this agent.';
+export const AGENT_GONE_MESSAGE = 'This agent no longer exists.';
+export const UNEXPECTED_ERROR_MESSAGE = 'Unexpected error. Try again.';
+// #80 — start/stop lifecycle error mapping (AgentLifecycleActions).
+export const AGENT_BUSY_MESSAGE = 'The agent is busy. Try again in a moment.';
+// #81 — per-agent terminal status banners (term/Terminal.tsx).
+export const AGENT_NOT_RUNNING_MESSAGE = 'The agent is not running.';
+// #87 — credential rotation conflict, surfaced on the modal's name field.
+export const CREDENTIAL_NAME_TAKEN_MESSAGE =
+  'A credential with this name already exists for this agent.';
+// #92 — the shared registries (the create modal's volume picker and the
+// Configuration tab's attach surface). Server copy only, never a submitted
+// value (invariant 3).
+export const SHARED_PROVIDER_MISMATCH_MESSAGE =
+  'This shared provider is not available for this agent\u2019s harness.';
+export const SHARED_PROVIDER_GONE_MESSAGE =
+  'This shared provider is no longer registered. Pick another.';
+export const SHARED_VOLUME_GONE_MESSAGE =
+  'The selected shared volume is no longer registered. Pick another.';
+
+// #111 — pending network-request review constants + error mapping. The
+// reload copy serves both a stale token (409) and a decided-elsewhere or
+// vanished request (404 `network_request_not_found`): the remedy is the
+// same — reload the live inputs and review again.
+// Round 1 (security L1): the 403 no longer promises an admin remedy
+// unconditionally — a chunk that is ALSO flagged (`unapprovableFields`
+// non-empty) is refused for every caller, admins included, and the UI's
+// reason precedence already shows the cannot-be-approved copy first for
+// such a row, so the blocked copy must not claim approval is possible.
+export const NETWORK_REQUEST_BLOCKED_MESSAGE =
+  'This host is blocked by the administrator\u2019s network policy.';
+export const NETWORK_REQUEST_STALE_MESSAGE =
+  'The request changed since it was loaded. Reload the list and review again.';
+// #178 — the every-caller refusal for a proposal carrying fields the
+// console cannot represent; reachable only via a racing decision (the UI
+// disables Approve on flagged rows). The cannot-be-approved reason also
+// wins the row's tooltip precedence over the blocked-host copy (security
+// L1: no caller can approve such a chunk).
+export const NETWORK_REQUEST_UNAPPROVED_MESSAGE =
+  'This request cannot be approved: its proposal carries network-policy fields the console cannot represent.';
+
+export function mapLifecycleError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 404) {
+      return AGENT_GONE_MESSAGE;
+    }
+    if (err.status === 409 && err.code === 'agent_busy') {
+      return AGENT_BUSY_MESSAGE;
+    }
+    // #94 — the max-running cap: the backend's fixed copy names the limit and
+    // the remedy (stop an agent); it also covers a shared user's start, which
+    // consumes the OWNER's slots. Server copy only, never a submitted value.
+    if (err.status === 409 && err.code === 'running_limit_reached') {
+      return err.message;
+    }
+  }
+  return UNEXPECTED_ERROR_MESSAGE;
+}
+
+// #111 — the review list's error mapping (NetworkRequestsList): the ceiling
+// refusal and the stale token get fixed copy, a 404 `network_request_not_found`
+// (decided elsewhere, or the sandbox vanished) gets the reload copy, a missing
+// agent gets the gone copy, and any other `ApiError` falls back to the
+// server's own fixed message (the backend never echoes a submitted value —
+// invariant 3).
+export function mapNetworkRequestError(err: unknown): string {
+  if (err instanceof ApiError) {
+    switch (err.code) {
+      case 'network_request_blocked_by_policy':
+        return NETWORK_REQUEST_BLOCKED_MESSAGE;
+      case 'network_request_unapproved_field':
+        return NETWORK_REQUEST_UNAPPROVED_MESSAGE;
+      case 'network_request_stale':
+        return NETWORK_REQUEST_STALE_MESSAGE;
+      case 'network_request_not_found':
+        return NETWORK_REQUEST_STALE_MESSAGE;
+      case 'agent_not_found':
+        return AGENT_GONE_MESSAGE;
+      default:
+        return err.message;
+    }
+  }
+  return UNEXPECTED_ERROR_MESSAGE;
+}
+
+// #93 — the admin policy panel's error mapping. A 400 `invalid_policy_override`
+// carries the backend's fixed validator reason (never a submitted value);
+// 403 means the session lost its admin rights mid-flight (the backend
+// re-decides on every call, invariant 8); a missing agent gets the gone copy.
+export const POLICY_FORBIDDEN_MESSAGE =
+  'Only administrators can view or change the policy override.';
+export function mapPolicyAdminError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 403) {
+      return POLICY_FORBIDDEN_MESSAGE;
+    }
+    if (err.status === 404 && err.code === 'agent_not_found') {
+      return AGENT_GONE_MESSAGE;
+    }
+    return err.message;
+  }
+  return UNEXPECTED_ERROR_MESSAGE;
+}
+
+export function mapAgentFormError(err: unknown): AgentFormErrors {
+  if (!(err instanceof ApiError)) {
+    return { form: UNEXPECTED_ERROR_MESSAGE };
+  }
+  switch (err.code) {
+    case 'agent_name_taken':
+      return { name: NAME_TAKEN_MESSAGE };
+    case 'invalid_name':
+      return { name: err.message };
+    case 'invalid_description':
+      return { description: err.message };
+    case 'invalid_harness':
+      return { harness: err.message };
+    case 'agent_owner_required':
+      return { form: OWNER_REQUIRED_MESSAGE };
+    case 'agent_not_found':
+      return { form: AGENT_GONE_MESSAGE };
+    case 'shared_volume_not_registered':
+      return { sharedVolume: SHARED_VOLUME_GONE_MESSAGE };
+    default:
+      return { form: err.message };
+  }
+}
+
+// #89 — the Configuration tab's error surfaces. Every mapped string is a
+// constant or `err.message` from the backend, whose messages name env keys,
+// indices or bounds only — never a submitted value (invariant 3).
+export interface AgentConfigErrors {
+  host?: string;
+  env?: string;
+  form?: string;
+}
+
+export function mapConfigError(err: unknown): AgentConfigErrors {
+  if (!(err instanceof ApiError)) {
+    return { form: UNEXPECTED_ERROR_MESSAGE };
+  }
+  switch (err.code) {
+    case 'invalid_host':
+      return { host: err.message };
+    case 'invalid_env_name':
+    case 'reserved_env_name':
+    case 'invalid_env_value':
+    case 'secret_value_rejected':
+      return { env: err.message };
+    case 'invalid_body':
+      return { form: err.message };
+    case 'agent_owner_required':
+      return { form: OWNER_REQUIRED_MESSAGE };
+    case 'agent_not_found':
+      return { form: AGENT_GONE_MESSAGE };
+    default:
+      return { form: err.message };
+  }
+}
+
+export interface CredentialErrors {
+  name?: string;
+  envVar?: string;
+  hosts?: string;
+  value?: string;
+  form?: string;
+}
+
+export function mapCredentialError(err: unknown): CredentialErrors {
+  if (!(err instanceof ApiError)) {
+    return { form: UNEXPECTED_ERROR_MESSAGE };
+  }
+  switch (err.code) {
+    case 'invalid_credential_name':
+      return { name: err.message };
+    case 'credential_name_taken':
+      return { name: CREDENTIAL_NAME_TAKEN_MESSAGE };
+    case 'invalid_env_var':
+    case 'reserved_env_var':
+      return { envVar: err.message };
+    case 'invalid_hosts':
+    case 'invalid_host':
+      return { hosts: err.message };
+    // The backend's message carries the bounds only — safe to surface.
+    case 'invalid_value':
+      return { value: err.message };
+    case 'credential_provider_failed':
+    case 'credential_delete_failed':
+      return { form: err.message };
+    // Both call sites special-case this 404 (already-gone / tolerated before a
+    // re-create); the mapper still names it for any future consumer.
+    case 'credential_not_found':
+      return { form: 'This credential no longer exists.' };
+    case 'agent_owner_required':
+      return { form: OWNER_REQUIRED_MESSAGE };
+    case 'agent_not_found':
+      return { form: AGENT_GONE_MESSAGE };
+    default:
+      return { form: err.message };
+  }
+}
+
+// #92 — the shared-volume list for the create modal (any session) and the
+// per-agent attachment surface (read shared-visible, write owner/admin).
+export function listSharedVolumes(): Promise<SharedVolumeSummary[]> {
+  return apiJson<SharedVolumeSummary[]>(sharedVolumesPath());
+}
+
+export function getAgentSharedProviders(id: string): Promise<AgentSharedProvidersResponse> {
+  return apiJson<AgentSharedProvidersResponse>(agentSharedProvidersPath(id));
+}
+
+export function putAgentSharedProviders(
+  id: string,
+  providerNames: string[],
+): Promise<AgentSharedProvidersResponse> {
+  const req: ReplaceSharedProvidersRequest = { providerNames };
+  return apiJson<AgentSharedProvidersResponse>(
+    agentSharedProvidersPath(id),
+    jsonRequest('PUT', req),
+  );
+}

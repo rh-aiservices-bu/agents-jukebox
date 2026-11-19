@@ -1,0 +1,634 @@
+# Architecture overview — agents-jukebox
+
+System description for a competent engineer who has never seen the code.
+Decisions and their rationale live in [`adrs/`](adrs/); verified facts
+about the platform in [`../project/lessons.md`](../project/lessons.md);
+open verification work in [`../project/spikes/`](../project/spikes/).
+
+This describes the system as shipped on `dev`
+([`../project/status.md`](../project/status.md) tracks what is live);
+decisions carry their history in the ADRs — including the retired
+Phase 0–2 mechanisms the record keeps for reference.
+
+## Problem
+
+Anyone in an organization should be able to log in to a portal, pick or
+create an AI agent, and work with it in the browser, without knowing
+harness names, models or API keys. The agents run as NVIDIA OpenShell
+sandboxes on an OpenShift cluster: each one a harness image
+([ccbox](https://github.com/guimou/ccbox): Claude Code, OpenCode, Qwen
+Code, Codex CLI, Oh My Pi), its own persistent volume, a governed network
+allowlist, and credentials substituted by the OpenShell supervisor so the
+agent never sees them. agents-jukebox is the console and backend that
+make this a product; scenario helpers come later.
+
+## System description
+
+One container (Fastify backend serving the React + PatternFly 6 SPA,
+ADR-013) is deployed by a Helm chart into the gateway's sandbox
+namespace with a PostgreSQL database. Users authenticate with the
+organization's Keycloak realm (OIDC code flow run by the backend,
+ADR-011); every API route and websocket upgrade requires the
+session, and the backend authorizes each agent operation against owner,
+shared-with principals and the admin group.
+
+An **agent** (ADR-010) is a PostgreSQL row owned by a user: name,
+harness, storage, configuration, shares. Its runtime is one OpenShell
+sandbox named `agent-<13 hex>` (the generated `sandbox_name` column —
+short, not the agent's own id, because the gateway caps a routable
+sandbox name at 19 characters, ADR-010 #80 amendment), created through
+`@nvidia/openshell-sdk` from the inline spec — never a template, which
+the gateway rejects for a per-create `environment` — image and
+resources from the harness catalog (the admin-curated `harnesses`
+table; a missing row falls back to the compiled defaults),
+the agent's PVC mounted at `/sandbox/home` (OpenShell 0.1.5 rejects a
+mount at `/sandbox` itself, ADR-010 amendment [#79]) with the inline
+spec pointing `environment.HOME` there, an optional admin-registered
+shared PVC at `/sandbox/shared/<name>`,
+a filesystem policy granting exactly those paths under `hard_requirement`
+(invariant 2), a network policy composed from the harness baseline, the
+agent's allowed websites, the pending rules its owner or an admin
+approved, and the admin global ceiling (ADR-012 as amended; #91 moved
+it into DB-backed administration: the saved policy, else the deployment
+default),
+the merged environment — admin shared env → agent env (wins key-for-key
+except #85's reserved names) → derived inference env → `HOME` forced last
+(ADR-012) — and the agent's state and recreated (generation bump) when a
+startup-only setting changes. Host policy changes (the allowed websites, approved pending
+rules) apply live — the supervisor settings poll reloads them, no
+restart needed (S11 Q2, 2026-11-02); an `env` change marks the agent
+restart required, cleared by a restart/recreate plus
+`markConfigApplied` — a create/recreate marks the current config
+version applied in `createSandbox`, in one place; on `already_exists`
+the marker is left untouched (restart required stays true).
+
+Inside the sandbox the harness runs in a tmux session: the term
+bootstrap starts the harness CLI in the session on first attach, cwd'd
+into the agent's `HOME` (`/sandbox/home`), through a fixed wrapper
+script keyed by harness (ADR-004 as amended by #69, #81); the tmux
+session is named from the agent's stored sandbox name, so it is stable
+across Stop/Start and recreate, and on harness exit the pane drops to a
+login shell, with no auto-restart. A window or pane opened later without
+a command of its own starts through the same CLI shim (tmux
+`default-command`, #154). The backend bridges the gRPC
+interactive exec stream to a browser websocket (`/term/<agentId>`,
+xterm.js, resize forwarding, reconnect replays history; ADR-004); the
+owner, every shared principal and an admin attach to the same session
+(one `tmux attach`; tmux's default `window-size latest`, not observed live). Stop/Start gives a fresh
+harness session — `HOME` persists across it, so the CLI's own state
+(history, config) survives even though the tmux session itself does
+not.
+Since #201 the wrapper also installs a per-pane tmux `pipe-pane` tap
+under `/tmp` (`jukebox-presence-<sandbox>-<pane>.tap`) before the
+harness execs — a full session recording that carries the harness's
+OSC 7501 status frames; the tap is never logged raw and is read out of
+band by the presence collector (`agents/presence/`), which derives the
+`agent_status` row the API projects as `presence`.
+
+When the OSC tier is stale or absent, the collector falls back to a
+screen-manifest capture (one `sh -c` exec: pane titles + the bottom 25
+lines of every live pane) classified against herdr-derived per-harness
+rule packs (`agents/presence/manifests/`) — a fallback that writes only
+`idle|working|blocked` (never `done`/`error`/`unknown`) and never logs
+the captured screen (#202). The tier ages read-time at the volatile
+window (a manifest verdict describes the screen at `manifest_at`; past
+the window it resolves to nothing) and is cleared at session end (a
+screen verdict never outlives the tmux server it was captured from).
+Panes are voted severity-max across panes; tmux's pane-title fallback
+to the pod name (`<workspace>--<sandbox>`, the chart's workspace value)
+is presented to the packs as "no title" — herdr's `osc_title` rules are
+authored for an absent title and
+abstain on it, so a titleless shell pane can never out-vote an
+unclassified harness pane (the r1 `pane_current_command` exclusion was
+reverted: every agent pane reports `bash` under the multi-command
+wrapper), and the bottom slice fed to the packs is capped at 1 KiB per
+line.
+
+### Inference wiring (#70)
+
+Two non-secret ADR-006 channel 1 shared-env keys, `JUKEBOX_LLM_BASE_URL`
+(the MaaS OpenAI-compatible base, ending `/v1`) and `JUKEBOX_LLM_MODEL`
+(the full served model id, e.g. `publishers/prelude-maas/models/gemma4`),
+drive the LLM wiring for every harness. The backend derives each
+harness's own native env var names from these two generic keys
+(`apps/backend/src/launch/inference-env.ts`), because inline spec env
+cannot alias one variable to another (spike S-C) and every CLI reads a
+different name:
+
+- ccbox, qcbox, ompbox: derived inline spec env
+  (`ANTHROPIC_BASE_URL`/`ANTHROPIC_MODEL`/…, `OPENAI_BASE_URL`/
+  `OPENAI_MODEL`, `AIAND_BASE_URL`).
+- ocbox: a single `OPENCODE_CONFIG_CONTENT` JSON blob (non-secret; its
+  API key field is opencode's own `{env:…}` runtime reference, resolved
+  by opencode itself, not baked by the backend).
+- cxbox: codex ignores base-URL env entirely, so its wiring is a fixed
+  CLI shim in the term bootstrap's wrapper script
+  (`apps/backend/src/term/bootstrap.ts`), not inline spec env — see below.
+
+Neither key set is the "inference wiring off" state (today's behaviour,
+unchanged); setting exactly one, or a value that fails validation, or a
+shared env that collides with a key the derivation would set, fails the
+inline spec composition loud, naming the offending key only (never its value,
+invariant 3).
+
+The MaaS credential rides channel 2 (an OpenShell provider), named per
+profile to match the env var the CLI reads natively: `ANTHROPIC_AUTH_TOKEN`
+(ccbox), `OPENCODE_API_KEY`, `OPENAI_API_KEY` (qcbox), `CODEX_API_KEY`,
+`AIAND_API_KEY` (ompbox) — `infra/openshell/profiles/*.yaml`.
+
+For qcbox, cxbox and ompbox, the CLI also needs flags the inline spec env
+alone cannot provide (`qwen --auth-type openai`, codex's `-c
+model_provider=…`, `omp --model`). `harnessWrapperScript` prepends a
+compile-time-literal shell function of the CLI's own name
+(`export -f`'d) that reads the sandbox's actual inference env at run
+time and falls back to the bare CLI when it is unset; the bootstrap also
+sets it as the tmux server's `default-command`, so a later window or pane
+opened without a command of its own gets it too (#154) — never a config
+coupling in `term.ts`.
+
+ccbox is wired (derived env, profile credential, binary) but excluded
+from live acceptance: MaaS's `/v1/messages` stream never sends its
+terminating chunk, so Claude Code hangs waiting for it
+([`lessons.md`](../project/lessons.md) § ccbox images, spike S-C in
+[`S15-maas-first-call.md`](../project/spikes/S15-maas-first-call.md)).
+Follow-up issue #124 for the fix (translating proxy, or an upstream
+fix); linked from `docs/project/plans/phase-3.md` row 6.3. cxbox has
+the same family of problem on `/v1/responses`: a plain prompt answers,
+but a tool-call turn never returns (#125). ompbox and ocbox, which use
+`/v1/chat/completions`, answer and run tool calls, and so does qcbox
+once its provider carries `OPENAI_API_KEY`.
+
+Credentials (ADR-012) never rest in the console: the user enters a
+value in the agent's configuration, the backend creates an OpenShell
+provider with a harness-adapted profile in the same request and keeps
+only the reference. The sandbox env carries placeholders; the supervisor
+substitutes the real value only on requests to the profile's authorized
+hosts from the profile's binaries. Admins may register shared providers
+and shared volumes for users to pick from (#92: the two registries;
+users attach by display name in the UI — the wire carries the registry
+key). A shared provider is metadata over a platform provider that
+already exists on the gateway — registration validates the live
+profile's endpoint hosts and credential env-var names, and the console
+never sees, stores or relays a value (ADR-012); attaching one is a
+launch-composition input (it bumps the config version) whose declared
+hosts join the composer as source `shared-provider`, still subject to
+the admin ceiling.
+
+When the harness tries a host it was not given, the gateway drafts a
+pending rule (binary, host, port, prover risk findings) and the console
+shows it beside the typed allowlist for the owner or an admin to approve
+or reject within the admin's ceiling; an approved chunk becomes
+a live rule without a restart (S11, 2026-11-02 — network changes apply
+live, established connections survive a removal). The gateway's policy
+advisor runs in manual mode gateway-side, but on 0.1.5 the in-sandbox
+surface (skills file + `policy.local` routes) does not ship yet, so a
+harness cannot yet propose a rule from inside the sandbox; proposals
+remain gateway-drafted and never auto-approved. Harnesses
+that serve a web UI can be exposed through the gateway and opened from
+the console behind the session, once #113 wires it (spike S12 settled
+on the console reverse-proxy). In-cluster service names are
+DNS-ineligible from a sandbox on 0.1.5 (the policy DNS does not
+forward `*.svc` upstream), so in-cluster model endpoints need plain
+HTTP with an L4 rule and an upstream-resolvable name, or a
+public-CA Route (S11).
+
+```mermaid
+flowchart LR
+    U["Browser · PatternFly SPA<br/>Keycloak session"] -->|"/api · /term"| C["Console (one image)<br/>Fastify API + static SPA"]
+    C --> DB[("PostgreSQL<br/>agents · shares · config · catalog")]
+    C -- "SDK: create/start/stop/exec<br/>(inline spec: image, mounts, policy,<br/>env, providers)" --> G["OpenShell gateway<br/>kubernetes driver"]
+    C -- "K8s API: PVC per agent" --> K8S["OpenShift"]
+    G --> AS["Agent Sandbox controller"]
+    AS --> A1["agent-1 · ccbox<br/>tmux + claude"]
+    AS --> A2["agent-2 · ompbox<br/>tmux + omp"]
+    A1 -.-> V1[("agent-1 PVC<br/>/sandbox/home")]
+    A2 -.-> V2[("agent-2 PVC<br/>/sandbox/home")]
+    A2 -.-> VS[("shared PVC<br/>/sandbox/shared/team")]
+    KC["Keycloak (RHBK)"] -.-> U
+    KC -.-> C
+```
+
+## Layout on an agent volume
+
+| Path | Purpose |
+|---|---|
+| `/sandbox/home` | The agent volume's mount point AND `HOME` (inline spec `environment.HOME`); harness state (`.claude`, `.config/opencode`, ...) |
+| `/sandbox/home/work` (convention) | Repositories and files the agent works on; the agent fetches its repositories here itself |
+| `/sandbox/shared/<name>` | Optional admin-registered shared volume, read-write |
+| `/sandbox` itself | The image's own directory (not a mount); ephemeral — anything a harness writes outside `HOME` here does not persist, where it is even writable (see below) |
+
+The per-sandbox policy's `read_write` list has `/sandbox`, not just
+`/sandbox/home` (ADR-010 amendment): Landlock rules are hierarchical, so
+this grants the whole tree under `/sandbox` — the agent-home mount, the
+shared mount, and the image's own (ephemeral) directories — not only
+"the agent's volumes". The broad grant is deliberate (the container is
+the agent's own, and the bare directory stays unwritable regardless —
+see below); tightening it to just the mounts remains unimplemented.
+
+**The policy grant does not make `/sandbox` itself writable.** Landlock
+is a ceiling, not a floor: it can only permit what the filesystem's own
+Unix permissions also allow, and `/sandbox` the directory is root-owned
+`0:0 755` (verified live) while only `/sandbox/home` is group-writable
+(`0:<fsGroup> 2775`, #79). So a non-root harness process can write under
+`/sandbox/home` and `/sandbox/shared/<name>` (its own mount points, each
+with group-write perms) but gets `EACCES` writing into the `/sandbox`
+root directly — `touch /sandbox/x` fails live even though the policy's
+`read_write` list covers it. The policy-level grant on `/sandbox` only
+matters for anything that *does* have Unix write permission under it
+(the mount points above); it does not open up the bare directory.
+
+## Backend modules
+
+| Module | Role |
+|---|---|
+| `gateway/` | The only place that imports the OpenShell SDK at runtime; facade with deterministic requestIds and the bump-once retry (ADR-009); every facade call carries a per-call deadline (`GATEWAY_RPC_TIMEOUT_MS`/`_CREATE_TIMEOUT_MS`, #181 — connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout`); an aborted mutating RPC classifies as 409 `agent_busy` (outcome uncertain, no auto-retry), an aborted read as the route's sanitized 5xx; the two interactive exec streams stay unbounded by design |
+| `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog) |
+| `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
+| `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent caps (the count cap `limits.ts`/`createAgentWithinLimit`, #139; the DB `quotas` singleton + the running cap, #94), the pending network-request review (`network-requests.ts`, #111), its badge counts (`network-request-counts.ts`, a bounded 4-worker pool with eviction + DELETE-hook invalidate, #183) and the single-flight 3 s TTL `statusMap()` cache shared by the list route, the running cap, `GET /api/quotas` and the presence collector (generation-gated lifecycle invalidation, warm-failure last-known stale-serve, #183); the per-agent lifecycle/config mutex (`agent-lock.ts`, #179 — FIFO keyed lock, bounded `AGENT_LOCK_WAIT_TIMEOUT_MS` wait, holder-callees never re-acquire) |
+| `agents/presence/` | OSC 7501 tap parser, per-agent poll collector, read-time presence resolver (#201), the herdr-derived screen-manifest rule packs + evaluator as the fallback tier when the OSC tier is stale (#202); both tier writers CASE-guard the shared `agent_status.last_activity_at` state-word-change stamp the resolver projects (#204) |
+| `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
+| `credentials/` | Relay to providers, profile generation per harness, log scrubbing; the admin network ceiling enforced on credential hosts — create-time validation + compose-time all-or-nothing attach (#177; live-probe verdict: the provider profile governs connect-time egress on 0.1.5, so these console-side checks ARE the ceiling enforcement, ADR-012) |
+| `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness on first attach (#69, in the agent's `HOME`, #81); the live-revocation registry (`revocation.ts`, #150) |
+| `admin/` | Catalog, global network policy, the per-agent advanced policy panel (report + override), shared providers and volumes, quotas |
+| `shutdown.ts` | Cross-cutting: the SIGTERM/SIGINT handler (bounded drain, force-exit on overrun, #180) and `SHUTDOWN_GRACE_MS` — registered by `index.ts` after the listener is up |
+
+Implemented today (M7 + M6 onward; the current phase lives in
+`docs/project/status.md`): `gateway/`, `db/`
+(stores
+`user-store`, `oauth-state-store`, `agent-store`, `agent-config-store`,
+`agent-credential-store` —
+the `agent_config` + `agent_credentials` reference rows, #85; #77: `agents`
+and `agent_shares`, visibility query, share replacement, admin listing
+`listAllAgents`, `listOwnedAgents` (#94), the approved pending-rule rows #111 writes — `approved-rules-store` over `agent_approved_rules`; #90: `harness-store` over the
+`harnesses` catalog table; #94: `quotas-store` over the `quotas` singleton; #91:
+`global-network-policy-store` over the `global_network_policy` singleton;
+and #92: `shared-registry-store` over `shared_providers` +
+`shared_volumes` + `agent_shared_providers`; #201:
+`agent-status-store` over `agent_status`; migrations
+`001`–`013` (`008` the harness catalog, `009` the quotas singleton,
+`010` the global network policy, `011` the policy overrides,
+`012` the shared registries)), `admin/` (#90: the
+harness catalog — `GET /api/harnesses` (enabled only, the create modal's
+read) plus the four `/api/admin/harnesses` CRUD routes behind
+`requireAdmin`; #94: `GET /api/quotas` (any session, the caller's own
+usage) and `PUT /api/admin/quotas` over the `quotas` singleton — the DB
+supersession of the deploy-time `AGENT_MAX_PER_USER`, whose env stays the
+seed/fallback while the row is unedited; the table is seeded at boot from `DEFAULT_HARNESS_CATALOG`
+(`ON CONFLICT DO NOTHING`, so an admin edit survives a restart); deleting a
+referenced row is refused (`harness_in_use`), disabling gates new creates
+only — the create path refuses a disabled row (`400 harness_disabled`) and
+the runtime keeps starting existing agents; the credential relay uses a
+non-NULL `profile_template` as its provider profile's base, 9.4; #91: the
+global network policy — `GET`/`PUT /api/admin/network-policy` over the
+`global_network_policy` singleton behind `requireAdmin`, and
+`policy/network-ceiling.ts`'s TTL provider (15 s, `invalidate()` on the
+admin write) that feeds all four ceiling consumers: the effective-policy
+report, the PUT-config live apply, create/recreate and the pending-review
+projection — so an admin edit needs no redeploy, while the deployment
+default (`AGENT_NETWORK_GLOBAL_ALLOW`, the chart's
+`networkPolicy.globalAllow`) stays the fallback until the first save), `auth/`, `agents/` (#78: the
+agent API and its authorization helper `loadAgentForUser`, routes in
+[`api.md`](api.md) — #85 adds `GET`/`PUT /api/agents/:id/config`;
+issue #79: `agents/volumes.ts` — the per-agent PVC
+lifecycle over a `node:https` Kubernetes REST seam), `policy/`
+(#79: the per-agent filesystem policy composer `filesystem.ts`; #86
+(9.3): the network composition + ceiling `network.ts`, the effective-policy
+route `GET /api/agents/:id/effective-policy`, and the live apply on the
+PUT config path; #111 (9.8): the pending network-request review
+`agents/network-requests.ts` (GET + approve/reject over the gateway
+drafts — endpoint hosts normalized with `normalizeAgentHost` before the
+ceiling check and the record, hosts the composer refuses (IP literals,
+wildcards) listed as `unsupportedHosts` and refused 400 for every caller,
+the CALLER's admin flag as the ceiling bypass, a decided-meanwhile
+`FAILED_PRECONDITION` mapped to 409, `decided` on the decision
+response, and #178's every-caller 400 `network_request_unapproved_field`
+when a proposed endpoint carries any field outside the composer's
+emitted shape (the ALLOWLIST verdict — the composer's shape is
+`{host, port(s), protocol '', tls UNSPECIFIED, enforcement ENFORCE,
+access UNSPECIFIED, no rules, no allowedIps, advisorProposed}`)), the badge counts
+`agents/network-request-counts.ts` (TTL cache over `getDraftPolicy`, one
+warn per failing read per sweep), #93 (10.4): the admin advanced policy
+panel — `admin/policy.ts`'s `GET /api/admin/agents/:id/policy` (the
+composed fs/landlock + `network_policies` report in one proto-camelCase
+dialect, per-host origins incl. the advisor source, the #91 ceiling-
+provenance block, the gateway-history + console-row audit join, the
+prover verdicts verbatim) and `PUT /api/admin/agents/:id/policy-override`
+(raw YAML validated by the pure `policy/override.ts` against the proto
+shape + the S2 constraints; a `network_policies` section refused — the
+override replaces filesystem/landlock/process only and applies at the
+next recreate; migration `011-agent-policy-overrides.sql` plus the
+additive `agent_approved_rules.origin` column; `gateway/client.ts` gains
+the raw workspace-scoped `getDraftHistory` — no requestId, the proto
+request has none),
+and `agent_approved_rules` (migration `007`, the
+`approved-rules-store.ts`) — the rows #86's composer reads at the
+create compose, the effective-policy report and the PUT live apply;
+issue #171 hardens that read side: an approved row the composer cannot
+represent (an IP literal, a `*.` wildcard, a port outside 1–65535) is
+dropped and reported through a caller-supplied callback — a warn naming
+the agent and host at each composition site, log-only — instead of
+failing the composition, while the baseline/agent fail-loud throws stay,
+and the approve route refuses with 409
+`network_request_rule_budget_exceeded` any approval whose ceiling-blind
+projected composition would exceed the 512-rule budget, for every caller,
+nothing recorded), `term/` (with the harness bootstrap in
+`term/bootstrap.ts`, #69), `credentials/` (#87: the credential relay —
+`profiles.ts` per-harness provider-profile generation from the shared
+`HARNESS_BINARIES` table, `validation.ts`, `scrub.ts` (the pino log
+scrubber), `routes.ts` (`GET`/`POST`/`DELETE
+/api/agents/:id/credentials`), `store.ts`), and
+`launch/inference-env.ts` (#70), which derives the per-harness MaaS
+env, composed into the inline create spec by `agents/runtime.ts` (#80).
+Agent ids are caller-generated UUIDs, names unique per owner, strangers'
+visibility resolved by `listVisibleAgents` / `resolveAgentAccess`
+(owner / shared; the API overlays admin and answers strangers 404,
+ADR-011 amendment of 2026-10-23). `ops/` (#118) is
+not a server module: `node dist/ops/cli.js <profiles|status>` is a
+one-shot operator tool run inside the console pod by
+`infra/dev-install`, converging the platform provider profiles through
+the same `gateway/` facade — sandbox templates no longer exist (#80,
+ADR-014 amended); `templates` is not a CLI subcommand.
+
+## Console authentication
+
+Implemented in M7 (#74; decisions in ADR-011 and its 2026-10-22
+amendment; realm setup in
+[`keycloak-configuration.md`](keycloak-configuration.md)).
+
+- **Login** — `GET /api/auth/login` stores a one-time `state` row
+  (PKCE verifier + nonce) in `oauth_states`, sets the same `state` in
+  an HttpOnly cookie scoped to the callback path and redirects to
+  Keycloak; `GET /api/auth/callback` compares the two, consumes the
+  row, exchanges the code (public
+  client, or `client_secret_basic` when `AUTH_CLIENT_SECRET_PATH` is
+  set), verifies the ID token against the realm JWKS, upserts the
+  `users` row and sets the session cookie. Errors land the browser on
+  `/?auth_error=<code>` (the SPA shows it on the login page).
+- **Session** — a stateless HS256 JWT (`iss=agents-jukebox`,
+  `aud=agents-jukebox-session`, `AUTH_SESSION_HOURS`, default 8) in the
+  HttpOnly, `SameSite=Lax` cookie `aj_session` (`Secure` behind TLS),
+  carrying `sub`, username, email and groups. No refresh, no
+  server-side revocation; the SPA never sees the token. Admin = member
+  of `AUTH_ADMIN_GROUP` in the ID token's `groups` claim (a warning is
+  logged when the claim is missing). `POST /api/auth/logout` clears the
+  cookie and returns Keycloak's end-session URL (no `id_token_hint`, so
+  Keycloak ≥ 18 asks for confirmation).
+- **Gate** — one global `onRequest` hook, fail-closed: a request is
+  `/api` if its raw path, its percent-decoded path or its matched route
+  is under `/api`; only six exact routes are public (`/api/health`,
+  `/api/ready`, `/api/auth/{info,login,callback,logout}`), and only when
+  all three forms equal the route. Without auth configured every protected
+  route answers 401 (the backend also refuses to start without a complete
+  `AUTH_*` block). Unsafe methods additionally need an `Origin` equal to
+  `AUTH_PUBLIC_URL` (or `Sec-Fetch-Site: same-origin`), else 403
+  `origin_mismatch`.
+- **Websocket** — one in-memory, single-use, 30 s ticket store
+  (`auth/tickets.ts`, a `TermTicketBinding` with the single variant
+  `kind: 'agent'`, bounded at `TICKET_MAX_ENTRIES` with evict-oldest —
+  #184; a full map costs the oldest ticket one re-mint), minted only by
+  `POST /api/agents/:id/term/ticket`
+  (`requireOwner: false` — owner, shared principal or admin; 404 for a
+  stranger or a missing agent, 409 `agent_not_running` unless the agent
+  is `running`, both at mint time) opens `/term/<agentId>?ticket=…`
+  (#81). The `/term` upgrade runs on the raw
+  `http.Server 'upgrade'` event, outside Fastify's gate: it checks
+  Origin and consumes the ticket before `handleUpgrade`, answering a raw
+  401/403 on a bad Origin, a missing/expired/reused ticket or a path
+  that does not match the ticket's agent. The upgrade re-runs the access decision against the current agent row
+  (`decideAgentAccess`) before attaching — closing the #74 TOCTOU gap
+  between mint and connect for this path: a stranger or a deleted agent
+  now gets 404 at upgrade too, a re-check that has not finished within
+  5 s answers a raw 503 instead (§ Terminal frame protocol), and an
+  agent that stopped running between mint and connect gets 4409 after
+  the handshake instead of a bootstrap failure. An attached socket is
+  registered for live revocation: a later share replacement or agent
+  deletion closes it `4403` when the fresh row no longer authorizes it
+  (#150, § Terminal frame protocol). Tickets live in memory
+  per pod, so the console runs one replica until #101.
+
+### Terminal frame protocol
+
+Once the ticket is consumed and the handshake completes, the bridge
+target (`/term/<agentId>`) speaks the JSON-over-websocket frame
+protocol. The `ticket` query param is the only
+one read; everything else needed for routing comes from the path and the
+consumed ticket's binding. Presence evidence rides the tap file, never
+the term socket — the frame protocol is unchanged (#201).
+
+Client → server frames:
+
+- `{ type: 'input', data }` — `data` is a UTF-8 string written to the
+  harness's stdin; the supervisor enforces a pending-stdin watermark
+  (`TERM_STDIN_WATERMARK_BYTES`, default 4 MiB) — breaching it is an
+  in-band protocol error, closed 4400.
+- `{ type: 'resize', cols, rows }` — both integers in `1..500`; anything
+  outside that range is 4400.
+- `{ type: 'detach' }` — closes the socket (1000) without touching the
+  tmux session.
+- `{ type: 'session', name }` — `name` equal to the target's own name is
+  a no-op; any other value answers an in-band `{ type: 'error', code:
+  'session_unsupported' }` frame (one session per target, #81: one
+  session per agent, shared by every authorized principal).
+
+Server → client frames:
+
+- `{ type: 'output', data }` — `data` is base64-encoded bytes from the
+  harness's stdout/stderr.
+- `{ type: 'exit', code, reason? }` — the harness process exited;
+  `reason: 'stdin-overflow'` when the exit was the supervisor's
+  watermark kill. Followed by a close with code 1000.
+- `{ type: 'closed', reason: 'idle' }` — no peer activity for
+  `TERM_IDLE_CLOSE_MS` (default 55 s, under the supervisor's 60 s idle
+  bound). Followed by a close with code 1000.
+- `{ type: 'error', code, message }` — an unrecoverable bridge error,
+  followed by a close with code 1011 — except `code:
+  'session_unsupported'` (the `session` frame's reply above), which is
+  purely informational and does not close the socket.
+
+Close codes: `1000` normal (detach, exit, idle); `1009` a frame exceeded
+`TERM_MAX_FRAME_BYTES` (default 64 KiB); `1011` an in-band `error` frame
+(other than `session_unsupported`) preceded it; `4400`
+`TERM_CLOSE_INVALID_FRAME` — malformed JSON, an unknown `type`, or a
+value out of range; `4403` `TERM_CLOSE_REVOKED` — the principal's
+authorization was revoked while the socket was open (a share
+replacement or an agent deletion, #150 — see *Live revocation* below);
+`4404` `TERM_CLOSE_NOT_FOUND` — the gateway
+reports the sandbox missing after the handshake (the shared
+`handleSocket` catch, `term/term.ts`); `4409` `TERM_CLOSE_AGENT_NOT_RUNNING` —
+agent path only, authorized at mint but not `running` when the upgrade
+re-checks after the handshake completes (#81). `1001` (RFC 6455 Going
+Away) closes every attached socket at pod shutdown (#180) — the client's
+retryable close branch reconnects automatically. Pre-upgrade HTTP-level
+rejections never complete the handshake, carry no close code, and never
+include a raw 409 (there is no raw "not running" — that case is only
+ever the post-handshake `4409` above, per F1: the browser cannot read a
+failed handshake's status, so the mint route, which does answer a plain
+409, is the only HTTP-readable gate for it): a bad Origin or a
+missing/expired/reused/mismatched ticket answer a raw 401/403; a
+stranger, an unknown id, or an agent deleted or unshared since the mint
+(re-checked against a fresh row at upgrade) answer a raw 404; a full
+connection cap answers a raw 503 `terminal_limit_reached` (#184 —
+per-agent and per-user socket caps, the admin exempt from the per-user
+bound only, ADR-011); an
+unexpected failure during that re-check answers a raw 500; a re-check
+still pending 5 s after the upgrade reached it (`AGENT_LOOKUP_TIMEOUT_MS`,
+`term/term.ts`, #152) answers a raw 503 `agent_lookup_timeout` and closes
+the socket. A socket that closes meanwhile is just destroyed, and a late
+lookup result is ignored. The deadline bounds only this socket's wait:
+it does not cancel the store call. A lookup still waiting for a pool
+client stays bounded only by the pool's own connection-acquire timeout
+(default 10 s), and a query that got a client keeps it until PostgreSQL
+answers (no query or statement timeout). A peer that only half-closes
+(FIN without RST) is not noticed before the deadline. The ticket stays
+consumed; the client's retry mints a fresh one.
+
+#### Live revocation (#150)
+
+Every socket that completes its upgrade is registered in memory under
+`(agentId, sub)` with the principal snapshot its ticket bound, and each
+registration is re-checked once against a fresh agent row (the upgrade's
+own decision is one store read earlier; the re-check is what keeps the
+bound below true for a socket whose upgrade raced a revocation). When
+`PUT /api/agents/:id/shares` replaces the share list, or `DELETE
+/api/agents/:id` removes the agent, the route re-decides that agent's
+registered sockets with `decideAgentAccess` — the connect-time table,
+unchanged — and closes every socket it no longer authorizes with `4403`
+before the response. Bound: the revoking request itself, one fresh-row
+read after the write; a later socket cannot slip behind it (its
+registration re-check reads after its own registration). A re-check whose
+store read fails closes nothing and logs one `warn` record — fail-open:
+the socket then stays attached until the next shares-changing request on
+that agent or its own close (there is no timer), while the connect-time
+re-check still governs every new attach. Only an OPEN socket may write:
+frames a peer sends after the bridge's `4403` close frame are dropped
+before the PTY, so ignoring the close grants no extra shell access. The
+registry is in memory per pod, like the ticket
+store (one replica until #101).
+
+The re-check uses the ticket's principal snapshot, so it is live exactly
+for DB-derived entitlements and not for session-derived ones: a removed
+user or group share stops a live socket at once, an agent deletion
+re-decides every socket of the agent (in the usual ordering the sandbox
+removal has already ended the exec, so the exit path closes the socket
+first; the `4403` cut applies to any socket still open), while a
+`groups` membership change reaches the
+console at the next login and an admin whose ticket snapshot carries the
+flag keeps the bypass for as long as that socket stays open — the
+snapshot is never refreshed, and a reconnect re-mints from the session
+token, which itself reflects a Keycloak group change only after the next
+login (the ADR-011 precedent,
+`docs/architecture/adrs/ADR-011-users-ownership-sharing-admin.md`). An
+admin socket on an agent it does not own is therefore never closed by a
+shares replacement — intended, pinned by a test. Agent stop is not a
+revocation event: the exec dies with the sandbox and the existing
+exit/error paths close the socket.
+
+The frontend's retry rule (`term/Terminal.tsx`, D9, condensed): a 1000
+close with reason `idle` or a client-initiated detach shows a banner
+with no automatic retry; `4409` shows a "not running" banner with no
+automatic retry (manual Reconnect only); `4404`, `4400` and `1009` show
+a terminal error banner, same rule (manual Reconnect only); `4403` shows
+the same not-shared message as a mint-time 404, also with no automatic
+retry — the branch is keyed on the close code alone (checked before the
+"in-band frame first" rule below, which only exit/closed/error frames
+set) and must never fall through to the retry fallback; any other close
+without an in-band frame first (1006, 1011, or any other abnormal code —
+covering every raw pre-upgrade rejection above, which the browser only
+ever sees as 1006) schedules a reconnect with exponential backoff (1 s
+base, doubling, capped at 15 s, up to 5 attempts) before giving up with
+a manual Reconnect button; the attempt counter resets only once a
+socket has stayed open for 15 s (`RECONNECT_STABLE_MS`, measured from
+that socket's own `open`). Output, redraws, resizes and keystrokes do not
+count, so an attach that redraws and drops keeps spending the budget
+and gives up after five retries (#152). A manual Reconnect click also
+starts a fresh budget.
+
+The close codes live in `packages/shared/src/term.ts`; the server side
+of the protocol lives in `term/term.ts`, the client side in
+`term/Terminal.tsx` — change both sides together.
+
+## Frontend modules
+
+| Module | Role |
+|---|---|
+| `App.tsx` | Connection/auth gating, the sardeenz-pattern shell (masthead, sidebar nav, notification drawer) and the top-level route tree |
+| `contexts/ConnectionContext.tsx` | Polls backend reachability with backoff before anything else renders |
+| `contexts/AuthContext.tsx` | Fetches `/api/auth/info` + `/api/auth/me`, tracks session expiry, exposes `login`/`logout`/`hasRole`; also listens for the `auth:unauthorized` window event (any `lib/api.ts` 401) and ends the session with a `session_expired` notice |
+| `contexts/NotificationContext.tsx` | In-memory notification list and toast queue, deduped |
+| `pages/Login.tsx`, `AccessDenied.tsx`, `Agents.tsx`, `Administration.tsx`, `NotFound.tsx` | Routed pages (`Administration.tsx` hosts the harness catalog, #90); `routes.tsx` holds the route table. `pages/AgentPage.tsx` (`/agents/:id`) is registered directly in `App.tsx` inside the shell but outside the route table, so it has no nav entry (the sidebar's "Agents" link stays highlighted by prefix match) |
+| `pages/Agents.tsx` + `components/AgentCard.tsx`, `AgentStatusLabel.tsx`, `AgentPresenceLabel.tsx`, `AgentLifecycleActions.tsx` | Agent list as a PF `Gallery` of cards, not a table: no `@patternfly/react-table` dependency (ADR-013), each card carries multi-line content and several actions, and a user has a handful of agents, not hundreds, so a table's sorting/density benefits do not apply (sardeenz card pattern). Start/Stop reflect the live projected status (8.4: off/starting/running/stopping/error); Open is enabled only while `running` and navigates to `pages/AgentPage.tsx`, which hosts the terminal (#81). `AgentCard` also renders the pending network-requests badge (#111) when the list response carries `pendingNetworkRequests` > 0. #203: `AgentPresenceLabel` renders the live presence beside the pod phase (Working / Needs you / Done / Error / Idle; absent/null = neutral "—"; `stale: true` = the state's text in the neutral grey presentation; a `done` report newer than the principal's last view carries the "Done, unseen" marker — computed from `lib/presenceSeen.ts`'s per-principal last-viewed map with the card's `currentSub`; `blocked` carries its kind in the label's `title` + accessible name via the shared `PRESENCE_KIND_TEXT`). #204: the card also shows the state's age — `lib/stateAge.ts`'s pure `formatStateAge` renders `lastActivityAt` (the state-word-change stamp) as `just now`/`Nm`/`Nh` muted beside the chip (null on missing/invalid stamps, future stamps clamp), and the label's Working chip gains PF's token-driven `pf-v6-m-thinking` pulse modifier once the `working` turn has held ≥ 5 min (`isLongWorkingTurn`, reduced-motion-safe by construction). #183: the page also renders a PF info notice while the list response says `truncated` (`AGENTS_LIST_MAX = 500` caps the list; beyond-cap agents stay reachable via their detail pages — api.md § `GET /api/agents`) |
+| `pages/AgentPage.tsx` | `/agents/:id`. Terminal tab: the live per-agent terminal (`term/Terminal.tsx`) while the store reports `running`, a status-matched `EmptyState` otherwise (off/starting/stopping/error, #81 D10) — shared users get the terminal too, no role gate (ADR-011: the UI is never the only gate, the backend already enforced it at mint and at upgrade). #203: a Terminal-tab presence banner (module-private `TerminalPresenceBanner` — `blocked` → warning `Alert` titled `Needs you: <kind>` carrying the harness `msg` as text children, `error` → danger `Alert`, every other state/null → nothing) plus a mount-time write of the principal's last-viewed timestamp (`lib/presenceSeen.ts`, so a visited `done` stops counting as unseen on the card list); the presence chip itself stays card-list-only.  The pane's OSC 0/2 title (#205) renders next to the static `Terminal` tab label only while the tab body shows the live terminal (store status `running`; cleared by an effect when the agent leaves running, so a stop or same-id restart falls back to the static label) — untrusted sandbox output, so control characters are stripped, React escapes the rest, PF `Truncate` bounds it by character count (`maxCharsDisplayed`; its width-based truncation never fires inside the auto-sized header span) plus `tabIndex={-1}` so no focusable node sits in the `aria-hidden` span, and the span is `aria-hidden` so the accessible tab name stays "Terminal"; reset in the per-agent reset block on id change. Sharing tab stays owner/admin only. Configuration tab (#89): third tab, all roles — the allowed-hosts/env single draft + Save, the restart banner from `restartRequired`, the credentials list and the shared-provider attachment chips (#92) |
+| `components/CreateAgentModal.tsx`, `EditAgentModal.tsx`, `DeleteAgentModal.tsx`, `AgentSharingTab.tsx`, `AgentIdentityFields.tsx`, `AgentConfigTab.tsx`, `AgentAllowedHostsSection.tsx`, `AgentEnvSection.tsx`, `AgentCredentialsSection.tsx`, `NetworkRequestsList.tsx`, `CredentialModal.tsx`, `HarnessCatalogSection.tsx`, `HarnessEditModal.tsx`, `SharedProvidersSection.tsx`, `SharedProviderModal.tsx`, `SharedVolumesSection.tsx`, `SharedVolumeModal.tsx`, `AgentSharedProvidersSection.tsx` | Create/edit/delete, sharing and configuration UI for `pages/Agents.tsx` and `pages/AgentPage.tsx`; `HarnessCatalogSection`/`HarnessEditModal` (#90) are the Administration page's catalog cards (a PF `Gallery`, ADR-013) and the per-harness edit modal (every column except the immutable `key` and the reserved #113 pair). Role gating (owner/admin vs. shared) only hides these actions in `AgentCard.tsx`/`AgentPage.tsx`; the backend enforces authorization on every request (ADR-011). The Configuration tab is visible read-only to shared users; the backend enforces every write (ADR-011). `NetworkRequestsList` (#111) is the Configuration tab's pending network-request review list: one direct `Stack` sibling visible to every role (ADR-012 — shared users decide), host:port labels, the prover text verbatim, the red blocked-by-policy label with a disabled Approve + sibling-ref Tooltip for non-admins, the red unsupported-host label whose Approve is disabled for every caller, the `applyNote` info alert and the approved-but-ceiling-blocked note, Approve/Reject through the bounded-reason `TextArea` modal (its own failure surfaces inside it), and a 15 s refetch interval guarded against an in-flight decision — `admin` is the session's flag from `AuthContext`, never the projected agent role. #92: `SharedProvidersSection`/`SharedProviderModal` and `SharedVolumesSection`/`SharedVolumeModal` are the Administration page's registry cards + registration modals (the provider modal picks from live unregistered profiles only — hosts and env-var choices come from the picked profile), `AgentSharedProvidersSection` is the Configuration tab's attach/detach chips (the PUT bumps `configVersion`, so `onChanged` re-renders the restart banner), and the create modal's storage radios reveal a shared-volume select fed by `GET /api/shared-volumes` (display-name label, `pvcName` value) |
+| `lib/api.ts` | Fetch wrapper (`apiFetch`/`apiJson`) used by every agent API call, including the per-agent terminal ticket mint (#81); any 401 dispatches the `auth:unauthorized` window event, which `AuthContext` listens for to end the session |
+| `lib/agentApi.ts`, `lib/agentStore.ts`, `lib/agentValidation.ts`, `lib/agentNotifications.ts`, `lib/presenceSeen.ts`, `lib/stateAge.ts`, `lib/adminApi.ts`, `lib/adminValidation.ts` | `agentApi.ts` wraps the agent REST endpoints, including `getAgentTermTicket` (#81) and the pending network-request read + approve/reject calls (#111); `agentStore.ts` polls `GET /api/agents` every 5 s with no overlapping requests and resets on teardown, and (#203) runs `detectPresenceTransitions` beside the status detector with its own listener set (`subscribePresenceTransitions`) fed from the same poll; `agentValidation.ts` mirrors the backend's name/description/principal limits client-side, plus #85's config and #87's credential bounds; `adminApi.ts` wraps the harness catalog routes and `adminValidation.ts` mirrors #90's catalog bounds (the shared patterns and the profile-template parser); `agentNotifications.ts` toasts on agent status transitions detected by the store and (#203) on presence transitions — `blocked` → warning toast with `waiting for you: <msg>`, `done` → success toast, rate-limited per agent+state to one per 60 s by a module-level map; `presenceSeen.ts` (#203) is the per-principal client-side last-viewed map (`localStorage` under `agents-jukebox-presence-viewed-<sub>`, throw-safe like `theme.ts` — the documented second consumer) that the card's "Done, unseen" marker reads and `AgentPage`'s mount writes; `stateAge.ts` (#204) is the pure state-age helper (`formatStateAge` + the 5-min `isLongWorkingTurn` pulse predicate, injectable clock) the card's age text and pulse read |
+| `term/Terminal.tsx` | xterm.js host for the agent bridge via `TerminalProps` (`agentId`/`label` + optional `onTitleChange`, #81/#205): mints the per-agent ticket, opens the websocket, forwards keystrokes/resize, and runs an exponential-backoff reconnect state machine on an unexpected close (1 s base, doubling, capped at 15 s, 5 attempts — see § Terminal frame protocol). Fonts (#205): the Herdr stack `'JetBrains Mono', 'Geist Mono', 'Symbols Nerd Font', monospace` (JetBrains Mono primary — DECIDED 2026-11-06), self-hosted woff2 + OFL licences in `assets/fonts/`, loaded via `fonts.css` (imported in `main.tsx` after `patternfly.css`; the #204-round addons import before it made the previously inert `pf-v6-u-*` utilities render); xterm 6.0.0 measures cell metrics at `open()` and never re-measures on its own when webfonts land (`refresh()` repaints with cached dimensions), so the client awaits both metric faces via `document.fonts.load` and then toggles the `fontFamily` option (generic fallback → stack, each value-changing write re-reaches the measurement) followed by a re-fit so the bridge receives corrected geometry — without those webfonts (or before they land) the pane keeps fallback metrics; the OSC 0/2 pane title is forwarded raw to the parent (which sanitizes it). Limitation: no ligatures — `@xterm/addon-ligatures` parses font files from disk via Node APIs and cannot read bundled woff2 in a Vite SPA (plan review H5/r2 F4), so this build renders no ligatures |
+
+Login is a single redirect to `/api/auth/login`; the Keycloak code-flow
+callback is handled entirely by the backend (ADR-011), so there is no
+SPA-side OAuth callback route. The SPA never reads or writes the
+session: it lives only in the HttpOnly `aj_session` cookie, sent with
+`credentials: 'same-origin'` on every API call.
+
+## Deployment topology
+
+- OpenShell gateway via Helm (0.1.5): `compute_driver = "kubernetes"`, `allow_driver_config = true`,
+  resource admission on, policy advisor on in manual mode, OIDC
+  mode with Keycloak as issuer (ADR-007); the console talks to it with a
+  service credential (client credentials) over mTLS gRPC on 8080.
+- Agent Sandbox controller (upstream v1.0.6; the Red Hat build of Agent
+  Sandbox on OpenShift AI is the recorded alternative, `deployment.md`)
+  installed once per cluster; OVN-Kubernetes enforces `NetworkPolicy`
+  (S5).
+- Console release in the same namespace as the gateway (its sandbox
+  namespace): one Deployment, one Service, one edge-TLS Route,
+  PostgreSQL (in-cluster StatefulSet or external URL), the shared-env
+  ConfigMap, RBAC for PVC management.
+- Per-agent PVCs created by the console with the admission labels
+  (`openshell.ai/sandbox-attachable=true` + workspace label), CephFS RWX,
+  must bind Immediately (the backend waits for Bound before answering
+  `POST /api/agents`). Deleting an agent with `deleteData=false` labels
+  its PVC `agents-jukebox.io/orphaned=true` and strips the attachable
+  label instead of deleting it, for a cluster admin to reclaim later.
+  Bounded by a per-user agent cap (#94: the DB `quotas` singleton,
+  seeded from `agentLimits.maxPerUser`, default 5,
+  admins exempt) and, optionally, a namespace storage `ResourceQuota`
+  (`storageQuota.*`, off by default in the chart, turned on by
+  dev-install) — #139.
+- Legacy Phase 0–2 sandboxes: since #83 the console has no route to
+  them (no repository, git-fetch, sandbox or legacy terminal endpoints, and no
+  shared `repos-pvc` mount). They are neither migrated nor deleted
+  (ADR-010); an operator removes them with the `openshell` CLI.
+- Harness images: `quay.io/guimou/<box>:<tag>@sha256:<digest>` adapted to
+  run as an arbitrary uid (#68): per-harness state dirs pre-created
+  0777 under `/sandbox` (manifest `/etc/codebox/sandbox-state-dirs`,
+  matching `HARNESS_STATE_DIRS`), `claude` and omp natives relocated
+  under `/usr/local` (Landlock needs `/home` ungranted), pinned by
+  manifest-list digest in the harness catalog (seeded from `config.ts`
+  `DEFAULT_HARNESS_CATALOG`, #90).
+
+Install runbook (prerequisites, install order, fresh-namespace walk-through): [`deployment.md`](deployment.md).
+Keycloak realm and clients: [`keycloak-configuration.md`](keycloak-configuration.md).
+
+## Relation to ccbox
+
+`guimou/ccbox` is owned by the same author and adapted for this project:
+the images stay usable from the workstation launchers and gain
+arbitrary-uid friendliness for OpenShell (#68: pre-created 0777 state
+dirs under `/sandbox`, binaries and natives relocated under
+`/usr/local`, a `profile.d` script restoring the env exec sessions
+drop). It is only a base/example image; a later project-owned catalog
+will replace it, so the recipe is kept portable. Its per-harness
+firewall domain lists are the egress baseline per harness. Egress control moves
+from namespace `EgressFirewall` scripts to the OpenShell per-sandbox
+network policy. The baseline itself is data in `packages/shared`
+(`HARNESS_NETWORK_BASELINE`, `HARNESS_NETWORK_BASELINE_COMMON`,
+`harnessNetworkBaseline()`), refreshed from a local ccbox checkout via
+`packages/shared/scripts/refresh-network-baselines.mjs`; M9 (9.3) composes
+it with agent hosts and the admin allowlist.
+
+## Relation to sardeenz
+
+The UI skeleton (masthead, theme toggle, notifications, user menu, nav,
+auth and connection contexts) and the backend auth and migration
+patterns follow `rh-aiservices-bu/sardeenz` (ADR-013), ported to this
+project's toolchain (React 19, Biome, pnpm).

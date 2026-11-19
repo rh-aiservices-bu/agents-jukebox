@@ -1,0 +1,475 @@
+/**
+ * Agent detail page (#82, #81) — `/agents/:id`, registered directly in
+ * `App.tsx` inside the shell but outside the route table (no nav entry;
+ * the sidebar's `isActive` prefix rule already highlights "Agents"). The
+ * Terminal tab renders the live per-agent terminal while the store's 5 s
+ * poll reports `running`, and a status-matched `EmptyState` otherwise —
+ * the terminal mounts by itself after Start and unmounts (closing its
+ * socket; tmux is gone with the pod anyway) after Stop. Shared users get
+ * the terminal too (no role gate). Sharing tab is owner/admin only
+ * (ADR-011 — role gating comes from the API, never computed client-side).
+ */
+import {
+  AGENT_ID_PATTERN,
+  type AgentDetail,
+  type AgentPresence,
+  type AgentStatus,
+} from '@agents-jukebox/shared';
+import {
+  Alert,
+  Breadcrumb,
+  BreadcrumbItem,
+  Bullseye,
+  Button,
+  Content,
+  ContentVariants,
+  EmptyState,
+  EmptyStateActions,
+  EmptyStateBody,
+  EmptyStateFooter,
+  Flex,
+  Label,
+  PageSection,
+  Spinner,
+  Tab,
+  Tabs,
+  TabTitleText,
+  Title,
+  Truncate,
+} from '@patternfly/react-core';
+import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
+import ExclamationTriangleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-triangle-icon';
+import PencilAltIcon from '@patternfly/react-icons/dist/esm/icons/pencil-alt-icon';
+import TerminalIcon from '@patternfly/react-icons/dist/esm/icons/terminal-icon';
+import TrashIcon from '@patternfly/react-icons/dist/esm/icons/trash-icon';
+import { useEffect, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router';
+import { AgentConfigTab } from '../components/AgentConfigTab';
+import { AgentLifecycleActions } from '../components/AgentLifecycleActions';
+import { AgentPolicyPanel } from '../components/AgentPolicyPanel';
+import { PRESENCE_KIND_TEXT } from '../components/AgentPresenceLabel';
+import { AgentSharingTab } from '../components/AgentSharingTab';
+import { AgentStatusLabel } from '../components/AgentStatusLabel';
+import { DeleteAgentModal } from '../components/DeleteAgentModal';
+import { EditAgentModal } from '../components/EditAgentModal';
+import { useAuth } from '../contexts/AuthContext';
+import { useNotifications } from '../contexts/NotificationContext';
+import { getAgent } from '../lib/agentApi';
+import {
+  useAgentPresenceNotifications,
+  useAgentStatusNotifications,
+} from '../lib/agentNotifications';
+import { refresh, useAgents } from '../lib/agentStore';
+import { ApiError } from '../lib/api';
+import { markSeen } from '../lib/presenceSeen';
+import { Terminal } from '../term/Terminal';
+
+type View =
+  | { kind: 'loading' }
+  | { kind: 'not-found' }
+  | { kind: 'error'; message: string }
+  | { kind: 'ready'; agent: AgentDetail };
+
+// #81 D10 — the Terminal tab's EmptyState for every non-`running` status
+// (the `running` case renders the live terminal instead, handled inline).
+const TERMINAL_EMPTY_STATE: Record<
+  Exclude<AgentStatus, 'running'>,
+  { titleText: string; body: string }
+> = {
+  off: {
+    titleText: 'The agent is not running',
+    body: 'Start the agent to open its terminal.',
+  },
+  starting: {
+    titleText: 'The agent is starting',
+    body: 'The terminal opens as soon as the agent is running.',
+  },
+  stopping: {
+    titleText: 'The agent is stopping',
+    body: 'Start it again once it is off to open its terminal.',
+  },
+  error: {
+    titleText: 'The agent is in an error state',
+    body: 'Stop and start it again; the terminal opens when it is running.',
+  },
+};
+
+// #205 — upper bound for the pane title kept in state/DOM (see
+// `sanitizePaneTitle`); comfortably above any real harness title (a
+// terminal title line is itself conventionally capped at 255 bytes).
+const PANE_TITLE_MAX_CHARS = 256;
+
+// #205 — the pane title is untrusted: anything running in the sandbox can
+// set it (OSC 0/2). Strip control characters (C0, C1, DEL) before it
+// reaches state/DOM; React escapes the rest. A length cap bounds the cost
+// of an adversarial multi-KB title independently of rendering (PF's
+// `Truncate maxCharsDisplayed` slices for display, but the full string
+// would still land in state and the DOM's screen-reader span).
+// (Character codes instead of a literal control-char regex —
+// `noControlCharactersInRegex` — and per code point so surrogate pairs
+// survive; the cap is applied after the per-code-point conversion, so an
+// astral char at the boundary is never split into a lone surrogate.)
+export function sanitizePaneTitle(raw: string): string {
+  return (
+    Array.from(raw)
+      .slice(0, PANE_TITLE_MAX_CHARS)
+      .filter((ch) => {
+        const code = ch.codePointAt(0) ?? 0;
+        return code > 0x1f && (code < 0x7f || code > 0x9f);
+      })
+      .join('') || ''
+  ).trim();
+}
+
+// #203 — the Terminal tab's presence banner. `msg` is untrusted harness
+// text: rendered as React text children only (never
+// `dangerouslySetInnerHTML`, never logged), so the browser treats it as
+// inert content. Module-private: only this page renders it. Banner only —
+// the tab-title strip is #205's.
+function TerminalPresenceBanner({ presence }: { presence?: AgentPresence | null }) {
+  if (!presence || presence.stale === true) {
+    return null;
+  }
+  if (presence.state === 'blocked') {
+    const kind = presence.kind !== undefined ? PRESENCE_KIND_TEXT[presence.kind] : undefined;
+    return (
+      <Alert variant="warning" isInline title={kind ? `Needs you: ${kind}` : 'Needs you'}>
+        {presence.msg}
+      </Alert>
+    );
+  }
+  if (presence.state === 'error') {
+    return (
+      <Alert variant="danger" isInline title="The agent reported an error">
+        {presence.msg}
+      </Alert>
+    );
+  }
+  return null;
+}
+
+export function AgentPage() {
+  const { id = '' } = useParams();
+  useAgentStatusNotifications();
+  useAgentPresenceNotifications();
+  const { agents } = useAgents(); // live presence for the Terminal-tab banner
+  const { user, isAdmin } = useAuth();
+  const navigate = useNavigate();
+  const { addNotification } = useNotifications();
+  const [view, setView] = useState<View>({ kind: 'loading' });
+  const [reloadKey, setReloadKey] = useState(0);
+  const [activeTab, setActiveTab] = useState<'terminal' | 'sharing' | 'configuration' | 'policy'>(
+    'terminal',
+  );
+  const [isEditOpen, setIsEditOpen] = useState(false);
+  const [isDeleteOpen, setIsDeleteOpen] = useState(false);
+  // #205 — the Terminal tab header shows the pane's OSC 0/2 title while
+  // the tab body shows the live terminal (store status `running`); the
+  // static `Terminal` text otherwise. Reset with the per-agent block
+  // below, cleared on the leave-running transition by the effect below.
+  const [paneTitle, setPaneTitle] = useState('');
+  // The title belongs to the live pane: when the agent leaves `running`
+  // (stop, or a same-id restart whose new harness never sets a title) the
+  // header must fall back to the static label, matching the tab body's
+  // `status === 'running'` gate. Hooks stay above the early returns; a
+  // null status (loading/not-found/error views) never counts as running.
+  // #183 — beyond the list cap (any caller's list can truncate: shared-with
+  // visibility is not quota-bounded) this polled-list lookup misses and
+  // falls back to the detail view's status (view.agent.status) — no new
+  // per-agent fetch (decision 2026-11-12).
+  const liveStatus =
+    view.kind === 'ready' ? (agents.find((a) => a.id === id)?.status ?? view.agent.status) : null;
+  useEffect(() => {
+    if (liveStatus !== 'running') {
+      setPaneTitle('');
+    }
+  }, [liveStatus]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger, not read in the body; the mount effect runs once per id — `user` cannot resolve mid-mount here because `App` renders its routes only after `auth.status` is `authenticated`, at which point `user` is already set (batched `setUser`/`setStatus`, `AuthContext.tsx`).
+  useEffect(() => {
+    let cancelled = false;
+    setView({ kind: 'loading' });
+    // `/agents/:id` renders the same `AgentPage` instance across ids (only
+    // the param changes); reset per-agent UI state here so a tab or modal
+    // left open for one agent cannot leak into the next (quality review
+    // M2) — e.g. landing on `activeTab: 'sharing'` for an id whose role
+    // turns out to be `shared`, which has no Sharing tab.
+    setActiveTab('terminal');
+    setIsEditOpen(false);
+    setIsDeleteOpen(false);
+    // #205 — a pane title minted for the previous agent must not survive
+    // the id change (same reset block as activeTab/modals, quality review
+    // M2).
+    setPaneTitle('');
+
+    if (!AGENT_ID_PATTERN.test(id)) {
+      setView({ kind: 'not-found' });
+      return;
+    }
+
+    const load = async (): Promise<void> => {
+      try {
+        const agent = await getAgent(id);
+        if (!cancelled) {
+          // #203 — this browser just looked at the agent for this
+          // principal: anything `done` older than now is seen from here on
+          // (client-side last-viewed, `lib/presenceSeen.ts`).
+          if (user?.sub !== undefined) {
+            markSeen(user.sub, id);
+          }
+          setView({ kind: 'ready', agent });
+        }
+      } catch (err) {
+        if (cancelled) {
+          return;
+        }
+        if (err instanceof ApiError && err.code === 'agent_not_found') {
+          setView({ kind: 'not-found' });
+        } else {
+          setView({
+            kind: 'error',
+            message: err instanceof ApiError ? err.message : 'Failed to load the agent.',
+          });
+        }
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [id, reloadKey]);
+
+  if (view.kind === 'loading') {
+    return (
+      <Bullseye>
+        <Spinner aria-label="Loading agent" />
+      </Bullseye>
+    );
+  }
+
+  if (view.kind === 'not-found') {
+    return (
+      <PageSection isFilled>
+        <EmptyState titleText="Agent not found" headingLevel="h2" icon={ExclamationTriangleIcon}>
+          <EmptyStateBody>This agent does not exist, or it is not shared with you.</EmptyStateBody>
+          <EmptyStateFooter>
+            <EmptyStateActions>
+              <Button variant="primary" onClick={() => navigate('/agents')}>
+                Back to agents
+              </Button>
+            </EmptyStateActions>
+          </EmptyStateFooter>
+        </EmptyState>
+      </PageSection>
+    );
+  }
+
+  if (view.kind === 'error') {
+    return (
+      <PageSection isFilled>
+        <EmptyState
+          status="danger"
+          icon={ExclamationCircleIcon}
+          titleText="Could not load the agent"
+          headingLevel="h2"
+        >
+          <EmptyStateBody>{view.message}</EmptyStateBody>
+          <EmptyStateFooter>
+            <EmptyStateActions>
+              <Button variant="primary" onClick={() => setReloadKey((k) => k + 1)}>
+                Retry
+              </Button>
+            </EmptyStateActions>
+          </EmptyStateFooter>
+        </EmptyState>
+      </PageSection>
+    );
+  }
+
+  const { agent } = view;
+  // Same projection as `liveStatus` above (which the pane-title effect
+  // reads); `view.kind` is `ready` past the early returns.
+  const status = liveStatus ?? agent.status;
+  const canManage = agent.role === 'owner' || agent.role === 'admin';
+
+  return (
+    <>
+      <PageSection>
+        <Breadcrumb>
+          <BreadcrumbItem
+            render={({ className, ariaCurrent }) => (
+              <Link className={className} aria-current={ariaCurrent} to="/agents">
+                Agents
+              </Link>
+            )}
+          />
+          <BreadcrumbItem isActive>{agent.name}</BreadcrumbItem>
+        </Breadcrumb>
+        <Flex
+          justifyContent={{ default: 'justifyContentSpaceBetween' }}
+          alignItems={{ default: 'alignItemsCenter' }}
+        >
+          <div>
+            <Title headingLevel="h2">{agent.name}</Title>
+            <Flex gap={{ default: 'gapSm' }}>
+              <AgentStatusLabel status={status} />
+              {/* #203 — the presence chip lives on the card list only; the
+                  banner below (Terminal tab) is this page's surface. */}
+              <Label variant="outline">{agent.harness}</Label>
+              {agent.role === 'shared' && <Label color="blue">Shared with you</Label>}
+            </Flex>
+            {agent.description !== '' && (
+              <Content component={ContentVariants.p}>{agent.description}</Content>
+            )}
+            <Content component={ContentVariants.small}>
+              Owner: {agent.ownerSub === user?.sub ? 'you' : agent.ownerSub}
+            </Content>
+          </div>
+          <Flex gap={{ default: 'gapSm' }}>
+            <AgentLifecycleActions agent={{ ...agent, status }} showOpen={false} />
+            {canManage && (
+              <>
+                <Button
+                  variant="secondary"
+                  icon={<PencilAltIcon />}
+                  onClick={() => setIsEditOpen(true)}
+                >
+                  Edit
+                </Button>
+                <Button
+                  variant="secondary"
+                  isDanger
+                  icon={<TrashIcon />}
+                  onClick={() => setIsDeleteOpen(true)}
+                >
+                  Delete
+                </Button>
+              </>
+            )}
+          </Flex>
+        </Flex>
+      </PageSection>
+      <PageSection isFilled>
+        <Tabs
+          activeKey={activeTab}
+          onSelect={(_e, k) =>
+            setActiveTab(k as 'terminal' | 'sharing' | 'configuration' | 'policy')
+          }
+          aria-label="Agent sections"
+          mountOnEnter
+        >
+          {/* #205 — the pane's OSC 0/2 title while the tab body shows the
+              live terminal (`status === 'running'`; cleared by the effect
+              above when the agent leaves running, so a stop or a same-id
+              restart falls back to the static label), next to it once one
+              arrives. The accessible name stays "Terminal" (the pane
+              title is untrusted sandbox output, so it renders aria-hidden
+              and React-escaped, control chars already stripped). PF's
+              `Truncate` bounds it by character count — its width-based
+              truncation reads the parent's computed width and never
+              truncates inside an auto-sized inline span, so without
+              `maxCharsDisplayed` a long title would widen the tab
+              header. `tabIndex={-1}` overrides the focusable span PF
+              emits whenever it truncates — a focusable node must not sit
+              inside an `aria-hidden` subtree. */}
+          <Tab
+            eventKey="terminal"
+            title={
+              <TabTitleText>
+                Terminal
+                {paneTitle !== '' && status === 'running' && (
+                  <span className="pf-v6-u-ml-sm" aria-hidden="true">
+                    <Truncate
+                      content={paneTitle}
+                      position="end"
+                      maxCharsDisplayed={40}
+                      tabIndex={-1}
+                    />
+                  </span>
+                )}
+              </TabTitleText>
+            }
+          >
+            {/* #203 — presence banner for blocked/error; msg as text children */}
+            <TerminalPresenceBanner presence={agents.find((a) => a.id === id)?.presence} />
+            {status === 'running' ? (
+              <div className="pf-v6-u-pt-md" style={{ height: '60vh', minHeight: '20rem' }}>
+                <Terminal
+                  key={agent.id}
+                  agentId={agent.id}
+                  label={agent.name}
+                  onTitleChange={(raw) => setPaneTitle(sanitizePaneTitle(raw))}
+                />
+              </div>
+            ) : (
+              <EmptyState
+                titleText={TERMINAL_EMPTY_STATE[status].titleText}
+                headingLevel="h3"
+                icon={TerminalIcon}
+              >
+                <EmptyStateBody>{TERMINAL_EMPTY_STATE[status].body}</EmptyStateBody>
+              </EmptyState>
+            )}
+          </Tab>
+          {canManage && (
+            <Tab eventKey="sharing" title={<TabTitleText>Sharing</TabTitleText>}>
+              {/* `AgentSharingTab` re-seeds its own `savedGrants` baseline
+                  whenever `agent.shares` changes server-side (quality review
+                  L6); it is NOT remounted here on a rename, because a `key`
+                  remount would also discard an unsaved sharing draft (review
+                  r2 N2). */}
+              <AgentSharingTab
+                agent={agent}
+                currentSub={user?.sub}
+                onSaved={(shares) => setView({ kind: 'ready', agent: { ...agent, shares } })}
+              />
+            </Tab>
+          )}
+          {/* The Configuration tab is not role-gated — shared users see it
+              read-only (ADR-011: the UI hides nothing the backend allows;
+              the backend enforces every write). `mountOnEnter` keeps the
+              config GET lazy; the per-agent reset above unmounts the tab
+              on id change. */}
+          <Tab eventKey="configuration" title={<TabTitleText>Configuration</TabTitleText>}>
+            <AgentConfigTab agent={agent} status={status} canManage={canManage} isAdmin={isAdmin} />
+          </Tab>
+          {/* #93 — the admin-only advanced policy panel. Session-gated
+              (presentation only); the backend re-decides on every call
+              (invariant 8). */}
+          {isAdmin && (
+            <Tab eventKey="policy" title={<TabTitleText>Policy</TabTitleText>}>
+              <AgentPolicyPanel agentId={agent.id} />
+            </Tab>
+          )}
+        </Tabs>
+      </PageSection>
+      {isEditOpen && (
+        <EditAgentModal
+          agent={agent}
+          onClose={() => setIsEditOpen(false)}
+          onSaved={(a) => {
+            setView({ kind: 'ready', agent: a });
+            setIsEditOpen(false);
+            addNotification({ variant: 'success', title: `${a.name} updated` });
+            void refresh();
+          }}
+        />
+      )}
+      {isDeleteOpen && (
+        <DeleteAgentModal
+          agent={agent}
+          onClose={() => setIsDeleteOpen(false)}
+          onDeleted={(gone) => {
+            addNotification(
+              gone
+                ? { variant: 'info', title: `${agent.name} was already deleted` }
+                : { variant: 'success', title: `${agent.name} deleted` },
+            );
+            void refresh();
+            navigate('/agents', { replace: true });
+          }}
+        />
+      )}
+    </>
+  );
+}

@@ -1,0 +1,31 @@
+#!/bin/sh
+# pre-commit: lint every staged Markdown file (the Markdown lint hook).
+#
+# Runs `markdownlint-cli2` on staged .md files only — fast, targeted, no
+# full-repo sweep on every commit. Fails the commit on lint errors; the
+# author fixes or --no-verify (the CI docs gate remains the backstop).
+#
+# pnpm resolves from the repo (packageManager field); PATH fallback for
+# shells where pnpm is not a global.
+#
+# The dev container never commits with staged .md files mid-run without
+# lint available — if markdownlint is missing entirely (node_modules not
+# installed), fail loud rather than silently skipping the gate.
+
+set -e
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR -- '*.md')
+[ -z "$staged" ] && exit 0
+
+if command -v pnpm >/dev/null 2>&1; then
+  PNPM=pnpm
+else
+  echo "markdownlint hook: pnpm not found — cannot lint staged Markdown." >&2
+  echo "Install pnpm (see CONTRIBUTING.md § Quality gate) or commit with --no-verify." >&2
+  exit 1
+fi
+
+# markdownlint-cli2 prints one line per finding and exits nonzero on errors.
+# Pass the file list explicitly — the repo config (.markdownlint.jsonc) and
+# .markdownlintignore still apply.
+echo "$staged" | xargs $PNPM exec markdownlint-cli2

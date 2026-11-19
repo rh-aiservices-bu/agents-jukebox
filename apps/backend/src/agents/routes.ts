@@ -1,0 +1,1706 @@
+// Agent API routes (#78): GET/POST /api/agents, GET/PATCH/DELETE
+// /api/agents/:id, PUT /api/agents/:id/shares, POST /api/agents/:id/start,
+// /stop, /recreate, /term/ticket (#81 — per-agent terminal ticket mint).
+// #92 adds GET /api/shared-volumes (any session) and the per-agent
+// GET/PUT /api/agents/:id/shared-providers attachment surface.
+// Every by-id route calls `loadAgentForUser` before reading its body
+// (invariant 8, ADR-011 amendment); see docs/architecture/api.md for the
+// route contract.
+
+import { randomUUID } from 'node:crypto';
+import type {
+  Agent,
+  AgentDetail,
+  AgentListResponse,
+  AgentPresence,
+  AgentRole,
+  AgentSharedProvidersResponse,
+  AgentStatus,
+  AgentSummary,
+  EffectivePolicy,
+  Harness,
+  SharedVolumeSummary,
+  TermTicketResponse,
+} from '@agents-jukebox/shared';
+import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/index.js';
+import type { TicketStore } from '../auth/tickets.js';
+import {
+  AgentLimitReachedError,
+  AgentNameTakenError,
+  AgentNotFoundError,
+  AgentOwnerUnknownError,
+  AgentSandboxNameTakenError,
+  SharedProviderMissingError,
+  SharedVolumeRegistryMissingError,
+} from '../db/index.js';
+import {
+  composeEffectiveNetworkPolicy,
+  NETWORK_POLICY_APPLY,
+  withinRuleBudget,
+} from '../policy/network.js';
+import { type NetworkCeilingProvider, resolveCeiling } from '../policy/network-ceiling.js';
+import type { TermRevocation } from '../term/revocation.js';
+import {
+  AGENT_BUSY,
+  AGENT_ENV_INVALID,
+  AGENT_LIMIT_REACHED,
+  AGENT_NAME_TAKEN,
+  AGENT_NOT_FOUND,
+  AGENT_NOT_RUNNING,
+  AGENT_RUNTIME_FAILED,
+  AGENT_RUNTIME_FAILED_ON_DELETE,
+  AGENT_RUNTIME_TIMEOUT,
+  AGENT_RUNTIME_TIMEOUT_ON_DELETE,
+  type AgentCaller,
+  type AgentErrorBody,
+  agentError,
+  callerFromRequest,
+  HARNESS_DISABLED,
+  type LoadAgentForUser,
+  RUNNING_LIMIT_REACHED,
+  SANDBOX_NAME_CONFLICT,
+  SHARED_PROVIDER_HARNESS_MISMATCH,
+  SHARED_PROVIDER_NOT_REGISTERED,
+  SHARED_PROVIDER_RULE_BUDGET_EXCEEDED,
+  SHARED_REGISTRY_UNAVAILABLE,
+  SHARED_VOLUME_NOT_REGISTERED,
+  SHARED_VOLUME_PVC_MISSING,
+  STORAGE_QUOTA_EXCEEDED,
+} from './access.js';
+import { AgentLockWaitTimeoutError, withAgentLock } from './agent-lock.js';
+import type { AgentLimits } from './limits.js';
+import type { PendingNetworkRequestCounts } from './network-request-counts.js';
+import { resolvePresence } from './presence/resolve.js';
+import {
+  type AgentRuntime,
+  AgentRuntimeError,
+  countActiveAgents,
+  projectAgentStatus,
+} from './runtime.js';
+import type { AgentStore } from './store.js';
+import {
+  parseCreateAgentBody,
+  parseDeleteData,
+  parseListLimit,
+  parseReplaceSharedProvidersBody,
+  parseReplaceSharesBody,
+  parseUpdateAgentBody,
+  parseUpdateConfigBody,
+} from './validation.js';
+import {
+  AgentVolumeError,
+  type AgentVolumes,
+  agentVolumeName,
+  type PvcSnapshot,
+} from './volumes.js';
+export interface AgentRouteDeps {
+  store: AgentStore;
+  loadAgentForUser: LoadAgentForUser;
+  adminGroup: string | undefined;
+  volumes: AgentVolumes;
+  limits: AgentLimits;
+  runtime: AgentRuntime;
+  // #81 — possibly-undefined so a forgotten wiring is a compile error, not
+  // a silently ticket-less deployment (the mint answers 503 when absent).
+  tickets: TicketStore | undefined;
+  // #86 — the admin ceiling for agent egress. Non-optional (deliberately
+  // the opposite of `tickets`): a forgotten wiring is a compile error, not
+  // a silently open ceiling in the effective-policy report.
+  networkGlobalAllow: readonly string[];
+  // #91 — the live ceiling source (the TTL provider over the admin-saved
+  // `global_network_policy` row). Optional like `tickets`: absent = the
+  // `networkGlobalAllow` fallback above, so the ~25 existing createApp call
+  // sites stay unchanged and a DB-free app behaves exactly as before.
+  networkCeiling?: NetworkCeilingProvider;
+  // #111 — optional like `tickets` so the ~25 existing createApp call
+  // sites stay unchanged; present = the list handler fills
+  // `pendingNetworkRequests` (absent = no badge).
+  pendingNetworkRequestCounts?: PendingNetworkRequestCounts;
+  // #150 — optional like `tickets` too; present = a share replacement and
+  // an agent deletion re-decide the agent's attached terminals. Absent =
+  // no live revocation (the connect-time re-check still runs).
+  revocation?: TermRevocation;
+  // #90 — optional like the rest of the block; present = `POST /api/agents`
+  // refuses a harness the admin disabled (invariant 8's server-side half).
+  // Absent = the pre-#90 behavior (every HARNESS_NAMES key is accepted) —
+  // production always wires it (index.ts).
+  harnessStore?: HarnessStore;
+  // #92 — the shared registries. Present = `POST /api/agents` resolves a shared
+  // storageMode against the registry, the user volume list and the two per-agent
+  // shared-provider routes serve, and the effective-policy/PUT-config composers
+  // admit the attached hosts. Absent = the pre-#92 behavior (shared storageMode
+  // → 400 shared_volume_not_registered; the new routes answer 503).
+  sharedRegistry?: SharedRegistryStore;
+  // #177 — the relayed credentials' declared hosts for one agent (the
+  // effective-policy report's source-'credential' provenance). Optional
+  // like `sharedRegistry`: present = the report carries credential-host
+  // provenance; absent = the pre-#177 report (no credential hosts).
+  // Production always wires it (app.ts derives it through
+  // `deriveCredentialHosts`).
+  listCredentialHosts?: (agentId: string) => Promise<readonly string[]>;
+  // #94 — the DB quotas singleton. Present = the create cap reads
+  // `max_agents_per_user` from it and the start route enforces
+  // `max_running_agents_per_user`; absent = the pre-#94 behavior (the env
+  // loader's `limits.maxAgentsPerUser`, no running cap), which is what the
+  // DB-free test apps keep. Production always wires it (index.ts).
+  // #201 — the presence poll interval (the volatile window is 3× this,
+  // Decision #6). Optional like the rest of the block; ABSENT = presence
+  // reads are skipped entirely (DB-free test apps keep compiling; the
+  // `presence` field stays absent). Production always wires it (index.ts).
+  presencePollMs?: number;
+  quotas?: QuotasStore;
+  // #179 — the per-agent lifecycle/config lock's bounded wait
+  // (`AGENT_LOCK_WAIT_TIMEOUT_MS`). Optional-with-default (30000) — the
+  // deliberate asymmetry vs the runtime's required field: ~40
+  // `createApp({ agents: {...} })` literals in route tests omit it, and a
+  // default keeps them compiling; production wires it explicitly
+  // (index.ts).
+  lockWaitMs?: number;
+}
+
+// #80 — maps every AgentRuntimeError code to its fixed {code, message, httpStatus}
+// body (never the gateway's own message, R7). A non-runtime error is
+// rethrown so the route's errorHandler takes it (the existing 500 path).
+const RUNTIME_ERROR_BODY: Record<AgentRuntimeError['code'], ReturnType<typeof agentError>> = {
+  agent_busy: AGENT_BUSY,
+  sandbox_name_conflict: SANDBOX_NAME_CONFLICT,
+  agent_runtime_failed: AGENT_RUNTIME_FAILED,
+  agent_runtime_timeout: AGENT_RUNTIME_TIMEOUT,
+  agent_env_invalid: AGENT_ENV_INVALID,
+};
+
+// D10/blueprint §3 wiring: DELETE's 502/504 specifically say "… the agent
+// was not deleted" (the row and volume are kept, so the caller can retry)
+// — every other code on DELETE (409s, 500) shares the generic body above.
+const DELETE_RUNTIME_ERROR_BODY: Partial<Record<AgentRuntimeError['code'], AgentErrorBody>> = {
+  agent_runtime_failed: AGENT_RUNTIME_FAILED_ON_DELETE,
+  agent_runtime_timeout: AGENT_RUNTIME_TIMEOUT_ON_DELETE,
+};
+
+// #80 round-1 fix: log the runtime failure before answering the fixed body
+// (blueprint §3 wiring, R7 — "gateway messages are logged and never
+// echoed"). `err.cause` is the underlying gateway/SDK error
+// (`runtime.ts:227-229`); pino's `err` serializer renders it (message +
+// stack), and the fixed `RUNTIME_ERROR_BODY` reply never carries any of it.
+// 409s (busy/conflict, routine contention) log at `warn`; everything else
+// (502/500/504) logs at `error`. `forDelete` swaps in the
+// "… the agent was not deleted" variant body for 502/504 (D10).
+function sendRuntimeError(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  err: unknown,
+  forDelete = false,
+): FastifyReply {
+  if (err instanceof AgentRuntimeError) {
+    const level = err.httpStatus === 409 ? 'warn' : 'error';
+    req.log[level]({ code: err.code, err: err.cause }, `agent runtime: ${err.code}`);
+    const body =
+      (forDelete ? DELETE_RUNTIME_ERROR_BODY[err.code] : undefined) ?? RUNTIME_ERROR_BODY[err.code];
+    return reply.code(err.httpStatus).send(body);
+  }
+  throw err;
+}
+
+// #79: AgentVolumeError carries a code + optional HTTP status; never log
+// the raw Kubernetes response body (CWE-209), only these two fields.
+function codeOf(err: unknown): string | undefined {
+  return err instanceof AgentVolumeError ? err.code : undefined;
+}
+
+function statusOf(err: unknown): number | undefined {
+  return err instanceof AgentVolumeError ? err.httpStatus : undefined;
+}
+
+// #79 round-1 quality/conformance M2: `codeOf`/`statusOf` are undefined
+// for anything that is not an `AgentVolumeError` (socket timeout,
+// ECONNREFUSED/ENOTFOUND, an unreadable SA token/namespace file,
+// `agentVolumeName` throwing). `AgentVolumeError.message` already
+// excludes the Kubernetes response body by construction (CWE-209), so
+// logging `message`/`name` for the non-`AgentVolumeError` case leaks
+// nothing and restores diagnosability — never log the raw `err` object,
+// which could carry request internals.
+//
+// #79 round-2 quality L3: `AgentVolumeError.message` is just as safe
+// (no raw body, ever) and for `bind_timeout` now carries the last
+// transient GET status/error seen during the Bound wait — without this,
+// an all-transient timeout logged only `code: 'bind_timeout'` with no
+// cause at all, since `httpStatus` is unset for that code. Include the
+// message for every `AgentVolumeError` rather than special-casing one code.
+function diagnosticOf(err: unknown): string | undefined {
+  if (err instanceof AgentVolumeError) {
+    return err.message;
+  }
+  return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+}
+
+// #80: status is projected live from the gateway (D3), never stored —
+// every call site passes the status it already has (statusMap for the
+// list route, statusOf for get/patch, the runtime's own return value for
+// create/start/stop/recreate).
+function toAgentSummary(agent: Agent, role: AgentRole, status: AgentStatus): AgentSummary {
+  return { ...agent, status, role };
+}
+
+function toAgentDetail(
+  agent: Agent,
+  role: AgentRole,
+  shares: AgentDetail['shares'],
+  status: AgentStatus,
+): AgentDetail {
+  return { ...toAgentSummary(agent, role, status), shares };
+}
+
+/** #92 — the one `{ attached, available }` read pair the GET and PUT
+ *  attachment routes both answer with (review r1 L8: the pair was
+ *  duplicated verbatim; both must stay a fresh read so the UI re-renders
+ *  from the response). */
+async function readSharedProviders(
+  registry: SharedRegistryStore,
+  agent: Agent,
+): Promise<AgentSharedProvidersResponse> {
+  const [attached, available] = await Promise.all([
+    registry.listAttachedSharedProviders(agent.id),
+    registry.listAvailableSharedProviders(agent.id, agent.harness),
+  ]);
+  return { attached, available };
+}
+
+// #80 round-1 fix: `runtime.statusOf` no longer swallows its own error —
+// the get/PATCH routes degrade to `error` and log a `warn` themselves,
+// the same pattern the list route already uses for `statusMap()`
+// (`req.log.warn` above). Previously the swallow inside `statusOf` left
+// no signal at all: the user saw "my agent is in error" and the log
+// showed nothing.
+async function statusOfOrDegraded(
+  req: FastifyRequest,
+  runtime: AgentRuntime,
+  agent: Agent,
+): Promise<AgentStatus> {
+  try {
+    return await runtime.statusOf(agent);
+  } catch (err) {
+    req.log.warn({ agentId: agent.id, err }, 'agent status: projection failed; reporting error');
+    return 'error';
+  }
+}
+
+// #94 — the max-running cap on start (spec 2026-11-03 design). The count is
+// the AGENT OWNER's projected count (`agent.ownerSub`), never the caller's:
+// a shared user's or another admin's start consumes the owner's slots
+// (ADR-010 #139 amendment's ownership rule, the L6 hand-off). The admin
+// exemption therefore covers only an admin's OWN agents — the rule is about
+// the admin's capabilities, not about bypassing another user's quota.
+//
+// Deliberately no try/catch: a failed quota read propagates to
+// `agentRouteErrorHandler` (500) — fail-closed, never a silent uncapped
+// start (the runtime.ts philosophy); a status sweep failure is
+// fail-loud only COLD (no cached map — 500), while a warm failure
+// serves the last-known map (≤ 3 s old in normal operation, stale for
+// the whole outage) — #183's single-flight cache.
+// Unlike the count cap this cannot be row-locked (the count is a cached
+// gateway projection, last-known for a whole outage), so it is
+// advisory-strength under concurrent starts — the TOCTOU class already
+// noted on the delete/replace routes.
+//
+// An agent already projecting `running`/`starting` is let through: its start
+// is the runtime's idempotent no-op and occupies no NEW slot (api.md: already
+// running → no-op success).
+async function checkRunningCap(input: {
+  agent: Agent;
+  caller: AgentCaller;
+  quotas: Pick<QuotasStore, 'getQuotas'>;
+  store: Pick<AgentStore, 'listOwnedAgents'>;
+  runtime: Pick<AgentRuntime, 'statusMap'>;
+}): Promise<AgentErrorBody | undefined> {
+  const { maxRunningAgentsPerUser } = await input.quotas.getQuotas();
+  if (maxRunningAgentsPerUser <= 0) {
+    return undefined;
+  }
+  if (input.caller.admin && input.agent.ownerSub === input.caller.sub) {
+    return undefined;
+  }
+  const owned = await input.store.listOwnedAgents(input.agent.ownerSub);
+  const statusMap = await input.runtime.statusMap();
+  const ownStatus = projectAgentStatus(
+    statusMap.get(input.agent.sandboxName) ?? null,
+    input.agent.id,
+  );
+  if (ownStatus === 'running' || ownStatus === 'starting') {
+    return undefined;
+  }
+  if (countActiveAgents(owned, statusMap) >= maxRunningAgentsPerUser) {
+    return RUNNING_LIMIT_REACHED(maxRunningAgentsPerUser);
+  }
+  return undefined;
+}
+
+// #184 — the rate limiter's thrown plain object (its errorResponseBuilder
+// result) carries statusCode 429; the branch below answers the static
+// unified body — mapping it through the invalid_body branch would rewrite
+// the code.
+const RATE_LIMIT_BODY: AgentErrorBody = agentError(
+  'rate_limited',
+  'too many requests; retry later',
+);
+
+function agentRouteErrorHandler(err: FastifyError, req: FastifyRequest, reply: FastifyReply): void {
+  if (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { statusCode?: unknown }).statusCode === 429 &&
+    (err as { error?: unknown }).error !== undefined
+  ) {
+    // The limiter's thrown plain object (errorResponseBuilder result):
+    // Fastify hands it to the route's errorHandler, not the serializer.
+    reply.code(429).send(RATE_LIMIT_BODY);
+    return;
+  }
+  if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
+    reply
+      .code(err.statusCode)
+      .send(agentError('invalid_body', 'request body must be a JSON object within the size limit'));
+    return;
+  }
+  req.log.error({ err }, 'agent route failed');
+  reply.code(500).send(agentError('internal', 'internal error'));
+}
+
+export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps): void {
+  const {
+    store,
+    loadAgentForUser,
+    adminGroup,
+    volumes,
+    limits,
+    runtime,
+    tickets,
+    networkGlobalAllow,
+    networkCeiling,
+    pendingNetworkRequestCounts,
+    revocation,
+    harnessStore,
+    quotas,
+    sharedRegistry,
+    listCredentialHosts,
+    presencePollMs,
+  } = deps;
+  // #179 — one resolution for both locked routes (DELETE, config PUT);
+  // the runtime resolves the same default in production (index.ts).
+  const lockWaitMs = deps.lockWaitMs ?? 30_000;
+  // #180 — the create-path cut healed: a rollout that killed the pod
+  // between the agent row commit (the create route above) and the PVC
+  // provision left a row whose claim can never bind. The next
+  // start/recreate re-provisions the agent's OWN claim before touching
+  // the runtime. The shared claim (sharedVolumeName) is NEVER
+  // re-provisioned here — creating a PVC under a shared registry name
+  // would be a #214/#92-registry violation; its absence still fails
+  // gateway admission as today. MUST NOT wrap withAgentLock: the
+  // primitive is non-reentrant (agent-lock.ts) and runtime.start/
+  // recreate acquire it internally — a route-level lock here
+  // self-deadlocks.
+  //
+  // Returns TRUE when it has already replied (the caller must return
+  // immediately), FALSE to proceed. The reply object itself is NOT
+  // returned: a Fastify Reply is thenable and `await` unwraps it to
+  // undefined (verified), which would make the caller's reply-check dead
+  // code and let a failed lookup fall through to the runtime call.
+  async function ensureAgentPvc(
+    req: FastifyRequest,
+    reply: FastifyReply,
+    agent: Agent,
+  ): Promise<boolean> {
+    let snapshot: PvcSnapshot;
+    try {
+      snapshot = await volumes.getPvc(agent.volumeName);
+    } catch (err) {
+      // Fail-closed, the #214 create-path shape: a lookup whose outcome
+      // is unknown must never admit a sandbox against missing storage.
+      req.log.error(
+        { agentId: agent.id, pvc: agent.volumeName, err },
+        'agent start: agent PVC lookup failed',
+      );
+      reply.code(500).send(agentError('internal', 'internal error'));
+      return true;
+    }
+    if (snapshot.exists) return false; // proceed
+    // Size derivation mirrors the create path: the per-harness catalog
+    // row's admin-validated volume_size, falling back to
+    // AGENT_VOLUME_SIZE inside provision (volumes.ts). The `enabled`
+    // flag is deliberately ignored — the runtime read for existing
+    // agents ignores it too.
+    let size: string | undefined;
+    if (harnessStore !== undefined) {
+      size = (await harnessStore.getHarness(agent.harness))?.volumeSize ?? undefined;
+    }
+    req.log.warn(
+      {
+        agentId: agent.id,
+        volumeName: agent.volumeName,
+        size: size ?? 'AGENT_VOLUME_SIZE fallback',
+      },
+      'agent PVC missing; re-provisioning on start',
+    );
+    try {
+      await volumes.provision({ agentId: agent.id, volumeName: agent.volumeName, size });
+    } catch (err) {
+      // 409 create_failed = the API server answered the name already
+      // exists — the claim exists (a racer healed it); proceed (the
+      // create path's 409-rollback-skip comment for the meaning).
+      if (
+        err instanceof AgentVolumeError &&
+        err.code === 'create_failed' &&
+        err.httpStatus === 409
+      ) {
+        return false; // healed by a racer — proceed
+      }
+      const quota = err instanceof AgentVolumeError && err.code === 'quota_exceeded';
+      req.log[quota ? 'warn' : 'error'](
+        {
+          agentId: agent.id,
+          volumeName: agent.volumeName,
+          code: codeOf(err),
+          httpStatus: statusOf(err),
+          diagnostic: diagnosticOf(err),
+        },
+        'agent PVC re-provision failed',
+      );
+      // NO row rollback and NO remove() rollback: the row predates this
+      // request (unlike the create path, nothing here was created by
+      // it), and a timed-out provision that actually succeeded
+      // server-side must not be deleted. A failed re-provision leaves
+      // the agent startable-retryable.
+      if (quota) {
+        reply.code(507).send(STORAGE_QUOTA_EXCEEDED);
+        return true;
+      }
+      reply
+        .code(502)
+        .send(agentError('volume_provision_failed', 'the agent volume could not be provisioned'));
+      return true;
+    }
+    return false; // provisioned (or already existed) — proceed
+  }
+  // 1. List — one `statusMap()` call projects every agent's status (D3);
+  // a failed projection degrades every agent to `error` rather than
+  // failing the list (the route still answers 200). #111: the pending
+  // network-request counts ride the same list (one `countsFor(agents)`
+  // sweep, never rejects — no try/catch); an agent without a map entry
+  // (the dep absent, or the sweep's read failed) gets NO
+  // `pendingNetworkRequests` field → no badge (the statusOfOrDegraded
+  // degradation philosophy above). #183: the response is the
+  // `{ agents, total, truncated }` envelope behind the AGENTS_LIST_MAX
+  // cap; visibility semantics unchanged.
+  app.get('/api/agents', { errorHandler: agentRouteErrorHandler }, async (req, reply) => {
+    const lv = parseListLimit(req.query);
+    if (!lv.ok) {
+      return reply.code(400).send(lv.body);
+    }
+    const caller = callerFromRequest(req, adminGroup);
+    const agents = caller.admin
+      ? await store.listAllAgents(lv.value)
+      : await store.listVisibleAgents(caller, lv.value);
+    // The list and this count are two autocommit reads, not one snapshot
+    // (boundary r1 LOW): a delete landing between them yields
+    // `total < agents.length` on a capped list (transient, display-only —
+    // the 5 s poll re-reads; a create flipping the other way merely shows
+    // the notice on a complete list). The `truncated` flag is advisory by
+    // design; a REPEATABLE READ wrapper was rejected as not worth it.
+    const total = caller.admin
+      ? await store.countAllAgents()
+      : await store.countVisibleAgents(caller);
+    let statusMap: Awaited<ReturnType<AgentRuntime['statusMap']>> | undefined;
+    try {
+      statusMap = await runtime.statusMap();
+    } catch (err) {
+      req.log.warn(
+        { err },
+        'agent list: status projection failed; reporting error for every agent',
+      );
+    }
+    const pendingCounts =
+      pendingNetworkRequestCounts === undefined
+        ? undefined
+        : await pendingNetworkRequestCounts.countsFor(agents);
+    const otherRole: AgentRole = caller.admin ? 'admin' : 'shared';
+    // #201 — one presence read for all listed agents, in ONE try/catch:
+    // a failed read omits the field everywhere and keeps the 200 (the
+    // statusMap degradation pattern above). `presencePollMs` absent OR 0
+    // = the presence layer is not wired / polling off ⇒ the field stays
+    // absent (review r1 MED: 0 is documented "off", not "poll always").
+    let presenceById: Map<string, AgentPresence | null> | undefined;
+    if (presencePollMs !== undefined && presencePollMs > 0) {
+      try {
+        const now = new Date();
+        const volatileMs = 3 * presencePollMs;
+        const entries = await Promise.all(
+          agents.map(async (agent) => {
+            const status =
+              statusMap === undefined
+                ? ('error' as const)
+                : projectAgentStatus(statusMap.get(agent.sandboxName) ?? null, agent.id);
+            return [
+              agent.id,
+              resolvePresence(await store.getAgentStatus(agent.id), status, now, volatileMs),
+            ] as const;
+          }),
+        );
+        presenceById = new Map(entries);
+      } catch (err) {
+        req.log.warn({ err }, 'agent list: presence read failed; omitting presence');
+      }
+    }
+    return reply.code(200).send({
+      agents: agents.map((agent) => {
+        const status =
+          statusMap === undefined
+            ? 'error'
+            : projectAgentStatus(statusMap.get(agent.sandboxName) ?? null, agent.id);
+        return {
+          ...toAgentSummary(agent, agent.ownerSub === caller.sub ? 'owner' : otherRole, status),
+          ...(pendingCounts?.has(agent.id)
+            ? { pendingNetworkRequests: pendingCounts.get(agent.id) }
+            : {}),
+          ...(presenceById?.has(agent.id) ? { presence: presenceById.get(agent.id) } : {}),
+        };
+      }),
+      total,
+      truncated: total > agents.length,
+    } satisfies AgentListResponse);
+  });
+
+  // 2. Create
+  app.post<{ Body: unknown }>(
+    '/api/agents',
+    { errorHandler: agentRouteErrorHandler },
+    async (req, reply) => {
+      const v = parseCreateAgentBody(req.body);
+      if (!v.ok) {
+        return reply.code(400).send(v.body);
+      }
+      const fields = v.value;
+      // #90 — the server-side mirror of the create modal's filter
+      // (invariant 8): a row the admin disabled is refused, and so is a key
+      // with no row at all (a deleted harness — the boot seed restores a
+      // deleted key with `enabled` true, so a missing row must never create,
+      // or a delete would silently un-disable). Existing agents on either
+      // still start: the runtime read deliberately ignores `enabled` and
+      // falls back to the compiled defaults when the row is missing. A
+      // DB-free test app (no store wired) keeps the pre-#90 behavior.
+      // #94 — the row's `volume_size` (admin-validated at the write, the
+      // trusted-catalog-value level of the compiled defaults) overrides the
+      // global `AGENT_VOLUME_SIZE` for this agent's PVC.
+      let harnessVolumeSize: string | undefined;
+      if (harnessStore !== undefined) {
+        const row = await harnessStore.getHarness(fields.harness);
+        if (row === undefined) {
+          return reply.code(400).send(HARNESS_DISABLED);
+        }
+        if (!row.enabled) {
+          return reply.code(400).send(HARNESS_DISABLED);
+        }
+        harnessVolumeSize = row.volumeSize ?? undefined;
+      }
+      if (fields.storageMode === 'shared') {
+        // #92 — the registry lookup replaces the pre-#92 unconditional stub,
+        // same code + message (D5: no wire churn). The agent PVC is still
+        // provisioned unconditionally below (ADR-010: the agent volume is
+        // HOME; a shared volume is additive — `agents.volume_name` stays
+        // NOT NULL).
+        const sharedVolumeName = fields.sharedVolumeName;
+        const registered =
+          sharedVolumeName !== null &&
+          sharedRegistry !== undefined &&
+          (await sharedRegistry.getSharedVolume(sharedVolumeName)) !== undefined;
+        if (!registered) {
+          return reply.code(400).send(SHARED_VOLUME_NOT_REGISTERED(sharedVolumeName ?? ''));
+        }
+        // #214 — the row's PVC must still exist: a claim deleted out-of-band
+        // (e.g. an admin cleanup) left the row dangling and surfaced only as
+        // a start-time gateway 502. Same lookup the registration route
+        // performs (`AgentVolumes.getPvc`); fail-closed on lookup error —
+        // never create an agent bound to storage whose existence is unknown.
+        // Binding and the attachability labels stay deliberately unchecked
+        // (ADR-010: the admin's promise; the gateway's start-time admission
+        // owns the labels) and there is no polling: a claim deleted after
+        // this answer still surfaces the start-time 502, which this check
+        // only narrows to the milliseconds a create takes.
+        let pvcExists: boolean;
+        try {
+          pvcExists = (await volumes.getPvc(sharedVolumeName)).exists;
+        } catch (err) {
+          req.log.error(
+            { pvc: sharedVolumeName, err },
+            'agent create: shared volume PVC lookup failed',
+          );
+          return reply.code(500).send(agentError('internal', 'internal error'));
+        }
+        if (!pvcExists) {
+          return reply.code(400).send(SHARED_VOLUME_PVC_MISSING);
+        }
+      }
+      let id = randomUUID();
+      let volumeName = agentVolumeName(id);
+      // #139: admins are exempt from the per-user cap (ADR-011 amendment,
+      // "admins may do everything"); the namespace storage quota still
+      // bounds everyone. cap === 0 disables the cap entirely.
+      // #94 — the cap's source is the DB `quotas` singleton; the env loader
+      // stays the seed/fallback for a DB-free app (no quotas store wired).
+      // A failed read is a 500 (fail-closed), never an uncapped create. The
+      // read sits INSIDE the non-admin branch (review r1 low): an exempt
+      // admin create pays no DB round-trip and cannot 500 on a DB hiccup.
+      const caller = callerFromRequest(req, adminGroup);
+      let cap = 0;
+      if (!caller.admin) {
+        cap =
+          quotas === undefined
+            ? limits.maxAgentsPerUser
+            : (await quotas.getQuotas()).maxAgentsPerUser;
+      }
+      let agent: Agent;
+      // #80: `sandbox_name` is a generated, unique column derived from the
+      // id (agentSandboxName — D1); a collision is astronomically rare
+      // (a 13-hex-char UUID prefix) and caught at INSERT, before any PVC
+      // exists. One retry with a freshly regenerated id covers it; a
+      // second collision in a row is treated as a server fault.
+      for (let attempt = 0; ; attempt += 1) {
+        const createInput = {
+          id,
+          name: fields.name,
+          description: fields.description,
+          ownerSub: req.user.sub,
+          harness: fields.harness,
+          storageMode: fields.storageMode,
+          volumeName,
+          sharedVolumeName: fields.sharedVolumeName,
+        };
+        try {
+          // #92 r1 M6: shared-mode creates go through the registry-locking
+          // method (FOR SHARE held to COMMIT), so a concurrent admin volume
+          // delete cannot land between the route's pre-check and the insert;
+          // private-mode creates keep the plain path.
+          agent =
+            cap > 0
+              ? await store.createAgentWithinLimit(createInput, cap)
+              : fields.sharedVolumeName !== null
+                ? await store.createAgentWithSharedVolume(createInput)
+                : await store.createAgent(createInput);
+          break;
+        } catch (err) {
+          if (err instanceof AgentSandboxNameTakenError) {
+            if (attempt > 0) {
+              req.log.error('agent create: sandbox name collided twice in a row');
+              return reply.code(500).send(agentError('internal', 'internal error'));
+            }
+            id = randomUUID();
+            volumeName = agentVolumeName(id);
+            continue;
+          }
+          if (err instanceof AgentLimitReachedError) {
+            req.log.info({ limit: err.limit }, 'agent create: per-user cap reached');
+            return reply.code(409).send(AGENT_LIMIT_REACHED(err.limit));
+          }
+          if (err instanceof AgentNameTakenError) {
+            return reply.code(409).send(AGENT_NAME_TAKEN);
+          }
+          // #92 r1 M6: the registry row vanished between the pre-check and
+          // the insert — the same answer the pre-check gives, so the wire
+          // code stays shared_volume_not_registered (D5: no new vocabulary).
+          if (err instanceof SharedVolumeRegistryMissingError) {
+            req.log.info(
+              { pvc: err.pvcName },
+              'agent create: shared volume deregistered mid-create',
+            );
+            return reply.code(400).send(SHARED_VOLUME_NOT_REGISTERED(err.pvcName));
+          }
+          if (err instanceof AgentOwnerUnknownError) {
+            req.log.warn('agent create: session user has no users row');
+            return reply
+              .code(401)
+              .send(agentError('unauthenticated', 'session user is unknown; sign in again'));
+          }
+          throw err;
+        }
+      }
+
+      try {
+        await volumes.provision({ agentId: id, volumeName, size: harnessVolumeSize });
+      } catch (err) {
+        // #139: a quota rejection is expected capacity exhaustion, not an
+        // operational fault — log at warn, not error.
+        const quota = err instanceof AgentVolumeError && err.code === 'quota_exceeded';
+        req.log[quota ? 'warn' : 'error'](
+          {
+            agentId: id,
+            volumeName,
+            code: codeOf(err),
+            httpStatus: statusOf(err),
+            diagnostic: diagnosticOf(err),
+          },
+          'agent volume provisioning failed',
+        );
+        // #79 round-1 quality/security L1, boundary F3: a 409 on create
+        // means the API server already answered that the name exists —
+        // nothing was created by this request, so a rollback DELETE
+        // would either 403/404 pointlessly or, in the UUID-collision
+        // case, delete a PVC this request did not create. Skip it only
+        // for that one case; every other provision failure still rolls
+        // back (a create that merely timed out may have succeeded
+        // server-side, and bind_* failures mean a real PVC was created).
+        // #139: a quota rejection is likewise skipped — the ResourceQuota
+        // admission check rejected the object before it was created, so
+        // there is nothing to roll back either.
+        const skipRollbackRemove =
+          (err instanceof AgentVolumeError &&
+            err.code === 'create_failed' &&
+            err.httpStatus === 409) ||
+          quota;
+        if (!skipRollbackRemove) {
+          await volumes
+            .remove(volumeName)
+            .catch((e) =>
+              req.log.error(
+                { agentId: id, code: codeOf(e), diagnostic: diagnosticOf(e) },
+                'agent volume rollback failed',
+              ),
+            );
+        }
+        await store
+          .deleteAgent(id)
+          .catch((e) => req.log.error({ agentId: id, err: e }, 'agent row rollback failed'));
+        if (quota) {
+          return reply.code(507).send(STORAGE_QUOTA_EXCEEDED);
+        }
+        return reply
+          .code(502)
+          .send(agentError('volume_provision_failed', 'the agent volume could not be provisioned'));
+      }
+      // #80 D3: create answers `off` with no gateway call — the sandbox
+      // is created lazily on the first start.
+      return reply.code(201).send(toAgentDetail(agent, 'owner', [], 'off'));
+    },
+  );
+
+  // 3. Get by id — owner / admin / shared
+  app.get<{ Params: { id: string } }>(
+    '/api/agents/:id',
+    { errorHandler: agentRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      const status = await statusOfOrDegraded(req, runtime, lookup.agent);
+      // #201 — one presence read for the detail view; a failed read omits
+      // the field and keeps the 200 (the list route's degradation
+      // pattern). The three-state wire contract: object = live presence,
+      // `null` = polled, nothing fresh; absent = the layer is unwired or
+      // the read failed.
+      let presence: AgentPresence | null | undefined;
+      if (presencePollMs !== undefined && presencePollMs > 0) {
+        try {
+          presence = resolvePresence(
+            await store.getAgentStatus(lookup.agent.id),
+            status,
+            new Date(),
+            3 * presencePollMs,
+          );
+        } catch (err) {
+          req.log.warn(
+            { agentId: lookup.agent.id, err },
+            'agent detail: presence read failed; omitting presence',
+          );
+        }
+      }
+      return reply.code(200).send({
+        ...toAgentDetail(lookup.agent, lookup.role, lookup.shares, status),
+        ...(presence !== undefined ? { presence } : {}),
+      });
+    },
+  );
+
+  // 4. Effective network policy — owner / admin / shared (read-only report;
+  //    no gateway call: what the console WOULD compose + provenance).
+  app.get<{ Params: { id: string } }>(
+    '/api/agents/:id/effective-policy',
+    { errorHandler: agentRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      const config = await deps.store.getConfig(lookup.agent.id);
+      try {
+        // #91 site 1 — the live ceiling (TTL provider over the admin-saved
+        // row); a cold provider failure is a sanitized 502 below, never a
+        // report composed against an unknown ceiling.
+        const ceiling = await resolveCeiling(networkCeiling, networkGlobalAllow);
+        const composed = composeEffectiveNetworkPolicy({
+          harness: lookup.agent.harness,
+          agentHosts: config.allowedHosts,
+          // #111: the stored approved rows (the console's copy of what the
+          // gateway approved) — the report's provenance matches the
+          // composed policy (#111 contract).
+          approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
+          // #92: the attached shared providers' declared hosts — the
+          // composer's fourth source, provenance 'shared-provider' (D4). A
+          // failed read is the try's sanitized 502 (the approvedRules
+          // read's existing mapping).
+          sharedHosts:
+            sharedRegistry === undefined
+              ? []
+              : (await sharedRegistry.listAttachedSharedProviders(lookup.agent.id)).flatMap(
+                  (provider) => provider.hosts,
+                ),
+          // #177 — the relayed credentials' declared hosts, source
+          // 'credential': provenance + allowed/blockedByAdmin only, never
+          // a composed rule (the composer's rule-emission condition
+          // excludes it). A failed read is this try's sanitized 502, like
+          // the sharedHosts read.
+          credentialHosts:
+            listCredentialHosts === undefined ? [] : await listCredentialHosts(lookup.agent.id),
+          globalAllow: ceiling.globalAllow,
+          globalBlock: ceiling.globalBlock,
+          // #171: a stored row the composer cannot represent is dropped
+          // with a warn (agent + host) instead of failing the report.
+          onDroppedRule: (drop) =>
+            req.log.warn(
+              {
+                agentId: lookup.agent.id,
+                host: drop.host,
+                port: drop.port,
+                reason: drop.reason,
+              },
+              'agent effective-policy: approved rule dropped (unrepresentable)',
+            ),
+        });
+        return reply.code(200).send({
+          ...composed,
+          apply: NETWORK_POLICY_APPLY,
+          // #91 — the provenance the pure composer cannot know: 'database'
+          // when the admin policy is in effect, 'env' for the deployment
+          // default. #93's admin-origin labels read this.
+          network: { ...composed.network, globalAllowSource: ceiling.source },
+        });
+      } catch (err) {
+        // A stored wildcard host (a pre-#86 row) is a sanitized 502, cause
+        // logged — never the composition error in the body.
+        req.log.error(
+          { agentId: lookup.agent.id, err },
+          'agent effective-policy: composition failed',
+        );
+        return reply.code(502).send(AGENT_RUNTIME_FAILED);
+      }
+    },
+  );
+
+  // 5. Update — owner / admin only
+  app.patch<{ Params: { id: string }; Body: unknown }>(
+    '/api/agents/:id',
+    { errorHandler: agentRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: true });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      const v = parseUpdateAgentBody(req.body);
+      if (!v.ok) {
+        return reply.code(400).send(v.body);
+      }
+      try {
+        // TOCTOU note: the row is looked up again by id only (no owner_sub
+        // in the WHERE). Safe today because ids are server-generated UUIDs
+        // (no reuse) and ownership never transfers between the lookup above
+        // and this write; revisit if either changes (#78 security review).
+        const agent = await store.updateAgent(req.params.id, v.value);
+        if (agent === undefined) {
+          return reply.code(404).send(AGENT_NOT_FOUND);
+        }
+        const status = await statusOfOrDegraded(req, runtime, agent);
+        return reply.code(200).send(toAgentDetail(agent, lookup.role, lookup.shares, status));
+      } catch (err) {
+        if (err instanceof AgentNameTakenError) {
+          return reply.code(409).send(AGENT_NAME_TAKEN);
+        }
+        throw err;
+      }
+    },
+  );
+  // 6. Get config — owner / admin / shared (read is operable-adjacent, not management)
+  app.get<{ Params: { id: string } }>(
+    '/api/agents/:id/config',
+    { errorHandler: agentRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      const config = await store.getConfig(req.params.id);
+      return reply.code(200).send(config);
+    },
+  );
+
+  // 7. Replace config — owner / admin only. Authorization precedes validation
+  // (ADR-011 amendment); the global Origin/Sec-Fetch-Site gate covers PUT.
+  // #86 builds on the shipped semantics (hosts-only writes do not bump
+  // `configVersion`, agent-config-store.ts CONFIG_CHANGED); the live apply
+  // is the addition, ordered fail-closed:
+  //   1. a `*.` wildcard host is rejected before composing as 400
+  //      invalid_host with nothing written (the parser accepts `*.domain`
+  //      but the sandbox policy cannot represent it); the compose itself
+  //      runs in a try — a throw there is a server-side bug answered 502;
+  //   2. `store.replaceConfig` (shipped, unchanged);
+  //   3. a `running` sandbox gets `runtime.applyNetworkPolicy` (the same
+  //      composed value — same hosts); success → `markConfigApplied` (the
+  //      derived `restartRequired` flips false). Failure → log the cause,
+  //      `bumpConfigVersion` (restartRequired true — the honest "a config
+  //      change is pending" signal; hosts-only writes don't bump, so
+  //      without this a failed live apply would leave restartRequired false
+  //      while the sandbox runs old rules — a silent drift), then
+  //      sendRuntimeError (502);
+  //   4. a non-`running` status (off/stopped/starting/stopping/error)
+  //      skips the live apply. A hosts change under a non-running status
+  //      bumps `configVersion` so `restartRequired` stays true — the
+  //      honest pending signal: a stopped sandbox is RESUMED by
+  //      `start()` without recomposing (it keeps its create-time policy
+  //      until a recreate), while an absent sandbox's next
+  //      `createSandbox` composes the hosts and clears the flag via
+  //      `markConfigApplied` (the bump is harmless there). A PUT landing
+  //      while the sandbox is `starting` may miss the window; the next
+  //      recreate picks it up (no live data on setPolicy during startup
+  //      — S11 covers ready sandboxes only);
+  //   5. the response body stays the shipped `AgentConfig` — no new field.
+  app.put<{ Params: { id: string }; Body: unknown }>(
+    '/api/agents/:id/config',
+    { errorHandler: agentRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: true });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      const v = parseUpdateConfigBody(req.body);
+      if (!v.ok) {
+        if (v.secretKeys !== undefined) {
+          // One info line: keys only, never values (invariant 3).
+          req.log.info(
+            { agentId: req.params.id, keys: v.secretKeys },
+            'agent config PUT: credential-shaped env entries rejected',
+          );
+        }
+        return reply.code(400).send(v.body);
+      }
+      // Step 1a — a `*.` wildcard is representable to #85's parser (which
+      // accepts `*.domain`) but unrepresentable in the sandbox policy —
+      // the composer throws on it (S11 Q1 probes 4/5: a wildcard never
+      // matches through the supervisor DNS-mapping path on 0.1.5).
+      // Prechecked here so the client gets the accurate 400 at the
+      // validation boundary, with nothing written, instead of a 502.
+      if (v.value.allowedHosts.some((h) => h.trim().toLowerCase().startsWith('*.'))) {
+        // #85's parser message advertises `*.domain` (which it accepts);
+        // #86's composer rejects wildcards for the sandbox policy, so
+        // this rejection needs its own accurate wording — never the
+        // "or *.domain pattern" text that promises what it refuses.
+        return reply
+          .code(400)
+          .send(
+            agentError(
+              'invalid_host',
+              'allowedHosts entries in a sandbox network policy must be exact hostnames; *.domain wildcards are not supported',
+            ),
+          );
+      }
+      // Step 1b — compose BEFORE persisting (fail-closed at the validation
+      // boundary). The wildcard case above is the only client error from
+      // the composer; anything else it throws is a server-side bug.
+      // #179 — the ONE composition site, extracted so the D2 variant-b
+      // stability loop below re-composes through the identical expression
+      // (approved rows + shared hosts + ceiling, fresh reads each call).
+      const recomposeLocked = async (): Promise<
+        Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness }
+      > => {
+        // #91 site 2 — the live ceiling (TTL provider over the admin-saved
+        // row), read BEFORE the pre-persist compose: a cold provider failure
+        // is the sanitized 502 below, with nothing persisted and nothing
+        // applied.
+        const ceiling = await resolveCeiling(networkCeiling, networkGlobalAllow);
+        return composeEffectiveNetworkPolicy({
+          harness: lookup.agent.harness,
+          agentHosts: v.value.allowedHosts,
+          // #111: the stored approved rows — the curated setPolicy
+          // REPLACES the whole policy, so a live apply composed without
+          // them would wipe every approved rule off a running sandbox
+          // (cross-issue contract, blueprint resolved question 2).
+          approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
+          // #92: the attached shared providers' declared hosts — REQUIRED
+          // here: the live apply REPLACES the whole policy, so composing
+          // without the shared hosts would wipe them off a running sandbox
+          // (the exact #111 approved-rules contract).
+          sharedHosts:
+            sharedRegistry === undefined
+              ? []
+              : (await sharedRegistry.listAttachedSharedProviders(lookup.agent.id)).flatMap(
+                  (provider) => provider.hosts,
+                ),
+          globalAllow: ceiling.globalAllow,
+          globalBlock: ceiling.globalBlock,
+          // #171: a stored row the composer cannot represent is dropped
+          // with a warn (agent + host) instead of failing the live apply.
+          onDroppedRule: (drop) =>
+            req.log.warn(
+              {
+                agentId: req.params.id,
+                host: drop.host,
+                port: drop.port,
+                reason: drop.reason,
+              },
+              'agent config PUT: approved rule dropped (unrepresentable)',
+            ),
+        });
+      };
+      // #179 — the whole read→compose→write→apply→stamp span holds the
+      // per-agent lock (same rationale as the DELETE handler): two
+      // overlapping PUTs can no longer interleave their compose/apply
+      // halves, and the last writer's live apply matches the last
+      // writer's row. Authorization already ran above (ADR-011 order
+      // preserved); the in-lock re-check is the same existence liveness
+      // check as DELETE's, NOT an auth re-run.
+      try {
+        return await withAgentLock(req.params.id, lockWaitMs, async () => {
+          // Mandatory in-lock re-check (#179): the loadAgentForUser read
+          // above may predate a concurrent operation's commit — re-verify
+          // the row before composing/writing/applying (the pre-write
+          // replaceConfig 404 below stays as the second net). The fresh
+          // row (fix round 1, boundary L1) carries the current generation
+          // for the stamp below and the status projection.
+          const fresh = await store.getAgentWithShares(req.params.id);
+          if (fresh === undefined) {
+            return reply.code(404).send(AGENT_NOT_FOUND);
+          }
+          let composed: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness };
+          try {
+            composed = await recomposeLocked();
+          } catch (err) {
+            // A ceiling invariant, a stored row predating #86, an over-limit
+            // rule set — server-side states, never a client error: log the
+            // cause (CWE-209: the fixed reply body never carries it) and
+            // answer the fixed 502.
+            req.log.error(
+              { agentId: req.params.id, err },
+              'agent config PUT: network policy composition failed',
+            );
+            return reply.code(502).send(AGENT_RUNTIME_FAILED);
+          }
+          // Read the pre-write row BEFORE replaceConfig. A fresh row (no
+          // prior config) reads as the empty config, so a first hosts write
+          // reports hostsChanged — but its insert leg already lands at
+          // config_version 1 over applied 0 (restartRequired true), which IS
+          // the honest pending signal; bumping again would double-count the
+          // first PUT. The update leg is scoped by ROW EXISTENCE, not the
+          // version (`before.updatedAt !== null`): EMPTY_CONFIG's updatedAt
+          // is null while every real row carries the table's
+          // `updated_at NOT NULL DEFAULT now()` — including the schema-
+          // default v0 row `markAgentConfigApplied` inserts (a create→start
+          // →stop leaves a real, applied row at config_version 0), which the
+          // version gate would wrongly exclude.
+          const before = await store.getConfig(req.params.id);
+          // TOCTOU note: same assumption as the PATCH/DELETE handlers above
+          // (the stamp gate below re-reads the row immediately before the
+          // write; the residual one-round-trip window is issue #169).
+          const config = await store.replaceConfig(req.params.id, v.value);
+          if (config === undefined) {
+            return reply.code(404).send(AGENT_NOT_FOUND);
+          }
+          // Step 3 — the live apply, only for a running sandbox.
+          const status = await statusOfOrDegraded(req, runtime, fresh.agent);
+          if (status === 'running') {
+            try {
+              await runtime.applyNetworkPolicy(lookup.agent, composed.network.rules);
+            } catch (err) {
+              // Log the cause (CWE-209: the fixed reply body never carries it),
+              // bump the version so restartRequired stays the honest "pending"
+              // signal, then answer 502.
+              req.log.error(
+                { agentId: req.params.id, err },
+                'agent config PUT: live network policy apply failed',
+              );
+              await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
+                req.log.error(
+                  { agentId: req.params.id, err: bumpErr },
+                  'agent config PUT: bumpConfigVersion after a failed live apply failed',
+                );
+              });
+              return sendRuntimeError(req, reply, err);
+            }
+            // #179 (D2 variant b): the approval path (network-requests.ts)
+            // mutates approved rows WITHOUT this lock (its only console-side
+            // mutation is the store's record; #178's recommended branch adds
+            // no gateway write on approve). An approval landing between the
+            // compose and the apply would leave the sandbox without it — the
+            // wipe direction (approvals only ADD rows). Re-read + re-compose
+            // + compare against the rules just applied; on drift re-apply,
+            // bounded at 2 extra iterations. Residual: an approval inside
+            // the final round-trip (or any in-loop failure) converges on the
+            // next recreate/PUT — the same one-round-trip class #171
+            // documents; no pending signal is suppressed either way.
+            let appliedRules = composed.network.rules;
+            let driftPersisted = false;
+            for (let attempt = 0; attempt < 2; attempt++) {
+              let recomposed: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness };
+              try {
+                recomposed = await recomposeLocked();
+              } catch (err) {
+                req.log.error(
+                  { agentId: req.params.id, err },
+                  'agent config PUT: approval-drift recompose failed; the next recreate converges',
+                );
+                driftPersisted = false;
+                break;
+              }
+              // Plain stringify equality: the composer's output is
+              // deterministic (stable order), so no createHash is needed.
+              if (JSON.stringify(recomposed.network.rules) === JSON.stringify(appliedRules)) {
+                driftPersisted = false;
+                break;
+              }
+              try {
+                await runtime.applyNetworkPolicy(lookup.agent, recomposed.network.rules);
+              } catch (err) {
+                req.log.error(
+                  { agentId: req.params.id, err },
+                  'agent config PUT: approval-drift re-apply failed; the next recreate converges',
+                );
+                driftPersisted = false;
+                break;
+              }
+              appliedRules = recomposed.network.rules;
+              driftPersisted = true;
+            }
+            if (driftPersisted) {
+              req.log.warn(
+                { agentId: req.params.id },
+                'agent config PUT: approval drift persisted after re-applies; the next recreate converges',
+              );
+            }
+            // Success: stamp the config applied ONLY when the write left
+            // nothing pending. #179 fix round 1 (boundary M3): the gate
+            // re-reads the config row IMMEDIATELY before the stamp (#171's
+            // re-check-before-write pattern, network-requests.ts) — the
+            // replaceConfig snapshot above predates the live apply and the
+            // drift loop (which add up to two extra apply RPCs to this
+            // span), so a `config_version` bump from outside the lock
+            // (credentials create/delete, which hold no per-agent lock)
+            // landing in between must NOT be stamped applied: its env
+            // change is create-time-only and would otherwise be silenced
+            // with no pending signal. The residual one-round-trip window
+            // after this re-read is #169's.
+            const freshConfig = await store.getConfig(req.params.id);
+            if (freshConfig.restartRequired === false) {
+              await store.markConfigApplied(fresh.agent.id, fresh.agent.generation);
+            }
+          } else {
+            // The live apply did not happen (off/starting/stopping/error).
+            // Order-insensitive hosts compare (the store canonicalizes to the
+            // same sorted array): when the hosts did not change the stored row
+            // already matches the sandbox's create-time policy and nothing is
+            // pending. When they DID change, the honest pending signal must
+            // fire: a stopped sandbox is RESUMED by `start()` via
+            // `startSandbox`, NOT recreated, so it keeps its create-time
+            // policy until a recreate — and `projectAgentStatus` maps phase
+            // `stopped` to `'off'`, the same bucket as an absent sandbox (for
+            // which the next start's `createSandbox` DOES compose the new
+            // hosts and clears the flag via `markConfigApplied`, so the bump
+            // is harmless there). A fresh row's first write is excluded (its
+            // insert leg is version 1 over applied 0 — already pending).
+            // Hosts-only writes do not bump on their own (CONFIG_CHANGED), so
+            // without this a stopped sandbox would run old rules behind
+            // `restartRequired: false` — a silent drift.
+            // Sets, not arrays: a duplicated input would otherwise report a
+            // change the store's de-dup will not record (the parser already
+            // de-duplicates, so this mirrors its canonical shape). Both
+            // sides are already normalized (lowercase) by the parser.
+            const beforeSet = new Set(before.allowedHosts);
+            const nextSet = new Set(v.value.allowedHosts);
+            const hostsChanged =
+              beforeSet.size !== nextSet.size || [...nextSet].some((h) => !beforeSet.has(h));
+            if (hostsChanged && before.updatedAt !== null) {
+              if (status === 'error') {
+                // The degraded-projection (gateway unreachable) and errored
+                // cases keep their own warning: the sandbox state is unknown.
+                req.log.warn(
+                  { agentId: req.params.id },
+                  'agent config PUT: status error (degraded projection or errored sandbox); marking the config change pending',
+                );
+              } else {
+                req.log.warn(
+                  { agentId: req.params.id, status },
+                  'agent config PUT: hosts changed without a live apply (sandbox not running); marking the config change pending',
+                );
+              }
+              await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
+                req.log.error(
+                  { agentId: req.params.id, err: bumpErr },
+                  'agent config PUT: bumpConfigVersion after a non-running hosts change failed',
+                );
+              });
+            }
+          }
+          // Step 4/5 — not running (or the apply succeeded): the shipped body.
+          const current = await store.getConfig(req.params.id);
+          return reply.code(200).send(current);
+        });
+      } catch (err) {
+        if (err instanceof AgentLockWaitTimeoutError) {
+          return reply.code(409).send(AGENT_BUSY);
+        }
+        throw err;
+      }
+    },
+  );
+
+  // 8. Delete — owner / admin only
+  app.delete<{ Params: { id: string }; Querystring: unknown }>(
+    '/api/agents/:id',
+    { errorHandler: agentRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: true });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      const v = parseDeleteData(req.query);
+      if (!v.ok) {
+        return reply.code(400).send(v.body);
+      }
+      // #179 — the whole remove→volume→row→revocation span holds the
+      // per-agent lock, so it cannot interleave a start/recreate/config
+      // PUT on the same agent. Authorization already ran above (ADR-011
+      // order preserved); the in-lock re-check below is an existence
+      // liveness check, NOT an auth re-run (ownership cannot change
+      // mid-request: server-generated UUIDs, no ownership transfer).
+      try {
+        return await withAgentLock(req.params.id, lockWaitMs, async () => {
+          // Mandatory in-lock re-check (#179): the loadAgentForUser read
+          // above may predate a concurrent operation's commit — re-verify
+          // the row before removing sandbox/volume/row.
+          if ((await store.getAgentWithShares(req.params.id)) === undefined) {
+            return reply.code(404).send(AGENT_NOT_FOUND);
+          }
+          // D10: the sandbox is removed before the volume step — a sandbox
+          // still referencing the volume would otherwise race the PVC
+          // delete.
+          try {
+            await runtime.remove(lookup.agent);
+          } catch (err) {
+            return sendRuntimeError(req, reply, err, true);
+          }
+          const volumeName = lookup.agent.volumeName;
+          // #92: a registered shared PVC is NEVER deleted or relabeled here —
+          // it is other agents' storage too; only the agent's own `volume_name`
+          // is touched (ADR-010 delete lifecycle). Pinned by a test in
+          // agent-routes.test.ts.
+          try {
+            if (v.value) {
+              await volumes.remove(volumeName);
+            } else {
+              await volumes.orphan(volumeName);
+              req.log.info(
+                { agentId: req.params.id, volumeName },
+                'agent deleted with deleteData=false: volume kept and labeled orphaned',
+              );
+            }
+          } catch (err) {
+            req.log.error(
+              {
+                agentId: req.params.id,
+                volumeName,
+                code: codeOf(err),
+                httpStatus: statusOf(err),
+                diagnostic: diagnosticOf(err),
+              },
+              'agent volume delete failed',
+            );
+            return reply
+              .code(502)
+              .send(
+                agentError(
+                  'volume_delete_failed',
+                  'the agent volume could not be released; the agent was not deleted',
+                ),
+              );
+          }
+          // TOCTOU note: deleted by id only — same assumption as the PATCH
+          // handler above (server-generated UUIDs, no ownership transfer).
+          const deleted = await store.deleteAgent(req.params.id);
+          if (!deleted) {
+            return reply.code(404).send(AGENT_NOT_FOUND);
+          }
+          // #183 — the row is gone; drop the agent's pending-network-request
+          // count entry so no later sweep resurrects a count for a deleted
+          // agent (mirrors the two decide handlers' invalidate calls).
+          pendingNetworkRequestCounts?.invalidate(req.params.id);
+          // #150 — the row is gone, so `decideAgentAccess` refuses every
+          // principal: closing before the response means every attached socket
+          // of this agent is cut inside the request (never throws; a failed
+          // re-check logs one warn and leaves them — overview.md § Terminal
+          // frame protocol).
+          await revocation?.redecide(req.params.id);
+          return reply.code(204).send();
+        });
+      } catch (err) {
+        if (err instanceof AgentLockWaitTimeoutError) {
+          return reply.code(409).send(AGENT_BUSY);
+        }
+        throw err;
+      }
+    },
+  );
+
+  // 9. Replace shares — owner / admin only
+  app.put<{ Params: { id: string }; Body: unknown }>(
+    '/api/agents/:id/shares',
+    { errorHandler: agentRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: true });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      const v = parseReplaceSharesBody(req.body);
+      if (!v.ok) {
+        return reply.code(400).send(v.body);
+      }
+      try {
+        // TOCTOU note: same assumption as the PATCH/DELETE handlers above.
+        const shares = await store.replaceShares(req.params.id, v.value, req.user.sub);
+        // #150 — every attached socket the new list no longer authorizes is
+        // re-decided against a fresh row and closed with 4403 before this
+        // response; a re-check failure logs one warn and leaves them
+        // (fail-open, overview.md § Terminal frame protocol).
+        await revocation?.redecide(req.params.id);
+        return reply.code(200).send({ shares });
+      } catch (err) {
+        if (err instanceof AgentNotFoundError) {
+          return reply.code(404).send(AGENT_NOT_FOUND);
+        }
+        throw err;
+      }
+    },
+  );
+
+  // 10. Start — owner / admin / shared (Q4-A: requireOwner: false)
+  app.post<{ Params: { id: string } }>(
+    '/api/agents/:id/start',
+    // #184 — per-route sub-keyed bucket (per-user sub via keyGenerator).
+    {
+      errorHandler: agentRouteErrorHandler,
+      config: { rateLimit: { max: 10, timeWindow: 60_000 } },
+    },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      // #94 — the max-running cap, checked against the AGENT OWNER's quota
+      // before either start path (stopped → startSandbox, absent → create)
+      // touches the gateway. `checkRunningCap` throws on a failed read/sweep
+      // (→ 500 via the handler): fail-closed, never an uncapped start.
+      if (quotas !== undefined) {
+        const refusal = await checkRunningCap({
+          agent: lookup.agent,
+          caller: callerFromRequest(req, adminGroup),
+          quotas,
+          store,
+          runtime,
+        });
+        if (refusal !== undefined) {
+          req.log.info(
+            { agentId: lookup.agent.id, ownerSub: lookup.agent.ownerSub },
+            'agent start: running cap reached',
+          );
+          return reply.code(409).send(refusal);
+        }
+      }
+      // #180 — heal a create cut between the row commit and the PVC
+      // provision BEFORE the runtime call (after the cap block: a capped
+      // refusal must stay zero-volume). The ensure runs OUTSIDE the
+      // per-agent lock (the primitive is non-reentrant; runtime.* acquires
+      // it), so a concurrent DELETE can remove the volume between the
+      // ensure's getPvc and its provision POST: the result is one orphan
+      // attachable PVC with no agent row — it counts against the storage
+      // quota and no sweep op exists to reclaim it. Accepted residual, the
+      // same class the create path accepted (review-180-boundary-r1).
+      const replied = await ensureAgentPvc(req, reply, lookup.agent);
+      if (replied) return; // the ensure already answered (500/502/507)
+      try {
+        const status = await runtime.start(lookup.agent);
+        // #179 fix round 1 (boundary L4): the pre-lock row may be a
+        // generation (or share list) behind what the lock just operated
+        // on — answer the body from a post-lock re-read, falling back to
+        // the pre-lock row only if the read fails (a failed read must not
+        // fail an already-successful start).
+        const detail =
+          (await store.getAgentWithShares(req.params.id).catch((err) => {
+            req.log.warn(
+              { agentId: req.params.id, err },
+              'agent start: post-lock re-read failed; answering from the pre-lock row',
+            );
+            return undefined;
+          })) ?? lookup;
+        return reply
+          .code(202)
+          .send(toAgentDetail(detail.agent, lookup.role, detail.shares, status));
+      } catch (err) {
+        // #179 — the runtime's in-lock re-check can 404 a start whose
+        // pre-lock auth read predates a concurrent DELETE (the same
+        // mapping recreate's route already had).
+        if (err instanceof AgentNotFoundError) {
+          return reply.code(404).send(AGENT_NOT_FOUND);
+        }
+        return sendRuntimeError(req, reply, err);
+      }
+    },
+  );
+
+  // 11. Stop — owner / admin / shared (Q4-A: requireOwner: false)
+  app.post<{ Params: { id: string } }>(
+    '/api/agents/:id/stop',
+    // #184 — per-route sub-keyed bucket (per-user sub via keyGenerator).
+    {
+      errorHandler: agentRouteErrorHandler,
+      config: { rateLimit: { max: 10, timeWindow: 60_000 } },
+    },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      try {
+        const status = await runtime.stop(lookup.agent);
+        // #179 fix round 1 (boundary L4): a post-lock re-read, as start
+        // above (the pre-lock row may trail the generation the lock saw).
+        const detail =
+          (await store.getAgentWithShares(req.params.id).catch((err) => {
+            req.log.warn(
+              { agentId: req.params.id, err },
+              'agent stop: post-lock re-read failed; answering from the pre-lock row',
+            );
+            return undefined;
+          })) ?? lookup;
+        return reply
+          .code(202)
+          .send(toAgentDetail(detail.agent, lookup.role, detail.shares, status));
+      } catch (err) {
+        return sendRuntimeError(req, reply, err);
+      }
+    },
+  );
+
+  // 12. Recreate — owner / admin / shared (Q4-A: requireOwner: false). Bumps
+  // the agent's generation (the sandbox name is stable, Q1-B; the
+  // generation only changes the create requestId) — `AgentNotFoundError`
+  // can surface here if the row was deleted concurrently. #94 (review r1
+  // M2): recreate ends in `createSandbox` just like start, so the same
+  // running-cap check guards it — without it a stopped agent's recreate is
+  // a cap bypass (start refuses, recreate 202s and runs). The
+  // already-`running`/`starting` short-circuit inside `checkRunningCap`
+  // keeps the legitimate running-agent recreate (the "restart to apply"
+  // flow) unchanged: it occupies no new slot.
+  app.post<{ Params: { id: string } }>(
+    '/api/agents/:id/recreate',
+    // #184 — per-route sub-keyed bucket (per-user sub via keyGenerator).
+    {
+      errorHandler: agentRouteErrorHandler,
+      config: { rateLimit: { max: 10, timeWindow: 60_000 } },
+    },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      if (quotas !== undefined) {
+        const refusal = await checkRunningCap({
+          agent: lookup.agent,
+          caller: callerFromRequest(req, adminGroup),
+          quotas,
+          store,
+          runtime,
+        });
+        if (refusal !== undefined) {
+          req.log.info(
+            { agentId: lookup.agent.id, ownerSub: lookup.agent.ownerSub },
+            'agent recreate: running cap reached',
+          );
+          return reply.code(409).send(refusal);
+        }
+      }
+      // #180 — the same heal as start above (after the cap block; the
+      // start site's comment carries the shared out-of-lock race note).
+      const replied = await ensureAgentPvc(req, reply, lookup.agent);
+      if (replied) return; // the ensure already answered
+      try {
+        const { agent, status } = await runtime.recreate(lookup.agent);
+        return reply.code(202).send(toAgentDetail(agent, lookup.role, lookup.shares, status));
+      } catch (err) {
+        if (err instanceof AgentNotFoundError) {
+          return reply.code(404).send(AGENT_NOT_FOUND);
+        }
+        return sendRuntimeError(req, reply, err);
+      }
+    },
+  );
+
+  // 13. Terminal ticket — owner / admin / shared (requireOwner: false,
+  // ADR-011 #78 amendment). Authorization happens before anything
+  // agent-dependent (D2): a stranger or malformed id never reaches the
+  // runtime status call. The body is ignored (the SPA sends `{}`).
+  app.post<{ Params: { id: string } }>(
+    '/api/agents/:id/term/ticket',
+    // #184 — per-route sub-keyed bucket (per-user sub via keyGenerator);
+    // 30/min: mint is cheap but a flood starves the bounded ticket map.
+    {
+      errorHandler: agentRouteErrorHandler,
+      config: { rateLimit: { max: 30, timeWindow: 60_000 } },
+    },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      if (tickets === undefined) {
+        return reply.code(503).send(agentError('auth_unavailable', 'ticket issuance unavailable'));
+      }
+      let status: AgentStatus;
+      try {
+        status = await runtime.statusOf(lookup.agent);
+      } catch (err) {
+        req.log.warn(
+          { agentId: lookup.agent.id, err },
+          'agent term ticket: status projection failed',
+        );
+        return reply.code(502).send(AGENT_RUNTIME_FAILED);
+      }
+      if (status !== 'running') {
+        return reply.code(409).send(AGENT_NOT_RUNNING);
+      }
+      const principal = callerFromRequest(req, adminGroup);
+      const { ticket, expiresAt } = tickets.issue({
+        kind: 'agent',
+        agentId: lookup.agent.id,
+        principal: { sub: principal.sub, groups: [...principal.groups], admin: principal.admin },
+      });
+      const response: TermTicketResponse = {
+        ticket,
+        expiresAt: new Date(expiresAt).toISOString(),
+      };
+      return reply.code(200).send(response);
+    },
+  );
+
+  // 14. Shared-volume list — any session (invariant 4 is the global gate;
+  //     the `GET /api/harnesses` precedent): the create modal's storage
+  //     picker reads the registry's summary projection only (no createdBy/
+  //     createdAt). Unwired store → 503 `shared_registry_unavailable`.
+  app.get('/api/shared-volumes', { errorHandler: agentRouteErrorHandler }, async (_req, reply) => {
+    if (sharedRegistry === undefined) {
+      return reply.code(503).send(SHARED_REGISTRY_UNAVAILABLE);
+    }
+    const rows: SharedVolumeSummary[] = await sharedRegistry.listSharedVolumesForUser();
+    return reply.code(200).send(rows);
+  });
+
+  // 15. One agent's shared providers — owner / admin / shared (read is
+  //     config-adjacent: `requireOwner: false`, the config-read matrix).
+  //     `available` is registry ∧ harness-compatible ∧ not-attached (the
+  //     store's SQL). Unwired store → 503.
+  app.get<{ Params: { id: string } }>(
+    '/api/agents/:id/shared-providers',
+    { errorHandler: agentRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: false });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      if (sharedRegistry === undefined) {
+        return reply.code(503).send(SHARED_REGISTRY_UNAVAILABLE);
+      }
+      return reply.code(200).send(await readSharedProviders(sharedRegistry, lookup.agent));
+    },
+  );
+
+  // 16. Replace one agent's shared providers — owner / admin only
+  //     (`requireOwner: true`); authorization precedes validation (the
+  //     PUT-config discipline). The replace-set write is one transaction;
+  //     the config version ALWAYS bumps after a successful write (the
+  //     #172 discipline: a provider reference is a launch-composition
+  //     input — providers attach at create/recreate, never live, exactly
+  //     like the credential-routes.ts bump). The response body equals a
+  //     fresh GET so the UI re-renders from it. Log line: agentId + count
+  //     only — names/count, never a payload (invariant 3).
+  app.put<{ Params: { id: string }; Body: unknown }>(
+    '/api/agents/:id/shared-providers',
+    { errorHandler: agentRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: true });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      if (sharedRegistry === undefined) {
+        return reply.code(503).send(SHARED_REGISTRY_UNAVAILABLE);
+      }
+      const v = parseReplaceSharedProvidersBody(req.body);
+      if (!v.ok) {
+        return reply.code(400).send(v.body);
+      }
+      const registered = await sharedRegistry.getSharedProvidersByNames(v.value.providerNames);
+      const registeredNames = new Set(registered.map((row) => row.providerName));
+      if (v.value.providerNames.some((name) => !registeredNames.has(name))) {
+        return reply.code(400).send(SHARED_PROVIDER_NOT_REGISTERED);
+      }
+      // D5 — harness compatibility: every name must be harness-compatible
+      // (NULL = any harness) BEFORE the budget guard runs.
+      const mismatched = registered.some(
+        (row) => row.harness !== null && row.harness !== lookup.agent.harness,
+      );
+      if (mismatched) {
+        return reply.code(400).send(SHARED_PROVIDER_HARNESS_MISMATCH);
+      }
+      // #92 r1 M5 — the rule-budget guard (the #171 seam): the candidate
+      // hosts enter the composed allowlist at the next recreate, so the
+      // ceiling-blind projection must count them BEFORE the write — an
+      // owner attaching a large catalogue could otherwise push the real
+      // composition past MAX_RULES and brick every start/recreate with a
+      // sanitized 502. 409, a distinct code (`quota_exceeded` stays
+      // PVC-ResourceQuota-only); the stored set is unchanged.
+      const agentConfig = await store.getConfig(lookup.agent.id);
+      const candidateHosts = registered.flatMap((row) => row.hosts);
+      if (
+        !withinRuleBudget({
+          harness: lookup.agent.harness,
+          agentHosts: agentConfig.allowedHosts,
+          approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
+          sharedHosts: candidateHosts,
+        })
+      ) {
+        return reply.code(409).send(SHARED_PROVIDER_RULE_BUDGET_EXCEEDED);
+      }
+      try {
+        await sharedRegistry.replaceAgentSharedProviders(lookup.agent.id, v.value.providerNames);
+      } catch (err) {
+        // The RESTRICT-FK race: a provider deleted between the validation
+        // above and this write — the same 400 as the pre-check (D5).
+        if (err instanceof SharedProviderMissingError) {
+          return reply.code(400).send(SHARED_PROVIDER_NOT_REGISTERED);
+        }
+        throw err;
+      }
+      // ALWAYS bump (the #172 discipline): `restartRequired` becomes true
+      // (derived config_version > applied_config_version); a fresh row's
+      // insert leg lands at v1 over applied 0 — already pending, no
+      // double-count (the PUT-config comment above).
+      await store.bumpConfigVersion(lookup.agent.id);
+      req.log.info(
+        { agentId: lookup.agent.id, count: v.value.providerNames.length },
+        'agent shared providers replaced',
+      );
+      return reply.code(200).send(await readSharedProviders(sharedRegistry, lookup.agent));
+    },
+  );
+}

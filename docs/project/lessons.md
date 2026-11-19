@@ -1,0 +1,1138 @@
+# Lessons — verified facts from Phases 0–2
+
+What the first part of the project taught us about the gateway, the
+cluster and the images. Everything here was observed live (or, for
+tooling and code-level facts, reproduced locally), not assumed.
+Phase 3 builds on these facts; the code that produced them was largely
+retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
+[`spikes/`](spikes/) hold the full evidence; ADRs hold the decisions.
+
+## Stack pinned on the dev cluster
+
+| Component | Version |
+|---|---|
+| OpenShift | 4.21.36 (single node, OVN-Kubernetes, ODF CephFS RWX) |
+| Agent Sandbox controller | v1.0.6 |
+| OpenShell gateway / supervisor / runtime / CLI | 0.1.5 (since 2026-10-22, #109) |
+| `openshell` namespace SCC uid range | 1000790000/10000 |
+| Keycloak | platform-side RHBK operator instance (realm `agents-jukebox`) |
+
+## OpenShell gateway behaviour
+
+- **Deterministic requestIds are at-most-once for 24 h.** A create/stop/
+  start whose requestId was admitted but never reached a replayable
+  success is poisoned for the window: `stale replay`, `no longer
+  replayable` (surface as gRPC errors the backend maps to 502) or
+  `REQUEST_OUTCOME_UNCERTAIN` ("admitted but has no confirmed
+  replayable success" — surfaces as 409 `agent_busy` if it recurs).
+  Recovery is a fresh requestId: the backend retries once with a
+  non-deterministic id ("bump-once", #60–#62). Derive requestIds from
+  fields that change when the intent changes (ADR-009 §2, amended for
+  agents). **Unresolved admissions never expire** (#80 round-1 fix,
+  issue #145): unlike a *resolved* replay (24 h `SUCCESS_TTL_MS`), there
+  is no TTL on a `REQUEST_OUTCOME_UNCERTAIN` admission, so treating it
+  as a permanent 409 would wedge the caller forever on that id — it
+  joined the bump-once trigger instead (ADR-009 amendment).
+- **Per-caller admission ceiling is 1000 (issue #145).** The gateway
+  source (`mutation_replay.rs:42`, `:326-345`,
+  `MAX_ADMISSIONS_PER_CALLER`) caps admissions per caller at 1000 per
+  rolling 24 h and rejects further requestIds with `resource_exhausted`
+  (nothing is evicted); since unresolved admissions never expire on
+  their own (above), each bump on an uncertain outcome adds one
+  admission against this ceiling. Not hit in practice during
+  #80's live runs; tracked as a follow-up in #145 rather than fixed now.
+- **Providers must exist before the create that references them.** A
+  create naming a missing provider fails, and its requestId is consumed
+  (see above).
+- **No template Update RPC.** Template changes are delete + re-create.
+  Phase 3 drops templates and uses the inline create spec, which S6
+  showed produces an identical pod (image, resources, mounts, policy).
+- **Template path rejects `spec.environment`**; only the inline path
+  carries per-create env. This is why per-agent env forces the inline
+  path.
+- **Provider substitution is `auth_style`-scoped (#70, spike S-C).** A
+  profile's credential is substituted into exactly the header `auth_style`
+  names: `bearer` → `Authorization: Bearer <value>`, never `x-api-key`.
+  A profile set to `auth_style: bearer` therefore leaves any
+  `x-api-key` header carrying the unresolved placeholder, not the key —
+  MaaS rejects that request with 401. (Whether MaaS itself requires
+  bearer auth was never tested; this is a fact about OpenShell's
+  substitution, not about MaaS.) Claude Code must read the key as
+  `ANTHROPIC_AUTH_TOKEN` to match the profile's `bearer` auth_style
+  (`ANTHROPIC_API_KEY` drives the `x-api-key` header and gets 401).
+- **A provider keeps the env-var name it was created with (#70,
+  unverified — mark it confirmed once the live acceptance's step 5
+  checks it).** A profile `env_vars` rename does not migrate an existing
+  provider's injected name; recovery is delete + re-create
+  (`providers.md` §4b).
+- **Any mount under `/sandbox` replaces the default workspace PVC** for
+  that sandbox (S4). Caller PVC mounts require `allow_driver_config=true`
+  and the PVC labels `openshell.ai/sandbox-attachable=true` plus the
+  workspace label; unlabeled PVCs are rejected when resource admission is
+  on.
+- **A caller PVC cannot be mounted at `/sandbox` itself (0.1.5, #79).**
+  `validate_workspace_mount_target` (`crates/openshell-core/src/driver_mounts.rs:200-208`,
+  v0.1.5) rejects any mount target that is or contains the workspace
+  root with `mount target '/sandbox' is reserved for the OpenShell
+  workspace`; mounts strictly below it are accepted (and disable the
+  default workspace PVC). Agent volumes mount at `/sandbox/home`; spec
+  `environment.HOME` overrides the supervisor's HOME
+  (`process.rs:232-247`).
+- **Driver `HOME` is `/sandbox`** on the Kubernetes path (S2); `HOME`
+  itself is not listable under Landlock (#68 L0, 2026-10-22). The agent
+  container runs as an arbitrary uid with `supplementalGroups: []` and no
+  gid 0, so the OpenShift `chgrp 0 / g=u` pattern does not work: harness
+  state dirs must be pre-created in the image at 0777 (not 1777 — the
+  sticky bit is risky for harnesses that save by renaming over existing
+  files). Landlock (`landlock.rs`) silently skips any `read_write` path
+  missing at sandbox start, so the image's
+  `/etc/codebox/sandbox-state-dirs` manifest and `HARNESS_STATE_DIRS`
+  must list exactly the same paths (#68).
+- **profile.d env, corrected (#68 L0):** exec sessions clear the image
+  ENV and run `<login shell> -lc`, which sources `/etc/profile.d/*.sh`.
+  `HISTSIZE` being non-empty proves only that a login shell ran — bash
+  sets it itself, not profile.d. `DEBUGINFOD_URLS` (set by
+  `/etc/profile.d/debuginfod.sh` on the Fedora-based ccbox images) is
+  what actually proves profile.d sourcing. `OPENSHELL_SANDBOX`
+  (`sandbox_env.rs`) is the reliable guard for sandbox-only env, e.g.
+  `CLAUDE_CONFIG_DIR`.
+- **Filesystem policy is startup-only.** `policy set` additions are saved
+  but not applied; removals and Landlock changes are rejected. `policy
+  update` changes only `network_policies` (live). Any filesystem change
+  means recreate.
+- **Prover 0.1.3 needs byte-identical boundaries**: a candidate with any
+  extra filesystem path returns `unsupported`/`unresolved_filesystem_path`.
+  Treat extra paths as unproven and rely on live denial tests.
+- **Policy schema constraints:** absolute paths, no `..`, ≤256 paths,
+  `read_write` never contains `/`; with a `filesystem` block present,
+  `include_workdir` defaults to false.
+- **tmux needs `/dev/pts` read-write** under Landlock deny-by-default
+  (`posix_openpt`), and `/tmp` for its socket.
+- **`profile import` without `--global` lands workspace-scoped**; the
+  backend's platform-scoped lookups then miss it. Always `--global`.
+- **Provider substitution is real and deny-closed (S8):** the sandbox
+  env holds `openshell:resolve:env:<NAME>` placeholders only; the
+  supervisor substitutes at profile-authorized host + path + binary, and
+  denies on any mismatch. Profiles name the real CLI binary paths inside
+  each image, so they are per harness.
+- **gRPC exec stream truncation on large transfers (#36):** a one-shot
+  sandbox streaming a ~1.4 GB clone over `ExecSandbox` died mid-transfer.
+  Do not move bulk data over the exec stream; let the sandbox do its own
+  network I/O.
+- **Interactive exec latency ~100 ms median** (S3), resize propagates,
+  Ctrl-b passes through, reattach replays tmux history.
+- **Gateway gRPC is on 8080 (h2 + TLS), not 443.** mTLS client cert from
+  the `openshell-client-tls` Secret; OIDC bearer for the backend via
+  client credentials (M5 #51) once the gateway runs in OIDC mode.
+- **Exec argv is per-element escaped, then run under a login shell
+  (v0.1.5, #69).** `build_remote_exec_command`
+  (`crates/openshell-server/src/grpc/sandbox.rs:3404-3426`) runs
+  `shell_escape` on each argv element (`:3343-3358`, single-quoting
+  anything outside `[A-Za-z0-9./_-]`, rejecting NUL) and joins them with
+  spaces; the supervisor then runs `<login shell> -lc "<joined>"`
+  (`crates/openshell-sandbox/src/boundary_exec.rs:137-143`,
+  `noLoginShell` unset). Every argv element reaches the sandbox as
+  exactly one word, so a caller building argv (not a shell string) gets
+  injection safety by construction, whatever a single element contains.
+- **Stop deletes the pod (0.1.5, spike S-B, #69).** tmux, `/tmp` and
+  every process are gone after Stop; only the agent's mounted volume
+  (`/sandbox/repos` today) survives. Start creates a fresh pod in ~4 s —
+  the first attach after Start always re-bootstraps.
+  The sandbox's own CR survives Stop too (console rev 32, #153 run,
+  2026-10-27; one new cxbox agent's CR only, not an exhaustive
+  namespace check): around a Stop the CR kept its UID, its own PVC claim
+  reference, at the CR path
+  `spec.podTemplate.spec.volumes[0].persistentVolumeClaim.claimName`,
+  and its `/sandbox/home` volumeMount, while the conditions
+  went `Suspended=False, Ready=True` → `Suspended=True, Ready=False`
+  (generation 4→5), the pod disappeared and the PVC stayed Bound. The
+  earlier Stop/Start in that run replaced the pod but was not
+  snapshotted before Stop, so no general rule is inferred from it.
+- The gateway's provider-refresh worker logs `watched_count=0` on this
+  install (static-credential providers only); harmless.
+- **The OpenShell chart is namespace-portable** (0.1.3, re-checked on
+  0.1.5): its certgen hook
+  creates `openshell-server-tls`/`openshell-client-tls` in the release
+  namespace with SANs `openshell.<namespace>.svc[.cluster.local]`,
+  sandboxes default to the release namespace, and its cluster-scoped
+  ClusterRole/Binding are suffixed `-<namespace>`, so a second gateway
+  release in a fresh namespace does not collide. Its
+  `checksum/gateway-config` annotation rolls the gateway on a
+  `gatewayConfig` change (rendered locally with `helm template`, #76).
+- **Sandbox names: lowercase alphanumerics and `-` only (#69 live
+  check).** The gateway rejects a name containing `.` or `_` (`name
+  must contain only lowercase alphanumeric characters or hyphens`),
+  although the console's `NAME_PATTERN` accepts both for repos; the
+  launch then fails with a bare 500
+  ([#121](https://github.com/rh-aiservices-bu/agents-jukebox/issues/121)).
+- **A sandbox delete outlasts the OpenShift router's 30 s timeout (#69
+  and #70 live checks).** `DELETE /api/sandboxes/:name` through the
+  Route often returns 504 after 30 s while the backend still waits for
+  the drain; the sandbox reaches `deleted` about 10–40 s later anyway
+  ([#122](https://github.com/rh-aiservices-bu/agents-jukebox/issues/122)).
+  *Superseded by #83 (2026-10-26): `/api/sandboxes*` no longer exists
+  (404); the agent routes replaced it.*
+
+## tmux 3.7c (#69, reproduced locally against the version the images ship)
+
+- **`-c`/`-s` are format-expanded.** A `#{...}`/`#(...)` in a `-c` or
+  `-s` argument runs as tmux format syntax, and `#(...)` runs a shell
+  command. `NAME_PATTERN` (`[a-z0-9._-]`) excludes `#`, so a valid
+  sandbox/repo name can never trigger this — but any future name source
+  must keep excluding `#`.
+- **`-t <name>` breaks for a name containing `.`.** `attach -t
+  ccbox-my.repo` (and `-t =ccbox-my.repo`) parses as a pane reference
+  and fails with `can't find pane: repo`. `-t '=<name>:'` (exact match,
+  session only) works for every valid name — this is the fix for the
+  dotted-repo-name attach defect that predated #69.
+- **A missing `-c` dir silently falls back to `HOME`.**
+- **A non-interactive wrapper script exits when its foreground child
+  dies of SIGINT** — a Ctrl-C while the harness runs kills the harness
+  with SIGINT, and bash's wait-and-cooperative-exit then kills the
+  untrapped wrapper too, stranding the user. Trapping and ignoring INT
+  first (`trap : INT;` before the harness exec) lets the wrapper
+  survive that Ctrl-C. A signal the child itself *catches* is reset to
+  default across `exec`, so the harness and the final shell keep normal
+  Ctrl-C behaviour either way.
+- **Later windows and panes run `default-command`, not the first
+  window's command.** Live 3.7c (#154, read-only on an ompbox agent):
+  `C-b c` is bound to a bare `new-window`; the agent server had
+  `default-shell /bin/bash` and `default-command ''`. An empty value
+  starts `default-shell` as a login shell; otherwise tmux runs
+  `<default-shell> -c <value>`. The value is stored verbatim and not
+  format-expanded (local 3.8: `#{session_name}` stayed literal).
+  `export -f` is bash-only, so a value that relies on it must exec `bash`
+  itself (local probe with default-shell `/bin/sh`).
+- **Where a later window starts.** From a key binding in an attached
+  client: the session's start dir (live 3.7c `session_path=/sandbox/home`).
+  From a command-line `tmux new-window` client: that client's own cwd
+  (local 3.8).
+- **A failing first command aborts the rest of the list.** `set-option -g
+  <bad> x ; new-session …` exits 1 (`invalid option`) and creates no
+  session (local 3.8). Re-running `set-option -g default-command … ;
+  new-session …` on a live server exits 1 (`duplicate session`) and keeps
+  the option (local 3.8). A standalone `;` argv element is tmux's command
+  separator and survives the gateway's `shell_escape` as one word.
+- **`setsid` can hide the bootstrap's exit status.** The OpenShell v0.1.5
+  supervisor starts every non-PTY exec in its own process group
+  (`boundary_exec.rs` → `setpgid(0,0)`, source-read for #154), with the
+  login shell (`bash -lc "<recipe>"`) as the group leader. By default
+  bash execs a single simple command in place, so `setsid` inherits that
+  leadership, forks and exits 0 at once; a trap set while the profile is
+  sourced (`/etc/profile`, `/etc/profile.d/*` or the agent's
+  `~/.bash_profile`; e.g. on `EXIT`) stops the in-place exec and the real
+  status comes back (local probe, bash 5.3, not live:
+  `bash -lc "setsid sh -c 'exit 3'"` → 3 as a non-leader child, 0 as
+  group leader, 3 as group leader with `trap true EXIT;` or
+  `trap true INT;` first).
+  Inferred, not run live: a failed `set-option` leaves no session either
+  way; by default the attach then fails with an `exit` frame and tmux's
+  error text and term.ts's duplicate-session re-check is skipped, while
+  with such a trap the re-check runs, finds no server and sends the
+  `internal` frame. A live check must accept either frame and rely on
+  `show-options -gv default-command` and the session's presence.
+
+## OpenShift and cluster
+
+- `restricted-v2` SCC: pods run as an arbitrary high uid, non-root, no
+  privilege escalation, all capabilities dropped, runtime seccomp. The
+  gateway chart needs `podSecurityContext.fsGroup` and
+  `securityContext.runAsUser` from the namespace range.
+- **fsGroup makes CephFS RWX shareable across pods** without per-file
+  chmod; `/sandbox/repos` showed `0:1000790000`.
+- **`kubectl cp` cannot write into a `restricted-v2` CephFS mount owned by
+  fsGroup**; write through a shell inside a pod that owns the uid.
+- OVN-Kubernetes enforces `NetworkPolicy` (S5): with no egress rule all
+  workload egress is denied; OpenShell generates allow-all at the K8s
+  level and governs above it. DNS is metadata, not egress.
+- OpenShift OAuth issues opaque tokens with no JWKS; unusable as the
+  gateway's OIDC source. Keycloak (RHBK) is the issuer (ADR-007).
+- **`oc apply --server-side` can conflict with a prior web-console
+  edit's field manager** (observed name "Mozilla" — the browser-based
+  admin console's own SSA client identifies itself that way). A
+  server-side apply with a different, named field manager then fails
+  with a conflict rather than silently overwriting; `--force-conflicts`
+  resolves it by taking ownership of the contested fields, so use it
+  only once the conflict is understood, not as a default (#118's
+  `install.sh controller` step takes this path only after a plain apply
+  fails on that specific conflict, and logs when it does).
+- **`partialImport` with `ifResourceExists=OVERWRITE` deletes and
+  re-creates clients** — this regenerates the gateway client's UUID
+  and its secret on every import, which breaks whatever Secret already
+  carries that secret and fails a "re-run is a no-op" requirement. This
+  is why the dev-install recipe (#118, `install.sh realm`) reconciles
+  the realm per resource (GET → merge → PUT) against the Keycloak admin
+  API instead of ever calling `partialImport`.
+- Kata runtime class: plumbing works, runtime unavailable on this cluster
+  (S9 no-go).
+- Image pulls of the ccbox images take ~2 min cold; a sandbox is `ready`
+  in ~45 s warm; stop takes ~9 s. The #68 images (~5.4 GB each) took up
+  to ~4.5 min cold, and five parallel first pulls on the single dev node
+  hit `DiskPressure`: kubelet evicted a provisioning sandbox and the
+  gateway dropped it (the retry, from the cached image, was ready in
+  6 s). The node reports disk pressure repeatedly; after a re-seed,
+  pre-pull or launch harnesses one at a time, and prune old images.
+  Sandbox state (e.g. codex's ~414 MB `~/.codex`) is ephemeral storage
+  too.
+
+- **`helm upgrade --reuse-values` can drop a new chart default for a key
+  nested under an existing map, instead of falling back to it.** Adding
+  `route.timeoutSeconds` under the existing `route:` map (#79 round 2)
+  rendered `haproxy.router.openshift.io/timeout: "0s"` after `--reuse-values`
+  against a release whose stored values predated the key, even though
+  `helm template` against the same chart directory renders the correct
+  default on its own. `dev-install`'s own `console` release already
+  avoids this by always using `--reset-values` (see
+  `infra/dev-install/README.md` § Upgrading), but a manual `helm upgrade
+  --reuse-values` does not get that protection — pass the previous
+  release's values explicitly with `-f <captured values.yaml>` instead
+  of `--reuse-values` when the chart has grown a new key, or `--set` the
+  new key explicitly. The template itself should still guard with
+  `| default <value>` so a missing/zero value never renders as `0s`
+  (or an equivalently broken render) regardless of how the values were
+  assembled.
+- **A chart upgrade that drops a PVC template carrying
+  `helm.sh/resource-policy: keep` leaves the PVC in place, and a
+  `helm rollback` re-adopts it (#83 live run, 2026-10-26, console rev
+  28 → 29 → 30, cluster-7cvpm, `verify-83-r1.md`).** Upgrading to the
+  chart without `repos-pvc` (rev 29): the claim kept its UID
+  `dbe11efb-0ae6-4360-aa8d-ac6b822b736a`, stayed `Bound`, kept its
+  annotations, and `helm get manifest` no longer listed it. After the
+  rollback to rev 28 (rev 30, "Rollback to 28"), the claim had the same
+  UID and creationTimestamp (`2026-10-19T12:05:09Z`), was `Bound`, carried
+  the `managed-by: Helm` label and `meta.helm.sh/release-*` annotations,
+  was listed again by `helm get manifest --revision 30`, and the console
+  pod mounted it again. The Helm WARN line `level=WARN msg="resource
+  exists on cluster but not in original release, using cluster state as
+  baseline" namespace=openshell name=repos-pvc kind=PersistentVolumeClaim`
+  is relayed from the user's rollback run output (2026-10-26, rev 30), not
+  observed directly. See `docs/architecture/deployment.md` § Upgrading a
+  release that rendered `repos-pvc`.
+
+## ccbox images
+
+- `/home/coder` ships `0700 coder:1000`; OpenShell execs as an arbitrary
+  uid with no sudo, so the `claude` binary under `/home/coder/.local` was
+  not executable (S8 gotcha 1). This is why no harness ever ran through
+  the console in Phases 0–2. Fixed at the image level (#68, M6 6.1):
+  `claude` now installs to `/usr/local/bin` (workstation keeps a
+  `~/.local/bin/claude` symlink) and omp natives extract to
+  `/usr/local/lib/omp/natives` (`PI_NATIVES_DIR`), both readable by any
+  uid. The user owns `guimou/ccbox`; it stays a base/example image, not
+  the project's own catalog.
+- Per-harness firewall allowlists exist in ccbox
+  (`firewall-domains-<harness>.txt`); they are the natural egress
+  baseline per harness.
+- All five harnesses read a repo-root `AGENTS.md` natively (Claude Code
+  since v2.1.277, Qwen, OpenCode, Codex, omp).
+- Each image now ships `/etc/codebox/sandbox-state-dirs`, a manifest of
+  its exact per-harness state paths under `/sandbox`, pre-created at
+  0777 and matching `HARNESS_STATE_DIRS` exactly (#68) — see the S2
+  `HOME` bullet above for why. `/sandbox` itself stays root `0755`.
+- Pins released 2026-10-22 (#68, `guimou/ccbox#86`, digests in
+  `config.ts`): ccbox 2.1.303-1, ocbox 1.19.3-1, qcbox 0.25.3-1, cxbox
+  0.163.0-1, ompbox 18.12.2-1. (Superseded tags validated 2026-10-13:
+  ccbox 2.1.296, ocbox 1.19.0, qcbox 0.25.1, cxbox 0.162.1, ompbox
+  18.10.1 — digests in git history of `status.md` at `f917a4dc`.)
+- **omp natives (#68 L0):** omp looks for natives in `PI_NATIVES_DIR`
+  first, then `~/.omp/natives`. A root-owned, read-only natives dir is
+  fine for loading pre-extracted natives: proven at L2 (omp maps
+  `/usr/local/lib/omp/natives/<ver>/pi_natives.*.node` from the root-owned
+  dir and nothing lands in `~/.omp/natives`). Tree-sitter grammar downloads into
+  `<natives>/grammars` soft-fail against a read-only dir and retry after
+  5 minutes (tracked in #117, accepted for now).
+- **claude exits immediately without egress (#69).** With no provider
+  and no egress wired yet, `claude` prints its banner, fails to reach
+  `api.anthropic.com` (`ECONNREFUSED`) and exits straight to the shell.
+  Expected until #70 adds a provider and egress; the exit-to-shell
+  itself is a free live test of the #69 wrapper's "harness exit drops
+  to a login shell" behaviour.
+- **codex: per-start ~430 MB copy, daemon outlives the TUI, no
+  bubblewrap under OpenShell (#68 L0; evaluated for #69, filed as
+  [#119](https://github.com/rh-aiservices-bu/agents-jukebox/issues/119)
+  for M8).** On first start it copies about 430 MB of binaries into
+  `~/.codex/packages` and starts a managed `codex app-server --managed-
+  daemon` plus a `pid-update-loop` that outlive both the codex TUI and
+  the tmux session; they are reparented orphans inside a running pod
+  and reused by the next codex start (unverified whether reuse avoids
+  re-copying). Stop deletes the pod, which cleans them up, so the ~430
+  MB copy repeats on every Start until 8.3 gives agents a persistent
+  home. It also logs a bubblewrap/user-namespace error — its own Linux
+  sandbox cannot work inside OpenShell, which affects codex *tool
+  execution*, not the #69 terminal prompt. Untested knobs:
+  `CODEX_MANAGED_PACKAGE_ROOT`, `CODEX_INSTALL_DAEMON_ONLY`,
+  `CODEX_SQLITE_HOME`, and codex's sandbox mode inside OpenShell — #119
+  evaluates these alongside #70's provider work.
+  **Rev 32 re-check (#153 run, 2026-10-27, one new cxbox agent; bounded,
+  #119 stays open).** The native Codex engine executes an image-local
+  binary, at the path
+  `/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex`
+  (cxbox `0.163.0-1`), not one on the agent volume. The historical
+  `/sandbox/home/.codex/packages` directory was **absent** before the
+  first `/term`, after the first launch, before Stop, after Start and
+  after the fresh-terminal bootstrap, and no alternative managed-package
+  root or copy/install event was observed: the managed root and whether
+  a recopy happens on each Start are **still unknown** (not shown
+  eliminated). On the configured `-c` path no
+  `codex app-server --managed-daemon` or `pid-update-loop` process was seen while the TUI
+  ran, after its normal exit, on a shimmed relaunch or in the
+  replacement pod. Other launch modes and the acceptability of Codex's
+  sandbox mode inside OpenShell were not tested and stay undecided.
+- **MaaS model ids are the full served path (#70, spike S-C).** `GET
+  /v1/models` returns ids like `publishers/prelude-maas/models/gemma4`;
+  a bare name (`gemma4`) or a short form (`prelude-maas/gemma4`) 404s.
+  Always send the id exactly as `/v1/models` returns it.
+  `publishers/prelude-maas/models/gemma4` and `glm-53-flash` both made
+  tool calls under omp and opencode; gemma4 is the default
+  (`MAAS_MODEL`).
+- **`/v1/messages` and `/v1/responses` never send the terminating
+  zero-length chunk (#70, spike S-C); `/v1/chat/completions` does.**
+  Both endpoints return a valid, complete event sequence through
+  `message_stop`/`response.completed` in well under a second, but the
+  HTTP chunked-transfer connection then stays open until the client's
+  own timeout. codex survives a plain prompt because its Responses
+  client stops reading at `response.completed`, but its tool-call turn
+  (the request carrying the tool definitions) never completes: no
+  `function_call`, no assistant item, until the user interrupts (#70
+  live acceptance, filed as
+  [#125](https://github.com/rh-aiservices-bu/agents-jukebox/issues/125)).
+  Claude Code's Bun HTTP client never
+  yields the chunks to its SSE reader and hangs indefinitely
+  (`timeout 240` → rc 124, `ANTHROPIC_LOG=debug` shows "Slow first byte"
+  after the 200). `curl --raw` shows the missing `0\r\n` directly on the
+  wire. Not root-caused between MaaS/vLLM and the OpenShell L7 relay — a
+  direct call from outside the sandbox with the real key is needed to
+  tell them apart (spike S-C,
+  [`spikes/S15-maas-first-call.md`](spikes/S15-maas-first-call.md)). ccbox is wired but blocked on this until a
+  translating proxy or an upstream fix lands
+  ([#124](https://github.com/rh-aiservices-bu/agents-jukebox/issues/124)).
+  `/v1/chat/completions` is the only MaaS route every harness can rely
+  on today (ompbox and ocbox use it and pass prompt + tool call).
+- **Template env cannot alias one variable to another (#70, spike
+  S-C).** `OPENAI_API_KEY="$QWEN_API_KEY"`-style aliasing inside a
+  template's env map does not expand — the credential env var must be
+  named exactly what the CLI reads natively, which is why #70 renamed
+  two profiles' `env_vars` instead of aliasing in the template.
+- **A node-script CLI connects as the node executable, not its own
+  wrapper path (#70, spike S-C).** qwen's `/usr/local/bin/qwen` is a
+  node script; the process that opens the egress socket is
+  `/usr/bin/node-24`, so the profile's `binaries` allowlist must list
+  the node executable itself, not just the script path.
+- **codex ignores `OPENAI_BASE_URL` entirely (#70, spike S-C).** It
+  still dials `wss://api.openai.com` regardless of env; it must be
+  pointed at MaaS via `-c model_provider=…` flags (or a seeded
+  `$CODEX_HOME/config.toml`), which is why codex's MaaS wiring is a term
+  wrapper shim (`term/bootstrap.ts`) rather than template env.
+- **codex's `-c` flags force embedded mode (#70 live acceptance).**
+  With the term shim's `-c model_provider=…` overrides, codex warns
+  `Running without the shared background server` and spawns no `codex
+  app-server` daemon at all, so the lingering-daemon half of #119 does
+  not occur on the MaaS-wired path; the bubblewrap warning remains.
+- **omp opens a first-run setup wizard before the prompt (#69, #70
+  live checks).** On a fresh sandbox, omp shows `Setup step 1 of 5 —
+  Sign in to your providers` first. One Ctrl-C (or Esc) exits the
+  wizard into the normal prompt, with the MaaS model already selected
+  by the term shim's `--model`. Text typed while the wizard is up lands
+  in its provider search box, not in a prompt.
+- **qwen's `--allowed-tools` swallows a following positional argument
+  (#70, spike S-C).** It is an array-valued flag; the prompt must be
+  given before `--allowed-tools`, not after.
+
+## Observed on other clusters (AgentOps workshop, 2026-10-22)
+
+Facts the team verified on the workshop clusters (OpenShift 4.22,
+OpenShift AI 3.5, OpenShell chart 0.0.92 / CLI 0.0.88, Red Hat build of
+Agent Sandbox) and recorded in `rhpds/agentops-in-action-workshop`
+`automation/gitops/tenant-openshell` and
+`rh-aiservices-bu/agent-harness-in-a-box`. Not reproduced on our
+cluster unless marked; S11 re-checks the network ones we rely on.
+
+- **There is no OpenShell web UI.** The workshop's "OpenShell console"
+  is the CLI's TUI (`openshell term`, crate `openshell-tui`) served by
+  ttyd in a browser tab, restarted in a loop because `q` exits it. Its
+  `sandbox_draft` screen is the pending-rule review the gateway
+  drafts for every blocked binary → host:port.
+- **The egress proxy trusts only public roots.** OpenShell re-originates
+  TLS; a Service signed by the OpenShift service CA logs `NET:OPEN
+  ALLOWED` then `NET:FAIL` ~20 ms later and the client sees a handshake
+  failure. The chart exposes no trust-store setting. The workshop
+  relayed MLflow through a plain-HTTP nginx sidecar in the same
+  namespace; plain HTTP to an in-cluster host (their MCP gateway) works.
+- **A harness that connects to its tools at startup does not see a
+  live rule.** Hermes listed MCP tools once; after every `policy
+  update` the start script was re-run. The gateway side was live.
+- **Sandbox pods carry only `agents.x-k8s.io/sandbox-name-hash`**, not
+  `openshell.ai/managed-by`, so the chart's own sandbox NetworkPolicy
+  selected nothing on that chart version; theirs select the hash label
+  (ingress to the sandbox only from the gateway on 2222; ingress to the
+  gateway only from the console pod and sandbox pods).
+- **gRPC to the gateway through an OpenShift Route needs passthrough
+  TLS.** HAProxy strips gRPC trailers on edge and reencrypt
+  (`agent-harness-in-a-box/docs/openshell-gateway-passthrough-tls.md`);
+  in-cluster callers use the Service on 8080 as we do.
+- **Gateway values on OpenShift**: `podSecurityContext.fsGroup: null`
+  and `securityContext.runAsUser: null` let the namespace range apply
+  (0.1.5 OpenShift doc says the same). Verified on our cluster with
+  chart 0.1.5 in a fresh namespace (#109): `restricted-v2`, uid and
+  fsGroup = the range's first uid, certgen secrets created; the dev
+  `openshell` release keeps its pinned first uid, which also works. On their chart the sandbox
+  ServiceAccount `<release>-sandbox` needed the `privileged` SCC; on
+  0.1.3 our S9 pod ran `restricted-v2`-compatible (`runAsNonRoot`,
+  drop ALL), so do not copy that grant without observing a failure.
+- **`service expose` in practice**: `openshell service expose <sb>
+  <port> <name>` yields `https://default--<sb>--<name>.<domain>:8080/`;
+  the workshop's relay called it with the gateway mTLS client cert and
+  a `Host` header from another pod, and polled `openshell service list`
+  to re-adopt it after a restart. Who else can reach that URL is S12's
+  question.
+- **Image recipes** (agent-harness-in-a-box): harness binaries under
+  `/usr/local/bin` (readable under the default policy; `/opt` is not),
+  `HOME=/sandbox`, `/sandbox/.local/bin` on `PATH`, shared drop
+  directories created `1777` at build time because a non-root uid
+  cannot `mkdir` under `/`; policy YAML `version: 1`,
+  `filesystem_policy.include_workdir: true`, `landlock.compatibility:
+  best_effort`, `process.run_as_user: sandbox`, one network rule per
+  binary (`/usr/bin/curl`, `/usr/bin/python3`, `/usr/bin/node`,
+  `/usr/local/bin/claude`, `/usr/local/bin/opencode`) with `access:
+  full|read-only` and wildcard hosts. Inputs to 6.1, 9.3 and the S8
+  binary table.
+- **`sandbox upload`** nests the uploaded directory under the target
+  (`/hermes` → `/sandbox/hermes`) and, like `sandbox create`'s first
+  command, goes over ssh: the calling image needs an ssh client or
+  create ends with a misleading "No such file or directory".
+- **Red Hat build of Agent Sandbox** installs as OLM Subscription
+  `agent-sandbox-operator`, channel `preview-0.9`, on OpenShift AI 3.5;
+  same CRD group `agents.x-k8s.io`. We keep the upstream v1.0.6 pin on
+  the dev cluster (plan amendment decision 6).
+
+## OpenShell 0.1.5 (upgraded 2026-10-22, #109)
+
+Verified on the dev cluster (gateway 0.1.5, SDK 0.1.5 via the console
+facade, run inside the backend pod):
+
+- **Sandbox metadata labels still pass.** The raw `createSandbox`
+  top-level `labels` (our `agents-jukebox.io/launch` key) are accepted
+  with no `allowed_pod_labels` setting; the 0.1.5 rejection applies to
+  pod labels/annotations on the *template* (`SandboxTemplate.labels` /
+  `.annotations`), which the console never sets. *Superseded by #83
+  (2026-10-26): the console no longer sends the `launch` label; agent
+  sandboxes carry `agents-jukebox.io/kind` and `agents-jukebox.io/agent`
+  only.*
+- **Create → exec → stop → start → exec → delete** works on a labeled
+  launch sandbox: ready ~9 s after create, `stopped` right after stop,
+  ready ~6 s after start, exec exit 0 both times, uid = the namespace
+  range's first uid, the repo dir mounted.
+- **`helm upgrade` 0.1.3 → 0.1.5 with `--reuse-values`** kept the
+  certgen secrets, OIDC mode and the existing sandboxes (a long-
+  suspended one is listed `stopped`).
+- **CLI 0.1.5: `openshell status`, not `gateway status`** (no such
+  subcommand). It reports `Status: Connected` and `Version` without an
+  OIDC login, so a port-forward
+  (`kubectl -n openshell port-forward svc/openshell 18080:8080`) plus
+  `OPENSHELL_NO_BROWSER=1 openshell gateway add https://127.0.0.1:18080
+  --oidc-issuer … --oidc-client-id agents-jukebox-console
+  --oidc-audience agents-jukebox-gateway` and `status
+  --gateway-insecure` (`127.0.0.1` is not in the server cert SANs) is
+  enough for a version check. `gateway login` without
+  `OPENSHELL_NO_BROWSER=1` opens a browser with a `127.0.0.1` callback,
+  which the `agents-jukebox-console` client rejects (hit again by the
+  user on 2026-10-23, re-logging in to recreate a provider). Always log
+  in with the device-code flow: `OPENSHELL_NO_BROWSER=1 openshell
+  gateway login`.
+- **`requestId` must be a hyphenated non-zero UUID** — anything else is
+  `INVALID_ARGUMENT` (`request_id must be a nonzero hyphenated UUID`).
+- **Sandbox `name` is capped at 19 characters (#79 verification,
+  2026-10-23).** `SdkError [invalid_config] name exceeds maximum length
+  (42 > 19)` when creating with `name: agent-<uuid>` (42 chars) — the
+  gateway's own routable-name cap (`MAX_ROUTABLE_NAME_LEN`,
+  `crates/openshell-server/src/grpc/mod.rs:149`), enforced on both the
+  inline and template create paths. The PVC claim name (also
+  `agent-<uuid>`, a DNS-1123 subdomain, 253-char limit) is unaffected
+  and stays as-is. The live run used `v79a-<short-id>` /
+  `v79b-<short-id>` as a workaround. **Resolved in 8.4 (#80):** the
+  `sandbox_name` generated DB column derives `agent-<13 hex>` (19 chars
+  exactly) from the agent id (`agentSandboxName`,
+  `packages/shared/src/agents.ts`); live-verified against a real
+  gateway (`verify-80-r1.md` rev 22, `verify-80-r3.md` rev 23,
+  `cluster-7cvpm`, 2026-10-23): created agents got `sandboxName`
+  `agent-82ebb396a8754` and `agent-599fa72b84ba4`, both 19 chars,
+  matching `^agent-[0-9a-f]{13}$`, accepted by the gateway with no
+  length error.
+- **Agent-volume denial matrix, verified live (#79, 2026-10-23,
+  cluster-7cvpm, cephfs Immediate RWX, `restricted-v2`).** Inline create
+  with `composeAgentDriverConfig` + `composeAgentPolicy` and
+  `environment.HOME=/sandbox/home`:
+  - uid/gid = the SCC range uid (`1000790000` here), single group; pod
+    `fsGroup` = the same uid, `fsGroupChangePolicy: OnRootMismatch`,
+    `supplementalGroupsPolicy: Strict`.
+  - PVC mount roots (`/sandbox/home`, `/sandbox/shared/<name>`):
+    `0:<fsGroup> 2775` (root-owned, setgid fsGroup, group read-write) —
+    **the sandbox uid writes the PVC root** with no init container doing
+    a chown (the workspace init container is skipped once any mount
+    sits under `/sandbox`, so this relies entirely on kubelet's
+    `fsGroup` on CephFS, same as the S4 `/sandbox/repos` finding).
+    `/sandbox` itself stays `0:0 755` (the image dir, ephemeral).
+  - `HOME=/sandbox/home` confirmed from spec `environment.HOME`; cwd
+    stays `/sandbox`.
+  - `/proc/mounts` shows exactly the caller's own PVCs; nothing of
+    another agent's volume; no `workspace` volume mounted.
+  - Denied: `ls /`, `touch /etc/x`, `touch /usr/x`, reading the SA
+    token file (absent from the sandbox). Allowed: `/etc/os-release`.
+  - Persists across stop/start and delete/recreate; two agents' private
+    volumes are isolated from each other; a shared PVC is read-write for
+    both, both directions.
+  - `deleteData=false` orphan (`agents-jukebox.io/orphaned=true`,
+    `openshell.ai/sandbox-attachable` removed) is unattachable: creating
+    against the orphaned claim fails
+    `failed_precondition: external resource not admitted by required
+    labels`.
+- **`/sandbox` root stays non-writable for the sandbox uid even though
+  the policy's `read_write` list covers it (#80 live run, 2026-10-23,
+  `verify-80-r1.md` §5 step 4).** `touch /sandbox/x` → `Permission
+  denied`; only the mount points under it (`/sandbox/home`,
+  `/sandbox/shared/<name>`, both `0:<fsGroup> 2775`) are writable. A
+  Landlock grant can only extend what the filesystem's own Unix
+  permissions already allow, and `/sandbox` itself is `0:0 755` (the
+  #79 finding above) — the policy's reach does not open the bare
+  directory. See `docs/architecture/overview.md`.
+- **Sandbox CR Kubernetes labels carry only `openshell.ai/*` keys (#80
+  live run, 2026-10-23, `verify-80-r1.md` §5 step 3).** The
+  `agents-jukebox.io/agent=<id>` / `agents-jukebox.io/kind=agent`
+  labels sent in the create request's `labels` field are **not**
+  mirrored onto the Sandbox CR's own `metadata.labels` (confirmed via
+  `kubectl get -o yaml`) — only gateway-internal `openshell.ai/*` keys
+  show up there. Despite that, the gateway's own `listSandboxes`
+  label-selector filtering on these labels still works: `GET
+  /api/agents` correctly projected `status: "running"` for the agent via
+  `listSandboxes({labelSelector: 'agents-jukebox.io/kind=agent'})`, so
+  the gateway tracks "user labels" internally for its own list
+  filtering without writing them onto the CR object. Not a defect in
+  #80's code; it means a reader using `kubectl` alone to spot-check
+  agent sandboxes will not see these labels on the CR.
+- **After 8.7 an agent sandbox carries only the `agents-jukebox.io/kind`
+  and `agents-jukebox.io/agent` gateway labels (#83 live run,
+  2026-10-26, console rev 29, `verify-83-r1.md` C13).** The gateway's
+  `listSandboxes()` run from the console pod showed exactly those two
+  labels on a freshly created agent sandbox; no launch, clone or worker
+  key. A namespace-wide query for a Kubernetes label matching
+  `agents-jukebox.io/(launch|clone|worker)` found none. The two legacy
+  sandboxes created before 8.7 still carry their gateway-side
+  `agents-jukebox.io/launch` label.
+- **`/term/<non-agent-path>` is rejected with 401 before the handshake,
+  even with a valid agent ticket (#83 live run, 2026-10-26, console rev
+  29, `verify-83-r1.md` C7).** Raw WebSocket upgrades to `/term/sb-1`
+  got 401 anonymously, with an admin cookie and no ticket, and with an
+  admin cookie and a bogus ticket. A freshly minted, valid agent ticket
+  used on `/term/sb-1` and on `/term/ccbox-hello-world2` (a legacy
+  sandbox name) also got 401; the console rejected the upgrade, nothing
+  reached the sandbox. The retired routes (`GET /api/repos`,
+  `GET /api/sandboxes`, `GET /api/sandboxes/sb-1`,
+  `POST /api/sandboxes/launch`, `POST /api/term/ticket`) answer 404 to an
+  admin session, while anonymous calls to `/api/sandboxes` and
+  `/api/repos` get 401 first.
+- **Postgres 16 accepts a `GENERATED ALWAYS ... STORED` column whose
+  expression casts a UUID with `id::text` (#80, migration
+  `005-agent-sandbox-name.sql`, confirmed both in CI's
+  `db-migrate.integration.test.ts` and live on the dev cluster
+  (2026-10-23 pod log: "migrations up to date (1 applied, 5 known)").**
+  No PG version restriction applies to casting the generated column's own
+  table's `id` inside its own generation expression.
+- **Owner and a shared principal attach to the same tmux session over
+  two independent WebSocket connections (#81, live, 2026-10-23,
+  `verify-81-r1.md` §5 and `verify-81-r2.md` §2).** A marker typed
+  (without Enter) into the pane by one connection appeared verbatim in
+  the other connection's buffer, confirmed via both a raw WS client and
+  the browser; re-run clean on a second image/digest in round 2 with a
+  fresh marker (`R2-MARKER-CLEAN2`). Confirms the session name is
+  derived from the agent's stored `sandbox_name`, not the connecting
+  principal (ADR-004 amendment).
+- **omp started with cwd = `$HOME` silently moves itself to `/tmp`
+  unless given `--allow-home` (#81 round 3, live, 2026-10-26,
+  `fix-81-r3.md`).** The round-1/2 claim that the harness runs in the
+  agent home rested only on `echo $HOME` (the spec's `environment.HOME`,
+  which says nothing about cwd) and was wrong in effect: omp's status
+  line showed `/tmp`. Probed on a real agent sandbox created through the
+  gateway with the exact `agentBootstrapRecipe` argv, exec'd as uid
+  1000790000: `tmux -L <sock> display -p '#{pane_current_path}'` →
+  `/sandbox/home` (tmux `-c` and `bash -lc` are fine, no profile script
+  `cd`s); the same session's omp status line → `🗑 /tmp`, title `π >
+  tmp`. Isolating runs, each `tmux new-session -d -c <dir> -- bash -lc
+  'omp'`: `-c /sandbox/home/proj` → status `📁 ~/proj`, pane path
+  `/sandbox/home/proj`; `-c /sandbox/home` → `/tmp`; `-c /sandbox/home`
+  with `omp --allow-home` → title `π > home`, pane path `/sandbox/home`.
+  `omp --help`: "`--allow-home` Allow starting in ~ without auto-switching
+  to a temp dir". The omp shim in `term/bootstrap.ts` now always passes
+  `--allow-home` (a no-op for repo sandboxes, whose cwd is the repo dir,
+  not `$HOME`). tmux `pane_current_path` shows the wrapper bash's cwd,
+  not omp's, so it is no evidence for omp's cwd.
+  **Fix observed through the real bootstrap** (console rev 28, image
+  `feat-m8-81-agent-terminal-8d967bc`, agent created and attached over
+  `/term/<agentId>`, `verify-81-r3.md`): omp status line `📁 ~`, tmux
+  title `π > home`; `readlink /proc/<omp pid>/cwd` → `/sandbox/home`
+  (readable when exec'd with `kubectl exec` as the sandbox uid; the
+  earlier gateway-exec probe got "Permission denied"); `ps` shows `omp
+  --allow-home --model …`; `!pwd > cwd-probe.txt` typed at omp's prompt
+  created the file in `/sandbox/home`, not `/tmp`. After `/quit` the
+  login shell's `pwd` is `/sandbox/home` and `type omp` shows the
+  `--allow-home` function. Re-attach with a fresh ticket reached the same
+  tmux session. Other harnesses: opencode (ocbox) observed in
+  `/sandbox/home` (footer, `/proc` cwd, probe file). The qwen, codex and
+  claude first-run state is recorded below (#153, still open).
+  **New-window gap reproduced (#154, live, 2026-10-26, `repro-154.md`).**
+  Console rev 31 (`d628ae8`): in a window opened with `C-b c` over
+  `/term/<agentId>`, `type omp` resolved to the binary, not the shim
+  function. The hand-started omp's `/proc/<pid>/cmdline` had neither
+  `--allow-home` nor `--model`, and `readlink /proc/<pid>/cwd` → `/tmp`.
+  The first window's omp stayed in `/sandbox/home` with both flags, and
+  `tmux list-panes -a` agreed (window 1 `omp` at `/tmp`). Fix: the
+  bootstrap sets the tmux server's `default-command` (ADR-004, #154
+  amendment).
+  **Post-fix rev 32 verified live (#154, 2026-10-26,
+  `verify-154-live-r1.md`; distinct from the pre-fix rev 31 above).**
+  On the retained ompbox test agent after Stop/Start, the new server's
+  `default-command` equalled the bootstrap's fixed literal (compared in
+  memory, not printed). A real `C-b c` sent over `/term/<agentId>`
+  opened window 1 at `/sandbox/home`, where `type -t omp` returned
+  `function`. A hand-started omp there had `--allow-home` and `--model`,
+  its model argument and all following argv equalled the original
+  window's omp, and both `readlink /proc/<pid>/cwd` were `/sandbox/home`.
+  Windows 0 and 1 survived a detach and a fresh-ticket reattach. Only
+  ompbox's `C-b c` window was exercised; `C-b %` panes rest on the
+  real-tmux unit test, other harnesses on #153.
+  **First-run #153 probe (console rev 32, 2026-10-27, three new
+  private-volume agents started one at a time; the measured first-run
+  state, not a #153 pass).** The bar is the harness's own
+  `readlink /proc/<pid>/cwd` plus a file created by a *relative* command
+  typed in the harness's local-shell mode, both read as the sandbox uid
+  over `kubectl exec`.
+  - *qwen (qcbox `0.25.3-1`): PASS.* The Node `MainThread` (child of the
+    pane shell) carried `--auth-type`/`openai` and had cwd
+    `/sandbox/home` before and after; a relative `pwd -P > <file>` sent
+    from qwen's standalone `!` shell mode created `<file>` in
+    `/sandbox/home` containing `/sandbox/home`. A first one-shot `!`
+    attempt left no file (cause unknown); Escape, then a standalone `!`,
+    worked.
+  - *codex (cxbox `0.163.0-1`): cwd only, file UNPROVED.* The native
+    engine (pane shell → Node launcher → native engine; the launcher's
+    cwd is not the engine's) had cwd `/sandbox/home` in the initial pod,
+    after a shimmed relaunch in the same pod and in the replacement pod
+    after Stop/Start (PID 222 recurring there is PID reuse). Every
+    `!pwd -P > <file>` attempt left no file in `/sandbox/home` or
+    `/tmp`; the installed `/help` did not confirm `!` support and no
+    denial or other cause was observed. A real cwd is not file
+    provenance.
+  - *claude (ccbox `2.1.303-1`): exited 1; cwd and file UNPROVED.* The
+    configured wrapper exited with status 1 before a live Claude PID
+    could be inspected (no pane descendants in a 45 s search; the
+    replacement login shell was visible). A bare `claude` typed in that
+    login shell gave no captured PID in 18 s, so there is no
+    `/proc/<claude pid>/cwd` and no harness-owned file; the login
+    shell's cwd, a banner and the known #124 hang cannot substitute, and
+    the exit cause is unknown.
+  No workaround was applied (no shim, model, permission or sandbox-mode
+  change); #124 and #125 are untouched.
+
+  **Corrected #153 probe (rev 32, 2026-10-27):** Codex's native cwd and
+  relative file passed after entering `Shell mode` with standalone `!`
+  then separate command/Enter frames. Claude's fresh original bootstrap
+  reported `ECONNREFUSED`, exited 1, and still lacks PID/file proof.
+
+- **Normal detach logs as an error (#122 baseline, console rev 32,
+  2026-10-27, bounded to the three #153 agents' sandboxes).** Each of
+  19 normal `/term` detaches (qwen 4, codex 12, claude 3) emitted the
+  `term session done (socket closed)` message at level ERROR (50) with
+  the error normalized to `canceled` and an 11-line stack, within
+  67–111 ms of its own detach. `apps/backend/src/term/term.ts:606-608`
+  logs a rejected `session.done` as an error even for an expected
+  cancellation. This is a baseline, not a fix and not an exhaustive log
+  review; [#122](https://github.com/rh-aiservices-bu/agents-jukebox/issues/122)
+  stays open.
+- **A share revoked between ticket mint and WS upgrade is caught at
+  upgrade, not just at mint (#81, live, 2026-10-23, `verify-81-r1.md`
+  §5).** Shared user mints a valid ticket, owner revokes the share
+  immediately after, shared user's upgrade attempt with that
+  still-unexpired ticket gets a raw 404 `agent_not_found` — confirms the
+  `/term` upgrade re-runs `decideAgentAccess` against the agent's
+  current row (closing the #74 TOCTOU gap for the agent path, ADR-011
+  amendment) instead of trusting the principal snapshot taken at mint.
+- **Terminal cancellation logging (#122): measured host correction,
+  2026-10-29; not yet deployed.** Pre-fix live evidence (2026-10-27,
+  `verify-153-live-r1.md`) recorded all 19 normal detaches at ERROR 50,
+  `canceled`, with stacks. At source `b2efde5`, the host's real backend,
+  authenticated ticket route, WebSocket and Pino smoke passed with an
+  in-memory IdP/gateway: info-level detaches emitted no cancellation/error
+  record; debug emitted one code-only cancellation record without `err` or
+  `stack`; unexpected cancellation retained ERROR plus 1011, and an `rpc`
+  failure settling after actual socket close retained ERROR. The 46-case
+  terminal suite passed too (`verify-122-host-after-r2.md`). This does **not**
+  prove real SDK exec timing, Keycloak login, tmux survival or deployed
+  logging; those still require a separately authorized live check.
+- **Headless Chromium's `Network.emulateNetworkConditions({offline:
+  true})` does not tear down an already-open WebSocket (#81, live,
+  2026-10-23, `verify-81-r1.md` §6, `verify-81-r2.md` §4a).** No
+  close/retry cycle was triggered this way, so the frontend's transient
+  "reconnecting" banner could not be observed in round 1. Round 2 closed
+  the gap non-destructively by installing a `window.WebSocket` function
+  wrapper before navigation (a `Proxy`-based wrapper captured 0
+  instances and was abandoned) to grab the Terminal component's own
+  socket object, then calling `.close()` on it directly from the page —
+  this produced the real close event and the banner rendered as
+  designed, in both themes. Verification technique, not a product
+  defect; useful for any future live check of this reconnect path.
+- **`AgentPage`'s own status-gating wins the race against the Terminal's
+  internal 4409 "not running" banner in every live path tried (#81,
+  2026-10-23, `verify-81-r2.md` §4b).** `AgentPage` unmounts `<Terminal/>`
+  in favor of a status-matched `EmptyState` as soon as its 5 s agent-store
+  poll observes a non-`running` status — both via the UI's own Stop
+  button (status flips straight to `Off` with no banner) and via an
+  out-of-band stop from a separate session (the poll still caught up
+  inside an 8 s rapid-poll window). The 4409-banner-with-manual-Reconnect
+  fix is real and unit-tested (`Terminal.test.tsx` case 5) but is only
+  reachable live in an edge case this harness could not safely reproduce
+  (the status-poll request itself stalling while the WS proxy still
+  delivers 4409) — not through a plain "stop while the tab is open."
+- **A `*.` wildcard network rule never matches through the supervisor
+  DNS-mapping path on 0.1.5 (S11 Q1 probes 4/5).** A `**.example.com`
+  rule against the real apex/first-label host denies with
+  `reason:transparent_tcp_policy_denied` (wildcard vs real apex); a
+  non-real wildcard denies with `reason:policy_dns_upstream_no_data`
+  (upstream DNS returned nothing — not a policy decision). The console
+  composer therefore rejects any `*.` entry at compose time and emits
+  only exact hostnames; the admin ceiling matcher handles `*.domain`
+  patterns subdomain-only, apex excluded (stricter = the safe failure
+  mode). Cross-reference `docs/project/spikes/S11-network-policy.md`.
+
+From the 0.1.4 / 0.1.5 release notes, documented, not yet observed
+here: restricted-PSS install with `pkiInitJob.securityContext`;
+stop/start of a sandbox stuck in `Error` keeps its workspace; labeled
+workspaces no longer `PermissionDenied` after a gateway start; PVC
+mounts may not overlap driver paths; hostname rules bound to supervisor
+DNS (S11); OCSF log file renamed `.jsonl`; the `internal.openshell.ai/`
+annotation prefix always rejected; operator-only provider credential
+retrieval; stable credential placeholders; gRPC reflection; TS SDK
+`watchLogs` and `createdAtMs`.
+
+## Agent presence / OSC 7501 (S16, 2026-11-06)
+
+- **tmux `pipe-pane` taps OSC 7501 byte-for-byte on 3.7c** (image
+  tmux), including frames tmux's renderer drops. The tap must be
+  installed **inside the pane before the harness execs**
+  (`tmux pipe-pane -o -t "$TMUX_PANE" …` from the wrapper;
+  `$TMUX_PANE` is set for pane children) — a backend-installed tap
+  after `new-session` misses the harness's startup emission window.
+  The pipe command's `$TMUX_PANE` expands in the **tmux server's
+  pipe-child shell, not the pane's** — on the gateway exec path that
+  child has no `TMUX_PANE`, so a single-quoted cat path produced an
+  empty pane id in the file name (#215, live-proven 2026-11-09:
+  `…-<sb>-.tap` vs the collector's `…-<sb>-%0.tap`). Resolve the pane
+  id at install time — double-quote the command so the wrapper shell
+  (where `-t` proves `$TMUX_PANE` is set) expands it into the literal
+  path the child then cats.
+- **omp emits OSC 7501 probe-free**: `idle|working|done` per turn,
+  `blocked:kind=permission|question` with a base64 `msg` (the exact
+  approval/question text), `clear` on cancel; `app=omp`; root records
+  only; transitions only (no heartbeat, long turns do not re-emit
+  `working`); **`error` is never emitted** (tool/API failures end as
+  `done` or revert to `idle`); **`done` survives harness exit**.
+  Claude/codex (probe-first harnesses) were not exercised — their
+  startup probe goes unanswered under tmux and they disable emission
+  (upstream tmux #5713 closed without support).
+- **omp's OSC 0 title carries a state glyph after the `π` prompt
+  glyph**: `>` idle/done, a braille spinner working, `!` blocked;
+  plain bash never sets a title (stays the pod name) — a clean
+  manifest-rule signal.
+- **Presence transport economics (S16 V5)**: one-shot exec
+  round-trip ≈ 460–480 ms per poll; in-sandbox `tail` ≈ 11–14 ms;
+  tap growth ≈ 745 B/s during a working turn, 0 B/s idle, ~21 KB
+  startup burst. A 5 s file-offset poll per agent is ~2 RPC/s at the
+  5-agent cap — file-offset poll over a persistent stream.
+- **tmux inside a sandbox needs the policy to grant `/dev/pts`
+  read-write** (already in the console's agent policy; the CLI's
+  default policy denies it and tmux cannot fork). The tmux server's
+  lifetime is owned by the launching exec session: sessions started
+  without `setsid`/nohup die with the exec — the console's
+  `agentBootstrapRecipe` already runs `setsid tmux …`, keep it.
+- **CLI↔gateway access from the ops container (0.1.5 chart
+  defaults)**: pod IPs are not routable from outside; use
+  `kubectl port-forward pod/openshell-0 18080:8080` and register the
+  CLI against `https://127.0.0.1:18080`. Auth is **OIDC client
+  credentials**, not mTLS-only: `openshell gateway add
+  https://127.0.0.1:18080 --local --name <n> --oidc-issuer <realm
+  url> --oidc-client-id agents-jukebox-gateway --oidc-audience
+  agents-jukebox-gateway` with `OPENSHELL_OIDC_CLIENT_SECRET` from
+  secret `agents-jukebox-oidc` (client-cert-only registration fails
+  with `missing authorization header` — `mtls_auth.enabled` is false
+  in the chart's gateway config). Client certs live in
+  `~/.config/openshell/gateways/<name>/mtls/{ca.crt,tls.crt,tls.key}`
+  (from secret `openshell-client-tls`); the token in
+  `…/oidc_token.json` expires (no refresh token for
+  client-credentials) — re-run `gateway login` (client-credentials
+  flow) when RPCs start answering `missing authorization header`
+  again or the CLI warns on refresh.
+- **omp first-turn model setup in a fresh sandbox**: the wizard needs
+  two Ctrl-C skips; set the model explicitly with
+  `--model aiand/<model-id>` or `/model aiand/<model-id>` (bare ids
+  resolve against the wrong provider); `AIAND_BASE_URL` must be set
+  in the pane's env (`https://maas.apps.ocp.cloud.rhai-tmm.dev/v1`).
+  With it set, glm-53-flash works end-to-end in ompbox (MaaS 200,
+  streamed answer); without it omp targets the hardcoded
+  `api.aiand.com` and fails after retries (reported as `done`, not
+  `error`).
+- **xterm 6.0.0 measures cell metrics at `open()` and never re-measures
+  on webfont load** (verified in the pinned `@xterm/xterm` bundle,
+  #205 r1): `refresh()` repaints with cached dimensions (zero
+  `document.fonts` references in the bundle), and the reachable
+  re-measure paths are a cols/rows-changing `resize()`
+  (`_afterResize`), a device-pixel-ratio change, and the
+  `fontFamily`/`fontSize` option listeners (`onMultipleOptionChange` →
+  `CharSizeService.measure()`); the option setter fires only when the
+  value actually differs, so a re-measure needs a real value change
+  (the console toggles `'monospace'` ←→ the Herdr stack after
+  `document.fonts.load` resolves both faces) — a same-value write is a
+  silent no-op.
+- **PF6 `Truncate` never truncates inside an auto-sized container**
+  (#205 r1): its width-based detection reads the parent's computed
+  width (NaN for `width: auto` inline spans), so a horizontal tab
+  header just grows; `maxCharsDisplayed` is the container-independent
+  truncation (visible slice + `…` + `.pf-v6-screen-reader` tail). When
+  it truncates the component also emits `tabIndex={0}` on the truncate
+  span — inside an `aria-hidden` subtree that must be overridden with
+  `tabIndex={-1}` (component spreads props after its internal object).
+- **tmux's `pane_current_command` is ALWAYS `bash` for an agent pane
+  in this product** (verified twice — the M6 live capture
+  `.omp/plans/m6-69-live.md:30` records `155 bash … → 212 opencode`, and
+  a local tmux probe of the exact #201 wrapper shape): the
+  multi-command wrapper (`tap; trap; <cli>; …; exec bash -l`) leaves
+  the CLI in bash's process group with no job control, and tmux reports
+  the foreground process group's leader. Any manifest-tier rule keyed on
+  it would classify every real harness pane as shell; the one-command
+  counterexample (`bash -lc 'sleep 30'` → `sleep`) shows it is the
+  wrapper shape, not tmux. #202 r1's shell exclusion built on the false
+  premise and was reverted to an annotation-only counter.
+- **PF6's utility classes live in `patternfly-addons.css`, not
+  `patternfly.css`** (#204 fix r1): `.pf-v6-u-*` helpers (sr-only,
+  `text-color-disabled`, …) are silent no-ops without the addons
+  bundle, which must be imported after `patternfly.css` for the correct
+  cascade order.
+
+## Process
+
+- Pinning versions and digests in the chart, and bumping them with the
+  code, avoided "which image is live" confusion; keep doing it.
+- Subagents drift into the main checkout even when briefed with absolute
+  worktree paths: five M9 incidents wrote tracked files into `/workspace`
+  (usually a relative `edit` path). Two cheap guards: every agent brief
+  names the worktree root and forbids `/workspace`, and the orchestrator
+  runs `git -C /workspace status --porcelain` immediately before every
+  integration (revert if dirty — the tree, not the brief, is the fact).
+- Trust the diff, not the report. An implementer report listed two test
+  files (+242 lines) that never reached the branch; the round-1
+  conformance seat found it by diffing the report's file table against
+  `git diff --stat`. Make that reconciliation part of verification, and
+  have every review contract row name the test file and line that pins it.
+- One owner per worktree. A stopped implementer that keeps fixing
+  collides with a fixer spawned for the same files; send an explicit STOP
+  to everyone else, then re-read `git status`/`git log` instead of
+  trusting a completion notice.
+- A four-seat review round (conformance + security + boundary + browser)
+  earns its cost on any UI or cross-service item: on #89 and #111 it
+  caught the defects that unit tests had shipped green — an
+  always-mounted PF error helper, an unremovable blocked chip, a silent
+  PUT 400, an entirely untested gateway facade, and an approve path that
+  could brick an agent permanently. Keep "a test must fail on the
+  defect" as the bar for every fix.
+- Spike-before-build worked: every assumption that was spiked held or was
+  corrected cheaply. The assumption that was never spiked (the harness
+  runs as the sandbox uid) is the one that stayed broken.
+- Milestones of 3–8 issues with a plan revised by the user before
+  execution worked for M0–M3; M4–M5 skipped the plan step and drifted.
+- Status is disposable: history belongs in git and CHANGELOG, facts worth
+  keeping belong here.
+- turbo 2 runs tasks in Strict env mode: an env var a task needs (e.g.
+  `TEST_DATABASE_URL`) must be listed in `turbo.json` or it is silently
+  filtered (installed turbo docs).
+- Helm renders `NOTES.txt` only from `templates/`; at the chart root it is
+  silently ignored (found in #72, confirmed with a local
+  `helm install --dry-run`).
+- A StatefulSet's `volumeClaimTemplates` are immutable: any label that
+  changes per release (chart version, `app.kubernetes.io/version`) placed
+  there makes every `helm upgrade` fail. Keep only stable selector labels
+  in them (#73 review).
+- A raw `http.Server` `'upgrade'` listener runs outside Fastify (no
+  hooks, no error handler). Node removes its own socket `'error'`
+  listener before emitting `'upgrade'`, so a client reset
+  (`ECONNRESET`) during a rejection write is an unhandled error that
+  exits the process (reproduced 400/400 in the #74 security review); an
+  unguarded `new URL(req.url)` on a malformed absolute-form target
+  throws there too; and once any upgrade listener exists, Node no longer
+  destroys upgrade sockets nobody claims, so they hang. Rules and tests:
+  `apps/backend/AGENTS.md` § Auth and `/term`.
+- Fastify 5 routing (find-my-way) percent-decodes paths and accepts
+  absolute-form request targets (`GET http://host/api/x`) when matching,
+  so an auth hook that checks only the raw `request.url` prefix lets
+  `/%61pi/…` reach a protected `/api` handler (reproduced, #74 security
+  r1). Gate on the matched route as well as the decoded path.
+- A bash here-string always appends a newline (`cat <<< abc | od -c` →
+  `a b c \n`), and `oc`/`kubectl create secret --from-file=k=/dev/stdin`
+  stores the bytes verbatim (both reproduced locally, `kubectl
+  --dry-run=client`, #76 review). The sclorg PostgreSQL image and the
+  console's gateway client-secret reader (`gateway/client.ts`) use the
+  value untrimmed (only `readSecretFile` trims), so a here-string Secret
+  mismatches the DB password and the gateway client secret. Pipe with
+  `printf '%s'` or `tr -d '\n'` instead.
+- PatternFly 6.6.1 `NavItem` clones a single React element child (e.g. a
+  router `Link`), adding the nav-link class, `pf-m-current`,
+  `aria-current="page"` and its select handler itself (dist `NavItem.js`
+  `renderClonedChild`; covered by `App.test.tsx`) (#75).
+- `@agents-jukebox/shared` is only resolvable by its built `dist/`
+  output; `pnpm dedupe --check` re-resolves the whole lockfile and 401s
+  on `@nvidia/openshell-sdk` without a GitHub Packages token, but `pnpm
+  install --frozen-lockfile --prefer-offline` validates the committed
+  lockfile without it (#75).
+- A PatternFly 6.6.1 `Select` (or any `Popper`-based popup) opened inside
+  a `Modal` is keyboard-dead and invisible to assistive tech by default:
+  `Select`'s `Popper` defaults to `appendTo: () => document.body`, which
+  portals the listbox out as a sibling of the modal's own box; the
+  Modal's `FocusTrap` only traps its own subtree, so ArrowDown/Enter in
+  the listbox never keeps focus there — reproduced in Chromium only,
+  since happy-dom has no tabbable-layout information for the focus trap
+  to bounce off of — and the Modal's sibling-hiding marks that portaled
+  sibling `aria-hidden="true"` on every update, reproduced in both
+  Chromium and happy-dom (verify-82-r1 D1/D2, `#82`). Fix:
+  `popperProps={{ appendTo: 'inline' }}` on the `Select`, which renders
+  the listbox inside the modal's own subtree instead of portaling it —
+  verified fixed in both happy-dom and Chromium (verify-82-r2). Also: a
+  `FormGroup`'s `label` is the toggle/input's
+  accessible name, so a selected value's own text (e.g. a harness name)
+  is not queryable by role name — assert `toHaveTextContent` on the
+  field's accessible name instead, and an `isRequired` `FormGroup`
+  label's accessible name includes the trailing " *" even though the
+  asterisk span is `aria-hidden`, so `getByLabelText` needs
+  `{ exact: false }`.
+- A newly created namespace `ResourceQuota` counts pre-existing PVCs
+  immediately — `status.used` showed `persistentvolumeclaims: "3"` /
+  `requests.storage: 12Gi` right after the first `helm upgrade` that
+  enabled `storageQuota.enabled`, before any agent volume was created
+  (verify-139-r1, cluster `cluster-7cvpm`, ns `openshell`). A quota
+  rejection at PVC create is `HTTP 403` with `reason: "Forbidden"` and a
+  message containing `exceeded quota` — confirmed live, matching
+  `isQuotaExceeded` (#139).
+- **Network policy applies live; filesystem/Landlock stay startup-only
+  (S11, 2026-11-02, fresh cluster `cluster-mbml9`, ns `aj-fresh`).**
+  `sandbox.setPolicy(name, policy, {wait: true})` on 0.1.5 applies host
+  additions and removals without a restart (before/after
+  `{version, policyHash}`; supervisor settings poll reloads within
+  ~10 s, OCSF `CONFIG:DETECTED` → `CONFIG:LOADED`); the filesystem block
+  stays byte-identical and landlock stays `hard_requirement`. An
+  established connection is not torn down when its rule is removed
+  (`post-removal read: STILL ALIVE`), while old and fresh processes see
+  changes on their next connection.
+- **Binary scoping decides before enforcement, on the resolved real
+  path.** A binary not in the rule's `binaries` list is denied even when
+  the host rule matches (OCSF
+  `NET:OPEN [MED] DENIED /usr/bin/perl(0) -> host:port
+  [reason:transparent_tcp_policy_denied]`); copying the binary to
+  another path does not bypass it — OCSF names the real binary path, not
+  argv[0]. A matching in-scope binary is allowed with
+  `[policy:<rule> engine:opa]`.
+- **Raw policy RPCs require `workspaceScope`.** `getDraftPolicy`,
+  `approveDraftChunk`, `rejectDraftChunk` and `watchSandbox` through
+  `sandbox.raw.<rpc>` reject a bare `sandbox` argument with
+  `INVALID_ARGUMENT` ("workspace_scope is required"); the accepted shape
+  is `workspaceScope: { selection: { case: 'workspace', value: 'default'
+  } }` (the protobuf oneof init shape).
+- **The console OIDC client cannot drive the gateway.**
+  `agents-jukebox-console` is a public client (`publicClient: true`,
+  `serviceAccountsEnabled: false` in the realm import) — its secret
+  fails client-credentials with HTTP 401 `unauthorized_client` ("Public
+  client not allowed to retrieve service account"). The gateway service
+  client `agents-jukebox-gateway` (`serviceAccountsEnabled: true`)
+  exchanges the same secret successfully and carries audience
+  `agents-jukebox-gateway`.
+- **Stale review tokens fail closed.** Approving a draft chunk with a
+  `reviewToken` captured before another policy change returns
+  `FAILED_PRECONDITION` (code 9), message "review token does not match
+  the fetched proposal; refetch and review again".
+  `RejectDraftChunkRequest` carries **no** token (only a `reason`), so a
+  reject cannot be salted with it; a decided-meanwhile failure also
+  arrives as code 9 with a different message — discriminate on the code,
+  not only on that message.
+- **The gateway drafts chunks for raw-IP connects.** S11 Q4's observed
+  chunk names are host:port-derived and include `allow_8_8_8_8_53` and
+  `allow_104_16_0_34_443`, i.e. denial-aggregator chunks for IP
+  literals. A network policy needs a hostname: `normalizeAgentHost`
+  rejects every IPv4 literal and the #86 composer throws on such an
+  entry at every composition site, so approving one must be refused
+  before the record (400 `network_request_unsupported_host`, every
+  caller) — `agent_approved_rules` has no delete path, and one stored
+  row would break the agent's effective-policy report, its config PUT
+  and every recreate. The store filters unrepresentable endpoints as
+  defence in depth (#111).
+- **`watchSandbox` delivered no `draftPolicyUpdate` event in a short
+  window on 0.1.5** (S11 Q4: `raw.watchSandbox` answered 200 across two
+  attempts, no event captured). The console polls instead — a 15 s TTL
+  per agent for the pending badge, an explicit read for the list. If a
+  later probe proves the stream, the badge cache gets a subscription
+  without a route or UI change.
+- **In-cluster service names are DNS-ineligible from a sandbox (0.1.5).**
+  Rules for `kubernetes.default.svc:443` or
+  `agents-jukebox-backend.…svc.cluster.local:3000` are denied at the DNS
+  layer (`NET:REFUSE [LOW] DENIED …
+  [reason:policy_dns_upstream_nxdomain]`) — the supervisor policy DNS
+  does not forward `*.svc` names upstream, so the synthetic mapping
+  never stages. Public hostnames get sequential 198.18.0.0/15 fake-IPs
+  and direct-IP/fake-IP connects are denied
+  (`transparent_tcp_policy_denied` / `transparent_tcp_mapping_denied`).
+  In-cluster model endpoints need plain HTTP with an L4 rule and a name
+  that resolves upstream, or a public-CA Route.
+- **The provider profile governs connect-time egress — a credential host
+  outside the admin ceiling is a REAL egress path (#177 live probe,
+  2026-11-12, cluster `cluster-mbml9`, gateway 0.1.5).** With the ceiling
+  an allowlist that excluded `example.com`, a relayed credential whose
+  declared hosts carried `example.com` still let the sandbox reach it:
+  the provider profile's own path-scoped rule owned the admission
+  (`curl https://example.com/` → 403 `policy_denied` naming the
+  `_provider_*` policy at layer `l7`; `curl https://example.com/v1/models`
+  → 404 from upstream — the `/v1/**` grant went through end-to-end).
+  Non-credential out-of-ceiling hosts stay blocked at connect time
+  (rc=7). The profile adds a path scope but never enforces the admin
+  ceiling, so #177's console-side checks (create-time 400,
+  compose-time all-or-nothing attach) are load-bearing enforcement, not
+  defense-in-depth. Cross-reference ADR-012 Amendment 2026-11-11 and
+  `.omp/reports/m105/live-probe-177-egress.md`.
+- **Denial-drafted chunks on 0.1.5 never carry `allowedIps`; the
+  `enforcement ≠ ENFORCE` refusal is the live protection (#178 live
+  inspection, 2026-11-12, gateway 0.1.5).** Two real denial-aggregator
+  chunks read through `getDraftPolicy` (via the console's own facade)
+  both carried `allowedIps: []` and `enforcement: UNSPECIFIED` — so
+  #178's `allowedIps` criterion cannot fire on denial-origin chunks on
+  this gateway version (it exists for a future gateway version or the
+  advisor-origin path once #112 enables it), while every observed chunk
+  carrying UNSPECIFIED means approving it would have merged a
+  log-and-allow rule (S11 probe 10) — the refusal criterion that is
+  LIVE today. Probe via in-sandbox `perl IO::Socket::SSL` denials;
+  nothing approved/rejected; full record
+  `.omp/reports/m105/live-probe-178-denial-chunks.md`.
+- **The advisor's in-sandbox surface is not shipped on 0.1.5.**
+  `/etc/openshell/skills/policy_advisor.md` is absent and every
+  documented `policy.local` route (`GET /`, `GET /v1/policy`,
+  `GET /v1/policy/current`, `GET|POST /v1/proposals`) returns HTTP 404
+  `{"detail", "error"}` — the mechanistic chunks in Q4 come from the
+  denial aggregator, not the HTTP surface. The per-sandbox setting keys
+  `agent_policy_proposals_enabled` and `proposal_approval_mode` are real
+  (both null/unspecified by default).
+- **Prover 0.1.5 needs homogeneous network rule sets.** Identical
+  fs-only boundaries and one rest rule with explicit allow rules verify
+  `within_boundary`; any boundary mixing an inspected rest endpoint with
+  uninspected L4 endpoints in one rule is `unsupported` ("mixes REST
+  controls into L4 authority"), and any network expansion or
+  `enforcement: audit` candidate is `unsupported` (`reason_code:
+  unsupported_policy_shape`, exit 3). `network_l4`/`network_rest` are
+  declared in coverage but never independently decided.
+- **0.1.5 NetworkPolicy selects on `openshell.ai/boundary-role`.** The
+  sandbox workload pod carries `openshell.ai/boundary-role: workload`,
+  `openshell.ai/boundary-pair: <sandbox uuid>` and
+  `agents.x-k8s.io/sandbox-name-hash: <8 hex>` — the workshop's
+  `openshell.ai/managed-by` finding is superseded; the S5 shape (workload
+  deny-all egress except supervisor:5500, supervisors allow-all) is the
+  0.1.5 baseline unchanged.

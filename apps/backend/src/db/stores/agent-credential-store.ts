@@ -1,0 +1,224 @@
+// `agent_credentials` SQL store (#87, ADR-012 § Design 5): the reference
+// side of the credential relay over #85's table (migration
+// `006-agent-config.sql` owns the DDL — `id`, `agent_id`, `name`,
+// `provider_name`, `hosts`, `env_var`, `created_at`, the `(agent_id, name)`
+// and `provider_name` uniques, and the agent FK CASCADE). This module adds
+// no migration and never reads or writes a credential value (invariant 3).
+// Query shape follows `agent-store.ts`: `Queryable` first arg, a `<Row>`
+// interface, `$n` parameters only, no ORM, no pool singleton.
+
+import { AGENT_ID_PATTERN, type AgentCredential } from '@agents-jukebox/shared';
+
+import type { Pool } from 'pg';
+import type { Queryable } from '../connection.js';
+
+interface AgentCredentialRow {
+  id: string;
+  agent_id: string;
+  name: string;
+  provider_name: string;
+  hosts: string[];
+  env_var: string;
+  created_at: Date;
+}
+
+export interface AgentCredentialRowInput {
+  id: string;
+  agentId: string;
+  name: string;
+  providerName: string;
+  hosts: string[];
+  envVar: string;
+}
+
+// Thrown by insertAgentCredential for the `(agent_id, name)` unique
+// (23505) — the caller can resolve it by choosing another label (409
+// `credential_name_taken`). The `provider_name` unique is a generator
+// bug (a uuid-derived `aj-<uuid>` cannot collide in practice); it
+// surfaces as a 500 with an error log naming the provider name.
+export class AgentCredentialNameTakenError extends Error {
+  readonly credentialName: string;
+
+  constructor(credentialName: string) {
+    super(`an agent credential named ${credentialName} already exists`);
+    this.name = 'AgentCredentialNameTakenError';
+    this.credentialName = credentialName;
+  }
+}
+
+function isConstraintViolation(err: unknown, code: string, constraint: string): boolean {
+  const e = err as { code?: unknown; constraint?: unknown };
+  return e?.code === code && e?.constraint === constraint;
+}
+
+function toAgentCredential(row: AgentCredentialRow): AgentCredential {
+  return {
+    id: row.id,
+    name: row.name,
+    envVar: row.env_var,
+    hosts: row.hosts,
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+export async function insertAgentCredential(
+  db: Queryable,
+  input: AgentCredentialRowInput,
+): Promise<AgentCredential> {
+  if (!AGENT_ID_PATTERN.test(input.agentId)) {
+    throw new AgentCredentialNameTakenError(input.name);
+  }
+  let result: { rows: AgentCredentialRow[] };
+  try {
+    result = await db.query<AgentCredentialRow>(
+      `INSERT INTO agent_credentials (id, agent_id, name, provider_name, hosts, env_var)
+       VALUES ($1, $2, $3, $4, $5::text[], $6)
+       RETURNING *`,
+      [input.id, input.agentId, input.name, input.providerName, input.hosts, input.envVar],
+    );
+  } catch (err) {
+    if (isConstraintViolation(err, '23505', 'agent_credentials_agent_name_unique')) {
+      throw new AgentCredentialNameTakenError(input.name);
+    }
+    throw err;
+  }
+  const row = result.rows[0];
+  if (row === undefined) {
+    throw new Error('agent credential insert returned no row');
+  }
+  return toAgentCredential(row);
+}
+
+// Thrown by insertAgentCredentialWithinLimit when the agent already has
+// `maxPerAgent` rows — the caller can resolve it by deleting a credential
+// (409 `credential_limit_reached`; the same resolution class as
+// AgentCredentialNameTakenError, name-discriminated like it).
+export class AgentCredentialLimitError extends Error {
+  constructor(maxPerAgent: number) {
+    super(`an agent may have at most ${maxPerAgent} credentials`);
+    this.name = 'AgentCredentialLimitError';
+  }
+}
+
+/** #184 — the per-agent credential cap as a counted insert (the
+ *  `createAgentWithinLimit` exemplar, agent-store.ts): count-then-insert
+ *  under READ COMMITTED is otherwise racy, so the AGENT row is locked
+ *  first. `db` needs `connect()` (a real pool) for the dedicated
+ *  transaction client; the plain insert runs on it unchanged. */
+export async function insertAgentCredentialWithinLimit(
+  db: Pick<Pool, 'connect'>,
+  input: AgentCredentialRowInput,
+  maxPerAgent: number,
+): Promise<AgentCredential> {
+  if (maxPerAgent < 1) {
+    throw new Error('insertAgentCredentialWithinLimit: maxPerAgent must be >= 1');
+  }
+  const client = await db.connect();
+  let destroy = false;
+  try {
+    await client.query('BEGIN');
+    try {
+      // Row lock on the AGENT row serializes same-agent counted inserts
+      // (count-then-insert under READ COMMITTED is otherwise racy). FOR NO
+      // KEY UPDATE (not FOR UPDATE): two NO KEY UPDATE locks conflict (the
+      // serialization we need) without blocking other transactions' FK KEY
+      // SHARE checks (a concurrent credential read in another tx). A
+      // concurrent agent DELETE conflicts with this lock — the insert then
+      // fails (its FK would be dead anyway): the safe direction. No users
+      // lock here: the count is per-agent, not per-user.
+      const agentLock = await client.query('SELECT 1 FROM agents WHERE id = $1 FOR NO KEY UPDATE', [
+        input.agentId,
+      ]);
+      if (agentLock.rowCount === 0) {
+        // The agent vanished between the route's authorization read and
+        // this insert (a concurrent DELETE): a plain Error — the route's
+        // fallback 500, correct for a row that died mid-flight — instead
+        // of inventing a new error class.
+        throw new Error('insertAgentCredentialWithinLimit: agent row missing');
+      }
+      const countResult = await client.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM agent_credentials WHERE agent_id = $1',
+        [input.agentId],
+      );
+      const n = countResult.rows[0]?.n ?? 0;
+      if (n >= maxPerAgent) {
+        throw new AgentCredentialLimitError(maxPerAgent);
+      }
+      const row = await insertAgentCredential(client, input); // Queryable: client satisfies it
+      await client.query('COMMIT');
+      return row;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        destroy = true;
+      }
+      throw err;
+    }
+  } finally {
+    client.release(destroy ? true : undefined);
+  }
+}
+
+export async function listAgentCredentials(
+  db: Queryable,
+  agentId: string,
+): Promise<AgentCredential[]> {
+  if (!AGENT_ID_PATTERN.test(agentId)) {
+    return [];
+  }
+  const result = await db.query<AgentCredentialRow>(
+    'SELECT * FROM agent_credentials WHERE agent_id = $1 ORDER BY created_at, name',
+    [agentId],
+  );
+  return result.rows.map(toAgentCredential);
+}
+
+export async function getAgentCredential(
+  db: Queryable,
+  agentId: string,
+  credentialId: string,
+): Promise<AgentCredential | undefined> {
+  if (!AGENT_ID_PATTERN.test(agentId)) {
+    return undefined;
+  }
+  const result = await db.query<AgentCredentialRow>(
+    'SELECT * FROM agent_credentials WHERE agent_id = $1 AND id = $2',
+    [agentId, credentialId],
+  );
+  const row = result.rows[0];
+  return row === undefined ? undefined : toAgentCredential(row);
+}
+
+export async function deleteAgentCredential(
+  db: Queryable,
+  agentId: string,
+  credentialId: string,
+): Promise<boolean> {
+  if (!AGENT_ID_PATTERN.test(agentId)) {
+    return false;
+  }
+  const result = await db.query<{ id: string }>(
+    'DELETE FROM agent_credentials WHERE agent_id = $1 AND id = $2 RETURNING id',
+    [agentId, credentialId],
+  );
+  return result.rows.length > 0;
+}
+
+// TEST-ONLY since #177: production enumerates provider names from
+// `listAgentCredentials` rows + `credentialProviderName` (agents/runtime.ts);
+// no production caller remains (the route/integration tests use it).
+// Deletion is #185-adjacent cleanup.
+export async function listAgentCredentialProviderNames(
+  db: Queryable,
+  agentId: string,
+): Promise<string[]> {
+  if (!AGENT_ID_PATTERN.test(agentId)) {
+    return [];
+  }
+  const result = await db.query<{ provider_name: string }>(
+    'SELECT provider_name FROM agent_credentials WHERE agent_id = $1 ORDER BY created_at, name',
+    [agentId],
+  );
+  return result.rows.map((r) => r.provider_name);
+}

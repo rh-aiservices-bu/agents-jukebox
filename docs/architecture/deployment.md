@@ -1,0 +1,1048 @@
+# Deployment — agents-jukebox
+
+This is the install runbook. One install = one namespace holding the
+OpenShell gateway release and the console release. Following
+[§ Install order](#install-order) top to bottom in a fresh namespace
+reaches a working login. Cluster-wide prerequisites below are installed
+once per cluster, not per namespace. See the [architecture overview's
+Deployment topology](overview.md) section for the conceptual picture.
+
+## Console topology
+
+One namespace `$NS` holds:
+
+- the gateway release `openshell` (StatefulSet/Service `openshell`, gRPC
+  on 8080 h2+TLS; the certgen hook creates `openshell-client-tls` in this
+  namespace; sandboxes run in the same namespace);
+- the console release `agents-jukebox` (ServiceAccount, Role,
+  RoleBinding `agents-jukebox-console`; ConfigMap
+  `agents-jukebox-shared-env`; Services
+  `agents-jukebox-console` (3000) and `agents-jukebox-postgresql` (5432);
+  Deployment `agents-jukebox-console` (container `console`, readiness
+  probe `/api/ready`, liveness probe `/api/health`); StatefulSet
+  `agents-jukebox-postgresql`; Route
+  `agents-jukebox`; ResourceQuota `agents-jukebox-storage` (optional,
+  off by default in the chart, turned on by dev-install —
+  `storageQuota.*`, #139) — one image
+  `quay.io/rh-aiservices-bu/agents-jukebox:<tag>` serving `/api/*`, the
+  `/term/<name>` websocket and the built SPA (SPA fallback for other GET
+  paths, hashed `/assets/*` cached immutable, `index.html` `no-cache`).
+  Values live under `console.*`; a stale `backend.*`/`frontend.*` overlay
+  fails the render.
+
+Traffic:
+
+- browser → Route → console;
+- browser **and** console pod → Keycloak issuer (discovery, token
+  exchange, JWKS) — the issuer host must resolve and be reachable both
+  from a browser and from inside the cluster;
+- console → gateway gRPC with the mTLS client cert **and** the OIDC
+  bearer (client credentials of `agents-jukebox-gateway`);
+- console → PostgreSQL 5432;
+- console → Kubernetes API (`get` on the shared-env ConfigMap;
+  `get`/`create`/`delete`/`patch` on `persistentvolumeclaims` in the
+  release namespace for the per-agent volumes, #79 — see
+  `console-role.yaml`).
+
+Mounted Secrets (file paths, invariant 3 — never a value):
+
+| Secret | Mounted at |
+|---|---|
+| `openshell-client-tls` | `/etc/openshell-client/*` |
+| `agents-jukebox-oidc` | `/etc/openshell-oidc/client-secret` |
+| `agents-jukebox-postgresql` (or `agents-jukebox-db-url`) | `/etc/agents-jukebox-db/*` |
+| `agents-jukebox-session` | `/etc/agents-jukebox-auth/session-secret` |
+| `agents-jukebox-console-client` (confidential only) | `/etc/agents-jukebox-auth/client-secret` |
+
+Single-replica: the session is an HttpOnly signed cookie (not
+server-side state) and `/term` upgrade tickets live in an in-memory,
+per-pod store — both are safe only because the console is ONE replica
+(`replicaCount: 1`); the per-agent lifecycle/config locks (#179) are
+in-process for the same reason. The chart pins no pod update strategy,
+so Kubernetes' default RollingUpdate briefly runs old and new pods side
+by side during a rollout — inside that window the locks serialize only
+per pod; scaling out (or a long-lived two-pod window) needs a shared
+ticket store (#101) and a DB-level lock guard, not built here.
+
+`repos-pvc`: the Phase 0–2 shared claim is no longer rendered (removed in
+M8 item 8.7, #83); an upgraded install keeps it orphaned until an
+operator deletes it, see
+[§ Upgrading a release that rendered `repos-pvc`](#upgrading-a-release-that-rendered-repos-pvc).
+
+## OLM operators
+
+Operators installed through OpenShift OperatorHub/OLM (cluster built-in
+OLM/package-server is listed for completeness):
+
+| Operator | Version (observed) | Purpose |
+| --- | --- | --- |
+| cert-manager operator | `v1.20.1` | Installed on the dev cluster; not required by either chart's defaults (the console Route is edge TLS with the router certificate; the gateway's certgen hook issues its mTLS Secrets) |
+| Red Hat Build of Keycloak operator | `v26.4.16-opr.1` | The Keycloak IdP (namespace `keycloak`) — configuration companion: the [Keycloak configuration guide](keycloak-configuration.md) |
+| OpenShift Data Foundation operator suite | `v4.20.19-rhodf` | The RWX CephFS storage class the per-agent volumes require (see [Storage classes](#storage-classes)) |
+| OpenShift OLM/package-server | cluster built-in | Operator lifecycle for the above |
+
+## Not OLM operators
+
+These components are NOT OLM operators — they install via a kubectl
+manifest or a Helm chart and are documented separately from the list
+above. Versions observed 2026-10-10 (spike
+[S5](../project/spikes/S5-openshift-admission.md)); OpenShell upgraded to 0.1.5
+on 2026-10-22 (#109):
+
+| Component | Version (observed) | Install method |
+| --- | --- | --- |
+| Agent Sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller:v1.0.6` (CRD `sandboxes.agents.x-k8s.io/v1beta1`) | `oc apply --server-side -f sandbox.yaml` from the release — `install.sh controller` (#118) downloads and verifies [`sandbox.yaml`](https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.6/sandbox.yaml) (sha256 `b995db5839f2bdca3a24b8bbefdec405df662d6dd223eec8f5dc74098c974231`) before applying it. **Alternative, not validated here:** on OpenShift AI 3.5 the Red Hat build of Agent Sandbox is an OLM Subscription (`agent-sandbox-operator`, channel `preview-0.9`, same CRD group); the AgentOps workshop runs the gateway on it. Install one or the other, never both |
+| OpenShell gateway | `helm-chart-0.1.5` (OCI `ghcr.io/nvidia/openshell/helm-chart`; gateway/supervisor/sandbox-runtime images 0.1.5) | Helm chart, one release per namespace — § Install order step 3 |
+| `openshell` CLI | 0.1.5 | Linux musl tarball from the GitHub release |
+
+Network prerequisite: OVN-Kubernetes is the CNI — it enforces the
+per-sandbox `NetworkPolicy`, a hard OpenShell requirement (verified by
+spike S5).
+
+## Optional: Kata runtime class (OpenShift sandboxed containers)
+
+The OpenShift sandboxed containers operator (Kata runtime class) is
+**OPTIONAL** — only if the S9/#11 defense-in-depth hardening path is
+wanted. Spike [S9](../project/spikes/S9-kata-runtime-class.md) recorded a
+no-go on the current cluster (KubeVirt node, not bare metal — the
+operator's own CSV requirements exclude it), while the
+`pod.runtime_class_name` driver plumbing verified go: a sandbox template
+may carry the class per-create once a target cluster exposes a Kata
+`RuntimeClass`. Do not install the operator on a cluster where it would
+breach node etiquette (see S9 §1).
+
+## Storage classes
+
+| Class | Provisioner | Required for |
+| --- | --- | --- |
+| `ocs-external-storagecluster-cephfs` | ODF (CephFS) | The per-agent volumes (`agentVolumes.storageClass`, #79) need an RWX class that binds **Immediately**: the backend waits for `Bound` before answering `POST /api/agents`, and a `WaitForFirstConsumer` class never binds without a pod attached (`infra/dev-install` fails its `check` step if the configured RWX class is not `Immediate`) |
+
+### `agentVolumes.*` (#79)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `agentVolumes.storageClass` | `AGENT_VOLUME_STORAGE_CLASS` | `ocs-external-storagecluster-cephfs` | Must be an RWX class with `volumeBindingMode: Immediate` (above). The backend code default is `''` (omit `storageClassName`, i.e. the cluster's own default class) — a footgun on a cluster whose default class is `WaitForFirstConsumer`; the chart and dev-install both always set this explicitly. |
+| `agentVolumes.size` | `AGENT_VOLUME_SIZE` | `10Gi` | Per-harness sizing is M10 (#90). |
+| `agentVolumes.bindTimeoutMs` | `AGENT_VOLUME_BIND_TIMEOUT_MS` | `60000` | How long `POST /api/agents` waits for the PVC to reach `Bound` before rolling back and answering `502 volume_provision_failed`. The Route's `route.timeoutSeconds` (`haproxy.router.openshift.io/timeout`) must exceed this plus margin, or a slow bind can return a client-visible timeout for a create that actually succeeded. |
+
+There is also an `AGENT_VOLUME_NAMESPACE` env var with no chart value: it
+must equal the gateway's sandbox namespace (both the RBAC Role and the
+gateway's admission check assume it), which in practice is always the
+console's own ServiceAccount namespace — leave it unset.
+
+### `agentRuntime.*` (#80)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `agentRuntime.deleteTimeoutMs` | `AGENT_SANDBOX_DELETE_TIMEOUT_MS` | `45000` | How long `DELETE /api/agents/:id` and `recreate` wait for the gateway to confirm the sandbox is gone before answering `504 agent_runtime_timeout`. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. `agentRuntime: null` (the chart's nil-safe default) renders nothing, falling back to the backend's compiled-in `45000`. Raising it past roughly 70 s needs `route.timeoutSeconds` raised too (below) — the worst case is one delete wait plus margin. |
+| `agentRuntime.lockWaitMs` | `AGENT_LOCK_WAIT_TIMEOUT_MS` | `30000` | How long a lifecycle/config operation (DELETE, start/stop/recreate, config PUT — #179) waits for the agent's per-agent lock before answering `409 agent_busy`; the 409'd operation is CANCELLED, not deferred — it never runs after the 409. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. 30 s equals the longest mutating facade deadline (`GATEWAY_RPC_CREATE_TIMEOUT_MS`), so a queued op never times out behind a single in-flight RPC; a lifecycle op queued behind a >30 s delete answers `409` — correct (the agent IS busy). Chart-reachable through `agentRuntime.lockWaitMs` (nil-safe like `deleteTimeoutMs`). Route-timeout interaction (#179 fix round 1): a CONTENDED lifecycle op adds its full wait in front of the delete/create steps — the contended recreate worst case is roughly `lockWaitMs + deleteTimeoutMs + GATEWAY_RPC_CREATE_TIMEOUT_MS + 2×GATEWAY_RPC_TIMEOUT_MS` (~135 s at the defaults), which OVERSHOOTS the default `route.timeoutSeconds: 90` and makes HAProxy answer 504 for a request the backend completes; on recreate-heavy installs (or any install raising `lockWaitMs`/`deleteTimeoutMs`) raise `route.timeoutSeconds` to cover the summed formula (the `route.timeoutSeconds` paragraph in the values block below carries the same arithmetic). |
+
+### `agentGateway.*` (#181)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `agentGateway.rpcTimeoutMs` | `GATEWAY_RPC_TIMEOUT_MS` | `15000` | The per-call deadline on the console→gateway facade's read/list calls and the start/stop/delete admission legs (connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout` header, which the gateway can enforce server-side). A deadline abort on a mutating RPC classifies as 409 `agent_busy` (outcome uncertain, no automatic second attempt); on a read it maps to the route's sanitized 5xx. The two interactive exec streams stay unbounded by design. Accepted range: any positive integer — the backend fails loud at boot on `0` or an unparsable value. Nil-safe chart key: a release predating it renders nothing (backend default 15000). |
+| `agentGateway.rpcCreateTimeoutMs` | `GATEWAY_RPC_CREATE_TIMEOUT_MS` | `30000` | The per-call deadline on the facade's create/import/update calls (a provider import carries a profile body; a create provisions). Same contract, fail-loud and nil-safety as `rpcTimeoutMs` (backend default 30000). `deleteAndWait`'s WAIT leg stays under `agentRuntime.deleteTimeoutMs` — these bound the RPCs, not the wait — and both stay far under `route.timeoutSeconds` (90 s). |
+
+### `agentLimits.*` (#139)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `agentLimits.maxPerUser` | `AGENT_MAX_PER_USER` | `5` | `POST /api/agents` answers `409 agent_limit_reached` once a non-admin caller owns this many agents. `0` = no cap. Members of `console.auth.adminGroup` are exempt (the namespace storage quota below still bounds them). Runtime adjustment by a portal admin is #141 — until then this is deploy-time only (re-run `install.sh console` / `helm upgrade`). |
+
+### `networkPolicy.*` (#86, 9.3)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `networkPolicy.globalAllow` | `AGENT_NETWORK_GLOBAL_ALLOW` | `["*"]` | The seed/fallback admin ceiling for agent egress, a JSON array. Since M10 10.2 (#91) the effective ceiling is the DB-backed global policy an administrator saves under Administration (`/api/admin/network-policy`); precedence is **saved DB row > this value > the compiled-in `["*"]`**, and with no saved row the deployment behaves exactly as before. `["*"]` = open ceiling (no host blocked by the admin); a list of hosts = allowlist — entries may be hostnames or `*.domain` patterns (the ceiling matcher admits a wildcard's subdomains only; the apex must be listed explicitly). The saved policy also carries a blocklist (deny precedence: a host in both lists is blocked). A bare `*` must be ALONE; an empty list is refused at backend boot (it would silently deny every host). The composer never emits wildcard rules for the sandbox (S11 Q1 probes 4/5 — a wildcard never matches through the supervisor DNS-mapping path on 0.1.5), so ceiling wildcards only widen what the admin admits. Read through a 15 s TTL cache (invalidated immediately on the writing replica), so an admin edit reaches the effective-policy report, the PUT-config live apply, create/recreate and the pending-review projection within ~15 s — never a redeploy, and never a push into a running sandbox (the change applies at the agent's next create, recreate or configuration save). Applied at create/recreate and live on the PUT config path (a failed live apply always bumps `configVersion` so `restartRequired` stays the honest pending signal; a `PUT` whose status projection degrades to `error` — the running state is unproven — bumps when the request's hosts changed, an unchanged-hosts write has nothing to apply and does not bump; an `env` change is never live and also keeps it pending until the next recreate). Nil-safe in the chart: a release predating the key renders nothing and the backend's compiled-in `["*"]` applies. |
+
+### `presence.*` (#201)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `presence.pollMs` | `PRESENCE_POLL_MS` | `5000` | Per-agent OSC 7501 tap poll interval (one-shot exec per pane per tick). `0` = off. Nil-safe chart key: a release predating it renders nothing (backend default 5000). The backend fails loud on a non-integer or a value above 1000000. |
+
+### `ready.*` (#182)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `ready.dbTimeoutMs` | `READY_DB_TIMEOUT_MS` | `2000` | How long `GET /api/ready` waits for its `SELECT 1` before answering `503 not_ready`. Must stay below the readiness probe's `timeoutSeconds` (5 s, hardcoded in `console-deployment.yaml`): the backend fails loud at boot on `0`, a non-integer, or a value ≥ 5000. Nil-safe chart key: a release predating it renders nothing (backend default 2000). The 503 body is constant (`database check failed` — the route is unauthenticated); the driver detail goes to the server log. The readiness probe needs a console image that registers `/api/ready` — an older image pinned against this chart stalls the rollout on 401/404 probes. |
+
+### `shutdown.*` (#180)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `shutdown.graceMs` | `SHUTDOWN_GRACE_MS` | `30000` | How long the backend drains after `SIGTERM`/`SIGINT` before force-exiting. On signal: new requests answer `503` (Fastify `return503OnClosing`), live terminal sockets close `1001` (the frontend's retryable close branch auto-reconnects to the replacement pod), the presence collector stops, then the Fastify `onClose` hooks run (DB pool `end()`, `wss.close()`); clean drain exits 0, an overrun force-exits 1. Accepted range 1000–120000 (integer); the backend refuses to start on an out-of-range value. Nil-safe chart key: a release predating it renders nothing (backend default 30000). |
+
+The chart's console container adds `lifecycle.preStop` (`sleep 5` — the
+OpenShift Route/Service stops sending new connections to the pod before
+SIGTERM arrives) and `terminationGracePeriodSeconds: 45` (5 s preStop + the
+30 s default grace + margin; raise it when `shutdown.graceMs` rises). Note
+the #179 interplay: an in-flight agent DELETE can legally run longer than
+the grace (`agentRuntime.deleteTimeoutMs`, 45 s default) — a shutdown cut
+past the bound leaves it outcome-uncertain, and #179's per-agent lock/
+replay semantics own the retry.
+
+### `consoleLimits.*` (#184)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `consoleLimits.credentialMaxPerAgent` | `CREDENTIAL_MAX_PER_AGENT` | `20` | The per-agent credential cap: the counted insert answers `409 credential_limit_reached` (api.md § credential create) once an agent owns this many credentials. `0` = the cap is disabled — the ONLY knob here where 0 is valid. Accepted range 0–1000000 (integer, pattern `^(0&#124;[1-9][0-9]{0,6})$`); the backend fails loud at boot on anything else (a typoed value never silently disables the cap: the chart renders the raw string and the loader pattern-matches it). Nil-safe chart key: a release predating it renders nothing (backend default 20). |
+| `consoleLimits.termMaxSocketsPerAgent` | `TERM_MAX_SOCKETS_PER_AGENT` | `3` | The per-agent terminal websocket cap: the `/term` upgrade answers a raw `503 terminal_limit_reached` once this many live sockets exist on one agent. Accepted range: any positive integer — the backend fails loud at boot on `0` or a non-integer (`positiveIntEnv`). Nil-safe chart key: a release predating it renders nothing (backend default 3). |
+| `consoleLimits.termMaxSocketsPerUser` | `TERM_MAX_SOCKETS_PER_USER` | `8` | The per-user terminal websocket cap across all of a caller's agents; members of `console.auth.adminGroup` are exempt from THIS bound only (the per-agent cap above still stops an admin on a single agent — ADR-011). Same fail-loud contract and nil-safe chart key as `termMaxSocketsPerAgent` (backend default 8). |
+| `consoleLimits.ticketMaxEntries` | `TICKET_MAX_ENTRIES` | `10000` | The in-memory term-ticket map's bound: at capacity the store purges expired entries first, then evicts the oldest live ticket (one warn per eviction in the server log). A positive integer — the backend fails loud at boot on `0` or an unparsable value. Per-pod state: correct while the console runs one replica (#101). The lifecycle/ticket rate limits (start/stop/recreate 10/min, ticket mint 30/min) are compiled-in constants, NOT tunable here. |
+
+### `storageQuota.*` (#139)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `storageQuota.enabled` | — (dev-install `STORAGE_QUOTA_ENABLED`) | `false` in the chart, `true` in dev-install | Renders a namespace `ResourceQuota` named `agents-jukebox-storage` capping PVC count and total requested storage. Off by default in the chart (a platform-admin opt-in — writing a `ResourceQuota` needs more than the namespace `admin` role; the console's own Role never requests `resourcequotas`, see `console-role.yaml`); dev-install turns it on by default. |
+| `storageQuota.persistentVolumeClaims` | — (dev-install `STORAGE_QUOTA_PVCS`) | `30` | Counts **every** PVC in the namespace, not just agent volumes — the PostgreSQL data PVC and the gateway's own data PVC count too (2 "infra" PVCs with the chart's current topology; an install upgraded from a release that still rendered `repos-pvc` also counts the orphaned claim), plus any PVC orphaned by `deleteData=false` (its row — and cap slot — is gone, but the PVC and its quota usage remain until a cluster admin reclaims it; see `agentLimits.*` above and ADR-010's amendment). Formula: `2 + maxPerUser × expected concurrent users + headroom`. Required when `storageQuota.enabled` is true — `helm template`/`install` fails loud if unset. |
+| `storageQuota.requestsStorage` | — (dev-install `STORAGE_QUOTA_STORAGE`) | `300Gi` | Same accounting, by requested storage: ~2Gi of infra PVCs (PostgreSQL 1Gi + gateway data 1Gi at their current sizes; an upgraded install also counts the orphaned `repos-pvc` 10Gi until it is deleted) plus `maxPerUser × expected concurrent users × agentVolumes.size`. Required when `storageQuota.enabled` is true. Must include a Kubernetes quantity suffix (`Mi`/`Gi`/`Ti`) — a bare number such as `300` is bytes, not gigabytes, and every subsequent agent-volume create would then fail; the chart's `storage-quota.yaml` `fail`s the render if the suffix is missing (dev-install's own validator checks the same shape). |
+
+This object is chart-owned: `helm upgrade` re-renders it (shrinking or
+growing the quota), setting `storageQuota.enabled: false` and
+upgrading removes it, and `helm uninstall` removes it along with the
+rest of the release — there is nothing here for an operator to clean
+up by hand.
+
+A newly created `ResourceQuota` counts PVCs that already exist in the
+namespace immediately — `status.used` includes the PostgreSQL, gateway
+PVCs from the first `helm upgrade` that enables it, before any
+agent is created (verified live, `verify-139-r1`). If usage already
+meets or exceeds `hard` — a quota sized too small, or infra PVCs alone
+filling it — nothing already bound is evicted, but **every** new PVC
+create is denied, including a legitimate re-creation of
+`data-agents-jukebox-postgresql-0` or `openshell-data-openshell-0` after
+a manual delete (their `persistentVolumeClaimRetentionPolicy` is
+`Retain`, so this only happens by hand or on a same-name re-install).
+Size the quota generously, or disable it while reclaiming space.
+
+For a short window right after the quota is created, the Kubernetes API
+server may not yet have computed `status.used`; a PVC `create` in that
+window is denied with a `403 Forbidden` whose message says `status
+unknown for quota` instead of `exceeded quota`. `isQuotaExceeded`
+(`apps/backend/src/agents/volumes.ts`) does not match that phrase, so
+the console answers its usual `502 volume_provision_failed` (with a
+harmless rollback `DELETE`) rather than `507 storage_quota_exceeded`
+for this specific transient case; it clears itself within a few seconds
+and a retry succeeds.
+
+## Prerequisites
+
+- **Access**: cluster-admin (or an equivalent cluster-scoped grant) on
+  the target cluster — `install.sh check` verifies this
+  (`oc auth can-i '*' '*' --all-namespaces`) before anything else runs.
+  The gateway chart creates a ClusterRole/ClusterRoleBinding
+  (`openshell-node-reader-$NS`, see
+  [§ Fresh-cluster gotchas](#fresh-cluster-gotchas)); a project-admin
+  alone fails that step with `Forbidden`.
+- **CLI tools**, on whichever machine runs `install.sh`: `oc`, `helm`
+  ≥ 3.14, `jq`, `yq` (v4), `curl`, `base64`, `sha256sum`.
+  `install.sh check` lists anything missing. `shellcheck` is a CI-only
+  requirement (the quality gate lints `install.sh` itself) — the
+  operator running the recipe doesn't need it installed.
+- **One recipe, one script.** `infra/dev-install/install.sh` (#118) now
+  owns every step below — see
+  [`infra/dev-install/README.md`](../../infra/dev-install/README.md)
+  for the params file and the full walk-through. This section states,
+  per step, *what* it does and *why*; it does not reproduce the
+  mechanics the script already owns. Two steps stay outside the
+  script by design: building/pushing the console image (`CONTRIBUTING.md`
+  § Versioning — a GitHub Actions dispatch or a release tag, never a
+  step `install.sh` runs) and supplying provider credentials
+  ([`infra/dev-install/providers.md`](../../infra/dev-install/providers.md),
+  invariant 3/ADR-012) — the script never takes a secret as an
+  argument or creates one on the operator's behalf, and `all` always
+  prints a pointer to `providers.md` at the end to say so.
+
+## Install order
+
+Each step below names the `install.sh` step that performs it
+(`./install.sh <step>`, or `./install.sh all` to run every step in
+order, top to bottom, with a provider-credentials reminder printed at
+the end). Every step converges: re-running it with nothing changed
+prints `unchanged` and makes no API call that would show up as a new
+Helm revision or a Keycloak write.
+
+### 0. Preflight — `check`
+
+Read-only. Confirms the CLI tools above are present and at a
+compatible version, that the current `oc` session has cluster-admin,
+that both storage classes exist, that the `keycloak-initial-admin`
+Secret exists in `KEYCLOAK_NAMESPACE` (checked for presence only, never
+read here), that `CONSOLE_TAG` actually exists in the image repository
+(replaces a past silent failure when the tag didn't exist), and
+warns on node disk pressure before a cold multi-image pull. Lists every
+failure it finds and exits non-zero rather than letting a later step
+fail confusingly.
+
+### 1. Namespace — `namespace`
+
+Creates `$NS` if it doesn't exist yet and reads back its
+`openshift.io/sa.scc.uid-range` annotation — every later step that
+needs the namespace's first uid (the console's `podSecurityContext.fsGroup`)
+depends on this having run.
+
+### 2. Agent Sandbox controller — `controller`
+
+Downloads and sha256-verifies the pinned `sandbox.yaml` release (see
+[§ Not OLM operators](#not-olm-operators) for the URL/hash) and applies
+it server-side with a named field manager, then waits for the
+controller Deployment to roll out. This is cluster-scoped, not
+per-namespace — a second install on the same cluster finds it already
+reconciled and converges to `unchanged`. A server-side apply over
+objects a previous web-console edit touched can conflict with that
+edit's "Mozilla" field manager (`docs/project/lessons.md`); the step
+retries once with `--force-conflicts` only on that specific conflict.
+
+### 3. OpenShell gateway — `gateway`
+
+Installs/upgrades the `openshell` release with no OIDC block yet (mTLS
+only), `podSecurityContext.fsGroup`/`securityContext.runAsUser` nulled
+so `restricted-v2` assigns the namespace's own uid range (see
+[§ Fresh-cluster gotchas](#fresh-cluster-gotchas)), `allowDriverConfig`
+on, and `resourceAdmission.enabled` explicit (the chart's own default is
+already `true`; the recipe sets it explicitly rather than relying on
+the default holding). OIDC is deliberately a separate step — see
+below — so that a gateway with a typo'd issuer never comes up
+auth-enabled on the first try: `gateway` only converges to the no-OIDC
+block on a release that hasn't had `oidc-enable` run against it yet.
+Once it has, re-running `gateway` (directly, or every time `all` runs)
+converges to the SAME OIDC-enabled values already live, so it prints
+`unchanged` instead of reverting the gateway and restarting it, then
+having `oidc-enable` immediately re-apply OIDC and restart it a second
+time.
+
+### 4. Realm — `realm`
+
+`install.sh realm` reconciles the Keycloak realm, both clients, their
+mappers, the two groups and the optional test user against
+`infra/dev-install/keycloak/realm-agents-jukebox.json`, per resource
+(GET → merge → PUT) through the Keycloak admin API — never
+`partialImport`, which regenerates client UUIDs and secrets on every
+run (`docs/project/lessons.md`). See
+[`keycloak-configuration.md`](keycloak-configuration.md) for what the
+realm and clients actually contain; that document stays the UI
+reference, the recipe is just another way to reach the same end state.
+Redirect URIs, web origins and the post-logout URI attribute are
+unioned with whatever another install on the same realm already added,
+never pruned.
+
+### 5. Gateway service credential — `oidc-secret`
+
+Reads the `agents-jukebox-gateway` client's current secret from the
+admin API and relays it straight into the `agents-jukebox-oidc` Secret
+— the value only ever exists as pipe bytes between two processes, never
+a shell variable or an argument (`infra/dev-install/lib/keycloak.sh`).
+Restarts the console Deployment on an actual change only, since its
+OIDC token cache would otherwise keep replaying the old credential.
+
+### 6. Enable gateway OIDC — `oidc-enable`
+
+Re-converges the same gateway release with the OIDC block added
+(issuer, audience `agents-jukebox-gateway`, and all three role keys set
+to an explicit empty string — the chart's TOML serializer drops a bare
+empty value entirely, which would silently re-enable the compiled
+`openshell-admin`/`openshell-user` role defaults; see
+[`keycloak-configuration.md` § Enabling the gateway's OIDC mode](keycloak-configuration.md#enabling-the-gateways-oidc-mode)).
+Confirms the gateway's own log line announcing OIDC is on before
+returning.
+
+### 7. Console secrets — `console-secrets`
+
+Generates the PostgreSQL password and the session-signing secret only
+if they don't already exist, from `/dev/urandom` (not `openssl`, which
+the operator's host doesn't have). An existing secret is left alone and
+checked only by byte length and the absence of a trailing newline
+(`tail -c1 | wc -l` = 0) — never decoded and printed (`od -c`, used by
+older hand-run installs, prints the value and is no longer used
+anywhere in this repo).
+
+### 8. Console release — `console`
+
+Installs/upgrades the `agents-jukebox` release: the image tag (and
+digest, when pinned),
+`console.openshell.gatewayUrl` pointed at the in-cluster
+`openshell.$NS.svc.cluster.local:8080` Service (the chart's own default
+hardcodes the `openshell` namespace, which is wrong whenever `$NS`
+isn't literally `openshell`), the namespace's uid for
+`podSecurityContext.fsGroup`, both storage classes, and the Keycloak
+issuer/client id/public URL. Waits for the Deployment to roll out.
+
+### 9. Providers (user-only, never scripted)
+
+Provider credentials are never created, read or relayed by
+`install.sh` (invariant 3, ADR-012) — only a human, in their own shell,
+runs [`infra/dev-install/providers.md`](../../infra/dev-install/providers.md):
+add the gateway via device-code login, then create the `github`
+provider and the five MaaS providers. Neither of the remaining steps
+(`profiles`/`verify`) needs a provider to exist, so `install.sh all`
+runs straight through them and prints this pointer only at the very
+end, as a reminder.
+
+### 10. Provider profiles — `profiles`
+
+Converges the six platform provider profiles
+(`infra/openshell/profiles/*.yaml`, MaaS host substituted from
+`MAAS_HOST`) against the gateway, through the console pod's own ops CLI
+— the recipe never talks to the gateway's SDK directly, since only the
+console pod holds the service credential (invariant 4). See
+[§ Re-seeding profiles](#re-seeding-profiles-after-an-image-bump).
+
+### 11. Verify — `verify`
+
+Automated checks; the browser login and the checks
+[§ Fresh-namespace walk-through](#fresh-namespace-walk-through) lists
+stay manual.
+
+## Upgrading from a 0.3.x install
+
+`install.sh console` always runs `helm upgrade --install --reset-values`
+(never `--reuse-values`), so two things that a pre-#118 install may
+have been relying on now need to be explicit in the params file rather
+than inherited from a previous release:
+
+- **`console.image.tag` has no chart default any more** — a
+  render or upgrade with no tag set fails loudly instead of resolving
+  to the stale `"0.3.3"` default that pointed at an image that doesn't
+  exist. Set `CONSOLE_TAG` in the params file.
+- **The shared-claim values and the git provider name value are gone**
+  from the chart (#83); an old overlay still carrying them is ignored,
+  not rejected.
+
+## PostgreSQL
+
+For the default in-cluster database, `install.sh console-secrets`
+(#118) generates and applies the password Secret for you (see
+[§ Install order step 7](#7-console-secrets--console-secrets)) — the
+manual form below is only needed for a database outside this recipe's
+scope, or when installing by hand. Pre-create the password Secret
+before `helm install`/`upgrade` either way — the chart never templates
+a password value (invariant 3):
+
+```sh
+openssl rand -hex 24 | tr -d '\n' | oc -n "$NS" create secret generic agents-jukebox-postgresql \
+  --from-file=password=/dev/stdin
+```
+
+Values (all under `postgresql.*` unless noted; the last row is console keys):
+
+| Key | Meaning |
+|---|---|
+| `postgresql.enabled` | `true` = in-cluster StatefulSet; `false` = external database via `externalUrlSecret` |
+| `postgresql.image.{repository,tag,digest}` | Red Hat sclorg `rhel9/postgresql-16`, pinned by digest |
+| `postgresql.database` / `postgresql.username` | Non-secret identifiers |
+| `postgresql.existingSecret` / `existingSecretPasswordKey` | Pre-created Secret NAME + key holding the password |
+| `postgresql.persistence.{size,storageClass}` | PVC size/class (`volumeClaimTemplate data`) |
+| `postgresql.externalUrlSecret.{name,key}` | Pre-created Secret holding the full `postgresql://` URL (external case only) |
+| `console.database.{mountPath,poolMax}` | Where the console mounts the DB Secret; `DATABASE_POOL_MAX` |
+| `console.database.{statementTimeoutMs,idleTxTimeoutMs,queryTimeoutMs}` | The workload pool's timeouts (#181, `DATABASE_STATEMENT_TIMEOUT_MS` 10000 / `DATABASE_IDLE_TX_TIMEOUT_MS` 5000 / `DATABASE_QUERY_TIMEOUT_MS` 30000): `statement_timeout`/`idle_in_transaction_session_timeout` ride the startup packet as server GUCs (`statement_timeout` also bounds the per-user create lock's `FOR NO KEY UPDATE` wait), `query_timeout` is a client-side read timer — safe because the backend never pipelines queries. Migrations are exempt: the backend runs them on a dedicated pool with `statement_timeout=0` (startup `options` GUC, no client query timer) so the advisory-lock wait and migration DDL stay unbounded. All three fail loud on a non-positive-integer; nil-safe chart keys (absent → the backend defaults). |
+
+External alternative: set `postgresql.enabled=false` and
+`postgresql.externalUrlSecret.name` to a Secret whose `key` (default
+`url`) holds the full URL — append `?sslmode=verify-full` to the URL
+itself for a database reachable over the network. The console passes
+the URL to `pg@8.23.1`, whose connection-string parser
+(`pg-connection-string@2.14.1`) verifies the server certificate and
+hostname against Node's bundled CA store by default (`require` and
+`verify-ca` behave the same today but print a deprecation warning —
+use `verify-full`). A database with a private/self-signed CA needs
+that CA inside the console pod via `sslrootcert=<mounted path>`, which
+the chart does not yet support (no CA ConfigMap/Secret mount,
+`NODE_EXTRA_CA_CERTS` not templated) — open an issue for that before
+pointing the console at such a database; do not use
+`sslmode=no-verify` or `uselibpqcompat=true&sslmode=require`. TLS to
+PostgreSQL beyond a publicly-trusted server certificate is out of
+scope for the default in-cluster install (verify on cluster /
+follow-up).
+The chart has no separate `sslmode` value — it is part of the URL.
+
+```sh
+read -rsp 'PostgreSQL URL: ' DB_URL; echo
+printf '%s' "$DB_URL" | oc -n "$NS" create secret generic agents-jukebox-db-url \
+  --from-file=url=/dev/stdin
+unset DB_URL
+```
+
+Setting both `postgresql.enabled=true` and `externalUrlSecret.name`, or
+neither, fails the render loudly. The chart has no `lookup`, so `helm
+install` succeeds even when a referenced Secret is missing: a missing
+volume Secret leaves the console pod in `ContainerCreating` (`FailedMount`
+event); a missing PG password leaves `agents-jukebox-postgresql-0` in
+`CreateContainerConfigError`. `oc -n "$NS" get events` names the Secret.
+
+The in-cluster image needs the `registry.redhat.io` pull secret present
+in the release namespace; the OpenShift global pull secret normally
+covers this (confirm in [§ Fresh-namespace walk-through](#fresh-namespace-walk-through)
+if the PostgreSQL pod shows `ImagePullBackOff`). The `data-<release>-postgresql-0`
+PVC is **retained on uninstall** (no `volumeClaimTemplates` cleanup) —
+delete it manually to fully tear down a release. The migration step
+alone is safe under multiple pods: the migration runner serialises on
+a Postgres advisory lock, so the first console pod to reach
+`runMigrations` wins and the rest no-op — this does not lift the
+`replicaCount: 1` requirement from [§ Console topology](#console-topology)
+(#101), which is about the in-memory session/ticket state, not
+migrations. The first console pod may restart a few times until
+PostgreSQL's readiness probe passes — this is expected, not a failure.
+
+## Re-seeding profiles after an image bump
+
+The six platform provider profiles are baked at install time and do not
+pick up a later profile YAML edit on their own. Re-converge an
+already-deployed console to the repo's current desired state with the
+backend's own ops CLI (`apps/backend/src/ops/`, #118), run inside the
+console pod exactly as `install.sh` runs it:
+
+```sh
+./infra/dev-install/install.sh -p logs/dev-install/<ns>.env profiles
+```
+
+or, equivalently, `oc -n "$NS" exec -i deploy/agents-jukebox-console -c
+console -- node apps/backend/dist/ops/cli.js profiles`, fed the six
+repo YAMLs as a JSON array on stdin (see `infra/dev-install/lib/ops.sh`)
+if you'd rather not touch the params file. It is safe to re-run any
+number of times: it converges per-resource (create/update/leave alone)
+rather than deleting and re-creating everything on every call.
+
+This is deliberately **operator-invoked, never wired into console
+startup** — provider profiles and templates are not seeded by
+`apps/backend/src/index.ts` on boot (the harness CATALOG is the one
+exception: its five rows are inserted INSERT-ONLY at boot from
+`DEFAULT_HARNESS_CATALOG`, never updating an existing row). An
+automatic reseed on every pod start would mean a profile edit
+mid-rollout silently changes what's live for in-flight sandboxes with
+no operator in the loop; re-seeding stays a decision someone makes, not
+a side effect of a deploy.
+
+There is no equivalent step for agent sandboxes (#80, ADR-010
+amendment): an agent's create request is composed inline, from the
+harness catalog and the shared-env ConfigMap, at the moment the sandbox
+is created or recreated (`agents/runtime.ts`'s `createSandbox`) — never
+from a baked template. The catalog rows are seeded INSERT-ONLY at boot
+(never clobbering an admin edit), so a release that bumps
+`DEFAULT_HARNESS_CATALOG` does not change an existing deployment's rows:
+apply the new image/resources with `PUT /api/admin/harnesses/:key` (or
+delete the row and restart to re-seed); the pod log warns once per
+divergent key at boot. A harness-catalog image pin bump therefore needs
+the admin PUT above (a rollout alone does not apply it — the insert-only
+seed never updates an existing row), and it only affects *new* or
+*recreated* sandboxes. A shared-env change (the two optional MaaS
+inference keys, `JUKEBOX_LLM_BASE_URL` and `JUKEBOX_LLM_MODEL` — #70;
+`overview.md` § Inference wiring; filled in by dev-install's
+`cluster.sh step_console` from `MAAS_HOST`/`MAAS_MODEL`) takes effect on
+the next console rollout with no re-seed step at all, and only affects
+*new* or *recreated* sandboxes — ADR-006's existing consequence,
+unchanged.
+
+## Console login (Keycloak)
+
+The console is an OIDC relying party of the same Keycloak realm the
+gateway uses (`docs/architecture/keycloak-configuration.md` covers the
+realm/client/mapper setup — the console client's redirect URI,
+post-logout redirect URI and web origin all key off the Route host).
+Pre-create the session-signing Secret before `helm install`/`upgrade` —
+the chart never templates a secret value (invariant 3):
+
+```sh
+openssl rand -base64 48 | tr -d '\n' | oc -n "$NS" create secret generic agents-jukebox-session \
+  --from-file=session-secret=/dev/stdin
+```
+
+Values (all under `console.auth.*` unless noted):
+
+| Key | Meaning |
+|---|---|
+| `console.auth.issuer` | Keycloak realm issuer URL (`AUTH_ISSUER`) — no safe default; empty fails the console at startup |
+| `console.auth.publicUrl` | Console origin, no path (`AUTH_PUBLIC_URL`) — no safe default; empty fails the console at startup |
+| `console.auth.clientId` | Console client id (`AUTH_CLIENT_ID`), default `agents-jukebox-console` |
+| `console.auth.adminGroup` | Group granting the console's `admin` role (`AUTH_ADMIN_GROUP`), default `agents-jukebox-admins` |
+| `console.auth.sessionHours` | Session cookie lifetime in hours (`AUTH_SESSION_HOURS`), default `8`, range 1..24 |
+| `console.auth.sessionSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the HS256 session-signing secret (≥32 chars) |
+| `console.auth.clientSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the IdP client secret — empty `secretName` = public client (PKCE, no secret) |
+| `console.auth.mountPath` | Where the console mounts the auth Secret(s), default `/etc/agents-jukebox-auth` |
+| `console.logLevel` | Backend pino log level (`LOG_LEVEL`), default `info`; cookie/authorization headers are redacted at every level |
+
+**Public vs confidential client.** Public is the default: no Secret,
+Keycloak *Client authentication* off, the backend sends `client_id` in
+the token request, and the backend always sends PKCE S256 — but the
+Keycloak client must also be set to *require* it (Client details →
+Advanced → Proof Key for Code Exchange Code Challenge Method = `S256`,
+see `keycloak-configuration.md` § Console client); do not rely on an
+unverified "enforced by default" assumption. Confidential: *Client
+authentication* on, copy its secret into Secret
+`agents-jukebox-console-client` key `client-secret`, set
+`console.auth.clientSecret.secretName`; the backend then authenticates
+with HTTP Basic (`client_secret_basic`) — not yet verified against RHBK
+(verify on cluster).
+
+```sh
+read -rsp 'agents-jukebox-console client secret: ' CONSOLE_SECRET; echo
+printf '%s' "$CONSOLE_SECRET" | oc -n "$NS" create secret generic agents-jukebox-console-client \
+  --from-file=client-secret=/dev/stdin
+unset CONSOLE_SECRET
+```
+
+`console.auth.publicUrl` must equal the browser origin = the Route host
+(`https://`): it is the redirect URI base, the post-login/post-logout
+target and the CSRF Origin check. A port-forward cannot log in (`NOTES`
+says so).
+
+`helm template`/`install` without `console.auth.issuer` and
+`console.auth.publicUrl` set still renders (the chart does not `fail`
+on them — unlike the PostgreSQL exactly-one-of guard above), but
+`NOTES.txt` prints a warning and the console container fails fast at
+startup (`loadAuthConfig` requires both). The session is a stateless
+signed cookie (ADR-011 as amended by issue #74) — no server-side
+revocation, no refresh; expiry forces re-login. See
+[§ Console topology](#console-topology) for the single-replica
+constraint this depends on (`/term` tickets are in-memory per pod).
+
+**Logout.** See
+[`keycloak-configuration.md` § Logout](keycloak-configuration.md#logout)
+for the flow; cancelling the Keycloak confirmation leaves the SSO
+session alive, so the next "Log in with SSO" signs in without a
+password prompt.
+
+### Login symptoms
+
+| Symptom | Cause / fix |
+|---|---|
+| Pod log `ERR: required environment variable AUTH_ISSUER is missing or empty` (or `AUTH_PUBLIC_URL`) | `console.auth.issuer` / `publicUrl` unset |
+| Pod log `ERR: AUTH_SESSION_SECRET_PATH must contain at least 32 characters` | session Secret value too short |
+| Pod `ContainerCreating`, event `FailedMount … secret "…" not found` | a pre-created Secret is missing |
+| Keycloak page "Invalid parameter: redirect_uri" | `$PUBLIC_URL/api/auth/callback` not in the client's Valid redirect URIs |
+| Back on the login page with "The identity provider is unavailable" (`?auth_error=idp_unavailable`) | discovery failed from the pod: issuer unreachable from the cluster or discovery `issuer` ≠ `console.auth.issuer` |
+| "Sign-in failed" (`login_failed`) | token exchange or ID-token check failed: client type mismatch (confidential client without `clientSecret`, or the reverse), ID token not RS256; console log names the step |
+| "The sign-in request could not be verified" (`state_mismatch`) | browser origin ≠ `console.auth.publicUrl` (state cookie not returned) |
+| Logged in but no admin | groups mapper *Add to ID token* off (log line: `id token carries no groups claim — check the console client groups mapper "Add to ID token"`) or user not in `agents-jukebox-admins`; groups refresh at next login |
+| Logout ends on Keycloak "Invalid redirect uri" | `$PUBLIC_URL/` missing from Valid post-logout redirect URIs |
+| `403 origin_mismatch` on log out / terminal | page loaded from an origin other than `console.auth.publicUrl` |
+
+## Gateway service credential
+
+| Key | Meaning |
+|---|---|
+| `console.openshell.gatewayUrl` | Gateway gRPC URL (`OPENSHELL_GATEWAY`); default `https://openshell.openshell.svc.cluster.local:8080`, set `https://openshell.$NS.svc.cluster.local:8080` in any other namespace |
+| `console.openshell.clientTlsSecretName` | mTLS client cert Secret (`openshell-client-tls`, certgen-created) |
+| `console.openshell.oidc.{issuer,clientId,audience}` | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_AUDIENCE` |
+| `console.openshell.oidc.{secretName,secretKey}` | Secret `agents-jukebox-oidc`, key `client-secret` → `OIDC_CLIENT_SECRET_PATH`, mounted under `console.openshell.oidc.mountPath` (`/etc/openshell-oidc`) |
+
+The OIDC env renders only when `secretName` is set; issuer, client id
+and secret path must be set together or the console refuses to start.
+An OIDC-mode gateway rejects mTLS-only calls (see the keycloak doc
+§ Gateway client).
+
+## Fresh-namespace walk-through
+
+Follow [`infra/dev-install/README.md`](../../infra/dev-install/README.md):
+`./infra/dev-install/install.sh all`, then the providers (step 9), then
+its § Manual acceptance. `install.sh verify` covers the automated checks
+(pods Ready, Route admitted, gateway OIDC log line, `/api/health` 200,
+`/api/ready` 200 (readiness: the DB answers, #182), `/api/auth/me` 401,
+`/api/auth/login` 302 to the realm, profiles
+6/6). The recipe was trialled end to end on a fresh namespace
+in 2026-10 (#118, PR #127; `docs/project/status.md`).
+
+Checks the README does not list, worth doing on a new cluster:
+
+- the console reaches the issuer from inside the pod:
+  `oc -n "$NS" exec deploy/agents-jukebox-console -- node -e
+  "fetch(process.env.AUTH_ISSUER + '/.well-known/openid-configuration').then((r) => console.log(r.status))"`
+  → 200;
+- `curl -fsS "$PUBLIC_URL/api/auth/info"` →
+  `{"mode":"oauth","oauthLoginUrl":"/api/auth/login"}`;
+- in the browser, after the SSO login: the username is in the masthead,
+  the Administration page opens, `$PUBLIC_URL/api/agents` returns
+  200 JSON (console → gateway over mTLS + bearer), and user menu → Log
+  out passes through Keycloak's logout confirmation page back to the
+  login page.
+
+### Record the run
+
+Record the result in `docs/project/status.md` § Dev cluster state (date,
+namespace, image, gateway version, login user and roles, doc gaps fixed
+or filed), and fix every doc gap found in the README or this file.
+
+### Teardown
+
+```sh
+helm -n "$NS" uninstall agents-jukebox
+helm -n "$NS" uninstall openshell   # removes its cluster-scoped openshell-node-reader-$NS objects
+oc delete project "$NS"             # also deletes the retained data-agents-jukebox-postgresql-0 PVC
+```
+
+Also see
+[§ Upgrading a release that rendered `repos-pvc`](#upgrading-a-release-that-rendered-repos-pvc)
+for the `repos-pvc` claim an upgraded namespace still holds.
+
+Also remove the three `$PUBLIC_URL` entries from the console client.
+
+## Upgrading a release that rendered `repos-pvc`
+
+The `repos-pvc` template is gone (#83). The live claim carries
+`helm.sh/resource-policy: keep`, so `helm upgrade` does not delete it:
+Helm simply stops tracking it, and it keeps counting against
+`storageQuota`. Deleting it destroys the shared repositories, so it is a
+separate data decision that needs the data owner's approval for the
+claim itself; no sandbox cleanup implies it.
+
+A pod listing cannot clear the claim: a stopped sandbox has no pod, but
+its `Sandbox` custom resource keeps its volumes and its next Start
+mounts them again. Keep the claim unless all three hold:
+
+1. [§ Storage check](#storage-check) reads both kinds successfully and
+   no row lists `repos-pvc` under `claims`;
+2. every sandbox the gateway lists in **every** workspace has exactly
+   one `Sandbox` row with its `id`, and that row has `selectable: true`.
+   The gateway must be the one the runbook's Prerequisites tie to
+   `$NS`; otherwise the inventory is **unknown**.
+   List them with the [§ Discovery](#discovery-read-only) command after
+   adding `--all-workspaces` to the `sandbox list` options (after
+   `sandbox list`, next to `--page-size`: it belongs to that subcommand,
+   not to the global options before it), and follow every page. It
+   overrides the `--workspace` that stays on the line and needs gateway
+   platform-admin rights (an operator principal or the gateway's admin
+   role): `PermissionDenied` or any other failed page leaves the
+   inventory **unknown**, never partial or empty. The CLI cannot show
+   what any other sandbox would mount, so it counts as still
+   referencing the claim: resolve it first (an agent's through the
+   console, anything else through
+   [§ Operator runbook](#operator-runbook-foreign-or-legacy-gateway-sandboxes));
+3. the data owner approves deleting the claim.
+
+```sh
+oc -n "$NS" delete pvc repos-pvc
+```
+
+`helm rollback` to a revision that still rendered it re-adopts the same
+claim: verified live on 2026-10-26 (rev 29 upgrade, rev 30 rollback to 28),
+the UID and creationTimestamp were unchanged and Helm logged
+`resource exists on cluster but not in original release, using cluster state as baseline`
+(see `docs/project/lessons.md`, "A chart upgrade that drops a PVC template
+carrying `helm.sh/resource-policy: keep`"). `oc delete project "$NS"` removes
+it with everything else.
+
+## Operator runbook: foreign or legacy gateway sandboxes
+
+The console reaches gateway sandboxes only through the agent routes;
+the #83 cutover retired every generic sandbox route. Two cases need the
+`openshell` CLI: a **foreign-name conflict** (an agent start, stop,
+recreate or delete answers 409 `sandbox_name_conflict`: another
+gateway resource holds the agent's stored sandbox name) and
+**pre-agent legacy sandboxes** (worker/clone sandboxes from before the
+agent console, invisible to it). Everything here is read-only except
+one manual, separately approved single-name delete. Contracts are
+pinned to OpenShell 0.1.5: the CLI's
+<https://docs.nvidia.com/openshell/v0.1.5/how-it-works/sandboxes/overview.md>
+and the Kubernetes driver's storage model,
+<https://github.com/NVIDIA/OpenShell/blob/v0.1.5/crates/openshell-driver-kubernetes/README.md#workspace-persistence>.
+
+### Prerequisites
+
+- An `openshell` CLI matching the gateway, and an explicitly chosen
+  **registered gateway name** and **workspace** (the console's
+  `console.openshell.workspace`, default `default`): every command
+  passes both, because `--workspace` otherwise silently defaults.
+- Proof that this registered gateway is the release in `$NS`: the
+  endpoint `openshell gateway list` shows for that name must reach
+  `svc/openshell` in `$NS`, through a port-forward to that service you
+  started yourself (dev install: the port-forward in providers.md
+  below) or a Route or other forwarding you have verified ends there.
+  Equal gateway ids prove nothing here: every default install uses the
+  id `openshell`. If you cannot confirm it, every result below is
+  **unknown** and every claim stays.
+- Normal operator/admin gateway credentials; for the dev install only,
+  the login and port-forward steps are in
+  [infra/dev-install/providers.md](../../infra/dev-install/providers.md).
+  Do not weaken TLS verification: never pass `--gateway-endpoint` or
+  `--gateway-insecure`.
+- A shell without the CLI's endpoint and TLS overrides: run
+  `unset OPENSHELL_GATEWAY_ENDPOINT OPENSHELL_GATEWAY_INSECURE` first
+  (do not print the environment to check). An exported endpoint
+  replaces the registered gateway's stored address while the CLI still
+  presents that gateway's credentials, and the second variable turns
+  certificate verification off.
+- `oc` read access to `$NS`, where the gateway keeps its `Sandbox`
+  custom resources, pods and non-secret config (§ Console topology).
+- A console admin session for the inventory below. The console cookie
+  authenticates `/api/*` on the console only; it is never a gateway
+  credential.
+- A maintenance window: no competing create, recreate or rename while
+  you work, because discovery pages and the delete are not one
+  transaction.
+
+### Discovery (read-only)
+
+List the chosen gateway and workspace one page at a time. The `jq`
+program projects inside the pipe, so the raw CLI JSON (annotations,
+diagnostics) never reaches a terminal or a file; it keeps `id`, `name`,
+`workspace`, `phase`, the two ownership labels (`kind` =
+`agents-jukebox.io/kind`, `agent` = `agents-jukebox.io/agent`, `null` =
+absent; gateway labels, not Kubernetes labels) and `next_page_token`.
+
+```sh
+GATEWAY='REPLACE-ME'     # registered gateway NAME, not its URL
+WORKSPACE='REPLACE-ME'   # the console's workspace
+PAGE_TOKEN=''            # empty for page 1, then the previous page's next_page_token
+openshell --gateway "$GATEWAY" --workspace "$WORKSPACE" sandbox list \
+  -o json --page-size 100 --page-token "$PAGE_TOKEN" \
+  | jq -en 'input
+      | if (.sandboxes | type) == "array" and (.next_page_token | type) == "string"
+           and all(.sandboxes[]; (.id | type) == "string" and (.name | type) == "string")
+        then {next_page_token, sandboxes: [.sandboxes[] | {id, name, workspace, phase,
+               kind: .labels["agents-jukebox.io/kind"], agent: .labels["agents-jukebox.io/agent"]}]}
+        else error("not a sandbox list response") end' \
+  || echo 'list FAILED or malformed: NOT an empty inventory' >&2
+```
+
+Repeat with `PAGE_TOKEN` set to the printed `next_page_token` until it
+is empty; the first page is not the inventory. Empty, invalid or
+wrongly shaped input makes `jq` exit non-zero, so a failed login or CLI
+error prints the warning, never an empty list. `"sandboxes": []` means
+an empty workspace only when `WORKSPACE` is the console's workspace and
+every row carries that `workspace`.
+
+Then read the console's complete inventory, signed in as an admin:
+`$PUBLIC_URL/api/auth/me` must list `admin` in `roles` (a non-admin
+session also gets a valid array, but only the agents it can see), then
+`$PUBLIC_URL/api/agents` returns a plain array (no pagination) of agent
+summaries with `id` and `sandboxName`. An error object, a login page or
+a non-admin session is not "no agents". Scripted, use an existing
+protected cookie jar (`curl -b`; never a token, cookie value or password
+on argv) and require `jq -e 'type == "array"'`.
+
+### Candidate rules (advisory, not authorization)
+
+A row carrying `agents-jukebox.io/kind=agent` or any
+`agents-jukebox.io/agent` binding is console-managed: normal agent
+lifecycle, never generic cleanup. Match rows to console rows: `agent`
+equal to a console `id` is that agent's own sandbox; a row named like a
+console `sandboxName` but with another or no `agent` binding is the
+conflict case; a row with neither label and a name no console row has
+is a legacy candidate. A missing label, a missing name prefix or
+absence from one list never proves a sandbox is orphaned. On ambiguous
+metadata, such as an ownership label matching no console row or `kind`
+without `agent`, stop and escalate to the owners.
+
+### Foreign-name conflict (409 `sandbox_name_conflict`)
+
+The console's label guard (`assertOwnedByAgent` in
+`apps/backend/src/agents/runtime.ts`) answers 409 when the resource
+holding the agent's stored name does not carry this agent's binding.
+Record the agent's `id` and `sandboxName` from the current console row,
+then read that exact resource with the same projection (the raw detail
+JSON also carries the full sandbox policy):
+
+```sh
+AGENT_SANDBOX='REPLACE-ME'   # sandboxName from the console row (agent-<13 hex>)
+openshell --gateway "$GATEWAY" --workspace "$WORKSPACE" sandbox get "$AGENT_SANDBOX" -o json \
+  | jq -en 'input
+      | if (.id | type) == "string" and (.name | type) == "string"
+        then {id, name, workspace, phase,
+              kind: .labels["agents-jukebox.io/kind"], agent: .labels["agents-jukebox.io/agent"]}
+        else error("not a sandbox response") end' \
+  || echo 'get FAILED or malformed: not proof the name is free' >&2
+```
+
+`agent` equal to the console row's `id` (the agent id, not the gateway
+`id` above) is this agent's own sandbox: normal lifecycle, not a
+foreign remedy. `agent` and `kind` both `null` is a
+foreign resource: run [§ Storage check](#storage-check) for it and
+propose it for § Remedy. Any other combination is ambiguous: stop and
+escalate. Once § Remedy confirms the resource is gone, retry the
+original console action.
+
+### Pre-agent legacy sandboxes
+
+Legacy candidates are discovery rows with neither ownership label whose
+name no console row has; they never appear in `GET /api/agents`.
+Record each one's `id`, `name`, `workspace` and `phase`, run
+[§ Storage check](#storage-check) for it, and confirm each exact
+candidate individually with its owner before § Remedy. Never select
+candidates by name prefix or selector.
+
+### Storage check
+
+The CLI cannot show a sandbox's volumes (0.1.5 `sandbox get -o json`
+has no volume list), and a stopped sandbox has no pod. Its `Sandbox`
+custom resource holds them: Start reuses that resource's saved pod
+volume list (and refuses a resource without one), and delete removes
+the resource together with the storage it owns (driver README above).
+
+First fix the gateway's own id and where its driver looks: the driver
+starts or deletes only a resource labelled with that id
+(`openshell.ai/gateway-id`), and in `shared` mode looks only in its
+configured namespace. Take both from the OpenShell release's
+non-secret config, never from a `Sandbox` resource, a token or a
+credential file:
+
+```sh
+oc -n "$NS" get configmap openshell-config -o json \
+  | jq -enr 'input
+      | if .kind == "ConfigMap" and (.data["gateway.toml"] | type) == "string"
+           and .data["gateway.toml"] != ""
+        then .data["gateway.toml"] else error("no gateway.toml") end' \
+  | grep -nE '^\[|^(gateway_id|namespace|workspace_mode) = ' \
+  || echo 'config read FAILED or malformed: every row unknown' >&2
+```
+
+`openshell-config` is `<release full name>-config`; the release
+`openshell` has the full name `openshell` through the 0.1.5 chart's
+default `nameOverride` (a renamed release finds nothing: unknown). The
+filter prints only TOML table headers and lines starting with those
+three keys: a line filter over the chart's rendered TOML, not a TOML
+parser, so read each key under the nearest header above it. Expect,
+under `[openshell.drivers.kubernetes]`, exactly one `gateway_id`, one
+`namespace` equal to `$NS` and `workspace_mode = "shared"`, and under
+`[openshell.gateway.gateway_jwt]` one `gateway_id` with the same value
+(the chart defaults both to the release's full name). Another mode or
+namespace, a missing or repeated key, a key you cannot place under its
+header, the warning, or an id you cannot confirm with the gateway's
+administrator leaves every row below **unknown**. The id pins the
+driver's labels, not the server the CLI reaches: that is the endpoint
+check in Prerequisites.
+
+Then read the resources (stopped ones included) and the pods in `$NS`.
+The program reports claims only from the fields the driver uses: the
+`persistentVolumeClaim.claimName` of each saved pod volume (a pod's own
+volumes for pods) and the names in `volumeClaimTemplates`. A resource
+whose `metadata` is not an object with a non-empty string `name`, a
+`Sandbox` without a saved volume list, or a malformed label,
+annotation, volume or template entry fails the read of that whole
+kind. Missing labels or annotations only make a row unselectable, and
+a pod without volumes is valid and lists none.
+
+```sh
+GATEWAY_ID='REPLACE-ME'   # the single value confirmed above
+for KIND in sandboxes.agents.x-k8s.io pods; do
+  oc -n "$NS" get "$KIND" -o json \
+    | jq -en --arg gw "$GATEWAY_ID" '
+        def obj: if . == null then {} elif type == "object" then . else error("bad metadata") end;
+        def meta: if type == "object" and (.name | type) == "string" and .name != ""
+            then . else error("no resource name") end;
+        def claims: map(if type != "object" then error("bad volume")
+            elif .persistentVolumeClaim == null then empty
+            elif (.persistentVolumeClaim | type) == "object"
+                 and (.persistentVolumeClaim.claimName | type) == "string"
+            then .persistentVolumeClaim.claimName
+            else error("bad volume claim") end) | unique;
+        input
+        | if (.items | type) == "array" then . else error("not a list") end
+        | [.items[] | (.metadata | meta) as $m
+           | if .kind == "Sandbox" then
+               ($m.labels | obj) as $l | ($m.annotations | obj) as $a
+               | {kind, name: $m.name, id: $l["openshell.ai/sandbox-id"],
+                  selectable: (($l["openshell.ai/sandbox-id"] | type) == "string"
+                    and $a["openshell.ai/sandbox-id"] == $l["openshell.ai/sandbox-id"]
+                    and $l["openshell.ai/managed-by"] == "openshell"
+                    and $l["openshell.ai/gateway-id"] == $gw),
+                  claims: (.spec.podTemplate.spec.volumes
+                    | if type == "array" then claims else error("no saved volume list") end),
+                  claim_templates: (.spec.volumeClaimTemplates
+                    | if . == null then []
+                      elif type == "array" then map(.metadata.name
+                        | if type == "string" then . else error("bad claim template") end)
+                      else error("bad claim templates") end)}
+             elif .kind == "Pod" then
+               {kind, name: $m.name, claims: (.spec.volumes
+                 | if . == null then [] elif type == "array" then claims
+                   else error("bad pod volumes") end)}
+             else error("unexpected kind") end]' \
+    || echo "$KIND read FAILED or malformed: references unknown" >&2
+done
+```
+
+The candidate's retained storage is the one `Sandbox` row whose `id`
+(its `openshell.ai/sandbox-id` label) equals the candidate's gateway
+`id`, and only if that row has `selectable: true`: the labels the
+driver's own lookup needs (`managed-by=openshell` and this gateway's
+`gateway-id`) plus a `sandbox-id` annotation equal to the label. Its
+`claims` are claims it mounts but does not own (the delete leaves
+them); each `claim_templates` entry is a claim it owns, which the
+delete removes (spike S5 saw `workspace-<workspace>--<name>`; match it
+in `oc -n "$NS" get pvc`). No such row, more than one row with that
+`id`, `selectable: false`, or a failed or malformed read means its
+references are **unknown**, never "no volumes". The driver also checks
+the resource's namespace and UID against the gateway's record, which
+the CLI does not show: one selectable row in `$NS` is the closest check
+available here. Put the row, or "unknown", in the approval record and
+take every owned or unknown claim to its data owner first. This
+runbook never deletes a PVC; `repos-pvc` has its own decision in
+[§ Upgrading a release that rendered `repos-pvc`](#upgrading-a-release-that-rendered-repos-pvc).
+
+### Remedy (manual, per-resource approval)
+
+One resource at a time, inside the maintenance window, only after the
+checks above and an explicit approval that names the resource's gateway,
+workspace, `name` and `id` and settles its storage question. The block
+starts from `unset`, which also drops the CLI's endpoint and TLS
+overrides, and takes all four from that approval record, never from
+earlier shell state, then re-reads the live resource: it deletes only
+if `id`, `name` and `workspace` still match **and** it carries neither
+ownership label (labels that are not an object stop it too), so a
+stale value fails the check instead of deleting. The CLI deletes by
+name alone: another actor could re-take the name between the check and
+the delete, so this narrows the race but never closes it.
+
+```sh
+unset GATEWAY WORKSPACE SANDBOX SANDBOX_ID OPENSHELL_GATEWAY_ENDPOINT OPENSHELL_GATEWAY_INSECURE
+GATEWAY='REPLACE-ME'      # all four from the approval record
+WORKSPACE='REPLACE-ME'
+SANDBOX='REPLACE-ME'      # exact sandbox name
+SANDBOX_ID='REPLACE-ME'   # its gateway id
+openshell --gateway "$GATEWAY" --workspace "$WORKSPACE" sandbox get "$SANDBOX" -o json \
+  | jq -en --arg id "$SANDBOX_ID" --arg name "$SANDBOX" --arg ws "$WORKSPACE" \
+      'input
+       | (.labels | if . == null then {} elif type == "object" then .
+                    else error("labels not an object") end) as $l
+       | .id == $id and .name == $name and .workspace == $ws
+         and ($l | has("agents-jukebox.io/agent") or has("agents-jukebox.io/kind") | not)' \
+  && openshell --gateway "$GATEWAY" --workspace "$WORKSPACE" sandbox delete "$SANDBOX"
+```
+
+Documenting this command does not grant or exercise it. Never use
+`--all`, several names, piped or looped deletes, `kubectl delete` as a
+bypass, quota changes or provider deletion. A returned delete is not
+completion (`deletion accepted; cleanup is pending`), and an
+already-absent name also reports success: confirm absence with an
+exact-name `sandbox get` until the CLI reports the sandbox as not found
+(a connection or authorization error is not absence), then repeat
+§ Storage check if a claim decision depends on it.
+
+## Fresh-cluster gotchas
+
+**SCC uid range is per namespace.** The OpenShell chart's default uid
+1000 is rejected by `restricted-v2` (`unable to validate against any
+security context constraint`). Step 3 (`gateway`) sets the gateway's
+`podSecurityContext.fsGroup` and `securityContext.runAsUser` to `null`
+so `restricted-v2` assigns the namespace's first uid (0.1.5 OpenShift
+doc; verified in a fresh namespace 2026-10-22, #109). Pinning that uid
+explicitly also works — the dev `openshell` release still does. The
+console's `console.podSecurityContext.fsGroup` takes the first uid
+step 1 (`namespace`) reads; its values default `1000790000` is the dev
+`openshell` range only. Sandbox pods and PostgreSQL need no override.
+
+**fsGroup makes CephFS RWX shareable** across pods without per-file
+chmod; a shared mount showed `0:1000790000`. `kubectl cp` cannot write
+into a `restricted-v2` CephFS mount — write through a shell in a pod
+instead.
+
+**Pre-created Secrets are not checked at install.** `helm install`
+succeeds even when a referenced Secret is missing (see § PostgreSQL /
+§ Console login above for the resulting pod states); `oc -n "$NS" get
+events` names the Secret.
+
+**Profiles: `openshell profile import --global`.** Without `--global` a
+profile lands workspace-scoped and the console's platform-scoped
+lookups miss it (`lessons.md`).
+
+**Providers before the create that references them.** A create naming
+a missing provider fails and consumes its requestId for 24 h
+(`lessons.md`).
+
+**A bad issuer crashes the gateway at boot.** See
+[`keycloak-configuration.md` § Operational gotchas](keycloak-configuration.md#operational-gotchas).
+
+**Cluster rebuilds are total.** A deleted cluster means reinstalling per
+[§ Install order](#install-order) and re-importing profiles/providers.

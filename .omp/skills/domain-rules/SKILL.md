@@ -1,93 +1,125 @@
 ---
 name: domain-rules
-description: Emauria's eight non-negotiable domain rules as a review checklist — neutrality, immutability, traceability, privacy, soft delete, error handling, i18n, API conventions. Preloaded into the implementer, blueprint-implementer and reviewer agents via their autoloadSkills frontmatter; load it when writing or reviewing code outside those agents.
+description: agents-jukebox's hard invariants and documentation rules as a review checklist — OpenShell-native agent sandboxes, agent volume + filesystem policy, credentials relayed never persisted, authenticated console and gateway, one image per harness, no ConfigMap/Secret mounts, backend-enforced authorization, PR-only git flow. Preloaded into the implementer, blueprint-implementer and reviewer agents via their autoloadSkills frontmatter; load it when writing or reviewing changes outside those agents.
 hide: true
 ---
 
-# Emauria Domain Rules — Review Checklist
+# agents-jukebox Domain Rules — Review Checklist
 
-These are the non-negotiable domain rules for the Emauria platform. Every code change must comply. Violations break the product's integrity.
+These are the non-negotiable rules for this repository. Every change must
+comply. Violations break the product's integrity.
 
-> **See also:** `docs/development/domain_rules.md` for the comprehensive human-readable guide with rationale and examples for each rule.
+> **See also:** the `AGENTS.md` invariants (numbered 1–8) and the ADRs in
+> `docs/architecture/adrs/` (ADR-010 to ADR-014 are the Phase 3
+> decisions) — these rules restate them as review checks. Verified
+> platform facts are in `docs/project/lessons.md`.
 
-## 1. Neutrality (Spec 01, 06, NFR-11)
+## 1. OpenShell-native agent sandboxes (ADR-001, invariant 1)
 
-In any code that generates, formats, or presents content to users:
+Agents run as OpenShell sandboxes on the gateway's Kubernetes driver.
+Never Apptainer-in-container, never plain pods bypassing OpenShell, never
+a create path that bypasses the OpenShell SDK.
 
-- No opinionated language, no superlatives, no recommendations
-- Only descriptive, factual summaries
-- Attribution patterns: "The authors report...", "The study found..."
-- No causal claims beyond what authors state
+**Check:** any sandbox-creation code path goes through the gateway facade
+(`apps/backend/src/gateway/`, the only runtime SDK import point). No local
+container runtimes, no direct pod creation.
 
-**Forbidden patterns in user-facing strings:** "best", "worst", "should", "must", "recommend", "superior", "inferior", "groundbreaking", "revolutionary", imperative mood in summaries, unqualified causal claims.
+## 2. Agent volume + filesystem policy (ADR-010, invariant 2)
 
-## 2. Immutability (Spec 11, 14)
+Every agent sandbox mounts its agent PVC at `/sandbox` (plus the optional
+shared volume at `/sandbox/shared/<name>`) AND carries a per-sandbox
+filesystem policy granting exactly those paths under `hard_requirement`.
+No create path skips the policy.
 
-These entities are immutable: their **snapshot** (what was requested, configured, generated or sent: inputs, configuration, owner and parent ids, content) is written at insert and **never modified**:
+**Check:** every create request the console composes includes the agent
+volume mount and the policy; `read_write` never contains `/`; policy
+changes trigger a recreate (filesystem policy is startup-only). A create
+without both is a high finding.
 
-- `SearchQuery`, `GenerationRun`, `PipelineRun`, `PDFReport`, `PodcastEpisode`, `AudioFile`, `Notification`
+## 3. Credentials never persisted (ADR-012, invariant 3)
 
-`GenerationRun`, `PipelineRun` and `Notification` rows also carry **execution columns**, written only through named repository functions: status and lifecycle (status, error message, attempt counter, start/complete/claim timestamps, the `updatedAt` liveness stamp), provenance and results recorded by the step that produces them, admin workflow (review, acknowledgement, supersede link, reminder stamp), owner interaction (read, dismissed, playback position) and soft-delete markers. `SearchQuery`, `PDFReport`, `PodcastEpisode` and `AudioFile` have no writer after insert. Writer inventory: `docs/development/data_model.md` *Immutable (No Updates Ever)*.
+Harness/LLM/tool credentials are never persisted by the console: not in
+the database, env, logs or chart values. They are relayed once to
+OpenShell providers and referenced by name afterwards. Secrets never go
+through `--env` or volume mounts — the Kubernetes driver does not support
+caller-selected ConfigMap/Secret mounts; do not add them (invariant 6).
 
-**Check:** No generic `update<Entity>(patch)` function and no PUT/PATCH route that writes a snapshot column; each write to an immutable row goes through a named function that sets execution columns only (e.g. `completePipelineRun`, `markGenerationRunRead`, `dismissNotification`). No database triggers; a Drizzle `$onUpdate` on `updatedAt` is allowed.
+**Check:** the relay route stores only `{name, provider_name, hosts,
+env_var}`; its body is excluded from request logging; a log-scrubber test
+exists; no secret value in backend code, migrations, sandbox env
+composition, chart values or config files. Shared non-secret env rides the
+inline spec `environment` only. A persisted or logged secret is a high
+finding.
 
-**Versioned entities** (edits create new versions, original preserved):
+## 4. Nothing unauthenticated (ADR-011, invariant 4)
 
-- `Summary`, `Pipeline` (config)
+Every `/api/*` route except `/api/health` and `/api/auth/*`, and every
+`/term` websocket upgrade, requires the Keycloak session (session JWT or
+single-use ticket). Backend-to-gateway uses the service credential.
 
-**Check:** The parent's `version` is incremented and each edit inserts an immutable snapshot into the sibling `*Versions` table (`docs/development/data_model.md` *Versioned (Edits Create New Versions)*); there are no `parentId` or `isBaseline` columns.
+**Check:** new routes register `authenticate` (or `requireAdmin`); the
+websocket rejects before upgrade; no anonymous path to the gateway in UI,
+backend or Helm values. An anonymous access path is a high finding.
 
-## 3. Traceability (Spec 11, 14)
+## 5. One image per harness (invariant 5)
 
-Every generated output must link back to:
+Harness images (`quay.io/guimou/<box>:<tag>`, pinned by digest in the
+catalog) are one per ccbox image. Never bundle harnesses into one image;
+never hardcode an image that belongs in catalog data.
 
-- Source articles (which DossierArticles were used)
-- Search parameters (which SearchQuery produced the results)
-- LLM model ID and generation timestamp
-- Voice IDs for TTS-generated content
+**Check:** harness-to-image mapping is data (catalog rows or
+`DEFAULT_HARNESS_TEMPLATES` until M10), not baked-in logic.
 
-**Check:** New Drizzle tables carry the audit fields their mutability class requires (`docs/development/data_model.md` *Standard Audit Fields*: mutable entities spread `auditFields` and `softDeleteFields`, append-only rows need only `created_at`). Generation code captures model ID and timestamp.
+## 6. Backend-enforced authorization (ADR-011, invariant 8)
 
-## 4. Privacy and Data Isolation (Spec 04, 10, 13)
+Every agent operation is authorized in the backend against owner,
+shared-with principals (user or group) and the admin group. The UI is
+never the only gate.
 
-- User uploads are **never shared** between users (even for the same article)
-- `DossierArticle` content is private to the dossier
-- Global `Article` stores only shared open-access content
-- No user data leaks across dossier boundaries
+**Check:** every agent route resolves the agent through the shared
+authorization helper before acting; route tests cover owner / shared user
+/ shared group / admin / stranger / unauthenticated. A route that trusts a
+client-supplied owner or role is a high finding.
 
-**Check:** Service queries always scope to `userId` and/or `dossierId`. No cross-user data access without explicit authorization check.
+## 7. Git permissions (`.omp/RULES.md`)
 
-## 5. Soft Delete (Spec 11)
+Committing is allowed without asking — on the correct branch per
+`CONTRIBUTING.md` (never `main`, never direct pushes to `dev`). Pushing to
+any remote and creating a PR ALWAYS require the user's explicit permission
+in the current conversation. NEVER force-push. NEVER amend and push a
+branch the user has already reviewed without asking again.
 
-- User and admin deletions are soft deletes (`deletedAt`/`deletedBy`), consistently across entities
-- Hard delete only via retention cleanup or GDPR erasure (the `DELETE /internal/users/:userId/data` routes, called per purged account by `services/user-service/src/jobs/account-cleanup.ts`; upload's route also has two live-user callers, see backend_patterns *GDPR user-data routes*)
-- Retention reapers exist for notifications (`notification-retention-reaper.ts`), uploaded files (`file-cleanup.ts`), user accounts (`account-cleanup.ts`) and pipeline runs (`run-retention-purge.ts`); every other soft-deletable per-user entity has none yet and its rows stay until account erasure (#895)
+**Check:** no push, no PR, no `git commit` on `main`/`dev`, no force-push
+in any agent instruction or code path. Issue closing is the user's.
 
-**Check:** User-facing delete routes set `deletedAt` and never issue a DELETE. Reads filter soft-deleted rows by default (`WHERE deleted_at IS NULL`); a read that deliberately counts them (e.g. cooldown, dedup) says so in a comment. A new hard delete lives in a `src/jobs/` reaper or an internal erasure route.
+## 8. Documentation is the project's memory (`docs/README.md`)
 
-## 6. Error Handling (Spec 15)
+`AGENTS.md` stays lean (index + invariants + instructions); knowledge lives
+in `docs/` pointed at from there. ADRs are admission-gated and superseded,
+never deleted. Verified platform facts go to `docs/project/lessons.md`.
+Spikes are recorded under `docs/project/spikes/`; an unrun spike gates the
+surfaces that depend on it (S11 gates the network allowlist composition).
 
-- Never fail silently — all errors logged (Pino) and user-notified
-- Never expose internal service names in error messages (no "LLM", "ElevenLabs", "Docling", "Redis", "Drizzle" in user-facing text)
-- Stream consumers: a message gets 3 attempts (`StreamConsumer` default `maxRetries = 3`), redelivered through pending-entry recovery, then goes to the DLQ; a `NonRetryableStreamError` goes to the DLQ at once. The entity is then marked failed and the user notified
-- Synchronous calls: no fixed retry number. Adapters use their type's primitive (`docs/development/backend_patterns.md` *External Service Adapters → Resilience Primitives*; the LLM adapter loop is the single retry layer, ADR-020); service-to-service calls use `internalFetch` or a dedicated `buildRetryFetch` budget, including `maxRetries: 0` on webhook-ack paths (*Service Clients*, #717)
-- Three error tiers: transient (auto-dismiss), action (persistent notification), system-wide (banner)
+**Check:** a behavior/design change updates `docs/architecture/`,
+`docs/project/status.md`, `lessons.md` and ADRs where admission applies;
+obsolete docs are removed. No gated surface built before its spike lands.
 
-**Check:** Catch blocks log errors and propagate user-friendly messages. No swallowed exceptions. No internal implementation details in error responses.
+## 9. UI pattern (ADR-013)
 
-## 7. No Hardcoded Strings (ADR-010, NFR-7)
+PatternFly 6 only, `pf-v6-` classes, `--pf-t--` tokens, no hardcoded
+colors; the shell and contexts follow `rh-aiservices-bu/sardeenz`; both
+themes verified; session token never in `localStorage`.
 
-- All user-facing text uses i18n keys (`react-i18next` frontend, `i18next` backend)
-- No hardcoded locale-sensitive formatting (dates, numbers)
-- `aria-label` values also translated
+**Check:** a UI diff with a `pf-v5`/bare `pf-` class, a hex color outside
+assets, or a new shell component that duplicates a sardeenz one is a
+finding.
 
-**Check:** No string literals in JSX/TSX that aren't i18n keys. No `new Date().toLocaleDateString()` without locale parameter.
+## 10. Verification discipline (`AGENTS.md` instructions)
 
-## 8. API Conventions (Spec 12)
+Lint + typecheck + tests before completing work; UI changes verified in
+the browser in both themes; sandbox behavior changes exercised against a
+real gateway, not mocks only.
 
-- All endpoints versioned under `/api/v1/`
-- Consistent error response shape: `{ error: { code, message, messageKey, correlationId, details? } }`, rendered by `errorHandlerPlugin` (`packages/shared-utils/src/fastify/error-handler.ts`)
-- Pagination: offset + total (`offsetPaginationSchema` / `offsetPaginatedResponseSchema`) for list UIs (#481, #482, #495); cursor (`applyCursorPagination`) for infinite feeds and internal batch scans
-- Zod schemas from `shared-schemas` for request/response validation
-
-**Check:** New routes follow versioned path pattern. Error responses use standard shape. List UIs use offset pagination with `total`; feeds and batch scans use cursor pagination.
+**Check:** completion claims carry gate evidence; a UI change without
+browser verification or a sandbox change without real-gateway exercise is
+a finding (stated as not-locally-verifiable when the runtime is absent).

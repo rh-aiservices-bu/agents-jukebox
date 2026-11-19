@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# lib/ops.sh — the `profiles` step and the `status` check used by
+# `verify` (#118). Both shell out to the backend's own ops CLI inside the
+# console pod (`node apps/backend/dist/ops/cli.js <profiles|status>`,
+# built in parallel by #115's workflow) — this script never talks to the
+# gateway directly and never prints a profile body, config value or env
+# (the CLI's own contract; we only relay its stdout). #80 (ADR-014
+# amended): the `templates` step is gone — every agent sandbox is created
+# inline (`agents/runtime.ts`), so there is nothing left to seed.
+
+ops_exec() {
+  oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
+    node apps/backend/dist/ops/cli.js "$@"
+}
+
+# Substitutes the MaaS host placeholder (`maas.invalid`) in every repo
+# profile YAML and converts the lot to the six-element JSON array the ops
+# CLI's `profiles` and `status` subcommands both read on stdin. No profile
+# value here is secret (profiles carry env var NAMES only, never credential
+# material — invariant 3). Shared by `step_profiles` and `ops_status` so
+# `status` diffs the same desired bundle `profiles` would converge to —
+# otherwise a converged install still fails `status` for want of its input.
+profile_bundle() {
+  local repo f
+  repo="$(repo_root)"
+  for f in "$repo"/infra/openshell/profiles/*.yaml; do
+    yq -o=json "$f" | jq --arg h "$MAAS_HOST" 'walk(if type == "string" then gsub("maas\\.invalid"; $h) else . end)'
+  done | jq -s .
+}
+
+step_profiles() {
+  log "==> step: profiles"
+  profile_bundle | ops_exec profiles
+}
+
+# Used by `verify`. Feeds the same desired profile bundle `step_profiles`
+# converges to, so `status` reports content drift, not just id presence.
+# Prints the CLI's own summary and propagates its exit code (0 = 6/6 and
+# 6/6, non-zero otherwise — the CLI's own contract).
+ops_status() {
+  profile_bundle | ops_exec status
+}

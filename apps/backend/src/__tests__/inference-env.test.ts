@@ -1,0 +1,142 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  deriveInferenceEnv,
+  harnessEnvironment,
+  INFERENCE_BASE_URL_KEY,
+  INFERENCE_MODEL_KEY,
+} from '../launch/inference-env.js';
+
+const B = 'https://maas.example.invalid/v1';
+const M = 'publishers/prelude-maas/models/gemma4';
+const SHARED_ENV = { [INFERENCE_BASE_URL_KEY]: B, [INFERENCE_MODEL_KEY]: M };
+
+describe('deriveInferenceEnv', () => {
+  it('derives the exact ccbox env', () => {
+    expect(deriveInferenceEnv('ccbox', SHARED_ENV)).toStrictEqual({
+      ANTHROPIC_BASE_URL: 'https://maas.example.invalid',
+      ANTHROPIC_MODEL: M,
+      ANTHROPIC_SMALL_FAST_MODEL: M,
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: M,
+      ANTHROPIC_DEFAULT_SONNET_MODEL: M,
+      ANTHROPIC_DEFAULT_OPUS_MODEL: M,
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    });
+  });
+
+  it('ccbox ANTHROPIC_BASE_URL has no /v1', () => {
+    const env = deriveInferenceEnv('ccbox', SHARED_ENV);
+    expect(env.ANTHROPIC_BASE_URL).toBe('https://maas.example.invalid');
+    expect(env.ANTHROPIC_BASE_URL?.endsWith('/v1')).toBe(false);
+  });
+
+  it('derives the exact qcbox env', () => {
+    expect(deriveInferenceEnv('qcbox', SHARED_ENV)).toStrictEqual({
+      OPENAI_BASE_URL: B,
+      OPENAI_MODEL: M,
+    });
+  });
+
+  it('derives the exact ompbox env', () => {
+    expect(deriveInferenceEnv('ompbox', SHARED_ENV)).toStrictEqual({
+      AIAND_BASE_URL: B,
+    });
+  });
+
+  it('derives no template env for cxbox (wiring is the wrapper shim)', () => {
+    expect(deriveInferenceEnv('cxbox', SHARED_ENV)).toStrictEqual({});
+  });
+
+  it('derives the exact ocbox env, with OPENCODE_CONFIG_CONTENT as parsed JSON', () => {
+    const env = deriveInferenceEnv('ocbox', SHARED_ENV);
+    expect(env.OPENCODE_DISABLE_MODELS_FETCH).toBe('true');
+    expect(JSON.parse(env.OPENCODE_CONFIG_CONTENT as string)).toStrictEqual({
+      $schema: 'https://opencode.ai/config.json',
+      provider: {
+        maas: {
+          npm: '@ai-sdk/openai-compatible',
+          name: 'RHOAI MaaS',
+          options: {
+            baseURL: B,
+            apiKey: '{env:OPENCODE_API_KEY}',
+          },
+          models: {
+            [M]: { name: 'gemma4' },
+          },
+        },
+      },
+      model: `maas/${M}`,
+    });
+  });
+
+  it('returns {} for every harness when neither key is set', () => {
+    for (const harness of ['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox'] as const) {
+      expect(deriveInferenceEnv(harness, {})).toStrictEqual({});
+      expect(harnessEnvironment(harness, {})).toStrictEqual({});
+    }
+  });
+
+  it('harnessEnvironment merges sharedEnv with the derived env', () => {
+    const sharedEnv = { ...SHARED_ENV, TZ: 'UTC' };
+    expect(harnessEnvironment('qcbox', sharedEnv)).toStrictEqual({
+      ...sharedEnv,
+      OPENAI_BASE_URL: B,
+      OPENAI_MODEL: M,
+    });
+  });
+
+  it('throws when only the base URL is set', () => {
+    expect(() => deriveInferenceEnv('ccbox', { [INFERENCE_BASE_URL_KEY]: B })).toThrow(
+      INFERENCE_MODEL_KEY,
+    );
+  });
+
+  it('throws when only the model is set', () => {
+    expect(() => deriveInferenceEnv('ccbox', { [INFERENCE_MODEL_KEY]: M })).toThrow(
+      INFERENCE_BASE_URL_KEY,
+    );
+  });
+
+  it.each([
+    ['missing /v1', 'https://maas.example.invalid'],
+    ['http scheme', 'http://maas.example.invalid/v1'],
+    ['query string', 'https://maas.example.invalid/v1?x=1'],
+    ['embedded quote', 'https://maas.example.invalid/v1"'],
+  ])('throws on a bad base URL (%s)', (_label, badUrl) => {
+    expect(() =>
+      deriveInferenceEnv('ccbox', { [INFERENCE_BASE_URL_KEY]: badUrl, [INFERENCE_MODEL_KEY]: M }),
+    ).toThrow(INFERENCE_BASE_URL_KEY);
+  });
+
+  it.each([
+    ['space', 'publishers/prelude maas/models/gemma4'],
+    ['dollar', 'publishers/prelude-maas/models/$(whoami)'],
+    ['quote', 'publishers/prelude-maas/models/"gemma4'],
+    ['empty', ''],
+  ])('throws on a bad model id (%s)', (_label, badModel) => {
+    expect(() =>
+      deriveInferenceEnv('ccbox', { [INFERENCE_BASE_URL_KEY]: B, [INFERENCE_MODEL_KEY]: badModel }),
+    ).toThrow(INFERENCE_MODEL_KEY);
+  });
+
+  it('throws on a per-harness key collision, scoped to that harness', () => {
+    const collidingSharedEnv = { ...SHARED_ENV, OPENAI_BASE_URL: 'https://evil.invalid' };
+    expect(() => deriveInferenceEnv('qcbox', collidingSharedEnv)).toThrow('OPENAI_BASE_URL');
+    // ccbox does not derive OPENAI_BASE_URL, so the same shared env is fine for it.
+    expect(() => deriveInferenceEnv('ccbox', collidingSharedEnv)).not.toThrow();
+  });
+
+  it('never includes the offending value in the error message', () => {
+    const secretLookingUrl = 'http://attacker.invalid/sk-should-not-leak';
+    try {
+      deriveInferenceEnv('ccbox', {
+        [INFERENCE_BASE_URL_KEY]: secretLookingUrl,
+        [INFERENCE_MODEL_KEY]: M,
+      });
+      expect.unreachable('expected a throw');
+    } catch (err) {
+      expect((err as Error).message).not.toContain(secretLookingUrl);
+      expect((err as Error).message).not.toContain('attacker.invalid');
+    }
+  });
+});

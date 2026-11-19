@@ -1,0 +1,308 @@
+import {
+  bindHarnessStore,
+  bindNetworkPolicyStore,
+  bindQuotasStore,
+  bindSharedRegistryStore,
+} from './admin/index.js';
+import {
+  bindAgentStore,
+  createAgentAccess,
+  createAgentRuntime,
+  createAgentVolumes,
+  createPresenceCollector,
+  loadAgentLimits,
+  loadAgentLockConfig,
+  loadAgentRuntimeConfig,
+  loadAgentVolumeConfig,
+} from './agents/index.js';
+import { loadPresencePacks } from './agents/presence/index.js';
+import { createApp } from './app.js';
+import {
+  bindAuthStores,
+  createOidcClient,
+  createTicketStore,
+  loadAuthConfig,
+} from './auth/index.js';
+import { DEFAULT_HARNESS_CATALOG, loadConfig, resolveStaticDir } from './config.js';
+import { bindCredentialStore, credentialProviderName } from './credentials/index.js';
+import { deriveCredentialHosts } from './credentials/store.js';
+import {
+  clearManifestTier,
+  clearReportedTier,
+  createMigrationPool,
+  createPool,
+  getAgent,
+  getAgentStatus,
+  loadDatabaseConfig,
+  runMigrations,
+  seedHarnessCatalog,
+  seedQuotasFromEnv,
+  upsertManifest,
+  upsertReported,
+  verifyConnection,
+} from './db/index.js';
+import { createGatewayClient } from './gateway/client.js';
+import { buildLoggerOptions, resolveLogLevel } from './logging.js';
+import {
+  ceilingStateFromRow,
+  createNetworkCeilingProvider,
+  deriveSharedProviderHosts,
+} from './policy/network-ceiling.js';
+import { readSharedEnv } from './shared-env.js';
+import { createShutdownHandler, loadShutdownConfig } from './shutdown.js';
+
+async function run(): Promise<void> {
+  const config = loadConfig(process.env);
+  // Load the auth config BEFORE connecting the pool so a misconfigured
+  // AUTH_* leg fails fast, before any network I/O.
+  const authConfig = loadAuthConfig(process.env);
+  const agentVolumeConfig = loadAgentVolumeConfig(process.env);
+  const agentLimits = loadAgentLimits(process.env);
+  const agentRuntimeConfig = loadAgentRuntimeConfig(process.env);
+  // #179 — the per-agent lifecycle/config lock's bounded wait.
+  const agentLockConfig = loadAgentLockConfig(process.env);
+  // #180 — the bounded drain before force-exit.
+  const shutdownConfig = loadShutdownConfig(process.env);
+  const dbConfig = loadDatabaseConfig(process.env);
+  const db = createPool(dbConfig);
+  await verifyConnection(db, dbConfig.target);
+  // #181 round-1 review — migrations run on a dedicated pool with the
+  // statement_timeout exemption (options GUC, no client query timer): the
+  // advisory-lock wait must outlive a >10 s holder and a migration body may
+  // legitimately exceed the workload knob. The workload pool below keeps
+  // the 10 s bound for runtime queries.
+  await runMigrations(createMigrationPool(dbConfig));
+  // #90 — the harness catalog's boot seed: the five rows from the compiled
+  // defaults, ON CONFLICT DO NOTHING (never clobbers an admin edit, safe
+  // under concurrent replicas). The rows exist before the API serves.
+  await seedHarnessCatalog(db, DEFAULT_HARNESS_CATALOG, {
+    log: (line) => console.warn(line),
+  });
+  // #94 — the quotas seed: applies the env-derived cap while the row has
+  // never been admin-edited (`updated_by IS NULL`), so an admin edit survives
+  // restarts and a later env change never clobbers it.
+  await seedQuotasFromEnv(db, agentLimits.maxAgentsPerUser);
+  const gateway = await createGatewayClient(config);
+  const agentStore = bindAgentStore(db);
+  // #90 — bound once, shared by the admin routes, the create-path guard and
+  // the runtime's harness read (the #87 credentialStore pattern).
+  const harnessStore = bindHarnessStore(db);
+  // #94 — the quotas singleton: shared by the agent caps, the quota routes
+  // and the admin write.
+  const quotasStore = bindQuotasStore(db);
+  // #87 — the credential relay: built once, passed to both the routes block
+  // and the runtime's `listCredentialProviders`.
+  const credentialStore = bindCredentialStore(db);
+  // #92 — the shared registries: one bound store shared by the admin routes,
+  // the agent routes and the runtime read.
+  const sharedRegistryStore = bindSharedRegistryStore(db);
+  // #91 — the DB-backed global network policy: one store + one TTL provider
+  // instance shared by the four consumption sites (routes, runtime, review
+  // projection) and the admin write (which invalidates it). The log sink is
+  // the process console here because the provider is built before
+  // `createApp` (the runtime's own drop reports use `console.warn` too); it
+  // fires once per failed refresh, carrying the error message only.
+  const networkPolicyStore = bindNetworkPolicyStore(db);
+  const networkCeiling = createNetworkCeilingProvider({
+    load: async () =>
+      ceilingStateFromRow(await networkPolicyStore.get(), config.networkGlobalAllow),
+    log: { warn: (obj, msg) => console.warn(msg, obj) },
+  });
+  // #92 — one `AgentVolumes` instance shared by the agents block and the
+  // admin shared-volume registration check (the harnessStore pattern,
+  // index.ts:59).
+  const agentVolumes = createAgentVolumes({
+    config: agentVolumeConfig,
+    workspace: config.workspace,
+  });
+  // #201 (review r1) — ONE runtime instance shared by the agents block
+  // and the presence collector's statusMap (no duplicated label-selector
+  // literal, no double sweep). Hoisted above the collector so both
+  // consumers see the same instance.
+  const agentRuntime = createAgentRuntime({
+    gateway,
+    store: agentStore,
+    config: {
+      workspace: config.workspace,
+      harnessCatalog: config.harnessCatalog,
+      providers: config.providers,
+      networkGlobalAllow: config.networkGlobalAllow,
+    },
+    networkCeiling,
+    readSharedEnv: () => readSharedEnv(config),
+    // #177 — rows carry the declared hosts; the provider name is derived
+    // from the row id (credentialProviderName) because AgentCredential
+    // deliberately carries no providerName (shared/src/agents.ts).
+    listCredentialProviders: (agentId) =>
+      credentialStore
+        .list(agentId)
+        .then((rows) =>
+          rows.map((row) => ({ providerName: credentialProviderName(row.id), hosts: row.hosts })),
+        ),
+    listSharedProviders: (agentId) => sharedRegistryStore.listAttachedSharedProviders(agentId),
+    getHarness: (harness) => harnessStore.getHarness(harness),
+    deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
+    // #179 — the same loaded value the agents block passes to
+    // registerAgentRoutes (one lock configuration per process).
+    lockWaitMs: agentLockConfig.lockWaitMs,
+  });
+  // #201 — the presence collector: one background loop beside the server,
+  // fed by the runtime's own statusMap (one labelSelector sweep per tick)
+  // and the SAME bound agent store (pre-bound write fns). Started just
+  // before `app.listen`; pollMs 0 never starts it. Stopped at shutdown by
+  // the #180 handler (the process lifetime still bounds an in-flight
+  // tick's DB writes — accepted residual).
+  // #202 — the manifest packs compile (and validate) at startup: a
+  // missing/corrupt pack is a deploy error, thrown before .listen().
+  const presencePacks = loadPresencePacks();
+  const presenceCollector = createPresenceCollector({
+    gateway,
+    statusMap: () => agentRuntime.statusMap(),
+    getAgentStatus: (agentId) => getAgentStatus(db, agentId),
+    upsertReported: (agentId, r) => upsertReported(db, agentId, r),
+    clearReportedTier: (agentId) => clearReportedTier(db, agentId),
+    clearManifestTier: (agentId) => clearManifestTier(db, agentId),
+    packs: presencePacks,
+    getAgentHarness: async (agentId) => (await getAgent(db, agentId))?.harness,
+    upsertManifest: (agentId, m) => upsertManifest(db, agentId, m),
+    pollMs: config.presencePollMs,
+    log: (message, fields) => console.warn(message, fields ?? {}),
+  });
+  presenceCollector.start();
+  const app = await createApp({
+    term: { gateway, config },
+    agents: {
+      store: agentStore,
+      volumes: agentVolumes,
+      limits: agentLimits,
+      // #86 — the admin ceiling for the agent routes' effective-policy
+      // report and the PUT live apply (the same loaded value the runtime
+      // gets below; a forgotten wiring here would silently fall back to
+      // the open ['*'] default in app.ts).
+      networkGlobalAllow: config.networkGlobalAllow,
+      // #91 — the live ceiling (the same instance the admin write
+      // invalidates); see the four-site comment in policy/network-ceiling.ts.
+      networkCeiling,
+      // #111 — the pending network-request drafts: the same gateway client
+      // (the service credential) drives the review routes and the badge
+      // counts; next to the credentials block above.
+      drafts: gateway,
+      // #87 — the credential relay: the store built once and the runtime's
+      // provider-name reader ride the same agents block.
+      credentials: {
+        store: credentialStore,
+        gateway,
+        // #184 — the per-agent credential cap (0 = disabled).
+        credentialMaxPerAgent: config.credentialMaxPerAgent,
+      },
+      // #90 — the create-path enabled guard and the credential relay's
+      // profile-template read.
+      harnessStore,
+      // #94 — the DB quotas: the create cap, the running cap and the quota
+      // routes (app.ts registers them from this same field).
+      quotas: quotasStore,
+      // #92 — the shared registries: the create lookup + the three user
+      // routes + the composer sites.
+      sharedRegistry: sharedRegistryStore,
+      // #201 (review r1) — the SAME hoisted instance the presence
+      // collector's statusMap reads (one labelSelector sweep, no
+      // duplicated literal, no double instantiation).
+      runtime: agentRuntime,
+      // #179 — the per-agent lock's bounded wait: the routes' DELETE/PUT
+      // spans wait the same bound the runtime's start/stop/recreate do.
+      lockWaitMs: agentLockConfig.lockWaitMs,
+      // #201 (review r1 HIGH 1) — the presence poll interval; WITHOUT
+      // this line production serves `presence` absent from every
+      // response while the collector writes rows.
+      presencePollMs: config.presencePollMs,
+    },
+    // #90 — the admin harness catalog API. #91 — the DB-backed global
+    // network policy routes (the same store/provider the agents block
+    // reads). #93 — the per-agent advanced policy panel routes: the agent
+    // store (override + audit reads), its own `loadAgentForUser` instance
+    // (the credentials-block pattern — one helper per registration point),
+    // the same ceiling provider and the gateway history slice.
+    admin: {
+      harnessStore,
+      networkPolicy: {
+        store: networkPolicyStore,
+        networkCeiling,
+        envGlobalAllow: config.networkGlobalAllow,
+        adminGroup: authConfig.adminGroup,
+      },
+      policy: {
+        store: agentStore,
+        loadAgentForUser: createAgentAccess({
+          store: agentStore,
+          adminGroup: authConfig.adminGroup,
+        }),
+        adminGroup: authConfig.adminGroup,
+        networkCeiling,
+        envGlobalAllow: config.networkGlobalAllow,
+        networkPolicyStore,
+        drafts: gateway,
+        // #92 (review r1 H1; r2 low) — the report's own composer input:
+        // the attached shared providers' hosts through the same store the
+        // attachment routes write, via the ONE shared derivation helper
+        // (the same derivation app.ts's blocks use — no third copy), so
+        // the report's provenance matches the create compose (parity).
+        listSharedProviderHosts: deriveSharedProviderHosts(sharedRegistryStore),
+        // #177 — the relayed credentials' declared hosts for the admin
+        // report, through the SAME derivation helper app.ts's blocks use
+        // (parity with listSharedProviderHosts above).
+        listCredentialHosts: deriveCredentialHosts(credentialStore),
+      },
+      // #92 — the shared provider/volume registries: the store plus the
+      // registration validations (the live profile/provider list, the PVC
+      // check on the SAME AgentVolumes instance the agent routes use), the
+      // workspace the PVC admission compares against (#92 r1 M3) and the
+      // admin group the module's callers resolve with (#92 r1 L3).
+      sharedRegistry: {
+        store: sharedRegistryStore,
+        gateway,
+        volumes: agentVolumes,
+        configWorkspace: config.workspace,
+        adminGroup: authConfig.adminGroup,
+      },
+    },
+    staticDir: resolveStaticDir(process.env),
+    db,
+    // #182 — the readiness DB leg's self-bound timeout. WITHOUT this line a
+    // deployment that lowers READY_DB_TIMEOUT_MS would still run the
+    // compiled-in 2000ms default in app.ts.
+    ready: { dbTimeoutMs: config.readyDbTimeoutMs },
+    logger: buildLoggerOptions(resolveLogLevel(process.env)),
+    auth: {
+      config: authConfig,
+      oidc: createOidcClient(authConfig),
+      stores: bindAuthStores(db),
+      // #184 — the ticket map's bound (evict-oldest); the SIGTERM/listen
+      // region is untouched. The warn sink is the process console (the
+      // networkCeiling provider pattern above): the store is built before
+      // createApp, so the pino instance does not exist yet — pino receives
+      // its OPTIONS here, not an instance to borrow.
+      tickets: createTicketStore({
+        maxEntries: config.ticketMaxEntries,
+        log: { warn: (obj, msg) => console.warn(msg, obj) },
+      }),
+    },
+  });
+  await app.listen({ port: config.port, host: '0.0.0.0' });
+  // #180 — signal handlers registered only AFTER the listener is up: a
+  // signal during boot falls through to the default terminate (a
+  // half-wired app must never half-drain). `process.on` + the factory's
+  // guard: the second signal force-exits 1 instead of re-entering
+  // app.close().
+  const onShutdown = createShutdownHandler({
+    app,
+    presenceCollector,
+    graceMs: shutdownConfig.graceMs,
+  });
+  process.on('SIGTERM', onShutdown);
+  process.on('SIGINT', onShutdown);
+}
+
+run().catch((err: unknown) => {
+  console.error(`ERR: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+});
