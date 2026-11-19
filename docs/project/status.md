@@ -4,66 +4,91 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-19. **0.4.0 is released.** `main` @ `5cd2d66b`
-(PR #222, merged with a merge commit), annotated tag `v0.4.0`, release image
-`quay.io/rh-aiservices-bu/agents-jukebox:0.4.0` @
-`sha256:2d1cfbf82e1b7fe7c4c503f90497fa78b752088255dcb29abf90e03fdd357454`.
-`dev` @ `8f351544`. The release notes, every capability and every
+Updated: 2026-11-19. **0.4.0 is released and live-verified.** `main` @
+`5cd2d66b` (PR #222, merged with a merge commit), annotated tag `v0.4.0`,
+release image `quay.io/rh-aiservices-bu/agents-jukebox:0.4.0` @
+`sha256:2d1cfbf82e1b7fe7c4c503f90497fa78b752088255dcb29abf90e03fdd357454`;
+`dev` @ `d1299dcb`. The release notes, every capability and every
 hardening bound shipped in it live in `CHANGELOG.md` § `[0.4.0]`.
+A cluster session on 2026-11-19 ran the released image end to end and
+cleared the deferred live legs (below).
 
 ## Current phase / milestone
 
-Phase 3 is complete: M6–M12 and the M10.5 hardening milestone all
-shipped. **M11 — Release 0.4.0** landed the docs/ADR sweep (#96), the
-version surfaces and CHANGELOG (#97) and the from-scratch install run
-plus its two dev-install fixes (#95). What remains of M11 is live
-verification of the released artifact: the deployed console reporting
-0.4.0 (#97) and the user-driven provider setup + browser acceptance
-pass (#95). Both need a cluster session; the container has no
-`KUBECONFIG` (see [`infra/dev-install/README.md`](../../infra/dev-install/README.md)).
+Phase 3 is complete and closed: M6–M12, the M10.5 hardening milestone
+and **M11 — Release 0.4.0** (docs/ADR sweep #96, version surfaces #97,
+from-scratch install #95). The milestone is closed with no open issues.
+What is left of Phase 3 is not release work: one inference-path defect
+(#124), three small findings filed from the live sweep (#224, #225 and
+the #216 presence gap), and the backlog below.
 
 ## What works
 
 The full Phase 3 portal, deployed from 0.4.0 and validated end to end
-into a fresh namespace (`aj-m11`) from the pre-release slug image:
-pods ×3 Ready, Route admitted, `/api/health` 200, `/api/ready` 200,
-`/api/auth/me` 401 unauthenticated, SPA 200, Keycloak OIDC issuer +
-JWKS in the gateway log, 6/6 agent profiles. Scope per
-[`plans/phase-3.md`](plans/phase-3.md) and the architecture in
-[`../architecture/overview.md`](../architecture/overview.md).
+into a fresh namespace (`aj-m11`): pods ×3 Ready, Route admitted,
+`/api/health` 200, `/api/ready` 200, `/api/auth/me` 401 unauthenticated,
+SPA 200, Keycloak OIDC issuer + JWKS in the gateway log, 6/6 agent
+profiles. Scope per [`plans/phase-3.md`](plans/phase-3.md) and the
+architecture in [`../architecture/overview.md`](../architecture/overview.md).
+
+Live-verified on the released image (2026-11-19, all with evidence on
+the issues):
+
+- SSO `/api/auth/login` → Keycloak with PKCE `S256`; `console-user` is
+  admin; the footer reports 0.4.0.
+- Admin page renders in both themes with zero console errors (catalog
+  5/5, shared providers/volumes, advisor switch, ceiling, quotas).
+- Agent create through the UI → start → **running**, `/term` live with
+  the harness TUI.
+- **#178** — a denied egress drafts an advisor chunk; the console shows
+  "Cannot be approved: the proposal carries enforcement", disables
+  Approve, and the backend answers 400 `network_request_unapproved_field`
+  for an admin too.
+- **#150** — revoking a share closes the live socket with **4403**
+  ("authorization revoked") and the client does not reconnect.
+- **#181** — a mutating RPC that exceeds the deadline aborts and is
+  classified 409 `agent_busy` with no retry.
+- **#182** — PostgreSQL scaled to 0: `/api/ready` 503 within ~20 s, the
+  console Pod goes NotReady with **0 restarts** (liveness is DB-free and
+  never fires); recovery is automatic when the DB returns.
 
 ## What does not work / is not verified
 
-- **#97 acceptance tail** — the deployed console must report 0.4.0
-  after a redeploy with `CONSOLE_TAG=0.4.0`; the issue closes then.
-- **#95 remaining legs** — Phase A providers (port-forward, gateway
-  add in device-code mode, github + the five MaaS providers) and Phase B
-  browser acceptance (SSO login on the Route, admin `/api/auth/me`, one
-  agent create → Ready). Credentials for the shared realm users are in
-  `logs/credentials/dev-install/` (they pre-date this install and are
-  not reset by the realm step).
-- **#216 (claude 7501 emission)** — claude 2.1.303 emits no OSC 7501
-  state frames even with the startup probe answered, so ccbox
-  `done`/`error` can never fire from the tap (S16 V2 answered
-  negatively); ccbox presence rides the manifest tier only. Decision
-  pending.
-- **Deferred live legs** (cluster session; unit/CI evidence only):
-  #177 post-fix no-attach re-probe; #181 Grpc-Timeout server-side
-  observation; #182 kubelet NotReady on a DB outage; #178 badge
-  both-theme pass; #179 two-tab DELETE-vs-recreate; #183 browser
-  both-theme truncation notice + multi-hundred-agent load; #205 glyph
-  screenshots; the M12 blocked-dialog live leg; the M10 browser passes
-  for #90/#93; #150's revocation close codes.
-- **#124 (MaaS `/v1/messages` 400)** reproduced live; also blocks the
-  ccbox claude startup (#160).
+- **#124 (inference path)** — the dominant gap: a sandbox with providers
+  attached cannot use the model. ccbox answers **403** from MaaS on both
+  `/v1/models` and `/v1/messages` (four probes out of four; `claude -p`
+  → "Failed to authenticate. API Error: 403") while the **same key**
+  works from outside the sandbox, and the live profile is correct (host
+  substituted, `/v1/**`, bearer, binaries). ompbox fails differently:
+  `omp` starts but reports `no-model` and "Model
+  `aiand/publishers/prelude-maas/models/gemma4` not found". First
+  question: is the provider substitution firing at all? S15's
+  `/v1/messages` streaming block still sits behind this.
+- **#216 (presence)** — a running ccbox agent shows `presence: null`;
+  the collector logs `manifest unknown; no write` on every poll, so the
+  manifest fallback classifies nothing either.
+- **#224** — a delete that hits the RPC deadline answers 409
+  `agent_busy` ("try again shortly") although the outcome is unknown;
+  the next start 502s on the leftover workload-pod UID, and the row
+  stays `off` with a frozen `updatedAt`.
+- **#225** — a revoked user's terminal shows the generic agent-404
+  ("This agent does not exist, or it is not shared with you") instead of
+  an access-removed notice; the list just says "No agents yet".
+- **Still unit/CI-pinned, not run live**: #183's truncation notice and
+  multi-hundred-agent load (would need 500 seeded agents); #205's glyph
+  screenshot pass; the M12 blocked-dialog leg; the #90/#93 browser
+  detail passes beyond the admin page render above.
 
 ## Next steps
 
-- **Cluster session**: redeploy with `CONSOLE_TAG=0.4.0`, confirm the
-  footer reports 0.4.0 (#97), then run #95 Phase A and B.
+- **Next milestone: Phase 4 planning.** Phase 3 is closed; the backlog
+  below is the input. No milestone exists yet — run
+  `plan-milestone` over the chosen scope first.
+- **Fix first**: #124 (inference path — nothing else is usable without
+  it), then #224 and #225 (both small, both filed from the live sweep).
 - **Decision**: #216 (claude/7501 emission gap) — tap removal or
-  manifest-only presence for ccbox.
-- **Browser session**: the deferred live legs above.
+  manifest-only presence for ccbox, and whether the manifest tier needs
+  a ccbox rule.
 - **Backlog, spec'd and open**: #185 (dedup), #191 (profile freeze),
   #169 (`markConfigApplied` TOCTOU), #122, #143, #153/#160 (harness
   probes), #99/#100/#101/#103/#105/#106/#107.
