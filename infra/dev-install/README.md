@@ -21,6 +21,9 @@ else changed is the idempotency check — the second run should print
   enough), and a Keycloak instance already running somewhere reachable
   from your shell and from the cluster (this recipe never deploys
   Keycloak — ADR-007, amended).
+  The session must be reachable from the shell that runs
+  `install.sh`: export `KUBECONFIG=<path>` or run `oc login` first —
+  every step fails loud up front if neither is true (#95).
 - `oc`, `helm` (>=3.14), `jq`, `yq` (v4), `curl`, `base64`, `sha256sum`,
   `diff` — `install.sh check` verifies these are present and fails
   closed if any are missing. `shellcheck` is a CI-only requirement

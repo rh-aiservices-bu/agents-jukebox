@@ -3,7 +3,9 @@
 Status: decided (2026-10-22, Phase 3 redirection) · supersedes the stack
 and UI parts of ADR-005 (PatternFly + TypeScript are kept) · **amended
 2026-10-23** (§ Amendment: the image is built by CI, every deploy names
-a tag)
+a tag) · live-verified 2026-10-23 (the single-image console deployed
+and driven live: real login, full agent lifecycle, PostgreSQL-backed
+migrations; `.omp/reports/verify-80-r3.md`)
 
 ## Context
 

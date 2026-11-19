@@ -5,10 +5,10 @@ Decisions and their rationale live in [`adrs/`](adrs/); verified facts
 about the platform in [`../project/lessons.md`](../project/lessons.md);
 open verification work in [`../project/spikes/`](../project/spikes/).
 
-This describes the **Phase 3 target** (ADR-010 to ADR-014). Where the
-code on `dev` still has the Phase 0–2 shape, the milestone that changes
-it is named in brackets; [`../project/status.md`](../project/status.md)
-says what is live.
+This describes the system as shipped on `dev`
+([`../project/status.md`](../project/status.md) tracks what is live);
+decisions carry their history in the ADRs — including the retired
+Phase 0–2 mechanisms the record keeps for reference.
 
 ## Problem
 
@@ -25,22 +25,22 @@ make this a product; scenario helpers come later.
 ## System description
 
 One container (Fastify backend serving the React + PatternFly 6 SPA,
-ADR-013 [M7]) is deployed by a Helm chart into the gateway's sandbox
-namespace with a PostgreSQL database [M7]. Users authenticate with the
+ADR-013) is deployed by a Helm chart into the gateway's sandbox
+namespace with a PostgreSQL database. Users authenticate with the
 organization's Keycloak realm (OIDC code flow run by the backend,
-ADR-011 [M7]); every API route and websocket upgrade requires the
+ADR-011); every API route and websocket upgrade requires the
 session, and the backend authorizes each agent operation against owner,
 shared-with principals and the admin group.
 
-An **agent** (ADR-010 [M8]) is a PostgreSQL row owned by a user: name,
+An **agent** (ADR-010) is a PostgreSQL row owned by a user: name,
 harness, storage, configuration, shares. Its runtime is one OpenShell
 sandbox named `agent-<13 hex>` (the generated `sandbox_name` column —
 short, not the agent's own id, because the gateway caps a routable
 sandbox name at 19 characters, ADR-010 #80 amendment), created through
 `@nvidia/openshell-sdk` from the inline spec — never a template, which
 the gateway rejects for a per-create `environment` — image and
-resources from the harness catalog [M10: the admin-curated `harnesses`
-table; a missing row falls back to the compiled defaults],
+resources from the harness catalog (the admin-curated `harnesses`
+table; a missing row falls back to the compiled defaults),
 the agent's PVC mounted at `/sandbox/home` (OpenShell 0.1.5 rejects a
 mount at `/sandbox` itself, ADR-010 amendment [#79]) with the inline
 spec pointing `environment.HOME` there, an optional admin-registered
@@ -48,9 +48,9 @@ shared PVC at `/sandbox/shared/<name>`,
 a filesystem policy granting exactly those paths under `hard_requirement`
 (invariant 2), a network policy composed from the harness baseline, the
 agent's allowed websites, the pending rules its owner or an admin
-approved, and the admin global ceiling (ADR-012 as amended [M9; #91 moved
+approved, and the admin global ceiling (ADR-012 as amended; #91 moved
 it into DB-backed administration: the saved policy, else the deployment
-default]),
+default),
 the merged environment — admin shared env → agent env (wins key-for-key
 except #85's reserved names) → derived inference env → `HOME` forced last
 (ADR-012) — and the agent's state and recreated (generation bump) when a
@@ -62,7 +62,7 @@ restart required, cleared by a restart/recreate plus
 version applied in `createSandbox`, in one place; on `already_exists`
 the marker is left untouched (restart required stays true).
 
-Inside the sandbox the harness runs in a tmux session [M6]: the term
+Inside the sandbox the harness runs in a tmux session: the term
 bootstrap starts the harness CLI in the session on first attach, cwd'd
 into the agent's `HOME` (`/sandbox/home`), through a fixed wrapper
 script keyed by harness (ADR-004 as amended by #69, #81); the tmux
@@ -158,7 +158,7 @@ but a tool-call turn never returns (#125). ompbox and ocbox, which use
 `/v1/chat/completions`, answer and run tool calls, and so does qcbox
 once its provider carries `OPENAI_API_KEY`.
 
-Credentials (ADR-012 [M9]) never rest in the console: the user enters a
+Credentials (ADR-012) never rest in the console: the user enters a
 value in the agent's configuration, the backend creates an OpenShell
 provider with a harness-adapted profile in the same request and keeps
 only the reference. The sandbox env carries placeholders; the supervisor
@@ -177,19 +177,20 @@ the admin ceiling.
 When the harness tries a host it was not given, the gateway drafts a
 pending rule (binary, host, port, prover risk findings) and the console
 shows it beside the typed allowlist for the owner or an admin to approve
-or reject within the admin's ceiling [M9 9.8]; an approved chunk becomes
+or reject within the admin's ceiling; an approved chunk becomes
 a live rule without a restart (S11, 2026-11-02 — network changes apply
 live, established connections survive a removal). The gateway's policy
 advisor runs in manual mode gateway-side, but on 0.1.5 the in-sandbox
 surface (skills file + `policy.local` routes) does not ship yet, so a
 harness cannot yet propose a rule from inside the sandbox; proposals
-remain gateway-drafted and never auto-approved [M10 10.6]. Harnesses
+remain gateway-drafted and never auto-approved. Harnesses
 that serve a web UI can be exposed through the gateway and opened from
-the console behind the session, once spike S12 settles how [M10 10.7,
-provisional]. In-cluster service names are DNS-ineligible from a sandbox
-on 0.1.5 (the policy DNS does not forward `*.svc` upstream), so
-in-cluster model endpoints need plain HTTP with an L4 rule and an
-upstream-resolvable name, or a public-CA Route (S11).
+the console behind the session, once #113 wires it (spike S12 settled
+on the console reverse-proxy). In-cluster service names are
+DNS-ineligible from a sandbox on 0.1.5 (the policy DNS does not
+forward `*.svc` upstream), so in-cluster model endpoints need plain
+HTTP with an L4 rule and an upstream-resolvable name, or a
+public-CA Route (S11).
 
 ```mermaid
 flowchart LR
@@ -220,9 +221,9 @@ The per-sandbox policy's `read_write` list has `/sandbox`, not just
 `/sandbox/home` (ADR-010 amendment): Landlock rules are hierarchical, so
 this grants the whole tree under `/sandbox` — the agent-home mount, the
 shared mount, and the image's own (ephemeral) directories — not only
-"the agent's volumes". Deliberate for Phase 3 (the container is the
-agent's own); tightening to just the mounts is future work once 8.4
-confirms harness state lands entirely under `HOME`.
+"the agent's volumes". The broad grant is deliberate (the container is
+the agent's own, and the bare directory stays unwritable regardless —
+see below); tightening it to just the mounts remains unimplemented.
 
 **The policy grant does not make `/sandbox` itself writable.** Landlock
 is a ceiling, not a floor: it can only permit what the filesystem's own
@@ -236,7 +237,7 @@ root directly — `touch /sandbox/x` fails live even though the policy's
 matters for anything that *does* have Unix write permission under it
 (the mount points above); it does not open up the bare directory.
 
-## Backend modules (target)
+## Backend modules
 
 | Module | Role |
 |---|---|
@@ -571,7 +572,7 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
 ## Deployment topology
 
 - OpenShell gateway via Helm (0.1.5): `compute_driver = "kubernetes"`, `allow_driver_config = true`,
-  resource admission on, policy advisor on in manual mode [M10], OIDC
+  resource admission on, policy advisor on in manual mode, OIDC
   mode with Keycloak as issuer (ADR-007); the console talks to it with a
   service credential (client credentials) over mTLS gRPC on 8080.
 - Agent Sandbox controller (upstream v1.0.6; the Red Hat build of Agent
@@ -581,7 +582,7 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
 - Console release in the same namespace as the gateway (its sandbox
   namespace): one Deployment, one Service, one edge-TLS Route,
   PostgreSQL (in-cluster StatefulSet or external URL), the shared-env
-  ConfigMap, RBAC for PVC management [M8].
+  ConfigMap, RBAC for PVC management.
 - Per-agent PVCs created by the console with the admission labels
   (`openshell.ai/sandbox-attachable=true` + workspace label), CephFS RWX,
   must bind Immediately (the backend waits for Bound before answering
@@ -598,7 +599,7 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   shared `repos-pvc` mount). They are neither migrated nor deleted
   (ADR-010); an operator removes them with the `openshell` CLI.
 - Harness images: `quay.io/guimou/<box>:<tag>@sha256:<digest>` adapted to
-  run as an arbitrary uid [M6, #68]: per-harness state dirs pre-created
+  run as an arbitrary uid (#68): per-harness state dirs pre-created
   0777 under `/sandbox` (manifest `/etc/codebox/sandbox-state-dirs`,
   matching `HARNESS_STATE_DIRS`), `claude` and omp natives relocated
   under `/usr/local` (Landlock needs `/home` ungranted), pinned by

@@ -5,8 +5,12 @@ Status: decided (2026-10-22, Phase 3 redirection) · amends ADR-006
 policy advisor, exposed services) · **amended 2026-10-23** (§ Amendment:
 credential env var names and profile binaries, #70) · **live-verified
 2026-11-02** (spike S11 on 0.1.5: § Amendment 2026-11-02) · **amended
-2026-11-04** (§ Amendment: DB-backed global network policy, #91) · **amended 2026-11-06** (§ Amendment: shared provider registries, #92) · M10
-verification remains for 10.6/10.7
+2026-11-04** (§ Amendment: DB-backed global network policy, #91) · **amended 2026-11-06** (§ Amendment: shared provider registries, #92) ·
+**amended 2026-11-11** (§ Amendment: credential hosts under the admin
+network ceiling, #177) · **amended 2026-11-12** (post-probe verdict: the
+provider profile governs connect-time egress; the console ceiling
+checks are load-bearing enforcement) · verification remains open for
+10.6/10.7 (#112, #113)
 
 ## Context
 

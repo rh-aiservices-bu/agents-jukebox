@@ -8,6 +8,26 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Fixed
+
+- dev-install: `install.sh check` and every cluster-facing step now
+  fail loud with a single clear message when `KUBECONFIG` is unset and
+  `oc` is not already logged in to the target cluster — previously the
+  check step answered with misleading per-item failures (missing
+  cluster-admin, missing storage classes) against whatever default
+  session `oc` picked up (#95, M11).
+
+## [0.4.0] — 2026-11-12
+
+First release of the Phase 3 portal. Agents are persistent records — a
+PostgreSQL row, a private volume, a harness sandbox — created, configured,
+shared and observed from the console, with per-agent network and
+credential policies enforced by the gateway behind admin ceilings.
+Keycloak OIDC login, agent presence and activity stamps in the UI, and
+the M10.5 hardening bounds (abuse limits, real readiness probe, graceful
+shutdown) complete the phase. The docs in this release describe this
+shape as current (#96).
+
 ### Added
 
 - Abuse bounds (#184, M10.5): a per-agent credential cap —
@@ -617,6 +637,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- Docs sweep (#96, M11): the current prose now describes the shipped
+  system — the `[M6]`–`[M10]` milestone markers stripped from
+  `docs/architecture/overview.md` (including its header paragraph and
+  the S12-settled service-exposure wording, now "once #113 wires it"), the
+  backend AGENTS.md module layout stated as implemented instead of
+  target, invariant 6's template-era clause replaced with the inline
+  create spec, and CONTRIBUTING § Quality gate no longer claiming a
+  CI docs gate (the pre-commit hook plus the local markdownlint run
+  are the backstop). ADR-010/ADR-012 status lines carry the #183 /
+  #177 amendments and the 2026-11-12 post-probe verdict; ADR-011 and
+  ADR-013 gained their live-verified dates.
 - Bounded console→gateway RPCs and PostgreSQL queries (#181, M10.5):
   every gateway facade call now carries a per-call deadline
   (`GATEWAY_RPC_TIMEOUT_MS` 15000 for reads/lists and the
@@ -1004,9 +1035,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   § Verify on cluster / host.
 - `pnpm dev` does not pass `DATABASE_URL` to the backend under turbo strict
   env mode (#103); start the backend outside the root dev task.
-- `/term` tickets live in memory per pod: the console must run one replica
-  (#101). Any authenticated user may mint a ticket for any sandbox until
-  per-agent authorization lands (M8).
+- `/term` tickets live in memory per pod: the console must run one
+  replica (#101).
 - Sessions are stateless JWTs with no server-side revocation; logout
   without `id_token_hint` shows Keycloak's logout confirmation page;
   `/api/auth/login` is not rate-limited (#105).

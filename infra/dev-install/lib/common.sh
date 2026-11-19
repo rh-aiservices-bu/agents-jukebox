@@ -27,6 +27,16 @@ need_tool() {
   done
 }
 
+# Fails loud when no usable cluster session is reachable (#95): without
+# KUBECONFIG (or an already-logged-in `oc`), every oc/helm call would hit
+# the wrong or no cluster and the check step would answer with misleading
+# per-item failures (missing cluster-admin, missing storage classes).
+require_cluster_session() {
+  if [ -z "${KUBECONFIG:-}" ] && ! oc whoami >/dev/null 2>&1; then
+    die "no cluster session: export KUBECONFIG=<path> or run 'oc login' first"
+  fi
+}
+
 # --- repo-relative paths (User decisions #2: no durable file under ~) ------
 
 # Resolves <repo> without ever touching $HOME: prefer `git rev-parse
