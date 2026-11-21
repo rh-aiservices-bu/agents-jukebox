@@ -10,6 +10,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- docs: correct the MaaS inference facts after a from-scratch 0.4.0
+  re-probe (2026-11-21, cluster 98hl9 / namespace `aj-dev`).
+  `/v1/messages` streams terminate (`message_stop` present, 200 in
+  0.60 s), ocbox answers end to end, and #124's stream hang plus #160's
+  403 do not reproduce; the remaining ccbox blocker is vLLM rejecting
+  Claude Code 2.1.303's inline `system` role with a 400 (#227).
 - dev-install: `install.sh check` and every cluster-facing step now
   fail loud with a single clear message when `KUBECONFIG` is unset and
   `oc` is not already logged in to the target cluster — previously the

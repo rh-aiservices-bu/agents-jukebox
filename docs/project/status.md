@@ -4,14 +4,18 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-19. **0.4.0 is released and live-verified.** `main` @
+Updated: 2026-11-21. **0.4.0 is released and live-verified.** `main` @
 `5cd2d66b` (PR #222, merged with a merge commit), annotated tag `v0.4.0`,
 release image `quay.io/rh-aiservices-bu/agents-jukebox:0.4.0` @
 `sha256:2d1cfbf82e1b7fe7c4c503f90497fa78b752088255dcb29abf90e03fdd357454`;
 `dev` @ `d1299dcb`. The release notes, every capability and every
 hardening bound shipped in it live in `CHANGELOG.md` § `[0.4.0]`.
 A cluster session on 2026-11-19 ran the released image end to end and
-cleared the deferred live legs (below).
+cleared the deferred live legs (below). The 2026-11-19 cluster was then
+torn down; on 2026-11-21 a fresh cluster (`98hl9`, namespace `aj-dev`)
+was deployed from scratch with `infra/dev-install` and re-probed, which
+cleared the old inference-path findings (#124/#160's 403 and stream
+hang) and produced #227.
 
 ## Current phase / milestone
 
@@ -19,8 +23,9 @@ Phase 3 is complete and closed: M6–M12, the M10.5 hardening milestone
 and **M11 — Release 0.4.0** (docs/ADR sweep #96, version surfaces #97,
 from-scratch install #95). The milestone is closed with no open issues.
 What is left of Phase 3 is not release work: one inference-path defect
-(#124), three small findings filed from the live sweep (#224, #225 and
-the #216 presence gap), and the backlog below.
+(#227, ccbox rejected by MaaS's Anthropic-compatible route), three small
+findings filed from the live sweep (#224, #225 and the #216 presence
+gap), and the backlog below.
 
 ## What works
 
@@ -30,6 +35,19 @@ into a fresh namespace (`aj-m11`): pods ×3 Ready, Route admitted,
 SPA 200, Keycloak OIDC issuer + JWKS in the gateway log, 6/6 agent
 profiles. Scope per [`plans/phase-3.md`](plans/phase-3.md) and the
 architecture in [`../architecture/overview.md`](../architecture/overview.md).
+
+Re-verified from scratch on 2026-11-21 (new cluster `98hl9`, namespace
+`aj-dev`, `install.sh all` + `providers.md`, providers created fresh):
+
+- SSO login as `console-user` → `/api/auth/me` `roles:["admin"]`,
+  Administration nav, footer 0.4.0.
+- Create → Start → `off → starting → running` for ocbox and ccbox;
+  sandbox pod + RWX 10Gi agent volume Bound; `/term` live.
+- **Inference works**: ocbox answered a prompt end to end (`OK`, 4.4 s);
+  from inside a sandbox the provider-injected key gets `/v1/models` 200
+  and `/v1/messages` 200 (0.56 s), and with `"stream":true` 200 in 0.60 s
+  including `event: message_stop`. The #124 hang and #160's 403 did not
+  reproduce — ccbox's remaining failure is #227 below.
 
 Live-verified on the released image (2026-11-19, all with evidence on
 the issues):
@@ -54,16 +72,16 @@ the issues):
 
 ## What does not work / is not verified
 
-- **#124 (inference path)** — the dominant gap: a sandbox with providers
-  attached cannot use the model. ccbox answers **403** from MaaS on both
-  `/v1/models` and `/v1/messages` (four probes out of four; `claude -p`
-  → "Failed to authenticate. API Error: 403") while the **same key**
-  works from outside the sandbox, and the live profile is correct (host
-  substituted, `/v1/**`, bearer, binaries). ompbox fails differently:
-  `omp` starts but reports `no-model` and "Model
-  `aiand/publishers/prelude-maas/models/gemma4` not found". First
-  question: is the provider substitution firing at all? S15's
-  `/v1/messages` streaming block still sits behind this.
+- **#227 (ccbox inference)** — the current ccbox blocker: Claude Code
+  v2.1.303 sends `role:"system"` **inside** `messages`, and vLLM's
+  Anthropic-compatible `/v1/messages` rejects it with **400**
+  `literal_error` (`vllm/entrypoints/utils.py:48 create_messages`).
+  Reproduced from outside the sandbox with the same key; the top-level
+  `system` field answers 200. So this is vLLM request validation, not
+  the console, the relay, the policy or the credential. Every other
+  harness path is healthy — #124's unterminated stream and #160's 403 do
+  not reproduce on this install (evidence on #124/#160; ompbox was not
+  re-probed).
 - **#216 (presence)** — a running ccbox agent shows `presence: null`;
   the collector logs `manifest unknown; no write` on every poll, so the
   manifest fallback classifies nothing either.
@@ -84,8 +102,10 @@ the issues):
 - **Next milestone: Phase 4 planning.** Phase 3 is closed; the backlog
   below is the input. No milestone exists yet — run
   `plan-milestone` over the chosen scope first.
-- **Fix first**: #124 (inference path — nothing else is usable without
-  it), then #224 and #225 (both small, both filed from the live sweep).
+- **Fix first**: #227 (ccbox inference — upstream vLLM role handling or
+  a translating proxy; it is the last missing ccbox capability and
+  blocks #153's Claude proof), then #224 and #225 (both small, both
+  filed from the live sweep).
 - **Decision**: #216 (claude/7501 emission gap) — tap removal or
   manifest-only presence for ccbox, and whether the manifest tier needs
   a ccbox rule.

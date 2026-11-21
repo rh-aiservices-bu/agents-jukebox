@@ -385,29 +385,29 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   `publishers/prelude-maas/models/gemma4` and `glm-53-flash` both made
   tool calls under omp and opencode; gemma4 is the default
   (`MAAS_MODEL`).
-- **`/v1/messages` and `/v1/responses` never send the terminating
-  zero-length chunk (#70, spike S-C); `/v1/chat/completions` does.**
-  Both endpoints return a valid, complete event sequence through
-  `message_stop`/`response.completed` in well under a second, but the
-  HTTP chunked-transfer connection then stays open until the client's
-  own timeout. codex survives a plain prompt because its Responses
-  client stops reading at `response.completed`, but its tool-call turn
-  (the request carrying the tool definitions) never completes: no
-  `function_call`, no assistant item, until the user interrupts (#70
-  live acceptance, filed as
-  [#125](https://github.com/rh-aiservices-bu/agents-jukebox/issues/125)).
-  Claude Code's Bun HTTP client never
-  yields the chunks to its SSE reader and hangs indefinitely
-  (`timeout 240` → rc 124, `ANTHROPIC_LOG=debug` shows "Slow first byte"
-  after the 200). `curl --raw` shows the missing `0\r\n` directly on the
-  wire. Not root-caused between MaaS/vLLM and the OpenShell L7 relay — a
-  direct call from outside the sandbox with the real key is needed to
-  tell them apart (spike S-C,
-  [`spikes/S15-maas-first-call.md`](spikes/S15-maas-first-call.md)). ccbox is wired but blocked on this until a
-  translating proxy or an upstream fix lands
-  ([#124](https://github.com/rh-aiservices-bu/agents-jukebox/issues/124)).
-  `/v1/chat/completions` is the only MaaS route every harness can rely
-  on today (ompbox and ocbox use it and pass prompt + tool call).
+- **MaaS `/v1/messages` streams terminate on the 2026-11 build; the
+  ccbox blocker is vLLM's role validation (#227, verified
+  2026-11-21).** Earlier facts (#70/spike S-C, [#124](https://github.com/rh-aiservices-bu/agents-jukebox/issues/124))
+  recorded a complete event sequence through `message_stop` whose HTTP
+  chunked-transfer connection never closed, which hung Claude Code;
+  `/v1/responses` had the same gap in its tool-call turn (#125). On a
+  from-scratch 0.4.0 install (2026-11-21, cluster 98hl9, gateway 0.1.5,
+  MaaS `maas.apps.ocp.cloud.rhai-tmm.dev`) that did **not** reproduce:
+  from inside a sandbox with the provider-injected key,
+  `POST /v1/messages` with `"stream":true` answered 200 in 0.60 s and
+  726 bytes including `event: message_stop`, non-stream answered 200 in
+  0.56 s, and `GET /v1/models` answered 200. `/v1/responses` was not
+  re-probed, so #125's gap stands unverified either way. The current
+  ccbox failure is one layer up: Claude Code v2.1.303 sends
+  `role:"system"` **inside** `messages`, and vLLM's Anthropic-compatible
+  route rejects it with **400** `literal_error` at
+  `vllm/entrypoints/utils.py:48 create_messages`; the top-level
+  `system` field works (200). Reproduced from outside the sandbox with
+  the same key, so it is vLLM request validation, not the relay, the
+  policy or the credential ([#227](https://github.com/rh-aiservices-bu/agents-jukebox/issues/227)).
+  `/v1/chat/completions` remains the route every other harness uses
+  (ompbox and ocbox pass prompt + tool call; ocbox answered end to end
+  on this install).
 - **Template env cannot alias one variable to another (#70, spike
   S-C).** `OPENAI_API_KEY="$QWEN_API_KEY"`-style aliasing inside a
   template's env map does not expand — the credential env var must be
