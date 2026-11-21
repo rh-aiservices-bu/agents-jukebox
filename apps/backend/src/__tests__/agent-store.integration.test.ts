@@ -181,12 +181,14 @@ describeWithDatabase('agent store (integration)', () => {
           created.id,
         ]);
         const past = await getAgent(pool, created.id);
-        expect(past).toBeDefined();
+        if (!past) throw new Error('agent row missing after create');
         const stamped = await stampAgentUpdatedAt(pool, created.id);
-        expect(stamped?.generation).toBe(past!.generation);
-        expect(Date.parse(stamped!.updatedAt)).toBeGreaterThan(Date.parse(past!.updatedAt));
+        if (!stamped) throw new Error('stampAgentUpdatedAt returned undefined for an existing row');
+        expect(stamped.generation).toBe(past.generation);
+        expect(Date.parse(stamped.updatedAt)).toBeGreaterThan(Date.parse(past.updatedAt));
         const reread = await getAgent(pool, created.id);
-        expect(reread?.updatedAt).toBe(stamped!.updatedAt);
+        if (!reread) throw new Error('agent row missing after the stamp');
+        expect(reread.updatedAt).toBe(stamped.updatedAt);
       });
     });
 

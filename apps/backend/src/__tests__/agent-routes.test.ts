@@ -42,6 +42,15 @@ function expectErrorBody(body: unknown, code: string): void {
   expect(body).toEqual({ error: { code, message: expect.any(String) } });
 }
 
+/**
+ * Narrows a possibly-undefined lookup, failing the test with `message`.
+ * Keeps the follow-up assertions strong, unlike optional chaining.
+ */
+function must<T>(value: T | undefined, message: string): T {
+  if (value === undefined) throw new Error(message);
+  return value;
+}
+
 /** A manual promise for interleaving control (#179, #224). */
 function deferred<T = void>(): {
   promise: Promise<T>;
@@ -2659,10 +2668,12 @@ describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {
     )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
     expect(res.statusCode).toBe(502);
     expect(volumes.calls).toEqual([]);
-    const rowAfterFailure = await store.getAgentWithShares(agentA.id);
-    expect(rowAfterFailure).toBeDefined();
+    const rowAfterFailure = must(
+      await store.getAgentWithShares(agentA.id),
+      'agent row missing after a failed removal',
+    );
     // #224 — a failed removal stamps the attempt.
-    expect(Date.parse(rowAfterFailure!.agent.updatedAt)).toBeGreaterThan(
+    expect(Date.parse(rowAfterFailure.agent.updatedAt)).toBeGreaterThan(
       Date.parse(agentA.updatedAt),
     );
     // review-80-r2 Low: DELETE's 502 body is the *_ON_DELETE variant
@@ -2699,8 +2710,11 @@ describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {
       },
     });
     // #224 — the failed removal's attempt stamp.
-    const rowAfterTimeout = await store.getAgentWithShares(agentA.id);
-    expect(Date.parse(rowAfterTimeout!.agent.updatedAt)).toBeGreaterThan(
+    const rowAfterTimeout = must(
+      await store.getAgentWithShares(agentA.id),
+      'agent row missing after a timed-out removal',
+    );
+    expect(Date.parse(rowAfterTimeout.agent.updatedAt)).toBeGreaterThan(
       Date.parse(agentA.updatedAt),
     );
     await app.close();
@@ -2896,8 +2910,11 @@ describe('lifecycle attempts stamp updatedAt (#224)', () => {
       expect(res.statusCode).toBe(202);
       expect(res.json().updatedAt).not.toBe(agentA.updatedAt);
       expect(Date.parse(res.json().updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
-      const row = await store.getAgentWithShares(agentA.id);
-      expect(Date.parse(row!.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
+      const row = must(
+        await store.getAgentWithShares(agentA.id),
+        'agent row missing after the lifecycle attempt',
+      );
+      expect(Date.parse(row.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
     } finally {
       await app.close();
     }
@@ -2924,8 +2941,11 @@ describe('lifecycle attempts stamp updatedAt (#224)', () => {
       expect(res.json()).toMatchObject({
         error: { code: 'agent_runtime_failed', message: 'the agent runtime operation failed' },
       });
-      const row = await store.getAgentWithShares(agentA.id);
-      expect(Date.parse(row!.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
+      const row = must(
+        await store.getAgentWithShares(agentA.id),
+        'agent row missing after the lifecycle attempt',
+      );
+      expect(Date.parse(row.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
     } finally {
       await app.close();
     }
@@ -2951,8 +2971,11 @@ describe('lifecycle attempts stamp updatedAt (#224)', () => {
       expect(res.statusCode).toBe(202);
       expect(res.json().updatedAt).not.toBe(agentA.updatedAt);
       expect(Date.parse(res.json().updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
-      const row = await store.getAgentWithShares(agentA.id);
-      expect(Date.parse(row!.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
+      const row = must(
+        await store.getAgentWithShares(agentA.id),
+        'agent row missing after the lifecycle attempt',
+      );
+      expect(Date.parse(row.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
     } finally {
       await app.close();
     }
@@ -2982,8 +3005,11 @@ describe('lifecycle attempts stamp updatedAt (#224)', () => {
           message: 'the agent runtime operation timed out',
         },
       });
-      const row = await store.getAgentWithShares(agentA.id);
-      expect(Date.parse(row!.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
+      const row = must(
+        await store.getAgentWithShares(agentA.id),
+        'agent row missing after the lifecycle attempt',
+      );
+      expect(Date.parse(row.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
     } finally {
       await app.close();
     }
@@ -3010,8 +3036,11 @@ describe('lifecycle attempts stamp updatedAt (#224)', () => {
       expect(res.json()).toMatchObject({
         error: { code: 'agent_runtime_failed', message: 'the agent runtime operation failed' },
       });
-      const row = await store.getAgentWithShares(agentA.id);
-      expect(Date.parse(row!.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
+      const row = must(
+        await store.getAgentWithShares(agentA.id),
+        'agent row missing after the lifecycle attempt',
+      );
+      expect(Date.parse(row.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
     } finally {
       await app.close();
     }
@@ -3036,9 +3065,11 @@ describe('lifecycle attempts stamp updatedAt (#224)', () => {
       )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
       expect(res.statusCode).toBe(502);
       expect(res.json().error.code).toBe('volume_delete_failed');
-      const row = await store.getAgentWithShares(agentA.id);
-      expect(row).toBeDefined();
-      expect(Date.parse(row!.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
+      const row = must(
+        await store.getAgentWithShares(agentA.id),
+        'agent row missing after the lifecycle attempt',
+      );
+      expect(Date.parse(row.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
     } finally {
       await app.close();
     }
@@ -3138,8 +3169,11 @@ describe('lifecycle attempts stamp updatedAt (#224)', () => {
       )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
       expect(res.statusCode).toBe(409);
       expectErrorBody(res.json(), 'agent_busy');
-      const row = await store.getAgentWithShares(agentA.id);
-      expect(Date.parse(row!.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
+      const row = must(
+        await store.getAgentWithShares(agentA.id),
+        'agent row missing after the lifecycle attempt',
+      );
+      expect(Date.parse(row.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
     } finally {
       gate.resolve();
       await putPromise.catch(() => undefined);
