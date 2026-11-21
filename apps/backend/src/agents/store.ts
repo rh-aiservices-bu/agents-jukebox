@@ -36,6 +36,7 @@ import {
   replaceAgentConfig,
   replaceShares,
   type ShareGrant,
+  stampAgentUpdatedAt,
   updateAgent,
 } from '../db/index.js';
 import type { AgentStatusRow } from '../db/stores/agent-status-store.js';
@@ -66,6 +67,9 @@ export interface AgentStore {
   // #80 D6: recreate's generation bump.
   bumpGeneration(id: string): Promise<Agent | undefined>;
   deleteAgent(id: string): Promise<boolean>;
+  // #224 — the lifecycle-attempt stamp (start/stop/recreate/delete, success and
+  // failure); undefined = no such row (the caller never creates one).
+  stampUpdatedAt(id: string): Promise<Agent | undefined>;
   replaceShares(
     agentId: string,
     grants: readonly ShareGrant[],
@@ -119,6 +123,7 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     updateAgent: (id, patch) => updateAgent(db, id, patch),
     bumpGeneration: (id) => bumpAgentGeneration(db, id),
     deleteAgent: (id) => deleteAgent(db, id),
+    stampUpdatedAt: (id) => stampAgentUpdatedAt(db, id),
     replaceShares: (agentId, grants, grantedBy) => replaceShares(db, agentId, grants, grantedBy),
     getConfig: (id) => getAgentConfig(db, id),
     replaceConfig: (id, input) => replaceAgentConfig(db, id, input),

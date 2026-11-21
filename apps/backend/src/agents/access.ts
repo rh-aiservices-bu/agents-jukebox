@@ -90,6 +90,15 @@ export const AGENT_RUNTIME_TIMEOUT_ON_DELETE: AgentErrorBody = agentError(
   'agent_runtime_timeout',
   'the agent runtime operation timed out; the agent was not deleted',
 );
+// #224 — DELETE-only: the sandbox-removal admission reached the mutating-RPC
+// deadline, so whether the sandbox is gone is unknown. Says "not deleted" like
+// its 502/504 siblings and names the correct remedy (a blind retry cannot be
+// trusted — observe first); the gateway's own text rides `err.cause` into the
+// request log only (CWE-209).
+export const AGENT_LIFECYCLE_OUTCOME_UNKNOWN: AgentErrorBody = agentError(
+  'lifecycle_outcome_unknown',
+  'the agent was not deleted: the sandbox removal reached its deadline and its outcome is uncertain; reload the agent before retrying',
+);
 export const AGENT_ENV_INVALID: AgentErrorBody = agentError(
   'agent_env_invalid',
   'the agent environment could not be composed',

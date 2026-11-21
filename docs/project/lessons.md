@@ -801,6 +801,18 @@ facade, run inside the backend pod):
   only exact hostnames; the admin ceiling matcher handles `*.domain`
   patterns subdomain-only, apex excluded (stricter = the safe failure
   mode). Cross-reference `docs/project/spikes/S11-network-policy.md`.
+- **A create that finds a workload Pod still owned by the previous
+  Sandbox UID fails with `workload Pod <workspace>--<sandbox>--<service>
+  is not controlled by the created Sandbox UID`**
+  (`KubernetesDriverError::Precondition` in
+  `wait_for_bootstrap_workload_pod`; source snapshot
+  `.omp/reports/sb-r3-v0.1.5/openshell-driver-kubernetes-driver.rs:2240-2252`).
+  Transient: the sandbox CR controller finishes the old teardown and
+  reaps the Pod (observed live 2026-11-19: the Pod was gone within a
+  minute and a plain start retry went 202 → `running`; #224). The
+  console classifies it as 409 `agent_busy` and never deletes the Pod —
+  the console Role holds no `pods delete`
+  (`infra/helm/agents-jukebox/templates/console-role.yaml:11-22`).
 
 From the 0.1.4 / 0.1.5 release notes, documented, not yet observed
 here: restricted-PSS install with `pkiInitJob.securityContext`;

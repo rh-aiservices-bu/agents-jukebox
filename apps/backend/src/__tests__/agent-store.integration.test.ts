@@ -22,6 +22,7 @@ import {
   listVisibleAgents,
   replaceShares,
   resolveAgentAccess,
+  stampAgentUpdatedAt,
   updateAgent,
   upsertUser,
 } from '../db/index.js';
@@ -165,6 +166,40 @@ describeWithDatabase('agent store (integration)', () => {
     it('a malformed id -> undefined without issuing a query', async () => {
       await withAgentsDb(async (pool) => {
         const result = await bumpAgentGeneration(pool, 'not-a-uuid');
+        expect(result).toBeUndefined();
+      });
+    });
+  });
+
+  // #224 — the lifecycle-attempt stamp: `updated_at` moves strictly newer and
+  // nothing else changes; unknown/malformed ids return undefined.
+  describe('stampAgentUpdatedAt', () => {
+    it('stamps updated_at strictly newer and changes nothing else', async () => {
+      await withAgentsDb(async (pool) => {
+        const created = await createAgent(pool, newAgent());
+        await pool.query(`UPDATE agents SET updated_at = now() - interval '1 day' WHERE id = $1`, [
+          created.id,
+        ]);
+        const past = await getAgent(pool, created.id);
+        expect(past).toBeDefined();
+        const stamped = await stampAgentUpdatedAt(pool, created.id);
+        expect(stamped?.generation).toBe(past!.generation);
+        expect(Date.parse(stamped!.updatedAt)).toBeGreaterThan(Date.parse(past!.updatedAt));
+        const reread = await getAgent(pool, created.id);
+        expect(reread?.updatedAt).toBe(stamped!.updatedAt);
+      });
+    });
+
+    it('an unknown id -> undefined, no row changed', async () => {
+      await withAgentsDb(async (pool) => {
+        const result = await stampAgentUpdatedAt(pool, randomUUID());
+        expect(result).toBeUndefined();
+      });
+    });
+
+    it('a malformed id -> undefined without issuing a query', async () => {
+      await withAgentsDb(async (pool) => {
+        const result = await stampAgentUpdatedAt(pool, 'not-a-uuid');
         expect(result).toBeUndefined();
       });
     });

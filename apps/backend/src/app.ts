@@ -118,6 +118,10 @@ export interface CreateAppOptions {
     // absent = registerAgentRoutes' compiled-in 30000 default; production
     // always wires it (index.ts).
     lockWaitMs?: number;
+    // #224 — the delete sequence's provider-name load (see AgentRouteDeps);
+    // optional like the rest of the block: absent = the pre-#224 behavior (no
+    // read). Production always wires it (index.ts).
+    listCredentialProviderNames?: (agentId: string) => Promise<readonly string[]>;
   };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
@@ -319,6 +323,9 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       // #177 — the credential hosts' producer (the report's source
       // 'credential'); absent when the credential block is not wired.
       listCredentialHosts,
+      // #224 — the delete sequence's provider-name load (#176 consumes it);
+      // absent = no read (pre-#224 behavior).
+      listCredentialProviderNames: options.agents.listCredentialProviderNames,
       // #201 — the presence poll interval (absent = presence stays absent).
       presencePollMs: options.agents.presencePollMs,
       // #179 — the per-agent lock's bounded wait (absent = the routes'

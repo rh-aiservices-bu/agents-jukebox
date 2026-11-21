@@ -35,6 +35,7 @@ import {
   errorCode,
   type GatewayClient,
   isMutatingOutcomeUncertain,
+  isWorkloadPodUidMismatch,
   type SandboxSummary,
 } from '../gateway/client.js';
 import { harnessEnvironment } from '../launch/inference-env.js';
@@ -321,6 +322,7 @@ export function composeAgentCreateRequest(input: {
 
 export type AgentRuntimeErrorCode =
   | 'agent_busy'
+  | 'lifecycle_outcome_unknown' // #224 — DELETE-only: mutating deadline
   | 'sandbox_name_conflict'
   | 'agent_runtime_failed'
   | 'agent_runtime_timeout'
@@ -328,6 +330,7 @@ export type AgentRuntimeErrorCode =
 
 const HTTP_STATUS_BY_CODE: Record<AgentRuntimeErrorCode, 409 | 500 | 502 | 504> = {
   agent_busy: 409,
+  lifecycle_outcome_unknown: 409,
   sandbox_name_conflict: 409,
   agent_runtime_failed: 502,
   agent_runtime_timeout: 504,
@@ -338,6 +341,8 @@ const HTTP_STATUS_BY_CODE: Record<AgentRuntimeErrorCode, 409 | 500 | 502 | 504> 
 // route logs the cause via `req.log`, the body never carries it.
 const MESSAGE_BY_CODE: Record<AgentRuntimeErrorCode, string> = {
   agent_busy: 'a lifecycle operation is in progress; try again shortly',
+  lifecycle_outcome_unknown:
+    'the lifecycle operation reached its deadline with an uncertain outcome',
   sandbox_name_conflict: 'the agent sandbox name is owned by another resource',
   agent_runtime_failed: 'the agent runtime operation failed',
   agent_runtime_timeout: 'the agent runtime operation timed out',
@@ -370,6 +375,15 @@ function mapError(err: unknown): AgentRuntimeError {
   // Subsumes the old isRequestOutcomeUncertain check (one branch, no
   // behavior change for the old case).
   if (isMutatingOutcomeUncertain(err)) {
+    return new AgentRuntimeError('agent_busy', err);
+  }
+  // #224 — a create colliding with a not-yet-reaped workload Pod from a
+  // previous sandbox is transient lifecycle contention, not a runtime
+  // failure: the controller finishes the reap and a retry converges. Reached
+  // from createSandbox's both create attempts, so start AND recreate's create
+  // leg are covered; the wire code is the shipped 409 `agent_busy` (no new
+  // code outside DELETE).
+  if (isWorkloadPodUidMismatch(err)) {
     return new AgentRuntimeError('agent_busy', err);
   }
   if (isWaitDeletedTimeout(err)) {
@@ -711,12 +725,24 @@ export function createAgentRuntime(deps: {
     // lock (agent-lock.ts), so the D5 stale-replay retry below and this
     // marker write share the caller's locked scope — no separate lock here.
     let specApplied = false;
+    // #224 — the create legs' one classification + observability point: the
+    // leftover-workload-Pod class is warned (sandbox name + fixed class only,
+    // never the gateway's text) and then mapped like any other error.
+    const mapCreateError = (err: unknown): AgentRuntimeError => {
+      if (isWorkloadPodUidMismatch(err)) {
+        console.warn(
+          `agent create: ${agent.sandboxName}: a workload Pod from an earlier sandbox ` +
+            `has not been reaped yet; the sandbox controller reaps it — answering 409 agent_busy`,
+        );
+      }
+      return mapError(err);
+    };
     try {
       await gateway.createAgentSandbox(req);
       specApplied = true;
     } catch (err) {
       if (errorCode(err) !== 'already_exists') {
-        throw mapError(err);
+        throw mapCreateError(err);
       }
       // already_exists: our composition was NOT what the gateway accepted —
       // leave the applied marker untouched; restartRequired stays true, the
@@ -731,7 +757,7 @@ export function createAgentRuntime(deps: {
         specApplied = true;
       } catch (err) {
         if (errorCode(err) !== 'already_exists') {
-          throw mapError(err);
+          throw mapCreateError(err);
         }
       }
     }
@@ -923,6 +949,14 @@ export function createAgentRuntime(deps: {
     try {
       await gateway.deleteAndWait(agent.sandboxName, deleteTimeoutMs, sandbox?.id);
     } catch (err) {
+      // #224 (DELETE-only): a mutating delete admission that hit its deadline
+      // is outcome-unknown, not contention — the row and volume are still
+      // here and the sandbox may or may not be gone. Scoped HERE so
+      // start/stop/recreate keep the pinned 409 agent_busy
+      // (deployment.md:144, overview.md:244, ADR-009:53).
+      if (isMutatingOutcomeUncertain(err)) {
+        throw new AgentRuntimeError('lifecycle_outcome_unknown', err);
+      }
       throw mapError(err);
     }
   }

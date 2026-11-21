@@ -208,6 +208,14 @@ async function run(): Promise<void> {
       // collector's statusMap reads (one labelSelector sweep, no
       // duplicated literal, no double instantiation).
       runtime: agentRuntime,
+      // #224 — the delete sequence's provider-name load (#176 consumes it): the
+      // same derivation the runtime's `listCredentialProviders` uses above (the
+      // row id carries the provider name; non-secret identifiers, invariant 3
+      // not engaged).
+      listCredentialProviderNames: (agentId) =>
+        credentialStore
+          .list(agentId)
+          .then((rows) => rows.map((row) => credentialProviderName(row.id))),
       // #179 — the per-agent lock's bounded wait: the routes' DELETE/PUT
       // spans wait the same bound the runtime's start/stop/recreate do.
       lockWaitMs: agentLockConfig.lockWaitMs,

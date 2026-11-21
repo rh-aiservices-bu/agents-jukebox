@@ -29,6 +29,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   answer that 404 and replace the honest notice. The mint-time 404 keeps
   the generic copy, and the agents list empty state now explains that an
   unshared or deleted agent leaves the list (#225, M13).
+- lifecycle: a `DELETE` whose sandbox-removal admission hits the
+  mutating-RPC deadline now answers `409 lifecycle_outcome_unknown`
+  ("the agent was not deleted … reload the agent before retrying")
+  instead of `409 agent_busy`; a start (or recreate's create leg)
+  colliding with a not-yet-reaped workload Pod from a previous sandbox
+  answers `409 agent_busy` instead of a bare 502; every lifecycle attempt
+  — success or failure — stamps the agent row's `updatedAt`; the delete
+  sequence now loads the agent's credential provider names before
+  removing the sandbox (#224, M13).
 - docs: correct the MaaS inference facts after a from-scratch 0.4.0
   re-probe (2026-11-21, cluster 98hl9 / namespace `aj-dev`).
   `/v1/messages` streams terminate (`message_stop` present, 200 in
