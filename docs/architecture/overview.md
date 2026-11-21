@@ -452,7 +452,9 @@ Close codes: `1000` normal (detach, exit, idle); `1009` a frame exceeded
 value out of range; `4403` `TERM_CLOSE_REVOKED` — the principal's
 authorization was revoked while the socket was open (a share
 replacement or an agent deletion, #150 — see *Live revocation* below);
-`4404` `TERM_CLOSE_NOT_FOUND` — the gateway
+the client renders an access-removed notice naming both causes (the
+frame carries no reason) and offers no Reconnect, because a re-mint
+answers the raw 404 (#225); `4404` `TERM_CLOSE_NOT_FOUND` — the gateway
 reports the sandbox missing after the handshake (the shared
 `handleSocket` catch, `term/term.ts`); `4409` `TERM_CLOSE_AGENT_NOT_RUNNING` —
 agent path only, authorized at mint but not `running` when the upgrade
@@ -528,10 +530,12 @@ close with reason `idle` or a client-initiated detach shows a banner
 with no automatic retry; `4409` shows a "not running" banner with no
 automatic retry (manual Reconnect only); `4404`, `4400` and `1009` show
 a terminal error banner, same rule (manual Reconnect only); `4403` shows
-the same not-shared message as a mint-time 404, also with no automatic
-retry — the branch is keyed on the close code alone (checked before the
-"in-band frame first" rule below, which only exit/closed/error frames
-set) and must never fall through to the retry fallback; any other close
+the access-removed notice — warning, naming both causes (unshared or
+deleted), no Reconnect, since a re-mint answers the raw 404 with the
+generic copy (#225) — also with no automatic retry; the branch is keyed
+on the close code alone (checked before the "in-band frame first" rule
+below, which only exit/closed/error frames set) and must never fall
+through to the retry fallback; any other close
 without an in-band frame first (1006, 1011, or any other abnormal code —
 covering every raw pre-upgrade rejection above, which the browser only
 ever sees as 1006) schedules a reconnect with exponential backoff (1 s
