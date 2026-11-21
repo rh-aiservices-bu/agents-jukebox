@@ -841,6 +841,20 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   glyph**: `>` idle/done, a braille spinner working, `!` blocked;
   plain bash never sets a title (stays the pod name) — a clean
   manifest-rule signal.
+- **ccbox (claude 2.1.303) is manifest-only, and its working title
+  glyphs are `✻`/`✶`, not braille** (#216, recorded live 2026-11-11):
+  claude paints `✶ <verb>…` while a turn runs and `✳ <last-prompt-word>`
+  post-turn (tap: `[agent-01b0:claude*"✳ TAPTESTOK" 17:59 11-Nov-26`),
+  while the herdr-ported `osc_title_working` only carried the
+  braille/dial class — so the title rule never matched and the working
+  word came from `live_turn_working`'s bottom-line rule instead. claude
+  emits **no OSC 7501 at all** with its startup probe answered (S16 V2
+  negative: one `7501` frame, the probe, in a 12 KiB tap across five
+  turns), so the manifest pack is its only presence source. #216 widened
+  the pack's title class as a recorded repo-local herdr deviation (pack
+  `version` `2026.11.21.1`, `notes`). The tier writes
+  `idle|working|blocked` only — no `done`/`error` for claude, so the
+  done toast and the `Done, unseen` marker stay off until #229.
 - **Presence transport economics (S16 V5)**: one-shot exec
   round-trip ≈ 460–480 ms per poll; in-sandbox `tail` ≈ 11–14 ms;
   tap growth ≈ 745 B/s during a working turn, 0 B/s idle, ~21 KB

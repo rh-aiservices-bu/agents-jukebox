@@ -8,6 +8,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Changed
+
+- presence: ccbox's manifest pack now classifies claude 2.1.303's real
+  working title spinner — `osc_title_working` accepts `✻`/`✶`
+  (U+273B/U+2736) beside the braille/dial class, so a live ccbox turn
+  reports `working` from the pane title instead of only from the
+  bottom-line rule. claude emits no OSC 7501, so the manifest tier stays
+  ccbox's only presence source and `done`/`error` (the done toast, the
+  `Done, unseen` marker) remain unavailable for claude agents until #229;
+  the pack records the herdr-port deviation in `notes` and bumps to
+  `2026.11.21.1` (#216, M13).
+
 ### Fixed
 
 - docs: correct the MaaS inference facts after a from-scratch 0.4.0
