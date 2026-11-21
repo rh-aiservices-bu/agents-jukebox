@@ -452,6 +452,24 @@ export function isMutatingOutcomeUncertain(err: unknown): boolean {
 }
 
 /**
+ * #224 — the gateway's leftover-workload-Pod precondition (openshell 0.1.5
+ * kubernetes driver, `wait_for_bootstrap_workload_pod`): a create that finds a
+ * Pod still owned by the previous Sandbox UID fails with "workload Pod {name}
+ * is not controlled by the created Sandbox UID" (source snapshot
+ * `.omp/reports/sb-r3-v0.1.5/openshell-driver-kubernetes-driver.rs:2240-2252`).
+ * It is transient: the sandbox CR controller finishes the old teardown and
+ * reaps the Pod, and a plain start retry converges (observed live 2026-11-19,
+ * #224). Fixed driver literal — never echoed to a response body.
+ */
+export function isWorkloadPodUidMismatch(err: unknown): boolean {
+  return (
+    errorCode(err) === 'rpc' &&
+    err instanceof Error &&
+    err.message.includes('is not controlled by the created Sandbox UID')
+  );
+}
+
+/**
  * #80 round 1 fix (D5 amended) — the bump-once trigger for
  * `createAgentSandbox`/`startSandbox`/`stopSandbox`: the two poisoned-identity
  * strings AND `REQUEST_OUTCOME_UNCERTAIN`. An unresolved gateway admission

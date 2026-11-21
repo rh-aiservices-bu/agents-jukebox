@@ -464,6 +464,22 @@ export async function bumpAgentGeneration(db: Queryable, id: string): Promise<Ag
   return row === undefined ? undefined : toAgent(row);
 }
 
+// #224 — the lifecycle-attempt stamp: a failed start/stop/recreate/delete must
+// be visible on the row (the issue's row frozen at its create time). No data
+// change; a malformed id returns undefined without a query, an unknown id after
+// exactly one (the same contract as bumpAgentGeneration).
+export async function stampAgentUpdatedAt(db: Queryable, id: string): Promise<Agent | undefined> {
+  if (!AGENT_ID_PATTERN.test(id)) {
+    return undefined;
+  }
+  const result = await db.query<AgentRow>(
+    'UPDATE agents SET updated_at = now() WHERE id = $1 RETURNING *',
+    [id],
+  );
+  const row = result.rows[0];
+  return row === undefined ? undefined : toAgent(row);
+}
+
 export async function deleteAgent(db: Queryable, id: string): Promise<boolean> {
   if (!AGENT_ID_PATTERN.test(id)) {
     return false;

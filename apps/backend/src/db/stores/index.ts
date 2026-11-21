@@ -54,6 +54,7 @@ export {
   resolveAgentAccess,
   SharedVolumeRegistryMissingError,
   type ShareGrant,
+  stampAgentUpdatedAt,
   updateAgent,
 } from './agent-store.js';
 export {

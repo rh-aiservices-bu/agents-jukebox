@@ -458,6 +458,11 @@ storage too, and it survives with its registry row.
 
 Success: 204, empty body.
 
+A failed or refused removal (lock-wait 409, `lifecycle_outcome_unknown`,
+`sandbox_name_conflict`, 502/504, `volume_delete_failed`) still stamps
+the agent's `updatedAt`: the timestamp means the last lifecycle ATTEMPT,
+never a data change; a successful delete removes the row (#224).
+
 The sandbox is removed first, via `agents/runtime.ts`'s `remove`,
 before the row or the volume is touched (D10, #80): a failure or
 timeout here leaves the agent row and its volume untouched. Once the
@@ -483,7 +488,13 @@ will not run later; a retry starts fresh — #179); 409
 owner cannot delete the agent until an operator removes the foreign
 sandbox with the `openshell` CLI, following the
 [operator runbook](deployment.md#operator-runbook-foreign-or-legacy-gateway-sandboxes);
-the console has no sandbox route outside the agent routes); 502
+the console has no sandbox route outside the agent routes); 409
+`lifecycle_outcome_unknown` (the sandbox-removal ADMISSION reached the
+mutating-RPC deadline, so whether the sandbox is gone is unknown: the
+row and volume are kept, and a blind retry cannot be trusted — reload
+the agent and observe before retrying; a LATER delete retry converges
+because `deleteAndWait` is idempotent by name with `allowMissing` —
+#224); 502
 `agent_runtime_failed` (the sandbox could not be removed — #80); 504
 `agent_runtime_timeout` (the removal did not finish inside
 `agentRuntime.deleteTimeoutMs` — #80); 502 `volume_delete_failed`
@@ -501,7 +512,11 @@ below).
 
 Request body: none (empty JSON object).
 
-Success: 202 `AgentDetail` with the projected post-action `status`.
+Success: 202 `AgentDetail` with the projected post-action `status`. The
+202 body's `updatedAt` is the attempt stamp written before the post-lock
+re-read; a failed/refused attempt moves it too, and the same stamp
+applies to `stop` and a failed `recreate` (a successful recreate moves
+it via the generation bump) (#224).
 
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (unknown
 agent, stranger, or the row vanished between the lookup and the start —
@@ -519,7 +534,10 @@ cached projection, not a row lock); 409
 an admitted-but-unresolved requestId recurred after the bump-once
 retry — ADR-009 amendment, or a bounded requestId-less operation
 (delete/recreate, updateNetworkPolicy) whose deadline expired with the
-outcome unknown — #181, or another lifecycle/config operation held this
+outcome unknown — #181, or a create that met a workload Pod the
+sandbox controller had not yet reaped from a previous sandbox — #224
+(transient: a retry after the reap converges and the console never
+deletes the Pod), or another lifecycle/config operation held this
 agent's per-agent lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; in the
 lock-wait case the queued start is CANCELLED, not deferred, and a retry
 starts fresh — #179); 409
