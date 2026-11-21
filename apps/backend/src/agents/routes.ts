@@ -405,7 +405,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   // lifecycle mutation ATTEMPT (one that ran or was refused after queueing),
   // never a data-change indicator. A rejected write or a no-row write (the row
   // is gone) logs one warn and never changes the response status or body — the
-  // `markConfigApplied` precedent (runtime.ts:754-779).
+  // `markConfigApplied` precedent (`runtime.ts`, `createSandbox`'s best-effort
+  // marker write).
   async function stampUpdatedAt(req: FastifyRequest, agentId: string): Promise<void> {
     try {
       const stamped = await store.stampUpdatedAt(agentId);
@@ -1550,7 +1551,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           .send(toAgentDetail(detail.agent, lookup.role, detail.shares, status));
       } catch (err) {
         // #224 — a failed attempt stamps too (stop has no row-gone 404: the
-        // runtime's re-check is soft, runtime.ts:846-850).
+        // runtime's re-check is soft, `runtime.ts` `stop`).
         await stampUpdatedAt(req, req.params.id);
         return sendRuntimeError(req, reply, err);
       }

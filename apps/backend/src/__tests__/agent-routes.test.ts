@@ -2860,8 +2860,9 @@ describe('DELETE /api/agents/:id lifecycle outcome (#224)', () => {
         OWNER,
       )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
       expect(res.statusCode).toBe(204);
-      const deleteLine = records.find((r) => r.msg === 'agent deleted');
-      expect(deleteLine).toMatchObject({
+      const deleteLines = records.filter((r) => r.msg === 'agent deleted');
+      expect(deleteLines).toHaveLength(1);
+      expect(deleteLines[0]).toMatchObject({
         agentId: agentA.id,
         deleteData: true,
         credentialProviders: 2,
@@ -2923,6 +2924,33 @@ describe('lifecycle attempts stamp updatedAt (#224)', () => {
       expect(res.json()).toMatchObject({
         error: { code: 'agent_runtime_failed', message: 'the agent runtime operation failed' },
       });
+      const row = await store.getAgentWithShares(agentA.id);
+      expect(Date.parse(row!.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('stop success -> the 202 body carries a newer updatedAt and the row moved', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/stop` });
+      expect(res.statusCode).toBe(202);
+      expect(res.json().updatedAt).not.toBe(agentA.updatedAt);
+      expect(Date.parse(res.json().updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
       const row = await store.getAgentWithShares(agentA.id);
       expect(Date.parse(row!.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
     } finally {

@@ -1583,7 +1583,7 @@ describe('create edges', () => {
 // never retry a second time beyond the existing stale-replay leg.
 describe('leftover-workload-Pod classification (#224)', () => {
   const mismatchText = () =>
-    `workload Pod default--agent-${SANDBOX_NAME}--0 is not controlled by the created Sandbox UID`;
+    `workload Pod default--${SANDBOX_NAME}--0 is not controlled by the created Sandbox UID`;
 
   it('createAgentSandbox meets the leftover-workload-Pod precondition -> agent_busy 409, one create, no delete', async () => {
     const deleteAndWait = vi.fn(async () => {});
