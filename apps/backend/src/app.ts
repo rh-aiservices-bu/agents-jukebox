@@ -326,6 +326,12 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       // #224 — the delete sequence's provider-name load (#176 consumes it);
       // absent = no read (pre-#224 behavior).
       listCredentialProviderNames: options.agents.listCredentialProviderNames,
+      // #176 — the credential teardown's gateway half (the names come from the
+      // #224 seam above); absent when the credential block is not wired.
+      credentials:
+        options.agents.credentials === undefined
+          ? undefined
+          : { gateway: options.agents.credentials.gateway },
       // #201 — the presence poll interval (absent = presence stays absent).
       presencePollMs: options.agents.presencePollMs,
       // #179 — the per-agent lock's bounded wait (absent = the routes'
@@ -379,6 +385,11 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
     registerCredentialRoutes(app, {
       store: credentials.store,
       gateway: credentials.gateway,
+      // #176 — the create's in-lock liveness check (a store read, never an
+      // auth re-run: ADR-011 order is unchanged) and the same lock bound the
+      // agent routes and the runtime use.
+      agentExists: (id) => agents.store.getAgentWithShares(id).then((row) => row !== undefined),
+      lockWaitMs: agents.lockWaitMs,
       loadAgentForUser: createAgentAccess({ store: agents.store, adminGroup }),
       bumpConfigVersion: (agentId) => agents.store.bumpConfigVersion(agentId),
       // #90 (9.4) — the harness catalog's profile templates.

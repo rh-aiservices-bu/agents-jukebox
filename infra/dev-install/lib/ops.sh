@@ -1,16 +1,26 @@
 #!/usr/bin/env bash
 # lib/ops.sh — the `profiles` step and the `status` check used by
-# `verify` (#118). Both shell out to the backend's own ops CLI inside the
-# console pod (`node apps/backend/dist/ops/cli.js <profiles|status>`,
-# built in parallel by #115's workflow) — this script never talks to the
-# gateway directly and never prints a profile body, config value or env
-# (the CLI's own contract; we only relay its stdout). #80 (ADR-014
-# amended): the `templates` step is gone — every agent sandbox is created
-# inline (`agents/runtime.ts`), so there is nothing left to seed.
+# `verify` (#118), plus the one-off `orphans` sweep (#176; never called by
+# `install.sh` or `verify`). Each shells out to the backend's own ops CLI
+# inside the console pod (`node apps/backend/dist/ops/cli.js
+# <profiles|status|orphans>`, built in parallel by #115's workflow) — this
+# script never talks to the gateway directly and never prints a profile
+# body, config value or env (the CLI's own contract; we only relay its
+# stdout). #80 (ADR-014 amended): the `templates` step is gone — every
+# agent sandbox is created inline (`agents/runtime.ts`), so there is
+# nothing left to seed.
 
 ops_exec() {
   oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
     node apps/backend/dist/ops/cli.js "$@"
+}
+
+# #176 — one-off operator tool, NEVER part of install.sh/verify: list
+# (dry run) or delete (`--delete`) relay providers/profiles left in the
+# gateway by pre-#176 agent deletes. Runbook:
+# docs/architecture/deployment.md § Operator runbook: orphaned relay providers.
+ops_orphans() {
+  ops_exec orphans "$@"
 }
 
 # Substitutes the MaaS host placeholder (`maas.invalid`) in every repo

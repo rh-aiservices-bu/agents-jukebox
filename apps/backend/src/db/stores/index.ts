@@ -14,6 +14,7 @@ export {
   insertAgentCredentialWithinLimit,
   listAgentCredentialProviderNames,
   listAgentCredentials,
+  listAllAgentCredentialProviderNames,
 } from './agent-credential-store.js';
 export {
   type AgentStatusRow,
@@ -114,6 +115,7 @@ export {
   insertSharedVolume,
   listAttachedSharedProviders,
   listAvailableSharedProviders,
+  listSharedProviderNames,
   listSharedProviders,
   listSharedVolumesForUser,
   listSharedVolumesWithUsage,

@@ -34,6 +34,7 @@ import {
   SharedProviderMissingError,
   SharedVolumeRegistryMissingError,
 } from '../db/index.js';
+import { errorCode, type GatewayClient } from '../gateway/client.js';
 import {
   composeEffectiveNetworkPolicy,
   NETWORK_POLICY_APPLY,
@@ -165,6 +166,15 @@ export interface AgentRouteDeps {
   // DB-free createApp call sites keep compiling; production always wires it
   // (index.ts). Absent = no read (pre-#224 behavior).
   listCredentialProviderNames?: (agentId: string) => Promise<readonly string[]>;
+  // #176 — the credential teardown's gateway half. The provider NAMES come
+  // from `listCredentialProviderNames` above (resolved from the row ids at the
+  // wiring point, since `AgentCredential` carries no providerName). Optional
+  // like the rest of the block so the ~40 DB-free createApp call sites keep
+  // compiling; ABSENT = the pre-#176 delete (the credential rows cascade and
+  // the gateway state stays). Production always wires it (app.ts).
+  credentials?: {
+    gateway: Pick<GatewayClient, 'deleteProvider' | 'deleteProviderProfile'>;
+  };
 }
 
 // #80 — maps every AgentRuntimeError code to its fixed {code, message, httpStatus}
@@ -189,6 +199,16 @@ const DELETE_RUNTIME_ERROR_BODY: Partial<Record<AgentRuntimeError['code'], Agent
   // constant; the entry keeps the DELETE-scoped body selection explicit.
   lifecycle_outcome_unknown: AGENT_LIFECYCLE_OUTCOME_UNKNOWN,
 };
+
+// #176 — the credential-teardown failure (502): the provider/profile deletion
+// runs after the sandbox and before the volume; a failure keeps the row, the
+// volume and the credential rows, so a retry converges (both gateway deletes
+// are allowMissing). Body convention: the `volume_delete_failed` literal,
+// hoisted because both catch sites answer it.
+const CREDENTIAL_TEARDOWN_FAILED: AgentErrorBody = agentError(
+  'credential_teardown_failed',
+  "the agent's credential providers could not be released; the agent was not deleted",
+);
 
 // #80 round-1 fix: log the runtime failure before answering the fixed body
 // (blueprint §3 wiring, R7 — "gateway messages are logged and never
@@ -396,6 +416,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     sharedRegistry,
     listCredentialHosts,
     listCredentialProviderNames,
+    credentials,
     presencePollMs,
   } = deps;
   // #179 — one resolution for both locked routes (DELETE, config PUT);
@@ -1217,11 +1238,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
             // replaceConfig snapshot above predates the live apply and the
             // drift loop (which add up to two extra apply RPCs to this
             // span), so a `config_version` bump from outside the lock
-            // (credentials create/delete, which hold no per-agent lock)
-            // landing in between must NOT be stamped applied: its env
-            // change is create-time-only and would otherwise be silenced
-            // with no pending signal. The residual one-round-trip window
-            // after this re-read is #169's.
+            // (the credential DELETE holds no per-agent lock; the create
+            // joined the lock in #176) landing in between must NOT be
+            // stamped applied: its env change is create-time-only and would
+            // otherwise be silenced with no pending signal. The residual
+            // one-round-trip window after this re-read is #169's.
             const freshConfig = await store.getConfig(req.params.id);
             if (freshConfig.restartRequired === false) {
               await store.markConfigApplied(fresh.agent.id, fresh.agent.generation);
@@ -1299,12 +1320,12 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (!v.ok) {
         return reply.code(400).send(v.body);
       }
-      // #179 — the whole remove→volume→row→revocation span holds the
-      // per-agent lock, so it cannot interleave a start/recreate/config
-      // PUT on the same agent. Authorization already ran above (ADR-011
-      // order preserved); the in-lock re-check below is an existence
-      // liveness check, NOT an auth re-run (ownership cannot change
-      // mid-request: server-generated UUIDs, no ownership transfer).
+      // #179 — the whole remove→credential-teardown→volume→row→revocation
+      // span holds the per-agent lock, so it cannot interleave a
+      // start/recreate/config PUT on the same agent. Authorization already
+      // ran above (ADR-011 order preserved); the in-lock re-check below is
+      // an existence liveness check, NOT an auth re-run (ownership cannot
+      // change mid-request: server-generated UUIDs, no ownership transfer).
       try {
         return await withAgentLock(req.params.id, lockWaitMs, async () => {
           // Mandatory in-lock re-check (#179) — unchanged.
@@ -1329,9 +1350,50 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
             await stampUpdatedAt(req, req.params.id);
             return sendRuntimeError(req, reply, err, true);
           }
-          // #176 inserts here: deleteProvider + deleteProviderProfile per
-          // credentialProviderNames entry (allowMissing), failing closed
-          // BEFORE the volume step.
+          // #176 — release every relayed credential's gateway state BEFORE the
+          // volume and the row: the row step cascades `agent_credentials`
+          // (006-agent-config.sql:31), so a provider left now would be an
+          // orphan holding the user's secret, invisible to the console
+          // (invariants 3/6, ADR-012). Provider → profile per row, both
+          // `allowMissing` (a retry after any partial failure converges), fail
+          // fast on the first failure with the row, the volume and the
+          // credential rows still present — the row-last rule at the agent
+          // level. Released for BOTH `deleteData` values: a credential is not
+          // storage. `providerName` is a non-secret identifier (invariant 3);
+          // log the SDK code only, never the error object.
+          if (credentials !== undefined) {
+            for (const providerName of credentialProviderNames) {
+              try {
+                await credentials.gateway.deleteProvider(providerName);
+              } catch (err) {
+                await stampUpdatedAt(req, req.params.id);
+                req.log.error(
+                  { agentId: req.params.id, providerName, code: errorCode(err) },
+                  'agent delete failed: the credential provider could not be deleted',
+                );
+                return reply.code(502).send(CREDENTIAL_TEARDOWN_FAILED);
+              }
+              try {
+                await credentials.gateway.deleteProviderProfile(providerName);
+              } catch (err) {
+                await stampUpdatedAt(req, req.params.id);
+                req.log.error(
+                  { agentId: req.params.id, providerName, code: errorCode(err) },
+                  'agent delete failed: the credential provider profile could not be deleted',
+                );
+                return reply.code(502).send(CREDENTIAL_TEARDOWN_FAILED);
+              }
+            }
+            if (credentialProviderNames.length > 0) {
+              req.log.info(
+                {
+                  agentId: req.params.id,
+                  credentialProviders: credentialProviderNames.length,
+                },
+                'agent delete: credential providers released',
+              );
+            }
+          }
           const volumeName = lookup.agent.volumeName;
           // #92: a registered shared PVC is NEVER deleted or relabeled here —
           // it is other agents' storage too; only the agent's own `volume_name`
@@ -1384,8 +1446,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           // re-check logs one warn and leaves them — overview.md § Terminal
           // frame protocol).
           await revocation?.redecide(req.params.id);
-          // #224 — the loaded provider names' only consumer until #176 inserts
-          // the deletion step; the count proves the seam ran for this delete.
+          // #224/#176 — the names themselves were released above; the count
+          // still proves the provider-name load ran for this delete.
           req.log.info(
             {
               agentId: req.params.id,

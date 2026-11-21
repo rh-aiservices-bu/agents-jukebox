@@ -222,3 +222,16 @@ export async function listAgentCredentialProviderNames(
   );
   return result.rows.map((r) => r.provider_name);
 }
+
+/** #176 — every credential row's gateway provider name, across agents, for the
+ *  one-off orphan sweep (`ops/cli.js orphans`). The per-agent query above
+ *  without the `agent_id` filter; `(agent_id, name)` ordering keeps the
+ *  output deterministic (name is unique per agent). Names only — the sweep
+ *  compares them against the gateway's metadata-only provider/profile lists
+ *  (invariant 3). */
+export async function listAllAgentCredentialProviderNames(db: Queryable): Promise<string[]> {
+  const result = await db.query<{ provider_name: string }>(
+    'SELECT provider_name FROM agent_credentials ORDER BY agent_id, name',
+  );
+  return result.rows.map((r) => r.provider_name);
+}
