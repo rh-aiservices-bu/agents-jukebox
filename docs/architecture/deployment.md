@@ -1014,7 +1014,9 @@ exact-name `sandbox get` until the CLI reports the sandbox as not found
 
 An **orphan** is a gateway provider or provider profile named
 `aj-<uuid>` — the relay's generated name for one `agent_credentials` row
-(`credentials/profiles.ts`) — with no `agent_credentials` row left.
+(`credentials/profiles.ts`) — with no `agent_credentials` row left **and
+no `shared_providers` row** (a relay-shaped provider adopted into the
+admin registry is operator state, not an orphan).
 Deleting an agent before #176 cascaded the rows but never released the
 gateway state, so each orphan still holds the user's relayed secret, is
 invisible to the console and cannot be reached by any route (invariant
@@ -1058,16 +1060,19 @@ provider/profile names and counts only — never a value or a payload
 (invariant 3).
 
 Run it in a maintenance window with no competing credential create or
-delete and no agent delete. The sweep reads the gateway's lists before
-the database row set, which biases it to false negatives: a name created
-after the lists is never a candidate, and a row already present excludes
-its provider. The residual race is the opposite direction — a row
-deleted between the two reads (an in-flight credential or agent delete)
-turns its provider into a candidate, and the sweep then repeats deletes
-the route is already doing; both sides are `allowMissing`, so the two
-converge. The window keeps the sweep from racing live traffic. The
-dev-install wrapper is `ops_orphans` in `infra/dev-install/lib/ops.sh`;
-it is deliberately not part of `install.sh` or `verify`.
+delete, no agent delete, and no shared-provider registration. The sweep
+reads the gateway's lists before the database row set, which biases it to
+false negatives: a name created after the lists is never a candidate, and
+a row already present excludes its provider. The residual races are (a) a
+row deleted between the two reads (an in-flight credential or agent
+delete) — its provider becomes a candidate and the sweep repeats deletes
+the route is already doing, both sides `allowMissing`, so they converge;
+and (b) a shared-provider **registration** landing between the row read
+and the delete of an adopted pre-#176 leak — that provider's gateway
+instance predates its registry row, so the window, not the read order,
+is the control. The dev-install wrapper is `ops_orphans` in
+`infra/dev-install/lib/ops.sh`; it is deliberately not part of
+`install.sh` or `verify`.
 
 ## Fresh-cluster gotchas
 

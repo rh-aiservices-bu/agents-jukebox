@@ -116,9 +116,14 @@ async function runOrphans(args: readonly string[], gateway: GatewayClient): Prom
   try {
     // Read the LIVE lists first, the database sets second: a provider that
     // appears after the lists is never a candidate, and a row that appears
-    // before the row read excludes its provider — the sweep is biased to
-    // false negatives, never to deleting live state. A row deleted between
-    // the two reads only turns its provider into a candidate, and the
+    // before the row read excludes its provider — for agent credentials the
+    // sweep is biased to false negatives, never to deleting live state. The
+    // one registration that can still race is a shared provider adopted from
+    // a pre-existing leak: its gateway instance predates the registry row, so
+    // a registration committing between the row read and the delete leaves
+    // the name a candidate. That is why the runbook requires a maintenance
+    // window with no registration in flight (§ deployment.md). A row deleted
+    // between the two reads only turns its provider into a candidate, and the
     // sweep's deletes repeat what the credential/agent DELETE is already
     // doing (allowMissing).
     const [providers, profiles] = await Promise.all([
