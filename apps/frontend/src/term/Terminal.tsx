@@ -81,15 +81,24 @@ export const RECONNECT_MAX_ATTEMPTS = 5;
 // backoff step: a bridge that cannot hold a connection that long is unstable.
 const RECONNECT_STABLE_MS = RECONNECT_MAX_MS;
 
-// #150 — one copy for both revocation surfaces: the mint-time 404 and the
-// live 4403 close below must read identically (no new user-facing string).
+// #150 — the mint-time 404 keeps the generic copy: a stranger, an unknown id
+// and an agent unshared since the mint all answer the same raw
+// `404 agent_not_found`, so that path cannot tell them apart.
 const NOT_SHARED_MESSAGE = 'This agent does not exist, or it is not shared with you.';
+
+// #225 — the live 4403 close does tell them apart: it is sent only to a
+// principal that had access a moment ago. The frame carries no reason (a
+// share replacement and an agent deletion look identical from here), so one
+// sentence covers both. Exported for the tests, like `HERDR_FONT_FAMILY`.
+export const ACCESS_REMOVED_MESSAGE =
+  'Your access to this agent was removed — it was unshared from you or deleted.';
 
 type TerminalStatus =
   | { kind: 'reconnecting'; attempt: number }
   | { kind: 'not-running' }
   | { kind: 'exit'; code: number; reason?: string }
   | { kind: 'closed'; reason: string }
+  | { kind: 'revoked' }
   | { kind: 'error'; message: string };
 
 type BridgeFrame =
@@ -116,25 +125,28 @@ function bannerTextFor(status: TerminalStatus): string {
       return status.reason === 'connection lost'
         ? 'Connection lost after repeated reconnect attempts.'
         : `Connection closed (${status.reason}) — session preserved in tmux`;
+    case 'revoked':
+      return ACCESS_REMOVED_MESSAGE;
     case 'error':
       return `Terminal error: ${status.message}`;
   }
 }
 
 function alertVariantFor(status: TerminalStatus): 'info' | 'warning' | 'danger' {
-  if (status.kind === 'not-running') return 'warning';
+  if (status.kind === 'not-running' || status.kind === 'revoked') return 'warning';
   if (status.kind === 'error') return 'danger';
   return 'info';
 }
 
-// Every variant except `reconnecting` (still retrying automatically)
-// offers a manual Reconnect — including `not-running`: the bridge's own
-// `statusOf` can see a transient non-`running` projection while the
-// page's 5 s poll still reports `running` and keeps the tab mounted, so
-// a manual retry is the only recovery short of a page reload (security
-// review, STREAM/UI low).
+// Every variant except the automatic-retry state (`reconnecting`) and
+// `revoked` (the access is gone — a fresh mint answers the raw 404 and would
+// swap the notice for the generic copy) offers a manual Reconnect — including
+// `not-running`: the bridge's own `statusOf` can see a transient non-`running`
+// projection while the page's 5 s poll still reports `running` and keeps the
+// tab mounted, so a manual retry is the only recovery short of a page reload
+// (security review, STREAM/UI low).
 function showsReconnect(status: TerminalStatus): boolean {
-  return status.kind !== 'reconnecting';
+  return status.kind !== 'reconnecting' && status.kind !== 'revoked';
 }
 
 export function Terminal(props: TerminalProps) {
@@ -420,16 +432,20 @@ export function Terminal(props: TerminalProps) {
           }
           clearStableTimer();
           const code = event.code;
-          // #150 — the close code is the whole frame here: contract
+          // #150/#225 — the close code is the whole frame here: contract
           // violation, not a protocol error, so it must not fall through to
           // the automatic-retry fallback below. Checked before the
           // `sawTerminalFrame` early return (which only exit/closed/error
           // frames set — output never does) so the status is decided by the
-          // code on any socket. Same copy as the mint-time 404, never an
-          // automatic retry (a fresh mint would 404 too); the manual
-          // Reconnect every terminal error status offers stays available.
+          // code on any socket. 4403 means the caller's access was removed
+          // while it was attached — a share replacement or an agent deletion;
+          // the frame carries no reason, so one sentence covers both. No
+          // automatic retry and no manual Reconnect: a fresh mint answers the
+          // raw 404 above and would replace this notice with the generic
+          // copy. The mint-time 404 itself keeps that generic copy — it
+          // cannot tell an unknown id from an unshared one.
           if (code === TERM_CLOSE_REVOKED) {
-            setStatus({ kind: 'error', message: NOT_SHARED_MESSAGE });
+            setStatus({ kind: 'revoked' });
             return;
           }
           if (sawTerminalFrame) {
