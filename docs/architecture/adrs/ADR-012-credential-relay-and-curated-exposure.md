@@ -496,11 +496,15 @@ Decision:
   converges.
 - **`ops/cli.js orphans [--delete]` is the remediation for leaks the fix
   cannot reach.** Candidates are `aj-<uuid>`-shaped gateway providers and
-  profiles with no `agent_credentials` row; the pattern is the only
-  admission (a `github`, seeded `m8-*` or registered shared
-  provider/profile can never match), the command is dry-run by default,
-  and `--delete` performs the same provider → profile pair. Runbook:
-  `deployment.md` § Operator runbook: orphaned relay providers.
+  profiles with no `agent_credentials` row and no `shared_providers`
+  row; the pattern is the first admission (a `github` or seeded `m8-*`
+  name never matches it), and a name the console already accounts for —
+  a live agent's credential or a provider registered in the admin
+  registry — is excluded even when it matches, so an adopted relay
+  provider is operator state the sweep cannot delete. The command is
+  dry-run by default, and `--delete` performs the same provider →
+  profile pair. Runbook: `deployment.md` § Operator runbook: orphaned
+  relay providers.
 - **Invariants 3/6 hold unchanged.** The provider was the value's only
   home and the teardown is gateway-only: no Secret, ConfigMap, volume or
   persisted material is added, logs carry `{ agentId, providerName,

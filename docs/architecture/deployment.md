@@ -1050,19 +1050,24 @@ oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
 ```
 
 Only `aj-<uuid>`-shaped names are ever candidates: a `github` provider,
-a seeded `m8-*` provider or profile, a registered shared provider, and
-any name with an `agent_credentials` row are never selected, so operator
-state cannot be touched. Output is provider/profile names and counts
-only — never a value or a payload (invariant 3).
+a seeded `m8-*` provider or profile, and any name with an
+`agent_credentials` or `shared_providers` row are never selected, so
+operator state cannot be touched (a relay-shaped provider adopted into
+the admin registry is live state, not an orphan). Output is
+provider/profile names and counts only — never a value or a payload
+(invariant 3).
 
 Run it in a maintenance window with no competing credential create or
 delete and no agent delete. The sweep reads the gateway's lists before
-the row set, which biases it to false negatives (a name created after
-the lists is never a candidate); the window closes the remaining case,
-a credential create whose row lands after the row read and whose
-provider lands before the delete pass. The dev-install wrapper is
-`ops_orphans` in `infra/dev-install/lib/ops.sh`; it is deliberately not
-part of `install.sh` or `verify`.
+the database row set, which biases it to false negatives: a name created
+after the lists is never a candidate, and a row already present excludes
+its provider. The residual race is the opposite direction — a row
+deleted between the two reads (an in-flight credential or agent delete)
+turns its provider into a candidate, and the sweep then repeats deletes
+the route is already doing; both sides are `allowMissing`, so the two
+converge. The window keeps the sweep from racing live traffic. The
+dev-install wrapper is `ops_orphans` in `infra/dev-install/lib/ops.sh`;
+it is deliberately not part of `install.sh` or `verify`.
 
 ## Fresh-cluster gotchas
 

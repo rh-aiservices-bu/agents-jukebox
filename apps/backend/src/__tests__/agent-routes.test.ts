@@ -33,6 +33,7 @@ import {
 } from './helpers/agents.js';
 import { sessionHeaders, TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
 import { createFakeCredentialGateway, createMemoryCredentialStore } from './helpers/credentials.js';
+import { deferred } from './helpers/deferred.js';
 import { createMemoryHarnessStore } from './helpers/harnesses.js';
 import { createMemoryQuotasStore } from './helpers/quotas.js';
 import { createMemorySharedRegistryStore } from './helpers/shared-registry.js';
@@ -51,21 +52,6 @@ function expectErrorBody(body: unknown, code: string): void {
 function must<T>(value: T | undefined, message: string): T {
   if (value === undefined) throw new Error(message);
   return value;
-}
-
-/** A manual promise for interleaving control (#179, #224). */
-function deferred<T = void>(): {
-  promise: Promise<T>;
-  resolve: (v: T) => void;
-  reject: (e: unknown) => void;
-} {
-  let resolve!: (v: T) => void;
-  let reject!: (e: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
 }
 
 interface Ctx {
@@ -3042,8 +3028,19 @@ describe('DELETE /api/agents/:id credential teardown (#176)', () => {
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
     const credStore = createMemoryCredentialStore();
-    const [first] = await seedTwo(credStore, agentA.id);
+    const [first, second] = await seedTwo(credStore, agentA.id);
     const calls: string[] = [];
+    const gateway = createFakeCredentialGateway();
+    const baseDeleteProvider = gateway.deleteProvider.bind(gateway);
+    gateway.deleteProvider = async (name) => {
+      calls.push(`provider:${name}`);
+      await baseDeleteProvider(name);
+    };
+    const baseDeleteProfile = gateway.deleteProviderProfile.bind(gateway);
+    gateway.deleteProviderProfile = async (id) => {
+      calls.push(`profile:${id}`);
+      await baseDeleteProfile(id);
+    };
     const runtime = createFakeAgentRuntime();
     runtime.remove = async () => {
       calls.push('runtime-remove');
@@ -3057,7 +3054,7 @@ describe('DELETE /api/agents/:id credential teardown (#176)', () => {
         runtime,
         credentials: {
           store: credStore,
-          gateway: createFakeCredentialGateway(),
+          gateway,
           credentialMaxPerAgent: 20,
         },
         listCredentialProviderNames: async (agentId) => {
@@ -3072,9 +3069,16 @@ describe('DELETE /api/agents/:id credential teardown (#176)', () => {
         OWNER,
       )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
       expect(res.statusCode).toBe(204);
-      expect(calls[0]).toBe('list');
-      expect(calls[1]).toBe('runtime-remove');
-      expect(calls).toContain(`provider:${first}`);
+      // The names are read before the sandbox goes away, and the teardown
+      // runs after it — the ordering this case exists to pin.
+      expect(calls).toEqual([
+        'list',
+        'runtime-remove',
+        `provider:${first}`,
+        `profile:${first}`,
+        `provider:${second}`,
+        `profile:${second}`,
+      ]);
     } finally {
       await app.close();
     }

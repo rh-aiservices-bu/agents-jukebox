@@ -43,6 +43,7 @@ import {
   type FakeCredentialGateway,
   type FakeCredentialGatewayOptions,
 } from './helpers/credentials.js';
+import { deferred } from './helpers/deferred.js';
 import { createMemoryHarnessStore } from './helpers/harnesses.js';
 
 const ADMIN: SessionClaims = TEST_ADMIN;
@@ -61,15 +62,6 @@ const VALID_BODY = {
 /** Pins the unified error shape and the expected code in one call. */
 function expectErrorBody(body: unknown, code: string): void {
   expect(body).toEqual({ error: { code, message: expect.any(String) } });
-}
-
-/** A manual promise for interleaving control (#176). */
-function deferred(): { promise: Promise<void>; resolve: () => void } {
-  let resolve!: () => void;
-  const promise = new Promise<void>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
 }
 
 function credUrl(agent: Agent): string {

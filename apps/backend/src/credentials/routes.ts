@@ -181,8 +181,9 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
     networkCeiling,
     credentialMaxPerAgent,
   } = deps;
-  // #176 — the same compiled-in default as the agent routes
-  // (agents/routes.ts:403); production wires AGENT_LOCK_WAIT_TIMEOUT_MS.
+  // #176 — the same compiled-in default as the agent DELETE/config PUT
+  // (`AgentRouteDeps.lockWaitMs` in agents/routes.ts); production wires
+  // AGENT_LOCK_WAIT_TIMEOUT_MS.
   const lockWaitMs = deps.lockWaitMs ?? 30_000;
 
   // 1. List — shared may read (requireOwner: false). Never `providerName`,
@@ -218,9 +219,10 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
       try {
         return await withAgentLock(req.params.id, lockWaitMs, async () => {
           // #176 — liveness only, NOT an auth re-run: the row can vanish
-          // between the auth lookup above and this acquisition (#179's
-          // distinction, agents/routes.ts:1304-1307). A dead agent never gets
-          // a row read, a value registered, a provider created.
+          // between the auth lookup above and this acquisition (the
+          // distinction the agent DELETE's in-lock re-check draws,
+          // agents/routes.ts). A dead agent never gets a row read, a value
+          // registered, a provider created.
           if (!(await agentExists(req.params.id))) {
             return reply.code(404).send(AGENT_NOT_FOUND);
           }

@@ -1,15 +1,21 @@
 // #176 — unit tests for the one-off orphan sweep's helpers: the pure
-// selection (relay-pattern names without an `agent_credentials` row) and the
-// provider→profile delete loop (names + SDK codes only, failures counted and
-// never aborting). The CLI command that wires them is exercised by the
-// operator runbook against a live gateway; this file is the pure contract.
+// selection (relay-pattern names without an `agent_credentials` or
+// `shared_providers` row) and the provider→profile delete loop (names + SDK
+// codes only, failures counted and never aborting). The CLI command that
+// wires them is exercised by the operator runbook against a live gateway;
+// this file is the pure contract.
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   CREDENTIAL_PROVIDER_NAME_PATTERN,
   credentialProviderName,
 } from '../credentials/profiles.js';
-import { deleteOrphanCandidates, type OrphanGateway, selectOrphanedRelayNames } from './orphans.js';
+import {
+  deleteOrphanCandidates,
+  type OrphanGateway,
+  relayExclusionSet,
+  selectOrphanedRelayNames,
+} from './orphans.js';
 
 interface FakeOrphanGateway {
   gateway: OrphanGateway;
@@ -55,7 +61,19 @@ describe('selectOrphanedRelayNames (#176)', () => {
       new Set([c]),
     );
     expect(selected).toEqual([a, b].sort());
-    expect(selected).not.toContain(c);
+  });
+
+  it('never selects a registered shared provider', () => {
+    // A relay-shaped name (a pre-#176 leak surfaced through the admin
+    // registry) is live operator state: shared_providers must join the
+    // exclusion set beside the agent_credentials rows.
+    const shared = `aj-${randomUUID()}`;
+    const orphan = `aj-${randomUUID()}`;
+    const selected = selectOrphanedRelayNames(
+      { providerNames: [shared, orphan], profileIds: [shared, orphan] },
+      relayExclusionSet([], [shared]),
+    );
+    expect(selected).toEqual([orphan]);
   });
 
   it('never selects seeded providers/profiles or names with a row', () => {

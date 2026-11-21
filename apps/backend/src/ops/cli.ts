@@ -2,10 +2,11 @@ import { loadConfig } from '../config.js';
 import {
   createPool,
   listAllAgentCredentialProviderNames,
+  listSharedProviderNames,
   loadDatabaseConfig,
 } from '../db/index.js';
 import { createGatewayClient, type GatewayClient, type ProfileInit } from '../gateway/client.js';
-import { deleteOrphanCandidates, selectOrphanedRelayNames } from './orphans.js';
+import { deleteOrphanCandidates, relayExclusionSet, selectOrphanedRelayNames } from './orphans.js';
 import { checkPlatformProfiles, ensurePlatformProfiles, toProfileInit } from './profiles.js';
 
 /**
@@ -17,8 +18,9 @@ import { checkPlatformProfiles, ensurePlatformProfiles, toProfileInit } from './
  * server with — but it NEVER starts the HTTP server and never runs
  * migrations: this is a one-shot operator tool, not a server variant. The
  * `orphans` command is the one exception to "no database": it opens a
- * short-lived pool only to read `agent_credentials` and ends it before the
- * forced exit. SDK runtime imports stay confined to `gateway/client.ts`
+ * short-lived pool only to read `agent_credentials` and `shared_providers`
+ * (the sweep's exclusion set) and ends it before the forced exit. SDK
+ * runtime imports stay confined to `gateway/client.ts`
  * (ADR-006, invariant 3) — this file imports only the facade.
  *
  * Output is ids and counts ONLY (invariant 3's "never persisted/logged"
@@ -99,10 +101,11 @@ async function runStatus(gateway: GatewayClient): Promise<void> {
 
 /**
  * #176 — the one-off orphan sweep. Candidates are gateway names shaped like
- * the relay (`aj-<uuid>`) with no `agent_credentials` row; dry-run by default,
- * `--delete` performs the provider→profile pair per name. Exit 1 when the
- * dry run found candidates or when any delete failed (the `status` drift
- * convention); exit 0 only when the gateway is clean / fully swept.
+ * the relay (`aj-<uuid>`) with neither an `agent_credentials` nor a
+ * `shared_providers` row; dry-run by default, `--delete` performs the
+ * provider→profile pair per name. Exit 1 when the dry run found candidates
+ * or when any delete failed (the `status` drift convention); exit 0 only
+ * when the gateway is clean / fully swept.
  */
 async function runOrphans(args: readonly string[], gateway: GatewayClient): Promise<void> {
   const deleteMode = args.length === 1 && args[0] === '--delete';
@@ -111,20 +114,27 @@ async function runOrphans(args: readonly string[], gateway: GatewayClient): Prom
   }
   const pool = createPool(loadDatabaseConfig(process.env));
   try {
-    // Read the LIVE lists first, the row set second: a provider that appears
-    // after the lists is never a candidate, and a row that appears before the
-    // row read excludes its provider — the sweep is biased to false
-    // negatives, never to deleting live state. A row deleted between the two
-    // reads only turns its provider into a candidate, and the sweep's deletes
-    // repeat what the credential/agent DELETE is already doing (allowMissing).
+    // Read the LIVE lists first, the database sets second: a provider that
+    // appears after the lists is never a candidate, and a row that appears
+    // before the row read excludes its provider — the sweep is biased to
+    // false negatives, never to deleting live state. A row deleted between
+    // the two reads only turns its provider into a candidate, and the
+    // sweep's deletes repeat what the credential/agent DELETE is already
+    // doing (allowMissing).
     const [providers, profiles] = await Promise.all([
       gateway.listProviders(),
       gateway.listPlatformProfiles(),
     ]);
-    const rowNames = new Set(await listAllAgentCredentialProviderNames(pool));
+    // Two row sources: live agents' credentials AND the admin registry — a
+    // relay-shaped provider adopted as a shared provider is operator state,
+    // not an orphan.
+    const [agentNames, sharedNames] = await Promise.all([
+      listAllAgentCredentialProviderNames(pool),
+      listSharedProviderNames(pool),
+    ]);
     const candidates = selectOrphanedRelayNames(
       { providerNames: providers.map((p) => p.name), profileIds: profiles.map((p) => p.id) },
-      rowNames,
+      relayExclusionSet(agentNames, sharedNames),
     );
     if (!deleteMode) {
       console.log(`orphans: ${candidates.length} candidate(s)`);

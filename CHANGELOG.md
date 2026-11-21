@@ -29,8 +29,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   and the credential rows, so a retry converges. A credential create now
   joins the per-agent lock and can no longer race a delete into an
   orphan holding the user's secret, and `ops/cli.js orphans [--delete]`
-  (dry run by default, names only) sweeps the leaks earlier deletes left
-  (#176, M13).
+  (dry run by default, names only, registered shared providers excluded)
+  sweeps the leaks earlier deletes left (#176, M13).
 - terminal: a live `4403` close (access revoked while attached) now
   shows an access-removed notice — warning variant, naming both causes
   (unshared from you or deleted, the frame carries no reason) — with no

@@ -115,6 +115,7 @@ export {
   insertSharedVolume,
   listAttachedSharedProviders,
   listAvailableSharedProviders,
+  listSharedProviderNames,
   listSharedProviders,
   listSharedVolumesForUser,
   listSharedVolumesWithUsage,
