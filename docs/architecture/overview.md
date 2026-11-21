@@ -90,7 +90,14 @@ screen-manifest capture (one `sh -c` exec: pane titles + the bottom 25
 lines of every live pane) classified against herdr-derived per-harness
 rule packs (`agents/presence/manifests/`) — a fallback that writes only
 `idle|working|blocked` (never `done`/`error`/`unknown`) and never logs
-the captured screen (#202). The tier ages read-time at the volatile
+the captured screen (#202). ccbox is manifest-only: claude 2.1.303 emits
+no OSC 7501 even with its startup probe answered (S16 V2 negative, live
+2026-11-11), so its presence comes from this tier alone — the `✻`/`✶`
+title spinner class and the bottom-line rules (#216). Because the tier
+never writes `done`/`error`, claude agents get no completed-turn word and
+the console's done notification (the `Done, unseen` marker) stays
+unavailable for them until #229 adds an explicitly heuristic end-of-turn
+rule. The tier ages read-time at the volatile
 window (a manifest verdict describes the screen at `manifest_at`; past
 the window it resolves to nothing) and is cleared at session end (a
 screen verdict never outlives the tmux server it was captured from).
