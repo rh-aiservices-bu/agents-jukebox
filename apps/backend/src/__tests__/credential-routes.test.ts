@@ -63,6 +63,15 @@ function expectErrorBody(body: unknown, code: string): void {
   expect(body).toEqual({ error: { code, message: expect.any(String) } });
 }
 
+/** A manual promise for interleaving control (#176). */
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
 function credUrl(agent: Agent): string {
   return `/api/agents/${agent.id}/credentials`;
 }
@@ -91,6 +100,9 @@ interface Ctx {
   agentA: Agent;
   agentB: Agent;
   volumes: AgentVolumes & { calls: Array<{ op: string; volumeName: string; agentId?: string }> };
+  // #176 — the delete route's runtime (a test defers `remove` to hold the
+  // per-agent lock while a credential POST queues behind it).
+  runtime: ReturnType<typeof createFakeAgentRuntime>;
 }
 
 async function setup(opts?: {
@@ -107,11 +119,16 @@ async function setup(opts?: {
   // #184 — the per-agent credential cap; default 20 (the compiled-in
   // production default).
   credentialMaxPerAgent?: number;
+  // #176 — the runtime the delete route drives, for the POST/DELETE race
+  // cases (a test replaces `remove` with a deferred promise).
+  runtime?: ReturnType<typeof createFakeAgentRuntime>;
+  // #176 — a short lock bound for the queued-POST 409 case.
+  lockWaitMs?: number;
 }): Promise<Ctx> {
   const store = createMemoryAgentStore();
   const { agentA, agentB } = await seedAgentFixture(store);
   const volumes = createFakeAgentVolumes();
-  const runtime = createFakeAgentRuntime();
+  const runtime = opts?.runtime ?? createFakeAgentRuntime();
   const credStore = createMemoryCredentialStore();
   const gateway = createFakeCredentialGateway(opts?.gateway);
   const harnessStore = createMemoryHarnessStore();
@@ -122,6 +139,9 @@ async function setup(opts?: {
       volumes,
       limits: NO_AGENT_LIMIT,
       runtime,
+      // #176 — the credential POST waits the same per-agent lock bound the
+      // DELETE/runtime use; absent = the routes' compiled-in 30000.
+      lockWaitMs: opts?.lockWaitMs,
       // #177 — the ceiling inputs the create boundary reads; the
       // narrow-ceiling cases pass `networkCeiling` + `networkGlobalAllow`.
       // #177 r1: with a wired provider the boundary reads the provider
@@ -138,7 +158,7 @@ async function setup(opts?: {
     },
     logger: opts?.logger ? buildLoggerOptions('info', opts.logStream) : undefined,
   });
-  return { store, credStore, gateway, harnessStore, app, agentA, agentB, volumes };
+  return { store, credStore, gateway, harnessStore, app, agentA, agentB, volumes, runtime };
 }
 
 let ctx: Ctx;
@@ -1235,6 +1255,98 @@ describe('admin ceiling at the create boundary (#177)', () => {
       expect(await scoped.credStore.listProviderNames(scoped.agentA.id)).toHaveLength(1);
     } finally {
       await scoped.app.close();
+    }
+  });
+});
+
+// #176 — the create joins the per-agent lock, so a POST can never interleave
+// a delete's provider-name read/teardown: it either lands wholly before the
+// DELETE acquires the lock (and its provider is torn down by that delete) or
+// waits, then finds no row (404) or a bound-exceeded refusal (409) — and
+// writes nothing.
+describe('POST vs agent DELETE race (#176)', () => {
+  it('a credential POST queued behind a DELETE blocked in runtime.remove answers 404 and writes nothing', async () => {
+    const raced = await setup();
+    try {
+      const entered = deferred();
+      const gate = deferred();
+      const postAuthorized = deferred();
+      raced.runtime.remove = async () => {
+        entered.resolve();
+        await gate.promise;
+      };
+      const deleteRes = withSession(
+        raced.app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${raced.agentA.id}?deleteData=true` });
+      // The DELETE holds the lock from inside runtime.remove onwards.
+      await entered.promise;
+      // The DELETE's own two lookups (auth, in-lock re-check) already ran;
+      // the next call is the POST's authorization lookup — the signal that
+      // the POST is mid-flight while the DELETE still holds the lock.
+      const baseLookup = raced.store.getAgentWithShares.bind(raced.store);
+      raced.store.getAgentWithShares = async (id) => {
+        const row = await baseLookup(id);
+        postAuthorized.resolve();
+        return row;
+      };
+      const postRes = withSession(
+        raced.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(raced.agentA),
+        payload: VALID_BODY,
+      });
+      await postAuthorized.promise;
+      gate.resolve();
+      const [del, post] = await Promise.all([deleteRes, postRes]);
+      expect(del.statusCode).toBe(204);
+      expect(post.statusCode).toBe(404);
+      expectErrorBody(post.json(), 'agent_not_found');
+      // Nothing written: no profile import, no provider create, no row.
+      expect(raced.gateway.calls).toEqual([]);
+      expect(await raced.credStore.list(raced.agentA.id)).toEqual([]);
+      expect(await raced.store.getAgentWithShares(raced.agentA.id)).toBeUndefined();
+    } finally {
+      await raced.app.close();
+    }
+  });
+
+  it('a POST waiting past the lock bound answers 409 agent_busy with nothing written', async () => {
+    const raced = await setup({ lockWaitMs: 1000 });
+    try {
+      const entered = deferred();
+      const gate = deferred();
+      raced.runtime.remove = async () => {
+        entered.resolve();
+        await gate.promise;
+      };
+      const deleteRes = withSession(
+        raced.app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${raced.agentA.id}?deleteData=true` });
+      await entered.promise;
+      // The DELETE still holds the lock: the POST's 1s wait expires and its
+      // queued closure is cancelled — the 409 writes nothing.
+      const postRes = await withSession(
+        raced.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(raced.agentA),
+        payload: VALID_BODY,
+      });
+      expect(postRes.statusCode).toBe(409);
+      expectErrorBody(postRes.json(), 'agent_busy');
+      expect(raced.gateway.calls).toEqual([]);
+      expect(await raced.credStore.list(raced.agentA.id)).toEqual([]);
+      gate.resolve();
+      const del = await deleteRes;
+      expect(del.statusCode).toBe(204);
+      expect(await raced.store.getAgentWithShares(raced.agentA.id)).toBeUndefined();
+    } finally {
+      await raced.app.close();
     }
   });
 });

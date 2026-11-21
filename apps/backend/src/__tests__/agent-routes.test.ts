@@ -14,6 +14,8 @@ import { parseListLimit } from '../agents/validation.js';
 import type { AgentVolumeErrorCode, AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
+import { credentialProviderName } from '../credentials/profiles.js';
+import type { CredentialStore } from '../credentials/store.js';
 import { AgentNotFoundError } from '../db/index.js';
 import { buildLoggerOptions } from '../logging.js';
 import type { CeilingState, NetworkCeilingProvider } from '../policy/network-ceiling.js';
@@ -2881,6 +2883,360 @@ describe('DELETE /api/agents/:id lifecycle outcome (#224)', () => {
         deleteData: true,
         credentialProviders: 2,
       });
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// #176 — the DELETE releases each credential row's gateway provider and
+// profile between the sandbox removal and the volume step; a teardown failure
+// answers a fixed 502 with the row, the volume and the credential rows
+// intact. The memory credential store does NOT model the FK cascade
+// (`006-agent-config.sql:31`), so these cases never assert the credential
+// rows are gone — the real cascade is pinned by the integration test.
+describe('DELETE /api/agents/:id credential teardown (#176)', () => {
+  const TEARDOWN_BODY = {
+    error: {
+      code: 'credential_teardown_failed',
+      message: "the agent's credential providers could not be released; the agent was not deleted",
+    },
+  };
+
+  function namesFromRows(credStore: CredentialStore) {
+    return (agentId: string) =>
+      credStore.list(agentId).then((rows) => rows.map((row) => credentialProviderName(row.id)));
+  }
+
+  async function seedCredential(
+    credStore: CredentialStore,
+    agentId: string,
+    name: string,
+  ): Promise<string> {
+    const id = randomUUID();
+    const providerName = credentialProviderName(id);
+    await credStore.insert({
+      id,
+      agentId,
+      name,
+      providerName,
+      hosts: ['maas.example.com'],
+      envVar: 'OPENAI_API_KEY',
+    });
+    return providerName;
+  }
+
+  async function seedTwo(credStore: CredentialStore, agentId: string): Promise<[string, string]> {
+    const first = await seedCredential(credStore, agentId, 'first-key');
+    const second = await seedCredential(credStore, agentId, 'second-key');
+    return [first, second];
+  }
+
+  it('two credentials -> provider/profile deleted per row in order, 204, row gone', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const credStore = createMemoryCredentialStore();
+    const [first, second] = await seedTwo(credStore, agentA.id);
+    const gateway = createFakeCredentialGateway();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        credentials: { store: credStore, gateway, credentialMaxPerAgent: 20 },
+        listCredentialProviderNames: namesFromRows(credStore),
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(204);
+      expect(gateway.calls.map((c) => c.op)).toEqual([
+        'deleteProvider',
+        'deleteProviderProfile',
+        'deleteProvider',
+        'deleteProviderProfile',
+      ]);
+      expect(gateway.providerDeletes).toEqual([first, second]);
+      expect(gateway.profileDeletes).toEqual([first, second]);
+      expect(await store.getAgentWithShares(agentA.id)).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('cross-step order: runtime-remove, then provider/profile pairs, then volume-remove', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const credStore = createMemoryCredentialStore();
+    const [first, second] = await seedTwo(credStore, agentA.id);
+    const calls: string[] = [];
+    const gateway = createFakeCredentialGateway();
+    const baseDeleteProvider = gateway.deleteProvider.bind(gateway);
+    gateway.deleteProvider = async (name) => {
+      calls.push(`provider:${name}`);
+      await baseDeleteProvider(name);
+    };
+    const baseDeleteProfile = gateway.deleteProviderProfile.bind(gateway);
+    gateway.deleteProviderProfile = async (id) => {
+      calls.push(`profile:${id}`);
+      await baseDeleteProfile(id);
+    };
+    const runtime = createFakeAgentRuntime();
+    runtime.remove = async () => {
+      calls.push('runtime-remove');
+    };
+    const volumes: AgentVolumes = {
+      async provision() {},
+      async remove() {
+        calls.push('volume-remove');
+      },
+      async orphan() {
+        calls.push('volume-orphan');
+      },
+      async getPvc() {
+        return {
+          exists: false,
+          attachable: false,
+          workspaceLabel: undefined,
+          accessModes: [],
+          agentLabel: undefined,
+        };
+      },
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        credentials: { store: credStore, gateway, credentialMaxPerAgent: 20 },
+        listCredentialProviderNames: namesFromRows(credStore),
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(204);
+      expect(calls).toEqual([
+        'runtime-remove',
+        `provider:${first}`,
+        `profile:${first}`,
+        `provider:${second}`,
+        `profile:${second}`,
+        'volume-remove',
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('the credential names are read before runtime.remove', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const credStore = createMemoryCredentialStore();
+    const [first] = await seedTwo(credStore, agentA.id);
+    const calls: string[] = [];
+    const runtime = createFakeAgentRuntime();
+    runtime.remove = async () => {
+      calls.push('runtime-remove');
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        credentials: {
+          store: credStore,
+          gateway: createFakeCredentialGateway(),
+          credentialMaxPerAgent: 20,
+        },
+        listCredentialProviderNames: async (agentId) => {
+          calls.push('list');
+          return namesFromRows(credStore)(agentId);
+        },
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(204);
+      expect(calls[0]).toBe('list');
+      expect(calls[1]).toBe('runtime-remove');
+      expect(calls).toContain(`provider:${first}`);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('no credentials -> 204 and zero gateway calls', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const credStore = createMemoryCredentialStore();
+    const gateway = createFakeCredentialGateway();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        credentials: { store: credStore, gateway, credentialMaxPerAgent: 20 },
+        listCredentialProviderNames: namesFromRows(credStore),
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(204);
+      expect(gateway.calls).toEqual([]);
+      expect(await store.getAgentWithShares(agentA.id)).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('deleteData=false still releases providers; only the volume is orphaned', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const credStore = createMemoryCredentialStore();
+    const [first] = await seedTwo(credStore, agentA.id);
+    const gateway = createFakeCredentialGateway();
+    const volumes = createFakeAgentVolumes();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        credentials: { store: credStore, gateway, credentialMaxPerAgent: 20 },
+        listCredentialProviderNames: namesFromRows(credStore),
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=false` });
+      expect(res.statusCode).toBe(204);
+      expect(gateway.providerDeletes).toContain(first);
+      expect(gateway.profileDeletes).toContain(first);
+      expect(volumes.calls).toEqual([{ op: 'orphan', volumeName: agentA.volumeName }]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a provider delete failure -> 502 credential_teardown_failed, row kept, volume untouched, fail fast', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const credStore = createMemoryCredentialStore();
+    const [first] = await seedTwo(credStore, agentA.id);
+    const gateway = createFakeCredentialGateway({ failDeleteProvider: true });
+    const volumes = createFakeAgentVolumes();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        credentials: { store: credStore, gateway, credentialMaxPerAgent: 20 },
+        listCredentialProviderNames: namesFromRows(credStore),
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(502);
+      expect(res.json()).toEqual(TEARDOWN_BODY);
+      expect(volumes.calls).toEqual([]);
+      // Fail fast: only the first name's provider was attempted, and its
+      // profile step never ran.
+      expect(gateway.providerDeletes).toEqual([first]);
+      expect(gateway.profileDeletes).toEqual([]);
+      const rowAfterFailure = await store.getAgentWithShares(agentA.id);
+      expect(rowAfterFailure).toBeDefined();
+      expect(Date.parse(rowAfterFailure?.agent.updatedAt ?? '')).toBeGreaterThan(
+        Date.parse(agentA.updatedAt),
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a profile delete failure -> 502, provider already attempted, row kept', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const credStore = createMemoryCredentialStore();
+    const [first] = await seedTwo(credStore, agentA.id);
+    const gateway = createFakeCredentialGateway({ failDeleteProviderProfile: true });
+    const volumes = createFakeAgentVolumes();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        credentials: { store: credStore, gateway, credentialMaxPerAgent: 20 },
+        listCredentialProviderNames: namesFromRows(credStore),
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(502);
+      expect(res.json()).toEqual(TEARDOWN_BODY);
+      expect(gateway.providerDeletes).toEqual([first]);
+      expect(gateway.profileDeletes).toEqual([first]);
+      expect(volumes.calls).toEqual([]);
+      expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('the credentials block absent -> 204 with the pre-#176 delete (rows cascade)', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const credStore = createMemoryCredentialStore();
+    await seedTwo(credStore, agentA.id);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        listCredentialProviderNames: namesFromRows(credStore),
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(204);
+      expect(await store.getAgentWithShares(agentA.id)).toBeUndefined();
     } finally {
       await app.close();
     }

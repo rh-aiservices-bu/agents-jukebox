@@ -1010,6 +1010,60 @@ exact-name `sandbox get` until the CLI reports the sandbox as not found
 (a connection or authorization error is not absence), then repeat
 § Storage check if a claim decision depends on it.
 
+## Operator runbook: orphaned relay providers (#176)
+
+An **orphan** is a gateway provider or provider profile named
+`aj-<uuid>` — the relay's generated name for one `agent_credentials` row
+(`credentials/profiles.ts`) — with no `agent_credentials` row left.
+Deleting an agent before #176 cascaded the rows but never released the
+gateway state, so each orphan still holds the user's relayed secret, is
+invisible to the console and cannot be reached by any route (invariant
+3: the provider is the value's only home and it must not outlive its
+row; no Secret or ConfigMap exists to clean up instead).
+
+The sweep is `ops/cli.js orphans`, running inside the console pod with
+the pod's own gateway credential and a short-lived database pool. It is
+dry-run by default: it prints the candidates and exits 1 when any exist,
+0 when the gateway is clean.
+
+```sh
+oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
+  node apps/backend/dist/ops/cli.js orphans
+# orphans: 2 candidate(s)
+#   candidate: aj-<uuid>
+#   candidate: aj-<uuid>
+```
+
+`--delete` performs the provider → profile pair per candidate (both
+deletes are `allowMissing`, so a name already gone is a no-op), prints
+one line per step and an `orphans: deleted N, failed M` summary. It exits
+1 when any candidate failed; a failed step does not abort the others, so
+diagnose the gateway first, then re-run the dry run and this command
+again — a converged second run prints `deleted 0, failed 0`.
+
+```sh
+oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
+  node apps/backend/dist/ops/cli.js orphans --delete
+# deleted provider: aj-<uuid>
+# deleted profile: aj-<uuid>
+# orphans: deleted 1, failed 0
+```
+
+Only `aj-<uuid>`-shaped names are ever candidates: a `github` provider,
+a seeded `m8-*` provider or profile, a registered shared provider, and
+any name with an `agent_credentials` row are never selected, so operator
+state cannot be touched. Output is provider/profile names and counts
+only — never a value or a payload (invariant 3).
+
+Run it in a maintenance window with no competing credential create or
+delete and no agent delete. The sweep reads the gateway's lists before
+the row set, which biases it to false negatives (a name created after
+the lists is never a candidate); the window closes the remaining case,
+a credential create whose row lands after the row read and whose
+provider lands before the delete pass. The dev-install wrapper is
+`ops_orphans` in `infra/dev-install/lib/ops.sh`; it is deliberately not
+part of `install.sh` or `verify`.
+
 ## Fresh-cluster gotchas
 
 **SCC uid range is per namespace.** The OpenShell chart's default uid

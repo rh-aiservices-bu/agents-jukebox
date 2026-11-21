@@ -13,6 +13,14 @@ ops_exec() {
     node apps/backend/dist/ops/cli.js "$@"
 }
 
+# #176 — one-off operator tool, NEVER part of install.sh/verify: list
+# (dry run) or delete (`--delete`) relay providers/profiles left in the
+# gateway by pre-#176 agent deletes. Runbook:
+# docs/architecture/deployment.md § Operator runbook: orphaned relay providers.
+ops_orphans() {
+  ops_exec orphans "$@"
+}
+
 # Substitutes the MaaS host placeholder (`maas.invalid`) in every repo
 # profile YAML and converts the lot to the six-element JSON array the ops
 # CLI's `profiles` and `status` subcommands both read on stdin. No profile

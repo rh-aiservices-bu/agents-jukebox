@@ -161,3 +161,8 @@ existing. With the gateway added and all six providers
 created, you're ready for the manual acceptance pass in the main
 `README.md` (sign in through the console, create a sandbox from each
 harness).
+
+If an agent deletion from a pre-#176 console left relay providers or
+profiles behind, the one-off sweep is
+`node apps/backend/dist/ops/cli.js orphans` (`--delete` to remove) inside
+the console pod — [operator runbook](../../docs/architecture/deployment.md#operator-runbook-orphaned-relay-providers-176).

@@ -14,6 +14,7 @@ export {
   insertAgentCredentialWithinLimit,
   listAgentCredentialProviderNames,
   listAgentCredentials,
+  listAllAgentCredentialProviderNames,
 } from './agent-credential-store.js';
 export {
   type AgentStatusRow,

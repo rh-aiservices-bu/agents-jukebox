@@ -17,8 +17,9 @@
 // - NON-REENTRANT: a locked fn must NEVER call withAgentLock with the same
 //   key — the inner call chains behind the outer tail that is waiting for
 //   it and deadlocks until the wait bound expires. Exactly ONE acquisition
-//   per HTTP operation (#179 deadlock audit): DELETE and the config PUT
-//   acquire at the route layer, start/stop/recreate inside runtime.ts, and
+//   per HTTP operation (#179 deadlock audit; #176 adds the credential
+//   create): DELETE, the config PUT and the credential create acquire at
+//   the route layer, start/stop/recreate inside runtime.ts, and
 //   remove/applyNetworkPolicy are holder-callees that never acquire.
 // - Bounded wait: a caller whose wait exceeds `waitMs` rejects with
 //   AgentLockWaitTimeoutError and its queued fn is CANCELLED, not run
