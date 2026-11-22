@@ -153,17 +153,21 @@ sets it as the tmux server's `default-command`, so a later window or pane
 opened without a command of its own gets it too (#154) — never a config
 coupling in `term.ts`.
 
-ccbox is wired (derived env, profile credential, binary) but excluded
-from live acceptance: MaaS's `/v1/messages` stream never sends its
-terminating chunk, so Claude Code hangs waiting for it
-([`lessons.md`](../project/lessons.md) § ccbox images, spike S-C in
+ccbox is wired (derived env, profile credential, binary) and its prompt
+works, but no turn completes: Claude Code 2.1.303 sends
+`role:"system"` **inside** `messages`, which vLLM's
+Anthropic-compatible route rejects with 400 `literal_error` (#227,
+filed upstream with an ETA of weeks; #230 is the translating-proxy
+fallback). The former stream-hang premise (#124) did not reproduce on
+the 2026-11 MaaS build — `/v1/messages` answers 200 in 0.56 s and a
+streamed call ends with `event: message_stop` — so the blocker is
+request-shape validation, not transport
+([`lessons.md`](../project/lessons.md) § MaaS, spike S-C in
 [`S15-maas-first-call.md`](../project/spikes/S15-maas-first-call.md)).
-Follow-up issue #124 for the fix (translating proxy, or an upstream
-fix); linked from `docs/project/plans/phase-3.md` row 6.3. cxbox has
-the same family of problem on `/v1/responses`: a plain prompt answers,
-but a tool-call turn never returns (#125). ompbox and ocbox, which use
-`/v1/chat/completions`, answer and run tool calls, and so does qcbox
-once its provider carries `OPENAI_API_KEY`.
+cxbox has a separate gap on `/v1/responses`: a plain prompt answers,
+but a tool-call turn never returns (#125, not re-probed). ompbox and
+ocbox, which use `/v1/chat/completions`, answer and run tool calls, and
+so does qcbox once its provider carries `OPENAI_API_KEY`.
 
 Credentials (ADR-012) never rest in the console: the user enters a
 value in the agent's configuration, the backend creates an OpenShell
@@ -251,7 +255,7 @@ matters for anything that *does* have Unix write permission under it
 | `gateway/` | The only place that imports the OpenShell SDK at runtime; facade with deterministic requestIds and the bump-once retry (ADR-009); every facade call carries a per-call deadline (`GATEWAY_RPC_TIMEOUT_MS`/`_CREATE_TIMEOUT_MS`, #181 — connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout`); an aborted mutating RPC classifies as 409 `agent_busy` (outcome uncertain, no auto-retry), an aborted read as the route's sanitized 5xx; the two interactive exec streams stay unbounded by design; DELETE scopes its own sandbox-removal uncertainty as 409 `lifecycle_outcome_unknown` (#224), and a create meeting a not-yet-reaped workload Pod from a previous sandbox classifies as 409 `agent_busy` (#224) |
 | `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog) |
 | `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
-| `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent caps (the count cap `limits.ts`/`createAgentWithinLimit`, #139; the DB `quotas` singleton + the running cap, #94), the pending network-request review (`network-requests.ts`, #111), its badge counts (`network-request-counts.ts`, a bounded 4-worker pool with eviction + DELETE-hook invalidate, #183) and the single-flight 3 s TTL `statusMap()` cache shared by the list route, the running cap, `GET /api/quotas` and the presence collector (generation-gated lifecycle invalidation, warm-failure last-known stale-serve, #183); the per-agent lifecycle/config mutex (`agent-lock.ts`, #179 — FIFO keyed lock, bounded `AGENT_LOCK_WAIT_TIMEOUT_MS` wait, holder-callees never re-acquire) |
+| `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent caps (the count cap `limits.ts`/`createAgentWithinLimit`, #139; the DB `quotas` singleton + the running cap, #94), the pending network-request review (`network-requests.ts`, #111), its badge counts (`network-request-counts.ts`, a bounded 4-worker pool with eviction + DELETE-hook invalidate, #183) and the single-flight 3 s TTL `statusMap()` cache shared by the list route, the running cap, `GET /api/quotas` and the presence collector (generation-gated lifecycle invalidation, warm-failure last-known stale-serve, #183); the per-agent lifecycle/config mutex (`agent-lock.ts`, #179 — FIFO keyed lock, bounded `AGENT_LOCK_WAIT_TIMEOUT_MS` wait, holder-callees never re-acquire); the DELETE path releases each credential's relay provider and profile before the volume and the row, and the credential POST joins the same lock (#176, ADR-012 amendment) |
 | `agents/presence/` | OSC 7501 tap parser, per-agent poll collector, read-time presence resolver (#201), the herdr-derived screen-manifest rule packs + evaluator as the fallback tier when the OSC tier is stale (#202); both tier writers CASE-guard the shared `agent_status.last_activity_at` state-word-change stamp the resolver projects (#204) |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
 | `credentials/` | Relay to providers, profile generation per harness, log scrubbing; the admin network ceiling enforced on credential hosts — create-time validation + compose-time all-or-nothing attach (#177; live-probe verdict: the provider profile governs connect-time egress on 0.1.5, so these console-side checks ARE the ceiling enforcement, ADR-012) |

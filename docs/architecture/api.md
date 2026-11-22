@@ -459,9 +459,10 @@ storage too, and it survives with its registry row.
 Success: 204, empty body.
 
 A failed or refused removal (lock-wait 409, `lifecycle_outcome_unknown`,
-`sandbox_name_conflict`, 502/504, `volume_delete_failed`) still stamps
-the agent's `updatedAt`: the timestamp means the last lifecycle ATTEMPT,
-never a data change; a successful delete removes the row (#224).
+`sandbox_name_conflict`, 502/504, `credential_teardown_failed`,
+`volume_delete_failed`) still stamps the agent's `updatedAt`: the
+timestamp means the last lifecycle ATTEMPT, never a data change; a
+successful delete removes the row (#224).
 
 The sandbox is removed first, via `agents/runtime.ts`'s `remove`,
 before the row or the volume is touched (D10, #80): a failure or

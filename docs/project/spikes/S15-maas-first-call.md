@@ -4,10 +4,23 @@ Status: done (2026-10-22, #70) · verdict: **go for ompbox, ocbox, cxbox
 and qcbox; no-go for ccbox** — four CLIs answer through the provider
 with the key never in the sandbox (qcbox once its profile lists the node
 executable); Claude Code hangs on MaaS's `/v1/messages`, whose stream
-never terminates (#124) · gates: M6 item 6.3 (#70)
+never terminates (#124) — **re-probed 2026-11-21: the stream terminates;
+ccbox's blocker is now #227, see the note below** · gates: M6 item 6.3
+(#70)
 
 Referred to as "spike S-C" in M6 issues, commits and code comments. It
 follows up [S8](S8-provider-profiles.md) § Follow-up: spike S-C.
+
+> **Re-probe (2026-11-21, #227).** The unterminated-stream premise below
+> does not reproduce on the current MaaS build: from inside a sandbox with
+> the provider-injected key, `POST /v1/messages` answered 200 in 0.56 s
+> and `"stream":true` answered 200 in 0.60 s including
+> `event: message_stop`. ccbox's remaining blocker is one layer up — vLLM's
+> Anthropic-compatible route rejects Claude Code 2.1.303's inline
+> `role:"system"` message entry with 400 `literal_error` (#227, filed
+> upstream; #230 is the translating-proxy fallback). The measured
+> 2026-10-22 findings are kept as history; the durable fact block lives in
+> [`lessons.md`](../lessons.md) § MaaS.
 
 ## Question
 
@@ -83,8 +96,9 @@ instruction), and a codex tool call with
 - Live after #70 (console rev 15): ompbox and ocbox pass prompt and tool
   call; cxbox answers but its tool-call turn hangs on `/v1/responses`
   (#125); ccbox is deferred to #124 (a translating proxy to
-  `/v1/chat/completions`, or an upstream fix); qcbox passes prompt and
-  tool call (2026-10-23), after its provider was recreated under the new
-  name.
+  `/v1/chat/completions`, or an upstream fix) — superseded 2026-11-21:
+  the stream terminates, and the blocker is #227 (see the Re-probe note
+  above); qcbox passes prompt and tool call (2026-10-23), after its
+  provider was recreated under the new name.
 - Facts kept in [`lessons.md`](../lessons.md) (MaaS model ids,
   unterminated streams, aliasing, the qwen wrapper path, codex env).
