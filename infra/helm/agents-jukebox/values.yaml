@@ -148,9 +148,12 @@ agentVolumes:
 # (apps/backend/src/agents/runtime.ts's `loadAgentRuntimeConfig`,
 # AGENT_SANDBOX_DELETE_TIMEOUT_MS). Accepted range 1000-80000; the
 # backend fails loud on a value outside it or a non-integer. Raising
-# this past ~70000 also means raising route.timeoutSeconds above (the
-# DELETE/recreate worst case is this value plus a fast volume/create
-# step).
+# this past ~70000 also means raising route.timeoutSeconds above: the
+# DELETE's sandbox leg is this value plus a fast volume step, and the
+# #176 credential teardown adds 2 x GATEWAY_RPC_TIMEOUT_MS (15s default)
+# per credential row inside the locked span — 30s with one credential,
+# 600s at the default credential cap of 20 (#236 owns the Route-timeout
+# decision).
 agentRuntime:
   deleteTimeoutMs: 45000
   # Per-agent lock wait (#179): how long a lifecycle/config operation
@@ -345,10 +348,12 @@ route:
   #
   # #80: the agent lifecycle routes (DELETE /api/agents/:id, and
   # start/stop/recreate) are bounded the same way by
-  # agentRuntime.deleteTimeoutMs (default 45s) — DELETE's worst case is
-  # that wait plus the volume-removal step (<= 10s) = ~55s; recreate's
-  # worst case is the same delete wait plus a fast create call. Both stay
-  # under the 90s above without needing their own bump, but if
+  # agentRuntime.deleteTimeoutMs (default 45s) — DELETE's sandbox leg is
+  # that wait plus the volume-removal step (<= 10s) = ~55s, and the #176
+  # credential teardown adds 2 x GATEWAY_RPC_TIMEOUT_MS per credential
+  # row (600s at the default cap of 20), so a credential-bearing DELETE
+  # can overshoot this value (#236); recreate's core sequence is the same
+  # delete wait plus a fast create call. If
   # agentRuntime.deleteTimeoutMs is ever raised past ~70s this value must
   # grow with it (same rationale as the POST /api/agents formula).
   #

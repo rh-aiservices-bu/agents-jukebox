@@ -460,9 +460,11 @@ Success: 204, empty body.
 
 A failed or refused removal (lock-wait 409, `lifecycle_outcome_unknown`,
 `sandbox_name_conflict`, 502/504, `credential_teardown_failed`,
-`volume_delete_failed`) still stamps the agent's `updatedAt`: the
-timestamp means the last lifecycle ATTEMPT, never a data change; a
-successful delete removes the row (#224).
+`volume_delete_failed`) still best-effort stamps the agent's `updatedAt`:
+the column marks the last operation to enter the runtime or the lock,
+not an activity change — a rename and recreate's generation bump move it
+too, and a failed stamp write (logged as a warn) never changes the
+response. A successful delete removes the row (#224).
 
 The sandbox is removed first, via `agents/runtime.ts`'s `remove`,
 before the row or the volume is touched (D10, #80): a failure or
@@ -507,8 +509,9 @@ because `deleteAndWait` is idempotent by name with `allowMissing`
 (#224); 502 `agent_runtime_failed` (the sandbox could not be
 removed, #80); 504 `agent_runtime_timeout` (the removal did not
 finish inside `agentRuntime.deleteTimeoutMs`, #80); 502 `credential_teardown_failed`
-(a credential provider or profile could not be released; nothing else was
-deleted and a retry converges — #176); 502 `volume_delete_failed`
+(a credential provider or profile could not be released; the sandbox is
+already gone, while the agent row, the volume and every credential row
+survive and a retry converges — #176); 502 `volume_delete_failed`
 (issue #79: the volume could not be deleted or relabeled; the agent is
 not deleted); 500.
 
@@ -524,10 +527,12 @@ below).
 Request body: none (empty JSON object).
 
 Success: 202 `AgentDetail` with the projected post-action `status`. The
-202 body's `updatedAt` is the attempt stamp written before the post-lock
-re-read; a failed/refused attempt moves it too, and the same stamp
-applies to `stop` and a failed `recreate` (a successful recreate moves
-it via the generation bump) (#224).
+202 body's `updatedAt` is the best-effort attempt stamp written before
+the post-lock re-read. The same stamp applies to `stop` (success and
+failure) and to a failed `recreate` (a successful recreate moves the
+column via the generation bump); a refusal before the runtime — the
+running-cap 409, the PVC 5xx — and start's row-gone 404 do not stamp.
+The column is not an activity signal: a rename moves it too (#224).
 
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (unknown
 agent, stranger, or the row vanished between the lookup and the start —
@@ -544,7 +549,7 @@ cached projection, not a row lock); 409
 `agent_busy` (a conflicting transition is in flight at the gateway, or
 an admitted-but-unresolved requestId recurred after the bump-once
 retry — ADR-009 amendment, or a bounded requestId-less operation
-(delete/recreate, updateNetworkPolicy) whose deadline expired with the
+(recreate, updateNetworkPolicy) whose deadline expired with the
 outcome unknown — #181, or a create that met a workload Pod the
 sandbox controller had not yet reaped from a previous sandbox — #224
 (transient: a retry after the reap converges and the console never

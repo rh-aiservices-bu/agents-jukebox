@@ -492,8 +492,15 @@ Decision:
   The lock stays in-process; #179's documented cross-pod rollout-window
   residual applies (no advisory lock, no new table). The credential
   DELETE deliberately does NOT take the lock — it only removes state and
-  is `allowMissing` + row-last on both sides, so every interleaving
-  converges.
+  is `allowMissing` + row-last, so its own retries converge — but its
+  interleaving with a concurrent credential POST is NOT closed: a DELETE
+  landing between the create's row insert and its provider create sees
+  the row, its two `allowMissing` deletes are no-ops, and it removes the
+  row; the create then admits the provider and profile and answers 201
+  for a row that is gone. The provider holds the relayed secret with no
+  `agent_credentials` row (#235) — the same orphan class this amendment
+  closes for the agent delete. The `orphans` sweep below is the only
+  remediation; nothing in the routes can reach it.
 - **`ops/cli.js orphans [--delete]` is the remediation for leaks the fix
   cannot reach.** Candidates are `aj-<uuid>`-shaped gateway providers and
   profiles with no `agent_credentials` row and no `shared_providers`

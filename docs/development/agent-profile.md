@@ -11,8 +11,9 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
 - **Project:** agents-jukebox — OpenShift-native portal where users log in
   (Keycloak), create and share AI agents (ccbox harness images running as
   OpenShell sandboxes with their own persistent volume) and work with them
-  in the browser. Phase 3 (M6–M11, `docs/project/plans/phase-3.md`)
-  rebuilds the product around the agent entity. Repository:
+  in the browser. Phase 3 (M6–M12 and the M10.5 hardening milestone;
+  `docs/project/plans/phase-3.md` maps M6–M11) built the product around
+  the agent entity and is closed. Repository:
   `rh-aiservices-bu/agents-jukebox` on GitHub (private).
 - **Ownership:** the user owns pushes, PRs, issue closing. The agent commits
   locally on the correct branch but never pushes or opens PRs without
@@ -366,8 +367,8 @@ Map to the generic list in `implement-milestone`:
 
 - **Named rule sets:** `.omp/RULES.md` (git permissions, 5 rules);
   `AGENTS.md` invariants (8, numbered); `docs/README.md` documentation
-  rules. ADRs `docs/architecture/adrs/` (13, admission-gated; ADR-010 to
-  ADR-013 are the Phase 3 decisions, earlier ones carry superseded/amended
+  rules. ADRs `docs/architecture/adrs/` (14, admission-gated; ADR-010 to
+  ADR-014 are the Phase 3 decisions, earlier ones carry superseded/amended
   notices). Verified platform facts: `docs/project/lessons.md` — rely on
   them, do not re-discover them.
 - **Boundary-review instructions:** the `boundary-reviewer` agent's

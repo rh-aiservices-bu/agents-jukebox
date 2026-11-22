@@ -11,8 +11,8 @@ task needs, don't guess.
 |---|---|
 | [`.omp/RULES.md`](.omp/RULES.md) | Hard behavior rules: commit freely, but ALWAYS ask before pushing or creating PRs |
 | [`docs/project/status.md`](docs/project/status.md) | Where we are right now — read first every session |
-| [`docs/project/overall-plan.md`](docs/project/overall-plan.md) | What we build, in what order; the user decisions that shape each phase (Phase 3 closed at 0.4.0; what follows is in status.md) |
-| [`docs/project/plans/phase-3.md`](docs/project/plans/phase-3.md) | Phase 3 history: milestones M6–M11, one item per GitHub issue (closed at 0.4.0) |
+| [`docs/project/overall-plan.md`](docs/project/overall-plan.md) | What we build, in what order; the user decisions that shape each phase (Phase 3 is closed; what follows is in status.md) |
+| [`docs/project/plans/phase-3.md`](docs/project/plans/phase-3.md) | Phase 3 history: the M6–M11 plan, one item per GitHub issue, plus the M10.5 hardening milestone and M12 — Phase 3 closed 2026-11-21 (M11 released 0.4.0) |
 | [`docs/project/lessons.md`](docs/project/lessons.md) | Verified facts about the gateway, the cluster and the images — rely on them, don't re-discover them |
 | [`docs/architecture/overview.md`](docs/architecture/overview.md) | How the target system works: topology, agent model, modules |
 | [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |

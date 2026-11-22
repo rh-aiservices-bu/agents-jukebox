@@ -27,10 +27,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   and the row, for both `deleteData` values); a failed release answers a
   fixed 502 `credential_teardown_failed` and keeps the row, the volume
   and the credential rows, so a retry converges. A credential create now
-  joins the per-agent lock and can no longer race a delete into an
-  orphan holding the user's secret, and `ops/cli.js orphans [--delete]`
-  (dry run by default, names only, registered shared providers excluded)
-  sweeps the leaks earlier deletes left (#176, M13).
+  joins the per-agent lock, so it cannot interleave an agent delete's
+  provider-name read and teardown — the race that could orphan a
+  provider holding the user's secret; the credential delete's own race
+  against a concurrent create is NOT closed and is #235. The
+  `ops/cli.js orphans [--delete]` sweep (dry run by default, names only,
+  registered shared providers excluded) releases the leaks earlier
+  deletes left and is the remediation for #235 too (#176, M13).
 - terminal: a live `4403` close (access revoked while attached) now
   shows an access-removed notice — warning variant, naming both causes
   (unshared from you or deleted, the frame carries no reason) — with no
@@ -43,10 +46,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   ("the agent was not deleted … reload the agent before retrying")
   instead of `409 agent_busy`; a start (or recreate's create leg)
   colliding with a not-yet-reaped workload Pod from a previous sandbox
-  answers `409 agent_busy` instead of a bare 502; every lifecycle attempt
-  — success or failure — stamps the agent row's `updatedAt`; the delete
-  sequence now loads the agent's credential provider names before
-  removing the sandbox (#224, M13).
+  answers `409 agent_busy` instead of a bare 502; a lifecycle operation
+  that enters the runtime or the lock — a start/stop/delete attempt
+  (success or failure) or a failed recreate — best-effort stamps the
+  agent row's `updatedAt` (pre-runtime refusals do not; a rename and
+  recreate's generation bump move the column too, so it is not an
+  activity signal); the delete sequence now loads the agent's credential
+  provider names before removing the sandbox (#224, M13).
 - docs: correct the MaaS inference facts after a from-scratch 0.4.0
   re-probe (2026-11-21, cluster 98hl9 / namespace `aj-dev`).
   `/v1/messages` streams terminate (`message_stop` present, 200 in

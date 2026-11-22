@@ -5,8 +5,8 @@ History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
 Updated: 2026-11-21. **M13 — Agent reliability is in progress on
-`milestone/m13-reliability`**: four fixes are merged there (branch head
-`b40f2ac7`) and the branch is **not merged to `dev`** (`dev` @
+`milestone/m13-reliability`**: four fixes are merged there (last code
+commit `b40f2ac7`) and the branch is **not merged to `dev`** (`dev` @
 `3b0256db`). 0.4.0 remains the released version: `main` @ `5cd2d66b`
 (PR #222), annotated tag `v0.4.0`, release image
 `quay.io/rh-aiservices-bu/agents-jukebox:0.4.0` @
@@ -28,7 +28,8 @@ findings on lifecycle, the delete path and presence:
   (ccbox presence matches Claude 2.1.303's real working-title glyphs;
   pack version `2026.11.21.1`), #224 (DELETE-scoped
   `409 lifecycle_outcome_unknown`, start's leftover-Pod
-  `409 agent_busy`, an attempt stamp on every lifecycle attempt), and
+  `409 agent_busy`, a best-effort attempt stamp on lifecycle operations
+  that enter the runtime or the lock), and
   #176 (credential-provider/profile teardown on delete with a
   fail-closed 502, the credential POST joins the agent lock,
   `ops/cli.js orphans [--delete]`).
@@ -91,10 +92,13 @@ Until they exist these rows are unrun, and no claim beyond CI holds:
   only the pre-existing set.
 - **#122** — five timed `deleteData=true` deletes through the Route
   answer 204 inside its 90 s timeout, on the D2 build (the delete
-  sequence changed). The contended worst case is ~100 s by arithmetic
-  (30 s lock + 15 s admission + 45 s delete wait + ~10 s volume): a
-  reproduction is a new issue, and no timeout change is made without
-  one.
+  sequence changed). By arithmetic, not measured: ~100 s contended
+  (30 s lock + 15 s admission + 45 s delete wait + ~10 s volume) **plus
+  2 × 15 s × credentials** for the #176 teardown inside the lock — ~130 s
+  with one credential and ~700 s at the default cap of 20, against the
+  90 s Route timeout. #236 owns the decision (bound the teardown, raise
+  the timeout, or accept the 504); no timeout change is made without a
+  reproduction.
 - **#153** — only Claude's row remains: through `/term`, the correlated
   live process's `/proc/<pid>/cwd` plus a relative `!` probe file, both
   in `/sandbox/home`. The probe is local, so #227 does not gate it; it
@@ -145,9 +149,12 @@ passes beyond the admin page render.
   first — `deployment.md` § Operator runbook). The sweep cannot tell an
   adopted relay provider from an orphan, so a provider registered in
   `shared_providers` is excluded and needs manual handling.
-- After #224, an agent's `updatedAt` is the last lifecycle **attempt**
-  stamp, not a data change: a failed start/stop/delete moves it, so a
-  staleness check must not read it as activity.
+- After #224, an agent's `updatedAt` moves on lifecycle operations that
+  enter the runtime or the lock — a start/stop/delete attempt (success
+  or failure) and a failed recreate — and the stamp is best-effort,
+  while the pre-runtime refusals (running-cap 409, PVC 5xx) do not move
+  it. A rename and a successful recreate (its generation bump) also move
+  the column, so a staleness check must not read it as activity.
 - #179's per-agent lock is per-process (two pods in a RollingUpdate
   window), and rate-limit buckets are per-pod in memory — correct for
   the single-replica deployment the chart ships. The #176 credential
