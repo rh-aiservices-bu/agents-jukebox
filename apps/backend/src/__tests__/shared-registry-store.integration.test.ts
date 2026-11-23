@@ -22,6 +22,7 @@ import {
   insertSharedVolume,
   listAttachedSharedProviders,
   listAvailableSharedProviders,
+  listSharedProviderNames,
   listSharedProviders,
   listSharedVolumesForUser,
   listSharedVolumesWithUsage,
@@ -100,6 +101,7 @@ describeWithDatabase('shared registry store (integration)', () => {
         createdBy: 'admin-sub',
       });
       expect(await listSharedProviders(pool)).toHaveLength(1);
+      expect(await listSharedProviderNames(pool)).toEqual(['m8-ccbox-claude-maas']);
       expect(await getSharedProvidersByNames(pool, ['m8-ccbox-claude-maas'])).toHaveLength(1);
 
       await insertSharedVolume(pool, {

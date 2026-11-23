@@ -1329,6 +1329,37 @@ describe('remove', () => {
     await runtime.remove(makeAgent());
     expect(deleteAndWait).toHaveBeenCalledWith(SANDBOX_NAME, 45_000, 'sbx-9');
   });
+
+  // #224 — DELETE scopes its own deadline outcome; the global mutating-deadline
+  // mapping (409 agent_busy) stays untouched for start/stop/recreate.
+  it('deleteAndWait throws the deadline marker -> lifecycle_outcome_unknown 409, not agent_busy', async () => {
+    const marker = new SdkError('aborted', MUTATING_ABORT_MESSAGE);
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        deleteAndWait: vi.fn(async () => {
+          throw marker;
+        }),
+      },
+    });
+    const err = (await runtime.remove(makeAgent()).catch((e: unknown) => e)) as AgentRuntimeError;
+    expect(err).toMatchObject({ code: 'lifecycle_outcome_unknown', httpStatus: 409 });
+    expect(err.code).not.toBe('agent_busy');
+    expect(err.cause).toBe(marker);
+  });
+
+  it('a waitDeleted timeout -> agent_runtime_timeout 504 (unchanged)', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        deleteAndWait: vi.fn(async () => {
+          throw new Error(`timed out waiting for sandbox '${SANDBOX_NAME}' to delete`);
+        }),
+      },
+    });
+    await expect(runtime.remove(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_timeout',
+      httpStatus: 504,
+    });
+  });
 });
 
 describe('two stop/start cycles produce four distinct requestIds (F2)', () => {
@@ -1542,6 +1573,91 @@ describe('create edges', () => {
           memory: harnessCatalogFixture().ccbox.memory,
         },
       },
+    });
+  });
+});
+
+// #224 — the gateway's leftover-workload-Pod precondition (openshell 0.1.5
+// kubernetes driver, wait_for_bootstrap_workload_pod) is transient lifecycle
+// contention: classify it as the shipped 409 agent_busy, never delete the Pod,
+// never retry a second time beyond the existing stale-replay leg.
+describe('leftover-workload-Pod classification (#224)', () => {
+  const mismatchText = () =>
+    `workload Pod default--${SANDBOX_NAME}--0 is not controlled by the created Sandbox UID`;
+
+  it('createAgentSandbox meets the leftover-workload-Pod precondition -> agent_busy 409, one create, no delete', async () => {
+    const deleteAndWait = vi.fn(async () => {});
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', mismatchText());
+        }),
+        deleteAndWait,
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_busy',
+      httpStatus: 409,
+    });
+    expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(1);
+    expect(deleteAndWait).not.toHaveBeenCalled();
+  });
+
+  it('the warn names the sandbox and the class, once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { runtime } = makeRuntimeDeps({
+        gateway: {
+          createAgentSandbox: vi.fn(async () => {
+            throw new SdkError('rpc', mismatchText());
+          }),
+        },
+      });
+      await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
+      expect(warn).toHaveBeenCalledTimes(1);
+      const text = warn.mock.calls.map((call) => call.join(' ')).join('\n');
+      expect(text).toContain(makeAgent().sandboxName);
+      expect(text).toContain('has not been reaped yet');
+      expect(text).toContain('409 agent_busy');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('the stale-replay second create meets the precondition -> still agent_busy, two creates', async () => {
+    let createCalls = 0;
+    const deleteAndWait = vi.fn(async () => {});
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          createCalls += 1;
+          if (createCalls === 2) {
+            throw new SdkError('rpc', mismatchText());
+          }
+          return { sandboxId: 'sbx-1' };
+        }),
+        getSandbox: vi.fn(async () => {
+          throw new SdkError('not_found', 'gone');
+        }),
+        deleteAndWait,
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
+    expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(2);
+    expect(deleteAndWait).not.toHaveBeenCalled();
+  });
+
+  it('a plain create failure stays agent_runtime_failed 502', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('invalid_config', 'boom');
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+      httpStatus: 502,
     });
   });
 });
@@ -1829,6 +1945,7 @@ describe('loadAgentRuntimeConfig', () => {
 describe('AgentRuntimeError', () => {
   const codes: AgentRuntimeErrorCode[] = [
     'agent_busy',
+    'lifecycle_outcome_unknown',
     'sandbox_name_conflict',
     'agent_runtime_failed',
     'agent_runtime_timeout',

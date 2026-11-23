@@ -172,6 +172,24 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   ([#122](https://github.com/rh-aiservices-bu/agents-jukebox/issues/122)).
   *Superseded by #83 (2026-10-26): `/api/sandboxes*` no longer exists
   (404); the agent routes replaced it.*
+  **Agent-route measurement (2026-11-23, console
+  `milestone-m13-reliability-e648248@sha256:95a15c35…`, Route timeout
+  `90s`, delete wait `45000`, lock wait `30000`).** Five `deleteData=true`
+  deletes of running ocbox agents through the Route: every first call
+  answered **409 `lifecycle_outcome_unknown`** at ~15.07 s (the
+  mutating-RPC admission deadline, `GATEWAY_RPC_TIMEOUT_MS` 15 s — the
+  sandbox admission takes longer than that here), and every retry
+  answered **204 in ~0.1 s**; row 404, sandbox and PVC gone each time.
+  **No router 504 and no HTML body** in any cycle; the 2026-10-22
+  observable was not re-established on the agent route. The two-call
+  behaviour is #224's honest classification, and the fix/decision space
+  (raise the RPC bound, async delete, or document the retry) is tracked
+  with #236 — no timeout change was made at measurement time.
+  **Fixed on the uncontended leg (#236, 2026-11-23):** the admission now
+  uses `agentRuntime.deleteTimeoutMs` (45 s) like the wait leg, and the
+  chart's default Route timeout is 130 s (admission + wait + volume +
+  lock); the credentialed-teardown overflow above the Route stays open in
+  #236.
 
 ## tmux 3.7c (#69, reproduced locally against the version the images ship)
 
@@ -385,29 +403,29 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   `publishers/prelude-maas/models/gemma4` and `glm-53-flash` both made
   tool calls under omp and opencode; gemma4 is the default
   (`MAAS_MODEL`).
-- **`/v1/messages` and `/v1/responses` never send the terminating
-  zero-length chunk (#70, spike S-C); `/v1/chat/completions` does.**
-  Both endpoints return a valid, complete event sequence through
-  `message_stop`/`response.completed` in well under a second, but the
-  HTTP chunked-transfer connection then stays open until the client's
-  own timeout. codex survives a plain prompt because its Responses
-  client stops reading at `response.completed`, but its tool-call turn
-  (the request carrying the tool definitions) never completes: no
-  `function_call`, no assistant item, until the user interrupts (#70
-  live acceptance, filed as
-  [#125](https://github.com/rh-aiservices-bu/agents-jukebox/issues/125)).
-  Claude Code's Bun HTTP client never
-  yields the chunks to its SSE reader and hangs indefinitely
-  (`timeout 240` → rc 124, `ANTHROPIC_LOG=debug` shows "Slow first byte"
-  after the 200). `curl --raw` shows the missing `0\r\n` directly on the
-  wire. Not root-caused between MaaS/vLLM and the OpenShell L7 relay — a
-  direct call from outside the sandbox with the real key is needed to
-  tell them apart (spike S-C,
-  [`spikes/S15-maas-first-call.md`](spikes/S15-maas-first-call.md)). ccbox is wired but blocked on this until a
-  translating proxy or an upstream fix lands
-  ([#124](https://github.com/rh-aiservices-bu/agents-jukebox/issues/124)).
-  `/v1/chat/completions` is the only MaaS route every harness can rely
-  on today (ompbox and ocbox use it and pass prompt + tool call).
+- **MaaS `/v1/messages` streams terminate on the 2026-11 build; the
+  ccbox blocker is vLLM's role validation (#227, verified
+  2026-11-21).** Earlier facts (#70/spike S-C, [#124](https://github.com/rh-aiservices-bu/agents-jukebox/issues/124))
+  recorded a complete event sequence through `message_stop` whose HTTP
+  chunked-transfer connection never closed, which hung Claude Code;
+  `/v1/responses` had the same gap in its tool-call turn (#125). On a
+  from-scratch 0.4.0 install (2026-11-21, cluster 98hl9, gateway 0.1.5,
+  MaaS `maas.apps.ocp.cloud.rhai-tmm.dev`) that did **not** reproduce:
+  from inside a sandbox with the provider-injected key,
+  `POST /v1/messages` with `"stream":true` answered 200 in 0.60 s and
+  726 bytes including `event: message_stop`, non-stream answered 200 in
+  0.56 s, and `GET /v1/models` answered 200. `/v1/responses` was not
+  re-probed, so #125's gap stands unverified either way. The current
+  ccbox failure is one layer up: Claude Code v2.1.303 sends
+  `role:"system"` **inside** `messages`, and vLLM's Anthropic-compatible
+  route rejects it with **400** `literal_error` at
+  `vllm/entrypoints/utils.py:48 create_messages`; the top-level
+  `system` field works (200). Reproduced from outside the sandbox with
+  the same key, so it is vLLM request validation, not the relay, the
+  policy or the credential ([#227](https://github.com/rh-aiservices-bu/agents-jukebox/issues/227)).
+  `/v1/chat/completions` remains the route every other harness uses
+  (ompbox and ocbox pass prompt + tool call; ocbox answered end to end
+  on this install).
 - **Template env cannot alias one variable to another (#70, spike
   S-C).** `OPENAI_API_KEY="$QWEN_API_KEY"`-style aliasing inside a
   template's env map does not expand — the credential env var must be
@@ -677,7 +695,8 @@ facade, run inside the backend pod):
   `--allow-home` function. Re-attach with a fresh ticket reached the same
   tmux session. Other harnesses: opencode (ocbox) observed in
   `/sandbox/home` (footer, `/proc` cwd, probe file). The qwen, codex and
-  claude first-run state is recorded below (#153, still open).
+  claude first-run state is recorded below (#153 — all three now proved,
+  claude live on 2026-11-23).
   **New-window gap reproduced (#154, live, 2026-10-26, `repro-154.md`).**
   Console rev 31 (`d628ae8`): in a window opened with `C-b c` over
   `/term/<agentId>`, `type omp` resolved to the binary, not the shim
@@ -721,14 +740,22 @@ facade, run inside the backend pod):
     `/tmp`; the installed `/help` did not confirm `!` support and no
     denial or other cause was observed. A real cwd is not file
     provenance.
-  - *claude (ccbox `2.1.303-1`): exited 1; cwd and file UNPROVED.* The
-    configured wrapper exited with status 1 before a live Claude PID
-    could be inspected (no pane descendants in a 45 s search; the
-    replacement login shell was visible). A bare `claude` typed in that
-    login shell gave no captured PID in 18 s, so there is no
-    `/proc/<claude pid>/cwd` and no harness-owned file; the login
-    shell's cwd, a banner and the known #124 hang cannot substitute, and
-    the exit cause is unknown.
+  - *claude (ccbox `2.1.303-1`): PASS on 2026-11-23; the 2026-10-27
+    exit-1 observation stays as history.* On console
+    `milestone-m13-reliability-e648248@sha256:95a15c35…`, `smoke-ccbox`
+    reached Claude Code v2.1.303's own prompt through `/term` (the
+    first-launch "trust this folder" screen accepted; no exit-1 footer,
+    no `ECONNREFUSED`). The correlated live process (pane shell pid 536
+    → `claude` pid 594, `/proc/594/exe` → `/usr/local/bin/claude`) had
+    `readlink /proc/594/cwd` → `/sandbox/home`. A relative
+    `! pwd -P > cwd-probe-153-claude-20261123.txt` sent from Claude's own
+    bash mode created the file at
+    `/sandbox/home/cwd-probe-153-claude-20261123.txt` containing
+    `/sandbox/home`; a filesystem-wide `find` found no other copy (read
+    as the sandbox uid via `kubectl exec`). No cwd departure was
+    observed, so no shim was added. (Same run: the model turn still
+    400s — the #227 `role:"system"` rejection — which does not affect
+    the local-shell probe.)
   No workaround was applied (no shim, model, permission or sandbox-mode
   change); #124 and #125 are untouched.
 
@@ -736,6 +763,8 @@ facade, run inside the backend pod):
   relative file passed after entering `Shell mode` with standalone `!`
   then separate command/Enter frames. Claude's fresh original bootstrap
   reported `ECONNREFUSED`, exited 1, and still lacks PID/file proof.
+  That block was retired on 2026-11-23: the M13 image reaches the prompt
+  and the claude bullet above now has process and file proof.
 
 - **Normal detach logs as an error (#122 baseline, console rev 32,
   2026-10-27, bounded to the three #153 agents' sandboxes).** Each of
@@ -801,6 +830,18 @@ facade, run inside the backend pod):
   only exact hostnames; the admin ceiling matcher handles `*.domain`
   patterns subdomain-only, apex excluded (stricter = the safe failure
   mode). Cross-reference `docs/project/spikes/S11-network-policy.md`.
+- **A create that finds a workload Pod still owned by the previous
+  Sandbox UID fails with `workload Pod <workspace>--<sandbox>--<service>
+  is not controlled by the created Sandbox UID`**
+  (`KubernetesDriverError::Precondition` in
+  `wait_for_bootstrap_workload_pod`; source snapshot
+  `.omp/reports/sb-r3-v0.1.5/openshell-driver-kubernetes-driver.rs:2240-2252`).
+  Transient: the sandbox CR controller finishes the old teardown and
+  reaps the Pod (observed live 2026-11-19: the Pod was gone within a
+  minute and a plain start retry went 202 → `running`; #224). The
+  console classifies it as 409 `agent_busy` and never deletes the Pod —
+  the console Role holds no `pods delete`
+  (`infra/helm/agents-jukebox/templates/console-role.yaml:11-22`).
 
 From the 0.1.4 / 0.1.5 release notes, documented, not yet observed
 here: restricted-PSS install with `pkiInitJob.securityContext`;
@@ -841,6 +882,20 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   glyph**: `>` idle/done, a braille spinner working, `!` blocked;
   plain bash never sets a title (stays the pod name) — a clean
   manifest-rule signal.
+- **ccbox (claude 2.1.303) is manifest-only, and its working title
+  glyphs are `✻`/`✶`, not braille** (#216, recorded live 2026-11-11):
+  claude paints `✶ <verb>…` while a turn runs and `✳ <last-prompt-word>`
+  post-turn (tap: `[agent-01b0:claude*"✳ TAPTESTOK" 17:59 11-Nov-26`),
+  while the herdr-ported `osc_title_working` only carried the
+  braille/dial class — so the title rule never matched and the working
+  word came from `live_turn_working`'s bottom-line rule instead. claude
+  emits **no OSC 7501 at all** with its startup probe answered (S16 V2
+  negative: one `7501` frame, the probe, in a 12 KiB tap across five
+  turns), so the manifest pack is its only presence source. #216 widened
+  the pack's title class as a recorded repo-local herdr deviation (pack
+  `version` `2026.11.21.1`, `notes`). The tier writes
+  `idle|working|blocked` only — no `done`/`error` for claude, so the
+  done toast and the `Done, unseen` marker stay off until #229.
 - **Presence transport economics (S16 V5)**: one-shot exec
   round-trip ≈ 460–480 ms per poll; in-sandbox `tail` ≈ 11–14 ms;
   tap growth ≈ 745 B/s during a working turn, 0 B/s idle, ~21 KB
@@ -919,6 +974,12 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
 
 - Pinning versions and digests in the chart, and bumping them with the
   code, avoided "which image is live" confusion; keep doing it.
+- A tag push (`vX.Y.Z`) is the only path that builds a release image; the
+  digest to record is the pushed manifest-list digest (`containerimage.digest`
+  in the build log, quay's `manifest_digest`), never an intermediate
+  `Digest:` line. The `v0.4.0` build printed `sha256:c5f8862f…` at the
+  Buildx setup step while the pushed index was `sha256:2d1cfbf8…`; the run
+  job summary carried the right one.
 - Subagents drift into the main checkout even when briefed with absolute
   worktree paths: five M9 incidents wrote tracked files into `/workspace`
   (usually a relative `edit` path). Two cheap guards: every agent brief

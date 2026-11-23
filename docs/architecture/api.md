@@ -458,6 +458,14 @@ storage too, and it survives with its registry row.
 
 Success: 204, empty body.
 
+A failed or refused removal (lock-wait 409, `lifecycle_outcome_unknown`,
+`sandbox_name_conflict`, 502/504, `credential_teardown_failed`,
+`volume_delete_failed`) still best-effort stamps the agent's `updatedAt`:
+the column marks the last operation to enter the runtime or the lock,
+not an activity change — a rename and recreate's generation bump move it
+too, and a failed stamp write (logged as a warn) never changes the
+response. A successful delete removes the row (#224).
+
 The sandbox is removed first, via `agents/runtime.ts`'s `remove`,
 before the row or the volume is touched (D10, #80): a failure or
 timeout here leaves the agent row and its volume untouched. Once the
@@ -468,6 +476,15 @@ re-decided and any still open are closed with `4403`
 in the usual ordering the sandbox removal above has already ended the
 exec, so the exit path closes them first and this cut applies only to a
 socket the exec death has not yet reached.
+
+For every `agent_credentials` row — read before the sandbox is removed,
+because the row step's `ON DELETE CASCADE` would take them with it — the
+route then releases the gateway state: the workspace provider and its
+platform profile, provider → profile per row, both `allowMissing`, ordered
+`createdAt, name`. Providers are released for **both** `deleteData` values
+(a credential is not storage). The first failing delete answers
+`502 credential_teardown_failed` with the agent row, the volume and every
+credential row still present, so a retry converges (#176).
 
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (unknown
 agent, stranger, or the row vanished between the lookup and the delete
@@ -483,10 +500,18 @@ will not run later; a retry starts fresh — #179); 409
 owner cannot delete the agent until an operator removes the foreign
 sandbox with the `openshell` CLI, following the
 [operator runbook](deployment.md#operator-runbook-foreign-or-legacy-gateway-sandboxes);
-the console has no sandbox route outside the agent routes); 502
-`agent_runtime_failed` (the sandbox could not be removed — #80); 504
-`agent_runtime_timeout` (the removal did not finish inside
-`agentRuntime.deleteTimeoutMs` — #80); 502 `volume_delete_failed`
+the console has no sandbox route outside the agent routes); 409
+`lifecycle_outcome_unknown` (the sandbox-removal ADMISSION reached the
+mutating-RPC deadline, so whether the sandbox is gone is unknown: the
+row and volume are kept, and a blind retry cannot be trusted — reload
+the agent and observe before retrying; a LATER delete retry converges
+because `deleteAndWait` is idempotent by name with `allowMissing`
+(#224); 502 `agent_runtime_failed` (the sandbox could not be
+removed, #80); 504 `agent_runtime_timeout` (the removal did not
+finish inside `agentRuntime.deleteTimeoutMs`, #80); 502 `credential_teardown_failed`
+(a credential provider or profile could not be released; the sandbox is
+already gone, while the agent row, the volume and every credential row
+survive and a retry converges — #176); 502 `volume_delete_failed`
 (issue #79: the volume could not be deleted or relabeled; the agent is
 not deleted); 500.
 
@@ -501,7 +526,13 @@ below).
 
 Request body: none (empty JSON object).
 
-Success: 202 `AgentDetail` with the projected post-action `status`.
+Success: 202 `AgentDetail` with the projected post-action `status`. The
+202 body's `updatedAt` is the best-effort attempt stamp written before
+the post-lock re-read. The same stamp applies to `stop` (success and
+failure) and to a failed `recreate` (a successful recreate moves the
+column via the generation bump); a refusal before the runtime — the
+running-cap 409, the PVC 5xx — and start's row-gone 404 do not stamp.
+The column is not an activity signal: a rename moves it too (#224).
 
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (unknown
 agent, stranger, or the row vanished between the lookup and the start —
@@ -518,8 +549,11 @@ cached projection, not a row lock); 409
 `agent_busy` (a conflicting transition is in flight at the gateway, or
 an admitted-but-unresolved requestId recurred after the bump-once
 retry — ADR-009 amendment, or a bounded requestId-less operation
-(delete/recreate, updateNetworkPolicy) whose deadline expired with the
-outcome unknown — #181, or another lifecycle/config operation held this
+(recreate, updateNetworkPolicy) whose deadline expired with the
+outcome unknown — #181, or a create that met a workload Pod the
+sandbox controller had not yet reaped from a previous sandbox — #224
+(transient: a retry after the reap converges and the console never
+deletes the Pod), or another lifecycle/config operation held this
 agent's per-agent lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; in the
 lock-wait case the queued start is CANCELLED, not deferred, and a retry
 starts fresh — #179); 409
@@ -699,6 +733,13 @@ and again at every recreate when providers attach (a pre-existing row the
 ceiling no longer admits attaches without its provider, with a warn
 (#177)).
 
+The create holds the agent's lifecycle/config lock for its whole span —
+the same per-agent lock the lifecycle routes and the runtime use — and
+re-checks inside it that the row still exists (a liveness check, not an
+auth re-run). A create queued past `AGENT_LOCK_WAIT_TIMEOUT_MS` answers
+`409 agent_busy`, its queued work is cancelled, and it writes nothing
+(#176).
+
 Success: 201 `AgentCredential` (`{ id, name, envVar, hosts,
 createdAt }` — no `value`, no `providerName`).
 
@@ -720,7 +761,10 @@ failed before any row or gateway call — fail-closed, never a silently
 unvetted 201); 409 `credential_name_taken` (the per-agent
 label unique); 409 `credential_limit_reached` (the per-agent count cap,
 `CREDENTIAL_MAX_PER_AGENT`, default 20, 0 = off — #184; the caller
-resolves it by deleting a credential). Order at create: the admin
+resolves it by deleting a credential); 409 `agent_busy` (a lifecycle or
+config operation holds the per-agent lock past
+`AGENT_LOCK_WAIT_TIMEOUT_MS`; the queued create is CANCELLED, never
+deferred, and writes nothing — #176). Order at create: the admin
 ceiling check FIRST (fail-closed, nothing written), then the counted
 insert (count checked inside the same transaction that inserts the
 row), and only then the gateway calls — ADR-012's row-before-gateway

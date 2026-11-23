@@ -340,6 +340,20 @@ export function createMemoryAgentStore(opts?: {
       return existed;
     },
 
+    // #224 — the lifecycle-attempt stamp (mirrors stampAgentUpdatedAt's SQL):
+    // only `updatedAt` moves; unknown/malformed ids return undefined.
+    async stampUpdatedAt(id) {
+      if (!AGENT_ID_PATTERN.test(id)) {
+        return undefined;
+      }
+      const stored = byId.get(id);
+      if (stored === undefined) {
+        return undefined;
+      }
+      stored.agent = { ...stored.agent, updatedAt: nextTimestamp() };
+      return { ...stored.agent };
+    },
+
     async replaceShares(agentId, grants, grantedBy) {
       if (!AGENT_ID_PATTERN.test(agentId)) {
         throw new Error('replaceShares: invalid agent id');

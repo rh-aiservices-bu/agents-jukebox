@@ -124,6 +124,16 @@ export async function listSharedProviders(db: Queryable): Promise<SharedProvider
   return result.rows.map(toSharedProvider);
 }
 
+/** #176 — every registered shared provider's gateway name, for the orphan
+ *  sweep's exclusion set: a relay-shaped name adopted into the registry is
+ *  live operator state, never a candidate. Names only (invariant 3). */
+export async function listSharedProviderNames(db: Queryable): Promise<string[]> {
+  const result = await db.query<{ provider_name: string }>(
+    'SELECT provider_name FROM shared_providers ORDER BY provider_name',
+  );
+  return result.rows.map((r) => r.provider_name);
+}
+
 export async function getSharedProvidersByNames(
   db: Queryable,
   names: readonly string[],

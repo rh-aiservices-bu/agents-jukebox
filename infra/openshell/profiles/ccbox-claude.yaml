@@ -1,14 +1,14 @@
 # MaaS host is substituted at install; see infra/dev-install/README.md
 #
-# #70/spike S-C: calling RHOAI MaaS's Anthropic Messages route
-# (`/v1/messages`) — the route exists and returns a valid Anthropic
-# Messages response, but the chunked stream never sends the terminating
-# zero-length chunk, so Claude Code hangs waiting for it (verified with
-# the rv 2 live profile and the same env via shell aliasing,
-# `ANTHROPIC_LOG=debug`: 200 in ~0.5s, then "Slow first byte", no
-# further output). Wired and blocked pending a follow-up
-# issue (translating proxy, or an upstream fix) — see
-# docs/project/lessons.md and docs/project/spikes/S15-maas-first-call.md.
+# #70/spike S-C originally recorded MaaS's Anthropic Messages route
+# (`/v1/messages`) returning a valid event sequence whose chunked stream
+# never sent the terminating zero-length chunk, which hung Claude Code
+# (#124). Re-probed on a from-scratch 0.4.0 install on 2026-11-21: the
+# stream terminates (200 in 0.60 s, `event: message_stop` present). The
+# current blocker is one layer up — vLLM's Anthropic-compatible route
+# rejects Claude Code 2.1.303's inline `role:"system"` message entry
+# with a 400 validation error (#227). Wiring here is otherwise complete:
+# host substituted at install, `/v1/**`, bearer auth, binaries below.
 id: m8-ccbox-claude-maas
 display_name: ccbox Claude Code via RHOAI MaaS
 description: Claude Code CLI inside quay.io/guimou/ccbox calling RHOAI MaaS's Anthropic Messages route (`/v1/messages`)

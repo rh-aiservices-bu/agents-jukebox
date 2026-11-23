@@ -446,3 +446,81 @@ not defense-in-depth. api.md's hosts-only note states the same.
 Consequences: parity with Amendment 2026-11-06 (shared hosts intersect
 the same ceiling); `adminCeilingAllows` stays the ONE matcher — no second
 ceiling helper was added.
+
+## Amendment 2026-11-21 — agent delete releases its relayed credentials (#176)
+
+Context: § Decision's relay (the provider is the value's only home;
+rotation = delete + create) and the per-credential DELETE's row-last rule
+(§ Consequences: provider → profile → row, row last) stopped at the
+credential's own DELETE. Deleting the AGENT cascaded `agent_credentials`
+(`006-agent-config.sql:31`) but never touched the gateway, so every
+credential of a deleted agent left a provider holding the user's secret —
+invisible to the console, unreachable by any route, and never released.
+The delete path simply had no provider step between the sandbox removal
+and the volume.
+
+Decision:
+
+- **The agent-level delete releases the gateway state of every credential
+  row.** Inside the DELETE's locked span the order is: in-lock re-check →
+  read the agent's credential provider names (before `runtime.remove`,
+  because the row step's cascade would hide them) → remove the sandbox →
+  delete the workspace provider and its platform profile per row
+  (provider → profile, both `allowMissing`) → the volume step → the row
+  → the terminal revocation. The provider step sits before the cascade
+  because a provider left after the row is gone has no console owner at
+  all.
+- **The row-last rule now holds at the agent level.** A teardown failure
+  answers `502 credential_teardown_failed` (fixed body, no provider or
+  credential name) with the agent row, the volume and every credential
+  row still present; both gateway deletes are `allowMissing`, so a retry
+  re-runs the idempotent steps and converges. The failure stamps the
+  lifecycle-attempt `updatedAt` (#224's convention) so an operator can
+  see the attempt.
+- **Providers are released for both `deleteData` values.** `deleteData`
+  is a storage choice; a credential is not storage. The volume keeps its
+  `remove`/orphan split unchanged.
+- **The credential POST joins the per-agent lock.** A create can no
+  longer interleave a delete's provider-name read/teardown (the window a
+  re-list cannot close: the provider create can land after the teardown's
+  `allowMissing` delete while the row is cascaded). The create holds the
+  lock for its whole write span and first re-checks the row exists inside
+  it — a liveness check, not an auth re-run (ADR-011's order is
+  unchanged). A create queued past `AGENT_LOCK_WAIT_TIMEOUT_MS` answers
+  `409 agent_busy` and its queued closure is cancelled, never deferred:
+  the bounded refusal is the accepted price of never leaking a secret.
+  The lock stays in-process; #179's documented cross-pod rollout-window
+  residual applies (no advisory lock, no new table). The credential
+  DELETE deliberately does NOT take the lock — it only removes state and
+  is `allowMissing` + row-last, so its own retries converge — but its
+  interleaving with a concurrent credential POST is NOT closed: a DELETE
+  landing between the create's row insert and its provider create sees
+  the row, its two `allowMissing` deletes are no-ops, and it removes the
+  row; the create then admits the provider and profile and answers 201
+  for a row that is gone. The provider holds the relayed secret with no
+  `agent_credentials` row (#235) — the same orphan class this amendment
+  closes for the agent delete. The `orphans` sweep below is the only
+  remediation; nothing in the routes can reach it.
+- **`ops/cli.js orphans [--delete]` is the remediation for leaks the fix
+  cannot reach.** Candidates are `aj-<uuid>`-shaped gateway providers and
+  profiles with no `agent_credentials` row and no `shared_providers`
+  row; the pattern is the first admission (a `github` or seeded `m8-*`
+  name never matches it), and a name the console already accounts for —
+  a live agent's credential or a provider registered in the admin
+  registry — is excluded even when it matches, so an adopted relay
+  provider is operator state the sweep cannot delete. The command is
+  dry-run by default, and `--delete` performs the same provider →
+  profile pair. Runbook: `deployment.md` § Operator runbook: orphaned
+  relay providers.
+- **Invariants 3/6 hold unchanged.** The provider was the value's only
+  home and the teardown is gateway-only: no Secret, ConfigMap, volume or
+  persisted material is added, logs carry `{ agentId, providerName,
+  code }` (names are non-secret identifiers), and the 502 body is fixed
+  text. The sweep's two gateway reads are metadata-only projections and
+  its output is names and counts on an operator's stdout.
+
+Consequences: the per-credential row-last rule is now the agent-level
+rule; the delete sequence grew one gateway step and one failure code
+(`credential_teardown_failed`), and the credential create grew one lock
+acquisition and reuses the shipped `409 agent_busy` vocabulary — no new
+error class.

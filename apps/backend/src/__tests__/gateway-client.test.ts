@@ -8,6 +8,7 @@
 // to drive the facade's own classification without a live gateway.
 import { randomUUID } from 'node:crypto';
 import { OpenShellClient, SdkError } from '@nvidia/openshell-sdk';
+import { DeletionOutcome } from '@nvidia/openshell-sdk/raw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BackendConfig, HarnessRuntimeConfig } from '../config.js';
@@ -22,6 +23,7 @@ import {
   isReplayBumpTrigger,
   isRequestOutcomeUncertain,
   isStaleDraftDecision,
+  isWorkloadPodUidMismatch,
   MUTATING_ABORT_MESSAGE,
 } from '../gateway/client.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
@@ -128,6 +130,24 @@ describe('isMutatingOutcomeUncertain (#181)', () => {
   it('the marker never matches the bump trigger (D5 as amended)', () => {
     const marker = new SdkError('aborted', MUTATING_ABORT_MESSAGE);
     expect(isReplayBumpTrigger(marker)).toBe(false);
+  });
+});
+
+describe('isWorkloadPodUidMismatch (#224)', () => {
+  const mismatchText =
+    'workload Pod default--agent-x--0 is not controlled by the created Sandbox UID';
+
+  it('matches the driver precondition on an rpc error', () => {
+    expect(isWorkloadPodUidMismatch(new SdkError('rpc', mismatchText))).toBe(true);
+  });
+
+  it('the same text on a non-rpc code -> false', () => {
+    expect(isWorkloadPodUidMismatch(new SdkError('invalid_config', mismatchText))).toBe(false);
+  });
+
+  it('an unrelated rpc error or a plain Error -> false', () => {
+    expect(isWorkloadPodUidMismatch(new SdkError('rpc', 'totally unrelated'))).toBe(false);
+    expect(isWorkloadPodUidMismatch(new Error(mismatchText))).toBe(false);
   });
 });
 
@@ -746,6 +766,44 @@ describe('#181 deadline bounds', () => {
     >) {
       expect(call[1]).toEqual({ timeoutMs: 30_000 });
     }
+  });
+});
+
+// #236 — the delete admission is bounded by the caller's delete wait, not
+// the generic read deadline: the live run (2026-11-23) hit the 15 s read
+// bound on a merely slow controller admission and answered 409
+// lifecycle_outcome_unknown for a delete that would have completed.
+describe('#236 delete admission bound', () => {
+  it('the admission and the wait use the caller delete bound', async () => {
+    const deleteSandbox = vi.fn().mockResolvedValue({ outcome: DeletionOutcome.ACCEPTED });
+    const waitDeleted = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { deleteSandbox }, waitDeleted },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await gateway.deleteAndWait('agent-0123456789abc', 45_000, 'sbx-1');
+
+    expect(deleteSandbox).toHaveBeenCalledTimes(1);
+    const [, opts] = deleteSandbox.mock.calls[0] as unknown as [unknown, { timeoutMs: number }];
+    expect(opts).toEqual({ timeoutMs: 45_000 });
+    expect(waitDeleted).toHaveBeenCalledWith('agent-0123456789abc', 45, {
+      workspace: 'default',
+      expectedSandboxId: 'sbx-1',
+    });
+  });
+
+  it('a completed delete returns without the wait leg', async () => {
+    const deleteSandbox = vi.fn().mockResolvedValue({ outcome: DeletionOutcome.COMPLETED });
+    const waitDeleted = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { deleteSandbox }, waitDeleted },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await gateway.deleteAndWait('agent-0123456789abc', 45_000);
+
+    expect(waitDeleted).not.toHaveBeenCalled();
   });
 });
 

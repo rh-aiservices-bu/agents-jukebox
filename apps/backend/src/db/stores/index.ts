@@ -14,6 +14,7 @@ export {
   insertAgentCredentialWithinLimit,
   listAgentCredentialProviderNames,
   listAgentCredentials,
+  listAllAgentCredentialProviderNames,
 } from './agent-credential-store.js';
 export {
   type AgentStatusRow,
@@ -54,6 +55,7 @@ export {
   resolveAgentAccess,
   SharedVolumeRegistryMissingError,
   type ShareGrant,
+  stampAgentUpdatedAt,
   updateAgent,
 } from './agent-store.js';
 export {
@@ -113,6 +115,7 @@ export {
   insertSharedVolume,
   listAttachedSharedProviders,
   listAvailableSharedProviders,
+  listSharedProviderNames,
   listSharedProviders,
   listSharedVolumesForUser,
   listSharedVolumesWithUsage,

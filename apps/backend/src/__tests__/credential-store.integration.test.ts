@@ -19,6 +19,7 @@ import {
   AgentCredentialNameTakenError,
   insertAgentCredential,
   insertAgentCredentialWithinLimit,
+  listAllAgentCredentialProviderNames,
   upsertUser,
 } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
@@ -188,6 +189,43 @@ describeWithDatabase('agent credential store (integration)', () => {
       await store.insert(newCredentialInput({ agentId }));
       await pool.query('DELETE FROM agents WHERE id = $1', [agentId]);
       expect(await store.list(agentId)).toEqual([]);
+    });
+  });
+
+  // #176 — the orphan sweep's row side: every agent's provider names, ordered
+  // by (agent_id, name), and the agent-delete cascade that makes the memory
+  // fixture's missing cascade a real-DB fact.
+  it("listAllAgentCredentialProviderNames returns every agent's names and the agent-delete cascade removes them", async () => {
+    await withCredentialsDb(async (pool) => {
+      // Fixed ids so the (agent_id, name) ordering is deterministic: agent A
+      // sorts before agent B.
+      const agentA = 'a0000000-0000-4000-8000-00000000000a';
+      const agentB = 'b0000000-0000-4000-8000-00000000000b';
+      for (const [id, name] of [
+        [agentA, 'cred-agent-a'],
+        [agentB, 'cred-agent-b'],
+      ] as const) {
+        await pool.query(
+          `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name)
+           VALUES ($1, $2, '', 'owner-sub', 'ccbox', 'private', $3)`,
+          [id, name, `agent-${id}`],
+        );
+      }
+      const first = newCredentialInput({ agentId: agentA, name: 'alpha' });
+      const second = newCredentialInput({ agentId: agentA, name: 'zeta' });
+      const other = newCredentialInput({ agentId: agentB, name: 'only' });
+      for (const input of [first, other, second]) {
+        await insertAgentCredential(pool, input);
+      }
+      expect(await listAllAgentCredentialProviderNames(pool)).toEqual([
+        first.providerName,
+        second.providerName,
+        other.providerName,
+      ]);
+      // The row side of the sweep: deleting agent A's row cascades its two
+      // credential rows, leaving only agent B's name.
+      await pool.query('DELETE FROM agents WHERE id = $1', [agentA]);
+      expect(await listAllAgentCredentialProviderNames(pool)).toEqual([other.providerName]);
     });
   });
 

@@ -77,8 +77,10 @@
   reconnect state machine (1 s base, doubling, capped at 15 s, 5
   attempts; the budget resets only after a socket stays open 15 s —
   output, resizes and keystrokes never count, #152) before giving up
-  with a manual Reconnect button. In production the backend serves the
-  built SPA (single image).
+  with a manual Reconnect button; a live `4403` instead shows the
+  access-removed notice (unshared or deleted) with no Reconnect, while a
+  mint-time 404 keeps the generic not-shared copy (#225). In production
+  the backend serves the built SPA (single image).
 
 - Configuration tab: `AgentConfigTab` + its three sections
   (`AgentAllowedHostsSection`, `AgentEnvSection`,

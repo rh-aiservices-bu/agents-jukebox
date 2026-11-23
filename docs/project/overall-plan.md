@@ -40,7 +40,7 @@ Keycloak configuration, the spikes, and the facts in
 [`plans/phase-3.md`](plans/phase-3.md) item 8.7. GitHub milestones M1,
 M3, M4, M5 were closed on 2026-10-22 with a pointer here.
 
-## Phase 3 — Agent portal (current)
+## Phase 3 — Agent portal (closed 2026-11-12 with 0.4.0)
 
 Detailed plan: [`plans/phase-3.md`](plans/phase-3.md). Decisions:
 ADR-010 (agent and storage model), ADR-011 (users, ownership, sharing,
@@ -93,6 +93,18 @@ Added 2026-10-22 after the AgentOps workshop review
 - **(12)** OpenShell is upgraded to 0.1.5 before the live M6 work;
   the upstream Agent Sandbox controller stays the dev-cluster pin, the
   Red Hat build is the recorded alternative.
+
+## After 0.4.0 (2026-11-21)
+
+Phase 3 closed with the 0.4.0 release. The first post-0.4.0 milestone is
+**M13 — Agent reliability** (GitHub milestone #15): lifecycle outcomes and
+attempt stamps (#224), credential-provider teardown on agent delete
+(#176), the revoked-user terminal notice (#225), ccbox presence's
+title-glyph half (#216), and two live-only verifications (#122, #153). It
+is in progress on `milestone/m13-reliability`; no release is cut for it.
+ccbox inference (#227) stays upstream-filed with #230 (translating proxy)
+as the fallback, and #229 (ccbox `done`/`error` presence) waits on it. The
+rest of the backlog feeds the next planning pass.
 
 ## Later (coarse, will change)
 

@@ -11,9 +11,11 @@
 //   "Done." — the manifest tier must answer `unknown`, never done/idle.
 // - The claude / codex / qwen / opencode screens are DERIVED from
 //   herdr's own TOMLs (`docs` of each rule + herdr's example screens in
-//   `.omp-scratch/*.toml` at build time) — those four harnesses have no
-//   live captures (S16 ran the ompbox leg only; the claude live leg is
-//   #124-gated).
+//   `.omp-scratch/*.toml` at build time) — S16 ran the ompbox leg only.
+//   Exception: `ccbox-turn-working.txt` is the REAL claude 2.1.303
+//   mid-turn screen recorded on the 2026-11-11 ccbox leg and
+//   transcribed in the #216 spec (tap forensics: one `7501` frame — the
+//   probe itself — so the screen tier is ccbox's only classifier).
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
@@ -40,6 +42,10 @@ const OMP_FINAL_PANE = readFileSync(`${FIXTURES_DIR}final-pane.txt`, 'utf8').spl
  *  line 0 of the file (empty file ⇒ the suite fails loudly on `?? ''`). */
 const OMP_DONE_TITLE =
   readFileSync(`${FIXTURES_DIR}done-state-evidence.txt`, 'utf8').split('\n')[0] ?? '';
+/** 2026-11-11 ccbox leg (#216): the real claude 2.1.303 mid-turn screen —
+ *  a `✶ <verb>…` status line above the composer and the `esc to interrupt`
+ *  footer. */
+const CCBOX_WORKING = readFileSync(`${FIXTURES_DIR}ccbox-turn-working.txt`, 'utf8').split('\n');
 
 function ev(paneTitle: string | null, bottomLines: string[]): PresenceEvidence {
   return { paneTitle, bottomLines };
@@ -50,6 +56,20 @@ function ev(paneTitle: string | null, bottomLines: string[]): PresenceEvidence {
 describe('presence evaluator — per-harness happy paths', () => {
   it('claude: braille/dial title glyph ⇒ working (osc_title_working)', () => {
     expect(evaluatePresence(PACKS.ccbox, ev('⠸ claude — plan', []))).toBe('working');
+  });
+
+  it('claude: recorded working turn ⇒ working, from the title or from the body', () => {
+    // 2026-11-11 ccbox leg (#216): claude 2.1.303 emits no OSC 7501, so the
+    // screen tier is its only classifier. Its real title spinner is ✻/✶
+    // with the prompt word beside it; when tmux's pod-name fallback leaves
+    // the pack titleless, live_turn_working's `✶ <verb>…` bottom line
+    // carries the turn instead.
+    const titled = evaluatePresenceDetailed(PACKS.ccbox, ev('✻ TAPTESTOK', CCBOX_WORKING));
+    expect(titled.verdict).toBe('working');
+    expect(titled.ruleId).toBe('osc_title_working');
+    const titleless = evaluatePresenceDetailed(PACKS.ccbox, ev(null, CCBOX_WORKING));
+    expect(titleless.verdict).toBe('working');
+    expect(titleless.ruleId).toBe('live_turn_working');
   });
 
   it('claude: bash permission dialog ⇒ blocked (bash_permission_prompt)', () => {
@@ -284,10 +304,15 @@ describe('presence evaluator — Rust→JS translation fidelity', () => {
     );
   });
 
-  it('claude title glyphs use the braille/dial class ([\u2800-\u28FF\u25D0-\u25D3])', () => {
-    // ⠸ U+2838 (braille), ◐ U+25D0 and ◓ U+25D3 (the dial class ends).
-    for (const glyph of ['⠸', '◐', '◓']) {
-      expect(evaluatePresence(PACKS.ccbox, ev(`${glyph} claude`, [])), glyph).toBe('working');
+  it('claude title glyphs use the braille/dial/spinner class ([\u2800-\u28FF\u25D0-\u25D3\u2736\u273B])', () => {
+    // ⠸ U+2838 (braille), ◐ U+25D0 and ◓ U+25D3 (the dial class ends), plus
+    // claude 2.1.303's real title spinner ✶ U+2736 and ✻ U+273B (#216:
+    // recorded live 2026-11-11 — the braille/dial-only class herdr carries
+    // is not what claude paints, so the title rule never matched).
+    for (const glyph of ['⠸', '◐', '◓', '✶', '✻']) {
+      const detail = evaluatePresenceDetailed(PACKS.ccbox, ev(`${glyph} claude`, []));
+      expect(detail.verdict, glyph).toBe('working');
+      expect(detail.ruleId, glyph).toBe('osc_title_working');
     }
   });
 });
