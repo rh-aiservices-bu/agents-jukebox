@@ -2,12 +2,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AGENT_BUSY_MESSAGE,
   AGENT_GONE_MESSAGE,
+  APPROVED_RULE_FORBIDDEN_MESSAGE,
+  APPROVED_RULE_ORIGIN_MISMATCH_MESSAGE,
   CREDENTIAL_NAME_TAKEN_MESSAGE,
   createAgent,
   deleteAgent,
   getAgentTermTicket,
   listAgents,
   mapAgentFormError,
+  mapApprovedRuleError,
   mapConfigError,
   mapCredentialError,
   mapLifecycleError,
@@ -244,5 +247,22 @@ describe('#89 error mapping', () => {
     expect(
       JSON.stringify(mapCredentialError(new ApiError(400, 'invalid_value', 'bounds only'))),
     ).not.toContain(sentinel);
+  });
+});
+
+describe('mapApprovedRuleError (#193)', () => {
+  it('keys the 403 copy on the code: origin_mismatch is the browser failure', () => {
+    expect(mapApprovedRuleError(new ApiError(403, 'origin_mismatch', 'origin check failed'))).toBe(
+      APPROVED_RULE_ORIGIN_MISMATCH_MESSAGE,
+    );
+  });
+
+  it('keeps the owner-or-admin copy for agent_owner_required and an unkeyed 403', () => {
+    expect(mapApprovedRuleError(new ApiError(403, 'agent_owner_required', 'no'))).toBe(
+      APPROVED_RULE_FORBIDDEN_MESSAGE,
+    );
+    expect(mapApprovedRuleError(new ApiError(403, 'http_403', 'forbidden'))).toBe(
+      APPROVED_RULE_FORBIDDEN_MESSAGE,
+    );
   });
 });

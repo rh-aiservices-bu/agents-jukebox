@@ -342,8 +342,12 @@ describeWithDatabase('approved network rules store (integration)', () => {
   });
 
   // #193 — the #93 audit read is now a projection of the row read: one
-  // entry per chunk (its earliest approval), oldest chunk first.
-  it('listApprovedRuleAudit projects the row read: one entry per chunk, earliest first', async () => {
+  // entry per chunk (its earliest approval). Both inserts run inside the
+  // harness transaction, so PostgreSQL's `now()` gives them the SAME
+  // `approved_at` and the order between the two chunks is the store's
+  // `chunkId` tie-break (`chunk_later` sorts first) — assert the set and
+  // the non-decreasing-time contract, never one tie's outcome.
+  it('listApprovedRuleAudit projects the row read: one entry per chunk, earliest approval', async () => {
     await withAgentsDb(async (pool) => {
       const agentId = await createTestAgent(pool, 'audit-projection');
       await recordApprovedNetworkRule(pool, {
@@ -368,9 +372,17 @@ describeWithDatabase('approved network rules store (integration)', () => {
         origin: 'advisor',
       });
       const audit = await listApprovedRuleAudit(pool, agentId);
-      expect(audit.map((row) => row.chunkId)).toEqual(['chunk_multi', 'chunk_later']);
-      expect(audit[0]).toMatchObject({ ruleName: 'multi', approvedBy: 'owner-sub' });
-      expect(audit[1]).toMatchObject({ ruleName: 'later', approvedBy: 'other-sub' });
+      expect(audit).toHaveLength(2);
+      // Exact set, sorted so the identical timestamps cannot fix an order.
+      expect(audit.map((row) => row.chunkId).sort()).toEqual(['chunk_later', 'chunk_multi']);
+      // The contract is non-decreasing approval time (ISO strings compare
+      // chronologically).
+      const approvedTimes = audit.map((row) => row.approvedAt);
+      expect(approvedTimes).toEqual([...approvedTimes].sort());
+      const multi = audit.find((row) => row.chunkId === 'chunk_multi');
+      expect(multi).toMatchObject({ ruleName: 'multi', approvedBy: 'owner-sub' });
+      const later = audit.find((row) => row.chunkId === 'chunk_later');
+      expect(later).toMatchObject({ ruleName: 'later', approvedBy: 'other-sub' });
     });
   });
 });

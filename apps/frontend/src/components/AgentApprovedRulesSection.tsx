@@ -66,7 +66,6 @@ export interface AgentApprovedRulesSectionProps {
 interface RuleGroup {
   host: string;
   port: number;
-  rules: AgentApprovedRule[];
   origins: Array<AgentApprovedRule['origin']>;
   approvers: Array<{ approvedBy: string; approvedAt: string }>;
 }
@@ -81,11 +80,10 @@ function groupRules(rules: readonly AgentApprovedRule[]): RuleGroup[] {
     const key = `${rule.host}\u0000${rule.port}`;
     let group = byEndpoint.get(key);
     if (group === undefined) {
-      group = { host: rule.host, port: rule.port, rules: [], origins: [], approvers: [] };
+      group = { host: rule.host, port: rule.port, origins: [], approvers: [] };
       byEndpoint.set(key, group);
       approverSeen.set(key, new Set());
     }
-    group.rules.push(rule);
     if (!group.origins.includes(rule.origin)) {
       group.origins.push(rule.origin);
     }
