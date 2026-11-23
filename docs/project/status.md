@@ -4,10 +4,12 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-21. **M13 — Agent reliability is in progress on
-`milestone/m13-reliability`**: four fixes are merged there (last code
-commit `b40f2ac7`) and the branch is **not merged to `dev`** (`dev` @
-`3b0256db`). 0.4.0 remains the released version: `main` @ `5cd2d66b`
+Updated: 2026-11-23. **M13 — Agent reliability is merged on
+`milestone/m13-reliability` @ `e648248a` and live-verified on the deployed
+build `milestone-m13-reliability-e648248@sha256:95a15c35…` in namespace
+`aj-dev` (single deploy, 2026-11-23); the branch is **not merged to `dev`**
+yet (draft PR #237). 0.4.0 remains the released version: `main` @
+`5cd2d66b`
 (PR #222), annotated tag `v0.4.0`, release image
 `quay.io/rh-aiservices-bu/agents-jukebox:0.4.0` @
 `sha256:2d1cfbf82e1b7fe7c4c503f90497fa78b752088255dcb29abf90e03fdd357454`.
@@ -33,7 +35,11 @@ findings on lifecycle, the delete path and presence:
   #176 (credential-provider/profile teardown on delete with a
   fail-closed 502, the credential POST joins the agent lock,
   `ops/cli.js orphans [--delete]`).
-- **Pending**: #122 and #153, both live-only verifications.
+- **Live-verified 2026-11-23** on the deployed M13 image (all six rows;
+  evidence `logs/verify-m13/live-20261123.md`): #153 Claude cwd/file,
+  #216 presence parity, #225 revocation notice (both themes), #176
+  credentialed delete + sweep, #224's both classifications, #122's five
+  timed deletes (no router 504; see the note below).
 - **Out of the milestone**: #227 (ccbox inference; filed upstream with
   an ETA of weeks), with #230 (translating proxy) as the fallback.
   #229 (ccbox `done`/`error` presence) waits on #227.
@@ -66,43 +72,44 @@ on 2026-11-21 (`aj-dev`):
 - **#182**: PostgreSQL scaled to 0: `/api/ready` 503 in ~20 s, the
   console goes 0/1 with **0 restarts**, and recovery is automatic.
 
-The M13 code itself is unit/CI-pinned only (Quality plus the
-`postgres:16` Test job on every issue PR); see the live rows below.
+The M13 code is CI-pinned (Quality plus the `postgres:16` Test job on
+every issue PR) and was live-verified on the deployed image on 2026-11-23;
+see the live rows below.
 
 ## What does not work / is not verified
 
-### Live rows pending a deploy
+### M13 live rows — run 2026-11-23 on the deployed build
 
-None of the four merged fixes is on a deployed image. **D1** (wave-1
-image: #224, #225, #216) and **D2** (#176) are user-run Helm deploys.
-Until they exist these rows are unrun, and no claim beyond CI holds:
+One image (`milestone-m13-reliability-e648248@sha256:95a15c35…`) was built
+and deployed to `aj-dev` (single deploy, subsuming D1/D2). Evidence:
+`logs/verify-m13/live-20261123.md`. All six rows passed their own
+criterion:
 
-- **#225** — a share revoked while attached shows the access-removed
-  notice (both causes named, no Reconnect) instead of the generic
-  not-shared copy; the list's empty state explains unshared or deleted
-  agents. Browser, both themes.
-- **#216** — a live ccbox prompt paints the working title glyph and the
-  manifest tier projects `working → idle`; presence is projected;
-  browser, both themes. The model call may still 400 under #227 — the
-  title paints during it.
-- **#224** — delete's `409 lifecycle_outcome_unknown` is "observe if it
-  fires"; the start leftover-Pod `409 agent_busy` retry converges.
-- **#176** — after a user-run delete, `openshell provider list` and
-  `profile list` are back to baseline, and `ops/cli.js orphans` counts
-  only the pre-existing set.
-- **#122** — five timed `deleteData=true` deletes through the Route
-  answer 204 inside its 90 s timeout, on the D2 build (the delete
-  sequence changed). By arithmetic, not measured: ~100 s contended
-  (30 s lock + 15 s admission + 45 s delete wait + ~10 s volume) **plus
-  2 × 15 s × credentials** for the #176 teardown inside the lock — ~130 s
-  with one credential and ~700 s at the default cap of 20, against the
-  90 s Route timeout. #236 owns the decision (bound the teardown, raise
-  the timeout, or accept the 504); no timeout change is made without a
-  reproduction.
-- **#153** — only Claude's row remains: through `/term`, the correlated
-  live process's `/proc/<pid>/cwd` plus a relative `!` probe file, both
-  in `/sandbox/home`. The probe is local, so #227 does not gate it; it
-  needs a live grant (Stop only, no deletes).
+- **#153 PASS** — Claude 2.1.303 reaches its own prompt through `/term`;
+  `readlink /proc/594/cwd` and a relative `!` probe file are both
+  `/sandbox/home`; no shim.
+- **#216 PASS** — the projected presence went `idle → working → idle`
+  under driven turns and the list badge rendered working/idle in both
+  themes; `osc_title_idle` matched claude's live `✳` title. The `✻/✶`
+  working title did not reappear live (the ~2 s turns all 400 under #227
+  and the bottom-line rule won); the unit fixture and the 2026-11-11 tap
+  evidence stand.
+- **#225 PASS** — a live 4403 close shows the access-removed notice
+  (both themes), no Reconnect; the list explains unshared/deleted agents.
+  The stale page header after the close is the accepted #187 residual.
+- **#176 PASS** — a credentialed delete answered 204 in 0.36 s, the
+  gateway's providers and profiles returned to baseline, the PVC is gone
+  and `ops/cli.js orphans` reports 0 candidates.
+- **#224 PASS** — the concurrent DELETE/start pair produced
+  409 `lifecycle_outcome_unknown` (15.2 s) and 409 `agent_busy` (16.6 s);
+  the immediate start after the uncertain delete answered 409
+  `agent_busy` (leftover workload Pod) and the next attempt 202 — no bare
+  502; `updatedAt` was stamped.
+- **#122 no router 504** — 5/5 cycles: the first DELETE answered the
+  honest 409 `lifecycle_outcome_unknown` at ~15.07 s (the mutating-RPC
+  admission deadline), and the retry answered 204 in ~0.1 s; row 404,
+  sandbox and PVC gone; zero HTML 504s and zero level-50 records. The
+  2026-10-22 observable does not reproduce.
 
 ### Not fixed / blocked
 
@@ -117,6 +124,13 @@ Until they exist these rows are unrun, and no claim beyond CI holds:
   the `Done, unseen` marker stay unavailable for ccbox agents until the
   heuristic lands after #227.
 - ompbox was not re-probed on the 2026-11-21 install (ocbox was).
+- **A running-agent delete needs two calls on this cluster (#122 run,
+  2026-11-23).** The sandbox-removal admission exceeds the 15 s
+  `GATEWAY_RPC_TIMEOUT_MS`, so the first DELETE answers 409
+  `lifecycle_outcome_unknown` (honest per #224, not a router timeout) and
+  the retry answers 204. The decision space is #236's family — raise the
+  RPC bound, go async, or document the retry; no change was made. The
+  credentialed variant (#236) was not exercised live.
 
 ### Unit/CI-pinned, not run live
 
@@ -127,16 +141,16 @@ passes beyond the admin page render.
 
 ## Next steps
 
-1. **Deploy**: D1, then D2 (user-run `helm upgrade`; capture values with
-   `helm get values` and apply `-f` + `--reset-values`; rollback target
-   0.4.0). Every live row quotes the digest it ran on.
-2. **Run the M13 live rows above** in an attended session with a fresh
-   grant. Deletes are user-authorized; #153 stops and reports if
-   `ECONNREFUSED` recurs.
-3. **Milestone → `dev` PR** once the rows are recorded (draft body in
-   `.omp/plans/m13-pr.md`). #122 and #153 stay open until their rows are
-   accepted or explicitly dispositioned; the milestone closes then. A
-   new push/PR/merge grant is required — grants do not carry over.
+1. **Publish the live-record docs** (this `status.md`, `lessons.md`,
+   `phase-3.md`, `CHANGELOG.md`) on `milestone/m13-reliability` and update
+   draft PR #237 — a fresh push grant is required; grants do not carry
+   over.
+2. **Close #122 and #153** with the evidence pointer
+   (`logs/verify-m13/live-20261123.md`), then merge #237 into `dev`
+   (user's call), then delete the four issue worktrees/branches.
+3. **#236 decision**: the two-call running-agent delete (RPC admission
+   bound) and the credentialed-teardown arithmetic against the 90 s Route
+   timeout.
 4. **#227 follow-up**: re-run Gate 0 when MaaS announces a build; if
    upstream declines, #230; then #229.
 5. **Planning**: the next milestone over the remaining backlog. No

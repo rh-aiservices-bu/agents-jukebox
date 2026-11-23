@@ -172,6 +172,19 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   ([#122](https://github.com/rh-aiservices-bu/agents-jukebox/issues/122)).
   *Superseded by #83 (2026-10-26): `/api/sandboxes*` no longer exists
   (404); the agent routes replaced it.*
+  **Agent-route measurement (2026-11-23, console
+  `milestone-m13-reliability-e648248@sha256:95a15c35…`, Route timeout
+  `90s`, delete wait `45000`, lock wait `30000`).** Five `deleteData=true`
+  deletes of running ocbox agents through the Route: every first call
+  answered **409 `lifecycle_outcome_unknown`** at ~15.07 s (the
+  mutating-RPC admission deadline, `GATEWAY_RPC_TIMEOUT_MS` 15 s — the
+  sandbox admission takes longer than that here), and every retry
+  answered **204 in ~0.1 s**; row 404, sandbox and PVC gone each time.
+  **No router 504 and no HTML body** in any cycle; the 2026-10-22
+  observable was not re-established on the agent route. The two-call
+  behaviour is #224's honest classification, and the fix/decision space
+  (raise the RPC bound, async delete, or document the retry) is tracked
+  with #236 — no timeout change was made.
 
 ## tmux 3.7c (#69, reproduced locally against the version the images ship)
 
@@ -677,7 +690,8 @@ facade, run inside the backend pod):
   `--allow-home` function. Re-attach with a fresh ticket reached the same
   tmux session. Other harnesses: opencode (ocbox) observed in
   `/sandbox/home` (footer, `/proc` cwd, probe file). The qwen, codex and
-  claude first-run state is recorded below (#153, still open).
+  claude first-run state is recorded below (#153 — all three now proved,
+  claude live on 2026-11-23).
   **New-window gap reproduced (#154, live, 2026-10-26, `repro-154.md`).**
   Console rev 31 (`d628ae8`): in a window opened with `C-b c` over
   `/term/<agentId>`, `type omp` resolved to the binary, not the shim
@@ -721,14 +735,22 @@ facade, run inside the backend pod):
     `/tmp`; the installed `/help` did not confirm `!` support and no
     denial or other cause was observed. A real cwd is not file
     provenance.
-  - *claude (ccbox `2.1.303-1`): exited 1; cwd and file UNPROVED.* The
-    configured wrapper exited with status 1 before a live Claude PID
-    could be inspected (no pane descendants in a 45 s search; the
-    replacement login shell was visible). A bare `claude` typed in that
-    login shell gave no captured PID in 18 s, so there is no
-    `/proc/<claude pid>/cwd` and no harness-owned file; the login
-    shell's cwd, a banner and the known #124 hang cannot substitute, and
-    the exit cause is unknown.
+  - *claude (ccbox `2.1.303-1`): PASS on 2026-11-23; the 2026-10-27
+    exit-1 observation stays as history.* On console
+    `milestone-m13-reliability-e648248@sha256:95a15c35…`, `smoke-ccbox`
+    reached Claude Code v2.1.303's own prompt through `/term` (the
+    first-launch "trust this folder" screen accepted; no exit-1 footer,
+    no `ECONNREFUSED`). The correlated live process (pane shell pid 536
+    → `claude` pid 594, `/proc/594/exe` → `/usr/local/bin/claude`) had
+    `readlink /proc/594/cwd` → `/sandbox/home`. A relative
+    `! pwd -P > cwd-probe-153-claude-20261123.txt` sent from Claude's own
+    bash mode created the file at
+    `/sandbox/home/cwd-probe-153-claude-20261123.txt` containing
+    `/sandbox/home`; a filesystem-wide `find` found no other copy (read
+    as the sandbox uid via `kubectl exec`). No cwd departure was
+    observed, so no shim was added. (Same run: the model turn still
+    400s — the #227 `role:"system"` rejection — which does not affect
+    the local-shell probe.)
   No workaround was applied (no shim, model, permission or sandbox-mode
   change); #124 and #125 are untouched.
 
@@ -736,6 +758,8 @@ facade, run inside the backend pod):
   relative file passed after entering `Shell mode` with standalone `!`
   then separate command/Enter frames. Claude's fresh original bootstrap
   reported `ECONNREFUSED`, exited 1, and still lacks PID/file proof.
+  That block was retired on 2026-11-23: the M13 image reaches the prompt
+  and the claude bullet above now has process and file proof.
 
 - **Normal detach logs as an error (#122 baseline, console rev 32,
   2026-10-27, bounded to the three #153 agents' sandboxes).** Each of

@@ -53,6 +53,19 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   recreate's generation bump move the column too, so it is not an
   activity signal); the delete sequence now loads the agent's credential
   provider names before removing the sandbox (#224, M13).
+- docs: record the M13 live verification on the deployed build
+  (`milestone-m13-reliability-e648248@sha256:95a15c35…`, 2026-11-23,
+  namespace `aj-dev`): #153's Claude cwd/file row passes through `/term`
+  (`/proc/<pid>/cwd` and a relative `!` file in `/sandbox/home`); #216's
+  presence projects `idle → working → idle` and the badge renders in both
+  themes; #225's revocation notice renders in both themes with no
+  Reconnect; #176's credentialed delete returns the gateway providers and
+  profiles to baseline and `orphans` finds nothing; #224's
+  `lifecycle_outcome_unknown` and leftover-Pod `agent_busy` both fired
+  live; #122's five timed deletes show no router 504 — each first call is
+  the honest 15 s admission 409 `lifecycle_outcome_unknown` and each retry
+  a 204 in ~0.1 s, with the row, sandbox and PVC gone (#122, #153, #176,
+  #216, #224, #225, M13).
 - docs: correct the MaaS inference facts after a from-scratch 0.4.0
   re-probe (2026-11-21, cluster 98hl9 / namespace `aj-dev`).
   `/v1/messages` streams terminate (`message_stop` present, 200 in
