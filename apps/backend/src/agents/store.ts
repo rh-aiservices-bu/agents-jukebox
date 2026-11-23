@@ -39,6 +39,7 @@ import {
   stampAgentUpdatedAt,
   updateAgent,
 } from '../db/index.js';
+import type { MarkConfigAppliedResult } from '../db/stores/agent-config-store.js';
 import type { AgentStatusRow } from '../db/stores/agent-status-store.js';
 
 // The agent API's view of the store (#78): bound to a Queryable in
@@ -85,7 +86,13 @@ export interface AgentStore {
   // The #87 credential routes and the PUT-config failure paths call this; always bumps.
   bumpConfigVersion(id: string): Promise<AgentConfig | undefined>;
   // #86/#88's composer calls this after a successful gateway create; #85 ships it unwired.
-  markConfigApplied(id: string, generation: number): Promise<AgentConfig | undefined>;
+  // #169: stamps only the version the caller composed — {applied:false} = the
+  // stored version moved, nothing written.
+  markConfigApplied(
+    id: string,
+    generation: number,
+    composedVersion: number,
+  ): Promise<MarkConfigAppliedResult | undefined>;
   // #111 — the approved pending-rule rows: read at the three composition
   // sites (create compose, effective-policy report, PUT live apply) and
   // written after the gateway confirms an approval. Approvals are NOT an
@@ -131,7 +138,8 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     // db-store functions directly).
     getAgentStatus: (id) => getAgentStatus(db, id),
     bumpConfigVersion: (id) => bumpAgentConfigVersion(db, id),
-    markConfigApplied: (id, generation) => markAgentConfigApplied(db, id, generation),
+    markConfigApplied: (id, generation, composedVersion) =>
+      markAgentConfigApplied(db, id, generation, composedVersion),
     listApprovedNetworkRules: (agentId) => listApprovedNetworkRules(db, agentId),
     recordApprovedNetworkRule: (input) => recordApprovedNetworkRule(db, input),
     listApprovedRuleAudit: (agentId) => listApprovedRuleAudit(db, agentId),
