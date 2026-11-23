@@ -152,8 +152,12 @@ agentVolumes:
 # DELETE's sandbox leg is this value plus a fast volume step, and the
 # #176 credential teardown adds 2 x GATEWAY_RPC_TIMEOUT_MS (15s default)
 # per credential row inside the locked span — 30s with one credential,
-# 600s at the default credential cap of 20 (#236 owns the Route-timeout
-# decision).
+# 600s at the default credential cap of 20 (the still-open #236 overflow).
+# This value bounds BOTH delete legs: the delete admission RPC and the
+# waitDeleted poll (#236, 2026-11-23 live run — the admission previously
+# used the 15s read deadline and misclassified a slow delete as
+# outcome-unknown). route.timeoutSeconds covers 2 x this plus the
+# volume/lock legs.
 agentRuntime:
   deleteTimeoutMs: 45000
   # Per-agent lock wait (#179): how long a lifecycle/config operation
@@ -172,12 +176,14 @@ agentRuntime:
 # Console→gateway RPC deadlines (#181): every facade call carries a
 # per-call deadline (connect CallOptions.timeoutMs → the wire
 # `Grpc-Timeout` header, which the gateway can enforce server-side).
-# rpcTimeoutMs bounds reads/lists and the start/stop/delete admission
-# legs; rpcCreateTimeoutMs bounds create/import/update (a provider
+# rpcTimeoutMs bounds reads/lists and the start/stop admission legs;
+# rpcCreateTimeoutMs bounds create/import/update (a provider
 # import carries a profile body; a create provisions). The backend
-# fails loud on a non-positive-integer. deleteAndWait's WAIT leg stays
-# under agentRuntime.deleteTimeoutMs (45 s) — these bound the RPCs, not
-# the wait; both stay far under route.timeoutSeconds (90 s).
+# fails loud on a non-positive-integer. deleteAndWait's ADMISSION and
+# WAIT legs are both bounded by agentRuntime.deleteTimeoutMs (45 s), so
+# a slow controller admission is not misclassified as outcome-unknown
+# (#236); route.timeoutSeconds covers delete's 2 x 45 s plus the
+# volume/lock legs.
 agentGateway:
   rpcTimeoutMs: 15000
   rpcCreateTimeoutMs: 30000
@@ -346,29 +352,24 @@ route:
   # for an agent that already exists). Keep this at or above the formula
   # above; it is not scaled automatically from agentVolumes.bindTimeoutMs.
   #
-  # #80: the agent lifecycle routes (DELETE /api/agents/:id, and
-  # start/stop/recreate) are bounded the same way by
-  # agentRuntime.deleteTimeoutMs (default 45s) — DELETE's sandbox leg is
-  # that wait plus the volume-removal step (<= 10s) = ~55s, and the #176
-  # credential teardown adds 2 x GATEWAY_RPC_TIMEOUT_MS per credential
-  # row (600s at the default cap of 20), so a credential-bearing DELETE
-  # can overshoot this value (#236); recreate's core sequence is the same
-  # delete wait plus a fast create call. If
-  # agentRuntime.deleteTimeoutMs is ever raised past ~70s this value must
-  # grow with it (same rationale as the POST /api/agents formula).
+  # #80/#236: a DELETE's sandbox leg is the ADMISSION plus the WAIT, both
+  # bounded by agentRuntime.deleteTimeoutMs (2 x 45s), plus the
+  # volume-removal step (<= 10s): ~100s uncontended. The #176 credential
+  # teardown adds 2 x GATEWAY_RPC_TIMEOUT_MS per credential row inside
+  # the lock (30s with one credential, 600s at the default cap of 20) —
+  # that overflow is still open in #236, and the value below deliberately
+  # covers only the uncontended sandbox+volume leg.
   #
   # #179: a CONTENDED lifecycle op adds its per-agent lock wait in front
-  # of all of the above — the contended worst case (a recreate that gets
-  # the lock at the end of its wait) is roughly:
+  # of all of the above — a contended DELETE's worst case is roughly:
   #   lock wait              <= agentRuntime.lockWaitMs/1000 (30s default)
+  # + delete admission       <= agentRuntime.deleteTimeoutMs/1000 (45s)
   # + deleteAndWait          <= agentRuntime.deleteTimeoutMs/1000 (45s)
-  # + createAgentSandbox     <= GATEWAY_RPC_CREATE_TIMEOUT_MS/1000 (30s)
-  # + 2 getSandbox reads     <= 2 x GATEWAY_RPC_TIMEOUT_MS/1000 (2x15s)
+  # + volume removal         <= 10s
   # ---------------------------------------------
-  #                        ~= 135s worst case — OVER the 90s above.
-  # HAProxy then answers 504 for a request the backend completes (the
-  # same "failed but succeeded" class the POST formula guards). On
-  # recreate-heavy installs (or any install raising lockWaitMs /
-  # deleteTimeoutMs), raise route.timeoutSeconds to cover the summed
-  # formula — it is not scaled automatically from those values.
-  timeoutSeconds: 90
+  #                        ~= 130s worst case.
+  # A contended RECREATE adds its create (30s) and two reads (2x15s)
+  # after the same delete legs (~180s), so recreate-heavy installs or any
+  # install raising lockWaitMs / deleteTimeoutMs must raise this to the
+  # summed formula — it is not scaled automatically from those values.
+  timeoutSeconds: 130

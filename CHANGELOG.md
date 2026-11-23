@@ -53,6 +53,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   recreate's generation bump move the column too, so it is not an
   activity signal); the delete sequence now loads the agent's credential
   provider names before removing the sandbox (#224, M13).
+- lifecycle: a DELETE's sandbox-removal **admission** is now bounded by
+  `agentRuntime.deleteTimeoutMs` (45 s) like the `waitDeleted` leg,
+  instead of the 15 s generic gateway RPC deadline — on the 2026-11-23
+  live cluster a merely slow controller admission was classified 409
+  `lifecycle_outcome_unknown` on the first call and needed a retry, and
+  the admission now gets the same bound as the wait. The chart's
+  `route.timeoutSeconds` default rises 90 s → 130 s to cover the
+  admission + wait + volume + lock legs. The #176 credential-teardown
+  overflow (2 × 15 s per credential, up to ~600 s at the cap) is
+  documented and still open in #236 (#236, M13 follow-up).
 - docs: record the M13 live verification on the deployed build
   (`milestone-m13-reliability-e648248@sha256:95a15c35…`, 2026-11-23,
   namespace `aj-dev`): #153's Claude cwd/file row passes through `/term`
