@@ -48,10 +48,12 @@
 - Composed-policy inputs are validated before they are stored: any route
   or store that writes a host destined for `policy/network.ts` must pass
   it through `normalizeAgentHost` and refuse what the composer refuses
-  (IP literals, `*.` wildcards). The composer throws loudly on those, the
-  store has no delete path, and one bad row breaks the agent's
-  effective-policy report, its config PUT and every recreate (#111:
-  400 `network_request_unsupported_host`, plus a store-side filter).
+  (IP literals, `*.` wildcards). The composer throws loudly on those, and
+  one bad row breaks the agent's effective-policy report, its config PUT
+  and every recreate until someone revokes it (#111: 400
+  `network_request_unsupported_host`, plus a store-side filter). The
+  #193 revoke is incident response, not a substitute for validating
+  before storing: a bad row must never land.
 - A decision API that carries a gateway `review_token` keeps it inside
   `gateway/` and the route: never in a response, never in a log line
   (`logging.ts` redact paths are belt-and-braces), and never in a

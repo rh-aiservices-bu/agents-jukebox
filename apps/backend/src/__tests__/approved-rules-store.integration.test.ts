@@ -6,7 +6,10 @@ import type { Pool } from 'pg';
 import { expect, it } from 'vitest';
 import {
   createAgent,
+  deleteApprovedNetworkRules,
   listApprovedNetworkRules,
+  listApprovedRuleAudit,
+  listApprovedRuleRows,
   recordApprovedNetworkRule,
   upsertUser,
 } from '../db/index.js';
@@ -239,6 +242,135 @@ describeWithDatabase('approved network rules store (integration)', () => {
       expect(drops).toEqual([{ host: '8.8.8.8', port: 53, reason: 'invalid-host' }]);
       expect(composed.network.hosts.find((h) => h.host === '8.8.8.8')).toBeUndefined();
       expect(composed.network.rules.find((r) => r.host === '8.8.8.8')).toBeUndefined();
+    });
+  });
+
+  // #193 — the revoke's delete: every chunk row for ONE (agent, host,
+  // port); another port and another agent survive.
+  it('deleteApprovedNetworkRules removes every chunk row for one endpoint and returns the count', async () => {
+    await withAgentsDb(async (pool) => {
+      const agentId = await createTestAgent(pool, 'revoke-rules');
+      const otherId = await createTestAgent(pool, 'revoke-rules-other');
+      for (const chunkId of ['chunk_a', 'chunk_b']) {
+        await recordApprovedNetworkRule(pool, {
+          agentId,
+          chunkId,
+          ruleName: chunkId,
+          endpoints: [{ host: 'api.example.com', port: 443 }],
+          binaries: ['/usr/bin/curl'],
+          approvedBy: `approver-${chunkId}`,
+          origin: 'denial',
+        });
+      }
+      await recordApprovedNetworkRule(pool, {
+        agentId,
+        chunkId: 'chunk_c',
+        ruleName: 'chunk_c',
+        endpoints: [{ host: 'api.example.com', port: 8443 }],
+        binaries: ['/usr/bin/curl'],
+        approvedBy: 'approver-c',
+        origin: 'advisor',
+      });
+      // Another agent's identical endpoint must not be touched.
+      await recordApprovedNetworkRule(pool, {
+        agentId: otherId,
+        chunkId: 'chunk_other',
+        ruleName: 'chunk_other',
+        endpoints: [{ host: 'api.example.com', port: 443 }],
+        binaries: [],
+        approvedBy: 'other-owner',
+        origin: 'denial',
+      });
+
+      await expect(deleteApprovedNetworkRules(pool, agentId, 'api.example.com', 443)).resolves.toBe(
+        2,
+      );
+      const remaining = await listApprovedRuleRows(pool, agentId);
+      expect(remaining.map((row) => `${row.host}:${row.port}:${row.chunkId}`)).toEqual([
+        'api.example.com:8443:chunk_c',
+      ]);
+      // Absent rule and malformed agent id both answer 0 (no query effect).
+      await expect(
+        deleteApprovedNetworkRules(pool, agentId, 'absent.example.com', 443),
+      ).resolves.toBe(0);
+      await expect(
+        deleteApprovedNetworkRules(pool, 'not-a-uuid', 'api.example.com', 8443),
+      ).resolves.toBe(0);
+      await expect(listApprovedRuleRows(pool, otherId)).resolves.toHaveLength(1);
+    });
+  });
+
+  // #193 — the chunk-scoped row read: approver/date per row, ordered by
+  // host, port, approved_at (separate inserts so the timestamps differ).
+  it('listApprovedRuleRows returns chunk-scoped rows with approver and date in host, port, approved_at order', async () => {
+    await withAgentsDb(async (pool) => {
+      const agentId = await createTestAgent(pool, 'rule-rows');
+      await recordApprovedNetworkRule(pool, {
+        agentId,
+        chunkId: 'chunk_late',
+        ruleName: 'late',
+        endpoints: [{ host: 'z.example.com', port: 443 }],
+        binaries: ['/usr/bin/curl'],
+        approvedBy: 'approver-z',
+        origin: 'denial',
+      });
+      await recordApprovedNetworkRule(pool, {
+        agentId,
+        chunkId: 'chunk_early',
+        ruleName: 'early',
+        endpoints: [{ host: 'a.example.com', port: 8443 }],
+        binaries: ['/usr/bin/gh'],
+        approvedBy: 'approver-a',
+        origin: 'advisor',
+      });
+      const rows = await listApprovedRuleRows(pool, agentId);
+      expect(rows.map((row) => `${row.host}:${row.port}`)).toEqual([
+        'a.example.com:8443',
+        'z.example.com:443',
+      ]);
+      expect(rows[0]).toMatchObject({
+        chunkId: 'chunk_early',
+        ruleName: 'early',
+        binaries: ['/usr/bin/gh'],
+        origin: 'advisor',
+        approvedBy: 'approver-a',
+      });
+      expect(rows[0]?.approvedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+      expect(rows[1]).toMatchObject({ origin: 'denial', approvedBy: 'approver-z' });
+      await expect(listApprovedRuleRows(pool, 'not-a-uuid')).resolves.toEqual([]);
+    });
+  });
+
+  // #193 — the #93 audit read is now a projection of the row read: one
+  // entry per chunk (its earliest approval), oldest chunk first.
+  it('listApprovedRuleAudit projects the row read: one entry per chunk, earliest first', async () => {
+    await withAgentsDb(async (pool) => {
+      const agentId = await createTestAgent(pool, 'audit-projection');
+      await recordApprovedNetworkRule(pool, {
+        agentId,
+        chunkId: 'chunk_multi',
+        ruleName: 'multi',
+        endpoints: [
+          { host: 'api.example.com', port: 443 },
+          { host: 'api.example.com', port: 8443 },
+        ],
+        binaries: ['/usr/bin/curl'],
+        approvedBy: 'owner-sub',
+        origin: 'denial',
+      });
+      await recordApprovedNetworkRule(pool, {
+        agentId,
+        chunkId: 'chunk_later',
+        ruleName: 'later',
+        endpoints: [{ host: 'later.example.com', port: 443 }],
+        binaries: [],
+        approvedBy: 'other-sub',
+        origin: 'advisor',
+      });
+      const audit = await listApprovedRuleAudit(pool, agentId);
+      expect(audit.map((row) => row.chunkId)).toEqual(['chunk_multi', 'chunk_later']);
+      expect(audit[0]).toMatchObject({ ruleName: 'multi', approvedBy: 'owner-sub' });
+      expect(audit[1]).toMatchObject({ ruleName: 'later', approvedBy: 'other-sub' });
     });
   });
 });

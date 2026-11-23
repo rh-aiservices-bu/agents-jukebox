@@ -38,6 +38,9 @@ export const HARNESS_STATE_DIRS: Record<Harness, readonly string[]> = {
 export * from './agent-config.js';
 // Agent entity and shares (ADR-010, ADR-011, #77).
 export * from './agents.js';
+// Approved network-rule show/revoke wire types and path builders (#193).
+// See approved-rules.ts for the no-provenance revoke rule.
+export * from './approved-rules.js';
 export * from './auth.js';
 // Admin global network policy wire types, the list bound and the path
 // builder (#91, 10.2). See global-network-policy.ts for the no-bare-`*`

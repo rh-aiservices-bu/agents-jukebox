@@ -192,12 +192,13 @@ export function composeEffectiveNetworkPolicy(input: {
   }
   for (const rule of input.approvedRules) {
     // #171: a stored approved row that cannot be represented is dropped
-    // and reported, never thrown — `agent_approved_rules` has no delete
-    // path, so a bad row (a future import, a manual insert, a schema
-    // change) would otherwise 502 the effective-policy report, the PUT
-    // live apply and every recreate with no in-product remedy. The drop
-    // report carries the RAW host (for an unnormalizable entry that is
-    // the only representation that exists) and the port as stored.
+    // and reported, never thrown — even with #193's revoke path, a bad row
+    // (a future import, a manual insert, a schema change) would 502 the
+    // effective-policy report, the PUT live apply and every recreate until
+    // someone noticed and revoked it. The drop keeps those surfaces alive
+    // in the meantime. The drop report carries the RAW host (for an
+    // unnormalizable entry that is the only representation that exists)
+    // and the port as stored.
     if (!Number.isInteger(rule.port) || rule.port < 1 || rule.port > 65535) {
       input.onDroppedRule?.({ host: rule.host, port: rule.port, reason: 'invalid-port' });
       continue;
