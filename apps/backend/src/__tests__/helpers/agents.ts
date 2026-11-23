@@ -599,6 +599,41 @@ export function createMemoryAgentStore(opts?: {
       }
       approvedRulesByAgent.set(input.agentId, rows);
     },
+    // #193 — the chunk-scoped read, ordered like the SQL statement
+    // (host, port, approved_at); every row carries its own approver.
+    async listApprovedRuleRows(agentId) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return [];
+      }
+      const rows = approvedRulesByAgent.get(agentId) ?? [];
+      return [...rows]
+        .sort((a, b) => {
+          if (a.host !== b.host) return a.host < b.host ? -1 : 1;
+          if (a.port !== b.port) return a.port - b.port;
+          if (a.approvedAt === b.approvedAt) return 0;
+          return a.approvedAt < b.approvedAt ? -1 : 1;
+        })
+        .map((row) => ({
+          chunkId: row.chunkId,
+          ruleName: row.ruleName,
+          host: row.host,
+          port: row.port,
+          binaries: [...row.binaries],
+          origin: row.origin,
+          approvedBy: row.approvedBy,
+          approvedAt: row.approvedAt,
+        }));
+    },
+    // #193 — every chunk row for one endpoint; returns the count removed.
+    async deleteApprovedNetworkRules(agentId, host, port) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return 0;
+      }
+      const rows = approvedRulesByAgent.get(agentId) ?? [];
+      const remaining = rows.filter((row) => !(row.host === host && row.port === port));
+      approvedRulesByAgent.set(agentId, remaining);
+      return rows.length - remaining.length;
+    },
     // #93 — mirrors the agent_policy_overrides table: one row per agent.
     async getPolicyOverride(agentId) {
       if (!AGENT_ID_PATTERN.test(agentId)) {

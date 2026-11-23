@@ -15,8 +15,10 @@
 // runs, so the flag can never disagree with the composed rule); a host it
 // refuses is collected into the wire `unsupportedHosts` and the decision
 // is refused with 400 `network_request_unsupported_host` for every
-// caller, admins included — the store has no delete path, so a recorded
-// unsupported host would permanently break every composition site. #178:
+// caller, admins included — a recorded unsupported host would break every
+// composition site until someone revoked it (#193's hard delete is
+// incident response, never a substitute for refusing here: a bad row must
+// not land). #178:
 // the same every-caller 400 refusal (`network_request_unapproved_field`)
 // covers a proposal carrying composer-unrepresentable review fields
 // before the decision RPC. Round 1 (review F1): the verdict is an
@@ -244,8 +246,9 @@ function projectChunk(chunk: DraftChunkView, ceiling: NetworkCeiling): NetworkRe
   // Hosts the console cannot represent in a composed policy — an IP
   // literal, a `*.` wildcard, anything normalizeAgentHost rejects. #86's
   // composer throws on them, so approving such a chunk would break every
-  // composition path for the agent (the store has no delete path). They
-  // are collected verbatim (deduped, and bounded like every other
+  // composition path for the agent until someone revoked it (#193's hard
+  // delete is incident response, not a substitute for refusing here).
+  // They are collected verbatim (deduped, and bounded like every other
   // gateway-authored string: a runaway host cannot flood the row) for the
   // wire and excluded from blockedHosts: "unsupported" is not "blocked by
   // policy". An empty entry is an endpoint without a host name (a
@@ -477,10 +480,10 @@ export function registerNetworkRequestRoutes(
       const projectedChunk = projectChunk(chunk, ceiling);
       // Unsupported host (approve only): a chunk naming a host the #86
       // composer refuses is refused for EVERY caller, admins included,
-      // BEFORE any gateway call — the row would permanently break every
-      // composition path for the agent (`agent_approved_rules` has no
-      // delete path). 400: the caller asked the console to store something
-      // it cannot represent.
+      // BEFORE any gateway call — the row would break every composition
+      // path for the agent until someone revoked it (#193's hard delete is
+      // incident response, never the first line). 400: the caller asked the
+      // console to store something it cannot represent.
       if (projectedChunk.unsupportedHosts.length > 0) {
         return reply.code(400).send(NETWORK_REQUEST_UNSUPPORTED_HOST);
       }
@@ -500,10 +503,11 @@ export function registerNetworkRequestRoutes(
       }
       // #178 — a proposal carrying fields the composer cannot represent is
       // refused for EVERY caller, admins included, BEFORE any gateway call
-      // — `agent_approved_rules` has no delete path, and the gateway's
-      // approve RPC has no field filter (ApproveDraftChunkRequest carries
-      // chunkId + reviewToken only), so approving would merge the FULL
-      // proposed rule live. Round 1 (review F1): the verdict is an
+      // — the recorded row would break every composition path until it was
+      // revoked (#193 is incident response, not a substitute), and the
+      // gateway's approve RPC has no field filter (ApproveDraftChunkRequest
+      // carries chunkId + reviewToken only), so approving would merge the
+      // FULL proposed rule live. Round 1 (review F1): the verdict is an
       // ALLOWLIST of the composer's emitted shape (projectChunk) — any
       // populated proto field outside it (an allowlist replacing the SSRF
       // check, S11 probe 9; unset enforcement log-and-allow, probe 10; a

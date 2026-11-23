@@ -127,12 +127,13 @@ export const NETWORK_REQUEST_STALE: AgentErrorBody = agentError(
 // #111 round-1 fix (host poisoning): an endpoint host the #86 composer
 // refuses — an IP literal, a `*.wildcard`, an endpoint without a host
 // name, anything `normalizeAgentHost` rejects — cannot be approved by ANY
-// caller (admins included): the row would permanently break every
-// composition path for the agent (`agent_approved_rules` has no delete
-// path). 400 — the caller asked the console to store something it cannot
-// represent; not a policy verdict. The copy states the real constraint:
-// no ceiling value makes such a host representable, so it must not send
-// the user to an administrator.
+// caller (admins included): the row would break every composition path
+// for the agent until someone revoked it (the #193 hard delete is
+// incident response, not a substitute for refusing here — a bad row must
+// never land). 400 — the caller asked the console to store something it
+// cannot represent; not a policy verdict. The copy states the real
+// constraint: no ceiling value makes such a host representable, so it
+// must not send the user to an administrator.
 export const NETWORK_REQUEST_UNSUPPORTED_HOST: AgentErrorBody = agentError(
   'network_request_unsupported_host',
   'this request cannot be approved: its host cannot be represented in a network policy (a network policy needs a hostname, not an IP address, a wildcard or an unnamed endpoint)',
@@ -146,8 +147,9 @@ export const NETWORK_REQUEST_UNSUPPORTED_HOST: AgentErrorBody = agentError(
 // ANY other populated proto field outside that shape (credential binding,
 // SigV4 signing, the uninspected-credential escape hatch, deny rules, L7
 // path/query controls, …). Approving one would record a row that
-// breaks every composition path (`agent_approved_rules` has no delete
-// path) and merge a live rule the console cannot model. Refused for
+// breaks every composition path until it is revoked (#193's hard delete
+// is the incident-response remedy, never the first line) and merge a live
+// rule the console cannot model. Refused for
 // EVERY caller, admins included, BEFORE the decision RPC — the same
 // every-caller shape as the unsupported-host refusal above. 400: the
 // caller asked the console to store something it cannot represent. Field
@@ -175,6 +177,14 @@ export const NETWORK_REQUEST_RULE_BUDGET_EXCEEDED: AgentErrorBody = agentError(
 export const NETWORK_REQUESTS_UNAVAILABLE: AgentErrorBody = agentError(
   'network_requests_unavailable',
   'pending network requests are unavailable',
+);
+// #193 — the approved-rule revoke's input bound: an endpoint is an exact
+// hostname plus a port 1–65535 (the only shape `recordApprovedNetworkRule`
+// stores and the composer can represent). The fixed copy names the
+// constraint and never echoes the submitted values (invariant 3).
+export const APPROVED_RULE_INVALID: AgentErrorBody = agentError(
+  'invalid_approved_rule',
+  'an approved network rule is identified by an exact hostname and a port between 1 and 65535',
 );
 
 // #92 — the shared registries (10.3). The create path keeps the pre-#92 code

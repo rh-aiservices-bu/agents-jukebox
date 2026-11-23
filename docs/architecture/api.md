@@ -357,6 +357,79 @@ Errors (check order): 401; 404 `agent_not_found`; 400 `invalid_body`;
 `network_request_stale` (stale token or decided meanwhile); 502
 `network_requests_unavailable`; 500.
 
+### `GET /api/agents/:id/approved-rules` (#193)
+
+Who: owner, admin or shared (`loadAgentForUser(req, id, { requireOwner:
+false })` — the config-read matrix). Read-only: no lock, no gateway call.
+
+Success: 200 `AgentApprovedRulesResponse` — `{ rules: AgentApprovedRule[] }`,
+one entry per stored `(chunk, host, port)` approval, ordered by host, port,
+then approval time: `{ chunkId, ruleName, host, port, binaries, origin:
+'denial' | 'advisor', approvedBy, approvedAt }`. `approvedBy` is the raw
+Keycloak sub (the `PolicyAuditEntry` precedent) and `approvedAt` an ISO
+timestamp. The rows are chunk-scoped on purpose: the same host:port may
+carry several approvals (the Configuration tab groups them by host:port and
+shows every distinct approver). No provenance is carried here — the
+effective-policy report (`network.hosts[].sources`) stays the single
+provenance source.
+
+Errors: 401; 404 `agent_not_found` (malformed id, unknown agent, stranger);
+500.
+
+### `DELETE /api/agents/:id/approved-rules/:host/:port` (#193)
+
+Who: owner or admin (`loadAgentForUser(req, id, { requireOwner: true })`
+FIRST — authorization precedes validation, ADR-011); the global
+Origin/Sec-Fetch-Site gate covers DELETE. Deletes EVERY stored chunk row
+for one exact hostname + port, then recomposes the agent's policy through
+the same composition expression as the config PUT and live-applies it when
+the sandbox is running (`agents/recompose.ts`, G1). The gateway remains the
+decision authority: no approve/reject RPC is called and the draft history
+is untouched; a revoked rule returns only through a NEW denial chunk +
+approval (ADR-012 § Amendment 2026-10-22).
+
+`host` must normalize to an exact, non-wildcard hostname and `port` must be
+an integer 1–65535 (`^[0-9]{1,5}$`); otherwise 400 `invalid_approved_rule`
+with nothing deleted. The NORMALIZED host is what is matched, so an
+uppercase path segment still matches the stored lowercase row. The delete
+is idempotent: a valid endpoint with no stored row answers 200 `{ removed:
+false, … }` and still recomposes/applies (healing a previous failed apply).
+A host another source still declares — an allowed host, the harness
+baseline, a shared provider, or a credential-declared host (#177:
+provenance only, never a composed rule) — keeps that source's own rule; the
+revoke removes only the approved one.
+
+Success: 200 `{ removed: boolean, applied: 'live' | 'pending' }`
+(`removed: false` = no stored row; `applied: 'pending'` = the sandbox was
+not running and `configVersion` was bumped when rows were removed).
+
+Failure semantics — the row is deleted FIRST, on purpose (the durable
+revocation is the stored row; the live apply is the second half and can
+fail):
+
+| outcome | response | side effects |
+|---|---|---|
+| applied | 200 `{ removed, applied: 'live' }` | none beyond delete + apply |
+| not running | 200 `{ removed, applied: 'pending' }` | `configVersion` bumped when rows were removed (a `removed: false` retry does not bump again) |
+| live apply failed | 502 `agent_runtime_failed` (fixed body, cause logged) | `configVersion` bumped ALWAYS (`restartRequired` true); row stays deleted; a retry re-composes and re-applies |
+| compose failed | 502 `agent_runtime_failed` (cause logged) | `configVersion` bumped when rows were removed; row stays deleted; the retry converges |
+
+Other errors (check order): 401; 403 `origin_mismatch`; 404
+`agent_not_found` (malformed id, unknown agent, stranger, or the agent
+vanished mid-request — the FK cascade already removed the rows); 403
+`agent_owner_required`; 400 `invalid_approved_rule`; 409 `agent_busy` (the
+lock wait expired — the queued revoke is CANCELLED and the row is
+untouched); 502 `agent_runtime_failed`; 500.
+
+Audit: one structured info line per accepted revoke — `agentId`, `host`,
+`port`, `removedRows`, `revokedBy` (the raw caller sub) and `applied`
+(`applied` | `not-running` | `apply-failed` | `compose-failed`). Hosts,
+ports and subs are non-secret policy/principal data (invariant 3). Known
+consequence: the hard delete removes the row's `approved_by`/`approved_at`,
+so `listApprovedRuleAudit` (and the admin panel's audit join) loses that
+entry while the gateway's draft history keeps when/what with
+`approvedBy: null`; the durable audit trail is #194.
+
 ### `PATCH /api/agents/:id`
 
 Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
@@ -402,10 +475,12 @@ bumps when the request's hosts changed and the sandbox is not running
 fresh no-row insert is already version 1 over applied 0), so a stopped
 sandbox's `restartRequired` reports the pending recreate (see the PUT
 below). Host policy changes apply live on a running sandbox (S11 Q2
-verdict, 2026-11-02); env, credential and approved-rule changes are NOT
-live (credentials/approved rules still bump via `bumpAgentConfigVersion`
-— #87/#111). `GET /api/agents/:id` and `GET /api/agents` do not carry
-the flag.
+verdict, 2026-11-02); an approved rule has its own live paths — an
+approval merges at the gateway (S11 Q4) and a revoke (#193) recomposes and
+applies the curated policy — and neither bumps `configVersion` on success,
+while credential changes are NOT live (they still bump via
+`bumpAgentConfigVersion` — #87). The agent detail and list routes do not
+carry the flag.
 
 Errors: 401; 404 `agent_not_found`; 500.
 
@@ -424,8 +499,10 @@ bumps when the request's hosts changed and the sandbox is not running
 fresh no-row insert is already pending) so `restartRequired`
 reports the pending recreate — host policy changes apply live on a
 running sandbox (S11 Q2 verdict, 2026-11-02) and do NOT mark restart
-required there; env, credential and approved-rule changes are NOT live
-(#87/#111 still bump via `bumpAgentConfigVersion`). `env` keys must match
+required there; an approved rule has its own live paths (an approval
+merges at the gateway, S11 Q4; a revoke recomposes and applies, #193),
+while an `env` change is create-time only and credential changes are NOT
+live (#87 still bumps via `bumpAgentConfigVersion`). `env` keys must match
 `^[A-Z_][A-Z0-9_]*$` (≤ 128 chars), must not be reserved
 (`HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, the derived inference
 keys), and values must be strings of at most 4096 characters without

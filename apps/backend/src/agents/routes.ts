@@ -17,8 +17,6 @@ import type {
   AgentSharedProvidersResponse,
   AgentStatus,
   AgentSummary,
-  EffectivePolicy,
-  Harness,
   SharedVolumeSummary,
   TermTicketResponse,
 } from '@agents-jukebox/shared';
@@ -71,9 +69,11 @@ import {
   STORAGE_QUOTA_EXCEEDED,
 } from './access.js';
 import { AgentLockWaitTimeoutError, withAgentLock } from './agent-lock.js';
+import { registerApprovedRuleRoutes } from './approved-rules-routes.js';
 import type { AgentLimits } from './limits.js';
 import type { PendingNetworkRequestCounts } from './network-request-counts.js';
 import { resolvePresence } from './presence/resolve.js';
+import { type ComposedPolicy, createRecompose, statusOfOrDegraded } from './recompose.js';
 import {
   type AgentRuntime,
   AgentRuntimeError,
@@ -298,25 +298,6 @@ async function readSharedProviders(
   return { attached, available };
 }
 
-// #80 round-1 fix: `runtime.statusOf` no longer swallows its own error —
-// the get/PATCH routes degrade to `error` and log a `warn` themselves,
-// the same pattern the list route already uses for `statusMap()`
-// (`req.log.warn` above). Previously the swallow inside `statusOf` left
-// no signal at all: the user saw "my agent is in error" and the log
-// showed nothing.
-async function statusOfOrDegraded(
-  req: FastifyRequest,
-  runtime: AgentRuntime,
-  agent: Agent,
-): Promise<AgentStatus> {
-  try {
-    return await runtime.statusOf(agent);
-  } catch (err) {
-    req.log.warn({ agentId: agent.id, err }, 'agent status: projection failed; reporting error');
-    return 'error';
-  }
-}
-
 // #94 — the max-running cap on start (spec 2026-11-03 design). The count is
 // the AGENT OWNER's projected count (`agent.ownerSub`), never the caller's:
 // a shared user's or another admin's start consumes the owner's slots
@@ -422,6 +403,19 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   // #179 — one resolution for both locked routes (DELETE, config PUT);
   // the runtime resolves the same default in production (index.ts).
   const lockWaitMs = deps.lockWaitMs ?? 30_000;
+  // #193 (G1) — the ONE live-apply composition expression, shared by the
+  // config PUT below and the approved-rule revoke route (registered last).
+  // `lockWaitMs` is the resolved bound so `andApply` waits exactly like the
+  // route-layer spans (#192's future consumer; this PR's routes hold the
+  // lock themselves and call `locked`).
+  const recompose = createRecompose({
+    store,
+    runtime,
+    networkGlobalAllow,
+    networkCeiling,
+    sharedRegistry,
+    lockWaitMs,
+  });
   // #224 — best-effort lifecycle-attempt stamp: `updatedAt` means the last
   // lifecycle mutation ATTEMPT (one that ran or was refused after queueing),
   // never a data-change indicator. A rejected write or a no-row write (the row
@@ -840,7 +834,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      const status = await statusOfOrDegraded(req, runtime, lookup.agent);
+      const status = await statusOfOrDegraded(req.log, runtime, lookup.agent);
       // #201 — one presence read for the detail view; a failed read omits
       // the field and keeps the 200 (the list route's degradation
       // pattern). The three-state wire contract: object = live presence,
@@ -966,7 +960,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         if (agent === undefined) {
           return reply.code(404).send(AGENT_NOT_FOUND);
         }
-        const status = await statusOfOrDegraded(req, runtime, agent);
+        const status = await statusOfOrDegraded(req.log, runtime, agent);
         return reply.code(200).send(toAgentDetail(agent, lookup.role, lookup.shares, status));
       } catch (err) {
         if (err instanceof AgentNameTakenError) {
@@ -1062,51 +1056,12 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // Step 1b — compose BEFORE persisting (fail-closed at the validation
       // boundary). The wildcard case above is the only client error from
       // the composer; anything else it throws is a server-side bug.
-      // #179 — the ONE composition site, extracted so the D2 variant-b
-      // stability loop below re-composes through the identical expression
-      // (approved rows + shared hosts + ceiling, fresh reads each call).
-      const recomposeLocked = async (): Promise<
-        Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness }
-      > => {
-        // #91 site 2 — the live ceiling (TTL provider over the admin-saved
-        // row), read BEFORE the pre-persist compose: a cold provider failure
-        // is the sanitized 502 below, with nothing persisted and nothing
-        // applied.
-        const ceiling = await resolveCeiling(networkCeiling, networkGlobalAllow);
-        return composeEffectiveNetworkPolicy({
-          harness: lookup.agent.harness,
-          agentHosts: v.value.allowedHosts,
-          // #111: the stored approved rows — the curated setPolicy
-          // REPLACES the whole policy, so a live apply composed without
-          // them would wipe every approved rule off a running sandbox
-          // (cross-issue contract, blueprint resolved question 2).
-          approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
-          // #92: the attached shared providers' declared hosts — REQUIRED
-          // here: the live apply REPLACES the whole policy, so composing
-          // without the shared hosts would wipe them off a running sandbox
-          // (the exact #111 approved-rules contract).
-          sharedHosts:
-            sharedRegistry === undefined
-              ? []
-              : (await sharedRegistry.listAttachedSharedProviders(lookup.agent.id)).flatMap(
-                  (provider) => provider.hosts,
-                ),
-          globalAllow: ceiling.globalAllow,
-          globalBlock: ceiling.globalBlock,
-          // #171: a stored row the composer cannot represent is dropped
-          // with a warn (agent + host) instead of failing the live apply.
-          onDroppedRule: (drop) =>
-            req.log.warn(
-              {
-                agentId: req.params.id,
-                host: drop.host,
-                port: drop.port,
-                reason: drop.reason,
-              },
-              'agent config PUT: approved rule dropped (unrepresentable)',
-            ),
-        });
-      };
+      // #193 (G1) — the composition and the live apply live in
+      // `agents/recompose.ts`, shared with the approved-rule revoke route.
+      // This PUT keeps its ordering contract: compose (fresh ceiling,
+      // approved rows, shared hosts — the replace-the-whole-policy
+      // contract) → `replaceConfig` → `apply` (whose #179 D2-variant-b
+      // drift loop re-composes through the same expression).
       // #179 — the whole read→compose→write→apply→stamp span holds the
       // per-agent lock (same rationale as the DELETE handler): two
       // overlapping PUTs can no longer interleave their compose/apply
@@ -1126,9 +1081,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           if (fresh === undefined) {
             return reply.code(404).send(AGENT_NOT_FOUND);
           }
-          let composed: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness };
+          let composed: ComposedPolicy;
           try {
-            composed = await recomposeLocked();
+            composed = await recompose.compose(req.log, 'agent config PUT', fresh.agent, {
+              allowedHosts: v.value.allowedHosts,
+            });
           } catch (err) {
             // A ceiling invariant, a stored row predating #86, an over-limit
             // rule set — server-side states, never a client error: log the
@@ -1162,77 +1119,24 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           if (config === undefined) {
             return reply.code(404).send(AGENT_NOT_FOUND);
           }
-          // Step 3 — the live apply, only for a running sandbox.
-          const status = await statusOfOrDegraded(req, runtime, fresh.agent);
-          if (status === 'running') {
-            try {
-              await runtime.applyNetworkPolicy(lookup.agent, composed.network.rules);
-            } catch (err) {
-              // Log the cause (CWE-209: the fixed reply body never carries it),
-              // bump the version so restartRequired stays the honest "pending"
-              // signal, then answer 502.
+          // Step 3 — the live apply, only for a running sandbox. A gateway
+          // failure comes back as `apply-failed` (logged once inside
+          // `apply`, never thrown); bump the version so `restartRequired`
+          // stays the honest "pending" signal, then answer 502. The #179
+          // D2-variant-b drift loop runs inside `apply` with the same
+          // semantics the deleted local loop had (bounded at 2 re-applies,
+          // re-composing through this same expression).
+          const outcome = await recompose.apply(req.log, 'agent config PUT', fresh.agent, composed);
+          if (outcome.kind === 'apply-failed') {
+            await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
               req.log.error(
-                { agentId: req.params.id, err },
-                'agent config PUT: live network policy apply failed',
+                { agentId: req.params.id, err: bumpErr },
+                'agent config PUT: bumpConfigVersion after a failed live apply failed',
               );
-              await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
-                req.log.error(
-                  { agentId: req.params.id, err: bumpErr },
-                  'agent config PUT: bumpConfigVersion after a failed live apply failed',
-                );
-              });
-              return sendRuntimeError(req, reply, err);
-            }
-            // #179 (D2 variant b): the approval path (network-requests.ts)
-            // mutates approved rows WITHOUT this lock (its only console-side
-            // mutation is the store's record; #178's recommended branch adds
-            // no gateway write on approve). An approval landing between the
-            // compose and the apply would leave the sandbox without it — the
-            // wipe direction (approvals only ADD rows). Re-read + re-compose
-            // + compare against the rules just applied; on drift re-apply,
-            // bounded at 2 extra iterations. Residual: an approval inside
-            // the final round-trip (or any in-loop failure) converges on the
-            // next recreate/PUT — the same one-round-trip class #171
-            // documents; no pending signal is suppressed either way.
-            let appliedRules = composed.network.rules;
-            let driftPersisted = false;
-            for (let attempt = 0; attempt < 2; attempt++) {
-              let recomposed: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness };
-              try {
-                recomposed = await recomposeLocked();
-              } catch (err) {
-                req.log.error(
-                  { agentId: req.params.id, err },
-                  'agent config PUT: approval-drift recompose failed; the next recreate converges',
-                );
-                driftPersisted = false;
-                break;
-              }
-              // Plain stringify equality: the composer's output is
-              // deterministic (stable order), so no createHash is needed.
-              if (JSON.stringify(recomposed.network.rules) === JSON.stringify(appliedRules)) {
-                driftPersisted = false;
-                break;
-              }
-              try {
-                await runtime.applyNetworkPolicy(lookup.agent, recomposed.network.rules);
-              } catch (err) {
-                req.log.error(
-                  { agentId: req.params.id, err },
-                  'agent config PUT: approval-drift re-apply failed; the next recreate converges',
-                );
-                driftPersisted = false;
-                break;
-              }
-              appliedRules = recomposed.network.rules;
-              driftPersisted = true;
-            }
-            if (driftPersisted) {
-              req.log.warn(
-                { agentId: req.params.id },
-                'agent config PUT: approval drift persisted after re-applies; the next recreate converges',
-              );
-            }
+            });
+            return sendRuntimeError(req, reply, outcome.error);
+          }
+          if (outcome.kind === 'applied') {
             // Success: stamp the config applied ONLY when the write left
             // nothing pending. #179 fix round 1 (boundary M3): the gate
             // re-reads the config row IMMEDIATELY before the stamp (#171's
@@ -1291,7 +1195,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
             const hostsChanged =
               beforeSet.size !== nextSet.size || [...nextSet].some((h) => !beforeSet.has(h));
             if (hostsChanged && before.updatedAt !== null) {
-              if (status === 'error') {
+              if (outcome.status === 'error') {
                 // The degraded-projection (gateway unreachable) and errored
                 // cases keep their own warning: the sandbox state is unknown.
                 req.log.warn(
@@ -1300,7 +1204,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
                 );
               } else {
                 req.log.warn(
-                  { agentId: req.params.id, status },
+                  { agentId: req.params.id, status: outcome.status },
                   'agent config PUT: hosts changed without a live apply (sandbox not running); marking the config change pending',
                 );
               }
@@ -1852,4 +1756,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       return reply.code(200).send(await readSharedProviders(sharedRegistry, lookup.agent));
     },
   );
+
+  // 17. Approved network rules — the read (#193) and the owner/admin revoke
+  //     that recomposes + live-applies through G1. Registered LAST (after
+  //     the shared-providers PUT) per the extraction contract; `lockWaitMs`
+  //     is the resolved bound the revoke's own `withAgentLock` span uses.
+  registerApprovedRuleRoutes(app, { store, loadAgentForUser, recompose, lockWaitMs });
 }

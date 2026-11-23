@@ -8,8 +8,31 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Added
+
+- approvals: the Configuration tab can now show and revoke an agent's
+  approved network rules. `GET /api/agents/:id/approved-rules` returns every
+  stored chunk-scoped approval with who approved it and when (owner, admin
+  and shared readers — the config-read matrix), and
+  `DELETE /api/agents/:id/approved-rules/:host/:port` (owner or admin)
+  deletes every stored row for one exact endpoint, recomposes the agent's
+  policy and live-applies it when the sandbox is running — the incident
+  response for a mistaken or prompt-injected approval, which was permanent
+  before. A host another source still declares (an allowed host, the
+  harness baseline, a shared provider, a relayed credential) keeps that
+  source's own rule; a failure after the delete answers the fixed 502 and
+  marks the change pending, and an idempotent retry converges. The tab
+  groups the chunk rows by host:port, shows every approver and the other
+  declaring sources, and gates Revoke on owner/admin (#193, M14).
+
 ### Changed
 
+- config: the config PUT's composition and live-apply (the one composition
+  expression, the running-guard, the drift loop) moved into
+  `agents/recompose.ts` so the new approved-rule revoke recomposes through
+  the identical inputs and the compose-before-persist ordering stays in the
+  PUT; behaviour is unchanged and the existing PUT suites pass as-is
+  (#193, M14).
 - presence: ccbox's manifest pack now classifies claude 2.1.303's real
   working title spinner — `osc_title_working` accepts `✻`/`✶`
   (U+273B/U+2736) beside the braille/dial class, so a live ccbox turn

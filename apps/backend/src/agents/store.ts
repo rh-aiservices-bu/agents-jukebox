@@ -10,6 +10,7 @@ import {
   type AgentPatch,
   type AgentPrincipal,
   type AgentWithShares,
+  type ApprovedRuleRowDetail,
   type ApprovedRuleRowInput,
   bumpAgentConfigVersion,
   bumpAgentGeneration,
@@ -20,6 +21,7 @@ import {
   createAgentWithinLimit,
   createAgentWithSharedVolume,
   deleteAgent,
+  deleteApprovedNetworkRules,
   getAgentConfig,
   getAgentStatus,
   getAgentWithShares,
@@ -27,6 +29,7 @@ import {
   listAllAgents,
   listApprovedNetworkRules,
   listApprovedRuleAudit,
+  listApprovedRuleRows,
   listOwnedAgents,
   listVisibleAgents,
   markAgentConfigApplied,
@@ -99,6 +102,12 @@ export interface AgentStore {
   // agent_config write — no bumpConfigVersion call is added.
   listApprovedNetworkRules(agentId: string): Promise<ApprovedNetworkRule[]>;
   recordApprovedNetworkRule(input: ApprovedRuleRowInput): Promise<void>;
+  // #193 — the chunk-scoped row read (the show route renders it) and the
+  // revoke's delete (every chunk row for one host:port). The composer keeps
+  // reading the merged view above; recomposition after the revoke is the
+  // unchanged `listApprovedNetworkRules` path.
+  listApprovedRuleRows(agentId: string): Promise<ApprovedRuleRowDetail[]>;
+  deleteApprovedNetworkRules(agentId: string, host: string, port: number): Promise<number>;
   // #93 — the approved-rule audit rows (the panel's WHO half): one entry
   // per approval, oldest first. Read-only; no gateway involvement.
   listApprovedRuleAudit(
@@ -142,6 +151,9 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
       markAgentConfigApplied(db, id, generation, composedVersion),
     listApprovedNetworkRules: (agentId) => listApprovedNetworkRules(db, agentId),
     recordApprovedNetworkRule: (input) => recordApprovedNetworkRule(db, input),
+    listApprovedRuleRows: (agentId) => listApprovedRuleRows(db, agentId),
+    deleteApprovedNetworkRules: (agentId, host, port) =>
+      deleteApprovedNetworkRules(db, agentId, host, port),
     listApprovedRuleAudit: (agentId) => listApprovedRuleAudit(db, agentId),
     getPolicyOverride: (agentId) => getPolicyOverride(db, agentId),
     putPolicyOverride: (input) => putPolicyOverride(db, input),

@@ -186,6 +186,30 @@ after a recreate is a new intent rather than a replay of the previous
 success inside the gateway's 24 h window (S11's chunk names are
 host:port-derived and stable across a recreate).
 
+The revoke (#193, landed 2026-11-23) closes the other half of the review
+loop: a mistaken or prompt-injected approval was permanent because
+`agent_approved_rules` had no delete path. The new `DELETE
+/api/agents/:id/approved-rules/:host/:port` route (owner or admin) deletes
+every stored chunk row for one exact endpoint and recomposes the agent's
+policy through the SAME composition expression as the config PUT
+(`apps/backend/src/agents/recompose.ts`), live-applying it when the sandbox
+runs. The gateway remains the decision authority (`approveDraftChunk`): no
+approve/reject RPC is called and the draft history is untouched. A
+credential-declared host stays **declared** (provenance only, § Amendment
+2026-11-11) and a shared-provider, baseline or agent host keeps its own
+rule — the revoke removes only the approved grant and never widens another
+source's. The row is deleted first (the durable revocation) and the live
+apply is the second half: an apply or compose failure answers the fixed 502
+`agent_runtime_failed` (cause logged) and bumps `configVersion` so
+`restartRequired` says a recreate is pending, and a retry that finds no row
+(`removed: false`) re-composes and re-applies — it converges. The hard
+delete removes the row's `approved_by`, so `listApprovedRuleAudit` loses
+that entry (the gateway history keeps when/what with `approvedBy: null`);
+the durable audit is #194 (M16), and this release's WHO record is the one
+structured revoke log line (agent, host, port, `removedRows`, `revokedBy`,
+outcome). A revoked rule returns only through a NEW denial chunk + approval
+— the gateway has already decided the old chunk.
+
 Consequences: items 9.8, 10.6 and 10.7 in the Phase 3 plan; spikes S11
 (questions 4–5) and S12; the credential profile's authorized hosts
 remain distinct from all three allowlist sources. The composition
