@@ -2219,8 +2219,11 @@ describe('#175 — the approval budget lock', () => {
         },
       });
       // The queued closure was CANCELLED, never deferred: no budget read,
-      // no record, no gateway decision for chunk-b.
-      expect(ctx.events.filter((e) => e === 'list')).toHaveLength(2);
+      // no record, no gateway decision for chunk-b. The single `'list'` is
+      // A's pre-decision guard read — A's pre-record re-check is still
+      // behind the gate and B never reached its own guard read (a second
+      // `'list'` here would mean the cancelled closure ran).
+      expect(ctx.events.filter((e) => e === 'list')).toHaveLength(1);
       expect(ctx.events).not.toContain('record:chunk-b');
       expect(ctx.recordCalls).toEqual([]);
       expect(ctx.gateway.calls.filter((c) => c.op === 'approveDraftChunk')).toHaveLength(1);
