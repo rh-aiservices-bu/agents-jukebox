@@ -124,13 +124,15 @@ criterion:
   the `Done, unseen` marker stay unavailable for ccbox agents until the
   heuristic lands after #227.
 - ompbox was not re-probed on the 2026-11-21 install (ocbox was).
-- **A running-agent delete needs two calls on this cluster (#122 run,
-  2026-11-23).** The sandbox-removal admission exceeds the 15 s
-  `GATEWAY_RPC_TIMEOUT_MS`, so the first DELETE answers 409
-  `lifecycle_outcome_unknown` (honest per #224, not a router timeout) and
-  the retry answers 204. The decision space is #236's family — raise the
-  RPC bound, go async, or document the retry; no change was made. The
-  credentialed variant (#236) was not exercised live.
+- **A running-agent delete took two calls on this cluster (#122 run,
+  2026-11-23; fixed for the uncontended leg by #236).** The live run's
+  first DELETE hit the 15 s generic RPC deadline and answered 409
+  `lifecycle_outcome_unknown` (honest per #224), then the retry 204.
+  #236 now bounds the sandbox-removal ADMISSION by
+  `agentRuntime.deleteTimeoutMs` (45 s) like the wait leg, and raises the
+  default Route timeout to 130 s for the admission + wait + volume + lock
+  legs. The credentialed-teardown overflow (up to ~600 s at the default
+  cap of 20) remains #236's open part and was not exercised live.
 
 ### Unit/CI-pinned, not run live
 

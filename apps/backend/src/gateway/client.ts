@@ -1232,6 +1232,8 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * outcome-uncertain; allowMissing + name-idempotence make the caller's
      * retry converge) and marked through `markDeadlineUncertain`; the wait
      * leg keeps its existing `waitDeleted` deadline bound.
+     * #236: the admission leg uses the caller's delete wait (`timeoutMs`),
+     * not `rpcTimeoutMs` — see the inline comment on the call.
      */
     async deleteAndWait(sandboxName, timeoutMs, expectedSandboxId) {
       try {
@@ -1241,7 +1243,14 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
             workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
             allowMissing: true,
           },
-          { timeoutMs: rpcTimeoutMs },
+          // #236 (2026-11-23 live run) — the ADMISSION is bounded by the
+          // caller's delete wait, not by the generic read deadline: the
+          // sandbox controller's admission took longer than rpcTimeoutMs
+          // (15 s), so a merely slow delete was classified outcome-unknown
+          // on its first call and needed a retry. The wait leg below uses
+          // the same bound, so the whole call is at most 2 x timeoutMs;
+          // route.timeoutSeconds covers that plus the volume/lock legs.
+          { timeoutMs },
         );
         const outcome = DELETION_OUTCOME_NAMES[resp.outcome] ?? 'unknown';
         if (outcome === 'completed' || outcome === 'already_absent') {

@@ -184,7 +184,12 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   observable was not re-established on the agent route. The two-call
   behaviour is #224's honest classification, and the fix/decision space
   (raise the RPC bound, async delete, or document the retry) is tracked
-  with #236 — no timeout change was made.
+  with #236 — no timeout change was made at measurement time.
+  **Fixed on the uncontended leg (#236, 2026-11-23):** the admission now
+  uses `agentRuntime.deleteTimeoutMs` (45 s) like the wait leg, and the
+  chart's default Route timeout is 130 s (admission + wait + volume +
+  lock); the credentialed-teardown overflow above the Route stays open in
+  #236.
 
 ## tmux 3.7c (#69, reproduced locally against the version the images ship)
 

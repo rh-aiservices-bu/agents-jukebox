@@ -12,8 +12,8 @@ metadata:
     # for the formula). Round-2 F2: a missing/zero `route.timeoutSeconds`
     # (e.g. from `helm upgrade --reuse-values` against a release whose
     # stored values predate this key) must not render a 0s timeout, hence
-    # the `default 90`.
-    haproxy.router.openshift.io/timeout: {{ printf "%ds" (.Values.route.timeoutSeconds | default 90 | int) | quote }}
+    # the `default 130`.
+    haproxy.router.openshift.io/timeout: {{ printf "%ds" (.Values.route.timeoutSeconds | default 130 | int) | quote }}
 spec:
   to:
     kind: Service
