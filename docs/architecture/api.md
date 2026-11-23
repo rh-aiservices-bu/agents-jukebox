@@ -295,7 +295,11 @@ are recorded in `agent_approved_rules` (migration 007; #93 adds the
 `origin` column) after the gateway confirms — normalized hosts only, so a
 stored row is always one the composer can read, and `origin` carries the
 chunk's gateway origin (`denial` | `advisor`, #112 c); a failed record is
-logged and absorbed — success never turns into an error.
+logged and absorbed — success never turns into an error. Approvals
+serialize per agent within one console process (#175): an in-process
+per-agent lock spans the budget guard, the decision RPC and the record,
+so two racing approvals cannot both pass the guard and over-record past
+the 512-rule budget — the second reads the first's row.
 
 Errors (check order): 401; 404 `agent_not_found`; 404
 `network_request_not_found` (a malformed or unknown chunk id — one body,
@@ -321,7 +325,13 @@ uninspected-credential escape hatch, deny rules, L7 path/query controls,
 … — named after the proto field) refuses; refused for EVERY caller,
 admins included, before the decision RPC, and nothing is recorded — the
 gateway's approve RPC has no field filter, so the full proposed rule
-would merge live); 409 `network_request_rule_budget_exceeded` (approving
+would merge live); 409 `agent_busy` (the approval waited past
+`AGENT_LOCK_WAIT_TIMEOUT_MS` for another approval *of the same agent* to
+finish — the in-process per-agent lock serializes the budget guard, the
+decision RPC and the record, so two racing approvals cannot both
+over-record past the 512-rule budget; the refused approval is cancelled
+and NEVER runs later, so it is safe to retry); 409
+`network_request_rule_budget_exceeded` (approving
 the chunk would push the ceiling-blind projected composition — baseline ∪
 typed ∪ stored ∪ candidate — past the composed policy's 512-rule budget;
 refused for EVERY caller, admins included, before the decision RPC, and

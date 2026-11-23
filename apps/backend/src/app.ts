@@ -361,6 +361,9 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
           });
         },
         counts: pendingNetworkRequestCounts,
+        // #175 — the approval lock's bounded wait (absent = the routes'
+        // compiled-in 30000 default; index.ts always wires it in production).
+        lockWaitMs: options.agents.lockWaitMs,
         // #92 (review r1 H1) — the budget guard's ceiling-blind projection
         // counts the attached shared providers' hosts; present exactly when
         // the registries are wired.
