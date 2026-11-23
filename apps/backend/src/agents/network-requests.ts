@@ -64,6 +64,7 @@ import {
 } from '../gateway/client.js';
 import { adminCeilingAllows, NETWORK_POLICY_APPLY, withinRuleBudget } from '../policy/network.js';
 import {
+  AGENT_BUSY,
   type AgentErrorBody,
   agentError,
   callerFromRequest,
@@ -76,6 +77,7 @@ import {
   NETWORK_REQUEST_UNSUPPORTED_HOST,
   NETWORK_REQUESTS_UNAVAILABLE,
 } from './access.js';
+import { AgentLockWaitTimeoutError, networkApprovalLockKey, withAgentLock } from './agent-lock.js';
 import type { PendingNetworkRequestCounts } from './network-request-counts.js';
 import type { AgentStore } from './store.js';
 // AgentRuntimeGateway pattern (runtime.ts): the slice of GatewayClient the
@@ -112,6 +114,11 @@ export interface NetworkRequestRouteDeps {
   // handler (logged 500 — fail-closed, the callers' sanitized mapping).
   getCeiling: () => Promise<NetworkCeiling>;
   counts: PendingNetworkRequestCounts;
+  // #175 — the approve route's lock wait (`AGENT_LOCK_WAIT_TIMEOUT_MS`, the
+  // `AgentRouteDeps`/`CredentialRouteDeps` shape). Optional-with-default
+  // 30_000; production always wires it (app.ts from index.ts), so only a
+  // DB-free route-only test app falls back to the compiled-in default.
+  lockWaitMs?: number;
   // #92 — the attached shared providers' declared hosts for one agent: the
   // ceiling-blind projection must count what recreate will compose, or an
   // approval could brick the agent the moment a shared provider's hosts push
@@ -375,6 +382,10 @@ export function registerNetworkRequestRoutes(
   const { store, loadAgentForUser, adminGroup, drafts, getCeiling, counts } = deps;
   // #92 — hoisted so both budget guards narrow it (the `drafts` pattern).
   const { listSharedProviderHosts } = deps;
+  // #175 — the same compiled-in default as the credential POST (#176) and
+  // the agent DELETE/config PUT (#179); production wires
+  // AGENT_LOCK_WAIT_TIMEOUT_MS through app.ts.
+  const lockWaitMs = deps.lockWaitMs ?? 30_000;
 
   // 1. List — the pending set for one agent. A vanished sandbox
   // (`not_found`) answers 200 with `sandboxPresent: false` (unprobed on a
@@ -507,152 +518,185 @@ export function registerNetworkRequestRoutes(
           .code(400)
           .send(NETWORK_REQUEST_UNAPPROVED_FIELD(projectedChunk.unapprovableFields));
       }
-      // Budget (#171, approve only): the composed policy's `MAX_RULES`
-      // budget is a capacity invariant, not an authorization grant — it
-      // binds every caller, admins included (the ceiling bypass above is
-      // an authorization grant; an over-budget approval would brick the
-      // very agent it approves for: the composer would 502 the
-      // effective-policy report, the PUT live apply and every recreate).
-      // The projection is ceiling-blind (`withinRuleBudget` composes with
-      // `globalAllow: ['*']`): an admin's approval of a ceiling-blocked
-      // host IS recorded today and merges the rule live (S11 Q4) — the
-      // host opens now, before any admin-policy admission — so blocked
-      // rows must be budgeted now.
-      // Conservative by design — the guard may refuse an approval whose
-      // true composed count would fit today (accepted trade-off). 409 +
-      // nothing recorded (the same every-caller shape as the
-      // unsupported-host refusal above). The candidate endpoints are
-      // already normalized (`projectChunk`).
-      const agentConfig = await store.getConfig(lookup.agent.id);
-      const storedRules = await store.listApprovedNetworkRules(lookup.agent.id);
-      const candidateRules = projectedChunk.endpoints.map((e) => ({
-        host: e.host,
-        port: e.port,
-        binaries: chunk.binaries.length > 0 ? chunk.binaries : [chunk.binary].filter(Boolean),
-        // #93 — the candidate's origin is the chunk's own (the same value
-        // the record below stores): the budget check's composer maps it to
-        // the EffectiveNetworkHost source exactly like a stored row.
-        origin: chunk.origin,
-      }));
-      if (
-        !withinRuleBudget({
-          harness: lookup.agent.harness,
-          agentHosts: agentConfig.allowedHosts,
-          approvedRules: [...storedRules, ...candidateRules],
-          // #92 — the projection counts what recreate will compose.
-          sharedHosts:
-            listSharedProviderHosts === undefined
-              ? []
-              : await listSharedProviderHosts(lookup.agent.id),
-        })
-      ) {
-        return reply.code(409).send(NETWORK_REQUEST_RULE_BUDGET_EXCEEDED);
-      }
-      let result: DraftDecisionResult;
+      // #175 — the approval budget is check-then-act across the gateway
+      // RPC: two concurrent approvals of distinct chunks could both pass
+      // the pre-decision guard below and both record past MAX_RULES (512),
+      // which re-bricks every composition site for the agent. One
+      // in-process per-agent lock (its own `network-approval:` key space —
+      // networkApprovalLockKey) covers the stored-rule reads → guard →
+      // decision RPC → pre-record re-check → record span, so the second
+      // approval reads the first's row and answers the shipped 409
+      // `network_request_rule_budget_exceeded`. Locking only this tail is
+      // safe: the pre-lock prefix above only READS the gateway's pending
+      // set (the gateway is the decision authority), so a chunk decided in
+      // between still answers 409 `network_request_stale` from the RPC.
+      // The wait is bounded — a timeout answers the shipped 409
+      // `agent_busy` and the queued closure is CANCELLED, never deferred
+      // (agent-lock.ts). In-process only (one replica at steady state; a
+      // RollingUpdate window is two) — the documented residual.
       try {
-        result = await drafts.approveDraftChunk(
-          lookup.agent.sandboxName,
-          req.params.chunkId,
-          chunk.reviewToken,
+        return await withAgentLock(
+          networkApprovalLockKey(lookup.agent.id),
+          lockWaitMs,
+          async () => {
+            // Budget (#171, approve only): the composed policy's `MAX_RULES`
+            // budget is a capacity invariant, not an authorization grant — it
+            // binds every caller, admins included (the ceiling bypass above is
+            // an authorization grant; an over-budget approval would brick the
+            // very agent it approves for: the composer would 502 the
+            // effective-policy report, the PUT live apply and every recreate).
+            // The projection is ceiling-blind (`withinRuleBudget` composes with
+            // `globalAllow: ['*']`): an admin's approval of a ceiling-blocked
+            // host IS recorded today and merges the rule live (S11 Q4) — the
+            // host opens now, before any admin-policy admission — so blocked
+            // rows must be budgeted now.
+            // Conservative by design — the guard may refuse an approval whose
+            // true composed count would fit today (accepted trade-off). 409 +
+            // nothing recorded (the same every-caller shape as the
+            // unsupported-host refusal above). The candidate endpoints are
+            // already normalized (`projectChunk`).
+            const agentConfig = await store.getConfig(lookup.agent.id);
+            const storedRules = await store.listApprovedNetworkRules(lookup.agent.id);
+            const candidateRules = projectedChunk.endpoints.map((e) => ({
+              host: e.host,
+              port: e.port,
+              binaries: chunk.binaries.length > 0 ? chunk.binaries : [chunk.binary].filter(Boolean),
+              // #93 — the candidate's origin is the chunk's own (the same value
+              // the record below stores): the budget check's composer maps it to
+              // the EffectiveNetworkHost source exactly like a stored row.
+              origin: chunk.origin,
+            }));
+            if (
+              !withinRuleBudget({
+                harness: lookup.agent.harness,
+                agentHosts: agentConfig.allowedHosts,
+                approvedRules: [...storedRules, ...candidateRules],
+                // #92 — the projection counts what recreate will compose.
+                sharedHosts:
+                  listSharedProviderHosts === undefined
+                    ? []
+                    : await listSharedProviderHosts(lookup.agent.id),
+              })
+            ) {
+              return reply.code(409).send(NETWORK_REQUEST_RULE_BUDGET_EXCEEDED);
+            }
+            let result: DraftDecisionResult;
+            try {
+              result = await drafts.approveDraftChunk(
+                lookup.agent.sandboxName,
+                req.params.chunkId,
+                chunk.reviewToken,
+              );
+            } catch (err) {
+              if (isStaleDraftDecision(err)) {
+                return reply.code(409).send(NETWORK_REQUEST_STALE);
+              }
+              req.log.error(
+                { agentId: lookup.agent.id, chunkId: req.params.chunkId, code: errorCode(err) },
+                'network request approve: gateway decision failed',
+              );
+              return reply.code(502).send(NETWORK_REQUESTS_UNAVAILABLE);
+            }
+            // Record (after the gateway confirmed — the gateway is the decision
+            // authority). A failed record is logged at error and absorbed: the
+            // decision already succeeded gateway-side and a retry would 404 (the
+            // chunk left the pending set), so success must never turn into an
+            // error; the recreate-copy loss is visible in the effective-policy
+            // report.
+            //
+            // #171 belt-and-braces (security review round 1): the pre-decision
+            // budget guard is check-then-act across the gateway RPC, so a second
+            // approval racing this one can land between that check and this
+            // insert. Re-checking immediately before the write narrows the
+            // window to one DB round-trip, and an over-budget re-check SKIPS the
+            // insert — the row is the console's copy, so the composed policy
+            // stays within MAX_RULES and the gateway decision stands (the
+            // record-failure path below has the same absorb shape). Residual:
+            // two approvals interleaving inside that one round-trip can still
+            // over-record; closing it fully needs a transactional recount
+            // (a store API change, out of #171's scope) — the console runs a
+            // single replica by design (docs/architecture/deployment.md
+            // § Console topology: `replicaCount: 1`), and the outcome of the
+            // narrow race is bounded by the composer's own MAX_RULES throw.
+            // #175 now serializes in-process approvals before this re-check;
+            // it stays because the two-pod RollingUpdate window is the only
+            // place the race survives.
+            try {
+              const beforeRecordConfig = await store.getConfig(lookup.agent.id);
+              const beforeRecordStored = await store.listApprovedNetworkRules(lookup.agent.id);
+              if (
+                !withinRuleBudget({
+                  harness: lookup.agent.harness,
+                  agentHosts: beforeRecordConfig.allowedHosts,
+                  approvedRules: [...beforeRecordStored, ...candidateRules],
+                  // #92 — the re-check counts what recreate will compose too.
+                  sharedHosts:
+                    listSharedProviderHosts === undefined
+                      ? []
+                      : await listSharedProviderHosts(lookup.agent.id),
+                })
+              ) {
+                req.log.error(
+                  { agentId: lookup.agent.id, chunkId: req.params.chunkId },
+                  'network request approve: recording skipped — the composed policy is over its rule budget',
+                );
+              } else {
+                await store.recordApprovedNetworkRule({
+                  agentId: lookup.agent.id,
+                  chunkId: req.params.chunkId,
+                  ruleName: chunk.ruleName,
+                  // The NORMALIZED hosts only (round-1 H3: the raw gateway host is
+                  // verbatim for the wire, but the row the composer reads must be
+                  // one the composer admits — an unsupported host was already
+                  // refused above, so every remaining endpoint normalizes).
+                  endpoints: projectedChunk.endpoints,
+                  binaries:
+                    chunk.binaries.length > 0 ? chunk.binaries : [chunk.binary].filter(Boolean),
+                  approvedBy: caller.sub,
+                  // #93/#112 (c): the chunk's gateway origin at decide time —
+                  // 'advisor' for a policy-advisor proposal, 'denial' otherwise
+                  // (the composer maps it to the EffectiveNetworkHost source).
+                  origin: chunk.origin,
+                });
+              }
+            } catch (err) {
+              req.log.error(
+                { agentId: lookup.agent.id, chunkId: req.params.chunkId, err },
+                'network request approve: recording the approved rule failed',
+              );
+            }
+            // Response computed locally — remaining chunks (fetched set minus
+            // the decided one), no second RPC. `decided` carries the decided
+            // chunk as it read at decide time (an admin's approval of a
+            // ceiling-blocked host succeeds and merges the rule live — the note
+            // above says so; the decided row is gone from `requests`, so it
+            // cannot be inferred).
+            const remaining = policy.chunks.filter((c) => c.chunkId !== req.params.chunkId);
+            const projected = projectRequests(remaining, ceiling);
+            const response: NetworkRequestDecisionResponse = {
+              ...projected,
+              sandboxPresent: true,
+              applyNote: APPLY_NOTE,
+              decision: 'approved',
+              policyVersion: String(result.policyVersion),
+              policyHash: result.policyHash,
+              decided: {
+                chunkId: projectedChunk.chunkId,
+                ruleName: projectedChunk.ruleName,
+                blockedByPolicy: projectedChunk.blockedByPolicy,
+                blockedHosts: projectedChunk.blockedHosts,
+              },
+            };
+            counts.invalidate(lookup.agent.id);
+            return reply.code(200).send(response);
+          },
         );
       } catch (err) {
-        if (isStaleDraftDecision(err)) {
-          return reply.code(409).send(NETWORK_REQUEST_STALE);
+        if (err instanceof AgentLockWaitTimeoutError) {
+          return reply.code(409).send(AGENT_BUSY);
         }
-        req.log.error(
-          { agentId: lookup.agent.id, chunkId: req.params.chunkId, code: errorCode(err) },
-          'network request approve: gateway decision failed',
-        );
-        return reply.code(502).send(NETWORK_REQUESTS_UNAVAILABLE);
+        throw err;
       }
-      // Record (after the gateway confirmed — the gateway is the decision
-      // authority). A failed record is logged at error and absorbed: the
-      // decision already succeeded gateway-side and a retry would 404 (the
-      // chunk left the pending set), so success must never turn into an
-      // error; the recreate-copy loss is visible in the effective-policy
-      // report.
-      //
-      // #171 belt-and-braces (security review round 1): the pre-decision
-      // budget guard is check-then-act across the gateway RPC, so a second
-      // approval racing this one can land between that check and this
-      // insert. Re-checking immediately before the write narrows the
-      // window to one DB round-trip, and an over-budget re-check SKIPS the
-      // insert — the row is the console's copy, so the composed policy
-      // stays within MAX_RULES and the gateway decision stands (the
-      // record-failure path below has the same absorb shape). Residual:
-      // two approvals interleaving inside that one round-trip can still
-      // over-record; closing it fully needs a transactional recount
-      // (a store API change, out of #171's scope) — the console runs a
-      // single replica by design (docs/architecture/deployment.md
-      // § Console topology: `replicaCount: 1`), and the outcome of the
-      // narrow race is bounded by the composer's own MAX_RULES throw.
-      try {
-        const beforeRecordConfig = await store.getConfig(lookup.agent.id);
-        const beforeRecordStored = await store.listApprovedNetworkRules(lookup.agent.id);
-        if (
-          !withinRuleBudget({
-            harness: lookup.agent.harness,
-            agentHosts: beforeRecordConfig.allowedHosts,
-            approvedRules: [...beforeRecordStored, ...candidateRules],
-            // #92 — the re-check counts what recreate will compose too.
-            sharedHosts:
-              listSharedProviderHosts === undefined
-                ? []
-                : await listSharedProviderHosts(lookup.agent.id),
-          })
-        ) {
-          req.log.error(
-            { agentId: lookup.agent.id, chunkId: req.params.chunkId },
-            'network request approve: recording skipped — the composed policy is over its rule budget',
-          );
-        } else {
-          await store.recordApprovedNetworkRule({
-            agentId: lookup.agent.id,
-            chunkId: req.params.chunkId,
-            ruleName: chunk.ruleName,
-            // The NORMALIZED hosts only (round-1 H3: the raw gateway host is
-            // verbatim for the wire, but the row the composer reads must be
-            // one the composer admits — an unsupported host was already
-            // refused above, so every remaining endpoint normalizes).
-            endpoints: projectedChunk.endpoints,
-            binaries: chunk.binaries.length > 0 ? chunk.binaries : [chunk.binary].filter(Boolean),
-            approvedBy: caller.sub,
-            // #93/#112 (c): the chunk's gateway origin at decide time —
-            // 'advisor' for a policy-advisor proposal, 'denial' otherwise
-            // (the composer maps it to the EffectiveNetworkHost source).
-            origin: chunk.origin,
-          });
-        }
-      } catch (err) {
-        req.log.error(
-          { agentId: lookup.agent.id, chunkId: req.params.chunkId, err },
-          'network request approve: recording the approved rule failed',
-        );
-      }
-      // Response computed locally — remaining chunks (fetched set minus
-      // the decided one), no second RPC. `decided` carries the decided
-      // chunk as it read at decide time (an admin's approval of a
-      // ceiling-blocked host succeeds and merges the rule live — the note
-      // above says so; the decided row is gone from `requests`, so it
-      // cannot be inferred).
-      const remaining = policy.chunks.filter((c) => c.chunkId !== req.params.chunkId);
-      const projected = projectRequests(remaining, ceiling);
-      const response: NetworkRequestDecisionResponse = {
-        ...projected,
-        sandboxPresent: true,
-        applyNote: APPLY_NOTE,
-        decision: 'approved',
-        policyVersion: String(result.policyVersion),
-        policyHash: result.policyHash,
-        decided: {
-          chunkId: projectedChunk.chunkId,
-          ruleName: projectedChunk.ruleName,
-          blockedByPolicy: projectedChunk.blockedByPolicy,
-          blockedHosts: projectedChunk.blockedHosts,
-        },
-      };
-      counts.invalidate(lookup.agent.id);
-      return reply.code(200).send(response);
     },
   );
 

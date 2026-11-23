@@ -22,6 +22,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- approvals: the pending network-request approve path now serializes per
+  agent inside one console process, so two concurrent approvals of
+  distinct chunks can no longer both pass the `MAX_RULES` guard and both
+  record — the race that pushed the composed policy past its 512-rule
+  budget and 502'd the effective-policy report, the config PUT live
+  apply and every recreate; the second approval answers the shipped
+  `409 network_request_rule_budget_exceeded`, and a bounded lock wait
+  answers `409 agent_busy` (the refused approval never runs later). The
+  lock uses its own `network-approval:` key space, so an approval never
+  queues behind a lifecycle operation; the residual is the two-pod
+  RollingUpdate window (#175, M14).
 - config: the applied-config marker is now a compare-and-set —
   `markConfigApplied` stamps only the `configVersion` the sandbox was
   actually composed from (or that a config PUT actually wrote), so a config
