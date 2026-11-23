@@ -4431,7 +4431,7 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
   /** A prior create/recreate stamped the row fully applied. */
   async function seedAppliedConfig(): Promise<void> {
     await store.replaceConfig(agentA.id, { allowedHosts: ['old.example.com'], env: {} });
-    await store.markConfigApplied(agentA.id, agentA.generation);
+    await store.markConfigApplied(agentA.id, agentA.generation, 1);
   }
 
   it('a wildcard body -> 400 invalid_host, store unchanged', async () => {
@@ -4489,6 +4489,52 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
       expect(rules.find((r) => r.host === 'example.com')?.binaries).toEqual(
         [...HARNESS_BINARIES.ccbox].sort(),
       );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a bump landing between the config re-read and the stamp leaves the marker at the written version', async () => {
+    // A lockless bumper (PUT /api/agents/:id/shared-providers) lands inside
+    // the residual one-round-trip window: the gate's re-read still sees the
+    // write fully applied, but the conditional stamp refuses the moved
+    // version. Order matters — seed first, THEN wrap: a wrapper installed
+    // before `seedAppliedConfig` would eat the seed's own mark.
+    await seedAppliedConfig();
+    const markCalls: Array<{ generation: number; composedVersion: number }> = [];
+    const realMark = store.markConfigApplied.bind(store);
+    store.markConfigApplied = async (id, generation, composedVersion) => {
+      if (markCalls.length === 0) {
+        // The lockless shared-providers bump lands inside the residual window.
+        await store.bumpConfigVersion(id);
+      }
+      markCalls.push({ generation, composedVersion });
+      return realMark(id, generation, composedVersion);
+    };
+    const { app, runtime } = await setup({ statusOf: 'running' });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      // A refused stamp never 5xxes; the response reports the honest state.
+      expect(res.statusCode).toBe(200);
+      expect(res.json().configVersion).toBe(2);
+      expect(res.json().restartRequired).toBe(true);
+      // The row-level proof the marker did not advance: applied stays at the
+      // version this request wrote (the fake's getConfig spreads its row, so
+      // the response carries the store-internal appliedConfigVersion; a fake
+      // that stamped unconditionally would fail here).
+      expect(res.json().appliedConfigVersion).toBe(1);
+      // markCalls (the wrapper's array) records the third argument: the
+      // version this request wrote, never the re-read's substituted value.
+      expect(markCalls).toEqual([{ generation: agentA.generation, composedVersion: 1 }]);
+      // runtime.calls proves the live apply preceded the stamp.
+      expect(runtime.calls.filter((c) => c.op === 'applyNetworkPolicy')).toHaveLength(1);
     } finally {
       await app.close();
     }
@@ -4607,7 +4653,7 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
     // PUT while stopped must bump: start() RESUMES the sandbox without
     // recomposing, so without the bump the removed host stays allowed
     // behind restartRequired: false (fail-open).
-    await store.markConfigApplied(agentA.id, agentA.generation);
+    await store.markConfigApplied(agentA.id, agentA.generation, 0);
     const seeded = await store.getConfig(agentA.id);
     expect(seeded.configVersion).toBe(0);
     expect(seeded.updatedAt).not.toBeNull();

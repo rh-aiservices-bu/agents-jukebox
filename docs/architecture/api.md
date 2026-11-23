@@ -379,7 +379,12 @@ create-time only, so it is never stamped by the PUT and stays pending
 until the next recreate; a failed live apply always bumps `configVersion`
 to keep the flag honest, while a PUT whose status projection degrades
 bumps only when the request's hosts changed (an unchanged-hosts write
-has nothing to apply). Bump ownership: the *store* bumps
+has nothing to apply). The applied stamp is a compare-and-set (#169):
+`markConfigApplied` stamps only the `configVersion` its caller composed
+the sandbox from, so a config write landing between that compose and the
+stamp is refused and leaves `restartRequired` true (the pre-stamp re-read
+is the first-line guard; the conditional write closes the residual
+window). Bump ownership: the *store* bumps
 `configVersion`/`updatedAt` only for an `env` change
 (`agent-config-store.ts` CONFIG_CHANGED); the *route* additionally
 bumps when the request's hosts changed and the sandbox is not running
@@ -431,7 +436,11 @@ The whole read→compose→write→apply→stamp span of this route is
 serialized per agent behind the lifecycle lock (#179): overlapping
 config PUTs (and a DELETE or lifecycle op) queue instead of
 interleaving, so the last writer's live apply always matches the last
-writer's row.
+writer's row. The live-apply stamp is conditional on the version this
+request wrote (#169, compare-and-set): a `config_version` bump landing
+between the write and the stamp — e.g. a shared-providers replace, which
+takes no agent lock — refuses the stamp, so the response reports
+`restartRequired: true` instead of silently clearing it.
 
 Errors (check order): 401; 403 `origin_mismatch`; 404
 `agent_not_found` (malformed id, unknown agent, stranger, or the agent

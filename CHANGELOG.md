@@ -22,6 +22,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- config: the applied-config marker is now a compare-and-set —
+  `markConfigApplied` stamps only the `configVersion` the sandbox was
+  actually composed from (or that a config PUT actually wrote), so a config
+  write landing during a create or a running-sandbox PUT leaves
+  `restartRequired` true instead of silently clearing it; a refused stamp
+  writes nothing and never bumps the version (#169, M14).
 - agents: deleting an agent now releases its credential providers and
   profiles in the gateway (provider → profile per row, before the volume
   and the row, for both `deleteData` values); a failed release answers a

@@ -1,6 +1,7 @@
 export {
   bumpAgentConfigVersion,
   getAgentConfig,
+  type MarkConfigAppliedResult,
   markAgentConfigApplied,
   replaceAgentConfig,
 } from './agent-config-store.js';
