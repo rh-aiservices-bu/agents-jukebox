@@ -22,6 +22,7 @@ import {
   isReplayBumpTrigger,
   isRequestOutcomeUncertain,
   isStaleDraftDecision,
+  isWorkloadPodUidMismatch,
   MUTATING_ABORT_MESSAGE,
 } from '../gateway/client.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
@@ -128,6 +129,24 @@ describe('isMutatingOutcomeUncertain (#181)', () => {
   it('the marker never matches the bump trigger (D5 as amended)', () => {
     const marker = new SdkError('aborted', MUTATING_ABORT_MESSAGE);
     expect(isReplayBumpTrigger(marker)).toBe(false);
+  });
+});
+
+describe('isWorkloadPodUidMismatch (#224)', () => {
+  const mismatchText =
+    'workload Pod default--agent-x--0 is not controlled by the created Sandbox UID';
+
+  it('matches the driver precondition on an rpc error', () => {
+    expect(isWorkloadPodUidMismatch(new SdkError('rpc', mismatchText))).toBe(true);
+  });
+
+  it('the same text on a non-rpc code -> false', () => {
+    expect(isWorkloadPodUidMismatch(new SdkError('invalid_config', mismatchText))).toBe(false);
+  });
+
+  it('an unrelated rpc error or a plain Error -> false', () => {
+    expect(isWorkloadPodUidMismatch(new SdkError('rpc', 'totally unrelated'))).toBe(false);
+    expect(isWorkloadPodUidMismatch(new Error(mismatchText))).toBe(false);
   });
 });
 

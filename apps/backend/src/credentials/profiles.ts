@@ -58,6 +58,14 @@ export const AUTH_STYLE_BY_HARNESS: Record<Harness, { authStyle: string; headerN
   ompbox: { authStyle: 'bearer', headerName: 'authorization' },
 };
 
+/** #176 — the ONE relay provider-name pattern: `credentialProviderName` is its
+ *  only producer (a lowercase RFC 4122 uuid after `aj-`), and the one-off
+ *  orphan sweep (`ops/orphans.ts`) is its only consumer. Anything else —
+ *  `github`, the seeded `m8-*` profiles/providers, a hand-made name — is
+ *  never a relay candidate, so the sweep can never delete operator state. */
+export const CREDENTIAL_PROVIDER_NAME_PATTERN =
+  /^aj-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 // `aj-` + the credential uuid = 39 chars, `PROVIDER_PATTERN`-clean
 // (`/^[a-z0-9._-]{1,128}$/`), and globally unique by construction (one
 // uuid per credential row).

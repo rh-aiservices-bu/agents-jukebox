@@ -3,7 +3,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { Terminal as XtermTerminal } from '@xterm/xterm';
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 
-import { HERDR_FONT_FAMILY, Terminal } from './Terminal';
+import { ACCESS_REMOVED_MESSAGE, HERDR_FONT_FAMILY, Terminal } from './Terminal';
 
 vi.mock('@xterm/xterm', () => {
   class XtermMock {
@@ -573,29 +573,33 @@ describe('Terminal — per-agent', () => {
     expect(FakeWebSocket.instances.length).toBe(1);
   });
 
-  it('case 6b: close 4403 after an output frame shows the not-shared error, no automatic retry, no fresh mint (#150)', async () => {
+  it('case 6b: close 4403 after an output frame shows the access-removed notice, not the not-shared copy, no Reconnect, no retry, no fresh mint (#225)', async () => {
     await renderAgent();
     const ws = FakeWebSocket.instances[0];
     if (ws === undefined) throw new Error('no socket');
     ws.open();
     // A live socket normally has output on screen already; output does not
     // set `sawTerminalFrame` (only exit/closed/error frames do), so this
-    // case pins the banner + no-retry behaviour on a mid-session socket.
+    // case pins the notice + no-retry behaviour on a mid-session socket.
     ws.receive({ type: 'output', data: Buffer.from('ok', 'utf8').toString('base64') });
     await act(async () => {
       ws.serverClose(4403);
     });
-    // The same copy as the mint-time 404 — one revocation surface, two paths.
+    // #225: the code decides — the caller had access a moment ago, so the
+    // pane reports the removal instead of the mint-time 404 copy.
+    expect(screen.getByText(ACCESS_REMOVED_MESSAGE)).toBeInTheDocument();
     expect(
-      screen.getByText(/This agent does not exist, or it is not shared with you\./),
-    ).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Reconnect' })).toBeInTheDocument();
+      screen.queryByText(/This agent does not exist, or it is not shared with you\./),
+    ).not.toBeInTheDocument();
+    // A fresh mint would answer the raw 404 and swap the notice for the
+    // generic copy, so no Reconnect is offered.
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).not.toBeInTheDocument();
     await advance(60_000);
     expect(FakeWebSocket.instances.length).toBe(1);
     expect(fetchCalls.length).toBe(1);
   });
 
-  it('case 6c: close 4403 with no prior frame shows the same not-shared error (#150)', async () => {
+  it('case 6c: close 4403 with no prior frame shows the same access-removed notice (#225)', async () => {
     await renderAgent();
     const ws = FakeWebSocket.instances[0];
     if (ws === undefined) throw new Error('no socket');
@@ -603,11 +607,14 @@ describe('Terminal — per-agent', () => {
     await act(async () => {
       ws.serverClose(4403);
     });
+    expect(screen.getByText(/Your access to this agent was removed/)).toBeInTheDocument();
     expect(
-      screen.getByText(/This agent does not exist, or it is not shared with you\./),
-    ).toBeInTheDocument();
+      screen.queryByText(/This agent does not exist, or it is not shared with you\./),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).not.toBeInTheDocument();
     await advance(60_000);
     expect(FakeWebSocket.instances.length).toBe(1);
+    expect(fetchCalls.length).toBe(1);
   });
 
   it('case 7: mint 409 agent_not_running shows the not-running banner, no socket, no retry', async () => {

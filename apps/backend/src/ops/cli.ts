@@ -1,16 +1,26 @@
 import { loadConfig } from '../config.js';
+import {
+  createPool,
+  listAllAgentCredentialProviderNames,
+  listSharedProviderNames,
+  loadDatabaseConfig,
+} from '../db/index.js';
 import { createGatewayClient, type GatewayClient, type ProfileInit } from '../gateway/client.js';
+import { deleteOrphanCandidates, relayExclusionSet, selectOrphanedRelayNames } from './orphans.js';
 import { checkPlatformProfiles, ensurePlatformProfiles, toProfileInit } from './profiles.js';
 
 /**
- * #118 (dev-install ops CLI) — `node dist/ops/cli.js <profiles|status>`.
+ * #118 (dev-install ops CLI) — `node dist/ops/cli.js <profiles|status|orphans>`.
  *
  * Runs inside the console pod (`infra/dev-install/lib/ops.sh` execs this via
  * `oc exec -i deploy/agents-jukebox-console`), reusing the exact
  * `loadConfig()` + `createGatewayClient()` sequence `index.ts` builds the
- * server with — but it NEVER starts the HTTP server, opens the database
- * pool, or runs migrations: this is a one-shot operator tool, not a server
- * variant. SDK runtime imports stay confined to `gateway/client.ts`
+ * server with — but it NEVER starts the HTTP server and never runs
+ * migrations: this is a one-shot operator tool, not a server variant. The
+ * `orphans` command is the one exception to "no database": it opens a
+ * short-lived pool only to read `agent_credentials` and `shared_providers`
+ * (the sweep's exclusion set) and ends it before the forced exit. SDK
+ * runtime imports stay confined to `gateway/client.ts`
  * (ADR-006, invariant 3) — this file imports only the facade.
  *
  * Output is ids and counts ONLY (invariant 3's "never persisted/logged"
@@ -89,15 +99,85 @@ async function runStatus(gateway: GatewayClient): Promise<void> {
   }
 }
 
+/**
+ * #176 — the one-off orphan sweep. Candidates are gateway names shaped like
+ * the relay (`aj-<uuid>`) with neither an `agent_credentials` nor a
+ * `shared_providers` row; dry-run by default, `--delete` performs the
+ * provider→profile pair per name. Exit 1 when the dry run found candidates
+ * or when any delete failed (the `status` drift convention); exit 0 only
+ * when the gateway is clean / fully swept.
+ */
+async function runOrphans(args: readonly string[], gateway: GatewayClient): Promise<void> {
+  const deleteMode = args.length === 1 && args[0] === '--delete';
+  if (args.length > 0 && !deleteMode) {
+    throw new Error('usage: cli.js orphans [--delete]  (dry run by default)');
+  }
+  const pool = createPool(loadDatabaseConfig(process.env));
+  try {
+    // Read the LIVE lists first, the database sets second: a provider that
+    // appears after the lists is never a candidate, and a row that appears
+    // before the row read excludes its provider — for agent credentials the
+    // sweep is biased to false negatives, never to deleting live state. The
+    // one registration that can still race is a shared provider adopted from
+    // a pre-existing leak: its gateway instance predates the registry row, so
+    // a registration committing between the row read and the delete leaves
+    // the name a candidate. That is why the runbook requires a maintenance
+    // window with no registration in flight (§ deployment.md). A row deleted
+    // between the two reads only turns its provider into a candidate, and the
+    // sweep's deletes repeat what the credential/agent DELETE is already
+    // doing (allowMissing).
+    const [providers, profiles] = await Promise.all([
+      gateway.listProviders(),
+      gateway.listPlatformProfiles(),
+    ]);
+    // Two row sources: live agents' credentials AND the admin registry — a
+    // relay-shaped provider adopted as a shared provider is operator state,
+    // not an orphan.
+    const [agentNames, sharedNames] = await Promise.all([
+      listAllAgentCredentialProviderNames(pool),
+      listSharedProviderNames(pool),
+    ]);
+    const candidates = selectOrphanedRelayNames(
+      { providerNames: providers.map((p) => p.name), profileIds: profiles.map((p) => p.id) },
+      relayExclusionSet(agentNames, sharedNames),
+    );
+    if (!deleteMode) {
+      console.log(`orphans: ${candidates.length} candidate(s)`);
+      printIds('candidate', candidates);
+      if (candidates.length > 0) {
+        process.exitCode = 1;
+      }
+      return;
+    }
+    const { deleted, failed } = await deleteOrphanCandidates(gateway, candidates, (line) =>
+      console.log(line),
+    );
+    console.log(`orphans: deleted ${deleted.length}, failed ${failed.length}`);
+    if (failed.length > 0) {
+      process.exitCode = 1;
+    }
+  } finally {
+    // Best effort: the forced exit below would otherwise leave the pool's
+    // sockets to process teardown (the gateway transport already needs it).
+    await pool.end().catch(() => {});
+  }
+}
+
 async function main(): Promise<void> {
   const command = process.argv[2];
-  if (command !== 'profiles' && command !== 'status') {
-    throw new Error('usage: cli.js <profiles|status>  (both read the profile bundle on stdin)');
+  if (command !== 'profiles' && command !== 'status' && command !== 'orphans') {
+    throw new Error(
+      'usage: cli.js <profiles|status|orphans>  (profiles/status read the profile bundle on stdin; orphans takes [--delete])',
+    );
   }
 
   const config = loadConfig(process.env);
   const gateway = await createGatewayClient(config);
 
+  if (command === 'orphans') {
+    await runOrphans(process.argv.slice(3), gateway);
+    return;
+  }
   if (command === 'profiles') {
     await runProfiles(gateway);
     return;

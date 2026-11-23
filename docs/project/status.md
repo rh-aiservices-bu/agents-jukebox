@@ -4,125 +4,181 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-21. **0.4.0 is released and live-verified.** `main` @
-`5cd2d66b` (PR #222, merged with a merge commit), annotated tag `v0.4.0`,
-release image `quay.io/rh-aiservices-bu/agents-jukebox:0.4.0` @
-`sha256:2d1cfbf82e1b7fe7c4c503f90497fa78b752088255dcb29abf90e03fdd357454`;
-`dev` @ `d1299dcb`. The release notes, every capability and every
-hardening bound shipped in it live in `CHANGELOG.md` § `[0.4.0]`.
-A cluster session on 2026-11-19 ran the released image end to end and
-cleared the deferred live legs (below). The 2026-11-19 cluster was then
-torn down; on 2026-11-21 a fresh cluster (`98hl9`, namespace `aj-dev`)
-was deployed from scratch with `infra/dev-install` and re-probed, which
-cleared the old inference-path findings (#124/#160's 403 and stream
-hang) and produced #227.
+Updated: 2026-11-23. **M13 — Agent reliability is merged on
+`milestone/m13-reliability` @ `e648248a` and live-verified on the deployed
+build `milestone-m13-reliability-e648248@sha256:95a15c35…` in namespace
+`aj-dev` (single deploy, 2026-11-23); the branch is **not merged to `dev`**
+yet (draft PR #237). 0.4.0 remains the released version: `main` @
+`5cd2d66b`
+(PR #222), annotated tag `v0.4.0`, release image
+`quay.io/rh-aiservices-bu/agents-jukebox:0.4.0` @
+`sha256:2d1cfbf82e1b7fe7c4c503f90497fa78b752088255dcb29abf90e03fdd357454`.
+Release content lives in `CHANGELOG.md` § `[0.4.0]`; the M13 entries are
+under `[Unreleased]`. Last known deployment: cluster `98hl9`, namespace
+`aj-dev`, 0.4.0 from a from-scratch `install.sh all` (2026-11-21) — the
+environment is ephemeral, re-verify it before a live session.
 
 ## Current phase / milestone
 
-Phase 3 is complete and closed: M6–M12, the M10.5 hardening milestone
-and **M11 — Release 0.4.0** (docs/ADR sweep #96, version surfaces #97,
-from-scratch install #95). The milestone is closed with no open issues.
-What is left of Phase 3 is not release work: one inference-path defect
-(#227, ccbox rejected by MaaS's Anthropic-compatible route), three small
-findings filed from the live sweep (#224, #225 and the #216 presence
-gap), and the backlog below.
+Phase 3 is complete and closed (M6–M12, the M10.5 hardening milestone
+and **M11 — Release 0.4.0**). The current milestone is **M13 — Agent
+reliability** (GitHub milestone #15), cut from the 0.4.0 live-sweep
+findings on lifecycle, the delete path and presence:
+
+- **Merged** on `milestone/m13-reliability`, each CI-green and accepted:
+  #225 (revoked-user terminal notice, frontend only), #216's glyph half
+  (ccbox presence matches Claude 2.1.303's real working-title glyphs;
+  pack version `2026.11.21.1`), #224 (DELETE-scoped
+  `409 lifecycle_outcome_unknown`, start's leftover-Pod
+  `409 agent_busy`, a best-effort attempt stamp on lifecycle operations
+  that enter the runtime or the lock), and
+  #176 (credential-provider/profile teardown on delete with a
+  fail-closed 502, the credential POST joins the agent lock,
+  `ops/cli.js orphans [--delete]`).
+- **Live-verified 2026-11-23** on the deployed M13 image (all six rows;
+  evidence `logs/verify-m13/live-20261123.md`): #153 Claude cwd/file,
+  #216 presence parity, #225 revocation notice (both themes), #176
+  credentialed delete + sweep, #224's both classifications, #122's five
+  timed deletes (no router 504; see the note below).
+- **Out of the milestone**: #227 (ccbox inference; filed upstream with
+  an ETA of weeks), with #230 (translating proxy) as the fallback.
+  #229 (ccbox `done`/`error` presence) waits on #227.
 
 ## What works
 
-The full Phase 3 portal, deployed from 0.4.0 and validated end to end
-into a fresh namespace (`aj-m11`): pods ×3 Ready, Route admitted,
-`/api/health` 200, `/api/ready` 200, `/api/auth/me` 401 unauthenticated,
-SPA 200, Keycloak OIDC issuer + JWKS in the gateway log, 6/6 agent
-profiles. Scope per [`plans/phase-3.md`](plans/phase-3.md) and the
-architecture in [`../architecture/overview.md`](../architecture/overview.md).
+Released 0.4.0, live-verified on 2026-11-19 and re-probed from scratch
+on 2026-11-21 (`aj-dev`):
 
-Re-verified from scratch on 2026-11-21 (new cluster `98hl9`, namespace
-`aj-dev`, `install.sh all` + `providers.md`, providers created fresh):
+- SSO through Keycloak with PKCE `S256`; `console-user` is admin; the
+  footer reports 0.4.0.
+- Agent create → start → **running**; the private volume is Bound;
+  `/term` is live with the harness TUI; the admin page renders in both
+  themes (catalog, shared providers/volumes, advisor switch, ceiling,
+  quotas).
+- **Inference**: ocbox answered a prompt end to end (4.4 s); from inside
+  a sandbox the provider-injected key gets `/v1/models` 200,
+  `/v1/messages` 200 (0.56 s) and `"stream":true` 200 (0.60 s, with
+  `event: message_stop`). #124's stream hang and #160's 403 do not
+  reproduce.
+- **#178**: a denied egress drafts an advisor chunk; the console
+  disables Approve for a chunk carrying enforcement, and the backend
+  answers 400 `network_request_unapproved_field` for an admin too.
+- **#150**: revoking a share closes a live terminal socket with `4403`,
+  and the client does not reconnect (deletion uses the same cut,
+  unit-pinned).
+- **#181**: a mutating RPC past its deadline aborts as 409
+  `agent_busy` with no retry (DELETE scopes its own outcome — see the
+  live rows below).
+- **#182**: PostgreSQL scaled to 0: `/api/ready` 503 in ~20 s, the
+  console goes 0/1 with **0 restarts**, and recovery is automatic.
 
-- SSO login as `console-user` → `/api/auth/me` `roles:["admin"]`,
-  Administration nav, footer 0.4.0.
-- Create → Start → `off → starting → running` for ocbox and ccbox;
-  sandbox pod + RWX 10Gi agent volume Bound; `/term` live.
-- **Inference works**: ocbox answered a prompt end to end (`OK`, 4.4 s);
-  from inside a sandbox the provider-injected key gets `/v1/models` 200
-  and `/v1/messages` 200 (0.56 s), and with `"stream":true` 200 in 0.60 s
-  including `event: message_stop`. The #124 hang and #160's 403 did not
-  reproduce — ccbox's remaining failure is #227 below.
-
-Live-verified on the released image (2026-11-19, all with evidence on
-the issues):
-
-- SSO `/api/auth/login` → Keycloak with PKCE `S256`; `console-user` is
-  admin; the footer reports 0.4.0.
-- Admin page renders in both themes with zero console errors (catalog
-  5/5, shared providers/volumes, advisor switch, ceiling, quotas).
-- Agent create through the UI → start → **running**, `/term` live with
-  the harness TUI.
-- **#178** — a denied egress drafts an advisor chunk; the console shows
-  "Cannot be approved: the proposal carries enforcement", disables
-  Approve, and the backend answers 400 `network_request_unapproved_field`
-  for an admin too.
-- **#150** — revoking a share closes the live socket with **4403**
-  ("authorization revoked") and the client does not reconnect.
-- **#181** — a mutating RPC that exceeds the deadline aborts and is
-  classified 409 `agent_busy` with no retry.
-- **#182** — PostgreSQL scaled to 0: `/api/ready` 503 within ~20 s, the
-  console Pod goes NotReady with **0 restarts** (liveness is DB-free and
-  never fires); recovery is automatic when the DB returns.
+The M13 code is CI-pinned (Quality plus the `postgres:16` Test job on
+every issue PR) and was live-verified on the deployed image on 2026-11-23;
+see the live rows below.
 
 ## What does not work / is not verified
 
-- **#227 (ccbox inference)** — the current ccbox blocker: Claude Code
-  v2.1.303 sends `role:"system"` **inside** `messages`, and vLLM's
-  Anthropic-compatible `/v1/messages` rejects it with **400**
-  `literal_error` (`vllm/entrypoints/utils.py:48 create_messages`).
-  Reproduced from outside the sandbox with the same key; the top-level
-  `system` field answers 200. So this is vLLM request validation, not
-  the console, the relay, the policy or the credential. Every other
-  harness path is healthy — #124's unterminated stream and #160's 403 do
-  not reproduce on this install (evidence on #124/#160; ompbox was not
-  re-probed).
-- **#216 (presence)** — a running ccbox agent shows `presence: null`;
-  the collector logs `manifest unknown; no write` on every poll, so the
-  manifest fallback classifies nothing either.
-- **#224** — a delete that hits the RPC deadline answers 409
-  `agent_busy` ("try again shortly") although the outcome is unknown;
-  the next start 502s on the leftover workload-pod UID, and the row
-  stays `off` with a frozen `updatedAt`.
-- **#225** — a revoked user's terminal shows the generic agent-404
-  ("This agent does not exist, or it is not shared with you") instead of
-  an access-removed notice; the list just says "No agents yet".
-- **Still unit/CI-pinned, not run live**: #183's truncation notice and
-  multi-hundred-agent load (would need 500 seeded agents); #205's glyph
-  screenshot pass; the M12 blocked-dialog leg; the #90/#93 browser
-  detail passes beyond the admin page render above.
+### M13 live rows — run 2026-11-23 on the deployed build
+
+One image (`milestone-m13-reliability-e648248@sha256:95a15c35…`) was built
+and deployed to `aj-dev` (single deploy, subsuming D1/D2). Evidence:
+`logs/verify-m13/live-20261123.md`. All six rows passed their own
+criterion:
+
+- **#153 PASS** — Claude 2.1.303 reaches its own prompt through `/term`;
+  `readlink /proc/594/cwd` and a relative `!` probe file are both
+  `/sandbox/home`; no shim.
+- **#216 PASS** — the projected presence went `idle → working → idle`
+  under driven turns and the list badge rendered working/idle in both
+  themes; `osc_title_idle` matched claude's live `✳` title. The `✻/✶`
+  working title did not reappear live (the ~2 s turns all 400 under #227
+  and the bottom-line rule won); the unit fixture and the 2026-11-11 tap
+  evidence stand.
+- **#225 PASS** — a live 4403 close shows the access-removed notice
+  (both themes), no Reconnect; the list explains unshared/deleted agents.
+  The stale page header after the close is the accepted #187 residual.
+- **#176 PASS** — a credentialed delete answered 204 in 0.36 s, the
+  gateway's providers and profiles returned to baseline, the PVC is gone
+  and `ops/cli.js orphans` reports 0 candidates.
+- **#224 PASS** — the concurrent DELETE/start pair produced
+  409 `lifecycle_outcome_unknown` (15.2 s) and 409 `agent_busy` (16.6 s);
+  the immediate start after the uncertain delete answered 409
+  `agent_busy` (leftover workload Pod) and the next attempt 202 — no bare
+  502; `updatedAt` was stamped.
+- **#122 no router 504** — 5/5 cycles: the first DELETE answered the
+  honest 409 `lifecycle_outcome_unknown` at ~15.07 s (the mutating-RPC
+  admission deadline), and the retry answered 204 in ~0.1 s; row 404,
+  sandbox and PVC gone; zero HTML 504s and zero level-50 records. The
+  2026-10-22 observable does not reproduce.
+
+### Not fixed / blocked
+
+- **#227 (ccbox inference)** — vLLM's Anthropic-compatible route rejects
+  Claude Code 2.1.303's inline `role:"system"` message entry with 400
+  `literal_error`; filed upstream with an ETA of weeks. ccbox reaches
+  its prompt but no turn completes. Reproduced from outside the sandbox
+  with the same key, so it is request validation, not the relay, the
+  policy or the credential.
+- **#229 (ccbox presence)** — the manifest tier writes only
+  `idle|working|blocked` for claude (no OSC 7501), so the done toast and
+  the `Done, unseen` marker stay unavailable for ccbox agents until the
+  heuristic lands after #227.
+- ompbox was not re-probed on the 2026-11-21 install (ocbox was).
+- **A running-agent delete needs two calls on this cluster (#122 run,
+  2026-11-23).** The sandbox-removal admission exceeds the 15 s
+  `GATEWAY_RPC_TIMEOUT_MS`, so the first DELETE answers 409
+  `lifecycle_outcome_unknown` (honest per #224, not a router timeout) and
+  the retry answers 204. The decision space is #236's family — raise the
+  RPC bound, go async, or document the retry; no change was made. The
+  credentialed variant (#236) was not exercised live.
+
+### Unit/CI-pinned, not run live
+
+Covered in tests but not exercised live: #183's truncation notice and
+multi-hundred-agent load (would need 500 seeded agents); #205's glyph
+screenshot pass; the M12 blocked-dialog leg; the #90/#93 browser detail
+passes beyond the admin page render.
 
 ## Next steps
 
-- **Next milestone: Phase 4 planning.** Phase 3 is closed; the backlog
-  below is the input. No milestone exists yet — run
-  `plan-milestone` over the chosen scope first.
-- **Fix first**: #227 (ccbox inference — upstream vLLM role handling or
-  a translating proxy; it is the last missing ccbox capability and
-  blocks #153's Claude proof), then #224 and #225 (both small, both
-  filed from the live sweep).
-- **Decision**: #216 (claude/7501 emission gap) — tap removal or
-  manifest-only presence for ccbox, and whether the manifest tier needs
-  a ccbox rule.
-- **Backlog, spec'd and open**: #185 (dedup), #191 (profile freeze),
-  #169 (`markConfigApplied` TOCTOU), #122, #143, #153/#160 (harness
-  probes), #99/#100/#101/#103/#105/#106/#107.
+1. **Publish the live-record docs** (this `status.md`, `lessons.md`,
+   `phase-3.md`, `CHANGELOG.md`) on `milestone/m13-reliability` and update
+   draft PR #237 — a fresh push grant is required; grants do not carry
+   over.
+2. **Close #122 and #153** with the evidence pointer
+   (`logs/verify-m13/live-20261123.md`), then merge #237 into `dev`
+   (user's call), then delete the four issue worktrees/branches.
+3. **#236 decision**: the two-call running-agent delete (RPC admission
+   bound) and the credentialed-teardown arithmetic against the 90 s Route
+   timeout.
+4. **#227 follow-up**: re-run Gate 0 when MaaS announces a build; if
+   upstream declines, #230; then #229.
+5. **Planning**: the next milestone over the remaining backlog. No
+   release is cut for M13 (0.5.0 is later).
 
 ## Known limitations / debt
 
-- #179's per-agent lock is per-process (a RollingUpdate window has two
-  pods); rate-limit buckets are per-pod in-memory — both correct for
-  the single-replica deployment the chart ships.
+- Every agent delete on a pre-D2 console leaves its relay providers and
+  profiles behind; the remediation is `ops/cli.js orphans` (dry run
+  first — `deployment.md` § Operator runbook). The sweep cannot tell an
+  adopted relay provider from an orphan, so a provider registered in
+  `shared_providers` is excluded and needs manual handling.
+- After #224, an agent's `updatedAt` moves on lifecycle operations that
+  enter the runtime or the lock — a start/stop/delete attempt (success
+  or failure) and a failed recreate — and the stamp is best-effort,
+  while the pre-runtime refusals (running-cap 409, PVC 5xx) do not move
+  it. A rename and a successful recreate (its generation bump) also move
+  the column, so a staleness check must not read it as activity.
+- #179's per-agent lock is per-process (two pods in a RollingUpdate
+  window), and rate-limit buckets are per-pod in memory — correct for
+  the single-replica deployment the chart ships. The #176 credential
+  POST lock inherits the same residual.
+- #225 has one close code for two causes (unshared or deleted), so its
+  notice names both; #187's stale agent page stays an accepted residual.
 - #183's draft-count sweep has no deadline (a hung gateway costs
-  `ceil(stale/4) × RPC-timeout` per list request); the eviction prune
-  is skipped on fully-cached sweeps (the DELETE hook is the backstop);
-  ascending order keeps the oldest 500; the total/list two-read race is
-  advisory.
+  `ceil(stale/4) × RPC-timeout` per list request); the eviction prune is
+  skipped on fully-cached sweeps; ascending order keeps the oldest 500;
+  the total/list two-read race is advisory.
 - M12: NOTICE/licensing placement for the Apache-2.0 rule data;
   manifest sweep latency (~0.5 s per pane RPC).
 - Shared agents share storage, credentials and session (ADR-011).

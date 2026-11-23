@@ -44,6 +44,9 @@ describe('Agents page', () => {
     stubApi(authenticatedApi());
     renderWithProviders(<App />, { route: '/agents' });
     expect(await screen.findByText('No agents yet')).toBeInTheDocument();
+    // #225: the empty state explains why an agent the user could see before
+    // is no longer listed (unshared or deleted).
+    expect(screen.getByText(/removed from this list/)).toBeInTheDocument();
     const buttons = screen.getAllByRole('button', { name: 'Create agent' });
     expect(buttons).toHaveLength(1);
     expect(buttons[0]).toBeEnabled();

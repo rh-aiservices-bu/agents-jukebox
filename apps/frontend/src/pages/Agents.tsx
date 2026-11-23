@@ -147,7 +147,8 @@ export function Agents() {
         ) : isEmpty ? (
           <EmptyState titleText="No agents yet" headingLevel="h3" icon={CubesIcon}>
             <EmptyStateBody>
-              Agents you create or that are shared with you will appear here.
+              Agents you create or that are shared with you will appear here. If an agent is
+              unshared from you or deleted, it is removed from this list.
             </EmptyStateBody>
             <EmptyStateFooter>
               <EmptyStateActions>

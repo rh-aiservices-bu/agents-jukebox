@@ -134,14 +134,14 @@ console's own ServiceAccount namespace — leave it unset.
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `agentRuntime.deleteTimeoutMs` | `AGENT_SANDBOX_DELETE_TIMEOUT_MS` | `45000` | How long `DELETE /api/agents/:id` and `recreate` wait for the gateway to confirm the sandbox is gone before answering `504 agent_runtime_timeout`. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. `agentRuntime: null` (the chart's nil-safe default) renders nothing, falling back to the backend's compiled-in `45000`. Raising it past roughly 70 s needs `route.timeoutSeconds` raised too (below) — the worst case is one delete wait plus margin. |
-| `agentRuntime.lockWaitMs` | `AGENT_LOCK_WAIT_TIMEOUT_MS` | `30000` | How long a lifecycle/config operation (DELETE, start/stop/recreate, config PUT — #179) waits for the agent's per-agent lock before answering `409 agent_busy`; the 409'd operation is CANCELLED, not deferred — it never runs after the 409. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. 30 s equals the longest mutating facade deadline (`GATEWAY_RPC_CREATE_TIMEOUT_MS`), so a queued op never times out behind a single in-flight RPC; a lifecycle op queued behind a >30 s delete answers `409` — correct (the agent IS busy). Chart-reachable through `agentRuntime.lockWaitMs` (nil-safe like `deleteTimeoutMs`). Route-timeout interaction (#179 fix round 1): a CONTENDED lifecycle op adds its full wait in front of the delete/create steps — the contended recreate worst case is roughly `lockWaitMs + deleteTimeoutMs + GATEWAY_RPC_CREATE_TIMEOUT_MS + 2×GATEWAY_RPC_TIMEOUT_MS` (~135 s at the defaults), which OVERSHOOTS the default `route.timeoutSeconds: 90` and makes HAProxy answer 504 for a request the backend completes; on recreate-heavy installs (or any install raising `lockWaitMs`/`deleteTimeoutMs`) raise `route.timeoutSeconds` to cover the summed formula (the `route.timeoutSeconds` paragraph in the values block below carries the same arithmetic). |
+| `agentRuntime.deleteTimeoutMs` | `AGENT_SANDBOX_DELETE_TIMEOUT_MS` | `45000` | How long `DELETE /api/agents/:id` and `recreate` wait for the gateway to confirm the sandbox is gone before answering `504 agent_runtime_timeout`. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. `agentRuntime: null` (the chart's nil-safe default) renders nothing, falling back to the backend's compiled-in `45000`. Raising it past roughly 70 s needs `route.timeoutSeconds` raised too (below): the sandbox leg alone is one delete wait plus margin, and the #176 credential teardown adds `2 × GATEWAY_RPC_TIMEOUT_MS` (15 s default) per credential row inside the same locked span — `~130 s` with one credential and `~700 s` at the default `consoleLimits.credentialMaxPerAgent` of 20, against the 90 s Route timeout (#236 owns the decision). |
+| `agentRuntime.lockWaitMs` | `AGENT_LOCK_WAIT_TIMEOUT_MS` | `30000` | How long a lifecycle/config operation (DELETE, start/stop/recreate, config PUT — #179) or a credential POST (#176, same per-agent lock) waits for the agent's per-agent lock before answering `409 agent_busy`; the 409'd operation is CANCELLED, not deferred — it never runs after the 409. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. 30 s is the chosen wait bound, not an RPC deadline: a lifecycle holder is bounded by one mutating RPC (`GATEWAY_RPC_CREATE_TIMEOUT_MS`), but a credential POST's holder spans a profile import and a provider create (each up to that deadline) plus database and ceiling work, so a single holder can exceed 30 s and a lifecycle op queued behind it answers `409` — correct (the agent IS busy). Chart-reachable through `agentRuntime.lockWaitMs` (nil-safe like `deleteTimeoutMs`). Route-timeout interaction (#179 fix round 1): a CONTENDED lifecycle op adds its full wait in front of the delete/create steps — the contended recreate worst case is roughly `lockWaitMs + deleteTimeoutMs + GATEWAY_RPC_CREATE_TIMEOUT_MS + 2×GATEWAY_RPC_TIMEOUT_MS` (~135 s at the defaults), which OVERSHOOTS the default `route.timeoutSeconds: 90` and makes HAProxy answer 504 for a request the backend completes; on recreate-heavy installs (or any install raising `lockWaitMs`/`deleteTimeoutMs`) raise `route.timeoutSeconds` to cover the summed formula (the `route.timeoutSeconds` paragraph in the values block below carries the same arithmetic). |
 
 ### `agentGateway.*` (#181)
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `agentGateway.rpcTimeoutMs` | `GATEWAY_RPC_TIMEOUT_MS` | `15000` | The per-call deadline on the console→gateway facade's read/list calls and the start/stop/delete admission legs (connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout` header, which the gateway can enforce server-side). A deadline abort on a mutating RPC classifies as 409 `agent_busy` (outcome uncertain, no automatic second attempt); on a read it maps to the route's sanitized 5xx. The two interactive exec streams stay unbounded by design. Accepted range: any positive integer — the backend fails loud at boot on `0` or an unparsable value. Nil-safe chart key: a release predating it renders nothing (backend default 15000). |
+| `agentGateway.rpcTimeoutMs` | `GATEWAY_RPC_TIMEOUT_MS` | `15000` | The per-call deadline on the console→gateway facade's read/list calls and the start/stop/delete admission legs (connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout` header, which the gateway can enforce server-side). A deadline abort on a mutating RPC classifies as 409 `agent_busy` (outcome uncertain, no automatic second attempt) — except DELETE's sandbox-removal admission, which scopes the same uncertainty as 409 `lifecycle_outcome_unknown` while keeping the row and volume (#224); on a read it maps to the route's sanitized 5xx. The two interactive exec streams stay unbounded by design. Accepted range: any positive integer — the backend fails loud at boot on `0` or an unparsable value. Nil-safe chart key: a release predating it renders nothing (backend default 15000). |
 | `agentGateway.rpcCreateTimeoutMs` | `GATEWAY_RPC_CREATE_TIMEOUT_MS` | `30000` | The per-call deadline on the facade's create/import/update calls (a provider import carries a profile body; a create provisions). Same contract, fail-loud and nil-safety as `rpcTimeoutMs` (backend default 30000). `deleteAndWait`'s WAIT leg stays under `agentRuntime.deleteTimeoutMs` — these bound the RPCs, not the wait — and both stay far under `route.timeoutSeconds` (90 s). |
 
 ### `agentLimits.*` (#139)
@@ -1009,6 +1009,70 @@ already-absent name also reports success: confirm absence with an
 exact-name `sandbox get` until the CLI reports the sandbox as not found
 (a connection or authorization error is not absence), then repeat
 § Storage check if a claim decision depends on it.
+
+## Operator runbook: orphaned relay providers (#176)
+
+An **orphan** is a gateway provider or provider profile named
+`aj-<uuid>` — the relay's generated name for one `agent_credentials` row
+(`credentials/profiles.ts`) — with no `agent_credentials` row left **and
+no `shared_providers` row** (a relay-shaped provider adopted into the
+admin registry is operator state, not an orphan).
+Deleting an agent before #176 cascaded the rows but never released the
+gateway state, so each orphan still holds the user's relayed secret, is
+invisible to the console and cannot be reached by any route (invariant
+3: the provider is the value's only home and it must not outlive its
+row; no Secret or ConfigMap exists to clean up instead).
+
+The sweep is `ops/cli.js orphans`, running inside the console pod with
+the pod's own gateway credential and a short-lived database pool. It is
+dry-run by default: it prints the candidates and exits 1 when any exist,
+0 when the gateway is clean.
+
+```sh
+oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
+  node apps/backend/dist/ops/cli.js orphans
+# orphans: 2 candidate(s)
+#   candidate: aj-<uuid>
+#   candidate: aj-<uuid>
+```
+
+`--delete` performs the provider → profile pair per candidate (both
+deletes are `allowMissing`, so a name already gone is a no-op), prints
+one line per step and an `orphans: deleted N, failed M` summary. It exits
+1 when any candidate failed; a failed step does not abort the others, so
+diagnose the gateway first, then re-run the dry run and this command
+again — a converged second run prints `deleted 0, failed 0`.
+
+```sh
+oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
+  node apps/backend/dist/ops/cli.js orphans --delete
+# deleted provider: aj-<uuid>
+# deleted profile: aj-<uuid>
+# orphans: deleted 1, failed 0
+```
+
+Only `aj-<uuid>`-shaped names are ever candidates: a `github` provider,
+a seeded `m8-*` provider or profile, and any name with an
+`agent_credentials` or `shared_providers` row are never selected, so
+operator state cannot be touched (a relay-shaped provider adopted into
+the admin registry is live state, not an orphan). Output is
+provider/profile names and counts only — never a value or a payload
+(invariant 3).
+
+Run it in a maintenance window with no competing credential create or
+delete, no agent delete, and no shared-provider registration. The sweep
+reads the gateway's lists before the database row set, which biases it to
+false negatives: a name created after the lists is never a candidate, and
+a row already present excludes its provider. The residual races are (a) a
+row deleted between the two reads (an in-flight credential or agent
+delete) — its provider becomes a candidate and the sweep repeats deletes
+the route is already doing, both sides `allowMissing`, so they converge;
+and (b) a shared-provider **registration** landing between the row read
+and the delete of an adopted pre-#176 leak — that provider's gateway
+instance predates its registry row, so the window, not the read order,
+is the control. The dev-install wrapper is `ops_orphans` in
+`infra/dev-install/lib/ops.sh`; it is deliberately not part of
+`install.sh` or `verify`.
 
 ## Fresh-cluster gotchas
 
