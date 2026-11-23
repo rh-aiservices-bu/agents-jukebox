@@ -77,11 +77,7 @@ import {
   NETWORK_REQUEST_UNSUPPORTED_HOST,
   NETWORK_REQUESTS_UNAVAILABLE,
 } from './access.js';
-import {
-  AgentLockWaitTimeoutError,
-  networkApprovalLockKey,
-  withAgentLock,
-} from './agent-lock.js';
+import { AgentLockWaitTimeoutError, networkApprovalLockKey, withAgentLock } from './agent-lock.js';
 import type { PendingNetworkRequestCounts } from './network-request-counts.js';
 import type { AgentStore } from './store.js';
 // AgentRuntimeGateway pattern (runtime.ts): the slice of GatewayClient the
@@ -564,8 +560,7 @@ export function registerNetworkRequestRoutes(
             const candidateRules = projectedChunk.endpoints.map((e) => ({
               host: e.host,
               port: e.port,
-              binaries:
-                chunk.binaries.length > 0 ? chunk.binaries : [chunk.binary].filter(Boolean),
+              binaries: chunk.binaries.length > 0 ? chunk.binaries : [chunk.binary].filter(Boolean),
               // #93 — the candidate's origin is the chunk's own (the same value
               // the record below stores): the budget check's composer maps it to
               // the EffectiveNetworkHost source exactly like a stored row.

@@ -17,8 +17,8 @@ import type { SessionClaims } from '../auth/session.js';
 import type { ApprovedRuleRowInput } from '../db/index.js';
 import type { DraftChunkView, DraftDecisionResult, DraftPolicyView } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
-import type { CeilingState } from '../policy/network-ceiling.js';
 import { composeEffectiveNetworkPolicy } from '../policy/network.js';
+import type { CeilingState } from '../policy/network-ceiling.js';
 import {
   createFakeAgentRuntime,
   createFakeAgentVolumes,
@@ -2189,13 +2189,7 @@ describe('#175 — the approval budget lock', () => {
       expect(ctx.gateway.calls.filter((c) => c.op === 'approveDraftChunk')).toHaveLength(1);
       // A's pre-check read, A's RPC, A's re-check read, A's record, then
       // B's (post-lock) budget read.
-      expect(ctx.events).toEqual([
-        'list',
-        'approve:chunk-a',
-        'list',
-        'record:chunk-a',
-        'list',
-      ]);
+      expect(ctx.events).toEqual(['list', 'approve:chunk-a', 'list', 'record:chunk-a', 'list']);
       const stored = await ctx.base.listApprovedNetworkRules(ctx.agentA.id);
       expect(stored).toHaveLength(498);
       expect(composedRuleCount(stored)).toBe(512);
