@@ -8,6 +8,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-11-23
+
+**M13 — Agent reliability.** The delete path never lies: a delete whose
+sandbox removal is uncertain says so, a delete releases the credential
+providers and profiles it relayed, and the sandbox-removal admission gets
+the delete's own 45 s bound instead of the generic 15 s RPC deadline (the
+chart's Route timeout rises to 130 s to cover it). A user whose share is
+revoked while attached is told their access was removed, ccbox presence
+classifies a working turn from Claude's real title glyphs, and Claude's
+persistent `/sandbox/home` is proven live. All six M13 rows were verified
+on the deployed milestone build; the 0.5.0 image adds the delete-admission
+and Route-timeout fix above. ccbox model turns themselves stay blocked by
+the upstream MaaS defect (#227); the done/error presence heuristic waits
+on it (#229).
+
 ### Changed
 
 - presence: ccbox's manifest pack now classifies claude 2.1.303's real
