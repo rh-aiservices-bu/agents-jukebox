@@ -782,13 +782,26 @@ gateway deletes are allowMissing, so a retry after a recreate
 converges). The write bumps `config_version` so `restartRequired`
 becomes true.
 
+The delete joins the agent's per-agent lifecycle/config lock (#235):
+the lock is acquired after the authorization lookup and before the row
+is read, so the read can only see a credential whose create completed —
+a DELETE can no longer land between a concurrent credential POST's row
+insert and its provider create. A delete queued past
+`AGENT_LOCK_WAIT_TIMEOUT_MS` answers `409 agent_busy` (its queued
+closure is CANCELLED, never deferred) having written nothing, so a retry
+starts fresh.
+
 Success: 204, empty body.
 
-Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
-`agent_owner_required`; 404 `credential_not_found` (one constant body
-for "unknown" and "another agent's credential"); 502
-`credential_delete_failed` ("the credential is still listed" — the row
-is kept); 500.
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (also the
+in-lock liveness answer when the agent's own DELETE released it while
+this delete waited); 403 `agent_owner_required`; 404
+`credential_not_found` (one constant body for "unknown" and "another
+agent's credential"); 409 `agent_busy` (the lock wait expired — nothing
+was written; ordering note: the lock is acquired after authorization and
+before the row read, so a queued delete answers `409` in preference to a
+`404` it would otherwise return); 502 `credential_delete_failed` ("the
+credential is still listed" — the row is kept); 500.
 
 ### `GET /api/agents/:id/shared-providers` (#92)
 

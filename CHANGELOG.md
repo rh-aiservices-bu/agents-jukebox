@@ -29,11 +29,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   and the credential rows, so a retry converges. A credential create now
   joins the per-agent lock, so it cannot interleave an agent delete's
   provider-name read and teardown — the race that could orphan a
-  provider holding the user's secret; the credential delete's own race
-  against a concurrent create is NOT closed and is #235. The
-  `ops/cli.js orphans [--delete]` sweep (dry run by default, names only,
-  registered shared providers excluded) releases the leaks earlier
-  deletes left and is the remediation for #235 too (#176, M13).
+  provider holding the user's secret (the credential delete's own race
+  against a concurrent create is closed by the `(#235, M14)` entry
+  below). The `ops/cli.js orphans [--delete]` sweep (dry run by default,
+  names only, registered shared providers excluded) releases the leaks
+  earlier deletes left (#176, M13).
+- credentials: a credential `DELETE` now joins the agent's per-agent
+  lifecycle/config lock, so it cannot land between a concurrent
+  credential POST's row insert and its provider create — the race that
+  left a gateway provider holding the relayed secret with no
+  `agent_credentials` row while the create answered `201` for a row
+  already gone. Its row read moved inside the lock; a delete queued past
+  the lock bound answers `409 agent_busy`, writes nothing and is
+  cancelled rather than deferred, so a retry starts fresh, and its wait
+  plus the two teardown RPCs stays inside `route.timeoutSeconds`
+  (#235, M14).
 - terminal: a live `4403` close (access revoked while attached) now
   shows an access-removed notice — warning variant, naming both causes
   (unshared from you or deleted, the frame carries no reason) — with no

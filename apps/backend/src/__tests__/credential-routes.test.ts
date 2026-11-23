@@ -15,7 +15,7 @@ import type { AgentStore } from '../agents/store.js';
 import type { AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
-import { generateCredentialProfile } from '../credentials/profiles.js';
+import { credentialProviderName, generateCredentialProfile } from '../credentials/profiles.js';
 import type { CredentialStore } from '../credentials/store.js';
 import {
   NetworkAccessPreset,
@@ -1337,6 +1337,188 @@ describe('POST vs agent DELETE race (#176)', () => {
       const del = await deleteRes;
       expect(del.statusCode).toBe(204);
       expect(await raced.store.getAgentWithShares(raced.agentA.id)).toBeUndefined();
+    } finally {
+      await raced.app.close();
+    }
+  });
+});
+
+// #235 — the credential DELETE joins the per-agent lock, so it can never land
+// between a create's row insert and its provider create (the interleaving that
+// left a gateway provider holding the relayed secret with no
+// `agent_credentials` row while the create answered 201 for a row already
+// gone). Both orderings are exercised with a gate over the fake gateway —
+// every gate captures the base method and delegates, so the recorder arrays
+// keep recording. A delete queued past the lock bound answers the shipped
+// `409 agent_busy` with nothing written.
+describe('credential DELETE vs credential POST race (#235)', () => {
+  it('a DELETE fired while a POST holds the lock tears down the provider the POST created (create-then-delete)', async () => {
+    const raced = await setup();
+    try {
+      const createEntered = deferred();
+      const createGate = deferred();
+      const baseCreate = raced.gateway.createProvider.bind(raced.gateway);
+      raced.gateway.createProvider = async (init) => {
+        createEntered.resolve();
+        await createGate.promise;
+        await baseCreate(init);
+      };
+      const postRes = withSession(
+        raced.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(raced.agentA),
+        payload: VALID_BODY,
+      });
+      await createEntered.promise;
+      // Row-before-gateway (ADR-012 § Design 6): the create's row is visible
+      // while its provider create is gated — the window #235 closes.
+      const rows = await raced.credStore.list(raced.agentA.id);
+      expect(rows).toHaveLength(1);
+      const row = rows[0];
+      if (row === undefined) {
+        throw new Error('the gated create did not insert its row');
+      }
+      const delRes = withSession(
+        raced.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(raced.agentA)}/${row.id}`,
+      });
+      // One event-loop turn: post-fix the DELETE is queued behind the gated
+      // POST and suspended on the lock tail; pre-fix it would run to
+      // completion here (its two allowMissing deletes recording first).
+      await new Promise((resolve) => setImmediate(resolve));
+      createGate.resolve();
+      const [post, del] = await Promise.all([postRes, delRes]);
+      expect(post.statusCode).toBe(201);
+      expect(del.statusCode).toBe(204);
+      const providerName = credentialProviderName(post.json().id);
+      expect(raced.gateway.calls.map((c) => c.op)).toEqual([
+        'importPlatformProfiles',
+        'createProvider',
+        'deleteProvider',
+        'deleteProviderProfile',
+      ]);
+      // The DELETE released exactly the provider and profile the create had
+      // admitted: no orphan left for the sweep.
+      expect(raced.gateway.creates.map((c) => c.name)).toEqual([providerName]);
+      expect(raced.gateway.providerDeletes).toEqual([providerName]);
+      expect(raced.gateway.profileDeletes).toEqual([providerName]);
+      expect(await raced.credStore.list(raced.agentA.id)).toEqual([]);
+    } finally {
+      await raced.app.close();
+    }
+  });
+
+  it('a POST queued behind a DELETE in teardown runs only after the whole teardown (delete-then-create)', async () => {
+    const raced = await setup();
+    try {
+      const seed = await withSession(
+        raced.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(raced.agentA),
+        payload: VALID_BODY,
+      });
+      expect(seed.statusCode).toBe(201);
+      const first = seed.json();
+      const deleteEntered = deferred();
+      const deleteGate = deferred();
+      const baseDeleteProvider = raced.gateway.deleteProvider.bind(raced.gateway);
+      raced.gateway.deleteProvider = async (name) => {
+        deleteEntered.resolve();
+        await deleteGate.promise;
+        await baseDeleteProvider(name);
+      };
+      const delRes = withSession(
+        raced.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(raced.agentA)}/${first.id}`,
+      });
+      // The DELETE holds the lock mid-teardown (row still present).
+      await deleteEntered.promise;
+      const postRes = withSession(
+        raced.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(raced.agentA),
+        payload: { ...VALID_BODY, name: 'second-key', envVar: 'SECOND_API_KEY' },
+      });
+      // One event-loop turn: post-fix the POST is queued behind the DELETE's
+      // held lock; pre-fix its whole create ran here, while the gate is held.
+      await new Promise((resolve) => setImmediate(resolve));
+      deleteGate.resolve();
+      const [del, post] = await Promise.all([delRes, postRes]);
+      expect(del.statusCode).toBe(204);
+      expect(post.statusCode).toBe(201);
+      const firstProvider = credentialProviderName(first.id);
+      const secondProvider = credentialProviderName(post.json().id);
+      expect(raced.gateway.calls.map((c) => c.op)).toEqual([
+        'importPlatformProfiles',
+        'createProvider',
+        'deleteProvider',
+        'deleteProviderProfile',
+        'importPlatformProfiles',
+        'createProvider',
+      ]);
+      expect(raced.gateway.providerDeletes).toEqual([firstProvider]);
+      expect(raced.gateway.profileDeletes).toEqual([firstProvider]);
+      expect(raced.gateway.creates.map((c) => c.name)).toEqual([firstProvider, secondProvider]);
+      const remaining = await raced.credStore.list(raced.agentA.id);
+      expect(remaining.map((r) => r.id)).toEqual([post.json().id]);
+    } finally {
+      await raced.app.close();
+    }
+  });
+
+  it('a DELETE waiting past the lock bound answers 409 agent_busy and writes nothing', async () => {
+    const raced = await setup({ lockWaitMs: 1000 });
+    try {
+      const seed = await withSession(
+        raced.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(raced.agentA),
+        payload: VALID_BODY,
+      });
+      expect(seed.statusCode).toBe(201);
+      const entered = deferred();
+      const gate = deferred();
+      raced.runtime.remove = async () => {
+        entered.resolve();
+        await gate.promise;
+      };
+      const agentDeleteRes = withSession(
+        raced.app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${raced.agentA.id}?deleteData=true` });
+      // The agent DELETE holds the lock from inside runtime.remove onwards.
+      await entered.promise;
+      const callsBefore = raced.gateway.calls.length;
+      // The credential DELETE's 1s wait expires and its queued closure is
+      // cancelled — the 409 wrote nothing and the row is still listed.
+      const delRes = await withSession(
+        raced.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(raced.agentA)}/${seed.json().id}`,
+      });
+      expect(delRes.statusCode).toBe(409);
+      expectErrorBody(delRes.json(), 'agent_busy');
+      expect(raced.gateway.calls.length).toBe(callsBefore);
+      expect(await raced.credStore.list(raced.agentA.id)).toHaveLength(1);
+      gate.resolve();
+      const agentDel = await agentDeleteRes;
+      expect(agentDel.statusCode).toBe(204);
     } finally {
       await raced.app.close();
     }
