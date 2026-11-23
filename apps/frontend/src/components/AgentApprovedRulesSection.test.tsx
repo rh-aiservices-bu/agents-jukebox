@@ -5,7 +5,10 @@ import type { AgentApprovedRule, EffectiveNetworkHost } from '@agents-jukebox/sh
 import { fireEvent, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useNotifications } from '../contexts/NotificationContext';
-import { APPROVED_RULE_REMOVED_NOT_APPLIED_MESSAGE } from '../lib/agentApi';
+import {
+  APPROVED_RULE_ORIGIN_MISMATCH_MESSAGE,
+  APPROVED_RULE_REMOVED_NOT_APPLIED_MESSAGE,
+} from '../lib/agentApi';
 import { stubApi } from '../test/api';
 import { renderWithProviders } from '../test/renderWithProviders';
 import {
@@ -217,6 +220,25 @@ describe('AgentApprovedRulesSection', () => {
     expect(
       await screen.findByText('Only the owner or an administrator can revoke an approved rule.'),
     ).toBeInTheDocument();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
+
+  it('a 403 origin_mismatch gets the cross-origin copy, not the owner-or-admin copy', async () => {
+    const handlers: Record<string, { status: number; body?: unknown }> = {
+      [`GET /api/agents/${AGENT_ID}/approved-rules`]: { status: 200, body: { rules: [RULE] } },
+      [`DELETE ${REVOKE_PATH}`]: {
+        status: 403,
+        body: { error: { code: 'origin_mismatch', message: 'origin check failed' } },
+      },
+    };
+    stubApi(handlers);
+    renderSection();
+    fireEvent.click(await screen.findByRole('button', { name: 'Revoke' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Revoke' }));
+    expect(await screen.findByText(APPROVED_RULE_ORIGIN_MISMATCH_MESSAGE)).toBeInTheDocument();
+    expect(
+      screen.queryByText('Only the owner or an administrator can revoke an approved rule.'),
+    ).not.toBeInTheDocument();
     expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
 });

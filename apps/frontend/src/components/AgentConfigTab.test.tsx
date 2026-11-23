@@ -439,6 +439,10 @@ describe('AgentConfigTab', () => {
         },
       },
       [`GET /api/agents/${shared.id}/credentials`]: { status: 200, body: [] },
+      // #193 — the tab mounts the approved-rules section; the default
+      // empty approval set keeps this case about the shared-user view
+      // instead of surfacing an unrelated load error.
+      [`GET /api/agents/${shared.id}/approved-rules`]: { status: 200, body: { rules: [] } },
     });
     renderWithProviders(
       <AgentConfigTab agent={shared} status="running" canManage={false} isAdmin={false} />,

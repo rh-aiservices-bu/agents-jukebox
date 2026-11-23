@@ -328,34 +328,42 @@ export function mapNetworkRequestError(err: unknown): string {
   return UNEXPECTED_ERROR_MESSAGE;
 }
 
-// #193 — the approved-rule section's error mapping. A 403 means the
-// session lost owner/admin rights mid-flight (the backend re-decides on
-// every call, invariant 8); a 409 `agent_busy` is the lock bound; an
-// `agent_runtime_failed` 502 means the row WAS REMOVED and the live policy
-// apply failed — the one place that state is explained (the backend's
-// fixed body stays generic, CWE-209). Other `ApiError`s surface the
-// server's fixed message (never a submitted value — invariant 3).
+// #193 — the approved-rule section's error mapping. A 403
+// `agent_owner_required` means the session lost owner/admin rights
+// mid-flight (the backend re-decides on every call, invariant 8) and an
+// unkeyed 403 keeps that copy; the global CSRF gate's 403
+// `origin_mismatch` (a browser/origin failure, `auth/plugin.ts`) gets its
+// own copy so it never sends the user to an admin. A 409 `agent_busy` is
+// the lock bound; an `agent_runtime_failed` 502 means the row WAS REMOVED
+// and the live policy apply failed — the one place that state is explained
+// (the backend's fixed body stays generic, CWE-209). Other `ApiError`s
+// surface the server's fixed message (never a submitted value — invariant
+// 3).
 export const APPROVED_RULE_FORBIDDEN_MESSAGE =
   'Only the owner or an administrator can revoke an approved rule.';
 export const APPROVED_RULE_BUSY_MESSAGE =
   'Another operation is in progress for this agent; try again shortly.';
 export const APPROVED_RULE_REMOVED_NOT_APPLIED_MESSAGE =
   'The rule was removed, but the policy could not be applied to the running sandbox; restart the agent to apply it.';
+export const APPROVED_RULE_ORIGIN_MISMATCH_MESSAGE =
+  'The request was blocked by the browser origin check. Reload the page and try again.';
 
 export function mapApprovedRuleError(err: unknown): string {
   if (!(err instanceof ApiError)) {
     return UNEXPECTED_ERROR_MESSAGE;
   }
-  if (err.status === 403) {
-    return APPROVED_RULE_FORBIDDEN_MESSAGE;
+  switch (err.code) {
+    case 'agent_owner_required':
+      return APPROVED_RULE_FORBIDDEN_MESSAGE;
+    case 'origin_mismatch':
+      return APPROVED_RULE_ORIGIN_MISMATCH_MESSAGE;
+    case 'agent_busy':
+      return APPROVED_RULE_BUSY_MESSAGE;
+    case 'agent_runtime_failed':
+      return APPROVED_RULE_REMOVED_NOT_APPLIED_MESSAGE;
+    default:
+      return err.status === 403 ? APPROVED_RULE_FORBIDDEN_MESSAGE : err.message;
   }
-  if (err.status === 409 && err.code === 'agent_busy') {
-    return APPROVED_RULE_BUSY_MESSAGE;
-  }
-  if (err.code === 'agent_runtime_failed') {
-    return APPROVED_RULE_REMOVED_NOT_APPLIED_MESSAGE;
-  }
-  return err.message;
 }
 
 // #93 — the admin policy panel's error mapping. A 400 `invalid_policy_override`
