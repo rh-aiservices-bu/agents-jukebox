@@ -5,7 +5,7 @@
 // sentinel discipline: the review token must never appear in any captured
 // log line or response body — invariant 3).
 import { Writable } from 'node:stream';
-import type { Agent } from '@agents-jukebox/shared';
+import type { Agent, ApprovedNetworkRule } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -17,6 +17,7 @@ import type { SessionClaims } from '../auth/session.js';
 import type { ApprovedRuleRowInput } from '../db/index.js';
 import type { DraftChunkView, DraftDecisionResult, DraftPolicyView } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
+import { composeEffectiveNetworkPolicy } from '../policy/network.js';
 import type { CeilingState } from '../policy/network-ceiling.js';
 import {
   createFakeAgentRuntime,
@@ -1993,6 +1994,296 @@ describe('admin network ceiling in the review projection (#91)', () => {
       expect(res.json().requests[0].blockedHosts).toEqual(['api.example.com']);
     } finally {
       await app.close();
+    }
+  });
+});
+
+// #175 — the approve route's budget guard is check-then-act across the
+// gateway RPC; one in-process per-agent lock (its own `network-approval:`
+// key space) covers the stored-rule reads → guard → decision RPC →
+// pre-record re-check → record span. These cases pin the closed race, the
+// bounded-wait refusal, the per-agent scope, that the lock never refuses a
+// fitting pair and that a pre-lock refusal never waits.
+//
+// Recording mechanisms (three arrays, distinct jobs — M13 lesson (a)):
+// - `events: string[]` — ORDERING. `'list'` is pushed by the
+//   `listApprovedNetworkRules` store override before delegating,
+//   `record:<chunkId>` by the `recordApprovedNetworkRule` override before
+//   appending to `recordCalls` and delegating, and `approve:<chunkId>` by
+//   the `approveDraftChunk` wrapper after the fake's own call.
+// - `recordCalls: ApprovedRuleRowInput[]` — CONTENT. Every "nothing
+//   recorded" assertion reads this array only.
+// - `gateway.calls` — the fake's own op-tagged array. Every "no gateway
+//   decision" assertion reads it only.
+describe('#175 — the approval budget lock', () => {
+  interface LockedCtx {
+    base: AgentStore;
+    gateway: FakeDraftPolicyGateway;
+    app: FastifyInstance;
+    agentA: Agent;
+    agentB: Agent;
+    events: string[];
+    recordCalls: ApprovedRuleRowInput[];
+  }
+
+  function deferred<T = void>(): { promise: Promise<T>; resolve: (v: T) => void } {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  }
+
+  const CHUNKS = [
+    draftChunk({
+      chunkId: 'chunk-a',
+      endpoints: [
+        { host: 'a1.example.com', port: 443 },
+        { host: 'a2.example.com', port: 443 },
+      ],
+    }),
+    draftChunk({
+      chunkId: 'chunk-b',
+      endpoints: [
+        { host: 'b1.example.com', port: 443 },
+        { host: 'b2.example.com', port: 443 },
+      ],
+    }),
+    draftChunk({ chunkId: 'chunk-unsupported', endpoints: [{ host: '10.0.0.5', port: 443 }] }),
+  ];
+
+  async function setupLocked(opts?: {
+    lockWaitMs?: number;
+    storedRules?: number;
+  }): Promise<LockedCtx> {
+    const base = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(base);
+    const storedRules = opts?.storedRules ?? 0;
+    if (storedRules > 0) {
+      // One call, N distinct (host, 443) endpoints: the memory store writes
+      // one row per endpoint (the SQL table's grain).
+      await base.recordApprovedNetworkRule({
+        agentId: agentA.id,
+        chunkId: 'seed',
+        ruleName: 'allow_seed',
+        endpoints: Array.from({ length: storedRules }, (_, i) => ({
+          host: `h${i}.example.com`,
+          port: 443,
+        })),
+        binaries: ['/usr/bin/curl'],
+        approvedBy: OWNER.sub,
+        origin: 'denial',
+      });
+    }
+    const gateway = createFakeDraftPolicyGateway({ chunks: CHUNKS });
+    const events: string[] = [];
+    const recordCalls: ApprovedRuleRowInput[] = [];
+    const store = {
+      ...base,
+      listApprovedNetworkRules: async (agentId: string) => {
+        events.push('list');
+        return base.listApprovedNetworkRules(agentId);
+      },
+      recordApprovedNetworkRule: async (input: ApprovedRuleRowInput) => {
+        events.push(`record:${input.chunkId}`);
+        recordCalls.push(input);
+        await base.recordApprovedNetworkRule(input);
+      },
+    } as unknown as AgentStore;
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        drafts: gateway,
+        lockWaitMs: opts?.lockWaitMs,
+      },
+    });
+    return { base, gateway, app, agentA, agentB, events, recordCalls };
+  }
+
+  /** Gives the fake's approve RPC a gate on `chunk-a`: push its ordering
+   *  event, then hold the caller inside the critical section until the
+   *  test releases `hold`. No sleeps — the test awaits `entered`. */
+  function gateChunkA(
+    gateway: FakeDraftPolicyGateway,
+    events: string[],
+  ): { entered: Promise<void>; hold: Promise<void>; release: () => void } {
+    const entered = deferred();
+    const hold = deferred();
+    const baseApprove = gateway.approveDraftChunk.bind(gateway);
+    gateway.approveDraftChunk = async (sandbox, chunkId, reviewToken) => {
+      const result = await baseApprove(sandbox, chunkId, reviewToken);
+      events.push(`approve:${chunkId}`);
+      if (chunkId === 'chunk-a') {
+        entered.resolve();
+        await hold.promise;
+      }
+      return result;
+    };
+    return { entered: entered.promise, hold: hold.promise, release: () => hold.resolve() };
+  }
+
+  function approve(
+    app: FastifyInstance,
+    agent: Agent,
+    chunkId: string,
+    principal: SessionClaims = OWNER,
+  ) {
+    return withSession(
+      app,
+      principal,
+    )({ method: 'POST', url: decideUrl(agent, chunkId, 'approve'), payload: {} });
+  }
+
+  function composedRuleCount(rules: readonly ApprovedNetworkRule[]): number {
+    return composeEffectiveNetworkPolicy({
+      harness: 'ccbox',
+      agentHosts: [],
+      approvedRules: rules,
+      globalAllow: ['*'],
+    }).network.rules.length;
+  }
+
+  it('two approvals of distinct chunks at the 512 boundary: one records, the second 409s, the composition never exceeds MAX_RULES', async () => {
+    // ccbox baseline = 14 rules; each chunk adds 2. 496 + 14 + 2 = 512 for
+    // chunk-a; chunk-b would be 514.
+    const ctx = await setupLocked({ storedRules: 496, lockWaitMs: 5_000 });
+    const gate = gateChunkA(ctx.gateway, ctx.events);
+    try {
+      const a = approve(ctx.app, ctx.agentA, 'chunk-a');
+      await gate.entered;
+      // A's guard passed (its `list` read), its RPC is inside the gate,
+      // nothing recorded yet.
+      expect(ctx.events).toEqual(['list', 'approve:chunk-a']);
+      expect(ctx.gateway.calls.filter((c) => c.op === 'approveDraftChunk')).toHaveLength(1);
+
+      const b = approve(ctx.app, ctx.agentA, 'chunk-b');
+      // B is past its pre-lock `getDraftPolicy` read. One macrotask turn
+      // later its remaining awaits (getCeiling) are microtasks, so it is
+      // queued at the lock — pre-fix it would already have made its own
+      // budget `list` read here (the check-then-act this closes).
+      await vi.waitFor(() =>
+        expect(ctx.gateway.calls.filter((c) => c.op === 'getDraftPolicy')).toHaveLength(2),
+      );
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(ctx.events).toEqual(['list', 'approve:chunk-a']);
+
+      gate.release();
+      const [resA, resB] = await Promise.all([a, b]);
+      expect(resA.statusCode).toBe(200);
+      expect(resA.json().decision).toBe('approved');
+      expect(resB.statusCode).toBe(409);
+      expect(resB.json()).toEqual({
+        error: {
+          code: 'network_request_rule_budget_exceeded',
+          message:
+            'this request cannot be approved: the composed network policy would exceed its 512-rule budget; removing allowed hosts on the configuration makes room',
+        },
+      });
+      // The content mechanism: only chunk-a's row was recorded; B never
+      // reached the gateway (its guard read A's row and refused).
+      expect(ctx.recordCalls.map((c) => c.chunkId)).toEqual(['chunk-a']);
+      expect(ctx.gateway.calls.filter((c) => c.op === 'approveDraftChunk')).toHaveLength(1);
+      // A's pre-check read, A's RPC, A's re-check read, A's record, then
+      // B's (post-lock) budget read.
+      expect(ctx.events).toEqual(['list', 'approve:chunk-a', 'list', 'record:chunk-a', 'list']);
+      const stored = await ctx.base.listApprovedNetworkRules(ctx.agentA.id);
+      expect(stored).toHaveLength(498);
+      expect(composedRuleCount(stored)).toBe(512);
+    } finally {
+      await ctx.app.close();
+    }
+  });
+
+  it('a lock-wait timeout answers 409 agent_busy and its approval never runs', async () => {
+    const ctx = await setupLocked({ lockWaitMs: 50 });
+    const gate = gateChunkA(ctx.gateway, ctx.events);
+    try {
+      const a = approve(ctx.app, ctx.agentA, 'chunk-a');
+      await gate.entered;
+      const resB = await approve(ctx.app, ctx.agentA, 'chunk-b');
+      expect(resB.statusCode).toBe(409);
+      expect(resB.json()).toEqual({
+        error: {
+          code: 'agent_busy',
+          message: 'a lifecycle operation is in progress; try again shortly',
+        },
+      });
+      // The queued closure was CANCELLED, never deferred: no budget read,
+      // no record, no gateway decision for chunk-b. The single `'list'` is
+      // A's pre-decision guard read — A's pre-record re-check is still
+      // behind the gate and B never reached its own guard read (a second
+      // `'list'` here would mean the cancelled closure ran).
+      expect(ctx.events.filter((e) => e === 'list')).toHaveLength(1);
+      expect(ctx.events).not.toContain('record:chunk-b');
+      expect(ctx.recordCalls).toEqual([]);
+      expect(ctx.gateway.calls.filter((c) => c.op === 'approveDraftChunk')).toHaveLength(1);
+
+      gate.release();
+      const resA = await a;
+      expect(resA.statusCode).toBe(200);
+      expect(ctx.recordCalls.map((c) => c.chunkId)).toEqual(['chunk-a']);
+    } finally {
+      await ctx.app.close();
+    }
+  });
+
+  it('approvals on two different agents do not serialize', async () => {
+    const ctx = await setupLocked({ lockWaitMs: 5_000 });
+    const gate = gateChunkA(ctx.gateway, ctx.events);
+    try {
+      const a = approve(ctx.app, ctx.agentA, 'chunk-a');
+      await gate.entered;
+      // STRANGER owns agent B (seedAgentFixture) — the same approval on the
+      // OTHER agent's lock key completes while A's is held.
+      const resB = await approve(ctx.app, ctx.agentB, 'chunk-b', STRANGER);
+      expect(resB.statusCode).toBe(200);
+      expect(ctx.recordCalls.map((c) => c.chunkId)).toEqual(['chunk-b']);
+
+      gate.release();
+      expect((await a).statusCode).toBe(200);
+    } finally {
+      await ctx.app.close();
+    }
+  });
+
+  it('two approvals that both fit still both record (the lock is not a refusal)', async () => {
+    // 490 + 14 + 2 + 2 = 508 — both fit alone and together.
+    const ctx = await setupLocked({ storedRules: 490, lockWaitMs: 5_000 });
+    try {
+      const first = await approve(ctx.app, ctx.agentA, 'chunk-a');
+      const second = await approve(ctx.app, ctx.agentA, 'chunk-b');
+      expect(first.statusCode).toBe(200);
+      expect(second.statusCode).toBe(200);
+      expect(ctx.recordCalls.map((c) => c.chunkId)).toEqual(['chunk-a', 'chunk-b']);
+      const stored = await ctx.base.listApprovedNetworkRules(ctx.agentA.id);
+      expect(composedRuleCount(stored)).toBe(508);
+    } finally {
+      await ctx.app.close();
+    }
+  });
+
+  it('a pre-lock refusal does not wait for the approval lock', async () => {
+    // A holds the lock; the unsupported-host 400 is decided BEFORE the
+    // acquisition, so it answers immediately instead of 409 agent_busy.
+    const ctx = await setupLocked({ lockWaitMs: 50 });
+    const gate = gateChunkA(ctx.gateway, ctx.events);
+    try {
+      const a = approve(ctx.app, ctx.agentA, 'chunk-a');
+      await gate.entered;
+      const res = await approve(ctx.app, ctx.agentA, 'chunk-unsupported');
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'network_request_unsupported_host');
+      expect(ctx.gateway.calls.filter((c) => c.op === 'approveDraftChunk')).toHaveLength(1);
+      expect(ctx.recordCalls).toEqual([]);
+
+      gate.release();
+      expect((await a).statusCode).toBe(200);
+    } finally {
+      await ctx.app.close();
     }
   });
 });

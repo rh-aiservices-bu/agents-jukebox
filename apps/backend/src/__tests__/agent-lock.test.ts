@@ -12,7 +12,12 @@
  *  the delete-on-idle test assert cleanup directly instead of inferring
  *  it from elapsed time (which passes either way). */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { AgentLockWaitTimeoutError, lockEntryCount, withAgentLock } from '../agents/agent-lock.js';
+import {
+  AgentLockWaitTimeoutError,
+  lockEntryCount,
+  networkApprovalLockKey,
+  withAgentLock,
+} from '../agents/agent-lock.js';
 
 /** A manual promise (the deferred pattern): resolve/reject from the test
  *  body while the code under test awaits the promise. */
@@ -163,5 +168,21 @@ describe('withAgentLock', () => {
 
   it('a settled acquisition leaves no live timer: vitest would flag the 60 s wait as a hanging loop', async () => {
     await withAgentLock('a1', 60_000, async () => {});
+  });
+
+  // #175 — the approve route's key space. A collision with the raw-id
+  // lifecycle key would queue the probe behind the held fn and reject at
+  // its 50 ms bound; the distinct prefixed key runs immediately.
+  it('networkApprovalLockKey is a distinct key space from the lifecycle key', async () => {
+    expect(networkApprovalLockKey('a1')).toBe('network-approval:a1');
+    const gate = deferred();
+    const held = withAgentLock('a1', 5_000, async () => {
+      await gate.promise;
+    });
+    await expect(withAgentLock(networkApprovalLockKey('a1'), 50, async () => 'ok')).resolves.toBe(
+      'ok',
+    );
+    gate.resolve();
+    await held;
   });
 });
