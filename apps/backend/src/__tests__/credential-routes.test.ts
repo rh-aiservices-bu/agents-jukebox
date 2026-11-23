@@ -1451,8 +1451,15 @@ describe('credential DELETE vs credential POST race (#235)', () => {
         url: credUrl(raced.agentA),
         payload: { ...VALID_BODY, name: 'second-key', envVar: 'SECOND_API_KEY' },
       });
-      // One event-loop turn: post-fix the POST is queued behind the DELETE's
-      // held lock; pre-fix its whole create ran here, while the gate is held.
+      // Two event-loop turns: the first is `light-my-request`'s request-body
+      // delivery (it reads the injected payload in a setImmediate); the
+      // second lets the handler clear its pre-lock awaits (session check,
+      // authorization lookup) and register with `withAgentLock`. Post-fix the
+      // POST is then queued behind the DELETE's held lock; pre-fix its whole
+      // create has already run here, while the gate is held. One turn is not
+      // enough: the POST would not have reached the lock, so the pre-fix code
+      // would pass by accident (review r1, case 2).
+      await new Promise((resolve) => setImmediate(resolve));
       await new Promise((resolve) => setImmediate(resolve));
       deleteGate.resolve();
       const [del, post] = await Promise.all([delRes, postRes]);
