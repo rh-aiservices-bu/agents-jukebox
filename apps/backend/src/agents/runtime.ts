@@ -763,11 +763,12 @@ export function createAgentRuntime(deps: {
     }
     if (specApplied) {
       // TOCTOU guard: the env above was composed from the config version
-      // read at the top of this function. Re-read the row now; if a config
-      // PUT bumped the version while the create was in flight, the sandbox
-      // runs the OLDER env — do not stamp the newer version as applied.
-      // Leaving the marker untouched keeps restartRequired true, the safe
-      // direction (the newer env applies on a later recreate).
+      // read at the top of this function. The re-read below narrows the
+      // window; the conditional write (issue #169) closes it — the marker
+      // stamps only the version this create composed. The per-agent lock is
+      // per-process, so a lockless bumper (PUT /api/agents/:id/shared-
+      // providers) can still land inside the window; the refused stamp, not
+      // the lock, is what keeps the marker honest there.
       try {
         const current = await store.getConfig(agent.id);
         if (current.configVersion !== agentConfig.configVersion) {
@@ -778,12 +779,22 @@ export function createAgentRuntime(deps: {
           );
         } else {
           try {
-            const applied = await store.markConfigApplied(agent.id, agent.generation);
-            if (applied === undefined) {
+            const outcome = await store.markConfigApplied(
+              agent.id,
+              agent.generation,
+              agentConfig.configVersion,
+            );
+            if (outcome === undefined) {
               // A no-op write (stale agent row) returns undefined without
               // throwing — warn so the under-report is visible;
               // restartRequired stays true, the safe direction.
               console.warn(`agent create: markConfigApplied wrote no row for agent ${agent.id}`);
+            } else if (!outcome.applied) {
+              console.warn(
+                `agent create: applied marker skipped for agent ${agent.id}: ` +
+                  `the config version moved between the staleness re-read and the write ` +
+                  `(composed v${agentConfig.configVersion})`,
+              );
             }
           } catch (err) {
             // Never fail the start the sandbox already got; the marker under-

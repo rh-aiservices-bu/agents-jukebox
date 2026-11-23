@@ -1155,7 +1155,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           const before = await store.getConfig(req.params.id);
           // TOCTOU note: same assumption as the PATCH/DELETE handlers above
           // (the stamp gate below re-reads the row immediately before the
-          // write; the residual one-round-trip window is issue #169).
+          // write — the cheap first-line guard — and the conditional write
+          // (issue #169) stamps only the version this request wrote,
+          // closing the residual window).
           const config = await store.replaceConfig(req.params.id, v.value);
           if (config === undefined) {
             return reply.code(404).send(AGENT_NOT_FOUND);
@@ -1237,15 +1239,31 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
             // re-check-before-write pattern, network-requests.ts) — the
             // replaceConfig snapshot above predates the live apply and the
             // drift loop (which add up to two extra apply RPCs to this
-            // span), so a `config_version` bump from outside the lock
-            // (the credential DELETE holds no per-agent lock; the create
-            // joined the lock in #176) landing in between must NOT be
-            // stamped applied: its env change is create-time-only and would
-            // otherwise be silenced with no pending signal. The residual
-            // one-round-trip window after this re-read is #169's.
+            // span). The re-read is the cheap first-line guard; #169's
+            // conditional write closes the residual window: the stamp is a
+            // compare-and-set on the version this request wrote
+            // (replaceConfig's RETURNING), so a `config_version` bump
+            // landing between the re-read and the stamp is refused —
+            // nothing written, no compensating bump, `restartRequired`
+            // stays true. The lockless bumper that makes the window real is
+            // `PUT /api/agents/:id/shared-providers` (no withAgentLock; the
+            // credential routes join the lock, #235); withAgentLock is
+            // per-process (agent-lock.ts:106, the chart ships one replica),
+            // so the CAS — not the lock — keeps the marker honest. Locking
+            // that route is out of scope here.
             const freshConfig = await store.getConfig(req.params.id);
             if (freshConfig.restartRequired === false) {
-              await store.markConfigApplied(fresh.agent.id, fresh.agent.generation);
+              const outcome = await store.markConfigApplied(
+                fresh.agent.id,
+                fresh.agent.generation,
+                config.configVersion,
+              );
+              if (outcome !== undefined && !outcome.applied) {
+                req.log.warn(
+                  { agentId: req.params.id, composedVersion: config.configVersion },
+                  'agent config PUT: applied marker skipped — the config version moved after the re-read; restartRequired stays true',
+                );
+              }
             }
           } else {
             // The live apply did not happen (off/starting/stopping/error).

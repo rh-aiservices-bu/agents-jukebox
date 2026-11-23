@@ -470,7 +470,9 @@ export function createMemoryAgentStore(opts?: {
       row.updatedAt = nextTimestamp();
       return { ...row, restartRequired: row.configVersion > row.appliedConfigVersion };
     },
-    async markConfigApplied(id, generation) {
+    // #169 — mirrors the store's compare-and-set: stamps only the version
+    // the caller composed; a moved version writes nothing.
+    async markConfigApplied(id, generation, composedVersion) {
       if (!AGENT_ID_PATTERN.test(id)) {
         return undefined;
       }
@@ -487,11 +489,20 @@ export function createMemoryAgentStore(opts?: {
           updatedAt: nextTimestamp(),
         };
         configById.set(id, created);
-        return { ...created, restartRequired: false };
+        if (composedVersion === 0) {
+          return { applied: true, config: { ...created, restartRequired: false } };
+        }
+        return { applied: false };
       }
-      row.appliedConfigVersion = row.configVersion;
+      if (row.configVersion !== composedVersion) {
+        return { applied: false }; // nothing written — the WHERE mirror
+      }
+      row.appliedConfigVersion = composedVersion;
       row.appliedGeneration = generation;
-      return { ...row, restartRequired: row.configVersion > row.appliedConfigVersion };
+      return {
+        applied: true,
+        config: { ...row, restartRequired: row.configVersion > row.appliedConfigVersion },
+      };
     },
     // #111: mirrors the agent_approved_rules table — one row per (agent,
     // chunk, host, port), recorded after the gateway confirms an approval;
