@@ -816,7 +816,7 @@ describe('/api/admin/network-policy (#91)', () => {
     }
   });
 
-  it('a push that throws answers 200 with an unavailable report and keeps the stored row', async () => {
+  it('a listing failure answers 200 with an unavailable report and keeps the stored row', async () => {
     const push = createFakePolicyPush({
       listAllAgents: async () => {
         throw new Error('agent store down');
@@ -848,6 +848,48 @@ describe('/api/admin/network-policy (#91)', () => {
         allowedHosts: ['github.com'],
         updatedBy: 'admin-sub',
       });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a throw escaping the push module answers 200 with an unavailable report and keeps the stored row', async () => {
+    // The handler's own try/catch is the net for a throw `runPolicyPush`
+    // does not swallow (a sweep/per-candidate throw is caught inside the
+    // module). The injected clock is read outside every module-level try,
+    // so this reaches the handler branch.
+    const push = createFakePolicyPush({
+      now: () => {
+        throw new Error('clock exploded');
+      },
+    });
+    const { app, store } = await setup({ push });
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: PATH,
+        payload: { mode: 'allowlist', allowedHosts: ['github.com'], blockedHosts: [] },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({
+        push: {
+          status: 'unavailable',
+          candidates: 0,
+          applied: 0,
+          notApplied: 0,
+          truncated: false,
+          agents: [],
+        },
+      });
+      expect(store.current()).toMatchObject({
+        mode: 'allowlist',
+        allowedHosts: ['github.com'],
+        updatedBy: 'admin-sub',
+      });
+      expect(push.calls).toEqual([]);
     } finally {
       await app.close();
     }

@@ -19,9 +19,10 @@
 // Two independent bounds stop STARTING new pushes; whichever trips first
 // wins: the count (`maxAgents`) and the wall clock (`budgetMs`, measured
 // through the injectable `now`). The unattempted tail is reported
-// `skipped` with the bound that stopped it — never silently dropped — and
-// the route's `route.timeoutSeconds` arithmetic (values.yaml) assumes
-// sweep ≤ GATEWAY_RPC_TIMEOUT_MS + budget + one in-flight batch.
+// `skipped` with the bound that stopped it — never silently dropped. The
+// `route.timeoutSeconds` arithmetic (values.yaml) owns the wall clock:
+// `budgetMs` bounds STARTS, not completion, and one started attempt can
+// run ~47 s (~107 s if both approval-drift re-apply rounds fire).
 //
 // Per-agent isolation: one try/catch per candidate, so a throw never
 // aborts the pool. `failed` is the only outcome that writes — the honest
@@ -46,8 +47,19 @@ export const POLICY_PUSH_CONCURRENCY = 4;
 
 // The per-candidate lock-wait override: an incident push must not queue
 // 30 s behind a lifecycle holder per agent. A busy agent is reported and
-// skipped — its holder converges anyway (a config save composes the new
-// ceiling; the invalidate already ran before the push).
+// skipped — it converges through the holder: a config save re-composes
+// after the invalidate (its drift re-apply picks the new ceiling up), and
+// a create/recreate composes the ceiling inside its own composition. A
+// start of an existing stopped sandbox composes nothing, but such an
+// agent was not running at the sweep, so it is never a candidate.
+// Two narrow non-converging windows remain, both reported `busy`:
+// (a) a create/recreate holder whose ceiling read predated the
+// invalidate, and (b) a config-save holder whose drift re-apply failed —
+// each keeps the old rules until its next create/recreate/config save
+// (the one-round-trip class of #169/#179). Separately, a failed ceiling
+// refresh after the invalidate serves the last-known (pre-save) ceiling
+// for up to the 15 s TTL while this report may say `applied`; the next
+// compose converges (the #91 warm-serve semantics).
 export const POLICY_PUSH_LOCK_WAIT_MS = 2_000;
 
 export type PolicyPushOutcome = 'applied' | 'failed' | 'busy' | 'gone' | 'not_running' | 'skipped';
@@ -99,7 +111,10 @@ export interface PolicyPushDeps {
   now?: () => number;
 }
 
-function unavailableReport(): PolicyPushReport {
+/** The synthesized "could not list / could not push" report: zero
+ *  candidates, no compose call. Also the route's net for a throw that
+ *  escapes `runPolicyPush` (the save itself always lands). */
+export function unavailableReport(): PolicyPushReport {
   return {
     status: 'unavailable',
     candidates: 0,

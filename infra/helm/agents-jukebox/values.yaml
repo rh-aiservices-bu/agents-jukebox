@@ -264,8 +264,9 @@ networkPolicy:
   # before the PUT answers. `maxAgents` caps how many pushes START (the
   # rest are reported `skipped`); `budgetMs` caps the wall clock for
   # STARTING new pushes (a started push runs to completion). Both are
-  # deploy-time only (no runtime admin surface) and must keep the
-  # route.timeoutSeconds arithmetic below inside its value.
+  # deploy-time only (no runtime admin surface); see the
+  # route.timeoutSeconds arithmetic below before raising either —
+  # `budgetMs` is the term that moves the wall clock.
   push:
     maxAgents: 100
     budgetMs: 45000
@@ -384,13 +385,23 @@ route:
   # summed formula — it is not scaled automatically from those values.
   #
   # #192: an admin network-policy PUT pushes the new ceiling to every
-  # running agent before answering; the worst case is:
-  #   status sweep            <= GATEWAY_RPC_TIMEOUT_MS/1000 (15s)
+  # running agent before answering. networkPolicy.push.budgetMs bounds
+  # STARTING pushes only — a started push always runs to completion — so
+  # the worst case is:
+  #   status sweep            <= GATEWAY_RPC_TIMEOUT_MS/1000 (15s per page)
   # + push start budget       <= networkPolicy.push.budgetMs/1000 (45s)
-  # + last in-flight batch    <= GATEWAY_RPC_CREATE_TIMEOUT_MS/1000 (30s)
+  # + last attempt            <= 47s common case (2s lock wait + 15s
+  #                              statusOf + 30s applyNetworkPolicy), up to
+  #                              107s if both approval-drift re-apply
+  #                              rounds fire (2 x 30s more)
   # + DB/serialization        ~= 1s
   # ---------------------------------------------
-  #                          ~= 91s worst case (< this value).
-  # Raising either networkPolicy.push knob must keep that sum inside this
-  # value; it is not scaled automatically.
+  #                          ~= 108s common case (< this value); the
+  #                          pathological-drift attempt exceeds 130s.
+  # The safe budget ceiling with a single-page sweep is ~67s
+  # (130 - 15 - 47 - 1); each additional sweep page adds 15s, lowering it.
+  # When the Route timeout fires, the admin sees a 504 while the push keeps
+  # running server-side — the save already landed, so no data is lost.
+  # Raising maxAgents does not add to this sum (the budget bounds starts),
+  # but neither knob is scaled automatically.
   timeoutSeconds: 130

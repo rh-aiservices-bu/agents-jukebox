@@ -69,6 +69,18 @@ const PUSH_PARTIAL = {
   ],
 };
 
+const PUSH_PARTIAL_SINGLE = {
+  status: 'partial',
+  candidates: 2,
+  applied: 1,
+  notApplied: 1,
+  truncated: false,
+  agents: [
+    { id: 'agent-a', name: 'agent-a', outcome: 'busy' },
+    { id: 'agent-b', name: 'agent-b', outcome: 'applied' },
+  ],
+};
+
 const PUSH_UNAVAILABLE = {
   status: 'unavailable',
   candidates: 0,
@@ -257,6 +269,29 @@ describe('GlobalNetworkPolicySection', () => {
     // The saved form still shows the stored document; no save error.
     expect(screen.getByText('github.com')).toBeInTheDocument();
     expect(screen.queryByText('The network policy could not be saved.')).not.toBeInTheDocument();
+  });
+
+  it('a partial push with one agent uses the singular in the toast and the Alert', async () => {
+    stubApi({
+      'GET /api/admin/network-policy': { status: 200, body: SAVED },
+      'PUT /api/admin/network-policy': {
+        status: 200,
+        body: { ...SAVED, push: PUSH_PARTIAL_SINGLE },
+      },
+    });
+    renderWithToasts(<GlobalNetworkPolicySection />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
+    expect(
+      await screen.findByText('Saved, but 1 running agent did not receive the new policy'),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        'Global network policy saved — 1 running agent did not receive the new policy',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('agent-a — busy — another operation is in progress'),
+    ).toBeInTheDocument();
   });
 
   it('an unavailable push renders its own warning Alert (the save itself landed)', async () => {

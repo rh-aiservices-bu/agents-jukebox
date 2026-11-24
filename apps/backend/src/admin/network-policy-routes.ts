@@ -22,7 +22,12 @@ import type { FastifyInstance } from 'fastify';
 import { callerFromRequest } from '../agents/access.js';
 import type { NetworkCeilingProvider } from '../policy/network-ceiling.js';
 import type { NetworkPolicyStore } from './network-policy-store.js';
-import { type PolicyPushDeps, type PolicyPushReport, runPolicyPush } from './policy-push.js';
+import {
+  type PolicyPushDeps,
+  type PolicyPushReport,
+  runPolicyPush,
+  unavailableReport,
+} from './policy-push.js';
 import { adminRouteErrorHandlerFor } from './routes.js';
 import { parseUpdateGlobalNetworkPolicyBody } from './validation.js';
 
@@ -104,14 +109,7 @@ export function registerNetworkPolicyRoutes(
         push = await runPolicyPush({ ...deps.push, log: req.log });
       } catch (err) {
         req.log.error({ err }, 'admin network policy: push failed');
-        push = {
-          status: 'unavailable',
-          candidates: 0,
-          applied: 0,
-          notApplied: 0,
-          truncated: false,
-          agents: [],
-        };
+        push = unavailableReport();
       }
       req.log.info(
         {

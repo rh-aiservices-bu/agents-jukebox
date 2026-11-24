@@ -195,7 +195,7 @@ export function GlobalNetworkPolicySection() {
       } else if (saved.push?.status === 'partial') {
         addNotification({
           variant: 'warning',
-          title: `Global network policy saved — ${saved.push.notApplied} running agents did not receive the new policy`,
+          title: `Global network policy saved — ${agentCount(saved.push.notApplied)} did not receive the new policy`,
         });
       } else {
         // No report (a pre-#192 backend) or an unavailable sweep: the save
@@ -394,7 +394,7 @@ export function GlobalNetworkPolicySection() {
             variant="warning"
             isInline
             isLiveRegion
-            title={`Saved, but ${pushReport.notApplied} running agents did not receive the new policy`}
+            title={`Saved, but ${agentCount(pushReport.notApplied)} did not receive the new policy`}
           >
             <List>
               {pushReport.agents

@@ -9,9 +9,11 @@ credential env var names and profile binaries, #70) · **live-verified
 **amended 2026-11-11** (§ Amendment: credential hosts under the admin
 network ceiling, #177) · **amended 2026-11-12** (post-probe verdict: the
 provider profile governs connect-time egress; the console ceiling
-checks are load-bearing enforcement) · **amended 2026-11-23** (§
-Amendment: credential DELETE lock join, #235) · verification remains open
-for 10.6/10.7 (#112, #113)
+checks are load-bearing enforcement) · **amended 2026-11-21** (§
+Amendment: agent delete releases its relayed credentials, #176) ·
+**amended 2026-11-23** (§ Amendment: credential DELETE lock join, #235;
+approved-rule revoke, #193; live admin ceiling push, #192) · verification
+remains open for 10.6/10.7 (#112, #113)
 
 ## Context
 
