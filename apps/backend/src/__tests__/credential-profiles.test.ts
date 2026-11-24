@@ -4,14 +4,15 @@
 // no-value channel (the function takes no `value` by construction).
 // Drift guards against `infra/openshell/profiles/*.yaml` live in
 // `profiles-consistency.test.ts` (#70) and are not duplicated here.
-import type { Harness } from '@agents-jukebox/shared';
+import type { Harness, HarnessProfileTemplate } from '@agents-jukebox/shared';
 import { HARNESS_BINARIES } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
-import type { CredentialProfileInput } from '../credentials/profiles.js';
+import type { CredentialProfileInput, RegenerationInput } from '../credentials/profiles.js';
 import {
   AUTH_STYLE_BY_HARNESS,
   credentialProviderName,
   generateCredentialProfile,
+  regenerateCredentialProfile,
 } from '../credentials/profiles.js';
 import type { ProfileInit } from '../gateway/client.js';
 import {
@@ -174,5 +175,140 @@ describe('generateCredentialProfile', () => {
     const sentinel = 'sk-sentinel-value-known-only-to-this-test';
     const profile = generateCredentialProfile(input());
     expect(JSON.stringify(profile)).not.toContain(sentinel);
+  });
+});
+
+// #191 — the ONE composition used by the create route, the refresh and the
+// needs-re-entry marker. Pure: takes no `value`; the template is re-validated
+// here and an invalid stored template degrades to the generated base.
+describe('regenerateCredentialProfile', () => {
+  function regenInput(overrides: Partial<RegenerationInput> = {}): RegenerationInput {
+    return {
+      harness: 'qcbox',
+      providerName: 'aj-01234567-89ab-cdef-8000-000000000001',
+      credentialName: 'maas-key',
+      envVar: 'OPENAI_API_KEY',
+      hosts: ['maas.example.com'],
+      profileTemplate: null,
+      ...overrides,
+    };
+  }
+
+  const TEMPLATE: HarnessProfileTemplate = {
+    displayName: 'Claude Code profile',
+    description: 'catalog-supplied',
+    category: 'agent',
+    inferenceCapable: false,
+    binaries: [{ path: '/usr/local/bin/claude' }],
+    credentials: [
+      { name: 'api_key', authStyle: 'bearer', headerName: 'authorization', required: true },
+    ],
+    endpoints: [{ port: 8443, path: '/api/**', access: 'read-only' }],
+  };
+
+  it('without a template returns the exact generateCredentialProfile object', () => {
+    const result = regenerateCredentialProfile(regenInput({ profileTemplate: null }));
+    expect(result).toEqual({
+      profile: generateCredentialProfile({
+        harness: 'qcbox',
+        providerName: 'aj-01234567-89ab-cdef-8000-000000000001',
+        credentialName: 'maas-key',
+        envVar: 'OPENAI_API_KEY',
+        hosts: ['maas.example.com'],
+      }),
+      templateIgnored: false,
+    });
+  });
+
+  it('profileTemplate undefined is the same no-template path', () => {
+    const result = regenerateCredentialProfile(regenInput({ profileTemplate: undefined }));
+    expect(result.templateIgnored).toBe(false);
+    expect(result.profile.displayName).toBe('agent credential maas-key');
+    expect(result.profile.binaries).toEqual(HARNESS_BINARIES.qcbox.map((path) => ({ path })));
+  });
+
+  it('a valid template is the base: its fields win, the env var and hosts stay request-driven', () => {
+    const result = regenerateCredentialProfile(
+      regenInput({
+        profileTemplate: TEMPLATE,
+        hosts: ['a.example.com', 'b.example.com'],
+        envVar: 'ANTHROPIC_AUTH_TOKEN',
+      }),
+    );
+    expect(result.templateIgnored).toBe(false);
+    expect(result.profile).toMatchObject({
+      id: 'aj-01234567-89ab-cdef-8000-000000000001',
+      displayName: 'Claude Code profile',
+      description: 'catalog-supplied',
+      category: ProviderProfileCategory.AGENT,
+      inferenceCapable: false,
+      binaries: [{ path: '/usr/local/bin/claude' }],
+    });
+    expect(result.profile.credentials).toEqual([
+      expect.objectContaining({ envVars: ['ANTHROPIC_AUTH_TOKEN'] }),
+    ]);
+    expect(result.profile.endpoints.map((endpoint) => endpoint.host)).toEqual([
+      'a.example.com',
+      'b.example.com',
+    ]);
+    expect(result.profile.endpoints[0]).toMatchObject({ port: 8443, path: '/api/**' });
+  });
+
+  it('a template cannot add hosts: one endpoint per stored host, in order', () => {
+    const result = regenerateCredentialProfile(
+      regenInput({
+        hosts: ['first.example.com', 'second.example.com'],
+        profileTemplate: TEMPLATE,
+      }),
+    );
+    expect(result.profile.endpoints).toHaveLength(2);
+    expect(result.profile.endpoints.map((endpoint) => endpoint.host)).toEqual([
+      'first.example.com',
+      'second.example.com',
+    ]);
+  });
+
+  it('an invalid stored template returns the base with a field-path reason', () => {
+    const result = regenerateCredentialProfile(
+      regenInput({ profileTemplate: { credentials: [{ envVars: ['X'] }] } }),
+    );
+    expect(result.templateIgnored).toBe(true);
+    expect(result.reason).toMatch(/profileTemplate\./);
+    expect(result.profile).toEqual(
+      generateCredentialProfile({
+        harness: 'qcbox',
+        providerName: 'aj-01234567-89ab-cdef-8000-000000000001',
+        credentialName: 'maas-key',
+        envVar: 'OPENAI_API_KEY',
+        hosts: ['maas.example.com'],
+      }),
+    );
+  });
+
+  it('the input type carries exactly the six no-value keys', () => {
+    const input = regenInput({ profileTemplate: TEMPLATE });
+    expect(Object.keys(input).sort()).toEqual([
+      'credentialName',
+      'envVar',
+      'harness',
+      'hosts',
+      'profileTemplate',
+      'providerName',
+    ]);
+    expect(input).not.toHaveProperty('value');
+  });
+
+  it('every produced credential entry carries only the env-var name, never a value', () => {
+    const sentinel = 'sk-sentinel-value-known-only-to-this-test';
+    for (const template of [null, TEMPLATE]) {
+      const result = regenerateCredentialProfile(
+        regenInput({ envVar: 'ANTHROPIC_AUTH_TOKEN', profileTemplate: template }),
+      );
+      expect(result.profile.credentials).not.toHaveLength(0);
+      for (const credential of result.profile.credentials) {
+        expect(credential.envVars).toEqual(['ANTHROPIC_AUTH_TOKEN']);
+      }
+      expect(JSON.stringify(result.profile)).not.toContain(sentinel);
+    }
   });
 });

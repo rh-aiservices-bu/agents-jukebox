@@ -26,7 +26,11 @@ import {
   loadAuthConfig,
 } from './auth/index.js';
 import { DEFAULT_HARNESS_CATALOG, loadConfig, resolveStaticDir } from './config.js';
-import { bindCredentialStore, credentialProviderName } from './credentials/index.js';
+import {
+  bindCredentialStore,
+  credentialProviderName,
+  refreshCredentialProfiles,
+} from './credentials/index.js';
 import { deriveCredentialHosts } from './credentials/store.js';
 import {
   clearManifestTier,
@@ -259,6 +263,17 @@ async function run(): Promise<void> {
     // the same ceiling provider and the gateway history slice.
     admin: {
       harnessStore,
+      // #191 — the catalog-PUT regeneration hook: one list + per-credential
+      // update through the same composition the create path uses. No new store
+      // instance (gateway above, credentialStore, agentStore).
+      refreshHarnessProfiles: async (harness, profileTemplate, log) =>
+        refreshCredentialProfiles({
+          gateway,
+          rows: await credentialStore.listForHarness(harness),
+          templateFor: () => profileTemplate,
+          bumpConfigVersion: (agentId) => agentStore.bumpConfigVersion(agentId),
+          log,
+        }),
       networkPolicy: {
         store: networkPolicyStore,
         networkCeiling,

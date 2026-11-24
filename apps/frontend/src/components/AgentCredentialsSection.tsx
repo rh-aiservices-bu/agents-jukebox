@@ -27,8 +27,9 @@ import {
   ModalHeader,
   Spinner,
   Timestamp,
+  Tooltip,
 } from '@patternfly/react-core';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNotifications } from '../contexts/NotificationContext';
 import { deleteAgentCredential, listAgentCredentials, mapCredentialError } from '../lib/agentApi';
 import { ApiError } from '../lib/api';
@@ -46,6 +47,31 @@ type ModalState =
   | { kind: 'none' }
   | { kind: 'credential'; mode: CredentialModalMode }
   | { kind: 'confirm'; credential: AgentCredential };
+
+export const PROFILE_OUT_OF_DATE_LABEL = 'Profile out of date';
+export const PROFILE_OUT_OF_DATE_TOOLTIP =
+  "The agent's harness profile changed and could not be refreshed. Replace the credential to re-enter its value.";
+
+/** #191 — a sibling-ref Tooltip on a focusable wrapper, NEVER a child-cloning
+ *  Tooltip (a child-cloning Tooltip remounts its trigger and breaks focus —
+ *  AgentLifecycleActions.tsx:88-105, AgentAllowedHostsSection.tsx:77-79). */
+function ProfileOutOfDateMarker() {
+  const triggerRef = useRef<HTMLSpanElement>(null);
+  return (
+    <>
+      <span
+        ref={triggerRef}
+        // biome-ignore lint/a11y/noNoninteractiveTabindex: the focusable wrapper is the only way keyboard users reach the tooltip text (the sibling-ref Tooltip sets aria-describedby on it); the visible label text stays the primary affordance.
+        tabIndex={0}
+      >
+        <Label color="orange" isCompact>
+          {PROFILE_OUT_OF_DATE_LABEL}
+        </Label>
+      </span>
+      <Tooltip triggerRef={triggerRef} content={PROFILE_OUT_OF_DATE_TOOLTIP} />
+    </>
+  );
+}
 
 export function AgentCredentialsSection({
   agentId,
@@ -168,7 +194,7 @@ export function AgentCredentialsSection({
                   <DataListItemCells
                     dataListCells={[
                       <DataListCell key="name" id={nameId}>
-                        {cred.name}
+                        {cred.name} {cred.needsReEntry === true && <ProfileOutOfDateMarker />}
                       </DataListCell>,
                       <DataListCell key="envVar">{cred.envVar}</DataListCell>,
                       <DataListCell key="hosts">

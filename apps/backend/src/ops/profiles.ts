@@ -290,6 +290,14 @@ function normalize(profile: ProfileInit): ProfileInit {
   };
 }
 
+/** #191 — the ONE definition of "in sync": every `ProfileInit` field except
+ *  the server-set `resourceVersion`. Shared by `ops status`/`profiles`, the
+ *  credential-profile refresh and the credential-list marker, so they cannot
+ *  disagree. */
+export function profileContentEquals(a: ProfileInit, b: ProfileInit): boolean {
+  return isDeepStrictEqual(normalize(a), normalize(b));
+}
+
 /** The source string the import/update payload carries — never shown to
  * the operator beyond the id (the ops CLI prints ids and counts only). */
 const IMPORT_SOURCE = 'dev-install';
@@ -320,7 +328,7 @@ function planPlatformProfiles(live: ProfileLive[], desired: ProfileInit[]): Prof
     const existing = liveById.get(profile.id);
     if (existing === undefined) {
       plan.toImport.push(profile);
-    } else if (isDeepStrictEqual(normalize(existing), normalize(profile))) {
+    } else if (profileContentEquals(existing, profile)) {
       plan.unchanged.push(profile.id);
     } else {
       plan.toUpdate.push({ id: profile.id, profile, resourceVersion: existing.resourceVersion });

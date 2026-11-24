@@ -518,6 +518,43 @@ mid-rollout silently changes what's live for in-flight sandboxes with
 no operator in the loop; re-seeding stays a decision someone makes, not
 a side effect of a deploy.
 
+## Re-converging relayed credential profiles (#191)
+
+A console upgrade that changes the compiled `HARNESS_BINARIES` table
+(`packages/shared/src/harness-binaries.ts`) drifts every existing relayed
+credential's `aj-<uuid>` platform profile: the profile was composed at
+credential creation and nothing re-pushes it on its own. The same is true
+after a failed refresh. An admin harness `profileTemplate` PUT refreshes its
+harness's credential profiles automatically in the same request; the bulk
+repair is the ops command:
+
+```sh
+oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
+  node apps/backend/dist/ops/cli.js credential-profiles
+```
+
+It re-composes each credential profile from the stored row (`env_var`,
+`hosts`, the `aj-<uuid>` identity), the harness catalog's current template
+and the compiled binaries, then converges the gateway — content compare,
+`updatePlatformProfile` with the live `resourceVersion`, import only when a
+profile is missing. It prints
+`credential-profiles: updated N, imported N, unchanged N, failed N` plus the
+profile ids (never a body, a template or a value), warns on stderr with the
+harness, profile id and a short code for each failed row and for a
+`config_version` bump it could not write, exits 1 when any profile failed
+(re-running converges the remainder), takes no stdin and no flags, and
+is **never wired into startup** (the operator-invoked doctrine above applies).
+It never touches `m8-*`, `github-https` or the six committed profiles — only
+the credentials' own `aj-*` ids are in scope.
+
+A successful refresh bumps the owning agents' `config_version`, so the
+restart banner prompts a recreate: per the sandbox-create snapshot (W0
+probe, 2026-11-24) a refreshed profile applies to a running sandbox only at
+its next create/recreate. A credential whose refresh failed stays on the
+agent's credential list with `needsReEntry: true` (see
+[`api.md`](api.md#get-apiagentsidcredentials)); the user repairs it with the
+section's Replace action (delete + create re-enters the value).
+
 There is no equivalent step for agent sandboxes (#80, ADR-010
 amendment): an agent's create request is composed inline, from the
 harness catalog and the shared-env ConfigMap, at the moment the sandbox

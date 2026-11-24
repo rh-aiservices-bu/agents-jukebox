@@ -10,6 +10,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- credentials: relayed credential platform profiles are no longer frozen at
+  creation (#191, M15). An admin `profileTemplate` PUT for a harness
+  re-generates and pushes every existing credential profile of that harness
+  in the same request (content compare; `updatePlatformProfile` with the live
+  `resourceVersion`; import only when the live profile is missing; the PUT
+  still answers the stored catalog row and never a report), a new
+  `ops/cli.js credential-profiles` command converges `HARNESS_BINARIES` drift
+  after a console upgrade (ids/counts only, exit 1 on failures, no
+  stdin/flags, never wired into startup), and `GET
+  /api/agents/:id/credentials` gains a derived `needsReEntry` boolean (also
+  `AgentCredential` in `packages/shared`) rendered as a "Profile out of date"
+  label: `true` means the live profile no longer matches the current
+  composition (drifted or missing) and the user must replace the credential to
+  re-enter its value. No stored column, no migration; a failed refresh is an
+  id-only log line plus the marker, never `restartRequired` alone.
 - agents: kept volumes (`DELETE /api/agents/:id?deleteData=false`) are now
   bounded, visible and reclaimable (#143, M15). A keep-data delete is
   refused with `409 kept_volume_limit_reached` when the agent OWNER

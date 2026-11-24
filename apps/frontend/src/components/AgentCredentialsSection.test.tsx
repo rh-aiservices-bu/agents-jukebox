@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useNotifications } from '../contexts/NotificationContext';
 import { stubApi } from '../test/api';
 import { renderWithProviders } from '../test/renderWithProviders';
-import { AgentCredentialsSection } from './AgentCredentialsSection';
+import { AgentCredentialsSection, PROFILE_OUT_OF_DATE_LABEL } from './AgentCredentialsSection';
 import { AlertToastGroup } from './AlertToastGroup';
 
 const AGENT_ID = '11111111-1111-4111-8111-111111111111';
@@ -138,6 +138,52 @@ describe('AgentCredentialsSection', () => {
     renderSection();
     const host = await screen.findByText('github.com');
     expect(host.closest('.pf-v6-c-label')).not.toBeNull();
+  });
+
+  it('a drifted credential shows the Profile out of date label on a focusable wrapper', async () => {
+    stubApi({
+      [`GET /api/agents/${AGENT_ID}/credentials`]: {
+        status: 200,
+        body: [{ ...CRED, needsReEntry: true }],
+      },
+    });
+    renderSection();
+    const labelText = await screen.findByText(PROFILE_OUT_OF_DATE_LABEL);
+    // The marker is a PatternFly Label, not bare text.
+    expect(labelText.closest('.pf-v6-c-label')).not.toBeNull();
+    // The tooltip trigger is the focusable sibling-ref wrapper.
+    expect(labelText.closest('span[tabindex="0"]')).not.toBeNull();
+  });
+
+  it('an in-sync credential renders no marker', async () => {
+    stubApi({
+      [`GET /api/agents/${AGENT_ID}/credentials`]: {
+        status: 200,
+        body: [{ ...CRED, needsReEntry: false }],
+      },
+    });
+    renderSection();
+    await screen.findByText('github-token');
+    expect(screen.queryByText(PROFILE_OUT_OF_DATE_LABEL)).toBeNull();
+  });
+
+  it('a credential without the derived field renders no marker', async () => {
+    stubApi({ [`GET /api/agents/${AGENT_ID}/credentials`]: { status: 200, body: [CRED] } });
+    renderSection();
+    await screen.findByText('github-token');
+    expect(screen.queryByText(PROFILE_OUT_OF_DATE_LABEL)).toBeNull();
+  });
+
+  it('a shared reader sees the marker (state, not a control) with no Replace', async () => {
+    stubApi({
+      [`GET /api/agents/${AGENT_ID}/credentials`]: {
+        status: 200,
+        body: [{ ...CRED, needsReEntry: true }],
+      },
+    });
+    renderSection(false);
+    expect(await screen.findByText(PROFILE_OUT_OF_DATE_LABEL)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Replace' })).toBeNull();
   });
 
   it('a credentials GET failure shows an inline error whose Retry re-fetches', async () => {

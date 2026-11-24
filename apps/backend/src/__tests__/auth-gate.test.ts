@@ -24,7 +24,7 @@ import {
   withSession,
 } from './helpers/auth.js';
 import { createFakeCredentialGateway, createMemoryCredentialStore } from './helpers/credentials.js';
-import { createMemoryHarnessStore } from './helpers/harnesses.js';
+import { createFakeHarnessProfileRefresh, createMemoryHarnessStore } from './helpers/harnesses.js';
 import { createMemoryNetworkPolicyStore } from './helpers/network-policy.js';
 // #192 — the network-policy route block's REQUIRED push deps.
 import { createFakePolicyPush } from './helpers/policy-push.js';
@@ -96,6 +96,7 @@ async function createEnumerationApp(): Promise<FastifyInstance> {
     // #91 — the global network policy routes (in-memory store, env fallback)
     // so the sentinel-url assertion below covers them.
     admin: {
+      refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
       harnessStore: createMemoryHarnessStore(),
       networkPolicy: {
         store: createMemoryNetworkPolicyStore(),

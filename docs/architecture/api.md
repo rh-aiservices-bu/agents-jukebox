@@ -892,10 +892,30 @@ Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner:
 false })`.
 
 Success: 200 `AgentCredential[]` (`packages/shared/src/agents.ts`) —
-`{ id, name, envVar, hosts, createdAt }`, ordered `createdAt, name`.
-The list is the reference rows only: the gateway-side provider name and
-the credential value are never returned (`AgentCredential` carries no
-`providerName` and no `value` field — pinned by a unit test).
+`{ id, name, envVar, hosts, createdAt, needsReEntry? }`, ordered
+`createdAt, name`. The list is the reference rows only: the gateway-side
+provider name and the credential value are never returned
+(`AgentCredential` carries no `providerName` and no `value` field — pinned
+by a unit test).
+
+`needsReEntry` (#191) is **derived at read time**, never stored: the live
+platform profile of each credential (`aj-<uuid>`) is compared by content
+(ignoring `resourceVersion`) against the profile the current composition
+would generate (the stored row + the harness catalog's profile template +
+the compiled `HARNESS_BINARIES`). Three states:
+
+- `true` — the live profile drifted or is missing; the credential cannot
+  work and the user must replace it (delete + create re-enters the value),
+  or an operator converges (`ops/cli.js credential-profiles`).
+- `false` — the live profile is in sync.
+- **absent** — the derivation did not run.
+
+A platform-profile or harness-catalog read failure answers **200** with the
+rows unmarked and one warn (never a 500 — the reference rows stay readable
+during a gateway outage); the next successful list corrects the marker. Zero
+credentials make no gateway call. Cost: one paginated platform-profile list
+per non-empty read — no write, no cache. A failed refresh is signalled by
+this marker plus an ids-only log line, never by `restartRequired` alone.
 
 Errors: 401; 404 `agent_not_found`; 500.
 
@@ -941,7 +961,8 @@ auth re-run). A create queued past `AGENT_LOCK_WAIT_TIMEOUT_MS` answers
 (#176).
 
 Success: 201 `AgentCredential` (`{ id, name, envVar, hosts,
-createdAt }` — no `value`, no `providerName`).
+createdAt }` — no `value`, no `providerName`, and no `needsReEntry`: the
+derived marker exists only on the list response, #191).
 
 Rotation = delete + create (no rotate endpoint, no provider update
 path — `infra/dev-install/providers.md` § 4b is operator-only).

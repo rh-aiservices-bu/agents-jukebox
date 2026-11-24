@@ -207,6 +207,13 @@ export interface AgentCredential {
   envVar: string; // placeholder env var the harness sees
   hosts: string[]; // exact hostnames, lowercase
   createdAt: string; // ISO
+  /** #191 — present on the LIST response when the derivation ran: `true` = the
+   *  live platform profile no longer matches the current regeneration (drifted
+   *  or missing), so the credential cannot work and the user must replace it
+   *  (or an operator converges). `false` = in sync. Absent when the derivation
+   *  did not run (the create response, or the platform-profile / catalog read
+   *  failed and the rows came back unmarked). */
+  needsReEntry?: boolean;
 }
 
 export interface CreateCredentialRequest {

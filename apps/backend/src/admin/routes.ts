@@ -7,21 +7,37 @@
 // check (api.md § Conventions). Error bodies are the unified
 // `{ error: { code, message } }` shape (`agents/access.ts:18`); log lines
 // carry the harness key and the changed field NAMES, never the payload.
+import { isDeepStrictEqual } from 'node:util';
+
 import {
   HARNESS_NAMES,
   type Harness,
   type HarnessCatalogEntry,
+  type HarnessProfileTemplate,
   parseImagePin,
 } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import { type AgentErrorBody, agentError } from '../agents/access.js';
+import type { CredentialRefreshLog, ProfileRefreshReport } from '../credentials/refresh.js';
 import { HarnessExistsError } from '../db/index.js';
 import type { HarnessStore } from './store.js';
 import { parseCreateHarnessBody, parseUpdateHarnessBody } from './validation.js';
 
+/** #191 — the catalog-PUT regeneration hook: regenerate and push every
+ *  existing credential profile of one harness (index.ts composes it from
+ *  `refreshCredentialProfiles`). REQUIRED inside the optional `admin` block
+ *  (the `credentialMaxPerAgent` precedent, credentials/routes.ts:91-94): a
+ *  forgotten wiring must be a compile error, not a silently frozen profile. */
+export type HarnessProfileRefresh = (
+  harness: Harness,
+  profileTemplate: HarnessProfileTemplate | null,
+  log: CredentialRefreshLog,
+) => Promise<ProfileRefreshReport>;
+
 export interface AdminRouteDeps {
   harnessStore: HarnessStore;
+  refreshHarnessProfiles: HarnessProfileRefresh;
 }
 
 const INVALID_BODY: AgentErrorBody = agentError(
@@ -63,7 +79,7 @@ function harnessKeyOrUndefined(key: string): Harness | undefined {
 }
 
 export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps): void {
-  const { harnessStore } = deps;
+  const { harnessStore, refreshHarnessProfiles } = deps;
 
   // 1. Enabled-only read — the create modal's list (any session; invariant 4
   // is the global gate, which runs before this handler).
@@ -148,6 +164,35 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
       const row = await harnessStore.updateHarness(key, parsed.value);
       if (row === undefined) {
         return reply.code(404).send(HARNESS_NOT_FOUND);
+      }
+      // #191 — an effective `profileTemplate` change regenerates every existing
+      // credential profile of this harness. Only that field is a profile input
+      // (binaries come from HARNESS_BINARIES, not the image pin). The refresh
+      // happens AFTER the DB update commits; a crash in between leaves the drift
+      // for the marker + the next converge. The answer stays today's row.
+      if (
+        parsed.value.profileTemplate !== undefined &&
+        !isDeepStrictEqual(existing.profileTemplate ?? null, row.profileTemplate ?? null)
+      ) {
+        try {
+          const report = await refreshHarnessProfiles(key, row.profileTemplate ?? null, req.log);
+          req.log.info(
+            {
+              harness: key,
+              updated: report.updated,
+              imported: report.imported,
+              unchanged: report.unchanged,
+              failed: report.failed,
+            },
+            'harness catalog profile template change: credential profiles refreshed',
+          );
+        } catch (err) {
+          // Never fail the PUT: the catalog edit landed, the drift is visible.
+          req.log.error(
+            { harness: key, err },
+            'harness catalog profile template change: credential profile refresh failed',
+          );
+        }
       }
       req.log.info(
         { harness: key, fields: Object.keys(parsed.value) },

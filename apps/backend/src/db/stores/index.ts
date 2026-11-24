@@ -8,6 +8,7 @@ export {
 export {
   AgentCredentialLimitError,
   AgentCredentialNameTakenError,
+  type AgentCredentialRefreshRow,
   type AgentCredentialRowInput,
   deleteAgentCredential,
   getAgentCredential,
@@ -15,6 +16,7 @@ export {
   insertAgentCredentialWithinLimit,
   listAgentCredentialProviderNames,
   listAgentCredentials,
+  listAgentCredentialsWithHarness,
   listAllAgentCredentialProviderNames,
 } from './agent-credential-store.js';
 export {

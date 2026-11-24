@@ -185,15 +185,23 @@
 
 ## Ops CLI, term bootstrap, harness wiring
 
-- `src/ops/` (`cli.ts profiles|status|orphans`) is a one-shot operator CLI
-  run inside the console pod by `infra/dev-install`. It never starts the
-  HTTP server or runs migrations, and it prints ids and counts only: never
-  a profile body, config value or env value; errors are message-only, exit
-  2 (ADR-014). `orphans [--delete]` (#176) is the exception that also opens
-  a short-lived database pool: it lists leaked relay providers/profiles
-  against `agent_credentials` and `shared_providers`, dry-run by default,
-  exit 1 on candidates — see `deployment.md` § Operator runbook. The
-  `templates` command went with the gateway workload template (#80).
+- `src/ops/` (`cli.ts profiles|status|orphans|credential-profiles`) is a
+  one-shot operator CLI run inside the console pod by `infra/dev-install`.
+  It never starts the HTTP server or runs migrations, and it prints ids
+  and counts only: never a profile body, config value or env value; errors
+  are message-only, exit 2 (ADR-014). `orphans [--delete]` (#176) and
+  `credential-profiles` (#191) are the exceptions that also open a
+  short-lived database pool. `orphans` lists leaked relay
+  providers/profiles against `agent_credentials` and `shared_providers`,
+  dry-run by default, exit 1 on candidates — see `deployment.md` §
+  Operator runbook. `credential-profiles` re-composes every `aj-*`
+  credential platform profile from the stored rows, the catalog template
+  and the compiled `HARNESS_BINARIES` (the post-upgrade repair; content
+  compare, live-RV update, import only when missing), prints ids/counts,
+  exits 1 when any profile failed, takes no stdin/flags, and never
+  touches a committed `m8-*`/`github-https` profile — see `deployment.md`
+  § Re-converging relayed credential profiles. The `templates` command
+  went with the gateway workload template (#80).
 - `src/term/bootstrap.ts` builds the tmux bootstrap and the harness
   wrapper script from fixed literals only: names travel as separate argv
   elements, and the per-CLI shims (`HARNESS_CLI_SHIM`) read config

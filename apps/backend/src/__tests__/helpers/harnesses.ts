@@ -9,9 +9,11 @@ import {
   HARNESS_NAMES,
   type Harness,
   type HarnessCatalogEntry,
+  type HarnessProfileTemplate,
   parseImagePin,
 } from '@agents-jukebox/shared';
 
+import type { HarnessProfileRefresh } from '../../admin/index.js';
 import type { HarnessStore } from '../../admin/store.js';
 import { DEFAULT_HARNESS_CATALOG } from '../../config.js';
 import {
@@ -132,4 +134,28 @@ export function createMemoryHarnessStore(opts?: {
     },
   };
   return store;
+}
+
+/** #191 — the catalog-PUT regeneration hook stub: records each call and
+ *  returns an empty report (or throws when `fail` is set) so `admin.routes`
+ *  tests can assert the hook fired without a gateway. */
+export interface FakeHarnessProfileRefresh {
+  refreshHarnessProfiles: HarnessProfileRefresh;
+  calls: Array<{ harness: Harness; profileTemplate: HarnessProfileTemplate | null }>;
+}
+
+export function createFakeHarnessProfileRefresh(opts?: {
+  fail?: boolean;
+}): FakeHarnessProfileRefresh {
+  const calls: FakeHarnessProfileRefresh['calls'] = [];
+  return {
+    calls,
+    async refreshHarnessProfiles(harness, profileTemplate) {
+      calls.push({ harness, profileTemplate });
+      if (opts?.fail === true) {
+        throw new Error('fake credential profile refresh failure');
+      }
+      return { updated: [], imported: [], unchanged: [], failed: [] };
+    },
+  };
 }

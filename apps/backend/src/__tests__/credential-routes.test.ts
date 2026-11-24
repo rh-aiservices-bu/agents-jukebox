@@ -15,12 +15,17 @@ import type { AgentStore } from '../agents/store.js';
 import type { AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
-import { credentialProviderName, generateCredentialProfile } from '../credentials/profiles.js';
+import {
+  credentialProviderName,
+  generateCredentialProfile,
+  regenerateCredentialProfile,
+} from '../credentials/profiles.js';
 import type { CredentialStore } from '../credentials/store.js';
 import {
   NetworkAccessPreset,
   NetworkEnforcementMode,
   NetworkTlsMode,
+  type ProfileLive,
   ProviderProfileCategory,
 } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
@@ -999,7 +1004,14 @@ describe('GET ordered rows', () => {
     const rows = res.json();
     expect(rows.map((r: { name: string }) => r.name)).toEqual(['key-0', 'key-1', 'key-2']);
     for (const row of rows) {
-      expect(Object.keys(row).sort()).toEqual(['createdAt', 'envVar', 'hosts', 'id', 'name']);
+      expect(Object.keys(row).sort()).toEqual([
+        'createdAt',
+        'envVar',
+        'hosts',
+        'id',
+        'name',
+        'needsReEntry',
+      ]);
     }
   });
 
@@ -1007,6 +1019,144 @@ describe('GET ordered rows', () => {
     const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: credUrl(ctx.agentA) });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual([]);
+  });
+});
+
+// #191 — the derived needs-re-entry marker: a boolean computed by comparing
+// the LIVE platform profile against the current regeneration. Never stored,
+// never a 500, and never fabricated when the catalog row is unreadable.
+describe('GET needsReEntry marker (#191)', () => {
+  async function createCredential(name: string): Promise<{
+    id: string;
+    name: string;
+    envVar: string;
+    hosts: string[];
+  }> {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: { ...VALID_BODY, name },
+    });
+    expect(res.statusCode).toBe(201);
+    return res.json();
+  }
+
+  function liveProfileFor(cred: {
+    id: string;
+    name: string;
+    envVar: string;
+    hosts: string[];
+  }): ProfileLive {
+    return {
+      ...regenerateCredentialProfile({
+        harness: 'ccbox',
+        providerName: credentialProviderName(cred.id),
+        credentialName: cred.name,
+        envVar: cred.envVar,
+        hosts: cred.hosts,
+        profileTemplate: null,
+      }).profile,
+      resourceVersion: 5n,
+    };
+  }
+
+  it('marks a drifted or missing profile true and an in-sync one false', async () => {
+    const inSync = await createCredential('key-in-sync');
+    const drifted = await createCredential('key-drifted');
+    const missing = await createCredential('key-missing');
+    ctx.gateway.liveProfiles.push(liveProfileFor(inSync), {
+      ...liveProfileFor(drifted),
+      displayName: 'stale',
+      resourceVersion: 6n,
+    });
+
+    const res = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({ method: 'GET', url: credUrl(ctx.agentA) });
+    expect(res.statusCode).toBe(200);
+    const byName = new Map(
+      (res.json() as Array<{ name: string; needsReEntry?: boolean }>).map((row) => [row.name, row]),
+    );
+    expect(byName.get(inSync.name)?.needsReEntry).toBe(false);
+    expect(byName.get(drifted.name)?.needsReEntry).toBe(true);
+    expect(byName.get(missing.name)?.needsReEntry).toBe(true);
+  });
+
+  it('zero credentials make no platform-profile call', async () => {
+    const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: credUrl(ctx.agentA) });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual([]);
+    expect(ctx.gateway.calls.some((call) => call.op === 'listPlatformProfiles')).toBe(false);
+  });
+
+  it('a platform-profile read failure answers 200 unmarked with one warn (never a 500)', async () => {
+    const streams = captureStream();
+    const failed = await setup({
+      gateway: { failListPlatformProfiles: true },
+      logger: true,
+      logStream: streams.stream,
+    });
+    try {
+      const created = await withSession(
+        failed.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(failed.agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const res = await withSession(
+        failed.app,
+        SHARED_USER,
+      )({ method: 'GET', url: credUrl(failed.agentA) });
+      expect(res.statusCode).toBe(200);
+      const rows = res.json() as Array<{ name: string; needsReEntry?: boolean }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).not.toHaveProperty('needsReEntry');
+      expect(streams.text()).toContain('needsReEntry derivation skipped');
+    } finally {
+      await failed.app.close();
+    }
+  });
+
+  it('no harness catalog row omits the field instead of fabricating a marker', async () => {
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store: ctx.store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        credentials: {
+          store: ctx.credStore,
+          gateway: ctx.gateway,
+          credentialMaxPerAgent: 20,
+        },
+      },
+    });
+    try {
+      const created = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(ctx.agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const res = await withSession(app, SHARED_USER)({ method: 'GET', url: credUrl(ctx.agentA) });
+      expect(res.statusCode).toBe(200);
+      const rows = res.json() as Array<{ name: string }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).not.toHaveProperty('needsReEntry');
+    } finally {
+      await app.close();
+    }
   });
 });
 

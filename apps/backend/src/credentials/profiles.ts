@@ -21,7 +21,7 @@
 // (`profiles-consistency.test.ts`).
 
 import type { Harness, HarnessProfileTemplate } from '@agents-jukebox/shared';
-import { HARNESS_BINARIES } from '@agents-jukebox/shared';
+import { HARNESS_BINARIES, parseProfileTemplate } from '@agents-jukebox/shared';
 
 import type {
   ProfileBinaryInit,
@@ -208,5 +208,51 @@ export function applyProfileTemplate(
         : template.binaries.map((binary) => ({ path: binary.path })),
     inferenceCapable: template.inferenceCapable ?? base.inferenceCapable,
     discovery: template.discovery ?? base.discovery,
+  };
+}
+
+/** #191 — the ONE composition used by the create route, the refresh and the
+ *  needs-re-entry marker. Takes no `value` (invariant 3): every input comes
+ *  from the stored row, the catalog template and `HARNESS_BINARIES`.
+ *  `profileTemplate` is `unknown` on purpose — the stored value is
+ *  re-validated here (defence in depth; the admin write path already
+ *  enforced the allow-list). Pure: no logging, no I/O. */
+export interface RegenerationInput {
+  harness: Harness;
+  providerName: string; // also the platform profile id (`aj-<uuid>`)
+  credentialName: string; // display text only
+  envVar: string;
+  hosts: readonly string[];
+  profileTemplate: unknown; // the catalog row's stored value; null/undefined = none
+}
+
+export interface RegeneratedProfile {
+  profile: ProfileInit;
+  templateIgnored: boolean; // a non-null template failed parseProfileTemplate
+  reason?: string; // parser message (field paths only) for the caller's log
+}
+
+export function regenerateCredentialProfile(input: RegenerationInput): RegeneratedProfile {
+  const profile = generateCredentialProfile({
+    harness: input.harness,
+    providerName: input.providerName,
+    credentialName: input.credentialName,
+    envVar: input.envVar,
+    hosts: input.hosts,
+  });
+  if (input.profileTemplate == null) {
+    return { profile, templateIgnored: false };
+  }
+  const parsed = parseProfileTemplate(input.profileTemplate);
+  if (!parsed.ok) {
+    return { profile, templateIgnored: true, reason: parsed.message };
+  }
+  return {
+    profile: applyProfileTemplate(profile, parsed.value, {
+      providerName: input.providerName,
+      envVar: input.envVar,
+      hosts: input.hosts,
+    }),
+    templateIgnored: false,
   };
 }

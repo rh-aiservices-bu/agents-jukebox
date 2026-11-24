@@ -2,6 +2,7 @@ import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import type { Pool } from 'pg';
 import type {
+  HarnessProfileRefresh,
   HarnessStore,
   NetworkPolicyRouteDeps,
   PolicyRouteDeps,
@@ -105,6 +106,7 @@ export interface CreateAppOptions {
         GatewayClient,
         | 'detachSandboxProvider'
         | 'importPlatformProfiles'
+        | 'listPlatformProfiles'
         | 'createProvider'
         | 'deleteProvider'
         | 'deleteProviderProfile'
@@ -155,6 +157,9 @@ export interface CreateAppOptions {
   // routes register beside both (same decorator, same error shape).
   admin?: {
     harnessStore: HarnessStore;
+    // #191 — the catalog-PUT regeneration hook (REQUIRED inside the block:
+    // a forgotten wiring is a compile error; index.ts composes it).
+    refreshHarnessProfiles: HarnessProfileRefresh;
     networkPolicy?: NetworkPolicyRouteDeps;
     policy?: PolicyRouteDeps;
     // #92 — the shared provider/volume registries: the store the admin
@@ -432,7 +437,10 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
   // decorator, same error shape). #93 — the per-agent advanced-policy-panel
   // routes register beside both.
   if (options?.admin) {
-    registerAdminRoutes(app, { harnessStore: options.admin.harnessStore });
+    registerAdminRoutes(app, {
+      harnessStore: options.admin.harnessStore,
+      refreshHarnessProfiles: options.admin.refreshHarnessProfiles,
+    });
     if (options.admin.networkPolicy !== undefined) {
       registerNetworkPolicyRoutes(app, options.admin.networkPolicy);
     }
