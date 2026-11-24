@@ -24,6 +24,8 @@ function makeConfig(): BackendConfig {
     harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },
     networkGlobalAllow: ['*'],
+    networkPolicyPushMaxAgents: 100,
+    networkPolicyPushBudgetMs: 45_000,
     port: 3000,
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,

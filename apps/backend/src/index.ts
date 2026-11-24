@@ -16,6 +16,7 @@ import {
   loadAgentVolumeConfig,
 } from './agents/index.js';
 import { loadPresencePacks } from './agents/presence/index.js';
+import { createRecompose } from './agents/recompose.js';
 import { createApp } from './app.js';
 import {
   bindAuthStores,
@@ -169,6 +170,18 @@ async function run(): Promise<void> {
     log: (message, fields) => console.warn(message, fields ?? {}),
   });
   presenceCollector.start();
+  // #192 — the admin-save live push's composition expression: G1's factory
+  // over the SAME deps the agents block passes (one composition
+  // expression; the push never composes on its own). Bound here so the
+  // admin block below can close over it.
+  const policyPushRecompose = createRecompose({
+    store: agentStore,
+    runtime: agentRuntime,
+    networkGlobalAllow: config.networkGlobalAllow,
+    networkCeiling,
+    sharedRegistry: sharedRegistryStore,
+    lockWaitMs: agentLockConfig.lockWaitMs,
+  });
   const app = await createApp({
     term: { gateway, config },
     agents: {
@@ -237,6 +250,19 @@ async function run(): Promise<void> {
         networkCeiling,
         envGlobalAllow: config.networkGlobalAllow,
         adminGroup: authConfig.adminGroup,
+        // #192 — the save-time live push: every agent row, the one status
+        // sweep, G1's lock-acquiring recompose+apply, and the two
+        // deploy-time bounds (the loader already rejected nonsense).
+        push: {
+          listAllAgents: (limit?: number) => agentStore.listAllAgents(limit),
+          bumpConfigVersion: (id) => agentStore.bumpConfigVersion(id),
+          statusMap: () => agentRuntime.statusMap(),
+          recomposeAndApply: (log, agentId, opts) =>
+            policyPushRecompose.andApply(log, 'admin network policy push', agentId, opts),
+          maxAgents: config.networkPolicyPushMaxAgents,
+          budgetMs: config.networkPolicyPushBudgetMs,
+          lockWaitMs: agentLockConfig.lockWaitMs,
+        },
       },
       policy: {
         store: agentStore,

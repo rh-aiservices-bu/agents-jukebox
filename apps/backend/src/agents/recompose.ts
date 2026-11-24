@@ -8,8 +8,9 @@
 //
 // The returned object has exactly four entries — `compose`, `apply`,
 // `locked`, `andApply` — and #192 is the next consumer (`andApply` per
-// agent); the names are pinned by #192's spec. Extend additively, never
-// rename.
+// agent, with the optional per-call `{ lockWaitMs }` override landed: an
+// incident push must not queue 30 s behind a lifecycle holder per agent);
+// the names are pinned by #192's spec. Extend additively, never rename.
 //
 // Lock discipline (#179, agent-lock.ts): the primitive is NON-REENTRANT.
 // `locked` is the holder-callee (the caller already holds
@@ -70,7 +71,14 @@ export interface Recompose {
     composed: ComposedPolicy,
   ): Promise<ApplyOutcome>;
   locked(log: FastifyBaseLogger, op: string, agentId: string): Promise<RecomposeOutcome>;
-  andApply(log: FastifyBaseLogger, op: string, agentId: string): Promise<RecomposeOutcome>;
+  andApply(
+    log: FastifyBaseLogger,
+    op: string,
+    agentId: string,
+    // #192 — the per-call wait override (an incident push narrows the wait);
+    // absent = `deps.lockWaitMs`, exactly as before.
+    opts?: { lockWaitMs?: number },
+  ): Promise<RecomposeOutcome>;
 }
 
 // Moved from routes.ts (#80): a status-projection failure degrades to
@@ -225,7 +233,7 @@ export function createRecompose(deps: RecomposeDeps): Recompose {
     // Lock-free callers only (#192's admin sweep). Never call this from a
     // route that already holds the same key — the primitive is
     // non-reentrant.
-    andApply: (log, op, agentId) =>
-      withAgentLock(agentId, deps.lockWaitMs, () => locked(log, op, agentId)),
+    andApply: (log, op, agentId, opts) =>
+      withAgentLock(agentId, opts?.lockWaitMs ?? deps.lockWaitMs, () => locked(log, op, agentId)),
   };
 }

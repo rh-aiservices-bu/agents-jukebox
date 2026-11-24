@@ -349,6 +349,43 @@ describe('AGENT_NETWORK_GLOBAL_ALLOW (#86)', () => {
   );
 });
 
+describe('network policy push bounds (#192)', () => {
+  it('defaults to 100 agents / 45000 ms when absent or empty', async () => {
+    const absent = await loadWith({});
+    expect(absent.networkPolicyPushMaxAgents).toBe(100);
+    expect(absent.networkPolicyPushBudgetMs).toBe(45_000);
+    const empty = await loadWith({
+      AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS: '',
+      AGENT_NETWORK_POLICY_PUSH_BUDGET_MS: '',
+    });
+    expect(empty.networkPolicyPushMaxAgents).toBe(100);
+    expect(empty.networkPolicyPushBudgetMs).toBe(45_000);
+  });
+
+  it('parses values inside the accepted windows', async () => {
+    const config = await loadWith({
+      AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS: '1',
+      AGENT_NETWORK_POLICY_PUSH_BUDGET_MS: '80000',
+    });
+    expect(config.networkPolicyPushMaxAgents).toBe(1);
+    expect(config.networkPolicyPushBudgetMs).toBe(80_000);
+  });
+
+  it.each([
+    ['AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS', '0', 1, 1000],
+    ['AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS', '1001', 1, 1000],
+    ['AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS', '10.5', 1, 1000],
+    ['AGENT_NETWORK_POLICY_PUSH_BUDGET_MS', '0', 1000, 80_000],
+    ['AGENT_NETWORK_POLICY_PUSH_BUDGET_MS', '999', 1000, 80_000],
+    ['AGENT_NETWORK_POLICY_PUSH_BUDGET_MS', '80001', 1000, 80_000],
+    ['AGENT_NETWORK_POLICY_PUSH_BUDGET_MS', '45000ms', 1000, 80_000],
+  ])('%s=%s fails loud naming the env and the window', async (envName, value, min, max) => {
+    await expect(loadWith({ [envName]: value })).rejects.toThrow(
+      `${envName} value ${value} is not an integer between ${min} and ${max}`,
+    );
+  });
+});
+
 describe('resolveStaticDir', () => {
   it('defaults to DEFAULT_STATIC_DIR, which resolves to apps/frontend/dist', () => {
     expect(resolveStaticDir({})).toBe(DEFAULT_STATIC_DIR);

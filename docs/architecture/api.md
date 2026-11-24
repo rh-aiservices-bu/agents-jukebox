@@ -1096,15 +1096,42 @@ holds at most 512 entries; `allowlist` mode needs at least one allowed host
 `allowedHosts`. `updatedBy` records the caller's Keycloak sub, and the
 write invalidates the in-process ceiling cache, so this replica's four
 consumption sites see it on their next call; other replicas converge within
-the provider's 15 s TTL. The change is not pushed into a running sandbox:
-it applies at the agent's next create, recreate or configuration save (S11
-semantics — the console composes the rules).
+the provider's 15 s TTL.
 
-Success: 200 the stored `GlobalNetworkPolicy` (with `source: 'database'`).
+The write is then pushed live (#192; ADR-012 amendment 2026-11-23): every
+RUNNING agent is recomposed and its policy applied — through the one
+composition expression, under the agent's per-agent lock with at most a
+2 s wait — before the PUT answers. Bounded starting of pushes: at most
+`networkPolicy.push.maxAgents` (100) agents, and no new push starts after
+`networkPolicy.push.budgetMs` (45 s); a candidate past either bound is
+REPORTED (`skipped`), never silently dropped, and no retry is scheduled.
+Agents that are not running pick the ceiling up at their next create,
+recreate or configuration save, exactly as before.
+
+Success: 200 the stored `GlobalNetworkPolicy` (with `source: 'database'`)
+plus a route-local `push` report (admin-only; not a shared contract —
+mirrored in `apps/frontend/src/lib/adminApi.ts`):
+
+- `status` — `complete` (every candidate applied), `partial` (at least one
+  did not) or `unavailable` (the agent/status sweep failed: no agent was
+  pushed, and the save still stands — the route answers 200 with the stored
+  row intact).
+- `candidates` — running agents found by the sweep (`0` when
+  unavailable); `applied`; `notApplied`; `truncated` (`true` when a
+  cap/budget skip exists).
+- `agents` — EVERY candidate in agent-id order, each
+  `{ id, name, outcome, code? }`: `applied`; `failed` (`code`: `apply` |
+  `compose` — the agent keeps its current policy and `restartRequired` is
+  set); `busy` (the per-agent lock was held — the holder converges, no
+  bump); `gone` (the row was deleted concurrently); `not_running` (stopped
+  between the sweep and the lock); `skipped` (`code`: `cap` | `budget`).
+  Entries carry ids, names and outcome codes only — causes stay in the
+  server log (CWE-209).
 
 Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 `invalid_body` / `invalid_mode` / `invalid_allowed_hosts` /
-`invalid_blocked_hosts`; 500.
+`invalid_blocked_hosts`; 500 (a push failure never 5xx's after the upsert
+landed).
 
 ### `GET /api/admin/agents/:id/policy` (#93)
 

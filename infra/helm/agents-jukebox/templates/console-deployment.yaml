@@ -104,6 +104,19 @@ spec:
             - name: AGENT_NETWORK_GLOBAL_ALLOW
               value: {{ $networkPolicy.globalAllow | toJson | quote }}
             {{- end }}
+            # #192: nil-safe like globalAllow above — a release predating
+            # these keys (or an explicit `networkPolicy.push: null`) renders
+            # nothing, so the backend's compiled-in defaults apply
+            # (100 agents / 45000 ms).
+            {{- $push := $networkPolicy.push | default dict }}
+            {{- if not (kindIs "invalid" $push.maxAgents) }}
+            - name: AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS
+              value: {{ $push.maxAgents | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $push.budgetMs) }}
+            - name: AGENT_NETWORK_POLICY_PUSH_BUDGET_MS
+              value: {{ $push.budgetMs | int | quote }}
+            {{- end }}
             # #201: nil-safe like agentLimits above — a release predating
             # this key renders nothing, so the backend's compiled-in
             # default (5000) applies. An explicit 0 renders "0" (off).

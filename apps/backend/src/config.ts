@@ -22,6 +22,11 @@ export interface BackendConfig {
   harnessCatalog: Record<Harness, HarnessRuntimeConfig>; // D8 defaults (image/resources only, #80: templates removed)
   providers: Record<Harness, string>; // D6 defaults (DEFAULT_PROVIDERS); LAUNCH_PROVIDER_<HARNESS> env-overridable per harness; '' = attach none
   networkGlobalAllow: readonly string[]; // AGENT_NETWORK_GLOBAL_ALLOW — JSON array; ['*'] default = open ceiling
+  // #192 — the admin-save live push's bounds (deploy-time only): how many
+  // running agents one save pushes to, and the wall-clock budget for
+  // STARTING new pushes.
+  networkPolicyPushMaxAgents: number; // AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS, default 100, accepted 1-1000
+  networkPolicyPushBudgetMs: number; // AGENT_NETWORK_POLICY_PUSH_BUDGET_MS, default 45000, accepted 1000-80000
   port: number; // PORT, default 3000
   termMaxFrameBytes: number; // TERM_MAX_FRAME_BYTES, default 65536 — ws maxPayload + JSON-level frame bound
   termStdinWatermarkBytes: number; // TERM_STDIN_WATERMARK_BYTES, default 4194304 — supervisor's 4 MiB pending-stdin bound
@@ -250,6 +255,65 @@ export function loadNetworkGlobalAllow(env: Record<string, string | undefined>):
   return entries;
 }
 
+/** #192 — the admin-save live push's count bound,
+ *  `AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS` (the `loadAgentLockConfig`
+ *  shape: unset/empty → default, pattern miss or out-of-range → throw
+ *  naming the env and the accepted window). Accepted 1-1000. */
+const PUSH_MAX_AGENTS_DEFAULT = 100;
+const PUSH_MAX_AGENTS_MIN = 1;
+const PUSH_MAX_AGENTS_MAX = 1000;
+// A plain decimal integer of 1-4 digits; the range check below narrows it
+// to the accepted window (the agent-lock pattern shape).
+const PUSH_MAX_AGENTS_PATTERN = /^[1-9][0-9]{0,3}$/;
+
+export function loadNetworkPolicyPushMaxAgents(env: Record<string, string | undefined>): number {
+  const raw = env.AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS;
+  if (raw === undefined || raw === '') {
+    return PUSH_MAX_AGENTS_DEFAULT;
+  }
+  const value = Number(raw);
+  if (
+    !PUSH_MAX_AGENTS_PATTERN.test(raw) ||
+    value < PUSH_MAX_AGENTS_MIN ||
+    value > PUSH_MAX_AGENTS_MAX
+  ) {
+    throw new Error(
+      `AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS value ${raw} is not an integer between ${PUSH_MAX_AGENTS_MIN} and ${PUSH_MAX_AGENTS_MAX}`,
+    );
+  }
+  return value;
+}
+
+/** #192 — the admin-save live push's wall-clock budget,
+ *  `AGENT_NETWORK_POLICY_PUSH_BUDGET_MS`: the same fail-loud shape as the
+ *  count bound above. Accepted 1000-80000; the values comment carries the
+ *  route arithmetic that must stay inside `route.timeoutSeconds`. */
+const PUSH_BUDGET_MS_DEFAULT = 45_000;
+const PUSH_BUDGET_MS_MIN = 1000;
+const PUSH_BUDGET_MS_MAX = 80_000;
+// A plain decimal integer of 4-5 digits (1000-99999); the range check
+// below narrows it to the accepted 1000-80000 window (the
+// AGENT_LOCK_WAIT_TIMEOUT_MS pattern).
+const PUSH_BUDGET_MS_PATTERN = /^[1-9][0-9]{3,4}$/;
+
+export function loadNetworkPolicyPushBudgetMs(env: Record<string, string | undefined>): number {
+  const raw = env.AGENT_NETWORK_POLICY_PUSH_BUDGET_MS;
+  if (raw === undefined || raw === '') {
+    return PUSH_BUDGET_MS_DEFAULT;
+  }
+  const value = Number(raw);
+  if (
+    !PUSH_BUDGET_MS_PATTERN.test(raw) ||
+    value < PUSH_BUDGET_MS_MIN ||
+    value > PUSH_BUDGET_MS_MAX
+  ) {
+    throw new Error(
+      `AGENT_NETWORK_POLICY_PUSH_BUDGET_MS value ${raw} is not an integer between ${PUSH_BUDGET_MS_MIN} and ${PUSH_BUDGET_MS_MAX}`,
+    );
+  }
+  return value;
+}
+
 export function loadConfig(env: Record<string, string | undefined>): BackendConfig {
   const portRaw = env.PORT ?? '3000';
   const port = Number(portRaw);
@@ -341,6 +405,8 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     harnessCatalog,
     providers,
     networkGlobalAllow: loadNetworkGlobalAllow(env),
+    networkPolicyPushMaxAgents: loadNetworkPolicyPushMaxAgents(env),
+    networkPolicyPushBudgetMs: loadNetworkPolicyPushBudgetMs(env),
     port,
     termMaxFrameBytes,
     termStdinWatermarkBytes,
