@@ -4,17 +4,22 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-23. **0.5.0 is released.** `main` @ `cac6ae0a`
-("Release 0.5.0", release PR #239), annotated tag `v0.5.0`, release image
-`quay.io/rh-aiservices-bu/agents-jukebox:0.5.0` @
+Updated: 2026-11-24. **0.5.0 is the released version.** `main` @
+`cac6ae0a` ("Release 0.5.0", release PR #239), annotated tag `v0.5.0`,
+release image `quay.io/rh-aiservices-bu/agents-jukebox:0.5.0` @
 `sha256:9d38cbfc8318006c4bcd1ca0a6ab83ebef90a4774a0a0297afab135fe67e4440`
 (revision `cac6ae0a`; built by run 45222832679 on the tag push). Release
 content lives in `CHANGELOG.md` § `[0.5.0]`. `dev` @ `e49c9294` (PR #238,
-the #236 delete-admission fix). Last known deployment: cluster `98hl9`,
-namespace `aj-dev`, 0.5.0 from `logs/dev-install/aj-dev.env`
-(`CONSOLE_TAG=0.5.0`) — pod `imageID` = the digest, restarts 0,
-`/api/ready` 200, Route annotation `130s`, footer "Version 0.5.0". The
-environment is ephemeral, re-verify it before a live session.
+the #236 delete-admission fix) — untouched by M14 so far. **M14 sits on
+`milestone/m14-credential-policy` @ `3be66a17`** (all six issues merged,
+accepted and live-verified; the milestone→dev PR is the open step).
+Last known deployment: cluster `98hl9`, namespace `aj-dev`, the M14
+milestone image `milestone-m14-credential-policy-3be66a1` @
+`sha256:69d71888f4b9466b2b35f8e44d706234090d481dbac309538ceff3394bb6c9ed`
+(Helm rev 4, pod `imageID` match, `/api/ready` 200, restarts 0; the tag
+in `logs/dev-install/aj-dev.env`; evidence
+`logs/verify-m14/live-20261124.md`). The environment is ephemeral —
+re-verify it before a live session.
 
 ## Current phase / milestone
 
@@ -25,12 +30,22 @@ closed**: #176, #216, #224, #225, #122 and #153, each CI-green, merged to
 milestone build (evidence `logs/verify-m13/live-20261123.md`). Release
 0.5.0 adds #236's first half (see below).
 
-**Phase 4 planning is the current work.** No milestone exists; 50 open
-issues, all milestone-less. Decisions the planning pass needs from the
-user: the milestone name and scope cut; whether #227/#230 (ccbox MaaS
-`role:"system"` 400 / translating proxy) is in scope or upstream-only;
-the credentialed-teardown option for #236; which deferred live legs are
-in.
+**M14 — Credential & policy integrity (milestone #16) is code-complete and
+live-verified** on its milestone branch: all six issues
+(#169, #175, #192, #193, #235, #236) merged (`3be66a17`), one owner-run
+deploy of `milestone-m14-credential-policy-3be66a1`, six live rows PASS
+(`logs/verify-m14/live-20261124.md`), post-merge gate green (backend 1708
+passed / 126 DB skips, frontend 536 passed). The milestone issues stay open
+until the milestone→dev PR lands; the six live rows are the evidence that
+closes them.
+
+**Phase 4 continues after M14**: the phased roadmap is
+`.omp/plans/phase-4-plan.md` (M15 credential lifecycle with #191 head, M16
+identity, M17 admin+audit, M18 UX, M19 integration, M20 release 0.6.0).
+Two findings from the M14 live sweep are backlog candidates before M15:
+a credential DELETE cannot complete while the agent has a sandbox, and the
+approve path is unreachable because every gateway-drafted chunk carries
+`enforcement: UNSPECIFIED` (which #178 refuses).
 
 ## What works
 
@@ -65,6 +80,18 @@ released image (single DELETE 204 in 31.4 s, first call).
   to baseline, PVC gone, `ops/cli.js orphans` 0 candidates); the delete
   admission is bounded by `agentRuntime.deleteTimeoutMs` (45 s) and the
   chart's Route timeout is 130 s.
+- **M14 (#169/#192/#193/#235/#236), live on the milestone image**: the
+  config save stamps the version it composed (a clean running agent saves
+  and stays `restartRequired false`; a genuine pending bump is never
+  silenced); an admin ceiling save pushes live to running agents
+  (`push: complete`, 1 of 1 applied) and a blocked host is unreachable in
+  the same sandbox without a recreate; an approved rule shows with its
+  approver and date, and a revoke answers 200 `removed:true,
+  applied:live`, drops the host from the effective list and denies the
+  request live; a credential create racing a credential DELETE serializes
+  on the per-agent lock with exactly one provider added and one removed
+  and `ops/cli.js orphans` 0; an agent delete with 3 credentials answers
+  204 in 3.2 s and releases its providers and PVC (0 credentials: 32.3 s).
 - **Revocation notice (#225)**: a live `4403` close shows the
   access-removed notice in both themes with no Reconnect; the agents
   list explains that an unshared or deleted agent leaves the list.
@@ -88,13 +115,21 @@ released image (single DELETE 204 in 31.4 s, first call).
   `idle|working|blocked` for claude (no OSC 7501), so the done toast and
   the `Done, unseen` marker stay unavailable for ccbox agents until the
   heuristic lands after #227.
-- **#236 credential-teardown overflow** — the teardown costs 2 × 15 s per
-  credential, up to ~600 s at the default cap of 20, against the 130 s
-  Route. Not exercised live; the decision (bound the budget, async
-  delete, raise the Route further) is open.
-- **#235** — a credential create racing a credential DELETE still
-  orphans a provider holding the secret (the credential POST is locked
-  against agent delete, not against credential DELETE).
+- **Credential DELETE cannot complete while the agent has a sandbox**
+  (live, M14): the gateway (0.1.5) refuses `DeleteProvider` for a provider
+  attached to a sandbox — running *or* stopped — so the provider → profile
+  → row teardown stops at the provider, answers 502
+  `credential_delete_failed` and leaves the row intact. Fail-closed, but
+  `api.md`'s "every DELETE is retryable" never converges until the sandbox
+  is deleted. Backlog candidate; orthogonal to #235, whose lock works.
+- **The approve path is unreachable** (live, M14): every gateway-drafted
+  advisor chunk observed carries `enforcement: UNSPECIFIED`, which the
+  shipped #178 check refuses (400 `network_request_unapproved_field`, admin
+  included), so no approved rule can be created through the console on this
+  gateway; #193's read/revoke surfaces were exercised on a seeded row.
+  Backlog candidate naming the gateway-side ask. #236's bounded teardown is
+  no longer open — it was exercised live (204 in 3.2 s with 3 credentials,
+  32.3 s worst observed, both inside the 130 s Route).
 - ompbox was not re-probed on the 2026-11-21 install (ocbox was).
 - **Deferred verification debt**: #183's 500-agent load leg (unit-pinned), #205's glyph screenshot pass, the M12 blocked-dialog leg, the
   #90/#93 browser detail passes beyond the admin page render.
@@ -130,10 +165,13 @@ released image (single DELETE 204 in 31.4 s, first call).
 
 ## Next steps
 
-1. **Phase 4 planning** (`plan-milestone`): group the 50 open issues into
-   milestones and write the first one's plan; settle the scope cut,
-   #227/#230, the #236 approach and the deferred live legs.
-2. **#236**: decide the credentialed-teardown approach before a delete
-   with many credentials is exercised live.
-3. **#227/#229/#230**: re-run Gate 0 when MaaS announces a build; if
+1. **M14 milestone→dev PR** (needs an owner grant):
+   `milestone/m14-credential-policy` into `dev`, then close
+   #169/#175/#192/#193/#235/#236 citing `logs/verify-m14/live-20261124.md`,
+   and delete the six issue branches.
+2. **Two backlog issues from the live sweep**: the credential DELETE that
+   cannot complete while a sandbox exists, and the approve path that #178
+   refuses for every gateway-drafted chunk.
+3. **M15 planning** (Phase 4 roadmap): credential lifecycle, #191 head.
+4. **#227/#229/#230**: re-run Gate 0 when MaaS announces a build; if
    upstream declines or still 400s, point at #230.

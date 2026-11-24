@@ -886,6 +886,17 @@ gateway deletes are allowMissing, so a retry after a recreate
 converges). The write bumps `config_version` so `restartRequired`
 becomes true.
 
+The gateway (OpenShell 0.1.5) refuses `DeleteProvider` for a provider an
+existing sandbox still references — a running *or* stopped sandbox — with
+`FAILED_PRECONDITION` ("provider … is attached to sandbox(es)"), so on
+such an agent the teardown stops at the provider and answers the fixed
+502 `credential_delete_failed` with the row intact; the retry converges
+only once the sandbox is gone (agent delete, or a recreate that no longer
+attaches the credential). Verified live 2026-11-24 (M14 live sweep, the
+credential row intact and the same 502 on retry); the agent DELETE path is
+unaffected because it stops and removes the sandbox before releasing the
+providers.
+
 The delete joins the agent's per-agent lifecycle/config lock (#235):
 the lock is acquired after the authorization lookup and before the row
 is read, so the read can only see a credential whose create completed —
