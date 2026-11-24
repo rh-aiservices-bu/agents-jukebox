@@ -146,6 +146,12 @@ console's own ServiceAccount namespace — leave it unset.
 
 ### `agentLimits.*` (#139, #143)
 
+Both values are integers `0..10000` (`0` = no bound), as is the DB-only
+`maxRunningAgentsPerUser` in the same singleton. The chart has no values
+schema and no per-key guard here, so an out-of-range value still renders;
+the backend's env loader and dev-install both reject it at boot (the same
+enforcement posture as `agentLimits.maxPerUser` — #139).
+
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `agentLimits.maxPerUser` | `AGENT_MAX_PER_USER` | `5` | `POST /api/agents` answers `409 agent_limit_reached` once a non-admin caller owns this many agents. `0` = no cap. Members of `console.auth.adminGroup` are exempt (the namespace storage quota below still bounds them). A `deleteData=false` volume is orphaned: its agent row — and this cap slot — is gone, so the kept volume is **not** counted here (the kept-volume bound below owns it), while its PVC still consumes `storageQuota.*` until it is purged. Since #94 this value is the **boot seed/fallback** of the DB `quotas` singleton, not the enforcement source: an administrator adjusts the live value at runtime in Administration → Quotas and the edit survives restarts (a restart with an unchanged env writes nothing). |
@@ -1200,7 +1206,8 @@ default lifetime 8 h (`AUTH_SESSION_HOURS`, range 1..24), with no refresh
 and no server-side revocation list — expiry forces re-login
 (`adrs/ADR-011-users-ownership-sharing-admin.md:82-86`;
 `apps/backend/src/auth/session.ts:5-7`;
-`apps/backend/src/auth/config.ts:90-92`; `deployment.md:597-600`). The
+`apps/backend/src/auth/config.ts:90-92`; `deployment.md` § Console login,
+`console.auth.sessionHours`). The
 claims carry the user's `sub` and `groups`
 (`apps/backend/src/auth/session.ts:11-16`), and admin is computed per
 request from the `groups` claim (`isAdmin` `:18-20`; `callerFromRequest`
@@ -1238,21 +1245,22 @@ read.
 Stop each agent first (Start/Stop on the card): the harness pod goes
 away and any open terminal session ends with it. Then **Delete** with
 **Also delete the agent's data** checked
-(`apps/frontend/src/components/DeleteAgentModal.tsx:59`) —
+(`apps/frontend/src/components/DeleteAgentModal.tsx:57`) —
 `DELETE /api/agents/:id?deleteData=true`. One request, under the
 per-agent lock: removes the sandbox
-(`apps/backend/src/agents/routes.ts:1313`) → releases each relayed
+(`apps/backend/src/agents/routes.ts:1360`) → releases each relayed
 credential's provider and profile at the gateway (#176/#224, both
-`allowMissing` so a retry converges, `routes.ts:1321-1381`) → removes the
-PVC (`:1389`) → deletes the row, cascading `agent_credentials`
+`allowMissing` so a retry converges, `routes.ts:1397-1426`) → removes the
+PVC (`:1434`) → deletes the row, cascading `agent_credentials`
 (`006-agent-config.sql:31`) and `agent_shares` (`004-agents.sql:31`) →
-closes the agent's registered terminal sockets (#150, `routes.ts:1433`)
-→ `204` (`:1444`).
+closes the agent's registered terminal sockets (#150, `routes.ts:1500`)
+→ `204` (`:1511`).
 
 `deleteData=false` is wrong here: it keeps the PVC as an
-`orphaned`-labelled orphan (`routes.ts:1391-1396`) that nothing in the
-console can reclaim (and, once the kept-volume bound #143 lands, it
-occupies one of the owner's kept-volume slots). **Do not delete
+`orphaned`-labelled volume (`routes.ts:1436-1440`, with a ledger row at
+`:1468-1484`) that occupies one of the departed owner's kept-volume slots
+and then needs an administrator to purge it (Administration → *Kept
+volumes*) — data left behind with no user to claim it. **Do not delete
 credentials by hand first** — the agent DELETE converges sandbox +
 provider + row in one request. A credential DELETE on an agent that still
 has a sandbox is no longer broken (#248 detaches the provider first), but
@@ -1267,7 +1275,7 @@ a user or group share lose it at that moment. The reverse direction —
 other users' agents shared **with** the departed `sub` — goes inert on
 its own; tidy it only if they were the sole recipient, via the agent's
 Sharing tab (an owner or admin may replace shares,
-`apps/backend/src/agents/routes.ts:1458-1486`). A share granted to a
+`apps/backend/src/agents/routes.ts:1525-1546`). A share granted to a
 Keycloak **group** is not the user's: no action while the group exists;
 if the whole group is leaving, remove it in Keycloak and each share row
 naming it becomes inert (their removal is per-agent cleanup).
@@ -1275,7 +1283,7 @@ naming it becomes inert (their removal is per-agent cleanup).
 ### Step 4 — shared volumes are not theirs
 
 A shared-mode agent's registered PVC is never deleted or relabelled by an
-agent delete (`routes.ts:1383-1386`; ADR-010): other agents use it.
+agent delete (`routes.ts:1427-1431`; ADR-010): other agents use it.
 Leave the registry alone; an admin removes an entry only when the volume
 itself is going away.
 
@@ -1284,8 +1292,7 @@ itself is going away.
 Re-run the orphan sweep dry run from the console pod (the command and
 output shape are in
 [§ Operator runbook: orphaned relay providers](#operator-runbook-orphaned-relay-providers-176);
-dry run prints candidates and exits 1 when any exist, 0 when clean,
-`deployment.md:1028-1031`):
+dry run prints candidates and exits 1 when any exist, 0 when clean):
 
 ```sh
 oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
@@ -1308,7 +1315,7 @@ same `sub` — do not touch it.
 **Not in this runbook:** owner transfer. A departed user's agents are
 deleted, not re-homed (user decision 2026-11-06); re-creating one under a
 colleague is a create + share, never a transfer — there is no transfer
-path and none is planned in this milestone.
+path and none is planned.
 
 ## Fresh-cluster gotchas
 

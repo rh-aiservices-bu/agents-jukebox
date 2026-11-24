@@ -220,8 +220,10 @@ load-bearing enforcement of the admin policy on credential hosts, not
 defense-in-depth (ADR-012 Amendment 2026-11-12). `allowed` = ceiling
 membership; attach is per-row all-or-nothing — a mixed credential row
 reports the admitted host `allowed: true` while recreate drops the whole
-row (#177). Credential rows are re-evaluated at the next recreate; live
-regeneration is #191.
+row (#177). Credential rows are re-evaluated at the next recreate; #191's
+profile regeneration refreshes a credential's platform profile after a
+catalog-template change or an ops converge, but it never re-evaluates a
+stored row against a tightened ceiling.
 `network.globalAllowSource` says where the ceiling came from:
 `database` = the admin-saved global policy (`/api/admin/network-policy`),
 `env` = the deployment default (`AGENT_NETWORK_GLOBAL_ALLOW`) or no wired
@@ -1188,6 +1190,21 @@ A catalog edit applies to the agent's NEXT create or recreate: a running
 sandbox keeps its image/resources until it is recreated, and the edit does
 not flip `restartRequired` (that flag tracks `agent_config` writes, not the
 catalog). The `/sandbox` volume is untouched either way.
+
+An effective `profileTemplate` change (#191) is the one catalog edit that
+reaches existing credentials: after the DB update commits, the route
+re-composes every existing credential profile of that harness (the stored
+row + the new template + the compiled `HARNESS_BINARIES`) and converges the
+gateway — content compare, `updatePlatformProfile` with the live
+`resourceVersion`, import only when the profile is missing. A refreshed
+profile bumps its owning agent's `config_version` (once per agent per run;
+the usual `restartRequired` + recreate prompt), because a profile is
+installed into a sandbox at create/recreate; a failed row is logged
+ids-only and left for the derived `needsReEntry` marker and the next
+converge. The answer stays the stored catalog row — there is no refresh
+report field, and a refresh failure never fails the PUT (the catalog edit
+landed). A `profileTemplate` value equal to the stored one triggers
+nothing.
 
 Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 404
 `harness_not_found` (a key outside the fixed five can never exist); 400

@@ -383,7 +383,8 @@ live-cluster probes (L1–L10) remain gated on a user-run console deploy.
   § Amendment on profiles).
 - The five native credential env names are accepted and the derived
   inference keys are rejected (§ Amendment 2026-10-23; regression test).
-- Rotation stays delete + create; the DELETE removes provider → profile →
+- Rotation stays delete + create; the DELETE detaches the provider from the
+  agent's sandbox when one exists (#248), then removes provider → profile →
   row, row last, so every DELETE is retryable.
 
 ## Amendment 2026-11-06 — shared provider registries (#92, 10.3)
@@ -466,9 +467,9 @@ Decision:
   read `allowed` as "the ceiling admits this host", never as "this
   credential's provider is attached".
   Credential rows are re-evaluated at the next recreate; a running sandbox
-  keeps its last-attached provider until then, and live regeneration is
-  #191 (deferred) — tightening the ceiling does not revoke an
-  already-attached provider.
+  keeps its last-attached provider until then — tightening the ceiling does
+  not revoke an already-attached provider, and #191's platform-profile
+  regeneration does not re-evaluate a credential row against the ceiling.
 Amendment (2026-11-12, post-probe): the live probe (cluster session
 2026-11-12, gateway 0.1.5, report
 `.omp/reports/m105/live-probe-177-egress.md`) answered the deferred

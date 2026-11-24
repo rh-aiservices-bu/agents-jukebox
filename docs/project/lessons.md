@@ -1,4 +1,4 @@
-# Lessons — verified facts from Phases 0–2
+# Lessons — verified facts from Phases 0–4
 
 What the first part of the project taught us about the gateway, the
 cluster and the images. Everything here was observed live (or, for
@@ -1201,3 +1201,28 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   `openshell.ai/managed-by` finding is superseded; the S5 shape (workload
   deny-all egress except supervisor:5500, supervisors allow-all) is the
   0.1.5 baseline unchanged.
+
+## Credential relay: detach and platform-profile propagation (0.1.5, 2026-11-24)
+
+- **`DetachSandboxProvider` is persisted, not installed.** On a running and
+  on a stopped sandbox the detach answers a persisted receipt
+  (`waiting_for_supervisor`; status `pending (snapshot_mismatch)` resp.
+  `pending (supervisor_disconnected)`), and `DeleteProvider` succeeds
+  immediately afterwards — no `REVOKED` wait and no stop-first requirement
+  (W0 probe, gateway 0.1.5, 2026-11-24,
+  `logs/verify-m15/live-20261124.md`). The detached credential stops
+  applying at the sandbox's next create/recreate: its network grant is
+  composed into the sandbox policy, so a running sandbox keeps the grant
+  until then — never claim a live in-place revocation.
+- **A platform-profile update lands in the next sandbox, not the current
+  one.** `updatePlatformProfile` needs the profile's LIVE
+  `resourceVersion` (a stale one answers "modified concurrently"). After
+  the update the old sandbox reports `pending (snapshot_mismatch)`, and a
+  sandbox re-created from the same provider reports `ready` with the
+  updated profile installed. This is why #191's refresh bumps
+  `config_version` instead of pushing into a running sandbox.
+- **Deleting a provider out of band breaks the next recreate.** A
+  `provider delete` outside the console makes the next sandbox recreate
+  fail with 502 `[rpc] provider 'aj-…' not found`; the console's own
+  delete/converge paths are the supported route (`ops/cli.js orphans` for
+  leaked names).
