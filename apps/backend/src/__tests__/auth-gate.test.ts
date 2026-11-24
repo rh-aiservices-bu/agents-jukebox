@@ -26,6 +26,8 @@ import {
 import { createFakeCredentialGateway, createMemoryCredentialStore } from './helpers/credentials.js';
 import { createMemoryHarnessStore } from './helpers/harnesses.js';
 import { createMemoryNetworkPolicyStore } from './helpers/network-policy.js';
+// #192 — the network-policy route block's REQUIRED push deps.
+import { createFakePolicyPush } from './helpers/policy-push.js';
 
 // The gate is global today, so these routes never reach a handler — the
 // stub below is never actually called. It exists so EVERY route module is
@@ -46,6 +48,8 @@ function stubConfig(): BackendConfig {
     harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },
     networkGlobalAllow: ['*'],
+    networkPolicyPushMaxAgents: 100,
+    networkPolicyPushBudgetMs: 45_000,
     port: 3000,
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4_194_304,
@@ -97,6 +101,7 @@ async function createEnumerationApp(): Promise<FastifyInstance> {
         store: createMemoryNetworkPolicyStore(),
         envGlobalAllow: ['*'],
         adminGroup: TEST_ADMIN_GROUP,
+        push: createFakePolicyPush(),
       },
       // #93 — the per-agent policy panel routes, same store as the agents
       // block so the sentinel-url assertion below covers them.

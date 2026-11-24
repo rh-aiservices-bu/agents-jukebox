@@ -10,6 +10,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- policy: an administrator save of the global network policy now pushes
+  the recomposed ceiling to every running agent before the PUT answers —
+  blocklisting a host during an incident takes effect on running agents
+  without a recreate. The push reuses the one composition expression under
+  each agent's per-agent lock (a 2 s wait, so an incident save does not
+  queue behind a lifecycle holder), starts at most
+  `AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS` (100) pushes within
+  `AGENT_NETWORK_POLICY_PUSH_BUDGET_MS` (45 s), and reports every candidate
+  in the 200 body (`applied` / `failed` / `busy` / `gone` / `not_running` /
+  `skipped`, with `restartRequired` set only on a failure). Non-running
+  agents and a failed or unavailable push never cost the save: the row
+  stands, the unattempted tail is named, and the Administration card
+  renders the partial/unavailable report (the ceiling applies at those
+  agents' next create, recreate or configuration save) (#192, M14).
 - approvals: the Configuration tab can now show and revoke an agent's
   approved network rules. `GET /api/agents/:id/approved-rules` returns every
   stored chunk-scoped approval with who approved it and when (owner, admin

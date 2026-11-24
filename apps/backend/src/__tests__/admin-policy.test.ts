@@ -29,6 +29,8 @@ import {
 } from './helpers/agents.js';
 import { TEST_ADMIN, TEST_ADMIN_GROUP, testAuthDeps, withSession } from './helpers/auth.js';
 import { createMemoryNetworkPolicyStore } from './helpers/network-policy.js';
+// #192 — the network-policy route block's REQUIRED push deps.
+import { createFakePolicyPush } from './helpers/policy-push.js';
 import { createMemorySharedRegistryStore } from './helpers/shared-registry.js';
 
 const ADMIN = TEST_ADMIN;
@@ -161,6 +163,7 @@ async function setup(opts?: {
         store: createMemoryNetworkPolicyStore(),
         envGlobalAllow: ['*'],
         adminGroup: TEST_ADMIN_GROUP,
+        push: createFakePolicyPush(),
       },
       policy: {
         store,
