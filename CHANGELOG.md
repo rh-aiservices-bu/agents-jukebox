@@ -10,6 +10,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- agents: an administrator can now filter the Agents page and
+  `GET /api/agents` by owner with `?owner=<sub>` — an exact Keycloak user
+  sub that applies to both the list and the `total`/`truncated` envelope
+  (`total` is that owner's untruncated count); a non-admin's `owner` param
+  is ignored exactly as if it were absent (never a 400), an unknown sub
+  answers an empty 200 envelope, and a malformed admin value is 400
+  `invalid_owner` before any store read. The page gains the matching
+  admin-only control (trimmed exact sub, its own filtered empty state, a
+  filter-scoped truncation notice) and clears the filter on unmount. An
+  operator runbook in `docs/architecture/deployment.md` covers offboarding
+  a departed user end to end: inventory by `sub`, stop → delete with data
+  (which releases each relayed credential's provider and profile), the
+  group-share cleanup, the 8 h stateless-session window and its rotation
+  hard stop, and the no-owner-transfer decision (#195, M15).
 - policy: an administrator save of the global network policy now pushes
   the recomposed ceiling to every running agent before the PUT answers —
   blocklisting a host during an incident takes effect on running agents

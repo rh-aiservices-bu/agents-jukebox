@@ -254,6 +254,22 @@ export function parseListLimit(query: unknown): Validated<number> {
   return ok(Math.min(value, AGENTS_LIST_MAX));
 }
 
+// #195 — the list route's admin-only `owner` filter: an exact Keycloak `sub`.
+// Absent → undefined (the unfiltered admin list). Anything that cannot be a
+// stored sub — a non-string (repeated param), an empty string, or one longer
+// than AGENT_PRINCIPAL_MAX_LENGTH — is 400 `invalid_owner`. No trimming: the
+// wire contract is exact; the UI trims before it sends.
+export function parseOwnerFilter(query: unknown): Validated<string | undefined> {
+  if (!isPlainObject(query) || query.owner === undefined) {
+    return ok(undefined);
+  }
+  const raw = query.owner;
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > AGENT_PRINCIPAL_MAX_LENGTH) {
+    return fail('invalid_owner', 'owner must be a single Keycloak user sub');
+  }
+  return ok(raw);
+}
+
 // #85: `PUT /api/agents/:id/config`. First failure wins; all codes are 400
 // (the route forwards `v.body`). On success the hosts are canonicalized —
 // normalized, de-duplicated and sorted ascending — so a reordered resend

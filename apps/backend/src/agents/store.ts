@@ -15,6 +15,7 @@ import {
   bumpAgentConfigVersion,
   bumpAgentGeneration,
   type CreateAgentInput,
+  countAgentsByOwner,
   countAllAgents,
   countVisibleAgents,
   createAgent,
@@ -26,6 +27,7 @@ import {
   getAgentStatus,
   getAgentWithShares,
   getPolicyOverride,
+  listAgentsByOwner,
   listAllAgents,
   listApprovedNetworkRules,
   listApprovedRuleAudit,
@@ -54,6 +56,10 @@ export interface AgentStore {
   // the SAME visibility predicate as the list methods above.
   countVisibleAgents(principal: AgentPrincipal): Promise<number>;
   countAllAgents(): Promise<number>;
+  // #195 — one owner's rows for the admin `?owner=<sub>` filter and its
+  // paired count: the SAME predicate as each other.
+  listAgentsByOwner(ownerSub: string, limit?: number): Promise<Agent[]>;
+  countAgentsByOwner(ownerSub: string): Promise<number>;
   // #94 — one owner's rows (the running-cap count and the GET /api/quotas
   // usage): ownership, not the caller's visibility set.
   listOwnedAgents(ownerSub: string): Promise<Agent[]>;
@@ -130,6 +136,8 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     listAllAgents: (limit) => listAllAgents(db, limit),
     countVisibleAgents: (principal) => countVisibleAgents(db, principal),
     countAllAgents: () => countAllAgents(db),
+    listAgentsByOwner: (ownerSub, limit) => listAgentsByOwner(db, ownerSub, limit),
+    countAgentsByOwner: (ownerSub) => countAgentsByOwner(db, ownerSub),
     listOwnedAgents: (ownerSub) => listOwnedAgents(db, ownerSub),
     getAgentWithShares: (id) => getAgentWithShares(db, id),
     createAgent: (input) => createAgent(db, input),

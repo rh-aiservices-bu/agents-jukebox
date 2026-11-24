@@ -10,7 +10,7 @@ import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentStore } from '../agents/store.js';
-import { parseListLimit } from '../agents/validation.js';
+import { parseListLimit, parseOwnerFilter } from '../agents/validation.js';
 import type { AgentVolumeErrorCode, AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
@@ -130,6 +130,128 @@ describe('GET /api/agents', () => {
 
   it('unauthenticated -> 401', async () => {
     const res = await ctx.app.inject({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(401);
+  });
+
+  // #195 — the admin-only `owner` filter: exact Keycloak sub, list + total.
+  it("ADMIN + ?owner=owner-sub -> exactly that owner's agent, role admin, total 1", async () => {
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'GET',
+      url: '/api/agents?owner=owner-sub',
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.agents.map((a: { id: string }) => a.id)).toEqual([ctx.agentA.id]);
+    expect(body.agents[0].role).toBe('admin');
+    expect(body.total).toBe(1);
+    expect(body.truncated).toBe(false);
+  });
+
+  it('ADMIN + an unknown sub and a sub owning nothing -> identical empty envelopes', async () => {
+    const unknown = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'GET',
+      url: '/api/agents?owner=no-such-sub',
+    });
+    const own = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'GET',
+      url: `/api/agents?owner=${encodeURIComponent(ADMIN.sub)}`,
+    });
+    expect(unknown.statusCode).toBe(200);
+    expect(own.statusCode).toBe(200);
+    expect(unknown.json()).toEqual({ agents: [], total: 0, truncated: false });
+    expect(own.json()).toEqual(unknown.json());
+  });
+
+  it('OWNER sending owner -> ignored, own scope unchanged (no narrowing, no widening)', async () => {
+    const baseline = await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
+    for (const owner of [OWNER.sub, STRANGER.sub]) {
+      const res = await withSession(
+        ctx.app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents?owner=${encodeURIComponent(owner)}`,
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual(baseline.json());
+      expect(res.json().agents.some((a: { id: string }) => a.id === ctx.agentB.id)).toBe(false);
+    }
+  });
+
+  it('SHARED_USER sending owner -> unchanged visible set', async () => {
+    const baseline = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({
+      method: 'GET',
+      url: '/api/agents',
+    });
+    const res = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({
+      method: 'GET',
+      url: '/api/agents?owner=owner-sub',
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual(baseline.json());
+    const a = res.json().agents.find((x: { id: string }) => x.id === ctx.agentA.id);
+    expect(a.role).toBe('shared');
+  });
+
+  it('GROUP_MEMBER sending owner -> unchanged visible set', async () => {
+    const baseline = await withSession(
+      ctx.app,
+      GROUP_MEMBER,
+    )({
+      method: 'GET',
+      url: '/api/agents',
+    });
+    const res = await withSession(
+      ctx.app,
+      GROUP_MEMBER,
+    )({
+      method: 'GET',
+      url: '/api/agents?owner=owner-sub',
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual(baseline.json());
+    expect(res.json().agents.map((x: { id: string }) => x.id)).toEqual([ctx.agentA.id]);
+  });
+
+  it('STRANGER sending owner -> only their own agent, unchanged', async () => {
+    const baseline = await withSession(ctx.app, STRANGER)({ method: 'GET', url: '/api/agents' });
+    const widened = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'GET',
+      url: '/api/agents?owner=owner-sub',
+    });
+    expect(widened.statusCode).toBe(200);
+    expect(widened.json()).toEqual(baseline.json());
+    expect(widened.json().agents.some((a: { id: string }) => a.id === ctx.agentA.id)).toBe(false);
+    const narrowed = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'GET',
+      url: `/api/agents?owner=${encodeURIComponent(STRANGER.sub)}`,
+    });
+    expect(narrowed.json()).toEqual(baseline.json());
+  });
+
+  it('unauthenticated + ?owner=x -> 401', async () => {
+    const res = await ctx.app.inject({ method: 'GET', url: '/api/agents?owner=x' });
     expect(res.statusCode).toBe(401);
   });
 });
@@ -1782,6 +1904,99 @@ describe('GET /api/agents list behavior', () => {
     expect(body.truncated).toBe(false);
   });
 
+  // #195 — the filter must reach the count: an unfiltered `total` beside a
+  // filtered list is the defect this pair prevents.
+  it('admin filter + limit=1 -> filtered total and truncated', async () => {
+    await ctx.store.createAgent({
+      id: 'c0000000-0000-4000-8000-000000000003',
+      name: 'agent-c',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: 'agent-c0000000-0000-4000-8000-000000000003',
+      sharedVolumeName: null,
+    });
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'GET',
+      url: '/api/agents?owner=owner-sub&limit=1',
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.agents).toHaveLength(1);
+    expect(body.total).toBe(2);
+    expect(body.truncated).toBe(true);
+  });
+
+  it('admin filter for the stranger + limit=1 -> total 1, truncated false', async () => {
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'GET',
+      url: '/api/agents?owner=stranger-sub&limit=1',
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.agents.map((a: { id: string }) => a.id)).toEqual([ctx.agentB.id]);
+    expect(body.total).toBe(1);
+    expect(body.truncated).toBe(false);
+  });
+
+  it.each(['', 'x'.repeat(256)])(
+    'admin ?owner=%s -> 400 invalid_owner before any store read',
+    async (raw) => {
+      const listAll = vi.spyOn(ctx.store, 'listAllAgents');
+      const byOwner = vi.spyOn(ctx.store, 'listAgentsByOwner');
+      const res = await withSession(
+        ctx.app,
+        ADMIN,
+      )({
+        method: 'GET',
+        url: `/api/agents?owner=${encodeURIComponent(raw)}`,
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'invalid_owner');
+      expect(listAll).not.toHaveBeenCalled();
+      expect(byOwner).not.toHaveBeenCalled();
+    },
+  );
+
+  it('admin ?owner=a&owner=b (repeated) -> 400 invalid_owner before any store read', async () => {
+    const listAll = vi.spyOn(ctx.store, 'listAllAgents');
+    const byOwner = vi.spyOn(ctx.store, 'listAgentsByOwner');
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'GET',
+      url: '/api/agents?owner=a&owner=b',
+    });
+    expect(res.statusCode).toBe(400);
+    expectErrorBody(res.json(), 'invalid_owner');
+    expect(listAll).not.toHaveBeenCalled();
+    expect(byOwner).not.toHaveBeenCalled();
+  });
+
+  it('non-admin malformed owner -> 200, body unchanged', async () => {
+    for (const principal of [OWNER, SHARED_USER] as const) {
+      const baseline = await withSession(ctx.app, principal)({ method: 'GET', url: '/api/agents' });
+      const urls = [
+        '/api/agents?owner=',
+        '/api/agents?owner=a&owner=b',
+        `/api/agents?owner=${'x'.repeat(256)}`,
+      ];
+      for (const url of urls) {
+        const res = await withSession(ctx.app, principal)({ method: 'GET', url });
+        expect(res.statusCode).toBe(200);
+        expect(res.json()).toEqual(baseline.json());
+      }
+    }
+  });
+
   describe('parseListLimit (direct)', () => {
     it('absent -> the AGENTS_LIST_MAX cap', () => {
       const v = parseListLimit({});
@@ -1805,6 +2020,26 @@ describe('GET /api/agents list behavior', () => {
       const v = parseListLimit({ limit: '0' });
       expect(v.ok).toBe(false);
       if (!v.ok) expect(v.body.error.code).toBe('invalid_limit');
+    });
+  });
+
+  describe('parseOwnerFilter (direct)', () => {
+    it('absent -> undefined (the unfiltered admin list)', () => {
+      const v = parseOwnerFilter({});
+      expect(v.ok).toBe(true);
+      if (v.ok) expect(v.value).toBeUndefined();
+    });
+
+    it('a string passes through verbatim (no trimming)', () => {
+      const v = parseOwnerFilter({ owner: ' a ' });
+      expect(v.ok).toBe(true);
+      if (v.ok) expect(v.value).toBe(' a ');
+    });
+
+    it.each([[''], [['a', 'b']], ['x'.repeat(256)]] as const)('%s -> invalid_owner', (raw) => {
+      const v = parseOwnerFilter({ owner: raw });
+      expect(v.ok).toBe(false);
+      if (!v.ok) expect(v.body.error.code).toBe('invalid_owner');
     });
   });
 

@@ -618,3 +618,185 @@ describe('Agents header quota count (#94)', () => {
     expect(screen.queryByText(/^\d+ agents$/)).not.toBeInTheDocument();
   });
 });
+
+// #195 — the admin-only owner filter control: hidden for non-admins (the
+// backend ignores their param anyway), trimmed exact-sub submit, its own
+// filtered empty state, filter-scoped truncation notice, and Clear.
+describe('Agents owner filter (#195)', () => {
+  it('admin sees the owner filter control; Clear is absent until applied', async () => {
+    stubApi(authenticatedApi(ME_ADMIN));
+    renderWithProviders(<App />, { route: '/agents' });
+    expect(await screen.findByLabelText('Filter by owner sub')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Filter' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Clear' })).not.toBeInTheDocument();
+  });
+
+  it('non-admin does not see the owner filter control', async () => {
+    stubApi(authenticatedApi());
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('No agents yet');
+    expect(screen.queryByLabelText('Filter by owner sub')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Filter' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Clear' })).not.toBeInTheDocument();
+  });
+
+  it('submitting a trimmed sub requests the filtered URL and renders only its cards', async () => {
+    const unfiltered = toSummary(AGENT_OWNED);
+    const filtered = toSummary(AGENT_ADMIN_VIEW);
+    stubApi(
+      authenticatedApi(ME_ADMIN, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [unfiltered], total: 1, truncated: false },
+        },
+        'GET /api/agents?owner=owner-sub': {
+          status: 200,
+          body: { agents: [filtered], total: 1, truncated: false },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('demo');
+    fireEvent.change(screen.getByLabelText('Filter by owner sub'), {
+      target: { value: ' owner-sub ' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Filter' }));
+    expect(await screen.findByText('ops-agent')).toBeInTheDocument();
+    expect(screen.queryByText('demo')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Clear' })).toBeInTheDocument();
+  });
+
+  it('Enter in the input applies the filter too', async () => {
+    const unfiltered = toSummary(AGENT_OWNED);
+    const filtered = toSummary(AGENT_ADMIN_VIEW);
+    stubApi(
+      authenticatedApi(ME_ADMIN, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [unfiltered], total: 1, truncated: false },
+        },
+        'GET /api/agents?owner=owner-sub': {
+          status: 200,
+          body: { agents: [filtered], total: 1, truncated: false },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('demo');
+    const input = screen.getByLabelText('Filter by owner sub');
+    fireEvent.change(input, { target: { value: 'owner-sub' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(await screen.findByText('ops-agent')).toBeInTheDocument();
+    expect(screen.queryByText('demo')).not.toBeInTheDocument();
+  });
+
+  it('filtered empty result -> filtered empty state with no Create button', async () => {
+    const unfiltered = toSummary(AGENT_OWNED);
+    stubApi(
+      authenticatedApi(ME_ADMIN, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [unfiltered], total: 1, truncated: false },
+        },
+        'GET /api/agents?owner=owner-sub': {
+          status: 200,
+          body: { agents: [], total: 0, truncated: false },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('demo');
+    fireEvent.change(screen.getByLabelText('Filter by owner sub'), {
+      target: { value: 'owner-sub' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Filter' }));
+    expect(
+      await screen.findByRole('heading', { name: 'No agents owned by owner-sub' }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Create agent' })).not.toBeInTheDocument();
+  });
+
+  it('a long sub is bounded in the filtered empty state; the full value stays in title', async () => {
+    const longSub = 'a'.repeat(80);
+    stubApi(
+      authenticatedApi(ME_ADMIN, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [toSummary(AGENT_OWNED)], total: 1, truncated: false },
+        },
+        [`GET /api/agents?owner=${longSub}`]: {
+          status: 200,
+          body: { agents: [], total: 0, truncated: false },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('demo');
+    fireEvent.change(screen.getByLabelText('Filter by owner sub'), {
+      target: { value: longSub },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Filter' }));
+    const heading = await screen.findByRole('heading', {
+      name: `No agents owned by ${'a'.repeat(39)}…`,
+    });
+    // #195 review r1 — bounded for display, the whole sub on `title`.
+    expect(heading.querySelector('[title]')).toHaveAttribute('title', longSub);
+    expect(heading.textContent).not.toContain(longSub);
+  });
+
+  it('truncated under a filter -> filter-scoped notice with a bounded sub', async () => {
+    const longSub = 'a'.repeat(80);
+    const unfiltered = toSummary(AGENT_OWNED);
+    const filtered = toSummary(AGENT_ADMIN_VIEW);
+    stubApi(
+      authenticatedApi(ME_ADMIN, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [unfiltered], total: 1, truncated: false },
+        },
+        [`GET /api/agents?owner=${longSub}`]: {
+          status: 200,
+          body: { agents: [filtered], total: 5, truncated: true },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('demo');
+    fireEvent.change(screen.getByLabelText('Filter by owner sub'), {
+      target: { value: longSub },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Filter' }));
+    expect(await screen.findByText('Agent list truncated')).toBeInTheDocument();
+    // #195 review r1 — the notice bounds the sub for display; full value on `title`.
+    expect(screen.getByText(`${'a'.repeat(39)}…`)).toHaveAttribute('title', longSub);
+    expect(screen.getByText(/more agents are owned by this user/)).toBeInTheDocument();
+  });
+
+  it('Clear requests the unfiltered URL again and restores the list', async () => {
+    const unfiltered = toSummary(AGENT_OWNED);
+    const filtered = toSummary(AGENT_ADMIN_VIEW);
+    stubApi(
+      authenticatedApi(ME_ADMIN, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [unfiltered], total: 1, truncated: false },
+        },
+        'GET /api/agents?owner=owner-sub': {
+          status: 200,
+          body: { agents: [filtered], total: 1, truncated: false },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('demo');
+    fireEvent.change(screen.getByLabelText('Filter by owner sub'), {
+      target: { value: 'owner-sub' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Filter' }));
+    await screen.findByText('ops-agent');
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    expect(await screen.findByText('demo')).toBeInTheDocument();
+    expect(screen.queryByText('ops-agent')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Clear' })).not.toBeInTheDocument();
+  });
+});

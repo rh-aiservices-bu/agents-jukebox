@@ -73,8 +73,22 @@ An admin sees every agent (`listAllAgents`), role `owner` on their own
 agents and `admin` on the rest; anyone else sees their own and
 shared-with agents (`listVisibleAgents`), role `owner` or `shared`.
 `total` is the untruncated count of agents the caller may see (a
-`SELECT COUNT` over the same visibility predicate); `truncated` is
+`SELECT COUNT` over the same visibility predicate — with an admin
+`owner` filter, the count of that owner's agents); `truncated` is
 `total > agents.length`.
+
+An admin may narrow the list with `?owner=<sub>` — an exact match on the
+agent's Keycloak user `sub` (no trimming on the wire; the UI trims before
+it sends). It applies to both `agents` and `total` (the pair shares one
+predicate), so a filtered list never carries an unfiltered count. A `sub`
+that owns nothing and a `sub` that does not exist answer the same
+`{ agents: [], total: 0, truncated: false }` (200 — never a 404 and
+never an existence probe). A non-admin's `owner` is ignored entirely:
+valid, empty, repeated and over-long values answer the same body as the
+request without the param (a 400 would confirm an admin-only shape, and
+the non-admin list already answers the caller's own scope). There is no
+"list owners" surface: admin cards print `Owner: <sub>` and the Keycloak
+admin console is the source of the `sub`.
 
 The list is capped at `AGENTS_LIST_MAX` (500). `?limit=N` may lower it:
 absent → the server cap; a value above the cap clamps to it; a
@@ -111,7 +125,8 @@ yet: the reported tier resolves a stale volatile state to `null`,
 never to a stale object, and the manifest tier's projection does not
 set the field; the UI handles it defensively).
 
-Errors: 401 (gate); 400 `invalid_limit`; 500 `internal`. The
+Errors: 401 (gate); 400 `invalid_limit`; 400 `invalid_owner` (admin
+only, before any store read); 500 `internal`. The
 200-never-fails degradation is unchanged: a failed status projection
 answers 200 — with the last-known statuses when the cache holds one
 (a warm refresh failure, ≤ 3 s stale nominally, stale for the whole

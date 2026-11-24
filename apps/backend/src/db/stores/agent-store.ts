@@ -405,6 +405,33 @@ export async function countAllAgents(db: Queryable): Promise<number> {
   return result.rows[0]?.n ?? 0;
 }
 
+// #195 — one owner's agents for the admin list filter (`?owner=<sub>`) and
+// its paired count for the #183 envelope. The SAME predicate as each other;
+// the WHERE text is character-identical to `listOwnedAgents` below (the
+// quota read) — keep all three in lockstep.
+export async function listAgentsByOwner(
+  db: Queryable,
+  ownerSub: string,
+  limit?: number,
+): Promise<Agent[]> {
+  let text = 'SELECT * FROM agents WHERE owner_sub = $1 ORDER BY created_at, id';
+  const params: unknown[] = [ownerSub];
+  if (limit !== undefined) {
+    text += ' LIMIT $2';
+    params.push(limit);
+  }
+  const result = await db.query<AgentRow>(text, params);
+  return result.rows.map(toAgent);
+}
+
+export async function countAgentsByOwner(db: Queryable, ownerSub: string): Promise<number> {
+  const result = await db.query<{ n: number }>(
+    'SELECT count(*)::int AS n FROM agents WHERE owner_sub = $1',
+    [ownerSub],
+  );
+  return result.rows[0]?.n ?? 0;
+}
+
 // #94 — one owner's agents (the running-cap count and GET /api/quotas usage):
 // ownership is the row's owner_sub, never a caller's visibility set, so a
 // shared user's start consumes the OWNER's slots (ADR-010 #139 amendment rule).

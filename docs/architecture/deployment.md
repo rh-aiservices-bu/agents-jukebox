@@ -1076,6 +1076,133 @@ is the control. The dev-install wrapper is `ops_orphans` in
 `infra/dev-install/lib/ops.sh`; it is deliberately not part of
 `install.sh` or `verify`.
 
+## Operator runbook: offboarding a departed user (#195)
+
+Disabling a Keycloak account stops new logins but does **not** stop a
+console session that has already been issued, and it never touches the
+departed user's agents. This runbook is the complete procedure:
+inventory by `sub`, stop and delete each agent (which is also the
+credential teardown), tidy the share rows that matter, and verify.
+There is **no owner transfer**: a departed user's agents are deleted, not
+re-homed (user decision 2026-11-06); re-creating one under a colleague is
+a create + share, never a transfer (no transfer path exists in this
+phase, `004-agents.sql:18`).
+
+**What disabling the user does and does not stop.** New logins stop; an
+already-issued console session does not. The session is a stateless
+signed JWT (HS256, `iss=agents-jukebox`, `aud=agents-jukebox-session`),
+default lifetime 8 h (`AUTH_SESSION_HOURS`, range 1..24), with no refresh
+and no server-side revocation list — expiry forces re-login
+(`adrs/ADR-011-users-ownership-sharing-admin.md:82-86`;
+`apps/backend/src/auth/session.ts:5-7`;
+`apps/backend/src/auth/config.ts:90-92`; `deployment.md:597-600`). The
+claims carry the user's `sub` and `groups`
+(`apps/backend/src/auth/session.ts:11-16`), and admin is computed per
+request from the `groups` claim (`isAdmin` `:18-20`; `callerFromRequest`
+`apps/backend/src/agents/access.ts:262-271`). So a departed **admin**
+keeps admin rights — including the Agents page's owner filter and every
+agent — until the session expires, and an ordinary departed user can
+still create agents in their own name. Remove the user from the admin
+group in Keycloak **and** disable the account, then either wait out the
+session window or use the hard stop below.
+
+**Hard stop (every session re-logs in).** Rotate the console's
+session-signing Secret (`console.auth.sessionSecret.{secretName,secretKey}`,
+the `AUTH_SESSION_SECRET_PATH` key — `apps/backend/src/auth/config.ts:84-88`;
+mount `infra/helm/agents-jukebox/templates/console-deployment.yaml:352-360`).
+It is read once at process start (`apps/backend/src/index.ts:60`), so the
+rotation takes effect on the next console rollout/restart; **every**
+console session in the realm becomes invalid at that moment and everyone
+logs in again. Rotate only when the window cannot be waited out.
+
+### Step 1 — inventory the departed user's agents
+
+Console → **Agents** as an admin → enter the departed user's Keycloak
+`sub` in **Filter by owner sub** → **Filter**. The `sub` is in the
+Keycloak admin console under Users → the user → ID; the cards also print
+`Owner: <sub>` (`apps/frontend/src/components/AgentCard.tsx:89-91`). The
+filter is an exact match and applies to the `total`/truncation notice
+(`docs/architecture/api.md` § `GET /api/agents`), so the filtered count is
+the inventory. A truncated notice means more than `AGENTS_LIST_MAX` (500,
+`packages/shared/src/agents.ts:111`) are owned: delete the batch shown,
+then re-apply the filter — deleted agents drop out of the next filtered
+read.
+
+### Step 2 — stop, then delete each agent with its data
+
+Stop each agent first (Start/Stop on the card): the harness pod goes
+away and any open terminal session ends with it. Then **Delete** with
+**Also delete the agent's data** checked
+(`apps/frontend/src/components/DeleteAgentModal.tsx:59`) —
+`DELETE /api/agents/:id?deleteData=true`. One request, under the
+per-agent lock: removes the sandbox
+(`apps/backend/src/agents/routes.ts:1313`) → releases each relayed
+credential's provider and profile at the gateway (#176/#224, both
+`allowMissing` so a retry converges, `routes.ts:1321-1381`) → removes the
+PVC (`:1389`) → deletes the row, cascading `agent_credentials`
+(`006-agent-config.sql:31`) and `agent_shares` (`004-agents.sql:31`) →
+closes the agent's registered terminal sockets (#150, `routes.ts:1433`)
+→ `204` (`:1444`).
+
+`deleteData=false` is wrong here: it keeps the PVC as an
+`orphaned`-labelled orphan (`routes.ts:1391-1396`) that nothing in the
+console can reclaim (and, once the kept-volume bound #143 lands, it
+occupies one of the owner's kept-volume slots). **Do not delete
+credentials by hand first** — the agent DELETE is the one path that
+converges sandbox + provider + row; a credential DELETE on an agent that
+still has a sandbox is broken before #248 and unnecessary after it.
+
+### Step 3 — group shares
+
+Each of the departed user's agents' share rows cascade away with its
+delete (`004-agents.sql:31`), so colleagues who reached an agent through
+a user or group share lose it at that moment. The reverse direction —
+other users' agents shared **with** the departed `sub` — goes inert on
+its own; tidy it only if they were the sole recipient, via the agent's
+Sharing tab (an owner or admin may replace shares,
+`apps/backend/src/agents/routes.ts:1458-1486`). A share granted to a
+Keycloak **group** is not the user's: no action while the group exists;
+if the whole group is leaving, remove it in Keycloak and each share row
+naming it becomes inert (their removal is per-agent cleanup).
+
+### Step 4 — shared volumes are not theirs
+
+A shared-mode agent's registered PVC is never deleted or relabelled by an
+agent delete (`routes.ts:1383-1386`; ADR-010): other agents use it.
+Leave the registry alone; an admin removes an entry only when the volume
+itself is going away.
+
+### Step 5 — verify
+
+Re-run the orphan sweep dry run from the console pod (the command and
+output shape are in
+[§ Operator runbook: orphaned relay providers](#operator-runbook-orphaned-relay-providers-176);
+dry run prints candidates and exits 1 when any exist, 0 when clean,
+`deployment.md:1028-1031`):
+
+```sh
+oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
+  node apps/backend/dist/ops/cli.js orphans
+```
+
+A non-empty result means a delete failed midway — fix the gateway,
+re-run the agent delete (both sides are `allowMissing` and converge), then
+the dry run again. Finally re-apply the filter after the session window
+(or after the rotation): it must answer an empty list. A new agent there
+means the departed user's session was still alive and created one.
+
+### Step 6 — the `users` row stays
+
+The `users` row is a login stub and `agents.owner_sub` references it
+(`004-agents.sql:10,18`); nothing in the console deletes users, and a
+manual delete before the agents would fail the FK. A re-hire reuses the
+same `sub` — do not touch it.
+
+**Not in this runbook:** owner transfer. A departed user's agents are
+deleted, not re-homed (user decision 2026-11-06); re-creating one under a
+colleague is a create + share, never a transfer — there is no transfer
+path and none is planned in this milestone.
+
 ## Fresh-cluster gotchas
 
 **SCC uid range is per namespace.** The OpenShell chart's default uid

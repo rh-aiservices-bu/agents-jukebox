@@ -13,11 +13,13 @@ import {
   AgentSandboxNameTakenError,
   bumpAgentGeneration,
   type CreateAgentInput,
+  countAgentsByOwner,
   createAgent,
   createAgentWithinLimit,
   deleteAgent,
   getAgent,
   getAgentWithShares,
+  listAgentsByOwner,
   listAllAgents,
   listVisibleAgents,
   replaceShares,
@@ -507,6 +509,35 @@ describeWithDatabase('agent store (integration)', () => {
 
       const all = await listAllAgents(pool);
       expect(all.map((a) => a.id)).toEqual([a1.id, a2.id, a3.id]);
+    });
+  });
+
+  // #195 — the admin list filter's pair: one owner's rows and its untruncated
+  // count, with the limit on the list only and the owner predicate (not the
+  // visibility set) on both.
+  it('listAgentsByOwner / countAgentsByOwner pair', async () => {
+    await withAgentsDb(async (pool) => {
+      const a1 = await createAgent(pool, newAgent({ name: 'a1', ownerSub: 'alice' }));
+      await new Promise((r) => setTimeout(r, 10));
+      const a2 = await createAgent(pool, newAgent({ name: 'a2', ownerSub: 'alice' }));
+      await new Promise((r) => setTimeout(r, 10));
+      const b1 = await createAgent(pool, newAgent({ name: 'b1', ownerSub: 'bob' }));
+      await replaceShares(pool, a2.id, [{ principalType: 'user', principal: 'bob' }], 'alice');
+
+      const all = await listAgentsByOwner(pool, 'alice');
+      expect(all.map((a) => a.id)).toEqual([a1.id, a2.id]);
+      expect(all.some((a) => a.id === b1.id)).toBe(false);
+
+      const limited = await listAgentsByOwner(pool, 'alice', 1);
+      expect(limited.map((a) => a.id)).toEqual([a1.id]);
+      expect(await countAgentsByOwner(pool, 'alice')).toBe(2);
+
+      // Ownership-only: bob's share of a2 does not enter bob's owner reads.
+      expect((await listAgentsByOwner(pool, 'bob')).map((a) => a.id)).toEqual([b1.id]);
+      expect(await countAgentsByOwner(pool, 'bob')).toBe(1);
+
+      expect(await listAgentsByOwner(pool, 'nobody')).toEqual([]);
+      expect(await countAgentsByOwner(pool, 'nobody')).toBe(0);
     });
   });
 

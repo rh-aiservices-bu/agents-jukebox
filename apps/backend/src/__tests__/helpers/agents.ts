@@ -211,6 +211,18 @@ export function createMemoryAgentStore(opts?: {
     }
     return result;
   };
+  // #195/#94 — the owner predicate shared by `listOwnedAgents` and the #195
+  // list/count pair: rows by owner_sub, insertion order (= created_at, id).
+  const ownedBy = (ownerSub: string): Agent[] => {
+    const result: Agent[] = [];
+    for (const id of insertionOrder) {
+      const stored = byId.get(id);
+      if (stored !== undefined && stored.agent.ownerSub === ownerSub) {
+        result.push({ ...stored.agent });
+      }
+    }
+    return result;
+  };
 
   return {
     async listVisibleAgents(principal, limit) {
@@ -234,14 +246,16 @@ export function createMemoryAgentStore(opts?: {
 
     // #94 — mirrors `listOwnedAgents`'s SQL: rows by owner_sub, same order.
     async listOwnedAgents(ownerSub) {
-      const result: Agent[] = [];
-      for (const id of insertionOrder) {
-        const stored = byId.get(id);
-        if (stored !== undefined && stored.agent.ownerSub === ownerSub) {
-          result.push({ ...stored.agent });
-        }
-      }
-      return result;
+      return ownedBy(ownerSub);
+    },
+
+    async listAgentsByOwner(ownerSub, limit) {
+      const result = ownedBy(ownerSub);
+      return limit === undefined ? result : result.slice(0, limit);
+    },
+
+    async countAgentsByOwner(ownerSub) {
+      return ownedBy(ownerSub).length;
     },
 
     async getAgentWithShares(id) {
