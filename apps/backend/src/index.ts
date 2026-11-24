@@ -4,6 +4,7 @@ import {
   bindQuotasStore,
   bindSharedRegistryStore,
 } from './admin/index.js';
+import { deriveDeleteBudgetMs } from './agents/delete-budget.js';
 import {
   bindAgentStore,
   createAgentAccess,
@@ -219,6 +220,16 @@ async function run(): Promise<void> {
       // #179 — the per-agent lock's bounded wait: the routes' DELETE/PUT
       // spans wait the same bound the runtime's start/stop/recreate do.
       lockWaitMs: agentLockConfig.lockWaitMs,
+      // #236 — the DELETE's one budget, derived from the same lock and
+      // sandbox bounds the chart's Route formula documents; the per-call
+      // bound is the gateway facade's unchanged `GATEWAY_RPC_TIMEOUT_MS`.
+      deleteBudget: {
+        totalMs: deriveDeleteBudgetMs({
+          lockWaitMs: agentLockConfig.lockWaitMs,
+          deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
+        }),
+        callBoundMs: config.rpcTimeoutMs,
+      },
       // #201 (review r1 HIGH 1) — the presence poll interval; WITHOUT
       // this line production serves `presence` absent from every
       // response while the collector writes rows.

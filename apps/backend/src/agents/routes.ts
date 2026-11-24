@@ -23,6 +23,7 @@ import type {
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/index.js';
 import type { TicketStore } from '../auth/tickets.js';
+import { teardownCredentialProvider } from '../credentials/teardown.js';
 import {
   AgentLimitReachedError,
   AgentNameTakenError,
@@ -32,7 +33,7 @@ import {
   SharedProviderMissingError,
   SharedVolumeRegistryMissingError,
 } from '../db/index.js';
-import { errorCode, type GatewayClient } from '../gateway/client.js';
+import type { GatewayClient } from '../gateway/client.js';
 import {
   composeEffectiveNetworkPolicy,
   NETWORK_POLICY_APPLY,
@@ -70,6 +71,11 @@ import {
 } from './access.js';
 import { AgentLockWaitTimeoutError, withAgentLock } from './agent-lock.js';
 import { registerApprovedRuleRoutes } from './approved-rules-routes.js';
+import {
+  canFundCredentialTeardown,
+  DELETE_BUDGET_DEFAULT_MS,
+  DELETE_CALL_BOUND_DEFAULT_MS,
+} from './delete-budget.js';
 import type { AgentLimits } from './limits.js';
 import type { PendingNetworkRequestCounts } from './network-request-counts.js';
 import { resolvePresence } from './presence/resolve.js';
@@ -159,6 +165,20 @@ export interface AgentRouteDeps {
   // default keeps them compiling; production wires it explicitly
   // (index.ts).
   lockWaitMs?: number;
+  // #236 — the DELETE's one time budget (see agents/delete-budget.ts):
+  // `totalMs` is deriveDeleteBudgetMs over the lock/delete bounds, and
+  // `callBoundMs` is GATEWAY_RPC_TIMEOUT_MS, the per-call gateway deadline
+  // the per-row gate reserves twice. Optional-with-defaults like
+  // `lockWaitMs` so the ~40 DB-free createApp call sites keep compiling;
+  // absent = the compiled-in DELETE_BUDGET_DEFAULT_MS /
+  // DELETE_CALL_BOUND_DEFAULT_MS (exactly the defaults' derivation).
+  // `now` is a TEST seam only (the volumes.ts `deps.now` precedent);
+  // production omits it (Date.now).
+  deleteBudget?: {
+    totalMs: number;
+    callBoundMs: number;
+    now?: () => number;
+  };
   // #224 — the delete sequence's provider-cleanup seam (#176 consumes it): the
   // agent's credential provider names, loaded BEFORE runtime.remove so the
   // ON DELETE CASCADE (006-agent-config.sql:31) cannot hide what must be
@@ -403,6 +423,13 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   // #179 — one resolution for both locked routes (DELETE, config PUT);
   // the runtime resolves the same default in production (index.ts).
   const lockWaitMs = deps.lockWaitMs ?? 30_000;
+  // #236 — the DELETE's budget, resolved once like `lockWaitMs` (production
+  // always wires the derived values; absent = the compiled-in defaults).
+  const deleteBudget = deps.deleteBudget ?? {
+    totalMs: DELETE_BUDGET_DEFAULT_MS,
+    callBoundMs: DELETE_CALL_BOUND_DEFAULT_MS,
+  };
+  const now = deleteBudget.now ?? Date.now;
   // #193 (G1) — the ONE live-apply composition expression, shared by the
   // config PUT below and the approved-rule revoke route (registered last).
   // `lockWaitMs` is the resolved bound so `andApply` waits exactly like the
@@ -1234,6 +1261,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     '/api/agents/:id',
     { errorHandler: agentRouteErrorHandler },
     async (req, reply) => {
+      // #236 — the DELETE's one deadline, taken BEFORE the authz/DB reads
+      // and the lock wait: those legs are inside the Route budget too.
+      const deleteDeadlineMs = now() + deleteBudget.totalMs;
       const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: true });
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
@@ -1276,33 +1306,51 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           // volume and the row: the row step cascades `agent_credentials`
           // (006-agent-config.sql:31), so a provider left now would be an
           // orphan holding the user's secret, invisible to the console
-          // (invariants 3/6, ADR-012). Provider → profile per row, both
-          // `allowMissing` (a retry after any partial failure converges), fail
-          // fast on the first failure with the row, the volume and the
-          // credential rows still present — the row-last rule at the agent
-          // level. Released for BOTH `deleteData` values: a credential is not
-          // storage. `providerName` is a non-secret identifier (invariant 3);
-          // log the SDK code only, never the error object.
+          // (invariants 3/6, ADR-012). #236 bounds the loop with the
+          // request's one deadline: a row is ADMITTED only while the
+          // remaining budget funds both of its gateway calls (provider →
+          // profile via #235's helper, each `allowMissing` so a retry
+          // converges) and still leaves the volume step its own reserve.
+          // A refusal makes NEITHER call, keeps the row, the volume and
+          // every credential row (already-released rows are no-ops on
+          // retry), and answers the same fixed 502 — fail-closed, never a
+          // mid-RPC cancel (requestId/outcome semantics). Released for BOTH
+          // `deleteData` values: a credential is not storage. The refusal
+          // logs ids and codes only (invariant 3): `providerName` is a
+          // non-secret identifier.
           if (credentials !== undefined) {
             for (const providerName of credentialProviderNames) {
-              try {
-                await credentials.gateway.deleteProvider(providerName);
-              } catch (err) {
+              const remainingMs = deleteDeadlineMs - now();
+              if (!canFundCredentialTeardown(remainingMs, deleteBudget.callBoundMs)) {
                 await stampUpdatedAt(req, req.params.id);
-                req.log.error(
-                  { agentId: req.params.id, providerName, code: errorCode(err) },
-                  'agent delete failed: the credential provider could not be deleted',
+                req.log.warn(
+                  {
+                    agentId: req.params.id,
+                    providerName,
+                    reason: 'budget_exhausted',
+                    budgetMs: deleteBudget.totalMs,
+                    remainingMs,
+                  },
+                  'agent delete failed: the credential teardown ran out of the request budget',
                 );
                 return reply.code(502).send(CREDENTIAL_TEARDOWN_FAILED);
               }
-              try {
-                await credentials.gateway.deleteProviderProfile(providerName);
-              } catch (err) {
+              const failures = await teardownCredentialProvider(credentials.gateway, providerName);
+              if (failures.length > 0) {
                 await stampUpdatedAt(req, req.params.id);
-                req.log.error(
-                  { agentId: req.params.id, providerName, code: errorCode(err) },
-                  'agent delete failed: the credential provider profile could not be deleted',
-                );
+                for (const failure of failures) {
+                  req.log.error(
+                    {
+                      agentId: req.params.id,
+                      providerName,
+                      step: failure.step,
+                      code: failure.code,
+                    },
+                    failure.step === 'provider'
+                      ? 'agent delete failed: the credential provider could not be deleted'
+                      : 'agent delete failed: the credential provider profile could not be deleted',
+                  );
+                }
                 return reply.code(502).send(CREDENTIAL_TEARDOWN_FAILED);
               }
             }
