@@ -295,7 +295,11 @@ are recorded in `agent_approved_rules` (migration 007; #93 adds the
 `origin` column) after the gateway confirms — normalized hosts only, so a
 stored row is always one the composer can read, and `origin` carries the
 chunk's gateway origin (`denial` | `advisor`, #112 c); a failed record is
-logged and absorbed — success never turns into an error.
+logged and absorbed — success never turns into an error. Approvals
+serialize per agent within one console process (#175): an in-process
+per-agent lock spans the budget guard, the decision RPC and the record,
+so two racing approvals cannot both pass the guard and over-record past
+the 512-rule budget — the second reads the first's row.
 
 Errors (check order): 401; 404 `agent_not_found`; 404
 `network_request_not_found` (a malformed or unknown chunk id — one body,
@@ -321,7 +325,13 @@ uninspected-credential escape hatch, deny rules, L7 path/query controls,
 … — named after the proto field) refuses; refused for EVERY caller,
 admins included, before the decision RPC, and nothing is recorded — the
 gateway's approve RPC has no field filter, so the full proposed rule
-would merge live); 409 `network_request_rule_budget_exceeded` (approving
+would merge live); 409 `agent_busy` (the approval waited past
+`AGENT_LOCK_WAIT_TIMEOUT_MS` for another approval *of the same agent* to
+finish — the in-process per-agent lock serializes the budget guard, the
+decision RPC and the record, so two racing approvals cannot both
+over-record past the 512-rule budget; the refused approval is cancelled
+and NEVER runs later, so it is safe to retry); 409
+`network_request_rule_budget_exceeded` (approving
 the chunk would push the ceiling-blind projected composition — baseline ∪
 typed ∪ stored ∪ candidate — past the composed policy's 512-rule budget;
 refused for EVERY caller, admins included, before the decision RPC, and
@@ -346,6 +356,79 @@ Errors (check order): 401; 404 `agent_not_found`; 400 `invalid_body`;
 404 `network_request_not_found` (as in approve); 409
 `network_request_stale` (stale token or decided meanwhile); 502
 `network_requests_unavailable`; 500.
+
+### `GET /api/agents/:id/approved-rules` (#193)
+
+Who: owner, admin or shared (`loadAgentForUser(req, id, { requireOwner:
+false })` — the config-read matrix). Read-only: no lock, no gateway call.
+
+Success: 200 `AgentApprovedRulesResponse` — `{ rules: AgentApprovedRule[] }`,
+one entry per stored `(chunk, host, port)` approval, ordered by host, port,
+then approval time: `{ chunkId, ruleName, host, port, binaries, origin:
+'denial' | 'advisor', approvedBy, approvedAt }`. `approvedBy` is the raw
+Keycloak sub (the `PolicyAuditEntry` precedent) and `approvedAt` an ISO
+timestamp. The rows are chunk-scoped on purpose: the same host:port may
+carry several approvals (the Configuration tab groups them by host:port and
+shows every distinct approver). No provenance is carried here — the
+effective-policy report (`network.hosts[].sources`) stays the single
+provenance source.
+
+Errors: 401; 404 `agent_not_found` (malformed id, unknown agent, stranger);
+500.
+
+### `DELETE /api/agents/:id/approved-rules/:host/:port` (#193)
+
+Who: owner or admin (`loadAgentForUser(req, id, { requireOwner: true })`
+FIRST — authorization precedes validation, ADR-011); the global
+Origin/Sec-Fetch-Site gate covers DELETE. Deletes EVERY stored chunk row
+for one exact hostname + port, then recomposes the agent's policy through
+the same composition expression as the config PUT and live-applies it when
+the sandbox is running (`agents/recompose.ts`, G1). The gateway remains the
+decision authority: no approve/reject RPC is called and the draft history
+is untouched; a revoked rule returns only through a NEW denial chunk +
+approval (ADR-012 § Amendment 2026-10-22).
+
+`host` must normalize to an exact, non-wildcard hostname and `port` must be
+an integer 1–65535 (`^[0-9]{1,5}$`); otherwise 400 `invalid_approved_rule`
+with nothing deleted. The NORMALIZED host is what is matched, so an
+uppercase path segment still matches the stored lowercase row. The delete
+is idempotent: a valid endpoint with no stored row answers 200 `{ removed:
+false, … }` and still recomposes/applies (healing a previous failed apply).
+A host another source still declares — an allowed host, the harness
+baseline, a shared provider, or a credential-declared host (#177:
+provenance only, never a composed rule) — keeps that source's own rule; the
+revoke removes only the approved one.
+
+Success: 200 `{ removed: boolean, applied: 'live' | 'pending' }`
+(`removed: false` = no stored row; `applied: 'pending'` = the sandbox was
+not running and `configVersion` was bumped when rows were removed).
+
+Failure semantics — the row is deleted FIRST, on purpose (the durable
+revocation is the stored row; the live apply is the second half and can
+fail):
+
+| outcome | response | side effects |
+|---|---|---|
+| applied | 200 `{ removed, applied: 'live' }` | none beyond delete + apply |
+| not running | 200 `{ removed, applied: 'pending' }` | `configVersion` bumped when rows were removed (a `removed: false` retry does not bump again) |
+| live apply failed | 502 `agent_runtime_failed` (fixed body, cause logged) | `configVersion` bumped ALWAYS (`restartRequired` true); row stays deleted; a retry re-composes and re-applies |
+| compose failed | 502 `agent_runtime_failed` (cause logged) | `configVersion` bumped when rows were removed; row stays deleted; the retry converges |
+
+Other errors (check order): 401; 403 `origin_mismatch`; 404
+`agent_not_found` (malformed id, unknown agent, stranger, or the agent
+vanished mid-request — the FK cascade already removed the rows); 403
+`agent_owner_required`; 400 `invalid_approved_rule`; 409 `agent_busy` (the
+lock wait expired — the queued revoke is CANCELLED and the row is
+untouched); 502 `agent_runtime_failed`; 500.
+
+Audit: one structured info line per accepted revoke — `agentId`, `host`,
+`port`, `removedRows`, `revokedBy` (the raw caller sub) and `applied`
+(`applied` | `not-running` | `apply-failed` | `compose-failed`). Hosts,
+ports and subs are non-secret policy/principal data (invariant 3). Known
+consequence: the hard delete removes the row's `approved_by`/`approved_at`,
+so `listApprovedRuleAudit` (and the admin panel's audit join) loses that
+entry while the gateway's draft history keeps when/what with
+`approvedBy: null`; the durable audit trail is #194.
 
 ### `PATCH /api/agents/:id`
 
@@ -379,7 +462,12 @@ create-time only, so it is never stamped by the PUT and stays pending
 until the next recreate; a failed live apply always bumps `configVersion`
 to keep the flag honest, while a PUT whose status projection degrades
 bumps only when the request's hosts changed (an unchanged-hosts write
-has nothing to apply). Bump ownership: the *store* bumps
+has nothing to apply). The applied stamp is a compare-and-set (#169):
+`markConfigApplied` stamps only the `configVersion` its caller composed
+the sandbox from, so a config write landing between that compose and the
+stamp is refused and leaves `restartRequired` true (the pre-stamp re-read
+is the first-line guard; the conditional write closes the residual
+window). Bump ownership: the *store* bumps
 `configVersion`/`updatedAt` only for an `env` change
 (`agent-config-store.ts` CONFIG_CHANGED); the *route* additionally
 bumps when the request's hosts changed and the sandbox is not running
@@ -387,10 +475,12 @@ bumps when the request's hosts changed and the sandbox is not running
 fresh no-row insert is already version 1 over applied 0), so a stopped
 sandbox's `restartRequired` reports the pending recreate (see the PUT
 below). Host policy changes apply live on a running sandbox (S11 Q2
-verdict, 2026-11-02); env, credential and approved-rule changes are NOT
-live (credentials/approved rules still bump via `bumpAgentConfigVersion`
-— #87/#111). `GET /api/agents/:id` and `GET /api/agents` do not carry
-the flag.
+verdict, 2026-11-02); an approved rule has its own live paths — an
+approval merges at the gateway (S11 Q4) and a revoke (#193) recomposes and
+applies the curated policy — and neither bumps `configVersion` on success,
+while credential changes are NOT live (they still bump via
+`bumpAgentConfigVersion` — #87). The agent detail and list routes do not
+carry the flag.
 
 Errors: 401; 404 `agent_not_found`; 500.
 
@@ -409,8 +499,10 @@ bumps when the request's hosts changed and the sandbox is not running
 fresh no-row insert is already pending) so `restartRequired`
 reports the pending recreate — host policy changes apply live on a
 running sandbox (S11 Q2 verdict, 2026-11-02) and do NOT mark restart
-required there; env, credential and approved-rule changes are NOT live
-(#87/#111 still bump via `bumpAgentConfigVersion`). `env` keys must match
+required there; an approved rule has its own live paths (an approval
+merges at the gateway, S11 Q4; a revoke recomposes and applies, #193),
+while an `env` change is create-time only and credential changes are NOT
+live (#87 still bumps via `bumpAgentConfigVersion`). `env` keys must match
 `^[A-Z_][A-Z0-9_]*$` (≤ 128 chars), must not be reserved
 (`HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, the derived inference
 keys), and values must be strings of at most 4096 characters without
@@ -431,7 +523,11 @@ The whole read→compose→write→apply→stamp span of this route is
 serialized per agent behind the lifecycle lock (#179): overlapping
 config PUTs (and a DELETE or lifecycle op) queue instead of
 interleaving, so the last writer's live apply always matches the last
-writer's row.
+writer's row. The live-apply stamp is conditional on the version this
+request wrote (#169, compare-and-set): a `config_version` bump landing
+between the write and the stamp — e.g. a shared-providers replace, which
+takes no agent lock — refuses the stamp, so the response reports
+`restartRequired: true` instead of silently clearing it.
 
 Errors (check order): 401; 403 `origin_mismatch`; 404
 `agent_not_found` (malformed id, unknown agent, stranger, or the agent
@@ -482,9 +578,16 @@ because the row step's `ON DELETE CASCADE` would take them with it — the
 route then releases the gateway state: the workspace provider and its
 platform profile, provider → profile per row, both `allowMissing`, ordered
 `createdAt, name`. Providers are released for **both** `deleteData` values
-(a credential is not storage). The first failing delete answers
+(a credential is not storage). The loop is bounded by the request's one
+delete budget (`agents/delete-budget.ts`): a row starts only while the
+remaining budget can fund both of its gateway calls (each
+`GATEWAY_RPC_TIMEOUT_MS`, so `2 ×` it per row) and still leave the volume
+step its own 10 s reserve — `40 000 ms` at the chart defaults. A row the
+budget cannot fund makes **neither** call; the route answers the same fixed
 `502 credential_teardown_failed` with the agent row, the volume and every
-credential row still present, so a retry converges (#176).
+credential row still present (already-released rows are `allowMissing`
+no-ops on retry), so a retry converges. A failed delete answers that same
+502 (#176/#236).
 
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (unknown
 agent, stranger, or the row vanished between the lookup and the delete
@@ -508,10 +611,11 @@ the agent and observe before retrying; a LATER delete retry converges
 because `deleteAndWait` is idempotent by name with `allowMissing`
 (#224); 502 `agent_runtime_failed` (the sandbox could not be
 removed, #80); 504 `agent_runtime_timeout` (the removal did not
-finish inside `agentRuntime.deleteTimeoutMs`, #80); 502 `credential_teardown_failed`
-(a credential provider or profile could not be released; the sandbox is
-already gone, while the agent row, the volume and every credential row
-survive and a retry converges — #176); 502 `volume_delete_failed`
+finished inside `agentRuntime.deleteTimeoutMs`, #80); 502 `credential_teardown_failed`
+(a credential provider or profile could not be released, or the request's
+teardown budget ran out first; the sandbox is already gone, while the agent
+row, the volume and every credential row survive and a retry converges
+(#176/#236); 502 `volume_delete_failed`
 (issue #79: the volume could not be deleted or relabeled; the agent is
 not deleted); 500.
 
@@ -782,13 +886,37 @@ gateway deletes are allowMissing, so a retry after a recreate
 converges). The write bumps `config_version` so `restartRequired`
 becomes true.
 
+The gateway (OpenShell 0.1.5) refuses `DeleteProvider` for a provider an
+existing sandbox still references — a running *or* stopped sandbox — with
+`FAILED_PRECONDITION` ("provider … is attached to sandbox(es)"), so on
+such an agent the teardown stops at the provider and answers the fixed
+502 `credential_delete_failed` with the row intact; the retry converges
+only once the sandbox is gone (agent delete, or a recreate that no longer
+attaches the credential). Verified live 2026-11-24 (M14 live sweep, the
+credential row intact and the same 502 on retry); the agent DELETE path is
+unaffected because it stops and removes the sandbox before releasing the
+providers.
+
+The delete joins the agent's per-agent lifecycle/config lock (#235):
+the lock is acquired after the authorization lookup and before the row
+is read, so the read can only see a credential whose create completed —
+a DELETE can no longer land between a concurrent credential POST's row
+insert and its provider create. A delete queued past
+`AGENT_LOCK_WAIT_TIMEOUT_MS` answers `409 agent_busy` (its queued
+closure is CANCELLED, never deferred) having written nothing, so a retry
+starts fresh.
+
 Success: 204, empty body.
 
-Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found`; 403
-`agent_owner_required`; 404 `credential_not_found` (one constant body
-for "unknown" and "another agent's credential"); 502
-`credential_delete_failed` ("the credential is still listed" — the row
-is kept); 500.
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (also the
+in-lock liveness answer when the agent's own DELETE released it while
+this delete waited); 403 `agent_owner_required`; 404
+`credential_not_found` (one constant body for "unknown" and "another
+agent's credential"); 409 `agent_busy` (the lock wait expired — nothing
+was written; ordering note: the lock is acquired after authorization and
+before the row read, so a queued delete answers `409` in preference to a
+`404` it would otherwise return); 502 `credential_delete_failed` ("the
+credential is still listed" — the row is kept); 500.
 
 ### `GET /api/agents/:id/shared-providers` (#92)
 
@@ -987,15 +1115,42 @@ holds at most 512 entries; `allowlist` mode needs at least one allowed host
 `allowedHosts`. `updatedBy` records the caller's Keycloak sub, and the
 write invalidates the in-process ceiling cache, so this replica's four
 consumption sites see it on their next call; other replicas converge within
-the provider's 15 s TTL. The change is not pushed into a running sandbox:
-it applies at the agent's next create, recreate or configuration save (S11
-semantics — the console composes the rules).
+the provider's 15 s TTL.
 
-Success: 200 the stored `GlobalNetworkPolicy` (with `source: 'database'`).
+The write is then pushed live (#192; ADR-012 amendment 2026-11-23): every
+RUNNING agent is recomposed and its policy applied — through the one
+composition expression, under the agent's per-agent lock with at most a
+2 s wait — before the PUT answers. Bounded starting of pushes: at most
+`networkPolicy.push.maxAgents` (100) agents, and no new push starts after
+`networkPolicy.push.budgetMs` (45 s); a candidate past either bound is
+REPORTED (`skipped`), never silently dropped, and no retry is scheduled.
+Agents that are not running pick the ceiling up at their next create,
+recreate or configuration save, exactly as before.
+
+Success: 200 the stored `GlobalNetworkPolicy` (with `source: 'database'`)
+plus a route-local `push` report (admin-only; not a shared contract —
+mirrored in `apps/frontend/src/lib/adminApi.ts`):
+
+- `status` — `complete` (every candidate applied), `partial` (at least one
+  did not) or `unavailable` (the agent/status sweep failed: no agent was
+  pushed, and the save still stands — the route answers 200 with the stored
+  row intact).
+- `candidates` — running agents found by the sweep (`0` when
+  unavailable); `applied`; `notApplied`; `truncated` (`true` when a
+  cap/budget skip exists).
+- `agents` — EVERY candidate in agent-id order, each
+  `{ id, name, outcome, code? }`: `applied`; `failed` (`code`: `apply` |
+  `compose` — the agent keeps its current policy and `restartRequired` is
+  set); `busy` (the per-agent lock was held — the holder converges, no
+  bump); `gone` (the row was deleted concurrently); `not_running` (stopped
+  between the sweep and the lock); `skipped` (`code`: `cap` | `budget`).
+  Entries carry ids, names and outcome codes only — causes stay in the
+  server log (CWE-209).
 
 Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 `invalid_body` / `invalid_mode` / `invalid_allowed_hosts` /
-`invalid_blocked_hosts`; 500.
+`invalid_blocked_hosts`; 500 (a push failure never 5xx's after the upsert
+landed).
 
 ### `GET /api/admin/agents/:id/policy` (#93)
 

@@ -32,7 +32,6 @@ import {
 } from '../agents/access.js';
 import { AgentLockWaitTimeoutError, withAgentLock } from '../agents/agent-lock.js';
 import type { GatewayClient, ProfileInit } from '../gateway/client.js';
-import { errorCode } from '../gateway/client.js';
 import { adminCeilingAllows } from '../policy/network.js';
 import {
   type CeilingState,
@@ -47,6 +46,7 @@ import {
 } from './profiles.js';
 import { registerSecret } from './scrub.js';
 import type { CredentialStore } from './store.js';
+import { teardownCredentialProvider } from './teardown.js';
 import { parseCreateCredentialBody } from './validation.js';
 
 export interface CredentialGateway {
@@ -378,6 +378,14 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
   // row: the row is deleted LAST, so any failure leaves it, every DELETE is
   // retryable and partial gateway state is always reachable (ADR-012
   // § Design 6, the DELETE invariant).
+  //
+  // #235 — the DELETE joins the same per-agent lock as the credential POST
+  // (#176): authorization stays before the acquisition (ADR-011 order), and
+  // the row read moves inside it, so a DELETE can no longer land between a
+  // create's row insert and its provider create (the orphaned provider that
+  // held the relayed secret with no row). A delete queued past the bound
+  // answers the shipped 409 `agent_busy` and its closure is cancelled — it
+  // wrote nothing, so a retry starts fresh.
   app.delete<{ Params: { id: string; credId: string } }>(
     '/api/agents/:id/credentials/:credId',
     { errorHandler: credentialRouteErrorHandler },
@@ -386,50 +394,69 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      const existing = await store.get(req.params.id, req.params.credId);
-      // One constant body for "unknown" and "another agent's credential".
-      if (existing === undefined) {
-        return reply.code(404).send(CREDENTIAL_NOT_FOUND);
-      }
-      const providerName = credentialProviderName(existing.id);
       try {
-        await gateway.deleteProvider(providerName);
+        return await withAgentLock(req.params.id, lockWaitMs, async () => {
+          // #235 — liveness only, NOT an auth re-run (the #176 shape above):
+          // a queued delete must not touch an agent whose own DELETE already
+          // released the gateway state.
+          if (!(await agentExists(req.params.id))) {
+            return reply.code(404).send(AGENT_NOT_FOUND);
+          }
+          // #235 — the race's whole window: a credential POST holds this key
+          // from its row insert to its 201, so this read can only see a
+          // completed credential.
+          const existing = await store.get(req.params.id, req.params.credId);
+          // One constant body for "unknown" and "another agent's credential".
+          if (existing === undefined) {
+            return reply.code(404).send(CREDENTIAL_NOT_FOUND);
+          }
+          const providerName = credentialProviderName(existing.id);
+          const failures = await teardownCredentialProvider(gateway, providerName);
+          if (failures.length > 0) {
+            for (const failure of failures) {
+              req.log.error(
+                {
+                  agentId: req.params.id,
+                  providerName,
+                  step: failure.step,
+                  code: failure.code,
+                },
+                failure.step === 'provider'
+                  ? 'agent credential delete failed: the provider could not be deleted'
+                  : 'agent credential delete failed: the provider profile could not be deleted',
+              );
+            }
+            return reply.code(502).send(CREDENTIAL_DELETE_FAILED);
+          }
+          const deleted = await store.delete(req.params.id, existing.id);
+          if (!deleted) {
+            // Vanished after this handler's read (a concurrent DELETE in the
+            // cross-pod rollout window, #179): the gateway state is gone
+            // either way; answer 404 with the same body.
+            return reply.code(404).send(CREDENTIAL_NOT_FOUND);
+          }
+          await bumpConfigVersion(req.params.id);
+          req.log.info(
+            { agentId: req.params.id, credentialName: existing.name, providerName },
+            'agent credential deleted',
+          );
+          return reply.code(204).send();
+        });
       } catch (err) {
-        req.log.error(
-          { agentId: req.params.id, providerName, code: errorCode(err) },
-          'agent credential delete failed: the provider could not be deleted',
-        );
-        return reply.code(502).send(CREDENTIAL_DELETE_FAILED);
+        if (err instanceof AgentLockWaitTimeoutError) {
+          return reply.code(409).send(AGENT_BUSY);
+        }
+        throw err;
       }
-      try {
-        await gateway.deleteProviderProfile(providerName);
-      } catch (err) {
-        req.log.error(
-          { agentId: req.params.id, providerName, code: errorCode(err) },
-          'agent credential delete failed: the provider profile could not be deleted',
-        );
-        return reply.code(502).send(CREDENTIAL_DELETE_FAILED);
-      }
-      const deleted = await store.delete(req.params.id, existing.id);
-      if (!deleted) {
-        // Vanished between lookup and delete (a concurrent DELETE): the
-        // gateway state is gone either way; answer 404 with the same body.
-        return reply.code(404).send(CREDENTIAL_NOT_FOUND);
-      }
-      await bumpConfigVersion(req.params.id);
-      req.log.info(
-        { agentId: req.params.id, credentialName: existing.name, providerName },
-        'agent credential deleted',
-      );
-      return reply.code(204).send();
     },
   );
 }
 
 // Compensation order (ADR-012 § Design 6 step 8): provider → profile → row;
-// each step logged separately (provider name only, never the value), and a
-// failing compensation is an `error` log line naming what is left over —
-// the response is still 502 with the fixed body.
+// each failing step logged separately (provider name only, never the value),
+// and a failing compensation is an `error` log line naming what is left over —
+// the response is still 502 with the fixed body. Runs inside the POST's held
+// lock, so the teardown helper must never acquire it (#235, agent-lock.ts).
 async function compensate(
   store: CredentialStore,
   gateway: CredentialGateway,
@@ -438,20 +465,15 @@ async function compensate(
   providerName: string,
   credentialId: string,
 ): Promise<void> {
-  try {
-    await gateway.deleteProvider(providerName);
-  } catch (err) {
+  const failures = await teardownCredentialProvider(gateway, providerName, {
+    continueOnFailure: true,
+  });
+  for (const failure of failures) {
     req.log.error(
-      { agentId, providerName, code: errorCode(err) },
-      'agent credential create compensated: provider delete failed',
-    );
-  }
-  try {
-    await gateway.deleteProviderProfile(providerName);
-  } catch (err) {
-    req.log.error(
-      { agentId, providerName, code: errorCode(err) },
-      'agent credential create compensated: provider profile delete failed',
+      { agentId, providerName, step: failure.step, code: failure.code },
+      failure.step === 'provider'
+        ? 'agent credential create compensated: provider delete failed'
+        : 'agent credential create compensated: provider profile delete failed',
     );
   }
   try {

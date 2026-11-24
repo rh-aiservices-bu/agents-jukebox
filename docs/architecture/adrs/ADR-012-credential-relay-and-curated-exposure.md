@@ -9,8 +9,11 @@ credential env var names and profile binaries, #70) · **live-verified
 **amended 2026-11-11** (§ Amendment: credential hosts under the admin
 network ceiling, #177) · **amended 2026-11-12** (post-probe verdict: the
 provider profile governs connect-time egress; the console ceiling
-checks are load-bearing enforcement) · verification remains open for
-10.6/10.7 (#112, #113)
+checks are load-bearing enforcement) · **amended 2026-11-21** (§
+Amendment: agent delete releases its relayed credentials, #176) ·
+**amended 2026-11-23** (§ Amendment: credential DELETE lock join, #235;
+approved-rule revoke, #193; live admin ceiling push, #192) · verification
+remains open for 10.6/10.7 (#112, #113)
 
 ## Context
 
@@ -185,6 +188,30 @@ after a recreate is a new intent rather than a replay of the previous
 success inside the gateway's 24 h window (S11's chunk names are
 host:port-derived and stable across a recreate).
 
+The revoke (#193, landed 2026-11-23) closes the other half of the review
+loop: a mistaken or prompt-injected approval was permanent because
+`agent_approved_rules` had no delete path. The new `DELETE
+/api/agents/:id/approved-rules/:host/:port` route (owner or admin) deletes
+every stored chunk row for one exact endpoint and recomposes the agent's
+policy through the SAME composition expression as the config PUT
+(`apps/backend/src/agents/recompose.ts`), live-applying it when the sandbox
+runs. The gateway remains the decision authority (`approveDraftChunk`): no
+approve/reject RPC is called and the draft history is untouched. A
+credential-declared host stays **declared** (provenance only, § Amendment
+2026-11-11) and a shared-provider, baseline or agent host keeps its own
+rule — the revoke removes only the approved grant and never widens another
+source's. The row is deleted first (the durable revocation) and the live
+apply is the second half: an apply or compose failure answers the fixed 502
+`agent_runtime_failed` (cause logged) and bumps `configVersion` so
+`restartRequired` says a recreate is pending, and a retry that finds no row
+(`removed: false`) re-composes and re-applies — it converges. The hard
+delete removes the row's `approved_by`, so `listApprovedRuleAudit` loses
+that entry (the gateway history keeps when/what with `approvedBy: null`);
+the durable audit is #194 (M16), and this release's WHO record is the one
+structured revoke log line (agent, host, port, `removedRows`, `revokedBy`,
+outcome). A revoked rule returns only through a NEW denial chunk + approval
+— the gateway has already decided the old chunk.
+
 Consequences: items 9.8, 10.6 and 10.7 in the Phase 3 plan; spikes S11
 (questions 4–5) and S12; the credential profile's authorized hosts
 remain distinct from all three allowlist sources. The composition
@@ -277,6 +304,19 @@ Decision:
   change is not pushed into a running sandbox, it applies at the agent's
   next create, recreate or configuration save. `NETWORK_POLICY_APPLY`
   stays `{ mode: 'live', runningHarnessPicksUp: 'immediately' }`.
+
+  **Amendment 2026-11-23 (#192).** The first sentence above is superseded
+  for the admin API: a `PUT /api/admin/network-policy` now pushes the
+  recomposed ceiling to every RUNNING agent before it answers — through the
+  one composition expression, under the per-agent lock, bounded by
+  `networkPolicy.push.maxAgents` / `.budgetMs` and reported per agent in
+  the 200 body. A failed push sets `restartRequired` (the honest pending
+  signal); `busy` / `gone` / `not_running` set nothing, and a bounded-out
+  agent is reported `skipped` — never silently dropped, and no retry is
+  scheduled. Non-running agents are unchanged: their next create, recreate
+  or configuration save composes the new ceiling exactly as before. S11
+  itself is unchanged — the live `UpdatePolicy` RPC applied per agent
+  inside that composition is what makes the push possible.
 
 Consequences: `networkPolicy.globalAllow` is documented as the
 seed/fallback (deployment.md); the effective ceiling is administered at
@@ -490,17 +530,19 @@ Decision:
   `409 agent_busy` and its queued closure is cancelled, never deferred:
   the bounded refusal is the accepted price of never leaking a secret.
   The lock stays in-process; #179's documented cross-pod rollout-window
-  residual applies (no advisory lock, no new table). The credential
-  DELETE deliberately does NOT take the lock — it only removes state and
-  is `allowMissing` + row-last, so its own retries converge — but its
-  interleaving with a concurrent credential POST is NOT closed: a DELETE
-  landing between the create's row insert and its provider create sees
-  the row, its two `allowMissing` deletes are no-ops, and it removes the
-  row; the create then admits the provider and profile and answers 201
-  for a row that is gone. The provider holds the relayed secret with no
-  `agent_credentials` row (#235) — the same orphan class this amendment
-  closes for the agent delete. The `orphans` sweep below is the only
-  remediation; nothing in the routes can reach it.
+  residual applies (no advisory lock, no new table). **The credential
+  DELETE joins the same per-agent lock** (amended 2026-11-23, #235): its
+  row read moved inside the lock, so it can no longer land between a
+  create's row insert and its provider create — the interleaving that
+  left a gateway provider holding the relayed secret with no
+  `agent_credentials` row while the create answered 201 for a row that
+  was already gone. What remains is the bounded wait (a delete queued
+  past `AGENT_LOCK_WAIT_TIMEOUT_MS` answers `409 agent_busy` and writes
+  nothing), serialization behind lifecycle operations and a credential
+  POST, and #179's cross-pod rollout window, unchanged. See
+  § Amendment 2026-11-23 — credential DELETE joins the per-agent lock
+  (#235); the `orphans` sweep below remains the remediation for leaks a
+  pre-fix build left.
 - **`ops/cli.js orphans [--delete]` is the remediation for leaks the fix
   cannot reach.** Candidates are `aj-<uuid>`-shaped gateway providers and
   profiles with no `agent_credentials` row and no `shared_providers`
@@ -524,3 +566,59 @@ rule; the delete sequence grew one gateway step and one failure code
 (`credential_teardown_failed`), and the credential create grew one lock
 acquisition and reuses the shipped `409 agent_busy` vocabulary — no new
 error class.
+
+## Amendment 2026-11-23 — credential DELETE joins the per-agent lock (#235)
+
+Context: the 2026-11-21 amendment closed the create-vs-agent-delete
+ordering but left the credential DELETE lockless, and the residue was an
+orphan of exactly the class that amendment set out to end. Because the
+create inserts its row before it admits the provider (§ Design 6 step 5),
+a DELETE landing in that window read the half-built row, its two
+`allowMissing` gateway deletes were no-ops, it removed the row, and the
+create then imported the profile, created the provider and answered 201
+for a row that was gone. The provider held the user's secret with no
+`agent_credentials` row: invisible to the console, unreachable by any
+route — remediation only `ops/cli.js orphans --delete`.
+
+Decision:
+
+- **The DELETE takes the same per-agent lock as the create.** One
+  acquisition per HTTP operation at the route layer; authorization
+  (`loadAgentForUser(…, { requireOwner: true })`) stays before it, per
+  ADR-011. Inside the lock the order is: liveness re-check
+  (`agentExists` — a 404 `agent_not_found` for an agent whose own DELETE
+  already ran, never an auth re-run) → the credential row read → the
+  provider delete → the profile delete → the row delete → the config
+  bump. The row read moved inside the lock; a read outside it would
+  leave the window open.
+- **The lock, not a POST-side re-check.** A re-check in the create
+  before `createProvider` would close one ordering only, and would still
+  admit the profile for a row that a delete had removed; the lock closes
+  create-then-delete and delete-then-create together, with no new
+  window, no new config key and no schema change. Both gateway deletes
+  stay `allowMissing` and the row is still deleted last, so a retry
+  after any partial failure converges; the `store.delete` false branch
+  stays as the cross-pod fallback (404).
+- **The teardown pair is one helper.** `teardownCredentialProvider`
+  (`apps/backend/src/credentials/teardown.ts`) owns provider → profile,
+  fail-fast by default, `continueOnFailure` for the create
+  compensation. It never acquires the lock (holder-callee, #179's
+  non-reentrancy contract), never logs and never throws.
+- **A queued delete is refused, not deferred.** A DELETE waiting past
+  `AGENT_LOCK_WAIT_TIMEOUT_MS` answers the shipped `409 agent_busy`
+  (vocabulary unchanged) and its queued closure is cancelled — it wrote
+  nothing, so a retry starts fresh.
+- **Accepted residuals.** A credential DELETE now waits behind lifecycle
+  operations and a credential POST: its holder span is the two teardown
+  RPCs (each bounded by `GATEWAY_RPC_TIMEOUT_MS`), and the wait bound
+  plus that span stays inside `route.timeoutSeconds` (30 s + 2 × 15 s
+  ≤ 60 s, 130 s configured; `deployment.md` § `agentRuntime.lockWaitMs`).
+  The lock stays in-process, so #179's cross-pod rollout window applies
+  unchanged. The `orphans` sweep remains the remediation for leaks a
+  pre-fix build left; it is no longer the only path for new ones.
+- **Invariants 3/6 hold.** No new log line, response body, error message
+  or persisted material: the delete's error logs still carry
+  `{ agentId, providerName, step, code }` — names and the SDK's
+  `errorCode` (non-secret identifiers) — the 502 body is the fixed
+  `credential_delete_failed`, and the helper has no logger at all. The
+  route's auth surface is unchanged (invariant 4).

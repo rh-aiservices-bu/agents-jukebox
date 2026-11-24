@@ -1,6 +1,7 @@
 export {
   bumpAgentConfigVersion,
   getAgentConfig,
+  type MarkConfigAppliedResult,
   markAgentConfigApplied,
   replaceAgentConfig,
 } from './agent-config-store.js';
@@ -59,9 +60,12 @@ export {
   updateAgent,
 } from './agent-store.js';
 export {
+  type ApprovedRuleRowDetail,
   type ApprovedRuleRowInput,
+  deleteApprovedNetworkRules,
   listApprovedNetworkRules,
   listApprovedRuleAudit,
+  listApprovedRuleRows,
   recordApprovedNetworkRule,
 } from './approved-rules-store.js';
 export {

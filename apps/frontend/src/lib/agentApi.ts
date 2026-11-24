@@ -4,6 +4,8 @@
  * the route contracts this mirrors.
  */
 import {
+  type AgentApprovedRule,
+  type AgentApprovedRulesResponse,
   type AgentConfig,
   type AgentCredential,
   type AgentDetail,
@@ -12,6 +14,8 @@ import {
   type AgentShare,
   type AgentSharedProvidersResponse,
   adminQuotasPath,
+  agentApprovedRuleRevokePath,
+  agentApprovedRulesPath,
   agentNetworkRequestDecisionPath,
   agentNetworkRequestsPath,
   agentPolicyOverridePath,
@@ -30,6 +34,7 @@ import {
   type RejectNetworkRequestBody,
   type ReplaceSharedProvidersRequest,
   type ReplaceSharesResponse,
+  type RevokeApprovedRuleResponse,
   type SharedVolumeSummary,
   type ShareGrantRequest,
   sharedVolumesPath,
@@ -159,6 +164,27 @@ export async function deleteAgentCredential(id: string, credId: string): Promise
       method: 'DELETE',
     },
   );
+}
+
+// #193 — the Configuration tab's approved-rule show/revoke surface. The GET
+// answer is unwrapped to its `rules` (the `replaceShares` precedent); the
+// revoke answers the new status the tab reports (`live` | `pending`) — the
+// backend's fixed 502 must not read as "nothing happened", so the tab's
+// error copy says the rule was removed and a restart applies it.
+export async function listAgentApprovedRules(id: string): Promise<AgentApprovedRule[]> {
+  const res = await apiJson<AgentApprovedRulesResponse>(agentApprovedRulesPath(id));
+  return res.rules;
+}
+
+// A bare DELETE init (no Content-Type — see `deleteAgentCredential`).
+export function revokeApprovedRule(
+  id: string,
+  host: string,
+  port: number,
+): Promise<RevokeApprovedRuleResponse> {
+  return apiJson<RevokeApprovedRuleResponse>(agentApprovedRuleRevokePath(id, host, port), {
+    method: 'DELETE',
+  });
 }
 
 // #81 — mints the per-agent terminal ticket through `apiJson`: a 401 here
@@ -300,6 +326,44 @@ export function mapNetworkRequestError(err: unknown): string {
     }
   }
   return UNEXPECTED_ERROR_MESSAGE;
+}
+
+// #193 — the approved-rule section's error mapping. A 403
+// `agent_owner_required` means the session lost owner/admin rights
+// mid-flight (the backend re-decides on every call, invariant 8) and an
+// unkeyed 403 keeps that copy; the global CSRF gate's 403
+// `origin_mismatch` (a browser/origin failure, `auth/plugin.ts`) gets its
+// own copy so it never sends the user to an admin. A 409 `agent_busy` is
+// the lock bound; an `agent_runtime_failed` 502 means the row WAS REMOVED
+// and the live policy apply failed — the one place that state is explained
+// (the backend's fixed body stays generic, CWE-209). Other `ApiError`s
+// surface the server's fixed message (never a submitted value — invariant
+// 3).
+export const APPROVED_RULE_FORBIDDEN_MESSAGE =
+  'Only the owner or an administrator can revoke an approved rule.';
+export const APPROVED_RULE_BUSY_MESSAGE =
+  'Another operation is in progress for this agent; try again shortly.';
+export const APPROVED_RULE_REMOVED_NOT_APPLIED_MESSAGE =
+  'The rule was removed, but the policy could not be applied to the running sandbox; restart the agent to apply it.';
+export const APPROVED_RULE_ORIGIN_MISMATCH_MESSAGE =
+  'The request was blocked by the browser origin check. Reload the page and try again.';
+
+export function mapApprovedRuleError(err: unknown): string {
+  if (!(err instanceof ApiError)) {
+    return UNEXPECTED_ERROR_MESSAGE;
+  }
+  switch (err.code) {
+    case 'agent_owner_required':
+      return APPROVED_RULE_FORBIDDEN_MESSAGE;
+    case 'origin_mismatch':
+      return APPROVED_RULE_ORIGIN_MISMATCH_MESSAGE;
+    case 'agent_busy':
+      return APPROVED_RULE_BUSY_MESSAGE;
+    case 'agent_runtime_failed':
+      return APPROVED_RULE_REMOVED_NOT_APPLIED_MESSAGE;
+    default:
+      return err.status === 403 ? APPROVED_RULE_FORBIDDEN_MESSAGE : err.message;
+  }
 }
 
 // #93 — the admin policy panel's error mapping. A 400 `invalid_policy_override`

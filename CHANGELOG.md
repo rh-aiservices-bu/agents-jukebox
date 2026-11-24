@@ -8,8 +8,45 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Added
+
+- policy: an administrator save of the global network policy now pushes
+  the recomposed ceiling to every running agent before the PUT answers —
+  blocklisting a host during an incident takes effect on running agents
+  without a recreate. The push reuses the one composition expression under
+  each agent's per-agent lock (a 2 s wait, so an incident save does not
+  queue behind a lifecycle holder), starts at most
+  `AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS` (100) pushes within
+  `AGENT_NETWORK_POLICY_PUSH_BUDGET_MS` (45 s), and reports every candidate
+  in the 200 body (`applied` / `failed` / `busy` / `gone` / `not_running` /
+  `skipped`, with `restartRequired` set only on a failure). Non-running
+  agents and a failed or unavailable push never cost the save: the row
+  stands, the unattempted tail is named, and the Administration card
+  renders the partial/unavailable report (the ceiling applies at those
+  agents' next create, recreate or configuration save) (#192, M14).
+- approvals: the Configuration tab can now show and revoke an agent's
+  approved network rules. `GET /api/agents/:id/approved-rules` returns every
+  stored chunk-scoped approval with who approved it and when (owner, admin
+  and shared readers — the config-read matrix), and
+  `DELETE /api/agents/:id/approved-rules/:host/:port` (owner or admin)
+  deletes every stored row for one exact endpoint, recomposes the agent's
+  policy and live-applies it when the sandbox is running — the incident
+  response for a mistaken or prompt-injected approval, which was permanent
+  before. A host another source still declares (an allowed host, the
+  harness baseline, a shared provider, a relayed credential) keeps that
+  source's own rule; a failure after the delete answers the fixed 502 and
+  marks the change pending, and an idempotent retry converges. The tab
+  groups the chunk rows by host:port, shows every approver and the other
+  declaring sources, and gates Revoke on owner/admin (#193, M14).
+
 ### Changed
 
+- config: the config PUT's composition and live-apply (the one composition
+  expression, the running-guard, the drift loop) moved into
+  `agents/recompose.ts` so the new approved-rule revoke recomposes through
+  the identical inputs and the compose-before-persist ordering stays in the
+  PUT; behaviour is unchanged and the existing PUT suites pass as-is
+  (#193, M14).
 - presence: ccbox's manifest pack now classifies claude 2.1.303's real
   working title spinner — `osc_title_working` accepts `✻`/`✶`
   (U+273B/U+2736) beside the braille/dial class, so a live ccbox turn
@@ -22,6 +59,33 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- agents: the agent `DELETE`'s credential teardown is now bounded by the
+  request's single remaining Route budget — derived from the lock wait, the
+  two sandbox-delete legs and the volume step (`agents/delete-budget.ts`,
+  125 s at the chart defaults, inside the 130 s `route.timeoutSeconds`) —
+  and starts a credential row's provider+profile release only while that
+  budget funds both of its gateway calls plus the volume step's reserve. A
+  step the budget cannot fund makes neither call and answers the fixed 502
+  `credential_teardown_failed` with the agent row, the volume and the
+  credential rows kept, so a retry converges; the orphan sweep now releases
+  through the same shared helper (#236, M14).
+- approvals: the pending network-request approve path now serializes per
+  agent inside one console process, so two concurrent approvals of
+  distinct chunks can no longer both pass the `MAX_RULES` guard and both
+  record — the race that pushed the composed policy past its 512-rule
+  budget and 502'd the effective-policy report, the config PUT live
+  apply and every recreate; the second approval answers the shipped
+  `409 network_request_rule_budget_exceeded`, and a bounded lock wait
+  answers `409 agent_busy` (the refused approval never runs later). The
+  lock uses its own `network-approval:` key space, so an approval never
+  queues behind a lifecycle operation; the residual is the two-pod
+  RollingUpdate window (#175, M14).
+- config: the applied-config marker is now a compare-and-set —
+  `markConfigApplied` stamps only the `configVersion` the sandbox was
+  actually composed from (or that a config PUT actually wrote), so a config
+  write landing during a create or a running-sandbox PUT leaves
+  `restartRequired` true instead of silently clearing it; a refused stamp
+  writes nothing and never bumps the version (#169, M14).
 - agents: deleting an agent now releases its credential providers and
   profiles in the gateway (provider → profile per row, before the volume
   and the row, for both `deleteData` values); a failed release answers a
@@ -29,11 +93,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   and the credential rows, so a retry converges. A credential create now
   joins the per-agent lock, so it cannot interleave an agent delete's
   provider-name read and teardown — the race that could orphan a
-  provider holding the user's secret; the credential delete's own race
-  against a concurrent create is NOT closed and is #235. The
-  `ops/cli.js orphans [--delete]` sweep (dry run by default, names only,
-  registered shared providers excluded) releases the leaks earlier
-  deletes left and is the remediation for #235 too (#176, M13).
+  provider holding the user's secret (the credential delete's own race
+  against a concurrent create is closed by the `(#235, M14)` entry
+  below). The `ops/cli.js orphans [--delete]` sweep (dry run by default,
+  names only, registered shared providers excluded) releases the leaks
+  earlier deletes left (#176, M13).
+- credentials: a credential `DELETE` now joins the agent's per-agent
+  lifecycle/config lock, so it cannot land between a concurrent
+  credential POST's row insert and its provider create — the race that
+  left a gateway provider holding the relayed secret with no
+  `agent_credentials` row while the create answered `201` for a row
+  already gone. Its row read moved inside the lock; a delete queued past
+  the lock bound answers `409 agent_busy`, writes nothing and is
+  cancelled rather than deferred, so a retry starts fresh, and its wait
+  plus the two teardown RPCs stays inside `route.timeoutSeconds`
+  (#235, M14).
 - terminal: a live `4403` close (access revoked while attached) now
   shows an access-removed notice — warning variant, naming both causes
   (unshared from you or deleted, the frame carries no reason) — with no

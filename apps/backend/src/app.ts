@@ -118,6 +118,16 @@ export interface CreateAppOptions {
     // absent = registerAgentRoutes' compiled-in 30000 default; production
     // always wires it (index.ts).
     lockWaitMs?: number;
+    // #236 — the DELETE's one time budget (`agents/delete-budget.ts`):
+    // `totalMs` derived from the lock/delete bounds, `callBoundMs` =
+    // GATEWAY_RPC_TIMEOUT_MS, `now` a test seam only. Optional like the
+    // rest of the block: absent = registerAgentRoutes' compiled-in
+    // defaults; production always wires the derived values (index.ts).
+    deleteBudget?: {
+      totalMs: number;
+      callBoundMs: number;
+      now?: () => number;
+    };
     // #224 — the delete sequence's provider-name load (see AgentRouteDeps);
     // optional like the rest of the block: absent = the pre-#224 behavior (no
     // read). Production always wires it (index.ts).
@@ -135,7 +145,9 @@ export interface CreateAppOptions {
   // `/api/admin/harnesses` routes). Absent = no catalog routes (DB-free
   // apps); production always wires it (index.ts). #91 — `networkPolicy`
   // present = the two `/api/admin/network-policy` routes register beside
-  // it. #93 — `policy` present = the two per-agent advanced-policy-panel
+  // it (its required `push` deps — #192 — drive the save-time live push;
+  // the block is forwarded whole, so no type change is needed here).
+  // #93 — `policy` present = the two per-agent advanced-policy-panel
   // routes register beside both (same decorator, same error shape).
   admin?: {
     harnessStore: HarnessStore;
@@ -337,6 +349,9 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       // #179 — the per-agent lock's bounded wait (absent = the routes'
       // compiled-in 30000 default; index.ts always wires it in production).
       lockWaitMs: options.agents.lockWaitMs,
+      // #236 — the DELETE's one time budget (absent = the routes'
+      // compiled-in defaults; index.ts always wires the derived values).
+      deleteBudget: options.agents.deleteBudget,
     });
     // #94 — the quotas routes ride the same store the caps read (one wiring
     // point: `options.agents.quotas`). `GET /api/quotas` needs the agent
@@ -361,6 +376,9 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
           });
         },
         counts: pendingNetworkRequestCounts,
+        // #175 — the approval lock's bounded wait (absent = the routes'
+        // compiled-in 30000 default; index.ts always wires it in production).
+        lockWaitMs: options.agents.lockWaitMs,
         // #92 (review r1 H1) — the budget guard's ceiling-blind projection
         // counts the attached shared providers' hosts; present exactly when
         // the registries are wired.

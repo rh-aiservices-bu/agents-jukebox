@@ -8,6 +8,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { DEFAULT_HARNESS_CATALOG } from '../config.js';
+import { GROUP_MEMBER, SHARED_USER, STRANGER } from './helpers/agents.js';
 import {
   sessionHeaders,
   TEST_ADMIN,
@@ -18,6 +19,11 @@ import {
 } from './helpers/auth.js';
 import { createMemoryHarnessStore } from './helpers/harnesses.js';
 import { createMemoryNetworkPolicyStore } from './helpers/network-policy.js';
+import {
+  createFakePolicyPush,
+  FAKE_PUSH_REPORT,
+  type FakePolicyPush,
+} from './helpers/policy-push.js';
 
 /** Pins the unified error shape and the expected code in one call. */
 function expectErrorBody(body: unknown, code: string): void {
@@ -479,9 +485,24 @@ describe('DELETE /api/admin/harnesses/:key', () => {
 describe('/api/admin/network-policy (#91)', () => {
   const PATH = '/api/admin/network-policy';
 
-  async function setup(opts?: { envGlobalAllow?: readonly string[]; withProvider?: boolean }) {
+  async function setup(opts?: {
+    envGlobalAllow?: readonly string[];
+    withProvider?: boolean;
+    push?: FakePolicyPush;
+  }) {
+    // #192 — ONE ordering log shared by the store's upsert ('upsert'), the
+    // ceiling provider's invalidate ('invalidate') and the push fake's
+    // listAllAgents ('push'); the case below pins the exact order.
+    const events: string[] = [];
     const store = createMemoryNetworkPolicyStore();
-    const invalidate = vi.fn();
+    const upsert = store.upsert.bind(store);
+    store.upsert = async (input) => {
+      events.push('upsert');
+      return upsert(input);
+    };
+    const invalidate = vi.fn(() => {
+      events.push('invalidate');
+    });
     const provider = {
       get: vi.fn(async () => ({
         globalAllow: ['*'] as readonly string[],
@@ -490,6 +511,7 @@ describe('/api/admin/network-policy (#91)', () => {
       })),
       invalidate,
     };
+    const push = opts?.push ?? createFakePolicyPush({ events });
     const app = await createApp({
       auth: await testAuthDeps(),
       admin: {
@@ -499,10 +521,11 @@ describe('/api/admin/network-policy (#91)', () => {
           ...(opts?.withProvider === false ? {} : { networkCeiling: provider }),
           envGlobalAllow: opts?.envGlobalAllow ?? ['*'],
           adminGroup: TEST_ADMIN_GROUP,
+          push,
         },
       },
     });
-    return { app, store, provider, invalidate };
+    return { app, store, provider, invalidate, events, push };
   }
 
   it('GET with no row -> the env fallback as an open ceiling, updatedBy null', async () => {
@@ -634,13 +657,14 @@ describe('/api/admin/network-policy (#91)', () => {
     ],
     ['a non-object body', [], 'invalid_body'],
   ])('%s -> 400', async (_label, payload, code) => {
-    const { app, store } = await setup();
+    const { app, store, push } = await setup();
     try {
       const res = await withSession(app, TEST_ADMIN)({ method: 'PUT', url: PATH, payload });
       expect(res.statusCode).toBe(400);
       expectErrorBody(res.json(), code);
-      // Nothing written.
+      // Nothing written and, #192, nothing pushed: validation runs FIRST.
       expect(store.current()).toBeUndefined();
+      expect(push.calls).toEqual([]);
     } finally {
       await app.close();
     }
@@ -705,6 +729,167 @@ describe('/api/admin/network-policy (#91)', () => {
       });
       expect(res.statusCode).toBe(200);
       expect(store.current()).toMatchObject({ allowedHosts: ['github.com'] });
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #192 — the save-time live push: the 200 carries the per-agent report,
+  // the push runs AFTER the invalidation (it must compose the NEW row),
+  // every authorization refusal answers before the push, and a push that
+  // throws never costs the save.
+  it('PUT answers the live-push report; one push per running agent and the stored row is unchanged', async () => {
+    const { app, store, push } = await setup();
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: PATH,
+        payload: {
+          mode: 'allowlist',
+          allowedHosts: ['github.com'],
+          blockedHosts: ['evil.example.com'],
+        },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({
+        mode: 'allowlist',
+        allowedHosts: ['github.com'],
+        blockedHosts: ['evil.example.com'],
+        updatedBy: 'admin-sub',
+        source: 'database',
+        push: FAKE_PUSH_REPORT,
+      });
+      expect(push.calls).toHaveLength(1);
+      expect(store.current()).toMatchObject({
+        mode: 'allowlist',
+        allowedHosts: ['github.com'],
+        blockedHosts: ['evil.example.com'],
+        updatedBy: 'admin-sub',
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('PUT orders the write, the invalidation and the push (the push must compose the new row)', async () => {
+    const { app, events, push } = await setup();
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: PATH,
+        payload: { mode: 'open', allowedHosts: [], blockedHosts: ['telemetry.example.com'] },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(events).toEqual(['upsert', 'invalidate', 'push']);
+      expect(push.calls).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('authorization: every rejected PUT answers before the push; the admin save pushes once', async () => {
+    const { app, push } = await setup();
+    const payload = { mode: 'open', allowedHosts: [], blockedHosts: [] };
+    try {
+      for (const claims of [SHARED_USER, STRANGER, GROUP_MEMBER]) {
+        const res = await withSession(app, claims)({ method: 'PUT', url: PATH, payload });
+        expect(res.statusCode, claims.username).toBe(403);
+        expectErrorBody(res.json(), 'forbidden');
+        expect(push.calls, `${claims.username} must not push`).toEqual([]);
+      }
+      const anon = await app.inject({ method: 'PUT', url: PATH, payload });
+      expect(anon.statusCode).toBe(401);
+      expectErrorBody(anon.json(), 'unauthenticated');
+      expect(push.calls).toEqual([]);
+
+      const admin = await withSession(app, TEST_ADMIN)({ method: 'PUT', url: PATH, payload });
+      expect(admin.statusCode).toBe(200);
+      expect(push.calls).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a listing failure answers 200 with an unavailable report and keeps the stored row', async () => {
+    const push = createFakePolicyPush({
+      listAllAgents: async () => {
+        throw new Error('agent store down');
+      },
+    });
+    const { app, store } = await setup({ push });
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: PATH,
+        payload: { mode: 'allowlist', allowedHosts: ['github.com'], blockedHosts: [] },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({
+        push: {
+          status: 'unavailable',
+          candidates: 0,
+          applied: 0,
+          notApplied: 0,
+          truncated: false,
+          agents: [],
+        },
+      });
+      expect(store.current()).toMatchObject({
+        mode: 'allowlist',
+        allowedHosts: ['github.com'],
+        updatedBy: 'admin-sub',
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a throw escaping the push module answers 200 with an unavailable report and keeps the stored row', async () => {
+    // The handler's own try/catch is the net for a throw `runPolicyPush`
+    // does not swallow (a sweep/per-candidate throw is caught inside the
+    // module). The injected clock is read outside every module-level try,
+    // so this reaches the handler branch.
+    const push = createFakePolicyPush({
+      now: () => {
+        throw new Error('clock exploded');
+      },
+    });
+    const { app, store } = await setup({ push });
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: PATH,
+        payload: { mode: 'allowlist', allowedHosts: ['github.com'], blockedHosts: [] },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({
+        push: {
+          status: 'unavailable',
+          candidates: 0,
+          applied: 0,
+          notApplied: 0,
+          truncated: false,
+          agents: [],
+        },
+      });
+      expect(store.current()).toMatchObject({
+        mode: 'allowlist',
+        allowedHosts: ['github.com'],
+        updatedBy: 'admin-sub',
+      });
+      expect(push.calls).toEqual([]);
     } finally {
       await app.close();
     }

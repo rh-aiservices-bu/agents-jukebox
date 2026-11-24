@@ -12,6 +12,15 @@ export {
 export { bindNetworkPolicyStore, type NetworkPolicyStore } from './network-policy-store.js';
 export type { PolicyReportGateway, PolicyRouteDeps } from './policy.js';
 export { registerPolicyRoutes } from './policy.js';
+export {
+  POLICY_PUSH_CONCURRENCY,
+  POLICY_PUSH_LOCK_WAIT_MS,
+  type PolicyPushAgentOutcome,
+  type PolicyPushDeps,
+  type PolicyPushOutcome,
+  type PolicyPushReport,
+  runPolicyPush,
+} from './policy-push.js';
 export type { QuotaRouteDeps } from './quotas.js';
 export { registerQuotaRoutes } from './quotas.js';
 export type { AdminRouteDeps } from './routes.js';

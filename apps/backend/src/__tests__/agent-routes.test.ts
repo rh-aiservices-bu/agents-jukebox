@@ -3245,6 +3245,355 @@ describe('DELETE /api/agents/:id credential teardown (#176)', () => {
       await app.close();
     }
   });
+
+  // #236 — the credential teardown is bounded by the request's one deadline
+  // (`deleteBudget`, driven by the `now` clock seam here): a row whose two
+  // gateway calls the remaining budget cannot fund makes NEITHER call and
+  // answers the same fixed 502 with the row, the volume and the credential
+  // rows kept, so a retry converges.
+  it('#236 an exhausted budget answers 502 before any gateway call, row kept, volume untouched', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const credStore = createMemoryCredentialStore();
+    await seedCredential(credStore, agentA.id, 'first-key');
+    const gateway = createFakeCredentialGateway();
+    const volumes = createFakeAgentVolumes();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        credentials: { store: credStore, gateway, credentialMaxPerAgent: 20 },
+        listCredentialProviderNames: namesFromRows(credStore),
+        // One millisecond under the 10 000 + 2 x 15 000 gate.
+        deleteBudget: { totalMs: 39_999, callBoundMs: 15_000, now: () => 0 },
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(502);
+      expect(res.json()).toEqual(TEARDOWN_BODY);
+      expect(gateway.calls).toEqual([]);
+      expect(volumes.calls).toEqual([]);
+      const rowAfterRefusal = await store.getAgentWithShares(agentA.id);
+      expect(rowAfterRefusal).toBeDefined();
+      expect(Date.parse(rowAfterRefusal?.agent.updatedAt ?? '')).toBeGreaterThan(
+        Date.parse(agentA.updatedAt),
+      );
+      // The credential row survives too (the memory store models no cascade).
+      expect(await credStore.list(agentA.id)).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#236 a mid-teardown exhaustion releases whole rows, then 502 with the row kept', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const credStore = createMemoryCredentialStore();
+    const names: string[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      names.push(await seedCredential(credStore, agentA.id, `key-${index}`));
+    }
+    let clock = 0;
+    const gateway = createFakeCredentialGateway();
+    // One credential row costs its 30 s worst case: both gateway calls.
+    const baseDeleteProvider = gateway.deleteProvider.bind(gateway);
+    gateway.deleteProvider = async (name) => {
+      clock += 15_000;
+      await baseDeleteProvider(name);
+    };
+    const baseDeleteProfile = gateway.deleteProviderProfile.bind(gateway);
+    gateway.deleteProviderProfile = async (id) => {
+      clock += 15_000;
+      await baseDeleteProfile(id);
+    };
+    const volumes = createFakeAgentVolumes();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        credentials: { store: credStore, gateway, credentialMaxPerAgent: 20 },
+        listCredentialProviderNames: namesFromRows(credStore),
+        deleteBudget: { totalMs: 125_000, callBoundMs: 15_000, now: () => clock },
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(502);
+      expect(res.json()).toEqual(TEARDOWN_BODY);
+      // Rows 1-3 pass the gate at remaining 125/95/65 s; row 4 refuses at
+      // 35 s and makes neither call (pair atomicity).
+      expect(gateway.providerDeletes).toEqual(names.slice(0, 3));
+      expect(gateway.profileDeletes).toEqual(names.slice(0, 3));
+      expect(gateway.calls).toHaveLength(6);
+      expect(volumes.calls).toEqual([]);
+      expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#236 the same delete converges on retry (allowMissing)', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const credStore = createMemoryCredentialStore();
+    const names: string[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      names.push(await seedCredential(credStore, agentA.id, `key-${index}`));
+    }
+    let clock = 0;
+    // The `allowMissing` no-op model: a step pays its 15 s only the FIRST
+    // time it runs; a released step is free on every later attempt.
+    const released = new Set<string>();
+    const gateway = createFakeCredentialGateway();
+    const baseDeleteProvider = gateway.deleteProvider.bind(gateway);
+    gateway.deleteProvider = async (name) => {
+      if (!released.has(`provider:${name}`)) {
+        clock += 15_000;
+        released.add(`provider:${name}`);
+      }
+      await baseDeleteProvider(name);
+    };
+    const baseDeleteProfile = gateway.deleteProviderProfile.bind(gateway);
+    gateway.deleteProviderProfile = async (id) => {
+      if (!released.has(`profile:${id}`)) {
+        clock += 15_000;
+        released.add(`profile:${id}`);
+      }
+      await baseDeleteProfile(id);
+    };
+    const volumes = createFakeAgentVolumes();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        credentials: { store: credStore, gateway, credentialMaxPerAgent: 20 },
+        listCredentialProviderNames: namesFromRows(credStore),
+        deleteBudget: { totalMs: 125_000, callBoundMs: 15_000, now: () => clock },
+      },
+    });
+    try {
+      const first = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(first.statusCode).toBe(502);
+      const second = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(second.statusCode).toBe(204);
+      // Attempt 2 re-runs the three released rows as free no-ops, then
+      // finishes rows 4-5.
+      expect(gateway.providerDeletes).toEqual([...names.slice(0, 3), ...names]);
+      expect(volumes.calls).toEqual([{ op: 'remove', volumeName: agentA.volumeName }]);
+      expect(await store.getAgentWithShares(agentA.id)).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#236 the refusal logs one warn with ids and the reason, no credential value', async () => {
+    const records: Array<Record<string, unknown>> = [];
+    let partial = '';
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        const lines = `${partial}${chunk.toString('utf8')}`.split('\n');
+        partial = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line.trim().length > 0) records.push(JSON.parse(line) as Record<string, unknown>);
+        }
+        cb();
+      },
+    });
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const credStore = createMemoryCredentialStore();
+    const first = await seedCredential(credStore, agentA.id, 'first-key');
+    const gateway = createFakeCredentialGateway();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        credentials: { store: credStore, gateway, credentialMaxPerAgent: 20 },
+        listCredentialProviderNames: namesFromRows(credStore),
+        deleteBudget: { totalMs: 39_999, callBoundMs: 15_000, now: () => 0 },
+      },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(502);
+      const refusals = records.filter(
+        (record) =>
+          record.msg ===
+          'agent delete failed: the credential teardown ran out of the request budget',
+      );
+      expect(refusals).toHaveLength(1);
+      const refusal = must(refusals[0], 'the budget refusal must log one warn record');
+      expect(refusal).toMatchObject({
+        agentId: agentA.id,
+        providerName: first,
+        reason: 'budget_exhausted',
+        budgetMs: 39_999,
+        remainingMs: 39_999,
+      });
+      // No application field beyond the five above (pino's own
+      // level/time/pid/hostname/msg and Fastify's reqId binding aside):
+      // ids and codes only.
+      const applicationKeys = Object.keys(refusal).filter(
+        (key) => !['level', 'time', 'pid', 'hostname', 'msg', 'reqId'].includes(key),
+      );
+      expect(applicationKeys.sort()).toEqual([
+        'agentId',
+        'budgetMs',
+        'providerName',
+        'reason',
+        'remainingMs',
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#236 no credentials -> the budget is never consulted', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const credStore = createMemoryCredentialStore();
+    const gateway = createFakeCredentialGateway();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        credentials: { store: credStore, gateway, credentialMaxPerAgent: 20 },
+        listCredentialProviderNames: namesFromRows(credStore),
+        // The gate lives INSIDE the loop: a zero budget with no credential
+        // rows never refuses.
+        deleteBudget: { totalMs: 0, callBoundMs: 15_000, now: () => 0 },
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(204);
+      expect(gateway.calls).toEqual([]);
+      expect(await store.getAgentWithShares(agentA.id)).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#236 the #176 failure cases still hold through the helper', async () => {
+    // The helper's `TeardownFailure[]` -> the two shipped messages: a
+    // provider failure logs `step: 'provider'` and skips the profile
+    // (fail-fast without `continueOnFailure`); a profile failure logs
+    // `step: 'profile'` after the provider succeeded. `code` is the SDK's
+    // `errorCode` verbatim (null for these code-less fake errors).
+    async function runFailureCase(
+      options: { failDeleteProvider?: boolean; failDeleteProviderProfile?: boolean },
+      expected: {
+        profileAttempted: boolean;
+        message: string;
+        step: 'provider' | 'profile';
+      },
+    ): Promise<void> {
+      const records: Array<Record<string, unknown>> = [];
+      let partial = '';
+      const stream = new Writable({
+        write(chunk, _enc, cb) {
+          const lines = `${partial}${chunk.toString('utf8')}`.split('\n');
+          partial = lines.pop() ?? '';
+          for (const line of lines) {
+            if (line.trim().length > 0) records.push(JSON.parse(line) as Record<string, unknown>);
+          }
+          cb();
+        },
+      });
+      const store = createMemoryAgentStore();
+      const { agentA } = await seedAgentFixture(store);
+      const credStore = createMemoryCredentialStore();
+      const [first] = await seedTwo(credStore, agentA.id);
+      const gateway = createFakeCredentialGateway(options);
+      const volumes = createFakeAgentVolumes();
+      const app = await createApp({
+        auth: await testAuthDeps(),
+        agents: {
+          store,
+          volumes,
+          limits: NO_AGENT_LIMIT,
+          runtime: createFakeAgentRuntime(),
+          credentials: { store: credStore, gateway, credentialMaxPerAgent: 20 },
+          listCredentialProviderNames: namesFromRows(credStore),
+        },
+        logger: buildLoggerOptions('info', stream),
+      });
+      try {
+        const res = await withSession(
+          app,
+          OWNER,
+        )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+        expect(res.statusCode).toBe(502);
+        expect(res.json()).toEqual(TEARDOWN_BODY);
+        expect(gateway.providerDeletes).toEqual([first]);
+        expect(gateway.profileDeletes).toEqual(expected.profileAttempted ? [first] : []);
+        expect(volumes.calls).toEqual([]);
+        expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+        const errors = records.filter((record) => record.msg === expected.message);
+        expect(errors).toHaveLength(1);
+        expect(errors[0]).toMatchObject({
+          agentId: agentA.id,
+          providerName: first,
+          step: expected.step,
+          code: null,
+        });
+      } finally {
+        await app.close();
+      }
+    }
+
+    await runFailureCase(
+      { failDeleteProvider: true },
+      {
+        profileAttempted: false,
+        message: 'agent delete failed: the credential provider could not be deleted',
+        step: 'provider',
+      },
+    );
+    await runFailureCase(
+      { failDeleteProviderProfile: true },
+      {
+        profileAttempted: true,
+        message: 'agent delete failed: the credential provider profile could not be deleted',
+        step: 'profile',
+      },
+    );
+  });
 });
 
 // #224 — `updatedAt` means the last lifecycle ATTEMPT: a success or a failure
@@ -4431,7 +4780,7 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
   /** A prior create/recreate stamped the row fully applied. */
   async function seedAppliedConfig(): Promise<void> {
     await store.replaceConfig(agentA.id, { allowedHosts: ['old.example.com'], env: {} });
-    await store.markConfigApplied(agentA.id, agentA.generation);
+    await store.markConfigApplied(agentA.id, agentA.generation, 1);
   }
 
   it('a wildcard body -> 400 invalid_host, store unchanged', async () => {
@@ -4489,6 +4838,52 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
       expect(rules.find((r) => r.host === 'example.com')?.binaries).toEqual(
         [...HARNESS_BINARIES.ccbox].sort(),
       );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a bump landing between the config re-read and the stamp leaves the marker at the written version', async () => {
+    // A lockless bumper (PUT /api/agents/:id/shared-providers) lands inside
+    // the residual one-round-trip window: the gate's re-read still sees the
+    // write fully applied, but the conditional stamp refuses the moved
+    // version. Order matters — seed first, THEN wrap: a wrapper installed
+    // before `seedAppliedConfig` would eat the seed's own mark.
+    await seedAppliedConfig();
+    const markCalls: Array<{ generation: number; composedVersion: number }> = [];
+    const realMark = store.markConfigApplied.bind(store);
+    store.markConfigApplied = async (id, generation, composedVersion) => {
+      if (markCalls.length === 0) {
+        // The lockless shared-providers bump lands inside the residual window.
+        await store.bumpConfigVersion(id);
+      }
+      markCalls.push({ generation, composedVersion });
+      return realMark(id, generation, composedVersion);
+    };
+    const { app, runtime } = await setup({ statusOf: 'running' });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      // A refused stamp never 5xxes; the response reports the honest state.
+      expect(res.statusCode).toBe(200);
+      expect(res.json().configVersion).toBe(2);
+      expect(res.json().restartRequired).toBe(true);
+      // The row-level proof the marker did not advance: applied stays at the
+      // version this request wrote (the fake's getConfig spreads its row, so
+      // the response carries the store-internal appliedConfigVersion; a fake
+      // that stamped unconditionally would fail here).
+      expect(res.json().appliedConfigVersion).toBe(1);
+      // markCalls (the wrapper's array) records the third argument: the
+      // version this request wrote, never the re-read's substituted value.
+      expect(markCalls).toEqual([{ generation: agentA.generation, composedVersion: 1 }]);
+      // runtime.calls proves the live apply preceded the stamp.
+      expect(runtime.calls.filter((c) => c.op === 'applyNetworkPolicy')).toHaveLength(1);
     } finally {
       await app.close();
     }
@@ -4607,7 +5002,7 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
     // PUT while stopped must bump: start() RESUMES the sandbox without
     // recomposing, so without the bump the removed host stays allowed
     // behind restartRequired: false (fail-open).
-    await store.markConfigApplied(agentA.id, agentA.generation);
+    await store.markConfigApplied(agentA.id, agentA.generation, 0);
     const seeded = await store.getConfig(agentA.id);
     expect(seeded.configVersion).toBe(0);
     expect(seeded.updatedAt).not.toBeNull();

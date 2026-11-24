@@ -46,6 +46,12 @@ function configHandlers(
       status: 200,
       body: { attached: [], available: [] },
     },
+    // #193 — the Configuration tab mounts the approved-rules section; the
+    // default is an empty approval set (individual cases override this key).
+    [`GET /api/agents/${AGENT_OWNED.id}/approved-rules`]: {
+      status: 200,
+      body: { rules: [] },
+    },
   };
 }
 
@@ -391,6 +397,32 @@ describe('AgentConfigTab', () => {
     expect(await screen.findByText('Configuration saved for demo')).toBeInTheDocument();
   });
 
+  it('renders a stubbed approved rule inside the tab (#193)', async () => {
+    const handlers = configHandlers();
+    handlers[`GET /api/agents/${AGENT_OWNED.id}/approved-rules`] = {
+      status: 200,
+      body: {
+        rules: [
+          {
+            chunkId: 'chunk_api_example_8443',
+            ruleName: 'allow_api_example_8443',
+            host: 'api.example.com',
+            port: 8443,
+            binaries: ['/usr/bin/curl'],
+            origin: 'denial',
+            approvedBy: 'owner-sub',
+            approvedAt: '2026-11-01T00:00:00.000Z',
+          },
+        ],
+      },
+    };
+    stubApi(handlers);
+    renderWithProviders(<AgentConfigTab {...tabProps()} />);
+    expect(await screen.findByText('Approved network rules')).toBeInTheDocument();
+    expect(await screen.findByText('api.example.com:8443')).toBeInTheDocument();
+    expect(screen.getByText(/owner-sub/)).toBeInTheDocument();
+  });
+
   it('a shared user sees no Save/Reset, no add forms, env rows as text and no credential actions', async () => {
     const shared = AGENT_SHARED;
     stubApi({
@@ -407,6 +439,10 @@ describe('AgentConfigTab', () => {
         },
       },
       [`GET /api/agents/${shared.id}/credentials`]: { status: 200, body: [] },
+      // #193 — the tab mounts the approved-rules section; the default
+      // empty approval set keeps this case about the shared-user view
+      // instead of surfacing an unrelated load error.
+      [`GET /api/agents/${shared.id}/approved-rules`]: { status: 200, body: { rules: [] } },
     });
     renderWithProviders(
       <AgentConfigTab agent={shared} status="running" canManage={false} isAdmin={false} />,

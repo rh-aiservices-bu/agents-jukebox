@@ -141,14 +141,23 @@ export async function bumpAgentConfigVersion(
   return row === undefined ? undefined : toAgentConfig(row);
 }
 
+// #169 — the compare-and-set outcome: `applied: true` carries the stamped
+// row; `applied: false` means the stored config_version had moved, so
+// NOTHING was written (the whole marker is left untouched). `undefined`
+// keeps its pre-#169 meaning (malformed id / FK miss).
+export type MarkConfigAppliedResult = { applied: true; config: AgentConfig } | { applied: false };
+
 // #86/#88's composer calls this after a successful gateway create; #85
 // ships it tested but unwired (the plan's groundwork split). Does NOT touch
-// updated_at (not a config change).
+// updated_at (not a config change). #169: compare-and-set — stamps only the
+// configVersion the caller composed from; a stored version that moved writes
+// nothing and reports {applied:false}; a skip never bumps config_version.
 export async function markAgentConfigApplied(
   db: Queryable,
   agentId: string,
   generation: number,
-): Promise<AgentConfig | undefined> {
+  composedVersion: number, // the config_version the caller composed from
+): Promise<MarkConfigAppliedResult | undefined> {
   if (!AGENT_ID_PATTERN.test(agentId)) {
     return undefined;
   }
@@ -158,9 +167,10 @@ export async function markAgentConfigApplied(
       `INSERT INTO agent_config (agent_id, applied_config_version, applied_generation)
        VALUES ($1, 0, $2)
        ON CONFLICT (agent_id) DO UPDATE
-         SET applied_config_version = agent_config.config_version, applied_generation = $2
+         SET applied_config_version = $3, applied_generation = $2
+         WHERE agent_config.config_version = $3
        RETURNING *`,
-      [agentId, generation],
+      [agentId, generation, composedVersion],
     );
   } catch (err) {
     if (isConstraintViolation(err, '23503', 'agent_config_agent_fk')) {
@@ -169,5 +179,11 @@ export async function markAgentConfigApplied(
     throw err;
   }
   const row = result.rows[0];
-  return row === undefined ? undefined : toAgentConfig(row);
+  if (row === undefined) {
+    return { applied: false };
+  }
+  if (row.applied_config_version !== composedVersion) {
+    return { applied: false };
+  }
+  return { applied: true, config: toAgentConfig(row) };
 }

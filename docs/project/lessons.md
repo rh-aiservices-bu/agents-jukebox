@@ -1125,10 +1125,14 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   rejects every IPv4 literal and the #86 composer throws on such an
   entry at every composition site, so approving one must be refused
   before the record (400 `network_request_unsupported_host`, every
-  caller) — `agent_approved_rules` has no delete path, and one stored
-  row would break the agent's effective-policy report, its config PUT
-  and every recreate. The store filters unrepresentable endpoints as
-  defence in depth (#111).
+  caller) — `agent_approved_rules` has exactly one delete path, the
+  #193 owner-or-admin revoke, and that path only accepts endpoints the
+  composer can represent; an unrepresentable row stays, and one stored
+  row breaks the agent's effective-policy report, its config PUT and
+  every recreate. The #193 revoke is incident response, not a
+  substitute for validating before storing: a bad row must never land.
+  The store filters unrepresentable endpoints as defence in depth
+  (#111).
 - **`watchSandbox` delivered no `draftPolicyUpdate` event in a short
   window on 0.1.5** (S11 Q4: `raw.watchSandbox` answered 200 across two
   attempts, no event captured). The console polls instead — a 15 s TTL

@@ -10,6 +10,7 @@ import {
   type AgentPatch,
   type AgentPrincipal,
   type AgentWithShares,
+  type ApprovedRuleRowDetail,
   type ApprovedRuleRowInput,
   bumpAgentConfigVersion,
   bumpAgentGeneration,
@@ -20,6 +21,7 @@ import {
   createAgentWithinLimit,
   createAgentWithSharedVolume,
   deleteAgent,
+  deleteApprovedNetworkRules,
   getAgentConfig,
   getAgentStatus,
   getAgentWithShares,
@@ -27,6 +29,7 @@ import {
   listAllAgents,
   listApprovedNetworkRules,
   listApprovedRuleAudit,
+  listApprovedRuleRows,
   listOwnedAgents,
   listVisibleAgents,
   markAgentConfigApplied,
@@ -39,6 +42,7 @@ import {
   stampAgentUpdatedAt,
   updateAgent,
 } from '../db/index.js';
+import type { MarkConfigAppliedResult } from '../db/stores/agent-config-store.js';
 import type { AgentStatusRow } from '../db/stores/agent-status-store.js';
 
 // The agent API's view of the store (#78): bound to a Queryable in
@@ -85,13 +89,25 @@ export interface AgentStore {
   // The #87 credential routes and the PUT-config failure paths call this; always bumps.
   bumpConfigVersion(id: string): Promise<AgentConfig | undefined>;
   // #86/#88's composer calls this after a successful gateway create; #85 ships it unwired.
-  markConfigApplied(id: string, generation: number): Promise<AgentConfig | undefined>;
+  // #169: stamps only the version the caller composed — {applied:false} = the
+  // stored version moved, nothing written.
+  markConfigApplied(
+    id: string,
+    generation: number,
+    composedVersion: number,
+  ): Promise<MarkConfigAppliedResult | undefined>;
   // #111 — the approved pending-rule rows: read at the three composition
   // sites (create compose, effective-policy report, PUT live apply) and
   // written after the gateway confirms an approval. Approvals are NOT an
   // agent_config write — no bumpConfigVersion call is added.
   listApprovedNetworkRules(agentId: string): Promise<ApprovedNetworkRule[]>;
   recordApprovedNetworkRule(input: ApprovedRuleRowInput): Promise<void>;
+  // #193 — the chunk-scoped row read (the show route renders it) and the
+  // revoke's delete (every chunk row for one host:port). The composer keeps
+  // reading the merged view above; recomposition after the revoke is the
+  // unchanged `listApprovedNetworkRules` path.
+  listApprovedRuleRows(agentId: string): Promise<ApprovedRuleRowDetail[]>;
+  deleteApprovedNetworkRules(agentId: string, host: string, port: number): Promise<number>;
   // #93 — the approved-rule audit rows (the panel's WHO half): one entry
   // per approval, oldest first. Read-only; no gateway involvement.
   listApprovedRuleAudit(
@@ -131,9 +147,13 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     // db-store functions directly).
     getAgentStatus: (id) => getAgentStatus(db, id),
     bumpConfigVersion: (id) => bumpAgentConfigVersion(db, id),
-    markConfigApplied: (id, generation) => markAgentConfigApplied(db, id, generation),
+    markConfigApplied: (id, generation, composedVersion) =>
+      markAgentConfigApplied(db, id, generation, composedVersion),
     listApprovedNetworkRules: (agentId) => listApprovedNetworkRules(db, agentId),
     recordApprovedNetworkRule: (input) => recordApprovedNetworkRule(db, input),
+    listApprovedRuleRows: (agentId) => listApprovedRuleRows(db, agentId),
+    deleteApprovedNetworkRules: (agentId, host, port) =>
+      deleteApprovedNetworkRules(db, agentId, host, port),
     listApprovedRuleAudit: (agentId) => listApprovedRuleAudit(db, agentId),
     getPolicyOverride: (agentId) => getPolicyOverride(db, agentId),
     putPolicyOverride: (input) => putPolicyOverride(db, input),

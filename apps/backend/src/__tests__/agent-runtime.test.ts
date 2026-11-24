@@ -27,7 +27,11 @@ import {
   projectAgentStatus,
 } from '../agents/runtime.js';
 import type { HarnessRuntimeConfig } from '../config.js';
-import { AgentNotFoundError, type PolicyOverrideRow } from '../db/index.js';
+import {
+  AgentNotFoundError,
+  type MarkConfigAppliedResult,
+  type PolicyOverrideRow,
+} from '../db/index.js';
 import { composeAgentDriverConfig } from '../driver-config.js';
 import {
   type AgentCreateRequest,
@@ -360,7 +364,11 @@ function makeRuntimeDeps(opts?: {
     agentId: string,
   ) => Promise<Array<{ providerName: string; hosts: readonly string[] }>>;
   getConfig?: (id: string) => Promise<AgentConfig>;
-  markConfigApplied?: (id: string, generation: number) => Promise<AgentConfig | undefined>;
+  markConfigApplied?: (
+    id: string,
+    generation: number,
+    composedVersion: number,
+  ) => Promise<MarkConfigAppliedResult | undefined>;
   listApprovedNetworkRules?: (agentId: string) => Promise<ApprovedNetworkRule[]>;
   providers?: Record<Harness, string>;
   // #86: the admin ceiling under test (defaults to the open ceiling).
@@ -407,14 +415,19 @@ function makeRuntimeDeps(opts?: {
     }));
   const markConfigApplied =
     opts?.markConfigApplied ??
-    vi.fn(async () => ({
-      allowedHosts: [],
-      env: {},
-      configVersion: 0,
-      appliedGeneration: 0,
-      restartRequired: false,
-      updatedAt: null,
-    }));
+    vi.fn(
+      async (): Promise<MarkConfigAppliedResult> => ({
+        applied: true,
+        config: {
+          allowedHosts: [],
+          env: {},
+          configVersion: 0,
+          appliedGeneration: 0,
+          restartRequired: false,
+          updatedAt: null,
+        },
+      }),
+    );
   const listCredentialProviders =
     opts?.listCredentialProviders ?? vi.fn(async (_agentId: string) => []);
   // #111 — the approved-rule rows for the create-path compose (defaults to
@@ -604,7 +617,7 @@ describe('start', () => {
     });
   });
 
-  it('markConfigApplied is called exactly once with (agentId, generation) on a single-create start (#88)', async () => {
+  it('the marker receives the composed version, not the re-read snapshot', async () => {
     // getSandbox: not_found before create (the initial lookup), found after
     // (the D5 stale-replay check) — one createAgentSandbox call, no retry;
     // the marker still fires with the agent's generation. getConfig runs
@@ -624,7 +637,52 @@ describe('start', () => {
     expect(status).toBe('starting');
     expect(getConfig).toHaveBeenCalledTimes(2);
     expect(markConfigApplied).toHaveBeenCalledTimes(1);
-    expect(markConfigApplied).toHaveBeenCalledWith(AGENT_ID, 1);
+    expect(markConfigApplied).toHaveBeenCalledWith(AGENT_ID, 1, 0);
+    // The call tuple: the third argument is the COMPOSED version (the
+    // default getConfig's v0), never the re-read snapshot.
+    const callsToMarker = (markConfigApplied as ReturnType<typeof vi.fn>).mock.calls;
+    expect(callsToMarker[0]).toEqual([AGENT_ID, 1, 0]);
+  });
+
+  it('a marker skipped by the store is warned and does not fail the start', async () => {
+    // The cheap guard passes (both reads v1); the store refuses the stamp
+    // because the version moved inside the residual window — a warn, never
+    // a failed start, and the flag stays true.
+    let calls = 0;
+    const { runtime, markConfigApplied } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ phase: 'provisioning' });
+        }),
+      },
+      getConfig: vi.fn(async () => ({
+        allowedHosts: [],
+        env: { M9_SKIP: 'skip-secret-1' },
+        configVersion: 1,
+        appliedGeneration: 0,
+        restartRequired: true,
+        updatedAt: null,
+      })),
+      markConfigApplied: vi.fn(async (): Promise<MarkConfigAppliedResult> => ({ applied: false })),
+    });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const status = await runtime.start(makeAgent());
+      expect(status).toBe('starting');
+      expect(markConfigApplied).toHaveBeenCalledTimes(1);
+      expect(markConfigApplied).toHaveBeenCalledWith(AGENT_ID, 1, 1);
+      const warnText = warnSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(warnText).toContain('applied marker skipped');
+      expect(warnText).toContain('moved between the staleness re-read and the write');
+      expect(warnText).toContain('composed v1');
+      // Invariant 3: no env keys or values in the warn.
+      expect(warnText).not.toContain('skip-secret-1');
+      expect(warnText).not.toContain('M9_SKIP=');
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it('the applied marker is skipped when the config version advances during the create (#88)', async () => {
@@ -780,7 +838,7 @@ describe('start', () => {
     const status = await runtime.start(makeAgent());
     expect(status).toBe('starting');
     expect(markConfigApplied).toHaveBeenCalledTimes(1);
-    expect(markConfigApplied).toHaveBeenCalledWith(AGENT_ID, 1);
+    expect(markConfigApplied).toHaveBeenCalledWith(AGENT_ID, 1, 0);
   });
 
   it('an agent with no config row creates with shared env only (#88)', async () => {
@@ -1291,7 +1349,7 @@ describe('recreate', () => {
     const result = await runtime.recreate(makeAgent());
     expect(result.status).toBe('starting');
     expect(markConfigApplied).toHaveBeenCalledTimes(1);
-    expect(markConfigApplied).toHaveBeenCalledWith(AGENT_ID, 2);
+    expect(markConfigApplied).toHaveBeenCalledWith(AGENT_ID, 2, 0);
   });
 });
 

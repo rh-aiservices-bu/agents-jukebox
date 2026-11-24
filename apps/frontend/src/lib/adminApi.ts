@@ -60,11 +60,37 @@ export function getGlobalNetworkPolicy(): Promise<GlobalNetworkPolicy> {
   return apiJson<GlobalNetworkPolicy>(adminNetworkPolicyPath());
 }
 
-/** #91 — replace the ceiling (the whole document; last write wins). */
+// #192 — the save's live-push report. Route-local on purpose (no shared
+// contract, no agent-API field): the backend source is
+// `apps/backend/src/admin/policy-push.ts`; keep the field names identical.
+// `push` is optional — a pre-#192 backend yields none.
+export type PolicyPushOutcome = 'applied' | 'failed' | 'busy' | 'gone' | 'not_running' | 'skipped';
+
+export interface PolicyPushAgentOutcome {
+  id: string;
+  name: string;
+  outcome: PolicyPushOutcome;
+  code?: 'compose' | 'apply' | 'cap' | 'budget';
+}
+
+export interface PolicyPushReport {
+  status: 'complete' | 'partial' | 'unavailable';
+  candidates: number;
+  applied: number;
+  notApplied: number;
+  truncated: boolean;
+  agents: PolicyPushAgentOutcome[];
+}
+
+/** #91 — replace the ceiling (the whole document; last write wins).
+ *  #192 — the 200 carries the per-agent live-push report. */
 export function saveGlobalNetworkPolicy(
   req: UpdateGlobalNetworkPolicyRequest,
-): Promise<GlobalNetworkPolicy> {
-  return apiJson<GlobalNetworkPolicy>(adminNetworkPolicyPath(), jsonRequest('PUT', req));
+): Promise<GlobalNetworkPolicy & { push?: PolicyPushReport }> {
+  return apiJson<GlobalNetworkPolicy & { push?: PolicyPushReport }>(
+    adminNetworkPolicyPath(),
+    jsonRequest('PUT', req),
+  );
 }
 
 // #92 — the shared provider/volume registries (admin only; the backend
