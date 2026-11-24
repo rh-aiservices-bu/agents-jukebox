@@ -9,10 +9,11 @@ Updated: 2026-11-24. **0.5.0 is the released version.** `main` @
 release image `quay.io/rh-aiservices-bu/agents-jukebox:0.5.0` @
 `sha256:9d38cbfc8318006c4bcd1ca0a6ab83ebef90a4774a0a0297afab135fe67e4440`
 (revision `cac6ae0a`; built by run 45222832679 on the tag push). Release
-content lives in `CHANGELOG.md` § `[0.5.0]`. `dev` @ `e49c9294` (PR #238,
-the #236 delete-admission fix) — untouched by M14 so far. **M14 sits on
-`milestone/m14-credential-policy` @ `3be66a17`** (all six issues merged,
-accepted and live-verified; the milestone→dev PR is the open step).
+content lives in `CHANGELOG.md` § `[0.5.0]`. `dev` @ `679d61e8` (the M14
+merge, PR #247). **M14 is closed**: milestone #16 closed, its six issues
+closed with live evidence, and the milestone plus issue branches deleted.
+The next release (0.6.0) is the end of Phase 4, so `dev` is ahead of
+`main` by the whole milestone.
 Last known deployment: cluster `98hl9`, namespace `aj-dev`, the M14
 milestone image `milestone-m14-credential-policy-3be66a1` @
 `sha256:69d71888f4b9466b2b35f8e44d706234090d481dbac309538ceff3394bb6c9ed`
@@ -30,14 +31,14 @@ closed**: #176, #216, #224, #225, #122 and #153, each CI-green, merged to
 milestone build (evidence `logs/verify-m13/live-20261123.md`). Release
 0.5.0 adds #236's first half (see below).
 
-**M14 — Credential & policy integrity (milestone #16) is code-complete and
-live-verified** on its milestone branch: all six issues
-(#169, #175, #192, #193, #235, #236) merged (`3be66a17`), one owner-run
-deploy of `milestone-m14-credential-policy-3be66a1`, six live rows PASS
+**M14 — Credential & policy integrity (milestone #16) is closed**: all six
+issues (#169, #175, #192, #193, #235, #236) merged to `dev` through PR #247
+(`679d61e8`), one owner-run deploy of
+`milestone-m14-credential-policy-3be66a1`, six live rows PASS
 (`logs/verify-m14/live-20261124.md`), post-merge gate green (backend 1708
-passed / 126 DB skips, frontend 536 passed). The milestone issues stay open
-until the milestone→dev PR lands; the six live rows are the evidence that
-closes them.
+passed / 126 DB skips, frontend 536 passed). Every issue carries a
+post-merge evidence comment. The six issue branches and the milestone
+branch are deleted; `dev`, `main` and `spike/omnigent-gap-analysis` remain.
 
 **Phase 4 continues after M14**: the phased roadmap is
 `.omp/plans/phase-4-plan.md` (M15 credential lifecycle with #191 head, M16
@@ -165,13 +166,13 @@ released image (single DELETE 204 in 31.4 s, first call).
 
 ## Next steps
 
-1. **M14 milestone→dev PR** (needs an owner grant):
-   `milestone/m14-credential-policy` into `dev`, then close
-   #169/#175/#192/#193/#235/#236 citing `logs/verify-m14/live-20261124.md`,
-   and delete the six issue branches.
-2. **Two backlog issues from the live sweep**: the credential DELETE that
-   cannot complete while a sandbox exists, and the approve path that #178
+1. **M15 planning** (`plan-milestone`): credential lifecycle, #191 head,
+   per `.omp/plans/phase-4-plan.md`. Fold #248 and #249 in, or leave them
+   for their own milestone — they gate the credential UI work.
+2. **#248 / #249**: the two M14 live findings — a credential DELETE that
+   cannot complete while the sandbox exists, and the approve path #178
    refuses for every gateway-drafted chunk.
-3. **M15 planning** (Phase 4 roadmap): credential lifecycle, #191 head.
+3. **Release 0.6.0** closes Phase 4 (after M15–M19): version bump across the
+   four surfaces, CHANGELOG, PR `dev → main`, tag, release image.
 4. **#227/#229/#230**: re-run Gate 0 when MaaS announces a build; if
    upstream declines or still 400s, point at #230.
