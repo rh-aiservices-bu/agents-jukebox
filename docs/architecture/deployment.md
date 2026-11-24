@@ -1211,7 +1211,7 @@ and no server-side revocation list — expiry forces re-login
 claims carry the user's `sub` and `groups`
 (`apps/backend/src/auth/session.ts:11-16`), and admin is computed per
 request from the `groups` claim (`isAdmin` `:18-20`; `callerFromRequest`
-`apps/backend/src/agents/access.ts:262-271`). So a departed **admin**
+`apps/backend/src/agents/access.ts:286-295`). So a departed **admin**
 keeps admin rights — including the Agents page's owner filter and every
 agent — until the session expires, and an ordinary departed user can
 still create agents in their own name. Remove the user from the admin
@@ -1221,7 +1221,7 @@ session window or use the hard stop below.
 **Hard stop (every session re-logs in).** Rotate the console's
 session-signing Secret (`console.auth.sessionSecret.{secretName,secretKey}`,
 the `AUTH_SESSION_SECRET_PATH` key — `apps/backend/src/auth/config.ts:84-88`;
-mount `infra/helm/agents-jukebox/templates/console-deployment.yaml:352-360`).
+mount `infra/helm/agents-jukebox/templates/console-deployment.yaml:356-364`).
 It is read once at process start (`apps/backend/src/index.ts:60`), so the
 rotation takes effect on the next console rollout/restart; **every**
 console session in the realm becomes invalid at that moment and everyone

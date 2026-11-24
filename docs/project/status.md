@@ -15,8 +15,8 @@ release image `quay.io/rh-aiservices-bu/agents-jukebox:0.5.0` @
 
 **M15 — Credential lifecycle: profile drift, kept storage** (GitHub
 milestone #17) is implemented on `milestone/m15-credential-lifecycle` @
-`161bfebe` — local only, no PR yet; the milestone stays open until its PR
-merges.
+`eb012f00` (last code commit `161bfebe`) — local only, no PR yet; the
+milestone stays open until its PR merges.
 
 Last known deployment: cluster `98hl9`, namespace `aj-dev`, the M14
 milestone image `milestone-m14-credential-policy-3be66a1` @
@@ -132,9 +132,10 @@ facts), not yet on a live console:
 ## Known limitations / debt
 
 - **The chart does not reject an out-of-range `maxKeptVolumesPerUser`**
-  (no `values.schema.json`, no per-key guard): `10001` renders and the
-  console still starts, while the backend env loader and dev-install both
-  reject anything outside `0..10000` at boot — the same posture as
+  (no `values.schema.json`, no per-key guard): `10001` renders, but the
+  pod then crash-loops before serving — the backend env loader and
+  dev-install both reject anything outside `0..10000` at boot
+  (`loadAgentLimits` throws and the process exits 1), the same posture as
   `agentLimits.maxPerUser` (#139), documented in `deployment.md`.
 - **#179's per-process lock residual now covers the credential DELETE**:
   the detach → delete pair is not atomic across pods, so a recreate on

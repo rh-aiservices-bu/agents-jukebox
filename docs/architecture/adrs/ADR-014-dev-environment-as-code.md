@@ -87,10 +87,14 @@ Option 3.
   profiles to the code. (A new harness field is the inline spec's
   concern instead, composed per create — see the #80 amendment above.)
 - The ops CLI never starts the HTTP server or runs migrations; it is a
-  one-shot operator tool (`apps/backend/AGENTS.md`). Every subcommand
-  except `orphans` is gateway-only, with no database access; `orphans`
-  opens a short-lived pool to read `agent_credentials` and
-  `shared_providers` for its exclusion set, then exits (#176).
+  one-shot operator tool (`apps/backend/AGENTS.md`). Every subcommand is
+  gateway-only, with no database access, except the two that open a
+  short-lived pool and exit: `orphans` reads `agent_credentials` and
+  `shared_providers` for its exclusion set (#176), and
+  `credential-profiles` (2026-11-24, #191 in M15) reads the agent
+  credential rows joined to their agents plus the `harnesses` templates to
+  converge the relayed platform profiles and bump `config_version` on a
+  real write.
 - Recipe review checks every new secret path against the pipe-only
   rule; `shellcheck -x` and the recipe's unit tests
   (`infra/dev-install/lib/*.test.sh`) are part of the quality gate.

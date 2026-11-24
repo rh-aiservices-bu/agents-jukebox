@@ -275,10 +275,13 @@ bound plus a ledger, without touching the agent cap:
 - **The check is a preflight inside the DELETE's existing per-agent lock,
   before any destruction** — before the provider-name read, `runtime.remove`,
   the credential teardown and the volume step. It counts the AGENT OWNER's
-  ledger rows (never the caller's) against the row's limit; at the bound the
-  route answers `409 kept_volume_limit_reached` and nothing is touched: the
-  agent row, the sandbox, every credential and the PVC stay exactly as they
-  were. The admin exemption covers only an admin's OWN agents — an admin
+  ledger rows (never the caller's) against the row's limit, always
+  excluding the volume this delete is about to keep, so a retried
+  keep-data delete is guaranteed never to be refused by the ledger row its
+  own failed attempt wrote; at the bound the route answers
+  `409 kept_volume_limit_reached` and nothing is touched: the agent row,
+  the sandbox, every credential and the PVC stay exactly as they were.
+  The admin exemption covers only an admin's OWN agents — an admin
   deleting another user's agent is refused against that user's bound. A
   failed quotas or count read fails closed (5xx), never an unbounded delete.
 - **Order after the preflight is K8s-first:** `volumes.orphan` PATCH →

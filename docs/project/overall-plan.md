@@ -96,7 +96,7 @@ Added 2026-10-22 after the AgentOps workshop review
 
 ## After 0.4.0 (2026-11-21)
 
-Phase 3 closed with the 0.4.0 release; **0.5.0** (2026-11-24) released its
+Phase 3 closed with the 0.4.0 release; **0.5.0** (2026-11-23) released its
 successor, **M13 — Agent reliability** (GitHub milestone #15), and
 **M14 — Credential & policy integrity** (milestone #16) closed on
 2026-11-24. **M15 — Credential lifecycle: profile drift, kept storage**

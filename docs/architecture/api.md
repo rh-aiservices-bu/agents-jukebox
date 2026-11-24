@@ -588,16 +588,19 @@ destroyed: on refusal the agent row, its sandbox, every credential and
 the PVC are untouched (no sandbox removal, no teardown, no relabel) — the
 caller can only resolve it by purging a kept volume or deleting this
 agent with `deleteData=true`. The count is the owner's, never the
-caller's; an admin is exempt for their OWN agents only (an admin deleting
-someone else's agent is refused against that user's bound). `deleteData=true`
-is never refused. A failed quotas or kept-count read fails closed (500),
-never an unbounded delete. Order on an accepted delete is K8s-first: the
-PVC is orphan-labeled, then the ledger row is inserted
-(`ON CONFLICT (pvc_name) DO NOTHING`), then the agent row is deleted; a
-ledger-insert failure is a 500 with the agent row intact while the orphan
-patch is idempotent, so a retried delete converges (the operator runbook
-names it). A stale ledger row after an out-of-band PVC delete keeps
-holding a slot until purged — purge treats an already-gone PVC as success.
+caller's, and it never includes the volume this delete is about to keep:
+a retried delete is guaranteed never to be refused by the ledger row its
+own failed attempt wrote. An admin is exempt for their OWN agents only
+(an admin deleting someone else's agent is refused against that user's
+bound). `deleteData=true` is never refused. A failed quotas or kept-count
+read fails closed (500), never an unbounded delete. Order on an accepted
+delete is K8s-first: the PVC is orphan-labeled, then the ledger row is
+inserted (`ON CONFLICT (pvc_name) DO NOTHING`), then the agent row is
+deleted; a ledger-insert failure is a 500 with the agent row intact while
+the orphan patch is idempotent, so a retried delete converges (the
+operator runbook names it). A stale ledger row after an out-of-band PVC
+delete keeps holding a slot until purged — purge treats an already-gone
+PVC as success.
 
 Success: 204, empty body.
 
@@ -703,7 +706,7 @@ answers 502, so a retry converges; `remove` treats an already-gone PVC
 (404) as success, so purging a stale row after an out-of-band
 `kubectl delete pvc` frees the slot with no PVC to delete.
 
-Six callers: malformed name, unknown name, another user's row (stranger),
+Five callers: malformed name, unknown name, another user's row (stranger),
 a shared user and a group member of the (now deleted) agent all get the
 SAME byte-identical `404 kept_volume_not_found` — a share is a grant on
 the agent row, which is gone in the same request that wrote the ledger

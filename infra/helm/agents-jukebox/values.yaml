@@ -290,10 +290,16 @@ networkPolicy:
 # pre-existing PVCs on its first render). Off by default: writing
 # resourcequotas needs more than the namespace `admin` role. The
 # console's Role never gets quota access. Size:
-#   persistentVolumeClaims = 2 infra + maxPerUser × users + headroom
-#   requestsStorage = 2Gi infra + maxPerUser × users × agentVolumes.size + headroom
+#   persistentVolumeClaims = 2 infra + (maxPerUser + maxKeptVolumesPerUser)
+#     × users + headroom
+#   requestsStorage = 2Gi infra + (maxPerUser + maxKeptVolumesPerUser)
+#     × users × agentVolumes.size + headroom
 # (infra = data-agents-jukebox-postgresql-0 1Gi, openshell-data-openshell-0
-#  1Gi). Defaults: 5 users × 5 agents × 10Gi + headroom.
+#  1Gi). Keep the kept term in both: a `deleteData=false` delete leaves a
+# PVC that still counts here. Under the defaults (5 live + 5 kept per user,
+# 5 users, 10Gi) an install needs 52 PVCs / 500Gi, so the shipped 30 /
+# 300Gi below sizes roughly three users — raise both together with
+# maxPerUser or maxKeptVolumesPerUser.
 # An install upgraded from a release that still rendered `repos-pvc`
 # (charts before #83) keeps that orphaned claim (10Gi), which still
 # counts until an operator deletes it.
@@ -301,12 +307,16 @@ networkPolicy:
 # number like `300` is bytes, not gigabytes; the template below fails
 # the render rather than silently accepting one.
 #
-# The per-user cap above bounds agent ROWS, not PVCs: deleting an agent
-# with deleteData=false frees the owner's cap slot but only orphans the
-# PVC (it keeps counting here until a cluster admin reclaims it) — see
-# ADR-010's #139 amendment and issue #143. Any multi-user install that
-# relies on the cap for storage safety should keep storageQuota.enabled
-# true; the cap alone does not bound total storage.
+# The per-user cap above bounds agent ROWS, not PVCs: a
+# `deleteData=false` delete frees the owner's cap slot, relabels the PVC
+# as kept and records it in the `agent_kept_volumes` ledger, where it
+# counts against `maxKeptVolumesPerUser` until its owner purges it in the
+# console (Administration → Kept volumes) or an administrator purges any
+# kept volume. Only then does the PVC stop counting here. Any multi-user
+# install that relies on the cap for storage safety should keep
+# storageQuota.enabled true; the cap alone does not bound total storage.
+# See ADR-010's 2026-11-24 #143 amendment and
+# docs/architecture/deployment.md § Operator runbook: kept volumes.
 storageQuota:
   enabled: false
   persistentVolumeClaims: 30
