@@ -60,8 +60,12 @@ const CREATE_KEYS = [
 // `key` is immutable: it lives in the PUT path, never in the body.
 const UPDATE_KEYS = CREATE_KEYS.filter((key) => key !== 'key');
 
-// #94 — the quotas PUT body's keys (both optional, at least one required).
-const QUOTA_UPDATE_KEYS = ['maxAgentsPerUser', 'maxRunningAgentsPerUser'] as const;
+// #94/#143 — the quotas PUT body's keys (all optional, at least one required).
+const QUOTA_UPDATE_KEYS = [
+  'maxAgentsPerUser',
+  'maxRunningAgentsPerUser',
+  'maxKeptVolumesPerUser',
+] as const;
 // #92 r1 L5 — a legal PVC claim name is a DNS-1123 subdomain (the same
 // grammar `driver-config.ts` asserts at compose time): dot-separated labels
 // of [a-z0-9-]. `NAME_PATTERN` alone admits `_`, which would pass parsing
@@ -562,10 +566,10 @@ export function parseUpdateGlobalNetworkPolicyBody(
 }
 
 /**
- * `PUT /api/admin/quotas` body (#94, 10.5): at least one of the two limits,
- * each an integer in `0..QUOTAS_MAX_VALUE` (the `AGENT_MAX_PER_USER`
- * bound at `agents/limits.ts:11-12`; `0 = no cap`). Unknown keys are refused
- * (the harness-body rule) so a typo can never silently edit nothing.
+ * `PUT /api/admin/quotas` body (#94/#143): at least one of the three limits,
+ * each an integer in `0..QUOTAS_MAX_VALUE` (the `AGENT_MAX_PER_USER` bound at
+ * `agents/limits.ts`; `0 = no cap`). Unknown keys are refused (the
+ * harness-body rule) so a typo can never silently edit nothing.
  */
 export function parseUpdateQuotasBody(body: unknown): Validated<UpdateQuotasRequest> {
   if (!isPlainObject(body)) {
@@ -592,6 +596,15 @@ export function parseUpdateQuotasBody(body: unknown): Validated<UpdateQuotasRequ
       );
     }
     patch.maxRunningAgentsPerUser = body.maxRunningAgentsPerUser;
+  }
+  if (body.maxKeptVolumesPerUser !== undefined) {
+    if (!isValidQuotaValue(body.maxKeptVolumesPerUser)) {
+      return fail(
+        'invalid_max_kept_volumes_per_user',
+        `maxKeptVolumesPerUser must be an integer between 0 and ${QUOTAS_MAX_VALUE} (0 = no cap)`,
+      );
+    }
+    patch.maxKeptVolumesPerUser = body.maxKeptVolumesPerUser;
   }
   if (Object.keys(patch).length === 0) {
     return fail('invalid_body', 'request body must set at least one field');

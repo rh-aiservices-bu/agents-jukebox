@@ -144,11 +144,12 @@ console's own ServiceAccount namespace — leave it unset.
 | `agentGateway.rpcTimeoutMs` | `GATEWAY_RPC_TIMEOUT_MS` | `15000` | The per-call deadline on the console→gateway facade's read/list calls and the start/stop admission legs (connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout` header, which the gateway can enforce server-side). DELETE's sandbox-removal admission is NOT bounded here: it uses `agentRuntime.deleteTimeoutMs` (#236, so a slow controller admission is not misclassified), and a deadline abort on it scopes as 409 `lifecycle_outcome_unknown` while keeping the row and volume (#224). A deadline abort on the other mutating RPCs classifies as 409 `agent_busy` (outcome uncertain, no automatic second attempt); on a read it maps to the route's sanitized 5xx. The credential teardown prices one credential row at `2 ×` this value and the DELETE's budget admits only rows it can fund (#236). The two interactive exec streams stay unbounded by design. Accepted range: any positive integer — the backend fails loud at boot on `0` or an unparsable value. Nil-safe chart key: a release predating it renders nothing (backend default 15000). |
 | `agentGateway.rpcCreateTimeoutMs` | `GATEWAY_RPC_CREATE_TIMEOUT_MS` | `30000` | The per-call deadline on the facade's create/import/update calls (a provider import carries a profile body; a create provisions). Same contract, fail-loud and nil-safety as `rpcTimeoutMs` (backend default 30000). `deleteAndWait`'s admission and wait legs are both bounded by `agentRuntime.deleteTimeoutMs`; `route.timeoutSeconds` (130 s) covers `2 ×` that plus the volume/lock legs (#236). |
 
-### `agentLimits.*` (#139)
+### `agentLimits.*` (#139, #143)
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `agentLimits.maxPerUser` | `AGENT_MAX_PER_USER` | `5` | `POST /api/agents` answers `409 agent_limit_reached` once a non-admin caller owns this many agents. `0` = no cap. Members of `console.auth.adminGroup` are exempt (the namespace storage quota below still bounds them). A `deleteData=false` volume is orphaned: its agent row — and this cap slot — is gone, so the kept volume is **not** counted here, while its PVC still consumes `storageQuota.*` until a cluster admin reclaims it (#143). Runtime adjustment by a portal admin is #141 — until then this is deploy-time only (re-run `install.sh console` / `helm upgrade`). |
+| `agentLimits.maxPerUser` | `AGENT_MAX_PER_USER` | `5` | `POST /api/agents` answers `409 agent_limit_reached` once a non-admin caller owns this many agents. `0` = no cap. Members of `console.auth.adminGroup` are exempt (the namespace storage quota below still bounds them). A `deleteData=false` volume is orphaned: its agent row — and this cap slot — is gone, so the kept volume is **not** counted here (the kept-volume bound below owns it), while its PVC still consumes `storageQuota.*` until it is purged. Since #94 this value is the **boot seed/fallback** of the DB `quotas` singleton, not the enforcement source: an administrator adjusts the live value at runtime in Administration → Quotas and the edit survives restarts (a restart with an unchanged env writes nothing). |
+| `agentLimits.maxKeptVolumesPerUser` | `AGENT_MAX_KEPT_VOLUMES_PER_USER` | `5` | #143 — `DELETE /api/agents/:id?deleteData=false` answers `409 kept_volume_limit_reached` — BEFORE anything is destroyed — once the agent OWNER's kept-volume ledger holds this many volumes. `0` = no bound. Admins are exempt for their OWN agents only: an admin deleting another user's agent is refused against that user's bound. `deleteData=true` is never refused. A kept volume is **not** counted by `maxPerUser` (a separate bound, by design). Pre-existing orphans (kept before this release, or purged outside the console) are not counted. Seed/fallback of the same `quotas` singleton (`updated_by IS NULL`), runtime-adjustable in Administration → Quotas — never deploy-time only. Nil-safe chart key: a release predating it renders nothing and the backend uses its compiled default `5`. |
 
 ### `networkPolicy.*` (#86, 9.3)
 
@@ -199,8 +200,8 @@ replay semantics own the retry.
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `storageQuota.enabled` | — (dev-install `STORAGE_QUOTA_ENABLED`) | `false` in the chart, `true` in dev-install | Renders a namespace `ResourceQuota` named `agents-jukebox-storage` capping PVC count and total requested storage. Off by default in the chart (a platform-admin opt-in — writing a `ResourceQuota` needs more than the namespace `admin` role; the console's own Role never requests `resourcequotas`, see `console-role.yaml`); dev-install turns it on by default. |
-| `storageQuota.persistentVolumeClaims` | — (dev-install `STORAGE_QUOTA_PVCS`) | `30` | Counts **every** PVC in the namespace, not just agent volumes — the PostgreSQL data PVC and the gateway's own data PVC count too (2 "infra" PVCs with the chart's current topology; an install upgraded from a release that still rendered `repos-pvc` also counts the orphaned claim), plus any PVC orphaned by `deleteData=false` (its row — and cap slot — is gone, but the PVC and its quota usage remain until a cluster admin reclaims it; see `agentLimits.*` above and ADR-010's amendment). Formula: `2 + maxPerUser × expected concurrent users + headroom`. Required when `storageQuota.enabled` is true — `helm template`/`install` fails loud if unset. |
-| `storageQuota.requestsStorage` | — (dev-install `STORAGE_QUOTA_STORAGE`) | `300Gi` | Same accounting, by requested storage: ~2Gi of infra PVCs (PostgreSQL 1Gi + gateway data 1Gi at their current sizes; an upgraded install also counts the orphaned `repos-pvc` 10Gi until it is deleted) plus `maxPerUser × expected concurrent users × agentVolumes.size`. Required when `storageQuota.enabled` is true. Must be a positive whole number with a Kubernetes quantity suffix — the chart accepts `Ki`/`Mi`/`Gi`/`Ti`/`Pi`/`Ei` and `k`/`M`/`G`/`T`/`P`/`E`, and `storage-quota.yaml` `fail`s the render on a zero or fractional mantissa (`0Gi`, `0.5Gi`) as well as on a missing suffix; a bare number such as `300` is bytes, not gigabytes, and every subsequent agent-volume create would then fail. dev-install's own validator (`infra/dev-install/lib/common.sh`) accepts whole `Mi`/`Gi`/`Ti` only — deliberately narrower: the params file is not a Kubernetes manifest. |
+| `storageQuota.persistentVolumeClaims` | — (dev-install `STORAGE_QUOTA_PVCS`) | `30` | Counts **every** PVC in the namespace, not just agent volumes — the PostgreSQL data PVC and the gateway's own data PVC count too (2 "infra" PVCs with the chart's current topology; an install upgraded from a release that still rendered `repos-pvc` also counts the orphaned claim), plus any PVC kept by `deleteData=false` (its agent row — and the agent cap slot — is gone, and #143 gives it a ledger row and a purge surface, but the PVC and its quota usage remain until its owner or an admin purges it; see `agentLimits.*` above and ADR-010's 2026-11-24 amendment). Formula: `2 + (maxPerUser + maxKeptVolumesPerUser) × expected concurrent users + headroom` — a user may hold `maxPerUser` live PVCs **plus** up to `maxKeptVolumesPerUser` kept ones. Required when `storageQuota.enabled` is true — `helm template`/`install` fails loud if unset. |
+| `storageQuota.requestsStorage` | — (dev-install `STORAGE_QUOTA_STORAGE`) | `300Gi` | Same accounting, by requested storage: ~2Gi of infra PVCs (PostgreSQL 1Gi + gateway data 1Gi at their current sizes; an upgraded install also counts the orphaned `repos-pvc` 10Gi until it is deleted) plus `(maxPerUser + maxKeptVolumesPerUser) × expected concurrent users × agentVolumes.size` (kept volumes included — a kept PVC holds its storage until purged). Required when `storageQuota.enabled` is true. Must be a positive whole number with a Kubernetes quantity suffix — the chart accepts `Ki`/`Mi`/`Gi`/`Ti`/`Pi`/`Ei` and `k`/`M`/`G`/`T`/`P`/`E`, and `storage-quota.yaml` `fail`s the render on a zero or fractional mantissa (`0Gi`, `0.5Gi`) as well as on a missing suffix; a bare number such as `300` is bytes, not gigabytes, and every subsequent agent-volume create would then fail. dev-install's own validator (`infra/dev-install/lib/common.sh`) accepts whole `Mi`/`Gi`/`Ti` only — deliberately narrower: the params file is not a Kubernetes manifest. |
 
 This object is chart-owned: `helm upgrade` re-renders it (shrinking or
 growing the quota), setting `storageQuota.enabled: false` and
@@ -1075,6 +1076,73 @@ instance predates its registry row, so the window, not the read order,
 is the control. The dev-install wrapper is `ops_orphans` in
 `infra/dev-install/lib/ops.sh`; it is deliberately not part of
 `install.sh` or `verify`.
+
+## Operator runbook: kept volumes (#143)
+
+A **kept volume** is an agent PVC that survived its agent: `DELETE
+/api/agents/:id?deleteData=false` relabels the claim
+`agents-jukebox.io/orphaned=true` and strips the attachable label instead
+of deleting it, and records a row in the `agent_kept_volumes` ledger
+(migration `014`) — `pvc_name` (globally unique, `agent-<uuid>`),
+`owner_sub`, `agent_id`, `agent_name`, `kept_at`. The ledger row is what
+the console lists and what the per-user bound counts; it has **no foreign
+keys**, by design: it outlives the agent row written in the same request
+and must not cascade with a departed user's account.
+
+**The bound.** `DELETE …?deleteData=false` is refused with `409
+kept_volume_limit_reached` when the agent owner already keeps
+`maxKeptVolumesPerUser` volumes (default 5, `0` = no bound). The check runs
+inside the delete's per-agent lock and BEFORE anything is destroyed, so a
+refusal leaves the agent, its sandbox, its credentials and its PVC exactly
+as they were. `deleteData=true` is never refused — it is the in-modal
+remedy, besides purging a kept volume. The bound is the `quotas`
+singleton's third column, so an administrator changes it at runtime in
+Administration → Quotas (no Helm run; the chart/env value is only the boot
+seed).
+
+**Owner purge.** Agents → *Kept volumes* lists the caller's own ledger
+rows; the row's *Purge* button confirms, deletes that one PVC by name and
+removes the row. **Admin purge.** Administration → *Kept volumes* lists
+every owner's rows (with the raw `ownerSub` — look it up in Keycloak) and
+purges the same way. Purging is always one PVC by name through the
+backend's `agent-<uuid>` guard; the console Role has **no PVC `list`** and
+no route ever enumerates the namespace.
+
+**What the console cannot see.** PVCs kept before this release, or purged
+by hand, have no ledger row: they are neither listed nor counted. To find
+them, ask the cluster read-only:
+
+```sh
+kubectl get pvc -n <namespace> -l agents-jukebox.io/orphaned=true
+```
+
+**Stale rows.** If an operator deletes a kept PVC out of band
+(`kubectl delete pvc`), its ledger row survives and keeps holding a slot.
+That is conservative by design: the owner or an admin purges the row from
+the console (the purge treats the already-gone PVC as success, 404-as-OK)
+and the slot is freed. Never delete the row directly: purging is the
+supported path and it converges.
+
+**Ledger-insert failure.** The order is K8s-first: orphan PATCH → ledger
+INSERT (`ON CONFLICT (pvc_name) DO NOTHING`) → agent-row delete. If the
+INSERT fails (DB unavailable), the route answers `500 internal` with the
+agent row intact and the PVC already orphan-labelled; a retried delete
+re-runs the idempotent PATCH, the INSERT now succeeds, and exactly one
+ledger row exists. Do not "fix" it by deleting the row.
+
+**Concurrency residual.** The preflight count and the INSERT are separate
+statements and the lock is per agent (and per console process, #179), so
+*k* concurrent keep-data deletes of one owner's different agents can
+overshoot the bound by *k − 1* (the pair case: by one). This is documented
+and accepted (ADR-010 amendment 2026-11-24): a serializing per-owner lock
+cannot be held across a gateway teardown. It never affects the agent cap.
+
+**Cleanup expectations.** Kept volumes consume the namespace
+`storageQuota.*` until purged — a namespace approaching its PVC or storage
+limit should be triaged by purging kept volumes (owner or admin) before an
+operator deletes anything by hand. An admin's `deleteData=false` delete is
+exempt only for the admin's OWN agents; another user's kept volumes always
+count against that user.
 
 ## Operator runbook: offboarding a departed user (#195)
 

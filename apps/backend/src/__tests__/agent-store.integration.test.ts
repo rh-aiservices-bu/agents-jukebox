@@ -14,14 +14,21 @@ import {
   bumpAgentGeneration,
   type CreateAgentInput,
   countAgentsByOwner,
+  countKeptVolumes,
   createAgent,
   createAgentWithinLimit,
   deleteAgent,
+  deleteKeptVolume,
   getAgent,
   getAgentWithShares,
+  getKeptVolume,
   listAgentsByOwner,
   listAllAgents,
+  listAllKeptVolumes,
+  listKeptVolumes,
   listVisibleAgents,
+  type RecordKeptVolumeInput,
+  recordKeptVolume,
   replaceShares,
   resolveAgentAccess,
   stampAgentUpdatedAt,
@@ -649,6 +656,84 @@ describeWithDatabase('agent store (integration)', () => {
       } finally {
         await s.drop();
       }
+    });
+  });
+
+  // #143 — the kept-volume ledger (migration 014). The row is a historical
+  // record: no FK ties it to the agent it names, so the agent-row delete
+  // never cascades it.
+  describe('kept volumes (#143)', () => {
+    const keptRow = (over: Partial<RecordKeptVolumeInput> = {}) => ({
+      pvcName: `agent-${randomUUID()}`,
+      ownerSub: 'alice',
+      agentId: randomUUID(),
+      agentName: 'kept',
+      ...over,
+    });
+
+    it('recordKeptVolume is idempotent per pvc_name and a second owner cannot claim it', async () => {
+      await withAgentsDb(async (pool) => {
+        const row = keptRow();
+        await recordKeptVolume(pool, row);
+        await recordKeptVolume(pool, { ...row, ownerSub: 'bob', agentName: 'other' });
+        await expect(countKeptVolumes(pool, 'alice')).resolves.toBe(1);
+        await expect(countKeptVolumes(pool, 'bob')).resolves.toBe(0);
+        await expect(getKeptVolume(pool, row.pvcName)).resolves.toMatchObject({
+          pvcName: row.pvcName,
+          ownerSub: 'alice',
+          agentName: 'kept',
+        });
+      });
+    });
+
+    it('count/list are owner-scoped and ordered; listAll truncates; delete reports the row', async () => {
+      await withAgentsDb(async (pool) => {
+        const first = keptRow({ ownerSub: 'alice', agentName: 'first' });
+        const second = keptRow({ ownerSub: 'alice', agentName: 'second' });
+        const other = keptRow({ ownerSub: 'bob', agentName: 'other' });
+        await recordKeptVolume(pool, first);
+        await recordKeptVolume(pool, second);
+        await recordKeptVolume(pool, other);
+
+        await expect(countKeptVolumes(pool, 'alice')).resolves.toBe(2);
+        // #143 r1 — the DELETE preflight excludes the agent's own PVC: the
+        // row a failed attempt wrote neither wedges its retry nor hides a
+        // genuine bound (owner-scoped, per name).
+        await expect(countKeptVolumes(pool, 'alice', second.pvcName)).resolves.toBe(1);
+        await expect(countKeptVolumes(pool, 'alice', other.pvcName)).resolves.toBe(2);
+        await expect(countKeptVolumes(pool, 'alice', `agent-${randomUUID()}`)).resolves.toBe(2);
+        await expect(countKeptVolumes(pool, 'bob', other.pvcName)).resolves.toBe(0);
+        // Newest first (recorded order: second after first).
+        await expect(listKeptVolumes(pool, 'alice')).resolves.toMatchObject([
+          { pvcName: second.pvcName },
+          { pvcName: first.pvcName },
+        ]);
+        await expect(listAllKeptVolumes(pool, 2)).resolves.toHaveLength(2);
+        await expect(listAllKeptVolumes(pool, 10)).resolves.toHaveLength(3);
+        await expect(getKeptVolume(pool, `agent-${randomUUID()}`)).resolves.toBeUndefined();
+        await expect(deleteKeptVolume(pool, first.pvcName)).resolves.toBe(true);
+        await expect(deleteKeptVolume(pool, first.pvcName)).resolves.toBe(false);
+        await expect(countKeptVolumes(pool, 'alice')).resolves.toBe(1);
+      });
+    });
+
+    it('deleteAgent leaves the ledger row (no FK, no cascade)', async () => {
+      await withAgentsDb(async (pool) => {
+        await upsertUser(pool, { sub: 'alice', username: 'alice', groups: [] });
+        const agent = await createAgent(pool, newAgent({ ownerSub: 'alice' }));
+        await recordKeptVolume(pool, {
+          pvcName: agent.volumeName,
+          ownerSub: 'alice',
+          agentId: agent.id,
+          agentName: agent.name,
+        });
+        await expect(deleteAgent(pool, agent.id)).resolves.toBe(true);
+        await expect(getAgent(pool, agent.id)).resolves.toBeUndefined();
+        await expect(getKeptVolume(pool, agent.volumeName)).resolves.toMatchObject({
+          agentId: agent.id,
+          ownerSub: 'alice',
+        });
+      });
     });
   });
 });

@@ -4,6 +4,7 @@ import {
   agentVolumeName,
   composeAgentPvc,
   createAgentVolumes,
+  isAgentVolumeName,
   isQuotaExceeded,
   type KubeRequest,
   loadAgentVolumeConfig,
@@ -562,6 +563,24 @@ describe('createAgentVolumes.remove', () => {
 
     await expect(volumes.remove(agentVolumeName(AGENT_ID))).resolves.toBeUndefined();
   });
+});
+
+// #143 — the boolean twin the kept-volume purge route calls before any
+// DB/Kubernetes work: accept exactly what agentVolumeName produces.
+describe('isAgentVolumeName', () => {
+  it.each([`agent-${AGENT_ID}`, agentVolumeName('ffffffff-ffff-4fff-8fff-ffffffffffff')])(
+    'accepts the canonical %s',
+    (name) => {
+      expect(isAgentVolumeName(name)).toBe(true);
+    },
+  );
+
+  it.each(['agent-', `AGENT-${AGENT_ID}`, 'agent-not-a-uuid', AGENT_ID, '', `agent-${AGENT_ID}x`])(
+    'rejects %j',
+    (name) => {
+      expect(isAgentVolumeName(name)).toBe(false);
+    },
+  );
 });
 
 describe('createAgentVolumes.orphan', () => {

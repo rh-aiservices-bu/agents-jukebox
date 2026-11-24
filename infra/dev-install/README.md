@@ -72,14 +72,20 @@ the gateway chart with OIDC turned on), `console-secrets` (generates
 the PostgreSQL and session secrets if absent), `console` (the
 agents-jukebox console chart).
 
-The `console` step also renders a per-user agent cap and, by default,
-a namespace storage `ResourceQuota` named `agents-jukebox-storage`
-(#139): `AGENT_MAX_PER_USER` (default 5, 0 = no cap; admins are
-exempt) and `STORAGE_QUOTA_ENABLED`/`STORAGE_QUOTA_PVCS`/
-`STORAGE_QUOTA_STORAGE` (default enabled, 30 PVCs, 300Gi) in your
-params file — see `params.env.example` for the sizing formula, which
-must account for the PostgreSQL and gateway PVCs as well as
-agent volumes. Set `STORAGE_QUOTA_ENABLED=false` to skip the quota
+The `console` step also renders a per-user agent cap, a kept-volume bound
+and, by default, a namespace storage `ResourceQuota` named
+`agents-jukebox-storage`
+(#139/#143): `AGENT_MAX_PER_USER` (default 5, 0 = no cap; admins are
+exempt from their own agents), `AGENT_MAX_KEPT_VOLUMES_PER_USER`
+(default 5, 0 = no bound — the PVCs kept by `deleteData=false` deletes,
+purgeable under Agents → Kept volumes) and `STORAGE_QUOTA_ENABLED`/
+`STORAGE_QUOTA_PVCS`/`STORAGE_QUOTA_STORAGE` (default enabled, 30 PVCs,
+300Gi) in your params file — see `params.env.example` for the sizing
+formula, which must account for the PostgreSQL and gateway PVCs as well
+as agent volumes (kept volumes included). Both per-user bounds are the
+boot seed of the DB `quotas` singleton: an administrator can change them
+at runtime in Administration → Quotas, and the edit survives restarts.
+Set `STORAGE_QUOTA_ENABLED=false` to skip the quota
 entirely; re-running `install.sh console` after lowering it, disabling
 it, or rolling back the release removes or shrinks the quota object
 (it is chart-owned, so `helm uninstall` removes it too).

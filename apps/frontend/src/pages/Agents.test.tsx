@@ -545,6 +545,15 @@ describe('Agents page', () => {
       expect(screen.getByTestId('location')).toHaveTextContent(`/agents/${owned.id}`),
     );
   });
+  it('mounts the owner kept-volumes section outside the list states', async () => {
+    stubApi(authenticatedApi());
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('No agents yet');
+    // #143 — the section is not inside a list-state branch: an owner with no
+    // agents (the empty state above) is exactly who needs it.
+    expect(await screen.findByText('Kept volumes')).toBeInTheDocument();
+    expect(await screen.findByText(/Volumes kept before this version/)).toBeInTheDocument();
+  });
 });
 
 // #94 — the header quota count: a non-admin sees "N of M agents" (owned rows
@@ -565,8 +574,10 @@ describe('Agents header quota count (#94)', () => {
           body: {
             maxAgentsPerUser: 5,
             maxRunningAgentsPerUser: 2,
+            maxKeptVolumesPerUser: 5,
             ownedAgents: 1,
             runningAgents: 0,
+            keptVolumes: 0,
           },
         },
       }),
@@ -598,8 +609,10 @@ describe('Agents header quota count (#94)', () => {
           body: {
             maxAgentsPerUser: 0,
             maxRunningAgentsPerUser: 0,
+            maxKeptVolumesPerUser: 5,
             ownedAgents: 0,
             runningAgents: 0,
+            keptVolumes: 0,
           },
         },
       }),

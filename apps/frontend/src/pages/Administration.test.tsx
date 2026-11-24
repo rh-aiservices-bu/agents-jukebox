@@ -24,6 +24,9 @@ function adminHandlers(extra: Record<string, StubReply> = {}): Record<string, St
     // test mounts them into 404 alerts (the #91 precedent below).
     'GET /api/admin/shared-providers': { status: 200, body: [] },
     'GET /api/admin/shared-volumes': { status: 200, body: [] },
+    // #143 — the page mounts the admin kept-volumes section beside the
+    // quotas one; without this stub it mounts into a 404 alert.
+    'GET /api/admin/kept-volumes': { status: 200, body: { volumes: [], truncated: false } },
     // The page mounts the #91 policy section beside the quotas one; a test
     // that fails only the quotas read must not fail the policy load too
     // (two Retry buttons would defeat getByRole below). The env-open body
@@ -68,14 +71,42 @@ describe('Administration page Quotas section (#94)', () => {
     return node;
   }
 
-  it('renders the singleton values in both inputs', async () => {
+  it('renders the singleton values in all three inputs', async () => {
     stubApi(adminHandlers());
     renderWithProviders(<App />, { route: '/administration' });
     const section = within(await screen.findByText('Quotas').then(quotasSection));
     const agents = (await section.getByLabelText('Maximum agents per user')) as HTMLInputElement;
     const running = section.getByLabelText('Maximum running agents per user') as HTMLInputElement;
+    const kept = section.getByLabelText('Maximum kept volumes per user') as HTMLInputElement;
     expect(agents.value).toBe('5');
     expect(running.value).toBe('2');
+    expect(kept.value).toBe('5');
+  });
+
+  it('Save PUTs only the changed kept-volume field and re-seeds all three (#143)', async () => {
+    const handlers = adminHandlers();
+    const mock = stubApi(handlers);
+    renderWithProviders(<App />, { route: '/administration' });
+    const section = within(await screen.findByText('Quotas').then(quotasSection));
+    const kept = await section.findByLabelText('Maximum kept volumes per user');
+    fireEvent.change(kept, { target: { value: '3' } });
+    handlers['PUT /api/admin/quotas'] = {
+      status: 200,
+      body: { maxAgentsPerUser: 5, maxRunningAgentsPerUser: 2, maxKeptVolumesPerUser: 3 },
+    };
+    fireEvent.click(section.getByRole('button', { name: 'Save' }));
+    await waitFor(() =>
+      expect(mock).toHaveBeenCalledWith(
+        '/api/admin/quotas',
+        expect.objectContaining({ method: 'PUT' }),
+      ),
+    );
+    const init = mock.mock.calls.find(([p]) => p === '/api/admin/quotas')?.[1] as RequestInit;
+    expect(JSON.parse(String(init.body))).toEqual({ maxKeptVolumesPerUser: 3 });
+    expect(await screen.findByText('Quotas saved')).toBeInTheDocument();
+    expect(
+      (section.getByLabelText('Maximum kept volumes per user') as HTMLInputElement).value,
+    ).toBe('3');
   });
 
   it('Save PUTs only the changed field and toasts success', async () => {
@@ -87,7 +118,7 @@ describe('Administration page Quotas section (#94)', () => {
     fireEvent.change(agents, { target: { value: '9' } });
     handlers['PUT /api/admin/quotas'] = {
       status: 200,
-      body: { maxAgentsPerUser: 9, maxRunningAgentsPerUser: 2 },
+      body: { maxAgentsPerUser: 9, maxRunningAgentsPerUser: 2, maxKeptVolumesPerUser: 5 },
     };
     fireEvent.click(section.getByRole('button', { name: 'Save' }));
     const init = mock.mock.calls.find(([p]) => p === '/api/admin/quotas')?.[1] as RequestInit;
@@ -115,8 +146,11 @@ describe('Administration page Quotas section (#94)', () => {
     fireEvent.change(agents, { target: { value: '9' } });
     fireEvent.click(section.getByRole('button', { name: 'Save' }));
     expect(await screen.findByText('db write failed')).toBeInTheDocument();
-    // The section reloads the stored value.
-    expect(await screen.findByDisplayValue('5')).toBeInTheDocument();
+    // The section reloads the stored values (the third field also shows 5,
+    // so the assertion is scoped to the agents input).
+    expect(
+      ((await section.findByLabelText('Maximum agents per user')) as HTMLInputElement).value,
+    ).toBe('5');
   });
 
   it('a load failure shows the inline alert with a Retry', async () => {

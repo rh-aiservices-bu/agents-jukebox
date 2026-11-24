@@ -1,31 +1,36 @@
-// Quotas wire shapes (#94, 10.5; ADR-010 amendment 2026-11-04): the
-// DB-backed singleton that supersedes the deploy-time `AGENT_MAX_PER_USER`
-// env as the enforcement source (the env stays the seed/fallback), the
-// caller's usage projection on `GET /api/quotas`, and the admin write body on
-// `PUT /api/admin/quotas`. Change `apps/backend/src/db/migrations/009-quotas.sql`,
-// this module and the quota sections of `docs/architecture/api.md` together.
+// Quotas wire shapes (#94, 10.5; #143; ADR-010 amendments 2026-11-04 and
+// 2026-11-24): the DB-backed singleton that supersedes the deploy-time
+// `AGENT_MAX_PER_USER` env as the enforcement source (the env stays the
+// seed/fallback), the caller's usage projection on `GET /api/quotas`, and the
+// admin write body on `PUT /api/admin/quotas`. Change
+// `apps/backend/src/db/migrations/009-quotas.sql` (and `014-kept-volumes.sql`
+// for the kept bound), this module and the quota sections of
+// `docs/architecture/api.md` together.
 //
-// `0 = no cap` for both limits (the `AgentLimits.maxAgentsPerUser` semantics).
-// The usage numbers are LIVE projections (`ownedAgents` counts rows,
+// `0 = no cap` for all three limits (the `AgentLimits` semantics). The usage
+// numbers are LIVE projections (`ownedAgents`/`keptVolumes` count rows,
 // `runningAgents` counts the gateway status sweep) — never stored counters
 // (ADR-010 #80 amendment). No credential material is involved (invariant 3).
 
-/** The singleton's two limits (`QuotasSettings` is the admin write's reply). */
+/** The singleton's three limits (`QuotasSettings` is the admin write's reply). */
 export interface QuotasSettings {
   maxAgentsPerUser: number; // 0 = no cap
   maxRunningAgentsPerUser: number; // 0 = no cap
+  maxKeptVolumesPerUser: number; // 0 = no bound
 }
 
 /** `GET /api/quotas`: the limits plus the caller's own usage. */
 export interface QuotasUsage extends QuotasSettings {
   ownedAgents: number; // rows owned by the caller (shared agents excluded)
   runningAgents: number; // the caller's owned agents projected running/starting
+  keptVolumes: number; // the caller's own agent_kept_volumes rows (a live count)
 }
 
 /** `PUT /api/admin/quotas`: at least one field; `key`-less partial patch. */
 export interface UpdateQuotasRequest {
   maxAgentsPerUser?: number;
   maxRunningAgentsPerUser?: number;
+  maxKeptVolumesPerUser?: number;
 }
 
 /** The bound the admin write enforces — the `limits.ts` env ceiling. */

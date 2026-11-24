@@ -10,6 +10,31 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- agents: kept volumes (`DELETE /api/agents/:id?deleteData=false`) are now
+  bounded, visible and reclaimable (#143, M15). A keep-data delete is
+  refused with `409 kept_volume_limit_reached` when the agent OWNER
+  already keeps `maxKeptVolumesPerUser` volumes (default 5, `0` = no
+  bound; admins exempt for their own agents) — checked inside the delete's
+  lock BEFORE anything is destroyed, so a refusal leaves the sandbox, the
+  credentials, the PVC and the agent row untouched. An accepted delete
+  records the kept PVC in a new `agent_kept_volumes` ledger (migration
+  `014`, no foreign keys — the row outlives the agent) after the orphan
+  PATCH and before the row delete; a ledger failure is a 500 with the
+  agent row intact and a retried delete converges. The bound is the third
+  column on the `quotas` singleton (`AGENT_MAX_KEPT_VOLUMES_PER_USER` /
+  `agentLimits.maxKeptVolumesPerUser` are its boot seed/fallback), so an
+  administrator adjusts it at runtime in Administration → Quotas. New
+  routes: `GET /api/kept-volumes` (the caller's own rows),
+  `DELETE /api/kept-volumes/:pvcName` (owner or admin, one PVC by name —
+  the console Role still has no PVC `list`; unknown/not-yours/malformed
+  are one byte-identical 404) and `GET /api/admin/kept-volumes`
+  (`requireAdmin`, `?limit=` + `truncated`). The Agents page gains a
+  *Kept volumes* panel with a confirm-and-purge modal (a 404 means
+  already purged), Administration gains the cross-owner list, the Quotas
+  form a third field, and the delete modal's stale "volumes arrive in 8.3"
+  copy is replaced by what keeping the data actually does (including a
+  purged-out-of-band stale row and the concurrency residual, both
+  documented in ADR-010's 2026-11-24 amendment and the operator runbook).
 - agents: an administrator can now filter the Agents page and
   `GET /api/agents` by owner with `?owner=<sub>` — an exact Keycloak user
   sub that applies to both the list and the `total`/`truncated` envelope

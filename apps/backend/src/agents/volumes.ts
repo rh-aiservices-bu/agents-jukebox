@@ -161,8 +161,14 @@ export function agentVolumeName(agentId: string): string {
 // produces and nothing else.
 const AGENT_VOLUME_NAME_PATTERN = new RegExp(`^agent-${AGENT_ID_PATTERN.source.slice(1)}`);
 
+/** #143 — the boolean twin of the guard, so a route param can be refused
+ *  without a thrown error (the kept-volume purge's first barrier). */
+export function isAgentVolumeName(name: string): boolean {
+  return AGENT_VOLUME_NAME_PATTERN.test(name);
+}
+
 function assertAgentVolumeName(volumeName: string): void {
-  if (!AGENT_VOLUME_NAME_PATTERN.test(volumeName)) {
+  if (!isAgentVolumeName(volumeName)) {
     throw new Error(
       `volumeName is not a canonical agent-<uuid> name: ${JSON.stringify(volumeName)}`,
     );

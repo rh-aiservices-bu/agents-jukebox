@@ -60,6 +60,12 @@ opening a terminal is an operable action, not a management one. See the
 [ADR-011 amendment](adrs/ADR-011-users-ownership-sharing-admin.md) for
 why.
 
+The kept-volume routes (#143) are NOT by-agent routes: `GET
+/api/kept-volumes` is caller-scoped (any session, the caller's own ledger
+rows), `DELETE /api/kept-volumes/:pvcName` is owner-or-admin on the
+ledger row itself, and `GET /api/admin/kept-volumes` is `requireAdmin` —
+see the route sections below.
+
 ## Routes
 
 ### `GET /api/agents`
@@ -560,12 +566,36 @@ after the 409, and a retry starts fresh — #179); 500.
 
 Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
 `deleteData` is required, exactly `true` or `false`: `true` deletes the
-agent's PVC; `false` keeps it, labeled `agents-jukebox.io/orphaned=true`
-and stripped of the attachable label, for a cluster admin to reclaim
-later (#79). A registered shared PVC is NEVER deleted or relabeled by an
-agent delete (#92, the ADR-010 amendment): the volume step touches only
-the agent's own `volume_name` — the shared claim is other agents'
-storage too, and it survives with its registry row.
+agent's PVC; `false` keeps it (#79/#143): the PVC is labeled
+`agents-jukebox.io/orphaned=true` and stripped of the attachable label, the
+kept volume is recorded in the `agent_kept_volumes` ledger, and its owner
+(or an administrator) can list and purge it afterwards — see `GET
+/api/kept-volumes` below. The console still cannot enumerate orphaned PVCs
+out of band (the Role has no PVC `list`), so volumes kept before this
+version are neither listed nor counted. A registered shared PVC is NEVER
+deleted or relabeled by an agent delete (#92, the ADR-010 amendment): the
+volume step touches only the agent's own `volume_name` — the shared claim
+is other agents' storage too, and it survives with its registry row.
+
+**The kept-volume bound (#143).** A `deleteData=false` delete is refused
+with `409 kept_volume_limit_reached` when the AGENT OWNER already keeps
+`maxKeptVolumesPerUser` volumes (the `quotas` singleton's third limit,
+default 5, `0` = no bound; adjust it at `PUT /api/admin/quotas`). The
+check is a PREFLIGHT inside the per-agent lock, before anything is
+destroyed: on refusal the agent row, its sandbox, every credential and
+the PVC are untouched (no sandbox removal, no teardown, no relabel) — the
+caller can only resolve it by purging a kept volume or deleting this
+agent with `deleteData=true`. The count is the owner's, never the
+caller's; an admin is exempt for their OWN agents only (an admin deleting
+someone else's agent is refused against that user's bound). `deleteData=true`
+is never refused. A failed quotas or kept-count read fails closed (500),
+never an unbounded delete. Order on an accepted delete is K8s-first: the
+PVC is orphan-labeled, then the ledger row is inserted
+(`ON CONFLICT (pvc_name) DO NOTHING`), then the agent row is deleted; a
+ledger-insert failure is a 500 with the agent row intact while the orphan
+patch is idempotent, so a retried delete converges (the operator runbook
+names it). A stale ledger row after an out-of-band PVC delete keeps
+holding a slot until purged — purge treats an already-gone PVC as success.
 
 Success: 204, empty body.
 
@@ -609,6 +639,10 @@ agent, stranger, or the row vanished between the lookup and the delete
 — including a concurrent lifecycle operation that committed while this
 delete waited for the lock, #179); 403
 `agent_owner_required`; 400 `invalid_delete_data`; 409
+`kept_volume_limit_reached` (#143 — the agent owner already keeps the
+maximum kept volumes; nothing was touched: the sandbox, the credentials,
+the PVC and the agent row are unchanged; only a `deleteData=false` delete
+is refused); 409
 `agent_busy` (another lifecycle/config operation held this agent's
 lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; the delete's queued work is
 CANCELLED, not deferred — a 409 means the delete did not happen and it
@@ -633,6 +667,53 @@ row, the volume and every credential row survive and a retry converges
 (#176/#236); 502 `volume_delete_failed`
 (issue #79: the volume could not be deleted or relabeled; the agent is
 not deleted); 500.
+
+### `GET /api/kept-volumes` (#143)
+
+Who: any session (the global gate only). The caller's OWN kept volumes —
+the `agent_kept_volumes` ledger rows whose `owner_sub` is the session's
+sub, newest first. An admin sees their own rows here too; the cross-owner
+list is `GET /api/admin/kept-volumes`.
+
+Success: 200 `KeptVolumeListResponse` (`packages/shared/src/agents.ts`):
+`{ volumes: KeptVolume[] }` — each `{ pvcName, agentId, agentName,
+ownerSub, keptAt }`. `agentName` is the name the agent had at deletion (a
+label, not a key); there is no size. Volumes kept before this version
+have no ledger row and are not listed. A volume whose PVC was deleted out
+of band keeps its row, stays listed and holds a slot until purged;
+purging frees the slot without touching a PVC.
+
+Errors: 401; 500.
+
+### `DELETE /api/kept-volumes/:pvcName` (#143)
+
+Who: the row's owner or an administrator — the target is a LEDGER ROW, not
+an agent, so `loadAgentForUser` does not apply. The `:pvcName` must be a
+canonical `agent-<uuid>` name; the route refuses anything else before any
+database or Kubernetes call, and `volumes.remove`'s own
+`assertAgentVolumeName` is the second (and only remaining) barrier between
+a stored string and a namespace-wide PVC `DELETE`. The console Role has no
+PVC `list` and this route never gains one.
+
+Order: the PVC is deleted first (through the same primitive the agent
+delete uses), then the ledger row. A Kubernetes failure keeps the row and
+answers 502, so a retry converges; `remove` treats an already-gone PVC
+(404) as success, so purging a stale row after an out-of-band
+`kubectl delete pvc` frees the slot with no PVC to delete.
+
+Six callers: malformed name, unknown name, another user's row (stranger),
+a shared user and a group member of the (now deleted) agent all get the
+SAME byte-identical `404 kept_volume_not_found` — a share is a grant on
+the agent row, which is gone in the same request that wrote the ledger
+row, so a former shared user has no claim on the kept data. Unauthenticated
+is 401 from the global gate.
+
+Success: 204, empty body.
+
+Errors: 401; 403 `origin_mismatch` (unsafe method, global gate); 404
+`kept_volume_not_found` (unknown, malformed or not yours); 502
+`kept_volume_delete_failed` (the PVC could not be deleted; the row is
+still listed); 500.
 
 ### `POST /api/agents/:id/start`
 
@@ -1246,19 +1327,22 @@ for a non-admin BEFORE resolving the agent: the error is identical for a
 known and an unknown id, so a non-admin cannot probe id existence through
 the admin surface.
 
-### `GET /api/quotas` (#94)
+### `GET /api/quotas` (#94, #143)
 
 Who: any session (the global gate only). The caller's own view of the
-per-user limits (#94): the `quotas` singleton's two values plus the
-caller's own usage — one `listOwnedAgents` read and one `statusMap()`
-projection (a ≤ 3 s cache; see [Status projection](#status-projection-80);
-`running`/`starting` count as running; the ADR-010 #80 rule: status is
-never stored).
+per-user limits (#94/#143): the `quotas` singleton's three values plus the
+caller's own usage — one `listOwnedAgents` read, one `countKeptVolumes`
+read and one `statusMap()` projection (a ≤ 3 s cache; see
+[Status projection](#status-projection-80); `running`/`starting` count as
+running; the ADR-010 #80 rule: status is never stored).
 
 Success: 200 `QuotasUsage` (`packages/shared/src/quotas.ts`):
-`maxAgentsPerUser`, `maxRunningAgentsPerUser` (`0 = no cap`), `ownedAgents`
-(rows the caller owns; shared agents never count) and `runningAgents` (the
-caller's owned agents projected `running`/`starting`).
+`maxAgentsPerUser`, `maxRunningAgentsPerUser`, `maxKeptVolumesPerUser`
+(`0 = no cap`), `ownedAgents` (rows the caller owns; shared agents never
+count), `runningAgents` (the caller's owned agents projected
+`running`/`starting`) and `keptVolumes` (the caller's own
+`agent_kept_volumes` rows — a live count of the kept bound's usage, the
+`deleteData=false` deletes included).
 
 Errors: 401; 500 (a failed quotas read, or a status sweep with no
 cached map — a cold failure is fail-loud: an unknown usage number would
@@ -1269,25 +1353,48 @@ for up to the sweep's duration. There is no poll: the next
 sweeps fresh as soon as the gateway recovers; until then the served
 `runningAgents` can stay stale (#183's single-flight cache).
 
-### `PUT /api/admin/quotas` (#94)
+### `PUT /api/admin/quotas` (#94, #143)
 
 Who: administrator (`preHandler: app.requireAdmin`). Updates the `quotas`
-singleton (migration `009`, the `AGENT_MAX_PER_USER` supersession — the env
-stays the seed/fallback while `updated_by IS NULL`, so an admin edit
-survives restarts and a later env change never clobbers it).
+singleton (migration `009`, the `AGENT_MAX_PER_USER` supersession; migration
+`014` added `max_kept_volumes_per_user` — the env stays the seed/fallback
+while `updated_by IS NULL`, so an admin edit survives restarts and a later
+env change never clobbers it).
 
-Request JSON `UpdateQuotasRequest`: `maxAgentsPerUser` and/or
-`maxRunningAgentsPerUser`, each an integer 0..10000 (`0 = no cap`; at least
-one field; unknown fields refused).
+Request JSON `UpdateQuotasRequest`: `maxAgentsPerUser`,
+`maxRunningAgentsPerUser` and/or `maxKeptVolumesPerUser`, each an integer
+0..10000 (`0 = no cap`; at least one field; unknown fields refused). A
+field-only PUT keeps the others (the partial-patch contract).
 
-Success: 200 `QuotasSettings` (the two limits). The write stamps
+Success: 200 `QuotasSettings` (the three limits). The write stamps
 `updated_by` with the session's sub and moves `updated_at`; it takes effect
-immediately (the next create/start reads the row — no restart, no
-`restartRequired`, which tracks `agent_config` writes only).
+immediately (the next create/start/keep-data delete reads the row — no
+restart, no `restartRequired`, which tracks `agent_config` writes only).
 
 Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 `invalid_body` / `invalid_max_agents_per_user` /
-`invalid_max_running_agents_per_user`; 500.
+`invalid_max_running_agents_per_user` /
+`invalid_max_kept_volumes_per_user`; 500.
+
+### `GET /api/admin/kept-volumes` (#143)
+
+Who: administrator (`preHandler: app.requireAdmin`; 403 `forbidden` before
+any store read, identical for every caller). Every owner's
+`agent_kept_volumes` ledger rows, newest first — a database-table read,
+NEVER a Kubernetes PVC list (the console Role has no `list` verb on
+`persistentvolumeclaims`).
+
+`?limit=` goes through the shared list parser (default and clamp
+`AGENTS_LIST_MAX` = 500; anything that is not a positive integer → 400
+`invalid_limit`); the route reads `limit + 1` rows so `truncated` is exact.
+
+Success: 200 `KeptVolumeListResponse`: `{ volumes, truncated }` —
+`truncated: true` means more rows exist than fit in this list. `ownerSub`
+is shown per row because the ledger stores no username (the
+Administration page displays the raw sub; look it up in Keycloak).
+
+Errors: 401; 403 `forbidden` (a non-admin gets this BEFORE `invalid_limit`
+is evaluated); 400 `invalid_limit`; 500.
 
 ### `GET /api/admin/shared-providers` (#92)
 

@@ -80,10 +80,13 @@ async function run(): Promise<void> {
   await seedHarnessCatalog(db, DEFAULT_HARNESS_CATALOG, {
     log: (line) => console.warn(line),
   });
-  // #94 — the quotas seed: applies the env-derived cap while the row has
-  // never been admin-edited (`updated_by IS NULL`), so an admin edit survives
-  // restarts and a later env change never clobbers it.
-  await seedQuotasFromEnv(db, agentLimits.maxAgentsPerUser);
+  // #94/#143 — the quotas seed: applies the env-derived limits while the row
+  // has never been admin-edited (`updated_by IS NULL`), so an admin edit
+  // survives restarts and a later env change never clobbers it.
+  await seedQuotasFromEnv(db, {
+    maxAgentsPerUser: agentLimits.maxAgentsPerUser,
+    maxKeptVolumesPerUser: agentLimits.maxKeptVolumesPerUser,
+  });
   const gateway = await createGatewayClient(config);
   const agentStore = bindAgentStore(db);
   // #90 — bound once, shared by the admin routes, the create-path guard and

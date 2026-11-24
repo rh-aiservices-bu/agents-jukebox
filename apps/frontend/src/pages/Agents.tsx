@@ -31,6 +31,7 @@ import { useEffect, useRef, useState } from 'react';
 import { AgentCard } from '../components/AgentCard';
 import { CreateAgentModal } from '../components/CreateAgentModal';
 import { DeleteAgentModal } from '../components/DeleteAgentModal';
+import { KeptVolumesSection } from '../components/KeptVolumesSection';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotifications } from '../contexts/NotificationContext';
 import { getQuotas } from '../lib/agentApi';
@@ -265,6 +266,9 @@ export function Agents() {
             </Gallery>
           </>
         )}
+        {/* #143 — kept volumes are visible in every list state: a user with no
+            agents left is exactly who needs them. */}
+        <KeptVolumesSection mode="owner" />
       </PageSection>
       {isCreateOpen && (
         <CreateAgentModal

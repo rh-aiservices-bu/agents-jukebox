@@ -6,6 +6,7 @@ import type {
   AvailableProviderProfile,
   CurrentUserResponse,
   HarnessCatalogEntry,
+  KeptVolume,
   NetworkRequest,
   QuotasUsage,
   SharedProvider,
@@ -47,6 +48,8 @@ export function authenticatedApi(
     'GET /api/agents': { status: 200, body: { agents: [], total: 0, truncated: false } },
     // #94 — the Agents header (non-admin) reads the caller's quotas.
     'GET /api/quotas': { status: 200, body: makeQuotasUsage() },
+    // #143 — every Agents-page test mounts the owner kept-volumes section.
+    'GET /api/kept-volumes': { status: 200, body: { volumes: [] } },
     // #90 — the create modal fetches the enabled harness catalog on mount.
     'GET /api/harnesses': {
       status: 200,
@@ -58,13 +61,29 @@ export function authenticatedApi(
 
 // #94 — one `GET /api/quotas` body for the Agents header and the
 // Administration quota-section tests (the seeded singleton: 5 agents, 2
-// running, no usage yet).
+// running, 5 kept volumes, no usage yet).
 export function makeQuotasUsage(over: Partial<QuotasUsage> = {}): QuotasUsage {
   return {
     maxAgentsPerUser: 5,
     maxRunningAgentsPerUser: 2,
+    maxKeptVolumesPerUser: 5,
     ownedAgents: 0,
     runningAgents: 0,
+    keptVolumes: 0,
+    ...over,
+  };
+}
+
+// #143 — one ledger row for the kept-volumes section tests: a canonical
+// `agent-<uuid>` PVC name and a fixed ISO stamp (deterministic order and a
+// renderable date).
+export function makeKeptVolume(over: Partial<KeptVolume> = {}): KeptVolume {
+  return {
+    pvcName: 'agent-22222222-2222-4222-8222-222222222222',
+    agentId: '22222222-2222-4222-8222-222222222222',
+    agentName: 'kept-demo',
+    ownerSub: ME_USER.sub,
+    keptAt: '2026-11-20T00:00:00.000Z',
     ...over,
   };
 }

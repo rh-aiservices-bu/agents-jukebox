@@ -193,12 +193,20 @@ agentGateway:
   rpcTimeoutMs: 15000
   rpcCreateTimeoutMs: 30000
 
-# Per-user agent cap (#139, ADR-010 amendment): POST /api/agents answers
-# 409 agent_limit_reached once a non-admin user owns this many agents.
-# 0 = no cap. Admins (console.auth.adminGroup) are exempt. Adjustable at
-# runtime by the portal admin later (#141).
+# Per-user agent caps (#139, #143, ADR-010 amendments): POST /api/agents
+# answers 409 agent_limit_reached once a non-admin user owns maxPerUser
+# agents. 0 = no cap. Admins (console.auth.adminGroup) are exempt. Since #94
+# the DB `quotas` singleton is the enforcement source and this value is its
+# boot seed/fallback (an admin edit survives restarts); adjust it at runtime
+# in Administration → Quotas. Per-user overrides remain #141.
 agentLimits:
   maxPerUser: 5
+  # #143 — the kept-volume bound: DELETE /api/agents/:id?deleteData=false
+  # answers 409 kept_volume_limit_reached once the agent OWNER's ledger
+  # holds this many kept volumes. 0 = no bound; admins are exempt for their
+  # OWN agents. Seed/fallback of the same `quotas` singleton (runtime-
+  # adjustable in Administration → Quotas).
+  maxKeptVolumesPerUser: 5
 
 # Agent presence polling (M12 #201): how often the backend polls each
 # running agent's OSC 7501 tap file (one-shot exec per pane per tick).

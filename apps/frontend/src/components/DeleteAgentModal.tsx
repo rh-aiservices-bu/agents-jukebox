@@ -61,7 +61,11 @@ export function DeleteAgentModal({ agent, onClose, onDeleted }: DeleteAgentModal
           onChange={(_e, c) => setDeleteData(c)}
         />
         <HelperText>
-          <HelperTextItem>No data volume exists yet: private volumes arrive in 8.3.</HelperTextItem>
+          <HelperTextItem>
+            {deleteData
+              ? "The agent's volume and all of its data are deleted with the agent. This cannot be undone."
+              : "Keeping the data leaves the agent's volume behind as an orphaned PVC: it is detached from every agent, appears under Kept volumes on the Agents page, and counts against the per-user kept-volume limit until it is purged there."}
+          </HelperTextItem>
         </HelperText>
         {error && <Alert variant="danger" isInline isLiveRegion title={error} />}
       </ModalBody>

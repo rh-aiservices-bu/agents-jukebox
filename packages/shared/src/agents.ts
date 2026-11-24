@@ -138,6 +138,37 @@ export interface AgentDetail extends AgentSummary {
   shares: AgentShare[];
 }
 
+/** #143 — one PVC kept by `DELETE /api/agents/:id?deleteData=false`. No
+ *  size: `agents` never carried one (`004-agents.sql:6-22`) and a size
+ *  re-derived at delete time would be a guess that drifts. */
+export interface KeptVolume {
+  pvcName: string; // `agent-<uuid>`; the only identifier purge accepts
+  agentId: string; // the deleted agent's id (historical)
+  agentName: string; // the name at deletion — a LABEL, not a key
+  ownerSub: string; // who owns the kept data
+  keptAt: string; // ISO
+}
+
+export interface KeptVolumeListResponse {
+  volumes: KeptVolume[];
+  truncated?: boolean; // admin list only
+}
+
+/** `GET` — the caller's own kept volumes (any session). */
+export function keptVolumesPath(): string {
+  return '/api/kept-volumes';
+}
+
+/** `DELETE` — purge one kept PVC by name (owner or admin). */
+export function keptVolumePath(pvcName: string): string {
+  return `/api/kept-volumes/${encodeURIComponent(pvcName)}`;
+}
+
+/** `GET` — every owner's kept volumes (`requireAdmin`). */
+export function adminKeptVolumesPath(): string {
+  return '/api/admin/kept-volumes';
+}
+
 export interface CreateAgentRequest {
   name: string;
   description?: string; // default ''

@@ -80,6 +80,10 @@ spec:
             - name: AGENT_MAX_PER_USER
               value: {{ $limits.maxPerUser | int | quote }}
             {{- end }}
+            {{- if not (kindIs "invalid" $limits.maxKeptVolumesPerUser) }}
+            - name: AGENT_MAX_KEPT_VOLUMES_PER_USER
+              value: {{ $limits.maxKeptVolumesPerUser | int | quote }}
+            {{- end }}
             # #80: same nil-safe pattern as agentLimits above — an explicit
             # `agentRuntime: null` (or a release that predates this key)
             # renders nothing, so the backend falls back to its own

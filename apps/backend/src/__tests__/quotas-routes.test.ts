@@ -65,8 +65,10 @@ describe('GET /api/quotas', () => {
     expect(res.json()).toEqual({
       maxAgentsPerUser: 5,
       maxRunningAgentsPerUser: 0,
+      maxKeptVolumesPerUser: 5,
       ownedAgents: 0,
       runningAgents: 0,
+      keptVolumes: 0,
     });
   });
 
@@ -149,9 +151,40 @@ describe('GET /api/quotas', () => {
     expect(res.json()).toEqual({
       maxAgentsPerUser: 5,
       maxRunningAgentsPerUser: 0,
+      maxKeptVolumesPerUser: 5,
       ownedAgents: 4,
       runningAgents: 2, // ready + starting; stopped and failed do not count
+      keptVolumes: 0,
     });
+  });
+
+  it('keptVolumes is the caller OWN ledger count (#143)', async () => {
+    await ctx.store.recordKeptVolume({
+      pvcName: 'agent-b0000001-0000-4000-8000-000000000001',
+      ownerSub: TEST_USER.sub,
+      agentId: 'b0000001-0000-4000-8000-000000000001',
+      agentName: 'kept-one',
+    });
+    await ctx.store.recordKeptVolume({
+      pvcName: 'agent-b0000002-0000-4000-8000-000000000002',
+      ownerSub: TEST_USER.sub,
+      agentId: 'b0000002-0000-4000-8000-000000000002',
+      agentName: 'kept-two',
+    });
+    await ctx.store.recordKeptVolume({
+      pvcName: 'agent-b0000003-0000-4000-8000-000000000003',
+      ownerSub: TEST_ADMIN.sub,
+      agentId: 'b0000003-0000-4000-8000-000000000003',
+      agentName: 'kept-admin',
+    });
+
+    const asUser = await withSession(ctx.app, TEST_USER)({ method: 'GET', url: '/api/quotas' });
+    expect(asUser.statusCode).toBe(200);
+    expect(asUser.json()).toMatchObject({ keptVolumes: 2 });
+
+    const asAdmin = await withSession(ctx.app, TEST_ADMIN)({ method: 'GET', url: '/api/quotas' });
+    expect(asAdmin.statusCode).toBe(200);
+    expect(asAdmin.json()).toMatchObject({ keptVolumes: 1 });
   });
 
   it('an anonymous caller gets 401', async () => {
@@ -172,14 +205,45 @@ describe('PUT /api/admin/quotas', () => {
       payload: { maxAgentsPerUser: 8 },
     });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ maxAgentsPerUser: 8, maxRunningAgentsPerUser: 0 });
+    expect(res.json()).toEqual({
+      maxAgentsPerUser: 8,
+      maxRunningAgentsPerUser: 0,
+      maxKeptVolumesPerUser: 5,
+    });
     expect(ctx.quotas.row).toMatchObject({
       maxAgentsPerUser: 8,
       maxRunningAgentsPerUser: 0,
+      maxKeptVolumesPerUser: 5,
       updatedBy: TEST_ADMIN.sub,
     });
     expect(ctx.quotas.updates).toEqual([
       { input: { maxAgentsPerUser: 8 }, updatedBy: TEST_ADMIN.sub },
+    ]);
+  });
+
+  it('accepts the kept-volume limit and replies with all three (#143)', async () => {
+    const res = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/quotas',
+      payload: { maxKeptVolumesPerUser: 3 },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({
+      maxAgentsPerUser: 5,
+      maxRunningAgentsPerUser: 0,
+      maxKeptVolumesPerUser: 3,
+    });
+    // A field-only PUT keeps the other two (the partial-patch contract).
+    expect(ctx.quotas.row).toMatchObject({
+      maxAgentsPerUser: 5,
+      maxRunningAgentsPerUser: 0,
+      maxKeptVolumesPerUser: 3,
+    });
+    expect(ctx.quotas.updates).toEqual([
+      { input: { maxKeptVolumesPerUser: 3 }, updatedBy: TEST_ADMIN.sub },
     ]);
   });
 
@@ -226,6 +290,9 @@ describe('PUT /api/admin/quotas', () => {
     [{ maxAgentsPerUser: 10_001 }, 'invalid_max_agents_per_user'],
     [{ maxRunningAgentsPerUser: -3 }, 'invalid_max_running_agents_per_user'],
     [{ maxRunningAgentsPerUser: '5' }, 'invalid_max_running_agents_per_user'],
+    [{ maxKeptVolumesPerUser: -1 }, 'invalid_max_kept_volumes_per_user'],
+    [{ maxKeptVolumesPerUser: 1.5 }, 'invalid_max_kept_volumes_per_user'],
+    [{ maxKeptVolumesPerUser: 10_001 }, 'invalid_max_kept_volumes_per_user'],
     [{ maxAgentsPerUser: 5, unknown: true }, 'invalid_body'],
   ] as const)('%j -> 400 %s', async (payload, code) => {
     const res = await withSession(

@@ -92,6 +92,15 @@ export {
   updateHarness,
 } from './harness-store.js';
 export {
+  countKeptVolumes,
+  deleteKeptVolume,
+  getKeptVolume,
+  listAllKeptVolumes,
+  listKeptVolumes,
+  type RecordKeptVolumeInput,
+  recordKeptVolume,
+} from './kept-volume-store.js';
+export {
   consumeOAuthState,
   deleteExpiredOAuthStates,
   saveOAuthState,

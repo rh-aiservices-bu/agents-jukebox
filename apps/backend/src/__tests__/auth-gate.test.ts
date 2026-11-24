@@ -142,6 +142,11 @@ const KNOWN_NON_PUBLIC_ROUTES = [
   // override write.
   '/api/admin/agents/:id/policy',
   '/api/admin/agents/:id/policy-override',
+  // #143 — the kept-volume surfaces: the caller's own list, the by-name
+  // purge, and the admin list across owners.
+  '/api/kept-volumes',
+  '/api/kept-volumes/:pvcName',
+  '/api/admin/kept-volumes',
 ];
 
 describe('auth gate', () => {
