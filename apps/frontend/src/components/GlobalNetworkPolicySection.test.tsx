@@ -42,6 +42,42 @@ const SAVED = {
   source: 'database',
 };
 
+// #192 — the route-local live-push reports (mirrors
+// `apps/backend/src/admin/policy-push.ts`).
+const PUSH_COMPLETE = {
+  status: 'complete',
+  candidates: 2,
+  applied: 2,
+  notApplied: 0,
+  truncated: false,
+  agents: [
+    { id: 'agent-a', name: 'agent-a', outcome: 'applied' },
+    { id: 'agent-b', name: 'agent-b', outcome: 'applied' },
+  ],
+};
+
+const PUSH_PARTIAL = {
+  status: 'partial',
+  candidates: 3,
+  applied: 1,
+  notApplied: 2,
+  truncated: true,
+  agents: [
+    { id: 'agent-a', name: 'agent-a', outcome: 'failed', code: 'apply' },
+    { id: 'agent-b', name: 'agent-b', outcome: 'skipped', code: 'cap' },
+    { id: 'agent-c', name: 'agent-c', outcome: 'applied' },
+  ],
+};
+
+const PUSH_UNAVAILABLE = {
+  status: 'unavailable',
+  candidates: 0,
+  applied: 0,
+  notApplied: 0,
+  truncated: false,
+  agents: [],
+};
+
 afterEach(() => {
   vi.unstubAllGlobals();
 });
@@ -55,7 +91,7 @@ describe('GlobalNetworkPolicySection', () => {
     // Open mode hides the allowed-host editor entirely.
     expect(screen.queryByLabelText('Add an allowed host')).not.toBeInTheDocument();
     expect(
-      screen.getByText(/Applies at the next create, recreate or configuration save/),
+      screen.getByText(/A save pushes the new ceiling to every running agent/),
     ).toBeInTheDocument();
   });
 
@@ -152,6 +188,8 @@ describe('GlobalNetworkPolicySection', () => {
     await screen.findByLabelText('Add an allowed host');
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(await screen.findByText('Global network policy saved')).toBeInTheDocument();
+    // No push key (a pre-#192 backend) = today's behavior: no report Alert.
+    expect(screen.queryByText(/did not receive the new policy/)).not.toBeInTheDocument();
     const puts = mock.mock.calls.filter(([, init]) => init?.method === 'PUT');
     expect(puts).toHaveLength(1);
     expect(JSON.parse(String(puts[0]?.[1]?.body))).toEqual({
@@ -182,6 +220,60 @@ describe('GlobalNetworkPolicySection', () => {
       allowedHosts: [],
       blockedHosts: ['telemetry.example.com'],
     });
+  });
+
+  it('a complete push names the applied agents in the success toast and shows no warning Alert', async () => {
+    stubApi({
+      'GET /api/admin/network-policy': { status: 200, body: SAVED },
+      'PUT /api/admin/network-policy': {
+        status: 200,
+        body: { ...SAVED, push: PUSH_COMPLETE },
+      },
+    });
+    renderWithToasts(<GlobalNetworkPolicySection />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
+    expect(
+      await screen.findByText('Global network policy saved — pushed to 2 running agents'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/did not receive the new policy/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/could not be listed/)).not.toBeInTheDocument();
+  });
+
+  it('a partial push renders a warning Alert listing every non-applied agent with its label', async () => {
+    stubApi({
+      'GET /api/admin/network-policy': { status: 200, body: SAVED },
+      'PUT /api/admin/network-policy': {
+        status: 200,
+        body: { ...SAVED, push: PUSH_PARTIAL },
+      },
+    });
+    renderWithProviders(<GlobalNetworkPolicySection />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
+    expect(
+      await screen.findByText('Saved, but 2 running agents did not receive the new policy'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('agent-a — apply failed (restart required)')).toBeInTheDocument();
+    expect(screen.getByText('agent-b — not attempted (limit reached)')).toBeInTheDocument();
+    // The saved form still shows the stored document; no save error.
+    expect(screen.getByText('github.com')).toBeInTheDocument();
+    expect(screen.queryByText('The network policy could not be saved.')).not.toBeInTheDocument();
+  });
+
+  it('an unavailable push renders its own warning Alert (the save itself landed)', async () => {
+    stubApi({
+      'GET /api/admin/network-policy': { status: 200, body: SAVED },
+      'PUT /api/admin/network-policy': {
+        status: 200,
+        body: { ...SAVED, push: PUSH_UNAVAILABLE },
+      },
+    });
+    renderWithProviders(<GlobalNetworkPolicySection />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
+    expect(
+      await screen.findByText('Saved, but the running agents could not be listed'),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/No agent was pushed/)).toBeInTheDocument();
+    expect(screen.queryByText(/did not receive the new policy/)).not.toBeInTheDocument();
   });
 
   it('a save failure renders the server message (403/400 body)', async () => {

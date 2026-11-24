@@ -259,6 +259,16 @@ consoleLimits:
 # A bare "*" must be alone; an empty list is refused at backend boot.
 networkPolicy:
   globalAllow: ["*"]
+  # #192 — the admin-save live push bounds: an admin save of the global
+  # policy recomposes and applies the new ceiling to every RUNNING agent
+  # before the PUT answers. `maxAgents` caps how many pushes START (the
+  # rest are reported `skipped`); `budgetMs` caps the wall clock for
+  # STARTING new pushes (a started push runs to completion). Both are
+  # deploy-time only (no runtime admin surface) and must keep the
+  # route.timeoutSeconds arithmetic below inside its value.
+  push:
+    maxAgents: 100
+    budgetMs: 45000
 
 # Namespace ResourceQuota on PVC count and requested storage (#139).
 # Counts EVERY PVC in the release namespace — the gateway's and
@@ -372,4 +382,15 @@ route:
   # after the same delete legs (~180s), so recreate-heavy installs or any
   # install raising lockWaitMs / deleteTimeoutMs must raise this to the
   # summed formula — it is not scaled automatically from those values.
+  #
+  # #192: an admin network-policy PUT pushes the new ceiling to every
+  # running agent before answering; the worst case is:
+  #   status sweep            <= GATEWAY_RPC_TIMEOUT_MS/1000 (15s)
+  # + push start budget       <= networkPolicy.push.budgetMs/1000 (45s)
+  # + last in-flight batch    <= GATEWAY_RPC_CREATE_TIMEOUT_MS/1000 (30s)
+  # + DB/serialization        ~= 1s
+  # ---------------------------------------------
+  #                          ~= 91s worst case (< this value).
+  # Raising either networkPolicy.push knob must keep that sum inside this
+  # value; it is not scaled automatically.
   timeoutSeconds: 130

@@ -22,6 +22,7 @@ import type { FastifyInstance } from 'fastify';
 import { callerFromRequest } from '../agents/access.js';
 import type { NetworkCeilingProvider } from '../policy/network-ceiling.js';
 import type { NetworkPolicyStore } from './network-policy-store.js';
+import { type PolicyPushDeps, type PolicyPushReport, runPolicyPush } from './policy-push.js';
 import { adminRouteErrorHandlerFor } from './routes.js';
 import { parseUpdateGlobalNetworkPolicyBody } from './validation.js';
 
@@ -37,6 +38,10 @@ export interface NetworkPolicyRouteDeps {
   // `loadNetworkGlobalAllow`): the effective state until the first save.
   envGlobalAllow: readonly string[];
   adminGroup: string | undefined;
+  // #192 — the save-time live push (bounded fan-out through G1). REQUIRED:
+  // a forgotten wiring must be a compile error, not a silently skipped push
+  // (the `credentialMaxPerAgent` convention).
+  push: PolicyPushDeps;
 }
 
 const GLOBAL_NETWORK_POLICY_PATH = '/api/admin/network-policy';
@@ -89,16 +94,40 @@ export function registerNetworkPolicyRoutes(
       // Immediate on this replica (the four sites re-read on their next
       // call); other replicas follow within the TTL.
       networkCeiling?.invalidate();
+      // #192 — the live push runs AFTER the invalidation (order is
+      // load-bearing: the push must compose the NEW row through the
+      // invalidated provider). The save is never lost to the push: an
+      // unexpected throw logs once and synthesizes the `unavailable`
+      // report; the 200 and the stored row stand.
+      let push: PolicyPushReport;
+      try {
+        push = await runPolicyPush({ ...deps.push, log: req.log });
+      } catch (err) {
+        req.log.error({ err }, 'admin network policy: push failed');
+        push = {
+          status: 'unavailable',
+          candidates: 0,
+          applied: 0,
+          notApplied: 0,
+          truncated: false,
+          agents: [],
+        };
+      }
       req.log.info(
         {
           mode: row.mode,
           allowedHosts: row.allowedHosts.length,
           blockedHosts: row.blockedHosts.length,
           updatedBy: row.updatedBy,
+          // #192 — counts only (no agent ids, no causes).
+          pushStatus: push.status,
+          pushCandidates: push.candidates,
+          pushApplied: push.applied,
+          pushNotApplied: push.notApplied,
         },
         'global network policy saved',
       );
-      return reply.code(200).send({ ...row, source: 'database' as const });
+      return reply.code(200).send({ ...row, source: 'database' as const, push });
     },
   );
 }

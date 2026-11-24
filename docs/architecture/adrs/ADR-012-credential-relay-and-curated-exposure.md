@@ -303,6 +303,19 @@ Decision:
   next create, recreate or configuration save. `NETWORK_POLICY_APPLY`
   stays `{ mode: 'live', runningHarnessPicksUp: 'immediately' }`.
 
+  **Amendment 2026-11-23 (#192).** The first sentence above is superseded
+  for the admin API: a `PUT /api/admin/network-policy` now pushes the
+  recomposed ceiling to every RUNNING agent before it answers — through the
+  one composition expression, under the per-agent lock, bounded by
+  `networkPolicy.push.maxAgents` / `.budgetMs` and reported per agent in
+  the 200 body. A failed push sets `restartRequired` (the honest pending
+  signal); `busy` / `gone` / `not_running` set nothing, and a bounded-out
+  agent is reported `skipped` — never silently dropped, and no retry is
+  scheduled. Non-running agents are unchanged: their next create, recreate
+  or configuration save composes the new ceiling exactly as before. S11
+  itself is unchanged — the live `UpdatePolicy` RPC applied per agent
+  inside that composition is what makes the push possible.
+
 Consequences: `networkPolicy.globalAllow` is documented as the
 seed/fallback (deployment.md); the effective ceiling is administered at
 runtime. The blocklist lets an operator deny a host a harness baseline

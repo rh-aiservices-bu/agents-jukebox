@@ -5,10 +5,12 @@
  * the EFFECTIVE state (the stored row, or the deployment default until the
  * first save — `source`) and PUTs the whole document back.
  *
- * Apply hint copy is accurate per spike S11: a ceiling change applies at the
- * agent's next create, recreate or configuration save (the console composes
- * the rules), and the pending-review projection follows within the provider's
- * ~15 s TTL — there is no push into a running sandbox.
+ * Apply hint copy is accurate per #192 (ADR-012 amendment 2026-11-23): a save
+ * pushes the recomposed ceiling to every RUNNING agent before the PUT answers
+ * — the 200 body carries the backend's bounded per-agent report, rendered
+ * here. Agents that are not running pick the change up at their next create,
+ * recreate or configuration save (the console composes the rules), and the
+ * pending-review projection follows within the provider's ~15 s TTL.
  */
 import type {
   GlobalNetworkMode,
@@ -34,6 +36,8 @@ import {
   HelperTextItem,
   Label,
   LabelGroup,
+  List,
+  ListItem,
   Spinner,
   Switch,
   TextInput,
@@ -41,12 +45,44 @@ import {
 import PlusCircleIcon from '@patternfly/react-icons/dist/esm/icons/plus-circle-icon';
 import { useEffect, useState } from 'react';
 import { useNotifications } from '../contexts/NotificationContext';
-import { getGlobalNetworkPolicy, saveGlobalNetworkPolicy } from '../lib/adminApi';
+import {
+  getGlobalNetworkPolicy,
+  type PolicyPushAgentOutcome,
+  type PolicyPushReport,
+  saveGlobalNetworkPolicy,
+} from '../lib/adminApi';
 import { validateCeilingHost } from '../lib/adminValidation';
 import { ApiError } from '../lib/api';
 
 const APPLY_HINT =
-  'Applies at the next create, recreate or configuration save; the pending-review list follows within about 15 seconds. Running sandboxes keep their current policy until their next apply.';
+  'A save pushes the new ceiling to every running agent within a few seconds. Agents that are not running pick it up at their next create, recreate or configuration save; the pending-review list follows within about 15 seconds.';
+
+/** The per-agent outcome copy of the save report (#192). Ids/names/codes
+ *  only — the backend never sends a gateway message. */
+function outcomeLabel(entry: PolicyPushAgentOutcome): string {
+  switch (entry.outcome) {
+    case 'failed':
+      return entry.code === 'compose'
+        ? 'compose failed (restart required)'
+        : 'apply failed (restart required)';
+    case 'busy':
+      return 'busy — another operation is in progress';
+    case 'gone':
+      return 'deleted';
+    case 'not_running':
+      return 'no longer running';
+    case 'skipped':
+      return entry.code === 'budget'
+        ? 'not attempted (time budget)'
+        : 'not attempted (limit reached)';
+    case 'applied':
+      return 'applied';
+  }
+}
+
+function agentCount(n: number): string {
+  return n === 1 ? '1 running agent' : `${n} running agents`;
+}
 
 function provenanceLine(policy: GlobalNetworkPolicy): string {
   if (policy.source === 'env' || policy.updatedBy === null || policy.updatedAt === null) {
@@ -69,6 +105,9 @@ export function GlobalNetworkPolicySection() {
   const [blockedError, setBlockedError] = useState<string | undefined>(undefined);
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | undefined>(undefined);
+  // #192 — the last save's live-push report (absent when the backend does
+  // not send one: a pre-#192 console behaves exactly as before).
+  const [pushReport, setPushReport] = useState<PolicyPushReport | undefined>(undefined);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger.
   useEffect(() => {
@@ -87,6 +126,8 @@ export function GlobalNetworkPolicySection() {
         setAllowedInput('');
         setBlockedInput('');
         setSaveError(undefined);
+        // A reload clears the previous save's report (stale push results).
+        setPushReport(undefined);
       } catch (err) {
         if (!cancelled) {
           setLoadError(
@@ -145,7 +186,22 @@ export function GlobalNetworkPolicySection() {
       setAllowedHosts(saved.allowedHosts);
       setBlockedHosts(saved.blockedHosts);
       setSaveError(undefined);
-      addNotification({ variant: 'success', title: 'Global network policy saved' });
+      setPushReport(saved.push);
+      if (saved.push?.status === 'complete') {
+        addNotification({
+          variant: 'success',
+          title: `Global network policy saved — pushed to ${agentCount(saved.push.applied)}`,
+        });
+      } else if (saved.push?.status === 'partial') {
+        addNotification({
+          variant: 'warning',
+          title: `Global network policy saved — ${saved.push.notApplied} running agents did not receive the new policy`,
+        });
+      } else {
+        // No report (a pre-#192 backend) or an unavailable sweep: the save
+        // itself succeeded; the report Alert explains the push half.
+        addNotification({ variant: 'success', title: 'Global network policy saved' });
+      }
     } catch (err) {
       setSaveError(
         err instanceof ApiError ? err.message : 'The network policy could not be saved.',
@@ -330,6 +386,42 @@ export function GlobalNetworkPolicySection() {
 
         <Content component={ContentVariants.small}>{APPLY_HINT}</Content>
         <Content component={ContentVariants.small}>{provenanceLine(policy)}</Content>
+        {/* #192 — the save's live-push report. `complete` is only a toast
+            (the save + push landed); `partial`/`unavailable` explain the
+            agents that did NOT receive the new ceiling. */}
+        {pushReport?.status === 'partial' && (
+          <Alert
+            variant="warning"
+            isInline
+            isLiveRegion
+            title={`Saved, but ${pushReport.notApplied} running agents did not receive the new policy`}
+          >
+            <List>
+              {pushReport.agents
+                .filter((entry) => entry.outcome !== 'applied')
+                .map((entry) => (
+                  <ListItem key={entry.id}>
+                    {entry.name} — {outcomeLabel(entry)}
+                  </ListItem>
+                ))}
+            </List>
+            <Content component={ContentVariants.small}>
+              These agents keep their current policy until their next create, recreate or
+              configuration save.
+            </Content>
+          </Alert>
+        )}
+        {pushReport?.status === 'unavailable' && (
+          <Alert
+            variant="warning"
+            isInline
+            isLiveRegion
+            title="Saved, but the running agents could not be listed"
+          >
+            No agent was pushed — agents pick the ceiling up at their next create, recreate or
+            configuration save.
+          </Alert>
+        )}
         {saveError !== undefined && (
           <Alert variant="danger" isInline isLiveRegion title={saveError} />
         )}

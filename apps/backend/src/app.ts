@@ -135,7 +135,9 @@ export interface CreateAppOptions {
   // `/api/admin/harnesses` routes). Absent = no catalog routes (DB-free
   // apps); production always wires it (index.ts). #91 — `networkPolicy`
   // present = the two `/api/admin/network-policy` routes register beside
-  // it. #93 — `policy` present = the two per-agent advanced-policy-panel
+  // it (its required `push` deps — #192 — drive the save-time live push;
+  // the block is forwarded whole, so no type change is needed here).
+  // #93 — `policy` present = the two per-agent advanced-policy-panel
   // routes register beside both (same decorator, same error shape).
   admin?: {
     harnessStore: HarnessStore;
