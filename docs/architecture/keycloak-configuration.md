@@ -252,11 +252,14 @@ gateway binary applies its compiled defaults
 The enable must pass **explicit `--set-string` empties**:
 
 ```sh
+helm get values -n "$NS" openshell -o yaml > /tmp/openshell-values.yaml
+
 helm upgrade openshell \
   oci://ghcr.io/nvidia/openshell/helm-chart \
   --version 0.1.5 \
   --namespace "$NS" \
-  --reuse-values \
+  --reset-values \
+  -f /tmp/openshell-values.yaml \
   --set "gatewayConfig.openshell\.gateway\.oidc.issuer=$ISSUER" \
   --set 'gatewayConfig.openshell\.gateway\.oidc.audience=agents-jukebox-gateway' \
   --set-string 'gatewayConfig.openshell\.gateway\.oidc.roles_claim=' \
@@ -278,7 +281,10 @@ was enabled this way on 2026-10-20 (#52).
   only when a client CA was configured at install.
 - **Preflight**: run `helm get values -n "$NS" openshell` on the
   live release first (confirm the live chart version before relying on
-  `--version 0.1.5` and `--reuse-values`).
+  `--version 0.1.5`), and write it to the file the recipe's `-f` consumes
+  (`/tmp/openshell-values.yaml`); `--reset-values -f` is used so a key the
+  upstream chart has added since the release gets its default instead of
+  being silently dropped.
 
 ## Operational gotchas
 

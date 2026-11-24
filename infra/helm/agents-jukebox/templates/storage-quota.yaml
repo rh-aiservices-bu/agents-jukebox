@@ -2,8 +2,8 @@
 {{- if $q.enabled }}
 {{- $pvcCount := required "storageQuota.persistentVolumeClaims is required when storageQuota.enabled" $q.persistentVolumeClaims }}
 {{- $storage := required "storageQuota.requestsStorage is required when storageQuota.enabled" $q.requestsStorage | toString }}
-{{- if not (regexMatch "^[0-9]+(\\.[0-9]+)?(Ei|Pi|Ti|Gi|Mi|Ki|E|P|T|G|M|k)$" $storage) }}
-{{- fail (printf "storageQuota.requestsStorage must carry a Kubernetes quantity suffix (Mi/Gi/Ti/...) — %q would be parsed as bytes, not a human size" $storage) }}
+{{- if not (regexMatch "^[1-9][0-9]*(Ei|Pi|Ti|Gi|Mi|Ki|E|P|T|G|M|k)$" $storage) }}
+{{- fail (printf "storageQuota.requestsStorage must be a whole number with a unit (e.g. `300Gi`, `512Mi`) — %q would be parsed as bytes, not a human size; a zero or fractional mantissa (0Gi, 0.5Gi) is refused; accepted suffixes are Ki/Mi/Gi/Ti/Pi/Ei and k/M/G/T/P/E" $storage) }}
 {{- end }}
 # Namespace ResourceQuota on PVC count and requested storage (#139,
 # ADR-010 amendment). Off by default — a platform-admin opt-in, since

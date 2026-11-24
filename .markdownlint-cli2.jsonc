@@ -1,0 +1,5 @@
+{
+  // Lint only what can be committed: .gitignore already excludes node_modules/,
+  // the .omp/ scratch dirs, logs/ and build output (#140).
+  "gitignore": true
+}

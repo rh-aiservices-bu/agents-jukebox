@@ -56,6 +56,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `Done, unseen` marker) remain unavailable for claude agents until #229;
   the pack records the herdr-port deviation in `notes` and bumps to
   `2026.11.21.1` (#216, M13).
+- chart, backend, docs: the 8.3 volume-review follow-ups (#140) — the
+  chart now fails the render when `route.timeoutSeconds` cannot outlast
+  `agentVolumes.bindTimeoutMs` (no new value; defaults unchanged, and a
+  `route.enabled=false` render is unaffected), so a bind-timeout raise
+  must raise the Route with it; the Bound wait treats an unparseable or
+  `null` 200 body as transient (an all-transient wait still ends in the
+  existing `bind_timeout`, naming the cause; `Lost` and definite statuses
+  still abort); the `#139` ResourceQuota refuses a zero or fractional
+  storage mantissa; `.markdownlint-cli2.jsonc` limits the Markdown sweep
+  to tracked files; ADR-010's Decision points at the #79 mount-path
+  amendment; the Keycloak OIDC recipe captures the release's values with
+  `helm get values` and upgrades with `--reset-values -f` instead of
+  recommending `--reuse-values`; and the quota docs and the 0.4.0 `#139`
+  entry record that a `deleteData=false` volume no longer holds a cap
+  slot while it still consumes `storageQuota.*` (#143).
 
 ### Fixed
 
@@ -680,7 +695,10 @@ shape as current (#96).
   namespace; a create a quota rejects now answers `507
   storage_quota_exceeded` instead of the generic `502
   volume_provision_failed`. Runtime adjustment of the cap by a portal
-  admin is tracked separately as #141.
+  admin is tracked separately as #141. A `deleteData=false` delete keeps
+  the PVC but drops the agent row — and with it the cap slot: a kept
+  volume is **not** counted toward `agentLimits.maxPerUser` and still
+  consumes `storageQuota.*` until a cluster admin reclaims it (#143).
 - Agent API (#78): `GET`/`POST /api/agents`, `GET`/`PATCH`/`DELETE
   /api/agents/:id`, `PUT /api/agents/:id/shares` behind the session
   gate. Every by-id route goes through `loadAgentForUser` (owner, admin,

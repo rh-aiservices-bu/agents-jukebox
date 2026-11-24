@@ -39,7 +39,9 @@ Option 2.
   stopped and resumed without losing state, **recreated** (generation
   bump) when a startup-only setting changes.
 - The agent's **volume** is a PVC the backend creates through the
-  Kubernetes API with the admission labels, mounted at `/sandbox`: it is
+  Kubernetes API with the admission labels, mounted at `/sandbox` (see
+  the 2026-10-23 #79 amendment below: it mounts at `/sandbox/home`
+  instead, and `environment.HOME` is set there): it is
   `HOME`, the harness state and the workspace at once. It lives as long
   as the agent; deleting the agent deletes it after explicit
   confirmation.
