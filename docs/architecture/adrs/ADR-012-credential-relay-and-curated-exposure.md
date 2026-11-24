@@ -588,9 +588,10 @@ Decision:
   ADR-011. Inside the lock the order is: liveness re-check
   (`agentExists` — a 404 `agent_not_found` for an agent whose own DELETE
   already ran, never an auth re-run) → the credential row read → the
-  provider delete → the profile delete → the row delete → the config
-  bump. The row read moved inside the lock; a read outside it would
-  leave the window open.
+  provider detach from the agent's sandbox (`{ sandboxName }`, #248 — the
+  credential DELETE is the only caller that opts in) → the provider delete
+  → the profile delete → the row delete → the config bump. The row read
+  moved inside the lock; a read outside it would leave the window open.
 - **The lock, not a POST-side re-check.** A re-check in the create
   before `createProvider` would close one ordering only, and would still
   admit the profile for a row that a delete had removed; the lock closes
@@ -599,23 +600,24 @@ Decision:
   stay `allowMissing` and the row is still deleted last, so a retry
   after any partial failure converges; the `store.delete` false branch
   stays as the cross-pod fallback (404).
-- **The teardown pair is one helper.** `teardownCredentialProvider`
-  (`apps/backend/src/credentials/teardown.ts`) owns provider → profile,
-  fail-fast by default, `continueOnFailure` for the create
-  compensation. It never acquires the lock (holder-callee, #179's
-  non-reentrancy contract), never logs and never throws.
+- **The teardown is one helper.** `teardownCredentialProvider`
+  (`apps/backend/src/credentials/teardown.ts`) owns detach (opt-in,
+  `{ sandboxName }`, #248) → provider → profile, fail-fast by default,
+  `continueOnFailure` for the create compensation. It never acquires the
+  lock (holder-callee, #179's non-reentrancy contract), never logs and never
+  throws.
 - **A queued delete is refused, not deferred.** A DELETE waiting past
   `AGENT_LOCK_WAIT_TIMEOUT_MS` answers the shipped `409 agent_busy`
   (vocabulary unchanged) and its queued closure is cancelled — it wrote
   nothing, so a retry starts fresh.
 - **Accepted residuals.** A credential DELETE now waits behind lifecycle
-  operations and a credential POST: its holder span is the two teardown
-  RPCs (each bounded by `GATEWAY_RPC_TIMEOUT_MS`), and the wait bound
-  plus that span stays inside `route.timeoutSeconds` (30 s + 2 × 15 s
-  ≤ 60 s, 130 s configured; `deployment.md` § `agentRuntime.lockWaitMs`).
-  The lock stays in-process, so #179's cross-pod rollout window applies
-  unchanged. The `orphans` sweep remains the remediation for leaks a
-  pre-fix build left; it is no longer the only path for new ones.
+  operations and a credential POST: its holder span is the three teardown
+  RPCs (each bounded by `GATEWAY_RPC_TIMEOUT_MS`), and the wait bound plus
+  that span stays inside `route.timeoutSeconds` (30 s + 3 × 15 s ≤ 75 s,
+  130 s configured; `deployment.md` § `agentRuntime.lockWaitMs`). The lock
+  stays in-process, so #179's cross-pod rollout window applies unchanged.
+  The `orphans` sweep remains the remediation for leaks a pre-fix build
+  left; it is no longer the only path for new ones.
 - **Invariants 3/6 hold.** No new log line, response body, error message
   or persisted material: the delete's error logs still carry
   `{ agentId, providerName, step, code }` — names and the SDK's

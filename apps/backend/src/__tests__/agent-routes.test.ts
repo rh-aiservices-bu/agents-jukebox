@@ -3182,6 +3182,9 @@ describe('DELETE /api/agents/:id credential teardown (#176)', () => {
         'deleteProvider',
         'deleteProviderProfile',
       ]);
+      // #248 — the sandbox is removed before the teardown, so this path
+      // passes no sandbox name and must never detach.
+      expect(gateway.detachCalls).toEqual([]);
       expect(gateway.providerDeletes).toEqual([first, second]);
       expect(gateway.profileDeletes).toEqual([first, second]);
       expect(await store.getAgentWithShares(agentA.id)).toBeUndefined();
@@ -3797,6 +3800,8 @@ describe('DELETE /api/agents/:id credential teardown (#176)', () => {
         expect(res.json()).toEqual(TEARDOWN_BODY);
         expect(gateway.providerDeletes).toEqual([first]);
         expect(gateway.profileDeletes).toEqual(expected.profileAttempted ? [first] : []);
+        // #248 — the agent DELETE never detaches.
+        expect(gateway.detachCalls).toEqual([]);
         expect(volumes.calls).toEqual([]);
         expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
         const errors = records.filter((record) => record.msg === expected.message);

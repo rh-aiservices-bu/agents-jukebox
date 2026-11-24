@@ -516,6 +516,9 @@ describe('POST profile error diagnostic', () => {
       expectErrorBody(res.json(), 'credential_provider_failed');
       const ops = failing.gateway.calls.map((c) => c.op);
       expect(ops).toEqual(['importPlatformProfiles', 'deleteProvider', 'deleteProviderProfile']);
+      // #248 — the compensation never detaches (the provider was never
+      // attached: attachment happens at sandbox create/recreate).
+      expect(failing.gateway.detachCalls).toEqual([]);
       expect(await failing.credStore.list(failing.agentA.id)).toHaveLength(0);
     } finally {
       await failing.app.close();
@@ -544,6 +547,8 @@ describe('POST provider throws (compensation)', () => {
         'deleteProvider',
         'deleteProviderProfile',
       ]);
+      // #248 — the compensation never detaches.
+      expect(failing.gateway.detachCalls).toEqual([]);
       expect(await failing.credStore.list(failing.agentA.id)).toHaveLength(0);
       // The row delete is the compensation's last step: the gateway never
       // saw a create, but the delete calls still run (allowMissing) and the
@@ -681,7 +686,7 @@ describe('POST route log scrubber', () => {
 });
 
 describe('DELETE happy path', () => {
-  it('204; call order provider -> profile -> row; bump called', async () => {
+  it('204; call order detach -> provider -> profile -> row; bump called', async () => {
     const created = await withSession(
       ctx.app,
       OWNER,
@@ -703,7 +708,11 @@ describe('DELETE happy path', () => {
     });
     expect(res.statusCode).toBe(204);
     const ops = ctx.gateway.calls.map((c) => c.op);
-    expect(ops).toEqual(['deleteProvider', 'deleteProviderProfile']);
+    expect(ops).toEqual(['detachSandboxProvider', 'deleteProvider', 'deleteProviderProfile']);
+    // #248 — the detach names the agent row's generated sandboxName.
+    expect(ctx.gateway.detachCalls).toEqual([
+      { sandboxName: ctx.agentA.sandboxName, providerName },
+    ]);
     expect(ctx.gateway.providerDeletes).toEqual([providerName]);
     expect(ctx.gateway.profileDeletes).toEqual([providerName]);
     expect(await ctx.credStore.list(ctx.agentA.id)).toHaveLength(0);
@@ -781,7 +790,10 @@ describe('DELETE gateway failures', () => {
       });
       expect(res.statusCode).toBe(502);
       expectErrorBody(res.json(), 'credential_delete_failed');
-      expect(failing.gateway.calls.map((c) => c.op)).toEqual(['deleteProvider']);
+      expect(failing.gateway.calls.map((c) => c.op)).toEqual([
+        'detachSandboxProvider',
+        'deleteProvider',
+      ]);
       expect(await failing.credStore.list(failing.agentA.id)).toHaveLength(1);
     } finally {
       await failing.app.close();
@@ -811,12 +823,157 @@ describe('DELETE gateway failures', () => {
       expect(res.statusCode).toBe(502);
       expectErrorBody(res.json(), 'credential_delete_failed');
       expect(failing.gateway.calls.map((c) => c.op)).toEqual([
+        'detachSandboxProvider',
         'deleteProvider',
         'deleteProviderProfile',
       ]);
       expect(await failing.credStore.list(failing.agentA.id)).toHaveLength(1);
     } finally {
       await failing.app.close();
+    }
+  });
+
+  // #248 — the detach is step one; a failure there is the shipped 502 with
+  // exactly one error record naming the step and the row kept.
+  function parseRecords(text: string): Array<Record<string, unknown>> {
+    return text
+      .split('\n')
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+  }
+
+  it('detachSandboxProvider throws -> 502, no provider/profile op, row kept, one detach error log', async () => {
+    const captured = captureStream();
+    const failing = await setup({
+      gateway: { failDetachSandboxProvider: true },
+      logger: true,
+      logStream: captured.stream,
+    });
+    try {
+      const created = await withSession(
+        failing.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(failing.agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const providerName = credentialProviderName(created.json().id);
+      failing.gateway.calls.length = 0;
+      const res = await withSession(
+        failing.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(failing.agentA)}/${created.json().id}`,
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_delete_failed');
+      // Fail-fast: the refused detach stops the teardown before any delete.
+      expect(failing.gateway.calls.map((c) => c.op)).toEqual(['detachSandboxProvider']);
+      expect(failing.gateway.providerDeletes).toEqual([]);
+      expect(failing.gateway.profileDeletes).toEqual([]);
+      expect(await failing.credStore.list(failing.agentA.id)).toHaveLength(1);
+      const errors = parseRecords(captured.text()).filter(
+        (record) =>
+          record.msg ===
+          'agent credential delete failed: the provider could not be detached from the sandbox',
+      );
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatchObject({
+        agentId: failing.agentA.id,
+        providerName,
+        step: 'detach',
+        code: null,
+      });
+    } finally {
+      await failing.app.close();
+    }
+  });
+
+  it('a detach FAILED_PRECONDITION (attached to a lingering CR) -> 502 with step: detach, code: rpc', async () => {
+    const captured = captureStream();
+    const refused = await setup({ logger: true, logStream: captured.stream });
+    try {
+      const created = await withSession(
+        refused.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(refused.agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const providerName = credentialProviderName(created.json().id);
+      // `fromConnect`'s default branch maps a real FAILED_PRECONDITION to
+      // `SdkError('rpc')`; never import @connectrpc/connect here.
+      refused.gateway.detachSandboxProvider = async () => {
+        throw new SdkError('rpc', `provider '${providerName}' is attached to sandbox(es)`);
+      };
+      refused.gateway.calls.length = 0;
+      const res = await withSession(
+        refused.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(refused.agentA)}/${created.json().id}`,
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_delete_failed');
+      // The swapped-in detach never reaches the fake's recorder, so the
+      // proof of the failure leg is the log record below plus the absence
+      // of both deletes.
+      expect(refused.gateway.providerDeletes).toEqual([]);
+      expect(refused.gateway.profileDeletes).toEqual([]);
+      expect(await refused.credStore.list(refused.agentA.id)).toHaveLength(1);
+      const errors = parseRecords(captured.text()).filter(
+        (record) =>
+          record.msg ===
+          'agent credential delete failed: the provider could not be detached from the sandbox',
+      );
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatchObject({
+        agentId: refused.agentA.id,
+        providerName,
+        step: 'detach',
+        code: 'rpc',
+      });
+    } finally {
+      await refused.app.close();
+    }
+  });
+
+  it('a detach NOT_FOUND (sandbox already gone) is tolerated: 204 and the deletes run', async () => {
+    const gone = await setup();
+    try {
+      const created = await withSession(
+        gone.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(gone.agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const providerName = credentialProviderName(created.json().id);
+      gone.gateway.detachSandboxProvider = async () => {
+        throw new SdkError('not_found', 'sandbox not found');
+      };
+      gone.gateway.calls.length = 0;
+      const res = await withSession(
+        gone.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(gone.agentA)}/${created.json().id}`,
+      });
+      expect(res.statusCode).toBe(204);
+      expect(gone.gateway.providerDeletes).toEqual([providerName]);
+      expect(gone.gateway.profileDeletes).toEqual([providerName]);
+      expect(await gone.credStore.list(gone.agentA.id)).toHaveLength(0);
+    } finally {
+      await gone.app.close();
     }
   });
 });
@@ -1073,6 +1230,8 @@ describe('per-agent credential cap (#184)', () => {
         'deleteProvider',
         'deleteProviderProfile',
       ]);
+      // #248 — the compensation never detaches.
+      expect(capped.gateway.detachCalls).toEqual([]);
       expect(await capped.credStore.list(capped.agentA.id)).toHaveLength(0);
     } finally {
       await capped.app.close();
@@ -1399,6 +1558,7 @@ describe('credential DELETE vs credential POST race (#235)', () => {
       expect(raced.gateway.calls.map((c) => c.op)).toEqual([
         'importPlatformProfiles',
         'createProvider',
+        'detachSandboxProvider',
         'deleteProvider',
         'deleteProviderProfile',
       ]);
@@ -1470,6 +1630,7 @@ describe('credential DELETE vs credential POST race (#235)', () => {
       expect(raced.gateway.calls.map((c) => c.op)).toEqual([
         'importPlatformProfiles',
         'createProvider',
+        'detachSandboxProvider',
         'deleteProvider',
         'deleteProviderProfile',
         'importPlatformProfiles',

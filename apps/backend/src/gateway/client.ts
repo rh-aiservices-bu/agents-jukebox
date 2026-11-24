@@ -13,6 +13,7 @@ import {
 } from '@nvidia/openshell-sdk';
 import {
   DeletionOutcome,
+  type DetachSandboxProviderResponse,
   type GetDraftHistoryResponse,
   type GetDraftPolicyResponse,
   NetworkAccessPreset,
@@ -915,6 +916,16 @@ export interface DraftDecisionResult {
   policyHash: string;
 }
 
+/** #248 — the workspace-scoped `DetachSandboxProvider` answer. `detached:
+ *  false` means the provider was NOT attached (openshell_pb.d.ts:1772-1776)
+ *  — a success for every caller. `receiptId` is the mutation receipt's id
+ *  (openshell_pb.d.ts:1975), null when the gateway sent no receipt; surfaced
+ *  for the W0 receipt follow-up and read by no caller today. */
+export interface DetachResult {
+  detached: boolean;
+  receiptId: string | null;
+}
+
 export interface GatewayClient {
   // --- #87 (credential relay): provider instances ---------------------------
   /**
@@ -939,6 +950,21 @@ export interface GatewayClient {
    * create may mean no provider was ever admitted, and a retry converges.
    */
   deleteProvider(name: string): Promise<void>;
+  /**
+   * #248 — workspace-scoped `DetachSandboxProvider` (openshell_pb.d.ts:9327;
+   * curated `SandboxClient.detachProvider`, client.d.ts:1333). MUTATING: a
+   * deadline abort is marked outcome-uncertain (the `deleteProvider` pattern
+   * above). `detached: false` means "was not attached" — a success. No
+   * `requestId` (detach is idempotent by observable state: a second detach
+   * answers `detached: false`; at-most-once would open a replay window where
+   * none is needed — the `deleteAndWait` Decision-2 reasoning) and no
+   * `expectedResourceVersion` (proto 0 = server-current,
+   * openshell_pb.d.ts:1547-1552). `NOT_FOUND` propagates as
+   * `SdkError('not_found')` (the `getProvider` precedent); the teardown
+   * helper owns the tolerance. The response's `sandbox` object is never
+   * read and never logged.
+   */
+  detachSandboxProvider(sandboxName: string, providerName: string): Promise<DetachResult>;
   /**
    * PLATFORM-scoped `deleteProviderProfile` (no `workspaceScope` —
    * omitting it is what makes the delete platform-scoped,
@@ -1485,6 +1511,28 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       } catch (err) {
         throw markDeadlineUncertain(fromConnect(err));
       }
+    },
+
+    /** #248 — see the interface member's doc. Raw sandbox-family call
+     *  (`client.sandbox.raw`: `deleteSandbox` :1240, `updateConfig` :1512)
+     *  with the read deadline; the response mapping runs OUTSIDE the
+     *  fromConnect try (the `getDraftPolicy` rationale, :1561-1563): a
+     *  mapping defect is a console bug, not a gateway failure. */
+    async detachSandboxProvider(sandboxName, providerName) {
+      let resp: DetachSandboxProviderResponse;
+      try {
+        resp = await client.sandbox.raw.detachSandboxProvider(
+          {
+            sandbox: sandboxName,
+            provider: providerName,
+            workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+          },
+          { timeoutMs: rpcTimeoutMs },
+        );
+      } catch (err) {
+        throw markDeadlineUncertain(fromConnect(err));
+      }
+      return { detached: resp.detached, receiptId: resp.receipt?.receiptId ?? null };
     },
 
     /**

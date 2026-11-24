@@ -13,8 +13,14 @@ import type { GatewayClient } from '../gateway/client.js';
  */
 
 /** #176 — the sweep's gateway slice: metadata lists + the two allowMissing
- *  deletes. Nothing here can read a credential value (client.ts:938-991). */
-export type OrphanGateway = Pick<GatewayClient, 'deleteProvider' | 'deleteProviderProfile'>;
+ *  deletes. The detach member is carried because the shared helper requires
+ *  it; this sweep can never call it — it holds a provider name only, no
+ *  sandbox (#248). Nothing here can read a credential value
+ *  (client.ts:938-991). */
+export type OrphanGateway = Pick<
+  GatewayClient,
+  'detachSandboxProvider' | 'deleteProvider' | 'deleteProviderProfile'
+>;
 
 /** #176 (security review) — the names the sweep must treat as live: every
  *  agent credential's provider name AND every registered shared provider's

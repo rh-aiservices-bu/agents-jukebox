@@ -9,7 +9,12 @@ import type { AgentCredential } from '@agents-jukebox/shared';
 import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
 import type { CredentialStore } from '../../credentials/store.js';
 import type { AgentCredentialRowInput } from '../../db/index.js';
-import type { ProfileImportItem, ProfileImportResult, ProviderInit } from '../../gateway/client.js';
+import type {
+  DetachResult,
+  ProfileImportItem,
+  ProfileImportResult,
+  ProviderInit,
+} from '../../gateway/client.js';
 
 interface StoredCredential {
   row: AgentCredential;
@@ -108,18 +113,22 @@ export interface FakeCredentialGateway {
   createProvider(init: ProviderInit): Promise<void>;
   deleteProvider(name: string): Promise<void>;
   deleteProviderProfile(id: string): Promise<void>;
+  detachSandboxProvider(sandboxName: string, providerName: string): Promise<DetachResult>;
   calls: Array<
     | { op: 'importPlatformProfiles'; items: ProfileImportItem[] }
     | { op: 'createProvider'; init: ProviderInit }
     | { op: 'deleteProvider'; name: string }
     | { op: 'deleteProviderProfile'; id: string }
+    | { op: 'detachSandboxProvider'; sandboxName: string; providerName: string }
   >;
-  /** Per-op projections: tests assert on `imports`/`creates`/`providerDeletes`/`profileDeletes`
+  /** Per-op projections: tests assert on
+   *  `imports`/`creates`/`providerDeletes`/`profileDeletes`/`detachCalls`
    *  instead of narrowing the discriminated union inline. */
   imports: ProfileImportItem[][];
   creates: ProviderInit[];
   providerDeletes: string[];
   profileDeletes: string[];
+  detachCalls: Array<{ sandboxName: string; providerName: string }>;
 }
 
 export interface FakeCredentialGatewayOptions {
@@ -130,6 +139,7 @@ export interface FakeCredentialGatewayOptions {
   failCreateProvider?: boolean;
   failDeleteProvider?: boolean;
   failDeleteProviderProfile?: boolean;
+  failDetachSandboxProvider?: boolean;
 }
 
 /** Fake `CredentialGateway` for route tests: records every facade call in
@@ -144,12 +154,14 @@ export function createFakeCredentialGateway(
   const creates: ProviderInit[] = [];
   const providerDeletes: string[] = [];
   const profileDeletes: string[] = [];
+  const detachCalls: FakeCredentialGateway['detachCalls'] = [];
   return {
     calls,
     imports,
     creates,
     providerDeletes,
     profileDeletes,
+    detachCalls,
     async importPlatformProfiles(items) {
       calls.push({ op: 'importPlatformProfiles', items });
       imports.push(items);
@@ -193,6 +205,14 @@ export function createFakeCredentialGateway(
       if (opts?.failDeleteProviderProfile) {
         throw new Error('fake deleteProviderProfile failure');
       }
+    },
+    async detachSandboxProvider(sandboxName, providerName) {
+      calls.push({ op: 'detachSandboxProvider', sandboxName, providerName });
+      detachCalls.push({ sandboxName, providerName });
+      if (opts?.failDetachSandboxProvider) {
+        throw new Error('fake detachSandboxProvider failure');
+      }
+      return { detached: true, receiptId: null };
     },
   };
 }

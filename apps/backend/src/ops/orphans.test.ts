@@ -32,6 +32,9 @@ function createFakeOrphanGateway(opts?: {
   return {
     calls,
     gateway: {
+      async detachSandboxProvider() {
+        throw new Error('the orphan sweep must never detach a provider (#248)');
+      },
       async deleteProvider(name) {
         calls.push(`provider:${name}`);
         if (name === opts?.failProvider) {

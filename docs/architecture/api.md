@@ -895,22 +895,33 @@ provider create failed; the row and any gateway state are compensated);
 
 Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
 
-Removes provider → profile → row, in that order: the row is deleted
-last, so any failure leaves it and every DELETE is retryable (both
-gateway deletes are allowMissing, so a retry after a recreate
-converges). The write bumps `config_version` so `restartRequired`
-becomes true.
+Removes the credential in this order — detach the provider from the agent's
+sandbox, then provider → profile → row: the row is deleted last, so any
+failure leaves it and every DELETE is retryable (the two gateway deletes are
+allowMissing and the detach is idempotent, so a retry after a recreate
+converges). The write bumps `config_version` so `restartRequired` becomes
+true.
 
-The gateway (OpenShell 0.1.5) refuses `DeleteProvider` for a provider an
-existing sandbox still references — a running *or* stopped sandbox — with
-`FAILED_PRECONDITION` ("provider … is attached to sandbox(es)"), so on
-such an agent the teardown stops at the provider and answers the fixed
-502 `credential_delete_failed` with the row intact; the retry converges
-only once the sandbox is gone (agent delete, or a recreate that no longer
-attaches the credential). Verified live 2026-11-24 (M14 live sweep, the
-credential row intact and the same 502 on retry); the agent DELETE path is
-unaffected because it stops and removes the sandbox before releasing the
-providers.
+The detach (`DetachSandboxProvider`, #248) names the agent row's
+`sandboxName` and is persisted but **not** installed into a running sandbox:
+the credential stops applying at the sandbox's next create/recreate — its
+network grant is composed into the sandbox policy, not the provider — never
+live in place (verified live 2026-11-24). A sandbox that no longer exists
+answers `NOT_FOUND` and a provider that was never attached answers
+`detached: false`; both count as success and the teardown continues.
+`DeleteProvider` then succeeds immediately for a running or stopped sandbox
+(no revocation wait; verified live 2026-11-24, running *and* stopped). A
+detach the gateway refuses (`FAILED_PRECONDITION`, e.g. a lingering suspended
+CR) is a real failure: the fixed 502 `credential_delete_failed` with the row
+intact and one `step: 'detach'` error log. The retry converges once the
+refusing sandbox is gone: the agent `DELETE` removes it (before releasing the
+providers), so a later attempt's detach answers `NOT_FOUND` and succeeds. A
+recreate is not that path — it always yields a sandbox for the row, whose
+generated `sandboxName` is fixed for the row's life.
+A detach that reaches its RPC deadline answers the same 502
+(`code: 'aborted'`) and converges on retry — the detach is idempotent. The
+agent DELETE path is unaffected: it removes the sandbox before releasing the
+providers, so it passes no sandbox name and never detaches.
 
 The delete joins the agent's per-agent lifecycle/config lock (#235):
 the lock is acquired after the authorization lookup and before the row
@@ -931,7 +942,9 @@ agent's credential"); 409 `agent_busy` (the lock wait expired — nothing
 was written; ordering note: the lock is acquired after authorization and
 before the row read, so a queued delete answers `409` in preference to a
 `404` it would otherwise return); 502 `credential_delete_failed` ("the
-credential is still listed" — the row is kept); 500.
+credential is still listed" — the row is kept; the failed leg — the sandbox
+detach, the provider delete or the profile delete — is named by the error
+log's `step`); 500.
 
 ### `GET /api/agents/:id/shared-providers` (#92)
 

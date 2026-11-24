@@ -23,7 +23,7 @@ import type {
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/index.js';
 import type { TicketStore } from '../auth/tickets.js';
-import { teardownCredentialProvider } from '../credentials/teardown.js';
+import { type TeardownStep, teardownCredentialProvider } from '../credentials/teardown.js';
 import {
   AgentLimitReachedError,
   AgentNameTakenError,
@@ -194,7 +194,10 @@ export interface AgentRouteDeps {
   // compiling; ABSENT = the pre-#176 delete (the credential rows cascade and
   // the gateway state stays). Production always wires it (app.ts).
   credentials?: {
-    gateway: Pick<GatewayClient, 'deleteProvider' | 'deleteProviderProfile'>;
+    gateway: Pick<
+      GatewayClient,
+      'detachSandboxProvider' | 'deleteProvider' | 'deleteProviderProfile'
+    >;
   };
 }
 
@@ -230,6 +233,15 @@ const CREDENTIAL_TEARDOWN_FAILED: AgentErrorBody = agentError(
   'credential_teardown_failed',
   "the agent's credential providers could not be released; the agent was not deleted",
 );
+
+// #248 — the detach arm is unreachable from this route (it passes no
+// `sandboxName`: the sandbox is removed first), but the map is exhaustive so
+// the union can never be mislabelled.
+const AGENT_DELETE_TEARDOWN_MESSAGES: Record<TeardownStep, string> = {
+  detach: 'agent delete failed: the credential provider could not be detached from the sandbox',
+  provider: 'agent delete failed: the credential provider could not be deleted',
+  profile: 'agent delete failed: the credential provider profile could not be deleted',
+};
 
 // #80 round-1 fix: log the runtime failure before answering the fixed body
 // (blueprint §3 wiring, R7 — "gateway messages are logged and never
@@ -1361,9 +1373,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
                       step: failure.step,
                       code: failure.code,
                     },
-                    failure.step === 'provider'
-                      ? 'agent delete failed: the credential provider could not be deleted'
-                      : 'agent delete failed: the credential provider profile could not be deleted',
+                    AGENT_DELETE_TEARDOWN_MESSAGES[failure.step],
                   );
                 }
                 return reply.code(502).send(CREDENTIAL_TEARDOWN_FAILED);

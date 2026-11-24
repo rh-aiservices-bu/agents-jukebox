@@ -46,7 +46,7 @@ import {
 } from './profiles.js';
 import { registerSecret } from './scrub.js';
 import type { CredentialStore } from './store.js';
-import { teardownCredentialProvider } from './teardown.js';
+import { type TeardownStep, teardownCredentialProvider } from './teardown.js';
 import { parseCreateCredentialBody } from './validation.js';
 
 export interface CredentialGateway {
@@ -54,6 +54,7 @@ export interface CredentialGateway {
   createProvider: GatewayClient['createProvider'];
   deleteProvider: GatewayClient['deleteProvider'];
   deleteProviderProfile: GatewayClient['deleteProviderProfile'];
+  detachSandboxProvider: GatewayClient['detachSandboxProvider'];
 }
 
 export interface CredentialRouteDeps {
@@ -133,6 +134,19 @@ const CREDENTIAL_LIMIT_REACHED: AgentErrorBody = agentError(
 // returns them; never a value, invariant 3). The code is a documented
 // literal beside the other constants.
 const CREDENTIAL_HOST_REFUSED_CODE = 'credential_host_refused';
+
+// #248 — the step names the failed leg; the union makes the map exhaustive
+// (a fourth step is a compile error, not a silently mislabelled log line).
+const DELETE_TEARDOWN_MESSAGES: Record<TeardownStep, string> = {
+  detach: 'agent credential delete failed: the provider could not be detached from the sandbox',
+  provider: 'agent credential delete failed: the provider could not be deleted',
+  profile: 'agent credential delete failed: the provider profile could not be deleted',
+};
+const COMPENSATION_TEARDOWN_MESSAGES: Record<TeardownStep, string> = {
+  detach: 'agent credential create compensated: provider detach failed',
+  provider: 'agent credential create compensated: provider delete failed',
+  profile: 'agent credential create compensated: provider profile delete failed',
+};
 
 function credentialRouteErrorHandler(
   err: FastifyError,
@@ -374,10 +388,10 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
     },
   );
 
-  // 3. Delete — owner/admin only (requireOwner: true). Provider → profile →
-  // row: the row is deleted LAST, so any failure leaves it, every DELETE is
-  // retryable and partial gateway state is always reachable (ADR-012
-  // § Design 6, the DELETE invariant).
+  // 3. Delete — owner/admin only (requireOwner: true). Detach → provider →
+  // profile → row: the row is deleted LAST, so any failure leaves it, every
+  // DELETE is retryable and partial gateway state is always reachable
+  // (ADR-012 § Design 6, the DELETE invariant).
   //
   // #235 — the DELETE joins the same per-agent lock as the credential POST
   // (#176): authorization stays before the acquisition (ADR-011 order), and
@@ -411,7 +425,9 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
             return reply.code(404).send(CREDENTIAL_NOT_FOUND);
           }
           const providerName = credentialProviderName(existing.id);
-          const failures = await teardownCredentialProvider(gateway, providerName);
+          const failures = await teardownCredentialProvider(gateway, providerName, {
+            sandboxName: lookup.agent.sandboxName,
+          });
           if (failures.length > 0) {
             for (const failure of failures) {
               req.log.error(
@@ -421,9 +437,7 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
                   step: failure.step,
                   code: failure.code,
                 },
-                failure.step === 'provider'
-                  ? 'agent credential delete failed: the provider could not be deleted'
-                  : 'agent credential delete failed: the provider profile could not be deleted',
+                DELETE_TEARDOWN_MESSAGES[failure.step],
               );
             }
             return reply.code(502).send(CREDENTIAL_DELETE_FAILED);
@@ -471,9 +485,7 @@ async function compensate(
   for (const failure of failures) {
     req.log.error(
       { agentId, providerName, step: failure.step, code: failure.code },
-      failure.step === 'provider'
-        ? 'agent credential create compensated: provider delete failed'
-        : 'agent credential create compensated: provider profile delete failed',
+      COMPENSATION_TEARDOWN_MESSAGES[failure.step],
     );
   }
   try {

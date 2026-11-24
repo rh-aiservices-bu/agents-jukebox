@@ -231,6 +231,9 @@ function makeGateway(fakes: ProfilesGatewayFakes): GatewayClient {
     createProvider: vi.fn(),
     deleteProvider: vi.fn(),
     deleteProviderProfile: vi.fn(),
+    // #248 — not exercised by the ops CLI tests; the stub satisfies the
+    // widened GatewayClient interface.
+    detachSandboxProvider: vi.fn(),
     // #92 (review r1 M2 / r2) — not exercised by the ops CLI tests; the
     // stub satisfies the widened GatewayClient interface.
     getProvider: vi.fn(),

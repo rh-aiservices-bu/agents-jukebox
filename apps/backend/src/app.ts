@@ -103,7 +103,11 @@ export interface CreateAppOptions {
       store: CredentialStore;
       gateway: Pick<
         GatewayClient,
-        'importPlatformProfiles' | 'createProvider' | 'deleteProvider' | 'deleteProviderProfile'
+        | 'detachSandboxProvider'
+        | 'importPlatformProfiles'
+        | 'createProvider'
+        | 'deleteProvider'
+        | 'deleteProviderProfile'
       >;
       // #184 — the per-agent credential cap (REQUIRED inside the block:
       // a forgotten wiring is a compile error, not an uncapped deployment;

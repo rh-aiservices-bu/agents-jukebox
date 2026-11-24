@@ -88,6 +88,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- credentials: a credential `DELETE` on an agent whose sandbox still exists now
+  completes (204) instead of the fixed 502 `credential_delete_failed` — the
+  teardown **detaches** the provider from the agent's sandbox
+  (`DetachSandboxProvider`, OpenShell 0.1.5) before deleting provider →
+  profile → row, so rotation (delete + create) works on a started agent. The
+  detach is persisted but not installed into a running sandbox: the credential
+  stops applying at the sandbox's next create/recreate, never live in place. A
+  missing sandbox (`NOT_FOUND`) and an unattached provider (`detached: false`)
+  are successes; a gateway refusal or a deadline abort keeps the shipped 502
+  with the row kept and one `step: 'detach'` error log; the retry converges
+  once the sandbox is gone — an abort clears on the next attempt, a refusal
+  after the agent (and its sandbox) is deleted.
+  Only the credential `DELETE` detaches: the agent `DELETE`, the create
+  compensation and the orphan sweep are unchanged (#248, M15).
 - agents: the agent `DELETE`'s credential teardown is now bounded by the
   request's single remaining Route budget — derived from the lock wait, the
   two sandbox-delete legs and the volume step (`agents/delete-budget.ts`,
