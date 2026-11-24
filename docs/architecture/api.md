@@ -578,9 +578,16 @@ because the row step's `ON DELETE CASCADE` would take them with it — the
 route then releases the gateway state: the workspace provider and its
 platform profile, provider → profile per row, both `allowMissing`, ordered
 `createdAt, name`. Providers are released for **both** `deleteData` values
-(a credential is not storage). The first failing delete answers
+(a credential is not storage). The loop is bounded by the request's one
+delete budget (`agents/delete-budget.ts`): a row starts only while the
+remaining budget can fund both of its gateway calls (each
+`GATEWAY_RPC_TIMEOUT_MS`, so `2 ×` it per row) and still leave the volume
+step its own 10 s reserve — `40 000 ms` at the chart defaults. A row the
+budget cannot fund makes **neither** call; the route answers the same fixed
 `502 credential_teardown_failed` with the agent row, the volume and every
-credential row still present, so a retry converges (#176).
+credential row still present (already-released rows are `allowMissing`
+no-ops on retry), so a retry converges. A failed delete answers that same
+502 (#176/#236).
 
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (unknown
 agent, stranger, or the row vanished between the lookup and the delete
@@ -604,10 +611,11 @@ the agent and observe before retrying; a LATER delete retry converges
 because `deleteAndWait` is idempotent by name with `allowMissing`
 (#224); 502 `agent_runtime_failed` (the sandbox could not be
 removed, #80); 504 `agent_runtime_timeout` (the removal did not
-finish inside `agentRuntime.deleteTimeoutMs`, #80); 502 `credential_teardown_failed`
-(a credential provider or profile could not be released; the sandbox is
-already gone, while the agent row, the volume and every credential row
-survive and a retry converges — #176); 502 `volume_delete_failed`
+finished inside `agentRuntime.deleteTimeoutMs`, #80); 502 `credential_teardown_failed`
+(a credential provider or profile could not be released, or the request's
+teardown budget ran out first; the sandbox is already gone, while the agent
+row, the volume and every credential row survive and a retry converges
+(#176/#236); 502 `volume_delete_failed`
 (issue #79: the volume could not be deleted or relabeled; the agent is
 not deleted); 500.
 

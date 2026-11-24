@@ -59,6 +59,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- agents: the agent `DELETE`'s credential teardown is now bounded by the
+  request's single remaining Route budget — derived from the lock wait, the
+  two sandbox-delete legs and the volume step (`agents/delete-budget.ts`,
+  125 s at the chart defaults, inside the 130 s `route.timeoutSeconds`) —
+  and starts a credential row's provider+profile release only while that
+  budget funds both of its gateway calls plus the volume step's reserve. A
+  step the budget cannot fund makes neither call and answers the fixed 502
+  `credential_teardown_failed` with the agent row, the volume and the
+  credential rows kept, so a retry converges; the orphan sweep now releases
+  through the same shared helper (#236, M14).
 - approvals: the pending network-request approve path now serializes per
   agent inside one console process, so two concurrent approvals of
   distinct chunks can no longer both pass the `MAX_RULES` guard and both

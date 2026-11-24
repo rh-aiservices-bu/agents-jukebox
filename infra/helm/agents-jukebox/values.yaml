@@ -149,10 +149,13 @@ agentVolumes:
 # AGENT_SANDBOX_DELETE_TIMEOUT_MS). Accepted range 1000-80000; the
 # backend fails loud on a value outside it or a non-integer. Raising
 # this past ~70000 also means raising route.timeoutSeconds above: the
-# DELETE's sandbox leg is this value plus a fast volume step, and the
-# #176 credential teardown adds 2 x GATEWAY_RPC_TIMEOUT_MS (15s default)
-# per credential row inside the locked span — 30s with one credential,
-# 600s at the default credential cap of 20 (the still-open #236 overflow).
+# DELETE derives one budget of lockWaitMs + 2 x this + 10s - 5s
+# (apps/backend/src/agents/delete-budget.ts) and starts a credential
+# row's provider+profile delete only while the remaining budget funds
+# both (2 x GATEWAY_RPC_TIMEOUT_MS, 15s default) plus the volume step's
+# own 10s reserve — 40s at the defaults. A row the budget cannot fund
+# answers the fixed 502 credential_teardown_failed with the row, the
+# volume and the credential rows kept, so a retry converges (#236).
 # This value bounds BOTH delete legs: the delete admission RPC and the
 # waitDeleted poll (#236, 2026-11-23 live run — the admission previously
 # used the 15s read deadline and misclassified a slow delete as
@@ -365,11 +368,12 @@ route:
   #
   # #80/#236: a DELETE's sandbox leg is the ADMISSION plus the WAIT, both
   # bounded by agentRuntime.deleteTimeoutMs (2 x 45s), plus the
-  # volume-removal step (<= 10s): ~100s uncontended. The #176 credential
-  # teardown adds 2 x GATEWAY_RPC_TIMEOUT_MS per credential row inside
-  # the lock (30s with one credential, 600s at the default cap of 20) —
-  # that overflow is still open in #236, and the value below deliberately
-  # covers only the uncontended sandbox+volume leg.
+  # volume-removal step (<= 10s): ~100s uncontended. The credential
+  # teardown is bounded by the same request budget (#236,
+  # apps/backend/src/agents/delete-budget.ts): a row starts only while
+  # the remaining budget funds both of its gateway calls plus the volume
+  # reserve, so no credential count can push the response past this
+  # timeout; the formula below is the whole DELETE worst case.
   #
   # #179: a CONTENDED lifecycle op adds its per-agent lock wait in front
   # of all of the above — a contended DELETE's worst case is roughly:
