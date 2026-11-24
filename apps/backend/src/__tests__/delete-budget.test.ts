@@ -29,8 +29,9 @@ describe('deriveDeleteBudgetMs (#236)', () => {
 
   it('scales +2x with deleteTimeoutMs and +1x with lockWaitMs', () => {
     const base = deriveDeleteBudgetMs({ lockWaitMs: 30_000, deleteTimeoutMs: 45_000 });
+    // The concrete baseline the two scaling assertions below are relative to.
+    expect(base).toBe(125_000);
     expect(deriveDeleteBudgetMs({ lockWaitMs: 30_000, deleteTimeoutMs: 80_000 })).toBe(195_000);
-    expect(deriveDeleteBudgetMs({ lockWaitMs: 30_000, deleteTimeoutMs: 45_000 })).toBe(base);
     expect(deriveDeleteBudgetMs({ lockWaitMs: 40_000, deleteTimeoutMs: 45_000 })).toBe(
       base + 10_000,
     );
