@@ -134,6 +134,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- tests: the Administration quotas case (`renders the singleton values in all
+  three inputs`) awaited only the section heading and then read the three
+  inputs synchronously, so it raced the quotas fetch and failed ~15 % of
+  full-suite runs (`Unable to find a label with the text of: Maximum agents
+  per user`, #207). It now awaits each input the way its sibling case already
+  did — the flake is gone rather than retried (five consecutive local runs
+  green).
 - credentials: a credential `DELETE` on an agent whose sandbox still exists now
   completes (204) instead of the fixed 502 `credential_delete_failed` — the
   teardown **detaches** the provider from the agent's sandbox
