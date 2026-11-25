@@ -4,7 +4,7 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-24. **0.5.0 is the released version.** `main` @
+Updated: 2026-11-25. **0.5.0 is the released version.** `main` @
 `cac6ae0a` ("Release 0.5.0", release PR #239), annotated tag `v0.5.0`,
 release image `quay.io/rh-aiservices-bu/agents-jukebox:0.5.0` @
 `sha256:9d38cbfc8318006c4bcd1ca0a6ab83ebef90a4774a0a0297afab135fe67e4440`
@@ -14,16 +14,19 @@ release image `quay.io/rh-aiservices-bu/agents-jukebox:0.5.0` @
 `logs/verify-m14/live-20261124.md`).
 
 **M15 — Credential lifecycle: profile drift, kept storage** (GitHub
-milestone #17) is implemented on `milestone/m15-credential-lifecycle` @
-`9bf0c78d` (last code commit `161bfebe`, docs sync `eb012f00`, drift fixes
-`9bf0c78d`) — pushed; the milestone PR is not open yet, and the milestone
-stays open until it merges.
+milestone #17) is implemented, deployed and live-verified: PR **#252**
+(`milestone/m15-credential-lifecycle` @ `c3905eec`) is open against `dev`
+with CI green — the `postgres:16` job ran the four #143 DB suites and the
+three #191 JOIN cases (backend 1965 passed / **0 skipped**). The milestone
+closes with the merge; the five issues are still open.
 
-Last known deployment: cluster `98hl9`, namespace `aj-dev`, the M14
-milestone image `milestone-m14-credential-policy-3be66a1` @
-`sha256:69d71888f4b9466b2b35f8e44d706234090d481dbac309538ceff3394bb6c9ed`
-(Helm rev 4, pod `imageID` match, `/api/ready` 200, restarts 0). The
-environment is ephemeral — re-verify it before a live session.
+Last known deployment: cluster `98hl9`, namespace `aj-dev`, the M15
+milestone image `milestone-m15-credential-lifecycle-c3905ee` @
+`sha256:b7036944862c9d6f784e0bcd7d57790b8d830b5fa5151441fd67d3eddc036f88`
+(build run 45621931858; pod `imageID` match, `/api/ready` 200, restarts 0,
+then one `oc rollout restart` for the quota-persistence row — new pod
+restarts 0). The environment is ephemeral — re-verify it before a live
+session.
 
 ## Current phase / milestone
 
@@ -72,49 +75,57 @@ its own milestone image (`logs/verify-m14/live-20261124.md`), and 0.5.0's
 uncontended delete was re-checked live on the released image (single
 DELETE 204 in 31.4 s).
 
-M15 is **implemented and gate-green, not yet deployed**. Proven by unit,
-integration and real-PostgreSQL tests (plus W0 probes for the platform
-facts), not yet on a live console:
+M15 is **deployed and live-verified** on the milestone image — one deploy,
+every row passing, evidence `logs/verify-m15/live-20261125.md`:
 
-- **Credential DELETE on a live agent (#248)**: 204 on a running sandbox;
-  the detach is persisted but installed only at the sandbox's next
-  create/recreate, so the credential stops applying then — never "revoked
-  in place"; a gateway refusal keeps the shipped 502 with the row intact
-  and one `step: 'detach'` log.
+- **Credential DELETE on a live agent (#248)**: 204 on the first call with
+  the sandbox running (the shipped 0.5.0 path answered 502
+  `credential_delete_failed`); the provider disappears from the gateway
+  immediately (`provider get` → not found) and the credential list drops
+  the row. The detach is installed only at the sandbox's next create or
+  recreate, so the credential stops applying then — never "revoked in
+  place"; a gateway refusal keeps the shipped 502 with the row intact and
+  one `step: 'detach'` log.
 - **Profile regeneration (#191)**: an admin `profileTemplate` PUT
   refreshes every existing credential profile of that harness in the same
-  request (answer stays the catalog row, no report field); the ops command
-  converges post-upgrade drift; a drifted or missing profile shows
-  *Profile out of date* on the credential list via the derived
-  `needsReEntry`, and Replace re-enters the value.
+  request — profile RV 1 → 2 → 3 observed live, answer stays the catalog
+  row with no report field, the affected agent's config flips
+  `restartRequired: true`, the old sandbox reads
+  `pending (snapshot_mismatch)` and a recreate reads
+  `ready (unspecified)`. `ops/cli.js credential-profiles` printed
+  `updated 1, imported 0, unchanged 2, failed 0`, a re-run `updated 0,
+  unchanged 3`; a drifted profile shows *Profile out of date* via the
+  derived `needsReEntry` and the marker clears after the converge.
+  Operator note: a template's `binaries` replace the generated list, so
+  an addition must list the generated paths too.
 - **Kept volumes (#143)**: a keep-data delete is refused at the bound
-  before anything is destroyed; an accepted one writes the ledger and the
-  owner/admin panels list and purge one PVC by name; the bound is
-  runtime-adjustable in Administration → Quotas.
+  (409 `kept_volume_limit_reached`, nothing destroyed — agent, credential
+  and PVC untouched) and an accepted one writes the ledger with the PVC
+  labeled `orphaned=true`; owner and admin panels list and purge one PVC
+  by name (204, PVC gone, second purge 404); an out-of-band
+  `kubectl delete pvc` leaves a stale row that an admin purge clears; an
+  admin is exempt for their own agents; the bound is runtime-adjustable in
+  Administration → Quotas and a runtime change survives a pod restart
+  (env seed does not clobber it).
 - **Admin owner filter (#195)**: an exact-sub filter whose `total` is the
-  filtered count; a non-admin's `owner` is ignored; the offboarding runbook
-  covers inventory, stop → delete-with-data, group shares, the 8 h session
-  window and the no-transfer decision.
-- **#140**: the render guard, the transient Bind-wait arm, the tracked-file
-  markdown sweep and the `--reset-values -f` upgrade recipes are in the
-  chart and docs; `helm lint`/render pass.
+  filtered count (5 → 2 live); a non-admin's `owner` is ignored, never a
+  400; empty, repeated and over-255 subs answer 400 `invalid_owner`; the
+  offboarding runbook covers inventory, stop → delete-with-data, group
+  shares, the 8 h session window and the no-transfer decision.
+- **#140**: the deployed Route carries `timeout=130s` against the chart's
+  `bindTimeoutMs: 60000`, the pod env carries
+  `AGENT_MAX_KEPT_VOLUMES_PER_USER`, the render guard fails a too-short
+  Route, and the `--reset-values -f` upgrade path is documented;
+  `helm lint`/render pass.
 
 ## What does not work / is not verified
 
-- **M15 live behaviour**: the single deploy and the rows in
-  `.omp/plans/m15-live-rows.md` are pending — #248's delete-on-running and
-  recreate, #191's template PUT + ops converge + marker, #195's filter
-  against a real Keycloak sub, #143's bound/purge/stale-row/admin-exemption
-  rows, #140's deployed Route/bind values, and the both-themes UI pass.
-  The container was reset since W0: reinstall the openshell 0.1.5 CLI,
-  register `aj-dev`, redo the OIDC device login and restart the
-  port-forward before the rows.
-- **The #143 DB-gated proof is CI-only**: the four DB-gated suites this
-  change touched/added (migration `014`, `agent-store` ledger, kept-volume
-  routes/bound/race, `quotas-store`) skip locally without
-  `TEST_DATABASE_URL`; the PR's `postgres:16` job is their evidence. The
-  three #191 JOIN cases also need that job as the authoritative run (they
-  passed against the dev cluster's PostgreSQL via port-forward).
+- **The #143 DB-gated proof is CI-only locally**: the four DB-gated suites
+  this change touched/added (migration `014`, `agent-store` ledger,
+  kept-volume routes/bound/race, `quotas-store`) and the three #191 JOIN
+  cases skip in a container without `TEST_DATABASE_URL`. PR #252's
+  `postgres:16` job is their authoritative evidence and ran them —
+  backend `1965 passed`, **0 skipped**.
 - **#249 (approve path)** — every gateway-drafted advisor chunk observed
   carries `enforcement: UNSPECIFIED`, which #178 refuses (400
   `network_request_unapproved_field`, admin included), so no approved rule
@@ -131,6 +142,12 @@ facts), not yet on a live console:
 
 ## Known limitations / debt
 
+- **`dev`'s version surfaces are stale at `0.4.0`** while `main` carries
+  `0.5.0` (frontend/backend `package.json`, `Chart.yaml` `version` +
+  `appVersion`): the 0.5.0 bump landed on `main` only and never came back,
+  so every milestone image built from `dev` renders `Version 0.4.0` in the
+  footer (observed on the deployed M15 image). Sync `dev` to 0.5.0 before
+  the 0.6.0 cut — the M20 bump must start from `0.5.0`, not `0.4.0`.
 - **The chart does not reject an out-of-range `maxKeptVolumesPerUser`**
   (no `values.schema.json`, no per-key guard): `10001` renders, but the
   pod then crash-loops before serving — the backend env loader and
@@ -171,19 +188,16 @@ facts), not yet on a live console:
 
 ## Next steps
 
-1. **Open the milestone PR** `milestone/m15-credential-lifecycle` → `dev`
-   (user grant), let CI's `postgres:16` job prove the four #143 DB suites
-   and the three #191 JOIN cases, then merge and close milestone #17 plus
-   the five issues.
-2. **M15 deploy and live rows**: build the milestone image, one owner-run
-   `install.sh console` deploy, then the rows in `.omp/plans/m15-live-rows.md`
-   (fixture-preserving order, both themes) — evidence in
-   `logs/verify-m15/live-<date>.md`.
-3. **Wrap-up decisions**: file the `Administration.test.tsx` flake, place
-   #249 (release milestone or M17), and decide whether the chart gains a
-   `values.schema.json` for the quota keys.
-4. **M16 planning** (identity & session security), then M17–M19;
+1. **Merge PR #252** `milestone/m15-credential-lifecycle` → `dev` (user
+   review + merge; CI green with the DB suites executed), then close
+   milestone #17 and the five issues citing
+   `logs/verify-m15/live-20261125.md`, and delete the milestone branch.
+2. **Wrap-up decisions**: file the `Administration.test.tsx` flake, place
+   #249 (release milestone or M17), decide whether the chart gains a
+   `values.schema.json` for the quota keys, and sync `dev`'s version
+   surfaces to `0.5.0` (open limitation above).
+3. **M16 planning** (identity & session security), then M17–M19;
    **release 0.6.0 is M20**, the end of Phase 4 — version bump across the
    four surfaces, `CHANGELOG`, PR `dev → main`, tag, release image.
-5. **#227/#229/#230**: re-run Gate 0 when MaaS announces a build; if
+4. **#227/#229/#230**: re-run Gate 0 when MaaS announces a build; if
    upstream declines or still 400s, point at #230.

@@ -553,6 +553,11 @@ is **never wired into startup** (the operator-invoked doctrine above applies).
 It never touches `m8-*`, `github-https` or the six committed profiles — only
 the credentials' own `aj-*` ids are in scope.
 
+A `profileTemplate`'s scalar fields **and `binaries` replace** the generated
+values when present (`credentials/profiles.ts`): an "addition-only" template
+edit must list the generated paths too, or the harness loses them from its
+allowlist (verified live 2026-11-25).
+
 A successful refresh bumps the owning agents' `config_version`, so the
 restart banner prompts a recreate: per the sandbox-create snapshot (W0
 probe, 2026-11-24) a refreshed profile applies to a running sandbox only at
