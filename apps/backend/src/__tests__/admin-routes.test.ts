@@ -17,7 +17,11 @@ import {
   testAuthDeps,
   withSession,
 } from './helpers/auth.js';
-import { createMemoryHarnessStore } from './helpers/harnesses.js';
+import {
+  createFakeHarnessProfileRefresh,
+  createMemoryHarnessStore,
+  type FakeHarnessProfileRefresh,
+} from './helpers/harnesses.js';
 import { createMemoryNetworkPolicyStore } from './helpers/network-policy.js';
 import {
   createFakePolicyPush,
@@ -42,16 +46,18 @@ const VALID_CREATE = {
 
 interface Ctx {
   store: ReturnType<typeof createMemoryHarnessStore>;
+  refresh: FakeHarnessProfileRefresh;
   app: FastifyInstance;
 }
 
 async function setup(): Promise<Ctx> {
   const store = createMemoryHarnessStore();
+  const refresh = createFakeHarnessProfileRefresh();
   const app = await createApp({
     auth: await testAuthDeps(),
-    admin: { harnessStore: store },
+    admin: { harnessStore: store, refreshHarnessProfiles: refresh.refreshHarnessProfiles },
   });
-  return { store, app };
+  return { store, refresh, app };
 }
 
 let ctx: Ctx;
@@ -413,6 +419,111 @@ describe('PUT /api/admin/harnesses/:key', () => {
   });
 });
 
+describe('PUT /api/admin/harnesses/:key (#191 profile refresh)', () => {
+  const TEMPLATE = {
+    displayName: 'Claude Code profile',
+    category: 'inference',
+    inferenceCapable: true,
+    binaries: [{ path: '/usr/local/bin/claude' }],
+  };
+
+  it('an effective template change fires the hook once and answers the stored row without a report', async () => {
+    const res = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { profileTemplate: TEMPLATE },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(ctx.refresh.calls).toEqual([{ harness: 'ccbox', profileTemplate: TEMPLATE }]);
+    const stored = await ctx.store.getHarness('ccbox');
+    expect(res.json()).toEqual(stored);
+    expect(res.json()).not.toHaveProperty('refresh');
+    expect(res.json()).not.toHaveProperty('report');
+  });
+
+  it('image/description/enabled/identical-template PUTs make no refresh call', async () => {
+    const seeded = await ctx.store.getHarness('ccbox');
+    const base = { method: 'PUT' as const, url: '/api/admin/harnesses/ccbox' };
+    const image = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ ...base, payload: { image: seeded?.image, tag: seeded?.tag, digest: seeded?.digest } });
+    expect(image.statusCode).toBe(200);
+    const description = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ ...base, payload: { displayName: 'Renamed box' } });
+    expect(description.statusCode).toBe(200);
+    const enabled = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ ...base, payload: { enabled: false } });
+    expect(enabled.statusCode).toBe(200);
+
+    const set = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ ...base, payload: { profileTemplate: TEMPLATE } });
+    expect(set.statusCode).toBe(200);
+    expect(ctx.refresh.calls).toHaveLength(1);
+
+    const identical = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ ...base, payload: { profileTemplate: TEMPLATE } });
+    expect(identical.statusCode).toBe(200);
+    expect(ctx.refresh.calls).toHaveLength(1);
+  });
+
+  it('clearing a stored template with null fires the hook with null', async () => {
+    const base = { method: 'PUT' as const, url: '/api/admin/harnesses/ccbox' };
+    const set = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ ...base, payload: { profileTemplate: TEMPLATE } });
+    expect(set.statusCode).toBe(200);
+    const cleared = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ ...base, payload: { profileTemplate: null } });
+    expect(cleared.statusCode).toBe(200);
+    expect(ctx.refresh.calls).toEqual([
+      { harness: 'ccbox', profileTemplate: TEMPLATE },
+      { harness: 'ccbox', profileTemplate: null },
+    ]);
+  });
+
+  it('a throwing refresh still answers 200 with the stored row (never a 500 or partial body)', async () => {
+    const store = createMemoryHarnessStore();
+    const failing = createFakeHarnessProfileRefresh({ fail: true });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      admin: {
+        harnessStore: store,
+        refreshHarnessProfiles: failing.refreshHarnessProfiles,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: '/api/admin/harnesses/ccbox',
+        payload: { profileTemplate: TEMPLATE },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual(await store.getHarness('ccbox'));
+      expect(failing.calls).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 describe('DELETE /api/admin/harnesses/:key', () => {
   it('a referenced harness -> 409 harness_in_use, zero rows deleted', async () => {
     ctx.store.agentHarnesses.push('qcbox');
@@ -516,6 +627,7 @@ describe('/api/admin/network-policy (#91)', () => {
       auth: await testAuthDeps(),
       admin: {
         harnessStore: createMemoryHarnessStore(),
+        refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
         networkPolicy: {
           store,
           ...(opts?.withProvider === false ? {} : { networkCeiling: provider }),

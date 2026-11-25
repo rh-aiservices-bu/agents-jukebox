@@ -96,15 +96,23 @@ Added 2026-10-22 after the AgentOps workshop review
 
 ## After 0.4.0 (2026-11-21)
 
-Phase 3 closed with the 0.4.0 release. The first post-0.4.0 milestone is
-**M13 — Agent reliability** (GitHub milestone #15): lifecycle outcomes and
-attempt stamps (#224), credential-provider teardown on agent delete
-(#176), the revoked-user terminal notice (#225), ccbox presence's
-title-glyph half (#216), and two live-only verifications (#122, #153). It
-is in progress on `milestone/m13-reliability`; no release is cut for it.
-ccbox inference (#227) stays upstream-filed with #230 (translating proxy)
-as the fallback, and #229 (ccbox `done`/`error` presence) waits on it. The
-rest of the backlog feeds the next planning pass.
+Phase 3 closed with the 0.4.0 release; **0.5.0** (2026-11-23) released its
+successor, **M13 — Agent reliability** (GitHub milestone #15), and
+**M14 — Credential & policy integrity** (milestone #16) closed on
+2026-11-24. **M15 — Credential lifecycle: profile drift, kept storage**
+(milestone #17) is implemented on `milestone/m15-credential-lifecycle` and
+not yet released: a credential DELETE that completes on an agent with a live
+sandbox (#248), relayed platform-profile regeneration with a derived
+re-entry marker (#191), a bounded, visible and reclaimable kept-volume
+ledger (#143), an admin owner filter with an offboarding runbook (#195), and
+the 8.3 volume-review follow-ups (#140). Phase 4 continues with **M16 —
+Identity & session security**, **M17 — Administration depth & audit**,
+**M18 — Console UX correctness** and **M19 — Integration debt & harness
+images**; **M20 — Release 0.6.0** closes the phase. #249 (the approve path
+is unreachable while gateway-drafted chunks carry
+`enforcement: UNSPECIFIED`) stays an unmilestoned tracker. ccbox inference
+(#227) stays upstream-filed with #230 (translating proxy) as the fallback,
+and #229 (ccbox `done`/`error` presence) waits on it.
 
 ## Later (coarse, will change)
 

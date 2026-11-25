@@ -1,9 +1,10 @@
-// Quotas routes (#94, 10.5; ADR-010 amendment 2026-11-04): the caller-facing
-// usage read and the admin write over the DB `quotas` singleton that
-// supersedes the deploy-time `AGENT_MAX_PER_USER` env (the env stays the
-// seed/fallback — `seedQuotasFromEnv`). Both routes sit behind the global
-// session gate (invariant 4); only the write adds `preHandler:
-// app.requireAdmin` (`auth/plugin.ts:92-100`). Error bodies are the unified
+// Quotas routes (#94, 10.5; #143; ADR-010 amendments 2026-11-04 and
+// 2026-11-24): the caller-facing usage read and the admin write over the DB
+// `quotas` singleton that supersedes the deploy-time `AGENT_MAX_PER_USER` /
+// `AGENT_MAX_KEPT_VOLUMES_PER_USER` env (the env stays the seed/fallback —
+// `seedQuotasFromEnv`). Both routes sit behind the global session gate
+// (invariant 4); only the write adds `preHandler: app.requireAdmin`
+// (`auth/plugin.ts:92-100`). Error bodies are the unified
 // `{ error: { code, message } }` shape; log lines carry field NAMES only — no
 // credential material is involved (invariant 3).
 import type { QuotasSettings, QuotasUsage } from '@agents-jukebox/shared';
@@ -18,10 +19,11 @@ import { parseUpdateQuotasBody } from './validation.js';
 
 export interface QuotaRouteDeps {
   quotasStore: QuotasStore;
-  // #94 — the usage side of `GET /api/quotas`: the caller's owned rows (the
-  // count) and one `statusMap()` projection (the running/starting count, a
-  // ≤ 3 s cached sweep — see the route comment below).
-  store: Pick<AgentStore, 'listOwnedAgents'>;
+  // #94/#143 — the usage side of `GET /api/quotas`: the caller's owned rows
+  // (the count), the caller's kept-volume ledger rows (a live count) and one
+  // `statusMap()` projection (the running/starting count, a ≤ 3 s cached
+  // sweep — see the route comment below).
+  store: Pick<AgentStore, 'listOwnedAgents' | 'countKeptVolumes'>;
   runtime: Pick<AgentRuntime, 'statusMap'>;
 }
 
@@ -38,11 +40,14 @@ export function registerQuotaRoutes(app: FastifyInstance, deps: QuotaRouteDeps):
     const quotas = await quotasStore.getQuotas();
     const owned = await store.listOwnedAgents(req.user.sub);
     const statusMap = await runtime.statusMap();
+    const keptVolumes = await store.countKeptVolumes(req.user.sub);
     const usage: QuotasUsage = {
       maxAgentsPerUser: quotas.maxAgentsPerUser,
       maxRunningAgentsPerUser: quotas.maxRunningAgentsPerUser,
+      maxKeptVolumesPerUser: quotas.maxKeptVolumesPerUser,
       ownedAgents: owned.length,
       runningAgents: countActiveAgents(owned, statusMap),
+      keptVolumes,
     };
     return reply.code(200).send(usage);
   });
@@ -63,6 +68,7 @@ export function registerQuotaRoutes(app: FastifyInstance, deps: QuotaRouteDeps):
       const settings: QuotasSettings = {
         maxAgentsPerUser: quotas.maxAgentsPerUser,
         maxRunningAgentsPerUser: quotas.maxRunningAgentsPerUser,
+        maxKeptVolumesPerUser: quotas.maxKeptVolumesPerUser,
       };
       return reply.code(200).send(settings);
     },

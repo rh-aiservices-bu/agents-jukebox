@@ -10,7 +10,7 @@ import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentStore } from '../agents/store.js';
-import { parseListLimit } from '../agents/validation.js';
+import { parseListLimit, parseOwnerFilter } from '../agents/validation.js';
 import type { AgentVolumeErrorCode, AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
@@ -25,6 +25,7 @@ import {
   createFakeAgentVolumes,
   createMemoryAgentStore,
   GROUP_MEMBER,
+  type MemoryAgentStore,
   NO_AGENT_LIMIT,
   OWNER,
   SHARED_USER,
@@ -35,7 +36,7 @@ import { sessionHeaders, TEST_ADMIN, testAuthDeps, withSession } from './helpers
 import { createFakeCredentialGateway, createMemoryCredentialStore } from './helpers/credentials.js';
 import { deferred } from './helpers/deferred.js';
 import { createMemoryHarnessStore } from './helpers/harnesses.js';
-import { createMemoryQuotasStore } from './helpers/quotas.js';
+import { createMemoryQuotasStore, type MemoryQuotasStore } from './helpers/quotas.js';
 import { createMemorySharedRegistryStore } from './helpers/shared-registry.js';
 
 const ADMIN: SessionClaims = TEST_ADMIN;
@@ -130,6 +131,128 @@ describe('GET /api/agents', () => {
 
   it('unauthenticated -> 401', async () => {
     const res = await ctx.app.inject({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(401);
+  });
+
+  // #195 — the admin-only `owner` filter: exact Keycloak sub, list + total.
+  it("ADMIN + ?owner=owner-sub -> exactly that owner's agent, role admin, total 1", async () => {
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'GET',
+      url: '/api/agents?owner=owner-sub',
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.agents.map((a: { id: string }) => a.id)).toEqual([ctx.agentA.id]);
+    expect(body.agents[0].role).toBe('admin');
+    expect(body.total).toBe(1);
+    expect(body.truncated).toBe(false);
+  });
+
+  it('ADMIN + an unknown sub and a sub owning nothing -> identical empty envelopes', async () => {
+    const unknown = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'GET',
+      url: '/api/agents?owner=no-such-sub',
+    });
+    const own = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'GET',
+      url: `/api/agents?owner=${encodeURIComponent(ADMIN.sub)}`,
+    });
+    expect(unknown.statusCode).toBe(200);
+    expect(own.statusCode).toBe(200);
+    expect(unknown.json()).toEqual({ agents: [], total: 0, truncated: false });
+    expect(own.json()).toEqual(unknown.json());
+  });
+
+  it('OWNER sending owner -> ignored, own scope unchanged (no narrowing, no widening)', async () => {
+    const baseline = await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
+    for (const owner of [OWNER.sub, STRANGER.sub]) {
+      const res = await withSession(
+        ctx.app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents?owner=${encodeURIComponent(owner)}`,
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual(baseline.json());
+      expect(res.json().agents.some((a: { id: string }) => a.id === ctx.agentB.id)).toBe(false);
+    }
+  });
+
+  it('SHARED_USER sending owner -> unchanged visible set', async () => {
+    const baseline = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({
+      method: 'GET',
+      url: '/api/agents',
+    });
+    const res = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({
+      method: 'GET',
+      url: '/api/agents?owner=owner-sub',
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual(baseline.json());
+    const a = res.json().agents.find((x: { id: string }) => x.id === ctx.agentA.id);
+    expect(a.role).toBe('shared');
+  });
+
+  it('GROUP_MEMBER sending owner -> unchanged visible set', async () => {
+    const baseline = await withSession(
+      ctx.app,
+      GROUP_MEMBER,
+    )({
+      method: 'GET',
+      url: '/api/agents',
+    });
+    const res = await withSession(
+      ctx.app,
+      GROUP_MEMBER,
+    )({
+      method: 'GET',
+      url: '/api/agents?owner=owner-sub',
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual(baseline.json());
+    expect(res.json().agents.map((x: { id: string }) => x.id)).toEqual([ctx.agentA.id]);
+  });
+
+  it('STRANGER sending owner -> only their own agent, unchanged', async () => {
+    const baseline = await withSession(ctx.app, STRANGER)({ method: 'GET', url: '/api/agents' });
+    const widened = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'GET',
+      url: '/api/agents?owner=owner-sub',
+    });
+    expect(widened.statusCode).toBe(200);
+    expect(widened.json()).toEqual(baseline.json());
+    expect(widened.json().agents.some((a: { id: string }) => a.id === ctx.agentA.id)).toBe(false);
+    const narrowed = await withSession(
+      ctx.app,
+      STRANGER,
+    )({
+      method: 'GET',
+      url: `/api/agents?owner=${encodeURIComponent(STRANGER.sub)}`,
+    });
+    expect(narrowed.json()).toEqual(baseline.json());
+  });
+
+  it('unauthenticated + ?owner=x -> 401', async () => {
+    const res = await ctx.app.inject({ method: 'GET', url: '/api/agents?owner=x' });
     expect(res.statusCode).toBe(401);
   });
 });
@@ -425,6 +548,620 @@ describe('DELETE /api/agents/:id', () => {
       expect(res.statusCode).toBe(502);
       expectErrorBody(res.json(), 'volume_delete_failed');
       expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+      // #143 — the ledger insert sits after the volume step: an orphan
+      // failure writes no row (nothing to converge from).
+      expect(store.keptVolumes.size).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('DELETE /api/agents/:id kept-volume bound (#143)', () => {
+  async function setupKept(
+    opts: {
+      keptLimit?: number; // env fallback (no quotas store)
+      quotas?: MemoryQuotasStore;
+      store?: Parameters<typeof createMemoryAgentStore>[0];
+      volumes?: Parameters<typeof createFakeAgentVolumes>[0];
+    } = {},
+  ) {
+    const store = createMemoryAgentStore(opts.store);
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes(opts.volumes);
+    const runtime = createFakeAgentRuntime();
+    const gateway = createFakeCredentialGateway();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        runtime,
+        limits: { maxAgentsPerUser: 0, maxKeptVolumesPerUser: opts.keptLimit ?? 0 },
+        quotas: opts.quotas,
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway,
+          credentialMaxPerAgent: 20,
+        },
+        listCredentialProviderNames: async () => ['aj-kept-143'],
+      },
+    });
+    return { store, app, volumes, runtime, gateway, agentA, agentB };
+  }
+
+  async function seedRow(
+    store: MemoryAgentStore,
+    ownerSub: string,
+    agentName = 'kept',
+  ): Promise<string> {
+    const pvcName = `agent-${randomUUID()}`;
+    await store.recordKeptVolume({
+      pvcName,
+      ownerSub,
+      agentId: randomUUID(),
+      agentName,
+    });
+    return pvcName;
+  }
+
+  it('at the bound (quotas store): 409 before anything is destroyed', async () => {
+    const quotas = createMemoryQuotasStore({ maxKeptVolumesPerUser: 1 });
+    const { store, app, volumes, runtime, gateway, agentA, agentB } = await setupKept({ quotas });
+    try {
+      await seedRow(store, OWNER.sub);
+      const before = must(await store.getAgentWithShares(agentA.id), 'agent A seeded');
+      const deleteSpy = vi.spyOn(store, 'deleteAgent');
+      const recordSpy = vi.spyOn(store, 'recordKeptVolume');
+
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=false` });
+      expect(res.statusCode).toBe(409);
+      expect(res.json()).toEqual({
+        error: {
+          code: 'kept_volume_limit_reached',
+          message: expect.stringContaining('maximum of 1 volumes'),
+        },
+      });
+      expect(res.json().error.message).toContain('purge a kept volume');
+      // The whole guarantee: zero gateway, runtime or Kubernetes work and
+      // no row/ledger write — the row is byte-identical (no stamp).
+      expect(runtime.calls).toEqual([]);
+      expect(volumes.calls).toEqual([]);
+      expect(gateway.calls).toEqual([]);
+      expect(deleteSpy).not.toHaveBeenCalled();
+      expect(recordSpy).not.toHaveBeenCalled();
+      expect(store.keptVolumes.size).toBe(1);
+      const after = must(await store.getAgentWithShares(agentA.id), 'agent A still there');
+      expect(after.agent.updatedAt).toBe(before.agent.updatedAt);
+      const read = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}` });
+      expect(read.statusCode).toBe(200);
+      // Agent B (unrelated) untouched too.
+      expect(await store.getAgentWithShares(agentB.id)).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('below the bound: 204 and the K8s-first order orphan -> ledger -> row', async () => {
+    const { store, app, volumes, agentA } = await setupKept({ keptLimit: 2 });
+    try {
+      await seedRow(store, OWNER.sub);
+      const order: string[] = [];
+      const origOrphan = volumes.orphan.bind(volumes);
+      volumes.orphan = async (name: string) => {
+        order.push('orphan');
+        return origOrphan(name);
+      };
+      const origRecord = store.recordKeptVolume.bind(store);
+      store.recordKeptVolume = async (input) => {
+        order.push('recordKeptVolume');
+        return origRecord(input);
+      };
+      const origDelete = store.deleteAgent.bind(store);
+      store.deleteAgent = async (id) => {
+        order.push('deleteAgent');
+        return origDelete(id);
+      };
+
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=false` });
+      expect(res.statusCode).toBe(204);
+      expect(order).toEqual(['orphan', 'recordKeptVolume', 'deleteAgent']);
+      expect(volumes.calls).toEqual([{ op: 'orphan', volumeName: agentA.volumeName }]);
+      const row = await store.getKeptVolume(agentA.volumeName);
+      expect(row).toMatchObject({
+        pvcName: agentA.volumeName,
+        ownerSub: OWNER.sub,
+        agentId: agentA.id,
+        agentName: agentA.name,
+      });
+      expect(store.keptVolumes.size).toBe(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('deleteData=true at the bound: 204, the PVC removed, no ledger row', async () => {
+    const quotas = createMemoryQuotasStore({ maxKeptVolumesPerUser: 1 });
+    const { store, app, volumes, agentA } = await setupKept({ quotas });
+    try {
+      await seedRow(store, OWNER.sub);
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(204);
+      expect(volumes.calls).toEqual([{ op: 'remove', volumeName: agentA.volumeName }]);
+      expect(store.keptVolumes.has(agentA.volumeName)).toBe(false);
+      expect(store.keptVolumes.size).toBe(1);
+      expect(await store.getAgentWithShares(agentA.id)).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('0 = no bound: 204 with 50 seeded ledger rows', async () => {
+    const { store, app, agentA } = await setupKept({ keptLimit: 0 });
+    try {
+      for (let i = 0; i < 50; i += 1) {
+        await seedRow(store, OWNER.sub);
+      }
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=false` });
+      expect(res.statusCode).toBe(204);
+      expect(store.keptVolumes.size).toBe(51);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('admin is exempt for their OWN agent at the bound', async () => {
+    const quotas = createMemoryQuotasStore({ maxKeptVolumesPerUser: 1 });
+    const { store, app, agentA } = await setupKept({ quotas });
+    try {
+      const ownId = randomUUID();
+      const own = await store.createAgent({
+        id: ownId,
+        name: 'admin-owned',
+        description: '',
+        ownerSub: ADMIN.sub,
+        harness: 'ccbox',
+        storageMode: 'private',
+        volumeName: `agent-${ownId}`,
+        sharedVolumeName: null,
+      });
+      await seedRow(store, ADMIN.sub, 'admin-kept');
+      const res = await withSession(
+        app,
+        ADMIN,
+      )({ method: 'DELETE', url: `/api/agents/${own.id}?deleteData=false` });
+      expect(res.statusCode).toBe(204);
+      expect(store.keptVolumes.size).toBe(2);
+      expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("admin deleting ANOTHER user's agent at that owner's bound: 409", async () => {
+    const quotas = createMemoryQuotasStore({ maxKeptVolumesPerUser: 1 });
+    const { store, app, volumes, agentA } = await setupKept({ quotas });
+    try {
+      await seedRow(store, OWNER.sub);
+      const res = await withSession(
+        app,
+        ADMIN,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=false` });
+      expect(res.statusCode).toBe(409);
+      expect(res.json().error.code).toBe('kept_volume_limit_reached');
+      expect(volumes.calls).toEqual([]);
+      expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('fail-closed: a rejected quotas read is 500 with nothing touched', async () => {
+    const quotas = createMemoryQuotasStore({ maxKeptVolumesPerUser: 1 });
+    quotas.failReads = true;
+    const { store, app, volumes, runtime, gateway, agentA } = await setupKept({ quotas });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=false` });
+      expect(res.statusCode).toBe(500);
+      expect(res.json()).toEqual({ error: { code: 'internal', message: 'internal error' } });
+      expect(volumes.calls).toEqual([]);
+      expect(runtime.calls).toEqual([]);
+      expect(gateway.calls).toEqual([]);
+      expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('fail-closed: a rejected kept count is 500 with nothing touched', async () => {
+    const { store, app, volumes, runtime, agentA } = await setupKept({
+      keptLimit: 1,
+      store: { failCountKeptVolumes: true },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=false` });
+      expect(res.statusCode).toBe(500);
+      expect(res.json()).toEqual({ error: { code: 'internal', message: 'internal error' } });
+      expect(volumes.calls).toEqual([]);
+      expect(runtime.calls).toEqual([]);
+      expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('no quotas store: the env fallback refuses at its bound', async () => {
+    const { store, app, agentA } = await setupKept({ keptLimit: 1 });
+    try {
+      await seedRow(store, OWNER.sub);
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=false` });
+      expect(res.statusCode).toBe(409);
+      expect(res.json().error.code).toBe('kept_volume_limit_reached');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('ledger-insert failure: 500 with the agent intact, the retry converges', async () => {
+    const { store, app, volumes, agentA } = await setupKept({
+      keptLimit: 5,
+      store: { failRecordKeptVolumeOnce: true },
+    });
+    try {
+      const first = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=false` });
+      expect(first.statusCode).toBe(500);
+      // Exactly the fixed body — no DB error text leaks.
+      expect(first.json()).toEqual({ error: { code: 'internal', message: 'internal error' } });
+      expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+      expect(store.keptVolumes.size).toBe(0);
+      expect(volumes.calls).toEqual([{ op: 'orphan', volumeName: agentA.volumeName }]);
+
+      const retry = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=false` });
+      expect(retry.statusCode).toBe(204);
+      expect(store.keptVolumes.size).toBe(1);
+      expect(store.keptVolumes.get(agentA.volumeName)?.agentId).toBe(agentA.id);
+      expect(volumes.calls).toEqual([
+        { op: 'orphan', volumeName: agentA.volumeName },
+        { op: 'orphan', volumeName: agentA.volumeName },
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('deleteAgent failure after the ledger insert: the retry converges at the bound', async () => {
+    // limit 2 with 1 row already held: attempt 1 is legal, its insert reaches
+    // the bound, then deleteAgent throws. The retry must not be refused by
+    // the row attempt 1 wrote — its insert is a no-op and the delete raises
+    // the owner's count by nothing.
+    const { store, app, volumes, agentA } = await setupKept({ keptLimit: 2 });
+    try {
+      await seedRow(store, OWNER.sub, 'earlier');
+      const origDelete = store.deleteAgent.bind(store);
+      let failDelete = true;
+      store.deleteAgent = async (id) => {
+        if (failDelete) {
+          failDelete = false;
+          throw new Error('fake deleteAgent failure');
+        }
+        return origDelete(id);
+      };
+
+      const first = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=false` });
+      expect(first.statusCode).toBe(500);
+      expect(first.json()).toEqual({ error: { code: 'internal', message: 'internal error' } });
+      expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
+      expect(store.keptVolumes.size).toBe(2);
+      expect(store.keptVolumes.get(agentA.volumeName)?.agentId).toBe(agentA.id);
+
+      const retry = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=false` });
+      expect(retry.statusCode).toBe(204);
+      expect(await store.getAgentWithShares(agentA.id)).toBeUndefined();
+      // Exactly one row for this PVC (the retry's insert was a no-op) and the
+      // owner's count is exactly the limit: the failed attempt's row holds
+      // the slot it earned, nothing more.
+      expect(store.keptVolumes.size).toBe(2);
+      expect(store.keptVolumes.get(agentA.volumeName)?.agentId).toBe(agentA.id);
+      expect(await store.countKeptVolumes(OWNER.sub)).toBe(2);
+      expect(volumes.calls).toEqual([
+        { op: 'orphan', volumeName: agentA.volumeName },
+        { op: 'orphan', volumeName: agentA.volumeName },
+      ]);
+
+      // The exclusion is per OWN PVC: a different agent of the same owner at
+      // the bound is still refused.
+      const otherId = randomUUID();
+      const other = await store.createAgent({
+        id: otherId,
+        name: 'owner-second',
+        description: '',
+        ownerSub: OWNER.sub,
+        harness: 'ccbox',
+        storageMode: 'private',
+        volumeName: `agent-${otherId}`,
+        sharedVolumeName: null,
+      });
+      const genuine = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${other.id}?deleteData=false` });
+      expect(genuine.statusCode).toBe(409);
+      expect(genuine.json().error.code).toBe('kept_volume_limit_reached');
+      expect(await store.getAgentWithShares(other.id)).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('kept volumes routes (#143)', () => {
+  async function setupKept(
+    opts: {
+      keptLimit?: number;
+      store?: Parameters<typeof createMemoryAgentStore>[0];
+      volumes?: Parameters<typeof createFakeAgentVolumes>[0];
+    } = {},
+  ) {
+    const store = createMemoryAgentStore(opts.store);
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes(opts.volumes);
+    const runtime = createFakeAgentRuntime();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes,
+        runtime,
+        limits: { maxAgentsPerUser: 0, maxKeptVolumesPerUser: opts.keptLimit ?? 0 },
+      },
+    });
+    return { store, app, volumes, agentA, agentB };
+  }
+
+  async function seedRow(
+    store: MemoryAgentStore,
+    ownerSub: string,
+    agentName = 'kept',
+  ): Promise<string> {
+    const pvcName = `agent-${randomUUID()}`;
+    await store.recordKeptVolume({
+      pvcName,
+      ownerSub,
+      agentId: randomUUID(),
+      agentName,
+    });
+    return pvcName;
+  }
+
+  it('GET /api/kept-volumes: own rows only; admin sees only their own; anonymous 401', async () => {
+    const { store, app } = await setupKept();
+    try {
+      const own = await seedRow(store, OWNER.sub, 'mine');
+      await seedRow(store, STRANGER.sub, 'theirs');
+      const res = await withSession(app, OWNER)({ method: 'GET', url: '/api/kept-volumes' });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ volumes: [expect.objectContaining({ pvcName: own })] });
+      // No admin branch on the owner list: an admin sees their own (none).
+      const asAdmin = await withSession(app, ADMIN)({ method: 'GET', url: '/api/kept-volumes' });
+      expect(asAdmin.statusCode).toBe(200);
+      expect(asAdmin.json()).toEqual({ volumes: [] });
+      const anon = await app.inject({ method: 'GET', url: '/api/kept-volumes' });
+      expect(anon.statusCode).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    ['owner', OWNER, 204],
+    ['admin', ADMIN, 204],
+    ['shared user', SHARED_USER, 404],
+    ['group member', GROUP_MEMBER, 404],
+    ['stranger', STRANGER, 404],
+  ] as const)('purge matrix: %s -> %i', async (_label, principal, status) => {
+    const { store, app, volumes } = await setupKept();
+    try {
+      const own = await seedRow(store, OWNER.sub, 'mine');
+      await seedRow(store, OWNER.sub, 'second');
+      const res = await withSession(
+        app,
+        principal,
+      )({ method: 'DELETE', url: `/api/kept-volumes/${own}` });
+      expect(res.statusCode).toBe(status);
+      if (status === 204) {
+        expect(volumes.calls).toEqual([{ op: 'remove', volumeName: own }]);
+        expect(await store.getKeptVolume(own)).toBeUndefined();
+      } else {
+        expectErrorBody(res.json(), 'kept_volume_not_found');
+        expect(volumes.calls).toEqual([]);
+        expect(await store.getKeptVolume(own)).toBeDefined();
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('anonymous purge -> 401, row intact, zero Kubernetes calls', async () => {
+    const { store, app, volumes } = await setupKept();
+    try {
+      const own = await seedRow(store, OWNER.sub);
+      const res = await app.inject({ method: 'DELETE', url: `/api/kept-volumes/${own}` });
+      expect(res.statusCode).toBe(401);
+      expect(volumes.calls).toEqual([]);
+      expect(await store.getKeptVolume(own)).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('existence leak: a stranger and an unknown name get byte-identical bodies', async () => {
+    const { store, app, volumes } = await setupKept();
+    try {
+      const own = await seedRow(store, OWNER.sub);
+      const stranger = await withSession(
+        app,
+        STRANGER,
+      )({ method: 'DELETE', url: `/api/kept-volumes/${own}` });
+      expect(stranger.statusCode).toBe(404);
+      const unknownName = `agent-${randomUUID()}`;
+      const unknown = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/kept-volumes/${unknownName}` });
+      expect(unknown.statusCode).toBe(404);
+      expect(stranger.body).toBe(unknown.body);
+      expect(volumes.calls).toEqual([]);
+      expect(await store.getKeptVolume(own)).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('malformed names are the same 404 with zero Kubernetes calls', async () => {
+    const { app, volumes } = await setupKept();
+    try {
+      const upper = `agent-${'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA'}`;
+      for (const name of ['not-a-volume', upper, 'agent-']) {
+        const res = await withSession(
+          app,
+          OWNER,
+        )({ method: 'DELETE', url: `/api/kept-volumes/${encodeURIComponent(name)}` });
+        expect(res.statusCode).toBe(404);
+        expectErrorBody(res.json(), 'kept_volume_not_found');
+      }
+      expect(volumes.calls).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a failed PVC delete is 502 kept_volume_delete_failed and the row stays listed', async () => {
+    const { store, app } = await setupKept({ volumes: { failRemove: true } });
+    try {
+      const own = await seedRow(store, OWNER.sub);
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/kept-volumes/${own}` });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'kept_volume_delete_failed');
+      const list = await withSession(app, OWNER)({ method: 'GET', url: '/api/kept-volumes' });
+      expect(list.json().volumes.map((v: { pvcName: string }) => v.pvcName)).toEqual([own]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('an already-gone PVC (404-as-success) purges the stale row', async () => {
+    // The default fake remove resolves, which is exactly what `remove`
+    // does on a Kubernetes 404 (pinned in agent-volumes.test.ts).
+    const { store, app, volumes } = await setupKept();
+    try {
+      const own = await seedRow(store, OWNER.sub);
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/kept-volumes/${own}` });
+      expect(res.statusCode).toBe(204);
+      expect(volumes.calls).toEqual([{ op: 'remove', volumeName: own }]);
+      expect(await store.getKeptVolume(own)).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GET /api/admin/kept-volumes: all owners, exact truncated, 403/400/401', async () => {
+    const { store, app } = await setupKept();
+    try {
+      await seedRow(store, OWNER.sub, 'owned');
+      await seedRow(store, STRANGER.sub, 'theirs');
+      const all = await withSession(app, ADMIN)({ method: 'GET', url: '/api/admin/kept-volumes' });
+      expect(all.statusCode).toBe(200);
+      expect(all.json().volumes).toHaveLength(2);
+      expect(all.json().truncated).toBe(false);
+      expect(new Set(all.json().volumes.map((v: { agentName: string }) => v.agentName))).toEqual(
+        new Set(['owned', 'theirs']),
+      );
+
+      const limited = await withSession(
+        app,
+        ADMIN,
+      )({ method: 'GET', url: '/api/admin/kept-volumes?limit=1' });
+      expect(limited.statusCode).toBe(200);
+      expect(limited.json().volumes).toHaveLength(1);
+      expect(limited.json().truncated).toBe(true);
+
+      const bad = await withSession(
+        app,
+        ADMIN,
+      )({ method: 'GET', url: '/api/admin/kept-volumes?limit=abc' });
+      expect(bad.statusCode).toBe(400);
+      expectErrorBody(bad.json(), 'invalid_limit');
+
+      const nonAdmin = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: '/api/admin/kept-volumes' });
+      expect(nonAdmin.statusCode).toBe(403);
+      expectErrorBody(nonAdmin.json(), 'forbidden');
+
+      const anon = await app.inject({ method: 'GET', url: '/api/admin/kept-volumes' });
+      expect(anon.statusCode).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a foreign Origin on purge -> 403 origin_mismatch, zero Kubernetes calls', async () => {
+    const { store, app, volumes } = await setupKept();
+    try {
+      const own = await seedRow(store, OWNER.sub);
+      const { cookie } = sessionHeaders(app, OWNER);
+      const res = await app.inject({
+        method: 'DELETE',
+        url: `/api/kept-volumes/${own}`,
+        headers: { cookie, origin: 'https://evil.example.com' },
+      });
+      expect(res.statusCode).toBe(403);
+      expectErrorBody(res.json(), 'origin_mismatch');
+      expect(volumes.calls).toEqual([]);
+      expect(await store.getKeptVolume(own)).toBeDefined();
     } finally {
       await app.close();
     }
@@ -1163,7 +1900,7 @@ describe('POST /api/agents per-user cap (#139)', () => {
       agents: {
         store,
         volumes,
-        limits: { maxAgentsPerUser: 1 },
+        limits: { maxAgentsPerUser: 1, maxKeptVolumesPerUser: 0 },
         runtime: createFakeAgentRuntime(),
       },
     });
@@ -1190,7 +1927,7 @@ describe('POST /api/agents per-user cap (#139)', () => {
       agents: {
         store,
         volumes,
-        limits: { maxAgentsPerUser: 2 },
+        limits: { maxAgentsPerUser: 2, maxKeptVolumesPerUser: 0 },
         runtime: createFakeAgentRuntime(),
       },
     });
@@ -1230,7 +1967,7 @@ describe('POST /api/agents per-user cap (#139)', () => {
       agents: {
         store,
         volumes,
-        limits: { maxAgentsPerUser: 1 },
+        limits: { maxAgentsPerUser: 1, maxKeptVolumesPerUser: 0 },
         runtime: createFakeAgentRuntime(),
       },
     });
@@ -1257,7 +1994,7 @@ describe('POST /api/agents per-user cap (#139)', () => {
       agents: {
         store,
         volumes,
-        limits: { maxAgentsPerUser: 1 },
+        limits: { maxAgentsPerUser: 1, maxKeptVolumesPerUser: 0 },
         runtime: createFakeAgentRuntime(),
       },
     });
@@ -1289,7 +2026,7 @@ describe('POST /api/agents per-user cap (#139)', () => {
       agents: {
         store,
         volumes,
-        limits: { maxAgentsPerUser: 0 },
+        limits: { maxAgentsPerUser: 0, maxKeptVolumesPerUser: 0 },
         runtime: createFakeAgentRuntime(),
       },
     });
@@ -1316,7 +2053,7 @@ describe('POST /api/agents per-user cap (#139)', () => {
       agents: {
         store,
         volumes,
-        limits: { maxAgentsPerUser: 1 },
+        limits: { maxAgentsPerUser: 1, maxKeptVolumesPerUser: 0 },
         runtime: createFakeAgentRuntime(),
       },
     });
@@ -1348,7 +2085,7 @@ describe('POST /api/agents per-user cap (#139)', () => {
       agents: {
         store,
         volumes,
-        limits: { maxAgentsPerUser: 1 },
+        limits: { maxAgentsPerUser: 1, maxKeptVolumesPerUser: 0 },
         runtime: createFakeAgentRuntime(),
       },
     });
@@ -1385,7 +2122,7 @@ describe('POST /api/agents per-user cap (#139)', () => {
       agents: {
         store,
         volumes,
-        limits: { maxAgentsPerUser: 1 },
+        limits: { maxAgentsPerUser: 1, maxKeptVolumesPerUser: 0 },
         runtime: createFakeAgentRuntime(),
       },
     });
@@ -1416,7 +2153,7 @@ describe('POST /api/agents per-user cap (#139)', () => {
       agents: {
         store,
         volumes,
-        limits: { maxAgentsPerUser: 1 },
+        limits: { maxAgentsPerUser: 1, maxKeptVolumesPerUser: 0 },
         runtime: createFakeAgentRuntime(),
       },
     });
@@ -1442,7 +2179,7 @@ describe('POST /api/agents per-user cap (#139)', () => {
       agents: {
         store,
         volumes,
-        limits: { maxAgentsPerUser: 1 },
+        limits: { maxAgentsPerUser: 1, maxKeptVolumesPerUser: 0 },
         runtime: createFakeAgentRuntime(),
       },
     });
@@ -1467,7 +2204,7 @@ describe('POST /api/agents per-user cap (#139)', () => {
   it('failed provision frees the slot: cap 1, second POST on a healthy store succeeds', async () => {
     const failingVolumes = createFakeAgentVolumes({ failProvision: true });
     const store = createMemoryAgentStore();
-    const limits = { maxAgentsPerUser: 1 };
+    const limits = { maxAgentsPerUser: 1, maxKeptVolumesPerUser: 0 };
     const failingApp = await createApp({
       auth: await testAuthDeps(),
       agents: { store, volumes: failingVolumes, limits, runtime: createFakeAgentRuntime() },
@@ -1556,7 +2293,7 @@ describe('POST /api/agents per-user cap (#139)', () => {
       agents: {
         store,
         volumes,
-        limits: { maxAgentsPerUser: 1 },
+        limits: { maxAgentsPerUser: 1, maxKeptVolumesPerUser: 0 },
         runtime: createFakeAgentRuntime(),
       },
     });
@@ -1782,6 +2519,99 @@ describe('GET /api/agents list behavior', () => {
     expect(body.truncated).toBe(false);
   });
 
+  // #195 — the filter must reach the count: an unfiltered `total` beside a
+  // filtered list is the defect this pair prevents.
+  it('admin filter + limit=1 -> filtered total and truncated', async () => {
+    await ctx.store.createAgent({
+      id: 'c0000000-0000-4000-8000-000000000003',
+      name: 'agent-c',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: 'agent-c0000000-0000-4000-8000-000000000003',
+      sharedVolumeName: null,
+    });
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'GET',
+      url: '/api/agents?owner=owner-sub&limit=1',
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.agents).toHaveLength(1);
+    expect(body.total).toBe(2);
+    expect(body.truncated).toBe(true);
+  });
+
+  it('admin filter for the stranger + limit=1 -> total 1, truncated false', async () => {
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'GET',
+      url: '/api/agents?owner=stranger-sub&limit=1',
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.agents.map((a: { id: string }) => a.id)).toEqual([ctx.agentB.id]);
+    expect(body.total).toBe(1);
+    expect(body.truncated).toBe(false);
+  });
+
+  it.each(['', 'x'.repeat(256)])(
+    'admin ?owner=%s -> 400 invalid_owner before any store read',
+    async (raw) => {
+      const listAll = vi.spyOn(ctx.store, 'listAllAgents');
+      const byOwner = vi.spyOn(ctx.store, 'listAgentsByOwner');
+      const res = await withSession(
+        ctx.app,
+        ADMIN,
+      )({
+        method: 'GET',
+        url: `/api/agents?owner=${encodeURIComponent(raw)}`,
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'invalid_owner');
+      expect(listAll).not.toHaveBeenCalled();
+      expect(byOwner).not.toHaveBeenCalled();
+    },
+  );
+
+  it('admin ?owner=a&owner=b (repeated) -> 400 invalid_owner before any store read', async () => {
+    const listAll = vi.spyOn(ctx.store, 'listAllAgents');
+    const byOwner = vi.spyOn(ctx.store, 'listAgentsByOwner');
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'GET',
+      url: '/api/agents?owner=a&owner=b',
+    });
+    expect(res.statusCode).toBe(400);
+    expectErrorBody(res.json(), 'invalid_owner');
+    expect(listAll).not.toHaveBeenCalled();
+    expect(byOwner).not.toHaveBeenCalled();
+  });
+
+  it('non-admin malformed owner -> 200, body unchanged', async () => {
+    for (const principal of [OWNER, SHARED_USER] as const) {
+      const baseline = await withSession(ctx.app, principal)({ method: 'GET', url: '/api/agents' });
+      const urls = [
+        '/api/agents?owner=',
+        '/api/agents?owner=a&owner=b',
+        `/api/agents?owner=${'x'.repeat(256)}`,
+      ];
+      for (const url of urls) {
+        const res = await withSession(ctx.app, principal)({ method: 'GET', url });
+        expect(res.statusCode).toBe(200);
+        expect(res.json()).toEqual(baseline.json());
+      }
+    }
+  });
+
   describe('parseListLimit (direct)', () => {
     it('absent -> the AGENTS_LIST_MAX cap', () => {
       const v = parseListLimit({});
@@ -1805,6 +2635,26 @@ describe('GET /api/agents list behavior', () => {
       const v = parseListLimit({ limit: '0' });
       expect(v.ok).toBe(false);
       if (!v.ok) expect(v.body.error.code).toBe('invalid_limit');
+    });
+  });
+
+  describe('parseOwnerFilter (direct)', () => {
+    it('absent -> undefined (the unfiltered admin list)', () => {
+      const v = parseOwnerFilter({});
+      expect(v.ok).toBe(true);
+      if (v.ok) expect(v.value).toBeUndefined();
+    });
+
+    it('a string passes through verbatim (no trimming)', () => {
+      const v = parseOwnerFilter({ owner: ' a ' });
+      expect(v.ok).toBe(true);
+      if (v.ok) expect(v.value).toBe(' a ');
+    });
+
+    it.each([[''], [['a', 'b']], ['x'.repeat(256)]] as const)('%s -> invalid_owner', (raw) => {
+      const v = parseOwnerFilter({ owner: raw });
+      expect(v.ok).toBe(false);
+      if (!v.ok) expect(v.body.error.code).toBe('invalid_owner');
     });
   });
 
@@ -2947,6 +3797,9 @@ describe('DELETE /api/agents/:id credential teardown (#176)', () => {
         'deleteProvider',
         'deleteProviderProfile',
       ]);
+      // #248 — the sandbox is removed before the teardown, so this path
+      // passes no sandbox name and must never detach.
+      expect(gateway.detachCalls).toEqual([]);
       expect(gateway.providerDeletes).toEqual([first, second]);
       expect(gateway.profileDeletes).toEqual([first, second]);
       expect(await store.getAgentWithShares(agentA.id)).toBeUndefined();
@@ -3562,6 +4415,8 @@ describe('DELETE /api/agents/:id credential teardown (#176)', () => {
         expect(res.json()).toEqual(TEARDOWN_BODY);
         expect(gateway.providerDeletes).toEqual([first]);
         expect(gateway.profileDeletes).toEqual(expected.profileAttempted ? [first] : []);
+        // #248 — the agent DELETE never detaches.
+        expect(gateway.detachCalls).toEqual([]);
         expect(volumes.calls).toEqual([]);
         expect(await store.getAgentWithShares(agentA.id)).toBeDefined();
         const errors = records.filter((record) => record.msg === expected.message);
@@ -5370,7 +6225,7 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
         store,
         volumes,
         // A TIGHTER env value that must be ignored while the store is wired.
-        limits: { maxAgentsPerUser: 1 },
+        limits: { maxAgentsPerUser: 1, maxKeptVolumesPerUser: 0 },
         runtime: createFakeAgentRuntime(),
         quotas,
       },

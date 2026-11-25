@@ -28,6 +28,7 @@ import {
   seedAgentFixture,
 } from './helpers/agents.js';
 import { TEST_ADMIN, TEST_ADMIN_GROUP, testAuthDeps, withSession } from './helpers/auth.js';
+import { createFakeHarnessProfileRefresh } from './helpers/harnesses.js';
 import { createMemoryNetworkPolicyStore } from './helpers/network-policy.js';
 // #192 — the network-policy route block's REQUIRED push deps.
 import { createFakePolicyPush } from './helpers/policy-push.js';
@@ -147,6 +148,7 @@ async function setup(opts?: {
       drafts: gateway,
     },
     admin: {
+      refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
       harnessStore: {
         listHarnesses: async () => [],
         listEnabledHarnesses: async () => [],
@@ -387,6 +389,7 @@ describe('GET /api/admin/agents/:id/policy', () => {
         sharedRegistry: registry,
       },
       admin: {
+        refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
         harnessStore: emptyHarnessStore(),
         // The report route's OTHER deps (no `listSharedProviderHosts`
         // here — the producer must come from `createApp`'s derivation
@@ -583,6 +586,7 @@ describe('PUT /api/admin/agents/:id/policy-override', () => {
         drafts: gateway,
       },
       admin: {
+        refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
         harnessStore: {
           listHarnesses: async () => [],
           listEnabledHarnesses: async () => [],

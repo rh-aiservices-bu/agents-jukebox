@@ -3,6 +3,7 @@ import type {
   AgentConfig,
   AgentShare,
   ApprovedNetworkRule,
+  KeptVolume,
   UpdateAgentConfigRequest,
 } from '@agents-jukebox/shared';
 import type { TransactionalDb } from '../db/connection.js';
@@ -15,27 +16,36 @@ import {
   bumpAgentConfigVersion,
   bumpAgentGeneration,
   type CreateAgentInput,
+  countAgentsByOwner,
   countAllAgents,
+  countKeptVolumes,
   countVisibleAgents,
   createAgent,
   createAgentWithinLimit,
   createAgentWithSharedVolume,
   deleteAgent,
   deleteApprovedNetworkRules,
+  deleteKeptVolume,
   getAgentConfig,
   getAgentStatus,
   getAgentWithShares,
+  getKeptVolume,
   getPolicyOverride,
+  listAgentsByOwner,
   listAllAgents,
+  listAllKeptVolumes,
   listApprovedNetworkRules,
   listApprovedRuleAudit,
   listApprovedRuleRows,
+  listKeptVolumes,
   listOwnedAgents,
   listVisibleAgents,
   markAgentConfigApplied,
   type PolicyOverrideRow,
   putPolicyOverride,
+  type RecordKeptVolumeInput,
   recordApprovedNetworkRule,
+  recordKeptVolume,
   replaceAgentConfig,
   replaceShares,
   type ShareGrant,
@@ -54,6 +64,10 @@ export interface AgentStore {
   // the SAME visibility predicate as the list methods above.
   countVisibleAgents(principal: AgentPrincipal): Promise<number>;
   countAllAgents(): Promise<number>;
+  // #195 — one owner's rows for the admin `?owner=<sub>` filter and its
+  // paired count: the SAME predicate as each other.
+  listAgentsByOwner(ownerSub: string, limit?: number): Promise<Agent[]>;
+  countAgentsByOwner(ownerSub: string): Promise<number>;
   // #94 — one owner's rows (the running-cap count and the GET /api/quotas
   // usage): ownership, not the caller's visibility set.
   listOwnedAgents(ownerSub: string): Promise<Agent[]>;
@@ -71,6 +85,17 @@ export interface AgentStore {
   // #80 D6: recreate's generation bump.
   bumpGeneration(id: string): Promise<Agent | undefined>;
   deleteAgent(id: string): Promise<boolean>;
+  // #143 — the kept-volume ledger. The preflight count and the post-orphan
+  // insert live inside the DELETE handler's lock; the list/purge routes read
+  // the same six methods. No FK ties a row to the agent it describes.
+  // `excludePvcName` is the DELETE preflight's own-agent exemption: the row a
+  // failed attempt wrote for this agent's PVC must not wedge its retry.
+  countKeptVolumes(ownerSub: string, excludePvcName?: string): Promise<number>;
+  recordKeptVolume(input: RecordKeptVolumeInput): Promise<void>;
+  listKeptVolumes(ownerSub: string): Promise<KeptVolume[]>;
+  listAllKeptVolumes(limit: number): Promise<KeptVolume[]>;
+  getKeptVolume(pvcName: string): Promise<KeptVolume | undefined>;
+  deleteKeptVolume(pvcName: string): Promise<boolean>;
   // #224 — the lifecycle-attempt stamp (start/stop/recreate/delete, success and
   // failure); undefined = no such row (the caller never creates one).
   stampUpdatedAt(id: string): Promise<Agent | undefined>;
@@ -130,6 +155,8 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     listAllAgents: (limit) => listAllAgents(db, limit),
     countVisibleAgents: (principal) => countVisibleAgents(db, principal),
     countAllAgents: () => countAllAgents(db),
+    listAgentsByOwner: (ownerSub, limit) => listAgentsByOwner(db, ownerSub, limit),
+    countAgentsByOwner: (ownerSub) => countAgentsByOwner(db, ownerSub),
     listOwnedAgents: (ownerSub) => listOwnedAgents(db, ownerSub),
     getAgentWithShares: (id) => getAgentWithShares(db, id),
     createAgent: (input) => createAgent(db, input),
@@ -139,6 +166,12 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     updateAgent: (id, patch) => updateAgent(db, id, patch),
     bumpGeneration: (id) => bumpAgentGeneration(db, id),
     deleteAgent: (id) => deleteAgent(db, id),
+    countKeptVolumes: (ownerSub, excludePvcName) => countKeptVolumes(db, ownerSub, excludePvcName),
+    recordKeptVolume: (input) => recordKeptVolume(db, input),
+    listKeptVolumes: (ownerSub) => listKeptVolumes(db, ownerSub),
+    listAllKeptVolumes: (limit) => listAllKeptVolumes(db, limit),
+    getKeptVolume: (pvcName) => getKeptVolume(db, pvcName),
+    deleteKeptVolume: (pvcName) => deleteKeptVolume(db, pvcName),
     stampUpdatedAt: (id) => stampAgentUpdatedAt(db, id),
     replaceShares: (agentId, grants, grantedBy) => replaceShares(db, agentId, grants, grantedBy),
     getConfig: (id) => getAgentConfig(db, id),

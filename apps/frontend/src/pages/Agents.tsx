@@ -21,6 +21,7 @@ import {
   GalleryItem,
   PageSection,
   Spinner,
+  TextInput,
   Title,
 } from '@patternfly/react-core';
 import CubesIcon from '@patternfly/react-icons/dist/esm/icons/cubes-icon';
@@ -30,6 +31,7 @@ import { useEffect, useRef, useState } from 'react';
 import { AgentCard } from '../components/AgentCard';
 import { CreateAgentModal } from '../components/CreateAgentModal';
 import { DeleteAgentModal } from '../components/DeleteAgentModal';
+import { KeptVolumesSection } from '../components/KeptVolumesSection';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotifications } from '../contexts/NotificationContext';
 import { getQuotas } from '../lib/agentApi';
@@ -37,7 +39,15 @@ import {
   useAgentPresenceNotifications,
   useAgentStatusNotifications,
 } from '../lib/agentNotifications';
-import { refresh, useAgents } from '../lib/agentStore';
+import { setOwnerFilter as applyOwnerFilter, refresh, useAgents } from '../lib/agentStore';
+
+// #195 review r1 — a `sub` is unbounded (up to 255 chars), so rendering it
+// verbatim can wreck the empty-state and truncation-notice layout; bound it for
+// display. Cards print the whole sub; headings and inline notice copy do not
+// absorb it. The full value stays available as `title`.
+const FILTER_SUB_DISPLAY_MAX = 40;
+const displaySub = (sub: string): string =>
+  sub.length > FILTER_SUB_DISPLAY_MAX ? `${sub.slice(0, FILTER_SUB_DISPLAY_MAX - 1)}…` : sub;
 
 export function Agents() {
   useAgentStatusNotifications();
@@ -47,6 +57,10 @@ export function Agents() {
   const { addNotification } = useNotifications();
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<AgentSummary | null>(null);
+  // #195 — local copy only: what is typed and what is applied. The store
+  // holds the actual query state (it is the single list source).
+  const [ownerInput, setOwnerInput] = useState('');
+  const [appliedFilter, setAppliedFilter] = useState<string | null>(null);
   // #94 — the header count for a non-admin: the owned rows come from the
   // polling store (always fresh), the limit from `GET /api/quotas`, refetched
   // when the owned count changes (create/delete). The backend is the gate
@@ -83,6 +97,21 @@ export function Agents() {
   // (verify-82-r2 L2). Send focus somewhere sensible instead.
   const createButtonRef = useRef<HTMLButtonElement>(null);
 
+  // #195 — the admin owner filter: store the trimmed exact sub (or clear).
+  const applyFilter = () => {
+    const next = ownerInput.trim() === '' ? null : ownerInput.trim();
+    setAppliedFilter(next);
+    applyOwnerFilter(next);
+  };
+  const clearFilter = () => {
+    setOwnerInput('');
+    setAppliedFilter(null);
+    applyOwnerFilter(null);
+  };
+  // #195 — a filter must never leak into another page's poll (the agent page
+  // shares this store).
+  useEffect(() => () => applyOwnerFilter(null), []);
+
   const sorted = [...agents].sort(
     (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
   );
@@ -109,6 +138,35 @@ export function Agents() {
                   ? `${ownedCount} of ${quota.maxAgentsPerUser} agents`
                   : `${ownedCount} agents`}
               </Content>
+            )}
+            {/* #195 — admin-only exact-sub filter. Hiding is not the
+                enforcement: the backend ignores a non-admin's `owner`. */}
+            {isAdmin && (
+              <Flex
+                spaceItems={{ default: 'spaceItemsSm' }}
+                alignItems={{ default: 'alignItemsCenter' }}
+              >
+                <TextInput
+                  aria-label="Filter by owner sub"
+                  placeholder="Keycloak user sub"
+                  value={ownerInput}
+                  onChange={(_e, v) => setOwnerInput(v)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      applyFilter();
+                    }
+                  }}
+                />
+                <Button variant="secondary" onClick={applyFilter}>
+                  Filter
+                </Button>
+                {appliedFilter !== null && (
+                  <Button variant="link" onClick={clearFilter}>
+                    Clear
+                  </Button>
+                )}
+              </Flex>
             )}
           </Flex>
           {!isEmpty && (
@@ -144,6 +202,22 @@ export function Agents() {
               </EmptyStateActions>
             </EmptyStateFooter>
           </EmptyState>
+        ) : isEmpty && appliedFilter !== null ? (
+          <EmptyState
+            titleText={
+              <>
+                No agents owned by <span title={appliedFilter}>{displaySub(appliedFilter)}</span>
+              </>
+            }
+            headingLevel="h3"
+            icon={CubesIcon}
+          >
+            <EmptyStateBody>
+              No agent is owned by <span title={appliedFilter}>{displaySub(appliedFilter)}</span>.
+              The filter is an exact match on the Keycloak user sub; use Clear to see every agent
+              again.
+            </EmptyStateBody>
+          </EmptyState>
         ) : isEmpty ? (
           <EmptyState titleText="No agents yet" headingLevel="h3" icon={CubesIcon}>
             <EmptyStateBody>
@@ -172,8 +246,15 @@ export function Agents() {
             )}
             {truncated && (
               <Alert variant="info" isInline title="Agent list truncated">
-                Showing the first {AGENTS_LIST_MAX} agents; more agents are visible to you than fit
-                in this list. Beyond-cap agents remain fully available via their own pages.
+                {appliedFilter === null ? (
+                  `Showing the first ${AGENTS_LIST_MAX} agents; more agents are visible to you than fit in this list. Beyond-cap agents remain fully available via their own pages.`
+                ) : (
+                  <>
+                    Showing the first {AGENTS_LIST_MAX} agents owned by{' '}
+                    <span title={appliedFilter}>{displaySub(appliedFilter)}</span>; more agents are
+                    owned by this user than fit in this list.
+                  </>
+                )}
               </Alert>
             )}
             <Gallery hasGutter>
@@ -185,6 +266,9 @@ export function Agents() {
             </Gallery>
           </>
         )}
+        {/* #143 — kept volumes are visible in every list state: a user with no
+            agents left is exactly who needs them. */}
+        <KeptVolumesSection mode="owner" />
       </PageSection>
       {isCreateOpen && (
         <CreateAgentModal

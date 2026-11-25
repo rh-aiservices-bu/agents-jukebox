@@ -39,7 +39,9 @@ Option 2.
   stopped and resumed without losing state, **recreated** (generation
   bump) when a startup-only setting changes.
 - The agent's **volume** is a PVC the backend creates through the
-  Kubernetes API with the admission labels, mounted at `/sandbox`: it is
+  Kubernetes API with the admission labels, mounted at `/sandbox` (see
+  the 2026-10-23 #79 amendment below: it mounts at `/sandbox/home`
+  instead, and `environment.HOME` is set there): it is
   `HOME`, the harness state and the workspace at once. It lives as long
   as the agent; deleting the agent deletes it after explicit
   confirmation.
@@ -196,7 +198,7 @@ only bound on that storage; any install that relies on the per-user
 cap alone, with the quota left at its chart default of `false`, is not
 actually bounded. Tracked for a code fix (counting orphaned PVCs
 toward their owner, or disabling `deleteData=false` for non-admins) as
-issue #143.
+issue #143. *(Retired by the 2026-11-24 #143 amendment below.)*
 
 Both codes are new entries in the existing agent-creation error
 taxonomy (`docs/architecture/api.md`); neither reuses or replaces
@@ -245,7 +247,70 @@ axis:
   already catalog-driven by #90. Admin surface: `GET /api/quotas` (any
   session, the caller's own usage) and `PUT /api/admin/quotas`
   (`requireAdmin`). Per-user quota overrides remain #141; orphaned-volume
-  accounting remains #143.
+  accounting remains #143. *(Retired by the 2026-11-24 #143 amendment
+  below.)*
+
+**Amendment (2026-11-24, #143): kept volumes — bounded, visible,
+reclaimable.** The gap the #139 amendment left open is closed by a dedicated
+bound plus a ledger, without touching the agent cap:
+
+- **The `agent_kept_volumes` ledger** (migration `014`,
+  `db/stores/kept-volume-store.ts`): one row per PVC kept by
+  `DELETE /api/agents/:id?deleteData=false` — `pvc_name` (globally unique,
+  `agent-<uuid>`) is the primary key, with `owner_sub`, `agent_id`,
+  `agent_name` and `kept_at`. **No foreign keys** on `owner_sub` or
+  `agent_id`: the row is a historical record that outlives the agent row
+  written in the same request and must not cascade with a departed user's
+  account. No size column — `agents` never carried one, and a size
+  re-derived at delete time would be a guess that drifts with the catalog
+  or env.
+- **The bound is the third field of the `009` `quotas` singleton**
+  (`max_kept_volumes_per_user`, `DEFAULT 5` pinned to the compiled
+  `DEFAULT_MAX_KEPT_VOLUMES_PER_USER`, `0 = no bound`), seeded from
+  `AGENT_MAX_KEPT_VOLUMES_PER_USER` while `updated_by IS NULL` (the #94
+  sentinel — a restart with an unchanged env writes nothing, an admin edit
+  survives every restart), admin-writable through `PUT /api/admin/quotas`
+  and the Administration form. A DB-free app falls back to the env loader.
+  Per-user quota overrides remain #141.
+- **The check is a preflight inside the DELETE's existing per-agent lock,
+  before any destruction** — before the provider-name read, `runtime.remove`,
+  the credential teardown and the volume step. It counts the AGENT OWNER's
+  ledger rows (never the caller's) against the row's limit, always
+  excluding the volume this delete is about to keep, so a retried
+  keep-data delete is guaranteed never to be refused by the ledger row its
+  own failed attempt wrote; at the bound the route answers
+  `409 kept_volume_limit_reached` and nothing is touched: the agent row,
+  the sandbox, every credential and the PVC stay exactly as they were.
+  The admin exemption covers only an admin's OWN agents — an admin
+  deleting another user's agent is refused against that user's bound. A
+  failed quotas or count read fails closed (5xx), never an unbounded delete.
+- **Order after the preflight is K8s-first:** `volumes.orphan` PATCH →
+  ledger `INSERT … ON CONFLICT (pvc_name) DO NOTHING` → `store.deleteAgent`.
+  A ledger-insert failure is a 500 with the agent row intact and the PATCH
+  idempotent, so a retried delete converges without a duplicate row.
+  `store.deleteAgent` never touches the ledger (no FK).
+- **`deleteData=true` is never refused** — the bound is on *kept* volumes;
+  a destructive delete frees storage and is the in-modal remedy.
+- **Residual (documented, not fixed):** the preflight count and the later
+  insert are separate statements and the lock is per agent (and per
+  process, #179), so *k* concurrent keep-data deletes of one owner's
+  different agents can overshoot by *k − 1* (the plan's pair case: one). A
+  serializing fix was rejected: the only per-owner lock
+  (`createAgentWithinLimit`'s `users` row) cannot be held across a gateway
+  teardown, and a new transaction/owner lock is not worth its cost. The
+  agent cap's semantics (`maxAgentsPerUser`, `createAgentWithinLimit`,
+  `agent_limit_reached`) are unchanged.
+- **Pre-existing orphans** (kept before this release, or purged outside the
+  console) have no ledger row: the console cannot enumerate them (the Role
+  still has no PVC `list`) and does not count them. A stale ledger row after
+  an out-of-band `kubectl delete pvc` is conservative — it holds a slot
+  until purged. The owner sees and purges their own rows
+  (`GET /api/kept-volumes`, `DELETE /api/kept-volumes/:pvcName`), an
+  administrator sees and purges any (`GET /api/admin/kept-volumes`), and a
+  purge always deletes exactly one PVC by name through
+  `assertAgentVolumeName`. A share is a grant on the agent row, which is
+  gone in the same request that writes the ledger row — a former shared user
+  has no claim on the kept data.
 
 **Amendment (2026-10-23, #80): runtime lifecycle.** `agents/runtime.ts` is
 now the only path that calls the gateway's sandbox RPCs for agents (the

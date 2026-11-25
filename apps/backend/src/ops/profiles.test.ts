@@ -6,11 +6,17 @@ import {
   NetworkEnforcementMode,
   NetworkTlsMode,
   type ProfileImportResult,
+  type ProfileInit,
   type ProfileLive,
   type ProfileUpdateResult,
   ProviderProfileCategory,
 } from '../gateway/client.js';
-import { checkPlatformProfiles, ensurePlatformProfiles, toProfileInit } from './profiles.js';
+import {
+  checkPlatformProfiles,
+  ensurePlatformProfiles,
+  profileContentEquals,
+  toProfileInit,
+} from './profiles.js';
 
 // Expected init objects below are hand-derived from the live dev-cluster
 // capture of 2026-10-22 (#118; the gateway state's platform profiles, kept
@@ -231,6 +237,9 @@ function makeGateway(fakes: ProfilesGatewayFakes): GatewayClient {
     createProvider: vi.fn(),
     deleteProvider: vi.fn(),
     deleteProviderProfile: vi.fn(),
+    // #248 — not exercised by the ops CLI tests; the stub satisfies the
+    // widened GatewayClient interface.
+    detachSandboxProvider: vi.fn(),
     // #92 (review r1 M2 / r2) — not exercised by the ops CLI tests; the
     // stub satisfies the widened GatewayClient interface.
     getProvider: vi.fn(),
@@ -373,5 +382,48 @@ describe('checkPlatformProfiles', () => {
     });
     expect(fakes.importPlatformProfiles).not.toHaveBeenCalled();
     expect(fakes.updatePlatformProfile).not.toHaveBeenCalled();
+  });
+});
+
+// #191 — the ONE content-equality definition shared by `status`, the
+// credential-profile refresh and the credential-list marker: every ProfileInit
+// field participates, the server-set resourceVersion never does.
+describe('profileContentEquals', () => {
+  it('ignores the live resourceVersion', () => {
+    const base = toProfileInit(GITHUB_HTTPS_YAML);
+    const live: ProfileLive = { ...base, resourceVersion: 7n };
+    expect(profileContentEquals(live, base)).toBe(true);
+    expect(profileContentEquals(base, live)).toBe(true);
+  });
+
+  it.each([
+    ['displayName', (p: ProfileInit) => ({ ...p, displayName: 'drifted' })],
+    ['description', (p: ProfileInit) => ({ ...p, description: 'drifted' })],
+    ['category', (p: ProfileInit) => ({ ...p, category: ProviderProfileCategory.DATA })],
+    ['inferenceCapable', (p: ProfileInit) => ({ ...p, inferenceCapable: true })],
+    ['credentials', (p: ProfileInit) => ({ ...p, credentials: [] })],
+    ['endpoints', (p: ProfileInit) => ({ ...p, endpoints: [] })],
+    ['binaries', (p: ProfileInit) => ({ ...p, binaries: [{ path: '/drifted' }] })],
+    ['discovery', (p: ProfileInit) => ({ ...p, discovery: { credentials: ['other'] } })],
+  ] as Array<[string, (profile: ProfileInit) => ProfileInit]>)(
+    'detects a %s difference',
+    (_field, mutate) => {
+      const base = toProfileInit(GITHUB_HTTPS_YAML);
+      expect(profileContentEquals(mutate(base), base)).toBe(false);
+    },
+  );
+
+  it('detects a credential/env-var value difference', () => {
+    const base = toProfileInit(GITHUB_HTTPS_YAML);
+    const donor = base.credentials[0];
+    if (donor === undefined) {
+      throw new Error('fixture must carry one credential');
+    }
+    const envVar = {
+      ...base,
+      credentials: [{ ...donor, envVars: ['OTHER_TOKEN'] }],
+    };
+    const live: ProfileLive = { ...base, resourceVersion: 2n };
+    expect(profileContentEquals(envVar, live)).toBe(false);
   });
 });

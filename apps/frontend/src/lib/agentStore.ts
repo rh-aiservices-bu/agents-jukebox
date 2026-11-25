@@ -46,6 +46,9 @@ let timer: number | null = null;
 let inFlight: Promise<void> | null = null;
 let baseline: readonly AgentSummary[] | null = null;
 let epoch = 0;
+// #195 — the admin owner filter: a module-level query parameter so the page
+// and the agent page's presence banner keep reading one list source.
+let ownerFilter: string | null = null;
 
 function emitChange(): void {
   for (const listener of subscribers) {
@@ -56,6 +59,22 @@ function emitChange(): void {
 function setState(next: AgentStoreState): void {
   state = next;
   emitChange();
+}
+
+// #195 — the admin owner filter. A response for the old filter must never
+// become the state: `load()` captures `epoch` and drops a response whose
+// epoch moved, and clearing `inFlight` stops the dedupe from handing the
+// previous filter's promise back.
+export function setOwnerFilter(owner: string | null): void {
+  if (ownerFilter === owner) {
+    return;
+  }
+  ownerFilter = owner;
+  epoch += 1;
+  inFlight = null;
+  if (subscribers.size > 0) {
+    void load();
+  }
 }
 
 export function detectStatusTransitions(
@@ -105,7 +124,7 @@ function load(): Promise<void> {
   const myEpoch = epoch;
   const run = async (): Promise<void> => {
     try {
-      const res = await listAgents();
+      const res = await listAgents(ownerFilter ?? undefined);
       const agents = res.agents;
       if (myEpoch !== epoch) {
         return;
@@ -175,6 +194,7 @@ function subscribe(listener: () => void): () => void {
       epoch += 1;
       inFlight = null;
       baseline = null;
+      ownerFilter = null;
       state = INITIAL_STATE;
     }
   };

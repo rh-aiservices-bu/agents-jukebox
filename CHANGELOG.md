@@ -10,6 +10,60 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- credentials: relayed credential platform profiles are no longer frozen at
+  creation (#191, M15). An admin `profileTemplate` PUT for a harness
+  re-generates and pushes every existing credential profile of that harness
+  in the same request (content compare; `updatePlatformProfile` with the live
+  `resourceVersion`; import only when the live profile is missing; the PUT
+  still answers the stored catalog row and never a report), a new
+  `ops/cli.js credential-profiles` command converges `HARNESS_BINARIES` drift
+  after a console upgrade (ids/counts only, exit 1 on failures, no
+  stdin/flags, never wired into startup), and `GET
+  /api/agents/:id/credentials` gains a derived `needsReEntry` boolean (also
+  `AgentCredential` in `packages/shared`) rendered as a "Profile out of date"
+  label: `true` means the live profile no longer matches the current
+  composition (drifted or missing) and the user must replace the credential to
+  re-enter its value. No stored column, no migration; a failed refresh is an
+  id-only log line plus the marker, never `restartRequired` alone.
+- agents: kept volumes (`DELETE /api/agents/:id?deleteData=false`) are now
+  bounded, visible and reclaimable (#143, M15). A keep-data delete is
+  refused with `409 kept_volume_limit_reached` when the agent OWNER
+  already keeps `maxKeptVolumesPerUser` volumes (default 5, `0` = no
+  bound; admins exempt for their own agents) — checked inside the delete's
+  lock BEFORE anything is destroyed, so a refusal leaves the sandbox, the
+  credentials, the PVC and the agent row untouched. An accepted delete
+  records the kept PVC in a new `agent_kept_volumes` ledger (migration
+  `014`, no foreign keys — the row outlives the agent) after the orphan
+  PATCH and before the row delete; a ledger failure is a 500 with the
+  agent row intact and a retried delete converges. The bound is the third
+  column on the `quotas` singleton (`AGENT_MAX_KEPT_VOLUMES_PER_USER` /
+  `agentLimits.maxKeptVolumesPerUser` are its boot seed/fallback), so an
+  administrator adjusts it at runtime in Administration → Quotas. New
+  routes: `GET /api/kept-volumes` (the caller's own rows),
+  `DELETE /api/kept-volumes/:pvcName` (owner or admin, one PVC by name —
+  the console Role still has no PVC `list`; unknown/not-yours/malformed
+  are one byte-identical 404) and `GET /api/admin/kept-volumes`
+  (`requireAdmin`, `?limit=` + `truncated`). The Agents page gains a
+  *Kept volumes* panel with a confirm-and-purge modal (a 404 means
+  already purged), Administration gains the cross-owner list, the Quotas
+  form a third field, and the delete modal's stale "volumes arrive in 8.3"
+  copy is replaced by what keeping the data actually does (including a
+  purged-out-of-band stale row and the concurrency residual, both
+  documented in ADR-010's 2026-11-24 amendment and the operator runbook).
+- agents: an administrator can now filter the Agents page and
+  `GET /api/agents` by owner with `?owner=<sub>` — an exact Keycloak user
+  sub that applies to both the list and the `total`/`truncated` envelope
+  (`total` is that owner's untruncated count); a non-admin's `owner` param
+  is ignored exactly as if it were absent (never a 400), an unknown sub
+  answers an empty 200 envelope, and a malformed admin value is 400
+  `invalid_owner` before any store read. The page gains the matching
+  admin-only control (trimmed exact sub, its own filtered empty state, a
+  filter-scoped truncation notice) and clears the filter on unmount. An
+  operator runbook in `docs/architecture/deployment.md` covers offboarding
+  a departed user end to end: inventory by `sub`, stop → delete with data
+  (which releases each relayed credential's provider and profile), the
+  group-share cleanup, the 8 h stateless-session window and its rotation
+  hard stop, and the no-owner-transfer decision (#195, M15).
 - policy: an administrator save of the global network policy now pushes
   the recomposed ceiling to every running agent before the PUT answers —
   blocklisting a host during an incident takes effect on running agents
@@ -56,9 +110,38 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `Done, unseen` marker) remain unavailable for claude agents until #229;
   the pack records the herdr-port deviation in `notes` and bumps to
   `2026.11.21.1` (#216, M13).
+- chart, backend, docs: the 8.3 volume-review follow-ups (#140) — the
+  chart now fails the render when `route.timeoutSeconds` cannot outlast
+  `agentVolumes.bindTimeoutMs` (no new value; defaults unchanged, and a
+  `route.enabled=false` render is unaffected), so a bind-timeout raise
+  must raise the Route with it; the Bound wait treats an unparseable or
+  `null` 200 body as transient (an all-transient wait still ends in the
+  existing `bind_timeout`, naming the cause; `Lost` and definite statuses
+  still abort); the `#139` ResourceQuota refuses a zero or fractional
+  storage mantissa; `.markdownlint-cli2.jsonc` limits the Markdown sweep
+  to tracked files; ADR-010's Decision points at the #79 mount-path
+  amendment; the Keycloak OIDC recipe captures the release's values with
+  `helm get values` and upgrades with `--reset-values -f` instead of
+  recommending `--reuse-values`; and the quota docs and the 0.4.0 `#139`
+  entry record that a `deleteData=false` volume no longer holds a cap
+  slot while it still consumes `storageQuota.*` (#143).
 
 ### Fixed
 
+- credentials: a credential `DELETE` on an agent whose sandbox still exists now
+  completes (204) instead of the fixed 502 `credential_delete_failed` — the
+  teardown **detaches** the provider from the agent's sandbox
+  (`DetachSandboxProvider`, OpenShell 0.1.5) before deleting provider →
+  profile → row, so rotation (delete + create) works on a started agent. The
+  detach is persisted but not installed into a running sandbox: the credential
+  stops applying at the sandbox's next create/recreate, never live in place. A
+  missing sandbox (`NOT_FOUND`) and an unattached provider (`detached: false`)
+  are successes; a gateway refusal or a deadline abort keeps the shipped 502
+  with the row kept and one `step: 'detach'` error log; the retry converges
+  once the sandbox is gone — an abort clears on the next attempt, a refusal
+  after the agent (and its sandbox) is deleted.
+  Only the credential `DELETE` detaches: the agent `DELETE`, the create
+  compensation and the orphan sweep are unchanged (#248, M15).
 - agents: the agent `DELETE`'s credential teardown is now bounded by the
   request's single remaining Route budget — derived from the lock wait, the
   two sandbox-delete legs and the volume step (`agents/delete-budget.ts`,
@@ -680,7 +763,10 @@ shape as current (#96).
   namespace; a create a quota rejects now answers `507
   storage_quota_exceeded` instead of the generic `502
   volume_provision_failed`. Runtime adjustment of the cap by a portal
-  admin is tracked separately as #141.
+  admin is tracked separately as #141. A `deleteData=false` delete keeps
+  the PVC but drops the agent row — and with it the cap slot: a kept
+  volume is **not** counted toward `agentLimits.maxPerUser` and still
+  consumes `storageQuota.*` until a cluster admin reclaims it (#143).
 - Agent API (#78): `GET`/`POST /api/agents`, `GET`/`PATCH`/`DELETE
   /api/agents/:id`, `PUT /api/agents/:id/shares` behind the session
   gate. Every by-id route goes through `loadAgentForUser` (owner, admin,

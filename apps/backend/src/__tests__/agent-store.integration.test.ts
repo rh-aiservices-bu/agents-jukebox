@@ -13,13 +13,22 @@ import {
   AgentSandboxNameTakenError,
   bumpAgentGeneration,
   type CreateAgentInput,
+  countAgentsByOwner,
+  countKeptVolumes,
   createAgent,
   createAgentWithinLimit,
   deleteAgent,
+  deleteKeptVolume,
   getAgent,
   getAgentWithShares,
+  getKeptVolume,
+  listAgentsByOwner,
   listAllAgents,
+  listAllKeptVolumes,
+  listKeptVolumes,
   listVisibleAgents,
+  type RecordKeptVolumeInput,
+  recordKeptVolume,
   replaceShares,
   resolveAgentAccess,
   stampAgentUpdatedAt,
@@ -510,6 +519,35 @@ describeWithDatabase('agent store (integration)', () => {
     });
   });
 
+  // #195 — the admin list filter's pair: one owner's rows and its untruncated
+  // count, with the limit on the list only and the owner predicate (not the
+  // visibility set) on both.
+  it('listAgentsByOwner / countAgentsByOwner pair', async () => {
+    await withAgentsDb(async (pool) => {
+      const a1 = await createAgent(pool, newAgent({ name: 'a1', ownerSub: 'alice' }));
+      await new Promise((r) => setTimeout(r, 10));
+      const a2 = await createAgent(pool, newAgent({ name: 'a2', ownerSub: 'alice' }));
+      await new Promise((r) => setTimeout(r, 10));
+      const b1 = await createAgent(pool, newAgent({ name: 'b1', ownerSub: 'bob' }));
+      await replaceShares(pool, a2.id, [{ principalType: 'user', principal: 'bob' }], 'alice');
+
+      const all = await listAgentsByOwner(pool, 'alice');
+      expect(all.map((a) => a.id)).toEqual([a1.id, a2.id]);
+      expect(all.some((a) => a.id === b1.id)).toBe(false);
+
+      const limited = await listAgentsByOwner(pool, 'alice', 1);
+      expect(limited.map((a) => a.id)).toEqual([a1.id]);
+      expect(await countAgentsByOwner(pool, 'alice')).toBe(2);
+
+      // Ownership-only: bob's share of a2 does not enter bob's owner reads.
+      expect((await listAgentsByOwner(pool, 'bob')).map((a) => a.id)).toEqual([b1.id]);
+      expect(await countAgentsByOwner(pool, 'bob')).toBe(1);
+
+      expect(await listAgentsByOwner(pool, 'nobody')).toEqual([]);
+      expect(await countAgentsByOwner(pool, 'nobody')).toBe(0);
+    });
+  });
+
   // #139 D6
   describe('createAgentWithinLimit', () => {
     it('creates under the limit', async () => {
@@ -618,6 +656,84 @@ describeWithDatabase('agent store (integration)', () => {
       } finally {
         await s.drop();
       }
+    });
+  });
+
+  // #143 — the kept-volume ledger (migration 014). The row is a historical
+  // record: no FK ties it to the agent it names, so the agent-row delete
+  // never cascades it.
+  describe('kept volumes (#143)', () => {
+    const keptRow = (over: Partial<RecordKeptVolumeInput> = {}) => ({
+      pvcName: `agent-${randomUUID()}`,
+      ownerSub: 'alice',
+      agentId: randomUUID(),
+      agentName: 'kept',
+      ...over,
+    });
+
+    it('recordKeptVolume is idempotent per pvc_name and a second owner cannot claim it', async () => {
+      await withAgentsDb(async (pool) => {
+        const row = keptRow();
+        await recordKeptVolume(pool, row);
+        await recordKeptVolume(pool, { ...row, ownerSub: 'bob', agentName: 'other' });
+        await expect(countKeptVolumes(pool, 'alice')).resolves.toBe(1);
+        await expect(countKeptVolumes(pool, 'bob')).resolves.toBe(0);
+        await expect(getKeptVolume(pool, row.pvcName)).resolves.toMatchObject({
+          pvcName: row.pvcName,
+          ownerSub: 'alice',
+          agentName: 'kept',
+        });
+      });
+    });
+
+    it('count/list are owner-scoped and ordered; listAll truncates; delete reports the row', async () => {
+      await withAgentsDb(async (pool) => {
+        const first = keptRow({ ownerSub: 'alice', agentName: 'first' });
+        const second = keptRow({ ownerSub: 'alice', agentName: 'second' });
+        const other = keptRow({ ownerSub: 'bob', agentName: 'other' });
+        await recordKeptVolume(pool, first);
+        await recordKeptVolume(pool, second);
+        await recordKeptVolume(pool, other);
+
+        await expect(countKeptVolumes(pool, 'alice')).resolves.toBe(2);
+        // #143 r1 — the DELETE preflight excludes the agent's own PVC: the
+        // row a failed attempt wrote neither wedges its retry nor hides a
+        // genuine bound (owner-scoped, per name).
+        await expect(countKeptVolumes(pool, 'alice', second.pvcName)).resolves.toBe(1);
+        await expect(countKeptVolumes(pool, 'alice', other.pvcName)).resolves.toBe(2);
+        await expect(countKeptVolumes(pool, 'alice', `agent-${randomUUID()}`)).resolves.toBe(2);
+        await expect(countKeptVolumes(pool, 'bob', other.pvcName)).resolves.toBe(0);
+        // Newest first (recorded order: second after first).
+        await expect(listKeptVolumes(pool, 'alice')).resolves.toMatchObject([
+          { pvcName: second.pvcName },
+          { pvcName: first.pvcName },
+        ]);
+        await expect(listAllKeptVolumes(pool, 2)).resolves.toHaveLength(2);
+        await expect(listAllKeptVolumes(pool, 10)).resolves.toHaveLength(3);
+        await expect(getKeptVolume(pool, `agent-${randomUUID()}`)).resolves.toBeUndefined();
+        await expect(deleteKeptVolume(pool, first.pvcName)).resolves.toBe(true);
+        await expect(deleteKeptVolume(pool, first.pvcName)).resolves.toBe(false);
+        await expect(countKeptVolumes(pool, 'alice')).resolves.toBe(1);
+      });
+    });
+
+    it('deleteAgent leaves the ledger row (no FK, no cascade)', async () => {
+      await withAgentsDb(async (pool) => {
+        await upsertUser(pool, { sub: 'alice', username: 'alice', groups: [] });
+        const agent = await createAgent(pool, newAgent({ ownerSub: 'alice' }));
+        await recordKeptVolume(pool, {
+          pvcName: agent.volumeName,
+          ownerSub: 'alice',
+          agentId: agent.id,
+          agentName: agent.name,
+        });
+        await expect(deleteAgent(pool, agent.id)).resolves.toBe(true);
+        await expect(getAgent(pool, agent.id)).resolves.toBeUndefined();
+        await expect(getKeptVolume(pool, agent.volumeName)).resolves.toMatchObject({
+          agentId: agent.id,
+          ownerSub: 'alice',
+        });
+      });
     });
   });
 });

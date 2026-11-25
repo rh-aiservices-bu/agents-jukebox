@@ -123,7 +123,7 @@ breach node etiquette (see S9 §1).
 | --- | --- | --- | --- |
 | `agentVolumes.storageClass` | `AGENT_VOLUME_STORAGE_CLASS` | `ocs-external-storagecluster-cephfs` | Must be an RWX class with `volumeBindingMode: Immediate` (above). The backend code default is `''` (omit `storageClassName`, i.e. the cluster's own default class) — a footgun on a cluster whose default class is `WaitForFirstConsumer`; the chart and dev-install both always set this explicitly. |
 | `agentVolumes.size` | `AGENT_VOLUME_SIZE` | `10Gi` | Per-harness sizing is M10 (#90). |
-| `agentVolumes.bindTimeoutMs` | `AGENT_VOLUME_BIND_TIMEOUT_MS` | `60000` | How long `POST /api/agents` waits for the PVC to reach `Bound` before rolling back and answering `502 volume_provision_failed`. The Route's `route.timeoutSeconds` (`haproxy.router.openshift.io/timeout`) must exceed this plus margin, or a slow bind can return a client-visible timeout for a create that actually succeeded. |
+| `agentVolumes.bindTimeoutMs` | `AGENT_VOLUME_BIND_TIMEOUT_MS` | `60000` | How long `POST /api/agents` waits for the PVC to reach `Bound` before rolling back and answering `502 volume_provision_failed`. The Route's `route.timeoutSeconds` (`haproxy.router.openshift.io/timeout`) must exceed this plus margin, or a slow bind can return a client-visible timeout for a create that actually succeeded. The chart fails the render when `route.timeoutSeconds × 1000` is below this value — the guard prices the bind leg only, so the create/GET/rollback margin stays manual (`values.yaml`, `route.timeoutSeconds`). |
 
 There is also an `AGENT_VOLUME_NAMESPACE` env var with no chart value: it
 must equal the gateway's sandbox namespace (both the RBAC Role and the
@@ -135,7 +135,7 @@ console's own ServiceAccount namespace — leave it unset.
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `agentRuntime.deleteTimeoutMs` | `AGENT_SANDBOX_DELETE_TIMEOUT_MS` | `45000` | How long `DELETE /api/agents/:id` and `recreate` wait for the gateway to confirm the sandbox is gone before answering `504 agent_runtime_timeout`. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. `agentRuntime: null` (the chart's nil-safe default) renders nothing, falling back to the backend's compiled-in `45000`. Raising it past roughly 70 s needs `route.timeoutSeconds` raised too (below): both delete legs — the admission RPC and the `waitDeleted` poll — use this value, so the sandbox leg is up to `2 ×` it plus the volume step; the #236 credential teardown is budget-bounded rather than unbounded: the DELETE derives one budget of `lockWaitMs + 2 × deleteTimeoutMs + 10 s − 5 s` (`agents/delete-budget.ts`, 125 s at these defaults) and starts a credential row only while the remaining budget funds both of its gateway calls (`2 × agentGateway.rpcTimeoutMs`) plus the volume step's own 10 s reserve — 40 s at the defaults. A step the budget cannot fund answers the fixed `502 credential_teardown_failed` with the row, the volume and the credential rows kept, so a retry converges; at the pathological bound (every gateway delete hitting its 15 s deadline) a 20-credential agent can need ~7 converging attempts. Raising `agentGateway.rpcTimeoutMs` widens that per-credential worst case and shrinks how many rows fit per attempt. |
-| `agentRuntime.lockWaitMs` | `AGENT_LOCK_WAIT_TIMEOUT_MS` | `30000` | How long a lifecycle/config operation (DELETE, start/stop/recreate, config PUT — #179), a credential POST (#176), a credential DELETE (#235, the same per-agent lock) or a network-request approval (#175, its OWN per-agent `network-approval:` key space, so an approval never queues behind a lifecycle holder) waits for the agent's per-agent lock before answering `409 agent_busy`; the 409'd operation is CANCELLED, not deferred — it never runs after the 409. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. 30 s is the chosen wait bound, not an RPC deadline: a lifecycle holder is bounded by one mutating RPC (`GATEWAY_RPC_CREATE_TIMEOUT_MS`), but a credential POST's holder spans a profile import and a provider create (each up to that deadline) plus database and ceiling work, so a single holder can exceed 30 s and a lifecycle op queued behind it answers `409` — correct (the agent IS busy). A credential DELETE's holder span is its two teardown RPCs (each bounded by `GATEWAY_RPC_TIMEOUT_MS`), so its wait plus that span is at most `lockWaitMs + 2 × 15 s` = ≤ 60 s at the default, inside `route.timeoutSeconds` (130 s) (#235). Chart-reachable through `agentRuntime.lockWaitMs` (nil-safe like `deleteTimeoutMs`). Route-timeout interaction (#179, #236): a CONTENDED lifecycle op adds its full wait in front of the delete/create steps — a contended DELETE is roughly `lockWaitMs + 2×deleteTimeoutMs + volume` (~130 s, covered by the 130 s default), while a contended recreate adds its create and two reads on top of the same delete legs (~180 s, NOT covered; raise `route.timeoutSeconds` on recreate-heavy installs) (the `route.timeoutSeconds` paragraph in the values block below carries the same arithmetic). |
+| `agentRuntime.lockWaitMs` | `AGENT_LOCK_WAIT_TIMEOUT_MS` | `30000` | How long a lifecycle/config operation (DELETE, start/stop/recreate, config PUT — #179), a credential POST (#176), a credential DELETE (#235, the same per-agent lock) or a network-request approval (#175, its OWN per-agent `network-approval:` key space, so an approval never queues behind a lifecycle holder) waits for the agent's per-agent lock before answering `409 agent_busy`; the 409'd operation is CANCELLED, not deferred — it never runs after the 409. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. 30 s is the chosen wait bound, not an RPC deadline: a lifecycle holder is bounded by one mutating RPC (`GATEWAY_RPC_CREATE_TIMEOUT_MS`), but a credential POST's holder spans a profile import and a provider create (each up to that deadline) plus database and ceiling work, so a single holder can exceed 30 s and a lifecycle op queued behind it answers `409` — correct (the agent IS busy). A credential DELETE's holder span is its three teardown RPCs — the provider detach from the agent's sandbox (#248), then the provider delete and the profile delete, each bounded by `GATEWAY_RPC_TIMEOUT_MS` — so its wait plus that span is at most `lockWaitMs + 3 × 15 s` = 30 s + 45 s = ≤ 75 s at the defaults, inside `route.timeoutSeconds` (130 s) (#235, #248). Raising `GATEWAY_RPC_TIMEOUT_MS` re-prices that worst case, so it must be re-checked against `route.timeoutSeconds`. Chart-reachable through `agentRuntime.lockWaitMs` (nil-safe like `deleteTimeoutMs`). Route-timeout interaction (#179, #236): a CONTENDED lifecycle op adds its full wait in front of the delete/create steps — a contended DELETE is roughly `lockWaitMs + 2×deleteTimeoutMs + volume` (~130 s, covered by the 130 s default), while a contended recreate adds its create and two reads on top of the same delete legs (~180 s, NOT covered; raise `route.timeoutSeconds` on recreate-heavy installs) (the `route.timeoutSeconds` paragraph in the values block below carries the same arithmetic). |
 
 ### `agentGateway.*` (#181)
 
@@ -144,11 +144,18 @@ console's own ServiceAccount namespace — leave it unset.
 | `agentGateway.rpcTimeoutMs` | `GATEWAY_RPC_TIMEOUT_MS` | `15000` | The per-call deadline on the console→gateway facade's read/list calls and the start/stop admission legs (connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout` header, which the gateway can enforce server-side). DELETE's sandbox-removal admission is NOT bounded here: it uses `agentRuntime.deleteTimeoutMs` (#236, so a slow controller admission is not misclassified), and a deadline abort on it scopes as 409 `lifecycle_outcome_unknown` while keeping the row and volume (#224). A deadline abort on the other mutating RPCs classifies as 409 `agent_busy` (outcome uncertain, no automatic second attempt); on a read it maps to the route's sanitized 5xx. The credential teardown prices one credential row at `2 ×` this value and the DELETE's budget admits only rows it can fund (#236). The two interactive exec streams stay unbounded by design. Accepted range: any positive integer — the backend fails loud at boot on `0` or an unparsable value. Nil-safe chart key: a release predating it renders nothing (backend default 15000). |
 | `agentGateway.rpcCreateTimeoutMs` | `GATEWAY_RPC_CREATE_TIMEOUT_MS` | `30000` | The per-call deadline on the facade's create/import/update calls (a provider import carries a profile body; a create provisions). Same contract, fail-loud and nil-safety as `rpcTimeoutMs` (backend default 30000). `deleteAndWait`'s admission and wait legs are both bounded by `agentRuntime.deleteTimeoutMs`; `route.timeoutSeconds` (130 s) covers `2 ×` that plus the volume/lock legs (#236). |
 
-### `agentLimits.*` (#139)
+### `agentLimits.*` (#139, #143)
+
+Both values are integers `0..10000` (`0` = no bound), as is the DB-only
+`maxRunningAgentsPerUser` in the same singleton. The chart has no values
+schema and no per-key guard here, so an out-of-range value still renders;
+the backend's env loader and dev-install both reject it at boot (the same
+enforcement posture as `agentLimits.maxPerUser` — #139).
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `agentLimits.maxPerUser` | `AGENT_MAX_PER_USER` | `5` | `POST /api/agents` answers `409 agent_limit_reached` once a non-admin caller owns this many agents. `0` = no cap. Members of `console.auth.adminGroup` are exempt (the namespace storage quota below still bounds them). Runtime adjustment by a portal admin is #141 — until then this is deploy-time only (re-run `install.sh console` / `helm upgrade`). |
+| `agentLimits.maxPerUser` | `AGENT_MAX_PER_USER` | `5` | `POST /api/agents` answers `409 agent_limit_reached` once a non-admin caller owns this many agents. `0` = no cap. Members of `console.auth.adminGroup` are exempt (the namespace storage quota below still bounds them). A `deleteData=false` volume is orphaned: its agent row — and this cap slot — is gone, so the kept volume is **not** counted here (the kept-volume bound below owns it), while its PVC still consumes `storageQuota.*` until it is purged. Since #94 this value is the **boot seed/fallback** of the DB `quotas` singleton, not the enforcement source: an administrator adjusts the live value at runtime in Administration → Quotas and the edit survives restarts (a restart with an unchanged env writes nothing). |
+| `agentLimits.maxKeptVolumesPerUser` | `AGENT_MAX_KEPT_VOLUMES_PER_USER` | `5` | #143 — `DELETE /api/agents/:id?deleteData=false` answers `409 kept_volume_limit_reached` — BEFORE anything is destroyed — once the agent OWNER's kept-volume ledger holds this many volumes. `0` = no bound. Admins are exempt for their OWN agents only: an admin deleting another user's agent is refused against that user's bound. `deleteData=true` is never refused. A kept volume is **not** counted by `maxPerUser` (a separate bound, by design). Pre-existing orphans (kept before this release, or purged outside the console) are not counted. Seed/fallback of the same `quotas` singleton (`updated_by IS NULL`), runtime-adjustable in Administration → Quotas — never deploy-time only. Nil-safe chart key: a release predating it renders nothing and the backend uses its compiled default `5`. |
 
 ### `networkPolicy.*` (#86, 9.3)
 
@@ -199,8 +206,8 @@ replay semantics own the retry.
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `storageQuota.enabled` | — (dev-install `STORAGE_QUOTA_ENABLED`) | `false` in the chart, `true` in dev-install | Renders a namespace `ResourceQuota` named `agents-jukebox-storage` capping PVC count and total requested storage. Off by default in the chart (a platform-admin opt-in — writing a `ResourceQuota` needs more than the namespace `admin` role; the console's own Role never requests `resourcequotas`, see `console-role.yaml`); dev-install turns it on by default. |
-| `storageQuota.persistentVolumeClaims` | — (dev-install `STORAGE_QUOTA_PVCS`) | `30` | Counts **every** PVC in the namespace, not just agent volumes — the PostgreSQL data PVC and the gateway's own data PVC count too (2 "infra" PVCs with the chart's current topology; an install upgraded from a release that still rendered `repos-pvc` also counts the orphaned claim), plus any PVC orphaned by `deleteData=false` (its row — and cap slot — is gone, but the PVC and its quota usage remain until a cluster admin reclaims it; see `agentLimits.*` above and ADR-010's amendment). Formula: `2 + maxPerUser × expected concurrent users + headroom`. Required when `storageQuota.enabled` is true — `helm template`/`install` fails loud if unset. |
-| `storageQuota.requestsStorage` | — (dev-install `STORAGE_QUOTA_STORAGE`) | `300Gi` | Same accounting, by requested storage: ~2Gi of infra PVCs (PostgreSQL 1Gi + gateway data 1Gi at their current sizes; an upgraded install also counts the orphaned `repos-pvc` 10Gi until it is deleted) plus `maxPerUser × expected concurrent users × agentVolumes.size`. Required when `storageQuota.enabled` is true. Must include a Kubernetes quantity suffix (`Mi`/`Gi`/`Ti`) — a bare number such as `300` is bytes, not gigabytes, and every subsequent agent-volume create would then fail; the chart's `storage-quota.yaml` `fail`s the render if the suffix is missing (dev-install's own validator checks the same shape). |
+| `storageQuota.persistentVolumeClaims` | — (dev-install `STORAGE_QUOTA_PVCS`) | `30` | Counts **every** PVC in the namespace, not just agent volumes — the PostgreSQL data PVC and the gateway's own data PVC count too (2 "infra" PVCs with the chart's current topology; an install upgraded from a release that still rendered `repos-pvc` also counts the orphaned claim), plus any PVC kept by `deleteData=false` (its agent row — and the agent cap slot — is gone, and #143 gives it a ledger row and a purge surface, but the PVC and its quota usage remain until its owner or an admin purges it; see `agentLimits.*` above and ADR-010's 2026-11-24 amendment). Formula: `2 + (maxPerUser + maxKeptVolumesPerUser) × expected concurrent users + headroom` — a user may hold `maxPerUser` live PVCs **plus** up to `maxKeptVolumesPerUser` kept ones. Required when `storageQuota.enabled` is true — `helm template`/`install` fails loud if unset. |
+| `storageQuota.requestsStorage` | — (dev-install `STORAGE_QUOTA_STORAGE`) | `300Gi` | Same accounting, by requested storage: ~2Gi of infra PVCs (PostgreSQL 1Gi + gateway data 1Gi at their current sizes; an upgraded install also counts the orphaned `repos-pvc` 10Gi until it is deleted) plus `(maxPerUser + maxKeptVolumesPerUser) × expected concurrent users × agentVolumes.size` (kept volumes included — a kept PVC holds its storage until purged). Required when `storageQuota.enabled` is true. Must be a positive whole number with a Kubernetes quantity suffix — the chart accepts `Ki`/`Mi`/`Gi`/`Ti`/`Pi`/`Ei` and `k`/`M`/`G`/`T`/`P`/`E`, and `storage-quota.yaml` `fail`s the render on a zero or fractional mantissa (`0Gi`, `0.5Gi`) as well as on a missing suffix; a bare number such as `300` is bytes, not gigabytes, and every subsequent agent-volume create would then fail. dev-install's own validator (`infra/dev-install/lib/common.sh`) accepts whole `Mi`/`Gi`/`Ti` only — deliberately narrower: the params file is not a Kubernetes manifest. |
 
 This object is chart-owned: `helm upgrade` re-renders it (shrinking or
 growing the quota), setting `storageQuota.enabled: false` and
@@ -516,6 +523,48 @@ automatic reseed on every pod start would mean a profile edit
 mid-rollout silently changes what's live for in-flight sandboxes with
 no operator in the loop; re-seeding stays a decision someone makes, not
 a side effect of a deploy.
+
+## Re-converging relayed credential profiles (#191)
+
+A console upgrade that changes the compiled `HARNESS_BINARIES` table
+(`packages/shared/src/harness-binaries.ts`) drifts every existing relayed
+credential's `aj-<uuid>` platform profile: the profile was composed at
+credential creation and nothing re-pushes it on its own. The same is true
+after a failed refresh. An admin harness `profileTemplate` PUT refreshes its
+harness's credential profiles automatically in the same request; the bulk
+repair is the ops command:
+
+```sh
+oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
+  node apps/backend/dist/ops/cli.js credential-profiles
+```
+
+It re-composes each credential profile from the stored row (`env_var`,
+`hosts`, the `aj-<uuid>` identity), the harness catalog's current template
+and the compiled binaries, then converges the gateway — content compare,
+`updatePlatformProfile` with the live `resourceVersion`, import only when a
+profile is missing. It prints
+`credential-profiles: updated N, imported N, unchanged N, failed N` plus the
+profile ids (never a body, a template or a value), warns on stderr with the
+harness, profile id and a short code for each failed row and for a
+`config_version` bump it could not write, exits 1 when any profile failed
+(re-running converges the remainder), takes no stdin and no flags, and
+is **never wired into startup** (the operator-invoked doctrine above applies).
+It never touches `m8-*`, `github-https` or the six committed profiles — only
+the credentials' own `aj-*` ids are in scope.
+
+A `profileTemplate`'s scalar fields **and `binaries` replace** the generated
+values when present (`credentials/profiles.ts`): an "addition-only" template
+edit must list the generated paths too, or the harness loses them from its
+allowlist (verified live 2026-11-25).
+
+A successful refresh bumps the owning agents' `config_version`, so the
+restart banner prompts a recreate: per the sandbox-create snapshot (W0
+probe, 2026-11-24) a refreshed profile applies to a running sandbox only at
+its next create/recreate. A credential whose refresh failed stays on the
+agent's credential list with `needsReEntry: true` (see
+[`api.md`](api.md#get-apiagentsidcredentials)); the user repairs it with the
+section's Replace action (delete + create re-enters the value).
 
 There is no equivalent step for agent sandboxes (#80, ADR-010
 amendment): an agent's create request is composed inline, from the
@@ -1075,6 +1124,203 @@ instance predates its registry row, so the window, not the read order,
 is the control. The dev-install wrapper is `ops_orphans` in
 `infra/dev-install/lib/ops.sh`; it is deliberately not part of
 `install.sh` or `verify`.
+
+## Operator runbook: kept volumes (#143)
+
+A **kept volume** is an agent PVC that survived its agent: `DELETE
+/api/agents/:id?deleteData=false` relabels the claim
+`agents-jukebox.io/orphaned=true` and strips the attachable label instead
+of deleting it, and records a row in the `agent_kept_volumes` ledger
+(migration `014`) — `pvc_name` (globally unique, `agent-<uuid>`),
+`owner_sub`, `agent_id`, `agent_name`, `kept_at`. The ledger row is what
+the console lists and what the per-user bound counts; it has **no foreign
+keys**, by design: it outlives the agent row written in the same request
+and must not cascade with a departed user's account.
+
+**The bound.** `DELETE …?deleteData=false` is refused with `409
+kept_volume_limit_reached` when the agent owner already keeps
+`maxKeptVolumesPerUser` volumes (default 5, `0` = no bound). The check runs
+inside the delete's per-agent lock and BEFORE anything is destroyed, so a
+refusal leaves the agent, its sandbox, its credentials and its PVC exactly
+as they were. `deleteData=true` is never refused — it is the in-modal
+remedy, besides purging a kept volume. The bound is the `quotas`
+singleton's third column, so an administrator changes it at runtime in
+Administration → Quotas (no Helm run; the chart/env value is only the boot
+seed).
+
+**Owner purge.** Agents → *Kept volumes* lists the caller's own ledger
+rows; the row's *Purge* button confirms, deletes that one PVC by name and
+removes the row. **Admin purge.** Administration → *Kept volumes* lists
+every owner's rows (with the raw `ownerSub` — look it up in Keycloak) and
+purges the same way. Purging is always one PVC by name through the
+backend's `agent-<uuid>` guard; the console Role has **no PVC `list`** and
+no route ever enumerates the namespace.
+
+**What the console cannot see.** PVCs kept before this release, or purged
+by hand, have no ledger row: they are neither listed nor counted. To find
+them, ask the cluster read-only:
+
+```sh
+kubectl get pvc -n <namespace> -l agents-jukebox.io/orphaned=true
+```
+
+**Stale rows.** If an operator deletes a kept PVC out of band
+(`kubectl delete pvc`), its ledger row survives and keeps holding a slot.
+That is conservative by design: the owner or an admin purges the row from
+the console (the purge treats the already-gone PVC as success, 404-as-OK)
+and the slot is freed. Never delete the row directly: purging is the
+supported path and it converges.
+
+**Ledger-insert failure.** The order is K8s-first: orphan PATCH → ledger
+INSERT (`ON CONFLICT (pvc_name) DO NOTHING`) → agent-row delete. If the
+INSERT fails (DB unavailable), the route answers `500 internal` with the
+agent row intact and the PVC already orphan-labelled; a retried delete
+re-runs the idempotent PATCH, the INSERT now succeeds, and exactly one
+ledger row exists. Do not "fix" it by deleting the row.
+
+**Concurrency residual.** The preflight count and the INSERT are separate
+statements and the lock is per agent (and per console process, #179), so
+*k* concurrent keep-data deletes of one owner's different agents can
+overshoot the bound by *k − 1* (the pair case: by one). This is documented
+and accepted (ADR-010 amendment 2026-11-24): a serializing per-owner lock
+cannot be held across a gateway teardown. It never affects the agent cap.
+
+**Cleanup expectations.** Kept volumes consume the namespace
+`storageQuota.*` until purged — a namespace approaching its PVC or storage
+limit should be triaged by purging kept volumes (owner or admin) before an
+operator deletes anything by hand. An admin's `deleteData=false` delete is
+exempt only for the admin's OWN agents; another user's kept volumes always
+count against that user.
+
+## Operator runbook: offboarding a departed user (#195)
+
+Disabling a Keycloak account stops new logins but does **not** stop a
+console session that has already been issued, and it never touches the
+departed user's agents. This runbook is the complete procedure:
+inventory by `sub`, stop and delete each agent (which is also the
+credential teardown), tidy the share rows that matter, and verify.
+There is **no owner transfer**: a departed user's agents are deleted, not
+re-homed (user decision 2026-11-06); re-creating one under a colleague is
+a create + share, never a transfer (no transfer path exists in this
+phase, `004-agents.sql:18`).
+
+**What disabling the user does and does not stop.** New logins stop; an
+already-issued console session does not. The session is a stateless
+signed JWT (HS256, `iss=agents-jukebox`, `aud=agents-jukebox-session`),
+default lifetime 8 h (`AUTH_SESSION_HOURS`, range 1..24), with no refresh
+and no server-side revocation list — expiry forces re-login
+(`adrs/ADR-011-users-ownership-sharing-admin.md:82-86`;
+`apps/backend/src/auth/session.ts:5-7`;
+`apps/backend/src/auth/config.ts:90-92`; `deployment.md` § Console login,
+`console.auth.sessionHours`). The
+claims carry the user's `sub` and `groups`
+(`apps/backend/src/auth/session.ts:11-16`), and admin is computed per
+request from the `groups` claim (`isAdmin` `:18-20`; `callerFromRequest`
+`apps/backend/src/agents/access.ts:286-295`). So a departed **admin**
+keeps admin rights — including the Agents page's owner filter and every
+agent — until the session expires, and an ordinary departed user can
+still create agents in their own name. Remove the user from the admin
+group in Keycloak **and** disable the account, then either wait out the
+session window or use the hard stop below.
+
+**Hard stop (every session re-logs in).** Rotate the console's
+session-signing Secret (`console.auth.sessionSecret.{secretName,secretKey}`,
+the `AUTH_SESSION_SECRET_PATH` key — `apps/backend/src/auth/config.ts:84-88`;
+mount `infra/helm/agents-jukebox/templates/console-deployment.yaml:356-364`).
+It is read once at process start (`apps/backend/src/index.ts:60`), so the
+rotation takes effect on the next console rollout/restart; **every**
+console session in the realm becomes invalid at that moment and everyone
+logs in again. Rotate only when the window cannot be waited out.
+
+### Step 1 — inventory the departed user's agents
+
+Console → **Agents** as an admin → enter the departed user's Keycloak
+`sub` in **Filter by owner sub** → **Filter**. The `sub` is in the
+Keycloak admin console under Users → the user → ID; the cards also print
+`Owner: <sub>` (`apps/frontend/src/components/AgentCard.tsx:89-91`). The
+filter is an exact match and applies to the `total`/truncation notice
+(`docs/architecture/api.md` § `GET /api/agents`), so the filtered count is
+the inventory. A truncated notice means more than `AGENTS_LIST_MAX` (500,
+`packages/shared/src/agents.ts:111`) are owned: delete the batch shown,
+then re-apply the filter — deleted agents drop out of the next filtered
+read.
+
+### Step 2 — stop, then delete each agent with its data
+
+Stop each agent first (Start/Stop on the card): the harness pod goes
+away and any open terminal session ends with it. Then **Delete** with
+**Also delete the agent's data** checked
+(`apps/frontend/src/components/DeleteAgentModal.tsx:57`) —
+`DELETE /api/agents/:id?deleteData=true`. One request, under the
+per-agent lock: removes the sandbox
+(`apps/backend/src/agents/routes.ts:1360`) → releases each relayed
+credential's provider and profile at the gateway (#176/#224, both
+`allowMissing` so a retry converges, `routes.ts:1397-1426`) → removes the
+PVC (`:1434`) → deletes the row, cascading `agent_credentials`
+(`006-agent-config.sql:31`) and `agent_shares` (`004-agents.sql:31`) →
+closes the agent's registered terminal sockets (#150, `routes.ts:1500`)
+→ `204` (`:1511`).
+
+`deleteData=false` is wrong here: it keeps the PVC as an
+`orphaned`-labelled volume (`routes.ts:1436-1440`, with a ledger row at
+`:1468-1484`) that occupies one of the departed owner's kept-volume slots
+and then needs an administrator to purge it (Administration → *Kept
+volumes*) — data left behind with no user to claim it. **Do not delete
+credentials by hand first** — the agent DELETE converges sandbox +
+provider + row in one request. A credential DELETE on an agent that still
+has a sandbox is no longer broken (#248 detaches the provider first), but
+it clears that one credential only and leaves the sandbox and the row in
+place — an extra step and an extra window, never a shortcut.
+
+### Step 3 — group shares
+
+Each of the departed user's agents' share rows cascade away with its
+delete (`004-agents.sql:31`), so colleagues who reached an agent through
+a user or group share lose it at that moment. The reverse direction —
+other users' agents shared **with** the departed `sub` — goes inert on
+its own; tidy it only if they were the sole recipient, via the agent's
+Sharing tab (an owner or admin may replace shares,
+`apps/backend/src/agents/routes.ts:1525-1546`). A share granted to a
+Keycloak **group** is not the user's: no action while the group exists;
+if the whole group is leaving, remove it in Keycloak and each share row
+naming it becomes inert (their removal is per-agent cleanup).
+
+### Step 4 — shared volumes are not theirs
+
+A shared-mode agent's registered PVC is never deleted or relabelled by an
+agent delete (`routes.ts:1427-1431`; ADR-010): other agents use it.
+Leave the registry alone; an admin removes an entry only when the volume
+itself is going away.
+
+### Step 5 — verify
+
+Re-run the orphan sweep dry run from the console pod (the command and
+output shape are in
+[§ Operator runbook: orphaned relay providers](#operator-runbook-orphaned-relay-providers-176);
+dry run prints candidates and exits 1 when any exist, 0 when clean):
+
+```sh
+oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
+  node apps/backend/dist/ops/cli.js orphans
+```
+
+A non-empty result means a delete failed midway — fix the gateway,
+re-run the agent delete (both sides are `allowMissing` and converge), then
+the dry run again. Finally re-apply the filter after the session window
+(or after the rotation): it must answer an empty list. A new agent there
+means the departed user's session was still alive and created one.
+
+### Step 6 — the `users` row stays
+
+The `users` row is a login stub and `agents.owner_sub` references it
+(`004-agents.sql:10,18`); nothing in the console deletes users, and a
+manual delete before the agents would fail the FK. A re-hire reuses the
+same `sub` — do not touch it.
+
+**Not in this runbook:** owner transfer. A departed user's agents are
+deleted, not re-homed (user decision 2026-11-06); re-creating one under a
+colleague is a create + share, never a transfer — there is no transfer
+path and none is planned.
 
 ## Fresh-cluster gotchas
 

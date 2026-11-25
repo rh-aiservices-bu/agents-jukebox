@@ -1,4 +1,14 @@
 {{- if .Values.route.enabled }}
+{{- /* #140 (B3/D5): guard, not derivation — the Route must outlast the
+       create + Bound wait + one in-flight GET + rollback. A bind-timeout
+       raise that makes that impossible fails the render here instead of
+       shipping a Route that 504s a create the backend completes; the
+       create/GET/rollback margin stays manual in the values.yaml formula. */}}
+{{- $routeTimeoutSeconds := .Values.route.timeoutSeconds | default 130 | int }}
+{{- $bindTimeoutMs := .Values.agentVolumes.bindTimeoutMs | default 60000 | int }}
+{{- if lt (mul $routeTimeoutSeconds 1000) $bindTimeoutMs }}
+{{- fail (printf "route.timeoutSeconds (%ds) must be >= agentVolumes.bindTimeoutMs (%dms): the Route's server timeout must outlast POST /api/agents' create + Bound wait + one in-flight GET + rollback (formula in values.yaml route.timeoutSeconds)" $routeTimeoutSeconds $bindTimeoutMs) }}
+{{- end }}
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:

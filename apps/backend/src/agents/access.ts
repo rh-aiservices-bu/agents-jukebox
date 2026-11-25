@@ -48,6 +48,30 @@ export const RUNNING_LIMIT_REACHED = (limit: number): AgentErrorBody =>
     'running_limit_reached',
     `the agent owner has the maximum of ${limit} agents running; stop one to start another`,
   );
+// #143 — the kept-volume bound: 409, owner-scoped, self-resolvable by
+// purging a kept volume or deleting this agent's data. Owner wording mirrors
+// RUNNING_LIMIT_REACHED: an admin deleting someone else's agent is refused
+// against the OWNER's bound.
+export const KEPT_VOLUME_LIMIT_REACHED = (limit: number): AgentErrorBody =>
+  agentError(
+    'kept_volume_limit_reached',
+    `the agent owner already keeps the maximum of ${limit} volumes; purge a kept volume or delete this agent's data instead`,
+  );
+
+// Purge: one body for "not yours", "unknown" and "malformed" — the
+// agent_not_found convention (:24).
+export const KEPT_VOLUME_NOT_FOUND: AgentErrorBody = agentError(
+  'kept_volume_not_found',
+  'kept volume not found',
+);
+
+// Deliberately NOT `volume_delete_failed`: that code's message says "the
+// agent was not deleted", which is false here (api.md keeps one meaning per
+// code).
+export const KEPT_VOLUME_DELETE_FAILED: AgentErrorBody = agentError(
+  'kept_volume_delete_failed',
+  'the kept volume could not be deleted; it is still listed',
+);
 // #90 — the create-path mirror of the admin's `enabled` curation (invariant
 // 8: the UI hides a disabled harness AND the backend refuses it). Existing
 // agents on a disabled harness still start; only new creates are refused.

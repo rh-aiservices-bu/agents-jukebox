@@ -60,6 +60,12 @@ opening a terminal is an operable action, not a management one. See the
 [ADR-011 amendment](adrs/ADR-011-users-ownership-sharing-admin.md) for
 why.
 
+The kept-volume routes (#143) are NOT by-agent routes: `GET
+/api/kept-volumes` is caller-scoped (any session, the caller's own ledger
+rows), `DELETE /api/kept-volumes/:pvcName` is owner-or-admin on the
+ledger row itself, and `GET /api/admin/kept-volumes` is `requireAdmin` —
+see the route sections below.
+
 ## Routes
 
 ### `GET /api/agents`
@@ -73,8 +79,22 @@ An admin sees every agent (`listAllAgents`), role `owner` on their own
 agents and `admin` on the rest; anyone else sees their own and
 shared-with agents (`listVisibleAgents`), role `owner` or `shared`.
 `total` is the untruncated count of agents the caller may see (a
-`SELECT COUNT` over the same visibility predicate); `truncated` is
+`SELECT COUNT` over the same visibility predicate — with an admin
+`owner` filter, the count of that owner's agents); `truncated` is
 `total > agents.length`.
+
+An admin may narrow the list with `?owner=<sub>` — an exact match on the
+agent's Keycloak user `sub` (no trimming on the wire; the UI trims before
+it sends). It applies to both `agents` and `total` (the pair shares one
+predicate), so a filtered list never carries an unfiltered count. A `sub`
+that owns nothing and a `sub` that does not exist answer the same
+`{ agents: [], total: 0, truncated: false }` (200 — never a 404 and
+never an existence probe). A non-admin's `owner` is ignored entirely:
+valid, empty, repeated and over-long values answer the same body as the
+request without the param (a 400 would confirm an admin-only shape, and
+the non-admin list already answers the caller's own scope). There is no
+"list owners" surface: admin cards print `Owner: <sub>` and the Keycloak
+admin console is the source of the `sub`.
 
 The list is capped at `AGENTS_LIST_MAX` (500). `?limit=N` may lower it:
 absent → the server cap; a value above the cap clamps to it; a
@@ -111,7 +131,8 @@ yet: the reported tier resolves a stale volatile state to `null`,
 never to a stale object, and the manifest tier's projection does not
 set the field; the UI handles it defensively).
 
-Errors: 401 (gate); 400 `invalid_limit`; 500 `internal`. The
+Errors: 401 (gate); 400 `invalid_limit`; 400 `invalid_owner` (admin
+only, before any store read); 500 `internal`. The
 200-never-fails degradation is unchanged: a failed status projection
 answers 200 — with the last-known statuses when the cache holds one
 (a warm refresh failure, ≤ 3 s stale nominally, stale for the whole
@@ -199,8 +220,10 @@ load-bearing enforcement of the admin policy on credential hosts, not
 defense-in-depth (ADR-012 Amendment 2026-11-12). `allowed` = ceiling
 membership; attach is per-row all-or-nothing — a mixed credential row
 reports the admitted host `allowed: true` while recreate drops the whole
-row (#177). Credential rows are re-evaluated at the next recreate; live
-regeneration is #191.
+row (#177). Credential rows are re-evaluated at the next recreate; #191's
+profile regeneration refreshes a credential's platform profile after a
+catalog-template change or an ops converge, but it never re-evaluates a
+stored row against a tightened ceiling.
 `network.globalAllowSource` says where the ceiling came from:
 `database` = the admin-saved global policy (`/api/admin/network-policy`),
 `env` = the deployment default (`AGENT_NETWORK_GLOBAL_ALLOW`) or no wired
@@ -545,12 +568,39 @@ after the 409, and a retry starts fresh — #179); 500.
 
 Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
 `deleteData` is required, exactly `true` or `false`: `true` deletes the
-agent's PVC; `false` keeps it, labeled `agents-jukebox.io/orphaned=true`
-and stripped of the attachable label, for a cluster admin to reclaim
-later (#79). A registered shared PVC is NEVER deleted or relabeled by an
-agent delete (#92, the ADR-010 amendment): the volume step touches only
-the agent's own `volume_name` — the shared claim is other agents'
-storage too, and it survives with its registry row.
+agent's PVC; `false` keeps it (#79/#143): the PVC is labeled
+`agents-jukebox.io/orphaned=true` and stripped of the attachable label, the
+kept volume is recorded in the `agent_kept_volumes` ledger, and its owner
+(or an administrator) can list and purge it afterwards — see `GET
+/api/kept-volumes` below. The console still cannot enumerate orphaned PVCs
+out of band (the Role has no PVC `list`), so volumes kept before this
+version are neither listed nor counted. A registered shared PVC is NEVER
+deleted or relabeled by an agent delete (#92, the ADR-010 amendment): the
+volume step touches only the agent's own `volume_name` — the shared claim
+is other agents' storage too, and it survives with its registry row.
+
+**The kept-volume bound (#143).** A `deleteData=false` delete is refused
+with `409 kept_volume_limit_reached` when the AGENT OWNER already keeps
+`maxKeptVolumesPerUser` volumes (the `quotas` singleton's third limit,
+default 5, `0` = no bound; adjust it at `PUT /api/admin/quotas`). The
+check is a PREFLIGHT inside the per-agent lock, before anything is
+destroyed: on refusal the agent row, its sandbox, every credential and
+the PVC are untouched (no sandbox removal, no teardown, no relabel) — the
+caller can only resolve it by purging a kept volume or deleting this
+agent with `deleteData=true`. The count is the owner's, never the
+caller's, and it never includes the volume this delete is about to keep:
+a retried delete is guaranteed never to be refused by the ledger row its
+own failed attempt wrote. An admin is exempt for their OWN agents only
+(an admin deleting someone else's agent is refused against that user's
+bound). `deleteData=true` is never refused. A failed quotas or kept-count
+read fails closed (500), never an unbounded delete. Order on an accepted
+delete is K8s-first: the PVC is orphan-labeled, then the ledger row is
+inserted (`ON CONFLICT (pvc_name) DO NOTHING`), then the agent row is
+deleted; a ledger-insert failure is a 500 with the agent row intact while
+the orphan patch is idempotent, so a retried delete converges (the
+operator runbook names it). A stale ledger row after an out-of-band PVC
+delete keeps holding a slot until purged — purge treats an already-gone
+PVC as success.
 
 Success: 204, empty body.
 
@@ -594,6 +644,10 @@ agent, stranger, or the row vanished between the lookup and the delete
 — including a concurrent lifecycle operation that committed while this
 delete waited for the lock, #179); 403
 `agent_owner_required`; 400 `invalid_delete_data`; 409
+`kept_volume_limit_reached` (#143 — the agent owner already keeps the
+maximum kept volumes; nothing was touched: the sandbox, the credentials,
+the PVC and the agent row are unchanged; only a `deleteData=false` delete
+is refused); 409
 `agent_busy` (another lifecycle/config operation held this agent's
 lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; the delete's queued work is
 CANCELLED, not deferred — a 409 means the delete did not happen and it
@@ -618,6 +672,53 @@ row, the volume and every credential row survive and a retry converges
 (#176/#236); 502 `volume_delete_failed`
 (issue #79: the volume could not be deleted or relabeled; the agent is
 not deleted); 500.
+
+### `GET /api/kept-volumes` (#143)
+
+Who: any session (the global gate only). The caller's OWN kept volumes —
+the `agent_kept_volumes` ledger rows whose `owner_sub` is the session's
+sub, newest first. An admin sees their own rows here too; the cross-owner
+list is `GET /api/admin/kept-volumes`.
+
+Success: 200 `KeptVolumeListResponse` (`packages/shared/src/agents.ts`):
+`{ volumes: KeptVolume[] }` — each `{ pvcName, agentId, agentName,
+ownerSub, keptAt }`. `agentName` is the name the agent had at deletion (a
+label, not a key); there is no size. Volumes kept before this version
+have no ledger row and are not listed. A volume whose PVC was deleted out
+of band keeps its row, stays listed and holds a slot until purged;
+purging frees the slot without touching a PVC.
+
+Errors: 401; 500.
+
+### `DELETE /api/kept-volumes/:pvcName` (#143)
+
+Who: the row's owner or an administrator — the target is a LEDGER ROW, not
+an agent, so `loadAgentForUser` does not apply. The `:pvcName` must be a
+canonical `agent-<uuid>` name; the route refuses anything else before any
+database or Kubernetes call, and `volumes.remove`'s own
+`assertAgentVolumeName` is the second (and only remaining) barrier between
+a stored string and a namespace-wide PVC `DELETE`. The console Role has no
+PVC `list` and this route never gains one.
+
+Order: the PVC is deleted first (through the same primitive the agent
+delete uses), then the ledger row. A Kubernetes failure keeps the row and
+answers 502, so a retry converges; `remove` treats an already-gone PVC
+(404) as success, so purging a stale row after an out-of-band
+`kubectl delete pvc` frees the slot with no PVC to delete.
+
+Five callers: malformed name, unknown name, another user's row (stranger),
+a shared user and a group member of the (now deleted) agent all get the
+SAME byte-identical `404 kept_volume_not_found` — a share is a grant on
+the agent row, which is gone in the same request that wrote the ledger
+row, so a former shared user has no claim on the kept data. Unauthenticated
+is 401 from the global gate.
+
+Success: 204, empty body.
+
+Errors: 401; 403 `origin_mismatch` (unsafe method, global gate); 404
+`kept_volume_not_found` (unknown, malformed or not yours); 502
+`kept_volume_delete_failed` (the PVC could not be deleted; the row is
+still listed); 500.
 
 ### `POST /api/agents/:id/start`
 
@@ -796,10 +897,30 @@ Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner:
 false })`.
 
 Success: 200 `AgentCredential[]` (`packages/shared/src/agents.ts`) —
-`{ id, name, envVar, hosts, createdAt }`, ordered `createdAt, name`.
-The list is the reference rows only: the gateway-side provider name and
-the credential value are never returned (`AgentCredential` carries no
-`providerName` and no `value` field — pinned by a unit test).
+`{ id, name, envVar, hosts, createdAt, needsReEntry? }`, ordered
+`createdAt, name`. The list is the reference rows only: the gateway-side
+provider name and the credential value are never returned
+(`AgentCredential` carries no `providerName` and no `value` field — pinned
+by a unit test).
+
+`needsReEntry` (#191) is **derived at read time**, never stored: the live
+platform profile of each credential (`aj-<uuid>`) is compared by content
+(ignoring `resourceVersion`) against the profile the current composition
+would generate (the stored row + the harness catalog's profile template +
+the compiled `HARNESS_BINARIES`). Three states:
+
+- `true` — the live profile drifted or is missing; the credential cannot
+  work and the user must replace it (delete + create re-enters the value),
+  or an operator converges (`ops/cli.js credential-profiles`).
+- `false` — the live profile is in sync.
+- **absent** — the derivation did not run.
+
+A platform-profile or harness-catalog read failure answers **200** with the
+rows unmarked and one warn (never a 500 — the reference rows stay readable
+during a gateway outage); the next successful list corrects the marker. Zero
+credentials make no gateway call. Cost: one paginated platform-profile list
+per non-empty read — no write, no cache. A failed refresh is signalled by
+this marker plus an ids-only log line, never by `restartRequired` alone.
 
 Errors: 401; 404 `agent_not_found`; 500.
 
@@ -845,7 +966,8 @@ auth re-run). A create queued past `AGENT_LOCK_WAIT_TIMEOUT_MS` answers
 (#176).
 
 Success: 201 `AgentCredential` (`{ id, name, envVar, hosts,
-createdAt }` — no `value`, no `providerName`).
+createdAt }` — no `value`, no `providerName`, and no `needsReEntry`: the
+derived marker exists only on the list response, #191).
 
 Rotation = delete + create (no rotate endpoint, no provider update
 path — `infra/dev-install/providers.md` § 4b is operator-only).
@@ -880,22 +1002,33 @@ provider create failed; the row and any gateway state are compensated);
 
 Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
 
-Removes provider → profile → row, in that order: the row is deleted
-last, so any failure leaves it and every DELETE is retryable (both
-gateway deletes are allowMissing, so a retry after a recreate
-converges). The write bumps `config_version` so `restartRequired`
-becomes true.
+Removes the credential in this order — detach the provider from the agent's
+sandbox, then provider → profile → row: the row is deleted last, so any
+failure leaves it and every DELETE is retryable (the two gateway deletes are
+allowMissing and the detach is idempotent, so a retry after a recreate
+converges). The write bumps `config_version` so `restartRequired` becomes
+true.
 
-The gateway (OpenShell 0.1.5) refuses `DeleteProvider` for a provider an
-existing sandbox still references — a running *or* stopped sandbox — with
-`FAILED_PRECONDITION` ("provider … is attached to sandbox(es)"), so on
-such an agent the teardown stops at the provider and answers the fixed
-502 `credential_delete_failed` with the row intact; the retry converges
-only once the sandbox is gone (agent delete, or a recreate that no longer
-attaches the credential). Verified live 2026-11-24 (M14 live sweep, the
-credential row intact and the same 502 on retry); the agent DELETE path is
-unaffected because it stops and removes the sandbox before releasing the
-providers.
+The detach (`DetachSandboxProvider`, #248) names the agent row's
+`sandboxName` and is persisted but **not** installed into a running sandbox:
+the credential stops applying at the sandbox's next create/recreate — its
+network grant is composed into the sandbox policy, not the provider — never
+live in place (verified live 2026-11-24). A sandbox that no longer exists
+answers `NOT_FOUND` and a provider that was never attached answers
+`detached: false`; both count as success and the teardown continues.
+`DeleteProvider` then succeeds immediately for a running or stopped sandbox
+(no revocation wait; verified live 2026-11-24, running *and* stopped). A
+detach the gateway refuses (`FAILED_PRECONDITION`, e.g. a lingering suspended
+CR) is a real failure: the fixed 502 `credential_delete_failed` with the row
+intact and one `step: 'detach'` error log. The retry converges once the
+refusing sandbox is gone: the agent `DELETE` removes it (before releasing the
+providers), so a later attempt's detach answers `NOT_FOUND` and succeeds. A
+recreate is not that path — it always yields a sandbox for the row, whose
+generated `sandboxName` is fixed for the row's life.
+A detach that reaches its RPC deadline answers the same 502
+(`code: 'aborted'`) and converges on retry — the detach is idempotent. The
+agent DELETE path is unaffected: it removes the sandbox before releasing the
+providers, so it passes no sandbox name and never detaches.
 
 The delete joins the agent's per-agent lifecycle/config lock (#235):
 the lock is acquired after the authorization lookup and before the row
@@ -916,7 +1049,9 @@ agent's credential"); 409 `agent_busy` (the lock wait expired — nothing
 was written; ordering note: the lock is acquired after authorization and
 before the row read, so a queued delete answers `409` in preference to a
 `404` it would otherwise return); 502 `credential_delete_failed` ("the
-credential is still listed" — the row is kept); 500.
+credential is still listed" — the row is kept; the failed leg — the sandbox
+detach, the provider delete or the profile delete — is named by the error
+log's `step`); 500.
 
 ### `GET /api/agents/:id/shared-providers` (#92)
 
@@ -1058,6 +1193,21 @@ A catalog edit applies to the agent's NEXT create or recreate: a running
 sandbox keeps its image/resources until it is recreated, and the edit does
 not flip `restartRequired` (that flag tracks `agent_config` writes, not the
 catalog). The `/sandbox` volume is untouched either way.
+
+An effective `profileTemplate` change (#191) is the one catalog edit that
+reaches existing credentials: after the DB update commits, the route
+re-composes every existing credential profile of that harness (the stored
+row + the new template + the compiled `HARNESS_BINARIES`) and converges the
+gateway — content compare, `updatePlatformProfile` with the live
+`resourceVersion`, import only when the profile is missing. A refreshed
+profile bumps its owning agent's `config_version` (once per agent per run;
+the usual `restartRequired` + recreate prompt), because a profile is
+installed into a sandbox at create/recreate; a failed row is logged
+ids-only and left for the derived `needsReEntry` marker and the next
+converge. The answer stays the stored catalog row — there is no refresh
+report field, and a refresh failure never fails the PUT (the catalog edit
+landed). A `profileTemplate` value equal to the stored one triggers
+nothing.
 
 Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 404
 `harness_not_found` (a key outside the fixed five can never exist); 400
@@ -1218,19 +1368,22 @@ for a non-admin BEFORE resolving the agent: the error is identical for a
 known and an unknown id, so a non-admin cannot probe id existence through
 the admin surface.
 
-### `GET /api/quotas` (#94)
+### `GET /api/quotas` (#94, #143)
 
 Who: any session (the global gate only). The caller's own view of the
-per-user limits (#94): the `quotas` singleton's two values plus the
-caller's own usage — one `listOwnedAgents` read and one `statusMap()`
-projection (a ≤ 3 s cache; see [Status projection](#status-projection-80);
-`running`/`starting` count as running; the ADR-010 #80 rule: status is
-never stored).
+per-user limits (#94/#143): the `quotas` singleton's three values plus the
+caller's own usage — one `listOwnedAgents` read, one `countKeptVolumes`
+read and one `statusMap()` projection (a ≤ 3 s cache; see
+[Status projection](#status-projection-80); `running`/`starting` count as
+running; the ADR-010 #80 rule: status is never stored).
 
 Success: 200 `QuotasUsage` (`packages/shared/src/quotas.ts`):
-`maxAgentsPerUser`, `maxRunningAgentsPerUser` (`0 = no cap`), `ownedAgents`
-(rows the caller owns; shared agents never count) and `runningAgents` (the
-caller's owned agents projected `running`/`starting`).
+`maxAgentsPerUser`, `maxRunningAgentsPerUser`, `maxKeptVolumesPerUser`
+(`0 = no cap`), `ownedAgents` (rows the caller owns; shared agents never
+count), `runningAgents` (the caller's owned agents projected
+`running`/`starting`) and `keptVolumes` (the caller's own
+`agent_kept_volumes` rows — a live count of the kept bound's usage, the
+`deleteData=false` deletes included).
 
 Errors: 401; 500 (a failed quotas read, or a status sweep with no
 cached map — a cold failure is fail-loud: an unknown usage number would
@@ -1241,25 +1394,48 @@ for up to the sweep's duration. There is no poll: the next
 sweeps fresh as soon as the gateway recovers; until then the served
 `runningAgents` can stay stale (#183's single-flight cache).
 
-### `PUT /api/admin/quotas` (#94)
+### `PUT /api/admin/quotas` (#94, #143)
 
 Who: administrator (`preHandler: app.requireAdmin`). Updates the `quotas`
-singleton (migration `009`, the `AGENT_MAX_PER_USER` supersession — the env
-stays the seed/fallback while `updated_by IS NULL`, so an admin edit
-survives restarts and a later env change never clobbers it).
+singleton (migration `009`, the `AGENT_MAX_PER_USER` supersession; migration
+`014` added `max_kept_volumes_per_user` — the env stays the seed/fallback
+while `updated_by IS NULL`, so an admin edit survives restarts and a later
+env change never clobbers it).
 
-Request JSON `UpdateQuotasRequest`: `maxAgentsPerUser` and/or
-`maxRunningAgentsPerUser`, each an integer 0..10000 (`0 = no cap`; at least
-one field; unknown fields refused).
+Request JSON `UpdateQuotasRequest`: `maxAgentsPerUser`,
+`maxRunningAgentsPerUser` and/or `maxKeptVolumesPerUser`, each an integer
+0..10000 (`0 = no cap`; at least one field; unknown fields refused). A
+field-only PUT keeps the others (the partial-patch contract).
 
-Success: 200 `QuotasSettings` (the two limits). The write stamps
+Success: 200 `QuotasSettings` (the three limits). The write stamps
 `updated_by` with the session's sub and moves `updated_at`; it takes effect
-immediately (the next create/start reads the row — no restart, no
-`restartRequired`, which tracks `agent_config` writes only).
+immediately (the next create/start/keep-data delete reads the row — no
+restart, no `restartRequired`, which tracks `agent_config` writes only).
 
 Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 `invalid_body` / `invalid_max_agents_per_user` /
-`invalid_max_running_agents_per_user`; 500.
+`invalid_max_running_agents_per_user` /
+`invalid_max_kept_volumes_per_user`; 500.
+
+### `GET /api/admin/kept-volumes` (#143)
+
+Who: administrator (`preHandler: app.requireAdmin`; 403 `forbidden` before
+any store read, identical for every caller). Every owner's
+`agent_kept_volumes` ledger rows, newest first — a database-table read,
+NEVER a Kubernetes PVC list (the console Role has no `list` verb on
+`persistentvolumeclaims`).
+
+`?limit=` goes through the shared list parser (default and clamp
+`AGENTS_LIST_MAX` = 500; anything that is not a positive integer → 400
+`invalid_limit`); the route reads `limit + 1` rows so `truncated` is exact.
+
+Success: 200 `KeptVolumeListResponse`: `{ volumes, truncated }` —
+`truncated: true` means more rows exist than fit in this list. `ownerSub`
+is shown per row because the ledger stores no username (the
+Administration page displays the raw sub; look it up in Keycloak).
+
+Errors: 401; 403 `forbidden` (a non-admin gets this BEFORE `invalid_limit`
+is evaluated); 400 `invalid_limit`; 500.
 
 ### `GET /api/admin/shared-providers` (#92)
 

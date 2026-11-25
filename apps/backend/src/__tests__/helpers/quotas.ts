@@ -7,7 +7,10 @@
 // `updates` to assert the admin write.
 
 import type { QuotasStore } from '../../admin/store.js';
-import { DEFAULT_MAX_AGENTS_PER_USER } from '../../agents/limits.js';
+import {
+  DEFAULT_MAX_AGENTS_PER_USER,
+  DEFAULT_MAX_KEPT_VOLUMES_PER_USER,
+} from '../../agents/limits.js';
 import {
   DEFAULT_MAX_RUNNING_AGENTS_PER_USER,
   type Quotas,
@@ -24,7 +27,9 @@ export interface MemoryQuotasStore extends QuotasStore {
 }
 
 export function createMemoryQuotasStore(
-  initial?: Partial<Pick<Quotas, 'maxAgentsPerUser' | 'maxRunningAgentsPerUser'>>,
+  initial?: Partial<
+    Pick<Quotas, 'maxAgentsPerUser' | 'maxRunningAgentsPerUser' | 'maxKeptVolumesPerUser'>
+  >,
 ): MemoryQuotasStore {
   let now = Date.parse('2026-01-01T00:00:00.000Z');
   const store: MemoryQuotasStore = {
@@ -32,6 +37,7 @@ export function createMemoryQuotasStore(
       maxAgentsPerUser: initial?.maxAgentsPerUser ?? DEFAULT_MAX_AGENTS_PER_USER,
       maxRunningAgentsPerUser:
         initial?.maxRunningAgentsPerUser ?? DEFAULT_MAX_RUNNING_AGENTS_PER_USER,
+      maxKeptVolumesPerUser: initial?.maxKeptVolumesPerUser ?? DEFAULT_MAX_KEPT_VOLUMES_PER_USER,
       updatedBy: null,
       updatedAt: null,
     },
@@ -47,6 +53,7 @@ export function createMemoryQuotasStore(
       store.row = {
         maxAgentsPerUser: input.maxAgentsPerUser ?? store.row.maxAgentsPerUser,
         maxRunningAgentsPerUser: input.maxRunningAgentsPerUser ?? store.row.maxRunningAgentsPerUser,
+        maxKeptVolumesPerUser: input.maxKeptVolumesPerUser ?? store.row.maxKeptVolumesPerUser,
         updatedBy,
         updatedAt: new Date(now).toISOString(),
       };

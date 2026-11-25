@@ -8,6 +8,7 @@ export {
 export {
   AgentCredentialLimitError,
   AgentCredentialNameTakenError,
+  type AgentCredentialRefreshRow,
   type AgentCredentialRowInput,
   deleteAgentCredential,
   getAgentCredential,
@@ -15,6 +16,7 @@ export {
   insertAgentCredentialWithinLimit,
   listAgentCredentialProviderNames,
   listAgentCredentials,
+  listAgentCredentialsWithHarness,
   listAllAgentCredentialProviderNames,
 } from './agent-credential-store.js';
 export {
@@ -40,6 +42,7 @@ export {
   type AgentWithShares,
   bumpAgentGeneration,
   type CreateAgentInput,
+  countAgentsByOwner,
   countAllAgents,
   countVisibleAgents,
   createAgent,
@@ -49,6 +52,7 @@ export {
   getAgent,
   getAgentWithShares,
   listAgentShares,
+  listAgentsByOwner,
   listAllAgents,
   listOwnedAgents,
   listVisibleAgents,
@@ -89,6 +93,15 @@ export {
   type UpdateHarnessRowInput,
   updateHarness,
 } from './harness-store.js';
+export {
+  countKeptVolumes,
+  deleteKeptVolume,
+  getKeptVolume,
+  listAllKeptVolumes,
+  listKeptVolumes,
+  type RecordKeptVolumeInput,
+  recordKeptVolume,
+} from './kept-volume-store.js';
 export {
   consumeOAuthState,
   deleteExpiredOAuthStates,

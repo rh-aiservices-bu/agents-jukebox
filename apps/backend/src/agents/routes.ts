@@ -23,7 +23,7 @@ import type {
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/index.js';
 import type { TicketStore } from '../auth/tickets.js';
-import { teardownCredentialProvider } from '../credentials/teardown.js';
+import { type TeardownStep, teardownCredentialProvider } from '../credentials/teardown.js';
 import {
   AgentLimitReachedError,
   AgentNameTakenError,
@@ -58,6 +58,7 @@ import {
   agentError,
   callerFromRequest,
   HARNESS_DISABLED,
+  KEPT_VOLUME_LIMIT_REACHED,
   type LoadAgentForUser,
   RUNNING_LIMIT_REACHED,
   SANDBOX_NAME_CONFLICT,
@@ -76,6 +77,7 @@ import {
   DELETE_BUDGET_DEFAULT_MS,
   DELETE_CALL_BOUND_DEFAULT_MS,
 } from './delete-budget.js';
+import { registerKeptVolumeRoutes } from './kept-volume-routes.js';
 import type { AgentLimits } from './limits.js';
 import type { PendingNetworkRequestCounts } from './network-request-counts.js';
 import { resolvePresence } from './presence/resolve.js';
@@ -91,6 +93,7 @@ import {
   parseCreateAgentBody,
   parseDeleteData,
   parseListLimit,
+  parseOwnerFilter,
   parseReplaceSharedProvidersBody,
   parseReplaceSharesBody,
   parseUpdateAgentBody,
@@ -193,7 +196,10 @@ export interface AgentRouteDeps {
   // compiling; ABSENT = the pre-#176 delete (the credential rows cascade and
   // the gateway state stays). Production always wires it (app.ts).
   credentials?: {
-    gateway: Pick<GatewayClient, 'deleteProvider' | 'deleteProviderProfile'>;
+    gateway: Pick<
+      GatewayClient,
+      'detachSandboxProvider' | 'deleteProvider' | 'deleteProviderProfile'
+    >;
   };
 }
 
@@ -229,6 +235,15 @@ const CREDENTIAL_TEARDOWN_FAILED: AgentErrorBody = agentError(
   'credential_teardown_failed',
   "the agent's credential providers could not be released; the agent was not deleted",
 );
+
+// #248 — the detach arm is unreachable from this route (it passes no
+// `sandboxName`: the sandbox is removed first), but the map is exhaustive so
+// the union can never be mislabelled.
+const AGENT_DELETE_TEARDOWN_MESSAGES: Record<TeardownStep, string> = {
+  detach: 'agent delete failed: the credential provider could not be detached from the sandbox',
+  provider: 'agent delete failed: the credential provider could not be deleted',
+  profile: 'agent delete failed: the credential provider profile could not be deleted',
+};
 
 // #80 round-1 fix: log the runtime failure before answering the fixed body
 // (blueprint §3 wiring, R7 — "gateway messages are logged and never
@@ -568,18 +583,32 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       return reply.code(400).send(lv.body);
     }
     const caller = callerFromRequest(req, adminGroup);
-    const agents = caller.admin
-      ? await store.listAllAgents(lv.value)
-      : await store.listVisibleAgents(caller, lv.value);
+    // #195/D4 — admin-only; a non-admin's `owner` is IGNORED, never 400: a 400
+    // would confirm an admin-only shape, and this list already answers the
+    // caller's own scope. Parsing on the admin branch alone is the enforcement.
+    const ownerFilter = caller.admin ? parseOwnerFilter(req.query) : undefined;
+    if (ownerFilter !== undefined && !ownerFilter.ok) {
+      return reply.code(400).send(ownerFilter.body);
+    }
+    const ownerSub = ownerFilter?.ok === true ? ownerFilter.value : undefined;
     // The list and this count are two autocommit reads, not one snapshot
     // (boundary r1 LOW): a delete landing between them yields
     // `total < agents.length` on a capped list (transient, display-only —
     // the 5 s poll re-reads; a create flipping the other way merely shows
     // the notice on a complete list). The `truncated` flag is advisory by
     // design; a REPEATABLE READ wrapper was rejected as not worth it.
-    const total = caller.admin
-      ? await store.countAllAgents()
-      : await store.countVisibleAgents(caller);
+    let agents: Agent[];
+    let total: number;
+    if (!caller.admin) {
+      agents = await store.listVisibleAgents(caller, lv.value);
+      total = await store.countVisibleAgents(caller);
+    } else if (ownerSub === undefined) {
+      agents = await store.listAllAgents(lv.value);
+      total = await store.countAllAgents();
+    } else {
+      agents = await store.listAgentsByOwner(ownerSub, lv.value);
+      total = await store.countAgentsByOwner(ownerSub);
+    }
     let statusMap: Awaited<ReturnType<AgentRuntime['statusMap']>> | undefined;
     try {
       statusMap = await runtime.statusMap();
@@ -1284,6 +1313,39 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           if ((await store.getAgentWithShares(req.params.id)) === undefined) {
             return reply.code(404).send(AGENT_NOT_FOUND);
           }
+          // #143 — the kept-volume bound, checked BEFORE anything is
+          // destroyed: inside the lock, after the existence re-check, before
+          // the provider-name read / runtime.remove / credential teardown /
+          // volume patch. Refusal is a 409 with no Kubernetes, no gateway and
+          // no row write; a failed quotas or count read fails closed through
+          // agentRouteErrorHandler (500) with nothing touched. The count
+          // excludes the agent's OWN PVC: a retry after a later step failed
+          // must not be refused by the ledger row its own failed attempt
+          // wrote (that retry's insert is a no-op and the delete raises the
+          // owner's count by nothing); a first attempt has no such row.
+          if (!v.value) {
+            const caller = callerFromRequest(req, adminGroup);
+            const exempt = caller.admin && lookup.agent.ownerSub === caller.sub;
+            if (!exempt) {
+              const limit =
+                quotas === undefined
+                  ? limits.maxKeptVolumesPerUser
+                  : (await quotas.getQuotas()).maxKeptVolumesPerUser;
+              if (limit > 0) {
+                const kept = await store.countKeptVolumes(
+                  lookup.agent.ownerSub,
+                  lookup.agent.volumeName,
+                );
+                if (kept >= limit) {
+                  req.log.info(
+                    { agentId: req.params.id, ownerSub: lookup.agent.ownerSub, limit },
+                    'agent delete refused: the kept-volume bound is reached',
+                  );
+                  return reply.code(409).send(KEPT_VOLUME_LIMIT_REACHED(limit));
+                }
+              }
+            }
+          }
           // #224 — load the provider names BEFORE runtime.remove: this span
           // deletes the row, and the ON DELETE CASCADE (006-agent-config.sql:31)
           // would take the names with it. A rejected read propagates to
@@ -1346,9 +1408,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
                       step: failure.step,
                       code: failure.code,
                     },
-                    failure.step === 'provider'
-                      ? 'agent delete failed: the credential provider could not be deleted'
-                      : 'agent delete failed: the credential provider profile could not be deleted',
+                    AGENT_DELETE_TEARDOWN_MESSAGES[failure.step],
                   );
                 }
                 return reply.code(502).send(CREDENTIAL_TEARDOWN_FAILED);
@@ -1399,6 +1459,28 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
                   'the agent volume could not be released; the agent was not deleted',
                 ),
               );
+          }
+          // #143 — K8s-first: the PVC is already orphan-labelled; record it
+          // before the row delete. A ledger failure is a 500 with the agent
+          // row intact and the PATCH idempotent, so a retried delete
+          // converges (ON CONFLICT DO NOTHING). `store.deleteAgent` never
+          // touches the ledger (no FK).
+          if (!v.value) {
+            try {
+              await store.recordKeptVolume({
+                pvcName: volumeName,
+                ownerSub: lookup.agent.ownerSub,
+                agentId: lookup.agent.id,
+                agentName: lookup.agent.name,
+              });
+            } catch (err) {
+              await stampUpdatedAt(req, req.params.id);
+              req.log.error(
+                { agentId: req.params.id, pvcName: volumeName, code: codeOf(err) },
+                'agent delete failed: the kept-volume ledger row could not be written',
+              );
+              throw err; // → agentRouteErrorHandler: 500 `internal`, no leak
+            }
           }
           // TOCTOU note: deleted by id only — same assumption as the PATCH
           // handler above (server-generated UUIDs, no ownership transfer).
@@ -1810,4 +1892,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   //     the shared-providers PUT) per the extraction contract; `lockWaitMs`
   //     is the resolved bound the revoke's own `withAgentLock` span uses.
   registerApprovedRuleRoutes(app, { store, loadAgentForUser, recompose, lockWaitMs });
+
+  // #143 — the three kept-volume routes (owner list/purge, admin list).
+  // Registered last like the approved-rule module; `volumes` is the same
+  // instance the delete uses, so purge is one PVC by name through the guard.
+  registerKeptVolumeRoutes(app, { store, volumes, adminGroup });
 }

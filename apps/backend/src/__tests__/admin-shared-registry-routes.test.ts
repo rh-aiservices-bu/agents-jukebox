@@ -33,6 +33,7 @@ import {
   testAuthDeps,
   withSession,
 } from './helpers/auth.js';
+import { createFakeHarnessProfileRefresh } from './helpers/harnesses.js';
 import {
   createMemorySharedRegistryStore,
   type MemorySharedRegistryStore,
@@ -194,6 +195,7 @@ async function setup(opts?: {
   const app = await createApp({
     auth: await testAuthDeps(),
     admin: {
+      refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
       harnessStore: {
         listHarnesses: async () => [],
         listEnabledHarnesses: async () => [],
@@ -593,6 +595,7 @@ describe('POST /api/admin/shared-providers', () => {
     const app = await createApp({
       auth: await testAuthDeps(),
       admin: {
+        refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
         harnessStore: {
           listHarnesses: async () => [],
           listEnabledHarnesses: async () => [],
@@ -717,6 +720,7 @@ describe('POST /api/admin/shared-providers', () => {
     const app = await createApp({
       auth: await testAuthDeps(),
       admin: {
+        refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
         harnessStore: {
           listHarnesses: async () => [],
           listEnabledHarnesses: async () => [],

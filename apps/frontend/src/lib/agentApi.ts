@@ -13,6 +13,7 @@ import {
   type AgentPolicyReport,
   type AgentShare,
   type AgentSharedProvidersResponse,
+  adminKeptVolumesPath,
   adminQuotasPath,
   agentApprovedRuleRevokePath,
   agentApprovedRulesPath,
@@ -25,6 +26,9 @@ import {
   type CreateAgentRequest,
   type CreateCredentialRequest,
   type EffectivePolicy,
+  type KeptVolumeListResponse,
+  keptVolumePath,
+  keptVolumesPath,
   type NetworkRequestDecisionResponse,
   type NetworkRequestsResponse,
   type PutPolicyOverrideResponse,
@@ -45,8 +49,11 @@ import {
 } from '@agents-jukebox/shared';
 import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
 
-export function listAgents(): Promise<AgentListResponse> {
-  return apiJson<AgentListResponse>('/api/agents');
+// #195 — `owner` is the admin-only exact-sub filter; non-admins' value is
+// ignored by the backend (the UI only renders the control for admins).
+export function listAgents(owner?: string): Promise<AgentListResponse> {
+  const query = owner === undefined ? '' : `?owner=${encodeURIComponent(owner)}`;
+  return apiJson<AgentListResponse>(`/api/agents${query}`);
 }
 
 // #94 — the caller's quotas: the singleton's two limits plus this caller's
@@ -81,6 +88,20 @@ export async function deleteAgent(id: string, deleteData: boolean): Promise<void
       method: 'DELETE',
     },
   );
+}
+
+// #143 — kept volumes: the caller's own list (any session), the admin list
+// across owners, and the by-name purge (owner or admin; the backend gate).
+export function getKeptVolumes(): Promise<KeptVolumeListResponse> {
+  return apiJson<KeptVolumeListResponse>(keptVolumesPath());
+}
+
+export function getAdminKeptVolumes(): Promise<KeptVolumeListResponse> {
+  return apiJson<KeptVolumeListResponse>(adminKeptVolumesPath());
+}
+
+export async function deleteKeptVolume(pvcName: string): Promise<void> {
+  await apiFetch(keptVolumePath(pvcName), { method: 'DELETE' });
 }
 
 // #80 — agent runtime lifecycle. All three answer 202 with the projected

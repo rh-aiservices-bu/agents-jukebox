@@ -26,7 +26,11 @@ import {
   loadAuthConfig,
 } from './auth/index.js';
 import { DEFAULT_HARNESS_CATALOG, loadConfig, resolveStaticDir } from './config.js';
-import { bindCredentialStore, credentialProviderName } from './credentials/index.js';
+import {
+  bindCredentialStore,
+  credentialProviderName,
+  refreshCredentialProfiles,
+} from './credentials/index.js';
 import { deriveCredentialHosts } from './credentials/store.js';
 import {
   clearManifestTier,
@@ -80,10 +84,13 @@ async function run(): Promise<void> {
   await seedHarnessCatalog(db, DEFAULT_HARNESS_CATALOG, {
     log: (line) => console.warn(line),
   });
-  // #94 — the quotas seed: applies the env-derived cap while the row has
-  // never been admin-edited (`updated_by IS NULL`), so an admin edit survives
-  // restarts and a later env change never clobbers it.
-  await seedQuotasFromEnv(db, agentLimits.maxAgentsPerUser);
+  // #94/#143 — the quotas seed: applies the env-derived limits while the row
+  // has never been admin-edited (`updated_by IS NULL`), so an admin edit
+  // survives restarts and a later env change never clobbers it.
+  await seedQuotasFromEnv(db, {
+    maxAgentsPerUser: agentLimits.maxAgentsPerUser,
+    maxKeptVolumesPerUser: agentLimits.maxKeptVolumesPerUser,
+  });
   const gateway = await createGatewayClient(config);
   const agentStore = bindAgentStore(db);
   // #90 — bound once, shared by the admin routes, the create-path guard and
@@ -256,6 +263,17 @@ async function run(): Promise<void> {
     // the same ceiling provider and the gateway history slice.
     admin: {
       harnessStore,
+      // #191 — the catalog-PUT regeneration hook: one list + per-credential
+      // update through the same composition the create path uses. No new store
+      // instance (gateway above, credentialStore, agentStore).
+      refreshHarnessProfiles: async (harness, profileTemplate, log) =>
+        refreshCredentialProfiles({
+          gateway,
+          rows: await credentialStore.listForHarness(harness),
+          templateFor: () => profileTemplate,
+          bumpConfigVersion: (agentId) => agentStore.bumpConfigVersion(agentId),
+          log,
+        }),
       networkPolicy: {
         store: networkPolicyStore,
         networkCeiling,

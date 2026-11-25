@@ -580,6 +580,91 @@ describe('#87 provider instances', () => {
   });
 });
 
+// #248 — the workspace-scoped `DetachSandboxProvider` facade: the request
+// carries the sandbox, the provider and the named workspace scope, and
+// omits `expectedResourceVersion` (proto 0 = server-current) and
+// `requestId` (detach is idempotent by observable state); `detached: false`
+// is a success; a refusal propagates unmapped and a deadline abort carries
+// the mutating outcome-uncertain marker.
+describe('#248 detachSandboxProvider', () => {
+  const SANDBOX = 'agent-0123456789abc';
+  const PROVIDER = 'aj-01234567-1234-4123-8123-456789abcdef';
+
+  it('sends sandbox + provider + the named workspace scope with the read deadline', async () => {
+    const detachSandboxProvider = vi.fn().mockResolvedValue({ detached: true });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { detachSandboxProvider } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await gateway.detachSandboxProvider(SANDBOX, PROVIDER);
+    expect(detachSandboxProvider).toHaveBeenCalledTimes(1);
+    const [req, opts] = detachSandboxProvider.mock.calls[0] as unknown as [
+      Record<string, unknown>,
+      { timeoutMs: number },
+    ];
+    // Deep equality proves the absence of `expectedResourceVersion` and
+    // `requestId` — the proto defaults must stay unwritten.
+    expect(req).toEqual({
+      sandbox: SANDBOX,
+      provider: PROVIDER,
+      workspaceScope: { selection: { case: 'workspace', value: 'default' } },
+    });
+    expect(opts).toEqual({ timeoutMs: 15_000 });
+  });
+
+  it('maps the response: detached:false -> receiptId null; a receipt -> its id', async () => {
+    const detachSandboxProvider = vi
+      .fn()
+      .mockResolvedValueOnce({ detached: false })
+      .mockResolvedValueOnce({ detached: true, receipt: { receiptId: 'r-1' } });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { detachSandboxProvider } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    expect(await gateway.detachSandboxProvider(SANDBOX, PROVIDER)).toEqual({
+      detached: false,
+      receiptId: null,
+    });
+    expect(await gateway.detachSandboxProvider(SANDBOX, PROVIDER)).toEqual({
+      detached: true,
+      receiptId: 'r-1',
+    });
+  });
+
+  it('a gateway refusal propagates unchanged (errorCode discernible, no remap)', async () => {
+    const refusal = new SdkError('rpc', `provider '${PROVIDER}' is attached to sandbox(es)`);
+    const detachSandboxProvider = vi.fn().mockRejectedValue(refusal);
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { detachSandboxProvider } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const caught = await gateway
+      .detachSandboxProvider(SANDBOX, PROVIDER)
+      .catch((err: unknown) => err);
+    expect(caught).toBe(refusal);
+    expect(errorCode(caught)).toBe('rpc');
+  });
+
+  it('a local deadline abort is marked outcome-uncertain', async () => {
+    const detachSandboxProvider = vi
+      .fn()
+      .mockRejectedValue(new SdkError('canceled', 'the operation timed out'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { detachSandboxProvider } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const caught = await gateway
+      .detachSandboxProvider(SANDBOX, PROVIDER)
+      .catch((err: unknown) => err);
+    expect(caught).toMatchObject({ code: 'aborted' });
+    expect((caught as Error).message).toContain(MUTATING_ABORT_MESSAGE);
+  });
+});
+
 // #86 — the live network-policy facade: the raw `updateConfig` (#181)
 // carries the FULL policy (fs/landlock byte-identical + the composed
 // map), and the facade adds the deadline-uncertain marker on a canceled

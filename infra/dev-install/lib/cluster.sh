@@ -389,6 +389,7 @@ agentVolumes:
   storageClass: "${STORAGE_CLASS_RWX}"
 agentLimits:
   maxPerUser: ${AGENT_MAX_PER_USER}
+  maxKeptVolumesPerUser: ${AGENT_MAX_KEPT_VOLUMES_PER_USER}
 storageQuota:
   enabled: ${STORAGE_QUOTA_ENABLED}
   persistentVolumeClaims: ${STORAGE_QUOTA_PVCS}

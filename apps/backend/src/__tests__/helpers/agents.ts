@@ -2,7 +2,13 @@
 // db/stores/agent-store.ts closely enough for route tests to run without a
 // database. Access resolution reuses the real `resolveAgentAccess`, so the
 // matching logic under test is the production one, not a reimplementation.
-import type { Agent, AgentShare, AgentStatus, NetworkPolicyRule } from '@agents-jukebox/shared';
+import type {
+  Agent,
+  AgentShare,
+  AgentStatus,
+  KeptVolume,
+  NetworkPolicyRule,
+} from '@agents-jukebox/shared';
 import { AGENT_ID_PATTERN, agentSandboxName, normalizeAgentHost } from '@agents-jukebox/shared';
 import type { AgentLimits } from '../../agents/limits.js';
 import {
@@ -30,9 +36,12 @@ import {
 } from '../../db/index.js';
 import type { SandboxSummary } from '../../gateway/client.js';
 
-// #139: a cap of 0 disables the per-user limit; most existing tests do
-// not exercise the cap and pass this explicitly.
-export const NO_AGENT_LIMIT: AgentLimits = { maxAgentsPerUser: 0 };
+// #139/#143: a cap of 0 disables the per-user limit; most existing tests do
+// not exercise the caps and pass this explicitly.
+export const NO_AGENT_LIMIT: AgentLimits = {
+  maxAgentsPerUser: 0,
+  maxKeptVolumesPerUser: 0,
+};
 
 export const OWNER: SessionClaims = { sub: 'owner-sub', username: 'owner', groups: [] };
 export const SHARED_USER: SessionClaims = { sub: 'shared-sub', username: 'shared', groups: [] };
@@ -60,6 +69,12 @@ function sortShares(shares: AgentShare[]): AgentShare[] {
   return [...shares].sort((a, b) => (shareSortKey(a) < shareSortKey(b) ? -1 : 1));
 }
 
+export interface MemoryAgentStore extends AgentStore {
+  /** #143 — the kept-volume ledger rows, keyed by `pvc_name` (the SQL
+   *  primary key). Seeded by tests to arrange a bound. */
+  readonly keptVolumes: Map<string, KeptVolume>;
+}
+
 export function createMemoryAgentStore(opts?: {
   knownOwners?: readonly string[];
   // #80: the next createAgent/createAgentWithinLimit call throws
@@ -70,7 +85,12 @@ export function createMemoryAgentStore(opts?: {
   // sharedVolumeName matches throws SharedVolumeRegistryMissingError —
   // the memory mirror of the FOR SHARE read's zero-row outcome.
   failCreateSharedVolume?: string;
-}): AgentStore {
+  // #143 — the next recordKeptVolume call rejects once (then resets): the
+  // ledger-insert-failure convergence case (500, agent intact, retry works).
+  failRecordKeptVolumeOnce?: boolean;
+  // #143 — every countKeptVolumes call rejects: the fail-closed preflight.
+  failCountKeptVolumes?: boolean;
+}): MemoryAgentStore {
   // #85: one config row per agent, mirroring the agent_config table.
   const configById = new Map<
     string,
@@ -211,8 +231,27 @@ export function createMemoryAgentStore(opts?: {
     }
     return result;
   };
+  // #195/#94 — the owner predicate shared by `listOwnedAgents` and the #195
+  // list/count pair: rows by owner_sub, insertion order (= created_at, id).
+  const ownedBy = (ownerSub: string): Agent[] => {
+    const result: Agent[] = [];
+    for (const id of insertionOrder) {
+      const stored = byId.get(id);
+      if (stored !== undefined && stored.agent.ownerSub === ownerSub) {
+        result.push({ ...stored.agent });
+      }
+    }
+    return result;
+  };
+
+  // #143 — the kept-volume ledger, mirroring `agent_kept_volumes`: keyed by
+  // `pvc_name` (the primary key), no FK semantics (never cascaded by
+  // deleteAgent), owner-filtered reads and kept_at ordering.
+  const keptVolumes = new Map<string, KeptVolume>();
+  let failRecordKeptVolumeOnce = opts?.failRecordKeptVolumeOnce ?? false;
 
   return {
+    keptVolumes,
     async listVisibleAgents(principal, limit) {
       const result = visibleTo(principal);
       return limit === undefined ? result : result.slice(0, limit);
@@ -234,14 +273,16 @@ export function createMemoryAgentStore(opts?: {
 
     // #94 — mirrors `listOwnedAgents`'s SQL: rows by owner_sub, same order.
     async listOwnedAgents(ownerSub) {
-      const result: Agent[] = [];
-      for (const id of insertionOrder) {
-        const stored = byId.get(id);
-        if (stored !== undefined && stored.agent.ownerSub === ownerSub) {
-          result.push({ ...stored.agent });
-        }
-      }
-      return result;
+      return ownedBy(ownerSub);
+    },
+
+    async listAgentsByOwner(ownerSub, limit) {
+      const result = ownedBy(ownerSub);
+      return limit === undefined ? result : result.slice(0, limit);
+    },
+
+    async countAgentsByOwner(ownerSub) {
+      return ownedBy(ownerSub).length;
     },
 
     async getAgentWithShares(id) {
@@ -338,6 +379,64 @@ export function createMemoryAgentStore(opts?: {
         if (idx !== -1) insertionOrder.splice(idx, 1);
       }
       return existed;
+    },
+
+    // #143 — the kept-volume ledger (mirrors kept-volume-store.ts).
+    // `record` inserts only if the pvc_name is absent (ON CONFLICT DO
+    // NOTHING) and stamps `nextTimestamp()`; reads return copies.
+    async countKeptVolumes(ownerSub, excludePvcName) {
+      if (opts?.failCountKeptVolumes === true) {
+        throw new Error('fake countKeptVolumes failure');
+      }
+      let n = 0;
+      for (const row of keptVolumes.values()) {
+        if (row.ownerSub === ownerSub && row.pvcName !== excludePvcName) n += 1;
+      }
+      return n;
+    },
+
+    async recordKeptVolume(input) {
+      if (failRecordKeptVolumeOnce) {
+        failRecordKeptVolumeOnce = false;
+        throw new Error('fake recordKeptVolume failure');
+      }
+      if (keptVolumes.has(input.pvcName)) {
+        return; // ON CONFLICT (pvc_name) DO NOTHING
+      }
+      keptVolumes.set(input.pvcName, {
+        pvcName: input.pvcName,
+        ownerSub: input.ownerSub,
+        agentId: input.agentId,
+        agentName: input.agentName,
+        keptAt: nextTimestamp(),
+      });
+    },
+
+    async listKeptVolumes(ownerSub) {
+      return [...keptVolumes.values()]
+        .filter((row) => row.ownerSub === ownerSub)
+        .sort((a, b) =>
+          a.keptAt === b.keptAt ? (a.pvcName < b.pvcName ? -1 : 1) : a.keptAt < b.keptAt ? 1 : -1,
+        )
+        .map((row) => ({ ...row }));
+    },
+
+    async listAllKeptVolumes(limit) {
+      return [...keptVolumes.values()]
+        .sort((a, b) =>
+          a.keptAt === b.keptAt ? (a.pvcName < b.pvcName ? -1 : 1) : a.keptAt < b.keptAt ? 1 : -1,
+        )
+        .slice(0, limit)
+        .map((row) => ({ ...row }));
+    },
+
+    async getKeptVolume(pvcName) {
+      const row = keptVolumes.get(pvcName);
+      return row === undefined ? undefined : { ...row };
+    },
+
+    async deleteKeptVolume(pvcName) {
+      return keptVolumes.delete(pvcName);
     },
 
     // #224 — the lifecycle-attempt stamp (mirrors stampAgentUpdatedAt's SQL):

@@ -23,7 +23,7 @@ export {
 } from './policy-push.js';
 export type { QuotaRouteDeps } from './quotas.js';
 export { registerQuotaRoutes } from './quotas.js';
-export type { AdminRouteDeps } from './routes.js';
+export type { AdminRouteDeps, HarnessProfileRefresh } from './routes.js';
 export { adminRouteErrorHandler, registerAdminRoutes } from './routes.js';
 export type { SharedRegistryRouteDeps } from './shared-registry-routes.js';
 export { registerSharedRegistryRoutes } from './shared-registry-routes.js';

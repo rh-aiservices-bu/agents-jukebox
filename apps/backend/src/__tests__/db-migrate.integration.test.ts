@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -124,6 +125,45 @@ describeWithDatabase('runMigrations (integration)', () => {
       ]);
       expect(tryLock.rows[0].ok).toBe(true);
       await lockPool.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  // #143 — the shipped 014 migration: applies to a fresh schema, re-runs as
+  // a no-op, and its ALTER default lands on an install that already had the
+  // quotas row (the pre-#143 table state) without touching admin values.
+  it('014-kept-volumes.sql applies, re-runs as a no-op, and defaults the new column on an existing row', async () => {
+    const s = await createTestSchema();
+    try {
+      const pool = s.createPool();
+      const first = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(first.applied).toContain('014-kept-volumes.sql');
+      const second = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(second.applied).toEqual([]);
+
+      // The pre-#143 shape: no kept column, an admin-set cap.
+      await pool.query('ALTER TABLE quotas DROP COLUMN max_kept_volumes_per_user');
+      await pool.query("UPDATE quotas SET max_agents_per_user = 7, updated_by = 'admin-sub'");
+      const sql = readFileSync(join(MIGRATIONS_DIR, '014-kept-volumes.sql'), 'utf8');
+      await expect(pool.query(sql)).resolves.toBeDefined();
+      const row = await pool.query<{
+        max_agents_per_user: number;
+        max_kept_volumes_per_user: number;
+        updated_by: string;
+      }>('SELECT max_agents_per_user, max_kept_volumes_per_user, updated_by FROM quotas');
+      expect(row.rows[0]).toEqual({
+        max_agents_per_user: 7,
+        max_kept_volumes_per_user: 5,
+        updated_by: 'admin-sub',
+      });
+
+      // The ledger table/index are IF NOT EXISTS no-ops on the re-run.
+      await expect(pool.query(sql)).resolves.toBeDefined();
+      const tables = await pool.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_name = 'agent_kept_volumes'",
+      );
+      expect(tables.rows[0]?.n).toBe(1);
     } finally {
       await s.drop();
     }

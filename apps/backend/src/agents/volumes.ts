@@ -161,8 +161,14 @@ export function agentVolumeName(agentId: string): string {
 // produces and nothing else.
 const AGENT_VOLUME_NAME_PATTERN = new RegExp(`^agent-${AGENT_ID_PATTERN.source.slice(1)}`);
 
+/** #143 — the boolean twin of the guard, so a route param can be refused
+ *  without a thrown error (the kept-volume purge's first barrier). */
+export function isAgentVolumeName(name: string): boolean {
+  return AGENT_VOLUME_NAME_PATTERN.test(name);
+}
+
 function assertAgentVolumeName(volumeName: string): void {
-  if (!AGENT_VOLUME_NAME_PATTERN.test(volumeName)) {
+  if (!isAgentVolumeName(volumeName)) {
     throw new Error(
       `volumeName is not a canonical agent-<uuid> name: ${JSON.stringify(volumeName)}`,
     );
@@ -355,18 +361,20 @@ export function createAgentVolumes(deps: {
       const deadline = now() + deps.config.bindTimeoutMs;
       const path = pvcPath(ns, input.volumeName);
       // #79 round-2 quality L3: the status/message of the last transient
-      // GET (request-level error or 429/5xx) seen during the wait, so an
-      // all-transient timeout names its cause instead of just "did not
-      // reach Bound". Only ever a status code or an Error#message from
-      // our own request layer (never the response body), so it is safe
-      // to surface in an error message and log line (no CWE-209 concern).
+      // GET (request-level error, 429/5xx, or a 200 with an unparseable /
+      // non-object body) seen during the wait, so an all-transient timeout
+      // names its cause instead of just "did not reach Bound". Only ever a
+      // status code, an Error#message from our own request layer, or the
+      // fixed unparseable-body phrase (never the response body), so it is
+      // safe to surface in an error message and log line (no CWE-209 concern).
       let lastTransient: string | undefined;
       for (;;) {
-        // #79 round-1 quality M1: a transient non-200 (429/5xx) or a
-        // request-level error (socket timeout, ECONNREFUSED, …) during
-        // the Bound wait must not abort provisioning — only a definite
-        // Lost/4xx does. Both are tolerated until the deadline, same as
-        // a plain "still Pending" poll.
+        // #79 round-1 quality M1 / #140 (B2): a transient non-200 (429/5xx),
+        // a request-level error (socket timeout, ECONNREFUSED, …), or a 200
+        // whose body is not a PVC object (a truncated body, a proxy HTML
+        // page, the JSON literal `null`) during the Bound wait must not
+        // abort provisioning — only a definite Lost/4xx does. All three are
+        // tolerated until the deadline, same as a plain "still Pending" poll.
         let getRes: { status: number; body: string } | undefined;
         try {
           getRes = await sendRequest({ method: 'GET', path });
@@ -376,26 +384,41 @@ export function createAgentVolumes(deps: {
         }
         if (getRes !== undefined) {
           if (getRes.status === 200) {
-            let parsed: { status?: { phase?: string } };
+            // #140 (B2): a 200 whose body cannot be read as a PVC object —
+            // a truncated body, a proxy HTML page, the JSON literal `null` —
+            // is a platform hiccup like a 429/5xx, not a volume failure.
+            // Record only the phrase (never the body; CWE-209 note above)
+            // and keep polling to the deadline.
+            let phase: string | undefined;
+            let bodyUnusable = false;
             try {
-              parsed = JSON.parse(getRes.body) as { status?: { phase?: string } };
+              const parsed: unknown = JSON.parse(getRes.body);
+              if (parsed === null || typeof parsed !== 'object') {
+                bodyUnusable = true;
+              } else if (
+                'status' in parsed &&
+                parsed.status !== null &&
+                typeof parsed.status === 'object' &&
+                'phase' in parsed.status &&
+                typeof parsed.status.phase === 'string'
+              ) {
+                phase = parsed.status.phase;
+              }
             } catch {
-              throw new AgentVolumeError(
-                'bind_failed',
-                `agent volume bind check failed: GET ${path} returned an unparseable body`,
-              );
+              bodyUnusable = true;
             }
-            const phase = parsed.status?.phase;
-            if (phase === 'Bound') {
+            if (bodyUnusable) {
+              lastTransient = `GET ${path} returned an unparseable 200 body`;
+            } else if (phase === 'Bound') {
               return;
-            }
-            if (phase === 'Lost') {
+            } else if (phase === 'Lost') {
               throw new AgentVolumeError(
                 'bind_failed',
                 `agent volume bind failed: GET ${path} reported phase Lost`,
               );
             }
-            // Pending (or no phase yet): fall through to the deadline/sleep below.
+            // Pending, no phase yet, or unparseable: fall through to the
+            // deadline/sleep below.
           } else if (getRes.status === 429 || getRes.status >= 500) {
             // Transient API-server response — keep polling within the deadline.
             lastTransient = `GET ${path} returned HTTP ${getRes.status}`;

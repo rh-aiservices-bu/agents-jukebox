@@ -8,6 +8,7 @@ import { PageSection, Title } from '@patternfly/react-core';
 import { AdvisorIndicator } from '../components/AdvisorIndicator';
 import { GlobalNetworkPolicySection } from '../components/GlobalNetworkPolicySection';
 import { HarnessCatalogSection } from '../components/HarnessCatalogSection';
+import { KeptVolumesSection } from '../components/KeptVolumesSection';
 import { QuotasSection } from '../components/QuotasSection';
 import { SharedProvidersSection } from '../components/SharedProvidersSection';
 import { SharedVolumesSection } from '../components/SharedVolumesSection';
@@ -33,6 +34,8 @@ export function Administration() {
         <AdvisorIndicator />
         <GlobalNetworkPolicySection />
         <QuotasSection />
+        {/* #143 — every owner's kept volumes: list + by-name purge. */}
+        <KeptVolumesSection mode="admin" />
       </PageSection>
     </>
   );

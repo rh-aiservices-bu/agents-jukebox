@@ -9,7 +9,10 @@ import { join } from 'node:path';
 import type { Pool } from 'pg';
 import { expect, it } from 'vitest';
 
-import { DEFAULT_MAX_AGENTS_PER_USER } from '../agents/limits.js';
+import {
+  DEFAULT_MAX_AGENTS_PER_USER,
+  DEFAULT_MAX_KEPT_VOLUMES_PER_USER,
+} from '../agents/limits.js';
 import {
   DEFAULT_MAX_RUNNING_AGENTS_PER_USER,
   getQuotas,
@@ -55,6 +58,7 @@ describeWithDatabase('quotas store (integration)', () => {
       await expect(getQuotas(pool)).resolves.toEqual({
         maxAgentsPerUser: DEFAULT_MAX_AGENTS_PER_USER,
         maxRunningAgentsPerUser: DEFAULT_MAX_RUNNING_AGENTS_PER_USER,
+        maxKeptVolumesPerUser: DEFAULT_MAX_KEPT_VOLUMES_PER_USER,
         updatedBy: null,
         updatedAt: null,
       });
@@ -66,8 +70,20 @@ describeWithDatabase('quotas store (integration)', () => {
       const row = await getQuotas(pool);
       expect(row.maxAgentsPerUser).toBe(DEFAULT_MAX_AGENTS_PER_USER);
       expect(row.maxRunningAgentsPerUser).toBe(DEFAULT_MAX_RUNNING_AGENTS_PER_USER);
+      // #143 — the 014 column's SQL DEFAULT pins the compiled constant.
+      expect(row.maxKeptVolumesPerUser).toBe(DEFAULT_MAX_KEPT_VOLUMES_PER_USER);
       expect(row.updatedBy).toBeNull();
       expect(row.updatedAt).not.toBeNull();
+    });
+  });
+
+  it('the SQL default for max_kept_volumes_per_user equals the compiled constant (#143)', async () => {
+    await withSchema(async (pool) => {
+      await pool.query('DELETE FROM quotas');
+      const res = await pool.query<{ max_kept_volumes_per_user: number }>(
+        'INSERT INTO quotas (id) VALUES (1) RETURNING max_kept_volumes_per_user',
+      );
+      expect(res.rows[0]?.max_kept_volumes_per_user).toBe(DEFAULT_MAX_KEPT_VOLUMES_PER_USER);
     });
   });
 
@@ -84,6 +100,8 @@ describeWithDatabase('quotas store (integration)', () => {
       expect(second).toMatchObject({
         maxAgentsPerUser: 7,
         maxRunningAgentsPerUser: 3,
+        // #143 — a partial patch keeps the third limit at its default.
+        maxKeptVolumesPerUser: DEFAULT_MAX_KEPT_VOLUMES_PER_USER,
         updatedBy: 'admin-2',
       });
       expect(new Date(second.updatedAt ?? '').getTime()).toBeGreaterThanOrEqual(
@@ -98,6 +116,17 @@ describeWithDatabase('quotas store (integration)', () => {
     });
   });
 
+  it('updateQuotas writes maxKeptVolumesPerUser and a partial kept patch keeps the others (#143)', async () => {
+    await withSchema(async (pool) => {
+      const row = await updateQuotas(pool, { maxKeptVolumesPerUser: 3 }, 'admin-sub');
+      expect(row).toMatchObject({
+        maxAgentsPerUser: DEFAULT_MAX_AGENTS_PER_USER,
+        maxRunningAgentsPerUser: DEFAULT_MAX_RUNNING_AGENTS_PER_USER,
+        maxKeptVolumesPerUser: 3,
+      });
+    });
+  });
+
   it('the CHECK constraints reject a negative limit', async () => {
     await withSchema(async (pool) => {
       await expect(
@@ -106,23 +135,27 @@ describeWithDatabase('quotas store (integration)', () => {
       await expect(
         pool.query('UPDATE quotas SET max_running_agents_per_user = -2 WHERE id = 1'),
       ).rejects.toThrow();
+      await expect(
+        pool.query('UPDATE quotas SET max_kept_volumes_per_user = -1 WHERE id = 1'),
+      ).rejects.toThrow();
     });
   });
 
-  it('seedQuotasFromEnv applies the env value while the row is unedited', async () => {
+  it('seedQuotasFromEnv applies the env values while the row is unedited', async () => {
     await withSchema(async (pool) => {
-      await seedQuotasFromEnv(pool, 9);
+      await seedQuotasFromEnv(pool, { maxAgentsPerUser: 9, maxKeptVolumesPerUser: 3 });
       await expect(getQuotas(pool)).resolves.toMatchObject({
         maxAgentsPerUser: 9,
+        maxKeptVolumesPerUser: 3,
         updatedBy: null,
       });
 
-      // A restart with an unchanged env writes nothing (the value is already
-      // there; the statement is a no-op), and a different env value still
-      // applies while the row is unedited.
-      await seedQuotasFromEnv(pool, 4);
+      // A restart with unchanged values writes nothing; a different env
+      // value still applies while the row is unedited.
+      await seedQuotasFromEnv(pool, { maxAgentsPerUser: 4, maxKeptVolumesPerUser: 2 });
       await expect(getQuotas(pool)).resolves.toMatchObject({
         maxAgentsPerUser: 4,
+        maxKeptVolumesPerUser: 2,
         updatedBy: null,
       });
     });
@@ -130,20 +163,22 @@ describeWithDatabase('quotas store (integration)', () => {
 
   it('an admin edit survives the env seed; a later env change never clobbers it', async () => {
     await withSchema(async (pool) => {
-      await seedQuotasFromEnv(pool, 3);
-      await updateQuotas(pool, { maxAgentsPerUser: 12 }, 'admin-sub');
+      await seedQuotasFromEnv(pool, { maxAgentsPerUser: 3, maxKeptVolumesPerUser: 5 });
+      await updateQuotas(pool, { maxAgentsPerUser: 12, maxKeptVolumesPerUser: 7 }, 'admin-sub');
 
-      // The same env value now must NOT overwrite the admin's 12.
-      await seedQuotasFromEnv(pool, 3);
+      // The same env values now must NOT overwrite the admin's edit.
+      await seedQuotasFromEnv(pool, { maxAgentsPerUser: 3, maxKeptVolumesPerUser: 5 });
       await expect(getQuotas(pool)).resolves.toMatchObject({
         maxAgentsPerUser: 12,
+        maxKeptVolumesPerUser: 7,
         updatedBy: 'admin-sub',
       });
 
-      // Nor a changed env value.
-      await seedQuotasFromEnv(pool, 20);
+      // Nor changed env values.
+      await seedQuotasFromEnv(pool, { maxAgentsPerUser: 20, maxKeptVolumesPerUser: 20 });
       await expect(getQuotas(pool)).resolves.toMatchObject({
         maxAgentsPerUser: 12,
+        maxKeptVolumesPerUser: 7,
         updatedBy: 'admin-sub',
       });
     });
