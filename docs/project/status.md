@@ -9,11 +9,10 @@ Updated: 2026-11-25. **0.5.0 is the released version.** `main` @
 release image `quay.io/rh-aiservices-bu/agents-jukebox:0.5.0` @
 `sha256:9d38cbfc8318006c4bcd1ca0a6ab83ebef90a4774a0a0297afab135fe67e4440`
 (built by run 45222832679 on the tag push; content in `CHANGELOG.md` §
-`[0.5.0]`). `dev` @ `f35e3dd4` (PR #252 merged, the M15 milestone);
-**M14 is closed** (milestone #16, six issues, evidence
-`logs/verify-m14/live-20261124.md`). PR **#254** (`chore/release`, off
-`dev`) carries the `0.5.0` version surfaces back onto `dev` — see the
-version-drift limitation below.
+`[0.5.0]`). `dev` @ `163ccabb`: PR #252 merged the M15 milestone
+(`f35e3dd4`) and PR #254 carried the `0.5.0` version surfaces back onto
+`dev` and fixed the #207 frontend flake. **M14 is closed** (milestone #16,
+six issues, evidence `logs/verify-m14/live-20261124.md`).
 
 **M15 — Credential lifecycle: profile drift, kept storage** (GitHub
 milestone #17) is **closed**: merged through PR #252 (CI green, the
@@ -144,12 +143,11 @@ every row passing, evidence `logs/verify-m15/live-20261125.md`:
 
 ## Known limitations / debt
 
-- **`dev`'s version surfaces are stale at `0.4.0`** while `main` carries
-  `0.5.0` (frontend/backend `package.json`, `Chart.yaml` `version` +
-  `appVersion`): the 0.5.0 bump landed on `main` only and never came back,
-  so every milestone image built from `dev` renders `Version 0.4.0` in the
-  footer (observed on the deployed M15 image). Sync `dev` to 0.5.0 before
-  the 0.6.0 cut — the M20 bump must start from `0.5.0`, not `0.4.0`.
+- **The `dev` version drift is fixed** (PR #254, `163ccabb`): the four
+  surfaces (`apps/frontend`, `apps/backend`, `packages/shared`
+  `package.json`, `Chart.yaml` `version` + `appVersion`) read `0.5.0`
+  again, so the M20 bump starts from the released version rather than the
+  `0.4.0` the M15 image rendered.
 - **The chart does not reject an out-of-range `maxKeptVolumesPerUser`**
   (no `values.schema.json`, no per-key guard): `10001` renders, but the
   pod then crash-loops before serving — the backend env loader and
@@ -169,11 +167,11 @@ every row passing, evidence `logs/verify-m15/live-20261125.md`:
   `kubectl delete pvc` keeps holding a slot until purged; PVCs kept before
   this version (or purged outside the console) have no ledger row and are
   neither listed nor counted (the Role has no PVC `list`).
-- **Known frontend flake**: `Administration.test.tsx > renders the
-  singleton values in all three inputs` fails ~15 % of full-suite runs on
-  a synchronous `getByLabelText` race (passes on retry; #143's verifier
-  characterized it, #191's run did not reproduce it). Not a product
-  defect; tracked as **#207**.
+- **The #207 frontend flake is fixed** (PR #254, `f3601540`): the
+  `Administration.test.tsx` quotas case awaited only the section heading
+  and then read the three inputs synchronously, racing the quotas fetch
+  (~15 % of full-suite runs). It now awaits each input; five consecutive
+  local full-suite runs were green.
 - **Pre-0.5.0 agent deletes** left relay providers and profiles behind;
   the remediation is `ops/cli.js orphans` (dry run first — `deployment.md`
   § Operator runbook), and the sweep cannot distinguish an adopted relay
@@ -191,15 +189,16 @@ every row passing, evidence `logs/verify-m15/live-20261125.md`:
 
 ## Next steps
 
-1. **Merge PR #254** (`chore/release` → `dev`): the `0.5.0` version-surface
-   sync. M15 is closed — #252 merged as `f35e3dd4`, milestone #17 closed,
-   issues #140/#143/#191/#195/#248 closed with evidence comments, the
-   milestone branch deleted local+remote.
-2. **Wrap-up (done 2026-11-25)**: the flake is **#207** (commented), #249 is
-   in the **M20 — Release 0.6.0** milestone, the chart-schema gap is
+1. **M15 is closed and its wrap-up is done (2026-11-25)**: #252 merged as
+   `f35e3dd4`, milestone #17 closed, issues #140/#143/#191/#195/#248 closed
+   with evidence comments, the milestone branch deleted local+remote; PR
+   #254 merged as `163ccabb` (the `0.5.0` version surfaces, #207 fixed);
+   #249 is in the **M20 — Release 0.6.0** milestone, the chart-schema gap is
    **#253**.
-3. **M16 planning** (identity & session security), then M17–M19;
-   **release 0.6.0 is M20**, the end of Phase 4 — version bump across the
-   four surfaces, `CHANGELOG`, PR `dev → main`, tag, release image.
-4. **#227/#229/#230**: re-run Gate 0 when MaaS announces a build; if
+2. **M16 is planned** (milestone #19: #196 #101 #105 #107 #100, all Full;
+   the five decision comments are on the issues, 2026-11-25; working plan
+   `.omp/plans/m16-plan.md`). Implement W1–W4, then M17–M19; **release 0.6.0
+   is M20**, the end of Phase 4 — version bump across the four surfaces,
+   `CHANGELOG`, PR `dev → main`, tag, release image.
+3. **#227/#229/#230**: re-run Gate 0 when MaaS announces a build; if
    upstream declines or still 400s, point at #230.
