@@ -130,8 +130,8 @@ every row passing, evidence `logs/verify-m15/live-20261125.md`:
   carries `enforcement: UNSPECIFIED`, which #178 refuses (400
   `network_request_unapproved_field`, admin included), so no approved rule
   can be created through the console on 0.1.5; #193's read/revoke surfaces
-  were exercised on a seeded row. **Unmilestoned tracker** (out of M15 by
-  user decision); its home is the release milestone or M17.
+  were exercised on a seeded row. Tracked in the **M20 — Release 0.6.0**
+  milestone (user decision, 2026-11-25).
 - **#227 (ccbox inference)** — vLLM's Anthropic-compatible route rejects
   Claude Code 2.1.303's inline `role:"system"` entry (400 `literal_error`);
   filed upstream, ETA weeks. **#229** (ccbox `done`/`error` presence)
@@ -153,7 +153,8 @@ every row passing, evidence `logs/verify-m15/live-20261125.md`:
   pod then crash-loops before serving — the backend env loader and
   dev-install both reject anything outside `0..10000` at boot
   (`loadAgentLimits` throws and the process exits 1), the same posture as
-  `agentLimits.maxPerUser` (#139), documented in `deployment.md`.
+  `agentLimits.maxPerUser` (#139), documented in `deployment.md`. A
+  render-time guard is **#253**.
 - **#179's per-process lock residual now covers the credential DELETE**:
   the detach → delete pair is not atomic across pods, so a recreate on
   another pod during a RollingUpdate can re-attach the provider between
@@ -170,7 +171,7 @@ every row passing, evidence `logs/verify-m15/live-20261125.md`:
   singleton values in all three inputs` fails ~15 % of full-suite runs on
   a synchronous `getByLabelText` race (passes on retry; #143's verifier
   characterized it, #191's run did not reproduce it). Not a product
-  defect, candidate backlog issue at wrap-up.
+  defect; tracked as **#207**.
 - **Pre-0.5.0 agent deletes** left relay providers and profiles behind;
   the remediation is `ops/cli.js orphans` (dry run first — `deployment.md`
   § Operator runbook), and the sweep cannot distinguish an adopted relay
@@ -192,10 +193,10 @@ every row passing, evidence `logs/verify-m15/live-20261125.md`:
    review + merge; CI green with the DB suites executed), then close
    milestone #17 and the five issues citing
    `logs/verify-m15/live-20261125.md`, and delete the milestone branch.
-2. **Wrap-up decisions**: file the `Administration.test.tsx` flake, place
-   #249 (release milestone or M17), decide whether the chart gains a
-   `values.schema.json` for the quota keys, and sync `dev`'s version
-   surfaces to `0.5.0` (open limitation above).
+2. **Wrap-up (decided 2026-11-25)**: the flake is **#207** (commented),
+   #249 is in the **M20 — Release 0.6.0** milestone, the chart-schema gap is
+   **#253**, and `dev`'s version surfaces get a tiny `chore(release)` PR to
+   `0.5.0` once #252 merges (open limitation above).
 3. **M16 planning** (identity & session security), then M17–M19;
    **release 0.6.0 is M20**, the end of Phase 4 — version bump across the
    four surfaces, `CHANGELOG`, PR `dev → main`, tag, release image.
