@@ -9,16 +9,18 @@ Updated: 2026-11-25. **0.5.0 is the released version.** `main` @
 release image `quay.io/rh-aiservices-bu/agents-jukebox:0.5.0` @
 `sha256:9d38cbfc8318006c4bcd1ca0a6ab83ebef90a4774a0a0297afab135fe67e4440`
 (built by run 45222832679 on the tag push; content in `CHANGELOG.md` §
-`[0.5.0]`). `dev` @ `36b20a51` (PR #250, the M14-closed status rewrite);
+`[0.5.0]`). `dev` @ `f35e3dd4` (PR #252 merged, the M15 milestone);
 **M14 is closed** (milestone #16, six issues, evidence
-`logs/verify-m14/live-20261124.md`).
+`logs/verify-m14/live-20261124.md`). PR **#254** (`chore/release`, off
+`dev`) carries the `0.5.0` version surfaces back onto `dev` — see the
+version-drift limitation below.
 
 **M15 — Credential lifecycle: profile drift, kept storage** (GitHub
-milestone #17) is implemented, deployed and live-verified: PR **#252**
-(`milestone/m15-credential-lifecycle` @ `c3905eec`) is open against `dev`
-with CI green — the `postgres:16` job ran the four #143 DB suites and the
-three #191 JOIN cases (backend 1965 passed / **0 skipped**). The milestone
-closes with the merge; the five issues are still open.
+milestone #17) is **closed**: merged through PR #252 (CI green, the
+`postgres:16` job ran the four #143 DB suites and the three #191 JOIN cases —
+backend 1965 passed / **0 skipped**), deployed once and live-verified; the
+five issues are closed with per-issue evidence comments citing
+`logs/verify-m15/live-20261125.md`.
 
 Last known deployment: cluster `98hl9`, namespace `aj-dev`, the M15
 milestone image `milestone-m15-credential-lifecycle-c3905ee` @
@@ -189,14 +191,13 @@ every row passing, evidence `logs/verify-m15/live-20261125.md`:
 
 ## Next steps
 
-1. **Merge PR #252** `milestone/m15-credential-lifecycle` → `dev` (user
-   review + merge; CI green with the DB suites executed), then close
-   milestone #17 and the five issues citing
-   `logs/verify-m15/live-20261125.md`, and delete the milestone branch.
-2. **Wrap-up (decided 2026-11-25)**: the flake is **#207** (commented),
-   #249 is in the **M20 — Release 0.6.0** milestone, the chart-schema gap is
-   **#253**, and `dev`'s version surfaces get a tiny `chore(release)` PR to
-   `0.5.0` once #252 merges (open limitation above).
+1. **Merge PR #254** (`chore/release` → `dev`): the `0.5.0` version-surface
+   sync. M15 is closed — #252 merged as `f35e3dd4`, milestone #17 closed,
+   issues #140/#143/#191/#195/#248 closed with evidence comments, the
+   milestone branch deleted local+remote.
+2. **Wrap-up (done 2026-11-25)**: the flake is **#207** (commented), #249 is
+   in the **M20 — Release 0.6.0** milestone, the chart-schema gap is
+   **#253**.
 3. **M16 planning** (identity & session security), then M17–M19;
    **release 0.6.0 is M20**, the end of Phase 4 — version bump across the
    four surfaces, `CHANGELOG`, PR `dev → main`, tag, release image.
