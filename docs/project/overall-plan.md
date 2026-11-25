@@ -100,12 +100,15 @@ Phase 3 closed with the 0.4.0 release; **0.5.0** (2026-11-23) released its
 successor, **M13 — Agent reliability** (GitHub milestone #15), and
 **M14 — Credential & policy integrity** (milestone #16) closed on
 2026-11-24. **M15 — Credential lifecycle: profile drift, kept storage**
-(milestone #17) is implemented on `milestone/m15-credential-lifecycle` and
-not yet released: a credential DELETE that completes on an agent with a live
+(milestone #17) is merged into `dev` (PR #252 → `f35e3dd4`) and
+unreleased: a credential DELETE that completes on an agent with a live
 sandbox (#248), relayed platform-profile regeneration with a derived
 re-entry marker (#191), a bounded, visible and reclaimable kept-volume
 ledger (#143), an admin owner filter with an offboarding runbook (#195), and
-the 8.3 volume-review follow-ups (#140). Phase 4 continues with **M16 —
+the 8.3 volume-review follow-ups (#140). PR #254 (`163ccabb`) put the
+`0.5.0` version surfaces back on `dev` (the release bump had landed on
+`main` only) and fixed the #207 frontend flake, so the 0.6.0 cut starts
+from `0.5.0`. Phase 4 continues with **M16 —
 Identity & session security**, **M17 — Administration depth & audit**,
 **M18 — Console UX correctness** and **M19 — Integration debt & harness
 images**; **M20 — Release 0.6.0** closes the phase. #249 (the approve path
