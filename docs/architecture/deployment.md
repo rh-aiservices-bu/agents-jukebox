@@ -330,7 +330,14 @@ mappers, the two groups and the optional test user against
 `infra/dev-install/keycloak/realm-agents-jukebox.json`, per resource
 (GET → merge → PUT) through the Keycloak admin API — never
 `partialImport`, which regenerates client UUIDs and secrets on every
-run (`docs/project/lessons.md`). See
+run (`docs/project/lessons.md`). The console client's groups mapper is
+reconciled with Full group path **on** (#196) and its group list stays
+bare leaf names (they are the root-group *creation* list): after this
+step a login's ID token carries `/agents-jukebox-admins`,
+`/agents-jukebox-users`. Because this step is the only writer of the
+mapper, it must run **before** the console step for #196 — see
+[§ Full-path group claims cutover](#full-path-group-claims-cutover-196-m16).
+See
 [`keycloak-configuration.md`](keycloak-configuration.md) for what the
 realm and clients actually contain; that document stays the UI
 reference, the recipe is just another way to reach the same end state.
@@ -366,7 +373,9 @@ the operator's host doesn't have). An existing secret is left alone and
 checked only by byte length and the absence of a trailing newline
 (`tail -c1 | wc -l` = 0) — never decoded and printed (`od -c`, used by
 older hand-run installs, prints the value and is no longer used
-anywhere in this repo).
+anywhere in this repo). This step **never rotates** an existing secret;
+a deliberate rotation (e.g. the #196 cutover) is the operator command in
+[§ Full-path group claims cutover](#full-path-group-claims-cutover-196-m16).
 
 ### 8. Console release — `console`
 
@@ -607,7 +616,7 @@ Values (all under `console.auth.*` unless noted):
 | `console.auth.issuer` | Keycloak realm issuer URL (`AUTH_ISSUER`) — no safe default; empty fails the console at startup |
 | `console.auth.publicUrl` | Console origin, no path (`AUTH_PUBLIC_URL`) — no safe default; empty fails the console at startup |
 | `console.auth.clientId` | Console client id (`AUTH_CLIENT_ID`), default `agents-jukebox-console` |
-| `console.auth.adminGroup` | Group granting the console's `admin` role (`AUTH_ADMIN_GROUP`), default `agents-jukebox-admins` |
+| `console.auth.adminGroup` | Full Keycloak group path granting the console's `admin` role (`AUTH_ADMIN_GROUP`), default `/agents-jukebox-admins` — must start with `/`; the backend refuses to start otherwise (#196) |
 | `console.auth.sessionHours` | Session cookie lifetime in hours (`AUTH_SESSION_HOURS`), default `8`, range 1..24 |
 | `console.auth.sessionSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the HS256 session-signing secret (≥32 chars) |
 | `console.auth.clientSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the IdP client secret — empty `secretName` = public client (PKCE, no secret) |
@@ -666,9 +675,148 @@ password prompt.
 | Back on the login page with "The identity provider is unavailable" (`?auth_error=idp_unavailable`) | discovery failed from the pod: issuer unreachable from the cluster or discovery `issuer` ≠ `console.auth.issuer` |
 | "Sign-in failed" (`login_failed`) | token exchange or ID-token check failed: client type mismatch (confidential client without `clientSecret`, or the reverse), ID token not RS256; console log names the step |
 | "The sign-in request could not be verified" (`state_mismatch`) | browser origin ≠ `console.auth.publicUrl` (state cookie not returned) |
-| Logged in but no admin | groups mapper *Add to ID token* off (log line: `id token carries no groups claim — check the console client groups mapper "Add to ID token"`) or user not in `agents-jukebox-admins`; groups refresh at next login |
+| Logged in but no admin | groups mapper *Add to ID token* off (log line: `id token carries no groups claim — check the console client groups mapper "Add to ID token" and "Full group path"`), *Full group path* off (log line: `id token groups carry short names — enable "Full group path" on the console client groups mapper`), or user not in `/agents-jukebox-admins`; groups refresh at next login |
+| Pod log `ERR: AUTH_ADMIN_GROUP must be a full Keycloak group path …` | `console.auth.adminGroup` set to a bare name or a malformed path — use the group's full path (`/agents-jukebox-admins`) |
 | Logout ends on Keycloak "Invalid redirect uri" | `$PUBLIC_URL/` missing from Valid post-logout redirect URIs |
 | `403 origin_mismatch` on log out / terminal | page loaded from an origin other than `console.auth.publicUrl` |
+
+## Full-path group claims cutover (#196, M16)
+
+The console compares the session's `groups` entries against
+`AUTH_ADMIN_GROUP` and against stored group shares **as exact full
+Keycloak paths** (#196, ADR-011 amendment 2026-11-25). Three surfaces
+move in lock-step: the realm mapper (`full.path` on), the console image
+(`AUTH_ADMIN_GROUP=/agents-jukebox-admins` plus migration `015`, which
+rewrites stored group shares to `/name` and adds the full-path CHECK)
+and the chart default. This section is the only place the cutover
+order and the rotation command are documented; § 7 and the offboarding
+hard stop point here.
+
+### Order
+
+`install.sh realm` **first**, then rotate the session-signing Secret,
+then `install.sh console`:
+
+```sh
+AJ_NS=<ns> ./infra/dev-install/install.sh realm
+# rotate the session secret (command below)
+AJ_NS=<ns> ./infra/dev-install/install.sh console
+```
+
+`install.sh all` runs the same order (`realm` before
+`console-secrets`/`console`) but cannot perform the session-secret
+rotation: when using `all`, run the rotation command between the `realm`
+and `console` steps (i.e. run those steps separately) or accept the
+bounded ≤`AUTH_SESSION_HOURS` de-privileged stale-session window.
+`step_realm` is the only writer of the mapper; `step_console` never
+touches Keycloak (it rewrites `console-values.yaml` and runs
+`helm upgrade --install` — that values file carries no `adminGroup`
+key, so the new chart default applies).
+
+The pair is **not atomic**, so one mixed state exists between the two
+commands:
+
+- **realm flipped, old console** (the accepted window): claims arrive
+  as `/agents-jukebox-admins`, the old image compares
+  `agents-jukebox-admins` → no admin; stored bare group shares do not
+  match path claims → no group-share access. Agents, sandboxes,
+  terminals and sockets are untouched (terminal authorization is by
+  ticket, not by re-reading `groups`).
+- **new console, old realm**: the pod starts (the env is the new path)
+  but claims are bare → no admin, and `015` has rewritten shares to
+  paths the bare claims cannot match.
+
+Back-to-back on a dev namespace this is minutes; on a shared realm,
+prefer a maintenance window. Never leave the last row below in place.
+
+| Realm mapper | Console image | Chart `adminGroup` | State |
+|---|---|---|---|
+| `false` | old | `agents-jukebox-admins` | shipped |
+| `true` | new | `/agents-jukebox-admins` | target |
+| `true` | old | old value | no admin until the console rolls |
+| `false` | new | `/agents-jukebox-admins` | no admin — never leave it here |
+
+### Pre-check before the console step
+
+The mapper must really be `"true"` before the new image rolls. This
+uses the recipe's own admin-API helper, which reads the admin password
+from the `keycloak-initial-admin` Secret via `oc` (never argv):
+
+```bash
+cd /workspace && KUBECONFIG=/workspace/.kubeconfig bash -c '
+set -euo pipefail
+source infra/dev-install/lib/common.sh
+source infra/dev-install/lib/keycloak.sh
+load_params logs/dev-install/<ns>.env
+kc_token
+cid=$(kc_api GET "/clients?clientId=agents-jukebox-console" | jq -r ".[0].id")
+kc_api GET "/clients/$cid/protocol-mappers/models" |
+  jq -e ".[] | select(.name==\"agents-jukebox-groups\") | .config[\"full.path\"] == \"true\" and .config[\"full.group.path\"] == \"true\""
+'
+```
+
+### Session-secret rotation
+
+Existing sessions are stateless JWTs carrying the login-time `groups`,
+so a cookie minted before the flip still holds short names until its
+expiry (bounded by `AUTH_SESSION_HOURS`, default 8 h). The cutover
+rotates the session-signing Secret so no short-name token survives
+(Decision Q6). `step_console_secrets` never rotates an existing Secret
+(`_ensure_console_secret` keeps it), so this is a deliberate operator
+command naming the chart keys `console.auth.sessionSecret.secretName`
+/ `secretKey` (defaults `agents-jukebox-session` / `session-secret`):
+
+```sh
+# once, at the cutover: replaces the value (step 7 never rotates an existing Secret)
+openssl rand -base64 48 | tr -d '\n' |
+  oc -n "$NS" create secret generic agents-jukebox-session \
+    --from-file=session-secret=/dev/stdin --dry-run=client -o yaml |
+  oc -n "$NS" apply -f -
+```
+
+The console reads the secret once at process start, so the
+`install.sh console` rollout applies it; if the release content is
+unchanged, run `oc -n "$NS" rollout restart deploy/agents-jukebox-console`.
+A non-default `console.auth.sessionSecret.{secretName,secretKey}` must
+be substituted. Every session is invalidated — every user (including
+`console-user`) signs in again.
+
+### Re-login and post-deploy assertions
+
+Everyone signs in again after the rotation. Then assert:
+
+```sql
+SELECT count(*) FROM agent_shares WHERE principal_type = 'group' AND principal NOT LIKE '/%';
+```
+
+→ `0`. A share that genuinely meant a nested group is not recoverable
+from the old row (`name` → `/name` is the least-privilege reading) and
+must be re-shared. A member of a nested
+`…/agents-jukebox-admins` is not an admin, and a share to `/devs`
+matches only the exact claim `/devs`.
+
+### Revert
+
+A rollback is the realm flip **back** as a pair with the image/chart
+value: revert `infra/dev-install/keycloak/realm-agents-jukebox.json`
+(`"full.path": "false"`) and run `install.sh realm`, then roll the
+console back with the old `adminGroup` value. An image rollback alone
+leaves the realm flipped (old console + path claims = no admin).
+
+The `agent_shares` rows also stay `/devs`, which the old code cannot
+match. Migration `015` is forward-only and its CHECK makes the naive
+leaf-name `UPDATE` fail (`23514`), so the documented two-step is:
+
+```sql
+ALTER TABLE agent_shares DROP CONSTRAINT agent_shares_group_full_path_ck;
+UPDATE agent_shares SET principal = substring(principal from 2)
+ WHERE principal_type = 'group' AND principal LIKE '/%';
+```
+
+Run it only after checking the reverse leaf-name collisions (a group
+named `/a/b` would collide with one named `a/b` — impossible under the
+new API, possible under the old); otherwise re-share instead. There is
+no down-migration in `apps/backend/src/db/migrations/`.
 
 ## Gateway service credential
 
@@ -1227,7 +1375,10 @@ session window or use the hard stop below.
 session-signing Secret (`console.auth.sessionSecret.{secretName,secretKey}`,
 the `AUTH_SESSION_SECRET_PATH` key — `apps/backend/src/auth/config.ts:84-88`;
 mount `infra/helm/agents-jukebox/templates/console-deployment.yaml:356-364`).
-It is read once at process start (`apps/backend/src/index.ts:60`), so the
+The canonical rotation command is in
+[§ Full-path group claims cutover](#session-secret-rotation) (one
+command in this file, not two). It is read once at process start
+(`apps/backend/src/index.ts:60`), so the
 rotation takes effect on the next console rollout/restart; **every**
 console session in the realm becomes invalid at that moment and everyone
 logs in again. Rotate only when the window cannot be waited out.

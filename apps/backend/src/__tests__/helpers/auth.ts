@@ -10,7 +10,7 @@ import { createFakeIdp, type FakeIdp } from './fake-idp.js';
 export const TEST_PUBLIC_URL = 'https://console.test';
 export const TEST_ISSUER = 'https://idp.test/realms/agents-jukebox';
 export const TEST_CLIENT_ID = 'agents-jukebox-console';
-export const TEST_ADMIN_GROUP = 'agents-jukebox-admins';
+export const TEST_ADMIN_GROUP = '/agents-jukebox-admins';
 
 export const TEST_USER: SessionClaims = {
   sub: 'user-sub',

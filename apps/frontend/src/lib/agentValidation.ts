@@ -14,6 +14,7 @@ import {
   AGENT_ENV_VALUE_MAX_LENGTH,
   AGENT_PRINCIPAL_MAX_LENGTH,
   AGENT_SHARES_MAX,
+  isFullGroupPath,
   isReservedAgentEnvName,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
@@ -30,10 +31,12 @@ export const DESCRIPTION_CONTROL = 'Use a single line without control characters
 export const HARNESS_REQUIRED = 'Select a harness.';
 export const PRINCIPAL_TOO_LONG = `Use at most ${AGENT_PRINCIPAL_MAX_LENGTH} characters.`;
 export const PRINCIPAL_CONTROL = 'Remove control characters.';
+export const GROUP_PATH_INVALID =
+  'Use the group\'s full Keycloak path, starting with "/" (e.g. /devs).';
 export const SHARES_FULL = `An agent can be shared with at most ${AGENT_SHARES_MAX} users and groups.`;
 
 export function principalRequired(type: PrincipalType): string {
-  return type === 'user' ? 'Enter a user sub.' : 'Enter a group name.';
+  return type === 'user' ? 'Enter a user sub.' : 'Enter a group path.';
 }
 
 export function principalDuplicate(type: PrincipalType): string {
@@ -92,6 +95,11 @@ export function validatePrincipal(
   }
   if (hasControlChar(principal)) {
     return PRINCIPAL_CONTROL;
+  }
+  // #196 — feedback only; the backend's `parseReplaceSharesBody` is
+  // authoritative (invariant 8).
+  if (type === 'group' && !isFullGroupPath(principal)) {
+    return GROUP_PATH_INVALID;
   }
   if (existing.some((e) => e.principalType === type && e.principal === principal)) {
     return principalDuplicate(type);

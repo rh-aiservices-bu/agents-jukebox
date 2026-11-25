@@ -47,13 +47,13 @@ describeWithDatabase('auth stores (integration)', () => {
         sub: 'user-1',
         username: 'alice',
         email: 'alice@example.com',
-        groups: ['agents-jukebox-admins'],
+        groups: ['/agents-jukebox-admins'],
       });
-      expect(updated.groups).toEqual(['agents-jukebox-admins']);
+      expect(updated.groups).toEqual(['/agents-jukebox-admins']);
       expect(updated.lastLoginAt.getTime()).toBeGreaterThan(inserted.lastLoginAt.getTime());
 
       const fetched = await getUser(pool, 'user-1');
-      expect(fetched?.groups).toEqual(['agents-jukebox-admins']);
+      expect(fetched?.groups).toEqual(['/agents-jukebox-admins']);
     } finally {
       await s.drop();
     }

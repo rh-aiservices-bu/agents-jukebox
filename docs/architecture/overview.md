@@ -385,8 +385,16 @@ amendment; realm setup in
   HttpOnly, `SameSite=Lax` cookie `aj_session` (`Secure` behind TLS),
   carrying `sub`, username, email and groups. No refresh, no
   server-side revocation; the SPA never sees the token. Admin = member
-  of `AUTH_ADMIN_GROUP` in the ID token's `groups` claim (a warning is
-  logged when the claim is missing). `POST /api/auth/logout` clears the
+  of `AUTH_ADMIN_GROUP` **as a full path**
+  (`/agents-jukebox-admins`) in the ID token's `groups` claim, an exact
+  match — a nested `/teamX/agents-jukebox-admins` matches nothing
+  (#196); a warning is logged when the claim is missing and another (a
+  count only) when the entries are short names. After a realm mapper
+  flip every existing cookie keeps its login-time short names until
+  re-login (bounded by the session lifetime), which the #196 cutover
+  makes immediate by rotating the session secret
+  (`deployment.md` § Full-path group claims cutover). `POST
+  /api/auth/logout` clears the
   cookie and returns Keycloak's end-session URL (no `id_token_hint`, so
   Keycloak ≥ 18 asks for confirmation).
 - **Gate** — one global `onRequest` hook, fail-closed: a request is
@@ -535,7 +543,10 @@ flag keeps the bypass for as long as that socket stays open — the
 snapshot is never refreshed, and a reconnect re-mints from the session
 token, which itself reflects a Keycloak group change only after the next
 login (the ADR-011 precedent,
-`docs/architecture/adrs/ADR-011-users-ownership-sharing-admin.md`). An
+`docs/architecture/adrs/ADR-011-users-ownership-sharing-admin.md`). The
+snapshot's `groups` entries are full Keycloak paths since #196; the
+snapshot semantics are unchanged (the site that recorded them still
+holds). An
 admin socket on an agent it does not own is therefore never closed by a
 shares replacement — intended, pinned by a test. Agent stop is not a
 revocation event: the exec dies with the sandbox and the existing

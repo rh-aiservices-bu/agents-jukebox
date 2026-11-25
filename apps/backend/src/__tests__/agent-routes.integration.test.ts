@@ -16,7 +16,7 @@ import { deferred } from './helpers/deferred.js';
 import { createTestSchema, describeWithDatabase } from './helpers/test-database.js';
 
 const OWNER: SessionClaims = { sub: 'owner-sub', username: 'owner', groups: [] };
-const MEMBER: SessionClaims = { sub: 'member-sub', username: 'member', groups: ['team-a'] };
+const MEMBER: SessionClaims = { sub: 'member-sub', username: 'member', groups: ['/team-a'] };
 const STRANGER: SessionClaims = { sub: 'stranger-sub', username: 'stranger', groups: [] };
 const ADMIN_SUB = 'admin-sub';
 
@@ -33,9 +33,13 @@ async function withApiDb(
   await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
   await upsertUser(pool, { sub: 'owner-sub', username: 'owner', groups: [] });
   await upsertUser(pool, { sub: 'shared-sub', username: 'shared', groups: [] });
-  await upsertUser(pool, { sub: 'member-sub', username: 'member', groups: ['team-a'] });
+  await upsertUser(pool, { sub: 'member-sub', username: 'member', groups: ['/team-a'] });
   await upsertUser(pool, { sub: 'stranger-sub', username: 'stranger', groups: [] });
-  await upsertUser(pool, { sub: ADMIN_SUB, username: 'admin', groups: ['agents-jukebox-admins'] });
+  await upsertUser(pool, {
+    sub: ADMIN_SUB,
+    username: 'admin',
+    groups: ['/agents-jukebox-admins'],
+  });
   const volumes = createFakeAgentVolumes();
   // createApp without { db: pool }: onClose would end the pool and s.drop() would end it again.
   const app = await createApp({
@@ -64,7 +68,7 @@ async function withApiDb(
 const ADMIN: SessionClaims = {
   sub: ADMIN_SUB,
   username: 'admin',
-  groups: ['agents-jukebox-admins'],
+  groups: ['/agents-jukebox-admins'],
 };
 
 describeWithDatabase('agent API (integration)', () => {
@@ -87,7 +91,7 @@ describeWithDatabase('agent API (integration)', () => {
       )({
         method: 'PUT',
         url: `/api/agents/${id}/shares`,
-        payload: { shares: [{ principalType: 'group', principal: 'team-a' }] },
+        payload: { shares: [{ principalType: 'group', principal: '/team-a' }] },
       });
       expect(put.statusCode).toBe(200);
 
@@ -172,7 +176,7 @@ describeWithDatabase('agent API (integration)', () => {
       )({
         method: 'PUT',
         url: `/api/agents/${id}/shares`,
-        payload: { shares: [{ principalType: 'group', principal: 'team-a' }] },
+        payload: { shares: [{ principalType: 'group', principal: '/team-a' }] },
       });
 
       const del = await withSession(

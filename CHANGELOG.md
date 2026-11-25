@@ -134,6 +134,23 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- security: Keycloak group claims are compared as **full paths** end to end
+  (#196, M16; ADR-011 amendment 2026-11-25), closing nested-group spoofing — a
+  delegated manager of `/teamX` could mint `/teamX/agents-jukebox-admins` (or
+  `…/devs`) and inherit the admin role or a group share while the mapper
+  reduced every membership to its leaf name. The dev-install realm template
+  sets the console client's groups mapper `full.path` (and the companion
+  `full.group.path`) to `"true"`, the chart default becomes
+  `/agents-jukebox-admins`, and `loadAuthConfig` refuses to start on an
+  `AUTH_ADMIN_GROUP` without a leading `/`; migration `015` rewrites
+  `agent_shares` group principals `name` → `/name` (the PK collision
+  `devs`+`/devs` keeps `/devs`), drops a stored `/` and adds
+  `CHECK (principal_type <> 'group' OR principal LIKE '/%')`; pathless or
+  malformed group shares are now `400 invalid_shares` and the sharing UI says
+  so. A share that genuinely meant a nested group is not recoverable and must
+  be re-shared; existing sessions keep short names until re-login, which the
+  cutover makes immediate by rotating the session secret (`deployment.md` §
+  Full-path group claims cutover: realm step first, then the console).
 - tests: the Administration quotas case (`renders the singleton values in all
   three inputs`) awaited only the section heading and then read the three
   inputs synchronously, so it raced the quotas fetch and failed ~15 % of

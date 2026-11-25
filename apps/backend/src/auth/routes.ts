@@ -168,7 +168,19 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
         // docs/architecture/keycloak-configuration.md); roles stay
         // empty rather than failing the login.
         request.log.warn(
-          'id token carries no groups claim — check the console client groups mapper "Add to ID token"',
+          'id token carries no groups claim — check the console client groups mapper "Add to ID token" and "Full group path"',
+        );
+      }
+
+      // #196 — the lock-step detector: a realm still on the old mapper
+      // (full.path=false) sends leaf names, which never match a full-path
+      // admin group or group share. Count only — never the values or the
+      // token (invariant 3).
+      const shortNamedGroups = claims.groups.filter((g) => !g.startsWith('/')).length;
+      if (shortNamedGroups > 0) {
+        request.log.warn(
+          { shortNamedGroups },
+          'id token groups carry short names — enable "Full group path" on the console client groups mapper',
         );
       }
 

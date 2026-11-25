@@ -6,6 +6,7 @@ import {
   AGENT_SANDBOX_NAME_PATTERN,
   AGENT_STATUSES,
   agentSandboxName,
+  isFullGroupPath,
   PRINCIPAL_TYPES,
   SANDBOX_NAME_MAX_LENGTH,
   STORAGE_MODES,
@@ -71,5 +72,29 @@ describe('agentSandboxName (#80)', () => {
 
   it('throws on an uppercase uuid', () => {
     expect(() => agentSandboxName(randomUUID().toUpperCase())).toThrow();
+  });
+});
+
+describe('isFullGroupPath (#196)', () => {
+  it('accepts root and nested paths', () => {
+    expect(isFullGroupPath('/devs')).toBe(true);
+    expect(isFullGroupPath('/team/devs')).toBe(true);
+  });
+
+  it('rejects bare names, "/" and bad trailing/double slashes', () => {
+    expect(isFullGroupPath('devs')).toBe(false);
+    expect(isFullGroupPath('/')).toBe(false);
+    expect(isFullGroupPath('/devs/')).toBe(false);
+    expect(isFullGroupPath('/a//b')).toBe(false);
+  });
+
+  it('rejects surrounding whitespace and control characters', () => {
+    expect(isFullGroupPath(' /devs')).toBe(false);
+    expect(isFullGroupPath('/devs\n')).toBe(false);
+    expect(isFullGroupPath('/a\u007fb')).toBe(false);
+  });
+
+  it('rejects an empty string', () => {
+    expect(isFullGroupPath('')).toBe(false);
   });
 });

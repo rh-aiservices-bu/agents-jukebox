@@ -60,6 +60,8 @@ function toAgentShare(row: AgentShareRow): AgentShare {
 
 export interface AgentPrincipal {
   sub: string;
+  // Full Keycloak group paths from the session (`/team-a`) — never leaf
+  // names, never normalized here (#196).
   groups: readonly string[];
 }
 
@@ -325,6 +327,12 @@ export async function getAgentWithShares(
   return { agent, shares: await listAgentShares(db, id) };
 }
 
+// #196 — a group share is an EXACT full-path match against the session's
+// login-time `groups`: a share to `/team-a` matches only a claim entry
+// `/team-a`. A nested path (`/team-x/team-a`) and a legacy leaf name
+// (`team-a`) match nothing, so a delegated manager of `/team-x` cannot
+// mint their way into a `/team-a` share. The SQL predicates below compare
+// the same strings verbatim.
 export function resolveAgentAccess(
   agent: Agent,
   shares: readonly AgentShare[],

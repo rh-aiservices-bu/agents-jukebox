@@ -3,6 +3,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '../contexts/NotificationContext';
+import { GROUP_PATH_INVALID } from '../lib/agentValidation';
 import { stubApi } from '../test/api';
 import { AGENT_OWNED, ME_USER } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
@@ -17,16 +18,16 @@ afterEach(() => {
 });
 
 describe('AgentSharingTab', () => {
-  it('lists existing shares, showing the caller as "you" and a group by its raw name', () => {
+  it('lists existing shares, showing the caller as "you" and a group by its full path', () => {
     const agent = agentWithShares([
       { principalType: 'user', principal: ME_USER.sub, grantedBy: ME_USER.sub, createdAt: 'now' },
-      { principalType: 'group', principal: 'team-a', grantedBy: ME_USER.sub, createdAt: 'now' },
+      { principalType: 'group', principal: '/team-a', grantedBy: ME_USER.sub, createdAt: 'now' },
     ]);
     renderWithProviders(
       <AgentSharingTab agent={agent} currentSub={ME_USER.sub} onSaved={vi.fn()} />,
     );
     expect(screen.getByText('you')).toBeInTheDocument();
-    expect(screen.getByText('team-a')).toBeInTheDocument();
+    expect(screen.getByText('/team-a')).toBeInTheDocument();
   });
 
   it('shows the explanation alert mentioning storage, credentials and the session', () => {
@@ -58,14 +59,30 @@ describe('AgentSharingTab', () => {
       <AgentSharingTab agent={agentWithShares([])} currentSub={ME_USER.sub} onSaved={vi.fn()} />,
     );
     fireEvent.click(screen.getByRole('button', { name: 'Group' }));
-    expect(screen.getByLabelText('Share with: group name')).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText('Share with: group name'), {
-      target: { value: 'team-b' },
+    expect(screen.getByLabelText('Share with: group path')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Share with: group path'), {
+      target: { value: '/team-b' },
     });
     fireEvent.submit(
-      screen.getByLabelText('Share with: group name').closest('form') as HTMLFormElement,
+      screen.getByLabelText('Share with: group path').closest('form') as HTMLFormElement,
     );
-    expect(screen.getByText('team-b')).toBeInTheDocument();
+    expect(screen.getByText('/team-b')).toBeInTheDocument();
+  });
+
+  // #196 — a pathless group is rejected inline by the shared predicate and
+  // never enters the draft (the backend rejects it too; feedback only).
+  it('a pathless group shows the full-path error and is not added', () => {
+    renderWithProviders(
+      <AgentSharingTab agent={agentWithShares([])} currentSub={ME_USER.sub} onSaved={vi.fn()} />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Group' }));
+    fireEvent.change(screen.getByLabelText('Share with: group path'), {
+      target: { value: 'devs' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    expect(screen.getByText(GROUP_PATH_INVALID)).toBeInTheDocument();
+    expect(screen.getByText('0 of 100')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save sharing' })).toBeDisabled();
   });
 
   it('trims surrounding whitespace before validating and adding', () => {

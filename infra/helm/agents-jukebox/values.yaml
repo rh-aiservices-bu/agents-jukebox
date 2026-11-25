@@ -86,11 +86,14 @@ console:
   # (optional, confidential-client) IdP client secret are NEVER values:
   # both ride existing-Secret references only (invariant 6), mounted
   # read-only at mountPath as session-secret / client-secret.
+  # adminGroup (AUTH_ADMIN_GROUP) must be a full Keycloak group path with a
+  # leading "/" — matching is exact, and the backend refuses to start
+  # otherwise (#196).
   auth:
     issuer: "" # e.g. https://keycloak.example.com/realms/agents-jukebox
     clientId: agents-jukebox-console
     publicUrl: "" # e.g. https://agents-jukebox-<namespace>.apps.<cluster> — origin only, no path
-    adminGroup: agents-jukebox-admins
+    adminGroup: /agents-jukebox-admins
     sessionHours: 8
     sessionSecret:
       secretName: agents-jukebox-session # oc create secret generic agents-jukebox-session --from-literal=session-secret="$(openssl rand -base64 48)"

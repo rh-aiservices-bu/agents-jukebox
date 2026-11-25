@@ -12,9 +12,16 @@ export interface SessionClaims {
   sub: string;
   username: string;
   email?: string;
+  // Full Keycloak group paths (`/agents-jukebox-admins`, `/team/devs`) — the
+  // mapper writes full paths (full.path=true, #196), so every comparison in
+  // the console is an exact path match.
   groups: string[];
 }
 
+// Both sides are full Keycloak group paths (#196): `/team-a/agents-jukebox-admins`
+// (a nested group the caller can mint) and a short `agents-jukebox-admins`
+// can never match `/agents-jukebox-admins`, so nested-group spoofing and
+// legacy short-name cookies both resolve to "not admin".
 export function isAdmin(claims: SessionClaims, cfg: Pick<AuthConfig, 'adminGroup'>): boolean {
   return claims.groups.includes(cfg.adminGroup);
 }

@@ -179,11 +179,11 @@ Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner: false })
 Success: 200 `AgentDetail`. The detail may also carry `presence`
 (M12 #201, the same three-state contract as the list above). The
 `shares` list is returned in full
-(every principal's `sub`/group name and `grantedBy`) to every role
-that can read it, owner and admin and shared alike — a shared
+(every principal's `sub` or full group path and `grantedBy`) to every
+role that can read it, owner and admin and shared alike — a shared
 principal sees who else the agent is shared with, not just their own
 grant. Accepted for now (collaborators already share the volume,
-credentials and live session; subs and group names are opaque or
+credentials and live session; subs and group paths are opaque or
 already Keycloak-visible); a future consumer that resolves subs to
 display names should only resolve subs already present in a share
 list the caller can read, so this does not turn into a lookup of
@@ -877,7 +877,11 @@ after the handshake if it is not (overview.md § Websocket).
 Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
 
 Request JSON: `{ shares: [{ principalType: 'user' | 'group', principal
-}] }` (`ReplaceSharesRequest`) — replaces the full share list.
+}] }` (`ReplaceSharesRequest`) — replaces the full share list. A `user`
+`principal` is a non-empty Keycloak `sub`; a `group` `principal` is a
+full Keycloak group path beginning with `/` (e.g. `/devs`, at most 255
+characters) — anything else is `400 invalid_shares`, with **no**
+normalization (no silent `/` prefix, #196).
 
 Success: 200 `{ shares }` (`ReplaceSharesResponse`).
 

@@ -28,7 +28,7 @@ async function baseEnv(overrides: Record<string, string | undefined> = {}) {
   return {
     AUTH_ISSUER: 'https://idp.example.com/realms/agents-jukebox',
     AUTH_CLIENT_ID: 'agents-jukebox-console',
-    AUTH_ADMIN_GROUP: 'agents-jukebox-admins',
+    AUTH_ADMIN_GROUP: '/agents-jukebox-admins',
     AUTH_SESSION_SECRET_PATH: secretPath,
     AUTH_PUBLIC_URL: 'https://console.example.com',
     ...overrides,
@@ -42,7 +42,7 @@ describe('loadAuthConfig', () => {
     expect(config).toEqual({
       issuer: 'https://idp.example.com/realms/agents-jukebox',
       clientId: 'agents-jukebox-console',
-      adminGroup: 'agents-jukebox-admins',
+      adminGroup: '/agents-jukebox-admins',
       sessionSecret: SECRET_32,
       sessionHours: 8,
       publicUrl: 'https://console.example.com',
@@ -54,6 +54,21 @@ describe('loadAuthConfig', () => {
   it('rejects missing AUTH_ISSUER with the required-variable message', async () => {
     const env = await baseEnv({ AUTH_ISSUER: undefined });
     expect(() => loadAuthConfig(env)).toThrow(/AUTH_ISSUER/);
+  });
+
+  // #196 — AUTH_ADMIN_GROUP is a full Keycloak group path; a bare name would
+  // never match the full-path claim, so it is a boot error, never rewritten.
+  it.each(['agents-jukebox-admins', '/', '/devs/', '/a//b'])(
+    'rejects a non-full-path AUTH_ADMIN_GROUP %s',
+    async (adminGroup) => {
+      const env = await baseEnv({ AUTH_ADMIN_GROUP: adminGroup });
+      expect(() => loadAuthConfig(env)).toThrow(/AUTH_ADMIN_GROUP/);
+    },
+  );
+
+  it('accepts a nested admin path', async () => {
+    const env = await baseEnv({ AUTH_ADMIN_GROUP: '/team/agents-jukebox-admins' });
+    expect(() => loadAuthConfig(env)).not.toThrow();
   });
 
   it('rejects an http issuer unless loopback', async () => {

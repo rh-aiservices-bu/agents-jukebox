@@ -13,6 +13,7 @@ import {
   createFakeAgentVolumes,
   createMemoryAgentStore,
   NO_AGENT_LIMIT,
+  seedAgentFixture,
 } from './helpers/agents.js';
 import {
   sessionHeaders,
@@ -355,6 +356,61 @@ describe('auth gate', () => {
     )({ method: 'GET', url: '/api/_probe/admin' });
     expect(adminRes.statusCode).toBe(200);
     await probe.close();
+  });
+
+  // #196 — a session minted before the realm flip carries short group
+  // names (the stateless JWT snapshots login-time `groups`): it loses admin
+  // and group-share access until re-login, while the same subject re-signed
+  // with full paths passes. The runbook's re-login contract, in code.
+  it('a pre-flip session token is denied on admin and group-share surfaces until re-login (#196)', async () => {
+    const auth = await testAuthDeps();
+    const probe = Fastify({ logger: false });
+    await registerAuth(probe, auth);
+    probe.get('/api/_probe/admin', { preHandler: probe.requireAdmin }, async () => ({ ok: true }));
+    await probe.ready();
+
+    const shortNameAdmin = await withSession(probe, {
+      sub: 'dev-sub',
+      username: 'dev',
+      groups: ['agents-jukebox-admins'],
+    })({ method: 'GET', url: '/api/_probe/admin' });
+    expect(shortNameAdmin.statusCode).toBe(403);
+
+    const fullPathAdmin = await withSession(probe, {
+      sub: 'dev-sub',
+      username: 'dev',
+      groups: ['/agents-jukebox-admins'],
+    })({ method: 'GET', url: '/api/_probe/admin' });
+    expect(fullPathAdmin.statusCode).toBe(200);
+    await probe.close();
+
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+      },
+    });
+
+    const preFlip = await withSession(app, {
+      sub: 'dev-sub',
+      username: 'dev',
+      groups: ['agents-jukebox-admins'],
+    })({ method: 'GET', url: `/api/agents/${agentA.id}` });
+    expect(preFlip.statusCode).toBe(404);
+
+    const reLoggedIn = await withSession(app, {
+      sub: 'dev-sub',
+      username: 'dev',
+      groups: ['/team-a'],
+    })({ method: 'GET', url: `/api/agents/${agentA.id}` });
+    expect(reLoggedIn.statusCode).toBe(200);
+    expect(reLoggedIn.json().role).toBe('shared');
+    await app.close();
   });
 
   it('no auth deps: non-public routes 401 (fail-closed)', async () => {

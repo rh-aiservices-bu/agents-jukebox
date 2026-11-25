@@ -88,8 +88,9 @@ The gate is the contract for every change. Run it locally before pushing and it 
   `AUTH_ISSUER` (the realm's issuer URL — `http://` only accepted for a
   loopback host), `AUTH_PUBLIC_URL`, `AUTH_CLIENT_ID` (required, no
   default — e.g. `agents-jukebox-console`), `AUTH_ADMIN_GROUP` (required,
-  no default — e.g. `agents-jukebox-admins`; the Helm chart's
-  `values.yaml` defaults both for the cluster deploy, but the backend
+  no default; must be a full Keycloak group path beginning with `/` —
+  e.g. `/agents-jukebox-admins`; the Helm chart's
+  `values.yaml` defaults it for the cluster deploy, but the backend
   itself does not), and `AUTH_SESSION_SECRET_PATH` pointing at a
   local file holding a random secret at least 32 characters long, e.g.
   `(umask 077; mkdir -p ~/.config/agents-jukebox && openssl rand -base64 48 >

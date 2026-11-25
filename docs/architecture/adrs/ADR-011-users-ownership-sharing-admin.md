@@ -40,7 +40,8 @@ Option 2.
   user `sub` or a Keycloak group), and to admins. The UI never is the
   only gate (invariant 8).
 - **Admin** = membership of one configured Keycloak group
-  (`groups` claim, mapper documented in `keycloak-configuration.md`).
+  (`groups` claim, matched as a **full path** since the #196 amendment;
+  mapper documented in `keycloak-configuration.md`).
 - **Users table** is upserted at login for display names and the last
   groups snapshot; it is not an identity store.
 - One gateway workspace; the backend talks to the gateway with its own
@@ -85,7 +86,8 @@ the three choices this decision deferred:
   in this phase; expiry forces re-login.
 - **Admin is computed from the `groups` claim** on the verified ID
   token, checked against one configured group
-  (`AUTH_ADMIN_GROUP`, default `agents-jukebox-admins`) at request
+  (`AUTH_ADMIN_GROUP`, default `/agents-jukebox-admins` — a full
+  Keycloak group path since the #196 amendment) at request
   time — never trusted from the client, matching the `admin_role`
   shape this ADR already named.
 - **Websocket (`/term`) tickets are single-use, short-lived and held in
@@ -116,8 +118,9 @@ settles both:
   (`apps/backend/src/agents/access.ts`) before it reads the request
   body. Roles, in precedence order: `owner` (the agent's `owner_sub`),
   `admin` (member of `AUTH_ADMIN_GROUP`, computed per request), `shared`
-  (a `user` share on the caller's `sub` or a `group` share on one of the
-  session's groups). Admins may do everything.
+  (a `user` share on the caller's `sub` or a `group` share matching one
+  of the session's groups **exactly as a full path** — #196). Admins may
+  do everything.
 - **Strangers get 404.** A caller with no role receives
   `404 agent_not_found` on every agent route, with the same body as an
   unknown or malformed id: the API never confirms that an agent exists.
@@ -154,11 +157,11 @@ The legacy `/api/sandboxes*` routes (list, get, logs, stop, start,
 delete) and `POST /api/term/ticket` are the opposite case: they operate
 on a raw sandbox name with no agent-level ownership or share model
 behind them at all (F5 — before #80 no agent sandbox existed, so this
-was latent). Making them admin-only (`AUTH_ADMIN_GROUP`, 403
-`forbidden` otherwise) closes that gap without building a second
-ownership model for a surface the product no longer calls (no frontend
-code reaches these routes since the #75 shell change). This is a
-ratified decision, not a known bug.
+was latent). Making them admin-only (`AUTH_ADMIN_GROUP` — now a full
+group path, #196 — 403 `forbidden` otherwise) closes that gap without
+building a second ownership model for a surface the product no longer
+calls (no frontend code reaches these routes since the #75 shell
+change). This is a ratified decision, not a known bug.
 
 ## Amendment (2026-10-23, #81 — per-agent terminal)
 
@@ -218,3 +221,61 @@ gap is recorded in this ADR's history rather than deleted.
 > admin-only `/api/sandboxes*`, `POST /api/term/ticket` and the `/term/<name>`
 > upgrade no longer exist, so the only terminal path is the per-agent
 > ticket and `/term/:agentId`, authorized by the owner/shared/admin rule.
+
+## Amendment (2026-11-25, #196 — full-path Keycloak groups)
+
+The decision above compares the session's `groups` entries against a
+configured admin group and against stored group shares, but the dev
+realm's mapper ran with `full.path=false`: every membership arrived as a
+leaf name (`agents-jukebox-admins`, `devs`). In a shared realm that is a
+privilege-escalation hole — anyone who can manage the group `/teamX` can
+create `/teamX/agents-jukebox-admins` or `/teamX/devs`, whose leaf name
+matches the configured admin group or a group share. The console now
+consumes **full group paths** end to end.
+
+- **Decision.** Admin and group shares are exact full paths. The mapper
+  emits `/agents-jukebox-admins`, `/agents-jukebox-users` and nested
+  memberships as `/teamX/...`; `AUTH_ADMIN_GROUP` is a full path
+  (`/agents-jukebox-admins` default) and `isAdmin` stays a plain exact
+  `includes` — one mechanism, no client-role fallback, no
+  "accept short names too" mode, no normalization anywhere.
+- **Boot validation.** `loadAuthConfig` rejects an `AUTH_ADMIN_GROUP`
+  that is not a full path (leading `/`, not `/` alone, no trailing `/`,
+  no `//`, no control characters, no surrounding spaces) with an error
+  naming the variable; the console pod crash-loops instead of silently
+  denying every admin. The value is never rewritten.
+- **Share API.** A `group` share must pass the same shape predicate
+  (`isFullGroupPath`, plus the existing 255-character and
+  control-character bounds); a bare or malformed name is
+  `400 invalid_shares`, never silently prefixed. The sharing UI mirrors
+  the rule as feedback only (invariant 8).
+- **Migration rule and information-loss bound.** Migration `015`
+  rewrites existing `agent_shares` group principals `name` → `/name` —
+  the least-privilege reading of an old ambiguous row — dedupes the
+  `(agent_id, principal_type, principal)` collision in favour of the
+  full-path row, drops a stored `/`, and adds
+  `CHECK (principal_type <> 'group' OR principal LIKE '/%')` as the
+  fail-closed guard. A share that genuinely meant a nested group cannot
+  be recovered from the old row and must be re-shared; the runbook says
+  so. `users.groups` is not rewritten (a display snapshot, refreshed at
+  the next login, never an authorization input).
+- **Old pods fail closed.** During the rolling-update window a pre-#196
+  console writing a short-name share hits the CHECK (SQLSTATE 23514 →
+  HTTP 500 on that request) instead of storing a row that could never
+  match. The migration is forward-only: a full rollback reverts the
+  realm mapper and the image as a pair, and the documented leaf-name
+  `UPDATE` must drop the constraint first.
+- **Ticket snapshots.** The per-agent terminal ticket still snapshots
+  the mint-time principal (`sub`, `groups`, `admin`) with unchanged
+  semantics; the `groups` entries inside it are now full paths, so the
+  upgrade-time re-check compares like with like.
+- **Cutover.** `install.sh realm` (the only writer of the mapper) must
+  run before `install.sh console`; existing sessions carry the
+  login-time short names until re-login, which the deploy makes
+  immediate by rotating the session-signing Secret. The order, the
+  realm/console consistency matrix, the live pre-check and the rotation
+  command live in `deployment.md` § Full-path group claims cutover
+  (#196, M16).
+
+This records the comparison contract the original decision left to the
+mapper; the options and the decision above are unchanged.

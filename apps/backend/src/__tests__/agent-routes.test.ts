@@ -1356,7 +1356,7 @@ describe('existence-leak cases', () => {
     )({
       method: 'PUT',
       url: `/api/agents/${ctx.agentA.id}/shares`,
-      payload: { shares: [{ principalType: 'group', principal: 'team-b' }] },
+      payload: { shares: [{ principalType: 'group', principal: '/team-b' }] },
     });
     expect(put.statusCode).toBe(200);
 
@@ -1378,6 +1378,56 @@ describe('existence-leak cases', () => {
       url: `/api/agents/${ctx.agentA.id}`,
     });
     expect(sharedGet.statusCode).toBe(404);
+  });
+
+  // #196 — a group share is stored and matched as the exact full path: the
+  // response shows `/team-b` verbatim, that path matches, and a nested path
+  // a delegated group manager could mint does not.
+  it('a group share lists and matches only its full path (#196)', async () => {
+    const put = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: { shares: [{ principalType: 'group', principal: '/team-b' }] },
+    });
+    expect(put.statusCode).toBe(200);
+    expect(
+      put
+        .json()
+        .shares.map((s: { principalType: string; principal: string }) => [
+          s.principalType,
+          s.principal,
+        ]),
+    ).toEqual([['group', '/team-b']]);
+
+    const ownerGet = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(ownerGet.statusCode).toBe(200);
+    expect(ownerGet.json().shares.map((s: { principal: string }) => s.principal)).toEqual([
+      '/team-b',
+    ]);
+
+    const member = await withSession(ctx.app, {
+      sub: 'team-b-member',
+      username: 'team-b-member',
+      groups: ['/team-b'],
+    })({ method: 'GET', url: `/api/agents/${ctx.agentA.id}` });
+    expect(member.statusCode).toBe(200);
+    expect(member.json().role).toBe('shared');
+
+    const nested = await withSession(ctx.app, {
+      sub: 'nested-member',
+      username: 'nested-member',
+      groups: ['/team-x/team-b'],
+    })({ method: 'GET', url: `/api/agents/${ctx.agentA.id}` });
+    expect(nested.statusCode).toBe(404);
   });
 });
 
@@ -2375,6 +2425,9 @@ describe('PUT /api/agents/:id/shares validation', () => {
     [{ principalType: 'user', principal: 'x'.repeat(256) }],
     [{ principalType: 'user', principal: 'a\u0001b' }],
     [{ principalType: 'user', principal: 'x', extra: 'y' }],
+    // #196 — a group share must be a full Keycloak path; no normalization.
+    [{ principalType: 'group', principal: 'devs' }],
+    [{ principalType: 'group', principal: '/devs/' }],
   ])('invalid entry %j -> invalid_shares', async (entry) => {
     const res = await withSession(
       ctx.app,
