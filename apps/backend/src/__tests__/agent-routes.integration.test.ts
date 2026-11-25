@@ -12,6 +12,7 @@ import {
   NO_AGENT_LIMIT,
 } from './helpers/agents.js';
 import { testAuthDeps, withSession } from './helpers/auth.js';
+import { deferred } from './helpers/deferred.js';
 import { createTestSchema, describeWithDatabase } from './helpers/test-database.js';
 
 const OWNER: SessionClaims = { sub: 'owner-sub', username: 'owner', groups: [] };
@@ -276,7 +277,7 @@ describeWithDatabase('agent API (integration)', () => {
 
   it('the documented concurrency residual: two keep-data deletes at limit-1 both pass (#143)', async () => {
     await withApiDb(
-      async (app, pool) => {
+      async (app, pool, volumes) => {
         const ids: string[] = [];
         for (const name of ['race-kept-a', 'race-kept-b']) {
           const create = await withSession(
@@ -294,6 +295,26 @@ describeWithDatabase('agent API (integration)', () => {
         // insert -> 3 rows. This is the plan's accepted residual (the lock
         // is per agent, the count and insert are separate statements); a
         // future serializing fix must change this test deliberately.
+        //
+        // The interleaving is FORCED, not hoped for: `orphan` is the step
+        // between the bound preflight and the ledger insert, so parking both
+        // deletes there proves both preflights already read 1. A bare
+        // `Promise.all` schedules the race by pool luck — CI once answered
+        // [204, 409] because the second preflight happened to see the first
+        // row. No timeout guard on purpose: if a future change serializes
+        // the pair, the second delete never reaches `orphan` and this test
+        // fails as a timeout instead of silently passing on a guess.
+        const orphan = volumes.orphan.bind(volumes);
+        const bothArrived = deferred();
+        let arrived = 0;
+        volumes.orphan = async (volumeName: string) => {
+          arrived += 1;
+          if (arrived === 2) {
+            bothArrived.resolve();
+          }
+          await bothArrived.promise;
+          await orphan(volumeName);
+        };
         const results = await Promise.all(
           ids.map((id) =>
             withSession(
