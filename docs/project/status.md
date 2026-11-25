@@ -195,9 +195,10 @@ every row passing, evidence `logs/verify-m15/live-20261125.md`:
    #254 merged as `163ccabb` (the `0.5.0` version surfaces, #207 fixed);
    #249 is in the **M20 — Release 0.6.0** milestone, the chart-schema gap is
    **#253**.
-2. **M16 planning** (identity & session security: #196 #101 #105 #107 #100),
-   then M17–M19; **release 0.6.0 is M20**, the end of Phase 4 — version bump
-   across the four surfaces, `CHANGELOG`, PR `dev → main`, tag, release
-   image.
+2. **M16 is planned** (milestone #19: #196 #101 #105 #107 #100, all Full;
+   the five decision comments are on the issues, 2026-11-25; working plan
+   `.omp/plans/m16-plan.md`). Implement W1–W4, then M17–M19; **release 0.6.0
+   is M20**, the end of Phase 4 — version bump across the four surfaces,
+   `CHANGELOG`, PR `dev → main`, tag, release image.
 3. **#227/#229/#230**: re-run Gate 0 when MaaS announces a build; if
    upstream declines or still 400s, point at #230.
