@@ -169,6 +169,32 @@ describeWithDatabase('runMigrations (integration)', () => {
     }
   });
 
+  // #101 — the shipped 016 migration: applies to a fresh schema, re-runs as
+  // a no-op, and leaves an inert table/index (additive; no down-migration).
+  it('016-term-tickets.sql applies, re-runs as a no-op, and creates the table and expiry index (#101)', async () => {
+    const s = await createTestSchema();
+    try {
+      const pool = s.createPool();
+      const first = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(first.applied).toContain('016-term-tickets.sql');
+      const second = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(second.applied).toEqual([]);
+
+      const sql = readFileSync(join(MIGRATIONS_DIR, '016-term-tickets.sql'), 'utf8');
+      await expect(pool.query(sql)).resolves.toBeDefined();
+      await expect(pool.query(sql)).resolves.toBeDefined();
+
+      const objects = await pool.query<{ table: string | null; index: string | null }>(
+        `SELECT to_regclass('term_tickets')::text AS table,
+                to_regclass('term_tickets_expires_at_idx')::text AS index`,
+      );
+      expect(objects.rows[0]?.table).toBe('term_tickets');
+      expect(objects.rows[0]?.index).toBe('term_tickets_expires_at_idx');
+    } finally {
+      await s.drop();
+    }
+  });
+
   it('verifyConnection succeeds against TEST_DATABASE_URL', async () => {
     const pool = new Pool({ connectionString: TEST_DATABASE_URL, max: 1 });
     try {

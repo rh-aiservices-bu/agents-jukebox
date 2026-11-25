@@ -7,8 +7,10 @@
 // default RollingUpdate runs the old and new pods concurrently during a
 // rollout window — one replica at steady state, two during that window —
 // and a lock held on one pod does not serialize operations landing on
-// the other (a DB-level guard, #101, would; documented residual, not
-// built here). Pinning `strategy: Recreate` in the chart is the literal
+// the other (a DB-level lock guard is still unbuilt — #101 moved the
+// `/term` tickets to PostgreSQL, not these locks — and the per-process
+// mutexes are not shared across pods; documented residual, not built
+// here). Pinning `strategy: Recreate` in the chart is the literal
 // alternative if a rollout ever shows a cross-pod race.
 //
 // Contract (hard):

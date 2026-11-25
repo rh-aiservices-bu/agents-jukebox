@@ -254,12 +254,12 @@ matters for anything that *does* have Unix write permission under it
 |---|---|
 | `gateway/` | The only place that imports the OpenShell SDK at runtime; facade with deterministic requestIds and the bump-once retry (ADR-009); every facade call carries a per-call deadline (`GATEWAY_RPC_TIMEOUT_MS`/`_CREATE_TIMEOUT_MS`, #181 — connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout`); an aborted mutating RPC classifies as 409 `agent_busy` (outcome uncertain, no auto-retry), an aborted read as the route's sanitized 5xx; the two interactive exec streams stay unbounded by design; DELETE scopes its own sandbox-removal uncertainty as 409 `lifecycle_outcome_unknown` (#224), and a create meeting a not-yet-reaped workload Pod from a previous sandbox classifies as 409 `agent_busy` (#224) |
 | `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog, kept volumes — `kept-volume-store.ts` over `agent_kept_volumes`, #143) |
-| `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
+| `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts` over the shared `term_tickets` table — `db/stores/term-ticket-store.ts`, migration `016`: only `sha256(ticket)` is stored and single use is one atomic `DELETE … RETURNING`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
 | `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent caps (the count cap `limits.ts`/`createAgentWithinLimit`, #139; the DB `quotas` singleton + the running cap, #94; the kept-volume bound + the `agent_kept_volumes` ledger and its three routes `GET /api/kept-volumes`, `DELETE /api/kept-volumes/:pvcName`, `GET /api/admin/kept-volumes`, `kept-volume-routes.ts`/`limits.ts`, #143), the pending network-request review (`network-requests.ts`, #111), its badge counts (`network-request-counts.ts`, a bounded 4-worker pool with eviction + DELETE-hook invalidate, #183) and the single-flight 3 s TTL `statusMap()` cache shared by the list route, the running cap, `GET /api/quotas` and the presence collector (generation-gated lifecycle invalidation, warm-failure last-known stale-serve, #183); the per-agent lifecycle/config mutex (`agent-lock.ts`, #179 — FIFO keyed lock, bounded `AGENT_LOCK_WAIT_TIMEOUT_MS` wait, holder-callees never re-acquire); the DELETE path releases each credential's relay provider and profile before the volume and the row, and the credential POST joins the same lock (#176, ADR-012 amendment); a `deleteData=false` delete checks the owner's kept-volume bound before destroying anything, then orphan-labels the PVC, writes the ledger row and deletes the agent row (#143) |
 | `agents/presence/` | OSC 7501 tap parser, per-agent poll collector, read-time presence resolver (#201), the herdr-derived screen-manifest rule packs + evaluator as the fallback tier when the OSC tier is stale (#202); both tier writers CASE-guard the shared `agent_status.last_activity_at` state-word-change stamp the resolver projects (#204) |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
 | `credentials/` | Relay to providers, per-harness platform-profile composition (`profiles.ts`, pure), its regeneration (`refresh.ts`, #191 — the admin catalog-template PUT hook and the `credential-profiles` ops converge, content-compared against the live profile with its live `resourceVersion`) and the derived `needsReEntry` marker on the credential list, log scrubbing; the admin network ceiling enforced on credential hosts — create-time validation + compose-time all-or-nothing attach (#177; live-probe verdict: the provider profile governs connect-time egress on 0.1.5, so these console-side checks ARE the ceiling enforcement, ADR-012) |
-| `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness on first attach (#69, in the agent's `HOME`, #81); the live-revocation registry (`revocation.ts`, #150) |
+| `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake; the ticket consume is bounded at 2 s and fails closed with the raw 401, #101), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness on first attach (#69, in the agent's `HOME`, #81); the live-revocation registry (`revocation.ts`, #150) |
 | `admin/` | Catalog (a `profileTemplate` change regenerates that harness's existing credential profiles in the same PUT, #191), global network policy, the per-agent advanced policy panel (report + override), shared providers and volumes, quotas (the three limits, #94/#143), and the Administration page's cross-owner *Kept volumes* panel (its routes live in `agents/`, #143) |
 | `shutdown.ts` | Cross-cutting: the SIGTERM/SIGINT handler (bounded drain, force-exit on overrun, #180) and `SHUTDOWN_GRACE_MS` — registered by `index.ts` after the listener is up |
 
@@ -276,10 +276,12 @@ and `agent_shares`, visibility query, share replacement, admin listing
 and #92: `shared-registry-store` over `shared_providers` +
 `shared_volumes` + `agent_shared_providers`; #201:
 `agent-status-store` over `agent_status`; #143: `kept-volume-store` over
-`agent_kept_volumes`; migrations
-`001`–`014` (`008` the harness catalog, `009` the quotas singleton,
+`agent_kept_volumes`; #101: `term-ticket-store` over `term_tickets`;
+migrations
+`001`–`016` (`008` the harness catalog, `009` the quotas singleton,
 `010` the global network policy, `011` the policy overrides,
-`012` the shared registries, `014` the kept-volume ledger)), `admin/` (#90: the
+`012` the shared registries, `014` the kept-volume ledger, `015` the
+full-path group-share rewrite, `016` the term-ticket table)), `admin/` (#90: the
 harness catalog — `GET /api/harnesses` (enabled only, the create modal's
 read) plus the four `/api/admin/harnesses` CRUD routes behind
 `requireAdmin`; #94: `GET /api/quotas` (any session, the caller's own
@@ -406,19 +408,29 @@ amendment; realm setup in
   `AUTH_*` block). Unsafe methods additionally need an `Origin` equal to
   `AUTH_PUBLIC_URL` (or `Sec-Fetch-Site: same-origin`), else 403
   `origin_mismatch`.
-- **Websocket** — one in-memory, single-use, 30 s ticket store
-  (`auth/tickets.ts`, a `TermTicketBinding` with the single variant
-  `kind: 'agent'`, bounded at `TICKET_MAX_ENTRIES` with evict-oldest —
-  #184; a full map costs the oldest ticket one re-mint), minted only by
-  `POST /api/agents/:id/term/ticket`
+- **Websocket** — a shared, single-use, 30 s ticket store: PostgreSQL
+  `term_tickets` (migration `016`, `db/stores/term-ticket-store.ts` behind
+  `auth/tickets.ts`), so a mint on any replica is consumed on any other and
+  stays single-use under concurrency. The ticket stays an opaque 43-char
+  base64url value and only its `sha256` hex is stored — never the ticket
+  (invariant 4). The store has **no entry cap** (`TICKET_MAX_ENTRIES` and
+  the evict-oldest loop are gone, #184 → #101): expired rows are purged on
+  every mint (the actual bound — the 30 s TTL alone bounds nothing) plus
+  the fire-and-forget sweep on `GET /api/auth/login` (a secondary net for a
+  deployment whose minting stopped). The binding is the single-variant
+  `kind: 'agent'`, minted only by `POST /api/agents/:id/term/ticket`
   (`requireOwner: false` — owner, shared principal or admin; 404 for a
   stranger or a missing agent, 409 `agent_not_running` unless the agent
-  is `running`, both at mint time) opens `/term/<agentId>?ticket=…`
-  (#81). The `/term` upgrade runs on the raw
-  `http.Server 'upgrade'` event, outside Fastify's gate: it checks
-  Origin and consumes the ticket before `handleUpgrade`, answering a raw
-  401/403 on a bad Origin, a missing/expired/reused ticket or a path
-  that does not match the ticket's agent. The upgrade re-runs the access decision against the current agent row
+  is `running`, both at mint time; a store write failure answers 503
+  `auth_unavailable`) which opens `/term/<agentId>?ticket=…` (#81). The
+  `/term` upgrade runs on the raw `http.Server 'upgrade'` event, outside
+  Fastify's gate: it checks Origin and consumes the ticket with one atomic
+  `DELETE … RETURNING` before `handleUpgrade`, answering the same raw
+  401/403 on a bad Origin, a missing/expired/reused ticket, a path that
+  does not match the ticket's agent, a consume rejection or a consume that
+  has not settled within 2 s (`TICKET_LOOKUP_TIMEOUT_MS` — the socket's
+  answer is bounded, the `DELETE` is not cancelled; never a hang). The
+  upgrade re-runs the access decision against the current agent row
   (`decideAgentAccess`) before attaching — closing the #74 TOCTOU gap
   between mint and connect for this path: a stranger or a deleted agent
   now gets 404 at upgrade too, a re-check that has not finished within
@@ -427,8 +439,12 @@ amendment; realm setup in
   the handshake instead of a bootstrap failure. An attached socket is
   registered for live revocation: a later share replacement or agent
   deletion closes it `4403` when the fresh row no longer authorizes it
-  (#150, § Terminal frame protocol). Tickets live in memory
-  per pod, so the console runs one replica until #101.
+  (#150, § Terminal frame protocol). Residual (Decision 2026-11-25,
+  residual A): every upgrade carrying a ticket is one indexed `DELETE`
+  outside the gate and the rate limits; the bound is the 2 s socket answer
+  plus the pool's `statement_timeout`/`query_timeout`. Tickets are shared;
+  `replicaCount: 1` stays because of `#179`'s locks, the per-pod
+  revocation registry and the per-pod socket caps.
 
 ### Terminal frame protocol
 
@@ -502,11 +518,16 @@ still pending 5 s after the upgrade reached it (`AGENT_LOOKUP_TIMEOUT_MS`,
 the socket. A socket that closes meanwhile is just destroyed, and a late
 lookup result is ignored. The deadline bounds only this socket's wait:
 it does not cancel the store call. A lookup still waiting for a pool
-client stays bounded only by the pool's own connection-acquire timeout
-(default 10 s), and a query that got a client keeps it until PostgreSQL
-answers (no query or statement timeout). A peer that only half-closes
-(FIN without RST) is not noticed before the deadline. The ticket stays
-consumed; the client's retry mints a fresh one.
+client is bounded by the pool's own connection-acquire timeout (default
+10 s), and a query that got a client by the workload pool's
+`statement_timeout` (default 10 s) or the client `query_timeout`
+(default 30 s) — `db/connection.ts` `createPool`. The ticket consume has
+its own, shorter bound (`TICKET_LOOKUP_TIMEOUT_MS`, 2 s, #101): it runs
+ahead of this re-check, so it must not stack a second long wait; a
+consume that rejects or does not settle by then answers the same raw 401
+(no new code), and its late rejection is absorbed. A peer that only
+half-closes (FIN without RST) is not noticed before the deadline. The
+ticket stays consumed; the client's retry mints a fresh one.
 
 #### Live revocation (#150)
 
@@ -528,8 +549,9 @@ that agent or its own close (there is no timer), while the connect-time
 re-check still governs every new attach. Only an OPEN socket may write:
 frames a peer sends after the bridge's `4403` close frame are dropped
 before the PTY, so ignoring the close grants no extra shell access. The
-registry is in memory per pod, like the ticket
-store (one replica until #101).
+registry is in memory per pod: tickets are shared now (#101), but this
+registry and the per-agent/per-user socket caps are still per pod, so
+the console runs one replica.
 
 The re-check uses the ticket's principal snapshot, so it is live exactly
 for DB-derived entitlements and not for session-derived ones: a removed

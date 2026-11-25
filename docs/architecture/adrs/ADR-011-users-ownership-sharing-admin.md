@@ -90,18 +90,21 @@ the three choices this decision deferred:
   Keycloak group path since the #196 amendment) at request
   time — never trusted from the client, matching the `admin_role`
   shape this ADR already named.
-- **Websocket (`/term`) tickets are single-use, short-lived and held in
-  an in-memory per-pod store**, minted by an authenticated
+- **Websocket (`/term`) tickets are single-use and short-lived**, held
+  in an in-memory per-pod store at #74 and PostgreSQL-backed since #101
+  (see the store note at the end of the #81 amendment below), minted by
+  an authenticated
   `POST /api/term/ticket` and bound to the sandbox name; the ticket
   also records the minting session's `sub`, but the upgrade handler
   does not re-verify it against anything (there is no per-agent
   ownership model yet — any authenticated user may mint a ticket for
   any sandbox name, same as every other route today). The recorded
   `sub` is for the per-agent authorization work in M8 (8.2/8.5), not a
-  guarantee enforced by #74. This is correct only because the console
-  runs `replicaCount: 1` (`docs/architecture/deployment.md` § Console
-  login); a multi-replica console needs a shared ticket store, tracked
-  as #101.
+  guarantee enforced by #74. The store is shared now (#101), but
+  `replicaCount: 1` still stands
+  (`docs/architecture/deployment.md` § Console login): a multi-replica
+  console still needs the per-agent lock guard, the revocation registry
+  and the socket caps shared, and none of those is built.
 
 No option considered above changes; this records the transport/storage
 details the original decision left to the implementation.
@@ -221,6 +224,16 @@ gap is recorded in this ADR's history rather than deleted.
 > admin-only `/api/sandboxes*`, `POST /api/term/ticket` and the `/term/<name>`
 > upgrade no longer exist, so the only terminal path is the per-agent
 > ticket and `/term/:agentId`, authorized by the owner/shared/admin rule.
+
+**Store (2026-11-25, #101).** The ticket store moved from a per-pod
+in-memory `Map` to the shared PostgreSQL `term_tickets` table (migration
+`016`): only `sha256(ticket)` is stored and the upgrade consumes a row
+with one atomic `DELETE … RETURNING`. A ticket minted on one console pod
+is therefore consumable on another and single-use under concurrency. The
+principal semantics above are unchanged — the upgrade still uses the
+mint-time snapshot, not a fresh read of the caller — so a shared store
+does **not** make session-derived entitlements (`groups` content, `admin`)
+live.
 
 ## Amendment (2026-11-25, #196 — full-path Keycloak groups)
 

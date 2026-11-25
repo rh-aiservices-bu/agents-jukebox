@@ -49,6 +49,11 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
     void stores.deleteExpiredOAuthStates().catch((err) => {
       request.log.warn({ err }, 'failed to delete expired oauth states');
     });
+    // #101 — secondary net for a deployment whose minting stopped; the actual
+    // bound is the purge inside every ticket issue.
+    void stores.deleteExpiredTermTickets().catch((err) => {
+      request.log.warn({ err }, 'failed to delete expired term tickets');
+    });
 
     const state = randomBytes(32).toString('base64url');
     const codeVerifier = randomBytes(32).toString('base64url');

@@ -95,6 +95,23 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- auth, chart, docs: `/term` upgrade tickets are PostgreSQL-backed now
+  (#101, M16). A `term_tickets` table (migration `016`) holds only
+  `sha256(ticket)` — never the ticket (invariant 4) — and the upgrade consumes
+  a row with one atomic `DELETE … RETURNING`, so a ticket minted on one console
+  replica is consumable on another and stays single-use under concurrency. The
+  30 s TTL is unchanged; expired rows are purged on every mint (the actual
+  bound — the TTL alone bounds nothing) plus the login sweep, with no entry cap
+  — `consoleLimits.ticketMaxEntries` and `TICKET_MAX_ENTRIES` are removed (no
+  replacement, no new env var or chart key). The consume is bounded at 2 s on
+  the raw upgrade socket and fails closed with the same raw 401
+  `unauthenticated` on a rejection or timeout (never a hang); a store outage
+  answers the mint's 503 `auth_unavailable`, never a 500, and the ticket never
+  appears in a log line. `replicaCount: 1` is unchanged: the remaining per-pod
+  facts are #179's in-process locks, the revocation registry and the socket
+  caps (`docs/architecture/deployment.md` § Console topology). `016` is
+  additive and the console runs migrations at boot, so there is no separate
+  upgrade step; a rollback leaves an inert table.
 - release: the four version surfaces (`apps/frontend`, `apps/backend` and
   `packages/shared` `package.json`, plus the chart's `version` and
   `appVersion`) are back at **0.5.0**, the released version. The 0.5.0 bump

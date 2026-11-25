@@ -62,7 +62,6 @@ function stubConfig(): BackendConfig {
     credentialMaxPerAgent: 20, // #184
     termMaxSocketsPerAgent: 3,
     termMaxSocketsPerUser: 8,
-    ticketMaxEntries: 10_000,
   };
 }
 

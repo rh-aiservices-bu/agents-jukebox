@@ -159,14 +159,14 @@ spec:
             {{- end }}
             # #184: nil-safe like ready above — a release predating this
             # key renders nothing, so the backend's compiled-in defaults
-            # apply (20 / 3 / 8 / 10000). The credential cap and the
-            # ticket bound render the RAW value (quoted): their loaders
-            # pattern-match the raw string, so a typo fails the boot
-            # instead of an `int` coercion deciding for it (a coerced 0
-            # would silently DISABLE the credential cap). The two term
-            # socket caps keep `| int`: their loader (positiveIntEnv)
-            # rejects the coerced 0 at boot. An explicit 0 is valid ONLY
-            # for CREDENTIAL_MAX_PER_AGENT (renders "0" = the cap off).
+            # apply (20 / 3 / 8). The credential cap renders the RAW value
+            # (quoted): its loader pattern-matches the raw string, so a
+            # typo fails the boot instead of an `int` coercion deciding
+            # for it (a coerced 0 would silently DISABLE the credential
+            # cap). The two term socket caps keep `| int`: their loader
+            # (positiveIntEnv) rejects the coerced 0 at boot. An explicit
+            # 0 is valid ONLY for CREDENTIAL_MAX_PER_AGENT (renders "0" =
+            # the cap off).
             {{- $limits184 := .Values.consoleLimits | default dict }}
             {{- if not (kindIs "invalid" $limits184.credentialMaxPerAgent) }}
             - name: CREDENTIAL_MAX_PER_AGENT
@@ -179,10 +179,6 @@ spec:
             {{- if not (kindIs "invalid" $limits184.termMaxSocketsPerUser) }}
             - name: TERM_MAX_SOCKETS_PER_USER
               value: {{ $limits184.termMaxSocketsPerUser | int | quote }}
-            {{- end }}
-            {{- if not (kindIs "invalid" $limits184.ticketMaxEntries) }}
-            - name: TICKET_MAX_ENTRIES
-              value: {{ $limits184.ticketMaxEntries | quote }}
             {{- end }}
             # File PATHS only — the console reads each path to a Buffer;
             # secret material never transits env (invariant 6).

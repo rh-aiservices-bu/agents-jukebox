@@ -54,15 +54,25 @@ Mounted Secrets (file paths, invariant 3 — never a value):
 | `agents-jukebox-session` | `/etc/agents-jukebox-auth/session-secret` |
 | `agents-jukebox-console-client` (confidential only) | `/etc/agents-jukebox-auth/client-secret` |
 
-Single-replica: the session is an HttpOnly signed cookie (not
-server-side state) and `/term` upgrade tickets live in an in-memory,
-per-pod store — both are safe only because the console is ONE replica
-(`replicaCount: 1`); the per-agent lifecycle/config locks (#179) are
-in-process for the same reason. The chart pins no pod update strategy,
-so Kubernetes' default RollingUpdate briefly runs old and new pods side
-by side during a rollout — inside that window the locks serialize only
-per pod; scaling out (or a long-lived two-pod window) needs a shared
-ticket store (#101) and a DB-level lock guard, not built here.
+Single-replica: `replicaCount: 1` still stands, for three per-pod facts —
+not for the session or the tickets. The session is an HttpOnly signed
+cookie with no server-side state, so it was never a per-pod blocker.
+`/term` upgrade tickets are shared now (#101): PostgreSQL `term_tickets`
+(migration `016`) stores only `sha256(ticket)`, a mint on any pod is
+consumed on another by one atomic `DELETE … RETURNING`, and the 30 s TTL
+plus a purge of expired rows on every mint bounds the table — single use
+holds across replicas and under concurrency, so ticket statelessness is no
+longer a reason for one replica. What remains per pod: (1) `#179`'s
+per-agent lifecycle/config locks (`agents/agent-lock.ts`) — no DB-level
+lock guard is built; (2) the live-revocation registry
+(`term/revocation.ts`) — a share replacement closes only the sockets
+registered on the pod that served it; (3) the per-agent/per-user socket
+caps (`socketsByAgent`/`socketsBySub`, `term/term.ts`) — two pods double
+the effective cap. The chart pins no pod update strategy, so
+Kubernetes' default RollingUpdate briefly runs old and new pods side by
+side during a rollout — inside that window the locks, the registry and
+the caps are per pod. Scaling out (or a long-lived two-pod window) needs
+those three shared, not the ticket store.
 
 `repos-pvc`: the Phase 0–2 shared claim is no longer rendered (removed in
 M8 item 8.7, #83); an upgraded install keeps it orphaned until an
@@ -199,7 +209,11 @@ replay semantics own the retry.
 | `consoleLimits.credentialMaxPerAgent` | `CREDENTIAL_MAX_PER_AGENT` | `20` | The per-agent credential cap: the counted insert answers `409 credential_limit_reached` (api.md § credential create) once an agent owns this many credentials. `0` = the cap is disabled — the ONLY knob here where 0 is valid. Accepted range 0–1000000 (integer, pattern `^(0&#124;[1-9][0-9]{0,6})$`); the backend fails loud at boot on anything else (a typoed value never silently disables the cap: the chart renders the raw string and the loader pattern-matches it). Nil-safe chart key: a release predating it renders nothing (backend default 20). |
 | `consoleLimits.termMaxSocketsPerAgent` | `TERM_MAX_SOCKETS_PER_AGENT` | `3` | The per-agent terminal websocket cap: the `/term` upgrade answers a raw `503 terminal_limit_reached` once this many live sockets exist on one agent. Accepted range: any positive integer — the backend fails loud at boot on `0` or a non-integer (`positiveIntEnv`). Nil-safe chart key: a release predating it renders nothing (backend default 3). |
 | `consoleLimits.termMaxSocketsPerUser` | `TERM_MAX_SOCKETS_PER_USER` | `8` | The per-user terminal websocket cap across all of a caller's agents; members of `console.auth.adminGroup` are exempt from THIS bound only (the per-agent cap above still stops an admin on a single agent — ADR-011). Same fail-loud contract and nil-safe chart key as `termMaxSocketsPerAgent` (backend default 8). |
-| `consoleLimits.ticketMaxEntries` | `TICKET_MAX_ENTRIES` | `10000` | The in-memory term-ticket map's bound: at capacity the store purges expired entries first, then evicts the oldest live ticket (one warn per eviction in the server log). A positive integer — the backend fails loud at boot on `0` or an unparsable value. Per-pod state: correct while the console runs one replica (#101). The lifecycle/ticket rate limits (start/stop/recreate 10/min, ticket mint 30/min) are compiled-in constants, NOT tunable here. |
+
+The lifecycle/ticket rate limits (start/stop/recreate 10/min, ticket mint
+30/min) and the `/term` ticket TTL (30 s, purge on every mint, no entry cap —
+the `term_tickets` table is bounded only by that purge) are compiled-in, NOT
+tunable here; the tickets themselves are database rows.
 
 ### `storageQuota.*` (#139)
 
@@ -500,9 +514,11 @@ alone is safe under multiple pods: the migration runner serialises on
 a Postgres advisory lock, so the first console pod to reach
 `runMigrations` wins and the rest no-op — this does not lift the
 `replicaCount: 1` requirement from [§ Console topology](#console-topology)
-(#101), which is about the in-memory session/ticket state, not
-migrations. The first console pod may restart a few times until
-PostgreSQL's readiness probe passes — this is expected, not a failure.
+(#101), which is about `#179`'s in-process locks, the per-pod revocation
+registry and the per-pod socket caps — not migrations; `/term` tickets are
+shared now (`#101`, `016`). The first console pod may restart a few times
+until PostgreSQL's readiness probe passes — this is expected, not a
+failure.
 
 ## Re-seeding profiles after an image bump
 
@@ -656,7 +672,10 @@ startup (`loadAuthConfig` requires both). The session is a stateless
 signed cookie (ADR-011 as amended by issue #74) — no server-side
 revocation, no refresh; expiry forces re-login. See
 [§ Console topology](#console-topology) for the single-replica
-constraint this depends on (`/term` tickets are in-memory per pod).
+constraint this depends on: the session stays a stateless signed cookie;
+the console still runs one replica for the three per-pod facts named
+there (#179's locks, the revocation registry, the socket caps) —
+`/term` tickets are shared now (#101).
 
 **Logout.** See
 [`keycloak-configuration.md` § Logout](keycloak-configuration.md#logout)

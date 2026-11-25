@@ -850,20 +850,27 @@ Mints a single-use, 30 s ticket bound to this agent id and the caller's
 principal snapshot (`sub`, groups, admin flag at mint time), for the
 SPA to open `/term/:agentId?ticket=…` (see
 [`overview.md`](overview.md#console-authentication) and its § Terminal
-frame protocol). Authorization resolves before anything agent-dependent
+frame protocol). The store is PostgreSQL-backed (the shared `term_tickets`
+table, migration `016`) and the ticket is persisted only as
+`sha256(ticket)` — the plaintext appears in this response and nowhere
+else. Any console replica can consume it exactly once (one atomic
+`DELETE … RETURNING`), and a console restart does not lose it.
+Authorization resolves before anything agent-dependent
 (D2): a stranger or malformed id never reaches the runtime status call.
 The request body is ignored (the SPA sends `{}`).
 
 Request body: none (empty JSON object).
 
 Success: 200 `TermTicketResponse` — `{ ticket, expiresAt }`
-(`expiresAt` an ISO timestamp).
+(`expiresAt` an ISO timestamp, from the database clock).
 
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (malformed id,
 unknown agent, or a stranger); 409 `agent_not_running` (resolved and
 authorized, but `status !== 'running'` at mint time); 502
 `agent_runtime_failed` (the live status projection itself threw); 503
-`auth_unavailable` (tickets not configured for this deployment); 429
+`auth_unavailable` (tickets not configured for this deployment, **or the
+ticket-store write failed** — a transient database failure, logged once,
+never a 500); 429
 `rate_limited` (#184 — the caller's `sub`-keyed bucket, 30 mints per
 60 s, admins included; a refused one adds a `Retry-After` header in
 seconds and the body is the unified shape — the `x-ratelimit-*` headers
@@ -1597,8 +1604,11 @@ fresh-row re-check has not finished within 5 s (#152), and 503
 `terminal_limit_reached` when a connection cap is full (#184 —
 `TERM_MAX_SOCKETS_PER_AGENT` per agent, admins included;
 `TERM_MAX_SOCKETS_PER_USER` per non-admin user, admins exempt from the
-per-user bound only, ADR-011; a closed socket frees its slot). The
-lookup-timeout 503 is distinct from the mint route's 503
+per-user bound only, ADR-011; a closed socket frees its slot). The ticket
+consume itself is bounded at 2 s (`TICKET_LOOKUP_TIMEOUT_MS`, #101): a
+consume that rejects or does not settle by then answers the same raw 401
+`unauthenticated` as a missing ticket — no new code, and never a hang.
+The lookup-timeout 503 is distinct from the mint route's 503
 `auth_unavailable`; both 503s are distinct rejections on the same raw
 path. Malformed requests
 and a peer gone during the re-check are dropped without a response. A

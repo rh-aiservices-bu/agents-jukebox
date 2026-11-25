@@ -41,13 +41,12 @@ export interface BackendConfig {
   // chart's readiness probe timeoutSeconds (5s).
   readyDbTimeoutMs: number; // READY_DB_TIMEOUT_MS, default 2000
   // #184 — abuse bounds. credentialMaxPerAgent 0 = the cap is disabled;
-  // termMaxSocketsPerAgent / termMaxSocketsPerUser and ticketMaxEntries
-  // are positive ints (a terminal/ticket bound of 0 would be nonsense —
-  // those loaders REJECT 0 via positiveIntEnv).
+  // termMaxSocketsPerAgent / termMaxSocketsPerUser are positive ints (a
+  // terminal bound of 0 would be nonsense — those loaders REJECT 0 via
+  // positiveIntEnv).
   credentialMaxPerAgent: number; // CREDENTIAL_MAX_PER_AGENT, default 20, 0 = off
   termMaxSocketsPerAgent: number; // TERM_MAX_SOCKETS_PER_AGENT, default 3
   termMaxSocketsPerUser: number; // TERM_MAX_SOCKETS_PER_USER, default 8
-  ticketMaxEntries: number; // TICKET_MAX_ENTRIES, default 10000
 }
 
 /** Per-harness sandbox runtime shape (D8 as amended by #80/ADR-014: the
@@ -332,12 +331,11 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
 
   const readyDbTimeoutMs = positiveIntEnv(env, 'READY_DB_TIMEOUT_MS', 2000);
   // #184 — abuse-bound knobs: the credential cap allows 0 (= off, the
-  // loadCredentialMaxPerAgent pattern); the three terminal/ticket bounds
+  // loadCredentialMaxPerAgent pattern); the two terminal socket bounds
   // are positive ints (positiveIntEnv rejects 0).
   const credentialMaxPerAgent = loadCredentialMaxPerAgent(env);
   const termMaxSocketsPerAgent = positiveIntEnv(env, 'TERM_MAX_SOCKETS_PER_AGENT', 3);
   const termMaxSocketsPerUser = positiveIntEnv(env, 'TERM_MAX_SOCKETS_PER_USER', 8);
-  const ticketMaxEntries = positiveIntEnv(env, 'TICKET_MAX_ENTRIES', 10_000);
   // #182 — the ready check must answer with its own 503 verdict, never run
   // into the kubelet's probe timeout: the chart pins timeoutSeconds: 5
   // (console-deployment.yaml), so anything ≥ 5000 silently degrades the
@@ -418,6 +416,5 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     credentialMaxPerAgent,
     termMaxSocketsPerAgent,
     termMaxSocketsPerUser,
-    ticketMaxEntries,
   };
 }

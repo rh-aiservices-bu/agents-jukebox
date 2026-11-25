@@ -4,8 +4,9 @@ import { createOidcClient } from '../../auth/oidc.js';
 import type { AuthDeps } from '../../auth/plugin.js';
 import type { SessionClaims } from '../../auth/session.js';
 import type { AuthStores } from '../../auth/stores.js';
-import { createTicketStore } from '../../auth/tickets.js';
+import type { TicketStore } from '../../auth/tickets.js';
 import { createFakeIdp, type FakeIdp } from './fake-idp.js';
+import { createMemoryTicketStore } from './ticket-store.js';
 
 export const TEST_PUBLIC_URL = 'https://console.test';
 export const TEST_ISSUER = 'https://idp.test/realms/agents-jukebox';
@@ -89,6 +90,9 @@ export function createMemoryAuthStores(opts?: { now?: () => number }): AuthStore
       }
       return count;
     },
+    async deleteExpiredTermTickets() {
+      return 0;
+    },
   };
 }
 
@@ -99,6 +103,7 @@ export interface TestAuthDeps extends AuthDeps {
 export async function testAuthDeps(overrides?: {
   config?: Partial<AuthConfig>;
   now?: () => number;
+  tickets?: TicketStore;
 }): Promise<TestAuthDeps> {
   const config = testAuthConfig(overrides?.config);
   const idp = await createFakeIdp({
@@ -111,7 +116,7 @@ export async function testAuthDeps(overrides?: {
     config,
     oidc,
     stores: createMemoryAuthStores({ now: overrides?.now }),
-    tickets: createTicketStore({ now: overrides?.now }),
+    tickets: overrides?.tickets ?? createMemoryTicketStore({ now: overrides?.now }),
     idp,
   };
 }

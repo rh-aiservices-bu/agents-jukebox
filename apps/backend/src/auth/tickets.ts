@@ -1,4 +1,11 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+
+import type { Queryable } from '../db/connection.js';
+import {
+  consumeTermTicket,
+  deleteExpiredTermTickets,
+  insertTermTicket,
+} from '../db/stores/term-ticket-store.js';
 
 // #81 (D3): a ticket binds to one per-agent terminal — the caller's
 // principal snapshot taken at mint, re-checked at upgrade against a fresh
@@ -14,71 +21,56 @@ export type TermTicketBinding = { kind: 'agent'; agentId: string; principal: Ter
 
 export type TermTicket = TermTicketBinding & { expiresAt: number };
 
+/** #101 — the ticket TTL (30 s). Not env-tunable; tests override through the factory. */
+export const TICKET_TTL_MS = 30_000;
+
 export interface TicketStore {
-  issue(binding: TermTicketBinding): { ticket: string; expiresAt: number };
-  consume(ticket: string): TermTicket | undefined;
+  issue(binding: TermTicketBinding): Promise<{ ticket: string; expiresAt: number }>;
+  consume(ticket: string): Promise<TermTicket | undefined>;
 }
 
-const DEFAULT_TTL_MS = 30_000;
-// #184 — the in-memory map's bound (evict-oldest; D4). Configurable per
-// deployment via TICKET_MAX_ENTRIES (config.ticketMaxEntries).
-const DEFAULT_MAX_ENTRIES = 10_000;
+/** sha256(ticket), lowercase hex — the only form the database ever sees. */
+export function hashTermTicket(ticket: string): string {
+  return createHash('sha256').update(ticket, 'utf8').digest('hex');
+}
 
-export function createTicketStore(opts?: {
-  ttlMs?: number;
-  now?: () => number;
-  maxEntries?: number;
-  log?: { warn(obj: unknown, msg: string): void };
-}): TicketStore {
-  const ttlMs = opts?.ttlMs ?? DEFAULT_TTL_MS;
-  const now = opts?.now ?? Date.now;
-  // #184 — the optional injected log sink (the networkCeiling provider
-  // pattern): default undefined = silent (structural type, no pino import).
-  const log = opts?.log;
-  const maxEntries = opts?.maxEntries ?? DEFAULT_MAX_ENTRIES;
-  const tickets = new Map<string, TermTicket>();
-
-  function purgeExpired(): void {
-    const t = now();
-    for (const [key, value] of tickets) {
-      if (value.expiresAt <= t) {
-        tickets.delete(key);
-      }
-    }
-  }
-
+// #101 — tickets live in the shared `term_tickets` table (migration 016), so
+// a mint on one pod is consumable on any other and stays single-use under
+// concurrency (one atomic `DELETE … RETURNING`). Only `sha256(ticket)` is
+// stored, never the ticket (invariant 4); the plaintext leaves this module
+// only as the returned ticket string. The row's expiry is the database's
+// clock, so the mint response and the row cannot disagree.
+export function createTicketStore(opts: { db: Queryable; ttlMs?: number }): TicketStore {
+  const { db } = opts;
+  const ttlMs = opts.ttlMs ?? TICKET_TTL_MS;
   return {
-    issue(binding): { ticket: string; expiresAt: number } {
-      purgeExpired();
-      // #184 — evict-oldest when the map is full (Map preserves insertion
-      // order; its first key is the oldest live ticket). Tickets are
-      // single-use with a 30 s TTL, so an eviction costs the victim one
-      // re-mint. Dated decision 2026-11-12: evict-oldest, never refuse-new
-      // (no mint-route 503 path exists).
-      while (tickets.size >= maxEntries) {
-        const oldest = tickets.keys().next().value;
-        if (oldest === undefined) break;
-        tickets.delete(oldest);
-        log?.warn(
-          { evicted: true },
-          'ticket store: max entries reached, evicted the oldest live ticket',
-        );
-      }
+    async issue(binding) {
+      // #101 — the purge is the table's bound: the 30 s TTL plus the mint
+      // route's 30/min bucket caps the table at roughly the last 30 s of
+      // mints, even when no one ever hits /api/auth/login. It is a plain
+      // DELETE before the INSERT (not a transaction): losing a race with
+      // another replica's purge is harmless, both remove only expired rows.
+      await deleteExpiredTermTickets(db);
       const ticket = randomBytes(32).toString('base64url');
-      const expiresAt = now() + ttlMs;
-      tickets.set(ticket, { ...binding, expiresAt });
-      return { ticket, expiresAt };
+      const expiresAt = await insertTermTicket(db, {
+        ticketHash: hashTermTicket(ticket),
+        agentId: binding.agentId,
+        principal: binding.principal,
+        ttlSeconds: Math.ceil(ttlMs / 1000),
+      });
+      return { ticket, expiresAt: expiresAt.getTime() };
     },
-    consume(ticket): TermTicket | undefined {
-      const value = tickets.get(ticket);
-      tickets.delete(ticket); // single use even when expired
-      if (value === undefined) {
+    async consume(ticket) {
+      const row = await consumeTermTicket(db, hashTermTicket(ticket));
+      if (row === undefined) {
         return undefined;
       }
-      if (value.expiresAt <= now()) {
-        return undefined;
-      }
-      return value;
+      return {
+        kind: 'agent',
+        agentId: row.agentId,
+        principal: row.principal,
+        expiresAt: row.expiresAt.getTime(),
+      };
     },
   };
 }

@@ -1737,7 +1737,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   app.post<{ Params: { id: string } }>(
     '/api/agents/:id/term/ticket',
     // #184 — per-route sub-keyed bucket (per-user sub via keyGenerator);
-    // 30/min: mint is cheap but a flood starves the bounded ticket map.
+    // 30/min: mint is cheap but a flood would grow the shared ticket table
+    // (each mint also purges expired rows).
     {
       errorHandler: agentRouteErrorHandler,
       config: { rateLimit: { max: 30, timeWindow: 60_000 } },
@@ -1764,14 +1765,25 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         return reply.code(409).send(AGENT_NOT_RUNNING);
       }
       const principal = callerFromRequest(req, adminGroup);
-      const { ticket, expiresAt } = tickets.issue({
-        kind: 'agent',
-        agentId: lookup.agent.id,
-        principal: { sub: principal.sub, groups: [...principal.groups], admin: principal.admin },
-      });
+      let issued: { ticket: string; expiresAt: number };
+      try {
+        issued = await tickets.issue({
+          kind: 'agent',
+          agentId: lookup.agent.id,
+          principal: { sub: principal.sub, groups: [...principal.groups], admin: principal.admin },
+        });
+      } catch (err) {
+        // #101 — a store outage is a transient auth dependency failure, not an
+        // internal bug. The surrounding agentRouteErrorHandler would map an
+        // unknown error to 500 `internal`, which misdescribes it and is not a
+        // documented code. Log once: `err` may name the row's hash at most —
+        // never the ticket (invariant 4), never the request target.
+        req.log.error({ agentId: lookup.agent.id, err }, 'term ticket: store write failed');
+        return reply.code(503).send(agentError('auth_unavailable', 'ticket issuance unavailable'));
+      }
       const response: TermTicketResponse = {
-        ticket,
-        expiresAt: new Date(expiresAt).toISOString(),
+        ticket: issued.ticket,
+        expiresAt: new Date(issued.expiresAt).toISOString(),
       };
       return reply.code(200).send(response);
     },

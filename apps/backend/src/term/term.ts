@@ -93,9 +93,21 @@ const CLOSE_NORMAL = 1000;
 // re-authorization read before answering a raw 503. Bounds this socket's
 // admission only: the store call is not cancelled. While it waits for a pool
 // client only the pool's own connection-acquire timeout (default 10 s)
-// bounds it, and a query that got a client keeps it until PostgreSQL
-// answers (no query or statement timeout — db/connection.ts).
+// bounds it, and a query that got a client is bounded by the workload pool's
+// `statement_timeout` (default 10 s) and client `query_timeout` (default
+// 30 s) — `db/connection.ts` `createPool`.
 const AGENT_LOOKUP_TIMEOUT_MS = 5_000;
+// #101 — the ticket consume's socket bound. It runs ahead of the 5 s agent
+// re-check on every attach, so it must not stack a second long wait. Like
+// AGENT_LOOKUP_TIMEOUT_MS it bounds this socket's answer only: the DELETE is
+// not cancelled. A query that holds a workload-pool client (max 10) is
+// bounded by the server's statement_timeout (default 10 s) or the client
+// query_timeout (default 30 s), then releases it (db/connection.ts,
+// createPool). Residual (Decision 2026-11-25, residual A): every /term
+// upgrade with a well-formed path and a present ticket now costs one indexed
+// DELETE on the console pool; the raw listener is outside Fastify's gate and
+// rate limits, and the bound is this socket answer plus those pool timeouts.
+const TICKET_LOOKUP_TIMEOUT_MS = 2_000;
 
 const NAME_PATTERN = /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/;
 const NAME_MAX_LENGTH = 63;
@@ -236,6 +248,55 @@ function awaitUpgradeLookup(
     );
     // A socket destroyed before this ran may already have emitted 'close';
     // the store promise stays observed through the handlers attached above.
+    if (socket.destroyed) {
+      settle(() => resolve({ kind: 'gone' }));
+    }
+  });
+}
+
+type UpgradeTicket =
+  | { kind: 'done'; ticket: TermTicket | undefined }
+  | { kind: 'timeout' }
+  | { kind: 'gone' };
+
+/** #101 — settles once with the first of: the ticket consume resolving,
+ * TICKET_LOOKUP_TIMEOUT_MS, or the raw socket closing. A consume rejection
+ * that wins is re-thrown (the caller's one error log and raw 401). Every
+ * losing settlement — including a late rejection — is observed and absorbed
+ * here without logging, so it can neither act on the socket nor surface as an
+ * unhandled rejection. The timer and the consume-only 'close' listener are
+ * retired on every path; the upgrade's own 'error' listener is untouched.
+ * Does not cancel the DELETE. Mirrors awaitUpgradeLookup (#152). */
+function awaitUpgradeTicket(
+  socket: Duplex,
+  consume: Promise<TermTicket | undefined>,
+): Promise<UpgradeTicket> {
+  return new Promise<UpgradeTicket>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      settle(() => resolve({ kind: 'timeout' }));
+    }, TICKET_LOOKUP_TIMEOUT_MS);
+    const onClose = (): void => {
+      settle(() => resolve({ kind: 'gone' }));
+    };
+    const settle = (finish: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.off('close', onClose);
+      finish();
+    };
+    socket.once('close', onClose);
+    consume.then(
+      (ticket) => {
+        settle(() => resolve({ kind: 'done', ticket }));
+      },
+      (err: unknown) => {
+        settle(() => reject(err));
+      },
+    );
+    // A socket destroyed before this ran may already have emitted 'close';
+    // the consume promise stays observed through the handlers above.
     if (socket.destroyed) {
       settle(() => resolve({ kind: 'gone' }));
     }
@@ -419,6 +480,47 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
     }
   }
 
+  /** #101 — the ticket leg's async half. The listener stays synchronous so the
+   * Origin check and the ticket-presence check keep their order; this wrapper
+   * owns only the consume and the binding check. Never lets a rejection escape
+   * (upgradeAgent's own contract: it catches and answers raw 500). */
+  async function handleTicketUpgrade(
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    url: URL,
+    pathname: string,
+    ticket: string,
+    store: TicketStore,
+  ): Promise<void> {
+    let consumed: TermTicket;
+    try {
+      const outcome = await awaitUpgradeTicket(socket, store.consume(ticket));
+      if (outcome.kind === 'gone') {
+        socket.destroy();
+        return;
+      }
+      if (outcome.kind === 'timeout' || outcome.ticket === undefined) {
+        rejectUpgrade(socket, 401, 'unauthenticated');
+        return;
+      }
+      consumed = outcome.ticket;
+    } catch (err) {
+      app.log.error({ err }, 'term upgrade: ticket lookup failed');
+      rejectUpgrade(socket, 401, 'unauthenticated');
+      return;
+    }
+    // A ticket bound to another agent id (or any other path): 401, never a
+    // shape check — the mint only ever binds ids that passed AGENT_ID_PATTERN
+    // via the store, so equality implies the same shape.
+    const name = pathname.slice('/term/'.length);
+    if (name !== consumed.agentId) {
+      rejectUpgrade(socket, 401, 'unauthenticated');
+      return;
+    }
+    await upgradeAgent(req, socket, head, consumed, url.searchParams);
+  }
+
   app.server.on('upgrade', (req, socket, head) => {
     // Node removes its own 'error' listener from the socket before emitting
     // 'upgrade'. Without one, a peer RST while we write a rejection (or at
@@ -466,22 +568,12 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
     }
 
     const ticket = url.searchParams.get('ticket');
-    const consumed = ticket === null || tickets === undefined ? undefined : tickets.consume(ticket);
-    if (consumed === undefined) {
+    if (ticket === null || tickets === undefined) {
       rejectUpgrade(socket, 401, 'unauthenticated');
       return;
     }
-
-    const name = pathname.slice('/term/'.length);
-
-    // A ticket bound to another agent id (or any other path): 401, never a
-    // shape check — the mint only ever binds ids that passed
-    // AGENT_ID_PATTERN via the store, so equality implies the same shape.
-    if (name !== consumed.agentId) {
-      rejectUpgrade(socket, 401, 'unauthenticated');
-      return;
-    }
-    void upgradeAgent(req, socket, head, consumed, url.searchParams);
+    const store = tickets; // narrowed once; the async wrapper needs a non-optional store
+    void handleTicketUpgrade(req, socket, head, url, pathname, ticket, store);
   });
 }
 
