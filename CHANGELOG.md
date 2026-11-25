@@ -95,6 +95,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- release: the four version surfaces (`apps/frontend`, `apps/backend` and
+  `packages/shared` `package.json`, plus the chart's `version` and
+  `appVersion`) are back at **0.5.0**, the released version. The 0.5.0 bump
+  had landed on `main` only, so every image built from `dev` reported
+  `Version 0.4.0` in the footer — observed on the deployed M15 milestone
+  image. The 0.6.0 cut now starts from `0.5.0`, not `0.4.0`.
 - config: the config PUT's composition and live-apply (the one composition
   expression, the running-guard, the drift loop) moved into
   `agents/recompose.ts` so the new approved-rule revoke recomposes through
@@ -128,6 +134,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- tests: the Administration quotas case (`renders the singleton values in all
+  three inputs`) awaited only the section heading and then read the three
+  inputs synchronously, so it raced the quotas fetch and failed ~15 % of
+  full-suite runs (`Unable to find a label with the text of: Maximum agents
+  per user`, #207). It now awaits each input the way its sibling case already
+  did — the flake is gone rather than retried (five consecutive local runs
+  green).
 - credentials: a credential `DELETE` on an agent whose sandbox still exists now
   completes (204) instead of the fixed 502 `credential_delete_failed` — the
   teardown **detaches** the provider from the agent's sandbox

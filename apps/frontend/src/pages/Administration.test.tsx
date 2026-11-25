@@ -75,9 +75,13 @@ describe('Administration page Quotas section (#94)', () => {
     stubApi(adminHandlers());
     renderWithProviders(<App />, { route: '/administration' });
     const section = within(await screen.findByText('Quotas').then(quotasSection));
-    const agents = (await section.getByLabelText('Maximum agents per user')) as HTMLInputElement;
-    const running = section.getByLabelText('Maximum running agents per user') as HTMLInputElement;
-    const kept = section.getByLabelText('Maximum kept volumes per user') as HTMLInputElement;
+    const agents = (await section.findByLabelText('Maximum agents per user')) as HTMLInputElement;
+    const running = (await section.findByLabelText(
+      'Maximum running agents per user',
+    )) as HTMLInputElement;
+    const kept = (await section.findByLabelText(
+      'Maximum kept volumes per user',
+    )) as HTMLInputElement;
     expect(agents.value).toBe('5');
     expect(running.value).toBe('2');
     expect(kept.value).toBe('5');
