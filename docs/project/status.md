@@ -15,8 +15,9 @@ release image `quay.io/rh-aiservices-bu/agents-jukebox:0.5.0` @
 
 **M15 — Credential lifecycle: profile drift, kept storage** (GitHub
 milestone #17) is implemented on `milestone/m15-credential-lifecycle` @
-`eb012f00` (last code commit `161bfebe`) — local only, no PR yet; the
-milestone stays open until its PR merges.
+`9bf0c78d` (last code commit `161bfebe`, docs sync `eb012f00`, drift fixes
+`9bf0c78d`) — pushed; the milestone PR is not open yet, and the milestone
+stays open until it merges.
 
 Last known deployment: cluster `98hl9`, namespace `aj-dev`, the M14
 milestone image `milestone-m14-credential-policy-3be66a1` @
@@ -31,8 +32,7 @@ Phase 3 closed with 0.4.0; Phase 4 is credential and storage lifecycle.
 2026-11-24 (#169/#175/#192/#193/#235/#236 through PR #247, one deploy,
 six live rows PASS). **M15** follows with five issues, each reviewed
 (quality + conformance + boundary where the diff crossed a service
-boundary) and verified; four are accepted, and #191's acceptance gate was
-still open when this page was written:
+boundary), verified and accepted (all five, #191 last):
 
 | Issue | Delivered | Commit |
 |---|---|---|
