@@ -95,6 +95,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- release: the four version surfaces (`apps/frontend`, `apps/backend` and
+  `packages/shared` `package.json`, plus the chart's `version` and
+  `appVersion`) are back at **0.5.0**, the released version. The 0.5.0 bump
+  had landed on `main` only, so every image built from `dev` reported
+  `Version 0.4.0` in the footer — observed on the deployed M15 milestone
+  image. The 0.6.0 cut now starts from `0.5.0`, not `0.4.0`.
 - config: the config PUT's composition and live-apply (the one composition
   expression, the running-guard, the drift loop) moved into
   `agents/recompose.ts` so the new approved-rule revoke recomposes through
