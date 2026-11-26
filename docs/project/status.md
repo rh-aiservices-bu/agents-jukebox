@@ -7,11 +7,13 @@ History lives in git and `CHANGELOG.md`; durable facts in
 Updated: 2026-11-26. **0.5.0 is the released version** (`main` @
 `cac6ae0a`, tag `v0.5.0`); the version surfaces stay there until M20.
 `dev` @ `7e50ceb0`. **M17 — Administration depth & audit** (milestone 20)
-is **done on `milestone/m17-administration-audit` @ `57f37ff1`**
-(eight issue squashes over `dev` + the docs sync `3c0cd166` + the drift
-corrections `4fa321fc`/`57f37ff1`), tree clean, **not pushed**: it awaits the
-owner's push/PR decision and the PR's `postgres:16` CI job. M16 is merged
-into `dev` (`5fdc183b`); its live rows are still pending (below).
+is **done on `milestone/m17-administration-audit` @ `4ea5f576`**, pushed,
+and **[PR #264](https://github.com/rh-aiservices-bu/agents-jukebox/pull/264)
+is open into `dev` with CI green** (Quality, Test; backend 2080 = 1928 +
+all 152 DB-gated cases on `postgres:16`); the owner merges. The branch is
+eight issue squashes over `dev` plus the docs sync, the drift corrections,
+a `dev` merge and the #156 record. M16 is merged into `dev` (`5fdc183b`);
+its live rows are still pending (below).
 
 | Issue | Delivered | Commit |
 |---|---|---|
