@@ -202,6 +202,19 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- admin: the global network policy form no longer loses or silently commits
+  work (#186, M17). The allowlist draft survives an open/allowlist toggle (the
+  PUT still carries `allowedHosts: []` in open mode), Save is disabled until
+  the draft differs from the loaded policy — with a Reset and an "Unsaved
+  changes" marker — so a no-op save can no longer freeze a deployment default
+  into a database row, the first save over that default (`source: 'env'`) asks
+  for confirmation first (Helm `networkPolicy.globalAllow` /
+  `AGENT_NETWORK_GLOBAL_ALLOW` stops applying from then on), adding a host past
+  `GLOBAL_NETWORK_HOSTS_MAX` (512) is refused in the chip input with fixed copy
+  instead of surfacing as a raw 400, the section's `invalid_allowed_hosts` /
+  `invalid_blocked_hosts` / `invalid_mode` / `invalid_body` 400s read as fixed
+  sentences rather than the server's validator text, a refused save keeps the
+  draft, and the card title is a heading.
 - security: Keycloak group claims are compared as **full paths** end to end
   (#196, M16; ADR-011 amendment 2026-11-25), closing nested-group spoofing — a
   delegated manager of `/teamX` could mint `/teamX/agents-jukebox-admins` (or

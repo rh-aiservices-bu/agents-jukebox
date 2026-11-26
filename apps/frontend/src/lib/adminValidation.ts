@@ -5,6 +5,7 @@
  * the round trip. The backend remains the authority.
  */
 import {
+  GLOBAL_NETWORK_HOSTS_MAX,
   HARNESS_CPU_PATTERN,
   HARNESS_DEFAULT_COMMAND_MAX,
   HARNESS_DEFAULT_COMMAND_PATTERN,
@@ -184,8 +185,15 @@ export const CEILING_HOST_REQUIRED = 'Enter a hostname.';
 export const CEILING_HOST_INVALID = 'Use a hostname or a *.domain pattern.';
 export const CEILING_HOST_BARE_STAR = 'Use mode "open" instead of a bare * entry.';
 export const CEILING_HOST_DUPLICATE = 'This host is already in the list.';
+// #186 — the list bound the backend enforces on both lists
+// (`parseNetworkHostList`, `apps/backend/src/admin/validation.ts`): adding the
+// 513th host is refused here instead of surfacing as a raw 400.
+export const CEILING_HOSTS_MAX = `An allowlist holds at most ${GLOBAL_NETWORK_HOSTS_MAX} hosts.`;
 
 export function validateCeilingHost(value: string, list: readonly string[]): string | undefined {
+  if (list.length >= GLOBAL_NETWORK_HOSTS_MAX) {
+    return CEILING_HOSTS_MAX;
+  }
   if (value === '') {
     return CEILING_HOST_REQUIRED;
   }
