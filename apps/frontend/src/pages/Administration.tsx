@@ -4,7 +4,7 @@
  * provider/volume registries) — admin-only page. The shell (masthead, nav,
  * route guard) lives in `App.tsx`.
  */
-import { PageSection, Title } from '@patternfly/react-core';
+import { PageSection, Stack, Title } from '@patternfly/react-core';
 import { AdvisorIndicator } from '../components/AdvisorIndicator';
 import { GlobalNetworkPolicySection } from '../components/GlobalNetworkPolicySection';
 import { HarnessCatalogSection } from '../components/HarnessCatalogSection';
@@ -31,11 +31,16 @@ export function Administration() {
         <SharedVolumesSection />
       </PageSection>
       <PageSection>
-        <AdvisorIndicator />
-        <GlobalNetworkPolicySection />
-        <QuotasSection />
-        {/* #143 — every owner's kept volumes: list + by-name purge. */}
-        <KeptVolumesSection mode="admin" />
+        {/* #189 — the policy/quota/kept-volume blocks were stacked flush
+            against each other in one section; the gutter stack is the page's
+            standard vertical rhythm (AgentConfigTab.tsx's shape). */}
+        <Stack hasGutter>
+          <AdvisorIndicator />
+          <GlobalNetworkPolicySection />
+          <QuotasSection />
+          {/* #143 — every owner's kept volumes: list + by-name purge. */}
+          <KeptVolumesSection mode="admin" />
+        </Stack>
       </PageSection>
     </>
   );

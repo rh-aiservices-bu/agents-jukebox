@@ -122,6 +122,25 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- administration, frontend: the remaining admin/quota UI lows are cleared
+  (#189, M17). A failed quota save keeps the typed draft (the section no
+  longer reloads) and carries a fixed sentence instead of the backend's
+  validator text, Save is disabled while its PUT is in flight, the quota
+  card title is a heading with each input `aria-describedby`-linked to its
+  helper, and the policy/quota/kept-volume block sits in a gutter `Stack`;
+  harness 400s are routed to the field their `invalid_*` code names by a new
+  `mapHarnessFormError` in `lib/adminApi.ts` (the `harness_exists` /
+  `harness_in_use` / unknown codes keep a fixed form sentence), with the
+  volume-size helper saying it applies to new agents only and the
+  `defaultCommand` helper naming the next fresh terminal session. The Agents
+  header shows "X of Y agents · N of M running" from `GET /api/quotas`,
+  refetched on a 30 s timer (skipped while the tab is hidden) and after a
+  lifecycle status transition, Create is `aria-disabled` with a cap tooltip
+  at the agent limit (`0` = no cap stays enabled), the terminal pane's
+  inline sizes became PF utilities and one page-local modifier class, and
+  the terminal states that its palette is dark-only (the PF-token xterm
+  theme is deferred to M18). No backend change; `running_limit_reached`
+  keeps its deliberate server copy.
 - harness catalog: invariant 5 now states what the code enforces — one
   catalog entry per harness key, always a full digest pin, the registry an
   administrator's choice (two keys may share an image, a private mirror is

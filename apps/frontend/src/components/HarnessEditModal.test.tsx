@@ -155,7 +155,7 @@ describe('HarnessEditModal', () => {
     });
   });
 
-  it('a server refusal keeps the modal open with the server message', async () => {
+  it('a server refusal keeps the modal open with the fixed form sentence', async () => {
     stubApi({
       'PUT /api/admin/harnesses/ccbox': {
         status: 409,
@@ -164,8 +164,84 @@ describe('HarnessEditModal', () => {
     });
     const { onSaved } = renderModal();
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-    expect(await screen.findByText('in use')).toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        'Agents still reference this harness. Delete or move them, then try again.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('in use')).not.toBeInTheDocument();
     expect(onSaved).not.toHaveBeenCalled();
+  });
+
+  // #189 — a `invalid_*` 400 is routed to the field its code names (the form
+  // alert stays empty), so the admin sees the bound next to the input.
+  it('routes a server invalid_image 400 to the image field', async () => {
+    stubApi({
+      'PUT /api/admin/harnesses/ccbox': {
+        status: 400,
+        body: { error: { code: 'invalid_image', message: 'image must be a full pin' } },
+      },
+    });
+    const { onSaved } = renderModal();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByText('image must be a full pin');
+    // PF's HelperTextItem puts the id on the wrapper; the text node sits in
+    // an inner span, so the link is asserted through the DOM id.
+    expect(document.getElementById('harness-edit-image-helper')).toHaveTextContent(
+      'image must be a full pin',
+    );
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+
+  it('routes a server invalid_volume_size 400 to the volume-size field', async () => {
+    stubApi({
+      'PUT /api/admin/harnesses/ccbox': {
+        status: 400,
+        body: { error: { code: 'invalid_volume_size', message: 'volumeSize must be a size' } },
+      },
+    });
+    renderModal();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByText('volumeSize must be a size');
+    expect(document.getElementById('harness-edit-volume-size-helper')).toHaveTextContent(
+      'volumeSize must be a size',
+    );
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('an unclassified server refusal shows the fixed form sentence, not the server text', async () => {
+    stubApi({
+      'PUT /api/admin/harnesses/ccbox': {
+        status: 500,
+        body: { error: { code: 'internal', message: 'db write failed' } },
+      },
+    });
+    renderModal();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(
+      await screen.findByText('The harness could not be saved. Check the values and try again.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('db write failed')).not.toBeInTheDocument();
+  });
+
+  // #189 item 6 — the two helper texts whose semantics were previously
+  // undeclared (the catalog edit's reach).
+  it('the volume-size helper says it applies to new agents only', () => {
+    stubApi({});
+    renderModal();
+    expect(
+      screen.getByText(/Applies to newly created agents; existing volumes keep their size\./),
+    ).toBeInTheDocument();
+  });
+
+  it('the defaultCommand helper names the fresh-session scope', async () => {
+    stubApi({});
+    renderModal();
+    expect(
+      screen.getByText(/Applies to the agent's next fresh terminal session/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/empty runs the harness CLI with its own default/)).toBeInTheDocument();
   });
 
   it('Cancel calls onClose and sends nothing', async () => {

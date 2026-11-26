@@ -528,12 +528,16 @@ export function Terminal(props: TerminalProps) {
   const terminalLabel = `agent ${label}`;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', width: '100%' }}>
+    // #189 — the pane's geometry as PF utilities, not inline styles
+    // (ADR-013): a full-size column whose xterm host takes the free space
+    // (`pf-v6-u-min-height` is PF's `min-height: 0`, so the host never grows
+    // past the pane).
+    <div className="pf-v6-u-display-flex pf-v6-u-flex-direction-column pf-v6-u-h-100 pf-v6-u-w-100">
       <div
         ref={containerRef}
         role="application"
         aria-label={`Terminal for ${terminalLabel}`}
-        style={{ flex: 1, minHeight: 0 }}
+        className="pf-v6-u-flex-1 pf-v6-u-min-height"
       />
       {status !== null ? (
         <Alert

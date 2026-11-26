@@ -34,7 +34,12 @@ import {
   TextInput,
 } from '@patternfly/react-core';
 import { useState } from 'react';
-import { createHarness, updateHarness } from '../lib/adminApi';
+import {
+  createHarness,
+  type HarnessFormErrors,
+  mapHarnessFormError,
+  updateHarness,
+} from '../lib/adminApi';
 import {
   HARNESS_CPU_INVALID,
   HARNESS_IMAGE_INVALID,
@@ -51,7 +56,6 @@ import {
   validateHarnessPinMetadata,
   validateHarnessVolumeSize,
 } from '../lib/adminValidation';
-import { ApiError } from '../lib/api';
 
 export type HarnessEditModalTarget =
   | { kind: 'edit'; entry: HarnessCatalogEntry }
@@ -62,25 +66,6 @@ export interface HarnessEditModalProps {
   onClose: () => void;
   /** The section closes the modal and reloads the list. */
   onSaved: (entry: HarnessCatalogEntry) => void;
-}
-
-/** Create mode is a re-create: the boot seed owns the first insert, so a
- *  raced (or stale-list) POST is a 409 the admin resolves by editing the
- *  row that now exists. #189 will absorb this into the shared mapper. */
-const HARNESS_EXISTS_MESSAGE =
-  'A catalog row for this harness already exists. Close this dialog to see and edit it.';
-
-interface HarnessFormErrors {
-  displayName?: string;
-  image?: string;
-  tag?: string;
-  digest?: string;
-  cpu?: string;
-  memory?: string;
-  volumeSize?: string;
-  defaultCommand?: string;
-  profileTemplate?: string;
-  form?: string;
 }
 
 export function HarnessEditModal({ target, onClose, onSaved }: HarnessEditModalProps) {
@@ -159,19 +144,18 @@ export function HarnessEditModal({ target, onClose, onSaved }: HarnessEditModalP
     setIsSubmitting(true);
     try {
       if (target.kind === 'create') {
+        // Create mode is a re-create: the boot seed owns the first insert, so
+        // a raced (or stale-list) POST is a 409 the admin resolves by editing
+        // the row that now exists.
         const body: CreateHarnessRequest = { key, ...fields };
         onSaved(await createHarness(body));
       } else {
         onSaved(await updateHarness(target.entry.key, fields));
       }
     } catch (err) {
-      if (target.kind === 'create' && err instanceof ApiError && err.code === 'harness_exists') {
-        setErrors({ form: HARNESS_EXISTS_MESSAGE });
-      } else {
-        setErrors({
-          form: err instanceof ApiError ? err.message : 'The harness could not be saved.',
-        });
-      }
+      // #189 — one mapper for both modes: a 400 lands under the field its
+      // code names, a 409 keeps the modal's form alert.
+      setErrors(mapHarnessFormError(err));
     } finally {
       setIsSubmitting(false);
     }
@@ -374,7 +358,7 @@ export function HarnessEditModal({ target, onClose, onSaved }: HarnessEditModalP
                   variant={errors.defaultCommand ? 'error' : undefined}
                 >
                   {errors.defaultCommand ??
-                    'Comma-separated bare CLI words; empty uses the shared CLI default.'}
+                    "Comma-separated bare lowercase CLI words; empty runs the harness CLI with its own default. Applies to the agent's next fresh terminal session (Stop/Start or a new sandbox); an open terminal keeps the command it is running."}
                 </HelperTextItem>
               </HelperText>
             </FormHelperText>
@@ -443,7 +427,7 @@ export function HarnessEditModal({ target, onClose, onSaved }: HarnessEditModalP
                   variant={errors.volumeSize ? 'error' : undefined}
                 >
                   {errors.volumeSize ??
-                    `${HARNESS_VOLUME_SIZE_INVALID} Empty uses the platform default.`}
+                    `${HARNESS_VOLUME_SIZE_INVALID} Empty uses the platform default. Applies to newly created agents; existing volumes keep their size.`}
                 </HelperTextItem>
               </HelperText>
             </FormHelperText>
