@@ -60,6 +60,12 @@ task needs, don't guess.
   (gate commands: `CONTRIBUTING.md` § Quality gate). Live check: a
   Keycloak login, a launch through the API, then `/term` over a
   WebSocket; one sandbox at a time, and no deletes in unattended runs.
+- Never pipe a test, build or dev command into `head` (or anything
+  else that exits before the command does): send the output to a file
+  under `logs/` and `grep`/`tail` that. The closed pipe leaves the run
+  alive in the background: `pnpm -C apps/frontend test 2>&1 | head -40`
+  passed 8 GB within 10 s of `head` exiting and got two agent
+  containers killed (2026-11-26).
 - UI follows the sardeenz pattern (ADR-013): PatternFly 6 only,
   `pf-v6-` classes, `--pf-t--` tokens, no hardcoded colors; port
   sardeenz components rather than inventing new shells.
