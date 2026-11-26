@@ -5,12 +5,11 @@ History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
 Updated: 2026-11-26. **0.5.0 is the released version** (`main` @
-`cac6ae0a`, tag `v0.5.0`). `dev` @ `b08a7644`. **M16 — Identity &
-session security** (milestone #19) is **implemented and accepted at
-`d4110257`, docs commits on top** (`9e527381` docs sync, `ca9ca897` drift
-fixes; `milestone/m16-identity-session` pushed, **[PR #258]** open into
-`dev`): five issues, five squashes, all five reviewed, verified and
-ACCEPTED with status comments posted.
+`cac6ae0a`, tag `v0.5.0`). `dev` @ `5fdc183b`. **M16 — Identity &
+session security** (milestone #19, closed) is **merged into `dev`** as
+merge commit `5fdc183b` (2026-11-26) of the five squashes; **[PR #258]**
+is merged, the five issues closed with it, and the milestone branch and
+issue worktrees are gone. `main` stays 0.5.0 until M20.
 
 [PR #258]: https://github.com/rh-aiservices-bu/agents-jukebox/pull/258
 
@@ -30,19 +29,16 @@ no split calls — four seats on #196/#101/#105/#100, three on #107. Evidence:
 `.omp/reports/{verify,accept}-*.md`, notes `.omp/plans/m16-notes.md`,
 handoff `.omp/plans/m16-handoff.md`.
 
-## What remains before the milestone PR and the release
+## What remains before the release
 
-1. **Milestone PR — [#258](https://github.com/rh-aiservices-bu/agents-jukebox/pull/258)
-   open into `dev`.** The branch is pushed; the five issue branches and
-   their worktrees were deleted after acceptance. The PR body (draft at
-   `.omp/plans/m16-pr.md`) carries the `Closes` lines, the live-row runbook,
-   the verification debt and the accepted residuals; merging needs the
-   owner's call.
-2. **CI `postgres:16` job** — **the only evidence for the new DB-gated
-   suites**: the `015` rewrite + CHECK, `016`/`term_tickets`, the ticket
-   store, the pg-backed store cases and `auth-tickets` (none can run in a
-   container without `TEST_DATABASE_URL`). Check in the job log that they
-   ran, not skipped.
+1. **Milestone PR — done.** [#258] merged as `5fdc183b`; the five issues
+   closed with it and milestone #19 is closed. The PR body (draft at
+   `.omp/plans/m16-pr.md`) carries the live-row runbook, the verification
+   debt and the accepted residuals.
+2. **CI `postgres:16` evidence — done.** Run 45840047782 on `036f7720`:
+   backend 2010 tests passed — the in-container 1860 plus all 150 DB-gated
+   skips — including the `015` rewrite + CHECK, `016`/`term_tickets`, the
+   ticket store, the pg-backed store cases and `auth-tickets`.
 3. **Owner-run deploy, in this order** — build the console image from the
    branch, then `install.sh realm` → **rotate the session-signing Secret**
    → `install.sh console` (`deployment.md` § Full-path group claims cutover;
