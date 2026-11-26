@@ -468,6 +468,7 @@ Values (all under `postgresql.*` unless noted; the last row is console keys):
 | `postgresql.existingSecret` / `existingSecretPasswordKey` | Pre-created Secret NAME + key holding the password |
 | `postgresql.persistence.{size,storageClass}` | PVC size/class (`volumeClaimTemplate data`) |
 | `postgresql.externalUrlSecret.{name,key}` | Pre-created Secret holding the full `postgresql://` URL (external case only) |
+| `postgresql.caSecret.{name,key}` | Pre-created Secret NAME + key holding a private CA for an external PostgreSQL; mounted read-only at `/etc/agents-jukebox-postgresql-ca` and exported as `NODE_EXTRA_CA_CERTS` (process-global: it also anchors the console's Keycloak token/JWKS HTTPS — the gateway connection pins its own CA — and rotation needs a console rollout restart; quote both values in a values file, Helm's loader is YAML 1.1). Empty = off (#107; dev-install `POSTGRESQL_CA_SECRET` / `POSTGRESQL_CA_SECRET_KEY`) |
 | `console.database.{mountPath,poolMax}` | Where the console mounts the DB Secret; `DATABASE_POOL_MAX` |
 | `console.database.{statementTimeoutMs,idleTxTimeoutMs,queryTimeoutMs}` | The workload pool's timeouts (#181, `DATABASE_STATEMENT_TIMEOUT_MS` 10000 / `DATABASE_IDLE_TX_TIMEOUT_MS` 5000 / `DATABASE_QUERY_TIMEOUT_MS` 30000): `statement_timeout`/`idle_in_transaction_session_timeout` ride the startup packet as server GUCs (`statement_timeout` also bounds the per-user create lock's `FOR NO KEY UPDATE` wait), `query_timeout` is a client-side read timer — safe because the backend never pipelines queries. Migrations are exempt: the backend runs them on a dedicated pool with `statement_timeout=0` (startup `options` GUC, no client query timer) so the advisory-lock wait and migration DDL stay unbounded. All three fail loud on a non-positive-integer; nil-safe chart keys (absent → the backend defaults). |
 
@@ -479,16 +480,67 @@ the URL to `pg@8.23.1`, whose connection-string parser
 (`pg-connection-string@2.14.1`) verifies the server certificate and
 hostname against Node's bundled CA store by default (`require` and
 `verify-ca` behave the same today but print a deprecation warning —
-use `verify-full`). A database with a private/self-signed CA needs
-that CA inside the console pod via `sslrootcert=<mounted path>`, which
-the chart does not yet support (no CA ConfigMap/Secret mount,
-`NODE_EXTRA_CA_CERTS` not templated) — open an issue for that before
-pointing the console at such a database; do not use
-`sslmode=no-verify` or `uselibpqcompat=true&sslmode=require`. TLS to
-PostgreSQL beyond a publicly-trusted server certificate is out of
-scope for the default in-cluster install (verify on cluster /
-follow-up).
+use `verify-full`). Do not use `sslmode=no-verify` or
+`uselibpqcompat=true&sslmode=require`.
 The chart has no separate `sslmode` value — it is part of the URL.
+
+### Private CA for an external PostgreSQL (#107)
+
+When the database's server certificate is signed by a private CA, create
+that CA as a Secret before install (the chart references it by name and key
+only — the material is never read or templated):
+
+```sh
+oc -n "$NS" create secret generic agents-jukebox-postgresql-ca \
+  --from-file=ca.crt=/path/to/ca.crt
+```
+
+Set `postgresql.caSecret.name` to that Secret and `postgresql.caSecret.key`
+to the key holding the CA (default `ca.crt`); quote both in a values
+overlay — Helm's values loader is YAML 1.1 and reads an unquoted `no`/`on`/`y`
+as a boolean. The console mounts exactly that one key read-only at
+`/etc/agents-jukebox-postgresql-ca` and starts with
+`NODE_EXTRA_CA_CERTS=/etc/agents-jukebox-postgresql-ca/<key>`, so the URL
+above can keep `sslmode=verify-full`.
+
+**Trust widening.** `NODE_EXTRA_CA_CERTS` is process-global: while
+`postgresql.caSecret.name` is set, the env — and the widening — is always
+active, so the CA also anchors the console's HTTPS calls to Keycloak (token,
+JWKS). Only add a CA you trust for that; the OpenShell gateway connection is
+unaffected because it pins its own CA (`console.openshell.caCrtPath`,
+default `ca.crt`). Adding
+`sslrootcert=/etc/agents-jukebox-postgresql-ca/<key>` to the URL does not
+undo it: the connection-string parser then narrows only the database
+connection's own verification to that file, never the process store. A
+truly PostgreSQL-only posture means leaving `postgresql.caSecret` unset — no
+env, no widening — and mounting the CA out-of-band (e.g. patching the
+Deployment outside the chart) with `sslrootcert=` in the URL. The chart has
+no PostgreSQL-only switch; the widening is the accepted cost of the one
+managed mechanism.
+
+**Rotation.** Node reads `NODE_EXTRA_CA_CERTS` once at process start. The
+kubelet refreshes the mounted file within about a minute, so after replacing
+the CA in the Secret restart the console to load it:
+`oc -n "$NS" rollout restart deploy/agents-jukebox-console`. There is no
+checksum annotation or restart hook — the chart has no `lookup`, so it
+cannot hash a Secret it does not own.
+
+**Failure modes.** A CA that does not sign the server certificate surfaces
+in the console log as `database unreachable … UNABLE_TO_VERIFY_LEAF_SIGNATURE`
+or `SELF_SIGNED_CERT_IN_CHAIN`, with `/api/ready` returning 503 and the
+rollout stalled. A missing Secret or key is the `FailedMount` /
+`CreateContainerConfigError` class described below. `NODE_EXTRA_CA_CERTS`
+naming a file that does not exist is only a Node warning
+(`Warning: Ignoring extra certs from …`), but the chart's render guards
+refuse a `postgresql.caSecret.name` without a `key` and a non-default `key`
+without a `name` (the default `ca.crt` is the off state), and the volume
+projects exactly the configured key, so that can only happen when an
+operator overrides the container environment by hand.
+
+The in-cluster database stays TLS-less: setting `postgresql.caSecret` there
+only widens the console's trust store (harmless, usually pointless). TLS to
+PostgreSQL beyond a publicly-trusted server certificate is out of scope for
+the default in-cluster install.
 
 ```sh
 read -rsp 'PostgreSQL URL: ' DB_URL; echo

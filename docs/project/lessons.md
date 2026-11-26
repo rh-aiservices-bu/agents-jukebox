@@ -326,6 +326,17 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   is relayed from the user's rollback run output (2026-10-26, rev 30), not
   observed directly. See `docs/architecture/deployment.md` § Upgrading a
   release that rendered `repos-pvc`.
+- **Helm's values loader is YAML 1.1: `y`/`n`/`yes`/`no`/`on`/`off` in a
+  values *file* become booleans, silently (#107, verified on Helm 4.2.2).**
+  A generated values file with `caSecret: {name: no}` made the chart render
+  as if the key were unset (`$ca.name` was `false`), `name: on` rendered
+  `secretName: "true"`, and `key: y` rendered the env path as
+  `…/%!s(bool=true)`. `--set postgresql.caSecret.name=on` and any
+  double-quoted value render correctly. `yq`'s default style leaves exactly
+  those words unquoted (numbers, `null` and dates it does quote), so a
+  script that writes a values file must pin `style="double"` on such nodes —
+  the dev-install writer (`write_postgresql_ca_values`) does — and the
+  params layer refuses the words outright.
 
 ## ccbox images
 

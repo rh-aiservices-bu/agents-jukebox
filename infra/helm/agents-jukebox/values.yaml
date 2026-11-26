@@ -360,6 +360,20 @@ postgresql:
   externalUrlSecret:
     name: "" # existing Secret holding the full URL (used only when enabled=false)
     key: url
+  # Optional private CA (#107): an existing Secret NAME + key holding the CA
+  # the console's Node trust store loads via NODE_EXTRA_CA_CERTS, for an
+  # external PostgreSQL whose server certificate it signs (send
+  # `sslmode=verify-full` in the URL). Empty name = off; the in-cluster,
+  # TLS-less database needs nothing. NODE_EXTRA_CA_CERTS is process-global,
+  # so this CA also anchors the console's Keycloak HTTPS (token, JWKS) —
+  # only add a CA you trust for that; the gateway connection pins its own CA
+  # (console.openshell.caCrtPath). Quote both values in an overlay: Helm's
+  # values loader is YAML 1.1 and reads an unquoted `no`/`on`/`y` as a bool.
+  # Node reads it once at process start: after rotating the CA Secret,
+  # rollout-restart the console (docs/architecture/deployment.md § PostgreSQL).
+  caSecret:
+    name: "" # existing Secret NAME only; chart never templates it
+    key: ca.crt
 
 # OpenShift Route exposing the console: publicly-trusted edge
 # termination in front of the plain-HTTP console Service — the cluster

@@ -408,6 +408,12 @@ sharedEnv:
     JUKEBOX_LLM_MODEL: "${MAAS_MODEL}"
 EOF
 
+  # #107 — optional private CA for an external PostgreSQL. Set through the
+  # params file (not --set): helm_converge runs --reset-values, so a manual
+  # --set is erased on the next install. The writer does the YAML quoting
+  # and the key-without-name guard; it is a no-op when the name is empty.
+  write_postgresql_ca_values "$values"
+
   if [ -n "${CONSOLE_DIGEST:-}" ]; then
     yq -i ".console.image.digest = \"${CONSOLE_DIGEST}\"" "$values"
   fi

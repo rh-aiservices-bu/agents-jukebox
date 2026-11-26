@@ -10,6 +10,16 @@
 {{- if and (not .Values.postgresql.enabled) (not .Values.postgresql.externalUrlSecret.name) }}
 {{- fail "no database configured: set postgresql.enabled=true (with postgresql.existingSecret) or postgresql.externalUrlSecret.name" }}
 {{- end }}
+{{- $ca := .Values.postgresql.caSecret | default dict }}
+{{- if and $ca.name (not $ca.key) }}
+{{- fail "postgresql.caSecret.name is set but postgresql.caSecret.key is empty: the console mounts exactly that key as NODE_EXTRA_CA_CERTS (default ca.crt)" }}
+{{- end }}
+{{- /* The mirror case: a key with no name stays silently off. Only a
+       non-default key can be told apart from the chart default (ca.crt),
+       which IS the off state — so that is the one this guard can flag. */}}
+{{- if and (not $ca.name) $ca.key (ne $ca.key "ca.crt") }}
+{{- fail "postgresql.caSecret.key is set but postgresql.caSecret.name is empty: set the Secret name, or clear the key — the CA stays off while the name is empty (ca.crt is the default/off state)" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -271,6 +281,15 @@ spec:
             - name: DATABASE_QUERY_TIMEOUT_MS
               value: {{ $dbTimeouts.queryTimeoutMs | int | quote }}
             {{- end }}
+            {{- if $ca.name }}
+            # #107 — a private CA for an external PostgreSQL behind it. A
+            # file PATH only (the OPENSHELL_* file-PATH pattern above);
+            # NODE_EXTRA_CA_CERTS is process-global, so this CA also
+            # anchors the console's Keycloak HTTPS (token, JWKS) — the
+            # gateway connection pins its own CA (console.openshell.caCrtPath).
+            - name: NODE_EXTRA_CA_CERTS
+              value: {{ printf "/etc/agents-jukebox-postgresql-ca/%s" $ca.key | quote }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.console.port }}
@@ -298,6 +317,11 @@ spec:
             - name: auth
               mountPath: {{ .Values.console.auth.mountPath }}
               readOnly: true
+            {{- if $ca.name }}
+            - name: postgresql-ca
+              mountPath: /etc/agents-jukebox-postgresql-ca
+              readOnly: true
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /api/ready
@@ -365,3 +389,15 @@ spec:
                     - key: {{ .Values.console.auth.clientSecret.secretKey }}
                       path: client-secret
               {{- end }}
+        {{- if $ca.name }}
+        # #107 — the operator's private CA Secret, by name only (no material
+        # in the chart). `items` projects exactly the configured key, so the
+        # file NODE_EXTRA_CA_CERTS names always exists when the mount
+        # succeeds (a missing Secret/key fails the mount).
+        - name: postgresql-ca
+          secret:
+            secretName: {{ $ca.name | quote }}
+            items:
+              - key: {{ $ca.key | quote }}
+                path: {{ $ca.key | quote }}
+        {{- end }}

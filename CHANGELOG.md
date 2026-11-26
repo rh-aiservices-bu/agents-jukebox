@@ -10,6 +10,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- chart: optional private CA for an external PostgreSQL (#107, M16). Set
+  `postgresql.caSecret.name` (and `.key`, default `ca.crt`) to an existing
+  Secret holding the CA that signs the database server certificate; the
+  console mounts exactly that key read-only at
+  `/etc/agents-jukebox-postgresql-ca` and exports
+  `NODE_EXTRA_CA_CERTS=/etc/agents-jukebox-postgresql-ca/<key>`, so
+  `sslmode=verify-full` works against a private-CA database. Off when unset;
+  the in-cluster, TLS-less path is unchanged. `NODE_EXTRA_CA_CERTS` is
+  process-global — the CA also anchors the console's Keycloak HTTPS (token,
+  JWKS); the gateway connection pins its own CA — and a rotated CA needs a
+  documented console rollout restart (`docs/architecture/deployment.md` §
+  PostgreSQL). Dev-install reads `POSTGRESQL_CA_SECRET` /
+  `POSTGRESQL_CA_SECRET_KEY` from the params file because
+  `helm upgrade --install --reset-values` erases a manual `--set`; a name or
+  key the YAML 1.1 values loader would read as a boolean (`on`, `no`, `y`, …)
+  is refused, and the generated values file double-quotes both scalars.
 - credentials: relayed credential platform profiles are no longer frozen at
   creation (#191, M15). An admin `profileTemplate` PUT for a harness
   re-generates and pushes every existing credential profile of that harness

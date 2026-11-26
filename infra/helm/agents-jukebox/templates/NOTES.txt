@@ -39,6 +39,16 @@ Database:
   URL from Secret {{ .Values.postgresql.externalUrlSecret.name }} (key {{ .Values.postgresql.externalUrlSecret.key }}).
 {{- end }}
   The console pod may restart until PostgreSQL is ready — it refuses to start without a reachable DB.
+{{- $ca := .Values.postgresql.caSecret | default dict }}
+{{- if $ca.name }}
+  Private CA from Secret {{ $ca.name }} (key {{ $ca.key }}), mounted read-only at
+  /etc/agents-jukebox-postgresql-ca and exported as NODE_EXTRA_CA_CERTS — must exist
+  before install. NODE_EXTRA_CA_CERTS is process-global: this CA also anchors the
+  console's Keycloak HTTPS (token, JWKS).
+{{- if .Values.postgresql.enabled }}
+  The in-cluster database is TLS-less, so here the CA only widens the console's trust store.
+{{- end }}
+{{- end }}
 
 Console login (issue #74):
 {{- if or (not .Values.console.auth.issuer) (not .Values.console.auth.publicUrl) }}

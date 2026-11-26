@@ -115,6 +115,34 @@ write_secret_file() {
   chmod 0600 -- "$path"
 }
 
+# #107 — inject the optional private-CA Secret reference into a console
+# values file. Empty POSTGRESQL_CA_SECRET = off (nothing written). A key
+# with no name is the mirror of the chart's render guard — the CA would stay
+# silently off — and only a non-default key can be told apart from the chart
+# default (`ca.crt`), which IS the off state.
+#
+# Both scalars are pinned to double-quoted YAML: Helm's values loader is
+# YAML 1.1, so a legal Secret name/key such as `no`, `on` or `y` would
+# otherwise be re-read as a boolean (silently switching the CA off, or
+# rendering `%!s(bool=true)` in the env path). The params validators refuse
+# those words too; this writer stays safe on its own.
+write_postgresql_ca_values() {
+  local values="$1" key
+  if [ -z "${POSTGRESQL_CA_SECRET:-}" ]; then
+    if [ -n "${POSTGRESQL_CA_SECRET_KEY:-}" ] && [ "${POSTGRESQL_CA_SECRET_KEY}" != "ca.crt" ]; then
+      die "POSTGRESQL_CA_SECRET_KEY is set but POSTGRESQL_CA_SECRET is empty — set the Secret name, or clear the key (the CA is off while the name is empty)"
+    fi
+    return 0
+  fi
+  key="${POSTGRESQL_CA_SECRET_KEY:-ca.crt}"
+  yq -i "
+    .postgresql.caSecret.name = \"${POSTGRESQL_CA_SECRET}\" |
+    .postgresql.caSecret.key = \"${key}\" |
+    .postgresql.caSecret.name style=\"double\" |
+    .postgresql.caSecret.key style=\"double\"
+  " "$values"
+}
+
 # --- params file (never `source`d) -----------------------------------------
 
 # Allowlisted keys. Order here is the canonical order params.env.example
@@ -122,6 +150,7 @@ write_secret_file() {
 PARAM_KEYS=(
   NS APPS_DOMAIN KEYCLOAK_URL KEYCLOAK_NAMESPACE REALM PUBLIC_URL
   STORAGE_CLASS_RWX STORAGE_CLASS_RWO CONSOLE_TAG CONSOLE_DIGEST
+  POSTGRESQL_CA_SECRET POSTGRESQL_CA_SECRET_KEY
   MAAS_HOST MAAS_MODEL TEST_USER TEST_USERS_NONADMIN
   AGENT_MAX_PER_USER AGENT_MAX_KEPT_VOLUMES_PER_USER
   STORAGE_QUOTA_ENABLED STORAGE_QUOTA_PVCS STORAGE_QUOTA_STORAGE
@@ -169,6 +198,37 @@ _param_validate() {
     CONSOLE_DIGEST)
       [ -z "$value" ] || [[ "$value" =~ ^sha256:[0-9a-f]{64}$ ]] ||
         die "invalid CONSOLE_DIGEST (expected sha256:<64 hex> or empty): $value"
+      ;;
+    POSTGRESQL_CA_SECRET)
+      # #107 — the NAME of an existing Secret holding a private CA; empty =
+      # off. DNS-1123 subdomain, the same shape as a storage-class name, and
+      # never a YAML 1.1 boolean word: the params file is rewritten into a
+      # values file whose loader (YAML 1.1) would read `no`/`on`/`y` as a
+      # bool and silently switch the CA off.
+      if [ -n "$value" ]; then
+        [[ "$value" =~ ^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$ ]] ||
+          die "invalid POSTGRESQL_CA_SECRET (expected a Kubernetes Secret name or empty): $value"
+        case "${value,,}" in
+          y | n | yes | no | true | false | on | off)
+            die "invalid POSTGRESQL_CA_SECRET (reads as a YAML boolean to Helm's values loader, which would silently switch the CA off — rename the Secret): $value"
+            ;;
+        esac
+      fi
+      ;;
+    POSTGRESQL_CA_SECRET_KEY)
+      # #107 — a key inside that Secret: the Kubernetes Secret key charset
+      # `[-._a-zA-Z0-9]{1,253}`, minus `.`/`..` (the API server rejects them
+      # as projected item paths) and minus the YAML 1.1 boolean words.
+      if [ -n "$value" ]; then
+        if [[ ! "$value" =~ ^[-._a-zA-Z0-9]{1,253}$ ]] || [ "$value" = "." ] || [ "$value" = ".." ]; then
+          die "invalid POSTGRESQL_CA_SECRET_KEY (expected a Kubernetes Secret key, not '.' or '..', or empty): $value"
+        fi
+        case "${value,,}" in
+          y | n | yes | no | true | false | on | off)
+            die "invalid POSTGRESQL_CA_SECRET_KEY (reads as a YAML boolean to Helm's values loader, which would break the mount — rename the key): $value"
+            ;;
+        esac
+      fi
       ;;
     TEST_USER)
       [ -z "$value" ] || [[ "$value" =~ ^[a-z0-9._-]{1,64}$ ]] ||
