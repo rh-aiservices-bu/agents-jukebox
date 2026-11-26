@@ -35,10 +35,14 @@ task needs, don't guess.
    health, readiness (`/api/ready`, #182) and auth, and every `/term`
    upgrade, requires the Keycloak session; backend to gateway uses the
    service credential.
-5. One image per harness, pinned as
-   `quay.io/guimou/<box>:<tag>@sha256:<digest>` (all five are built
-   from the `guimou/ccbox` GitHub repo for now), never bundled into one
-   image.
+5. One catalog entry per harness key, always digest-pinned
+   (`<registry>/<repo>:<tag>@sha256:<digest>`, e.g.
+   `quay.io/guimou/ccbox:2.1.303-1@sha256:<digest>`); never bundle
+   harnesses into one image. Two keys may share an image; the registry
+   is an administrator's choice — the shipped defaults come from
+   `quay.io/guimou/<box>` (all five are built from the `guimou/ccbox`
+   GitHub repo for now). A catalog image change is security-sensitive:
+   it is audited (#194) and never shipped unpinned.
 6. Secrets never go through `--env` or volume mounts; the Kubernetes
    driver does not support caller-selected ConfigMap/Secret mounts — do
    not add them. Shared non-secret env and the derived inference env

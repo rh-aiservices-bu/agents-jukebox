@@ -750,13 +750,16 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   them (no repository, git-fetch, sandbox or legacy terminal endpoints, and no
   shared `repos-pvc` mount). They are neither migrated nor deleted
   (ADR-010); an operator removes them with the `openshell` CLI.
-- Harness images: `quay.io/guimou/<box>:<tag>@sha256:<digest>` adapted to
-  run as an arbitrary uid (#68): per-harness state dirs pre-created
-  0777 under `/sandbox` (manifest `/etc/codebox/sandbox-state-dirs`,
-  matching `HARNESS_STATE_DIRS`), `claude` and omp natives relocated
-  under `/usr/local` (Landlock needs `/home` ungranted), pinned by
-  manifest-list digest in the harness catalog (seeded from `config.ts`
-  `DEFAULT_HARNESS_CATALOG`, #90).
+- Harness images: the shipped defaults are
+  `quay.io/guimou/<box>:<tag>@sha256:<digest>` (seeded from `config.ts`
+  `DEFAULT_HARNESS_CATALOG`, #90), adapted to run as an arbitrary uid
+  (#68): per-harness state dirs pre-created 0777 under `/sandbox`
+  (manifest `/etc/codebox/sandbox-state-dirs`, matching
+  `HARNESS_STATE_DIRS`) and `claude` and omp natives relocated under
+  `/usr/local` (Landlock needs `/home` ungranted). The rule is one
+  catalog entry per harness key, always a full digest pin; the registry
+  is the administrator's choice, so a private mirror is legitimate
+  (invariant 5, #197).
 
 Install runbook (prerequisites, install order, fresh-namespace walk-through): [`deployment.md`](deployment.md).
 Keycloak realm and clients: [`keycloak-configuration.md`](keycloak-configuration.md).

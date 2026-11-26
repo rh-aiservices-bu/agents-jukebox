@@ -118,6 +118,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- harness catalog: invariant 5 now states what the code enforces — one
+  catalog entry per harness key, always a full digest pin, the registry an
+  administrator's choice (two keys may share an image, a private mirror is
+  legitimate), the five `quay.io/guimou/<box>` seeds as shipped defaults,
+  and a catalog image change security-sensitive and audited (#197, M17).
+  No enforcement changed; the code already admitted any registry.
 - term: the harness catalog's `defaultCommand` now reaches the terminal
   bootstrap (#198, M17) — a non-empty catalog value is the pane's argv;
   empty, missing, or a value whose first word is a shell reserved word or a

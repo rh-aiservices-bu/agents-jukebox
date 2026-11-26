@@ -429,6 +429,20 @@ longer the runtime shape source — it is the seed and the fallback:
   `envVars`, no `host`, no credential value — invariant 3) and re-validated
   on read (an invalid stored template is ignored with a warn).
 
+**Amendment (2026-11-26, #197): the registry is not the rule; the digest
+pin is.** The 2026-11-04 #90 amendment above is the catalog's contract,
+but invariant 5's old wording read the `quay.io/guimou/<box>` prefix as a
+rule. What the code enforces (and always did since #90) is narrower and
+stronger: one catalog entry per harness key, always a full digest pin
+(`<registry>/<repo>:<tag>@sha256:<digest>`, `HARNESS_IMAGE_PATTERN`,
+`admin/validation.ts`); two keys may share an image; the registry is an
+administrator's choice, so a private mirror or an air-gapped registry is
+a legitimate deployment (immutable content, not the registry, is the
+supply-chain guarantee); and the shipped defaults are the five
+`quay.io/guimou/<box>` seeds in `config.ts` — defaults, not an allowlist.
+A catalog image change is security-sensitive and audited (#194). No
+enforcement changed with this amendment.
+
 **Amendment (2026-11-06, #92): the shared-volume registry and the mount
 name.** A shared-volume registry row is an administrator-registered
 claim plus presentation metadata (`shared_volumes`, migration `012`):

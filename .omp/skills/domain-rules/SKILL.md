@@ -61,14 +61,19 @@ single-use ticket). Backend-to-gateway uses the service credential.
 websocket rejects before upgrade; no anonymous path to the gateway in UI,
 backend or Helm values. An anonymous access path is a high finding.
 
-## 5. One image per harness (invariant 5)
+## 5. One catalog entry per harness (invariant 5)
 
-Harness images (`quay.io/guimou/<box>:<tag>`, pinned by digest in the
-catalog) are one per ccbox image. Never bundle harnesses into one image;
-never hardcode an image that belongs in catalog data.
+Each harness key has one catalog row carrying a full digest-pinned image
+(`<registry>/<repo>:<tag>@sha256:<digest>`); two keys may share an image;
+never bundle several harnesses into one image. The registry is an
+administrator's choice (a private mirror is legitimate) — the digest pin
+is the supply-chain guarantee — and the shipped defaults come from
+`quay.io/guimou/<box>`. A catalog image change is security-sensitive and
+audited (#194).
 
-**Check:** harness-to-image mapping is data (catalog rows or
-`DEFAULT_HARNESS_TEMPLATES` until M10), not baked-in logic.
+**Check:** harness-to-image mapping is catalog data, not baked-in logic;
+every image is a registry-qualified digest pin; no check or document
+treats the registry as the rule.
 
 ## 6. Backend-enforced authorization (ADR-011, invariant 8)
 
