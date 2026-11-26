@@ -7,10 +7,12 @@ History lives in git and `CHANGELOG.md`; durable facts in
 Updated: 2026-11-26. **0.5.0 is the released version** (`main` @
 `cac6ae0a`, tag `v0.5.0`). `dev` @ `b08a7644`. **M16 — Identity &
 session security** (milestone #19) is **implemented and accepted at
-`d4110257`, docs commits on top** (`9e527381` the M16 docs sync;
-`milestone/m16-identity-session` — local only, not pushed**: five issues,
-five squashes, all five reviewed, verified and ACCEPTED with status
-comments posted.
+`d4110257`, docs commits on top** (`9e527381` docs sync, `ca9ca897` drift
+fixes; `milestone/m16-identity-session` pushed, **[PR #258]** open into
+`dev`): five issues, five squashes, all five reviewed, verified and
+ACCEPTED with status comments posted.
+
+[PR #258]: https://github.com/rh-aiservices-bu/agents-jukebox/pull/258
 
 | Issue | Delivered | Commit |
 |---|---|---|
@@ -30,15 +32,17 @@ handoff `.omp/plans/m16-handoff.md`.
 
 ## What remains before the milestone PR and the release
 
-1. **Push grant** — `milestone/m16-identity-session` is local; pushing and
-   opening the PR into `dev` needs a fresh per-conversation grant. Five
-   issue branches and their worktrees under `.omp/worktrees/` are retained;
-   deleting them needs a grant too.
-2. **Milestone PR → `dev`** (draft to be written at `.omp/plans/m16-pr.md`
-   with `Closes` lines). **The PR's CI `postgres:16` job is the only
-   evidence for the new DB-gated suites**: the `015` rewrite + CHECK,
-   `016`/`term_tickets`, the ticket store, the pg-backed store cases and
-   `auth-tickets` (none can run in a container without `TEST_DATABASE_URL`).
+1. **Milestone PR — [#258](https://github.com/rh-aiservices-bu/agents-jukebox/pull/258)
+   open into `dev`.** The branch is pushed; the five issue branches and
+   their worktrees were deleted after acceptance. The PR body (draft at
+   `.omp/plans/m16-pr.md`) carries the `Closes` lines, the live-row runbook,
+   the verification debt and the accepted residuals; merging needs the
+   owner's call.
+2. **CI `postgres:16` job** — **the only evidence for the new DB-gated
+   suites**: the `015` rewrite + CHECK, `016`/`term_tickets`, the ticket
+   store, the pg-backed store cases and `auth-tickets` (none can run in a
+   container without `TEST_DATABASE_URL`). Check in the job log that they
+   ran, not skipped.
 3. **Owner-run deploy, in this order** — build the console image from the
    branch, then `install.sh realm` → **rotate the session-signing Secret**
    → `install.sh console` (`deployment.md` § Full-path group claims cutover;
