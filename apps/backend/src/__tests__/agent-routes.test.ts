@@ -7,7 +7,7 @@ import {
   SHARED_PROVIDERS_MAX,
 } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
-import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
+import type { FastifyInstance, InjectOptions, LightMyRequestResponse } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentStore } from '../agents/store.js';
 import { parseListLimit, parseOwnerFilter } from '../agents/validation.js';
@@ -4939,6 +4939,32 @@ describe('POST /api/agents/:id/term/ticket', () => {
     await c.app.close();
   });
 
+  it.each([
+    ['no body', 200, {}],
+    ['an empty object', 200, { payload: {} }],
+    ['an extra key', 400, { payload: { x: 1 } }],
+    ['an array', 400, { payload: [] }],
+    ['a JSON string', 400, { payload: 'hello', headers: { 'content-type': 'application/json' } }],
+  ] satisfies Array<[string, number, InjectOptions]>)(
+    'mint body %s -> %i (#105)',
+    async (_label, status, body) => {
+      const c = await setupRunning();
+      const res = await withSession(
+        c.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${c.agentA.id}/term/ticket`,
+        ...body,
+      });
+      expect(res.statusCode).toBe(status);
+      if (status === 400) {
+        expectErrorBody(res.json(), 'invalid_body');
+      }
+      await c.app.close();
+    },
+  );
+
   it('the minted ticket binds the agent id and the caller principal', async () => {
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
@@ -5089,6 +5115,36 @@ describe('rate limits (#184)', () => {
         OWNER,
       )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket`, payload: {} });
       expect(over.statusCode).toBe(429);
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('two authenticated users keep independent buckets after the registerRoutes extraction (#105)', async () => {
+    const c = await setupRateApp();
+    try {
+      const mint = (principal: SessionClaims) =>
+        withSession(
+          c.app,
+          principal,
+        )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket`, payload: {} });
+      for (let i = 0; i < 30; i++) {
+        expect((await mint(OWNER)).statusCode, `OWNER ${i}`).toBe(200);
+      }
+      // A shared bucket would have answered SHARED_USER's first request
+      // (the 31st in the window) with 429, so this proves the per-sub keying
+      // survived the extraction.
+      for (let i = 0; i < 30; i++) {
+        expect((await mint(SHARED_USER)).statusCode, `SHARED_USER ${i}`).toBe(200);
+      }
+      // Decisive limiter-order check: a route registered before
+      // app.register(rateLimit) is silently unlimited and would answer 200.
+      const over = await mint(OWNER);
+      expect(over.statusCode).toBe(429);
+      expectErrorBody(over.json(), 'rate_limited');
+      expect(over.headers['retry-after']).toBeDefined();
+      // Exhausting OWNER's bucket did not touch another user's.
+      expect((await mint(GROUP_MEMBER)).statusCode).toBe(200);
     } finally {
       await c.app.close();
     }

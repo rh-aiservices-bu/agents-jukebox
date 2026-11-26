@@ -106,6 +106,41 @@ describeWithDatabase('auth stores (integration)', () => {
     }
   });
 
+  it('caps oauth_states at maxRows, keeping the latest-expiring rows (#105)', async () => {
+    const s = await createTestSchema();
+    try {
+      const pool = s.createPool();
+      await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+
+      const save = (state: string, ttlSeconds: number) =>
+        saveOAuthState(pool, { state, codeVerifier: 'v', nonce: 'n', ttlSeconds, maxRows: 3 });
+      const count = async (): Promise<number> => {
+        const result = await pool.query<{ count: number }>(
+          'SELECT count(*)::int AS count FROM oauth_states',
+        );
+        return result.rows[0]?.count ?? -1;
+      };
+
+      await save('old-1', 60);
+      expect(await count()).toBeLessThanOrEqual(3);
+      await save('old-2', 90);
+      expect(await count()).toBeLessThanOrEqual(3);
+      await save('old-3', 120);
+      expect(await count()).toBeLessThanOrEqual(3);
+
+      // A longer-lived login must survive the trim: the soonest-to-expire
+      // row (old-1) is dropped, not the newest row.
+      await save('fresh', 600);
+      expect(await count()).toBe(3);
+      const remaining = await pool.query<{ state: string }>(
+        'SELECT state FROM oauth_states ORDER BY state',
+      );
+      expect(remaining.rows).toEqual([{ state: 'fresh' }, { state: 'old-2' }, { state: 'old-3' }]);
+    } finally {
+      await s.drop();
+    }
+  });
+
   it('deleteExpiredOAuthStates removes only the expired rows', async () => {
     const s = await createTestSchema();
     try {

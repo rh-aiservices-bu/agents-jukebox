@@ -230,6 +230,7 @@ class FakeGateway {
   readonly lsCalls: string[][] = [];
   readonly recipeCalls: string[][] = [];
   execStreamCalls = 0;
+  readonly execStreamSignals: Array<AbortSignal | undefined> = [];
   readonly attachCalls: Array<{ name: string; command: string[]; options?: unknown }> = [];
   private readonly lsExit: number;
   private readonly recipeExit: number;
@@ -262,7 +263,22 @@ class FakeGateway {
     return 'other';
   }
 
-  async *execStream(_name: string, command: string[]): AsyncGenerator<TermStreamEvent> {
+  /** #105 — the signal recorder is separate from the stream body so a
+   * gated subclass can record before it waits and still emit exactly once. */
+  protected recordExecStreamSignal(opts?: { signal?: AbortSignal }): void {
+    this.execStreamSignals.push(opts?.signal);
+  }
+
+  async *execStream(
+    _name: string,
+    command: string[],
+    opts?: { signal?: AbortSignal },
+  ): AsyncGenerator<TermStreamEvent> {
+    this.recordExecStreamSignal(opts);
+    yield* this.emitExecStream(command);
+  }
+
+  protected async *emitExecStream(command: string[]): AsyncGenerator<TermStreamEvent> {
     this.execStreamCalls += 1;
     const kind = this.record(command);
     const exitCode =
@@ -341,14 +357,28 @@ class GatedGateway extends FakeGateway {
   private readonly gate = new Promise<void>((resolve) => {
     this.releaseGate = resolve;
   });
+  private readonly abortOnRelease: boolean;
+
+  constructor(options: FakeGatewayOptions & { abortOnRelease?: boolean }) {
+    super(options);
+    this.abortOnRelease = options.abortOnRelease ?? false;
+  }
 
   release(): void {
     this.releaseGate();
   }
 
-  override async *execStream(name: string, command: string[]): AsyncGenerator<TermStreamEvent> {
+  override async *execStream(
+    _name: string,
+    command: string[],
+    opts?: { signal?: AbortSignal },
+  ): AsyncGenerator<TermStreamEvent> {
+    this.recordExecStreamSignal(opts);
     await this.gate;
-    yield* super.execStream(name, command);
+    if (this.abortOnRelease && opts?.signal?.aborted === true) {
+      throw new SdkError('canceled', 'exec aborted by client close');
+    }
+    yield* this.emitExecStream(command);
   }
 }
 
@@ -364,7 +394,8 @@ const toGatewayClient = (fake: FakeGateway): GatewayClient =>
       command: string[],
       options?: { tty?: boolean; cols?: number; rows?: number },
     ) => fake.execInteractive(name, command, options),
-    execStream: (name: string, command: string[]) => fake.execStream(name, command),
+    execStream: (name: string, command: string[], opts?: { signal?: AbortSignal }) =>
+      fake.execStream(name, command, opts),
   }) as unknown as GatewayClient;
 
 function makeConfig(): BackendConfig {
@@ -941,6 +972,54 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
     await expect(session.done).rejects.toMatchObject({ code: 'canceled' });
   });
 
+  const abandonCases: Array<[string, FakeGatewayOptions & { abortOnRelease?: boolean }]> = [
+    ['an abort rejection from the in-flight stream', { lsExit: 0, abortOnRelease: true }],
+    ['a completed step with the socket already closed', { lsExit: 1, abortOnRelease: false }],
+  ];
+  it.each(abandonCases)(
+    'a client reset during bootstrap abandons the remaining gateway calls (%s, #105)',
+    async (_label, options) => {
+      const fake = new GatedGateway(options);
+      const logs = captureLogs();
+      const { app, port, tickets } = await startApp(
+        fake,
+        { termIdleCloseMs: 600_000 },
+        { logs: logs.stream },
+      );
+      const servers = captureServerSockets(app);
+      const ticket = (
+        await tickets.issue({
+          kind: 'agent',
+          agentId: AGENT_ID,
+          principal: { sub: OWNER.sub, groups: [], admin: false },
+        })
+      ).ticket;
+      const reply = await upgradeThenReset(
+        port,
+        `/term/${AGENT_ID}?ticket=${encodeURIComponent(ticket)}`,
+        '',
+        'after-101',
+      );
+      expect(reply).toMatch(/^HTTP\/1\.1 101/);
+      await vi.waitFor(() => expect(fake.execStreamSignals).toHaveLength(1));
+      const server = servers[0];
+      if (server === undefined) throw new Error('no server socket captured');
+      await whenClosed(server);
+      // Two event-loop turns so ws has emitted its own 'close' and the
+      // controller is aborted before the gate opens (the M2 pattern).
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      fake.release();
+      await vi.waitFor(() =>
+        expect(logs.records().some((r) => r.level === 20 && r.agentId === AGENT_ID)).toBe(true),
+      );
+      expect(fake.execStreamSignals[0]?.aborted).toBe(true);
+      expect(fake.attachCalls).toEqual([]);
+      expect(fake.sessions).toEqual([]);
+      expect(logs.records().filter((r) => r.level >= 40)).toEqual([]);
+    },
+  );
+
   // #122 — how the bridge logs the end of a running exec, through the real
   // logger options (`captureLogs`). A case reads the records only at a
   // deterministic settle point (the captured upgrade socket's 'close' plus
@@ -1020,13 +1099,14 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
       ).toEqual([]);
     }
 
-    /** A session that failed on its own stays an error: at least one record
-     * at warn (40) or above, each at error level (50) with the serialized
-     * error (`code` and stack), and no quiet cancel. The record count is not
-     * a contract: the output pump and the done observer may each report it. */
+    /** A session that failed on its own stays an error: exactly one record
+     * at error level (50) with the serialized error (`code` and stack), and
+     * no quiet cancel. #105 — reportFailure keeps the first of the done
+     * observer / output pump; the pump still emits its in-band error frame
+     * and 1011 close. */
     function expectGenuineFailure(records: LogRecord[], code: string): void {
       const errors = records.filter((record) => record.level >= 40);
-      expect(errors.length, code).toBeGreaterThan(0);
+      expect(errors.length, code).toBe(1);
       for (const record of errors) {
         expect(record.level, code).toBe(50);
         expect(record.err?.code, code).toBe(code);

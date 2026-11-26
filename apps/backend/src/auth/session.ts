@@ -7,6 +7,11 @@ export const SESSION_ISSUER = 'agents-jukebox';
 export const SESSION_AUDIENCE = 'agents-jukebox-session';
 export const MAX_SESSION_TOKEN_BYTES = 3800;
 export const STATE_TTL_SECONDS = 600;
+// #105 — hard cap on the login-state table. Every `GET /api/auth/login`
+// inserts one row; saveOAuthState trims to this many after the insert,
+// keeping the latest-expiring rows (the newest login under the fixed TTL).
+// Cross-pod bound for the one replica (#179); the expiry sweep stays.
+export const OAUTH_STATE_MAX_ROWS = 1000;
 
 export interface SessionClaims {
   sub: string;

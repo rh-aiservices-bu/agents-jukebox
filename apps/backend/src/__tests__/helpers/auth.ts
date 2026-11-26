@@ -64,6 +64,8 @@ export function createMemoryAuthStores(opts?: { now?: () => number }): AuthStore
       };
     },
     async saveOAuthState(p) {
+      // #105 — the row cap is a Postgres-store bound; this per-test double
+      // stays unbounded (the DB suite proves the trim).
       states.set(p.state, {
         codeVerifier: p.codeVerifier,
         nonce: p.nonce,

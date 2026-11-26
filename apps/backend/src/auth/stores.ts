@@ -15,6 +15,7 @@ export interface AuthStores {
     codeVerifier: string;
     nonce: string;
     ttlSeconds: number;
+    maxRows?: number; // #105 — Postgres store's row cap (tests only)
   }): Promise<void>;
   consumeOAuthState(
     state: string,

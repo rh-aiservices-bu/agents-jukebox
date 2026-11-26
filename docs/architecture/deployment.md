@@ -701,8 +701,9 @@ unverified "enforced by default" assumption. Confidential: *Client
 authentication* on, copy its secret into Secret
 `agents-jukebox-console-client` key `client-secret`, set
 `console.auth.clientSecret.secretName`; the backend then authenticates
-with HTTP Basic (`client_secret_basic`) — not yet verified against RHBK
-(verify on cluster).
+with HTTP Basic (`client_secret_basic`), unit-covered for reserved
+characters (RFC 6749 §2.3.1); the live RHBK confirmation is tracked in
+issue #255 (the dev-install has no confidential-client parameter yet).
 
 ```sh
 read -rsp 'agents-jukebox-console client secret: ' CONSOLE_SECRET; echo

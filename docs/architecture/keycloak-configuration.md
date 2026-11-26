@@ -86,7 +86,11 @@ Two clients, one per consumer:
   Confidential is also supported: *Client authentication* on, the
   secret goes into Secret `agents-jukebox-console-client` per
   `deployment.md` § Console login; the backend then authenticates with
-  HTTP Basic (`client_secret_basic`) — not yet verified against RHBK.
+  HTTP Basic (`client_secret_basic`); both halves are form-encoded before
+  base64 (RFC 6749 §2.3.1), unit-covered for reserved characters
+  (`apps/backend/src/__tests__/auth-oidc.test.ts:118-139`), and the live
+  RHBK confirmation is tracked in #255 (the dev-install cannot yet
+  configure a confidential console client).
 - **PKCE impact on the `openshell` CLI is unverified for both flows
   sharing this `client_id`**: Keycloak's device endpoint enforces the
   client's PKCE method too (`DeviceEndpoint` →
@@ -181,9 +185,13 @@ User menu → Log out → the backend's `POST /api/auth/logout` clears
 (`${publicUrl}/`, exactly matching the client's registered entry; no
 `id_token_hint`, since the console keeps no ID token) → Keycloak ≥18
 (RHBK 26) shows its
-"Do you want to log out?" confirmation page, then redirects back. A
-post-logout URI missing from the client's Valid post logout redirect
-URIs makes Keycloak show "Invalid redirect uri" instead.
+"Do you want to log out?" confirmation page, then redirects back. Passing
+`id_token_hint` would require keeping the ID token server-side, which
+ADR-011's stateless session rules out
+(`docs/architecture/adrs/ADR-011-users-ownership-sharing-admin.md:75-90`);
+the confirmation click is the accepted cost. A post-logout URI missing
+from the client's Valid post logout redirect URIs makes Keycloak show
+"Invalid redirect uri" instead.
 
 ### Gateway client `agents-jukebox-gateway`
 

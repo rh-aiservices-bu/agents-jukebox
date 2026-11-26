@@ -857,16 +857,23 @@ else. Any console replica can consume it exactly once (one atomic
 `DELETE … RETURNING`), and a console restart does not lose it.
 Authorization resolves before anything agent-dependent
 (D2): a stranger or malformed id never reaches the runtime status call.
-The request body is ignored (the SPA sends `{}`).
+The request body is not used — but it is validated: it must be absent or
+an empty JSON object.
 
-Request body: none (empty JSON object).
+Request body: none or `{}` — the route's only body schema declares
+`type: ['object', 'null']` with `additionalProperties: false` (#105), so
+an extra key, an array or a JSON string is `400 invalid_body`. The body
+is otherwise unused; it carries no field.
 
 Success: 200 `TermTicketResponse` — `{ ticket, expiresAt }`
 (`expiresAt` an ISO timestamp, from the database clock).
 
-Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (malformed id,
-unknown agent, or a stranger); 409 `agent_not_running` (resolved and
-authorized, but `status !== 'running'` at mint time); 502
+Errors: 401; 403 `origin_mismatch`; 400 `invalid_body` (a body that is
+neither absent nor an empty JSON object, #105 — rejected before the
+handler, so before the per-user rate-limit bucket); 404
+`agent_not_found` (malformed id, unknown agent, or a stranger); 409
+`agent_not_running` (resolved and authorized, but `status !== 'running'`
+at mint time); 502
 `agent_runtime_failed` (the live status projection itself threw); 503
 `auth_unavailable` (tickets not configured for this deployment, **or the
 ticket-store write failed** — a transient database failure, logged once,

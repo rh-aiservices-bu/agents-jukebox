@@ -111,6 +111,26 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- security, auth: the #74 review lows are closed (#105, M16). `oauth_states` is
+  hard-capped at 1000 rows with an insert-and-trim (two statements; the
+  soonest-to-expire rows are dropped first, the 003 index covers the sort) — no
+  migration, and the expiry sweep stays; a repeated callback query parameter now
+  answers the unified 400 `invalid_callback` body instead of Fastify's default;
+  the terminal-ticket mint validates its ignored body with a route schema
+  (body-less and `{}` stay 200; an extra key, array or JSON string is 400
+  `invalid_body`, Fastify's Ajv `removeAdditional` default disabled app-wide so
+  `additionalProperties: false` rejects rather than strips).
+- terminal: the `/term` bootstrap threads an `AbortSignal` through
+  `gateway.execStream` and stops the remaining tmux-ensure calls when the client
+  leaves (debug only; a completed single-step bootstrap keeps the existing
+  attach-then-cancel path), and a failed session emits one error record instead
+  of two (the in-band error frame and 1011 close are unchanged).
+- auth, docs: logout keeps Keycloak's confirmation page — `id_token_hint` would
+  need a server-side ID token, which ADR-011's stateless session rules out — and
+  the Basic-client reserved-character row is tracked in #255; the route wiring is
+  one exported `registerRoutes` called after the rate-limit registration (the
+  enumeration sentinel keeps its explicit list: a new route module adds its
+  URLs as part of its issue).
 - auth, chart, docs: `/term` upgrade tickets are PostgreSQL-backed now
   (#101, M16). A `term_tickets` table (migration `016`) holds only
   `sha256(ticket)` — never the ticket (invariant 4) — and the upgrade consumes

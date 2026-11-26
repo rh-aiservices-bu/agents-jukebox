@@ -1,9 +1,9 @@
 import { Writable } from 'node:stream';
 import type { LightMyRequestResponse } from 'fastify';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../app.js';
-import { SESSION_COOKIE, STATE_COOKIE } from '../auth/session.js';
+import { SESSION_COOKIE, STATE_COOKIE, STATE_TTL_SECONDS } from '../auth/session.js';
 import { buildLoggerOptions } from '../logging.js';
 import {
   sessionHeaders,
@@ -67,6 +67,17 @@ describe('GET /api/auth/login', () => {
     expect(state?.httpOnly).toBe(true);
     expect(state?.path).toBe('/api/auth/callback');
     expect(res.headers.location).toContain('/protocol/openid-connect/auth');
+    await app.close();
+  });
+
+  it('writes exactly one oauth state per login (#105)', async () => {
+    const auth = await testAuthDeps();
+    const save = vi.spyOn(auth.stores, 'saveOAuthState');
+    const app = await createApp({ auth });
+    const res = await app.inject({ method: 'GET', url: '/api/auth/login' });
+    expect(res.statusCode).toBe(302);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0]?.[0]).toMatchObject({ ttlSeconds: STATE_TTL_SECONDS });
     await app.close();
   });
 
@@ -173,6 +184,27 @@ describe('GET /api/auth/callback', () => {
     expect(res.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=invalid_callback`);
     await app.close();
   });
+
+  it.each([
+    ['code', '/api/auth/callback?code=a&code=b&state=x'],
+    ['state', '/api/auth/callback?code=a&state=x&state=y'],
+    ['error', '/api/auth/callback?error=a&error=b'],
+  ] as const)(
+    'a repeated %s query parameter answers 400 invalid_callback (#105)',
+    async (_param, url) => {
+      const app = await createApp({ auth: await testAuthDeps() });
+      const res = await app.inject({ method: 'GET', url });
+      expect(res.statusCode).toBe(400);
+      expect(res.headers.location).toBeUndefined();
+      expect(await res.json()).toEqual({
+        error: {
+          code: 'invalid_callback',
+          message: 'callback query parameters must be single-valued',
+        },
+      });
+      await app.close();
+    },
+  );
 
   it('a bad id token fails with login_failed', async () => {
     const auth = await testAuthDeps();

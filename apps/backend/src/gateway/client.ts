@@ -1103,14 +1103,19 @@ export interface GatewayClient {
     options?: TermExecOptions,
   ): Promise<TermSessionControl>;
   /**
-   * #27 — one-shot exec stream (drain-to-exit) for the bridge's
-   * tmux-ensure bootstrap (`tmux -L <socket> ls`, the setsid recipe).
-   * No options parameter: the bootstrap recipe needs none (additive later
-   * if ever required). The facade injects `workspace` like getSandbox /
-   * execInteractive — passing the SDK a null options object would scope
-   * the preflight `get` to `default`, 404-ing non-default workspaces.
+   * #27 — one-shot exec stream (drain-to-exit) for the bridge's tmux-ensure
+   * bootstrap. `opts.signal` (#105) aborts an in-flight stream RPC and makes
+   * a later call with the same already-aborted signal fail immediately. The
+   * facade injects `workspace` like getSandbox / execInteractive — passing
+   * the SDK a null options object would scope the preflight `get` to
+   * `default`, 404-ing non-default workspaces. Presence calls it with no
+   * options.
    */
-  execStream(name: string, command: string[]): AsyncGenerator<TermStreamEvent, void, void>;
+  execStream(
+    name: string,
+    command: string[],
+    opts?: { signal?: AbortSignal },
+  ): AsyncGenerator<TermStreamEvent, void, void>;
   /**
    * Raw `stopSandbox` (client.d.ts:443-447; its
    * `StopSandboxRequest` carries the required at-most-once `requestId`,
@@ -1840,10 +1845,11 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * `workspaceName` fall through to `default`, scoping the preflight
      * lookup (client.js:741-743) to the wrong workspace.
      */
-    async *execStream(name, command) {
+    async *execStream(name, command, opts) {
       try {
         for await (const event of client.sandbox.execStream(name, command, {
           workspace,
+          signal: opts?.signal,
         })) {
           yield event;
         }

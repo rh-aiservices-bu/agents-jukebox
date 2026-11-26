@@ -161,6 +161,10 @@ describe('auth gate', () => {
     // Guard against silent shrinkage: a route module registered without
     // being wired into createEnumerationApp (or whose registration is
     // itself broken) must fail this test, not just enumerate fewer routes.
+    // #105 — explicit list: a new route module must add its URL(s) to KNOWN_NON_PUBLIC_ROUTES
+    // as part of that module's issue. There is no filesystem inventory; this
+    // check catches "wired but not enumerated", and review carries the other
+    // direction.
     const enumeratedUrls = new Set(apiRoutes.map((r) => r.url));
     const missingSentinels = KNOWN_NON_PUBLIC_ROUTES.filter((url) => !enumeratedUrls.has(url));
     expect(missingSentinels, 'expected sentinel routes missing from authRouteTable').toEqual([]);

@@ -388,8 +388,9 @@ class ExecTimeoutError extends Error {
  * term.ts:120-135 drainExecStream shape, local so presence stays
  * import-clean of the websocket bridge). Bounded two ways (review r1
  * HIGH 1): a hard EXEC_TIMEOUT_MS deadline raced against the loop —
- * `execStream` has no signal/timeout (gateway/client.ts:832), so the
- * cancellation is a `cancelled` flag the loop checks BEFORE each push
+ * `execStream` now takes an optional abort signal (#105), but presence has
+ * no abort source of its own, so the deadline cancellation stays a
+ * `cancelled` flag the loop checks BEFORE each push
  * (a bare `break` on a stalled async generator could hang forever and
  * still grow memory) — and a per-call byte cap checked on the running
  * total BEFORE the push (never after a Buffer.concat). The raced timer

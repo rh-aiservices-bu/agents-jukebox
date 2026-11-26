@@ -133,10 +133,11 @@ async function drainExecStream(
   gateway: GatewayClient,
   sandboxName: string,
   command: string[],
+  signal?: AbortSignal,
 ): Promise<DrainResult> {
   let exitCode: number | null = null;
   const parts: string[] = [];
-  for await (const event of gateway.execStream(sandboxName, command)) {
+  for await (const event of gateway.execStream(sandboxName, command, { signal })) {
     if ('type' in event) {
       exitCode = event.exitCode;
     } else if (event.stream === 'stdout') {
@@ -585,6 +586,38 @@ async function handleSocket(
 ): Promise<void> {
   const { gateway, app } = deps;
   const { sandboxName } = target;
+  // #105 — a client that leaves during the async bootstrap must stop the
+  // gateway calls it already started and the ones it has not started yet.
+  const gone = new AbortController();
+  const onGone = (): void => {
+    gone.abort();
+  };
+  ws.once('close', onGone);
+  ws.once('error', onGone);
+  // #105 — one record for both abandonment sites (the pre-step guard and the
+  // aborted-RPC catch) so the wording cannot drift between them, with the
+  // cause distinguished: `gone` aborts when the client's 'close'/'error'
+  // reaches us, while a socket that is merely no longer OPEN (the peer
+  // started the close handshake; 'close' or 'error' has not fired yet) has
+  // no abort at all.
+  const logAbandoned = (): void => {
+    if (gone.signal.aborted) {
+      app.log.debug(
+        { agentId: target.agentId },
+        'term attach abandoned: client left during bootstrap',
+      );
+      return;
+    }
+    app.log.debug(
+      { agentId: target.agentId },
+      'term attach abandoned: socket no longer open during bootstrap',
+    );
+  };
+  const abandoned = (): boolean => {
+    if (!gone.signal.aborted && ws.readyState === 1) return false;
+    logAbandoned();
+    return true;
+  };
   try {
     if ((await target.precheck()) === 'not_running') {
       app.log.debug({ agentId: target.agentId }, 'term attach: agent not running, closing 4409');
@@ -592,29 +625,35 @@ async function handleSocket(
       return;
     }
 
-    const ls = await drainExecStream(gateway, sandboxName, [
-      'tmux',
-      '-L',
-      nameSocket(sandboxName),
-      'ls',
-    ]);
+    const ls = await drainExecStream(
+      gateway,
+      sandboxName,
+      ['tmux', '-L', nameSocket(sandboxName), 'ls'],
+      gone.signal,
+    );
     if (ls.exitCode === null) {
       throw new Error('bootstrap ls stream ended without an exit event');
     }
     if (ls.exitCode === TMUX_NO_SERVER_EXIT) {
+      // No pre-ls check on purpose: the signal covers the first call, and a
+      // completed single-step bootstrap keeps the existing attach-then-
+      // cancel path below (M2). Only a step that would START after the
+      // client left is skipped.
+      if (abandoned()) return;
       // Idempotent bootstrap: no tmux server on this socket yet.
-      const recipe = await drainExecStream(gateway, sandboxName, target.recipe());
+      const recipe = await drainExecStream(gateway, sandboxName, target.recipe(), gone.signal);
       if (recipe.exitCode !== 0) {
         // #81 F5 — bootstrap race: two clients attaching at once both see
         // `tmux ls` exit 1 and both run `new-session`; the loser's
         // `new-session` fails with "duplicate session" (non-zero). Re-check
         // once rather than treating that as a real failure.
-        const recheck = await drainExecStream(gateway, sandboxName, [
-          'tmux',
-          '-L',
-          nameSocket(sandboxName),
-          'ls',
-        ]);
+        if (abandoned()) return;
+        const recheck = await drainExecStream(
+          gateway,
+          sandboxName,
+          ['tmux', '-L', nameSocket(sandboxName), 'ls'],
+          gone.signal,
+        );
         if (recheck.exitCode !== 0) {
           throw new Error(
             `tmux bootstrap recipe exited ${recipe.exitCode}: ${recipe.stdout.trim()}`,
@@ -642,6 +681,12 @@ async function handleSocket(
     }
     void runSession(ws, sandboxName, session, deps);
   } catch (err) {
+    // #105 — an aborted bootstrap RPC is a client that left, not an error:
+    // no in-band error frame, no error record (the socket is dead anyway).
+    if (gone.signal.aborted) {
+      logAbandoned();
+      return;
+    }
     const code = errorCode(err);
     if (code === 'not_found') {
       app.log.warn(`term attach: sandbox ${sandboxName} not found`);
@@ -655,6 +700,9 @@ async function handleSocket(
       message: fixedErrorMessage(code),
     });
     ws.close(CLOSE_EXEC_ERROR);
+  } finally {
+    ws.off('close', onGone);
+    ws.off('error', onGone);
   }
 }
 
@@ -677,6 +725,15 @@ function runSession(
   // else, so it also says whether the bridge had asked to end the exec when
   // `done` settles (#122).
   let closing = false;
+  // #105 — the done observer and the output pump both see the same genuine
+  // failure (the SDK settles `done` and rejects the in-flight pull together).
+  // Whichever settles first logs it; the other keeps its wire behaviour.
+  let failureReported = false;
+  function reportFailure(err: unknown, message: string): void {
+    if (failureReported) return;
+    failureReported = true;
+    app.log.error(err, message);
+  }
   let idleTimer: NodeJS.Timeout | null = null;
 
   // #122 — `done` is observed once, from the start. Every bridge cancel runs
@@ -694,7 +751,7 @@ function runSession(
       app.log.debug({ code }, `term session canceled by the bridge for sandbox ${sandboxName}`);
       return;
     }
-    app.log.error(err, `term session done (socket closed) for sandbox ${sandboxName}`);
+    reportFailure(err, `term session done (socket closed) for sandbox ${sandboxName}`);
   });
 
   function resetIdle(): void {
@@ -742,7 +799,7 @@ function runSession(
       // in-band error + 1011.
       if (!closing) {
         const code = errorCode(err);
-        app.log.error(err, `term output pump failed for sandbox ${sandboxName}`);
+        reportFailure(err, `term output pump failed for sandbox ${sandboxName}`);
         sendJson(ws, { type: 'error', code: code ?? 'internal', message: fixedErrorMessage(code) });
         ws.close(CLOSE_EXEC_ERROR);
       }

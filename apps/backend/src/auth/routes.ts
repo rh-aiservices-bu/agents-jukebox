@@ -102,6 +102,25 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
           },
         },
       },
+      // #105 — a repeated query parameter (?code=a&code=b, same for state/
+      // error) fails `type: 'string'` inside Fastify, before the handler.
+      // Answer the unified body instead of Fastify's default serialization;
+      // a malformed request is not a login outcome, so no redirect and no
+      // cookie clearing. `invalid_callback` is already in AUTH_ERROR_CODES
+      // (packages/shared/src/auth.ts:34-42) — no new code.
+      errorHandler: (err, request, reply) => {
+        if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
+          reply.code(400).send({
+            error: {
+              code: 'invalid_callback',
+              message: 'callback query parameters must be single-valued',
+            },
+          });
+          return;
+        }
+        request.log.error({ err }, 'auth callback failed');
+        reply.code(500).send({ error: { code: 'internal', message: 'internal error' } });
+      },
     },
     async (request, reply) => {
       const clearStateCookie = (): void => {

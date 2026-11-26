@@ -1741,6 +1741,13 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     // (each mint also purges expired rows).
     {
       errorHandler: agentRouteErrorHandler,
+      // #105 — the body is ignored, but it must still be a JSON object (or
+      // absent; Fastify validates an absent body as null, and the SPA sends
+      // {}). This is the backend's ONLY route body schema — it is not a new
+      // convention for the hand-parsed bodies elsewhere. With the app-level
+      // Ajv `removeAdditional: false` (app.ts), an extra key is a 400
+      // invalid_body, not silently stripped.
+      schema: { body: { type: ['object', 'null'], additionalProperties: false } },
       config: { rateLimit: { max: 30, timeWindow: 60_000 } },
     },
     async (req, reply) => {

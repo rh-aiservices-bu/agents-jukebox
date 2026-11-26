@@ -181,7 +181,15 @@ export interface CreateAppOptions {
 }
 
 export async function createApp(options?: CreateAppOptions): Promise<FastifyInstance> {
-  const app = Fastify({ logger: options?.logger ?? false });
+  const app = Fastify({
+    logger: options?.logger ?? false,
+    // #105 — the mint route's `additionalProperties: false` must REJECT an
+    // extra key. Fastify's Ajv default `removeAdditional: true` strips it
+    // and answers 200 (probed against 5.12.5). The only other route schema
+    // is the callback querystring, which does not set additionalProperties,
+    // so this app-wide default changes nothing else.
+    ajv: { customOptions: { removeAdditional: false } },
+  });
 
   await registerAuth(app, options?.auth);
 
@@ -255,6 +263,24 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
     });
   }
 
+  registerRoutes(app, options);
+  registerStatic(app, options?.staticDir);
+
+  return app;
+}
+
+/**
+ * #105 — the module-registration tail of `createApp`, so production and the
+ * auth-gate enumeration app share one function (the enumeration app calls
+ * `createApp`). MUST be called AFTER `app.register(rateLimit, …)`: the
+ * plugin installs its `onRoute` hook at registration time, so a route
+ * registered earlier is silently unlimited (probed on 11.2.2) and the
+ * keyGenerator would lose `req.user` (registerAuth runs first, app.ts:194).
+ * Synchronous by design: every registration below is a plain call, and the
+ * order (term → agents/quotas/network-requests → credentials → admin) is the
+ * wiring the enumeration sentinel and the revocation registry depend on.
+ */
+export function registerRoutes(app: FastifyInstance, options?: CreateAppOptions): void {
   // #150 — the live-terminal revocation registry: the bridge registers its
   // attached sockets, the agent routes (shares replacement, agent delete)
   // re-decide them. Built here because this is the only place both
@@ -407,7 +433,7 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
     const credentials = agents.credentials;
     const harnessStore = agents.harnessStore;
     if (credentials === undefined) {
-      return app;
+      return;
     }
     registerCredentialRoutes(app, {
       store: credentials.store,
@@ -478,7 +504,4 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
       registerSharedRegistryRoutes(app, options.admin.sharedRegistry);
     }
   }
-  registerStatic(app, options?.staticDir);
-
-  return app;
 }
