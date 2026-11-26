@@ -108,9 +108,19 @@ ledger (#143), an admin owner filter with an offboarding runbook (#195), and
 the 8.3 volume-review follow-ups (#140). PR #254 (`163ccabb`) put the
 `0.5.0` version surfaces back on `dev` (the release bump had landed on
 `main` only) and fixed the #207 frontend flake, so the 0.6.0 cut starts
-from `0.5.0`. Phase 4 continues with **M16 —
-Identity & session security**, **M17 — Administration depth & audit**,
-**M18 — Console UX correctness** and **M19 — Integration debt & harness
+from `0.5.0`. Phase 4 continues. **M16 — Identity & session
+security** is merged into `dev` (PR #258 → `5fdc183b`) and unreleased:
+full-path group claims (#196), PostgreSQL `/term` tickets (#101), the
+auth-hardening lows (#105), the external-PostgreSQL CA bundle (#107) and
+the default-on database NetworkPolicy (#100). **M17 — Administration
+depth & audit** is done on `milestone/m17-administration-audit` @
+`77d1a039` and awaits its PR into `dev`: the structured audit trail plus
+`harnesses.updated_by` (ADR-015, #194), harness catalog create/delete
+(#199), the catalog `defaultCommand` reaching `/term` (#198), the
+global-policy form fixes (#186), the admin/quota UI lows (#189), the
+invariant-5 amendment (#197), the storage-sizing docs (#190) and the
+owner-attended operator CLI probe (#156). Then **M18 — Console UX
+correctness** (including #260) and **M19 — Integration debt & harness
 images**; **M20 — Release 0.6.0** closes the phase. #249 (the approve path
 is unreachable while gateway-drafted chunks carry
 `enforcement: UNSPECIFIED`) stays an unmilestoned tracker. ccbox inference

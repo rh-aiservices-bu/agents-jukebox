@@ -1153,7 +1153,8 @@ is neither a shell reserved word nor a builtin that would shadow, replace or
 block the harness — the first word also keys the CLI shim and the presence
 pane-command annotation; anything else falls back to the compiled CLI word),
 `cpu`/`memory` (the limits the inline create spec composes, #90's 8.4
-read), `volumeSize` (null = the platform default until #94),
+read), `volumeSize` (null = the `agentVolumes.size` fallback; a non-null
+value is that harness's new-agent volume size, #94/#190),
 `enabled`, `exposedPort`/`serviceName` (nullable, reserved for #113) and
 `createdAt`/`updatedAt` (ISO). The admin-only `profileTemplate` and
 `updatedBy` are NOT on this read (the create modal never needs them); the
@@ -1183,11 +1184,12 @@ fixed five — the catalog curates them and never adds a sixth), `image`
 (required; a `Mi`/`Gi`/`Ti` size) and the optional `displayName` (≤ 63
 characters), `tag`/`digest` (default: parsed from `image`; `digest` is the bare 64
 lowercase hex characters), `defaultCommand`
-(≤ 16 bare lowercase CLI words, stored as sent — the write path does not
-screen the first word: a value whose first word is a shell reserved word or
-a builtin that would shadow, replace or block the harness is accepted and
-stored, and the `/term` read path runs the compiled `HARNESS_CLI` word
-instead with one warning),
+(≤ 16 bare lowercase CLI words with no per-word length bound, stored as
+sent — the write path does not screen the first word: a value whose first
+word is a shell reserved word or a builtin that would shadow, replace or
+block the harness is accepted and stored, and the `/term` read path rejects
+it, or any word longer than 64 characters, then runs the compiled
+`HARNESS_CLI` word instead with one warning),
 `volumeSize` (`Mi`/`Gi`/`Ti`, or null),
 `enabled` (default true), `profileTemplate`, `exposedPort` (integer
 1..65535, or null) and `serviceName` (≤ 63 characters, or null).
@@ -1431,10 +1433,12 @@ Errors: 401; 500 (a failed quotas read, or a status sweep with no
 cached map — a cold failure is fail-loud: an unknown usage number would
 be misleading). A WARM refresh failure (a cached map exists) answers 200
 with the last-known projection, so `runningAgents` may be under-reported
-for up to the sweep's duration. There is no poll: the next
-`GET /api/quotas` — on page load, or when the owned count changes —
-sweeps fresh as soon as the gateway recovers; until then the served
-`runningAgents` can stay stale (#183's single-flight cache).
+for up to the sweep's duration. There is no server-side poll: the next
+request — on page load, the Agents page's 30 s read (skipped while the
+tab is hidden) or right after a lifecycle transition, plus the owned-count
+change itself (#189) — sweeps fresh as soon as the gateway recovers; until
+then the served `runningAgents` can stay stale (#183's single-flight
+cache).
 
 ### `PUT /api/admin/quotas` (#94, #143)
 

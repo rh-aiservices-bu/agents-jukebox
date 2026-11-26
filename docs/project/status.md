@@ -5,114 +5,124 @@ History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
 Updated: 2026-11-26. **0.5.0 is the released version** (`main` @
-`cac6ae0a`, tag `v0.5.0`). `dev` @ `5fdc183b`. **M16 — Identity &
-session security** (milestone #19, closed) is **merged into `dev`** as
-merge commit `5fdc183b` (2026-11-26) of the five squashes; **[PR #258]**
-is merged, the five issues closed with it, and the milestone branch and
-issue worktrees are gone. `main` stays 0.5.0 until M20.
-
-[PR #258]: https://github.com/rh-aiservices-bu/agents-jukebox/pull/258
+`cac6ae0a`, tag `v0.5.0`); the version surfaces stay there until M20.
+`dev` @ `7e50ceb0`. **M17 — Administration depth & audit** (milestone 20)
+is **done on `milestone/m17-administration-audit` @ `77d1a039`**
+(eight squashes over `dev`), tree clean, **not pushed**: it awaits the
+owner's push/PR decision and the PR's `postgres:16` CI job. M16 is merged
+into `dev` (`5fdc183b`); its live rows are still pending (below).
 
 | Issue | Delivered | Commit |
 |---|---|---|
-| #196 | Group claims compared as **exact full Keycloak paths** (realm mapper `full.path` on, `AUTH_ADMIN_GROUP=/agents-jukebox-admins` with boot validation, no normalization); migration `015` rewrites group shares `name` → `/name` (PK dedupe) and adds the full-path CHECK; short-name login warning; sharing UI path rule | `1739e32f` |
-| #101 | `/term` tickets in PostgreSQL: migration `016` `term_tickets`, only `sha256(ticket)` stored, single use via one atomic `DELETE … RETURNING`, 30 s TTL, purge on mint + login sweep, no entry cap (`TICKET_MAX_ENTRIES` removed), 2 s consume bound failing closed | `97215d20` |
-| #107 | Chart CA bundle for an external PostgreSQL's private CA (`postgresql.caSecret.{name,key}` → mount + `NODE_EXTRA_CA_CERTS`, gated together); YAML-1.1 boolean-like name/key refused; chart-only PRs now run Quality/Test | `722f8ff4` |
-| #105 | Auth-hardening lows: `oauth_states` capped at 1000 rows (insert-and-trim), repeated callback params → 400 `invalid_callback`, ticket-mint body schema, abort seam through `execStream`, one error log per failure, shared `registerRoutes` | `679945b6` |
-| #100 | Default-on `agents-jukebox-postgresql` ingress NetworkPolicy (5432/TCP from the console pod only, no egress rule) + `postgresql.networkPolicy.enabled` + dev-install `POSTGRESQL_NETWORK_POLICY_ENABLED` durable across `--reset-values`; operator port-forward route and fallback | `d4110257` |
+| #194 | Structured audit trail (ADR-015): one `audit` line per committed unsafe `/api` mutation — 25 events, 2 documented exemptions; the gate binds `{ actor, actorName, admin }` on both `request.log` and `reply.log` after `authenticate`; `harnesses.updated_by` (migration `017`, additive/nullable/no backfill) exposed as `updatedBy` on the admin list and shown on the catalog card; a route↔event coverage test over a full enumeration app (27 = 25 + 2) | `50f243f9` |
+| #190 | `deployment.md` storage sizing: the `agentVolumes.size` row now states the per-harness catalog `volume_size` override (new agents and kept volumes; a live volume keeps its size) and the `storageQuota.requestsStorage` formula uses the per-harness effective size; the stale `#90` note is gone | `7bc7f943` |
+| #199 | Harness catalog create/delete in the UI: one modal gains a create mode over the missing keys of the fixed five (POST `CreateHarnessRequest`), per-row delete with a warning confirm and the verbatim `harness_in_use` refusal (dialog stays open), corrected empty-state copy, titled card. No new endpoint | `ec72b9c9` |
+| #198 | The catalog `defaultCommand` reaches `/term`: a fresh tmux session's argv is the row's non-empty value when it passes the read-path re-assertion (≤16 words, `/^[a-z]+$/`, ≤64 chars/word, `argv[0]` neither a login-shell word nor a bash reserved word / shadowing builtin), else the compiled `HARNESS_CLI` word; words travel as separate argv, never a shell string; a store error keeps the `internal` close; the presence collector compares the same `argv[0]` | `b1bc7ece` |
+| #186 | Global network policy form: the allowlist draft survives the open/allowlist toggle (the PUT still sends `[]` in open mode), Save is dirty-gated with a Reset and an "Unsaved changes" marker, the first save over a `source: 'env'` deployment default asks for confirmation, the host cap imports `GLOBAL_NETWORK_HOSTS_MAX` (513th refused in the chip input), fixed 400 copy, title is a heading. No backend change | `20bdf82b` |
+| #189 | Admin/quota UI lows: a failed quota save keeps the typed draft with fixed copy; Save disabled while saving; `mapHarnessFormError` routes harness `invalid_*` codes to their fields for both modal modes (unknown/`harness_exists` → a fixed form sentence); Agents shows `X of Y agents · R of N running`, disables Create at the cap (0 = no bound) with a keyboard-reachable tooltip, refetches quotas every 30 s (hidden-tab skip) and after lifecycle transitions; `Stack hasGutter`; quota card title is a heading with `aria-describedby` inputs; terminal geometry as PF utilities + one class; helper texts name the new-agent / next-fresh-session semantics; the terminal is documented dark-only (theme → M18 #260) | `77d1a039` |
+| #197 | Invariant 5 amended to the enforced rule: one catalog entry per harness key, always `<registry>/<repo>:<tag>@sha256:<digest>`; two keys may share an image; never bundle harnesses; the registry is an administrator's choice (private mirror legitimate); shipped defaults are the five `quay.io/guimou/<box>` seeds; a catalog image change is security-relevant and audited. ADR-010 amendment, `overview.md`, the domain-rules skill §5 and CHANGELOG in lock-step | `0be9e055` |
+| #156 | **Owner-attended, not run.** The operator CLI runbook read path (pinned `openshell` CLI, gateway CA as trust anchor, OIDC device login, `list`/`get` without a TLS override, plus a negative control) is prepared; the deliverables are the sanitized table on the issue and one `lessons.md` bullet amending the old `--gateway-insecure` note. No product code | — |
 
-Gates on the head: shared 107 / frontend 572 / backend 1860 passed, 0
-failed, 150 DB-gated skips; `helm lint` 0 failed; 7/7 render legs; 9/9
-dev-install lib suites (networkpolicy 21 ok); shellcheck, markdownlint and
-the link sweep clean. Reviews found zero high and five mediums, all fixed,
-no split calls — four seats on #196/#101/#105/#100, three on #107. Evidence:
-`.omp/reports/{verify,accept}-*.md`, notes `.omp/plans/m16-notes.md`,
-handoff `.omp/plans/m16-handoff.md`.
+Gate on the integrated head (`verify-m17-final.md`, `77d1a039`):
+typecheck 3/3; shared 107, frontend 615, backend 1928 passed, 0 failed,
+**152 DB-gated skips** across the 13 `describeWithDatabase` suites; biome
+on every changed code path, `markdownlint-cli2` on the 9 changed `.md`,
+the relative-link sweep, the skill frontmatter parse and `git diff
+--check` clean; no `infra/**` or CI file touched. Reviews: #194/#198 got
+three seats each (conformance, security, boundary; #198 needed three fix
+rounds, last re-review 0/0/0), #186/#199/#189 one reviewer each with a fix
+round where findings existed, #190/#197 Direct. Every issue
+acceptance-checked (ACCEPTED; #156 is the owner row). Browser pass, both
+themes, on a scratchpad mock of the branch SPA (`logs/scratchpad/`):
+the #199 create flow (missing key only) → in-use 409 keeps the dialog → delete
+removes the row and restores Add; #186 toggle keeps the draft, Save
+gated, Reset, first-default confirm; #189 quota failure keeps the typed
+value with fixed copy, `2 of 2 agents · 1 of 2 running`, Create disabled
+at the cap, invalid volume size on the field, both helper texts, terminal
+pane 460.8px/320px unchanged. No console errors. Evidence:
+`.omp/reports/{verify,accept}-*.md`, notes `.omp/plans/m17-notes.md`,
+PR draft `.omp/plans/m17-pr.md`.
 
-## What remains before the release
+## What remains before merging
 
-1. **Milestone PR — done.** [#258] merged as `5fdc183b`; the five issues
-   closed with it and milestone #19 is closed. The PR body (draft at
-   `.omp/plans/m16-pr.md`) carries the live-row runbook, the verification
-   debt and the accepted residuals.
-2. **CI `postgres:16` evidence — done.** Run 45840047782 on `036f7720`:
-   backend 2010 tests passed — the in-container 1860 plus all 150 DB-gated
-   skips — including the `015` rewrite + CHECK, `016`/`term_tickets`, the
-   ticket store, the pg-backed store cases and `auth-tickets`.
-3. **Owner-run deploy, in this order** — build the console image from the
-   branch, then `install.sh realm` → **rotate the session-signing Secret**
-   → `install.sh console` (`deployment.md` § Full-path group claims cutover;
-   `install.sh all` cannot do the rotation). Then live rows:
-   - #196 R1–R7: mapper pre-check, `AUTH_ADMIN_GROUP` env, admin only via
-     `/agents-jukebox-admins`, nested `/teamX/agents-jukebox-admins` not
-     admin, `015`-rewritten `/devs` share visible to a root `/devs` member,
-     exact-path share semantics (bare name 400), pre-rotation cookie denied.
-   - #101: a quiescent **two-replica** row — mint on pod A, attach on pod
-     B, a reuse of the same ticket denied — then scale back to 1.
-   - #107: pod/env rows for `postgresql.caSecret` and the pass-through of
-     the invalid-name refusal. The real external-PG-behind-private-CA row
-     is not constructible on `aj-dev`; it stays verification debt.
-   - #100: a non-console probe pod in the namespace refused on 5432, and
-     the `POSTGRESQL_NETWORK_POLICY_ENABLED=false` → re-install rollback
-     (policy gone). **R7a** — port-forward still reaching the database —
-     is a mandatory pre-merge row: the docs assert it as fact, so if it
-     fails the five operator-route surfaces flip to the blocked variant
-     (`deployment.md` § Ingress NetworkPolicy).
-4. **Release is M20 (0.6.0)**, not this milestone: the version surfaces
-   stay at `0.5.0`; the bump, `CHANGELOG` section, `dev → main` PR, tag and
-   release image happen there. Phase 4 continues with **M17 —
-   Administration depth & audit**, then M18 (console UX correctness) and
-   M19 (integration debt & harness images).
+1. **PR + `postgres:16` CI job.** Push the milestone branch and open the
+   PR into `dev` (owner's explicit grant needed). The PR's `postgres:16`
+   job is the **only** evidence for migration `017` (apply, idempotent
+   re-run) and the `updated_by` store cases — confirm in the job log that
+   `db-migrate` (8) and `harness-store` (8) **ran** rather than skipped.
+2. **#156 owner-attended.** Device-code login is a human step; PASS
+   requires `list`/`get` with no TLS override plus a failing negative
+   control. The durable record is the issue comment and one
+   `lessons.md` bullet. A run needing `--gateway-insecure` is a FAIL and
+   a new issue — never a relaxed recipe.
+3. **Live rows after the M17 rollout** (owner; the pre-M17 deployed
+   image cannot show these):
+   - #194: one admin harness PUT → `oc logs deploy/agents-jukebox-console`
+     carries exactly one `audit` line with `actor`, `audit: true`, the
+     event and `harness`; the reloaded card shows `updatedBy`.
+   - #198: set one row's `defaultCommand`, Stop/Start that agent's terminal
+     (or start a fresh sandbox) and see the command run; PUT the row back.
+   - #199: delete a row the console re-creates in the same session (never
+     a bare seed delete) or rely on the mock evidence.
+   - #186: a no-op Save issues no PUT; the draft survives a toggle on the
+     real page.
+   - #189: an over-range quota edit shows the fixed toast with the typed
+     value intact; the running count renders; Create is disabled at the
+     cap.
+4. **M16 live rows still pending** (independent of M17): #196 R1–R7,
+   #101's two-replica quiescent row, #107's pod/env rows, and #100's
+   probe-pod refusal with **R7a** (port-forward still reaches the
+   database) binding — if R7a fails, the five operator-route surfaces
+   flip to the blocked variant (`deployment.md` § Ingress NetworkPolicy).
+   M16's deploy order (image → `install.sh realm` → session-secret
+   rotation → `install.sh console`) stands.
 
-## What the milestone changes for operators
+## Verification debt (stated, not hidden)
 
-- **The database's network posture changed.** With the in-cluster
-  PostgreSQL, only the console pod reaches 5432; an operator's `psql` pod,
-  a job or a debug pod in the namespace is denied by design. `oc
-  port-forward svc/agents-jukebox-postgresql 5432:5432` is the documented
-  route; pods/jobs need `POSTGRESQL_NETWORK_POLICY_ENABLED=false` **in the
-  params file** (a manual `--set` is erased by `--reset-values`) plus a
-  re-install.
-- **Group identity is stricter.** A bare `console.auth.adminGroup` now
-  crash-loops the pod; a bare group share is `400 invalid_shares`; an
-  existing nested-group share must be re-shared (migration `015` maps
-  `name` → `/name`, the least-privilege reading). The cutover invalidates
-  every session; users sign in again.
-- **`helm upgrade` of an existing release keeps working**; migration
-  `016` is additive (a rollback leaves an inert table), `015` is
-  forward-only with a documented two-step revert.
+- Migration `017` and the store cases are DB-gated in-container; the PR's
+  CI `postgres:16` job is the evidence (item 1).
+- Live audit lines, live `defaultCommand` and the real-console admin rows
+  are deploy-only; the branch UI was verified against a scratchpad mock,
+  not `aj-dev`.
+- #156 is BLOCKED until the operator does the device login; a headless
+  pass is not acceptable.
+- The 2026-10-27 decision keeps #156's remedy CLI-only: no admin surface
+  for foreign/legacy sandboxes.
 
 ## Not verified / open debt
 
 - **#255** — the confidential console client's Basic auth with a
-  reserved-character secret is unit-covered (RFC 6749 §2.3.1 encoding) but
-  never exercised against a live RHBK: the dev-install cannot configure a
-  confidential console client, and the parameters that would be needed do
-  not exist (#105 item 8).
+  reserved-character secret is unit-covered but never exercised against a
+  live RHBK (dev-install cannot configure a confidential console client).
 - **#256** — the console Role still grants PVC verbs on every PVC in the
-  namespace, including the PostgreSQL data volume (least-privilege gap,
-  #100's other half).
-- **#251** — `GET /api/kept-volumes` (owner) is still unbounded, unlike the
-  admin list and `GET /api/agents`.
+  namespace, including the PostgreSQL data volume.
+- **#251** — `GET /api/kept-volumes` (owner) is still unbounded, unlike
+  the admin list and `GET /api/agents`.
 - **#253** — the chart still cannot reject an out-of-range
   `maxKeptVolumesPerUser` at render time; the backend crash-loops on it.
-- **#188** — reads as the same `Administration.test.tsx` race #207 fixed
-  (PR #254); the awaits are in place, so it looks closeable — owner call,
-  left open.
-- Accepted residuals from this milestone: the `015` CHECK is the Decision's
-  verbatim prefix-only predicate (an old pod mid-roll can store a dead
-  `/`-shaped row — no privilege effect, self-heals); full paths shrink the
-  `session_too_large` headroom (fail-closed, pre-existing); a ticket-mint
-  body `400` bypasses the per-user rate-limit bucket (bounded, no action);
-  `NODE_EXTRA_CA_CERTS` is process-global, so a PostgreSQL CA also anchors
-  the console's Keycloak HTTPS (documented, accepted).
+- **#188** — reads as the same `Administration.test.tsx` race #207 fixed;
+  the awaits are in place, so it looks closeable — owner call.
+- **#260** (M18) — the xterm palette is dark-only in both UI themes; a
+  PF-token theme needs a shared theme context or a DOM observer.
+- Accepted residuals from M17: the audit trail is log lines, not a table
+  (no UI history, reading means the log pipeline, and `LOG_LEVEL` above
+  `info` silently disables it); `actorName` is the session username
+  snapshot, never an id-token re-read; a `defaultCommand` row that becomes
+  unusable falls back with one warning per bootstrap and is never
+  rewritten; the harness form keeps the backend's bound copy for
+  field-level codes and fixed sentences everywhere else.
+- M16 residuals unchanged: forward-only `015` with the prefix-only CHECK,
+  smaller `session_too_large` headroom, the ticket-mint-body rate-limit
+  bypass, and `NODE_EXTRA_CA_CERTS` being process-global.
 - **#249** (approve path refused while gateway chunks carry
   `enforcement: UNSPECIFIED`) sits in the **M20 — Release 0.6.0**
   milestone. **#227/#229** (ccbox inference, presence) wait on upstream.
-- **#179's per-process lock residual** still applies to lifecycle/config,
-  credential DELETE/detach and now nothing new: `replicaCount: 1` remains
-  because of the in-process locks, the revocation registry and the socket
-  caps — the ticket store is no longer a reason.
-- Existing accepted limitations unchanged: kept-volume accounting is
-  conservative under concurrency and for pre-0.5.0 PVCs; #225's single
-  close code covers unshared and deleted; #187's stale agent page.
+
+## Next
+
+**M18 — Console UX correctness** (the xterm theme #260 first), then
+**M19 — Integration debt & harness images**, then **M20 — Release 0.6.0**
+(the `dev → main` PR, the version bump, the tag and the release image —
+M17 does not bump the version). One replica still holds: #179's
+in-process locks, the revocation registry and the socket caps keep
+`replicaCount: 1` (the ticket store is no longer a reason).
