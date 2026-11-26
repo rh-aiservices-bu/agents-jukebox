@@ -635,7 +635,9 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
 - Console release in the same namespace as the gateway (its sandbox
   namespace): one Deployment, one Service, one edge-TLS Route,
   PostgreSQL (in-cluster StatefulSet or external URL), the shared-env
-  ConfigMap, RBAC for PVC management.
+  ConfigMap, RBAC for PVC management, and — with the in-cluster database —
+  the default-on `agents-jukebox-postgresql` Ingress NetworkPolicy
+  admitting 5432/TCP from the console pod only (#100).
 - Per-agent PVCs created by the console with the admission labels
   (`openshell.ai/sandbox-attachable=true` + workspace label), CephFS RWX,
   must bind Immediately (the backend waits for Bound before answering

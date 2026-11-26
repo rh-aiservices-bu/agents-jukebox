@@ -73,6 +73,13 @@ other console, `rh-aiservices-bu/sardeenz`.
   supported channel — which is a Kubernetes reference, never a templated
   value. Neither is a harness/LLM credential, so ADR-012 (which governs
   those) does not apply; nothing is templated in either case.
+- **Database ingress (#100).** The in-cluster PostgreSQL admits ingress only
+  from the console pod on 5432/TCP (`agents-jukebox-postgresql` NetworkPolicy,
+  default on, `postgresql.networkPolicy.enabled`). No egress rule is added,
+  and the policy selects only the PostgreSQL pods, so it cannot narrow
+  OpenShell's own sandbox policies; an operator's `psql`/job pod is denied by
+  design, with the value plus a re-install as the documented way out
+  (`deployment.md` § PostgreSQL).
 - **UI shell (#75).** The sardeenz shell (masthead, sidebar, login,
   theme toggle, notification drawer) was ported as the SPA's top-level
   structure, using `react-router` 7 in declarative mode and

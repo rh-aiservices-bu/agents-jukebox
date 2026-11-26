@@ -111,6 +111,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- chart: the in-cluster PostgreSQL now ships a default-on ingress
+  NetworkPolicy (#100, M16). `agents-jukebox-postgresql` admits 5432/TCP
+  only from this release's console pod (same namespace, `podSelector` on
+  `app.kubernetes.io/component: console` + `name`/`instance`); it adds no
+  egress rule and selects only the PostgreSQL pods, so the OpenShell sandbox
+  policies are untouched. Defence in depth independent of the gateway: a
+  sandbox supervisor (allow-all egress at the Kubernetes level), a debug pod
+  and an operator's `psql` pod are now denied. `oc port-forward` remains the
+  operator route (kubelet-injected, not evaluated as pod ingress; live row
+  R7a on the deploy cluster's OVN-Kubernetes — a blocking CNI takes the same
+  value + re-install); for pods/jobs set
+  `postgresql.networkPolicy.enabled=false` — dev-install
+  `POSTGRESQL_NETWORK_POLICY_ENABLED=false` in the params file — and
+  re-install (a manual `--set` is erased by `--reset-values`). Off
+  automatically with `postgresql.enabled=false` (external database).
 - security, auth: the #74 review lows are closed (#105, M16). `oauth_states` is
   hard-capped at 1000 rows with an insert-and-trim (two statements; the
   soonest-to-expire rows are dropped first, the 003 index covers the sort) — no
@@ -328,6 +343,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   check step answered with misleading per-item failures (missing
   cluster-admin, missing storage classes) against whatever default
   session `oc` picked up (#95, M11).
+
+### Upgrade notes
+
+- A default-on PostgreSQL ingress NetworkPolicy (#100) blocks 5432 from
+  every pod except the console — an operator's `psql` pod, a job in the
+  namespace, a sidecar-style integration. `oc port-forward` keeps working
+  (kubelet-injected traffic is not pod ingress; live row R7a on
+  OVN-Kubernetes — if a CNI blocks it, the same value + re-install).
+  Set `postgresql.networkPolicy.enabled=false` (dev-install:
+  `POSTGRESQL_NETWORK_POLICY_ENABLED=false` in the params file) and
+  re-install to opt out; the value must live in the values/params file,
+  because `helm upgrade --reset-values` discards a manual `--set`.
 
 ## [0.4.0] — 2026-11-12
 

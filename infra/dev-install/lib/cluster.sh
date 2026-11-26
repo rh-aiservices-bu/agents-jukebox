@@ -397,6 +397,8 @@ storageQuota:
 postgresql:
   persistence:
     storageClass: "${STORAGE_CLASS_RWO}"
+  networkPolicy:
+    enabled: ${POSTGRESQL_NETWORK_POLICY_ENABLED}
 # #70 — the two MaaS inference shared-env keys (ADR-006 channel 1); the
 # backend derives each harness's native env from them inline, at agent
 # sandbox create time (#80, apps/backend/src/launch/inference-env.ts via

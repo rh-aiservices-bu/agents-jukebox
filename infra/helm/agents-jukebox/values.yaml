@@ -374,6 +374,27 @@ postgresql:
   caSecret:
     name: "" # existing Secret NAME only; chart never templates it
     key: ca.crt
+  # Ingress NetworkPolicy on the PostgreSQL pods (#100): 5432/TCP is
+  # admitted only from this release's console pod, so no other pod in the
+  # namespace (a sandbox supervisor, an operator's psql/job pod) can reach
+  # the database. On by default — defence in depth independent of the
+  # OpenShell sandbox policies; it adds no egress rule and selects only the
+  # PostgreSQL pods, so OpenShell's own policies are untouched. NOT the
+  # agent-egress ceiling — that is the top-level `networkPolicy.*`.
+  # Write `true`/`false` explicitly: Helm's values loader is YAML 1.1 and
+  # reads an unquoted `no`/`off`/`n` as false (a quoted "no" fails the
+  # render with the guard's named message).
+  # `oc port-forward` still reaches the database — Kubernetes NetworkPolicy
+  # does not evaluate node-originated traffic, and the kubelet injects the
+  # forward into the pod; live row R7a confirms it on the deploy cluster
+  # (OVN-Kubernetes), and a CNI that blocks it takes this same false +
+  # re-install. Set this false when another POD must reach it, then
+  # re-install — the dev-install recipe rewrites the values file, so a
+  # manual --set is erased on the next install. Rendered only when
+  # postgresql.enabled: an external database's network posture is the
+  # operator's.
+  networkPolicy:
+    enabled: true
 
 # OpenShift Route exposing the console: publicly-trusted edge
 # termination in front of the plain-HTTP console Service — the cluster

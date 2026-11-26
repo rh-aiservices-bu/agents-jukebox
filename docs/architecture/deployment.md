@@ -20,7 +20,9 @@ One namespace `$NS` holds:
   `agents-jukebox-console` (3000) and `agents-jukebox-postgresql` (5432);
   Deployment `agents-jukebox-console` (container `console`, readiness
   probe `/api/ready`, liveness probe `/api/health`); StatefulSet
-  `agents-jukebox-postgresql`; Route
+  `agents-jukebox-postgresql`; NetworkPolicy
+  `agents-jukebox-postgresql` (ingress 5432/TCP from the console pod only,
+  default on — `postgresql.networkPolicy.enabled`, #100); Route
   `agents-jukebox`; ResourceQuota `agents-jukebox-storage` (optional,
   off by default in the chart, turned on by dev-install —
   `storageQuota.*`, #139) — one image
@@ -38,7 +40,7 @@ Traffic:
   from a browser and from inside the cluster;
 - console → gateway gRPC with the mTLS client cert **and** the OIDC
   bearer (client credentials of `agents-jukebox-gateway`);
-- console → PostgreSQL 5432;
+- console → PostgreSQL 5432 (the only admitted ingress to the database, #100);
 - console → Kubernetes API (`get` on the shared-env ConfigMap;
   `get`/`create`/`delete`/`patch` on `persistentvolumeclaims` in the
   release namespace for the per-agent volumes, #79 — see
@@ -469,6 +471,7 @@ Values (all under `postgresql.*` unless noted; the last row is console keys):
 | `postgresql.persistence.{size,storageClass}` | PVC size/class (`volumeClaimTemplate data`) |
 | `postgresql.externalUrlSecret.{name,key}` | Pre-created Secret holding the full `postgresql://` URL (external case only) |
 | `postgresql.caSecret.{name,key}` | Pre-created Secret NAME + key holding a private CA for an external PostgreSQL; mounted read-only at `/etc/agents-jukebox-postgresql-ca` and exported as `NODE_EXTRA_CA_CERTS` (process-global: it also anchors the console's Keycloak token/JWKS HTTPS — the gateway connection pins its own CA — and rotation needs a console rollout restart; quote both values in a values file, Helm's loader is YAML 1.1). Empty = off (#107; dev-install `POSTGRESQL_CA_SECRET` / `POSTGRESQL_CA_SECRET_KEY`) |
+| `postgresql.networkPolicy.enabled` | `true` = render the `agents-jukebox-postgresql` Ingress NetworkPolicy: 5432/TCP admitted only from this release's console pod (same namespace, `podSelector` on `app.kubernetes.io/component: console` + `name`/`instance`), no egress rule, PostgreSQL pods only (#100). `false` = no policy (an operator needs `psql`/jobs from another pod). Not the agent-egress ceiling — that is the top-level `networkPolicy.*`. Dev-install key `POSTGRESQL_NETWORK_POLICY_ENABLED`; set it in the params file, because `--reset-values` erases a manual `--set` |
 | `console.database.{mountPath,poolMax}` | Where the console mounts the DB Secret; `DATABASE_POOL_MAX` |
 | `console.database.{statementTimeoutMs,idleTxTimeoutMs,queryTimeoutMs}` | The workload pool's timeouts (#181, `DATABASE_STATEMENT_TIMEOUT_MS` 10000 / `DATABASE_IDLE_TX_TIMEOUT_MS` 5000 / `DATABASE_QUERY_TIMEOUT_MS` 30000): `statement_timeout`/`idle_in_transaction_session_timeout` ride the startup packet as server GUCs (`statement_timeout` also bounds the per-user create lock's `FOR NO KEY UPDATE` wait), `query_timeout` is a client-side read timer — safe because the backend never pipelines queries. Migrations are exempt: the backend runs them on a dedicated pool with `statement_timeout=0` (startup `options` GUC, no client query timer) so the advisory-lock wait and migration DDL stay unbounded. All three fail loud on a non-positive-integer; nil-safe chart keys (absent → the backend defaults). |
 
@@ -571,6 +574,52 @@ registry and the per-pod socket caps — not migrations; `/term` tickets are
 shared now (`#101`, `016`). The first console pod may restart a few times
 until PostgreSQL's readiness probe passes — this is expected, not a
 failure.
+
+### Ingress NetworkPolicy (#100)
+
+With the in-cluster database the chart renders one `networking.k8s.io/v1`
+NetworkPolicy, `agents-jukebox-postgresql` (`postgresql.networkPolicy.enabled`,
+default `true`; absent when `postgresql.enabled=false` — an external
+database's network posture is the operator's). It admits `5432/TCP` only from
+pods carrying this release's `app.kubernetes.io/component: console` plus
+`app.kubernetes.io/name`/`instance` labels, in the release namespace; it adds
+**no** egress rule (`policyTypes: [Ingress]`), so PostgreSQL's own outbound
+traffic is untouched. It selects only the PostgreSQL pods, and
+NetworkPolicies are additive per pod, so OpenShell's sandbox policies (which
+select `openshell.ai/boundary-role`) are not narrowed by it. Write the gate as
+`true`/`false`: Helm's values loader is YAML 1.1 and reads an unquoted
+`no`/`off`/`n` as false (a quoted `"no"` fails the render with the guard's
+named message), and the dev-install params path cannot hit this —
+`POSTGRESQL_NETWORK_POLICY_ENABLED` accepts only `true|false`.
+
+- Sandboxes lose nothing: their arbitrary egress was already denied by the
+  OpenShell workload policy (S5), and this policy cannot see their pods.
+- A supervisor pod, a debug pod or an operator's `psql` pod in the same
+  namespace is now denied — the point of the change: the supervisor pair has
+  allow-all egress at the Kubernetes level (S11).
+- The console's path is unchanged: Service → pod, startup migrations,
+  `/api/ready`.
+
+Operator access: `oc -n "$NS" port-forward svc/agents-jukebox-postgresql
+5432:5432` is the documented route — Kubernetes NetworkPolicy does not
+evaluate node-originated traffic as pod ingress, and the kubelet injects
+port-forward traffic straight into the pod's network namespace; live row
+R7a confirms it on the deploy cluster (OVN-Kubernetes). If a CNI
+implementation blocks it, or for **pods/jobs** (a migration job, an admin
+container), set `postgresql.networkPolicy.enabled=false` — in the
+dev-install recipe, `POSTGRESQL_NETWORK_POLICY_ENABLED=false` in the params
+file — and re-run `install.sh console`; a manual `--set` is erased by
+`--reset-values` on the next install. Flip it back to `true` and re-install
+to restore the policy.
+
+If R7a comes back blocked on a cluster, the five operator-route surfaces
+flip to the blocked variant together — this paragraph, the `values.yaml`
+comment, `params.env.example`, `NOTES.txt` and the CHANGELOG
+`Changed`/`Upgrade notes` entries: port-forward is denied there, and the
+`false` + re-install above is the only route.
+
+Enforcement is the CNI's: on OpenShift that is OVN-Kubernetes, the same engine
+that enforces the OpenShell sandbox policies.
 
 ## Re-seeding profiles after an image bump
 

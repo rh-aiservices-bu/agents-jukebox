@@ -150,7 +150,7 @@ write_postgresql_ca_values() {
 PARAM_KEYS=(
   NS APPS_DOMAIN KEYCLOAK_URL KEYCLOAK_NAMESPACE REALM PUBLIC_URL
   STORAGE_CLASS_RWX STORAGE_CLASS_RWO CONSOLE_TAG CONSOLE_DIGEST
-  POSTGRESQL_CA_SECRET POSTGRESQL_CA_SECRET_KEY
+  POSTGRESQL_CA_SECRET POSTGRESQL_CA_SECRET_KEY POSTGRESQL_NETWORK_POLICY_ENABLED
   MAAS_HOST MAAS_MODEL TEST_USER TEST_USERS_NONADMIN
   AGENT_MAX_PER_USER AGENT_MAX_KEPT_VOLUMES_PER_USER
   STORAGE_QUOTA_ENABLED STORAGE_QUOTA_PVCS STORAGE_QUOTA_STORAGE
@@ -287,6 +287,12 @@ _param_validate() {
       [ -z "$value" ] || [[ "$value" =~ ^[1-9][0-9]*(Mi|Gi|Ti)$ ]] ||
         die "invalid STORAGE_QUOTA_STORAGE (expected e.g. 300Gi): $value"
       ;;
+    POSTGRESQL_NETWORK_POLICY_ENABLED)
+      # #100 — the PostgreSQL ingress NetworkPolicy switch (chart
+      # postgresql.networkPolicy.enabled); default true.
+      [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
+        die "invalid POSTGRESQL_NETWORK_POLICY_ENABLED (expected true or false): $value"
+      ;;
     *)
       die "no validator registered for params key: $key"
       ;;
@@ -336,6 +342,8 @@ load_params() {
   : "${STORAGE_QUOTA_ENABLED:=true}"
   : "${STORAGE_QUOTA_PVCS:=30}"
   : "${STORAGE_QUOTA_STORAGE:=300Gi}"
+  # #100 — the chart's postgresql.networkPolicy.enabled, on by default.
+  : "${POSTGRESQL_NETWORK_POLICY_ENABLED:=true}"
 
   # #147 — a non-admin test user sharing a username with the admin
   # TEST_USER would make _realm_ensure_test_user and
