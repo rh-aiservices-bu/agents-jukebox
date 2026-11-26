@@ -22,7 +22,7 @@ into `dev` (`5fdc183b`); its live rows are still pending (below).
 | #186 | Global network policy form: the allowlist draft survives the open/allowlist toggle (the PUT still sends `[]` in open mode), Save is dirty-gated with a Reset and an "Unsaved changes" marker, the first save over a `source: 'env'` deployment default asks for confirmation, the host cap imports `GLOBAL_NETWORK_HOSTS_MAX` (513th refused in the chip input), fixed 400 copy, title is a heading. No backend change | `20bdf82b` |
 | #189 | Admin/quota UI lows: a failed quota save keeps the typed draft with fixed copy; Save disabled while saving; `mapHarnessFormError` routes harness `invalid_*` codes to their fields for both modal modes (unknown/`harness_exists` → a fixed form sentence); Agents shows `X of Y agents · R of N running`, disables Create at the cap (0 = no bound) with a keyboard-reachable tooltip, refetches quotas every 30 s (hidden-tab skip) and after lifecycle transitions; `Stack hasGutter`; quota card title is a heading with `aria-describedby` inputs; terminal geometry as PF utilities + one class; helper texts name the new-agent / next-fresh-session semantics; the terminal is documented dark-only (theme → M18 #260) | `77d1a039` |
 | #197 | Invariant 5 amended to the enforced rule: one catalog entry per harness key, always `<registry>/<repo>:<tag>@sha256:<digest>`; two keys may share an image; never bundle harnesses; the registry is an administrator's choice (private mirror legitimate); shipped defaults are the five `quay.io/guimou/<box>` seeds; a catalog image change is security-relevant and audited. ADR-010 amendment, `overview.md`, the domain-rules skill §5 and CHANGELOG in lock-step | `0be9e055` |
-| #156 | **Owner-attended, not run.** The operator CLI runbook read path (pinned `openshell` CLI, gateway CA as trust anchor, OIDC device login, `list`/`get` without a TLS override, plus a negative control) is prepared; the deliverables are the sanitized table on the issue and one `lessons.md` bullet amending the old `--gateway-insecure` note. No product code | — |
+| #156 | Operator CLI runbook read path **PASS** (2026-11-26, `aj-dev`, gateway 0.1.5): CA from the `openshell-client-tls` Secret in the per-gateway `mtls/` dir verifies a port-forward with no TLS override — `status` connected/authenticated (OIDC), `whoami` = `console-user`, the paged `sandbox list` projection (2 rows, workspace `default`) and one exact-name `sandbox get` (`kind: agent`) both pass; removing `mtls/` fails with `invalid peer certificate: UnknownIssuer`. `lessons.md` corrected + one verified-fact bullet. No product code | — |
 
 Gate on the integrated code head (`verify-m17-final.md`, `77d1a039`; the
 docs sync and drift-correction commits after it re-ran markdownlint, the
@@ -48,16 +48,16 @@ PR draft `.omp/plans/m17-pr.md`.
 
 ## What remains before merging
 
-1. **PR + `postgres:16` CI job.** Push the milestone branch and open the
-   PR into `dev` (owner's explicit grant needed). The PR's `postgres:16`
-   job is the **only** evidence for migration `017` (apply, idempotent
-   re-run) and the `updated_by` store cases — confirm in the job log that
-   `db-migrate` (8) and `harness-store` (8) **ran** rather than skipped.
-2. **#156 owner-attended.** Device-code login is a human step; PASS
-   requires `list`/`get` with no TLS override plus a failing negative
-   control. The durable record is the issue comment and one
-   `lessons.md` bullet. A run needing `--gateway-insecure` is a FAIL and
-   a new issue — never a relaxed recipe.
+1. **PR #264 — open, CI green, owner merges.** Run 45899853741: Quality
+   pass, Test pass, `postgres:16` healthy; backend **2080 tests** = the
+   1928 in-container plus all 152 DB-gated cases (`db-migrate.integration`
+   8/8 incl. migration `017` apply + idempotent re-run, `harness-store.
+   integration` 8/8), shared 107, frontend 615. Evidence is a PR comment.
+2. **#156 — done** (2026-11-26): the operator CLI read path PASSed with no
+   TLS override and the negative control failed with
+   `invalid peer certificate: UnknownIssuer`; the sanitized table is on
+   the issue and `lessons.md` carries the corrected fact. `Closes #156`
+   is in the PR.
 3. **Live rows after the M17 rollout** (owner; the pre-M17 deployed
    image cannot show these):
    - #194: one admin harness PUT → `oc logs deploy/agents-jukebox-console`
@@ -87,8 +87,10 @@ PR draft `.omp/plans/m17-pr.md`.
 - Live audit lines, live `defaultCommand` and the real-console admin rows
   are deploy-only; the branch UI was verified against a scratchpad mock,
   not `aj-dev`.
-- #156 is BLOCKED until the operator does the device login; a headless
-  pass is not acceptable.
+- #156's device login was driven in omp's Chromium as `console-user`
+  after the owner reported they could not run the container-side script:
+  the real device-code consent and reads, never a client-credentials
+  shortcut; the deviation is recorded on the issue.
 - The 2026-10-27 decision keeps #156's remedy CLI-only: no admin surface
   for foreign/legacy sandboxes.
 
