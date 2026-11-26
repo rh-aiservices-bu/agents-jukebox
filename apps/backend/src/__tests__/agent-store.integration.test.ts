@@ -211,9 +211,13 @@ describeWithDatabase('agent store (integration)', () => {
         ),
       ).resolves.toBeDefined();
 
-      // The shipped runner agrees with the hand-run text.
+      // The shipped runner agrees with the hand-run text: it applies the
+      // whole remainder (015 and every later migration), never the baseline.
+      const pending = listMigrations(MIGRATIONS_DIR)
+        .filter((m) => m.version > 14)
+        .map((m) => m.filename);
       const rest = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
-      expect(rest.applied).toEqual(['015-full-path-groups.sql']);
+      expect(rest.applied).toEqual(pending);
     } finally {
       await s.drop();
       await rm(dir, { recursive: true, force: true });
