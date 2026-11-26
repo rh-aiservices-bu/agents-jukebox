@@ -346,6 +346,23 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Upgrade notes
 
+- Full-path Keycloak groups (#196) move three surfaces in lock-step and
+  they are **not** atomic: run `install.sh realm` (the only writer of the
+  console client's groups mapper), rotate the session-signing Secret, then
+  run `install.sh console`. Rotating the secret invalidates every session
+  (everyone signs in again) — it is what makes the cutover immediate for
+  cookies minted with the old short-name `groups`; without it the stale
+  window is bounded by `console.auth.sessionHours` (default 8 h) and those
+  users lose admin/group-share access meanwhile. `install.sh all` cannot
+  perform the rotation, so run `realm` and `console` separately at a
+  cutover. Migration `015` rewrites stored group shares `name` → `/name`
+  (the least-privilege reading — a share that meant a nested group must be
+  re-shared) and adds a CHECK that makes a pre-#196 pod's short-name share
+  write fail closed; the rollback is the realm flip back **as a pair** with
+  the image/chart value, then the documented two-step SQL (drop the
+  constraint, strip the leading `/`). Commands, the consistency matrix, a
+  pre-check and the revert: `docs/architecture/deployment.md` § Full-path
+  group claims cutover.
 - A default-on PostgreSQL ingress NetworkPolicy (#100) blocks 5432 from
   every pod except the console — an operator's `psql` pod, a job in the
   namespace, a sidecar-style integration. `oc port-forward` keeps working

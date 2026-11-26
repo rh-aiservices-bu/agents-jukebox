@@ -269,7 +269,9 @@ Implemented today (M7 + M6 onward; the current phase lives in
 `user-store`, `oauth-state-store`, `agent-store`, `agent-config-store`,
 `agent-credential-store` —
 the `agent_config` + `agent_credentials` reference rows, #85; #77: `agents`
-and `agent_shares`, visibility query, share replacement, admin listing
+and `agent_shares` (group principals are exact full Keycloak paths —
+`015` rewrites `name` → `/name` and CHECKs the leading `/`, #196),
+visibility query, share replacement, admin listing
 `listAllAgents`, `listOwnedAgents` (#94), the approved pending-rule rows #111 writes — `approved-rules-store` over `agent_approved_rules`; #90: `harness-store` over the
 `harnesses` catalog table; #94: `quotas-store` over the `quotas` singleton; #91:
 `global-network-policy-store` over the `global_network_policy` singleton;
@@ -376,12 +378,19 @@ amendment; realm setup in
 - **Login** — `GET /api/auth/login` stores a one-time `state` row
   (PKCE verifier + nonce) in `oauth_states`, sets the same `state` in
   an HttpOnly cookie scoped to the callback path and redirects to
-  Keycloak; `GET /api/auth/callback` compares the two, consumes the
-  row, exchanges the code (public
+  Keycloak; the table is hard-capped at 1000 rows by an insert-and-trim
+  (soonest-to-expire dropped first, #105 — a row is cross-pod state, so the
+  bound has to live in the table), and the login also sweeps expired
+  `oauth_states` and `term_tickets` rows (fire-and-forget).
+  `GET /api/auth/callback` compares the two, consumes
+  the row, exchanges the code (public
   client, or `client_secret_basic` when `AUTH_CLIENT_SECRET_PATH` is
   set), verifies the ID token against the realm JWKS, upserts the
   `users` row and sets the session cookie. Errors land the browser on
-  `/?auth_error=<code>` (the SPA shows it on the login page).
+  `/?auth_error=<code>` (the SPA shows it on the login page); a repeated
+  query parameter (`?code=a&code=b`, same for `state`/`error`) is a
+  malformed request and answers the unified 400 `invalid_callback` body
+  instead — no redirect, no cookie change (#105).
 - **Session** — a stateless HS256 JWT (`iss=agents-jukebox`,
   `aud=agents-jukebox-session`, `AUTH_SESSION_HOURS`, default 8) in the
   HttpOnly, `SameSite=Lax` cookie `aj_session` (`Secure` behind TLS),

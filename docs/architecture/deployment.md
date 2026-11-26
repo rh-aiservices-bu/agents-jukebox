@@ -213,9 +213,10 @@ replay semantics own the retry.
 | `consoleLimits.termMaxSocketsPerUser` | `TERM_MAX_SOCKETS_PER_USER` | `8` | The per-user terminal websocket cap across all of a caller's agents; members of `console.auth.adminGroup` are exempt from THIS bound only (the per-agent cap above still stops an admin on a single agent — ADR-011). Same fail-loud contract and nil-safe chart key as `termMaxSocketsPerAgent` (backend default 8). |
 
 The lifecycle/ticket rate limits (start/stop/recreate 10/min, ticket mint
-30/min) and the `/term` ticket TTL (30 s, purge on every mint, no entry cap —
-the `term_tickets` table is bounded only by that purge) are compiled-in, NOT
-tunable here; the tickets themselves are database rows.
+30/min) and the `/term` ticket TTL (30 s, purge on every mint plus the login
+sweep, no entry cap — the `term_tickets` table is bounded only by those
+sweeps) are compiled-in, NOT tunable here; the tickets themselves are
+database rows.
 
 ### `storageQuota.*` (#139)
 

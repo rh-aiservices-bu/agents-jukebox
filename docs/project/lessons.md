@@ -336,7 +336,11 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   those words unquoted (numbers, `null` and dates it does quote), so a
   script that writes a values file must pin `style="double"` on such nodes —
   the dev-install writer (`write_postgresql_ca_values`) does — and the
-  params layer refuses the words outright.
+  params layer refuses the words outright. The coercion happens in Helm's
+  loader **before** the template runs, so a chart-side guard cannot see it
+  (`no` reaches the template as an indistinguishable `false`); the guard
+  has to live in whatever writes the values file or in a validator that
+  sees the raw scalar.
 
 ## ccbox images
 

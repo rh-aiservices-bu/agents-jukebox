@@ -36,7 +36,7 @@ anything else, in this order:
 | id malformed, or unknown | 404 `agent_not_found` | 404 `agent_not_found` |
 | owner (`ownerSub === sub`), admin or not | ok, role `owner` | ok, role `owner` |
 | admin, not owner (shared or not) | ok, role `admin` | ok, role `admin` |
-| shared by a `user` share on `sub` or a `group` share on a session group, not admin | ok, role `shared` | **403 `agent_owner_required`** |
+| shared by a `user` share on `sub` or a `group` share equal to one session group's **full path** (#196), not admin | ok, role `shared` | **403 `agent_owner_required`** |
 | stranger (none of the above) | **404 `agent_not_found`** | **404 `agent_not_found`** |
 | unauthenticated | 401 `unauthenticated` (global gate, before the handler) | same |
 
