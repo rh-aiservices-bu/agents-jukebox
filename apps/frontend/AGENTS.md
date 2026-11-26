@@ -45,10 +45,15 @@
   `renderWithProviders.tsx` (wraps a component in the full
   provider stack plus a location probe for route assertions).
 - PatternFly 6 rules: `pf-v6-` class prefix only, semantic `--pf-t--`
-  tokens only, never hardcoded colors or spacing, test both themes
-  (`pf-v6-theme-dark` on `<html>`), ARIA labels on every control. For
-  component guidance use sardeenz's `docs/development/pf6-guide/` and
-  patternfly.org, not generic LLM memory of PatternFly 4/5.
+  tokens only, never hardcoded colors; spacing and typography come from PF
+  utilities/tokens, except a fixed layout constant PF offers no utility for
+  (a terminal pane's `60vh` height with a `20rem` floor — the
+  `pages/AgentPage.css` `.aj-agent-terminal-pane` exemplar), which lives in
+  a page-local CSS file with a comment and no color/token values; test
+  both themes (`pf-v6-theme-dark` on `<html>`), ARIA labels on every
+  control. For component guidance use sardeenz's
+  `docs/development/pf6-guide/` and patternfly.org, not generic LLM memory
+  of PatternFly 4/5.
 - The global PatternFly stylesheet is imported once in `src/main.tsx`
   (`@patternfly/patternfly/patternfly.css`); never import component CSS
   individually.

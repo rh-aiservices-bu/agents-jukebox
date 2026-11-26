@@ -71,8 +71,11 @@
  * an env var the sandbox's template env sets (`JUKEBOX_LLM_BASE_URL`,
  * `JUKEBOX_LLM_MODEL`) or to the harness's own derived var — expanded by
  * the sandbox's shell at run time, never pasted into the script by this
- * module. The script element itself is therefore still built only from
- * fixed literals (the injection argument above holds unchanged). A guard
+ * module. The shim text and its flag values are therefore still fixed
+ * literals; the CLI call that follows is the harness row's effective argv
+ * (#198), each word re-asserted before it is joined into the script — the
+ * injection argument holds because no word can carry shell syntax and the
+ * argv is never passed as a shell string. A guard
  * (`if [ -n "${<var>:-}" ]`) falls back to the bare CLI when the sandbox
  * has no inference env, so an install that never sets the two shared-env
  * keys sees today's behaviour. `export -f` means the post-exit

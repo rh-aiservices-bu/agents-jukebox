@@ -417,8 +417,10 @@ longer the runtime shape source — it is the seed and the fallback:
   `/^[a-z]+$/` and ≤ 64 characters, `argv[0]` not a login-shell word, a bash
   reserved word or a builtin that would shadow, replace or block the harness)
   is the argv the tmux bootstrap runs; empty, a missing row, or an unusable
-  value falls back to the compiled `HARNESS_CLI` word (one warning for the
-  unusable case; a store error still fails the attach as `internal`). The
+  value falls back to the compiled `HARNESS_CLI` word (one warning per
+  bootstrap for the unusable case — the presence collector re-checks the same
+  value on every manifest sweep and currently warns on each sweep; tracked in
+  #262; a store error still fails the attach as `internal`). The
   read happens only when a fresh session is bootstrapped, so a catalog edit
   reaches the agent's next fresh terminal, not a live pane.
 - 9.4: a non-NULL `profile_template` is the base of the relayed provider

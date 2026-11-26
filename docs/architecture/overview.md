@@ -260,7 +260,7 @@ matters for anything that *does* have Unix write permission under it
 | `agents/presence/` | OSC 7501 tap parser, per-agent poll collector, read-time presence resolver (#201), the herdr-derived screen-manifest rule packs + evaluator as the fallback tier when the OSC tier is stale (#202); both tier writers CASE-guard the shared `agent_status.last_activity_at` state-word-change stamp the resolver projects (#204) |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
 | `credentials/` | Relay to providers, per-harness platform-profile composition (`profiles.ts`, pure), its regeneration (`refresh.ts`, #191 — the admin catalog-template PUT hook and the `credential-profiles` ops converge, content-compared against the live profile with its live `resourceVersion`) and the derived `needsReEntry` marker on the credential list, log scrubbing; the admin network ceiling enforced on credential hosts — create-time validation + compose-time all-or-nothing attach (#177; live-probe verdict: the provider profile governs connect-time egress on 0.1.5, so these console-side checks ARE the ceiling enforcement, ADR-012) |
-| `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake; the ticket consume is bounded at 2 s and fails closed with the raw 401, #101), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness's effective catalog `defaultCommand` — else the compiled `HARNESS_CLI` word — on first attach (#69, in the agent's `HOME`, #81; #198), re-asserting the stored words and falling back with one warning on an unusable value; the presence collector compares `pane_current_command` against the same effective `argv[0]` (the shared `agents/presence/shell-commands.ts` tables also name the words the read path refuses); the live-revocation registry (`revocation.ts`, #150) |
+| `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake; the ticket consume is bounded at 2 s and fails closed with the raw 401, #101), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness's effective catalog `defaultCommand` — else the compiled `HARNESS_CLI` word — on first attach (#69, in the agent's `HOME`, #81; #198), re-asserting the stored words and falling back (one warning per bootstrap; the presence path's per-sweep re-check currently warns on every sweep for an unusable row — tracked in #262) on an unusable value; the presence collector compares `pane_current_command` against the same effective `argv[0]`, a comparison that cannot match today because every agent pane reports `bash` (the multi-command wrapper), so `harness_panes` stays 0 and the annotation is dead — tracked in #262 (the shared `agents/presence/shell-commands.ts` tables also name the words the read path refuses); the live-revocation registry (`revocation.ts`, #150) |
 | `admin/` | Catalog — the four CRUD routes (create only for a key the boot seed does not own, delete refused while agents reference it, #90/#199), the admin-only `updatedBy` provenance (#194) and a `profileTemplate` change that regenerates that harness's existing credential profiles in the same PUT (#191) — global network policy, the per-agent advanced policy panel (report + override), shared providers and volumes, quotas (the three limits, #94/#143), and the Administration page's cross-owner *Kept volumes* panel (its routes live in `agents/`, #143) |
 | `shutdown.ts` | Cross-cutting: the SIGTERM/SIGINT handler (bounded drain, force-exit on overrun, #180) and `SHUTDOWN_GRACE_MS` — registered by `index.ts` after the listener is up |
 
@@ -373,16 +373,21 @@ providers"); sandbox templates no longer exist (#80, ADR-014 amended);
 
 ## Audit logging
 
-Every state-changing `/api` mutation emits exactly one structured `audit`
-line after its change commits (ADR-015, #194): `{ audit: true, event,
-…target fields }` at `info` with `msg: 'audit'`. The actor rides the auth
-gate's child-logger binding (§ Console authentication below): every line a
+Every state-changing `/api` mutation that reaches its success path emits
+exactly one structured `audit` line after its change commits (ADR-015, #194):
+`{ audit: true, event, …target fields }` at `info` with `msg: 'audit'`. The
+actor rides the auth gate's child-logger binding (§ Console authentication
+below): every line a
 handler writes — and Fastify's own completion line — carries `actor` (the
 Keycloak `sub`), `actorName` (the session username) and `admin`. A refused
 write emits nothing: its 4xx answer and its existing warn/error lines stand.
-The one documented exception is a **committed** revoke whose live apply
-failed (`network.revoke` — the stored row is deleted before the apply, so
-the revocation is durable even when the sandbox still holds the rule).
+A **committed** revoke whose live apply failed still audits (`network.revoke`
+— the stored row is deleted before the apply, so the revocation is durable
+even when the sandbox still holds the rule): it is the one committed
+mutation that audits a non-2xx answer. Two agent routes commit and then
+answer 502 before their success path — `PUT /api/agents/:id/config` (apply
+failed) and `POST /api/agents/:id/recreate` (create failed) — so they emit
+nothing today; tracked in #263.
 
 | Event | Route | Target fields |
 |---|---|---|

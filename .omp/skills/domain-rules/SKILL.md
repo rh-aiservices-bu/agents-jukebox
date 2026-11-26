@@ -53,9 +53,10 @@ finding.
 
 ## 4. Nothing unauthenticated (ADR-011, invariant 4)
 
-Every `/api/*` route except `/api/health` and `/api/auth/*`, and every
-`/term` websocket upgrade, requires the Keycloak session (session JWT or
-single-use ticket). Backend-to-gateway uses the service credential.
+Every `/api/*` route except `/api/health`, `/api/ready` (#182) and
+`/api/auth/*`, and every `/term` websocket upgrade, requires the Keycloak
+session (session JWT or single-use ticket). Backend-to-gateway uses the
+service credential.
 
 **Check:** new routes register `authenticate` (or `requireAdmin`); the
 websocket rejects before upgrade; no anonymous path to the gateway in UI,

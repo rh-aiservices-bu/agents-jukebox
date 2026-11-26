@@ -15,9 +15,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   with no catalog row, and the delete confirmation surfaces the
   `harness_in_use` refusal plus the boot-seed semantics (#199, M17).
 - audit trail: every unsafe `/api` route emits exactly one structured
-  `audit` line after its mutation commits — 25 events, two exemptions
-  (`/api/auth/logout`, `/term` ticket mint), the acting user bound on the
-  request's child logger by the auth gate (`actor`, `actorName`, `admin`);
+  `audit` line on its success path, after its mutation commits — 25 events,
+  two exemptions (`/api/auth/logout`, `/term` ticket mint; two agent routes
+  that commit and then answer 502 before their success path emit nothing
+  today — #263), the acting user bound on the request's child logger by the
+  auth gate (`actor`, `actorName`, `admin`);
   `harnesses.updated_by` (migration `017`) exposed as `updatedBy` on the
   admin list and shown on the catalog card; a route↔event coverage test
   keeps the vocabulary total (#194, M17).
@@ -245,6 +247,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- administration: the harness catalog's `harness_in_use` delete refusal now
+  names the only possible remedies — delete the referencing agents or disable
+  the harness. An agent's harness is fixed at create time, so "move them" was
+  advice the API cannot follow (#199, M17).
 - administration: the empty harness catalog no longer blames the database
   migration. A missing row means it was deleted after startup (or the boot
   seed did not run); a console restart re-creates missing keys from the

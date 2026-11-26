@@ -7,8 +7,12 @@ absent or invalid; see [`overview.md`](overview.md#console-authentication)).
 Unsafe methods (`POST`, `PATCH`, `PUT`, `DELETE`) additionally need
 `Origin` equal to `AUTH_PUBLIC_URL`, or `Sec-Fetch-Site: same-origin`
 when no `Origin` header is sent (403 `origin_mismatch` otherwise). Every
-unsafe route emits exactly one structured `audit` line after its mutation
-commits — see [`overview.md`](overview.md#audit-logging).
+unsafe route emits exactly one structured `audit` line on its success path,
+after its mutation commits — 25 events plus the two documented exemptions
+(logout, term-ticket mint); a refused write emits nothing, and a route that
+commits and then answers 502 before its success path emits nothing today
+(`PUT /api/agents/:id/config`, `POST /api/agents/:id/recreate`) — a known
+gap tracked in #263; see [`overview.md`](overview.md#audit-logging).
 
 Every non-2xx response has the body `{ "error": { "code": "...",
 "message": "..." } }`. Agent ids are lowercase UUIDs
@@ -1148,10 +1152,13 @@ Success: 200 `HarnessCatalogEntry[]` (`packages/shared/src/harness-catalog.ts`):
 `key`, `displayName` (null = show the key), `image` (the invariant-5
 `name:tag@sha256:<digest>` pin), `tag`/`digest` (metadata parsed from the
 pin), `defaultCommand` (empty = the shared `HARNESS_CLI` fallback; otherwise the
-argv the `/term` bootstrap runs when its first word is a bare CLI word that
-is neither a shell reserved word nor a builtin that would shadow, replace or
-block the harness — the first word also keys the CLI shim and the presence
-pane-command annotation; anything else falls back to the compiled CLI word),
+argv the `/term` bootstrap runs when it holds at most 16 bare lowercase words
+of at most 64 characters each and its first word is neither a login-shell word
+(`bash`/`sh`/`zsh`/`dash`/`fish`) nor a shell reserved word nor a builtin that
+would shadow, replace or block the harness; the first word also keys the CLI
+shim, and the presence collector's pane-command annotation compares the same
+`argv[0]` — which cannot match today, because every agent pane reports `bash`
+(tracked in #262); anything else falls back to the compiled CLI word),
 `cpu`/`memory` (the limits the inline create spec composes, #90's 8.4
 read), `volumeSize` (null = the `agentVolumes.size` fallback; a non-null
 value is that harness's new-agent volume size, #94/#190),
@@ -1186,10 +1193,13 @@ characters), `tag`/`digest` (default: parsed from `image`; `digest` is the bare 
 lowercase hex characters), `defaultCommand`
 (≤ 16 bare lowercase CLI words with no per-word length bound, stored as
 sent — the write path does not screen the first word: a value whose first
-word is a shell reserved word or a builtin that would shadow, replace or
-block the harness is accepted and stored, and the `/term` read path rejects
-it, or any word longer than 64 characters, then runs the compiled
-`HARNESS_CLI` word instead with one warning),
+word is a login-shell word (`bash`/`sh`/`zsh`/`dash`/`fish`), a shell
+reserved word or a builtin that would shadow, replace or block the harness
+is accepted and stored, and the `/term` read path rejects it, or any word
+longer than 64 characters, then runs the compiled
+`HARNESS_CLI` word instead — one warning per bootstrap on that read path;
+the presence collector re-checks the same value on every manifest sweep and
+currently warns on each sweep for an unusable row, tracked in #262),
 `volumeSize` (`Mi`/`Gi`/`Ti`, or null),
 `enabled` (default true), `profileTemplate`, `exposedPort` (integer
 1..65535, or null) and `serviceName` (≤ 63 characters, or null).
@@ -1649,9 +1659,12 @@ gets no in-band `error` frame and leaves no error record (only `debug`
 lines), and a session that fails after attaching emits one error record,
 not two. When no tmux server exists for the sandbox, the bootstrap starts
 the harness catalog's effective `defaultCommand` (a non-empty row value whose
-first word is neither a shell reserved word nor a builtin that would shadow,
-replace or block the harness, else the compiled `HARNESS_CLI` word; an unusable
-stored value falls back with one warning), read at bootstrap only — an
+first word is neither a login-shell word (`bash`/`sh`/`zsh`/`dash`/`fish`) nor
+a shell reserved word nor a builtin that would shadow, replace or block the
+harness, else the compiled `HARNESS_CLI` word; an unusable stored value falls
+back with one warning per bootstrap, and the presence collector's per-sweep
+re-check of the same value warns on every sweep today — tracked in #262),
+read at bootstrap only — an
 attach to an existing session never re-reads it, so a catalog edit reaches
 the next fresh session. The lookup-timeout 503 is distinct from the mint route's 503
 `auth_unavailable`; both 503s are distinct rejections on the same raw

@@ -8,10 +8,14 @@ Status: decided (2026-11-26, M17) · implements #194 · builds on ADR-011
 The console could not answer "who deleted or changed X". The gateway is
 reached through ONE service principal (#145), so the gateway-side history
 (#93) can never name the console user behind an operation, and the database
-recorded a principal only in three places: `quotas.updated_by`,
-`global_network_policy.updated_by` and `agent_approved_rules.approved_by`.
-Every other write — agent CRUD, lifecycle, credentials, shares, the shared
-registries, the harness catalog — left no durable WHO record. The
+recorded a principal in six columns: `quotas.updated_by`,
+`global_network_policy.updated_by`, `agent_approved_rules.approved_by`,
+`agent_policy_overrides.created_by` (migration `011`) and
+`shared_providers.created_by` / `shared_volumes.created_by` (migration
+`012`). Those creates carried a durable WHO record, but their deletes did not
+(a hard delete leaves no row); every other write — agent CRUD, lifecycle,
+credentials, shares, the harness catalog — left no durable WHO record at
+all. The
 deployment already ships pino records into the platform log pipeline
 (shipped, indexed and retained outside the product), so the missing piece
 is the event vocabulary and the actor, not a new store.
@@ -31,20 +35,25 @@ is the event vocabulary and the actor, not a new store.
 
 ## Decision
 
-- **One line per committed mutation.** `apps/backend/src/audit.ts` owns the
-  vocabulary: `AUDIT_EVENTS` — 25 dotted event names, one per unsafe `/api`
-  route minus the two exemptions. `auditWrite(req, event, fields)` emits
+- **One line per committed mutation on its success path.** `apps/backend/src/audit.ts`
+  owns the vocabulary: `AUDIT_EVENTS` — 25 dotted event names, one per unsafe
+  `/api` route minus the two exemptions. `auditWrite(req, event, fields)` emits
   `{ audit: true, event, …target fields }` at `info` with `msg: 'audit'`.
   Fields are names, keys, ids, counts, booleans and outcomes only:
   `AuditValue` makes an object literal a compile error, so a request body
   or a whole entity cannot reach a line (invariant 3). Reserved keys
   (`audit`, `event`) are written last so a malformed field can never forge
   them.
-- **Success only, after the commit.** A refused write emits nothing; its
-  4xx answer and existing warn/error lines stand. The ONE documented
-  exception is a committed revoke whose live apply failed
-  (`network.revoke`): the stored row is deleted before the compose/apply,
-  so the revocation is durable even when the sandbox still holds the rule.
+- **After the commit, on the success path.** A refused write emits nothing;
+  its 4xx answer and existing warn/error lines stand. A committed revoke
+  whose live apply failed still audits (`network.revoke`): the stored row is
+  deleted before the compose/apply, so the revocation is durable even when
+  the sandbox still holds the rule — the one committed mutation that audits
+  a non-2xx answer. Two agent routes commit and then answer 502 before their
+  success path — `PUT /api/agents/:id/config` (apply failed) and
+  `POST /api/agents/:id/recreate` (create failed) — so they emit nothing
+  today; they are not a sanctioned exception, and the gap is tracked in
+  #263.
 - **The actor is the request's child logger.** After `authenticate`
   succeeds, the auth gate rebinds BOTH `request.log` and `reply.log` to one
   child carrying `{ actor: sub, actorName: username, admin }`. Every
