@@ -569,8 +569,8 @@ delete it manually to fully tear down a release. The migration step
 alone is safe under multiple pods: the migration runner serialises on
 a Postgres advisory lock, so the first console pod to reach
 `runMigrations` wins and the rest no-op — this does not lift the
-`replicaCount: 1` requirement from [§ Console topology](#console-topology)
-(#101), which is about `#179`'s in-process locks, the per-pod revocation
+`replicaCount: 1` requirement from [§ Console topology](#console-topology),
+which is about `#179`'s in-process locks, the per-pod revocation
 registry and the per-pod socket caps — not migrations; `/term` tickets are
 shared now (`#101`, `016`). The first console pod may restart a few times
 until PostgreSQL's readiness probe passes — this is expected, not a
@@ -915,7 +915,12 @@ SELECT count(*) FROM agent_shares WHERE principal_type = 'group' AND principal N
 from the old row (`name` → `/name` is the least-privilege reading) and
 must be re-shared. A member of a nested
 `…/agents-jukebox-admins` is not an admin, and a share to `/devs`
-matches only the exact claim `/devs`.
+matches only the exact claim `/devs`. The assertion cannot see
+everything, though: pre-existing *path-shaped but invalid* group
+principals (`//devs`, `/devs/`, …) survive `015` as dead shares — the
+`LIKE '/%'` CHECK passes them, no Keycloak claim is ever equal to them,
+and because they start with `/` the `NOT LIKE '/%'` count above still
+returns `0` with the rows in place — so re-share them too.
 
 ### Revert
 
@@ -1480,12 +1485,12 @@ signed JWT (HS256, `iss=agents-jukebox`, `aud=agents-jukebox-session`),
 default lifetime 8 h (`AUTH_SESSION_HOURS`, range 1..24), with no refresh
 and no server-side revocation list — expiry forces re-login
 (`adrs/ADR-011-users-ownership-sharing-admin.md:82-86`;
-`apps/backend/src/auth/session.ts:5-7`;
-`apps/backend/src/auth/config.ts:90-92`; `deployment.md` § Console login,
+`apps/backend/src/auth/session.ts:6-7`;
+`apps/backend/src/auth/config.ts:96-99`; `deployment.md` § Console login,
 `console.auth.sessionHours`). The
 claims carry the user's `sub` and `groups`
-(`apps/backend/src/auth/session.ts:11-16`), and admin is computed per
-request from the `groups` claim (`isAdmin` `:18-20`; `callerFromRequest`
+(`apps/backend/src/auth/session.ts:16-24`), and admin is computed per
+request from the `groups` claim (`isAdmin` `:30-32`; `callerFromRequest`
 `apps/backend/src/agents/access.ts:286-295`). So a departed **admin**
 keeps admin rights — including the Agents page's owner filter and every
 agent — until the session expires, and an ordinary departed user can
@@ -1495,8 +1500,9 @@ session window or use the hard stop below.
 
 **Hard stop (every session re-logs in).** Rotate the console's
 session-signing Secret (`console.auth.sessionSecret.{secretName,secretKey}`,
-the `AUTH_SESSION_SECRET_PATH` key — `apps/backend/src/auth/config.ts:84-88`;
-mount `infra/helm/agents-jukebox/templates/console-deployment.yaml:356-364`).
+the `AUTH_SESSION_SECRET_PATH` key — `apps/backend/src/auth/config.ts:90-94`;
+mount `infra/helm/agents-jukebox/templates/console-deployment.yaml:376-384`,
+volume mount `:317-319`).
 The canonical rotation command is in
 [§ Full-path group claims cutover](#session-secret-rotation) (one
 command in this file, not two). It is read once at process start
@@ -1514,7 +1520,7 @@ Keycloak admin console under Users → the user → ID; the cards also print
 filter is an exact match and applies to the `total`/truncation notice
 (`docs/architecture/api.md` § `GET /api/agents`), so the filtered count is
 the inventory. A truncated notice means more than `AGENTS_LIST_MAX` (500,
-`packages/shared/src/agents.ts:111`) are owned: delete the batch shown,
+`packages/shared/src/agents.ts:131`) are owned: delete the batch shown,
 then re-apply the filter — deleted agents drop out of the next filtered
 read.
 

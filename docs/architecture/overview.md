@@ -459,10 +459,28 @@ amendment; realm setup in
 
 Once the ticket is consumed and the handshake completes, the bridge
 target (`/term/<agentId>`) speaks the JSON-over-websocket frame
-protocol. The `ticket` query param is the only
-one read; everything else needed for routing comes from the path and the
-consumed ticket's binding. Presence evidence rides the tap file, never
-the term socket — the frame protocol is unchanged (#201).
+protocol. The `ticket` query param is the only authentication input read;
+everything else needed for routing comes from the path and the consumed
+ticket's binding. Two legacy geometry params (`cols`, `rows`) are also
+parsed for the initial PTY size (`parseGeometryParam`,
+`term/term.ts:671-672`; absent → `0`, the SDK's "server default"), but
+the shipped SPA sends only `ticket` and sizes the PTY with its first
+`resize` frame, so they add no routing or authorization input. Presence
+evidence rides the tap file, never the term socket — the frame protocol
+is unchanged (#201).
+
+Before the first frame flows, the bridge bootstraps the session (the
+tmux-ensure steps, then the interactive attach). That phase is abortable
+(#105): a client that leaves during it — a `close`/`error` before the
+attach settles — gets **no** in-band `error` frame and leaves **no**
+error record; the abort seam stops the gateway calls it already started
+and skips the ones it has not, and the abandonment shows up only as
+`debug` lines (`term attach abandoned: …`). Nothing is retried
+server-side; the client's next attempt mints a fresh ticket. A session
+that fails *after* it attached keeps the ordinary contract (in-band
+`error`, then `1011`) and emits exactly **one** error record: the `done`
+observer and the output pump both see the same failure and a per-session
+latch logs it once (#105).
 
 Client → server frames:
 

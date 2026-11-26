@@ -786,9 +786,11 @@ facade, run inside the backend pod):
   19 normal `/term` detaches (qwen 4, codex 12, claude 3) emitted the
   `term session done (socket closed)` message at level ERROR (50) with
   the error normalized to `canceled` and an 11-line stack, within
-  67–111 ms of its own detach. `apps/backend/src/term/term.ts:606-608`
+  67–111 ms of its own detach. `apps/backend/src/term/term.ts:748-755`
   logs a rejected `session.done` as an error even for an expected
-  cancellation. This is a baseline, not a fix and not an exhaustive log
+  cancellation (as observed at rev 32; #105 later reclassified the
+  bridge's own `canceled` to `debug` and latched the record to one). This
+  is a baseline, not a fix and not an exhaustive log
   review; [#122](https://github.com/rh-aiservices-bu/agents-jukebox/issues/122)
   stays open.
 - **A share revoked between ticket mint and WS upgrade is caught at

@@ -6,10 +6,11 @@ History lives in git and `CHANGELOG.md`; durable facts in
 
 Updated: 2026-11-26. **0.5.0 is the released version** (`main` @
 `cac6ae0a`, tag `v0.5.0`). `dev` @ `b08a7644`. **M16 — Identity &
-session security** (milestone #19) is **implemented and accepted on
-`milestone/m16-identity-session` @ `d4110257` — local only, not pushed**:
-five issues, five squashes, all five reviewed, verified and ACCEPTED with
-status comments posted.
+session security** (milestone #19) is **implemented and accepted at
+`d4110257`, docs commits on top** (`9e527381` the M16 docs sync;
+`milestone/m16-identity-session` — local only, not pushed**: five issues,
+five squashes, all five reviewed, verified and ACCEPTED with status
+comments posted.
 
 | Issue | Delivered | Commit |
 |---|---|---|

@@ -1615,7 +1615,11 @@ per-user bound only, ADR-011; a closed socket frees its slot). The ticket
 consume itself is bounded at 2 s (`TICKET_LOOKUP_TIMEOUT_MS`, #101): a
 consume that rejects or does not settle by then answers the same raw 401
 `unauthenticated` as a missing ticket — no new code, and never a hang.
-The lookup-timeout 503 is distinct from the mint route's 503
+Inside the socket, the tmux-ensure bootstrap and the interactive attach
+are abortable (#105): a client that leaves before the attach settles
+gets no in-band `error` frame and leaves no error record (only `debug`
+lines), and a session that fails after attaching emits one error record,
+not two. The lookup-timeout 503 is distinct from the mint route's 503
 `auth_unavailable`; both 503s are distinct rejections on the same raw
 path. Malformed requests
 and a peer gone during the re-check are dropped without a response. A
