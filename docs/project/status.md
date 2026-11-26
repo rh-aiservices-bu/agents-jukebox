@@ -7,8 +7,9 @@ History lives in git and `CHANGELOG.md`; durable facts in
 Updated: 2026-11-26. **0.5.0 is the released version** (`main` @
 `cac6ae0a`, tag `v0.5.0`); the version surfaces stay there until M20.
 `dev` @ `7e50ceb0`. **M17 — Administration depth & audit** (milestone 20)
-is **done on `milestone/m17-administration-audit` @ `77d1a039`**
-(eight squashes over `dev`), tree clean, **not pushed**: it awaits the
+is **done on `milestone/m17-administration-audit` @ `57f37ff1`**
+(eight issue squashes over `dev` + the docs sync `3c0cd166` + the drift
+corrections `4fa321fc`/`57f37ff1`), tree clean, **not pushed**: it awaits the
 owner's push/PR decision and the PR's `postgres:16` CI job. M16 is merged
 into `dev` (`5fdc183b`); its live rows are still pending (below).
 
@@ -23,7 +24,9 @@ into `dev` (`5fdc183b`); its live rows are still pending (below).
 | #197 | Invariant 5 amended to the enforced rule: one catalog entry per harness key, always `<registry>/<repo>:<tag>@sha256:<digest>`; two keys may share an image; never bundle harnesses; the registry is an administrator's choice (private mirror legitimate); shipped defaults are the five `quay.io/guimou/<box>` seeds; a catalog image change is security-relevant and audited. ADR-010 amendment, `overview.md`, the domain-rules skill §5 and CHANGELOG in lock-step | `0be9e055` |
 | #156 | **Owner-attended, not run.** The operator CLI runbook read path (pinned `openshell` CLI, gateway CA as trust anchor, OIDC device login, `list`/`get` without a TLS override, plus a negative control) is prepared; the deliverables are the sanitized table on the issue and one `lessons.md` bullet amending the old `--gateway-insecure` note. No product code | — |
 
-Gate on the integrated head (`verify-m17-final.md`, `77d1a039`):
+Gate on the integrated code head (`verify-m17-final.md`, `77d1a039`; the
+docs sync and drift-correction commits after it re-ran markdownlint, the
+link sweep, `git diff --check` and the frontend gate):
 typecheck 3/3; shared 107, frontend 615, backend 1928 passed, 0 failed,
 **152 DB-gated skips** across the 13 `describeWithDatabase` suites; biome
 on every changed code path, `markdownlint-cli2` on the 9 changed `.md`,
@@ -91,6 +94,14 @@ PR draft `.omp/plans/m17-pr.md`.
 
 ## Not verified / open debt
 
+- **#263** — two routes commit and then answer 502 before their success
+  path logs (`PUT /api/agents/:id/config` apply-failed, `POST
+  /api/agents/:id/recreate` failed-create), so those committed mutations
+  have no audit line today; ADR-015's rule is worded to the current
+  success-only behavior. Decided in #263: emit or document as exceptions.
+- **#262** — an unusable catalog `defaultCommand` warns on every presence
+  sweep per running agent, and the pane-command annotation can never match
+  (every agent pane reports `bash`); the docs state both.
 - **#255** — the confidential console client's Basic auth with a
   reserved-character secret is unit-covered but never exercised against a
   live RHBK (dev-install cannot configure a confidential console client).
