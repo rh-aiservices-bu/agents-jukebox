@@ -10,6 +10,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- administration: the harness catalog can add (re-create a missing key) and
+  delete rows from the UI; the create modal offers only the fixed five keys
+  with no catalog row, and the delete confirmation surfaces the
+  `harness_in_use` refusal plus the boot-seed semantics (#199, M17).
 - audit trail: every unsafe `/api` route emits exactly one structured
   `audit` line after its mutation commits — 25 events, two exemptions
   (`/api/auth/logout`, `/term` ticket mint), the acting user bound on the
@@ -222,6 +226,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- administration: the empty harness catalog no longer blames the database
+  migration. A missing row means it was deleted after startup (or the boot
+  seed did not run); a console restart re-creates missing keys from the
+  compiled defaults, and the new Add harness action re-creates one on demand
+  (#199, M17).
 - admin: the global network policy form no longer loses or silently commits
   work (#186, M17). The allowlist draft survives an open/allowlist toggle (the
   PUT still carries `allowedHosts: []` in open mode), Save is disabled until

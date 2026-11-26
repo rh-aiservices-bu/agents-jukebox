@@ -2,15 +2,33 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { stubApi } from '../test/api';
 import { makeHarnessEntry } from '../test/fixtures';
-import { HarnessEditModal } from './HarnessEditModal';
+import { HarnessEditModal, type HarnessEditModalTarget } from './HarnessEditModal';
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function renderModal(onSaved = vi.fn(), onClose = vi.fn()) {
-  render(<HarnessEditModal entry={makeHarnessEntry()} onClose={onClose} onSaved={onSaved} />);
+function renderModal(
+  target: HarnessEditModalTarget = { kind: 'edit', entry: makeHarnessEntry() },
+  onSaved = vi.fn(),
+  onClose = vi.fn(),
+) {
+  render(<HarnessEditModal target={target} onClose={onClose} onSaved={onSaved} />);
   return { onSaved, onClose };
+}
+
+const CREATED_PIN = `quay.io/guimou/ompbox:1@sha256:${'b'.repeat(64)}`;
+
+function fillValidCreateForm(): void {
+  fireEvent.change(screen.getByLabelText('Image', { exact: false }), {
+    target: { value: CREATED_PIN },
+  });
+  fireEvent.change(screen.getByLabelText('CPU limit', { exact: false }), {
+    target: { value: '2' },
+  });
+  fireEvent.change(screen.getByLabelText('Memory limit', { exact: false }), {
+    target: { value: '4Gi' },
+  });
 }
 
 describe('HarnessEditModal', () => {
@@ -156,5 +174,63 @@ describe('HarnessEditModal', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(onClose).toHaveBeenCalled();
     expect(mock.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0);
+  });
+
+  it('create mode POSTs the CreateHarnessRequest for the selected key', async () => {
+    const saved = makeHarnessEntry({ key: 'qcbox' });
+    const mock = stubApi({ 'POST /api/admin/harnesses': { status: 201, body: saved } });
+    const { onSaved } = renderModal({ kind: 'create', keys: ['ompbox', 'qcbox'] });
+    expect(screen.getByText('Add harness')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Key' }));
+    fireEvent.click(await screen.findByRole('option', { name: 'qcbox' }));
+    fillValidCreateForm();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(saved));
+
+    const call = mock.mock.calls.find(([, init]) => init?.method === 'POST');
+    expect(call?.[0]).toBe('/api/admin/harnesses');
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({
+      key: 'qcbox',
+      displayName: null,
+      image: CREATED_PIN,
+      tag: null,
+      digest: null,
+      defaultCommand: [],
+      cpu: '2',
+      memory: '4Gi',
+      volumeSize: null,
+      enabled: true,
+      profileTemplate: null,
+    });
+  });
+
+  it('create mode blocks an empty form (image/CPU/memory) and sends nothing', async () => {
+    const mock = stubApi({});
+    const { onSaved } = renderModal({ kind: 'create', keys: ['ompbox'] });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText('Enter the pinned image reference.')).toBeInTheDocument();
+    expect(screen.getByText('Enter the CPU limit.')).toBeInTheDocument();
+    expect(screen.getByText('Use a size such as 4Gi.')).toBeInTheDocument();
+    expect(mock.mock.calls).toHaveLength(0);
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+
+  it('create mode shows a server refusal (409 harness_exists) and stays open', async () => {
+    stubApi({
+      'POST /api/admin/harnesses': {
+        status: 409,
+        body: { error: { code: 'harness_exists', message: 'a catalog row already exists' } },
+      },
+    });
+    const { onSaved } = renderModal({ kind: 'create', keys: ['ompbox'] });
+    fillValidCreateForm();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(
+      await screen.findByText(
+        'A catalog row for this harness already exists. Close this dialog to see and edit it.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(onSaved).not.toHaveBeenCalled();
   });
 });
