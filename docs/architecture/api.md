@@ -36,7 +36,7 @@ anything else, in this order:
 | id malformed, or unknown | 404 `agent_not_found` | 404 `agent_not_found` |
 | owner (`ownerSub === sub`), admin or not | ok, role `owner` | ok, role `owner` |
 | admin, not owner (shared or not) | ok, role `admin` | ok, role `admin` |
-| shared by a `user` share on `sub` or a `group` share on a session group, not admin | ok, role `shared` | **403 `agent_owner_required`** |
+| shared by a `user` share on `sub` or a `group` share equal to one session group's **full path** (#196), not admin | ok, role `shared` | **403 `agent_owner_required`** |
 | stranger (none of the above) | **404 `agent_not_found`** | **404 `agent_not_found`** |
 | unauthenticated | 401 `unauthenticated` (global gate, before the handler) | same |
 
@@ -179,11 +179,11 @@ Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner: false })
 Success: 200 `AgentDetail`. The detail may also carry `presence`
 (M12 #201, the same three-state contract as the list above). The
 `shares` list is returned in full
-(every principal's `sub`/group name and `grantedBy`) to every role
-that can read it, owner and admin and shared alike — a shared
+(every principal's `sub` or full group path and `grantedBy`) to every
+role that can read it, owner and admin and shared alike — a shared
 principal sees who else the agent is shared with, not just their own
 grant. Accepted for now (collaborators already share the volume,
-credentials and live session; subs and group names are opaque or
+credentials and live session; subs and group paths are opaque or
 already Keycloak-visible); a future consumer that resolves subs to
 display names should only resolve subs already present in a share
 list the caller can read, so this does not turn into a lookup of
@@ -850,20 +850,34 @@ Mints a single-use, 30 s ticket bound to this agent id and the caller's
 principal snapshot (`sub`, groups, admin flag at mint time), for the
 SPA to open `/term/:agentId?ticket=…` (see
 [`overview.md`](overview.md#console-authentication) and its § Terminal
-frame protocol). Authorization resolves before anything agent-dependent
+frame protocol). The store is PostgreSQL-backed (the shared `term_tickets`
+table, migration `016`) and the ticket is persisted only as
+`sha256(ticket)` — the plaintext appears in this response and nowhere
+else. Any console replica can consume it exactly once (one atomic
+`DELETE … RETURNING`), and a console restart does not lose it.
+Authorization resolves before anything agent-dependent
 (D2): a stranger or malformed id never reaches the runtime status call.
-The request body is ignored (the SPA sends `{}`).
+The request body is not used — but it is validated: it must be absent or
+an empty JSON object.
 
-Request body: none (empty JSON object).
+Request body: none or `{}` — the route's only body schema declares
+`type: ['object', 'null']` with `additionalProperties: false` (#105), so
+an extra key, an array or a JSON string is `400 invalid_body`. The body
+is otherwise unused; it carries no field.
 
 Success: 200 `TermTicketResponse` — `{ ticket, expiresAt }`
-(`expiresAt` an ISO timestamp).
+(`expiresAt` an ISO timestamp, from the database clock).
 
-Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (malformed id,
-unknown agent, or a stranger); 409 `agent_not_running` (resolved and
-authorized, but `status !== 'running'` at mint time); 502
+Errors: 401; 403 `origin_mismatch`; 400 `invalid_body` (a body that is
+neither absent nor an empty JSON object, #105 — rejected before the
+handler, so before the per-user rate-limit bucket); 404
+`agent_not_found` (malformed id, unknown agent, or a stranger); 409
+`agent_not_running` (resolved and authorized, but `status !== 'running'`
+at mint time); 502
 `agent_runtime_failed` (the live status projection itself threw); 503
-`auth_unavailable` (tickets not configured for this deployment); 429
+`auth_unavailable` (tickets not configured for this deployment, **or the
+ticket-store write failed** — a transient database failure, logged once,
+never a 500); 429
 `rate_limited` (#184 — the caller's `sub`-keyed bucket, 30 mints per
 60 s, admins included; a refused one adds a `Retry-After` header in
 seconds and the body is the unified shape — the `x-ratelimit-*` headers
@@ -877,7 +891,11 @@ after the handshake if it is not (overview.md § Websocket).
 Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`.
 
 Request JSON: `{ shares: [{ principalType: 'user' | 'group', principal
-}] }` (`ReplaceSharesRequest`) — replaces the full share list.
+}] }` (`ReplaceSharesRequest`) — replaces the full share list. A `user`
+`principal` is a non-empty Keycloak `sub`; a `group` `principal` is a
+full Keycloak group path beginning with `/` (e.g. `/devs`, at most 255
+characters) — anything else is `400 invalid_shares`, with **no**
+normalization (no silent `/` prefix, #196).
 
 Success: 200 `{ shares }` (`ReplaceSharesResponse`).
 
@@ -1593,8 +1611,15 @@ fresh-row re-check has not finished within 5 s (#152), and 503
 `terminal_limit_reached` when a connection cap is full (#184 —
 `TERM_MAX_SOCKETS_PER_AGENT` per agent, admins included;
 `TERM_MAX_SOCKETS_PER_USER` per non-admin user, admins exempt from the
-per-user bound only, ADR-011; a closed socket frees its slot). The
-lookup-timeout 503 is distinct from the mint route's 503
+per-user bound only, ADR-011; a closed socket frees its slot). The ticket
+consume itself is bounded at 2 s (`TICKET_LOOKUP_TIMEOUT_MS`, #101): a
+consume that rejects or does not settle by then answers the same raw 401
+`unauthenticated` as a missing ticket — no new code, and never a hang.
+Inside the socket, the tmux-ensure bootstrap and the interactive attach
+are abortable (#105): a client that leaves before the attach settles
+gets no in-band `error` frame and leaves no error record (only `debug`
+lines), and a session that fails after attaching emits one error record,
+not two. The lookup-timeout 503 is distinct from the mint route's 503
 `auth_unavailable`; both 503s are distinct rejections on the same raw
 path. Malformed requests
 and a peer gone during the re-check are dropped without a response. A

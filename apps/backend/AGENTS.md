@@ -177,8 +177,14 @@
      ticket, wrong Origin, `resetAndDestroy()` mid-handshake, a hanging
      authorization lookup (deadline, late result, reset racing the
      rejection).
-- Tickets are in memory per pod (`auth/tickets.ts`, 30 s, single use,
-  deleted before the expiry check); more than one replica needs #101.
+- Tickets are shared now: `auth/tickets.ts` over the `term_tickets` table
+  (#101, migration `016`) stores only `sha256(ticket)` and the upgrade
+  consumes a row with one atomic `DELETE … RETURNING` — 30 s TTL, single
+  use across replicas, expired rows purged on every issue, no entry cap.
+  The consume is bounded at 2 s (`TICKET_LOOKUP_TIMEOUT_MS`): a
+  rejection, a timeout or a socket close answers the same raw 401 and a
+  late rejection is absorbed. One replica is still required — for #179's
+  in-process locks, the revocation registry and the socket caps.
   `TermTicketBinding` has the single variant `kind: 'agent'` (#81, #83):
   the agent id plus a snapshot of the minting principal (`sub`, groups,
   admin flag) for the upgrade's re-authorization.

@@ -64,15 +64,15 @@ describe('resolveAgentAccess', () => {
 
   it('returns shared for a matching group share', () => {
     const agent = makeAgent({ ownerSub: 'alice' });
-    const shares = [makeShare({ principalType: 'group', principal: 'team-a' })];
-    const principal: AgentPrincipal = { sub: 'carol', groups: ['team-a'] };
+    const shares = [makeShare({ principalType: 'group', principal: '/team-a' })];
+    const principal: AgentPrincipal = { sub: 'carol', groups: ['/team-a'] };
     expect(resolveAgentAccess(agent, shares, principal)).toBe('shared');
   });
 
   it('returns none for a stranger', () => {
     const agent = makeAgent({ ownerSub: 'alice' });
     const shares = [makeShare({ principalType: 'user', principal: 'bob' })];
-    const principal: AgentPrincipal = { sub: 'dave', groups: ['team-b'] };
+    const principal: AgentPrincipal = { sub: 'dave', groups: ['/team-b'] };
     expect(resolveAgentAccess(agent, shares, principal)).toBe('none');
   });
 
@@ -85,16 +85,29 @@ describe('resolveAgentAccess', () => {
 
   it('does not match a user share against a group name', () => {
     const agent = makeAgent({ ownerSub: 'alice' });
-    const shares = [makeShare({ principalType: 'user', principal: 'team-x' })];
-    const principal: AgentPrincipal = { sub: 'eve', groups: ['team-x'] };
+    const shares = [makeShare({ principalType: 'user', principal: '/team-x' })];
+    const principal: AgentPrincipal = { sub: 'eve', groups: ['/team-x'] };
     expect(resolveAgentAccess(agent, shares, principal)).toBe('none');
   });
 
   it('does not match a group share against a sub', () => {
     const agent = makeAgent({ ownerSub: 'alice' });
-    const shares = [makeShare({ principalType: 'group', principal: 'frank' })];
+    const shares = [makeShare({ principalType: 'group', principal: '/frank' })];
     const principal: AgentPrincipal = { sub: 'frank', groups: [] };
     expect(resolveAgentAccess(agent, shares, principal)).toBe('none');
+  });
+
+  // #196 — group shares match the exact full path only: a nested path the
+  // caller could mint under a managed group, and a legacy leaf name, both
+  // resolve to none.
+  it('group shares match the exact full path only (#196)', () => {
+    const agent = makeAgent({ ownerSub: 'alice' });
+    const shares = [makeShare({ principalType: 'group', principal: '/team-a' })];
+    expect(resolveAgentAccess(agent, shares, { sub: 'carol', groups: ['/team-x/team-a'] })).toBe(
+      'none',
+    );
+    expect(resolveAgentAccess(agent, shares, { sub: 'carol', groups: ['team-a'] })).toBe('none');
+    expect(resolveAgentAccess(agent, shares, { sub: 'carol', groups: ['/team-a'] })).toBe('shared');
   });
 });
 
@@ -240,11 +253,11 @@ describe('listAllAgents', () => {
 describe('listVisibleAgents', () => {
   it('limit is forwarded as LIMIT $3 after the visibility predicate', async () => {
     const fake = { query: vi.fn().mockResolvedValue({ rows: [] }) };
-    const principal: AgentPrincipal = { sub: 'alice', groups: ['team-a'] };
+    const principal: AgentPrincipal = { sub: 'alice', groups: ['/team-a'] };
     await listVisibleAgents(fake, principal, 3);
     const [text, params] = fake.query.mock.calls[0] as [string, unknown[]];
     expect(text.endsWith('ORDER BY a.created_at, a.id LIMIT $3')).toBe(true);
-    expect(params).toEqual(['alice', ['team-a'], 3]);
+    expect(params).toEqual(['alice', ['/team-a'], 3]);
   });
 
   it('limit absent -> no LIMIT clause', async () => {
@@ -275,7 +288,7 @@ describe('countAllAgents', () => {
 describe('countVisibleAgents', () => {
   it('uses the same visibility predicate as listVisibleAgents', async () => {
     const fake = { query: vi.fn().mockResolvedValue({ rows: [{ n: 2 }] }) };
-    const principal: AgentPrincipal = { sub: 'alice', groups: ['team-a'] };
+    const principal: AgentPrincipal = { sub: 'alice', groups: ['/team-a'] };
     const n = await countVisibleAgents(fake, principal);
     const [text, params] = fake.query.mock.calls[0] as [string, unknown[]];
     expect(text.startsWith('SELECT count(*)::int AS n FROM agents a')).toBe(true);
@@ -283,7 +296,7 @@ describe('countVisibleAgents', () => {
     expect(text).toContain("principal_type = 'user'");
     expect(text).toContain("principal_type = 'group'");
     expect(text).toContain('ANY($2::text[])');
-    expect(params).toEqual(['alice', ['team-a']]);
+    expect(params).toEqual(['alice', ['/team-a']]);
     expect(n).toBe(2);
   });
 

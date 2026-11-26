@@ -10,6 +10,7 @@ import {
   ENV_VALUE_CONTROL,
   ENV_VALUE_PLACEHOLDER,
   ENV_VALUE_TOO_LONG,
+  GROUP_PATH_INVALID,
   HOST_DUPLICATE,
   HOST_INVALID,
   HOST_REQUIRED,
@@ -79,10 +80,29 @@ describe('validatePrincipal', () => {
   it('rejects a control character', () => {
     expect(validatePrincipal('user', 'a\nb', [])).toBe(PRINCIPAL_CONTROL);
   });
+  // #196 — the group branch requires a full Keycloak path; the user branch
+  // stays unrestricted (a sub never starts with '/').
+  it('rejects a pathless group principal', () => {
+    expect(validatePrincipal('group', 'devs', [])).toBe(GROUP_PATH_INVALID);
+  });
+  it('accepts a full group path', () => {
+    expect(validatePrincipal('group', '/team-a', [])).toBeUndefined();
+  });
+  it('rejects a trailing slash and "/"', () => {
+    expect(validatePrincipal('group', '/team-a/', [])).toBe(GROUP_PATH_INVALID);
+    expect(validatePrincipal('group', '/', [])).toBe(GROUP_PATH_INVALID);
+  });
+  it('leaves user principals unrestricted', () => {
+    expect(validatePrincipal('user', 'devs', [])).toBeUndefined();
+  });
+  it('names the group path in the required message', () => {
+    expect(principalRequired('group')).toBe('Enter a group path.');
+  });
   it('rejects a duplicate of the same type, accepts the other type', () => {
     const existing: ShareGrantRequest[] = [{ principalType: 'user', principal: 'u1' }];
     expect(validatePrincipal('user', 'u1', existing)).toBe(principalDuplicate('user'));
-    expect(validatePrincipal('group', 'u1', existing)).toBeUndefined();
+    // #196 — the group branch still needs a full path to pass the shape rule.
+    expect(validatePrincipal('group', '/u1', existing)).toBeUndefined();
   });
   it('checks SHARES_FULL first, before any other rule', () => {
     const existing: ShareGrantRequest[] = Array.from({ length: 100 }, (_, i) => ({

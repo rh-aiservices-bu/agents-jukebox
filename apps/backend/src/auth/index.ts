@@ -14,8 +14,10 @@ export {
 export { type AuthStores, bindAuthStores } from './stores.js';
 export {
   createTicketStore,
+  hashTermTicket,
   type TermPrincipal,
   type TermTicket,
   type TermTicketBinding,
+  TICKET_TTL_MS,
   type TicketStore,
 } from './tickets.js';

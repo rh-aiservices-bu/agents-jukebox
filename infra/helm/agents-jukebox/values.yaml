@@ -86,11 +86,14 @@ console:
   # (optional, confidential-client) IdP client secret are NEVER values:
   # both ride existing-Secret references only (invariant 6), mounted
   # read-only at mountPath as session-secret / client-secret.
+  # adminGroup (AUTH_ADMIN_GROUP) must be a full Keycloak group path with a
+  # leading "/" — matching is exact, and the backend refuses to start
+  # otherwise (#196).
   auth:
     issuer: "" # e.g. https://keycloak.example.com/realms/agents-jukebox
     clientId: agents-jukebox-console
     publicUrl: "" # e.g. https://agents-jukebox-<namespace>.apps.<cluster> — origin only, no path
-    adminGroup: agents-jukebox-admins
+    adminGroup: /agents-jukebox-admins
     sessionHours: 8
     sessionSecret:
       secretName: agents-jukebox-session # oc create secret generic agents-jukebox-session --from-literal=session-secret="$(openssl rand -base64 48)"
@@ -245,20 +248,20 @@ shutdown:
   graceMs: 30000
 
 # Abuse bounds (#184): per-agent credential cap (CREDENTIAL_MAX_PER_AGENT,
-# 0 = the cap is disabled), terminal websocket caps per agent and per
+# 0 = the cap is disabled) and terminal websocket caps per agent and per
 # non-admin user (TERM_MAX_SOCKETS_PER_AGENT / TERM_MAX_SOCKETS_PER_USER,
-# admins exempt from the per-user bound only, ADR-011) and the in-memory
-# ticket map's bound with evict-oldest (TICKET_MAX_ENTRIES). The backend
-# fails loud on a non-integer (0 is valid ONLY for
-# CREDENTIAL_MAX_PER_AGENT). Per-pod in-memory state — correct while the
-# console runs one replica (#101). The lifecycle/ticket rate limits
-# (start/stop/recreate 10/min, ticket mint 30/min, 60 s per-user buckets)
-# are compiled-in constants, NOT tunable here.
+# admins exempt from the per-user bound only, ADR-011). The backend fails
+# loud on a non-integer (0 is valid ONLY for CREDENTIAL_MAX_PER_AGENT).
+# `/term` tickets are DB-backed now (#101: `term_tickets`, 30 s TTL, purge
+# on every mint) and have no tunable bound. The two socket caps are still
+# per-pod state — one reason the console runs one replica, beside #179's
+# in-process locks and the live-revocation registry. The lifecycle/ticket
+# rate limits (start/stop/recreate 10/min, ticket mint 30/min, 60 s
+# per-user buckets) are compiled-in constants, NOT tunable here.
 consoleLimits:
   credentialMaxPerAgent: 20
   termMaxSocketsPerAgent: 3
   termMaxSocketsPerUser: 8
-  ticketMaxEntries: 10000
 
 # Admin ceiling for agent egress (ADR-012 as amended; item 9.3). The
 # seed/fallback ceiling: the DB-backed global policy saved under
@@ -357,6 +360,41 @@ postgresql:
   externalUrlSecret:
     name: "" # existing Secret holding the full URL (used only when enabled=false)
     key: url
+  # Optional private CA (#107): an existing Secret NAME + key holding the CA
+  # the console's Node trust store loads via NODE_EXTRA_CA_CERTS, for an
+  # external PostgreSQL whose server certificate it signs (send
+  # `sslmode=verify-full` in the URL). Empty name = off; the in-cluster,
+  # TLS-less database needs nothing. NODE_EXTRA_CA_CERTS is process-global,
+  # so this CA also anchors the console's Keycloak HTTPS (token, JWKS) —
+  # only add a CA you trust for that; the gateway connection pins its own CA
+  # (console.openshell.caCrtPath). Quote both values in an overlay: Helm's
+  # values loader is YAML 1.1 and reads an unquoted `no`/`on`/`y` as a bool.
+  # Node reads it once at process start: after rotating the CA Secret,
+  # rollout-restart the console (docs/architecture/deployment.md § PostgreSQL).
+  caSecret:
+    name: "" # existing Secret NAME only; chart never templates it
+    key: ca.crt
+  # Ingress NetworkPolicy on the PostgreSQL pods (#100): 5432/TCP is
+  # admitted only from this release's console pod, so no other pod in the
+  # namespace (a sandbox supervisor, an operator's psql/job pod) can reach
+  # the database. On by default — defence in depth independent of the
+  # OpenShell sandbox policies; it adds no egress rule and selects only the
+  # PostgreSQL pods, so OpenShell's own policies are untouched. NOT the
+  # agent-egress ceiling — that is the top-level `networkPolicy.*`.
+  # Write `true`/`false` explicitly: Helm's values loader is YAML 1.1 and
+  # reads an unquoted `no`/`off`/`n` as false (a quoted "no" fails the
+  # render with the guard's named message).
+  # `oc port-forward` still reaches the database — Kubernetes NetworkPolicy
+  # does not evaluate node-originated traffic, and the kubelet injects the
+  # forward into the pod; live row R7a confirms it on the deploy cluster
+  # (OVN-Kubernetes), and a CNI that blocks it takes this same false +
+  # re-install. Set this false when another POD must reach it, then
+  # re-install — the dev-install recipe rewrites the values file, so a
+  # manual --set is erased on the next install. Rendered only when
+  # postgresql.enabled: an external database's network posture is the
+  # operator's.
+  networkPolicy:
+    enabled: true
 
 # OpenShift Route exposing the console: publicly-trusted edge
 # termination in front of the plain-HTTP console Service — the cluster

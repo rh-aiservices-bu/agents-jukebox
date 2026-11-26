@@ -48,12 +48,12 @@ export const SHARED_USER: SessionClaims = { sub: 'shared-sub', username: 'shared
 export const GROUP_MEMBER: SessionClaims = {
   sub: 'member-sub',
   username: 'member',
-  groups: ['team-a'],
+  groups: ['/team-a'],
 };
 export const STRANGER: SessionClaims = {
   sub: 'stranger-sub',
   username: 'stranger',
-  groups: ['team-b'],
+  groups: ['/team-b'],
 };
 
 interface StoredAgent {
@@ -1066,7 +1066,7 @@ export async function seedAgentFixture(
     agentA.id,
     [
       { principalType: 'user', principal: SHARED_USER.sub },
-      { principalType: 'group', principal: 'team-a' },
+      { principalType: 'group', principal: '/team-a' },
     ],
     OWNER.sub,
   );

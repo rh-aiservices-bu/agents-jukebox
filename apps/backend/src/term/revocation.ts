@@ -15,10 +15,11 @@
 // this read executes after the commit — a socket can never register
 // "behind" a revocation that already ran.
 //
-// Registry state is in memory per pod, like the ticket store: the console
-// runs one replica until #101 (overview.md § Console authentication). There
-// is no timer — the two checkpoints cover every access-relevant event a
-// single replica can observe.
+// Registry state is in memory per pod: `/term` tickets are shared now (#101,
+// `term_tickets`), but this registry and the per-agent/per-user socket caps
+// are still per pod — the console runs one replica (overview.md § Console
+// authentication). There is no timer — the two checkpoints cover every
+// access-relevant event a single replica can observe.
 import { TERM_CLOSE_REVOKED } from '@agents-jukebox/shared';
 import type { FastifyBaseLogger } from 'fastify';
 import type { WebSocket } from 'ws';

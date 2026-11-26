@@ -326,6 +326,21 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   is relayed from the user's rollback run output (2026-10-26, rev 30), not
   observed directly. See `docs/architecture/deployment.md` § Upgrading a
   release that rendered `repos-pvc`.
+- **Helm's values loader is YAML 1.1: `y`/`n`/`yes`/`no`/`on`/`off` in a
+  values *file* become booleans, silently (#107, verified on Helm 4.2.2).**
+  A generated values file with `caSecret: {name: no}` made the chart render
+  as if the key were unset (`$ca.name` was `false`), `name: on` rendered
+  `secretName: "true"`, and `key: y` rendered the env path as
+  `…/%!s(bool=true)`. `--set postgresql.caSecret.name=on` and any
+  double-quoted value render correctly. `yq`'s default style leaves exactly
+  those words unquoted (numbers, `null` and dates it does quote), so a
+  script that writes a values file must pin `style="double"` on such nodes —
+  the dev-install writer (`write_postgresql_ca_values`) does — and the
+  params layer refuses the words outright. The coercion happens in Helm's
+  loader **before** the template runs, so a chart-side guard cannot see it
+  (`no` reaches the template as an indistinguishable `false`); the guard
+  has to live in whatever writes the values file or in a validator that
+  sees the raw scalar.
 
 ## ccbox images
 
@@ -771,9 +786,11 @@ facade, run inside the backend pod):
   19 normal `/term` detaches (qwen 4, codex 12, claude 3) emitted the
   `term session done (socket closed)` message at level ERROR (50) with
   the error normalized to `canceled` and an 11-line stack, within
-  67–111 ms of its own detach. `apps/backend/src/term/term.ts:606-608`
+  67–111 ms of its own detach. `apps/backend/src/term/term.ts:748-755`
   logs a rejected `session.done` as an error even for an expected
-  cancellation. This is a baseline, not a fix and not an exhaustive log
+  cancellation (as observed at rev 32; #105 later reclassified the
+  bridge's own `canceled` to `debug` and latched the record to one). This
+  is a baseline, not a fix and not an exhaustive log
   review; [#122](https://github.com/rh-aiservices-bu/agents-jukebox/issues/122)
   stays open.
 - **A share revoked between ticket mint and WS upgrade is caught at

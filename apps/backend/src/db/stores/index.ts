@@ -140,4 +140,9 @@ export {
   SharedProviderMissingError,
   SharedRegistryConflictError,
 } from './shared-registry-store.js';
+export {
+  consumeTermTicket,
+  deleteExpiredTermTickets,
+  insertTermTicket,
+} from './term-ticket-store.js';
 export { getUser, type User, upsertUser } from './user-store.js';

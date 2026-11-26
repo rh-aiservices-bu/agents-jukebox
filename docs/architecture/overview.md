@@ -254,12 +254,12 @@ matters for anything that *does* have Unix write permission under it
 |---|---|
 | `gateway/` | The only place that imports the OpenShell SDK at runtime; facade with deterministic requestIds and the bump-once retry (ADR-009); every facade call carries a per-call deadline (`GATEWAY_RPC_TIMEOUT_MS`/`_CREATE_TIMEOUT_MS`, #181 — connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout`); an aborted mutating RPC classifies as 409 `agent_busy` (outcome uncertain, no auto-retry), an aborted read as the route's sanitized 5xx; the two interactive exec streams stay unbounded by design; DELETE scopes its own sandbox-removal uncertainty as 409 `lifecycle_outcome_unknown` (#224), and a create meeting a not-yet-reaped workload Pod from a previous sandbox classifies as 409 `agent_busy` (#224) |
 | `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog, kept volumes — `kept-volume-store.ts` over `agent_kept_volumes`, #143) |
-| `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
+| `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts` over the shared `term_tickets` table — `db/stores/term-ticket-store.ts`, migration `016`: only `sha256(ticket)` is stored and single use is one atomic `DELETE … RETURNING`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
 | `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent caps (the count cap `limits.ts`/`createAgentWithinLimit`, #139; the DB `quotas` singleton + the running cap, #94; the kept-volume bound + the `agent_kept_volumes` ledger and its three routes `GET /api/kept-volumes`, `DELETE /api/kept-volumes/:pvcName`, `GET /api/admin/kept-volumes`, `kept-volume-routes.ts`/`limits.ts`, #143), the pending network-request review (`network-requests.ts`, #111), its badge counts (`network-request-counts.ts`, a bounded 4-worker pool with eviction + DELETE-hook invalidate, #183) and the single-flight 3 s TTL `statusMap()` cache shared by the list route, the running cap, `GET /api/quotas` and the presence collector (generation-gated lifecycle invalidation, warm-failure last-known stale-serve, #183); the per-agent lifecycle/config mutex (`agent-lock.ts`, #179 — FIFO keyed lock, bounded `AGENT_LOCK_WAIT_TIMEOUT_MS` wait, holder-callees never re-acquire); the DELETE path releases each credential's relay provider and profile before the volume and the row, and the credential POST joins the same lock (#176, ADR-012 amendment); a `deleteData=false` delete checks the owner's kept-volume bound before destroying anything, then orphan-labels the PVC, writes the ledger row and deletes the agent row (#143) |
 | `agents/presence/` | OSC 7501 tap parser, per-agent poll collector, read-time presence resolver (#201), the herdr-derived screen-manifest rule packs + evaluator as the fallback tier when the OSC tier is stale (#202); both tier writers CASE-guard the shared `agent_status.last_activity_at` state-word-change stamp the resolver projects (#204) |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
 | `credentials/` | Relay to providers, per-harness platform-profile composition (`profiles.ts`, pure), its regeneration (`refresh.ts`, #191 — the admin catalog-template PUT hook and the `credential-profiles` ops converge, content-compared against the live profile with its live `resourceVersion`) and the derived `needsReEntry` marker on the credential list, log scrubbing; the admin network ceiling enforced on credential hosts — create-time validation + compose-time all-or-nothing attach (#177; live-probe verdict: the provider profile governs connect-time egress on 0.1.5, so these console-side checks ARE the ceiling enforcement, ADR-012) |
-| `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness on first attach (#69, in the agent's `HOME`, #81); the live-revocation registry (`revocation.ts`, #150) |
+| `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake; the ticket consume is bounded at 2 s and fails closed with the raw 401, #101), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness on first attach (#69, in the agent's `HOME`, #81); the live-revocation registry (`revocation.ts`, #150) |
 | `admin/` | Catalog (a `profileTemplate` change regenerates that harness's existing credential profiles in the same PUT, #191), global network policy, the per-agent advanced policy panel (report + override), shared providers and volumes, quotas (the three limits, #94/#143), and the Administration page's cross-owner *Kept volumes* panel (its routes live in `agents/`, #143) |
 | `shutdown.ts` | Cross-cutting: the SIGTERM/SIGINT handler (bounded drain, force-exit on overrun, #180) and `SHUTDOWN_GRACE_MS` — registered by `index.ts` after the listener is up |
 
@@ -269,17 +269,21 @@ Implemented today (M7 + M6 onward; the current phase lives in
 `user-store`, `oauth-state-store`, `agent-store`, `agent-config-store`,
 `agent-credential-store` —
 the `agent_config` + `agent_credentials` reference rows, #85; #77: `agents`
-and `agent_shares`, visibility query, share replacement, admin listing
+and `agent_shares` (group principals are exact full Keycloak paths —
+`015` rewrites `name` → `/name` and CHECKs the leading `/`, #196),
+visibility query, share replacement, admin listing
 `listAllAgents`, `listOwnedAgents` (#94), the approved pending-rule rows #111 writes — `approved-rules-store` over `agent_approved_rules`; #90: `harness-store` over the
 `harnesses` catalog table; #94: `quotas-store` over the `quotas` singleton; #91:
 `global-network-policy-store` over the `global_network_policy` singleton;
 and #92: `shared-registry-store` over `shared_providers` +
 `shared_volumes` + `agent_shared_providers`; #201:
 `agent-status-store` over `agent_status`; #143: `kept-volume-store` over
-`agent_kept_volumes`; migrations
-`001`–`014` (`008` the harness catalog, `009` the quotas singleton,
+`agent_kept_volumes`; #101: `term-ticket-store` over `term_tickets`;
+migrations
+`001`–`016` (`008` the harness catalog, `009` the quotas singleton,
 `010` the global network policy, `011` the policy overrides,
-`012` the shared registries, `014` the kept-volume ledger)), `admin/` (#90: the
+`012` the shared registries, `014` the kept-volume ledger, `015` the
+full-path group-share rewrite, `016` the term-ticket table)), `admin/` (#90: the
 harness catalog — `GET /api/harnesses` (enabled only, the create modal's
 read) plus the four `/api/admin/harnesses` CRUD routes behind
 `requireAdmin`; #94: `GET /api/quotas` (any session, the caller's own
@@ -374,19 +378,34 @@ amendment; realm setup in
 - **Login** — `GET /api/auth/login` stores a one-time `state` row
   (PKCE verifier + nonce) in `oauth_states`, sets the same `state` in
   an HttpOnly cookie scoped to the callback path and redirects to
-  Keycloak; `GET /api/auth/callback` compares the two, consumes the
-  row, exchanges the code (public
+  Keycloak; the table is hard-capped at 1000 rows by an insert-and-trim
+  (soonest-to-expire dropped first, #105 — a row is cross-pod state, so the
+  bound has to live in the table), and the login also sweeps expired
+  `oauth_states` and `term_tickets` rows (fire-and-forget).
+  `GET /api/auth/callback` compares the two, consumes
+  the row, exchanges the code (public
   client, or `client_secret_basic` when `AUTH_CLIENT_SECRET_PATH` is
   set), verifies the ID token against the realm JWKS, upserts the
   `users` row and sets the session cookie. Errors land the browser on
-  `/?auth_error=<code>` (the SPA shows it on the login page).
+  `/?auth_error=<code>` (the SPA shows it on the login page); a repeated
+  query parameter (`?code=a&code=b`, same for `state`/`error`) is a
+  malformed request and answers the unified 400 `invalid_callback` body
+  instead — no redirect, no cookie change (#105).
 - **Session** — a stateless HS256 JWT (`iss=agents-jukebox`,
   `aud=agents-jukebox-session`, `AUTH_SESSION_HOURS`, default 8) in the
   HttpOnly, `SameSite=Lax` cookie `aj_session` (`Secure` behind TLS),
   carrying `sub`, username, email and groups. No refresh, no
   server-side revocation; the SPA never sees the token. Admin = member
-  of `AUTH_ADMIN_GROUP` in the ID token's `groups` claim (a warning is
-  logged when the claim is missing). `POST /api/auth/logout` clears the
+  of `AUTH_ADMIN_GROUP` **as a full path**
+  (`/agents-jukebox-admins`) in the ID token's `groups` claim, an exact
+  match — a nested `/teamX/agents-jukebox-admins` matches nothing
+  (#196); a warning is logged when the claim is missing and another (a
+  count only) when the entries are short names. After a realm mapper
+  flip every existing cookie keeps its login-time short names until
+  re-login (bounded by the session lifetime), which the #196 cutover
+  makes immediate by rotating the session secret
+  (`deployment.md` § Full-path group claims cutover). `POST
+  /api/auth/logout` clears the
   cookie and returns Keycloak's end-session URL (no `id_token_hint`, so
   Keycloak ≥ 18 asks for confirmation).
 - **Gate** — one global `onRequest` hook, fail-closed: a request is
@@ -398,19 +417,29 @@ amendment; realm setup in
   `AUTH_*` block). Unsafe methods additionally need an `Origin` equal to
   `AUTH_PUBLIC_URL` (or `Sec-Fetch-Site: same-origin`), else 403
   `origin_mismatch`.
-- **Websocket** — one in-memory, single-use, 30 s ticket store
-  (`auth/tickets.ts`, a `TermTicketBinding` with the single variant
-  `kind: 'agent'`, bounded at `TICKET_MAX_ENTRIES` with evict-oldest —
-  #184; a full map costs the oldest ticket one re-mint), minted only by
-  `POST /api/agents/:id/term/ticket`
+- **Websocket** — a shared, single-use, 30 s ticket store: PostgreSQL
+  `term_tickets` (migration `016`, `db/stores/term-ticket-store.ts` behind
+  `auth/tickets.ts`), so a mint on any replica is consumed on any other and
+  stays single-use under concurrency. The ticket stays an opaque 43-char
+  base64url value and only its `sha256` hex is stored — never the ticket
+  (invariant 4). The store has **no entry cap** (`TICKET_MAX_ENTRIES` and
+  the evict-oldest loop are gone, #184 → #101): expired rows are purged on
+  every mint (the actual bound — the 30 s TTL alone bounds nothing) plus
+  the fire-and-forget sweep on `GET /api/auth/login` (a secondary net for a
+  deployment whose minting stopped). The binding is the single-variant
+  `kind: 'agent'`, minted only by `POST /api/agents/:id/term/ticket`
   (`requireOwner: false` — owner, shared principal or admin; 404 for a
   stranger or a missing agent, 409 `agent_not_running` unless the agent
-  is `running`, both at mint time) opens `/term/<agentId>?ticket=…`
-  (#81). The `/term` upgrade runs on the raw
-  `http.Server 'upgrade'` event, outside Fastify's gate: it checks
-  Origin and consumes the ticket before `handleUpgrade`, answering a raw
-  401/403 on a bad Origin, a missing/expired/reused ticket or a path
-  that does not match the ticket's agent. The upgrade re-runs the access decision against the current agent row
+  is `running`, both at mint time; a store write failure answers 503
+  `auth_unavailable`) which opens `/term/<agentId>?ticket=…` (#81). The
+  `/term` upgrade runs on the raw `http.Server 'upgrade'` event, outside
+  Fastify's gate: it checks Origin and consumes the ticket with one atomic
+  `DELETE … RETURNING` before `handleUpgrade`, answering the same raw
+  401/403 on a bad Origin, a missing/expired/reused ticket, a path that
+  does not match the ticket's agent, a consume rejection or a consume that
+  has not settled within 2 s (`TICKET_LOOKUP_TIMEOUT_MS` — the socket's
+  answer is bounded, the `DELETE` is not cancelled; never a hang). The
+  upgrade re-runs the access decision against the current agent row
   (`decideAgentAccess`) before attaching — closing the #74 TOCTOU gap
   between mint and connect for this path: a stranger or a deleted agent
   now gets 404 at upgrade too, a re-check that has not finished within
@@ -419,17 +448,39 @@ amendment; realm setup in
   the handshake instead of a bootstrap failure. An attached socket is
   registered for live revocation: a later share replacement or agent
   deletion closes it `4403` when the fresh row no longer authorizes it
-  (#150, § Terminal frame protocol). Tickets live in memory
-  per pod, so the console runs one replica until #101.
+  (#150, § Terminal frame protocol). Residual (Decision 2026-11-25,
+  residual A): every upgrade carrying a ticket is one indexed `DELETE`
+  outside the gate and the rate limits; the bound is the 2 s socket answer
+  plus the pool's `statement_timeout`/`query_timeout`. Tickets are shared;
+  `replicaCount: 1` stays because of `#179`'s locks, the per-pod
+  revocation registry and the per-pod socket caps.
 
 ### Terminal frame protocol
 
 Once the ticket is consumed and the handshake completes, the bridge
 target (`/term/<agentId>`) speaks the JSON-over-websocket frame
-protocol. The `ticket` query param is the only
-one read; everything else needed for routing comes from the path and the
-consumed ticket's binding. Presence evidence rides the tap file, never
-the term socket — the frame protocol is unchanged (#201).
+protocol. The `ticket` query param is the only authentication input read;
+everything else needed for routing comes from the path and the consumed
+ticket's binding. Two legacy geometry params (`cols`, `rows`) are also
+parsed for the initial PTY size (`parseGeometryParam`,
+`term/term.ts:671-672`; absent → `0`, the SDK's "server default"), but
+the shipped SPA sends only `ticket` and sizes the PTY with its first
+`resize` frame, so they add no routing or authorization input. Presence
+evidence rides the tap file, never the term socket — the frame protocol
+is unchanged (#201).
+
+Before the first frame flows, the bridge bootstraps the session (the
+tmux-ensure steps, then the interactive attach). That phase is abortable
+(#105): a client that leaves during it — a `close`/`error` before the
+attach settles — gets **no** in-band `error` frame and leaves **no**
+error record; the abort seam stops the gateway calls it already started
+and skips the ones it has not, and the abandonment shows up only as
+`debug` lines (`term attach abandoned: …`). Nothing is retried
+server-side; the client's next attempt mints a fresh ticket. A session
+that fails *after* it attached keeps the ordinary contract (in-band
+`error`, then `1011`) and emits exactly **one** error record: the `done`
+observer and the output pump both see the same failure and a per-session
+latch logs it once (#105).
 
 Client → server frames:
 
@@ -494,11 +545,16 @@ still pending 5 s after the upgrade reached it (`AGENT_LOOKUP_TIMEOUT_MS`,
 the socket. A socket that closes meanwhile is just destroyed, and a late
 lookup result is ignored. The deadline bounds only this socket's wait:
 it does not cancel the store call. A lookup still waiting for a pool
-client stays bounded only by the pool's own connection-acquire timeout
-(default 10 s), and a query that got a client keeps it until PostgreSQL
-answers (no query or statement timeout). A peer that only half-closes
-(FIN without RST) is not noticed before the deadline. The ticket stays
-consumed; the client's retry mints a fresh one.
+client is bounded by the pool's own connection-acquire timeout (default
+10 s), and a query that got a client by the workload pool's
+`statement_timeout` (default 10 s) or the client `query_timeout`
+(default 30 s) — `db/connection.ts` `createPool`. The ticket consume has
+its own, shorter bound (`TICKET_LOOKUP_TIMEOUT_MS`, 2 s, #101): it runs
+ahead of this re-check, so it must not stack a second long wait; a
+consume that rejects or does not settle by then answers the same raw 401
+(no new code), and its late rejection is absorbed. A peer that only
+half-closes (FIN without RST) is not noticed before the deadline. The
+ticket stays consumed; the client's retry mints a fresh one.
 
 #### Live revocation (#150)
 
@@ -520,8 +576,9 @@ that agent or its own close (there is no timer), while the connect-time
 re-check still governs every new attach. Only an OPEN socket may write:
 frames a peer sends after the bridge's `4403` close frame are dropped
 before the PTY, so ignoring the close grants no extra shell access. The
-registry is in memory per pod, like the ticket
-store (one replica until #101).
+registry is in memory per pod: tickets are shared now (#101), but this
+registry and the per-agent/per-user socket caps are still per pod, so
+the console runs one replica.
 
 The re-check uses the ticket's principal snapshot, so it is live exactly
 for DB-derived entitlements and not for session-derived ones: a removed
@@ -535,7 +592,10 @@ flag keeps the bypass for as long as that socket stays open — the
 snapshot is never refreshed, and a reconnect re-mints from the session
 token, which itself reflects a Keycloak group change only after the next
 login (the ADR-011 precedent,
-`docs/architecture/adrs/ADR-011-users-ownership-sharing-admin.md`). An
+`docs/architecture/adrs/ADR-011-users-ownership-sharing-admin.md`). The
+snapshot's `groups` entries are full Keycloak paths since #196; the
+snapshot semantics are unchanged (the site that recorded them still
+holds). An
 admin socket on an agent it does not own is therefore never closed by a
 shares replacement — intended, pinned by a test. Agent stop is not a
 revocation event: the exec dies with the sandbox and the existing
@@ -602,7 +662,9 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
 - Console release in the same namespace as the gateway (its sandbox
   namespace): one Deployment, one Service, one edge-TLS Route,
   PostgreSQL (in-cluster StatefulSet or external URL), the shared-env
-  ConfigMap, RBAC for PVC management.
+  ConfigMap, RBAC for PVC management, and — with the in-cluster database —
+  the default-on `agents-jukebox-postgresql` Ingress NetworkPolicy
+  admitting 5432/TCP from the console pod only (#100).
 - Per-agent PVCs created by the console with the admission labels
   (`openshell.ai/sandbox-attachable=true` + workspace label), CephFS RWX,
   must bind Immediately (the backend waits for Bound before answering

@@ -46,15 +46,22 @@ Two groups:
 - `agents-jukebox-users` — console users (also the CLI device-grant
   user);
 - `agents-jukebox-admins` — members get the console `admin` role
-  (`console.auth.adminGroup` / `AUTH_ADMIN_GROUP` default).
+  (`console.auth.adminGroup` / `AUTH_ADMIN_GROUP` default
+  `/agents-jukebox-admins`).
 
 UI paths: Groups → Create group; Users → *user* → Groups → Join group.
-Group **names** (full path off) reach the `groups` claim; membership is
-read at login (changes apply at the next login, not live). A fresh
-realm has no users: Users → Add user → set a username, then
-Credentials → Set password (temporary off) before joining it to
-`agents-jukebox-users` and, for an admin test login,
-`agents-jukebox-admins`.
+The created root-group *names* are the leaves above; the `groups` claim
+carries their **full paths** — `/agents-jukebox-users`,
+`/agents-jukebox-admins` — because the console client's groups mapper
+has Full group path **on** (below). Admin detection and group shares
+compare those exact paths: a nested group such as
+`/teamX/agents-jukebox-admins` (creatable by a delegated manager of
+`/teamX`) matches nothing configured, which is what closes the
+nested-group spoofing hole (#196). Membership is read at login (changes
+apply at the next login, not live). A fresh realm has no users:
+Users → Add user → set a username, then Credentials → Set password
+(temporary off) before joining it to `agents-jukebox-users` and, for
+an admin test login, `agents-jukebox-admins`.
 
 ## Clients
 
@@ -79,7 +86,11 @@ Two clients, one per consumer:
   Confidential is also supported: *Client authentication* on, the
   secret goes into Secret `agents-jukebox-console-client` per
   `deployment.md` § Console login; the backend then authenticates with
-  HTTP Basic (`client_secret_basic`) — not yet verified against RHBK.
+  HTTP Basic (`client_secret_basic`); both halves are form-encoded before
+  base64 (RFC 6749 §2.3.1), unit-covered for reserved characters
+  (`apps/backend/src/__tests__/auth-oidc.test.ts:118-139`), and the live
+  RHBK confirmation is tracked in #255 (the dev-install cannot yet
+  configure a confidential console client).
 - **PKCE impact on the `openshell` CLI is unverified for both flows
   sharing this `client_id`**: Keycloak's device endpoint enforces the
   client's PKCE method too (`DeviceEndpoint` →
@@ -106,23 +117,39 @@ Two clients, one per consumer:
   first login mints `aud: "account"` and the gateway rejects
   `invalid token: InvalidAudience` (S1 §4).
 - **Groups mapper**: add a group-membership mapper writing the
-  top-level claim `groups` with Full group path **off** and
+  top-level claim `groups` with Full group path **ON** and
   **Add to ID token** ON (the console's OIDC relying party reads
   `groups` off the verified ID token, never the access token), so
-  tokens carry `groups: ["agents-jukebox-users"]` — the group→role
-  path below consumes group names (S1 §6). The admin group is
-  `agents-jukebox-admins` (`AUTH_ADMIN_GROUP` default) — membership
-  grants the console's `admin` role. **This mapper is
+  tokens carry `groups: ["/agents-jukebox-users"]` — the group→role
+  path below consumes those full paths (S1 §6, amended by #196). The
+  admin group is `/agents-jukebox-admins` (`AUTH_ADMIN_GROUP` default,
+  a full path — the backend refuses to start on a bare name) and
+  membership is an exact `groups.includes(...)`, never a suffix match.
+  The dev-install realm template (`infra/dev-install/keycloak/`) sets
+  both `full.path` and the companion `full.group.path` mapper keys to
+  the string `"true"`, because `_realm_reconcile_mapper` merges the
+  template over the live mapper and never prunes: a key omitted from
+  the template would stay absent on fresh realms but present on
+  converged ones. **Threat note:** with full paths on, a delegated
+  manager of `/teamX` can create `/teamX/agents-jukebox-admins`, but
+  that path matches neither the configured admin group nor any share
+  to `/agents-jukebox-admins` — the spoofing route that leaf names
+  allowed is closed. **This mapper is
   distinct from the gateway client's own mapper setup above and must
   be checked independently**: creating the claim WITHOUT "Add to ID
   token" (e.g. the access-token-only form some kcadm recipes default
   to) leaves the console's ID token with no `groups` claim at all —
   the backend then logs `id token carries no groups claim — check the
-  console client groups mapper "Add to ID token"` (claim name only,
-  never a value) and silently grants every user zero roles, including
-  members of `agents-jukebox-admins`. If the console ever shows "admin
-  detection not working" with no other error, check this setting
-  first.
+  console client groups mapper "Add to ID token" and "Full group
+  path"` (claim name only, never a value) and silently grants every
+  user zero roles, including members of `/agents-jukebox-admins`. A
+  realm left with Full group path **off** instead logs `id token
+  groups carry short names — enable "Full group path" on the console
+  client groups mapper` (a count only) at every login, and no user
+  matches the admin group or a full-path group share until the realm
+  is reconciled and the user signs in again. If the console ever shows
+  "admin detection not working" with no other error, check this
+  setting first.
 - **Redirect/post-logout URIs and web origins**, one row per console
   origin:
 
@@ -158,9 +185,13 @@ User menu → Log out → the backend's `POST /api/auth/logout` clears
 (`${publicUrl}/`, exactly matching the client's registered entry; no
 `id_token_hint`, since the console keeps no ID token) → Keycloak ≥18
 (RHBK 26) shows its
-"Do you want to log out?" confirmation page, then redirects back. A
-post-logout URI missing from the client's Valid post logout redirect
-URIs makes Keycloak show "Invalid redirect uri" instead.
+"Do you want to log out?" confirmation page, then redirects back. Passing
+`id_token_hint` would require keeping the ID token server-side, which
+ADR-011's stateless session rules out
+(`docs/architecture/adrs/ADR-011-users-ownership-sharing-admin.md:75-90`);
+the confirmation click is the accepted cost. A post-logout URI missing
+from the client's Valid post logout redirect URIs makes Keycloak show
+"Invalid redirect uri" instead.
 
 ### Gateway client `agents-jukebox-gateway`
 
@@ -217,24 +248,27 @@ The spike S1 cluster's example (`https://sso.apps.cluster-bhdmn.dyn.redhatworksh
 ## Group-to-role mapping path
 
 The tokens carry a top-level `groups` claim via the
-`oidc-group-membership-mapper` (group **names**, not full paths) —
-chosen over Keycloak's canonical `realm_access.roles` path to match
-ADR-011's group-based model: the console consumes group names
-directly, no role translation in between (S1 §6). The gateway itself
-is in auth-only mode this phase (below) and consumes no role claim at
-all.
+`oidc-group-membership-mapper` with full group **paths** (`/devs`, not
+`devs`, #196) — chosen over Keycloak's canonical
+`realm_access.roles` path to match ADR-011's group-based model: the
+console consumes paths directly, no role translation in between
+(S1 §6). The gateway itself is in auth-only mode this phase (below)
+and consumes no role claim at all.
 
 - **Console**: `admin` = member of `AUTH_ADMIN_GROUP`
-  (`agents-jukebox-admins` default).
+  (`/agents-jukebox-admins` default), an exact full-path match.
 - **Gateway auth-only mode**: leave all three role keys empty
   (`roles_claim`, `admin_role`, `user_role` — ADR-011: gateway RBAC is
   not used for per-user isolation this phase) — see the enable command
   below.
 - **Team mode (later)**: gateway RBAC mode with
   `gatewayConfig.openshell.gateway.oidc.roles_claim=groups` and
-  `admin_role` / `user_role` set from group names (e.g.
-  `agents-jukebox-admins` / `agents-jukebox-users`); both must be set
-  together.
+  `admin_role` / `user_role` set from **full group paths**
+  (`/agents-jukebox-admins` / `/agents-jukebox-users`); both must be
+  set together, and the gateway's **own** client mapper must emit
+  full paths too (Full group path on) — the template mapper above
+  belongs to the console client, so a realms-first deploy that flips
+  only the console mapper leaves the gateway's names short.
 
 ## Enabling the gateway's OIDC mode
 

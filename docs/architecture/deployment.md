@@ -20,7 +20,9 @@ One namespace `$NS` holds:
   `agents-jukebox-console` (3000) and `agents-jukebox-postgresql` (5432);
   Deployment `agents-jukebox-console` (container `console`, readiness
   probe `/api/ready`, liveness probe `/api/health`); StatefulSet
-  `agents-jukebox-postgresql`; Route
+  `agents-jukebox-postgresql`; NetworkPolicy
+  `agents-jukebox-postgresql` (ingress 5432/TCP from the console pod only,
+  default on — `postgresql.networkPolicy.enabled`, #100); Route
   `agents-jukebox`; ResourceQuota `agents-jukebox-storage` (optional,
   off by default in the chart, turned on by dev-install —
   `storageQuota.*`, #139) — one image
@@ -38,7 +40,7 @@ Traffic:
   from a browser and from inside the cluster;
 - console → gateway gRPC with the mTLS client cert **and** the OIDC
   bearer (client credentials of `agents-jukebox-gateway`);
-- console → PostgreSQL 5432;
+- console → PostgreSQL 5432 (the only admitted ingress to the database, #100);
 - console → Kubernetes API (`get` on the shared-env ConfigMap;
   `get`/`create`/`delete`/`patch` on `persistentvolumeclaims` in the
   release namespace for the per-agent volumes, #79 — see
@@ -54,15 +56,25 @@ Mounted Secrets (file paths, invariant 3 — never a value):
 | `agents-jukebox-session` | `/etc/agents-jukebox-auth/session-secret` |
 | `agents-jukebox-console-client` (confidential only) | `/etc/agents-jukebox-auth/client-secret` |
 
-Single-replica: the session is an HttpOnly signed cookie (not
-server-side state) and `/term` upgrade tickets live in an in-memory,
-per-pod store — both are safe only because the console is ONE replica
-(`replicaCount: 1`); the per-agent lifecycle/config locks (#179) are
-in-process for the same reason. The chart pins no pod update strategy,
-so Kubernetes' default RollingUpdate briefly runs old and new pods side
-by side during a rollout — inside that window the locks serialize only
-per pod; scaling out (or a long-lived two-pod window) needs a shared
-ticket store (#101) and a DB-level lock guard, not built here.
+Single-replica: `replicaCount: 1` still stands, for three per-pod facts —
+not for the session or the tickets. The session is an HttpOnly signed
+cookie with no server-side state, so it was never a per-pod blocker.
+`/term` upgrade tickets are shared now (#101): PostgreSQL `term_tickets`
+(migration `016`) stores only `sha256(ticket)`, a mint on any pod is
+consumed on another by one atomic `DELETE … RETURNING`, and the 30 s TTL
+plus a purge of expired rows on every mint bounds the table — single use
+holds across replicas and under concurrency, so ticket statelessness is no
+longer a reason for one replica. What remains per pod: (1) `#179`'s
+per-agent lifecycle/config locks (`agents/agent-lock.ts`) — no DB-level
+lock guard is built; (2) the live-revocation registry
+(`term/revocation.ts`) — a share replacement closes only the sockets
+registered on the pod that served it; (3) the per-agent/per-user socket
+caps (`socketsByAgent`/`socketsBySub`, `term/term.ts`) — two pods double
+the effective cap. The chart pins no pod update strategy, so
+Kubernetes' default RollingUpdate briefly runs old and new pods side by
+side during a rollout — inside that window the locks, the registry and
+the caps are per pod. Scaling out (or a long-lived two-pod window) needs
+those three shared, not the ticket store.
 
 `repos-pvc`: the Phase 0–2 shared claim is no longer rendered (removed in
 M8 item 8.7, #83); an upgraded install keeps it orphaned until an
@@ -199,7 +211,12 @@ replay semantics own the retry.
 | `consoleLimits.credentialMaxPerAgent` | `CREDENTIAL_MAX_PER_AGENT` | `20` | The per-agent credential cap: the counted insert answers `409 credential_limit_reached` (api.md § credential create) once an agent owns this many credentials. `0` = the cap is disabled — the ONLY knob here where 0 is valid. Accepted range 0–1000000 (integer, pattern `^(0&#124;[1-9][0-9]{0,6})$`); the backend fails loud at boot on anything else (a typoed value never silently disables the cap: the chart renders the raw string and the loader pattern-matches it). Nil-safe chart key: a release predating it renders nothing (backend default 20). |
 | `consoleLimits.termMaxSocketsPerAgent` | `TERM_MAX_SOCKETS_PER_AGENT` | `3` | The per-agent terminal websocket cap: the `/term` upgrade answers a raw `503 terminal_limit_reached` once this many live sockets exist on one agent. Accepted range: any positive integer — the backend fails loud at boot on `0` or a non-integer (`positiveIntEnv`). Nil-safe chart key: a release predating it renders nothing (backend default 3). |
 | `consoleLimits.termMaxSocketsPerUser` | `TERM_MAX_SOCKETS_PER_USER` | `8` | The per-user terminal websocket cap across all of a caller's agents; members of `console.auth.adminGroup` are exempt from THIS bound only (the per-agent cap above still stops an admin on a single agent — ADR-011). Same fail-loud contract and nil-safe chart key as `termMaxSocketsPerAgent` (backend default 8). |
-| `consoleLimits.ticketMaxEntries` | `TICKET_MAX_ENTRIES` | `10000` | The in-memory term-ticket map's bound: at capacity the store purges expired entries first, then evicts the oldest live ticket (one warn per eviction in the server log). A positive integer — the backend fails loud at boot on `0` or an unparsable value. Per-pod state: correct while the console runs one replica (#101). The lifecycle/ticket rate limits (start/stop/recreate 10/min, ticket mint 30/min) are compiled-in constants, NOT tunable here. |
+
+The lifecycle/ticket rate limits (start/stop/recreate 10/min, ticket mint
+30/min) and the `/term` ticket TTL (30 s, purge on every mint plus the login
+sweep, no entry cap — the `term_tickets` table is bounded only by those
+sweeps) are compiled-in, NOT tunable here; the tickets themselves are
+database rows.
 
 ### `storageQuota.*` (#139)
 
@@ -330,7 +347,14 @@ mappers, the two groups and the optional test user against
 `infra/dev-install/keycloak/realm-agents-jukebox.json`, per resource
 (GET → merge → PUT) through the Keycloak admin API — never
 `partialImport`, which regenerates client UUIDs and secrets on every
-run (`docs/project/lessons.md`). See
+run (`docs/project/lessons.md`). The console client's groups mapper is
+reconciled with Full group path **on** (#196) and its group list stays
+bare leaf names (they are the root-group *creation* list): after this
+step a login's ID token carries `/agents-jukebox-admins`,
+`/agents-jukebox-users`. Because this step is the only writer of the
+mapper, it must run **before** the console step for #196 — see
+[§ Full-path group claims cutover](#full-path-group-claims-cutover-196-m16).
+See
 [`keycloak-configuration.md`](keycloak-configuration.md) for what the
 realm and clients actually contain; that document stays the UI
 reference, the recipe is just another way to reach the same end state.
@@ -366,7 +390,9 @@ the operator's host doesn't have). An existing secret is left alone and
 checked only by byte length and the absence of a trailing newline
 (`tail -c1 | wc -l` = 0) — never decoded and printed (`od -c`, used by
 older hand-run installs, prints the value and is no longer used
-anywhere in this repo).
+anywhere in this repo). This step **never rotates** an existing secret;
+a deliberate rotation (e.g. the #196 cutover) is the operator command in
+[§ Full-path group claims cutover](#full-path-group-claims-cutover-196-m16).
 
 ### 8. Console release — `console`
 
@@ -445,6 +471,8 @@ Values (all under `postgresql.*` unless noted; the last row is console keys):
 | `postgresql.existingSecret` / `existingSecretPasswordKey` | Pre-created Secret NAME + key holding the password |
 | `postgresql.persistence.{size,storageClass}` | PVC size/class (`volumeClaimTemplate data`) |
 | `postgresql.externalUrlSecret.{name,key}` | Pre-created Secret holding the full `postgresql://` URL (external case only) |
+| `postgresql.caSecret.{name,key}` | Pre-created Secret NAME + key holding a private CA for an external PostgreSQL; mounted read-only at `/etc/agents-jukebox-postgresql-ca` and exported as `NODE_EXTRA_CA_CERTS` (process-global: it also anchors the console's Keycloak token/JWKS HTTPS — the gateway connection pins its own CA — and rotation needs a console rollout restart; quote both values in a values file, Helm's loader is YAML 1.1). Empty = off (#107; dev-install `POSTGRESQL_CA_SECRET` / `POSTGRESQL_CA_SECRET_KEY`) |
+| `postgresql.networkPolicy.enabled` | `true` = render the `agents-jukebox-postgresql` Ingress NetworkPolicy: 5432/TCP admitted only from this release's console pod (same namespace, `podSelector` on `app.kubernetes.io/component: console` + `name`/`instance`), no egress rule, PostgreSQL pods only (#100). `false` = no policy (an operator needs `psql`/jobs from another pod). Not the agent-egress ceiling — that is the top-level `networkPolicy.*`. Dev-install key `POSTGRESQL_NETWORK_POLICY_ENABLED`; set it in the params file, because `--reset-values` erases a manual `--set` |
 | `console.database.{mountPath,poolMax}` | Where the console mounts the DB Secret; `DATABASE_POOL_MAX` |
 | `console.database.{statementTimeoutMs,idleTxTimeoutMs,queryTimeoutMs}` | The workload pool's timeouts (#181, `DATABASE_STATEMENT_TIMEOUT_MS` 10000 / `DATABASE_IDLE_TX_TIMEOUT_MS` 5000 / `DATABASE_QUERY_TIMEOUT_MS` 30000): `statement_timeout`/`idle_in_transaction_session_timeout` ride the startup packet as server GUCs (`statement_timeout` also bounds the per-user create lock's `FOR NO KEY UPDATE` wait), `query_timeout` is a client-side read timer — safe because the backend never pipelines queries. Migrations are exempt: the backend runs them on a dedicated pool with `statement_timeout=0` (startup `options` GUC, no client query timer) so the advisory-lock wait and migration DDL stay unbounded. All three fail loud on a non-positive-integer; nil-safe chart keys (absent → the backend defaults). |
 
@@ -456,16 +484,67 @@ the URL to `pg@8.23.1`, whose connection-string parser
 (`pg-connection-string@2.14.1`) verifies the server certificate and
 hostname against Node's bundled CA store by default (`require` and
 `verify-ca` behave the same today but print a deprecation warning —
-use `verify-full`). A database with a private/self-signed CA needs
-that CA inside the console pod via `sslrootcert=<mounted path>`, which
-the chart does not yet support (no CA ConfigMap/Secret mount,
-`NODE_EXTRA_CA_CERTS` not templated) — open an issue for that before
-pointing the console at such a database; do not use
-`sslmode=no-verify` or `uselibpqcompat=true&sslmode=require`. TLS to
-PostgreSQL beyond a publicly-trusted server certificate is out of
-scope for the default in-cluster install (verify on cluster /
-follow-up).
+use `verify-full`). Do not use `sslmode=no-verify` or
+`uselibpqcompat=true&sslmode=require`.
 The chart has no separate `sslmode` value — it is part of the URL.
+
+### Private CA for an external PostgreSQL (#107)
+
+When the database's server certificate is signed by a private CA, create
+that CA as a Secret before install (the chart references it by name and key
+only — the material is never read or templated):
+
+```sh
+oc -n "$NS" create secret generic agents-jukebox-postgresql-ca \
+  --from-file=ca.crt=/path/to/ca.crt
+```
+
+Set `postgresql.caSecret.name` to that Secret and `postgresql.caSecret.key`
+to the key holding the CA (default `ca.crt`); quote both in a values
+overlay — Helm's values loader is YAML 1.1 and reads an unquoted `no`/`on`/`y`
+as a boolean. The console mounts exactly that one key read-only at
+`/etc/agents-jukebox-postgresql-ca` and starts with
+`NODE_EXTRA_CA_CERTS=/etc/agents-jukebox-postgresql-ca/<key>`, so the URL
+above can keep `sslmode=verify-full`.
+
+**Trust widening.** `NODE_EXTRA_CA_CERTS` is process-global: while
+`postgresql.caSecret.name` is set, the env — and the widening — is always
+active, so the CA also anchors the console's HTTPS calls to Keycloak (token,
+JWKS). Only add a CA you trust for that; the OpenShell gateway connection is
+unaffected because it pins its own CA (`console.openshell.caCrtPath`,
+default `ca.crt`). Adding
+`sslrootcert=/etc/agents-jukebox-postgresql-ca/<key>` to the URL does not
+undo it: the connection-string parser then narrows only the database
+connection's own verification to that file, never the process store. A
+truly PostgreSQL-only posture means leaving `postgresql.caSecret` unset — no
+env, no widening — and mounting the CA out-of-band (e.g. patching the
+Deployment outside the chart) with `sslrootcert=` in the URL. The chart has
+no PostgreSQL-only switch; the widening is the accepted cost of the one
+managed mechanism.
+
+**Rotation.** Node reads `NODE_EXTRA_CA_CERTS` once at process start. The
+kubelet refreshes the mounted file within about a minute, so after replacing
+the CA in the Secret restart the console to load it:
+`oc -n "$NS" rollout restart deploy/agents-jukebox-console`. There is no
+checksum annotation or restart hook — the chart has no `lookup`, so it
+cannot hash a Secret it does not own.
+
+**Failure modes.** A CA that does not sign the server certificate surfaces
+in the console log as `database unreachable … UNABLE_TO_VERIFY_LEAF_SIGNATURE`
+or `SELF_SIGNED_CERT_IN_CHAIN`, with `/api/ready` returning 503 and the
+rollout stalled. A missing Secret or key is the `FailedMount` /
+`CreateContainerConfigError` class described below. `NODE_EXTRA_CA_CERTS`
+naming a file that does not exist is only a Node warning
+(`Warning: Ignoring extra certs from …`), but the chart's render guards
+refuse a `postgresql.caSecret.name` without a `key` and a non-default `key`
+without a `name` (the default `ca.crt` is the off state), and the volume
+projects exactly the configured key, so that can only happen when an
+operator overrides the container environment by hand.
+
+The in-cluster database stays TLS-less: setting `postgresql.caSecret` there
+only widens the console's trust store (harmless, usually pointless). TLS to
+PostgreSQL beyond a publicly-trusted server certificate is out of scope for
+the default in-cluster install.
 
 ```sh
 read -rsp 'PostgreSQL URL: ' DB_URL; echo
@@ -490,10 +569,58 @@ delete it manually to fully tear down a release. The migration step
 alone is safe under multiple pods: the migration runner serialises on
 a Postgres advisory lock, so the first console pod to reach
 `runMigrations` wins and the rest no-op — this does not lift the
-`replicaCount: 1` requirement from [§ Console topology](#console-topology)
-(#101), which is about the in-memory session/ticket state, not
-migrations. The first console pod may restart a few times until
-PostgreSQL's readiness probe passes — this is expected, not a failure.
+`replicaCount: 1` requirement from [§ Console topology](#console-topology),
+which is about `#179`'s in-process locks, the per-pod revocation
+registry and the per-pod socket caps — not migrations; `/term` tickets are
+shared now (`#101`, `016`). The first console pod may restart a few times
+until PostgreSQL's readiness probe passes — this is expected, not a
+failure.
+
+### Ingress NetworkPolicy (#100)
+
+With the in-cluster database the chart renders one `networking.k8s.io/v1`
+NetworkPolicy, `agents-jukebox-postgresql` (`postgresql.networkPolicy.enabled`,
+default `true`; absent when `postgresql.enabled=false` — an external
+database's network posture is the operator's). It admits `5432/TCP` only from
+pods carrying this release's `app.kubernetes.io/component: console` plus
+`app.kubernetes.io/name`/`instance` labels, in the release namespace; it adds
+**no** egress rule (`policyTypes: [Ingress]`), so PostgreSQL's own outbound
+traffic is untouched. It selects only the PostgreSQL pods, and
+NetworkPolicies are additive per pod, so OpenShell's sandbox policies (which
+select `openshell.ai/boundary-role`) are not narrowed by it. Write the gate as
+`true`/`false`: Helm's values loader is YAML 1.1 and reads an unquoted
+`no`/`off`/`n` as false (a quoted `"no"` fails the render with the guard's
+named message), and the dev-install params path cannot hit this —
+`POSTGRESQL_NETWORK_POLICY_ENABLED` accepts only `true|false`.
+
+- Sandboxes lose nothing: their arbitrary egress was already denied by the
+  OpenShell workload policy (S5), and this policy cannot see their pods.
+- A supervisor pod, a debug pod or an operator's `psql` pod in the same
+  namespace is now denied — the point of the change: the supervisor pair has
+  allow-all egress at the Kubernetes level (S11).
+- The console's path is unchanged: Service → pod, startup migrations,
+  `/api/ready`.
+
+Operator access: `oc -n "$NS" port-forward svc/agents-jukebox-postgresql
+5432:5432` is the documented route — Kubernetes NetworkPolicy does not
+evaluate node-originated traffic as pod ingress, and the kubelet injects
+port-forward traffic straight into the pod's network namespace; live row
+R7a confirms it on the deploy cluster (OVN-Kubernetes). If a CNI
+implementation blocks it, or for **pods/jobs** (a migration job, an admin
+container), set `postgresql.networkPolicy.enabled=false` — in the
+dev-install recipe, `POSTGRESQL_NETWORK_POLICY_ENABLED=false` in the params
+file — and re-run `install.sh console`; a manual `--set` is erased by
+`--reset-values` on the next install. Flip it back to `true` and re-install
+to restore the policy.
+
+If R7a comes back blocked on a cluster, the five operator-route surfaces
+flip to the blocked variant together — this paragraph, the `values.yaml`
+comment, `params.env.example`, `NOTES.txt` and the CHANGELOG
+`Changed`/`Upgrade notes` entries: port-forward is denied there, and the
+`false` + re-install above is the only route.
+
+Enforcement is the CNI's: on OpenShift that is OVN-Kubernetes, the same engine
+that enforces the OpenShell sandbox policies.
 
 ## Re-seeding profiles after an image bump
 
@@ -607,7 +734,7 @@ Values (all under `console.auth.*` unless noted):
 | `console.auth.issuer` | Keycloak realm issuer URL (`AUTH_ISSUER`) — no safe default; empty fails the console at startup |
 | `console.auth.publicUrl` | Console origin, no path (`AUTH_PUBLIC_URL`) — no safe default; empty fails the console at startup |
 | `console.auth.clientId` | Console client id (`AUTH_CLIENT_ID`), default `agents-jukebox-console` |
-| `console.auth.adminGroup` | Group granting the console's `admin` role (`AUTH_ADMIN_GROUP`), default `agents-jukebox-admins` |
+| `console.auth.adminGroup` | Full Keycloak group path granting the console's `admin` role (`AUTH_ADMIN_GROUP`), default `/agents-jukebox-admins` — must start with `/`; the backend refuses to start otherwise (#196) |
 | `console.auth.sessionHours` | Session cookie lifetime in hours (`AUTH_SESSION_HOURS`), default `8`, range 1..24 |
 | `console.auth.sessionSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the HS256 session-signing secret (≥32 chars) |
 | `console.auth.clientSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the IdP client secret — empty `secretName` = public client (PKCE, no secret) |
@@ -624,8 +751,9 @@ unverified "enforced by default" assumption. Confidential: *Client
 authentication* on, copy its secret into Secret
 `agents-jukebox-console-client` key `client-secret`, set
 `console.auth.clientSecret.secretName`; the backend then authenticates
-with HTTP Basic (`client_secret_basic`) — not yet verified against RHBK
-(verify on cluster).
+with HTTP Basic (`client_secret_basic`), unit-covered for reserved
+characters (RFC 6749 §2.3.1); the live RHBK confirmation is tracked in
+issue #255 (the dev-install has no confidential-client parameter yet).
 
 ```sh
 read -rsp 'agents-jukebox-console client secret: ' CONSOLE_SECRET; echo
@@ -647,7 +775,10 @@ startup (`loadAuthConfig` requires both). The session is a stateless
 signed cookie (ADR-011 as amended by issue #74) — no server-side
 revocation, no refresh; expiry forces re-login. See
 [§ Console topology](#console-topology) for the single-replica
-constraint this depends on (`/term` tickets are in-memory per pod).
+constraint this depends on: the session stays a stateless signed cookie;
+the console still runs one replica for the three per-pod facts named
+there (#179's locks, the revocation registry, the socket caps) —
+`/term` tickets are shared now (#101).
 
 **Logout.** See
 [`keycloak-configuration.md` § Logout](keycloak-configuration.md#logout)
@@ -666,9 +797,153 @@ password prompt.
 | Back on the login page with "The identity provider is unavailable" (`?auth_error=idp_unavailable`) | discovery failed from the pod: issuer unreachable from the cluster or discovery `issuer` ≠ `console.auth.issuer` |
 | "Sign-in failed" (`login_failed`) | token exchange or ID-token check failed: client type mismatch (confidential client without `clientSecret`, or the reverse), ID token not RS256; console log names the step |
 | "The sign-in request could not be verified" (`state_mismatch`) | browser origin ≠ `console.auth.publicUrl` (state cookie not returned) |
-| Logged in but no admin | groups mapper *Add to ID token* off (log line: `id token carries no groups claim — check the console client groups mapper "Add to ID token"`) or user not in `agents-jukebox-admins`; groups refresh at next login |
+| Logged in but no admin | groups mapper *Add to ID token* off (log line: `id token carries no groups claim — check the console client groups mapper "Add to ID token" and "Full group path"`), *Full group path* off (log line: `id token groups carry short names — enable "Full group path" on the console client groups mapper`), or user not in `/agents-jukebox-admins`; groups refresh at next login |
+| Pod log `ERR: AUTH_ADMIN_GROUP must be a full Keycloak group path …` | `console.auth.adminGroup` set to a bare name or a malformed path — use the group's full path (`/agents-jukebox-admins`) |
 | Logout ends on Keycloak "Invalid redirect uri" | `$PUBLIC_URL/` missing from Valid post-logout redirect URIs |
 | `403 origin_mismatch` on log out / terminal | page loaded from an origin other than `console.auth.publicUrl` |
+
+## Full-path group claims cutover (#196, M16)
+
+The console compares the session's `groups` entries against
+`AUTH_ADMIN_GROUP` and against stored group shares **as exact full
+Keycloak paths** (#196, ADR-011 amendment 2026-11-25). Three surfaces
+move in lock-step: the realm mapper (`full.path` on), the console image
+(`AUTH_ADMIN_GROUP=/agents-jukebox-admins` plus migration `015`, which
+rewrites stored group shares to `/name` and adds the full-path CHECK)
+and the chart default. This section is the only place the cutover
+order and the rotation command are documented; § 7 and the offboarding
+hard stop point here.
+
+### Order
+
+`install.sh realm` **first**, then rotate the session-signing Secret,
+then `install.sh console`:
+
+```sh
+AJ_NS=<ns> ./infra/dev-install/install.sh realm
+# rotate the session secret (command below)
+AJ_NS=<ns> ./infra/dev-install/install.sh console
+```
+
+`install.sh all` runs the same order (`realm` before
+`console-secrets`/`console`) but cannot perform the session-secret
+rotation: when using `all`, run the rotation command between the `realm`
+and `console` steps (i.e. run those steps separately) or accept the
+bounded ≤`AUTH_SESSION_HOURS` de-privileged stale-session window.
+`step_realm` is the only writer of the mapper; `step_console` never
+touches Keycloak (it rewrites `console-values.yaml` and runs
+`helm upgrade --install` — that values file carries no `adminGroup`
+key, so the new chart default applies).
+
+The pair is **not atomic**, so one mixed state exists between the two
+commands:
+
+- **realm flipped, old console** (the accepted window): claims arrive
+  as `/agents-jukebox-admins`, the old image compares
+  `agents-jukebox-admins` → no admin; stored bare group shares do not
+  match path claims → no group-share access. Agents, sandboxes,
+  terminals and sockets are untouched (terminal authorization is by
+  ticket, not by re-reading `groups`).
+- **new console, old realm**: the pod starts (the env is the new path)
+  but claims are bare → no admin, and `015` has rewritten shares to
+  paths the bare claims cannot match.
+
+Back-to-back on a dev namespace this is minutes; on a shared realm,
+prefer a maintenance window. Never leave the last row below in place.
+
+| Realm mapper | Console image | Chart `adminGroup` | State |
+|---|---|---|---|
+| `false` | old | `agents-jukebox-admins` | shipped |
+| `true` | new | `/agents-jukebox-admins` | target |
+| `true` | old | old value | no admin until the console rolls |
+| `false` | new | `/agents-jukebox-admins` | no admin — never leave it here |
+
+### Pre-check before the console step
+
+The mapper must really be `"true"` before the new image rolls. This
+uses the recipe's own admin-API helper, which reads the admin password
+from the `keycloak-initial-admin` Secret via `oc` (never argv):
+
+```bash
+cd /workspace && KUBECONFIG=/workspace/.kubeconfig bash -c '
+set -euo pipefail
+source infra/dev-install/lib/common.sh
+source infra/dev-install/lib/keycloak.sh
+load_params logs/dev-install/<ns>.env
+kc_token
+cid=$(kc_api GET "/clients?clientId=agents-jukebox-console" | jq -r ".[0].id")
+kc_api GET "/clients/$cid/protocol-mappers/models" |
+  jq -e ".[] | select(.name==\"agents-jukebox-groups\") | .config[\"full.path\"] == \"true\" and .config[\"full.group.path\"] == \"true\""
+'
+```
+
+### Session-secret rotation
+
+Existing sessions are stateless JWTs carrying the login-time `groups`,
+so a cookie minted before the flip still holds short names until its
+expiry (bounded by `AUTH_SESSION_HOURS`, default 8 h). The cutover
+rotates the session-signing Secret so no short-name token survives
+(Decision Q6). `step_console_secrets` never rotates an existing Secret
+(`_ensure_console_secret` keeps it), so this is a deliberate operator
+command naming the chart keys `console.auth.sessionSecret.secretName`
+/ `secretKey` (defaults `agents-jukebox-session` / `session-secret`):
+
+```sh
+# once, at the cutover: replaces the value (step 7 never rotates an existing Secret)
+openssl rand -base64 48 | tr -d '\n' |
+  oc -n "$NS" create secret generic agents-jukebox-session \
+    --from-file=session-secret=/dev/stdin --dry-run=client -o yaml |
+  oc -n "$NS" apply -f -
+```
+
+The console reads the secret once at process start, so the
+`install.sh console` rollout applies it; if the release content is
+unchanged, run `oc -n "$NS" rollout restart deploy/agents-jukebox-console`.
+A non-default `console.auth.sessionSecret.{secretName,secretKey}` must
+be substituted. Every session is invalidated — every user (including
+`console-user`) signs in again.
+
+### Re-login and post-deploy assertions
+
+Everyone signs in again after the rotation. Then assert:
+
+```sql
+SELECT count(*) FROM agent_shares WHERE principal_type = 'group' AND principal NOT LIKE '/%';
+```
+
+→ `0`. A share that genuinely meant a nested group is not recoverable
+from the old row (`name` → `/name` is the least-privilege reading) and
+must be re-shared. A member of a nested
+`…/agents-jukebox-admins` is not an admin, and a share to `/devs`
+matches only the exact claim `/devs`. The assertion cannot see
+everything, though: pre-existing *path-shaped but invalid* group
+principals (`//devs`, `/devs/`, …) survive `015` as dead shares — the
+`LIKE '/%'` CHECK passes them, no Keycloak claim is ever equal to them,
+and because they start with `/` the `NOT LIKE '/%'` count above still
+returns `0` with the rows in place — so re-share them too.
+
+### Revert
+
+A rollback is the realm flip **back** as a pair with the image/chart
+value: revert `infra/dev-install/keycloak/realm-agents-jukebox.json`
+(`"full.path": "false"`) and run `install.sh realm`, then roll the
+console back with the old `adminGroup` value. An image rollback alone
+leaves the realm flipped (old console + path claims = no admin).
+
+The `agent_shares` rows also stay `/devs`, which the old code cannot
+match. Migration `015` is forward-only and its CHECK makes the naive
+leaf-name `UPDATE` fail (`23514`), so the documented two-step is:
+
+```sql
+ALTER TABLE agent_shares DROP CONSTRAINT agent_shares_group_full_path_ck;
+UPDATE agent_shares SET principal = substring(principal from 2)
+ WHERE principal_type = 'group' AND principal LIKE '/%';
+```
+
+Run it only after checking the reverse leaf-name collisions (a group
+named `/a/b` would collide with one named `a/b` — impossible under the
+new API, possible under the old); otherwise re-share instead. There is
+no down-migration in `apps/backend/src/db/migrations/`.
 
 ## Gateway service credential
 
@@ -1210,12 +1485,12 @@ signed JWT (HS256, `iss=agents-jukebox`, `aud=agents-jukebox-session`),
 default lifetime 8 h (`AUTH_SESSION_HOURS`, range 1..24), with no refresh
 and no server-side revocation list — expiry forces re-login
 (`adrs/ADR-011-users-ownership-sharing-admin.md:82-86`;
-`apps/backend/src/auth/session.ts:5-7`;
-`apps/backend/src/auth/config.ts:90-92`; `deployment.md` § Console login,
+`apps/backend/src/auth/session.ts:6-7`;
+`apps/backend/src/auth/config.ts:96-99`; `deployment.md` § Console login,
 `console.auth.sessionHours`). The
 claims carry the user's `sub` and `groups`
-(`apps/backend/src/auth/session.ts:11-16`), and admin is computed per
-request from the `groups` claim (`isAdmin` `:18-20`; `callerFromRequest`
+(`apps/backend/src/auth/session.ts:16-24`), and admin is computed per
+request from the `groups` claim (`isAdmin` `:30-32`; `callerFromRequest`
 `apps/backend/src/agents/access.ts:286-295`). So a departed **admin**
 keeps admin rights — including the Agents page's owner filter and every
 agent — until the session expires, and an ordinary departed user can
@@ -1225,9 +1500,13 @@ session window or use the hard stop below.
 
 **Hard stop (every session re-logs in).** Rotate the console's
 session-signing Secret (`console.auth.sessionSecret.{secretName,secretKey}`,
-the `AUTH_SESSION_SECRET_PATH` key — `apps/backend/src/auth/config.ts:84-88`;
-mount `infra/helm/agents-jukebox/templates/console-deployment.yaml:356-364`).
-It is read once at process start (`apps/backend/src/index.ts:60`), so the
+the `AUTH_SESSION_SECRET_PATH` key — `apps/backend/src/auth/config.ts:90-94`;
+mount `infra/helm/agents-jukebox/templates/console-deployment.yaml:376-384`,
+volume mount `:317-319`).
+The canonical rotation command is in
+[§ Full-path group claims cutover](#session-secret-rotation) (one
+command in this file, not two). It is read once at process start
+(`apps/backend/src/index.ts:60`), so the
 rotation takes effect on the next console rollout/restart; **every**
 console session in the realm becomes invalid at that moment and everyone
 logs in again. Rotate only when the window cannot be waited out.
@@ -1241,7 +1520,7 @@ Keycloak admin console under Users → the user → ID; the cards also print
 filter is an exact match and applies to the `total`/truncation notice
 (`docs/architecture/api.md` § `GET /api/agents`), so the filtered count is
 the inventory. A truncated notice means more than `AGENTS_LIST_MAX` (500,
-`packages/shared/src/agents.ts:111`) are owned: delete the batch shown,
+`packages/shared/src/agents.ts:131`) are owned: delete the batch shown,
 then re-apply the filter — deleted agents drop out of the next filtered
 read.
 

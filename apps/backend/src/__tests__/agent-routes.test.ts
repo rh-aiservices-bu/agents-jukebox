@@ -7,7 +7,7 @@ import {
   SHARED_PROVIDERS_MAX,
 } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
-import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
+import type { FastifyInstance, InjectOptions, LightMyRequestResponse } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentStore } from '../agents/store.js';
 import { parseListLimit, parseOwnerFilter } from '../agents/validation.js';
@@ -38,6 +38,7 @@ import { deferred } from './helpers/deferred.js';
 import { createMemoryHarnessStore } from './helpers/harnesses.js';
 import { createMemoryQuotasStore, type MemoryQuotasStore } from './helpers/quotas.js';
 import { createMemorySharedRegistryStore } from './helpers/shared-registry.js';
+import { createFailingTicketStore } from './helpers/ticket-store.js';
 
 const ADMIN: SessionClaims = TEST_ADMIN;
 
@@ -1356,7 +1357,7 @@ describe('existence-leak cases', () => {
     )({
       method: 'PUT',
       url: `/api/agents/${ctx.agentA.id}/shares`,
-      payload: { shares: [{ principalType: 'group', principal: 'team-b' }] },
+      payload: { shares: [{ principalType: 'group', principal: '/team-b' }] },
     });
     expect(put.statusCode).toBe(200);
 
@@ -1378,6 +1379,56 @@ describe('existence-leak cases', () => {
       url: `/api/agents/${ctx.agentA.id}`,
     });
     expect(sharedGet.statusCode).toBe(404);
+  });
+
+  // #196 — a group share is stored and matched as the exact full path: the
+  // response shows `/team-b` verbatim, that path matches, and a nested path
+  // a delegated group manager could mint does not.
+  it('a group share lists and matches only its full path (#196)', async () => {
+    const put = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload: { shares: [{ principalType: 'group', principal: '/team-b' }] },
+    });
+    expect(put.statusCode).toBe(200);
+    expect(
+      put
+        .json()
+        .shares.map((s: { principalType: string; principal: string }) => [
+          s.principalType,
+          s.principal,
+        ]),
+    ).toEqual([['group', '/team-b']]);
+
+    const ownerGet = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(ownerGet.statusCode).toBe(200);
+    expect(ownerGet.json().shares.map((s: { principal: string }) => s.principal)).toEqual([
+      '/team-b',
+    ]);
+
+    const member = await withSession(ctx.app, {
+      sub: 'team-b-member',
+      username: 'team-b-member',
+      groups: ['/team-b'],
+    })({ method: 'GET', url: `/api/agents/${ctx.agentA.id}` });
+    expect(member.statusCode).toBe(200);
+    expect(member.json().role).toBe('shared');
+
+    const nested = await withSession(ctx.app, {
+      sub: 'nested-member',
+      username: 'nested-member',
+      groups: ['/team-x/team-b'],
+    })({ method: 'GET', url: `/api/agents/${ctx.agentA.id}` });
+    expect(nested.statusCode).toBe(404);
   });
 });
 
@@ -2375,6 +2426,9 @@ describe('PUT /api/agents/:id/shares validation', () => {
     [{ principalType: 'user', principal: 'x'.repeat(256) }],
     [{ principalType: 'user', principal: 'a\u0001b' }],
     [{ principalType: 'user', principal: 'x', extra: 'y' }],
+    // #196 — a group share must be a full Keycloak path; no normalization.
+    [{ principalType: 'group', principal: 'devs' }],
+    [{ principalType: 'group', principal: '/devs/' }],
   ])('invalid entry %j -> invalid_shares', async (entry) => {
     const res = await withSession(
       ctx.app,
@@ -4885,6 +4939,32 @@ describe('POST /api/agents/:id/term/ticket', () => {
     await c.app.close();
   });
 
+  it.each([
+    ['no body', 200, {}],
+    ['an empty object', 200, { payload: {} }],
+    ['an extra key', 400, { payload: { x: 1 } }],
+    ['an array', 400, { payload: [] }],
+    ['a JSON string', 400, { payload: 'hello', headers: { 'content-type': 'application/json' } }],
+  ] satisfies Array<[string, number, InjectOptions]>)(
+    'mint body %s -> %i (#105)',
+    async (_label, status, body) => {
+      const c = await setupRunning();
+      const res = await withSession(
+        c.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${c.agentA.id}/term/ticket`,
+        ...body,
+      });
+      expect(res.statusCode).toBe(status);
+      if (status === 400) {
+        expectErrorBody(res.json(), 'invalid_body');
+      }
+      await c.app.close();
+    },
+  );
+
   it('the minted ticket binds the agent id and the caller principal', async () => {
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
@@ -4901,7 +4981,7 @@ describe('POST /api/agents/:id/term/ticket', () => {
       SHARED_USER,
     )({ method: 'POST', url: `/api/agents/${agentA.id}/term/ticket` });
     expect(sharedRes.statusCode).toBe(200);
-    expect(auth.tickets.consume(sharedRes.json().ticket)).toEqual({
+    expect(await auth.tickets.consume(sharedRes.json().ticket)).toEqual({
       kind: 'agent',
       agentId: agentA.id,
       principal: { sub: SHARED_USER.sub, groups: [], admin: false },
@@ -4913,13 +4993,65 @@ describe('POST /api/agents/:id/term/ticket', () => {
       ADMIN,
     )({ method: 'POST', url: `/api/agents/${agentA.id}/term/ticket` });
     expect(adminRes.statusCode).toBe(200);
-    expect(auth.tickets.consume(adminRes.json().ticket)).toEqual({
+    expect(await auth.tickets.consume(adminRes.json().ticket)).toEqual({
       kind: 'agent',
       agentId: agentA.id,
       principal: { sub: ADMIN.sub, groups: ADMIN.groups, admin: true },
       expiresAt: expect.any(Number),
     });
     await app.close();
+  });
+
+  // #101 — the store is async and can fail: a database outage is a transient
+  // auth dependency failure (503 auth_unavailable, the same code the unwired
+  // store answers), never a 500 `internal`, and the ticket never appears in
+  // a log line or a response body (invariant 4).
+  it('a store write failure answers 503 auth_unavailable, logs once, and never a ticket (#101)', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const auth = await testAuthDeps();
+    auth.tickets = createFailingTicketStore(new Error('db unavailable'));
+    // The default test logger is off; capture the app's real logger options
+    // so the route's one error record is observable as pino emits it.
+    const records: Array<Record<string, unknown>> = [];
+    let partial = '';
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        const lines = `${partial}${chunk.toString('utf8')}`.split('\n');
+        partial = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line.trim().length > 0) records.push(JSON.parse(line) as Record<string, unknown>);
+        }
+        cb();
+      },
+    });
+    const app = await createApp({
+      auth,
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/term/ticket`, payload: {} });
+      expect(res.statusCode).toBe(503);
+      expectErrorBody(res.json(), 'auth_unavailable');
+      expect(res.json().ticket).toBeUndefined();
+      expect(res.json().expiresAt).toBeUndefined();
+
+      const errorRecords = records.filter((record) => record.level === 50);
+      expect(errorRecords).toHaveLength(1);
+      expect(errorRecords[0]?.msg).toBe('term ticket: store write failed');
+      // Neither the response nor any record carries a 43-char base64url
+      // ticket-shaped value or an `err`-carried one.
+      const serialized = JSON.stringify({ body: res.json(), records });
+      expect(serialized).not.toMatch(/[A-Za-z0-9_-]{43}/);
+    } finally {
+      await app.close();
+    }
   });
 });
 
@@ -4983,6 +5115,36 @@ describe('rate limits (#184)', () => {
         OWNER,
       )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket`, payload: {} });
       expect(over.statusCode).toBe(429);
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('two authenticated users keep independent buckets after the registerRoutes extraction (#105)', async () => {
+    const c = await setupRateApp();
+    try {
+      const mint = (principal: SessionClaims) =>
+        withSession(
+          c.app,
+          principal,
+        )({ method: 'POST', url: `/api/agents/${c.agentA.id}/term/ticket`, payload: {} });
+      for (let i = 0; i < 30; i++) {
+        expect((await mint(OWNER)).statusCode, `OWNER ${i}`).toBe(200);
+      }
+      // A shared bucket would have answered SHARED_USER's first request
+      // (the 31st in the window) with 429, so this proves the per-sub keying
+      // survived the extraction.
+      for (let i = 0; i < 30; i++) {
+        expect((await mint(SHARED_USER)).statusCode, `SHARED_USER ${i}`).toBe(200);
+      }
+      // Decisive limiter-order check: a route registered before
+      // app.register(rateLimit) is silently unlimited and would answer 200.
+      const over = await mint(OWNER);
+      expect(over.statusCode).toBe(429);
+      expectErrorBody(over.json(), 'rate_limited');
+      expect(over.headers['retry-after']).toBeDefined();
+      // Exhausting OWNER's bucket did not touch another user's.
+      expect((await mint(GROUP_MEMBER)).statusCode).toBe(200);
     } finally {
       await c.app.close();
     }

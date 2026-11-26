@@ -339,15 +339,11 @@ async function run(): Promise<void> {
       config: authConfig,
       oidc: createOidcClient(authConfig),
       stores: bindAuthStores(db),
-      // #184 — the ticket map's bound (evict-oldest); the SIGTERM/listen
-      // region is untouched. The warn sink is the process console (the
-      // networkCeiling provider pattern above): the store is built before
-      // createApp, so the pino instance does not exist yet — pino receives
-      // its OPTIONS here, not an instance to borrow.
-      tickets: createTicketStore({
-        maxEntries: config.ticketMaxEntries,
-        log: { warn: (obj, msg) => console.warn(msg, obj) },
-      }),
+      // #101 — tickets live in the shared `term_tickets` table (migration 016),
+      // so a mint on any replica is consumed on any other and stays single-use;
+      // `issue` purges expired rows first (the table's bound) and the TTL is
+      // compiled in. `db` is the workload pool created above.
+      tickets: createTicketStore({ db }),
     },
   });
   await app.listen({ port: config.port, host: '0.0.0.0' });

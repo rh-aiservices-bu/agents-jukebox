@@ -96,6 +96,17 @@ needs provider credentials to exist — and always prints a pointer to
 you haven't yet. This script never touches a provider credential
 itself (invariant 3, ADR-012).
 
+The same `console` step writes two more keys into
+`console-values.yaml`: `postgresql.networkPolicy.enabled` (default
+`true`, from `POSTGRESQL_NETWORK_POLICY_ENABLED` — the console-only
+ingress NetworkPolicy for the in-cluster PostgreSQL, M16/#100) and, when
+`POSTGRESQL_CA_SECRET` is set, the `postgresql.caSecret.{name,key}` pair
+(`POSTGRESQL_CA_SECRET_KEY`, default `ca.crt`, #107). Both are
+params-file keys rather than `--set` flags, so they survive the step's
+`--reset-values` converge; `params.env.example` documents them
+(`docs/architecture/deployment.md` § Ingress NetworkPolicy and
+§ Private CA for an external PostgreSQL have the details).
+
 ## 4. Providers (user-only)
 
 Follow **[`providers.md`](providers.md)** yourself, in your own shell.
@@ -184,6 +195,12 @@ Every step is safe to re-run, any number of times, in any combination
 `./install.sh all` itself is the normal way to pick back up after
 fixing something `check` or `verify` flagged.
 
+An existing namespace crossing the M16 full-path group-claims cutover has
+a stricter order than that list: `realm` (the mapper flip) **before**
+`console`, with the session-signing Secret rotated in between — the
+order, the rotation command and the mixed states to avoid are in
+`docs/architecture/deployment.md` § Full-path group claims cutover.
+
 ## Upgrading from a 0.3.x install
 
 The chart's `console` release is converged with `helm upgrade --install
@@ -194,6 +211,11 @@ been running a pre-dev-install 0.3.x deployment by hand with different
 values, review `logs/dev-install/console-values.yaml` after running
 `console` once and reconcile anything you were relying on that this
 recipe doesn't set.
+
+Such a namespace also crosses the full-path group-claims cutover: run
+`realm` before `console`, and either rotate the session secret between
+them or accept the bounded stale-session window `install.sh all` leaves —
+see `docs/architecture/deployment.md` § Full-path group claims cutover.
 
 ## What this never does
 

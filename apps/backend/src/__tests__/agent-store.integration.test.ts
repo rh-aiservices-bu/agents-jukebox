@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { copyFile, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { agentSandboxName } from '@agents-jukebox/shared';
@@ -15,6 +17,7 @@ import {
   type CreateAgentInput,
   countAgentsByOwner,
   countKeptVolumes,
+  countVisibleAgents,
   createAgent,
   createAgentWithinLimit,
   deleteAgent,
@@ -35,7 +38,7 @@ import {
   updateAgent,
   upsertUser,
 } from '../db/index.js';
-import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
+import { listMigrations, MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
 import { createTestSchema, describeWithDatabase } from './helpers/test-database.js';
 
 function newAgent(overrides: Partial<CreateAgentInput> = {}): CreateAgentInput {
@@ -60,8 +63,8 @@ async function withAgentsDb(fn: (pool: Pool) => Promise<void>): Promise<void> {
     await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
     await upsertUser(pool, { sub: 'alice', username: 'alice', groups: [] });
     await upsertUser(pool, { sub: 'bob', username: 'bob', groups: [] });
-    await upsertUser(pool, { sub: 'carol', username: 'carol', groups: ['team-a'] });
-    await upsertUser(pool, { sub: 'dave', username: 'dave', groups: ['team-b'] });
+    await upsertUser(pool, { sub: 'carol', username: 'carol', groups: ['/team-a'] });
+    await upsertUser(pool, { sub: 'dave', username: 'dave', groups: ['/team-b'] });
     await fn(pool);
   } finally {
     await s.drop();
@@ -120,6 +123,104 @@ describeWithDatabase('agent store (integration)', () => {
       expect(row.rows[0]?.sandbox_name).toBe(agentSandboxName(id));
     } finally {
       await s.drop();
+    }
+  });
+
+  // #196 — migration 015: rewrite legacy group principals name -> /name,
+  // dedupe the PK collision (keep the full-path row), drop a stored '/',
+  // leave user principals untouched, and add the full-path CHECK. The
+  // 001-014 baseline is built in a temp dir so legacy rows exist BEFORE
+  // the constraint is created; the shipped 015 text is then re-executed
+  // (the project's re-runnability convention) and the runner confirms the
+  // hand-run outcome matches the shipped version.
+  it('migration 015 rewrites legacy group shares, drops a colliding short row, and re-runs cleanly (#196)', async () => {
+    const s = await createTestSchema();
+    const dir = await mkdtemp(join(tmpdir(), 'mig-015-'));
+    try {
+      const pool = s.createPool();
+      for (const migration of listMigrations(MIGRATIONS_DIR).filter((m) => m.version <= 14)) {
+        await copyFile(migration.path, join(dir, migration.filename));
+      }
+      const baseline = await runMigrations(pool, { dir, log: () => {} });
+      expect(baseline.applied).not.toContain('015-full-path-groups.sql');
+
+      await upsertUser(pool, { sub: 'alice', username: 'alice', groups: [] });
+      const agentA = await createAgent(pool, newAgent({ name: 'a', ownerSub: 'alice' }));
+      const agentB = await createAgent(pool, newAgent({ name: 'b', ownerSub: 'alice' }));
+      const agentC = await createAgent(pool, newAgent({ name: 'c', ownerSub: 'alice' }));
+      // Legacy rows inserted directly (the API rejects these shapes now):
+      // A holds the PK collision 'devs' + '/devs', B a full path, C a bare
+      // '/', and A's user row proves user principals are never rewritten.
+      await pool.query(
+        `INSERT INTO agent_shares (agent_id, principal_type, principal, granted_by)
+         VALUES ($1, 'group', 'devs', 'alice'),
+                ($1, 'group', '/devs', 'alice'),
+                ($1, 'user', 'devs', 'alice'),
+                ($2, 'group', '/solo', 'alice'),
+                ($3, 'group', '/', 'alice')`,
+        [agentA.id, agentB.id, agentC.id],
+      );
+
+      const sql = readFileSync(join(MIGRATIONS_DIR, '015-full-path-groups.sql'), 'utf8');
+      await expect(pool.query(sql)).resolves.toBeDefined();
+
+      const rows = await pool.query<{
+        agent_id: string;
+        principal_type: string;
+        principal: string;
+      }>('SELECT agent_id, principal_type, principal FROM agent_shares');
+      // Sorted by principal in JS: the agent ids are random UUIDs, so a SQL
+      // ORDER BY would depend on generated values.
+      expect(rows.rows.sort((a, b) => (a.principal < b.principal ? -1 : 1))).toEqual([
+        { agent_id: agentA.id, principal_type: 'group', principal: '/devs' },
+        { agent_id: agentB.id, principal_type: 'group', principal: '/solo' },
+        { agent_id: agentA.id, principal_type: 'user', principal: 'devs' },
+      ]);
+
+      // Re-running the text is a no-op (the runner may retry a deploy).
+      await expect(pool.query(sql)).resolves.toBeDefined();
+
+      // The CHECK is the fail-closed guard: an old pod's short-name write
+      // and the documented leaf-name rollback UPDATE both reject with the
+      // named constraint, while user principals stay unconstrained.
+      await expect(
+        pool.query(
+          `INSERT INTO agent_shares (agent_id, principal_type, principal, granted_by)
+           VALUES ($1, 'group', 'devs', 'alice')`,
+          [agentA.id],
+        ),
+      ).rejects.toMatchObject({
+        code: '23514',
+        constraint: 'agent_shares_group_full_path_ck',
+      });
+      await expect(
+        pool.query(
+          `UPDATE agent_shares SET principal = 'devs'
+            WHERE agent_id = $1 AND principal_type = 'group'`,
+          [agentB.id],
+        ),
+      ).rejects.toMatchObject({
+        code: '23514',
+        constraint: 'agent_shares_group_full_path_ck',
+      });
+      await expect(
+        pool.query(
+          `INSERT INTO agent_shares (agent_id, principal_type, principal, granted_by)
+           VALUES ($1, 'user', 'carol', 'alice')`,
+          [agentB.id],
+        ),
+      ).resolves.toBeDefined();
+
+      // The shipped runner agrees with the hand-run text: it applies the
+      // whole remainder (015 and every later migration), never the baseline.
+      const pending = listMigrations(MIGRATIONS_DIR)
+        .filter((m) => m.version > 14)
+        .map((m) => m.filename);
+      const rest = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(rest.applied).toEqual(pending);
+    } finally {
+      await s.drop();
+      await rm(dir, { recursive: true, force: true });
     }
   });
 
@@ -256,21 +357,42 @@ describeWithDatabase('agent store (integration)', () => {
   it('visibility: group share', async () => {
     await withAgentsDb(async (pool) => {
       const a1 = await createAgent(pool, newAgent({ name: 'a1', ownerSub: 'alice' }));
-      await replaceShares(pool, a1.id, [{ principalType: 'group', principal: 'team-a' }], 'alice');
+      await replaceShares(pool, a1.id, [{ principalType: 'group', principal: '/team-a' }], 'alice');
 
-      const visible = await listVisibleAgents(pool, { sub: 'carol', groups: ['team-a'] });
+      const visible = await listVisibleAgents(pool, { sub: 'carol', groups: ['/team-a'] });
       expect(visible.map((a) => a.id)).toEqual([a1.id]);
+    });
+  });
+
+  // #196 — a group share is an exact full-path match: a nested path the
+  // caller could mint under a managed group and a legacy leaf name both
+  // see nothing, in the list and the paired count alike.
+  it('visibility: group shares are exact full paths (#196)', async () => {
+    await withAgentsDb(async (pool) => {
+      const a1 = await createAgent(pool, newAgent({ name: 'a1', ownerSub: 'alice' }));
+      await replaceShares(pool, a1.id, [{ principalType: 'group', principal: '/team-a' }], 'alice');
+
+      for (const groups of [['/team-a'], ['/team-a', '/team-b']]) {
+        const visible = await listVisibleAgents(pool, { sub: 'carol', groups });
+        expect(visible.map((a) => a.id)).toEqual([a1.id]);
+        expect(await countVisibleAgents(pool, { sub: 'carol', groups })).toBe(1);
+      }
+      for (const groups of [['/team-x/team-a'], ['team-a'], []]) {
+        const visible = await listVisibleAgents(pool, { sub: 'carol', groups });
+        expect(visible).toEqual([]);
+        expect(await countVisibleAgents(pool, { sub: 'carol', groups })).toBe(0);
+      }
     });
   });
 
   it('visibility: stranger sees only own', async () => {
     await withAgentsDb(async (pool) => {
       const a1 = await createAgent(pool, newAgent({ name: 'a1', ownerSub: 'alice' }));
-      await replaceShares(pool, a1.id, [{ principalType: 'group', principal: 'team-a' }], 'alice');
+      await replaceShares(pool, a1.id, [{ principalType: 'group', principal: '/team-a' }], 'alice');
       const a3 = await createAgent(pool, newAgent({ name: 'a3', ownerSub: 'dave' }));
 
-      // dave is in team-b, not team-a, so a1's group share does not reach him either.
-      const visible = await listVisibleAgents(pool, { sub: 'dave', groups: ['team-b'] });
+      // dave is in /team-b, not /team-a, so a1's group share does not reach him either.
+      const visible = await listVisibleAgents(pool, { sub: 'dave', groups: ['/team-b'] });
       expect(visible.map((a) => a.id)).toEqual([a3.id]);
 
       const nobody = await listVisibleAgents(pool, { sub: 'ghost', groups: ['no-such-group'] });
@@ -286,12 +408,12 @@ describeWithDatabase('agent store (integration)', () => {
         a1.id,
         [
           { principalType: 'user', principal: 'bob' },
-          { principalType: 'group', principal: 'team-a' },
+          { principalType: 'group', principal: '/team-a' },
         ],
         'alice',
       );
 
-      const visible = await listVisibleAgents(pool, { sub: 'bob', groups: ['team-a'] });
+      const visible = await listVisibleAgents(pool, { sub: 'bob', groups: ['/team-a'] });
       expect(visible.map((a) => a.id)).toEqual([a1.id]);
     });
   });
@@ -304,7 +426,7 @@ describeWithDatabase('agent store (integration)', () => {
       expect(eveVisible.map((a) => a.id)).not.toContain(a2.id);
 
       const a3 = await createAgent(pool, newAgent({ name: 'a3', ownerSub: 'dave' }));
-      await replaceShares(pool, a3.id, [{ principalType: 'group', principal: 'frank' }], 'dave');
+      await replaceShares(pool, a3.id, [{ principalType: 'group', principal: '/frank' }], 'dave');
       const frankVisible = await listVisibleAgents(pool, { sub: 'frank', groups: [] });
       expect(frankVisible.map((a) => a.id)).not.toContain(a3.id);
     });
@@ -318,7 +440,7 @@ describeWithDatabase('agent store (integration)', () => {
         a1.id,
         [
           { principalType: 'user', principal: 'bob' },
-          { principalType: 'group', principal: 'team-a' },
+          { principalType: 'group', principal: '/team-a' },
         ],
         'alice',
       );
@@ -331,16 +453,16 @@ describeWithDatabase('agent store (integration)', () => {
       const { agent, shares } = withShares;
 
       expect(shares.map((s) => [s.principalType, s.principal])).toEqual([
-        ['group', 'team-a'],
+        ['group', '/team-a'],
         ['user', 'bob'],
       ]);
 
       expect(resolveAgentAccess(agent, shares, { sub: 'alice', groups: [] })).toBe('owner');
       expect(resolveAgentAccess(agent, shares, { sub: 'bob', groups: [] })).toBe('shared');
-      expect(resolveAgentAccess(agent, shares, { sub: 'carol', groups: ['team-a'] })).toBe(
+      expect(resolveAgentAccess(agent, shares, { sub: 'carol', groups: ['/team-a'] })).toBe(
         'shared',
       );
-      expect(resolveAgentAccess(agent, shares, { sub: 'dave', groups: ['team-b'] })).toBe('none');
+      expect(resolveAgentAccess(agent, shares, { sub: 'dave', groups: ['/team-b'] })).toBe('none');
     });
   });
 
@@ -467,27 +589,27 @@ describeWithDatabase('agent store (integration)', () => {
         a1.id,
         [
           { principalType: 'user', principal: 'bob' },
-          { principalType: 'group', principal: 'team-a' },
+          { principalType: 'group', principal: '/team-a' },
         ],
         'alice',
       );
       expect(first).toHaveLength(2);
-      const teamAFirst = first.find((s) => s.principal === 'team-a');
+      const teamAFirst = first.find((s) => s.principal === '/team-a');
       expect(teamAFirst).toBeDefined();
 
       const second = await replaceShares(
         pool,
         a1.id,
         [
-          { principalType: 'group', principal: 'team-a' },
-          { principalType: 'group', principal: 'team-b' },
-          { principalType: 'group', principal: 'team-b' },
+          { principalType: 'group', principal: '/team-a' },
+          { principalType: 'group', principal: '/team-b' },
+          { principalType: 'group', principal: '/team-b' },
         ],
         'admin-sub',
       );
-      expect(second.map((s) => s.principal).sort()).toEqual(['team-a', 'team-b']);
-      const teamA = second.find((s) => s.principal === 'team-a');
-      const teamB = second.find((s) => s.principal === 'team-b');
+      expect(second.map((s) => s.principal).sort()).toEqual(['/team-a', '/team-b']);
+      const teamA = second.find((s) => s.principal === '/team-a');
+      const teamB = second.find((s) => s.principal === '/team-b');
       expect(teamA?.grantedBy).toBe('alice');
       expect(teamA?.createdAt).toBe(teamAFirst?.createdAt);
       expect(teamB?.grantedBy).toBe('admin-sub');

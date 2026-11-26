@@ -8,7 +8,7 @@ import { WebSocket } from 'ws';
 import type { AgentRuntime } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import { createApp } from '../app.js';
-import type { TicketStore } from '../auth/tickets.js';
+import type { TermTicket, TicketStore } from '../auth/tickets.js';
 import { type BackendConfig, DEFAULT_HARNESS_CATALOG, DEFAULT_PROVIDERS } from '../config.js';
 import type { AgentWithShares } from '../db/index.js';
 import type { GatewayClient, TermSessionControl, TermStreamEvent } from '../gateway/client.js';
@@ -26,6 +26,8 @@ import {
   seedAgentFixture,
 } from './helpers/agents.js';
 import { TEST_ADMIN, TEST_PUBLIC_URL, testAuthDeps, withSession } from './helpers/auth.js';
+import { type Deferred, deferred } from './helpers/deferred.js';
+import { createFailingTicketStore } from './helpers/ticket-store.js';
 
 // The seeded agent A (`seedAgentFixture`): the path segment a ticket binds,
 // and the gateway sandbox name the FakeGateway sees / a session frame's
@@ -228,6 +230,7 @@ class FakeGateway {
   readonly lsCalls: string[][] = [];
   readonly recipeCalls: string[][] = [];
   execStreamCalls = 0;
+  readonly execStreamSignals: Array<AbortSignal | undefined> = [];
   readonly attachCalls: Array<{ name: string; command: string[]; options?: unknown }> = [];
   private readonly lsExit: number;
   private readonly recipeExit: number;
@@ -260,7 +263,22 @@ class FakeGateway {
     return 'other';
   }
 
-  async *execStream(_name: string, command: string[]): AsyncGenerator<TermStreamEvent> {
+  /** #105 — the signal recorder is separate from the stream body so a
+   * gated subclass can record before it waits and still emit exactly once. */
+  protected recordExecStreamSignal(opts?: { signal?: AbortSignal }): void {
+    this.execStreamSignals.push(opts?.signal);
+  }
+
+  async *execStream(
+    _name: string,
+    command: string[],
+    opts?: { signal?: AbortSignal },
+  ): AsyncGenerator<TermStreamEvent> {
+    this.recordExecStreamSignal(opts);
+    yield* this.emitExecStream(command);
+  }
+
+  protected async *emitExecStream(command: string[]): AsyncGenerator<TermStreamEvent> {
     this.execStreamCalls += 1;
     const kind = this.record(command);
     const exitCode =
@@ -339,14 +357,28 @@ class GatedGateway extends FakeGateway {
   private readonly gate = new Promise<void>((resolve) => {
     this.releaseGate = resolve;
   });
+  private readonly abortOnRelease: boolean;
+
+  constructor(options: FakeGatewayOptions & { abortOnRelease?: boolean }) {
+    super(options);
+    this.abortOnRelease = options.abortOnRelease ?? false;
+  }
 
   release(): void {
     this.releaseGate();
   }
 
-  override async *execStream(name: string, command: string[]): AsyncGenerator<TermStreamEvent> {
+  override async *execStream(
+    _name: string,
+    command: string[],
+    opts?: { signal?: AbortSignal },
+  ): AsyncGenerator<TermStreamEvent> {
+    this.recordExecStreamSignal(opts);
     await this.gate;
-    yield* super.execStream(name, command);
+    if (this.abortOnRelease && opts?.signal?.aborted === true) {
+      throw new SdkError('canceled', 'exec aborted by client close');
+    }
+    yield* this.emitExecStream(command);
   }
 }
 
@@ -362,7 +394,8 @@ const toGatewayClient = (fake: FakeGateway): GatewayClient =>
       command: string[],
       options?: { tty?: boolean; cols?: number; rows?: number },
     ) => fake.execInteractive(name, command, options),
-    execStream: (name: string, command: string[]) => fake.execStream(name, command),
+    execStream: (name: string, command: string[], opts?: { signal?: AbortSignal }) =>
+      fake.execStream(name, command, opts),
   }) as unknown as GatewayClient;
 
 function makeConfig(): BackendConfig {
@@ -388,7 +421,6 @@ function makeConfig(): BackendConfig {
     credentialMaxPerAgent: 20, // #184
     termMaxSocketsPerAgent: 3,
     termMaxSocketsPerUser: 8,
-    ticketMaxEntries: 10_000,
   };
 }
 
@@ -407,12 +439,15 @@ async function startApp(
   opts?: {
     agents?: { store: AgentStore; runtime: AgentRuntime };
     now?: () => number;
+    // #101 — replace the app's ticket store (a failing/holding consumer, or
+    // a second app whose `consume` rejects while another app's `issue` works).
+    tickets?: TicketStore;
     // #122 — capture stream for the app's logger (`captureLogs`); absent =
     // logging off, as before.
     logs?: Writable;
   },
 ): Promise<{ app: FastifyInstance; port: number; tickets: TicketStore }> {
-  const auth = await testAuthDeps({ now: opts?.now });
+  const auth = await testAuthDeps({ now: opts?.now, tickets: opts?.tickets });
   // Default: the seeded agents with a `running` fake runtime, so a case that
   // only exercises the session machinery needs no explicit agent wiring.
   let agents = opts?.agents;
@@ -439,7 +474,7 @@ async function startApp(
   return { app, port, tickets: auth.tickets };
 }
 
-/** Mints a per-agent ticket through the real route (blueprint §5 helper),
+/** Mints a per-agent ticket through the real route (blueprint §4.5 helper),
  * asserting it minted — the agent must be `running` in the fake runtime. */
 async function mintAgentTicket(
   app: FastifyInstance,
@@ -456,19 +491,21 @@ async function mintAgentTicket(
   return res.json().ticket as string;
 }
 
-function autoTicket(port: number, path: string): string | undefined {
-  return ticketStoreByPort.get(port)?.issue({
-    kind: 'agent',
-    agentId: path.slice('/term/'.length),
-    principal: { sub: OWNER.sub, groups: [], admin: false },
-  }).ticket;
+async function autoTicket(port: number, path: string): Promise<string | undefined> {
+  return (
+    await ticketStoreByPort.get(port)?.issue({
+      kind: 'agent',
+      agentId: path.slice('/term/'.length),
+      principal: { sub: OWNER.sub, groups: [], admin: false },
+    })
+  )?.ticket;
 }
 
 /** Auto-mints an owner-bound agent ticket for the id in `path` via the app's
  * ticket store (the minted principal owns agent A), unless `ticketOverride` is
  * given: `null` connects with no ticket query param at all, a string uses
  * it verbatim (e.g. a stale/foreign/reused ticket). */
-function connect(
+async function connect(
   port: number,
   path = `/term/${AGENT_ID}`,
   ticketOverride?: string | null,
@@ -477,7 +514,7 @@ function connect(
   if (ticketOverride !== null) {
     let ticket = ticketOverride;
     if (ticket === undefined) {
-      ticket = autoTicket(port, path);
+      ticket = await autoTicket(port, path);
     }
     if (ticket !== undefined) {
       url += `?ticket=${encodeURIComponent(ticket)}`;
@@ -512,14 +549,14 @@ function waitForClose(ws: WebSocket): Promise<number> {
   });
 }
 
-function captureFirstFrameAndClose(
+async function captureFirstFrameAndClose(
   port: number,
   path = `/term/${AGENT_ID}`,
-): {
+): Promise<{
   frame: Promise<Record<string, unknown>>;
   closeCode: Promise<number>;
-} {
-  const ticket = autoTicket(port, path);
+}> {
+  const ticket = await autoTicket(port, path);
   const url =
     ticket === undefined
       ? `ws://127.0.0.1:${port}${path}`
@@ -739,7 +776,7 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
     // events can arrive before the client's 'open' resolves. Capture them
     // from a client whose listeners attach before the handshake completes.
     const { port } = await startApp(fake);
-    const captured = captureFirstFrameAndClose(port);
+    const captured = await captureFirstFrameAndClose(port);
     const frame = await captured.frame;
     const closeCode = await captured.closeCode;
     expect(frame.code).toBe('internal');
@@ -875,11 +912,13 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
       // Valid ticket → 101, then the bridge awaits the (gated) tmux
       // bootstrap; a reserved-opcode frame sent in that window makes the
       // server WebSocket emit 'error' before runSession attaches handlers.
-      const ticket = tickets.issue({
-        kind: 'agent',
-        agentId: AGENT_ID,
-        principal: { sub: OWNER.sub, groups: [], admin: false },
-      }).ticket;
+      const ticket = (
+        await tickets.issue({
+          kind: 'agent',
+          agentId: AGENT_ID,
+          principal: { sub: OWNER.sub, groups: [], admin: false },
+        })
+      ).ticket;
       const reply = await upgradeThenSend(
         port,
         `/term/${AGENT_ID}?ticket=${encodeURIComponent(ticket)}`,
@@ -906,11 +945,13 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
     app.server.prependListener('upgrade', (_req, socket) => {
       socket.once('close', () => serverSocketClosed());
     });
-    const ticket = tickets.issue({
-      kind: 'agent',
-      agentId: AGENT_ID,
-      principal: { sub: OWNER.sub, groups: [], admin: false },
-    }).ticket;
+    const ticket = (
+      await tickets.issue({
+        kind: 'agent',
+        agentId: AGENT_ID,
+        principal: { sub: OWNER.sub, groups: [], admin: false },
+      })
+    ).ticket;
     const reply = await upgradeThenReset(
       port,
       `/term/${AGENT_ID}?ticket=${encodeURIComponent(ticket)}`,
@@ -930,6 +971,54 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
     await vi.waitFor(() => expect(session.cancelCalls).toBe(1));
     await expect(session.done).rejects.toMatchObject({ code: 'canceled' });
   });
+
+  const abandonCases: Array<[string, FakeGatewayOptions & { abortOnRelease?: boolean }]> = [
+    ['an abort rejection from the in-flight stream', { lsExit: 0, abortOnRelease: true }],
+    ['a completed step with the socket already closed', { lsExit: 1, abortOnRelease: false }],
+  ];
+  it.each(abandonCases)(
+    'a client reset during bootstrap abandons the remaining gateway calls (%s, #105)',
+    async (_label, options) => {
+      const fake = new GatedGateway(options);
+      const logs = captureLogs();
+      const { app, port, tickets } = await startApp(
+        fake,
+        { termIdleCloseMs: 600_000 },
+        { logs: logs.stream },
+      );
+      const servers = captureServerSockets(app);
+      const ticket = (
+        await tickets.issue({
+          kind: 'agent',
+          agentId: AGENT_ID,
+          principal: { sub: OWNER.sub, groups: [], admin: false },
+        })
+      ).ticket;
+      const reply = await upgradeThenReset(
+        port,
+        `/term/${AGENT_ID}?ticket=${encodeURIComponent(ticket)}`,
+        '',
+        'after-101',
+      );
+      expect(reply).toMatch(/^HTTP\/1\.1 101/);
+      await vi.waitFor(() => expect(fake.execStreamSignals).toHaveLength(1));
+      const server = servers[0];
+      if (server === undefined) throw new Error('no server socket captured');
+      await whenClosed(server);
+      // Two event-loop turns so ws has emitted its own 'close' and the
+      // controller is aborted before the gate opens (the M2 pattern).
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      fake.release();
+      await vi.waitFor(() =>
+        expect(logs.records().some((r) => r.level === 20 && r.agentId === AGENT_ID)).toBe(true),
+      );
+      expect(fake.execStreamSignals[0]?.aborted).toBe(true);
+      expect(fake.attachCalls).toEqual([]);
+      expect(fake.sessions).toEqual([]);
+      expect(logs.records().filter((r) => r.level >= 40)).toEqual([]);
+    },
+  );
 
   // #122 — how the bridge logs the end of a running exec, through the real
   // logger options (`captureLogs`). A case reads the records only at a
@@ -1010,13 +1099,14 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
       ).toEqual([]);
     }
 
-    /** A session that failed on its own stays an error: at least one record
-     * at warn (40) or above, each at error level (50) with the serialized
-     * error (`code` and stack), and no quiet cancel. The record count is not
-     * a contract: the output pump and the done observer may each report it. */
+    /** A session that failed on its own stays an error: exactly one record
+     * at error level (50) with the serialized error (`code` and stack), and
+     * no quiet cancel. #105 — reportFailure keeps the first of the done
+     * observer / output pump; the pump still emits its in-band error frame
+     * and 1011 close. */
     function expectGenuineFailure(records: LogRecord[], code: string): void {
       const errors = records.filter((record) => record.level >= 40);
-      expect(errors.length, code).toBeGreaterThan(0);
+      expect(errors.length, code).toBe(1);
       for (const record of errors) {
         expect(record.level, code).toBe(50);
         expect(record.err?.code, code).toBe(code);
@@ -1154,7 +1244,7 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
       const { app, port } = await startApp(fake, LONG_IDLE, { logs: logs.stream });
       const servers = captureServerSockets(app);
       // The bridge answers during the handshake race: listen before it completes.
-      const captured = captureFirstFrameAndClose(port);
+      const captured = await captureFirstFrameAndClose(port);
       expect(await captured.frame).toMatchObject({ type: 'error', code: 'canceled' });
       expect(await captured.closeCode).toBe(1011);
       await serverSettled(servers[0]);
@@ -1497,7 +1587,7 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
     });
     expect(err.message).toMatch(/Unexpected server response: 403/);
     expect(fake.attachCalls.length).toBe(0);
-    expect(tickets.consume(ticket)).toEqual({
+    expect(await tickets.consume(ticket)).toEqual({
       kind: 'agent',
       agentId: agentA.id,
       principal: { sub: OWNER.sub, groups: expect.any(Array), admin: false },
@@ -1761,14 +1851,16 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
       const h = await setupHanging();
       const uncaught = recordUncaught();
       const resets = 20;
-      const paths = Array.from({ length: resets }, () => {
-        const { ticket } = h.tickets.issue({
-          kind: 'agent',
-          agentId: h.agentA.id,
-          principal: { sub: OWNER.sub, groups: [], admin: false },
-        });
-        return `/term/${h.agentA.id}?ticket=${encodeURIComponent(ticket)}`;
-      });
+      const paths = await Promise.all(
+        Array.from({ length: resets }, async () => {
+          const { ticket } = await h.tickets.issue({
+            kind: 'agent',
+            agentId: h.agentA.id,
+            principal: { sub: OWNER.sub, groups: [], admin: false },
+          });
+          return `/term/${h.agentA.id}?ticket=${encodeURIComponent(ticket)}`;
+        }),
+      );
       try {
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
         for (const [i, path] of paths.entries()) {
@@ -1926,6 +2018,213 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
         for (const server of servers) server.destroy();
         await Promise.all([...servers.map(whenClosed), ...clients.map((client) => client.closed)]);
       }
+    });
+  });
+
+  // #101 — the ticket leg's async half: a store rejection, a consume that
+  // never settles and a peer that closes mid-consume all answer the SAME raw
+  // 401 as a missing ticket (fail closed, no new code), and invariant 4 is
+  // asserted on the actual minted value, not just by review.
+  describe('ticket store (#101)', () => {
+    // Mirrors the documented 2 s contract of `term/term.ts`; the production
+    // constant is module-private and deliberately not imported.
+    const TICKET_DEADLINE_MS = 2_000;
+    const GARBAGE_TICKET = 'garbage-ticket-value';
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const nextImmediate = (): Promise<void> =>
+      new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+
+    /** Advances the fake clock, then lets real socket I/O settle. */
+    async function advance(ms: number): Promise<void> {
+      await vi.advanceTimersByTimeAsync(ms);
+      await nextImmediate();
+    }
+
+    /** Holds every `tickets.consume` call; `started` is the event proof that
+     * an upgrade reached its ticket consume. */
+    function holdConsume(tickets: TicketStore): {
+      pending: Deferred<TermTicket | undefined>;
+      started: Promise<void>;
+      restore(): void;
+    } {
+      const pending = deferred<TermTicket | undefined>();
+      const started = deferred<void>();
+      const spy = vi.spyOn(tickets, 'consume').mockImplementation(() => {
+        started.resolve();
+        return pending.promise;
+      });
+      return {
+        pending,
+        started: started.promise,
+        restore: () => spy.mockRestore(),
+      };
+    }
+
+    it('case 1: a ticket-consume rejection answers a raw 401, logs exactly one error, and the process keeps serving', async () => {
+      const fake = new FakeGateway({ lsExit: 0 });
+      const logs = captureLogs();
+      const { port } = await startApp(
+        fake,
+        {},
+        {
+          tickets: createFailingTicketStore(new Error('db unreachable')),
+          logs: logs.stream,
+        },
+      );
+      const uncaught = recordUncaught();
+      const client = openRawUpgrade(port, `/term/${AGENT_ID}?ticket=probe`);
+      try {
+        const response = parseRawResponse(await client.closed);
+        expect(response.statusLine).toBe('HTTP/1.1 401 Unauthorized');
+        expect(response.headers).toContain('Connection: close');
+        // No auth detail, and the presented value is not echoed back.
+        expect(JSON.parse(response.body)).toEqual({ error: { code: 'unauthenticated' } });
+        expect(client.bytes()).not.toContain('probe');
+        expect(fake.attachCalls.length).toBe(0);
+        expect(uncaught.errors).toEqual([]);
+
+        // Exactly one error record: the consume rejection is logged once,
+        // and never with a `ticket` key.
+        const errorRecords = logs.records().filter((record) => record.level === 50);
+        expect(errorRecords).toHaveLength(1);
+        expect(errorRecords[0]?.msg).toBe('term upgrade: ticket lookup failed');
+        expect(logs.records().every((record) => !('ticket' in record))).toBe(true);
+        expect(await rawHealth(port)).toMatch(/^HTTP\/1\.1 200/);
+      } finally {
+        client.socket.destroy();
+        uncaught.stop();
+      }
+    });
+
+    it('case 2: a consume that never settles answers a raw 401 at the 2 s deadline; a late rejection is absorbed', async () => {
+      const fake = new FakeGateway({ lsExit: 0 });
+      const { app, port, tickets } = await startApp(fake);
+      const hold = holdConsume(tickets);
+      const servers = captureServerSockets(app);
+      const uncaught = recordUncaught();
+      // Fake timers BEFORE the upgrade so the ticket deadline is the fake
+      // clock's (the #152 case-15 ordering).
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const client = openRawUpgrade(port, `/term/${AGENT_ID}?ticket=${GARBAGE_TICKET}`);
+      try {
+        await hold.started;
+        const server = servers[0];
+        if (server === undefined) throw new Error('upgrade socket not captured');
+
+        await advance(TICKET_DEADLINE_MS - 1);
+        expect(server.writableEnded).toBe(false);
+        await advance(1);
+        expect(server.writableEnded).toBe(true);
+
+        const response = parseRawResponse(await client.closed);
+        expect(response.statusLine).toBe('HTTP/1.1 401 Unauthorized');
+        expect(JSON.parse(response.body)).toEqual({ error: { code: 'unauthenticated' } });
+        expect(vi.getTimerCount()).toBe(0);
+        expect(fake.attachCalls.length).toBe(0);
+
+        // The abandoned consume rejecting after the answer is absorbed.
+        hold.pending.reject(new Error('late'));
+        await nextImmediate();
+        await nextImmediate();
+        expect(uncaught.errors).toEqual([]);
+        vi.useRealTimers();
+        expect(await rawHealth(port)).toMatch(/^HTTP\/1\.1 200/);
+      } finally {
+        client.socket.destroy();
+        hold.restore();
+        for (const server of servers) server.destroy();
+        uncaught.stop();
+      }
+    });
+
+    it('case 3: a socket that closes during the ticket consume is destroyed and never written to', async () => {
+      const fake = new FakeGateway({ lsExit: 0 });
+      const { app, port, tickets } = await startApp(fake);
+      const hold = holdConsume(tickets);
+      const servers = captureServerSockets(app);
+      const uncaught = recordUncaught();
+      // Fake timers BEFORE the upgrade so the ticket deadline is the fake
+      // clock's (the #152 case-18 ordering).
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const client = openRawUpgrade(port, `/term/${AGENT_ID}?ticket=${GARBAGE_TICKET}`);
+      try {
+        await hold.started;
+        const server = servers[0];
+        if (server === undefined) throw new Error('upgrade socket not captured');
+
+        // Destroy the server's own socket reference instead of racing a real
+        // TCP RST round-trip (the #152 case-18 rationale): deterministic.
+        server.destroy();
+        await whenClosed(server);
+        // The consume-only 'close' listener retired the deadline.
+        expect(vi.getTimerCount()).toBe(0);
+        expect(server.writableEnded).toBe(false);
+
+        await advance(TICKET_DEADLINE_MS);
+        expect(server.writableEnded).toBe(false);
+        expect(client.bytes()).toBe('');
+
+        hold.pending.reject(new Error('late'));
+        await nextImmediate();
+        await nextImmediate();
+        expect(uncaught.errors).toEqual([]);
+        expect(fake.attachCalls.length).toBe(0);
+        vi.useRealTimers();
+        expect(await rawHealth(port)).toMatch(/^HTTP\/1\.1 200/);
+      } finally {
+        client.socket.destroy();
+        hold.restore();
+        for (const server of servers) server.destroy();
+        uncaught.stop();
+      }
+    });
+
+    it('case 4: no log record carries the minted ticket, a garbage ticket or the request target (invariant 4)', async () => {
+      const fake = new FakeGateway({ lsExit: 0 });
+      const logs = captureLogs();
+      const { app, port } = await startApp(fake, {}, { logs: logs.stream });
+      const ticket = await mintAgentTicket(app, OWNER, AGENT_ID);
+      expect(ticket).toMatch(/^[A-Za-z0-9_-]{43}$/);
+
+      // A real 101 with the minted value, then a raw 401 with a garbage one.
+      const ws = await connect(port, `/term/${AGENT_ID}`, ticket);
+      ws.close();
+      await waitForClose(ws);
+      const garbage = openRawUpgrade(port, `/term/${AGENT_ID}?ticket=${GARBAGE_TICKET}`);
+      expect(parseRawResponse(await garbage.closed).statusLine).toBe('HTTP/1.1 401 Unauthorized');
+
+      const serialized = JSON.stringify(logs.records());
+      expect(serialized).not.toContain(ticket);
+      expect(serialized).not.toContain(GARBAGE_TICKET);
+      expect(serialized).not.toContain(`/term/${AGENT_ID}?ticket=`);
+      expect(logs.records().every((record) => !('ticket' in record))).toBe(true);
+
+      // A store outage: the rejection's one error record names neither the
+      // presented value nor the request target.
+      const failingLogs = captureLogs();
+      const failing = await startApp(
+        fake,
+        {},
+        {
+          tickets: createFailingTicketStore(new Error('db down')),
+          logs: failingLogs.stream,
+        },
+      );
+      const presented = 'outage-presented-value';
+      const probe = openRawUpgrade(failing.port, `/term/${AGENT_ID}?ticket=${presented}`);
+      expect(parseRawResponse(await probe.closed).statusLine).toBe('HTTP/1.1 401 Unauthorized');
+      const failingRecords = failingLogs.records();
+      expect(failingRecords.filter((record) => record.level === 50)).toHaveLength(1);
+      const failingSerialized = JSON.stringify(failingRecords);
+      expect(failingSerialized).not.toContain(presented);
+      expect(failingSerialized).not.toContain('?ticket=');
+      expect(failingRecords.every((record) => !('ticket' in record))).toBe(true);
     });
   });
 
@@ -2283,6 +2582,7 @@ function recordUncaught(): { errors: unknown[]; stop: () => void } {
 /** The fields of a captured pino record the #122 and #150 cases read. */
 interface LogRecord {
   level: number;
+  msg?: unknown;
   code?: unknown;
   err?: { code?: unknown; stack?: unknown };
   // #150 — the revocation close record.

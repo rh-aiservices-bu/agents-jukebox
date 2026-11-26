@@ -35,10 +35,32 @@ Database:
   StatefulSet/Service {{ include "agents-jukebox.fullname" . }}-postgresql, password from Secret
   {{ .Values.postgresql.existingSecret }} (key {{ .Values.postgresql.existingSecretPasswordKey }}) — must exist
   before install; the PVC data-{{ include "agents-jukebox.fullname" . }}-postgresql-0 is retained on uninstall.
+{{- $np := .Values.postgresql.networkPolicy | default dict }}
+{{- if or (kindIs "invalid" $np.enabled) $np.enabled }}
+  NetworkPolicy {{ include "agents-jukebox.fullname" . }}-postgresql (default on) admits
+  5432/TCP only from this release's console pod: every other pod in the namespace is
+  denied — an operator's psql/job pod included. For pods/jobs set
+  postgresql.networkPolicy.enabled=false (dev-install:
+  POSTGRESQL_NETWORK_POLICY_ENABLED=false) and re-install. Operator access: try
+  oc -n <ns> port-forward svc/{{ include "agents-jukebox.fullname" . }}-postgresql 5432:5432
+  — kubelet-injected traffic is not evaluated as pod ingress (live row R7a on
+  OVN-Kubernetes; a blocking CNI: the same false + re-install); the route and
+  the rollback are in docs/architecture/deployment.md § PostgreSQL.
+{{- end }}
 {{- else }}
   URL from Secret {{ .Values.postgresql.externalUrlSecret.name }} (key {{ .Values.postgresql.externalUrlSecret.key }}).
 {{- end }}
   The console pod may restart until PostgreSQL is ready — it refuses to start without a reachable DB.
+{{- $ca := .Values.postgresql.caSecret | default dict }}
+{{- if $ca.name }}
+  Private CA from Secret {{ $ca.name }} (key {{ $ca.key }}), mounted read-only at
+  /etc/agents-jukebox-postgresql-ca and exported as NODE_EXTRA_CA_CERTS — must exist
+  before install. NODE_EXTRA_CA_CERTS is process-global: this CA also anchors the
+  console's Keycloak HTTPS (token, JWKS).
+{{- if .Values.postgresql.enabled }}
+  The in-cluster database is TLS-less, so here the CA only widens the console's trust store.
+{{- end }}
+{{- end }}
 
 Console login (issue #74):
 {{- if or (not .Values.console.auth.issuer) (not .Values.console.auth.publicUrl) }}

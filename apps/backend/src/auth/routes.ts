@@ -49,6 +49,11 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
     void stores.deleteExpiredOAuthStates().catch((err) => {
       request.log.warn({ err }, 'failed to delete expired oauth states');
     });
+    // #101 — secondary net for a deployment whose minting stopped; the actual
+    // bound is the purge inside every ticket issue.
+    void stores.deleteExpiredTermTickets().catch((err) => {
+      request.log.warn({ err }, 'failed to delete expired term tickets');
+    });
 
     const state = randomBytes(32).toString('base64url');
     const codeVerifier = randomBytes(32).toString('base64url');
@@ -96,6 +101,25 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
             error: { type: 'string' },
           },
         },
+      },
+      // #105 — a repeated query parameter (?code=a&code=b, same for state/
+      // error) fails `type: 'string'` inside Fastify, before the handler.
+      // Answer the unified body instead of Fastify's default serialization;
+      // a malformed request is not a login outcome, so no redirect and no
+      // cookie clearing. `invalid_callback` is already in AUTH_ERROR_CODES
+      // (packages/shared/src/auth.ts:34-42) — no new code.
+      errorHandler: (err, request, reply) => {
+        if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
+          reply.code(400).send({
+            error: {
+              code: 'invalid_callback',
+              message: 'callback query parameters must be single-valued',
+            },
+          });
+          return;
+        }
+        request.log.error({ err }, 'auth callback failed');
+        reply.code(500).send({ error: { code: 'internal', message: 'internal error' } });
       },
     },
     async (request, reply) => {
@@ -168,7 +192,19 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
         // docs/architecture/keycloak-configuration.md); roles stay
         // empty rather than failing the login.
         request.log.warn(
-          'id token carries no groups claim — check the console client groups mapper "Add to ID token"',
+          'id token carries no groups claim — check the console client groups mapper "Add to ID token" and "Full group path"',
+        );
+      }
+
+      // #196 — the lock-step detector: a realm still on the old mapper
+      // (full.path=false) sends leaf names, which never match a full-path
+      // admin group or group share. Count only — never the values or the
+      // token (invariant 3).
+      const shortNamedGroups = claims.groups.filter((g) => !g.startsWith('/')).length;
+      if (shortNamedGroups > 0) {
+        request.log.warn(
+          { shortNamedGroups },
+          'id token groups carry short names — enable "Full group path" on the console client groups mapper',
         );
       }
 

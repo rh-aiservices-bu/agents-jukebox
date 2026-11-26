@@ -161,11 +161,13 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
             id="share-principal"
             value={value}
             aria-label={
-              principalType === 'user' ? 'Share with: user sub' : 'Share with: group name'
+              principalType === 'user' ? 'Share with: user sub' : 'Share with: group path'
             }
             aria-describedby="share-principal-helper"
             placeholder={
-              principalType === 'user' ? 'Keycloak user sub (UUID)' : 'Keycloak group name'
+              principalType === 'user'
+                ? 'Keycloak user sub (UUID)'
+                : 'Keycloak group path (e.g. /devs)'
             }
             validated={inputError ? 'error' : 'default'}
             onChange={(_e, v) => {
@@ -182,7 +184,8 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
                 id="share-principal-helper"
                 variant={inputError ? 'error' : undefined}
               >
-                {inputError ?? "Enter the user's Keycloak sub or the exact group name."}
+                {inputError ??
+                  "Enter the user's Keycloak sub or the group's full path (e.g. /devs)."}
               </HelperTextItem>
             </HelperText>
           </FormHelperText>

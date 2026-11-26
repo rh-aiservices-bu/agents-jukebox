@@ -13,6 +13,7 @@ import {
   findSecretLikeEnvKeys,
   HARNESS_NAMES,
   type Harness,
+  isFullGroupPath,
   isReservedAgentEnvName,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
@@ -179,7 +180,7 @@ export function parseUpdateAgentBody(body: unknown): Validated<AgentPatch> {
 }
 
 const INVALID_SHARE_MESSAGE =
-  'each share needs principalType user or group and a non-empty principal of at most 255 characters without surrounding spaces';
+  'each share needs principalType user or group; user principals are a non-empty sub, group principals a full Keycloak path starting with "/" (e.g. /devs), at most 255 characters, without surrounding spaces or control characters';
 
 function isValidShareGrant(v: unknown): v is ShareGrant {
   if (!isPlainObject(v) || !hasOnlyKeys(v, ['principalType', 'principal'])) {
@@ -199,6 +200,11 @@ function isValidShareGrant(v: unknown): v is ShareGrant {
     return false;
   }
   if (principal !== principal.trim() || hasControlChar(principal)) {
+    return false;
+  }
+  // #196 — a group share is an exact full Keycloak path; a bare leaf name
+  // would be stored and silently never match the full-path claim.
+  if (v.principalType === 'group' && !isFullGroupPath(principal)) {
     return false;
   }
   return true;

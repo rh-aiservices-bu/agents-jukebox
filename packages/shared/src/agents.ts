@@ -91,7 +91,7 @@ export function agentSandboxName(agentId: string): string {
 
 export interface AgentShare {
   principalType: PrincipalType;
-  principal: string; // a user `sub` or a Keycloak group name
+  principal: string; // a user `sub` or a full Keycloak group path (/devs)
   grantedBy: string; // sub of the owner or admin who granted it
   createdAt: string; // ISO
 }
@@ -104,6 +104,26 @@ export type AgentRole = 'owner' | 'admin' | 'shared';
 export const AGENT_DESCRIPTION_MAX_LENGTH = 500;
 export const AGENT_PRINCIPAL_MAX_LENGTH = 255;
 export const AGENT_SHARES_MAX = 100;
+
+/**
+ * A Keycloak full group path: `/name` or `/parent/child`. Shape only — the
+ * length bound stays AGENT_PRINCIPAL_MAX_LENGTH at the call sites (#196).
+ */
+export function isFullGroupPath(value: string): boolean {
+  if (value.length < 2 || !value.startsWith('/') || value.endsWith('/')) {
+    return false;
+  }
+  if (value.includes('//') || value !== value.trim()) {
+    return false;
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return false;
+    }
+  }
+  return true;
+}
 
 // #183 — the hard cap on GET /api/agents results (decision 2026-11-12):
 // a load bound, not a browsing surface — no offset, no second page.
@@ -184,7 +204,7 @@ export interface UpdateAgentRequest {
 
 export interface ShareGrantRequest {
   principalType: PrincipalType;
-  principal: string; // a user `sub` or a Keycloak group name
+  principal: string; // a user `sub` or a full Keycloak group path (/devs)
 }
 
 export interface ReplaceSharesRequest {

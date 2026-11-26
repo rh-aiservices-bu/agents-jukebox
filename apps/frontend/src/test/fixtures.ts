@@ -21,7 +21,7 @@ import type { StubReply } from './api';
 export const ME_USER: CurrentUserResponse = {
   sub: 'user-1',
   username: 'alice',
-  groups: ['team-a'],
+  groups: ['/team-a'],
   roles: [],
   authMode: 'oauth',
   expiresAt: new Date(Date.now() + 8 * 3_600_000).toISOString(),
@@ -31,7 +31,7 @@ export const ME_ADMIN: CurrentUserResponse = {
   ...ME_USER,
   sub: 'admin-1',
   username: 'carol',
-  groups: ['agents-jukebox-admins'],
+  groups: ['/agents-jukebox-admins'],
   roles: ['admin'],
 };
 

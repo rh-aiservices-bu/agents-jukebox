@@ -1,9 +1,9 @@
 import { Writable } from 'node:stream';
 import type { LightMyRequestResponse } from 'fastify';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../app.js';
-import { SESSION_COOKIE, STATE_COOKIE } from '../auth/session.js';
+import { SESSION_COOKIE, STATE_COOKIE, STATE_TTL_SECONDS } from '../auth/session.js';
 import { buildLoggerOptions } from '../logging.js';
 import {
   sessionHeaders,
@@ -67,6 +67,17 @@ describe('GET /api/auth/login', () => {
     expect(state?.httpOnly).toBe(true);
     expect(state?.path).toBe('/api/auth/callback');
     expect(res.headers.location).toContain('/protocol/openid-connect/auth');
+    await app.close();
+  });
+
+  it('writes exactly one oauth state per login (#105)', async () => {
+    const auth = await testAuthDeps();
+    const save = vi.spyOn(auth.stores, 'saveOAuthState');
+    const app = await createApp({ auth });
+    const res = await app.inject({ method: 'GET', url: '/api/auth/login' });
+    expect(res.statusCode).toBe(302);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0]?.[0]).toMatchObject({ ttlSeconds: STATE_TTL_SECONDS });
     await app.close();
   });
 
@@ -173,6 +184,27 @@ describe('GET /api/auth/callback', () => {
     expect(res.headers.location).toBe(`${TEST_PUBLIC_URL}/?auth_error=invalid_callback`);
     await app.close();
   });
+
+  it.each([
+    ['code', '/api/auth/callback?code=a&code=b&state=x'],
+    ['state', '/api/auth/callback?code=a&state=x&state=y'],
+    ['error', '/api/auth/callback?error=a&error=b'],
+  ] as const)(
+    'a repeated %s query parameter answers 400 invalid_callback (#105)',
+    async (_param, url) => {
+      const app = await createApp({ auth: await testAuthDeps() });
+      const res = await app.inject({ method: 'GET', url });
+      expect(res.statusCode).toBe(400);
+      expect(res.headers.location).toBeUndefined();
+      expect(await res.json()).toEqual({
+        error: {
+          code: 'invalid_callback',
+          message: 'callback query parameters must be single-valued',
+        },
+      });
+      await app.close();
+    },
+  );
 
   it('a bad id token fails with login_failed', async () => {
     const auth = await testAuthDeps();
@@ -308,6 +340,10 @@ function captureStream(): { stream: Writable; text: () => string } {
   return { stream, text: () => chunks.join('') };
 }
 
+// The pino line JSON-escapes inner quotes, so anchor on a quote-free slice
+// of the message (the missing-claim case does the same).
+const SHORT_NAME_WARNING = 'id token groups carry short names';
+
 describe('GET /api/auth/callback — missing groups claim (boundary #74)', () => {
   it('logs a warning naming the claim, never its value, and still completes login with empty roles', async () => {
     const { stream, text } = captureStream();
@@ -352,7 +388,68 @@ describe('GET /api/auth/callback — missing groups claim (boundary #74)', () =>
     const logText = text();
     expect(logText).toContain('no groups claim');
     expect(logText).toContain('groups mapper');
+    // Exactly one warning record — the missing-claim one above — and no
+    // short-name warning for the empty groups claim (#196, blueprint §4
+    // item 3). Pino writes each record as one JSON line with a numeric
+    // level (40 = warn), so splitting on the level marker counts records.
+    expect(logText.split('"level":40')).toHaveLength(2);
+    expect(logText).not.toContain(SHORT_NAME_WARNING);
     // Never the token, a group name, or any other claim value.
+    expect(logText).not.toContain(code);
+    expect(logText).not.toContain(sessionCookie.value);
+
+    await app.close();
+  });
+});
+
+// #196 — a realm still on the old mapper (full.path=false) sends leaf
+// names; the login must warn with a COUNT only (invariant 3) and grant no
+// admin role, so a missed realm flip is visible in the logs.
+describe('GET /api/auth/callback — short-name groups (#196)', () => {
+  it('warns once with a count for short-name groups and grants no roles', async () => {
+    const { stream, text } = captureStream();
+    const auth = await testAuthDeps();
+    auth.idp.overrides.claims = { groups: ['agents-jukebox-users'] };
+    const app = await createApp({ auth, logger: buildLoggerOptions('info', stream) });
+
+    const loginRes = await app.inject({
+      method: 'GET',
+      url: '/api/auth/login',
+      headers: { origin: TEST_PUBLIC_URL },
+    });
+    const stateCookie = cookie(loginRes, STATE_COOKIE);
+    if (stateCookie === undefined) throw new Error('no state cookie set by login');
+    const location = loginRes.headers.location as string;
+    const code = await auth.idp.authorize(location);
+    const callbackUrl = new URL(location);
+    const state = callbackUrl.searchParams.get('state') ?? '';
+
+    const callbackRes = await app.inject({
+      method: 'GET',
+      url: `/api/auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+      headers: { cookie: `${STATE_COOKIE}=${stateCookie.value}`, origin: TEST_PUBLIC_URL },
+    });
+    expect(callbackRes.statusCode).toBe(302);
+    expect(callbackRes.headers.location).toBe(`${TEST_PUBLIC_URL}/`);
+
+    const sessionCookie = cookie(callbackRes, SESSION_COOKIE);
+    if (sessionCookie === undefined) throw new Error('no session cookie set by callback');
+    const meRes = await app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: `${SESSION_COOKIE}=${sessionCookie.value}` },
+    });
+    const body = await meRes.json();
+    // The claim is carried verbatim into the session (it just matches
+    // nothing configured), and no role is granted.
+    expect(body.groups).toEqual(['agents-jukebox-users']);
+    expect(body.roles).toEqual([]);
+
+    const logText = text();
+    expect(logText.split(SHORT_NAME_WARNING)).toHaveLength(2);
+    expect(logText).toContain('Full group path');
+    // Count only — never a group value, the code or the session token.
+    expect(logText).not.toContain('agents-jukebox-users');
     expect(logText).not.toContain(code);
     expect(logText).not.toContain(sessionCookie.value);
 

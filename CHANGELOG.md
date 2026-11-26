@@ -10,6 +10,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- chart: optional private CA for an external PostgreSQL (#107, M16). Set
+  `postgresql.caSecret.name` (and `.key`, default `ca.crt`) to an existing
+  Secret holding the CA that signs the database server certificate; the
+  console mounts exactly that key read-only at
+  `/etc/agents-jukebox-postgresql-ca` and exports
+  `NODE_EXTRA_CA_CERTS=/etc/agents-jukebox-postgresql-ca/<key>`, so
+  `sslmode=verify-full` works against a private-CA database. Off when unset;
+  the in-cluster, TLS-less path is unchanged. `NODE_EXTRA_CA_CERTS` is
+  process-global — the CA also anchors the console's Keycloak HTTPS (token,
+  JWKS); the gateway connection pins its own CA — and a rotated CA needs a
+  documented console rollout restart (`docs/architecture/deployment.md` §
+  PostgreSQL). Dev-install reads `POSTGRESQL_CA_SECRET` /
+  `POSTGRESQL_CA_SECRET_KEY` from the params file because
+  `helm upgrade --install --reset-values` erases a manual `--set`; a name or
+  key the YAML 1.1 values loader would read as a boolean (`on`, `no`, `y`, …)
+  is refused, and the generated values file double-quotes both scalars.
 - credentials: relayed credential platform profiles are no longer frozen at
   creation (#191, M15). An admin `profileTemplate` PUT for a harness
   re-generates and pushes every existing credential profile of that harness
@@ -95,6 +111,58 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- chart: the in-cluster PostgreSQL now ships a default-on ingress
+  NetworkPolicy (#100, M16). `agents-jukebox-postgresql` admits 5432/TCP
+  only from this release's console pod (same namespace, `podSelector` on
+  `app.kubernetes.io/component: console` + `name`/`instance`); it adds no
+  egress rule and selects only the PostgreSQL pods, so the OpenShell sandbox
+  policies are untouched. Defence in depth independent of the gateway: a
+  sandbox supervisor (allow-all egress at the Kubernetes level), a debug pod
+  and an operator's `psql` pod are now denied. `oc port-forward` remains the
+  operator route (kubelet-injected, not evaluated as pod ingress; live row
+  R7a on the deploy cluster's OVN-Kubernetes — a blocking CNI takes the same
+  value + re-install); for pods/jobs set
+  `postgresql.networkPolicy.enabled=false` — dev-install
+  `POSTGRESQL_NETWORK_POLICY_ENABLED=false` in the params file — and
+  re-install (a manual `--set` is erased by `--reset-values`). Off
+  automatically with `postgresql.enabled=false` (external database).
+- security, auth: the #74 review lows are closed (#105, M16). `oauth_states` is
+  hard-capped at 1000 rows with an insert-and-trim (two statements; the
+  soonest-to-expire rows are dropped first, the 003 index covers the sort) — no
+  migration, and the expiry sweep stays; a repeated callback query parameter now
+  answers the unified 400 `invalid_callback` body instead of Fastify's default;
+  the terminal-ticket mint validates its ignored body with a route schema
+  (body-less and `{}` stay 200; an extra key, array or JSON string is 400
+  `invalid_body`, Fastify's Ajv `removeAdditional` default disabled app-wide so
+  `additionalProperties: false` rejects rather than strips).
+- terminal: the `/term` bootstrap threads an `AbortSignal` through
+  `gateway.execStream` and stops the remaining tmux-ensure calls when the client
+  leaves (debug only; a completed single-step bootstrap keeps the existing
+  attach-then-cancel path), and a failed session emits one error record instead
+  of two (the in-band error frame and 1011 close are unchanged).
+- auth, docs: logout keeps Keycloak's confirmation page — `id_token_hint` would
+  need a server-side ID token, which ADR-011's stateless session rules out — and
+  the Basic-client reserved-character row is tracked in #255; the route wiring is
+  one exported `registerRoutes` called after the rate-limit registration (the
+  enumeration sentinel keeps its explicit list: a new route module adds its
+  URLs as part of its issue).
+- auth, chart, docs: `/term` upgrade tickets are PostgreSQL-backed now
+  (#101, M16). A `term_tickets` table (migration `016`) holds only
+  `sha256(ticket)` — never the ticket (invariant 4) — and the upgrade consumes
+  a row with one atomic `DELETE … RETURNING`, so a ticket minted on one console
+  replica is consumable on another and stays single-use under concurrency. The
+  30 s TTL is unchanged; expired rows are purged on every mint (the actual
+  bound — the TTL alone bounds nothing) plus the login sweep, with no entry cap
+  — `consoleLimits.ticketMaxEntries` and `TICKET_MAX_ENTRIES` are removed (no
+  replacement, no new env var or chart key). The consume is bounded at 2 s on
+  the raw upgrade socket and fails closed with the same raw 401
+  `unauthenticated` on a rejection or timeout (never a hang); a store outage
+  answers the mint's 503 `auth_unavailable`, never a 500, and the ticket never
+  appears in a log line. `replicaCount: 1` is unchanged: the remaining per-pod
+  facts are #179's in-process locks, the revocation registry and the socket
+  caps (`docs/architecture/deployment.md` § Console topology). `016` is
+  additive and the console runs migrations at boot, so there is no separate
+  upgrade step; a rollback leaves an inert table.
 - release: the four version surfaces (`apps/frontend`, `apps/backend` and
   `packages/shared` `package.json`, plus the chart's `version` and
   `appVersion`) are back at **0.5.0**, the released version. The 0.5.0 bump
@@ -134,6 +202,23 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- security: Keycloak group claims are compared as **full paths** end to end
+  (#196, M16; ADR-011 amendment 2026-11-25), closing nested-group spoofing — a
+  delegated manager of `/teamX` could mint `/teamX/agents-jukebox-admins` (or
+  `…/devs`) and inherit the admin role or a group share while the mapper
+  reduced every membership to its leaf name. The dev-install realm template
+  sets the console client's groups mapper `full.path` (and the companion
+  `full.group.path`) to `"true"`, the chart default becomes
+  `/agents-jukebox-admins`, and `loadAuthConfig` refuses to start on an
+  `AUTH_ADMIN_GROUP` without a leading `/`; migration `015` rewrites
+  `agent_shares` group principals `name` → `/name` (the PK collision
+  `devs`+`/devs` keeps `/devs`), drops a stored `/` and adds
+  `CHECK (principal_type <> 'group' OR principal LIKE '/%')`; pathless or
+  malformed group shares are now `400 invalid_shares` and the sharing UI says
+  so. A share that genuinely meant a nested group is not recoverable and must
+  be re-shared; existing sessions keep short names until re-login, which the
+  cutover makes immediate by rotating the session secret (`deployment.md` §
+  Full-path group claims cutover: realm step first, then the console).
 - tests: the Administration quotas case (`renders the singleton values in all
   three inputs`) awaited only the section heading and then read the three
   inputs synchronously, so it raced the quotas fetch and failed ~15 % of
@@ -258,6 +343,35 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   check step answered with misleading per-item failures (missing
   cluster-admin, missing storage classes) against whatever default
   session `oc` picked up (#95, M11).
+
+### Upgrade notes
+
+- Full-path Keycloak groups (#196) move three surfaces in lock-step and
+  they are **not** atomic: run `install.sh realm` (the only writer of the
+  console client's groups mapper), rotate the session-signing Secret, then
+  run `install.sh console`. Rotating the secret invalidates every session
+  (everyone signs in again) — it is what makes the cutover immediate for
+  cookies minted with the old short-name `groups`; without it the stale
+  window is bounded by `console.auth.sessionHours` (default 8 h) and those
+  users lose admin/group-share access meanwhile. `install.sh all` cannot
+  perform the rotation, so run `realm` and `console` separately at a
+  cutover. Migration `015` rewrites stored group shares `name` → `/name`
+  (the least-privilege reading — a share that meant a nested group must be
+  re-shared) and adds a CHECK that makes a pre-#196 pod's short-name share
+  write fail closed; the rollback is the realm flip back **as a pair** with
+  the image/chart value, then the documented two-step SQL (drop the
+  constraint, strip the leading `/`). Commands, the consistency matrix, a
+  pre-check and the revert: `docs/architecture/deployment.md` § Full-path
+  group claims cutover.
+- A default-on PostgreSQL ingress NetworkPolicy (#100) blocks 5432 from
+  every pod except the console — an operator's `psql` pod, a job in the
+  namespace, a sidecar-style integration. `oc port-forward` keeps working
+  (kubelet-injected traffic is not pod ingress; live row R7a on
+  OVN-Kubernetes — if a CNI blocks it, the same value + re-install).
+  Set `postgresql.networkPolicy.enabled=false` (dev-install:
+  `POSTGRESQL_NETWORK_POLICY_ENABLED=false` in the params file) and
+  re-install to opt out; the value must live in the values/params file,
+  because `helm upgrade --reset-values` discards a manual `--set`.
 
 ## [0.4.0] — 2026-11-12
 

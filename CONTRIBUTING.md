@@ -77,7 +77,7 @@ The gate is the contract for every change. Run it locally before pushing and it 
   - `pnpm dedupe --check`
 - Docs: `pnpm exec markdownlint-cli2 '**/*.md'` and keep all doc links resolving.
 - Scoped (iterate fast): `pnpm -C apps/frontend typecheck && pnpm -C apps/frontend test` (same for `apps/backend`); recursive: `pnpm -r typecheck && pnpm -r test`.
-- Helm: `helm lint infra/helm/agents-jukebox` and `helm template agents-jukebox infra/helm/agents-jukebox` (must render 1 Deployment + 1 StatefulSet (`<release>-postgresql`, volumeClaimTemplate `data`) + 2 Services (console, postgresql) + the `route.name` Route — edge TLS, no `spec.host` — + the shared-env ConfigMap + ServiceAccount/Role/RoleBinding; `templates/NOTES.txt` renders on `helm install`/`upgrade`, e.g. `helm install agents-jukebox infra/helm/agents-jukebox --dry-run=client`). `--set postgresql.enabled=false,postgresql.externalUrlSecret.name=x` renders no PostgreSQL objects (external database); setting both or neither fails the render.
+- Helm: `helm lint infra/helm/agents-jukebox` and `helm template agents-jukebox infra/helm/agents-jukebox` (must render 1 Deployment + 1 StatefulSet (`<release>-postgresql`, volumeClaimTemplate `data`) + 2 Services (console, postgresql) + the `route.name` Route — edge TLS, no `spec.host` — + the shared-env ConfigMap + ServiceAccount/Role/RoleBinding + the `postgresql.networkPolicy.enabled` NetworkPolicy `<release>-postgresql` (default on; absent with `postgresql.enabled=false` or the value `false`); `templates/NOTES.txt` renders on `helm install`/`upgrade`, e.g. `helm install agents-jukebox infra/helm/agents-jukebox --dry-run=client`). `--set postgresql.enabled=false,postgresql.externalUrlSecret.name=x` renders no PostgreSQL objects (external database); setting both or neither fails the render.
 - Dev servers: `pnpm dev` (turbo, persistent) — frontend on 5173, backend on 3000, both bound `0.0.0.0` (reachable from the host at `host.containers.internal`). Output is teed to `logs/frontend.log` and `logs/backend.log` (gitignored) — tail them for live logs. The Vite dev server proxies `/api` and `/term/` (websocket; the trailing
   slash matters — Vite matches proxy keys by prefix, so a bare `/term` key
   would also capture any `/term…` SPA route) to `VITE_BACKEND_URL`
@@ -88,8 +88,9 @@ The gate is the contract for every change. Run it locally before pushing and it 
   `AUTH_ISSUER` (the realm's issuer URL — `http://` only accepted for a
   loopback host), `AUTH_PUBLIC_URL`, `AUTH_CLIENT_ID` (required, no
   default — e.g. `agents-jukebox-console`), `AUTH_ADMIN_GROUP` (required,
-  no default — e.g. `agents-jukebox-admins`; the Helm chart's
-  `values.yaml` defaults both for the cluster deploy, but the backend
+  no default; must be a full Keycloak group path beginning with `/` —
+  e.g. `/agents-jukebox-admins`; the Helm chart's
+  `values.yaml` defaults it for the cluster deploy, but the backend
   itself does not), and `AUTH_SESSION_SECRET_PATH` pointing at a
   local file holding a random secret at least 32 characters long, e.g.
   `(umask 077; mkdir -p ~/.config/agents-jukebox && openssl rand -base64 48 >
