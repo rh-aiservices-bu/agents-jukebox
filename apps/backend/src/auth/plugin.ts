@@ -147,6 +147,24 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
       if (reply.sent) {
         return;
       }
+      // #194 — one child logger per session-bearing request: every line a
+      // handler writes (`req.log`) and Fastify's own completion/error lines
+      // (`reply.log`, captured at Reply construction — fastify lib/route.js:523-524,
+      // lib/reply.js:65-78 — and used by lib/log-controller.js:66-68) name the
+      // acting user. Both are plain instance properties (`log` is in
+      // Request/Reply.instanceProperties, lib/request.js:31-41), so assignment
+      // is the hook — `decorateRequest` runs before the session exists.
+      // `email` is deliberately not bound: identity, not PII. Public routes
+      // never reach this branch. A `logger: false` app uses abstract-logging,
+      // whose `child()` is a no-op (lib/logger-factory.js:86-91), so tests stay
+      // silent and `auditWrite` still runs.
+      const child = request.log.child({
+        actor: request.user.sub,
+        actorName: request.user.username,
+        admin: isAdmin(request.user, deps.config),
+      });
+      request.log = child;
+      reply.log = child;
     }
 
     if (UNSAFE_METHODS.has(request.method)) {

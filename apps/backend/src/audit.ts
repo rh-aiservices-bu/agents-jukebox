@@ -1,0 +1,69 @@
+// #194 (M17) — the structured audit seam. One `audit` info line per
+// committed unsafe mutation. The acting user is NOT a parameter: the auth
+// gate binds `{ actor, actorName, admin }` on the request's child logger
+// (`auth/plugin.ts`), so pino merges the actor into every line the handler
+// writes. NEVER in a line (invariant 3): `req.body` or any part of it,
+// `req.headers`, cookies, session tokens, tickets, credential/env values,
+// free-text rejection reasons or a whole Agent/config object — names, keys,
+// ids, counts, booleans and outcomes only; `AuditValue` makes an accidental
+// object a compile error. Success only: call it after the commit and
+// immediately before the success return; never on a 4xx/5xx refusal, never
+// inside a compensating-rollback branch (the ONE documented exception is a
+// committed revoke whose live apply failed — see AUDIT_EVENTS.networkRevoke).
+// Reserved keys (`audit`, `event`) are written last so a malformed field can
+// never forge them; never pass `actor`/`actorName`/`admin` in `fields` (they
+// would shadow the binding). The two exempt unsafe routes are
+// `POST /api/auth/logout` and `POST /api/agents/:id/term/ticket`.
+// `__tests__/audit-coverage.test.ts` is the arbiter that every unsafe /api
+// route maps to exactly one event or an exemption.
+import type { FastifyRequest } from 'fastify';
+
+/** One member per auditable unsafe route — 25 today; `ROUTE_EVENTS` in
+ *  `__tests__/audit-coverage.test.ts` maps each to exactly one route and the
+ *  test asserts the sets are equal in both directions. */
+export const AUDIT_EVENTS = {
+  harnessCreate: 'harness.create',
+  harnessUpdate: 'harness.update',
+  harnessDelete: 'harness.delete',
+  quotasUpdate: 'quotas.update',
+  globalPolicyUpdate: 'global-policy.update',
+  policyOverrideUpdate: 'policy-override.update',
+  sharedProviderCreate: 'shared-provider.create',
+  sharedProviderDelete: 'shared-provider.delete',
+  sharedVolumeCreate: 'shared-volume.create',
+  sharedVolumeDelete: 'shared-volume.delete',
+  agentCreate: 'agent.create',
+  agentUpdate: 'agent.update',
+  agentConfig: 'agent.config',
+  agentDelete: 'agent.delete',
+  agentShares: 'agent.shares',
+  agentStart: 'agent.start',
+  agentStop: 'agent.stop',
+  agentRecreate: 'agent.recreate',
+  agentSharedProviders: 'agent.shared-providers',
+  credentialCreate: 'credential.create',
+  credentialDelete: 'credential.delete',
+  networkApprove: 'network.approve',
+  networkReject: 'network.reject',
+  networkRevoke: 'network.revoke',
+  volumePurge: 'volume.purge',
+} as const;
+
+export type AuditEvent = (typeof AUDIT_EVENTS)[keyof typeof AUDIT_EVENTS];
+
+/** Scalars, id lists and counts only: an object literal is a compile error,
+ *  so a request body or a whole entity can never reach a line (invariant 3). */
+export type AuditValue = string | number | boolean | readonly string[] | null | undefined;
+
+/** The ONE audit emitter (#194). The actor is not passed here: it lives on
+ *  the gate's child logger binding and pino merges it into every record.
+ *  Reserved keys are written last so a malformed field cannot forge an event
+ *  name or clear the flag. Call it after the commit, immediately before the
+ *  success return — never on a refusal or a compensating rollback. */
+export function auditWrite(
+  req: FastifyRequest,
+  event: AuditEvent,
+  fields: Record<string, AuditValue> = {},
+): void {
+  req.log.info({ ...fields, audit: true, event }, 'audit');
+}

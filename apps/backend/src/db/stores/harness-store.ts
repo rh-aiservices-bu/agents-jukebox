@@ -32,6 +32,7 @@ interface HarnessRow {
   profile_template: HarnessProfileTemplate | null;
   exposed_port: number | null;
   service_name: string | null;
+  updated_by: string | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -52,6 +53,10 @@ export interface CreateHarnessRowInput {
   profileTemplate: HarnessProfileTemplate | null;
   exposedPort: number | null;
   serviceName: string | null;
+  // #194 — the creating administrator's Keycloak sub (the routes stamp it);
+  // optional because `parseCreateHarnessBody` returns this type and the
+  // parser must not invent provenance.
+  updatedBy?: string | null;
 }
 
 /** A partial update: only the present fields are written; `updated_at`
@@ -69,6 +74,7 @@ export interface UpdateHarnessRowInput {
   profileTemplate?: HarnessProfileTemplate | null;
   exposedPort?: number | null;
   serviceName?: string | null;
+  updatedBy?: string | null;
 }
 
 // Thrown by insertHarness on the `harnesses_pkey` unique (23505): the caller
@@ -95,6 +101,7 @@ const UPDATE_COLUMNS: Record<keyof UpdateHarnessRowInput, string> = {
   profileTemplate: 'profile_template',
   exposedPort: 'exposed_port',
   serviceName: 'service_name',
+  updatedBy: 'updated_by',
 };
 
 function isConstraintViolation(err: unknown, code: string, constraint: string): boolean {
@@ -118,6 +125,7 @@ function toHarnessCatalogEntry(row: HarnessRow): HarnessCatalogEntry {
     profileTemplate: row.profile_template,
     exposedPort: row.exposed_port,
     serviceName: row.service_name,
+    updatedBy: row.updated_by,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
@@ -151,8 +159,8 @@ export async function insertHarness(
   try {
     result = await db.query<HarnessRow>(
       `INSERT INTO harnesses (key, display_name, image, tag, digest, default_command, cpu, memory,
-         volume_size, enabled, profile_template, exposed_port, service_name)
-       VALUES ($1, $2, $3, $4, $5, $6::text[], $7, $8, $9, $10, $11, $12, $13)
+         volume_size, enabled, profile_template, exposed_port, service_name, updated_by)
+       VALUES ($1, $2, $3, $4, $5, $6::text[], $7, $8, $9, $10, $11, $12, $13, $14)
        RETURNING *`,
       [
         input.key,
@@ -168,6 +176,7 @@ export async function insertHarness(
         input.profileTemplate,
         input.exposedPort,
         input.serviceName,
+        input.updatedBy ?? null,
       ],
     );
   } catch (err) {

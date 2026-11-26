@@ -255,6 +255,7 @@ matters for anything that *does* have Unix write permission under it
 | `gateway/` | The only place that imports the OpenShell SDK at runtime; facade with deterministic requestIds and the bump-once retry (ADR-009); every facade call carries a per-call deadline (`GATEWAY_RPC_TIMEOUT_MS`/`_CREATE_TIMEOUT_MS`, #181 — connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout`); an aborted mutating RPC classifies as 409 `agent_busy` (outcome uncertain, no auto-retry), an aborted read as the route's sanitized 5xx; the two interactive exec streams stay unbounded by design; DELETE scopes its own sandbox-removal uncertainty as 409 `lifecycle_outcome_unknown` (#224), and a create meeting a not-yet-reaped workload Pod from a previous sandbox classifies as 409 `agent_busy` (#224) |
 | `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog, kept volumes — `kept-volume-store.ts` over `agent_kept_volumes`, #143) |
 | `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts` over the shared `term_tickets` table — `db/stores/term-ticket-store.ts`, migration `016`: only `sha256(ticket)` is stored and single use is one atomic `DELETE … RETURNING`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
+| `audit.ts` | The audit seam (#194, ADR-015): the 25-event vocabulary, the reserved-key `auditWrite` emitter; the actor is bound by the gate (§ Console authentication). |
 | `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent caps (the count cap `limits.ts`/`createAgentWithinLimit`, #139; the DB `quotas` singleton + the running cap, #94; the kept-volume bound + the `agent_kept_volumes` ledger and its three routes `GET /api/kept-volumes`, `DELETE /api/kept-volumes/:pvcName`, `GET /api/admin/kept-volumes`, `kept-volume-routes.ts`/`limits.ts`, #143), the pending network-request review (`network-requests.ts`, #111), its badge counts (`network-request-counts.ts`, a bounded 4-worker pool with eviction + DELETE-hook invalidate, #183) and the single-flight 3 s TTL `statusMap()` cache shared by the list route, the running cap, `GET /api/quotas` and the presence collector (generation-gated lifecycle invalidation, warm-failure last-known stale-serve, #183); the per-agent lifecycle/config mutex (`agent-lock.ts`, #179 — FIFO keyed lock, bounded `AGENT_LOCK_WAIT_TIMEOUT_MS` wait, holder-callees never re-acquire); the DELETE path releases each credential's relay provider and profile before the volume and the row, and the credential POST joins the same lock (#176, ADR-012 amendment); a `deleteData=false` delete checks the owner's kept-volume bound before destroying anything, then orphan-labels the PVC, writes the ledger row and deletes the agent row (#143) |
 | `agents/presence/` | OSC 7501 tap parser, per-agent poll collector, read-time presence resolver (#201), the herdr-derived screen-manifest rule packs + evaluator as the fallback tier when the OSC tier is stale (#202); both tier writers CASE-guard the shared `agent_status.last_activity_at` state-word-change stamp the resolver projects (#204) |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
@@ -280,10 +281,11 @@ and #92: `shared-registry-store` over `shared_providers` +
 `agent-status-store` over `agent_status`; #143: `kept-volume-store` over
 `agent_kept_volumes`; #101: `term-ticket-store` over `term_tickets`;
 migrations
-`001`–`016` (`008` the harness catalog, `009` the quotas singleton,
+`001`–`017` (`008` the harness catalog, `009` the quotas singleton,
 `010` the global network policy, `011` the policy overrides,
 `012` the shared registries, `014` the kept-volume ledger, `015` the
-full-path group-share rewrite, `016` the term-ticket table)), `admin/` (#90: the
+full-path group-share rewrite, `016` the term-ticket table, `017` the
+harness `updated_by` column)), `admin/` (#90: the
 harness catalog — `GET /api/harnesses` (enabled only, the create modal's
 read) plus the four `/api/admin/harnesses` CRUD routes behind
 `requireAdmin`; #94: `GET /api/quotas` (any session, the caller's own
@@ -369,6 +371,62 @@ dry-run by default — § deployment.md "Operator runbook: orphaned relay
 providers"); sandbox templates no longer exist (#80, ADR-014 amended);
 `templates` is not a CLI subcommand.
 
+## Audit logging
+
+Every state-changing `/api` mutation emits exactly one structured `audit`
+line after its change commits (ADR-015, #194): `{ audit: true, event,
+…target fields }` at `info` with `msg: 'audit'`. The actor rides the auth
+gate's child-logger binding (§ Console authentication below): every line a
+handler writes — and Fastify's own completion line — carries `actor` (the
+Keycloak `sub`), `actorName` (the session username) and `admin`. A refused
+write emits nothing: its 4xx answer and its existing warn/error lines stand.
+The one documented exception is a **committed** revoke whose live apply
+failed (`network.revoke` — the stored row is deleted before the apply, so
+the revocation is durable even when the sandbox still holds the rule).
+
+| Event | Route | Target fields |
+|---|---|---|
+| `harness.create` | `POST /api/admin/harnesses` | `harness` |
+| `harness.update` | `PUT /api/admin/harnesses/:key` | `harness`, `fields` (submitted field names) |
+| `harness.delete` | `DELETE /api/admin/harnesses/:key` | `harness` |
+| `quotas.update` | `PUT /api/admin/quotas` | `fields` (submitted field names) |
+| `global-policy.update` | `PUT /api/admin/network-policy` | `mode`, `allowedHosts`, `blockedHosts`, `pushStatus`, `pushCandidates`, `pushApplied`, `pushNotApplied` (counts/outcomes) |
+| `policy-override.update` | `PUT /api/admin/agents/:id/policy-override` | `agentId` |
+| `shared-provider.create` | `POST /api/admin/shared-providers` | `provider` |
+| `shared-provider.delete` | `DELETE /api/admin/shared-providers/:providerName` | `provider` |
+| `shared-volume.create` | `POST /api/admin/shared-volumes` | `pvc` |
+| `shared-volume.delete` | `DELETE /api/admin/shared-volumes/:pvcName` | `pvc` |
+| `agent.create` | `POST /api/agents` | `agentId`, `harness` |
+| `agent.update` | `PATCH /api/agents/:id` | `agentId`, `fields` (submitted field names) |
+| `agent.config` | `PUT /api/agents/:id/config` | `agentId`, `allowedHosts` (count) |
+| `agent.delete` | `DELETE /api/agents/:id` | `agentId`, `deleteData`, `credentialProviders` |
+| `agent.shares` | `PUT /api/agents/:id/shares` | `agentId`, `userShares`, `groupShares` |
+| `agent.start` | `POST /api/agents/:id/start` | `agentId`, `status` |
+| `agent.stop` | `POST /api/agents/:id/stop` | `agentId`, `status` |
+| `agent.recreate` | `POST /api/agents/:id/recreate` | `agentId`, `status` |
+| `agent.shared-providers` | `PUT /api/agents/:id/shared-providers` | `agentId`, `count` |
+| `credential.create` | `POST /api/agents/:id/credentials` | `agentId`, `credentialName`, `providerName`, `envVar`, `hostCount` |
+| `credential.delete` | `DELETE /api/agents/:id/credentials/:credId` | `agentId`, `credentialName`, `providerName` |
+| `network.approve` | `POST /api/agents/:id/network-requests/:chunkId/approve` | `agentId`, `chunkId`, `ruleName` |
+| `network.reject` | `POST /api/agents/:id/network-requests/:chunkId/reject` | `agentId`, `chunkId`, `ruleName` (never the reason text) |
+| `network.revoke` | `DELETE /api/agents/:id/approved-rules/:host/:port` | `agentId`, `host`, `port`, `removedRows`, `applied` |
+| `volume.purge` | `DELETE /api/kept-volumes/:pvcName` | `pvcName`, `ownerSub` |
+
+Two unsafe routes are deliberately **not** audited:
+
+| Route | Why |
+|---|---|
+| `POST /api/auth/logout` | Session teardown with no target and no durable change; a public route, so it carries no actor binding. |
+| `POST /api/agents/:id/term/ticket` | Not a write: a bounded (30/min/user) single-use ticket whose attach re-authorizes at the upgrade. |
+
+**Never in an audit line** (invariant 3): credential or env values, tokens,
+cookies, session tickets, request bodies, headers, free-text rejection
+reasons or whole `Agent`/config objects — names, keys, ids, counts, booleans
+and outcomes only (`AuditValue` makes an object literal a compile error).
+`__tests__/audit-coverage.test.ts` asserts that every unsafe `/api` route
+maps to exactly one event or one of the two exemptions, so a new write route
+cannot ship silent.
+
 ## Console authentication
 
 Implemented in M7 (#74; decisions in ADR-011 and its 2026-10-22
@@ -416,7 +474,11 @@ amendment; realm setup in
   route answers 401 (the backend also refuses to start without a complete
   `AUTH_*` block). Unsafe methods additionally need an `Origin` equal to
   `AUTH_PUBLIC_URL` (or `Sec-Fetch-Site: same-origin`), else 403
-  `origin_mismatch`.
+  `origin_mismatch`. After `authenticate` succeeds the gate rebinds
+  `request.log` and `reply.log` to one child logger carrying `{ actor,
+  actorName, admin }` (#194, § Audit logging), so every handler line and
+  Fastify's own completion lines name the acting user; public routes carry
+  no actor.
 - **Websocket** — a shared, single-use, 30 s ticket store: PostgreSQL
   `term_tickets` (migration `016`, `db/stores/term-ticket-store.ts` behind
   `auth/tickets.ts`), so a mint on any replica is consumed on any other and

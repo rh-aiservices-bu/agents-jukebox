@@ -32,6 +32,13 @@ import { listAllHarnesses } from '../lib/adminApi';
 import { ApiError } from '../lib/api';
 import { HarnessEditModal } from './HarnessEditModal';
 
+function provenanceLine(entry: HarnessCatalogEntry): string {
+  if (entry.updatedBy === undefined || entry.updatedBy === null) {
+    return 'Platform default — no administrator has edited this row.';
+  }
+  return `Last edited by ${entry.updatedBy} at ${new Date(entry.updatedAt).toLocaleString()}`;
+}
+
 export function HarnessCatalogSection() {
   const [entries, setEntries] = useState<HarnessCatalogEntry[] | undefined>(undefined);
   const [listError, setListError] = useState<string | undefined>(undefined);
@@ -137,6 +144,7 @@ export function HarnessCatalogSection() {
                 <Content component={ContentVariants.small}>
                   Volume size: {entry.volumeSize ?? 'platform default'}
                 </Content>
+                <Content component={ContentVariants.small}>{provenanceLine(entry)}</Content>
               </CardBody>
               <CardFooter>
                 <Button

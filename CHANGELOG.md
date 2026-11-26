@@ -10,6 +10,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- audit trail: every unsafe `/api` route emits exactly one structured
+  `audit` line after its mutation commits — 25 events, two exemptions
+  (`/api/auth/logout`, `/term` ticket mint), the acting user bound on the
+  request's child logger by the auth gate (`actor`, `actorName`, `admin`);
+  `harnesses.updated_by` (migration `017`) exposed as `updatedBy` on the
+  admin list and shown on the catalog card; a route↔event coverage test
+  keeps the vocabulary total (#194, M17).
 - chart: optional private CA for an external PostgreSQL (#107, M16). Set
   `postgresql.caSecret.name` (and `.key`, default `ca.crt`) to an existing
   Secret holding the CA that signs the database server certificate; the

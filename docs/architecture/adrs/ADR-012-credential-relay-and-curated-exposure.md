@@ -207,9 +207,9 @@ apply is the second half: an apply or compose failure answers the fixed 502
 (`removed: false`) re-composes and re-applies — it converges. The hard
 delete removes the row's `approved_by`, so `listApprovedRuleAudit` loses
 that entry (the gateway history keeps when/what with `approvedBy: null`);
-the durable audit is #194 (M16), and this release's WHO record is the one
-structured revoke log line (agent, host, port, `removedRows`, `revokedBy`,
-outcome). A revoked rule returns only through a NEW denial chunk + approval
+the #194 `network.revoke` audit event is the durable WHO record (a
+structured `audit` line; the actor is the gate's binding, ADR-015). A
+revoked rule returns only through a NEW denial chunk + approval
 — the gateway has already decided the old chunk.
 
 Consequences: items 9.8, 10.6 and 10.7 in the Phase 3 plan; spikes S11

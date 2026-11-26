@@ -1160,6 +1160,79 @@ describe('DELETE /api/admin/shared-volumes/:pvcName', () => {
 });
 
 describe('log discipline (invariant 3)', () => {
+  it('the four registry writes each emit one audit line naming the target', async () => {
+    const stream = captureStream();
+    const app = (
+      await setup({ logger: true, logStream: stream.stream, pvcs: { 'team-data': true } })
+    ).app;
+    try {
+      const admin = withSession(app, TEST_ADMIN);
+      expect(
+        (
+          await admin({
+            method: 'POST',
+            url: '/api/admin/shared-providers',
+            payload: VALID_PROVIDER_BODY,
+          })
+        ).statusCode,
+      ).toBe(201);
+      expect(
+        (
+          await admin({
+            method: 'DELETE',
+            url: '/api/admin/shared-providers/m8-ccbox-claude-maas',
+          })
+        ).statusCode,
+      ).toBe(204);
+      expect(
+        (
+          await admin({
+            method: 'POST',
+            url: '/api/admin/shared-volumes',
+            payload: { pvcName: 'team-data', displayName: 'Team data' },
+          })
+        ).statusCode,
+      ).toBe(201);
+      expect(
+        (await admin({ method: 'DELETE', url: '/api/admin/shared-volumes/team-data' })).statusCode,
+      ).toBe(204);
+
+      const records = stream
+        .text()
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const audit = records.filter((line) => line.msg === 'audit');
+      expect(audit).toHaveLength(4);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'shared-provider.create',
+        provider: 'm8-ccbox-claude-maas',
+      });
+      expect(audit[1]).toMatchObject({
+        audit: true,
+        event: 'shared-provider.delete',
+        provider: 'm8-ccbox-claude-maas',
+      });
+      expect(audit[2]).toMatchObject({
+        audit: true,
+        event: 'shared-volume.create',
+        pvc: 'team-data',
+      });
+      expect(audit[3]).toMatchObject({
+        audit: true,
+        event: 'shared-volume.delete',
+        pvc: 'team-data',
+      });
+      const auditText = JSON.stringify(audit);
+      expect(auditText).not.toContain('Claude shared');
+      expect(auditText).not.toContain('maas.example.com');
+      expect(auditText).not.toContain('Team data');
+    } finally {
+      await app.close();
+    }
+  });
+
   it('registration logs carry names/counts only; the sentinel never appears', async () => {
     const stream = captureStream();
     const app = (
@@ -1190,8 +1263,10 @@ describe('log discipline (invariant 3)', () => {
       });
       const text = stream.text();
       expect(text).not.toContain(SENTINEL_VALUE);
-      expect(text).toContain('shared provider registered');
-      expect(text).toContain('shared volume registered');
+      // #194 — the success lines are the structured audit events now.
+      expect(text).toContain('"audit":true');
+      expect(text).toContain('"event":"shared-provider.create"');
+      expect(text).toContain('"event":"shared-volume.create"');
       expect(text).toContain('m8-ccbox-claude-maas');
       expect(text).not.toContain('Claude shared');
       expect(text).not.toContain('maas.example.com');

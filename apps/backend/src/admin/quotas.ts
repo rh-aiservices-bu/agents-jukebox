@@ -13,6 +13,7 @@ import type { FastifyInstance } from 'fastify';
 import type { AgentRuntime } from '../agents/runtime.js';
 import { countActiveAgents } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
+import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import { adminRouteErrorHandler } from './routes.js';
 import type { QuotasStore } from './store.js';
 import { parseUpdateQuotasBody } from './validation.js';
@@ -64,7 +65,7 @@ export function registerQuotaRoutes(app: FastifyInstance, deps: QuotaRouteDeps):
         return reply.code(400).send(parsed.body);
       }
       const quotas = await quotasStore.updateQuotas(parsed.value, req.user.sub);
-      req.log.info({ fields: Object.keys(parsed.value) }, 'quotas updated');
+      auditWrite(req, AUDIT_EVENTS.quotasUpdate, { fields: Object.keys(parsed.value) });
       const settings: QuotasSettings = {
         maxAgentsPerUser: quotas.maxAgentsPerUser,
         maxRunningAgentsPerUser: quotas.maxRunningAgentsPerUser,

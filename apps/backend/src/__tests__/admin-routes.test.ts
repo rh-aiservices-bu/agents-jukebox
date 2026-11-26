@@ -4,10 +4,12 @@
 // session succeeds, an authenticated non-admin gets 403 (`requireAdmin`), an
 // anonymous caller gets the global gate's 401. Every refusal pins the
 // unified `{ error: { code, message } }` shape.
+import { Writable } from 'node:stream';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { DEFAULT_HARNESS_CATALOG } from '../config.js';
+import { buildLoggerOptions } from '../logging.js';
 import { GROUP_MEMBER, SHARED_USER, STRANGER } from './helpers/agents.js';
 import {
   sessionHeaders,
@@ -34,6 +36,26 @@ function expectErrorBody(body: unknown, code: string): void {
   expect(body).toEqual({ error: { code, message: expect.any(String) } });
 }
 
+/** Capturing pino stream: one parsed record per JSON line (#194). */
+function captureStream(): { stream: Writable; lines: () => Array<Record<string, unknown>> } {
+  const chunks: string[] = [];
+  const stream = new Writable({
+    write(chunk, _enc, cb) {
+      chunks.push(chunk.toString('utf8'));
+      cb();
+    },
+  });
+  return {
+    stream,
+    lines: () =>
+      chunks
+        .join('')
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>),
+  };
+}
+
 const CCBOX = DEFAULT_HARNESS_CATALOG.ccbox;
 // The minimal valid create body: the key plus the invariant-5 pin and the
 // resources (everything else defaults).
@@ -50,12 +72,13 @@ interface Ctx {
   app: FastifyInstance;
 }
 
-async function setup(): Promise<Ctx> {
+async function setup(opts?: { logStream?: Writable }): Promise<Ctx> {
   const store = createMemoryHarnessStore();
   const refresh = createFakeHarnessProfileRefresh();
   const app = await createApp({
     auth: await testAuthDeps(),
     admin: { harnessStore: store, refreshHarnessProfiles: refresh.refreshHarnessProfiles },
+    logger: opts?.logStream ? buildLoggerOptions('info', opts.logStream) : undefined,
   });
   return { store, refresh, app };
 }
@@ -589,6 +612,102 @@ describe('DELETE /api/admin/harnesses/:key', () => {
   });
 });
 
+// #194 — one structured `audit` line per committed catalog mutation and the
+// admin-only `updatedBy` provenance (migration 017).
+describe('#194 audit lines and provenance', () => {
+  it('create/update/delete each emit one audit line with the event and the harness key', async () => {
+    const { stream, lines } = captureStream();
+    const app = (await setup({ logStream: stream })).app;
+    try {
+      const admin = withSession(app, TEST_ADMIN);
+      const del = await admin({ method: 'DELETE', url: '/api/admin/harnesses/qcbox' });
+      expect(del.statusCode).toBe(204);
+      const post = await admin({
+        method: 'POST',
+        url: '/api/admin/harnesses',
+        payload: { ...VALID_CREATE, key: 'qcbox' },
+      });
+      expect(post.statusCode).toBe(201);
+      const put = await admin({
+        method: 'PUT',
+        url: '/api/admin/harnesses/qcbox',
+        payload: { displayName: 'Quick box' },
+      });
+      expect(put.statusCode).toBe(200);
+
+      const audit = lines().filter((line) => line.msg === 'audit');
+      expect(audit).toHaveLength(3);
+      expect(audit[0]).toMatchObject({ audit: true, event: 'harness.delete', harness: 'qcbox' });
+      expect(audit[1]).toMatchObject({ audit: true, event: 'harness.create', harness: 'qcbox' });
+      expect(audit[2]).toMatchObject({
+        audit: true,
+        event: 'harness.update',
+        harness: 'qcbox',
+        fields: ['displayName'],
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('POST and PUT stamp updatedBy from the session; the enabled-only read omits it', async () => {
+    const { app } = await setup();
+    try {
+      const admin = withSession(app, TEST_ADMIN);
+      // qcbox is boot-seeded: delete it first so the create path can run.
+      expect(
+        (await admin({ method: 'DELETE', url: '/api/admin/harnesses/qcbox' })).statusCode,
+      ).toBe(204);
+      const post = await admin({
+        method: 'POST',
+        url: '/api/admin/harnesses',
+        payload: { ...VALID_CREATE, key: 'qcbox' },
+      });
+      expect(post.statusCode).toBe(201);
+
+      const secondAdmin = {
+        sub: 'admin-two-sub',
+        username: 'admin2',
+        email: 'admin2@example.com',
+        groups: [TEST_ADMIN_GROUP],
+      };
+      const put = await withSession(
+        app,
+        secondAdmin,
+      )({
+        method: 'PUT',
+        url: '/api/admin/harnesses/qcbox',
+        payload: { displayName: 'Quick box' },
+      });
+      expect(put.statusCode).toBe(200);
+
+      const adminList = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'GET',
+        url: '/api/admin/harnesses',
+      });
+      const row = (adminList.json() as Array<Record<string, unknown>>).find(
+        (entry) => entry.key === 'qcbox',
+      );
+      expect(row?.updatedBy).toBe('admin-two-sub');
+
+      const publicList = await withSession(
+        app,
+        TEST_USER,
+      )({ method: 'GET', url: '/api/harnesses' });
+      const publicRow = (publicList.json() as Array<Record<string, unknown>>).find(
+        (entry) => entry.key === 'qcbox',
+      );
+      expect(publicRow).toBeDefined();
+      expect(publicRow).not.toHaveProperty('updatedBy');
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 // #91 — `/api/admin/network-policy`: the effective-ceiling read (the stored
 // row, or the deployment default before the first save), the whole-document
 // write, the boundary validation and the provider invalidation. Its own app:
@@ -600,6 +719,7 @@ describe('/api/admin/network-policy (#91)', () => {
     envGlobalAllow?: readonly string[];
     withProvider?: boolean;
     push?: FakePolicyPush;
+    logStream?: Writable;
   }) {
     // #192 — ONE ordering log shared by the store's upsert ('upsert'), the
     // ceiling provider's invalidate ('invalidate') and the push fake's
@@ -636,6 +756,7 @@ describe('/api/admin/network-policy (#91)', () => {
           push,
         },
       },
+      logger: opts?.logStream ? buildLoggerOptions('info', opts.logStream) : undefined,
     });
     return { app, store, provider, invalidate, events, push };
   }
@@ -708,6 +829,54 @@ describe('/api/admin/network-policy (#91)', () => {
         source: 'database',
         updatedBy: 'admin-sub',
       });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('the PUT emits one global-policy.update audit line (counts, no updatedBy)', async () => {
+    const { stream, lines } = captureStream();
+    const { app } = await setup({ logStream: stream });
+    try {
+      const put = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: PATH,
+        payload: {
+          mode: 'allowlist',
+          allowedHosts: ['GitHub.com', 'github.com', '*.example.com'],
+          blockedHosts: ['evil.example.com'],
+        },
+      });
+      expect(put.statusCode).toBe(200);
+      const audit = lines().filter((line) => line.msg === 'audit');
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'global-policy.update',
+        mode: 'allowlist',
+        allowedHosts: 2,
+        blockedHosts: 1,
+        pushStatus: FAKE_PUSH_REPORT.status,
+        pushCandidates: FAKE_PUSH_REPORT.candidates,
+        pushApplied: FAKE_PUSH_REPORT.applied,
+        pushNotApplied: FAKE_PUSH_REPORT.notApplied,
+      });
+      expect(audit[0]).not.toHaveProperty('updatedBy');
+
+      // A refused PUT (empty allowlist in allowlist mode) emits nothing.
+      const refused = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: PATH,
+        payload: { mode: 'allowlist', allowedHosts: [] },
+      });
+      expect(refused.statusCode).toBe(400);
+      expect(lines().filter((line) => line.msg === 'audit')).toHaveLength(1);
     } finally {
       await app.close();
     }

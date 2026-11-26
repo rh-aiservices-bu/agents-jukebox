@@ -3,12 +3,14 @@
 // registration through `createApp` over the memory store fakes; the
 // recording mechanisms are named per test (`runtime.calls`, `order`, the
 // wrapped store delete) per the M13 lesson.
+import { Writable } from 'node:stream';
 import type { Agent } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SharedRegistryStore } from '../admin/index.js';
 import type { AgentStore } from '../agents/store.js';
 import { createApp } from '../app.js';
+import { buildLoggerOptions } from '../logging.js';
 import {
   createFakeAgentRuntime,
   createFakeAgentVolumes,
@@ -47,6 +49,7 @@ async function setup(opts?: {
   failApplyNetworkPolicy?: 'agent_runtime_failed';
   sharedRegistry?: SharedRegistryStore;
   lockWaitMs?: number;
+  logStream?: Writable;
 }): Promise<Ctx> {
   const store = createMemoryAgentStore();
   const { agentA } = await seedAgentFixture(store);
@@ -69,6 +72,7 @@ async function setup(opts?: {
       ...(opts?.sharedRegistry !== undefined ? { sharedRegistry: opts.sharedRegistry } : {}),
       ...(opts?.lockWaitMs !== undefined ? { lockWaitMs: opts.lockWaitMs } : {}),
     },
+    logger: opts?.logStream ? buildLoggerOptions('info', opts.logStream) : undefined,
   });
   openApps.push(app);
   return { store, app, runtime, agentA };
@@ -441,6 +445,119 @@ describe('DELETE /api/agents/:id/approved-rules/:host/:port', () => {
     const after = await store.getConfig(agentA.id);
     expect(after.restartRequired).toBe(true);
     expect(after.configVersion).toBe(2);
+  });
+
+  it('revoke emits one network.revoke line in all three committed outcomes without revokedBy', async () => {
+    const capture = () => {
+      const chunks: string[] = [];
+      const stream = new Writable({
+        write(chunk, _enc, cb) {
+          chunks.push(chunk.toString('utf8'));
+          cb();
+        },
+      });
+      const lines = () =>
+        chunks
+          .join('')
+          .split('\n')
+          .filter((l) => l.trim().length > 0)
+          .map((l) => JSON.parse(l) as Record<string, unknown>)
+          .filter((line) => line.msg === 'audit');
+      return { stream, lines };
+    };
+
+    // 1. Running: the live apply succeeded.
+    {
+      const { stream, lines } = capture();
+      const { store, app, agentA } = await setup({ statusOf: 'running', logStream: stream });
+      await seedAppliedConfig(store, agentA.id, []);
+      await seedRule(store, agentA.id, 'api.example.com', 8443);
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: revokeUrl(agentA.id, 'api.example.com', 8443) });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ removed: true, applied: 'live' });
+      const audit = lines();
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'network.revoke',
+        agentId: agentA.id,
+        host: 'api.example.com',
+        port: 8443,
+        removedRows: 1,
+        applied: 'applied',
+      });
+      expect(audit[0]).not.toHaveProperty('revokedBy');
+    }
+
+    // 2. Not running: the revocation is committed, the live apply is pending.
+    {
+      const { stream, lines } = capture();
+      const { store, app, agentA } = await setup({ statusOf: 'off', logStream: stream });
+      await seedAppliedConfig(store, agentA.id, []);
+      await seedRule(store, agentA.id, 'api.example.com', 8443);
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: revokeUrl(agentA.id, 'api.example.com', 8443) });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ removed: true, applied: 'pending' });
+      const audit = lines();
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({ event: 'network.revoke', applied: 'not-running' });
+      expect(audit[0]).not.toHaveProperty('revokedBy');
+    }
+
+    // 3. The live apply failed — still a committed revoke (the documented
+    //    success-only exception).
+    {
+      const { stream, lines } = capture();
+      const { store, app, agentA } = await setup({
+        statusOf: 'running',
+        failApplyNetworkPolicy: 'agent_runtime_failed',
+        logStream: stream,
+      });
+      await seedAppliedConfig(store, agentA.id, []);
+      await seedRule(store, agentA.id, 'api.example.com', 8443);
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: revokeUrl(agentA.id, 'api.example.com', 8443) });
+      expect(res.statusCode).toBe(502);
+      const audit = lines();
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({ event: 'network.revoke', applied: 'apply-failed' });
+      expect(audit[0]).not.toHaveProperty('revokedBy');
+    }
+
+    // 4. The composition threw after the delete — also committed.
+    {
+      const { stream, lines } = capture();
+      const registry = createMemorySharedRegistryStore();
+      registry.listAttachedSharedProviders = async () => [
+        {
+          providerName: 'bad-one',
+          displayName: 'Bad one',
+          harness: null,
+          hosts: ['*.bad'],
+          envVar: 'BAD_TOKEN',
+        },
+      ];
+      const { store, app, agentA } = await setup({ sharedRegistry: registry, logStream: stream });
+      await seedAppliedConfig(store, agentA.id, []);
+      await seedRule(store, agentA.id, 'api.example.com', 8443);
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: revokeUrl(agentA.id, 'api.example.com', 8443) });
+      expect(res.statusCode).toBe(502);
+      const audit = lines();
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({ event: 'network.revoke', applied: 'compose-failed' });
+      expect(audit[0]).not.toHaveProperty('revokedBy');
+    }
   });
 
   it('attribution: a shared provider declaring the revoked host keeps its own 443 rule', async () => {

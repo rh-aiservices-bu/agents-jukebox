@@ -5,11 +5,13 @@
 // global gate's 401. Every refusal pins the unified
 // `{ error: { code, message } }` shape.
 
+import { Writable } from 'node:stream';
 import { agentSandboxName } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import type { SandboxSummary } from '../gateway/client.js';
+import { buildLoggerOptions } from '../logging.js';
 import {
   createFakeAgentRuntime,
   createFakeAgentVolumes,
@@ -37,13 +39,14 @@ interface Ctx {
   runtime: ReturnType<typeof createFakeAgentRuntime>;
 }
 
-async function setup(): Promise<Ctx> {
+async function setup(opts?: { logStream?: Writable }): Promise<Ctx> {
   const quotas = createMemoryQuotasStore();
   const store = createMemoryAgentStore();
   const runtime = createFakeAgentRuntime();
   const app = await createApp({
     auth: await testAuthDeps(),
     agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime, quotas },
+    logger: opts?.logStream ? buildLoggerOptions('info', opts.logStream) : undefined,
   });
   return { app, quotas, store, runtime };
 }
@@ -195,6 +198,74 @@ describe('GET /api/quotas', () => {
 });
 
 describe('PUT /api/admin/quotas', () => {
+  it('the admin PUT emits one quotas.update line with the submitted field names only', async () => {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const { app } = await setup({ logStream: stream });
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: '/api/admin/quotas',
+        payload: { maxAgentsPerUser: 7 },
+      });
+      expect(res.statusCode).toBe(200);
+      const lines = chunks
+        .join('')
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const audit = lines.filter((line) => line.msg === 'audit');
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'quotas.update',
+        fields: ['maxAgentsPerUser'],
+      });
+      // Field NAMES only — never the submitted value.
+      expect(audit[0]).not.toHaveProperty('maxAgentsPerUser');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a refused PUT emits no audit line', async () => {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const { app } = await setup({ logStream: stream });
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: '/api/admin/quotas',
+        payload: { maxAgentsPerUser: -1 },
+      });
+      expect(res.statusCode).toBe(400);
+      const lines = chunks
+        .join('')
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(lines.filter((line) => line.msg === 'audit')).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('an admin updates one field, the other is kept, and updatedBy is the session sub', async () => {
     const res = await withSession(
       ctx.app,

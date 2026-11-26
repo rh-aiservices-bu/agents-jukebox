@@ -195,6 +195,39 @@ describeWithDatabase('runMigrations (integration)', () => {
     }
   });
 
+  // #194 — the shipped 017 migration: applies to a fresh schema, re-runs as
+  // a no-op, and leaves an existing row's updated_by NULL (additive column,
+  // no backfill).
+  it('017-harness-updated-by.sql applies, re-runs as a no-op, and leaves an existing row NULL (#194)', async () => {
+    const s = await createTestSchema();
+    try {
+      const pool = s.createPool();
+      const first = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(first.applied).toContain('017-harness-updated-by.sql');
+      const second = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(second.applied).toEqual([]);
+
+      await pool.query(
+        "INSERT INTO harnesses (key, image, cpu, memory) VALUES ('ccbox', 'quay.io/x/y:1', '1', '1Gi')",
+      );
+      const sql = readFileSync(join(MIGRATIONS_DIR, '017-harness-updated-by.sql'), 'utf8');
+      await expect(pool.query(sql)).resolves.toBeDefined();
+      await expect(pool.query(sql)).resolves.toBeDefined();
+
+      const row = await pool.query<{ updated_by: string | null }>(
+        "SELECT updated_by FROM harnesses WHERE key = 'ccbox'",
+      );
+      expect(row.rows[0]?.updated_by).toBeNull();
+      const columns = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM information_schema.columns
+         WHERE table_name = 'harnesses' AND column_name = 'updated_by'`,
+      );
+      expect(columns.rows[0]?.n).toBe(1);
+    } finally {
+      await s.drop();
+    }
+  });
+
   it('verifyConnection succeeds against TEST_DATABASE_URL', async () => {
     const pool = new Pool({ connectionString: TEST_DATABASE_URL, max: 1 });
     try {

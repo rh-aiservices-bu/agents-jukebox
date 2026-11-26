@@ -1789,6 +1789,134 @@ describe('POST …/reject', () => {
   });
 });
 
+// #194 — one audit line per COMMITTED decision; a refusal emits none and
+// the free-text rejection reason never reaches a line.
+describe('audit lines (#194)', () => {
+  const RULE_CHUNK = 'allow_github_com_443';
+  const REASON_SENTINEL = 'operator note sentinel 5f2e';
+
+  function capture(): { stream: Writable; lines: () => Array<Record<string, unknown>> } {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    return {
+      stream,
+      lines: () =>
+        chunks
+          .join('')
+          .split('\n')
+          .filter((l) => l.trim().length > 0)
+          .map((l) => JSON.parse(l) as Record<string, unknown>)
+          .filter((line) => line.msg === 'audit'),
+    };
+  }
+
+  it('approve and reject each emit one audit line; the reason text never appears', async () => {
+    const { stream, lines } = capture();
+    const { app, agentA } = await setup({
+      gateway: { chunks: [draftChunk({ chunkId: RULE_CHUNK, ruleName: RULE_CHUNK })] },
+      logger: true,
+      logStream: stream,
+    });
+    try {
+      const owner = withSession(app, OWNER);
+      const approve = await owner({
+        method: 'POST',
+        url: decideUrl(agentA, RULE_CHUNK, 'approve'),
+      });
+      expect(approve.statusCode).toBe(200);
+      const reject = await owner({
+        method: 'POST',
+        url: decideUrl(agentA, RULE_CHUNK, 'reject'),
+        payload: { reason: REASON_SENTINEL },
+      });
+      expect(reject.statusCode).toBe(200);
+
+      const audit = lines();
+      expect(audit).toHaveLength(2);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'network.approve',
+        agentId: agentA.id,
+        chunkId: RULE_CHUNK,
+        ruleName: RULE_CHUNK,
+      });
+      expect(audit[1]).toMatchObject({
+        audit: true,
+        event: 'network.reject',
+        agentId: agentA.id,
+        chunkId: RULE_CHUNK,
+        ruleName: RULE_CHUNK,
+      });
+      expect(JSON.stringify(audit)).not.toContain(REASON_SENTINEL);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('bounds a runaway gateway rule name in the audit line; the response keeps it', async () => {
+    const { stream, lines } = capture();
+    // 4096 chars then a control char and a tail: `boundText`'s cut lands
+    // beyond the cap, so the audit field carries neither the tail nor a raw
+    // C0 character — one approve cannot flood or muddy the security record.
+    const runaway = `${'r'.repeat(4096)}\u0001tail`;
+    const { app, agentA } = await setup({
+      gateway: { chunks: [draftChunk({ chunkId: RULE_CHUNK, ruleName: runaway })] },
+      logger: true,
+      logStream: stream,
+    });
+    try {
+      const owner = withSession(app, OWNER);
+      const approve = await owner({
+        method: 'POST',
+        url: decideUrl(agentA, RULE_CHUNK, 'approve'),
+      });
+      expect(approve.statusCode).toBe(200);
+      // The API response is untouched — the bound is the audit record's.
+      const body = JSON.parse(approve.body) as { decided: { ruleName: string } };
+      expect(body.decided.ruleName).toBe(runaway);
+
+      const audit = lines();
+      expect(audit).toHaveLength(1);
+      const audited = audit[0]?.ruleName as string;
+      expect(audited).toBe(`${'r'.repeat(4095)}…`);
+      expect(audited).not.toContain('\u0001');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a refused decision emits no audit line', async () => {
+    const { stream, lines } = capture();
+    const { app, gateway, agentA } = await setup({
+      gateway: { chunks: [draftChunk({ chunkId: RULE_CHUNK, ruleName: RULE_CHUNK })] },
+      logger: true,
+      logStream: stream,
+    });
+    try {
+      const owner = withSession(app, OWNER);
+      const missing = await owner({
+        method: 'POST',
+        url: decideUrl(agentA, 'unknown_chunk_id', 'approve'),
+      });
+      expect(missing.statusCode).toBe(404);
+      gateway.approveWith = () => new SdkError('rpc', STALE_MESSAGE);
+      const stale = await owner({
+        method: 'POST',
+        url: decideUrl(agentA, RULE_CHUNK, 'approve'),
+      });
+      expect(stale.statusCode).toBe(409);
+      expect(lines()).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 describe('memory approved-rule store (#111)', () => {
   it('stores the normalized host and drops endpoints the SQL store would filter', async () => {
     const store = createMemoryAgentStore();

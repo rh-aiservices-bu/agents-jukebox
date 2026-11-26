@@ -29,6 +29,27 @@ describe('HarnessCatalogSection', () => {
     expect(screen.getAllByText('Volume size: platform default')).toHaveLength(2);
   });
 
+  it('the card shows the last-editor provenance', async () => {
+    stubApi({
+      'GET /api/admin/harnesses': {
+        status: 200,
+        body: [makeHarnessEntry({ updatedBy: 'admin-sub', updatedAt: '2026-11-20T10:00:00.000Z' })],
+      },
+    });
+    render(<HarnessCatalogSection />);
+    expect(await screen.findByText(/Last edited by admin-sub at/)).toBeInTheDocument();
+  });
+
+  it('a never-edited row says Platform default', async () => {
+    stubApi({
+      'GET /api/admin/harnesses': { status: 200, body: [makeHarnessEntry()] },
+    });
+    render(<HarnessCatalogSection />);
+    expect(
+      await screen.findByText(/Platform default — no administrator has edited this row/),
+    ).toBeInTheDocument();
+  });
+
   it('Edit opens the modal for that row', async () => {
     stubApi({
       'GET /api/admin/harnesses': { status: 200, body: [makeHarnessEntry()] },

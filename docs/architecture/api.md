@@ -6,7 +6,9 @@ Every route below requires the session cookie (401 `unauthenticated` when
 absent or invalid; see [`overview.md`](overview.md#console-authentication)).
 Unsafe methods (`POST`, `PATCH`, `PUT`, `DELETE`) additionally need
 `Origin` equal to `AUTH_PUBLIC_URL`, or `Sec-Fetch-Site: same-origin`
-when no `Origin` header is sent (403 `origin_mismatch` otherwise).
+when no `Origin` header is sent (403 `origin_mismatch` otherwise). Every
+unsafe route emits exactly one structured `audit` line after its mutation
+commits — see [`overview.md`](overview.md#audit-logging).
 
 Every non-2xx response has the body `{ "error": { "code": "...",
 "message": "..." } }`. Agent ids are lowercase UUIDs
@@ -444,14 +446,18 @@ vanished mid-request — the FK cascade already removed the rows); 403
 lock wait expired — the queued revoke is CANCELLED and the row is
 untouched); 502 `agent_runtime_failed`; 500.
 
-Audit: one structured info line per accepted revoke — `agentId`, `host`,
-`port`, `removedRows`, `revokedBy` (the raw caller sub) and `applied`
-(`applied` | `not-running` | `apply-failed` | `compose-failed`). Hosts,
-ports and subs are non-secret policy/principal data (invariant 3). Known
-consequence: the hard delete removes the row's `approved_by`/`approved_at`,
-so `listApprovedRuleAudit` (and the admin panel's audit join) loses that
-entry while the gateway's draft history keeps when/what with
-`approvedBy: null`; the durable audit trail is #194.
+Audit: one `network.revoke` event per committed revoke — `audit: true`,
+`event: 'network.revoke'`, `agentId`, `host`, `port`, `removedRows` and
+`applied` (`applied` | `not-running` | `apply-failed` | `compose-failed`),
+with the acting user from the gate's logger binding (`actor`, `actorName`,
+`admin`; ADR-015). Hosts and ports are non-secret policy data
+(invariant 3). The committed-revoke exception is deliberate: the row is
+deleted before the live apply, so the revocation is durable even when the
+apply fails. Known consequence: the hard delete removes the row's
+`approved_by`/`approved_at`, so `listApprovedRuleAudit` (and the admin
+panel's audit join) loses that entry while the gateway's draft history
+keeps when/what with `approvedBy: null`; this audit event is the durable
+WHO record.
 
 ### `PATCH /api/agents/:id`
 
@@ -1149,9 +1155,9 @@ pane-command annotation; anything else falls back to the compiled CLI word),
 `cpu`/`memory` (the limits the inline create spec composes, #90's 8.4
 read), `volumeSize` (null = the platform default until #94),
 `enabled`, `exposedPort`/`serviceName` (nullable, reserved for #113) and
-`createdAt`/`updatedAt` (ISO). The admin-only `profileTemplate` is NOT on
-this read (the create modal never needs it); the admin list below carries
-it.
+`createdAt`/`updatedAt` (ISO). The admin-only `profileTemplate` and
+`updatedBy` are NOT on this read (the create modal never needs them); the
+admin list below carries both.
 
 Errors: 401; 500.
 
@@ -1161,7 +1167,10 @@ Who: administrator (`AUTH_ADMIN_GROUP`; the route carries `preHandler:
 app.requireAdmin`, 403 `forbidden` for every other session). Every row,
 disabled included.
 
-Success: 200 `HarnessCatalogEntry[]`, ordered by key.
+Success: 200 `HarnessCatalogEntry[]`, ordered by key. The list carries the
+admin-only `updatedBy` (#194): the Keycloak `sub` of the administrator who
+last created or edited the row, or `null` = never edited in the console (a
+boot-seeded row).
 
 Errors: 401; 403 `forbidden`; 500.
 
@@ -1193,7 +1202,8 @@ credential value can pass (invariant 3).
 Only a previously deleted key can be created: the boot seed owns the first
 insert, and an existing row answers 409 (edit it through PUT instead).
 
-Success: 201 the created `HarnessCatalogEntry`.
+Success: 201 the created `HarnessCatalogEntry`, with `updatedBy` stamped to
+the administrator's `sub` (#194).
 
 Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 `invalid_body` / `invalid_harness` / `invalid_image` / `invalid_display_name`
@@ -1214,7 +1224,8 @@ for `tag`/`digest` means "derive from the new pin"; without `image`, a
 `tag`/`digest` value must match the STORED pin (a `null` there is a mismatch,
 `400`). Every other nullable field accepts an explicit `null` to clear it.
 
-Success: 200 the updated row (`updatedAt` moves).
+Success: 200 the updated row (`updatedAt` moves; `updatedBy` is stamped to
+the administrator's `sub`, #194).
 
 A catalog edit applies to the agent's NEXT create or recreate: a running
 sandbox keeps its image/resources until it is recreated, and the edit does
