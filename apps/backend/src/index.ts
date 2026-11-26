@@ -56,6 +56,7 @@ import {
 } from './policy/network-ceiling.js';
 import { readSharedEnv } from './shared-env.js';
 import { createShutdownHandler, loadShutdownConfig } from './shutdown.js';
+import { effectiveHarnessArgv } from './term/bootstrap.js';
 
 async function run(): Promise<void> {
   const config = loadConfig(process.env);
@@ -173,6 +174,13 @@ async function run(): Promise<void> {
     clearManifestTier: (agentId) => clearManifestTier(db, agentId),
     packs: presencePacks,
     getAgentHarness: async (agentId) => (await getAgent(db, agentId))?.harness,
+    // #198 — the presence counter compares against the same effective argv[0]
+    // the term bootstrap runs; the warn keeps this wiring's existing
+    // console.warn surface (the addendum's no-adjacent-debt rule).
+    getHarnessCommand: async (harness) =>
+      effectiveHarnessArgv(harness, (await harnessStore.getHarness(harness))?.defaultCommand, {
+        warn: (obj, msg) => console.warn(msg, obj),
+      })[0],
     upsertManifest: (agentId, m) => upsertManifest(db, agentId, m),
     pollMs: config.presencePollMs,
     log: (message, fields) => console.warn(message, fields ?? {}),

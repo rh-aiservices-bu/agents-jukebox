@@ -298,9 +298,15 @@ export function registerRoutes(app: FastifyInstance, options?: CreateAppOptions)
       tickets: options.auth?.tickets,
       allowedOrigin: options.auth?.config.publicOrigin,
       // The /term/:agentId upgrade needs a store lookup and a status
-      // projection; absent when no agent API is wired.
+      // projection; absent when no agent API is wired. #198 — the bootstrap's
+      // catalog read (the same store the #90 create guard and the runtime
+      // already use).
       agents: options.agents
-        ? { store: options.agents.store, runtime: options.agents.runtime }
+        ? {
+            store: options.agents.store,
+            runtime: options.agents.runtime,
+            harnessStore: options.agents.harnessStore,
+          }
         : undefined,
       revocation,
     });

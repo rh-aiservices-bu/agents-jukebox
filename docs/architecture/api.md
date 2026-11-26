@@ -1141,7 +1141,11 @@ modal's harness list: every ENABLED catalog row, ordered by key.
 Success: 200 `HarnessCatalogEntry[]` (`packages/shared/src/harness-catalog.ts`):
 `key`, `displayName` (null = show the key), `image` (the invariant-5
 `name:tag@sha256:<digest>` pin), `tag`/`digest` (metadata parsed from the
-pin), `defaultCommand` (empty = the shared `HARNESS_CLI` fallback),
+pin), `defaultCommand` (empty = the shared `HARNESS_CLI` fallback; otherwise the
+argv the `/term` bootstrap runs when its first word is a bare CLI word that
+is neither a shell reserved word nor a builtin that would shadow, replace or
+block the harness — the first word also keys the CLI shim and the presence
+pane-command annotation; anything else falls back to the compiled CLI word),
 `cpu`/`memory` (the limits the inline create spec composes, #90's 8.4
 read), `volumeSize` (null = the platform default until #94),
 `enabled`, `exposedPort`/`serviceName` (nullable, reserved for #113) and
@@ -1170,7 +1174,12 @@ fixed five — the catalog curates them and never adds a sixth), `image`
 (required; a `Mi`/`Gi`/`Ti` size) and the optional `displayName` (≤ 63
 characters), `tag`/`digest` (default: parsed from `image`; `digest` is the bare 64
 lowercase hex characters), `defaultCommand`
-(≤ 16 bare lowercase CLI words), `volumeSize` (`Mi`/`Gi`/`Ti`, or null),
+(≤ 16 bare lowercase CLI words, stored as sent — the write path does not
+screen the first word: a value whose first word is a shell reserved word or
+a builtin that would shadow, replace or block the harness is accepted and
+stored, and the `/term` read path runs the compiled `HARNESS_CLI` word
+instead with one warning),
+`volumeSize` (`Mi`/`Gi`/`Ti`, or null),
 `enabled` (default true), `profileTemplate`, `exposedPort` (integer
 1..65535, or null) and `serviceName` (≤ 63 characters, or null).
 `profileTemplate` is a JSON object validated against the templateable
@@ -1210,7 +1219,11 @@ Success: 200 the updated row (`updatedAt` moves).
 A catalog edit applies to the agent's NEXT create or recreate: a running
 sandbox keeps its image/resources until it is recreated, and the edit does
 not flip `restartRequired` (that flag tracks `agent_config` writes, not the
-catalog). The `/sandbox` volume is untouched either way.
+catalog). `defaultCommand` is the exception: it is read when a tmux session
+is bootstrapped, so it applies to the agent's next FRESH terminal (after a
+Stop/Start, a recreate, or a tmux server death); a terminal that is already
+open keeps the command it is running. The `/sandbox` volume is untouched
+either way.
 
 An effective `profileTemplate` change (#191) is the one catalog edit that
 reaches existing credentials: after the DB update commits, the route
@@ -1619,7 +1632,13 @@ Inside the socket, the tmux-ensure bootstrap and the interactive attach
 are abortable (#105): a client that leaves before the attach settles
 gets no in-band `error` frame and leaves no error record (only `debug`
 lines), and a session that fails after attaching emits one error record,
-not two. The lookup-timeout 503 is distinct from the mint route's 503
+not two. When no tmux server exists for the sandbox, the bootstrap starts
+the harness catalog's effective `defaultCommand` (a non-empty row value whose
+first word is neither a shell reserved word nor a builtin that would shadow,
+replace or block the harness, else the compiled `HARNESS_CLI` word; an unusable
+stored value falls back with one warning), read at bootstrap only — an
+attach to an existing session never re-reads it, so a catalog edit reaches
+the next fresh session. The lookup-timeout 503 is distinct from the mint route's 503
 `auth_unavailable`; both 503s are distinct rejections on the same raw
 path. Malformed requests
 and a peer gone during the re-check are dropped without a response. A

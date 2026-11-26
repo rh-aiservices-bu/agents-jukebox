@@ -111,6 +111,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- term: the harness catalog's `defaultCommand` now reaches the terminal
+  bootstrap (#198, M17) — a non-empty catalog value is the pane's argv;
+  empty, missing, or a value whose first word is a shell reserved word or a
+  builtin that would shadow, replace or block the harness falls back to the
+  compiled `HARNESS_CLI` word; the value takes effect on the next fresh tmux
+  session, and the presence manifest counter now compares against the same
+  `argv[0]`.
 - chart: the in-cluster PostgreSQL now ships a default-on ingress
   NetworkPolicy (#100, M16). `agents-jukebox-postgresql` admits 5432/TCP
   only from this release's console pod (same namespace, `podSelector` on

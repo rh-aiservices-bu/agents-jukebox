@@ -38,7 +38,7 @@
  */
 import { randomBytes } from 'node:crypto';
 
-import { AGENT_SANDBOX_NAME_PATTERN, HARNESS_CLI, type Harness } from '@agents-jukebox/shared';
+import { AGENT_SANDBOX_NAME_PATTERN, type Harness } from '@agents-jukebox/shared';
 import type { AgentStatusRow, PresenceReportInput } from '../../db/stores/agent-status-store.js';
 import type { GatewayClient, SandboxSummary } from '../../gateway/client.js';
 import {
@@ -49,6 +49,7 @@ import {
   type PresenceVerdict,
 } from './evaluate.js';
 import { extractFrames } from './parser.js';
+import { SHELL_COMMANDS } from './shell-commands.js';
 
 /** The collector's own log surface — warn-shape, structured fields only
  *  (the runtime's `console.warn` shape, index.ts). */
@@ -73,6 +74,11 @@ export interface PresenceCollectorDeps {
    *  the column-scoped manifest writer. */
   packs: Readonly<Record<Harness, CompiledPresencePack>>;
   getAgentHarness: (agentId: string) => Promise<Harness | undefined>;
+  /** #198 — the harness's effective argv[0] (the catalog row's non-empty
+   *  `defaultCommand`, else the compiled `HARNESS_CLI` word), resolved once
+   *  per manifest sweep beside `getAgentHarness` (no cache). The counter
+   *  below is a log annotation only, never precedence. */
+  getHarnessCommand: (harness: Harness) => Promise<string>;
   upsertManifest: (
     agentId: string,
     m: { state: 'idle' | 'working' | 'blocked' },
@@ -183,13 +189,6 @@ const CAPTURE_NO_SERVER_EXIT = 9;
  *  titleless shell pane out-voting an unclassified harness pane) is
  *  killed at the EVIDENCE layer instead — see the pod-name title
  *  normalization in collectManifestEvidence. */
-const SHELL_COMMANDS: Readonly<Record<string, true>> = {
-  bash: true,
-  sh: true,
-  zsh: true,
-  dash: true,
-  fish: true,
-};
 
 /**
  *  Trust model (security review r1 LOW-3): the sandbox already authors
@@ -762,6 +761,12 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
       deps.log('presence: manifest skipped; no pack', { agentId, harness });
       return;
     }
+    // #198 — the pane-command annotation follows the catalog's effective
+    // argv[0], not the compiled word: a renamed CLI must still count as the
+    // harness pane. One read per sweep (no cache, Decision addendum 2). A
+    // rejection is the manifest tier's existing failure: the caller's
+    // try/catch logs `manifest collection failed` and the tick continues.
+    const harnessCommand = await deps.getHarnessCommand(harness);
     const nonce = randomNonce();
     let result: { exitCode: number | null; truncated: boolean; stdout: Buffer };
     try {
@@ -813,7 +818,7 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
     let shellPanes = 0;
     let bytes = 0;
     for (const capture of captures) {
-      if (capture.command === HARNESS_CLI[harness]) harnessPanes += 1;
+      if (capture.command === harnessCommand) harnessPanes += 1;
       // Review r2 HIGH — the shell-command exclusion is REVERTED: in
       // this launch model EVERY agent pane carries `bash` as
       // pane_current_command (the multi-command wrapper, no job

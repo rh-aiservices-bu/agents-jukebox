@@ -17,8 +17,11 @@
  * (`tmux -L jukebox-<name> -f /dev/null`). The bridge idempotently bootstraps
  * a detached session on connect (durable setsid daemonization — S3) and then
  * attaches to it, so the PTY outlives any single websocket connection. The
- * bootstrap starts the agent's harness CLI cwd'd into its home mount
- * (#81, D7). It also sets the tmux server's `default-command` so a window
+ * bootstrap starts the agent's effective harness argv — the catalog row's
+ * `defaultCommand` when non-empty and valid, else the compiled CLI (#198) —
+ * cwd'd into its home mount (#81, D7), reading the catalog row only when the
+ * session is actually created. It also sets the tmux server's
+ * `default-command` so a window
  * or pane opened later carries the same CLI shim (#154). On exit the pane
  * drops to a login shell. Stop deletes the pod,
  * so the next attach after Start re-bootstraps a fresh harness session
@@ -47,6 +50,7 @@ import {
 } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { type WebSocket, WebSocketServer } from 'ws';
+import type { HarnessStore } from '../admin/store.js';
 import { decideAgentAccess } from '../agents/access.js';
 import type { AgentRuntime } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
@@ -59,7 +63,12 @@ import {
   type TermSessionControl,
   type TermStreamEvent,
 } from '../gateway/client.js';
-import { agentBootstrapRecipe, attachCommand, nameSocket } from './bootstrap.js';
+import {
+  agentBootstrapRecipe,
+  attachCommand,
+  type HarnessArgvLog,
+  nameSocket,
+} from './bootstrap.js';
 import type { TermRevocation } from './revocation.js';
 
 export interface TermDeps {
@@ -73,6 +82,10 @@ export interface TermDeps {
   agents?: {
     store: Pick<AgentStore, 'getAgentWithShares'>;
     runtime: Pick<AgentRuntime, 'statusOf'>;
+    // #198 — the catalog row the bootstrap recipe reads when it creates a
+    // session (absent = the compiled HARNESS_CLI default, the pre-#198
+    // behavior; term-only/DB-free apps keep working).
+    harnessStore?: Pick<HarnessStore, 'getHarness'>;
   };
   // #150 — live revocation: app.ts creates one registry and hands the same
   // instance to the agent routes (whose share replacement and delete
@@ -308,18 +321,31 @@ function awaitUpgradeTicket(
  *  check for an agent terminal, consumed by `handleSocket` (D5). */
 interface TermTarget {
   sandboxName: string;
-  recipe: () => string[];
+  recipe: () => Promise<string[]>;
   precheck: () => Promise<'ok' | 'not_running'>;
   // Lets the 4409 precheck close log which agent a "not running" report
   // belongs to without a DB lookup (quality review L3).
   agentId: string;
 }
 
-function agentTarget(agent: Agent, runtime: Pick<AgentRuntime, 'statusOf'>): TermTarget {
+function agentTarget(
+  agent: Agent,
+  runtime: Pick<AgentRuntime, 'statusOf'>,
+  harnessStore: Pick<HarnessStore, 'getHarness'> | undefined,
+  log: HarnessArgvLog,
+): TermTarget {
   return {
     sandboxName: agent.sandboxName,
     agentId: agent.id,
-    recipe: () => agentBootstrapRecipe(agent.sandboxName, agent.harness),
+    // #198 — read only when the bootstrap actually runs (handleSocket calls
+    // this only after `tmux ls` exits 1): one query per FRESH session, never
+    // per attach. A store error propagates to the existing `internal` close
+    // path — never a silent fallback for a read failure.
+    recipe: async () => {
+      const row =
+        harnessStore === undefined ? undefined : await harnessStore.getHarness(agent.harness);
+      return agentBootstrapRecipe(agent.sandboxName, agent.harness, row?.defaultCommand, log);
+    },
     precheck: async () => {
       const status = await runtime.statusOf(agent);
       return status === 'running' ? 'ok' : 'not_running';
@@ -461,7 +487,7 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
           return;
         }
       }
-      const target = agentTarget(lookup.agent, agents.runtime);
+      const target = agentTarget(lookup.agent, agents.runtime, agents.harnessStore, app.log);
       wss.handleUpgrade(req, socket, head, (ws) => {
         ws.on('error', onEarlyWsError);
         // #150 — the socket becomes revocable the moment it exists. The
@@ -641,7 +667,12 @@ async function handleSocket(
       // client left is skipped.
       if (abandoned()) return;
       // Idempotent bootstrap: no tmux server on this socket yet.
-      const recipe = await drainExecStream(gateway, sandboxName, target.recipe(), gone.signal);
+      const recipe = await drainExecStream(
+        gateway,
+        sandboxName,
+        await target.recipe(),
+        gone.signal,
+      );
       if (recipe.exitCode !== 0) {
         // #81 F5 — bootstrap race: two clients attaching at once both see
         // `tmux ls` exit 1 and both run `new-session`; the loser's

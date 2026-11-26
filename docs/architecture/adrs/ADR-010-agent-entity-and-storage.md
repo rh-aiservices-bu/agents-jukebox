@@ -412,6 +412,15 @@ longer the runtime shape source — it is the seed and the fallback:
   deliberately ignores `enabled`: disabling gates NEW creates (the route's
   `400 harness_disabled`, the server-side half of invariant 8 — the create
   modal hides the row too), never an existing agent's start or recreate.
+- **2026-11-26 (#198): `default_command` reaches `/term`.** A non-empty
+  value that passes the read-path re-assertion (≤ 16 words, each
+  `/^[a-z]+$/` and ≤ 64 characters, `argv[0]` not a login-shell word, a bash
+  reserved word or a builtin that would shadow, replace or block the harness)
+  is the argv the tmux bootstrap runs; empty, a missing row, or an unusable
+  value falls back to the compiled `HARNESS_CLI` word (one warning for the
+  unusable case; a store error still fails the attach as `internal`). The
+  read happens only when a fresh session is bootstrapped, so a catalog edit
+  reaches the agent's next fresh terminal, not a live pane.
 - 9.4: a non-NULL `profile_template` is the base of the relayed provider
   profile (`applyProfileTemplate`); the credential request's `env_var` and
   `hosts` still drive the credential entry and the endpoint list, and the
