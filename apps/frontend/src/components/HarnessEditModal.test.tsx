@@ -166,7 +166,7 @@ describe('HarnessEditModal', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(
       await screen.findByText(
-        'Agents still reference this harness. Delete or move them, then try again.',
+        'Agents still reference this harness. Delete them or disable the harness, then try again.',
       ),
     ).toBeInTheDocument();
     expect(screen.queryByText('in use')).not.toBeInTheDocument();

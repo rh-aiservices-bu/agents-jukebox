@@ -81,7 +81,7 @@ export interface HarnessFormErrors {
 export const HARNESS_EXISTS_MESSAGE =
   'A catalog row for this harness already exists. Close this dialog to see and edit it.';
 export const HARNESS_IN_USE_MESSAGE =
-  'Agents still reference this harness. Delete or move them, then try again.';
+  'Agents still reference this harness. Delete them or disable the harness, then try again.';
 /** The fallback for anything the mapper does not classify: the server detail
  *  never becomes the form's headline. */
 export const HARNESS_SAVE_FAILED_MESSAGE =
