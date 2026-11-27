@@ -9,14 +9,7 @@
       "dependsOn": ["^build"],
       "persistent": true,
       "cache": false,
-      "passThroughEnv": [
-        "DATABASE_*",
-        "AUTH_*",
-        "OPENSHELL_*",
-        "PORT",
-        "LOG_LEVEL",
-        "VITE_*"
-      ]
+      "passThroughEnv": ["DATABASE_*", "AUTH_*", "OPENSHELL_*", "PORT", "LOG_LEVEL", "VITE_*"]
     },
     "test": {
       "dependsOn": ["^build"],
