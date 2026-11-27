@@ -1156,9 +1156,7 @@ argv the `/term` bootstrap runs when it holds at most 16 bare lowercase words
 of at most 64 characters each and its first word is neither a login-shell word
 (`bash`/`sh`/`zsh`/`dash`/`fish`) nor a shell reserved word nor a builtin that
 would shadow, replace or block the harness; the first word also keys the CLI
-shim, and the presence collector's pane-command annotation compares the same
-`argv[0]` — which cannot match today, because every agent pane reports `bash`
-(tracked in #262); anything else falls back to the compiled CLI word),
+shim; anything else falls back to the compiled CLI word),
 `cpu`/`memory` (the limits the inline create spec composes, #90's 8.4
 read), `volumeSize` (null = the `agentVolumes.size` fallback; a non-null
 value is that harness's new-agent volume size, #94/#190),
@@ -1197,9 +1195,9 @@ word is a login-shell word (`bash`/`sh`/`zsh`/`dash`/`fish`), a shell
 reserved word or a builtin that would shadow, replace or block the harness
 is accepted and stored, and the `/term` read path rejects it, or any word
 longer than 64 characters, then runs the compiled
-`HARNESS_CLI` word instead — one warning per bootstrap on that read path;
-the presence collector re-checks the same value on every manifest sweep and
-currently warns on each sweep for an unusable row, tracked in #262),
+`HARNESS_CLI` word instead — one warning per bootstrap on that read path,
+and the presence collector never reads the value — no per-sweep warning
+path exists),
 `volumeSize` (`Mi`/`Gi`/`Ti`, or null),
 `enabled` (default true), `profileTemplate`, `exposedPort` (integer
 1..65535, or null) and `serviceName` (≤ 63 characters, or null).
@@ -1662,8 +1660,8 @@ the harness catalog's effective `defaultCommand` (a non-empty row value whose
 first word is neither a login-shell word (`bash`/`sh`/`zsh`/`dash`/`fish`) nor
 a shell reserved word nor a builtin that would shadow, replace or block the
 harness, else the compiled `HARNESS_CLI` word; an unusable stored value falls
-back with one warning per bootstrap, and the presence collector's per-sweep
-re-check of the same value warns on every sweep today — tracked in #262),
+back with one warning per bootstrap, and the presence collector never reads
+the value),
 read at bootstrap only — an
 attach to an existing session never re-reads it, so a catalog edit reaches
 the next fresh session. The lookup-timeout 503 is distinct from the mint route's 503

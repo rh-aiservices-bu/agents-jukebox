@@ -2,8 +2,8 @@
  *  The collector counts them for the `shell_panes` log annotation only
  *  (never an exclusion — collector.ts's r2 HIGH note), and #198's read path
  *  rejects one as a catalog `argv[0]`: a `["bash"]` row would start a login
- *  shell instead of the harness and be counted as both a harness and a shell
- *  pane. Dependency-free so both the collector and `term/bootstrap.ts` import
+ *  shell instead of the harness and be counted as a shell pane.
+ *  Dependency-free so both the collector and `term/bootstrap.ts` import
  *  it without pulling either module graph. */
 export const SHELL_COMMANDS: Readonly<Record<string, true>> = {
   bash: true,

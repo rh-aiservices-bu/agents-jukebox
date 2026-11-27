@@ -258,6 +258,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- presence: the presence collector no longer re-reads the catalog
+  `defaultCommand` on every manifest sweep, so an unusable stored value falls
+  back with exactly one warning per `/term` bootstrap instead of one per sweep
+  per running agent, and the never-matching `harness_panes` pane-command
+  annotation is removed (#262, M18).
 - administration: the harness catalog's `harness_in_use` delete refusal now
   names the only possible remedies — delete the referencing agents or disable
   the harness. An agent's harness is fixed at create time, so "move them" was
