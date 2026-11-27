@@ -153,7 +153,9 @@ export function AgentPage() {
   const { id = '' } = useParams();
   useAgentStatusNotifications();
   useAgentPresenceNotifications();
-  const { agents } = useAgents(); // live presence for the Terminal-tab banner
+  // Live status/presence for the Terminal tab, plus #187's store truth
+  // (existence and name/role) below.
+  const { agents, loading: storeLoading, error: storeError } = useAgents();
   const { user, isAdmin } = useAuth();
   const navigate = useNavigate();
   const { addNotification } = useNotifications();
@@ -176,10 +178,13 @@ export function AgentPage() {
   // null status (loading/not-found/error views) never counts as running.
   // #183 — beyond the list cap (any caller's list can truncate: shared-with
   // visibility is not quota-bounded) this polled-list lookup misses and
-  // falls back to the detail view's status (view.agent.status) — no new
-  // per-agent fetch (decision 2026-11-12).
-  const liveStatus =
-    view.kind === 'ready' ? (agents.find((a) => a.id === id)?.status ?? view.agent.status) : null;
+  // falls back to the detail view's status (view.agent.status). The miss
+  // itself is reconciled by the #187 store-truth probe below — one
+  // `getAgent` per store transition, not a per-agent poll — which
+  // supersedes the "no new per-agent fetch" half of that 2026-11-12
+  // decision.
+  const storeSummary = agents.find((a) => a.id === id);
+  const liveStatus = view.kind === 'ready' ? (storeSummary?.status ?? view.agent.status) : null;
   useEffect(() => {
     if (liveStatus !== 'running') {
       setPaneTitle('');
@@ -239,6 +244,57 @@ export function AgentPage() {
       cancelled = true;
     };
   }, [id, reloadKey]);
+
+  // #187 — the store is the authority on existence and name/role: once the
+  // list has loaded clean, an id absent from it (deleted, share revoked, or
+  // beyond the #183 cap) earns exactly one re-read of the detail, and a
+  // `name`/`role` that drifted from the loaded detail earns one too. These
+  // are primitives on purpose: every poll rebuilds `agents`, so an
+  // identity-keyed effect would refetch every 5 s (plan decision 6).
+  const storeLoaded = !storeLoading && storeError === undefined;
+  const idMissing = storeLoaded && storeSummary === undefined;
+  const storeName = storeSummary?.name;
+  const storeRole = storeSummary?.role;
+  const detailId = view.kind === 'ready' ? view.agent.id : undefined;
+  const detailName = view.kind === 'ready' ? view.agent.name : undefined;
+  const detailRole = view.kind === 'ready' ? view.agent.role : undefined;
+
+  // #187 — one probe per store transition, keyed on the primitives above.
+  // Never fold this into the detail-load effect: that one blanks the page
+  // and resets the tab/modals/pane title on every run.
+  useEffect(() => {
+    if (!storeLoaded) {
+      return; // a transient list error must not touch a loaded page
+    }
+    if (detailId !== id || detailName === undefined) {
+      return; // a ready view for another agent (mid-navigation), or no detail
+    }
+    if (!idMissing && storeName === detailName && storeRole === detailRole) {
+      return; // already in sync with the store
+    }
+    let cancelled = false;
+    const probe = async (): Promise<void> => {
+      try {
+        const agent = await getAgent(id);
+        if (cancelled || idMissing) {
+          return; // a 200 only proves it still exists; nothing to apply
+        }
+        setView({ kind: 'ready', agent });
+      } catch (err) {
+        if (cancelled) {
+          return;
+        }
+        if (err instanceof ApiError && err.code === 'agent_not_found') {
+          setView({ kind: 'not-found' });
+        }
+        // Any other failure keeps the usable page: never blank or toast here.
+      }
+    };
+    void probe();
+    return () => {
+      cancelled = true;
+    };
+  }, [id, storeLoaded, idMissing, storeName, storeRole, detailId, detailName, detailRole]);
 
   if (view.kind === 'loading') {
     return (
@@ -392,7 +448,7 @@ export function AgentPage() {
             }
           >
             {/* #203 — presence banner for blocked/error; msg as text children */}
-            <TerminalPresenceBanner presence={agents.find((a) => a.id === id)?.presence} />
+            <TerminalPresenceBanner presence={storeSummary?.presence} />
             {status === 'running' ? (
               <div className="aj-agent-terminal-pane pf-v6-u-pt-md">
                 <Terminal

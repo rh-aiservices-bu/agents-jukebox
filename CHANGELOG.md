@@ -269,6 +269,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   socket generation, so the pane stops claiming a retry after it has
   reattached; the retry budget still resets only on the 15 s stability
   window (#159, M18).
+- agents: the agent page now reconciles its loaded detail with the polling
+  store instead of only painting the live status over it, so a deleted agent
+  (or one whose share was revoked) no longer keeps rendering a usable page
+  whose every action 404s (#187, M18). Once the list has loaded clean, an id
+  missing from it — including beyond the #183 cap — earns exactly one detail
+  re-read, and a stored `name`/`role` drift refreshes the detail too; a `404`
+  lands on "Agent not found", a `200` leaves the page as it was, and a
+  transient list error or a failed probe never blanks a page. Keyed on
+  derived primitives, so one request per store transition, not per poll.
 - presence: the presence collector no longer re-reads the catalog
   `defaultCommand` on every manifest sweep, so an unusable stored value falls
   back with exactly one warning per `/term` bootstrap instead of one per sweep
