@@ -4,16 +4,17 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-26. **0.5.0 is the released version** (`main` @
+Updated: 2026-11-27. **0.5.0 is the released version** (`main` @
 `cac6ae0a`, tag `v0.5.0`); the version surfaces stay there until M20.
-`dev` @ `7e50ceb0`. **M17 — Administration depth & audit** (milestone 20)
-is **done on `milestone/m17-administration-audit` @ `4ea5f576`**, pushed,
-and **[PR #264](https://github.com/rh-aiservices-bu/agents-jukebox/pull/264)
-is open into `dev` with CI green** (Quality, Test; backend 2080 = 1928 +
-all 152 DB-gated cases on `postgres:16`); the owner merges. The branch is
-eight issue squashes over `dev` plus the docs sync, the drift corrections,
-a `dev` merge and the #156 record. M16 is merged into `dev` (`5fdc183b`);
-its live rows are still pending (below).
+`dev` @ `0bee8a3e` (PR #272 landed the S10 spike and closed PR #33). **M17
+— Administration depth & audit** (milestone 20) is **complete on
+`milestone/m17-administration-audit`**, which now merges `dev`;
+**[PR #264](https://github.com/rh-aiservices-bu/agents-jukebox/pull/264)
+is open into `dev`** and the owner merges. The branch is eight issue squashes over
+`dev` plus the docs sync, the drift corrections, the #156 record, the
+`dev` merge and the 2026-11-27 plan sync. M16 is merged into `dev`
+(`5fdc183b`). The M16 and M17 live rows are **not merge blockers: they are
+the 0.6.0 release gate, #268**.
 
 | Issue | Delivered | Commit |
 |---|---|---|
@@ -48,39 +49,42 @@ pane 460.8px/320px unchanged. No console errors. Evidence:
 `.omp/reports/{verify,accept}-*.md`, notes `.omp/plans/m17-notes.md`,
 PR draft `.omp/plans/m17-pr.md`.
 
+Post-merge gate (2026-11-27, after merging `dev` @ `0bee8a3e`; log
+`logs/gate-m17-devmerge-20261127-093719.log`): lint, shellcheck, the
+dev-install unit tests, typecheck, build and tests exit 0 — shared 107,
+frontend 615, backend 1928 passed + the same **152 DB-gated skips**;
+markdownlint on all 65 `.md` files 0 issues; `git diff --check` clean.
+Everything except `pnpm dedupe --check` ran; that step cannot authenticate
+in this container (`ERR_PNPM_FETCH_401` against `npm.pkg.github.com` for
+`@nvidia/openshell-sdk`), so CI, which has the registry token, is the
+dedupe evidence.
+
 ## What remains before merging
 
-1. **PR #264 — open, CI green, owner merges.** Run 45899853741: Quality
-   pass, Test pass, `postgres:16` healthy; backend **2080 tests** = the
-   1928 in-container plus all 152 DB-gated cases (`db-migrate.integration`
-   8/8 incl. migration `017` apply + idempotent re-run, `harness-store.
-   integration` 8/8), shared 107, frontend 615. Evidence is a PR comment.
+1. **PR #264 — open, owner merges.** The last CI run on the pre-merge head
+   was green (run 45899853741: Quality, Test, `postgres:16` healthy;
+   backend **2080 tests** = the 1928 in-container plus all 152 DB-gated
+   cases — `db-migrate.integration` 8/8 incl. migration `017` apply +
+   idempotent re-run, `harness-store.integration` 8/8 — shared 107,
+   frontend 615; evidence is a PR comment). The branch now merges `dev`
+   @ `0bee8a3e` and the gate was re-run locally after that merge; CI
+   re-runs on the next push.
 2. **#156 — done** (2026-11-26): the operator CLI read path PASSed with no
    TLS override and the negative control failed with
    `invalid peer certificate: UnknownIssuer`; the sanitized table is on
    the issue and `lessons.md` carries the corrected fact. `Closes #156`
    is in the PR.
-3. **Live rows after the M17 rollout** (owner; the pre-M17 deployed
-   image cannot show these):
-   - #194: one admin harness PUT → `oc logs deploy/agents-jukebox-console`
-     carries exactly one `audit` line with `actor`, `audit: true`, the
-     event and `harness`; the reloaded card shows `updatedBy`.
-   - #198: set one row's `defaultCommand`, Stop/Start that agent's terminal
-     (or start a fresh sandbox) and see the command run; PUT the row back.
-   - #199: delete a row the console re-creates in the same session (never
-     a bare seed delete) or rely on the mock evidence.
-   - #186: a no-op Save issues no PUT; the draft survives a toggle on the
-     real page.
-   - #189: an over-range quota edit shows the fixed toast with the typed
-     value intact; the running count renders; Create is disabled at the
-     cap.
-4. **M16 live rows still pending** (independent of M17): #196 R1–R7,
-   #101's two-replica quiescent row, #107's pod/env rows, and #100's
-   probe-pod refusal with **R7a** (port-forward still reaches the
-   database) binding — if R7a fails, the five operator-route surfaces
-   flip to the blocked variant (`deployment.md` § Ingress NetworkPolicy).
-   M16's deploy order (image → `install.sh realm` → session-secret
-   rotation → `install.sh console`) stands.
+3. **Nothing else blocks the merge.** The M16 and M17 live rows are the
+   0.6.0 release gate (**#268**, M20): #194's audit line and `updatedBy`,
+   #198's `defaultCommand` in a fresh terminal, #199's delete-and-recreate,
+   #186's no-op Save and surviving draft, #189's quota toast and running
+   count; plus M16's #196 R1–R7, #101's two-replica quiescent row, #107's
+   pod/env rows and #100's probe-pod refusal with **R7a** (port-forward
+   still reaches the database) binding — if R7a fails, the five
+   operator-route surfaces flip to the blocked variant
+   (`deployment.md` § Ingress NetworkPolicy). M16's deploy order (image →
+   `install.sh realm` → session-secret rotation → `install.sh console`)
+   stands.
 
 ## Verification debt (stated, not hidden)
 
@@ -98,25 +102,24 @@ PR draft `.omp/plans/m17-pr.md`.
 
 ## Not verified / open debt
 
-- **#263** — two routes commit and then answer 502 before their success
-  path logs (`PUT /api/agents/:id/config` apply-failed, `POST
+- **#263** (M18) — two routes commit and then answer 502 before their
+  success path logs (`PUT /api/agents/:id/config` apply-failed, `POST
   /api/agents/:id/recreate` failed-create), so those committed mutations
   have no audit line today; ADR-015's rule is worded to the current
-  success-only behavior. Decided in #263: emit or document as exceptions.
-- **#262** — an unusable catalog `defaultCommand` warns on every presence
-  sweep per running agent, and the pane-command annotation can never match
-  (every agent pane reports `bash`); the docs state both.
-- **#255** — the confidential console client's Basic auth with a
+  success-only behavior. Decided in #263: emit (M18) rather than document
+  as exceptions.
+- **#262** (M18) — an unusable catalog `defaultCommand` warns on every
+  presence sweep per running agent, and the pane-command annotation can
+  never match (every agent pane reports `bash`); the docs state both.
+- **#255** (M19-a) — the confidential console client's Basic auth with a
   reserved-character secret is unit-covered but never exercised against a
   live RHBK (dev-install cannot configure a confidential console client).
-- **#256** — the console Role still grants PVC verbs on every PVC in the
-  namespace, including the PostgreSQL data volume.
-- **#251** — `GET /api/kept-volumes` (owner) is still unbounded, unlike
-  the admin list and `GET /api/agents`.
-- **#253** — the chart still cannot reject an out-of-range
+- **#256** (M19-c) — the console Role still grants PVC verbs on every PVC
+  in the namespace, including the PostgreSQL data volume.
+- **#251** (M19-c) — `GET /api/kept-volumes` (owner) is still unbounded,
+  unlike the admin list and `GET /api/agents`.
+- **#253** (M19-c) — the chart still cannot reject an out-of-range
   `maxKeptVolumesPerUser` at render time; the backend crash-loops on it.
-- **#188** — reads as the same `Administration.test.tsx` race #207 fixed;
-  the awaits are in place, so it looks closeable — owner call.
 - **#260** (M18) — the xterm palette is dark-only in both UI themes; a
   PF-token theme needs a shared theme context or a DOM observer.
 - Accepted residuals from M17: the audit trail is log lines, not a table
@@ -130,15 +133,45 @@ PR draft `.omp/plans/m17-pr.md`.
 - M16 residuals unchanged: forward-only `015` with the prefix-only CHECK,
   smaller `session_too_large` headroom, the ticket-mint-body rate-limit
   bypass, and `NODE_EXTRA_CA_CERTS` being process-global.
-- **#249** (approve path refused while gateway chunks carry
-  `enforcement: UNSPECIFIED`) sits in the **M20 — Release 0.6.0**
-  milestone. **#227/#229** (ccbox inference, presence) wait on upstream.
+- **#249** (M19-a) — the approve path is refused while gateway-drafted
+  chunks carry `enforcement: UNSPECIFIED`. Owner decision (2026-11-27):
+  fix in the console, accepting `UNSPECIFIED` only for a plain host:port
+  draft (`protocol: ''`) after one live probe shows such a rule blocks
+  everything else; the probe runs on OpenShell 0.1.10 (#265).
+- **#265** (M19-a) — OpenShell is upgraded from 0.1.5 to 0.1.10
+  (gateway chart, CLI, SDK) before 0.6.0.
+- **#266** (M19-c) — the console has no CSP, HSTS, Referrer-Policy or
+  anti-framing headers yet.
+- **#267** (M18) — docs and repository hygiene: the plan sync (this
+  update), the Phase 4 definition, the root `README.md`, dependency
+  updates, a Helm render in CI, and #103 (`pnpm dev` drops `DATABASE_URL`
+  under turbo strict env mode).
+- **#268** (M20) — the 0.6.0 live verification gate for the M16 and M17
+  rows (see "What remains before merging").
+- **#269** (M20) — `main` is back-merged into `dev` and the CHANGELOG
+  repaired, through a PR after #264 lands.
+- **#270** (M20) — the 0.6.0 release checklist (CHANGELOG, version
+  surfaces, `dev → main` PR, tag, release image).
+- **#271** (no milestone, not planned for 0.6.0) — tracker for running
+  the console with more than one replica: #179's in-process locks, the
+  revocation registry and the socket caps keep `replicaCount: 1` (the
+  ticket store is no longer a reason).
+- **#227/#229** (M19-b) — ccbox inference and presence wait on upstream;
+  the translating proxy #230 is built as the fallback meanwhile.
+- Closed by the 2026-11-27 project audit: **#188** (the same
+  `Administration.test.tsx` race #207 fixed; the awaits are in place) and
+  **#160** (the ccbox startup `ECONNREFUSED` no longer reproduces; see
+  #227). PR #33 was closed; its S10 spike landed as PR #272.
 
 ## Next
 
-**M18 — Console UX correctness** (the xterm theme #260 first), then
-**M19 — Integration debt & harness images**, then **M20 — Release 0.6.0**
-(the `dev → main` PR, the version bump, the tag and the release image —
-M17 does not bump the version). One replica still holds: #179's
-in-process locks, the revocation registry and the socket caps keep
-`replicaCount: 1` (the ticket store is no longer a reason).
+**M18 — Console UX correctness** (the xterm theme #260 first; issues #262
+and #263 are also fixed there, plus #267's hygiene), then, in order,
+**M19-a — OpenShell 0.1.10 & policy** (the #265 upgrade first, then #249
+and the policy advisor #112), **M19-b — Harnesses** (issue #230, the
+translating proxy, is built first without waiting for the MaaS fix #227;
+then exposed web-UI services #113 and the harness-image defects) and
+**M19-c — Hardening**; then **M20 — Release 0.6.0** (issue #269's
+back-merge after PR #264 lands, the #268 live gate, #270's version bump,
+tag and release image — M17 does not bump the version). Both issues #112
+and #113 ship in 0.6.0.

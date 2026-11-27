@@ -10,6 +10,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- docs: `status.md` and `overall-plan.md` now match the 2026-11-27 project
+  audit — M18, M19-a/b/c and M20 with their issue sets, #249 (M19-a) and
+  #112/#113 shipping in 0.6.0, the M16/M17 live rows as the #268 release
+  gate, the #269 back-merge and the #270 checklist, the #271 multi-replica
+  tracker, and the closed #188/#160; PR #33's S10 spike landed as PR #272
+  (#267 item 1).
 - administration: the harness catalog can add (re-create a missing key) and
   delete rows from the UI; the create modal offers only the fixed five keys
   with no catalog row, and the delete confirmation surfaces the
