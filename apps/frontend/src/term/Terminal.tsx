@@ -20,6 +20,11 @@
  * manual Reconnect click, so a fresh abnormal drop right after one does
  * not inherit the exhausted budget of the automatic retries that preceded
  * it. Every retry mints a fresh ticket.
+ * The displayed banner is a separate concern from that budget: the first
+ * output frame of the current generation clears a `reconnecting` banner
+ * (#159), because output proves the attach is usable, while the attempt
+ * counter still resets only on the 15 s `RECONNECT_STABLE_MS` window — a
+ * redraw never proves the bridge is *stable* (#152).
  *
  * Lifecycle hygiene: every `ws` handler starts with `isCurrent()` (a
  * per-`openSocket()` generation guard, needed because the ticket mint is
@@ -325,6 +330,14 @@ export function Terminal(props: TerminalProps) {
             bytes[i] = binary.charCodeAt(i);
           }
           term.write(bytes);
+          // #159 — the first output frame of the current generation proves a
+          // usable attach, so a stale automatic-retry banner must not outlive
+          // it. Functional update: it clears only `reconnecting` and can never
+          // overwrite a newer exit/closed/error state; the generation guard in
+          // `onSocketMessage` already drops a superseded socket's frames.
+          // Display only — the retry budget still resets only on the 15 s
+          // window (#152).
+          setStatus((prev) => (prev?.kind === 'reconnecting' ? null : prev));
           return false;
         }
         case 'exit': {

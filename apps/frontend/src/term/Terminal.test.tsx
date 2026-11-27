@@ -870,6 +870,118 @@ describe('Terminal — per-agent', () => {
 
     expect(FakeWebSocket.instances.length).toBe(0);
   });
+
+  it('case 19: the first output frame of a recovered socket clears the reconnecting banner', async () => {
+    await renderAgent();
+    const term = xtermInstances()[0];
+    const ws0 = FakeWebSocket.instances[0];
+    if (term === undefined || ws0 === undefined) throw new Error('terminal did not mount');
+    ws0.open();
+    await act(async () => {
+      ws0.serverClose(1006);
+    });
+    expect(screen.getByText(/reconnecting/)).toBeInTheDocument();
+
+    await advance(1000);
+    const ws1 = FakeWebSocket.instances[1];
+    if (ws1 === undefined) throw new Error('no 2nd socket');
+    ws1.open();
+    // A completed handshake alone is not recovery display: the banner stays
+    // until the attach proves usable.
+    expect(screen.getByText(/reconnecting/)).toBeInTheDocument();
+
+    await act(async () => {
+      ws1.receive({ type: 'output', data: Buffer.from('ok', 'utf8').toString('base64') });
+    });
+    expect(screen.queryByText(/reconnecting/)).not.toBeInTheDocument();
+
+    // Usable-socket proof: output reached xterm and the socket still carries
+    // keystrokes and later output.
+    const firstWrite = term.write.mock.calls.at(-1);
+    expect(Buffer.from(firstWrite?.[0] as Uint8Array).toString('utf8')).toBe('ok');
+    const keystroke = term.dataHandlers[0];
+    if (keystroke === undefined) throw new Error('no data handler registered');
+    keystroke('x');
+    expect(lastSentFrame(ws1)).toEqual({ type: 'input', data: 'x' });
+    await act(async () => {
+      ws1.receive({ type: 'output', data: Buffer.from('again', 'utf8').toString('base64') });
+    });
+    expect(term.write).toHaveBeenCalledTimes(2);
+  });
+
+  it("case 20: a superseded socket's output frame does not clear a newer closed or error state", async () => {
+    await renderAgent();
+    const term = xtermInstances()[0];
+    const ws0 = FakeWebSocket.instances[0];
+    if (term === undefined || ws0 === undefined) throw new Error('terminal did not mount');
+    ws0.open();
+    await act(async () => {
+      ws0.serverClose(1006);
+    });
+    await advance(1000);
+    const ws1 = FakeWebSocket.instances[1];
+    if (ws1 === undefined) throw new Error('no 2nd socket');
+    ws1.open();
+
+    await act(async () => {
+      ws1.receive({ type: 'closed', reason: 'idle' });
+    });
+    expect(screen.getByText(/idle/)).toBeInTheDocument();
+    const writesAfterClose = term.write.mock.calls.length;
+    // ws0's abnormal close left its handler assigned; only the generation
+    // guard stands between its frames and the newer state.
+    ws0.receive({ type: 'output', data: Buffer.from('stale', 'utf8').toString('base64') });
+    expect(screen.getByText(/idle/)).toBeInTheDocument();
+    expect(screen.queryByText(/reconnecting/)).not.toBeInTheDocument();
+    expect(term.write).toHaveBeenCalledTimes(writesAfterClose);
+
+    await act(async () => {
+      ws1.receive({ type: 'error', message: 'boom' });
+    });
+    expect(screen.getByText(/Terminal error: boom/)).toBeInTheDocument();
+    const writesAfterError = term.write.mock.calls.length;
+    ws0.receive({ type: 'output', data: Buffer.from('stale', 'utf8').toString('base64') });
+    expect(screen.getByText(/Terminal error: boom/)).toBeInTheDocument();
+    expect(term.write).toHaveBeenCalledTimes(writesAfterError);
+  });
+
+  it('case 21: clearing the banner does not replenish the retry budget; the 15 s window still does', async () => {
+    await renderAgent();
+    const ws0 = FakeWebSocket.instances[0];
+    if (ws0 === undefined) throw new Error('no socket');
+    ws0.open();
+    await act(async () => {
+      ws0.serverClose(1006);
+    });
+    expect(screen.getByText(/attempt 1 of 5/)).toBeInTheDocument();
+    await advance(1000);
+
+    const ws1 = FakeWebSocket.instances[1];
+    if (ws1 === undefined) throw new Error('no 2nd socket');
+    ws1.open();
+    await act(async () => {
+      ws1.receive({ type: 'output', data: Buffer.from('ok', 'utf8').toString('base64') });
+    });
+    expect(screen.queryByText(/reconnecting/)).not.toBeInTheDocument();
+
+    // Open for 10 s — past the 1 s backoff, short of the 15 s window: the
+    // output clear did not reset the attempt counter.
+    await advance(10_000);
+    await act(async () => {
+      ws1.serverClose(1006);
+    });
+    expect(screen.getByText(/attempt 2 of 5/)).toBeInTheDocument();
+
+    await advance(2000);
+    const ws2 = FakeWebSocket.instances[2];
+    if (ws2 === undefined) throw new Error('no 3rd socket');
+    ws2.open();
+    await advance(15_000);
+    await act(async () => {
+      ws2.serverClose(1006);
+    });
+    expect(screen.getByText(/attempt 1 of 5/)).toBeInTheDocument();
+  });
 });
 
 describe('Terminal — Herdr presentation (#205)', () => {

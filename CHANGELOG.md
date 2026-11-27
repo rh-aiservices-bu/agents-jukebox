@@ -264,6 +264,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- term: a recovered automatic attach clears the terminal's "Connection
+  lost — reconnecting" banner on the first output frame of the current
+  socket generation, so the pane stops claiming a retry after it has
+  reattached; the retry budget still resets only on the 15 s stability
+  window (#159, M18).
 - presence: the presence collector no longer re-reads the catalog
   `defaultCommand` on every manifest sweep, so an unusable stored value falls
   back with exactly one warning per `/term` bootstrap instead of one per sweep
