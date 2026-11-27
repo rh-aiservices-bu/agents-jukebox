@@ -6,15 +6,13 @@ History lives in git and `CHANGELOG.md`; durable facts in
 
 Updated: 2026-11-27. **0.5.0 is the released version** (`main` @
 `cac6ae0a`, tag `v0.5.0`); the version surfaces stay there until M20.
-`dev` @ `0bee8a3e` (PR #272 landed the S10 spike and closed PR #33). **M17
-— Administration depth & audit** (milestone 20) is **complete on
-`milestone/m17-administration-audit`**, which now merges `dev`;
-**[PR #264](https://github.com/rh-aiservices-bu/agents-jukebox/pull/264)
-is open into `dev`** and the owner merges. The branch is eight issue squashes over
-`dev` plus the docs sync, the drift corrections, the #156 record, the
-`dev` merge and the 2026-11-27 plan sync. M16 is merged into `dev`
-(`5fdc183b`). The M16 and M17 live rows are **not merge blockers: they are
-the 0.6.0 release gate, #268**.
+`dev` @ `afc138a2`. **M17 — Administration depth & audit** (milestone 20)
+is **merged into `dev`** — [PR #264](https://github.com/rh-aiservices-bu/agents-jukebox/pull/264)
+→ `afc138a2` — and its milestone is closed (8/8 issues); the branch is
+deleted. The merge carries eight issue squashes over `dev`, the docs
+sync, the drift corrections, the #156 record, a `dev` merge and the
+2026-11-27 plan sync. M16 is merged into `dev` (`5fdc183b`). The M16 and
+M17 live rows are the 0.6.0 release gate, #268.
 
 | Issue | Delivered | Commit |
 |---|---|---|
@@ -56,44 +54,44 @@ frontend 615, backend 1928 passed + the same **152 DB-gated skips**;
 markdownlint on all 65 `.md` files 0 issues; `git diff --check` clean.
 Everything except `pnpm dedupe --check` ran; that step cannot authenticate
 in this container (`ERR_PNPM_FETCH_401` against `npm.pkg.github.com` for
-`@nvidia/openshell-sdk`), so CI, which has the registry token, is the
-dedupe evidence.
+`@nvidia/openshell-sdk`), so CI's registry-token run is the dedupe
+evidence — and it passed (run 46020191941).
 
-## What remains before merging
+## M17 landed (2026-11-27)
 
-1. **PR #264 — open, CI green on the merged head, owner merges.** Run
+1. **PR #264 merged as `afc138a2`** from head `90985fcf`. The code + `dev`
+   merge run
    [46018336377](https://github.com/rh-aiservices-bu/agents-jukebox/actions/runs/46018336377)
-   on `e40f3e53` (the `dev` @ `0bee8a3e` merge plus the docs sync): Quality
-   and Test pass, `postgres:16` healthy; shared 107, frontend 615, backend
-   **2080 tests in 69 files, none skipped** (the previous run 45899853741
-   was 1928 + the 152 DB-gated cases). The DB suites include
-   `db-migrate.integration` (migration `017` apply + idempotent re-run) and
-   `harness-store.integration`; `pnpm dedupe --check` passed in CI, which
-   is the evidence the dev container could not produce (no
-   `npm.pkg.github.com` auth there).
-2. **#156 — done** (2026-11-26): the operator CLI read path PASSed with no
-   TLS override and the negative control failed with
-   `invalid peer certificate: UnknownIssuer`; the sanitized table is on
-   the issue and `lessons.md` carries the corrected fact. `Closes #156`
-   is in the PR.
-3. **Nothing else blocks the merge.** The M16 and M17 live rows are the
-   0.6.0 release gate (**#268**, M20): #194's audit line and `updatedBy`,
-   #198's `defaultCommand` in a fresh terminal, #199's delete-and-recreate,
-   #186's no-op Save and surviving draft, #189's quota toast and running
-   count; plus M16's #196 R1–R7, #101's two-replica quiescent row, #107's
-   pod/env rows and #100's probe-pod refusal with **R7a** (port-forward
-   still reaches the database) binding — if R7a fails, the five
-   operator-route surfaces flip to the blocked variant
-   (`deployment.md` § Ingress NetworkPolicy). M16's deploy order (image →
-   `install.sh realm` → session-secret rotation → `install.sh console`)
-   stands.
+   on `e40f3e53`: Quality and Test pass, `postgres:16` healthy; shared
+   107, frontend 615, backend **2080 tests in 69 files, none skipped**
+   (the pre-merge run 45899853741 was 1928 + the 152 DB-gated cases).
+   `db-migrate.integration` (migration `017` apply + idempotent re-run)
+   and `harness-store.integration` are included, and `pnpm dedupe --check`
+   passed in CI. The final docs-only commit ran in
+   [46020191941](https://github.com/rh-aiservices-bu/agents-jukebox/actions/runs/46020191941)
+   (Quality and Test pass). The post-merge `dev` push run 46021037382 is
+   green.
+2. **Closed by the merge:** #194, #190, #199, #198, #186, #189, #197,
+   #156; milestone #20 closed (8/8), and the
+   `milestone/m17-administration-audit` branch deleted (local and remote).
+   #267 item 1 (this plan sync) landed in the same PR.
+3. **Live rows remain, as the 0.6.0 release gate (#268, M20):** #194's
+   audit line and `updatedBy`, #198's `defaultCommand` in a fresh
+   terminal, #199's delete-and-recreate, #186's no-op Save and surviving
+   draft, #189's quota toast and running count; plus M16's #196 R1–R7,
+   #101's two-replica quiescent row, #107's pod/env rows and #100's
+   probe-pod refusal with **R7a** (port-forward still reaches the
+   database) binding — if R7a fails, the five operator-route surfaces flip
+   to the blocked variant (`deployment.md` § Ingress NetworkPolicy). M16's
+   deploy order (image → `install.sh realm` → session-secret rotation →
+   `install.sh console`) stands.
 
 ## Verification debt (stated, not hidden)
 
-- Migration `017` and the store cases are DB-gated in-container; the PR's
-  CI `postgres:16` job is the evidence (item 1).
+- Migration `017` and the store cases are DB-gated in-container; CI run
+  46018336377's `postgres:16` job is the evidence.
 - Live audit lines, live `defaultCommand` and the real-console admin rows
-  are deploy-only; the branch UI was verified against a scratchpad mock,
+  are deploy-only; the M17 UI was verified against a scratchpad mock,
   not `aj-dev`.
 - #156's device login was driven in omp's Chromium as `console-user`
   after the owner reported they could not run the container-side script:
