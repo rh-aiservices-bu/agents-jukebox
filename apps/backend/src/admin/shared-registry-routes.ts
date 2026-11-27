@@ -28,6 +28,7 @@ import type { FastifyInstance } from 'fastify';
 
 import { callerFromRequest, SHARED_VOLUME_PVC_MISSING } from '../agents/access.js';
 import { type AgentVolumes, ATTACHABLE_WORKSPACE_LABEL_KEY } from '../agents/volumes.js';
+import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import { SharedRegistryConflictError } from '../db/index.js';
 import type { GatewayClient, ProviderProfileCategory } from '../gateway/client.js';
 import { PROFILE_CATEGORY_MAP } from '../ops/profiles.js';
@@ -247,8 +248,8 @@ export function registerSharedRegistryRoutes(
         }
         throw err;
       }
-      // Names + changed field names only, never a payload (invariant 3).
-      req.log.info({ provider: row.providerName }, 'shared provider registered');
+      // The provider name only (invariant 3).
+      auditWrite(req, AUDIT_EVENTS.sharedProviderCreate, { provider: row.providerName });
       return reply.code(201).send(row);
     },
   );
@@ -274,7 +275,7 @@ export function registerSharedRegistryRoutes(
       if (!outcome.deleted) {
         return reply.code(404).send(SHARED_PROVIDER_NOT_FOUND);
       }
-      req.log.info({ provider: req.params.providerName }, 'shared provider deleted');
+      auditWrite(req, AUDIT_EVENTS.sharedProviderDelete, { provider: req.params.providerName });
       return reply.code(204).send();
     },
   );
@@ -374,7 +375,7 @@ export function registerSharedRegistryRoutes(
         throw err;
       }
       // The PVC name only (invariant 3).
-      req.log.info({ pvc: row.pvcName }, 'shared volume registered');
+      auditWrite(req, AUDIT_EVENTS.sharedVolumeCreate, { pvc: row.pvcName });
       return reply.code(201).send(row);
     },
   );
@@ -407,7 +408,7 @@ export function registerSharedRegistryRoutes(
       if (!outcome.deleted) {
         return reply.code(404).send(SHARED_VOLUME_NOT_FOUND);
       }
-      req.log.info({ pvc: req.params.pvcName }, 'shared volume deleted');
+      auditWrite(req, AUDIT_EVENTS.sharedVolumeDelete, { pvc: req.params.pvcName });
       return reply.code(204).send();
     },
   );

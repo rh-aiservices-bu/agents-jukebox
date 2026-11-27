@@ -208,11 +208,17 @@
   touches a committed `m8-*`/`github-https` profile — see `deployment.md`
   § Re-converging relayed credential profiles. The `templates` command
   went with the gateway workload template (#80).
-- `src/term/bootstrap.ts` builds the tmux bootstrap and the harness
-  wrapper script from fixed literals only: names travel as separate argv
-  elements, and the per-CLI shims (`HARNESS_CLI_SHIM`) read config
-  through double-quoted env expansions at run time, never by pasting a
-  value into the script (ADR-004 as amended).
+- `src/term/bootstrap.ts` builds the tmux bootstrap from fixed literals:
+  sandbox/session names travel as separate argv elements, and the per-CLI
+  shims (`HARNESS_CLI_SHIM`) read config through double-quoted env
+  expansions at run time, never by pasting a value into the script. The
+  wrapper's CLI call is the harness row's *effective argv* (#198): a
+  DB-authored `defaultCommand` reaches the `bash -lc` script only word by
+  word, after the read-path re-assertion (each word `/^[a-z]+$/`, ≤ 16
+  words, each ≤ 64 characters, `argv[0]` not a login-shell word, a bash
+  reserved word or a shadowing/blocking builtin), and the script builder
+  re-asserts the same bounds before joining — never passed as a shell
+  string (ADR-004 as amended).
 - Adding a harness, or wiring one to a new inference endpoint:
   1. its inference env: derived template env in
      `src/launch/inference-env.ts`, or a shim in `term/bootstrap.ts` when

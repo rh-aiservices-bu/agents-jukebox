@@ -56,6 +56,7 @@ import {
   normalizeAgentHost,
 } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import {
   type DraftChunkView,
   type DraftDecisionResult,
@@ -149,7 +150,9 @@ const APPLY_NOTE: NetworkApplyNote = deriveApplyNote(NETWORK_POLICY_APPLY);
 // Cut + ellipsis: the four free-text fields are bounded at 4096 chars on
 // the wire IN TOTAL (the ellipsis is inside the cap — the proto fields are
 // unbounded text; a runaway gateway string would otherwise flood the UI
-// card).
+// card). The same bound caps the gateway-authored `ruleName` on the two
+// `network.*` audit lines: the decision response keeps the wire value
+// verbatim, but the audit record never carries a runaway string.
 function boundText(v: string, max = 4096): string {
   return v.length > max ? `${v.slice(0, max - 1)}…` : v;
 }
@@ -692,6 +695,11 @@ export function registerNetworkRequestRoutes(
               },
             };
             counts.invalidate(lookup.agent.id);
+            auditWrite(req, AUDIT_EVENTS.networkApprove, {
+              agentId: lookup.agent.id,
+              chunkId: projectedChunk.chunkId,
+              ruleName: boundText(projectedChunk.ruleName),
+            });
             return reply.code(200).send(response);
           },
         );
@@ -779,6 +787,11 @@ export function registerNetworkRequestRoutes(
         },
       };
       counts.invalidate(lookup.agent.id);
+      auditWrite(req, AUDIT_EVENTS.networkReject, {
+        agentId: lookup.agent.id,
+        chunkId: projectedChunk.chunkId,
+        ruleName: boundText(projectedChunk.ruleName),
+      });
       return reply.code(200).send(response);
     },
   );

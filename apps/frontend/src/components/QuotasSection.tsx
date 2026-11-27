@@ -35,6 +35,10 @@ import { ApiError } from '../lib/api';
 
 const LIMIT_HELPER = '0 means no limit.';
 
+/** #189 — the admin never sees a raw validator string: the save's failure
+ *  copy is ours (the server detail names fields and bounds, not a remedy). */
+const QUOTA_SAVE_FAILED = 'The quotas could not be saved. Check the values and try again.';
+
 /** A non-negative integer as typed within the shared bound (review r1 low:
  *  the same `isValidQuotaValue` the backend enforces, so `10001` is refused
  *  in the form rather than only by the 400 toast); `''` is invalid. */
@@ -124,11 +128,12 @@ export function QuotasSection() {
       setMaxKept(String(saved.maxKeptVolumesPerUser));
       addNotification({ variant: 'success', title: 'Quotas saved' });
     } catch (err) {
-      addNotification({
-        variant: 'danger',
-        title: err instanceof ApiError ? err.message : 'The quotas could not be saved.',
-      });
-      setReloadKey((k) => k + 1);
+      // #189 (Decision 2026-11-26) — a failed save keeps the draft: bumping
+      // `reloadKey` here re-seeded the inputs from the server and threw away
+      // what the admin had typed. The toast carries the fixed sentence, not
+      // `err.message`; the code stays available to the console (never silent).
+      console.warn('quota save failed', err instanceof ApiError ? err.code : 'unexpected');
+      addNotification({ variant: 'danger', title: QUOTA_SAVE_FAILED });
     } finally {
       setSaving(false);
     }
@@ -137,7 +142,7 @@ export function QuotasSection() {
   if (loadError !== undefined) {
     return (
       <Card>
-        <CardTitle>Quotas</CardTitle>
+        <CardTitle component="h3">Quotas</CardTitle>
         <CardBody>
           <Alert variant="danger" isInline isLiveRegion title="Could not load the quotas">
             {loadError}
@@ -155,7 +160,7 @@ export function QuotasSection() {
   if (usage === undefined) {
     return (
       <Card>
-        <CardTitle>Quotas</CardTitle>
+        <CardTitle component="h3">Quotas</CardTitle>
         <CardBody>
           <Spinner aria-label="Loading quotas" />
         </CardBody>
@@ -165,7 +170,7 @@ export function QuotasSection() {
 
   return (
     <Card>
-      <CardTitle>Quotas</CardTitle>
+      <CardTitle component="h3">Quotas</CardTitle>
       <CardBody>
         <Form
           onSubmit={(e) => {
@@ -179,12 +184,16 @@ export function QuotasSection() {
               type="number"
               min={0}
               value={maxAgents}
+              aria-describedby="quota-max-agents-helper"
               validated={maxAgentsValid ? 'default' : 'error'}
               onChange={(_event, value) => setMaxAgents(value)}
             />
             <FormHelperText>
               <HelperText>
-                <HelperTextItem variant={maxAgentsValid ? 'default' : 'error'}>
+                <HelperTextItem
+                  id="quota-max-agents-helper"
+                  variant={maxAgentsValid ? 'default' : 'error'}
+                >
                   {maxAgentsValid
                     ? LIMIT_HELPER
                     : `Enter a whole number from 0 to ${QUOTAS_MAX_VALUE} (0 means no limit).`}
@@ -198,12 +207,16 @@ export function QuotasSection() {
               type="number"
               min={0}
               value={maxRunning}
+              aria-describedby="quota-max-running-helper"
               validated={maxRunningValid ? 'default' : 'error'}
               onChange={(_event, value) => setMaxRunning(value)}
             />
             <FormHelperText>
               <HelperText>
-                <HelperTextItem variant={maxRunningValid ? 'default' : 'error'}>
+                <HelperTextItem
+                  id="quota-max-running-helper"
+                  variant={maxRunningValid ? 'default' : 'error'}
+                >
                   {maxRunningValid
                     ? LIMIT_HELPER
                     : `Enter a whole number from 0 to ${QUOTAS_MAX_VALUE} (0 means no limit).`}
@@ -217,12 +230,16 @@ export function QuotasSection() {
               type="number"
               min={0}
               value={maxKept}
+              aria-describedby="quota-max-kept-volumes-helper"
               validated={maxKeptValid ? 'default' : 'error'}
               onChange={(_event, value) => setMaxKept(value)}
             />
             <FormHelperText>
               <HelperText>
-                <HelperTextItem variant={maxKeptValid ? 'default' : 'error'}>
+                <HelperTextItem
+                  id="quota-max-kept-volumes-helper"
+                  variant={maxKeptValid ? 'default' : 'error'}
+                >
                   {maxKeptValid
                     ? LIMIT_HELPER
                     : `Enter a whole number from 0 to ${QUOTAS_MAX_VALUE} (0 means no limit).`}
@@ -234,7 +251,7 @@ export function QuotasSection() {
             <Button
               type="submit"
               variant="primary"
-              isDisabled={!dirty || !maxAgentsValid || !maxRunningValid || !maxKeptValid}
+              isDisabled={!dirty || saving || !maxAgentsValid || !maxRunningValid || !maxKeptValid}
               isLoading={saving}
             >
               Save

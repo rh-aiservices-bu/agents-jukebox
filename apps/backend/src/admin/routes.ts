@@ -19,6 +19,7 @@ import {
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import { type AgentErrorBody, agentError } from '../agents/access.js';
+import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { CredentialRefreshLog, ProfileRefreshReport } from '../credentials/refresh.js';
 import { HarnessExistsError } from '../db/index.js';
 import type { HarnessStore } from './store.js';
@@ -86,9 +87,12 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
   app.get('/api/harnesses', { errorHandler: adminRouteErrorHandler }, async (_req, reply) => {
     // The catalog's any-session surface: enabled rows WITHOUT the
     // admin-only profile template (the create modal needs key/display name;
-    // the admin list below carries the template).
+    // the admin list below carries the template) and WITHOUT the admin-only
+    // provenance (#194).
     const rows = await harnessStore.listEnabledHarnesses();
-    return reply.code(200).send(rows.map((entry) => ({ ...entry, profileTemplate: undefined })));
+    return reply
+      .code(200)
+      .send(rows.map((entry) => ({ ...entry, profileTemplate: undefined, updatedBy: undefined })));
   });
 
   // 2. Admin list — every row, disabled included.
@@ -116,14 +120,14 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
       }
       let row: HarnessCatalogEntry;
       try {
-        row = await harnessStore.insertHarness(parsed.value);
+        row = await harnessStore.insertHarness({ ...parsed.value, updatedBy: req.user.sub });
       } catch (err) {
         if (err instanceof HarnessExistsError) {
           return reply.code(409).send(HARNESS_EXISTS);
         }
         throw err;
       }
-      req.log.info({ harness: row.key }, 'harness catalog row created');
+      auditWrite(req, AUDIT_EVENTS.harnessCreate, { harness: row.key });
       return reply.code(201).send(row);
     },
   );
@@ -161,7 +165,10 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
             .send(agentError('invalid_digest', 'digest must match the stored image pin'));
         }
       }
-      const row = await harnessStore.updateHarness(key, parsed.value);
+      const row = await harnessStore.updateHarness(key, {
+        ...parsed.value,
+        updatedBy: req.user.sub,
+      });
       if (row === undefined) {
         return reply.code(404).send(HARNESS_NOT_FOUND);
       }
@@ -194,10 +201,10 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
           );
         }
       }
-      req.log.info(
-        { harness: key, fields: Object.keys(parsed.value) },
-        'harness catalog row updated',
-      );
+      auditWrite(req, AUDIT_EVENTS.harnessUpdate, {
+        harness: key,
+        fields: Object.keys(parsed.value),
+      });
       return reply.code(200).send(row);
     },
   );
@@ -230,7 +237,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
       if (!outcome.deleted) {
         return reply.code(404).send(HARNESS_NOT_FOUND);
       }
-      req.log.info({ harness: key }, 'harness catalog row deleted');
+      auditWrite(req, AUDIT_EVENTS.harnessDelete, { harness: key });
       return reply.code(204).send();
     },
   );

@@ -690,6 +690,86 @@ describe('POST route log scrubber', () => {
   });
 });
 
+describe('audit lines (#194)', () => {
+  function auditLines(text: string): Array<Record<string, unknown>> {
+    return text
+      .split('\n')
+      .filter((l) => l.trim().length > 0)
+      .map((l) => JSON.parse(l) as Record<string, unknown>)
+      .filter((line) => line.msg === 'audit');
+  }
+
+  it('create and delete each emit one audit line (names, envVar, hostCount — never the value)', async () => {
+    const { stream, text } = captureStream();
+    const { app, agentA } = await setup({ logger: true, logStream: stream });
+    try {
+      const created = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const row = created.json() as { id: string };
+      const deleted = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(agentA)}/${row.id}`,
+      });
+      expect(deleted.statusCode).toBe(204);
+
+      const audit = auditLines(text());
+      expect(audit).toHaveLength(2);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'credential.create',
+        agentId: agentA.id,
+        credentialName: 'my-key',
+        envVar: 'OPENAI_API_KEY',
+        hostCount: 1,
+      });
+      expect(audit[0]?.providerName).toEqual(expect.stringMatching(/^aj-/));
+      expect(audit[1]).toMatchObject({
+        audit: true,
+        event: 'credential.delete',
+        agentId: agentA.id,
+        credentialName: 'my-key',
+      });
+      expect(audit[1]?.providerName).toBe(audit[0]?.providerName);
+      expect(JSON.stringify(audit)).not.toContain(SENTINEL_VALUE);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a compensating 502 emits no audit line', async () => {
+    const { stream, text } = captureStream();
+    const { app, agentA } = await setup({
+      logger: true,
+      logStream: stream,
+      gateway: { failCreateProvider: true },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(agentA),
+        payload: VALID_BODY,
+      });
+      expect(res.statusCode).toBe(502);
+      expect(auditLines(text())).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 describe('DELETE happy path', () => {
   it('204; call order detach -> provider -> profile -> row; bump called', async () => {
     const created = await withSession(

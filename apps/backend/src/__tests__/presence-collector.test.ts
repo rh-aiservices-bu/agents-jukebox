@@ -5,6 +5,7 @@
 // logged); #202 adds the manifest-tier tests (freshness gate, capture
 // exec, aggregation, unknown-never-writes, scrubber).
 import { Writable } from 'node:stream';
+import { HARNESS_CLI } from '@agents-jukebox/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PresenceCollectorDeps } from '../agents/presence/collector.js';
 import {
@@ -216,6 +217,7 @@ function makeCollector(overrides?: {
   log?: PresenceCollectorDeps['log'];
   packs?: PresenceCollectorDeps['packs'];
   getAgentHarness?: PresenceCollectorDeps['getAgentHarness'];
+  getHarnessCommand?: PresenceCollectorDeps['getHarnessCommand'];
   manifest?: { calls: Array<{ agentId: string; state: string }> };
 }) {
   const { gateway, calls } = fakeGateway(overrides?.gatewayHandlers ?? {});
@@ -229,6 +231,7 @@ function makeCollector(overrides?: {
     ...deps,
     packs: overrides?.packs ?? EMPTY_PACKS,
     getAgentHarness: overrides?.getAgentHarness ?? (async () => 'ompbox'),
+    getHarnessCommand: overrides?.getHarnessCommand ?? (async (harness) => HARNESS_CLI[harness]),
     clearManifestTier: async () => {},
     upsertManifest: async (agentId: string, m: { state: string }) => {
       manifest.calls.push({ agentId, state: m.state });
@@ -643,6 +646,7 @@ describe('presence collector — round-2 findings', () => {
       clearManifestTier: async () => {},
       packs: EMPTY_PACKS,
       getAgentHarness: async () => 'ompbox',
+      getHarnessCommand: async () => HARNESS_CLI.ompbox,
       upsertManifest: async () => undefined,
       pollMs: 5000,
       log: (m, f) => logged.push(`${m} ${JSON.stringify(f ?? {})}`),
@@ -722,6 +726,7 @@ describe('presence collector — round-3 residuals', () => {
       clearManifestTier: async () => {},
       packs: EMPTY_PACKS,
       getAgentHarness: async () => 'ompbox',
+      getHarnessCommand: async () => HARNESS_CLI.ompbox,
       upsertManifest: async () => undefined,
       pollMs: 5000,
       log,
@@ -841,6 +846,26 @@ function twoPaneStdout(nonce: string): string {
   ].join('\n');
 }
 
+/** The manifest exec's output for two panes with explicit
+ *  `pane_current_command` words; the first pane shows a working body, the
+ *  second an idle prompt (#198 — the counter compares against the catalog's
+ *  effective argv[0]). */
+function twoPaneCommandsStdout(nonce: string, first: string, second: string): string {
+  return [
+    `===${nonce}P %0 ${first}`,
+    `===${nonce}T`,
+    '',
+    'Working...',
+    '',
+    `===${nonce}E`,
+    `===${nonce}P %1 ${second}`,
+    `===${nonce}T`,
+    'user@host:~$',
+    `===${nonce}E`,
+    '',
+  ].join('\n');
+}
+
 /** A manifest-deps collector whose gateway serves `manifestStdout` for
  *  the capture exec; returns the write calls and the log lines.
  *  `packs` overrides the default WORKING_PACKS (the r2 MED: the
@@ -850,6 +875,7 @@ function makeManifestCollector(handlers: {
   manifestCapture?: (nonce: string) => { exitCode: number; stdout: string };
   getAgentStatus?: PresenceCollectorDeps['getAgentStatus'];
   getAgentHarness?: PresenceCollectorDeps['getAgentHarness'];
+  getHarnessCommand?: PresenceCollectorDeps['getHarnessCommand'];
   packs?: PresenceCollectorDeps['packs'];
   /** The SandboxSummary.workspace threaded to the collector (r3 MED:
    *  a non-default workspace changes the pod-name title shape). */
@@ -867,6 +893,7 @@ function makeManifestCollector(handlers: {
     clearManifestTier: async () => {},
     packs: handlers.packs ?? WORKING_PACKS,
     getAgentHarness: handlers.getAgentHarness ?? (async () => 'ompbox'),
+    getHarnessCommand: handlers.getHarnessCommand ?? (async (harness) => HARNESS_CLI[harness]),
     upsertManifest: async (agentId: string, s: { state: string }) => {
       manifestCalls.push({ agentId, state: s.state });
       return undefined;
@@ -1118,6 +1145,7 @@ describe('presence collector — manifest tier (#202)', () => {
       },
       packs: WORKING_PACKS,
       getAgentHarness: async () => 'ompbox',
+      getHarnessCommand: async () => HARNESS_CLI.ompbox,
       upsertManifest: async () => undefined,
       pollMs: 5000,
       log: () => {},
@@ -1315,6 +1343,41 @@ describe('presence collector — manifest tier (#202)', () => {
     const text = logged.join('\n');
     expect(text).toContain('"shell_panes":1');
     expect(text).toContain('"harness_panes":1');
+  });
+
+  it('counts the effective argv[0], not the compiled word (#198)', async () => {
+    const getHarnessCommand = vi.fn(async () => 'claude');
+
+    const renamed = makeManifestCollector({
+      manifestCapture: (nonce) => ({
+        exitCode: 0,
+        stdout: twoPaneCommandsStdout(nonce, 'claude', 'omp'),
+      }),
+      getHarnessCommand,
+    });
+    renamed.collector.start();
+    await tickOnce();
+    renamed.collector.stop();
+    expect(renamed.manifestCalls).toEqual([{ agentId: AGENT_ID, state: 'working' }]);
+    expect(renamed.logged.join('\n')).toContain('"harness_panes":1');
+    // One read per sweep — two panes, one call.
+    expect(getHarnessCommand).toHaveBeenCalledTimes(1);
+
+    const compiledWordSweep = makeManifestCollector({
+      manifestCapture: (nonce) => ({
+        exitCode: 0,
+        stdout: twoPaneCommandsStdout(nonce, 'omp', 'bash'),
+      }),
+      getHarnessCommand,
+    });
+    compiledWordSweep.collector.start();
+    await tickOnce();
+    compiledWordSweep.collector.stop();
+    // The compiled ompbox word ('omp') is no longer the comparison: the
+    // effective argv[0] is 'claude' here.
+    expect(compiledWordSweep.logged.join('\n')).toContain('"harness_panes":0');
+    expect(compiledWordSweep.logged.join('\n')).toContain('"shell_panes":1');
+    expect(getHarnessCommand).toHaveBeenCalledTimes(2);
   });
 
   it('a 20 KB single-line capture is sliced before evaluation and stays fast (r1 MED-1 bound)', async () => {

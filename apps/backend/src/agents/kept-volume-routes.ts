@@ -10,6 +10,7 @@
 // and status codes only.
 import type { KeptVolumeListResponse } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import {
   agentError,
   callerFromRequest,
@@ -108,7 +109,7 @@ export function registerKeptVolumeRoutes(app: FastifyInstance, deps: KeptVolumeR
         return reply.code(502).send(KEPT_VOLUME_DELETE_FAILED);
       }
       await store.deleteKeptVolume(name);
-      req.log.info({ pvcName: name }, 'kept volume purged');
+      auditWrite(req, AUDIT_EVENTS.volumePurge, { pvcName: name, ownerSub: row.ownerSub });
       return reply.code(204).send();
     },
   );

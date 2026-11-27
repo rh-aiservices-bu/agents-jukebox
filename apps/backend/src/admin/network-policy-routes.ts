@@ -20,6 +20,7 @@
 import type { FastifyInstance } from 'fastify';
 
 import { callerFromRequest } from '../agents/access.js';
+import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { NetworkCeilingProvider } from '../policy/network-ceiling.js';
 import type { NetworkPolicyStore } from './network-policy-store.js';
 import {
@@ -111,20 +112,16 @@ export function registerNetworkPolicyRoutes(
         req.log.error({ err }, 'admin network policy: push failed');
         push = unavailableReport();
       }
-      req.log.info(
-        {
-          mode: row.mode,
-          allowedHosts: row.allowedHosts.length,
-          blockedHosts: row.blockedHosts.length,
-          updatedBy: row.updatedBy,
-          // #192 — counts only (no agent ids, no causes).
-          pushStatus: push.status,
-          pushCandidates: push.candidates,
-          pushApplied: push.applied,
-          pushNotApplied: push.notApplied,
-        },
-        'global network policy saved',
-      );
+      auditWrite(req, AUDIT_EVENTS.globalPolicyUpdate, {
+        mode: row.mode,
+        allowedHosts: row.allowedHosts.length,
+        blockedHosts: row.blockedHosts.length,
+        // #192 — counts only (no agent ids, no causes).
+        pushStatus: push.status,
+        pushCandidates: push.candidates,
+        pushApplied: push.applied,
+        pushNotApplied: push.notApplied,
+      });
       return reply.code(200).send({ ...row, source: 'database' as const, push });
     },
   );

@@ -10,6 +10,25 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- docs: `status.md` and `overall-plan.md` now match the 2026-11-27 project
+  audit — M18, M19-a/b/c and M20 with their issue sets, #249 (M19-a) and
+  #112/#113 shipping in 0.6.0, the M16/M17 live rows as the #268 release
+  gate, the #269 back-merge and the #270 checklist, the #271 multi-replica
+  tracker, and the closed #188/#160; PR #33's S10 spike landed as PR #272
+  (#267 item 1).
+- administration: the harness catalog can add (re-create a missing key) and
+  delete rows from the UI; the create modal offers only the fixed five keys
+  with no catalog row, and the delete confirmation surfaces the
+  `harness_in_use` refusal plus the boot-seed semantics (#199, M17).
+- audit trail: every unsafe `/api` route emits exactly one structured
+  `audit` line on its success path, after its mutation commits — 25 events,
+  two exemptions (`/api/auth/logout`, `/term` ticket mint; two agent routes
+  that commit and then answer 502 before their success path emit nothing
+  today — #263), the acting user bound on the request's child logger by the
+  auth gate (`actor`, `actorName`, `admin`);
+  `harnesses.updated_by` (migration `017`) exposed as `updatedBy` on the
+  admin list and shown on the catalog card; a route↔event coverage test
+  keeps the vocabulary total (#194, M17).
 - docs: spike S10 — Omnigent gap analysis
   (`docs/project/spikes/S10-omnigent-gap-analysis.md`), a desk spike recorded
   on 2026-10-12 with the build-vs-adopt verdict (pursue, don't adopt). It had
@@ -116,6 +135,38 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- administration, frontend: the remaining admin/quota UI lows are cleared
+  (#189, M17). A failed quota save keeps the typed draft (the section no
+  longer reloads) and carries a fixed sentence instead of the backend's
+  validator text, Save is disabled while its PUT is in flight, the quota
+  card title is a heading with each input `aria-describedby`-linked to its
+  helper, and the policy/quota/kept-volume block sits in a gutter `Stack`;
+  harness 400s are routed to the field their `invalid_*` code names by a new
+  `mapHarnessFormError` in `lib/adminApi.ts` (the `harness_exists` /
+  `harness_in_use` / unknown codes keep a fixed form sentence), with the
+  volume-size helper saying it applies to new agents only and the
+  `defaultCommand` helper naming the next fresh terminal session. The Agents
+  header shows "X of Y agents · N of M running" from `GET /api/quotas`,
+  refetched on a 30 s timer (skipped while the tab is hidden) and after a
+  lifecycle status transition, Create is `aria-disabled` with a cap tooltip
+  at the agent limit (`0` = no cap stays enabled), the terminal pane's
+  inline sizes became PF utilities and one page-local modifier class, and
+  the terminal states that its palette is dark-only (the PF-token xterm
+  theme is deferred to M18). No backend change; `running_limit_reached`
+  keeps its deliberate server copy.
+- harness catalog: invariant 5 now states what the code enforces — one
+  catalog entry per harness key, always a full digest pin, the registry an
+  administrator's choice (two keys may share an image, a private mirror is
+  legitimate), the five `quay.io/guimou/<box>` seeds as shipped defaults,
+  and a catalog image change security-sensitive and audited (#197, M17).
+  No enforcement changed; the code already admitted any registry.
+- term: the harness catalog's `defaultCommand` now reaches the terminal
+  bootstrap (#198, M17) — a non-empty catalog value is the pane's argv;
+  empty, missing, or a value whose first word is a shell reserved word or a
+  builtin that would shadow, replace or block the harness falls back to the
+  compiled `HARNESS_CLI` word; the value takes effect on the next fresh tmux
+  session, and the presence manifest counter now compares against the same
+  `argv[0]`.
 - chart: the in-cluster PostgreSQL now ships a default-on ingress
   NetworkPolicy (#100, M16). `agents-jukebox-postgresql` admits 5432/TCP
   only from this release's console pod (same namespace, `podSelector` on
@@ -207,6 +258,28 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- administration: the harness catalog's `harness_in_use` delete refusal now
+  names the only possible remedies — delete the referencing agents or disable
+  the harness. An agent's harness is fixed at create time, so "move them" was
+  advice the API cannot follow (#199, M17).
+- administration: the empty harness catalog no longer blames the database
+  migration. A missing row means it was deleted after startup (or the boot
+  seed did not run); a console restart re-creates missing keys from the
+  compiled defaults, and the new Add harness action re-creates one on demand
+  (#199, M17).
+- admin: the global network policy form no longer loses or silently commits
+  work (#186, M17). The allowlist draft survives an open/allowlist toggle (the
+  PUT still carries `allowedHosts: []` in open mode), Save is disabled until
+  the draft differs from the loaded policy — with a Reset and an "Unsaved
+  changes" marker — so a no-op save can no longer freeze a deployment default
+  into a database row, the first save over that default (`source: 'env'`) asks
+  for confirmation first (Helm `networkPolicy.globalAllow` /
+  `AGENT_NETWORK_GLOBAL_ALLOW` stops applying from then on), adding a host past
+  `GLOBAL_NETWORK_HOSTS_MAX` (512) is refused in the chip input with fixed copy
+  instead of surfacing as a raw 400, the section's `invalid_allowed_hosts` /
+  `invalid_blocked_hosts` / `invalid_mode` / `invalid_body` 400s read as fixed
+  sentences rather than the server's validator text, a refused save keeps the
+  draft, and the card title is a heading.
 - security: Keycloak group claims are compared as **full paths** end to end
   (#196, M16; ADR-011 amendment 2026-11-25), closing nested-group spoofing — a
   delegated manager of `/teamX` could mint `/teamX/agents-jukebox-admins` (or

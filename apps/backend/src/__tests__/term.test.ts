@@ -5,6 +5,7 @@ import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
+import type { HarnessStore } from '../admin/store.js';
 import type { AgentRuntime } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import { createApp } from '../app.js';
@@ -27,6 +28,7 @@ import {
 } from './helpers/agents.js';
 import { TEST_ADMIN, TEST_PUBLIC_URL, testAuthDeps, withSession } from './helpers/auth.js';
 import { type Deferred, deferred } from './helpers/deferred.js';
+import { createMemoryHarnessStore } from './helpers/harnesses.js';
 import { createFailingTicketStore } from './helpers/ticket-store.js';
 
 // The seeded agent A (`seedAgentFixture`): the path segment a ticket binds,
@@ -437,7 +439,7 @@ async function startApp(
   fake: FakeGateway,
   configOverrides: Partial<BackendConfig> = {},
   opts?: {
-    agents?: { store: AgentStore; runtime: AgentRuntime };
+    agents?: { store: AgentStore; runtime: AgentRuntime; harnessStore?: HarnessStore };
     now?: () => number;
     // #101 — replace the app's ticket store (a failing/holding consumer, or
     // a second app whose `consume` rejects while another app's `issue` works).
@@ -464,6 +466,7 @@ async function startApp(
       volumes: createFakeAgentVolumes(),
       limits: NO_AGENT_LIMIT,
       runtime: agents.runtime,
+      harnessStore: agents.harnessStore,
     },
     logger: opts?.logs === undefined ? false : buildLoggerOptions('debug', opts.logs),
   });
@@ -1284,7 +1287,10 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
 });
 
 describe('term bridge /term/:agentId (per-agent, #81)', () => {
-  async function setupRunning(fake: FakeGateway): Promise<{
+  async function setupRunning(
+    fake: FakeGateway,
+    harnessStore?: HarnessStore,
+  ): Promise<{
     app: FastifyInstance;
     port: number;
     tickets: TicketStore;
@@ -1301,7 +1307,7 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
     const { app, port, tickets } = await startApp(
       fake,
       { termMaxSocketsPerAgent: 4, termMaxSocketsPerUser: 8 },
-      { agents: { store, runtime } },
+      { agents: { store, runtime, harnessStore } },
     );
     return { app, port, tickets, store, runtime, agentA, agentB };
   }
@@ -1357,6 +1363,79 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
     const frame = await outputFrame;
     expect(frame.data).toBe(Buffer.from('ok\n', 'utf8').toString('base64'));
     ws.close();
+  });
+
+  it('#198: bootstraps the catalog defaultCommand', async () => {
+    const fake = new FakeGateway({ lsExit: 1, recipeExit: 0 });
+    const harnessStore = createMemoryHarnessStore();
+    await harnessStore.updateHarness('ccbox', { defaultCommand: ['claude', 'extra'] });
+    const { app, port, agentA } = await setupRunning(fake, harnessStore);
+    const ticket = await mintAgentTicket(app, OWNER, agentA.id);
+    await connect(port, `/term/${agentA.id}`, ticket);
+    await fake.waitForAttach(1);
+    expect(fake.recipeCalls[0]?.at(-1)).toContain('claude extra;');
+  });
+
+  it('#198: a reserved-word catalog value falls back to the compiled word', async () => {
+    const fake = new FakeGateway({ lsExit: 1, recipeExit: 0 });
+    const harnessStore = createMemoryHarnessStore();
+    await harnessStore.updateHarness('ccbox', { defaultCommand: ['while'] });
+    const { app, port, agentA } = await setupRunning(fake, harnessStore);
+    const ticket = await mintAgentTicket(app, OWNER, agentA.id);
+    await connect(port, `/term/${agentA.id}`, ticket);
+    await fake.waitForAttach(1);
+    const script = fake.recipeCalls[0]?.at(-1) ?? '';
+    expect(script).toContain('trap : INT; claude;');
+    expect(script).not.toContain('trap : INT; while');
+  });
+
+  it('#198: a missing catalog row uses the compiled word', async () => {
+    const fake = new FakeGateway({ lsExit: 1, recipeExit: 0 });
+    const { app, port, agentA } = await setupRunning(
+      fake,
+      createMemoryHarnessStore({ seed: false }),
+    );
+    const ticket = await mintAgentTicket(app, OWNER, agentA.id);
+    await connect(port, `/term/${agentA.id}`, ticket);
+    await fake.waitForAttach(1);
+    const script = fake.recipeCalls[0]?.at(-1) ?? '';
+    expect(script).toContain('trap : INT; claude;');
+    expect(script).not.toContain('claude extra');
+  });
+
+  it('#198: reads the catalog row only when a session is bootstrapped', async () => {
+    const store = createMemoryHarnessStore();
+    const getHarness = vi.fn(store.getHarness);
+
+    const existing = new FakeGateway({ lsExit: 0 });
+    const first = await setupRunning(existing, { ...store, getHarness });
+    const firstTicket = await mintAgentTicket(first.app, OWNER, first.agentA.id);
+    await connect(first.port, `/term/${first.agentA.id}`, firstTicket);
+    await existing.waitForAttach(1);
+    expect(getHarness).not.toHaveBeenCalled();
+
+    const fresh = new FakeGateway({ lsExit: 1, recipeExit: 0 });
+    const second = await setupRunning(fresh, { ...store, getHarness });
+    const secondTicket = await mintAgentTicket(second.app, OWNER, second.agentA.id);
+    await connect(second.port, `/term/${second.agentA.id}`, secondTicket);
+    await fresh.waitForAttach(1);
+    expect(getHarness).toHaveBeenCalledTimes(1);
+    expect(getHarness).toHaveBeenCalledWith('ccbox');
+  });
+
+  it('#198: a store error keeps the internal close path', async () => {
+    const fake = new FakeGateway({ lsExit: 1 });
+    const store = createMemoryHarnessStore();
+    const { port } = await setupRunning(fake, {
+      ...store,
+      getHarness: async () => {
+        throw new Error('db down');
+      },
+    });
+    const captured = await captureFirstFrameAndClose(port);
+    expect(await captured.frame).toMatchObject({ type: 'error', code: 'internal' });
+    expect(await captured.closeCode).toBe(1011);
+    expect(fake.recipeCalls).toEqual([]);
   });
 
   it('case 2: shared user, group member and admin all reach the same session', async () => {

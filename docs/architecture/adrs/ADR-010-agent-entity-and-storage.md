@@ -412,6 +412,17 @@ longer the runtime shape source — it is the seed and the fallback:
   deliberately ignores `enabled`: disabling gates NEW creates (the route's
   `400 harness_disabled`, the server-side half of invariant 8 — the create
   modal hides the row too), never an existing agent's start or recreate.
+- **2026-11-26 (#198): `default_command` reaches `/term`.** A non-empty
+  value that passes the read-path re-assertion (≤ 16 words, each
+  `/^[a-z]+$/` and ≤ 64 characters, `argv[0]` not a login-shell word, a bash
+  reserved word or a builtin that would shadow, replace or block the harness)
+  is the argv the tmux bootstrap runs; empty, a missing row, or an unusable
+  value falls back to the compiled `HARNESS_CLI` word (one warning per
+  bootstrap for the unusable case — the presence collector re-checks the same
+  value on every manifest sweep and currently warns on each sweep; tracked in
+  #262; a store error still fails the attach as `internal`). The
+  read happens only when a fresh session is bootstrapped, so a catalog edit
+  reaches the agent's next fresh terminal, not a live pane.
 - 9.4: a non-NULL `profile_template` is the base of the relayed provider
   profile (`applyProfileTemplate`); the credential request's `env_var` and
   `hosts` still drive the credential entry and the endpoint list, and the
@@ -419,6 +430,20 @@ longer the runtime shape source — it is the seed and the fallback:
   against the templateable `ProfileInit` subset on write (no `id`, no
   `envVars`, no `host`, no credential value — invariant 3) and re-validated
   on read (an invalid stored template is ignored with a warn).
+
+**Amendment (2026-11-26, #197): the registry is not the rule; the digest
+pin is.** The 2026-11-04 #90 amendment above is the catalog's contract,
+but invariant 5's old wording read the `quay.io/guimou/<box>` prefix as a
+rule. What the code enforces (and always did since #90) is narrower and
+stronger: one catalog entry per harness key, always a full digest pin
+(`<registry>/<repo>:<tag>@sha256:<digest>`, `HARNESS_IMAGE_PATTERN`,
+`admin/validation.ts`); two keys may share an image; the registry is an
+administrator's choice, so a private mirror or an air-gapped registry is
+a legitimate deployment (immutable content, not the registry, is the
+supply-chain guarantee); and the shipped defaults are the five
+`quay.io/guimou/<box>` seeds in `config.ts` — defaults, not an allowlist.
+A catalog image change is security-sensitive and audited (#194). No
+enforcement changed with this amendment.
 
 **Amendment (2026-11-06, #92): the shared-volume registry and the mount
 name.** A shared-volume registry row is an administrator-registered

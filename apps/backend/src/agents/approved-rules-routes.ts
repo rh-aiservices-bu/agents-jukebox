@@ -28,6 +28,7 @@ import {
   type RevokeApprovedRuleResponse,
 } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import {
   AGENT_BUSY,
   AGENT_NOT_FOUND,
@@ -157,17 +158,15 @@ export function registerApprovedRuleRoutes(
                 );
               });
             }
-            req.log.info(
-              {
-                agentId: req.params.id,
-                host,
-                port,
-                removedRows: deleted,
-                revokedBy: req.user.sub,
-                applied: 'compose-failed',
-              },
-              'approved network rule revoked',
-            );
+            // The committed revoke's audit line (the row delete precedes the
+            // live apply — AUDIT_EVENTS.networkRevoke's documented exception).
+            auditWrite(req, AUDIT_EVENTS.networkRevoke, {
+              agentId: req.params.id,
+              host,
+              port,
+              removedRows: deleted,
+              applied: 'compose-failed',
+            });
             return reply.code(502).send(AGENT_RUNTIME_FAILED);
           }
           if (outcome.kind === 'not-found') {
@@ -185,17 +184,13 @@ export function registerApprovedRuleRoutes(
                 'approved-rule revoke: bumpConfigVersion after a failed live apply failed',
               );
             });
-            req.log.info(
-              {
-                agentId: req.params.id,
-                host,
-                port,
-                removedRows: deleted,
-                revokedBy: req.user.sub,
-                applied: outcome.kind,
-              },
-              'approved network rule revoked',
-            );
+            auditWrite(req, AUDIT_EVENTS.networkRevoke, {
+              agentId: req.params.id,
+              host,
+              port,
+              removedRows: deleted,
+              applied: outcome.kind,
+            });
             return reply.code(502).send(AGENT_RUNTIME_FAILED);
           }
           const removed = deleted > 0;
@@ -213,21 +208,17 @@ export function registerApprovedRuleRoutes(
             });
           }
           // One audit line per accepted revoke — hosts/ports are non-secret
-          // policy data and `revokedBy` is a raw sub (invariant 3). This is
-          // the only durable record of WHO revoked (the hard delete removes
-          // the row's approver; the gateway history keeps when/what with
-          // `approvedBy: null`; the durable audit is #194).
-          req.log.info(
-            {
-              agentId: req.params.id,
-              host,
-              port,
-              removedRows: deleted,
-              revokedBy: req.user.sub,
-              applied: outcome.kind,
-            },
-            'approved network rule revoked',
-          );
+          // policy data and the actor is the gate's binding, never a
+          // hand-rolled sub (invariant 3). This is the only durable record
+          // of WHO revoked (the hard delete removes the row's approver; the
+          // gateway history keeps when/what with `approvedBy: null`).
+          auditWrite(req, AUDIT_EVENTS.networkRevoke, {
+            agentId: req.params.id,
+            host,
+            port,
+            removedRows: deleted,
+            applied: outcome.kind,
+          });
           const response: RevokeApprovedRuleResponse = { removed, applied };
           return reply.code(200).send(response);
         });

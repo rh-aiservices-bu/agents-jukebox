@@ -559,19 +559,38 @@ facade, run inside the backend pod):
   certgen secrets, OIDC mode and the existing sandboxes (a long-
   suspended one is listed `stopped`).
 - **CLI 0.1.5: `openshell status`, not `gateway status`** (no such
-  subcommand). It reports `Status: Connected` and `Version` without an
-  OIDC login, so a port-forward
-  (`kubectl -n openshell port-forward svc/openshell 18080:8080`) plus
+  subcommand). It reports `Status: Connected` and `Version`; the **trust
+  anchor** is the gateway's `openshell-client-tls` Secret (`ca.crt`,
+  `tls.crt`, `tls.key`) written into
+  `~/.config/openshell/gateways/<name>/mtls/`, and the server
+  certificate carries the `127.0.0.1`/`::1` IP SANs — so a port-forward
+  (`kubectl -n <ns> port-forward svc/openshell 18080:8080`) plus
   `OPENSHELL_NO_BROWSER=1 openshell gateway add https://127.0.0.1:18080
   --oidc-issuer … --oidc-client-id agents-jukebox-console
-  --oidc-audience agents-jukebox-gateway` and `status
-  --gateway-insecure` (`127.0.0.1` is not in the server cert SANs) is
-  enough for a version check. `gateway login` without
+  --oidc-audience agents-jukebox-gateway` verifies with **no**
+  `--gateway-insecure`. *(Amended 2026-11-26, #156: this bullet used to
+  blame a missing `127.0.0.1` SAN and conclude `status
+  --gateway-insecure` was needed; the real cause was the missing CA
+  trust anchor, and the insecure flag is never required.)* `gateway login` without
   `OPENSHELL_NO_BROWSER=1` opens a browser with a `127.0.0.1` callback,
   which the `agents-jukebox-console` client rejects (hit again by the
   user on 2026-10-23, re-logging in to recreate a provider). Always log
   in with the device-code flow: `OPENSHELL_NO_BROWSER=1 openshell
   gateway login`.
+- **Operator CLI trust, verified live (#156, 2026-11-26, `aj-dev`,
+  gateway 0.1.5).** With the `openshell-client-tls` Secret's
+  `ca.crt`/`tls.crt`/`tls.key` in
+  `~/.config/openshell/gateways/<name>/mtls/` and the public device-code
+  login as `console-user`, the plain CLI reads work through a
+  `kubectl port-forward` with **no** TLS override: `status` reports
+  connected / authenticated (OIDC, version 0.1.5), `whoami` reports the
+  signed-in identity, the runbook's paged `sandbox list` projection
+  returns `{next_page_token, sandboxes[]}` (2 rows, workspace `default`)
+  and `sandbox get <name>` returns the labeled row (`kind: agent`).
+  Removing `mtls/` makes the same `sandbox list` fail with
+  `invalid peer certificate: UnknownIssuer` — the pass comes from that
+  CA. No `--gateway-insecure`, no `--gateway-endpoint`, no
+  client-credentials secret.
 - **`requestId` must be a hyphenated non-zero UUID** — anything else is
   `INVALID_ARGUMENT` (`request_id must be a nonzero hyphenated UUID`).
 - **Sandbox `name` is capped at 19 characters (#79 verification,

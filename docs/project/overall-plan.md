@@ -108,14 +108,37 @@ ledger (#143), an admin owner filter with an offboarding runbook (#195), and
 the 8.3 volume-review follow-ups (#140). PR #254 (`163ccabb`) put the
 `0.5.0` version surfaces back on `dev` (the release bump had landed on
 `main` only) and fixed the #207 frontend flake, so the 0.6.0 cut starts
-from `0.5.0`. Phase 4 continues with **M16 —
-Identity & session security**, **M17 — Administration depth & audit**,
-**M18 — Console UX correctness** and **M19 — Integration debt & harness
-images**; **M20 — Release 0.6.0** closes the phase. #249 (the approve path
-is unreachable while gateway-drafted chunks carry
-`enforcement: UNSPECIFIED`) stays an unmilestoned tracker. ccbox inference
-(#227) stays upstream-filed with #230 (translating proxy) as the fallback,
-and #229 (ccbox `done`/`error` presence) waits on it.
+from `0.5.0`. Phase 4 continues. **M16 — Identity & session
+security** is merged into `dev` (PR #258 → `5fdc183b`) and unreleased:
+full-path group claims (#196), PostgreSQL `/term` tickets (#101), the
+auth-hardening lows (#105), the external-PostgreSQL CA bundle (#107) and
+the default-on database NetworkPolicy (#100). **M17 — Administration
+depth & audit** is complete on `milestone/m17-administration-audit` and
+its PR #264 awaits the owner's merge into `dev`: the structured audit
+trail plus `harnesses.updated_by` (ADR-015, #194), harness catalog
+create/delete (#199), the catalog `defaultCommand` reaching `/term`
+(#198), the global-policy form fixes (#186), the admin/quota UI lows
+(#189), the invariant-5 amendment (#197), the storage-sizing docs (#190)
+and the owner-attended operator CLI probe (#156).
+
+Phase 4 then runs as five milestones; the shape is the owner's decision of
+2026-11-27 (GitHub milestones #18, #21–#24):
+
+| Milestone | Goal |
+|---|---|
+| **M18 — Console UX correctness** (#21) | The xterm theme from PF tokens (#260), the presence warning flood and pane annotation (#262), audit lines on the committed-then-502 routes (#263), the UI lows (#103, #106, #137, #159, #187, #212) and docs/repository hygiene (#267, which also carries #103). |
+| **M19-a — OpenShell 0.1.10 & policy** (#22) | The upgrade from 0.1.5 to 0.1.10 first — chart, CLI, SDK (#265) — then the approve-path fix (#249: accept an `enforcement: UNSPECIFIED` plain host:port draft after one live probe; the `EditDraftChunk` path stays the fallback), the policy advisor (#112), the dead requestId fallback (#144), the admission ceiling (#145), the 8.4 lows (#148), the ops CLI templates check (#126), the helper dedup (#185) and #255. |
+| **M19-b — Harnesses** (#23) | The translating proxy (#230) first, built now without waiting for the MaaS fix (#227); then exposed web-UI services through the console reverse proxy per the S12 verdict (#113), and the harness-image defects (#117, #119, #125, #229). |
+| **M19-c — Hardening** (#24) | Every hardening issue: #99, #133, #134, #208, #209, #251, #253, #256 and the security headers (#266). |
+| **M20 — Release 0.6.0** (#18) | The live verification gate for the M16 and M17 rows (#268), `main` back-merged into `dev` with the CHANGELOG repaired after #264 lands (#269), then the release checklist (#270: version surfaces, `dev → main` PR, tag, release image). |
+
+The policy advisor (#112) and exposed web-UI services (#113) both ship in
+0.6.0. #271 tracks running the console with more than one replica:
+unmilestoned, not planned for 0.6.0, and `replicaCount: 1` holds until
+then. #227 stays upstream-filed with #230 as the fallback; #229 waits on
+it. Issues #188 and #160 were closed on 2026-11-27 (the first was the same
+race #207 fixed, the second no longer reproduces — see #227). LICENSE and
+SECURITY.md wait until the repository goes public.
 
 ## Later (coarse, will change)
 

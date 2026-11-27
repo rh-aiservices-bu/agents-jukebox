@@ -22,6 +22,7 @@ import type {
 } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/index.js';
+import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { TicketStore } from '../auth/tickets.js';
 import { type TeardownStep, teardownCredentialProvider } from '../credentials/teardown.js';
 import {
@@ -877,6 +878,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       }
       // #80 D3: create answers `off` with no gateway call — the sandbox
       // is created lazily on the first start.
+      auditWrite(req, AUDIT_EVENTS.agentCreate, { agentId: agent.id, harness: agent.harness });
       return reply.code(201).send(toAgentDetail(agent, 'owner', [], 'off'));
     },
   );
@@ -1017,6 +1019,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           return reply.code(404).send(AGENT_NOT_FOUND);
         }
         const status = await statusOfOrDegraded(req.log, runtime, agent);
+        auditWrite(req, AUDIT_EVENTS.agentUpdate, {
+          agentId: agent.id,
+          fields: Object.keys(v.value),
+        });
         return reply.code(200).send(toAgentDetail(agent, lookup.role, lookup.shares, status));
       } catch (err) {
         if (err instanceof AgentNameTakenError) {
@@ -1274,6 +1280,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           }
           // Step 4/5 — not running (or the apply succeeded): the shipped body.
           const current = await store.getConfig(req.params.id);
+          auditWrite(req, AUDIT_EVENTS.agentConfig, {
+            agentId: req.params.id,
+            allowedHosts: current.allowedHosts.length,
+          });
           return reply.code(200).send(current);
         });
       } catch (err) {
@@ -1500,14 +1510,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           await revocation?.redecide(req.params.id);
           // #224/#176 — the names themselves were released above; the count
           // still proves the provider-name load ran for this delete.
-          req.log.info(
-            {
-              agentId: req.params.id,
-              deleteData: v.value,
-              credentialProviders: credentialProviderNames.length,
-            },
-            'agent deleted',
-          );
+          auditWrite(req, AUDIT_EVENTS.agentDelete, {
+            agentId: req.params.id,
+            deleteData: v.value,
+            credentialProviders: credentialProviderNames.length,
+          });
           return reply.code(204).send();
         });
       } catch (err) {
@@ -1542,6 +1549,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         // response; a re-check failure logs one warn and leaves them
         // (fail-open, overview.md § Terminal frame protocol).
         await revocation?.redecide(req.params.id);
+        auditWrite(req, AUDIT_EVENTS.agentShares, {
+          agentId: req.params.id,
+          userShares: shares.filter((s) => s.principalType === 'user').length,
+          groupShares: shares.filter((s) => s.principalType === 'group').length,
+        });
         return reply.code(200).send({ shares });
       } catch (err) {
         if (err instanceof AgentNotFoundError) {
@@ -1614,6 +1626,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
             );
             return undefined;
           })) ?? lookup;
+        auditWrite(req, AUDIT_EVENTS.agentStart, { agentId: req.params.id, status });
         return reply
           .code(202)
           .send(toAgentDetail(detail.agent, lookup.role, detail.shares, status));
@@ -1660,6 +1673,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
             );
             return undefined;
           })) ?? lookup;
+        auditWrite(req, AUDIT_EVENTS.agentStop, { agentId: req.params.id, status });
         return reply
           .code(202)
           .send(toAgentDetail(detail.agent, lookup.role, detail.shares, status));
@@ -1716,6 +1730,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (replied) return; // the ensure already answered
       try {
         const { agent, status } = await runtime.recreate(lookup.agent);
+        auditWrite(req, AUDIT_EVENTS.agentRecreate, { agentId: req.params.id, status });
         return reply.code(202).send(toAgentDetail(agent, lookup.role, lookup.shares, status));
       } catch (err) {
         if (err instanceof AgentNotFoundError) {
@@ -1898,10 +1913,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // insert leg lands at v1 over applied 0 — already pending, no
       // double-count (the PUT-config comment above).
       await store.bumpConfigVersion(lookup.agent.id);
-      req.log.info(
-        { agentId: lookup.agent.id, count: v.value.providerNames.length },
-        'agent shared providers replaced',
-      );
+      auditWrite(req, AUDIT_EVENTS.agentSharedProviders, {
+        agentId: lookup.agent.id,
+        count: v.value.providerNames.length,
+      });
       return reply.code(200).send(await readSharedProviders(sharedRegistry, lookup.agent));
     },
   );

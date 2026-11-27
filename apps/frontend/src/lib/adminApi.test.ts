@@ -3,8 +3,12 @@ import { stubApi } from '../test/api';
 import {
   createHarness,
   deleteHarness,
+  HARNESS_EXISTS_MESSAGE,
+  HARNESS_IN_USE_MESSAGE,
+  HARNESS_SAVE_FAILED_MESSAGE,
   listAllHarnesses,
   listEnabledHarnesses,
+  mapHarnessFormError,
   updateHarness,
 } from './adminApi';
 import { ApiError } from './api';
@@ -84,5 +88,52 @@ describe('adminApi', () => {
       code: 'harness_in_use',
     });
     await expect(updateHarness('qcbox', { enabled: false })).rejects.toBeInstanceOf(ApiError);
+  });
+});
+
+// #189 — the harness form's server refusals: a `invalid_*` 400 names exactly
+// one field, so it renders under that field (the backend's fixed bound
+// sentence); the codes with no field of their own and anything unclassified
+// keep the form alert with our own copy — a raw server string never becomes
+// the form's headline.
+describe('mapHarnessFormError', () => {
+  it.each([
+    ['invalid_image', 'image'],
+    ['invalid_tag', 'tag'],
+    ['invalid_digest', 'digest'],
+    ['invalid_cpu', 'cpu'],
+    ['invalid_memory', 'memory'],
+    ['invalid_volume_size', 'volumeSize'],
+    ['invalid_default_command', 'defaultCommand'],
+    ['invalid_profile_template', 'profileTemplate'],
+    ['invalid_display_name', 'displayName'],
+  ])('maps %s to the %s field', (code, field) => {
+    expect(mapHarnessFormError(new ApiError(400, code, 'the bound says so'))).toEqual({
+      [field]: 'the bound says so',
+    });
+  });
+
+  it('maps harness_exists to the fixed form sentence', () => {
+    expect(
+      mapHarnessFormError(new ApiError(409, 'harness_exists', 'a row already exists')),
+    ).toEqual({ form: HARNESS_EXISTS_MESSAGE });
+  });
+
+  it('maps harness_in_use to the fixed form sentence', () => {
+    expect(mapHarnessFormError(new ApiError(409, 'harness_in_use', 'in use'))).toEqual({
+      form: HARNESS_IN_USE_MESSAGE,
+    });
+  });
+
+  it('maps any other ApiError to the fixed form sentence, not the server text', () => {
+    expect(mapHarnessFormError(new ApiError(500, 'internal', 'db write failed'))).toEqual({
+      form: HARNESS_SAVE_FAILED_MESSAGE,
+    });
+  });
+
+  it('maps a non-ApiError to the fixed form sentence', () => {
+    expect(mapHarnessFormError(new Error('boom'))).toEqual({
+      form: HARNESS_SAVE_FAILED_MESSAGE,
+    });
   });
 });

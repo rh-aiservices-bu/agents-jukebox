@@ -15,7 +15,7 @@ task needs, don't guess.
 | [`docs/project/plans/phase-3.md`](docs/project/plans/phase-3.md) | Phase 3 history: the M6–M11 plan, one item per GitHub issue, plus the M10.5 hardening milestone and M12 — Phase 3 closed 2026-11-21 (M11 released 0.4.0) |
 | [`docs/project/lessons.md`](docs/project/lessons.md) | Verified facts about the gateway, the cluster and the images — rely on them, don't re-discover them |
 | [`docs/architecture/overview.md`](docs/architecture/overview.md) | How the target system works: topology, agent model, modules |
-| [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |
+| [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, ADR-015 the M17 audit trail; earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |
 | [`infra/dev-install/README.md`](infra/dev-install/README.md) | Installing or rebuilding a dev environment; the only path for platform profiles, templates and the realm (ADR-014) |
 | [`docs/project/spikes/`](docs/project/spikes/) | Unverified assumptions; do not build gated surfaces before the spike lands |
 | [`docs/README.md`](docs/README.md) | Documentation rules: lean context, admission-gated ADRs, recorded spikes |
@@ -35,10 +35,14 @@ task needs, don't guess.
    health, readiness (`/api/ready`, #182) and auth, and every `/term`
    upgrade, requires the Keycloak session; backend to gateway uses the
    service credential.
-5. One image per harness, pinned as
-   `quay.io/guimou/<box>:<tag>@sha256:<digest>` (all five are built
-   from the `guimou/ccbox` GitHub repo for now), never bundled into one
-   image.
+5. One catalog entry per harness key, always digest-pinned
+   (`<registry>/<repo>:<tag>@sha256:<digest>`, e.g.
+   `quay.io/guimou/ccbox:2.1.303-1@sha256:<digest>`); never bundle
+   harnesses into one image. Two keys may share an image; the registry
+   is an administrator's choice — the shipped defaults come from
+   `quay.io/guimou/<box>` (all five are built from the `guimou/ccbox`
+   GitHub repo for now). A catalog image change is security-sensitive:
+   it is audited (#194) and never shipped unpinned.
 6. Secrets never go through `--env` or volume mounts; the Kubernetes
    driver does not support caller-selected ConfigMap/Secret mounts — do
    not add them. Shared non-secret env and the derived inference env
@@ -62,6 +66,10 @@ task needs, don't guess.
   alive in the background: `pnpm -C apps/frontend test 2>&1 | head -40`
   passed 8 GB within 10 s of `head` exiting and got two agent
   containers killed (2026-11-26).
+- A new unsafe `/api` route needs exactly one `auditWrite` event or a
+  documented exemption (`docs/architecture/overview.md` § Audit logging,
+  ADR-015) — `__tests__/audit-coverage.test.ts` fails otherwise. Never put
+  a body, header, token or free text in the line.
 - UI follows the sardeenz pattern (ADR-013): PatternFly 6 only,
   `pf-v6-` classes, `--pf-t--` tokens, no hardcoded colors; port
   sardeenz components rather than inventing new shells.

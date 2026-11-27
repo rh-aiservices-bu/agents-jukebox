@@ -1,13 +1,9 @@
 import net from 'node:net';
-import type { FastifyInstance } from 'fastify';
 import Fastify from 'fastify';
 import { describe, expect, it } from 'vitest';
-import { createAgentAccess } from '../agents/index.js';
 import { createApp } from '../app.js';
 import { registerAuth } from '../auth/index.js';
 import { PUBLIC_API_ROUTES } from '../auth/plugin.js';
-import { type BackendConfig, DEFAULT_HARNESS_CATALOG, DEFAULT_PROVIDERS } from '../config.js';
-import type { GatewayClient } from '../gateway/client.js';
 import {
   createFakeAgentRuntime,
   createFakeAgentVolumes,
@@ -18,137 +14,12 @@ import {
 import {
   sessionHeaders,
   TEST_ADMIN,
-  TEST_ADMIN_GROUP,
   TEST_PUBLIC_URL,
   TEST_USER,
   testAuthDeps,
   withSession,
 } from './helpers/auth.js';
-import { createFakeCredentialGateway, createMemoryCredentialStore } from './helpers/credentials.js';
-import { createFakeHarnessProfileRefresh, createMemoryHarnessStore } from './helpers/harnesses.js';
-import { createMemoryNetworkPolicyStore } from './helpers/network-policy.js';
-// #192 — the network-policy route block's REQUIRED push deps.
-import { createFakePolicyPush } from './helpers/policy-push.js';
-
-// The gate is global today, so these routes never reach a handler — the
-// stub below is never actually called. It exists so EVERY route module is
-// wired (M1): a module registered without stub deps would be silently
-// absent from app.authRouteTable, and this test's sentinel-url assertion
-// below would catch that regression.
-function stubGatewayClient(): GatewayClient {
-  return {} as GatewayClient;
-}
-
-function stubConfig(): BackendConfig {
-  return {
-    gateway: 'https://127.0.0.1:18080',
-    clientCert: Buffer.alloc(0),
-    clientKey: Buffer.alloc(0),
-    workspace: 'default',
-    sharedEnvConfigMap: 'agents-jukebox-shared-env',
-    harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
-    providers: { ...DEFAULT_PROVIDERS },
-    networkGlobalAllow: ['*'],
-    networkPolicyPushMaxAgents: 100,
-    networkPolicyPushBudgetMs: 45_000,
-    port: 3000,
-    termMaxFrameBytes: 65536,
-    termStdinWatermarkBytes: 4_194_304,
-    termIdleCloseMs: 55_000,
-    presencePollMs: 5000,
-    rpcTimeoutMs: 15_000,
-    rpcCreateTimeoutMs: 30_000,
-    readyDbTimeoutMs: 2000,
-    credentialMaxPerAgent: 20, // #184
-    termMaxSocketsPerAgent: 3,
-    termMaxSocketsPerUser: 8,
-  };
-}
-
-/** Enumeration app: every route module wired with stub deps, so
- * `authRouteTable` reflects the FULL set of registered /api routes, not
- * just the handful the default `createApp()` call wires. A module added
- * later without being plugged in here makes the sentinel-url assertion
- * fail, instead of silently enumerating fewer routes (M1). */
-async function createEnumerationApp(): Promise<FastifyInstance> {
-  const auth = await testAuthDeps();
-  const gateway = stubGatewayClient();
-  const config = stubConfig();
-  // #93 — one store shared by the agents block and the admin policy routes.
-  const agentsStore = createMemoryAgentStore();
-  return createApp({
-    auth,
-    term: { gateway, config },
-    agents: {
-      store: agentsStore,
-      volumes: createFakeAgentVolumes(),
-      limits: NO_AGENT_LIMIT,
-      runtime: createFakeAgentRuntime(),
-      // #87 — the credential routes register with stub deps so the
-      // sentinel-url assertion below covers them.
-      credentials: {
-        store: createMemoryCredentialStore(),
-        gateway: createFakeCredentialGateway(),
-        credentialMaxPerAgent: 20,
-      },
-    },
-    // #90 — the harness catalog routes register with the in-memory store.
-    // #91 — the global network policy routes (in-memory store, env fallback)
-    // so the sentinel-url assertion below covers them.
-    admin: {
-      refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
-      harnessStore: createMemoryHarnessStore(),
-      networkPolicy: {
-        store: createMemoryNetworkPolicyStore(),
-        envGlobalAllow: ['*'],
-        adminGroup: TEST_ADMIN_GROUP,
-        push: createFakePolicyPush(),
-      },
-      // #93 — the per-agent policy panel routes, same store as the agents
-      // block so the sentinel-url assertion below covers them.
-      policy: {
-        store: agentsStore,
-        loadAgentForUser: createAgentAccess({
-          store: agentsStore,
-          adminGroup: TEST_ADMIN_GROUP,
-        }),
-        adminGroup: TEST_ADMIN_GROUP,
-        envGlobalAllow: ['*'],
-      },
-    },
-  });
-}
-
-const KNOWN_NON_PUBLIC_ROUTES = [
-  '/api/auth/me',
-  '/api/agents',
-  '/api/agents/:id',
-  '/api/agents/:id/config',
-  '/api/agents/:id/effective-policy',
-  '/api/agents/:id/shares',
-  '/api/agents/:id/start',
-  '/api/agents/:id/stop',
-  '/api/agents/:id/recreate',
-  '/api/agents/:id/term/ticket',
-  // #87 — the three credential relay routes.
-  '/api/agents/:id/credentials',
-  '/api/agents/:id/credentials/:credId',
-  // #90 — the harness catalog: the enabled-only read and the four admin routes.
-  '/api/harnesses',
-  '/api/admin/harnesses',
-  '/api/admin/harnesses/:key',
-  // #91 — the global network policy read/write pair.
-  '/api/admin/network-policy',
-  // #93 — the per-agent policy panel: the composed-policy report and the
-  // override write.
-  '/api/admin/agents/:id/policy',
-  '/api/admin/agents/:id/policy-override',
-  // #143 — the kept-volume surfaces: the caller's own list, the by-name
-  // purge, and the admin list across owners.
-  '/api/kept-volumes',
-  '/api/kept-volumes/:pvcName',
-  '/api/admin/kept-volumes',
-];
+import { createEnumerationApp, KNOWN_NON_PUBLIC_ROUTES } from './helpers/enumeration-app.js';
 
 describe('auth gate', () => {
   it('every registered /api route except PUBLIC_API_ROUTES returns 401 anonymously', async () => {

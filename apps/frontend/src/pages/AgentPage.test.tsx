@@ -171,6 +171,9 @@ describe('AgentPage', () => {
       { agentId: AGENT_OWNED.id, label: 'demo', onTitleChange: expect.any(Function) },
     ]);
     expect(screen.queryByText('The agent is not running')).not.toBeInTheDocument();
+    // #189 — item 5b (theming xterm from PF tokens) is deferred; the
+    // terminal surface says the palette is dark-only today.
+    expect(screen.getByText(/Terminal colors are dark-only today/)).toBeInTheDocument();
   });
 
   it('the Terminal tab EmptyState tracks the live status for starting/stopping/error', async () => {

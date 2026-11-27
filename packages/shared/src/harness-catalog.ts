@@ -35,6 +35,10 @@ export interface HarnessCatalogEntry {
   profileTemplate?: HarnessProfileTemplate | null;
   exposedPort: number | null; // #113, unconsumed here
   serviceName: string | null; // #113, unconsumed here
+  // Admin-only provenance (#194): like `profileTemplate`, the admin list
+  // carries it and the any-session read omits it; null = never edited in
+  // the console (a boot-seeded row, or one re-created by the seed).
+  updatedBy?: string | null;
   createdAt: string;
   updatedAt: string;
 }

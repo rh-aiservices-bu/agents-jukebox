@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { POLL_INTERVAL_MS } from '../lib/agentStore';
 import { stubApi } from '../test/api';
 import {
   AGENT_ADMIN_VIEW,
@@ -21,6 +22,7 @@ vi.mock('../term/Terminal', () => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -583,7 +585,8 @@ describe('Agents header quota count (#94)', () => {
       }),
     );
     renderWithProviders(<App />, { route: '/agents' });
-    expect(await screen.findByText('1 of 5 agents')).toBeInTheDocument();
+    // #189 — the running half is part of the same count line now.
+    expect(await screen.findByText('1 of 5 agents · 0 of 2 running')).toBeInTheDocument();
   });
 
   it('admin sees no count', async () => {
@@ -618,7 +621,7 @@ describe('Agents header quota count (#94)', () => {
       }),
     );
     renderWithProviders(<App />, { route: '/agents' });
-    expect(await screen.findByText('0 agents')).toBeInTheDocument();
+    expect(await screen.findByText('0 agents · 0 running')).toBeInTheDocument();
   });
 
   it('a failed quotas load hides the label without breaking the page', async () => {
@@ -629,6 +632,132 @@ describe('Agents header quota count (#94)', () => {
     renderWithProviders(<App />, { route: '/agents' });
     expect(await screen.findByText('No agents yet')).toBeInTheDocument();
     expect(screen.queryByText(/^\d+ agents$/)).not.toBeInTheDocument();
+  });
+});
+
+// #189 — the running cap made visible before a 409: the count line carries
+// the running half, the Create entry point is aria-disabled with a cap
+// tooltip at the agent limit, and the quota read refreshes on its own timer
+// plus after a lifecycle status transition.
+describe('Agents running cap (#189)', () => {
+  const OWNED_OFF = { ...toSummary(AGENT_OWNED), role: 'owner' as const, status: 'off' as const };
+  const OWNED_RUNNING = { ...OWNED_OFF, status: 'running' as const };
+
+  function quotas(over: { maxAgents?: number; maxRunning?: number; running?: number }) {
+    return {
+      maxAgentsPerUser: over.maxAgents ?? 5,
+      maxRunningAgentsPerUser: over.maxRunning ?? 2,
+      maxKeptVolumesPerUser: 5,
+      ownedAgents: 1,
+      runningAgents: over.running ?? 0,
+      keptVolumes: 0,
+    };
+  }
+
+  it('renders the running count from the quotas read', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [OWNED_RUNNING], total: 1, truncated: false },
+        },
+        'GET /api/quotas': { status: 200, body: quotas({ running: 1 }) },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    expect(await screen.findByText('1 of 5 agents · 1 of 2 running')).toBeInTheDocument();
+  });
+
+  it('Create is aria-disabled with the cap tooltip at the agent limit', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [OWNED_OFF], total: 1, truncated: false },
+        },
+        'GET /api/quotas': { status: 200, body: quotas({ maxAgents: 1 }) },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    expect(await screen.findByText('1 of 1 agents · 0 of 2 running')).toBeInTheDocument();
+    const create = screen.getByRole('button', { name: 'Create agent' });
+    expect(create).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.mouseEnter(create);
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(
+      'At your 1-agent limit. Delete an agent to create another.',
+    );
+  });
+
+  it('Create stays enabled below the agent limit', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [OWNED_OFF], total: 1, truncated: false },
+        },
+        'GET /api/quotas': { status: 200, body: quotas({ maxAgents: 2 }) },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    expect(await screen.findByText('1 of 2 agents · 0 of 2 running')).toBeInTheDocument();
+    const create = screen.getByRole('button', { name: 'Create agent' });
+    expect(create).not.toHaveAttribute('aria-disabled');
+    fireEvent.mouseEnter(create);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+  });
+
+  it('a cap of 0 (no bound) keeps Create enabled and shows the used running count', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [OWNED_RUNNING], total: 1, truncated: false },
+        },
+        'GET /api/quotas': {
+          status: 200,
+          body: quotas({ maxAgents: 0, maxRunning: 0, running: 1 }),
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    expect(await screen.findByText('1 agents · 1 running')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create agent' })).not.toHaveAttribute(
+      'aria-disabled',
+    );
+  });
+
+  it('refetches the quotas on the 30 s timer and after a status transition', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const handlers = authenticatedApi(undefined, {
+      'GET /api/agents': {
+        status: 200,
+        body: { agents: [OWNED_OFF], total: 1, truncated: false },
+      },
+      'GET /api/quotas': { status: 200, body: quotas({}) },
+    });
+    const mock = stubApi(handlers);
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('1 of 5 agents · 0 of 2 running');
+    const quotaReads = () => mock.mock.calls.filter(([path]) => path === '/api/quotas').length;
+    const initial = quotaReads();
+    // The 30 s tick refreshes the counts even when nothing in the list moved.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(quotaReads()).toBe(initial + 1);
+    // A lifecycle Start's refresh lands as a status transition: the counts
+    // follow on the next poll, not only on the next 30 s tick.
+    handlers['GET /api/agents'] = {
+      status: 200,
+      body: { agents: [OWNED_RUNNING], total: 1, truncated: false },
+    };
+    handlers['GET /api/quotas'] = { status: 200, body: quotas({ running: 1 }) };
+    const beforeTransition = quotaReads();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    });
+    expect(quotaReads()).toBe(beforeTransition + 1);
+    expect(screen.getByText('1 of 5 agents · 1 of 2 running')).toBeInTheDocument();
   });
 });
 

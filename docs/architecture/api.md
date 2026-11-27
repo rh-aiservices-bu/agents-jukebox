@@ -6,7 +6,13 @@ Every route below requires the session cookie (401 `unauthenticated` when
 absent or invalid; see [`overview.md`](overview.md#console-authentication)).
 Unsafe methods (`POST`, `PATCH`, `PUT`, `DELETE`) additionally need
 `Origin` equal to `AUTH_PUBLIC_URL`, or `Sec-Fetch-Site: same-origin`
-when no `Origin` header is sent (403 `origin_mismatch` otherwise).
+when no `Origin` header is sent (403 `origin_mismatch` otherwise). Every
+unsafe route emits exactly one structured `audit` line on its success path,
+after its mutation commits — 25 events plus the two documented exemptions
+(logout, term-ticket mint); a refused write emits nothing, and a route that
+commits and then answers 502 before its success path emits nothing today
+(`PUT /api/agents/:id/config`, `POST /api/agents/:id/recreate`) — a known
+gap tracked in #263; see [`overview.md`](overview.md#audit-logging).
 
 Every non-2xx response has the body `{ "error": { "code": "...",
 "message": "..." } }`. Agent ids are lowercase UUIDs
@@ -444,14 +450,18 @@ vanished mid-request — the FK cascade already removed the rows); 403
 lock wait expired — the queued revoke is CANCELLED and the row is
 untouched); 502 `agent_runtime_failed`; 500.
 
-Audit: one structured info line per accepted revoke — `agentId`, `host`,
-`port`, `removedRows`, `revokedBy` (the raw caller sub) and `applied`
-(`applied` | `not-running` | `apply-failed` | `compose-failed`). Hosts,
-ports and subs are non-secret policy/principal data (invariant 3). Known
-consequence: the hard delete removes the row's `approved_by`/`approved_at`,
-so `listApprovedRuleAudit` (and the admin panel's audit join) loses that
-entry while the gateway's draft history keeps when/what with
-`approvedBy: null`; the durable audit trail is #194.
+Audit: one `network.revoke` event per committed revoke — `audit: true`,
+`event: 'network.revoke'`, `agentId`, `host`, `port`, `removedRows` and
+`applied` (`applied` | `not-running` | `apply-failed` | `compose-failed`),
+with the acting user from the gate's logger binding (`actor`, `actorName`,
+`admin`; ADR-015). Hosts and ports are non-secret policy data
+(invariant 3). The committed-revoke exception is deliberate: the row is
+deleted before the live apply, so the revocation is durable even when the
+apply fails. Known consequence: the hard delete removes the row's
+`approved_by`/`approved_at`, so `listApprovedRuleAudit` (and the admin
+panel's audit join) loses that entry while the gateway's draft history
+keeps when/what with `approvedBy: null`; this audit event is the durable
+WHO record.
 
 ### `PATCH /api/agents/:id`
 
@@ -1141,13 +1151,21 @@ modal's harness list: every ENABLED catalog row, ordered by key.
 Success: 200 `HarnessCatalogEntry[]` (`packages/shared/src/harness-catalog.ts`):
 `key`, `displayName` (null = show the key), `image` (the invariant-5
 `name:tag@sha256:<digest>` pin), `tag`/`digest` (metadata parsed from the
-pin), `defaultCommand` (empty = the shared `HARNESS_CLI` fallback),
+pin), `defaultCommand` (empty = the shared `HARNESS_CLI` fallback; otherwise the
+argv the `/term` bootstrap runs when it holds at most 16 bare lowercase words
+of at most 64 characters each and its first word is neither a login-shell word
+(`bash`/`sh`/`zsh`/`dash`/`fish`) nor a shell reserved word nor a builtin that
+would shadow, replace or block the harness; the first word also keys the CLI
+shim, and the presence collector's pane-command annotation compares the same
+`argv[0]` — which cannot match today, because every agent pane reports `bash`
+(tracked in #262); anything else falls back to the compiled CLI word),
 `cpu`/`memory` (the limits the inline create spec composes, #90's 8.4
-read), `volumeSize` (null = the platform default until #94),
+read), `volumeSize` (null = the `agentVolumes.size` fallback; a non-null
+value is that harness's new-agent volume size, #94/#190),
 `enabled`, `exposedPort`/`serviceName` (nullable, reserved for #113) and
-`createdAt`/`updatedAt` (ISO). The admin-only `profileTemplate` is NOT on
-this read (the create modal never needs it); the admin list below carries
-it.
+`createdAt`/`updatedAt` (ISO). The admin-only `profileTemplate` and
+`updatedBy` are NOT on this read (the create modal never needs them); the
+admin list below carries both.
 
 Errors: 401; 500.
 
@@ -1157,7 +1175,10 @@ Who: administrator (`AUTH_ADMIN_GROUP`; the route carries `preHandler:
 app.requireAdmin`, 403 `forbidden` for every other session). Every row,
 disabled included.
 
-Success: 200 `HarnessCatalogEntry[]`, ordered by key.
+Success: 200 `HarnessCatalogEntry[]`, ordered by key. The list carries the
+admin-only `updatedBy` (#194): the Keycloak `sub` of the administrator who
+last created or edited the row, or `null` = never edited in the console (a
+boot-seeded row).
 
 Errors: 401; 403 `forbidden`; 500.
 
@@ -1170,7 +1191,16 @@ fixed five — the catalog curates them and never adds a sixth), `image`
 (required; a `Mi`/`Gi`/`Ti` size) and the optional `displayName` (≤ 63
 characters), `tag`/`digest` (default: parsed from `image`; `digest` is the bare 64
 lowercase hex characters), `defaultCommand`
-(≤ 16 bare lowercase CLI words), `volumeSize` (`Mi`/`Gi`/`Ti`, or null),
+(≤ 16 bare lowercase CLI words with no per-word length bound, stored as
+sent — the write path does not screen the first word: a value whose first
+word is a login-shell word (`bash`/`sh`/`zsh`/`dash`/`fish`), a shell
+reserved word or a builtin that would shadow, replace or block the harness
+is accepted and stored, and the `/term` read path rejects it, or any word
+longer than 64 characters, then runs the compiled
+`HARNESS_CLI` word instead — one warning per bootstrap on that read path;
+the presence collector re-checks the same value on every manifest sweep and
+currently warns on each sweep for an unusable row, tracked in #262),
+`volumeSize` (`Mi`/`Gi`/`Ti`, or null),
 `enabled` (default true), `profileTemplate`, `exposedPort` (integer
 1..65535, or null) and `serviceName` (≤ 63 characters, or null).
 `profileTemplate` is a JSON object validated against the templateable
@@ -1184,7 +1214,8 @@ credential value can pass (invariant 3).
 Only a previously deleted key can be created: the boot seed owns the first
 insert, and an existing row answers 409 (edit it through PUT instead).
 
-Success: 201 the created `HarnessCatalogEntry`.
+Success: 201 the created `HarnessCatalogEntry`, with `updatedBy` stamped to
+the administrator's `sub` (#194).
 
 Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 `invalid_body` / `invalid_harness` / `invalid_image` / `invalid_display_name`
@@ -1205,12 +1236,17 @@ for `tag`/`digest` means "derive from the new pin"; without `image`, a
 `tag`/`digest` value must match the STORED pin (a `null` there is a mismatch,
 `400`). Every other nullable field accepts an explicit `null` to clear it.
 
-Success: 200 the updated row (`updatedAt` moves).
+Success: 200 the updated row (`updatedAt` moves; `updatedBy` is stamped to
+the administrator's `sub`, #194).
 
 A catalog edit applies to the agent's NEXT create or recreate: a running
 sandbox keeps its image/resources until it is recreated, and the edit does
 not flip `restartRequired` (that flag tracks `agent_config` writes, not the
-catalog). The `/sandbox` volume is untouched either way.
+catalog). `defaultCommand` is the exception: it is read when a tmux session
+is bootstrapped, so it applies to the agent's next FRESH terminal (after a
+Stop/Start, a recreate, or a tmux server death); a terminal that is already
+open keeps the command it is running. The `/sandbox` volume is untouched
+either way.
 
 An effective `profileTemplate` change (#191) is the one catalog edit that
 reaches existing credentials: after the DB update commits, the route
@@ -1407,10 +1443,12 @@ Errors: 401; 500 (a failed quotas read, or a status sweep with no
 cached map — a cold failure is fail-loud: an unknown usage number would
 be misleading). A WARM refresh failure (a cached map exists) answers 200
 with the last-known projection, so `runningAgents` may be under-reported
-for up to the sweep's duration. There is no poll: the next
-`GET /api/quotas` — on page load, or when the owned count changes —
-sweeps fresh as soon as the gateway recovers; until then the served
-`runningAgents` can stay stale (#183's single-flight cache).
+for up to the sweep's duration. There is no server-side poll: the next
+request — on page load, the Agents page's 30 s read (skipped while the
+tab is hidden) or right after a lifecycle transition, plus the owned-count
+change itself (#189) — sweeps fresh as soon as the gateway recovers; until
+then the served `runningAgents` can stay stale (#183's single-flight
+cache).
 
 ### `PUT /api/admin/quotas` (#94, #143)
 
@@ -1619,7 +1657,16 @@ Inside the socket, the tmux-ensure bootstrap and the interactive attach
 are abortable (#105): a client that leaves before the attach settles
 gets no in-band `error` frame and leaves no error record (only `debug`
 lines), and a session that fails after attaching emits one error record,
-not two. The lookup-timeout 503 is distinct from the mint route's 503
+not two. When no tmux server exists for the sandbox, the bootstrap starts
+the harness catalog's effective `defaultCommand` (a non-empty row value whose
+first word is neither a login-shell word (`bash`/`sh`/`zsh`/`dash`/`fish`) nor
+a shell reserved word nor a builtin that would shadow, replace or block the
+harness, else the compiled `HARNESS_CLI` word; an unusable stored value falls
+back with one warning per bootstrap, and the presence collector's per-sweep
+re-check of the same value warns on every sweep today — tracked in #262),
+read at bootstrap only — an
+attach to an existing session never re-reads it, so a catalog edit reaches
+the next fresh session. The lookup-timeout 503 is distinct from the mint route's 503
 `auth_unavailable`; both 503s are distinct rejections on the same raw
 path. Malformed requests
 and a peer gone during the re-check are dropped without a response. A

@@ -73,7 +73,7 @@ interface Ctx {
   runtime: ReturnType<typeof createFakeAgentRuntime>;
 }
 
-async function setup(): Promise<Ctx> {
+async function setup(opts?: { logStream?: Writable }): Promise<Ctx> {
   const store = createMemoryAgentStore();
   const { agentA, agentB } = await seedAgentFixture(store);
   const volumes = createFakeAgentVolumes();
@@ -82,6 +82,7 @@ async function setup(): Promise<Ctx> {
   const app = await createApp({
     auth: await testAuthDeps(),
     agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime, harnessStore },
+    logger: opts?.logStream ? buildLoggerOptions('info', opts.logStream) : undefined,
   });
   return { store, app, harnessStore, agentA, agentB, volumes, runtime };
 }
@@ -3734,7 +3735,7 @@ describe('DELETE /api/agents/:id lifecycle outcome (#224)', () => {
     }
   });
 
-  it('the 204 logs one "agent deleted" line carrying the provider count', async () => {
+  it('the 204 emits one agent.delete audit line carrying the provider count', async () => {
     const records: Array<Record<string, unknown>> = [];
     let partial = '';
     const stream = new Writable({
@@ -3766,9 +3767,10 @@ describe('DELETE /api/agents/:id lifecycle outcome (#224)', () => {
         OWNER,
       )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
       expect(res.statusCode).toBe(204);
-      const deleteLines = records.filter((r) => r.msg === 'agent deleted');
+      const deleteLines = records.filter((r) => r.msg === 'audit' && r.event === 'agent.delete');
       expect(deleteLines).toHaveLength(1);
       expect(deleteLines[0]).toMatchObject({
+        audit: true,
         agentId: agentA.id,
         deleteData: true,
         credentialProviders: 2,
@@ -4367,10 +4369,21 @@ describe('DELETE /api/agents/:id credential teardown (#176)', () => {
         remainingMs: 39_999,
       });
       // No application field beyond the five above (pino's own
-      // level/time/pid/hostname/msg and Fastify's reqId binding aside):
-      // ids and codes only.
+      // level/time/pid/hostname/msg, Fastify's reqId and the #194 gate's
+      // actor/actorName/admin binding aside): ids and codes only.
       const applicationKeys = Object.keys(refusal).filter(
-        (key) => !['level', 'time', 'pid', 'hostname', 'msg', 'reqId'].includes(key),
+        (key) =>
+          ![
+            'level',
+            'time',
+            'pid',
+            'hostname',
+            'msg',
+            'reqId',
+            'actor',
+            'actorName',
+            'admin',
+          ].includes(key),
       );
       expect(applicationKeys.sort()).toEqual([
         'agentId',
@@ -8250,6 +8263,216 @@ describe('#180 start/recreate PVC self-heal', () => {
       // cap block).
       expect(volumes.calls).toEqual([]);
       expect(volumes.provisionCalls).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// #194 — every agent write route emits exactly one structured `audit` line
+// on success, with the target fields and no payload; a refusal emits none.
+describe('#194 audit lines', () => {
+  function capture(): { stream: Writable; lines: () => Array<Record<string, unknown>> } {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    return {
+      stream,
+      lines: () =>
+        chunks
+          .join('')
+          .split('\n')
+          .filter((l) => l.trim().length > 0)
+          .map((l) => JSON.parse(l) as Record<string, unknown>)
+          .filter((line) => line.msg === 'audit'),
+    };
+  }
+
+  it('the lifecycle and management routes each emit one audit line with the expected fields', async () => {
+    const { stream, lines } = capture();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        harnessStore: createMemoryHarnessStore(),
+        // The #92 registry the shared-providers PUT needs (unwired = 503).
+        sharedRegistry: createMemorySharedRegistryStore(),
+        // #224 — the delete's provider-name load (the count proves it ran).
+        listCredentialProviderNames: async () => ['prov-1', 'prov-2'],
+      },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const owner = withSession(app, OWNER);
+
+      const created = await owner({
+        method: 'POST',
+        url: '/api/agents',
+        payload: { name: 'new-agent', harness: 'ccbox' },
+      });
+      expect(created.statusCode).toBe(201);
+      const createdId = (created.json() as { id: string }).id;
+
+      expect(
+        (
+          await owner({
+            method: 'PATCH',
+            url: `/api/agents/${agentA.id}`,
+            payload: { name: 'renamed' },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(
+        (
+          await owner({
+            method: 'PUT',
+            url: `/api/agents/${agentA.id}/config`,
+            payload: { allowedHosts: ['example.com'], env: {} },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(
+        (
+          await owner({
+            method: 'PUT',
+            url: `/api/agents/${agentA.id}/shares`,
+            payload: { shares: [{ principalType: 'user', principal: 'shared-sub' }] },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(
+        (
+          await owner({
+            method: 'PUT',
+            url: `/api/agents/${agentA.id}/shared-providers`,
+            payload: { providerNames: [] },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(
+        (await owner({ method: 'POST', url: `/api/agents/${agentA.id}/start` })).statusCode,
+      ).toBe(202);
+      expect(
+        (await owner({ method: 'POST', url: `/api/agents/${agentA.id}/stop` })).statusCode,
+      ).toBe(202);
+      expect(
+        (await owner({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` })).statusCode,
+      ).toBe(202);
+
+      const pvcName = `agent-${randomUUID()}`;
+      await store.recordKeptVolume({
+        pvcName,
+        ownerSub: OWNER.sub,
+        agentId: randomUUID(),
+        agentName: 'kept',
+      });
+      expect(
+        (await owner({ method: 'DELETE', url: `/api/kept-volumes/${pvcName}` })).statusCode,
+      ).toBe(204);
+
+      expect(
+        (await owner({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` }))
+          .statusCode,
+      ).toBe(204);
+
+      const audit = lines();
+      expect(audit).toHaveLength(10);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'agent.create',
+        agentId: createdId,
+        harness: 'ccbox',
+      });
+      expect(audit[1]).toMatchObject({
+        audit: true,
+        event: 'agent.update',
+        agentId: agentA.id,
+        fields: ['name'],
+      });
+      expect(audit[2]).toMatchObject({
+        audit: true,
+        event: 'agent.config',
+        agentId: agentA.id,
+        allowedHosts: 1,
+      });
+      expect(audit[3]).toMatchObject({
+        audit: true,
+        event: 'agent.shares',
+        agentId: agentA.id,
+        userShares: 1,
+        groupShares: 0,
+      });
+      expect(audit[4]).toMatchObject({
+        audit: true,
+        event: 'agent.shared-providers',
+        agentId: agentA.id,
+        count: 0,
+      });
+      expect(audit[5]).toMatchObject({
+        audit: true,
+        event: 'agent.start',
+        agentId: agentA.id,
+        status: 'starting',
+      });
+      expect(audit[6]).toMatchObject({
+        audit: true,
+        event: 'agent.stop',
+        agentId: agentA.id,
+        status: 'stopping',
+      });
+      expect(audit[7]).toMatchObject({
+        audit: true,
+        event: 'agent.recreate',
+        agentId: agentA.id,
+        status: 'starting',
+      });
+      expect(audit[8]).toMatchObject({
+        audit: true,
+        event: 'volume.purge',
+        pvcName,
+        ownerSub: OWNER.sub,
+      });
+      expect(audit[9]).toMatchObject({
+        audit: true,
+        event: 'agent.delete',
+        agentId: agentA.id,
+        deleteData: true,
+        credentialProviders: 2,
+      });
+      // The actor rides the gate's binding, not the call site.
+      for (const line of audit) {
+        expect(line).toMatchObject({ actor: OWNER.sub, actorName: OWNER.username });
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a refused mutation emits no audit line', async () => {
+    const { stream, lines } = capture();
+    const { app, agentA, agentB } = await setup({ logStream: stream });
+    try {
+      const owner = withSession(app, OWNER);
+      // 400: an unknown PATCH key is refused at the boundary.
+      const badPatch = await owner({
+        method: 'PATCH',
+        url: `/api/agents/${agentA.id}`,
+        payload: { nope: 1 },
+      });
+      expect(badPatch.statusCode).toBe(400);
+      // 404: agentB belongs to a stranger.
+      const startB = await owner({ method: 'POST', url: `/api/agents/${agentB.id}/start` });
+      expect(startB.statusCode).toBe(404);
+      expect(lines()).toEqual([]);
     } finally {
       await app.close();
     }

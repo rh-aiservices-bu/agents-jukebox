@@ -272,7 +272,9 @@ Creating this profile does not activate paid models in the current session.
   updated (grep the changed symbol), no stale links. For code — shared
   types, DB migration + store, backend route + authorization, frontend,
   Helm values, tests, `docs/architecture/overview.md` where the module map
-  moves. The websocket protocol lives in two places
+  moves. A new unsafe `/api` route needs exactly one `auditWrite` event
+  or a documented exemption — ADR-015, `overview.md` § Audit logging, and
+  `audit-coverage.test.ts` fails on a silent route. The websocket protocol lives in two places
   (`apps/backend/src/term/term.ts` bridge + `apps/frontend/src/term/Terminal.tsx`
   client) — frame-shape changes touch both. Every agent route carries an
   authorization test matrix (owner / shared user / shared group / admin /

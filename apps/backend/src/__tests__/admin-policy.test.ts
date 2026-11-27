@@ -4,6 +4,7 @@
 // (the principal matrix, the error-shape pin) and `quotas-routes.test.ts`
 // (the requireAdmin ordering). The PUT makes NO gateway call — asserted on
 // the recorded fake calls (no live apply, invariant: recreate-only).
+import { Writable } from 'node:stream';
 import type { Agent, AgentPolicyReport } from '@agents-jukebox/shared';
 import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance } from 'fastify';
@@ -13,6 +14,7 @@ import { createAgentAccess } from '../agents/index.js';
 import type { AgentStore } from '../agents/store.js';
 import { createApp } from '../app.js';
 import type { DraftHistoryEntryView, DraftPolicyView, GatewayClient } from '../gateway/client.js';
+import { buildLoggerOptions } from '../logging.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 import type { NetworkCeilingProvider } from '../policy/network-ceiling.js';
 import { serializeOverrideYaml } from '../policy/override.js';
@@ -54,6 +56,26 @@ function emptyHarnessStore(): HarnessStore {
 
 function expectErrorBody(body: unknown, code: string): void {
   expect(body).toEqual({ error: { code, message: expect.any(String) } });
+}
+
+/** Capturing pino stream: one parsed record per JSON line (#194). */
+function captureStream(): { stream: Writable; lines: () => Array<Record<string, unknown>> } {
+  const chunks: string[] = [];
+  const stream = new Writable({
+    write(chunk, _enc, cb) {
+      chunks.push(chunk.toString('utf8'));
+      cb();
+    },
+  });
+  return {
+    stream,
+    lines: () =>
+      chunks
+        .join('')
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>),
+  };
 }
 
 interface FakePolicyGateway {
@@ -130,6 +152,7 @@ async function setup(opts?: {
   credentialHosts?: readonly string[];
   // #91 — an explicit ceiling state for the blocked-* cases.
   networkCeiling?: NetworkCeilingProvider;
+  logStream?: Writable;
 }): Promise<Ctx> {
   const sharedHosts = opts?.sharedHosts;
   const credentialHosts = opts?.credentialHosts;
@@ -183,6 +206,7 @@ async function setup(opts?: {
         drafts: gateway,
       },
     },
+    logger: opts?.logStream ? buildLoggerOptions('info', opts.logStream) : undefined,
   });
   return { store, app, agentA };
 }
@@ -508,6 +532,51 @@ describe('PUT /api/admin/agents/:id/policy-override', () => {
       payload: { yaml: VALID_YAML },
     });
     expect(shared.statusCode).toBe(403);
+  });
+
+  it('the admin PUT emits one policy-override.update line with agentId and no updatedBy', async () => {
+    const { stream, lines } = captureStream();
+    const { app, agentA } = await setup({ logStream: stream });
+    try {
+      const put = await withSession(
+        app,
+        ADMIN,
+      )({
+        method: 'PUT',
+        url: overrideUrl(agentA),
+        payload: { yaml: VALID_YAML },
+      });
+      expect(put.statusCode).toBe(200);
+      const audit = lines().filter((line) => line.msg === 'audit');
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'policy-override.update',
+        agentId: agentA.id,
+      });
+      expect(audit[0]).not.toHaveProperty('updatedBy');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a refused override (400) emits no audit line', async () => {
+    const { stream, lines } = captureStream();
+    const { app, agentA } = await setup({ logStream: stream });
+    try {
+      const put = await withSession(
+        app,
+        ADMIN,
+      )({
+        method: 'PUT',
+        url: overrideUrl(agentA),
+        payload: { yaml: `${VALID_YAML}\nnetwork_policies: {}\n` },
+      });
+      expect(put.statusCode).toBe(400);
+      expect(lines().filter((line) => line.msg === 'audit')).toEqual([]);
+    } finally {
+      await app.close();
+    }
   });
 
   it('admin PUT round-trips through GET (the stored override rides the report)', async () => {

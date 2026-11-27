@@ -1,0 +1,10 @@
+/* #189 — the terminal pane's sizing, moved out of an inline `style` prop
+ * (ADR-013). PatternFly's height utilities stop at 25/33/50/66/75/100 (v)h
+ * and carry no paired min-height, so a modifier class is what keeps the
+ * geometry the inline styles had: a fixed share of the viewport with a floor
+ * for short windows (xterm needs a definite height to fit into). No colors,
+ * no tokens — component geometry only. */
+.aj-agent-terminal-pane {
+  height: 60vh;
+  min-height: 20rem;
+}
