@@ -8,7 +8,8 @@ Updated: 2026-11-27 (M18 wrap-up sync). **0.5.0 is the released version**
 (`main` @ `cac6ae0a`, tag `v0.5.0`); the version surfaces stay there until
 M20. `dev` @ `57e34210` (= `origin/dev`, the post-M17 docs merge).
 **M18 — Console UX correctness** (milestone #21) is complete on
-`milestone/m18-console-ux` — nine issue squashes plus this docs commit,
+`milestone/m18-console-ux` — nine issue squashes plus the docs-sync and
+a one-line `turbo.json` format fix (11 commits),
 cut from `dev` @ `57e34210`, not pushed, no PR, not merged. **M17** is
 merged into `dev` (`afc138a2`) and its milestone is closed (8/8); **M16**
 is merged (`5fdc183b`) and unreleased. The M16, M17 and M18 live rows are
