@@ -7,6 +7,8 @@ ADR-003 · live-verified in M8 (plan item 8.4, 2026-10-23)
 · amended 2026-11-06 (#92): the shared-volume registry and the mount name
 · amended 2026-11-12 (#183): the running cap reads the single-flight
   3 s TTL status sweep, not a live count
+· amended 2026-11-27 (#262): presence never reads `default_command`; the
+  pane-command annotation is retired
 
 ## Context
 
@@ -418,9 +420,9 @@ longer the runtime shape source — it is the seed and the fallback:
   reserved word or a builtin that would shadow, replace or block the harness)
   is the argv the tmux bootstrap runs; empty, a missing row, or an unusable
   value falls back to the compiled `HARNESS_CLI` word (one warning per
-  bootstrap for the unusable case — the presence collector re-checks the same
-  value on every manifest sweep and currently warns on each sweep; tracked in
-  #262; a store error still fails the attach as `internal`). The
+  bootstrap for the unusable case — the presence tier never reads the value,
+  per the 2026-11-27 #262 amendment below; a store error still fails the
+  attach as `internal`). The
   read happens only when a fresh session is bootstrapped, so a catalog edit
   reaches the agent's next fresh terminal, not a live pane.
 - 9.4: a non-NULL `profile_template` is the base of the relayed provider
@@ -494,3 +496,19 @@ on the quotas read this can under-report `runningAgents` until the next
 sweep. The advisory-strength classification above is unchanged; the
 contract home for the freshness semantics is
 `docs/architecture/api.md` § Status projection.
+
+**Amendment (2026-11-27, #262): presence does not re-read
+`default_command`, and the pane-command annotation is retired.** The
+2026-11-26 (#198) bullet above is corrected: `/term` reads
+`default_command` only when it bootstraps a fresh session, so an
+unusable stored value falls back with exactly one warning per bootstrap.
+The presence collector never reads the catalog row — its manifest tier
+logs pane/byte counts and the `shell_panes` diagnostic only — so the
+per-sweep warning the #198 wiring introduced cannot occur. The
+pane-command annotation (`harness_panes`) is removed with it: every
+agent pane reports `pane_current_command` = `bash` (the multi-command
+wrapper leaves the CLI in bash's process group), and `bash` is refused
+as an `argv[0]` by the read path, so the comparison could never match;
+the tmux capture still carries the field for the `shell_panes`
+diagnostic. No API surface changes: `harness_panes` was a backend log
+field, never a response field.

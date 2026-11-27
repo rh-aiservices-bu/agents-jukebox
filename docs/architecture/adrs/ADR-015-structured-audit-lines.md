@@ -1,7 +1,8 @@
 # ADR-015 — Audit trail: one structured line per committed mutation, the actor on the request
 
 Status: decided (2026-11-26, M17) · implements #194 · builds on ADR-011
-(users/ownership/sharing/admin) and ADR-012 (credential relay)
+(users/ownership/sharing/admin) and ADR-012 (credential relay) · amended
+2026-11-27 (#263)
 
 ## Context
 
@@ -35,7 +36,11 @@ is the event vocabulary and the actor, not a new store.
 
 ## Decision
 
-- **One line per committed mutation on its success path.** `apps/backend/src/audit.ts`
+- **One line per audited route, after its commit.** Every audited route
+  writes its `audit` line after the commit, on its success path or on its
+  committed-then-502 path (Amendment below). A post-commit failure that
+  pre-empts the line is a bug (#275), not a sanctioned exception.
+  `apps/backend/src/audit.ts`
   owns the vocabulary: `AUDIT_EVENTS` — 25 dotted event names, one per unsafe
   `/api` route minus the two exemptions. `auditWrite(req, event, fields)` emits
   `{ audit: true, event, …target fields }` at `info` with `msg: 'audit'`.
@@ -44,16 +49,14 @@ is the event vocabulary and the actor, not a new store.
   or a whole entity cannot reach a line (invariant 3). Reserved keys
   (`audit`, `event`) are written last so a malformed field can never forge
   them.
-- **After the commit, on the success path.** A refused write emits nothing;
-  its 4xx answer and existing warn/error lines stand. A committed revoke
+- **After the commit.** A refusal that committed nothing emits nothing;
+  its answer and its existing warn/error lines stand. A committed revoke
   whose live apply failed still audits (`network.revoke`): the stored row is
   deleted before the compose/apply, so the revocation is durable even when
-  the sandbox still holds the rule — the one committed mutation that audits
-  a non-2xx answer. Two agent routes commit and then answer 502 before their
-  success path — `PUT /api/agents/:id/config` (apply failed) and
-  `POST /api/agents/:id/recreate` (create failed) — so they emit nothing
-  today; they are not a sanctioned exception, and the gap is tracked in
-  #263.
+  sandbox still holds the rule — the first committed mutation that audits
+  a non-2xx answer. The two agent routes that commit and then answer 502
+  are covered by the Amendment below (2026-11-27, #263), which supersedes
+  the single-exception count above.
 - **The actor is the request's child logger.** After `authenticate`
   succeeds, the auth gate rebinds BOTH `request.log` and `reply.log` to one
   child carrying `{ actor: sub, actorName: username, admin }`. Every
@@ -96,3 +99,30 @@ is the event vocabulary and the actor, not a new store.
   operators must keep `LOG_LEVEL` at `info` or lower for audit coverage.
 - The actor is an identity exception, not a PII expansion: `sub` and
   username only, no email, no new request metadata.
+
+## Amendment (2026-11-27, #263 — committed-then-502 paths audit)
+
+The two agent routes that commit and then answer 502 audit after the
+commit, before the error answer — the same rule as a committed revoke
+whose live apply failed:
+
+- `PUT /api/agents/:id/config` (apply failed): `agent.config` with
+  `{ agentId, allowedHosts, outcome: 'live-apply-failed' }` — the host
+  count of the committed row, never the array — after `replaceConfig` and
+  its compensating `bumpConfigVersion`, immediately before the 502. A
+  compose failure, a 400/404/409 or a lock-wait expiry happens before the
+  commit and emits nothing.
+- `POST /api/agents/:id/recreate` (create failed): `agent.recreate` with
+  `{ agentId, generation, outcome: 'create-failed' }`, emitted only when
+  the generation bump committed. `AgentRuntime.recreate` takes an optional
+  `onCommitted(generation)` callback invoked after the `bumped ===
+  undefined` check and before `createSandbox`; the route holds the
+  generation locally and the non-`AgentNotFoundError` catch emits iff it
+  is set. A delete timeout, a lock-wait expiry (`agent_busy`), an
+  ownership conflict or a vanished row throws before the bump and emits
+  nothing.
+
+Both failure lines carry `outcome`; the success lines do not change. Names,
+ids, counts and outcomes only — no hosts array, no env (invariant 3). The
+event vocabulary (25) and the coverage test's 25 + 2 totals are unchanged:
+the same two events on the same two routes, a second response status each.

@@ -7,12 +7,14 @@ absent or invalid; see [`overview.md`](overview.md#console-authentication)).
 Unsafe methods (`POST`, `PATCH`, `PUT`, `DELETE`) additionally need
 `Origin` equal to `AUTH_PUBLIC_URL`, or `Sec-Fetch-Site: same-origin`
 when no `Origin` header is sent (403 `origin_mismatch` otherwise). Every
-unsafe route emits exactly one structured `audit` line on its success path,
-after its mutation commits — 25 events plus the two documented exemptions
-(logout, term-ticket mint); a refused write emits nothing, and a route that
-commits and then answers 502 before its success path emits nothing today
-(`PUT /api/agents/:id/config`, `POST /api/agents/:id/recreate`) — a known
-gap tracked in #263; see [`overview.md`](overview.md#audit-logging).
+audited unsafe route writes exactly one structured `audit` line after its
+commit — on its success path, or on a committed-then-502 path
+(`network.revoke`; the config PUT's failed live apply; the recreate's failed
+create after the generation bump). A post-commit failure that pre-empts the
+line is a bug (#275), not a sanctioned exception. The vocabulary is 25
+events plus the two documented exemptions (logout, term-ticket mint); a
+refusal that committed nothing emits nothing; see
+[`overview.md`](overview.md#audit-logging).
 
 Every non-2xx response has the body `{ "error": { "code": "...",
 "message": "..." } }`. Agent ids are lowercase UUIDs
@@ -572,7 +574,13 @@ request waited for the lock, #179); 403 `agent_owner_required`; 400
 values — ADR-012); 409 `agent_busy` (another lifecycle/config operation
 held this agent's lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; the request's
 queued work is CANCELLED, not deferred — the config write never runs
-after the 409, and a retry starts fresh — #179); 500.
+after the 409, and a retry starts fresh — #179); 502
+`agent_runtime_failed` — a compose failure (pre-commit: nothing is
+stored, applied or audited) or a failed live apply (the stored write
+stands and the 502 audits `outcome: 'live-apply-failed'`); the live apply
+renders through `sendRuntimeError`, whose shared `mapError` mapping also
+defines 409 `agent_busy` and 504 `agent_runtime_timeout` for the
+lifecycle RPCs; 500.
 
 ### `DELETE /api/agents/:id?deleteData=true|false`
 
@@ -773,7 +781,15 @@ agent's per-agent lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; in the
 lock-wait case the queued start is CANCELLED, not deferred, and a retry
 starts fresh — #179); 409
 `sandbox_name_conflict`; 502
-`agent_runtime_failed`; 504 `agent_runtime_timeout`; 500
+`agent_runtime_failed`; 502 `credential_rule_l4_only` (the gateway
+refused the create because a credentialed host in the composed policy
+sits in an L4-only rule — a shared provider's declared host is also
+credentialed and the gateway has not been configured to inspect it;
+the attach itself succeeds — the refusal is at this create leg; enable
+L7 inspection or set `allow_uninspected_credentials` for the host's
+rule, see
+[§ Credentialed hosts and L4-only rules (#212)](deployment.md#credentialed-hosts-and-l4-only-rules-212));
+504 `agent_runtime_timeout`; 500
 `agent_env_invalid` (the shared/derived env failed composition — the
 message never embeds the gateway's own cause text, CWE-209); 500
 `internal` (the route's generic catch-all for any unexpected handler
@@ -837,6 +853,11 @@ Like start, recreate first self-heals a missing agent PVC (the #180
 create-cut heal: re-provision from the catalog `volume_size`, row kept,
 shared claim never re-provisioned — see start's Errors for the 500/502/507
 shapes).
+
+The create leg classifies the same gateway refusal, so a recreate whose
+fresh sandbox is refused answers the same `502 credential_rule_l4_only`
+(see start's Errors and
+[§ Credentialed hosts and L4-only rules (#212)](deployment.md#credentialed-hosts-and-l4-only-rules-212)).
 
 The already-`running`/`starting` short-circuit keeps the legitimate
 running-agent recreate ("restart to apply") passing — it occupies no new
@@ -1122,6 +1143,14 @@ launch-composition input: providers attach at create/recreate, never
 live), so `restartRequired` becomes true until the next recreate. The
 admin registry writes themselves never bump agent config rows.
 
+The attach cannot pre-flight the gateway's credential admission: a
+declared host that is also credentialed and that the gateway has not
+been configured to inspect is admitted here (200) and refused at the
+next **create leg** — a start of an absent sandbox, or a recreate — with
+`502 credential_rule_l4_only`; a start of a stopped sandbox resumes it
+without recomposing, so it does not re-check the admission (see
+[§ Credentialed hosts and L4-only rules (#212)](deployment.md#credentialed-hosts-and-l4-only-rules-212)).
+
 Success: 200 `AgentSharedProvidersResponse` — a fresh read of attached +
 available, so the UI re-renders from the response.
 
@@ -1156,9 +1185,7 @@ argv the `/term` bootstrap runs when it holds at most 16 bare lowercase words
 of at most 64 characters each and its first word is neither a login-shell word
 (`bash`/`sh`/`zsh`/`dash`/`fish`) nor a shell reserved word nor a builtin that
 would shadow, replace or block the harness; the first word also keys the CLI
-shim, and the presence collector's pane-command annotation compares the same
-`argv[0]` — which cannot match today, because every agent pane reports `bash`
-(tracked in #262); anything else falls back to the compiled CLI word),
+shim; anything else falls back to the compiled CLI word),
 `cpu`/`memory` (the limits the inline create spec composes, #90's 8.4
 read), `volumeSize` (null = the `agentVolumes.size` fallback; a non-null
 value is that harness's new-agent volume size, #94/#190),
@@ -1197,9 +1224,9 @@ word is a login-shell word (`bash`/`sh`/`zsh`/`dash`/`fish`), a shell
 reserved word or a builtin that would shadow, replace or block the harness
 is accepted and stored, and the `/term` read path rejects it, or any word
 longer than 64 characters, then runs the compiled
-`HARNESS_CLI` word instead — one warning per bootstrap on that read path;
-the presence collector re-checks the same value on every manifest sweep and
-currently warns on each sweep for an unusable row, tracked in #262),
+`HARNESS_CLI` word instead — one warning per bootstrap on that read path,
+and the presence collector never reads the value — no per-sweep warning
+path exists),
 `volumeSize` (`Mi`/`Gi`/`Ti`, or null),
 `enabled` (default true), `profileTemplate`, `exposedPort` (integer
 1..65535, or null) and `serviceName` (≤ 63 characters, or null).
@@ -1557,6 +1584,11 @@ admin can only publish exposure the gateway actually grants.
 `createdBy` records the caller's Keycloak sub;
 log lines carry the provider name only (invariant 3).
 
+Registration validates the profile's endpoints only; it cannot see the
+gateway's L4/L7 credential admission, so a registered provider can
+still be refused at an agent start (`502 credential_rule_l4_only`, see
+`PUT /api/agents/:id/shared-providers`).
+
 Success: 201 the created `SharedProvider`.
 
 Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
@@ -1662,8 +1694,8 @@ the harness catalog's effective `defaultCommand` (a non-empty row value whose
 first word is neither a login-shell word (`bash`/`sh`/`zsh`/`dash`/`fish`) nor
 a shell reserved word nor a builtin that would shadow, replace or block the
 harness, else the compiled `HARNESS_CLI` word; an unusable stored value falls
-back with one warning per bootstrap, and the presence collector's per-sweep
-re-check of the same value warns on every sweep today — tracked in #262),
+back with one warning per bootstrap, and the presence collector never reads
+the value),
 read at bootstrap only — an
 attach to an existing session never re-reads it, so a catalog edit reaches
 the next fresh session. The lookup-timeout 503 is distinct from the mint route's 503

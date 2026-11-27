@@ -1047,10 +1047,21 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   keeping belong here.
 - turbo 2 runs tasks in Strict env mode: an env var a task needs (e.g.
   `TEST_DATABASE_URL`) must be listed in `turbo.json` or it is silently
-  filtered (installed turbo docs).
+  filtered (installed turbo docs). `passThroughEnv` passes a value at
+  runtime without hashing it — the right list for server/dev env (#103:
+  `DATABASE_*`, `AUTH_*`, `OPENSHELL_*`, `PORT`, `LOG_LEVEL`, `VITE_*`),
+  while `env` would add the value to the task's cache key.
 - Helm renders `NOTES.txt` only from `templates/`; at the chart root it is
   silently ignored (found in #72, confirmed with a local
   `helm install --dry-run`).
+- Helm 4's `helm lint` is weaker than Helm 3's: a template `fail` is
+  logged at INFO and lint still exits 0, and a missing `required` value
+  is a load-time warning that `--strict` does not make fatal (Helm 3
+  fails the lint on both). `helm template` is the portable failure
+  proof. The chart's `console.image.tag` has no default, so the bare
+  chart never lints clean; the gate command names a tag, and
+  `infra/dev-install/lib/chart-lint.test.sh` encodes both directions
+  (measured on Helm 4.2.2, #267, 2026-11-27).
 - A StatefulSet's `volumeClaimTemplates` are immutable: any label that
   changes per release (chart version, `app.kubernetes.io/version`) placed
   there makes every `helm upgrade` fail. Keep only stable selector labels
@@ -1106,6 +1117,19 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   label's accessible name includes the trailing " *" even though the
   asterisk span is `aria-hidden`, so `getByLabelText` needs
   `{ exact: false }`.
+- A PatternFly 6.6.1 collapsed `Drawer` makes React 19.3.0 warn once per
+  process: `DrawerPanelContent` spreads `inert: ''` onto its panel while
+  collapsed (initial `hidden` → `shouldCollapseSpace`; installed dist
+  `DrawerPanelContent.js:25`, `:294`), but React 19 treats `inert` as a
+  boolean prop, so it logs "Received an empty string for a boolean
+  attribute `inert`. This will treat the attribute as if it were false…"
+  (`react-dom-client.development.js:21901-21909`) and the attribute is
+  removed rather than set. Harmless in this app: the same panel div
+  carries `hidden` while collapsed, so its content is neither shown nor
+  focusable; the line in `App.test.tsx` is upstream noise from the
+  shell's closed notification drawer (`App.tsx:99`, `:224-236`). Do not
+  filter it in `src/test/setup.ts`; drop this note when PatternFly passes
+  a boolean `inert` (#106, 2026-11-27).
 - A newly created namespace `ResourceQuota` counts pre-existing PVCs
   immediately — `status.used` showed `persistentvolumeclaims: "3"` /
   `requests.storage: 12Gi` right after the first `helm upgrade` that
@@ -1262,3 +1286,21 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   fail with 502 `[rpc] provider 'aj-…' not found`; the console's own
   delete/converge paths are the supported route (`ops/cli.js orphans` for
   leaked names).
+- **A credentialed endpoint in an L4-only rule is refused at sandbox
+  create (0.1.5).** The console composes every agent host L4-only
+  (`protocol: ''`, `gateway/client.ts`), and the gateway refuses a create
+  whose sandbox policy pairs such a rule with a credential for that host:
+  `[rpc] credentialed endpoint 'github.com:443' in rule 'agent-allow'
+  uses L4-only; configure L7 inspection or explicitly set
+  allow_uninspected_credentials: true` — matched live on `aj-dev`
+  2026-11-27 (pre-#212 console, shared provider `github-l4-repro` plus a
+  ccbox agent, `POST …/start` → 502 in 160 ms; gateway 0.1.5). The SDK
+  formats it as `[rpc] <rawMessage>` (`dist/errors.js:21,68`), so the
+  console matches the SDK error object, never a gateway log line. The
+  `github-https` profile's own `allow_uninspected_credentials: true`
+  governs the provider profile's endpoint, not the composed sandbox
+  rule — it does not make an L4-only `agent-allow` entry admissible. The
+  console never sets the escape hatch and cannot pre-flight the
+  admission; the remedy is gateway-side (#212,
+  `docs/architecture/deployment.md` § Credentialed hosts and L4-only
+  rules).

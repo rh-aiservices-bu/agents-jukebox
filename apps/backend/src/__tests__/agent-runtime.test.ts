@@ -485,9 +485,9 @@ function makeRuntimeDeps(opts?: {
       lastAgent = agent;
       return runtime.stop(agent);
     },
-    recreate: async (agent) => {
+    recreate: async (agent, onCommitted) => {
       lastAgent = agent;
-      return runtime.recreate(agent);
+      return runtime.recreate(agent, onCommitted);
     },
     remove: async (agent) => {
       lastAgent = agent;
@@ -1302,6 +1302,138 @@ describe('recreate', () => {
     expect(result.status).toBe('starting');
   });
 
+  // #263 — the routes' commit signal: the callback fires exactly once, after
+  // a successful bump and before the create, and never on a pre-bump throw
+  // (otherwise the committed-then-502 audit line would fire for a refusal).
+  it('onCommitted fires once with the bumped generation, between the bump and the create', async () => {
+    const calls: string[] = [];
+    const bumpGeneration = vi.fn(async (id: string) => {
+      calls.push('bump');
+      return makeAgent({ id, generation: 7 });
+    });
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        deleteAndWait: vi.fn(async () => {
+          calls.push('delete');
+        }),
+        createAgentSandbox: vi.fn(async () => {
+          calls.push('create');
+          return { sandboxId: 'sbx-2' };
+        }),
+      },
+      bumpGeneration,
+    });
+    const onCommitted = vi.fn((_generation: number) => calls.push('committed'));
+    const result = await runtime.recreate(makeAgent(), onCommitted);
+    // The argument is `bumped.generation` (7), not `agent.generation + 1`.
+    expect(calls).toEqual(['delete', 'bump', 'committed', 'create']);
+    expect(onCommitted).toHaveBeenCalledTimes(1);
+    expect(onCommitted).toHaveBeenCalledWith(7);
+    expect(result.agent.generation).toBe(7);
+  });
+
+  it('a create failure after the bump fires onCommitted once', async () => {
+    const bumpGeneration = vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', 'boom');
+        }),
+      },
+      bumpGeneration,
+    });
+    const onCommitted = vi.fn();
+    await expect(runtime.recreate(makeAgent(), onCommitted)).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+    });
+    expect(onCommitted).toHaveBeenCalledTimes(1);
+    expect(onCommitted).toHaveBeenCalledWith(2);
+  });
+
+  it('no onCommitted when the in-lock row re-check finds the row gone', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      getAgentWithShares: vi.fn(async () => undefined),
+    });
+    const onCommitted = vi.fn();
+    await expect(runtime.recreate(makeAgent(), onCommitted)).rejects.toBeInstanceOf(
+      AgentNotFoundError,
+    );
+    expect(onCommitted).not.toHaveBeenCalled();
+    expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
+  });
+
+  it('no onCommitted when the bump finds no row', async () => {
+    const bumpGeneration = vi.fn(async () => undefined);
+    const { runtime } = makeRuntimeDeps({ bumpGeneration });
+    const onCommitted = vi.fn();
+    await expect(runtime.recreate(makeAgent(), onCommitted)).rejects.toBeInstanceOf(
+      AgentNotFoundError,
+    );
+    expect(onCommitted).not.toHaveBeenCalled();
+  });
+
+  it('no onCommitted on an ownership conflict', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ labels: { 'agents-jukebox.io/agent': 'other' } })),
+      },
+    });
+    const onCommitted = vi.fn();
+    await expect(runtime.recreate(makeAgent(), onCommitted)).rejects.toMatchObject({
+      code: 'sandbox_name_conflict',
+    });
+    expect(onCommitted).not.toHaveBeenCalled();
+    expect(gateway.deleteAndWait).not.toHaveBeenCalled();
+  });
+
+  it('no onCommitted on a delete timeout', async () => {
+    const bumpGeneration = vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        deleteAndWait: vi.fn(async () => {
+          throw new Error("timed out waiting for sandbox 'x' to delete");
+        }),
+      },
+      bumpGeneration,
+    });
+    const onCommitted = vi.fn();
+    await expect(runtime.recreate(makeAgent(), onCommitted)).rejects.toMatchObject({
+      code: 'agent_runtime_timeout',
+    });
+    expect(onCommitted).not.toHaveBeenCalled();
+    expect(bumpGeneration).not.toHaveBeenCalled();
+  });
+
+  it('no onCommitted when the lock wait expires', async () => {
+    let releaseGate = (): void => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const order: string[] = [];
+    const { runtime } = makeRuntimeDeps({
+      lockWaitMs: 5,
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'stopped' })),
+        startSandbox: vi.fn(async () => {
+          order.push('holder-start');
+          await gate;
+        }),
+      },
+    });
+    const holder = runtime.start(makeAgent());
+    await vi.waitFor(() => expect(order).toContain('holder-start'));
+    const onCommitted = vi.fn();
+    await expect(runtime.recreate(makeAgent(), onCommitted)).rejects.toMatchObject({
+      code: 'agent_busy',
+    });
+    releaseGate();
+    await holder;
+    expect(onCommitted).not.toHaveBeenCalled();
+    // The timed-out recreate never ran: its in-lock read never happened.
+    expect(order).toEqual(['holder-start']);
+  });
+
   it('a delete timeout -> agent_runtime_timeout with no bump', async () => {
     const bumpGeneration = vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
     const { runtime } = makeRuntimeDeps({
@@ -1720,6 +1852,83 @@ describe('leftover-workload-Pod classification (#224)', () => {
   });
 });
 
+// #212 — the gateway's credentialed-endpoint L4-only refusal on the create
+// legs is actionable: its own 502 code with fixed copy naming the remedy.
+// The match is the console-side SDK text (`[rpc] <gateway rawMessage>`); a
+// reworded gateway message or any non-create RPC stays the generic 502.
+describe('credentialed L4-only classification (#212)', () => {
+  const l4OnlyText = () =>
+    "credentialed endpoint 'github.com:443' in rule 'agent-allow' uses L4-only; configure L7 inspection or explicitly set allow_uninspected_credentials: true";
+
+  it('createAgentSandbox throws the credentialed-L4-only refusal -> credential_rule_l4_only 502, one create, no delete', async () => {
+    const deleteAndWait = vi.fn(async () => {});
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', l4OnlyText());
+        }),
+        deleteAndWait,
+      },
+    });
+    const err = (await runtime.start(makeAgent()).catch((e: unknown) => e)) as AgentRuntimeError;
+    expect(err).toMatchObject({ code: 'credential_rule_l4_only', httpStatus: 502 });
+    expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(1);
+    expect(deleteAndWait).not.toHaveBeenCalled();
+    // The fixed copy never embeds the gateway's text (invariant 3).
+    expect(err.message).not.toContain('github.com');
+    expect(err.message).not.toContain('agent-allow');
+  });
+
+  it('a recreate whose post-bump create is refused -> the same code and status', async () => {
+    const deleteAndWait = vi.fn(async () => {});
+    const bumpGeneration = vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', l4OnlyText());
+        }),
+        deleteAndWait,
+      },
+      bumpGeneration,
+    });
+    await expect(runtime.recreate(makeAgent())).rejects.toMatchObject({
+      code: 'credential_rule_l4_only',
+      httpStatus: 502,
+    });
+    expect(deleteAndWait).toHaveBeenCalledTimes(1);
+    expect(bumpGeneration).toHaveBeenCalledTimes(1);
+  });
+
+  it('startSandbox throwing the same text on the stopped->start path stays agent_runtime_failed 502', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'stopped' })),
+        startSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', l4OnlyText());
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+      httpStatus: 502,
+    });
+  });
+
+  it('the same words without the [rpc] code stay agent_runtime_failed', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new Error(l4OnlyText());
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+      httpStatus: 502,
+    });
+  });
+});
+
 describe('statusMap', () => {
   it('issues a single listSandboxes call with the kind label selector', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
@@ -2008,6 +2217,7 @@ describe('AgentRuntimeError', () => {
     'agent_runtime_failed',
     'agent_runtime_timeout',
     'agent_env_invalid',
+    'credential_rule_l4_only',
   ];
 
   it.each(codes)('%s never embeds the cause message in .message (CWE-209)', (code) => {

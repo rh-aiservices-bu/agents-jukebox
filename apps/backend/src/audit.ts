@@ -6,13 +6,16 @@
 // `req.headers`, cookies, session tokens, tickets, credential/env values,
 // free-text rejection reasons or a whole Agent/config object — names, keys,
 // ids, counts, booleans and outcomes only; `AuditValue` makes an accidental
-// object a compile error. Success only: call it after the commit and
-// immediately before the success return; never on a 4xx/5xx refusal, never
-// inside a compensating-rollback branch (the ONE documented exception is a
-// committed revoke whose live apply failed — see AUDIT_EVENTS.networkRevoke).
-// Reserved keys (`audit`, `event`) are written last so a malformed field can
-// never forge them; never pass `actor`/`actorName`/`admin` in `fields` (they
-// would shadow the binding). The two exempt unsafe routes are
+// object a compile error. Committed only: call it after the commit and
+// before the committed operation's final return — on the success path, or on
+// a committed-then-502 path whose live half failed (`network.revoke` names
+// it in `applied`; `agent.config` in `outcome: 'live-apply-failed'`;
+// `agent.recreate` in `outcome: 'create-failed'` — ADR-015 amendment
+// 2026-11-27, #263). A refusal that committed nothing emits nothing; never
+// inside a compensating-rollback branch. Reserved keys (`audit`, `event`) are
+// written last so a malformed field can never forge them; never pass
+// `actor`/`actorName`/`admin` in `fields` (they would shadow the binding).
+// The two exempt unsafe routes are
 // `POST /api/auth/logout` and `POST /api/agents/:id/term/ticket`.
 // `__tests__/audit-coverage.test.ts` is the arbiter that every unsafe /api
 // route maps to exactly one event or an exemption.
@@ -58,8 +61,10 @@ export type AuditValue = string | number | boolean | readonly string[] | null | 
 /** The ONE audit emitter (#194). The actor is not passed here: it lives on
  *  the gate's child logger binding and pino merges it into every record.
  *  Reserved keys are written last so a malformed field cannot forge an event
- *  name or clear the flag. Call it after the commit, immediately before the
- *  success return — never on a refusal or a compensating rollback. */
+ *  name or clear the flag. Call it after the commit, before the committed
+ *  operation's final return — the success path, or a committed-then-502 path
+ *  whose live half failed (ADR-015 amendment 2026-11-27); never on a refusal
+ *  or a compensating rollback. */
 export function auditWrite(
   req: FastifyRequest,
   event: AuditEvent,

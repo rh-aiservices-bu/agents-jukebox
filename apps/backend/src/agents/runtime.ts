@@ -326,7 +326,8 @@ export type AgentRuntimeErrorCode =
   | 'sandbox_name_conflict'
   | 'agent_runtime_failed'
   | 'agent_runtime_timeout'
-  | 'agent_env_invalid';
+  | 'agent_env_invalid'
+  | 'credential_rule_l4_only'; // #212 — create legs only: start (absent) / recreate
 
 const HTTP_STATUS_BY_CODE: Record<AgentRuntimeErrorCode, 409 | 500 | 502 | 504> = {
   agent_busy: 409,
@@ -335,6 +336,7 @@ const HTTP_STATUS_BY_CODE: Record<AgentRuntimeErrorCode, 409 | 500 | 502 | 504> 
   agent_runtime_failed: 502,
   agent_runtime_timeout: 504,
   agent_env_invalid: 500,
+  credential_rule_l4_only: 502,
 };
 
 // Fixed, never the gateway/Kubernetes message (CWE-209, as in #79) — the
@@ -347,6 +349,8 @@ const MESSAGE_BY_CODE: Record<AgentRuntimeErrorCode, string> = {
   agent_runtime_failed: 'the agent runtime operation failed',
   agent_runtime_timeout: 'the agent runtime operation timed out',
   agent_env_invalid: 'the agent environment could not be composed',
+  credential_rule_l4_only:
+    'the gateway refuses credentialed rules for hosts it has not been configured to inspect; an administrator must enable L7 inspection or set allow_uninspected_credentials for the host',
 };
 
 export class AgentRuntimeError extends Error {
@@ -366,6 +370,21 @@ export class AgentRuntimeError extends Error {
 
 function isWaitDeletedTimeout(err: unknown): boolean {
   return err instanceof Error && /timed out waiting for sandbox '.*' to delete/.test(err.message);
+}
+
+/** #212 — the gateway's credentialed-L4-only refusal on the create legs. The
+ *  gateway owns this text; SDK 0.1.5 formats it as `[rpc] <rawMessage>`
+ *  (dist/errors.js:21,68), so the match is on the console-side SdkError. Both
+ *  clauses are required — a reworded message degrades to the generic 502,
+ *  never a guess. The text is never echoed (invariant 3): it rides err.cause
+ *  into the request log only. */
+function isCredentialRuleL4Only(err: unknown): boolean {
+  return (
+    errorCode(err) === 'rpc' &&
+    err instanceof Error &&
+    err.message.includes('uses L4-only') &&
+    err.message.includes('allow_uninspected_credentials')
+  );
 }
 
 /** Maps any thrown SDK/gateway error to an `AgentRuntimeError`. */
@@ -410,7 +429,13 @@ export interface AgentRuntime {
   statusMap(): Promise<Map<string, SandboxSummary>>;
   start(agent: Agent): Promise<AgentStatus>;
   stop(agent: Agent): Promise<AgentStatus>;
-  recreate(agent: Agent): Promise<{ agent: Agent; status: AgentStatus }>;
+  // #263 — the route's commit signal: invoked with the bumped generation
+  // after the bump commits and before `createSandbox`. A pre-bump throw
+  // (missing row, ownership, delete timeout, lock expiry) never calls it.
+  recreate(
+    agent: Agent,
+    onCommitted?: (generation: number) => void,
+  ): Promise<{ agent: Agent; status: AgentStatus }>;
   remove(agent: Agent): Promise<void>;
   // #86 — live-applies the composed network policy to the running sandbox
   // (S11 Q2: additions and removals apply live). Throws
@@ -728,7 +753,14 @@ export function createAgentRuntime(deps: {
     // #224 — the create legs' one classification + observability point: the
     // leftover-workload-Pod class is warned (sandbox name + fixed class only,
     // never the gateway's text) and then mapped like any other error.
+    // #212 — the gateway's credentialed-L4-only refusal is actionable (the
+    // fixed copy names the deploy-config remedy), so it gets its own code
+    // here and only here: `mapError` also serves stop/delete, whose bodies
+    // must not adopt a create-leg class.
     const mapCreateError = (err: unknown): AgentRuntimeError => {
+      if (isCredentialRuleL4Only(err)) {
+        return new AgentRuntimeError('credential_rule_l4_only', err);
+      }
       if (isWorkloadPodUidMismatch(err)) {
         console.warn(
           `agent create: ${agent.sandboxName}: a workload Pod from an earlier sandbox ` +
@@ -915,7 +947,10 @@ export function createAgentRuntime(deps: {
   // #179 — locked; the HARD re-check runs FIRST, before deleteAndWait
   // (deleting a sandbox whose row is gone is the orphan direction), and
   // the bump's own undefined → AgentNotFoundError stays as the second net.
-  async function recreate(agent: Agent): Promise<{ agent: Agent; status: AgentStatus }> {
+  async function recreate(
+    agent: Agent,
+    onCommitted?: (generation: number) => void,
+  ): Promise<{ agent: Agent; status: AgentStatus }> {
     return withLock(agent.id, async () => {
       const fresh = await store.getAgentWithShares(agent.id);
       if (fresh === undefined) {
@@ -936,6 +971,7 @@ export function createAgentRuntime(deps: {
       if (bumped === undefined) {
         throw new AgentNotFoundError();
       }
+      onCommitted?.(bumped.generation);
       const status = await createSandbox(bumped);
       return { agent: bumped, status };
     });
@@ -1110,9 +1146,9 @@ export function createAgentRuntime(deps: {
         invalidateStatusMapCache();
       }
     },
-    recreate: async (agent) => {
+    recreate: async (agent, onCommitted) => {
       try {
-        return await recreate(agent);
+        return await recreate(agent, onCommitted);
       } finally {
         invalidateStatusMapCache();
       }

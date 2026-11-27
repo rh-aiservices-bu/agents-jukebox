@@ -74,11 +74,6 @@ export interface PresenceCollectorDeps {
    *  the column-scoped manifest writer. */
   packs: Readonly<Record<Harness, CompiledPresencePack>>;
   getAgentHarness: (agentId: string) => Promise<Harness | undefined>;
-  /** #198 — the harness's effective argv[0] (the catalog row's non-empty
-   *  `defaultCommand`, else the compiled `HARNESS_CLI` word), resolved once
-   *  per manifest sweep beside `getAgentHarness` (no cache). The counter
-   *  below is a log annotation only, never precedence. */
-  getHarnessCommand: (harness: Harness) => Promise<string>;
   upsertManifest: (
     agentId: string,
     m: { state: 'idle' | 'working' | 'blocked' },
@@ -242,8 +237,8 @@ const MANIFEST_SNIPPET = [
 /** The parsed evidence exec output: one section per live pane. */
 interface PaneCapture {
   paneId: string;
-  /** `pane_current_command` — the harness-CLI annotation only (never
-   *  precedence). */
+  /** `pane_current_command` — the `shell_panes` diagnostic only (never
+   *  precedence, never a harness compare since #262). */
   command: string;
   paneTitle: string;
   bottomLines: string[];
@@ -761,12 +756,6 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
       deps.log('presence: manifest skipped; no pack', { agentId, harness });
       return;
     }
-    // #198 — the pane-command annotation follows the catalog's effective
-    // argv[0], not the compiled word: a renamed CLI must still count as the
-    // harness pane. One read per sweep (no cache, Decision addendum 2). A
-    // rejection is the manifest tier's existing failure: the caller's
-    // try/catch logs `manifest collection failed` and the tick continues.
-    const harnessCommand = await deps.getHarnessCommand(harness);
     const nonce = randomNonce();
     let result: { exitCode: number | null; truncated: boolean; stdout: Buffer };
     try {
@@ -814,11 +803,9 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
     }
     const verdicts: PresenceVerdict[] = [];
     const matchedRules: string[] = [];
-    let harnessPanes = 0;
     let shellPanes = 0;
     let bytes = 0;
     for (const capture of captures) {
-      if (capture.command === harnessCommand) harnessPanes += 1;
       // Review r2 HIGH — the shell-command exclusion is REVERTED: in
       // this launch model EVERY agent pane carries `bash` as
       // pane_current_command (the multi-command wrapper, no job
@@ -848,7 +835,6 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
       deps.log('presence: manifest all panes abstained; no write', {
         agentId,
         panes: captures.length,
-        harness_panes: harnessPanes,
         shell_panes: shellPanes,
         abstained: verdicts.filter((v) => v === null).length,
         bytes,
@@ -862,7 +848,6 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
         agentId,
         fallback: 'default_known_agent_idle_fallback',
         panes: captures.length,
-        harness_panes: harnessPanes,
         shell_panes: shellPanes,
         bytes,
       });
@@ -874,7 +859,6 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
       verdict,
       rules: matchedRules,
       panes: captures.length,
-      harness_panes: harnessPanes,
       shell_panes: shellPanes,
       bytes,
     });

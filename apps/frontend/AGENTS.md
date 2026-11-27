@@ -43,7 +43,10 @@
   `AGENT_ADMIN_VIEW` — `authenticatedApi()` defaults `GET /api/agents` to
   the empty `{ agents, total, truncated }` envelope),
   `renderWithProviders.tsx` (wraps a component in the full
-  provider stack plus a location probe for route assertions).
+  provider stack plus a location probe for route assertions — it answers
+  `/api/health` itself, `{ health: 'failed' }` to fail it, and answers every
+  other path from the `fetch` mock installed *before* render, else a
+  `route_not_found` 404, so a stub-less test never reaches the network).
 - PatternFly 6 rules: `pf-v6-` class prefix only, semantic `--pf-t--`
   tokens only, never hardcoded colors; spacing and typography come from PF
   utilities/tokens, except a fixed layout constant PF offers no utility for
@@ -81,8 +84,10 @@
   unexpected close or mint failure runs the exponential-backoff
   reconnect state machine (1 s base, doubling, capped at 15 s, 5
   attempts; the budget resets only after a socket stays open 15 s —
-  output, resizes and keystrokes never count, #152) before giving up
-  with a manual Reconnect button; a live `4403` instead shows the
+  output, resizes and keystrokes never count, #152; a recovered
+  automatic attach clears the reconnecting banner on its first output
+  frame, #159) before giving up with a manual Reconnect button; a live
+  `4403` instead shows the
   access-removed notice (unshared or deleted) with no Reconnect, while a
   mint-time 404 keeps the generic not-shared copy (#225). In production
   the backend serves the built SPA (single image).

@@ -204,6 +204,15 @@ export interface AgentRouteDeps {
   };
 }
 
+// #212 — the gateway refused a create because a credentialed host sat in an
+// L4-only rule. Fixed copy naming the deploy-config remedy; the gateway's own
+// message never reaches the body (invariant 3). No DELETE entry: only
+// `createSandbox` classifies this code.
+const CREDENTIAL_RULE_L4_ONLY: AgentErrorBody = agentError(
+  'credential_rule_l4_only',
+  'the gateway refuses credentialed rules for hosts it has not been configured to inspect; an administrator must enable L7 inspection or set allow_uninspected_credentials for the host',
+);
+
 // #80 — maps every AgentRuntimeError code to its fixed {code, message, httpStatus}
 // body (never the gateway's own message, R7). A non-runtime error is
 // rethrown so the route's errorHandler takes it (the existing 500 path).
@@ -214,6 +223,7 @@ const RUNTIME_ERROR_BODY: Record<AgentRuntimeError['code'], ReturnType<typeof ag
   agent_runtime_failed: AGENT_RUNTIME_FAILED,
   agent_runtime_timeout: AGENT_RUNTIME_TIMEOUT,
   agent_env_invalid: AGENT_ENV_INVALID,
+  credential_rule_l4_only: CREDENTIAL_RULE_L4_ONLY,
 };
 
 // D10/blueprint §3 wiring: DELETE's 502/504 specifically say "… the agent
@@ -1196,6 +1206,14 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
                 'agent config PUT: bumpConfigVersion after a failed live apply failed',
               );
             });
+            // #263 — the stored write landed, the live half did not: one line
+            // after the compensating bump and before the 502 (ADR-015
+            // amendment 2026-11-27). Count only, never the hosts array.
+            auditWrite(req, AUDIT_EVENTS.agentConfig, {
+              agentId: req.params.id,
+              allowedHosts: config.allowedHosts.length,
+              outcome: 'live-apply-failed',
+            });
             return sendRuntimeError(req, reply, outcome.error);
           }
           if (outcome.kind === 'applied') {
@@ -1728,8 +1746,13 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // start site's comment carries the shared out-of-lock race note).
       const replied = await ensureAgentPvc(req, reply, lookup.agent);
       if (replied) return; // the ensure already answered
+      // #263 — the recreate's commit signal; only a committed generation may
+      // audit a create failure (ADR-015 amendment 2026-11-27).
+      let committedGeneration: number | undefined;
       try {
-        const { agent, status } = await runtime.recreate(lookup.agent);
+        const { agent, status } = await runtime.recreate(lookup.agent, (generation) => {
+          committedGeneration = generation;
+        });
         auditWrite(req, AUDIT_EVENTS.agentRecreate, { agentId: req.params.id, status });
         return reply.code(202).send(toAgentDetail(agent, lookup.role, lookup.shares, status));
       } catch (err) {
@@ -1740,6 +1763,13 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         // generation bump's UPDATE already moved `updated_at`, and the 202
         // body is the bumped row).
         await stampUpdatedAt(req, req.params.id);
+        if (committedGeneration !== undefined) {
+          auditWrite(req, AUDIT_EVENTS.agentRecreate, {
+            agentId: req.params.id,
+            generation: committedGeneration,
+            outcome: 'create-failed',
+          });
+        }
         return sendRuntimeError(req, reply, err);
       }
     },

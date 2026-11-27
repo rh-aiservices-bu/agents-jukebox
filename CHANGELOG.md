@@ -10,6 +10,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- docs: the two ratified ADR amendments are written — ADR-012 records that
+  the console never enables or pre-flights gateway credential admission
+  (#212: create-legs-only `502 credential_rule_l4_only` on both gateway
+  message clauses, fixed copy, gateway text log-only, no escape hatch or
+  probe, the operator remedy in `deployment.md`) and ADR-013 records the
+  single theme source (`useTheme()` in `App`, `ThemeContext`'s
+  non-throwing `'light'` default, `readTerminalTheme()` at flip time,
+  in-place `term.options.theme`); `status.md` marks both ratified.
+- docs: `status.md` rewritten for M18 — the milestone's nine issue rows,
+  its gate and browser/live evidence, the M18 live rows added to the #268
+  release gate, the residuals and the owner actions; `overview.md` now
+  states the delivered terminal theming (#260), the banner/reconnect split
+  (#159), the agent page's store-truth probe (#187) and the clean
+  sharing-draft rule (#137); `overall-plan.md`'s M18 row and Phase 4
+  naming match the milestone split, and `lessons.md` gains the Helm 4
+  lint and gateway L4-only credential facts (M18 wrap-up sync).
 - docs: `status.md` and `overall-plan.md` now match the 2026-11-27 project
   audit — M18, M19-a/b/c and M20 with their issue sets, #249 (M19-a) and
   #112/#113 shipping in 0.6.0, the M16/M17 live rows as the #268 release
@@ -22,9 +38,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `harness_in_use` refusal plus the boot-seed semantics (#199, M17).
 - audit trail: every unsafe `/api` route emits exactly one structured
   `audit` line on its success path, after its mutation commits — 25 events,
-  two exemptions (`/api/auth/logout`, `/term` ticket mint; two agent routes
-  that commit and then answer 502 before their success path emit nothing
-  today — #263), the acting user bound on the request's child logger by the
+  two exemptions (`/api/auth/logout`, `/term` ticket mint; the two agent
+  routes that commit and then answer 502 before their success path
+  emitted nothing at M17 — #263 adds their failure lines in M18), the
+  acting user bound on the request's child logger by the
   auth gate (`actor`, `actorName`, `admin`);
   `harnesses.updated_by` (migration `017`) exposed as `updatedBy` on the
   admin list and shown on the catalog card; a route↔event coverage test
@@ -135,6 +152,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- terminal: the xterm pane now follows the console's light/dark theme. Its
+  palette is an `ITheme` resolved from PatternFly 6 tokens for the applied
+  `pf-v6-theme-dark` class (no colour literals — ADR-013), and a toggle
+  rewrites `term.options.theme` in place, so the emulator, its scrollback and
+  the socket are never recreated; the M17 "Terminal colors are dark-only
+  today" note is gone (#260, M18).
 - administration, frontend: the remaining admin/quota UI lows are cleared
   (#189, M17). A failed quota save keeps the typed draft (the section no
   longer reloads) and carries a fixed sentence instead of the backend's
@@ -258,6 +281,40 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- dev: `turbo.json`'s `dev` task now passes the exported `DATABASE_*`,
+  `AUTH_*` and `OPENSHELL_*` variables plus `PORT`, `LOG_LEVEL` and
+  `VITE_*` through turbo's `passThroughEnv` (dry-run verified with turbo
+  2.11.7), so strict mode no longer drops the documented local-recipe
+  variables (#103); the host-run confirmation is still pending (owner
+  row). CI gains a chart `helm lint` leg
+  (`infra/dev-install/lib/chart-lint.test.sh`) and Dependabot now covers
+  the pnpm workspace, GitHub Actions and the Dockerfile base image (#267,
+  M18).
+- term: a recovered automatic attach clears the terminal's "Connection
+  lost — reconnecting" banner on the first output frame of the current
+  socket generation, so the pane stops claiming a retry after it has
+  reattached; the retry budget still resets only on the 15 s stability
+  window (#159, M18).
+- agents: the agent page now reconciles its loaded detail with the polling
+  store instead of only painting the live status over it, so a deleted agent
+  (or one whose share was revoked) no longer keeps rendering a usable page
+  whose every action 404s (#187, M18). Once the list has loaded clean, an id
+  missing from it — including beyond the #183 cap — earns exactly one detail
+  re-read, and a stored `name`/`role` drift refreshes the detail too; a `404`
+  lands on "Agent not found", a `200` on the missing-id path writes
+  nothing (the name/role drift path applies the fresh detail), and a
+  transient list error or a failed probe never blanks a page. Keyed on
+  derived primitives, so one request per store transition, not per poll.
+- audit trail: the config PUT's failed live apply and the recreate's failed
+  create after the generation bump now emit their `agent.config` /
+  `agent.recreate` `audit` line — with `outcome: 'live-apply-failed'` /
+  `'create-failed'`, after the commit and before the 502 — while a refused
+  mutation still emits nothing (#263, M18).
+- presence: the presence collector no longer re-reads the catalog
+  `defaultCommand` on every manifest sweep, so an unusable stored value falls
+  back with exactly one warning per `/term` bootstrap instead of one per sweep
+  per running agent, and the never-matching `harness_panes` pane-command
+  annotation is removed (#262, M18).
 - administration: the harness catalog's `harness_in_use` delete refusal now
   names the only possible remedies — delete the referencing agents or disable
   the harness. An agent's harness is fixed at create time, so "move them" was
@@ -421,6 +478,23 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   check step answered with misleading per-item failures (missing
   cluster-admin, missing storage classes) against whatever default
   session `oc` picked up (#95, M11).
+- ui: four agent-console lows and an offline test baseline (#137, M18). A
+  *clean* sharing draft now follows the server's share list when it changes
+  elsewhere (renames still keep an unsaved draft), so Save can no longer
+  offer to overwrite another writer's change; deleting the last agent moves
+  focus to the empty state's Create agent button instead of `<body>`; the
+  delete confirmation focuses Cancel rather than PatternFly's Close button;
+  and `renderWithProviders` answers `/api/health` itself (new
+  `{ health: 'failed' }` option) while delegating every other path to the
+  `fetch` mock installed before render — else a `route_not_found` 404 — so a
+  stub-less test's provider stack stays offline, and tests using
+  `renderWithProviders` print no ECONNREFUSED lines.
+- start/recreate: a credentialed shared-provider host that the gateway
+  refuses because the rule is L4-only now answers `502 credential_rule_l4_only`
+  with a fixed remedy sentence (previously a bare `502 agent_runtime_failed`
+  that the console rendered as "Unexpected error"); the Start and Restart
+  toasts show the copy, and `deployment.md` documents the gateway-side
+  prerequisite (#212, M18).
 
 ### Upgrade notes
 

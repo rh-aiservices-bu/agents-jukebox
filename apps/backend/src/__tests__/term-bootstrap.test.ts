@@ -684,6 +684,28 @@ describe('agentBootstrapRecipe (#81, D7)', () => {
     }
   });
 
+  it('an unusable stored value falls back with exactly one warn per bootstrap (#262)', () => {
+    const warn = vi.fn();
+    const recipe = agentBootstrapRecipe('agent-0123456789abc', 'ccbox', ['bash'], { warn });
+    expect(recipe.at(-1) ?? '').toContain('trap : INT; claude;');
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      { harness: 'ccbox', reason: 'shell-command' },
+      expect.stringContaining('defaultCommand unusable'),
+    );
+    // The over-long-word rejection is the same single warn, the `invalid` reason.
+    const warnInvalid = vi.fn();
+    const invalid = agentBootstrapRecipe('agent-0123456789abc', 'ccbox', ['x'.repeat(65)], {
+      warn: warnInvalid,
+    });
+    expect(invalid.at(-1) ?? '').toContain('trap : INT; claude;');
+    expect(warnInvalid).toHaveBeenCalledTimes(1);
+    expect(warnInvalid).toHaveBeenCalledWith(
+      { harness: 'ccbox', reason: 'invalid' },
+      expect.any(String),
+    );
+  });
+
   it('a reserved word or builtin never reaches command position (#198 r2/r3)', () => {
     for (const word of ['while', 'exit', 'echo', 'mapfile', 'readarray']) {
       const script = agentBootstrapRecipe('agent-0123456789abc', 'ccbox', [word]).at(-1) ?? '';

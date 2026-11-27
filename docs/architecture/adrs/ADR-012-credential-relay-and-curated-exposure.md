@@ -12,7 +12,9 @@ provider profile governs connect-time egress; the console ceiling
 checks are load-bearing enforcement) · **amended 2026-11-21** (§
 Amendment: agent delete releases its relayed credentials, #176) ·
 **amended 2026-11-23** (§ Amendment: credential DELETE lock join, #235;
-approved-rule revoke, #193; live admin ceiling push, #192) · verification
+approved-rule revoke, #193; live admin ceiling push, #192) · **amended
+2026-11-27** (§ Amendment: the console never enables or pre-flights
+gateway credential admission, #212) · verification
 remains open for 10.6/10.7 (#112, #113)
 
 ## Context
@@ -625,3 +627,73 @@ Decision:
   `errorCode` (non-secret identifiers) — the 502 body is the fixed
   `credential_delete_failed`, and the helper has no logger at all. The
   route's auth surface is unchanged (invariant 4).
+
+## Amendment 2026-11-27 — the console never enables or pre-flights gateway credential admission (#212)
+
+Context: the console composes every composed sandbox host (baseline,
+typed, shared-provider, approved) as an L4-only endpoint in the
+`agent-allow` rules (`protocol: ''`), and a credential's hosts stay
+provenance — never a composed rule (§ Amendment 2026-11-11, #177). The
+gateway then refuses a create whose composed policy pairs an L4-only
+rule with a credential for that host, and the console cannot see the
+gateway's inspection configuration or stand in for it.
+
+Decision:
+
+- **The console admits the provider attach and never composes the
+  escape hatch.** Attaching a shared provider, or relaying a
+  credential, whose host is also credentialed answers 200; the refusal
+  arrives on the next create leg — a start of an absent sandbox, or a
+  recreate. No composed sandbox rule carries
+  `allow_uninspected_credentials`, and no credential is admitted or
+  refused on the basis of a host's inspection state. (The
+  `github-https` provider profile's own
+  `allow_uninspected_credentials` flag governs that profile's endpoint,
+  not the composed rule.)
+- **Never pre-flight admission.** The console does not probe the
+  gateway to learn whether a host is inspectable: the check would need
+  a real sandbox create, would widen the write surface before any
+  commit, and would still read a configuration the console does not
+  own.
+- **Admission is an operator act.** L7 inspection, or the
+  `allow_uninspected_credentials` escape hatch, is gateway
+  configuration the operator sets per the gateway's own policy
+  reference — documented in `deployment.md` § Credentialed hosts and
+  L4-only rules (#212) — never by the console and never in chart
+  values.
+- **The create legs alone classify the refusal.** `mapCreateError` —
+  not `mapError`, which also serves stop and delete — maps it to
+  `502 credential_rule_l4_only` with one fixed remedy sentence naming
+  both remedies. Both stable message clauses are required (`uses
+  L4-only` and `allow_uninspected_credentials`) on the console-side SDK
+  error (`rpc` code), never on a gateway log line: a reworded gateway
+  message degrades to the generic `502 agent_runtime_failed`, never a
+  guess.
+- **The gateway's own text never reaches the client.** It rides
+  `err.cause` into the request log only; the body is the fixed
+  sentence (invariant 3, CWE-209). The SPA surfaces the server copy
+  verbatim for that code — Start and restart share the one
+  `mapLifecycleError` branch — so exactly one wording exists.
+
+Rejected:
+
+- **Silently setting `allow_uninspected_credentials` on the composed
+  rule.** It is the security-sensitive escape hatch the gateway
+  requires to be explicitly approved; a user's create must not grant it
+  on that user's behalf, and the console cannot know which hosts need
+  it.
+- **Probing admission before the attach.** The probe is a create, it
+  reads configuration the console does not own, and it turns a metadata
+  write into a sandbox lifecycle operation.
+- **Echoing the gateway's message to the client.** It is gateway-owned
+  and unstable, and invariant 3 / CWE-209 keep it out of the body.
+
+Consequences: L4-only + credentialed is a documented deployment
+prerequisite — on such a deployment every create leg of that agent is
+refused until an operator changes the gateway policy or the provider is
+detached, and the console's 502 names the remedy. The actionable answer
+depends on the gateway keeping its two message clauses; a rewording
+degrades to the generic 502, still sanitized. The
+composer-approval/operator surface — showing composed credentialed
+rules and letting an operator approve them — remains a follow-up, not
+part of this amendment.
