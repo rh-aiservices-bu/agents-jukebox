@@ -10,6 +10,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- docs: the two ratified ADR amendments are written — ADR-012 records that
+  the console never enables or pre-flights gateway credential admission
+  (#212: create-legs-only `502 credential_rule_l4_only` on both gateway
+  message clauses, fixed copy, gateway text log-only, no escape hatch or
+  probe, the operator remedy in `deployment.md`) and ADR-013 records the
+  single theme source (`useTheme()` in `App`, `ThemeContext`'s
+  non-throwing `'light'` default, `readTerminalTheme()` at flip time,
+  in-place `term.options.theme`); `status.md` marks both ratified.
 - docs: `status.md` rewritten for M18 — the milestone's nine issue rows,
   its gate and browser/live evidence, the M18 live rows added to the #268
   release gate, the residuals and the owner actions; `overview.md` now

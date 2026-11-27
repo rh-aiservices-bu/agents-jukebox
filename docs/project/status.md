@@ -258,12 +258,14 @@ Both #112 and #113 ship in 0.6.0.
   (`PUT /api/agents/:id/shared-providers`'s unguarded version bump before
   the audit; the config PUT's post-commit read on its 200 path) — bugs
   under the ADR-015 rule, not sanctioned exceptions.
-- **ADR amendments proposed, awaiting owner ratification:** ADR-012 (the
-  #212 L4-only refusal: create-legs-only classification, both substrings
-  required, fixed console copy, gateway text only in `err.cause`) and
-  ADR-013 (one theme source: `useTheme()` in `App`, the deliberate
-  non-throwing `'light'` default, `readTerminalTheme()` at read time,
-  in-place `term.options.theme`). Not written until the owner ratifies.
+- **ADR amendments ratified and written (2026-11-27):** ADR-012's #212
+  amendment (create-legs-only classification on both gateway message
+  clauses, fixed console copy, gateway text log-only, no escape hatch and
+  no pre-flight, the operator remedy in `deployment.md`) and ADR-013's
+  theme amendment (`useTheme()` in `App` as the only state owner,
+  `ThemeContext`'s deliberate non-throwing `'light'` default,
+  `readTerminalTheme()` at flip time, in-place `term.options.theme`). The
+  composer-approval/operator policy surface remains a follow-up.
 - **Accepted M17 residuals:** the audit trail is log lines, not a table
   (no UI history; reading means the log pipeline, and `LOG_LEVEL` above
   `info` silently disables it); `actorName` is the session username
