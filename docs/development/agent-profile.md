@@ -266,7 +266,7 @@ Creating this profile does not activate paid models in the current session.
 - **Full gate (Full):** `pnpm -r typecheck && pnpm -r test` from the root,
   sequentially, plus lint on changed paths (`CONTRIBUTING.md` § Quality
   gate is authoritative).
-- **Infra completeness (Helm changes):** `helm lint infra/helm/agents-jukebox`,
+- **Infra completeness (Helm changes):** `helm lint infra/helm/agents-jukebox --set console.image.tag=test`,
   `helm template` renders, values documented in `docs/architecture/`.
 - **Completeness layers:** for a docs/config change — every referencing file
   updated (grep the changed symbol), no stale links. For code — shared

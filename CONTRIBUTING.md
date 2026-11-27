@@ -77,12 +77,12 @@ The gate is the contract for every change. Run it locally before pushing and it 
   - `pnpm dedupe --check`
 - Docs: `pnpm exec markdownlint-cli2 '**/*.md'` and keep all doc links resolving.
 - Scoped (iterate fast): `pnpm -C apps/frontend typecheck && pnpm -C apps/frontend test` (same for `apps/backend`); recursive: `pnpm -r typecheck && pnpm -r test`.
-- Helm: `helm lint infra/helm/agents-jukebox` and `helm template agents-jukebox infra/helm/agents-jukebox` (must render 1 Deployment + 1 StatefulSet (`<release>-postgresql`, volumeClaimTemplate `data`) + 2 Services (console, postgresql) + the `route.name` Route — edge TLS, no `spec.host` — + the shared-env ConfigMap + ServiceAccount/Role/RoleBinding + the `postgresql.networkPolicy.enabled` NetworkPolicy `<release>-postgresql` (default on; absent with `postgresql.enabled=false` or the value `false`); `templates/NOTES.txt` renders on `helm install`/`upgrade`, e.g. `helm install agents-jukebox infra/helm/agents-jukebox --dry-run=client`). `--set postgresql.enabled=false,postgresql.externalUrlSecret.name=x` renders no PostgreSQL objects (external database); setting both or neither fails the render.
+- Helm: `helm lint infra/helm/agents-jukebox --set console.image.tag=test` and `helm template agents-jukebox infra/helm/agents-jukebox --set console.image.tag=test` (must render 1 Deployment + 1 StatefulSet (`<release>-postgresql`, volumeClaimTemplate `data`) + 2 Services (console, postgresql) + the `route.name` Route — edge TLS, no `spec.host` — + the shared-env ConfigMap + ServiceAccount/Role/RoleBinding + the `postgresql.networkPolicy.enabled` NetworkPolicy `<release>-postgresql` (default on; absent with `postgresql.enabled=false` or the value `false`); `templates/NOTES.txt` renders on `helm install`/`upgrade`, e.g. `helm install agents-jukebox infra/helm/agents-jukebox --set console.image.tag=test --dry-run=client`). The chart has no safe default image, so `console.image.tag` is `required` — every invocation names one; a bare `helm lint` reports the missing value instead of linting the real chart (an error on Helm 3, a load-time warning on Helm 4) and any render fails without it. `--set postgresql.enabled=false,postgresql.externalUrlSecret.name=x` renders no PostgreSQL objects (external database); setting both or neither fails the render.
 - Dev servers: `pnpm dev` (turbo, persistent) — frontend on 5173, backend on 3000, both bound `0.0.0.0` (reachable from the host at `host.containers.internal`). Output is teed to `logs/frontend.log` and `logs/backend.log` (gitignored) — tail them for live logs. The Vite dev server proxies `/api` and `/term/` (websocket; the trailing
   slash matters — Vite matches proxy keys by prefix, so a bare `/term` key
   would also capture any `/term…` SPA route) to `VITE_BACKEND_URL`
   (default `http://localhost:3000`).
-- **Local PostgreSQL**: `podman run -d --name aj-postgres -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=agents_jukebox -p 127.0.0.1:5432:5432 docker.io/library/postgres:16`; then `export DATABASE_URL=postgresql://postgres@127.0.0.1:5432/agents_jukebox` in the backend's shell (see **Until #103 lands** below) — the backend refuses to start without it. Integration tests: create a second database (`podman exec aj-postgres createdb -U postgres agents_jukebox_test`) and run `TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/agents_jukebox_test pnpm -C apps/backend test`.
+- **Local PostgreSQL**: `podman run -d --name aj-postgres -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=agents_jukebox -p 127.0.0.1:5432:5432 docker.io/library/postgres:16`; then `export DATABASE_URL=postgresql://postgres@127.0.0.1:5432/agents_jukebox` in the shell that runs `pnpm dev` — the backend refuses to start without it. Integration tests: create a second database (`podman exec aj-postgres createdb -U postgres agents_jukebox_test`) and run `TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/agents_jukebox_test pnpm -C apps/backend test`.
 - **Local Keycloak login** (#74): the backend also refuses to start without
   `AUTH_*` env. Minimum for local dev against a real realm:
   `AUTH_ISSUER` (the realm's issuer URL — `http://` only accepted for a
@@ -103,7 +103,7 @@ The gate is the contract for every change. Run it locally before pushing and it 
   **`AUTH_PUBLIC_URL` is the browser's origin, not the backend's own
   port** — under local dev that is `http://localhost:5173` (the Vite
   dev server the browser actually loads the SPA from; export it in the
-  backend's shell, see **Until #103 lands** below), never
+  shell that runs `pnpm dev`), never
   `http://localhost:3000` (the backend). It drives two things that both
   break if it names the wrong origin: the CSRF Origin check in
   `apps/backend/src/auth/plugin.ts` (the gate compares it against the
@@ -125,15 +125,32 @@ The gate is the contract for every change. Run it locally before pushing and it 
   `http://localhost:5173` — `http:` is accepted only on a loopback host.
   `AUTH_ISSUER` stays the realm's `https://` issuer.
 
-  **Until #103 lands**: `pnpm dev` (turbo strict env) does not pass
-  `DATABASE_URL` or `AUTH_*` to the backend; run `pnpm -C packages/shared
-  build`, then `pnpm -C apps/backend dev` and `pnpm -C apps/frontend dev`
-  in two shells, with the variables above exported in the backend's
-  shell.
+  **Turbo env passthrough**: `pnpm dev` passes the exported `DATABASE_*`,
+  `AUTH_*` and `OPENSHELL_*` variables plus `PORT`, `LOG_LEVEL` and
+  `VITE_*` through turbo's `passThroughEnv` (`turbo.json`); turbo strict
+  mode drops every other variable, so export them in the shell that runs
+  `pnpm dev`.
 
   See `docs/architecture/keycloak-configuration.md` for setting up the
   realm/client and `docs/architecture/deployment.md` § Console login for
   the production chart-value equivalents.
+
+- **Local OpenShell gateway**: the backend refuses to boot without
+  `OPENSHELL_GATEWAY` and the two PEM **file paths**
+  `OPENSHELL_CLIENT_CERT` / `OPENSHELL_CLIENT_KEY`; `OPENSHELL_CA_CERT`
+  (path) and `OPENSHELL_WORKSPACE` (default `default`) are optional.
+  Export them in the shell that runs `pnpm dev` like the rest. Real values
+  for a working terminal are the cert/key/CA the `openshell` CLI writes
+  under `~/.config/openshell/gateways/<name>/mtls/{ca.crt,tls.crt,tls.key}`
+  (recorded in `docs/project/lessons.md`), with
+  `OPENSHELL_GATEWAY=https://127.0.0.1:18080` behind
+  `kubectl -n <ns> port-forward svc/openshell 18080:8080`. For a
+  **DB/auth-only smoke** the paths only have to name readable, non-empty
+  files — nothing else is validated and the SDK connects lazily, so boot
+  succeeds and gateway RPCs fail at use. Against the OIDC-enabled dev
+  gateway, gateway calls additionally need the optional
+  `OIDC_ISSUER`/`OIDC_CLIENT_ID`/`OIDC_CLIENT_SECRET_PATH` triple (all
+  three or none).
 
 ## Versioning
 

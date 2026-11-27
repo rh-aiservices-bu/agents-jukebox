@@ -94,7 +94,14 @@ Added 2026-10-22 after the AgentOps workshop review
   the upstream Agent Sandbox controller stays the dev-cluster pin, the
   Red Hat build is the recorded alternative.
 
-## After 0.4.0 (2026-11-21)
+## Phase 4 — Releasable platform (2026-11-21 → 0.6.0)
+
+Phase 4 began with the 0.4.0 release (2026-11-21) and is the phase that
+takes the 0.4.0 agent portal to a 0.6.0 release: reliability and
+credential/policy integrity first (M13–M15), then identity/session
+security and administration depth (M16–M17), console UX correctness with
+the OpenShell 0.1.10 upgrade and harness depth (M18–M19), and finally
+hardening and the release (M19-c, M20).
 
 Phase 3 closed with the 0.4.0 release; **0.5.0** (2026-11-23) released its
 successor, **M13 — Agent reliability** (GitHub milestone #15), and
@@ -139,6 +146,10 @@ then. #227 stays upstream-filed with #230 as the fallback; #229 waits on
 it. Issues #188 and #160 were closed on 2026-11-27 (the first was the same
 race #207 fixed, the second no longer reproduces — see #227). LICENSE and
 SECURITY.md wait until the repository goes public.
+
+**Phase 4 closes when M20 (#18) closes**: 0.6.0 on `main` — the release PR,
+the tag and the release image — with the #268 live gate passed, the #269
+back-merge done and the #270 checklist complete.
 
 ## Later (coarse, will change)
 

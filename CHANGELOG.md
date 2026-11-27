@@ -264,6 +264,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- dev: `pnpm dev` now passes the exported `DATABASE_*`, `AUTH_*` and
+  `OPENSHELL_*` variables plus `PORT`, `LOG_LEVEL` and `VITE_*` through
+  turbo's `passThroughEnv`, so the documented local recipe boots the
+  backend against PostgreSQL instead of failing on the missing
+  `DATABASE_URL` (#103); CI gains a chart `helm lint` leg
+  (`infra/dev-install/lib/chart-lint.test.sh`) and Dependabot now covers
+  the pnpm workspace, GitHub Actions and the Dockerfile base image (#267,
+  M18).
 - term: a recovered automatic attach clears the terminal's "Connection
   lost — reconnecting" banner on the first output frame of the current
   socket generation, so the pane stops claiming a retry after it has
