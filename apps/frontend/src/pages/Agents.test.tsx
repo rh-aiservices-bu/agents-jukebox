@@ -235,9 +235,7 @@ describe('Agents page', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Harness' }));
     fireEvent.click(
-      within(await screen.findByRole('listbox', { name: 'Harnesses', hidden: true })).getByText(
-        'ompbox',
-      ),
+      within(await screen.findByRole('listbox', { name: 'Harnesses' })).getByText('ompbox'),
     );
     handlers['POST /api/agents'] = { status: 201, body: created };
     handlers['GET /api/agents'] = {
@@ -290,6 +288,26 @@ describe('Agents page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
     await screen.findByText('demo deleted');
     expect(screen.queryByText('demo')).not.toBeInTheDocument();
+    await vi.waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Create agent' })),
+    );
+  });
+
+  // #137 — the header Create button unmounts with the list, so the empty
+  // state's Create button is the only survivor to take focus.
+  it('delete flow: deleting the last agent focuses the empty-state Create agent button (#137)', async () => {
+    const owned = toSummary(AGENT_OWNED);
+    const handlers = authenticatedApi(undefined, {
+      'GET /api/agents': { status: 200, body: { agents: [owned], total: 1, truncated: false } },
+    });
+    stubApi(handlers);
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('demo');
+    fireEvent.click(screen.getByRole('button', { name: 'Delete demo' }));
+    handlers[`DELETE /api/agents/${owned.id}?deleteData=false`] = { status: 204 };
+    handlers['GET /api/agents'] = { status: 200, body: { agents: [], total: 0, truncated: false } };
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await screen.findByText('No agents yet');
     await vi.waitFor(() =>
       expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Create agent' })),
     );

@@ -471,10 +471,12 @@ export function AgentPage() {
           {canManage && (
             <Tab eventKey="sharing" title={<TabTitleText>Sharing</TabTitleText>}>
               {/* `AgentSharingTab` re-seeds its own `savedGrants` baseline
-                  whenever `agent.shares` changes server-side (quality review
-                  L6); it is NOT remounted here on a rename, because a `key`
-                  remount would also discard an unsaved sharing draft (review
-                  r2 N2). */}
+                  whenever `agent.shares` changes server-side, and a *clean*
+                  draft follows the new list too so Save cannot overwrite a
+                  change made elsewhere (quality review L6, #137); an unsaved
+                  draft is kept. It is NOT remounted here on a rename, because
+                  a `key` remount would also discard an unsaved sharing draft
+                  (review r2 N2). */}
               <AgentSharingTab
                 agent={agent}
                 currentSub={user?.sub}

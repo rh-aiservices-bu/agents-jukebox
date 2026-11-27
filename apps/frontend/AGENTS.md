@@ -43,7 +43,10 @@
   `AGENT_ADMIN_VIEW` — `authenticatedApi()` defaults `GET /api/agents` to
   the empty `{ agents, total, truncated }` envelope),
   `renderWithProviders.tsx` (wraps a component in the full
-  provider stack plus a location probe for route assertions).
+  provider stack plus a location probe for route assertions — it answers
+  `/api/health` itself, `{ health: 'failed' }` to fail it, and answers every
+  other path from the `fetch` mock installed *before* render, else a
+  `route_not_found` 404, so a stub-less test never reaches the network).
 - PatternFly 6 rules: `pf-v6-` class prefix only, semantic `--pf-t--`
   tokens only, never hardcoded colors; spacing and typography come from PF
   utilities/tokens, except a fixed layout constant PF offers no utility for

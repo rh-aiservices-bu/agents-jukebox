@@ -48,7 +48,13 @@ export function DeleteAgentModal({ agent, onClose, onDeleted }: DeleteAgentModal
   };
 
   return (
-    <Modal variant="small" isOpen onClose={onClose} aria-labelledby="delete-agent-title">
+    <Modal
+      variant="small"
+      isOpen
+      onClose={onClose}
+      aria-labelledby="delete-agent-title"
+      elementToFocus="#delete-agent-cancel"
+    >
       <ModalHeader title="Delete agent?" labelId="delete-agent-title" titleIconVariant="warning" />
       <ModalBody>
         <Content component={ContentVariants.p}>
@@ -78,7 +84,7 @@ export function DeleteAgentModal({ agent, onClose, onDeleted }: DeleteAgentModal
         >
           Delete
         </Button>
-        <Button variant="link" onClick={onClose}>
+        <Button id="delete-agent-cancel" variant="link" onClick={onClose}>
           Cancel
         </Button>
       </ModalFooter>

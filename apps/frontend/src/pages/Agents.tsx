@@ -129,8 +129,11 @@ export function Agents() {
   // The deleted card's own "Delete <name>" button (the modal's opener) is
   // gone once `refresh()` drops it, so PF's FocusTrap has nothing of its
   // own to restore focus to and it falls back to `document.body`
-  // (verify-82-r2 L2). Send focus somewhere sensible instead.
+  // (verify-82-r2 L2). Send focus somewhere sensible instead: the header
+  // Create button, or — when that deleted the last agent — the empty state's
+  // Create button, the only one still mounted (#137).
   const createButtonRef = useRef<HTMLButtonElement>(null);
+  const emptyCreateButtonRef = useRef<HTMLButtonElement>(null);
 
   // #195 — the admin owner filter: store the trimmed exact sub (or clear).
   const applyFilter = () => {
@@ -295,7 +298,11 @@ export function Agents() {
             </EmptyStateBody>
             <EmptyStateFooter>
               <EmptyStateActions>
-                <Button variant="primary" onClick={() => setIsCreateOpen(true)}>
+                <Button
+                  ref={emptyCreateButtonRef}
+                  variant="primary"
+                  onClick={() => setIsCreateOpen(true)}
+                >
                   Create agent
                 </Button>
               </EmptyStateActions>
@@ -361,11 +368,20 @@ export function Agents() {
                 : { variant: 'success', title: `${name} deleted` },
             );
             setPendingDelete(null);
-            void refresh();
-            // Deferred past this render: the modal (and its FocusTrap) is
-            // still mounted here and would steal focus straight back the
-            // moment it unmounts if this ran synchronously.
-            setTimeout(() => createButtonRef.current?.focus(), 0);
+            void refresh().then(() => {
+              // Two defers for one reason each: `refresh()` resolves only
+              // after `load()` set the store snapshot, but React commits the
+              // new list (and swaps the refs above) a task later; and the
+              // modal's FocusTrap restores focus to <body> as it unmounts, so
+              // a synchronous call would be stolen. With an admin owner
+              // filter and zero agents the *filtered* empty state renders and
+              // has no Create button — the optional chain is a no-op and
+              // focus stays on the body, accepted rather than adding a third
+              // control.
+              window.setTimeout(() => {
+                (createButtonRef.current ?? emptyCreateButtonRef.current)?.focus();
+              }, 0);
+            });
           }}
         />
       )}

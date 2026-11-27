@@ -105,4 +105,13 @@ describe('DeleteAgentModal', () => {
     expect(onClose).toHaveBeenCalled();
     expect(mock).not.toHaveBeenCalled();
   });
+
+  // #137 — the safe action takes initial focus, so Tab moves into the dialog
+  // instead of starting at PF's Close button.
+  it('initial focus lands on Cancel, not the Close button (#137)', async () => {
+    render(<DeleteAgentModal agent={agent} onClose={vi.fn()} onDeleted={vi.fn()} />);
+    await vi.waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Cancel' })),
+    );
+  });
 });

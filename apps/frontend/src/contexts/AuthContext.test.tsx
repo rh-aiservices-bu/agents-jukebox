@@ -241,8 +241,7 @@ describe('AuthProvider', () => {
 
   it('never calls /api/auth/* while the health check keeps failing', async () => {
     const mock = stubApi({});
-    renderWithProviders(<AuthProbe />);
-    await waitFor(() => expect(mock).toHaveBeenCalledWith('/api/health', expect.anything()));
+    renderWithProviders(<AuthProbe />, { health: 'failed' });
     // Give the connection loop (maxWaitMs=20 in renderWithProviders) time to give up.
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(screen.getByTestId('status')).toHaveTextContent(/^loading$/);

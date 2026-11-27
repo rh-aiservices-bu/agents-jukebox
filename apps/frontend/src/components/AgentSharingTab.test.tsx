@@ -13,6 +13,18 @@ function agentWithShares(shares: AgentDetail['shares']): AgentDetail {
   return { ...AGENT_OWNED, shares };
 }
 
+// `rerender` replaces the whole render root, so each call wraps the component
+// in the same provider stack `renderWithProviders` would.
+function tab(a: AgentDetail) {
+  return (
+    <NotificationProvider>
+      <MemoryRouter>
+        <AgentSharingTab agent={a} currentSub={ME_USER.sub} onSaved={vi.fn()} />
+      </MemoryRouter>
+    </NotificationProvider>
+  );
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
 });
@@ -170,15 +182,6 @@ describe('AgentSharingTab', () => {
     const agent = agentWithShares([
       { principalType: 'user', principal: 'user-9', grantedBy: ME_USER.sub, createdAt: 'now' },
     ]);
-    // `rerender` replaces the whole render root, so each call wraps the
-    // component in the same provider stack `renderWithProviders` would.
-    const tab = (a: AgentDetail) => (
-      <NotificationProvider>
-        <MemoryRouter>
-          <AgentSharingTab agent={a} currentSub={ME_USER.sub} onSaved={vi.fn()} />
-        </MemoryRouter>
-      </NotificationProvider>
-    );
     const { rerender } = render(tab(agent));
     fireEvent.change(screen.getByLabelText('Share with: user sub'), {
       target: { value: 'pending-user' },
@@ -195,6 +198,28 @@ describe('AgentSharingTab', () => {
     expect(screen.getByText('pending-user')).toBeInTheDocument();
     expect(screen.getByText('user-9')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Save sharing' })).toBeEnabled();
+  });
+
+  // #137 — a clean draft follows the server's list, so Save cannot offer to
+  // overwrite a change another writer made.
+  it('a clean draft re-seeds when the shares change elsewhere (#137)', () => {
+    const agent = agentWithShares([
+      { principalType: 'user', principal: 'user-9', grantedBy: ME_USER.sub, createdAt: 'now' },
+    ]);
+    const { rerender } = render(tab(agent));
+    expect(screen.getByRole('button', { name: 'Save sharing' })).toBeDisabled();
+
+    rerender(
+      tab(
+        agentWithShares([
+          { principalType: 'user', principal: 'user-9', grantedBy: ME_USER.sub, createdAt: 'now' },
+          { principalType: 'user', principal: 'user-10', grantedBy: ME_USER.sub, createdAt: 'now' },
+        ]),
+      ),
+    );
+
+    expect(screen.getByText('user-10')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save sharing' })).toBeDisabled();
   });
 
   it('Save PUTs the exact shares body and calls onSaved', async () => {

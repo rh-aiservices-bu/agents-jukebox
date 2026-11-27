@@ -446,6 +446,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   check step answered with misleading per-item failures (missing
   cluster-admin, missing storage classes) against whatever default
   session `oc` picked up (#95, M11).
+- ui: four agent-console lows and an offline test baseline (#137, M18). A
+  *clean* sharing draft now follows the server's share list when it changes
+  elsewhere (renames still keep an unsaved draft), so Save can no longer
+  offer to overwrite another writer's change; deleting the last agent moves
+  focus to the empty state's Create agent button instead of `<body>`; the
+  delete confirmation focuses Cancel rather than PatternFly's Close button;
+  and `renderWithProviders` answers `/api/health` itself (new
+  `{ health: 'failed' }` option) while delegating every other path to the
+  `fetch` mock installed before render — else a `route_not_found` 404 — so a
+  stub-less test's provider stack stays offline, and tests using
+  `renderWithProviders` print no ECONNREFUSED lines.
 
 ### Upgrade notes
 
