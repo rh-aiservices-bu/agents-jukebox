@@ -129,7 +129,10 @@ The gate is the contract for every change. Run it locally before pushing and it 
   `AUTH_*` and `OPENSHELL_*` variables plus `PORT`, `LOG_LEVEL` and
   `VITE_*` through turbo's `passThroughEnv` (`turbo.json`); turbo strict
   mode drops every other variable, so export them in the shell that runs
-  `pnpm dev`.
+  `pnpm dev`. A dry run verified the six patterns expand; the host-run
+  confirmation of #103 (a `pnpm dev` that boots the backend against
+  PostgreSQL with these variables exported) is still pending — an owner
+  row, so treat the recipe as untested end to end until it is recorded.
 
   See `docs/architecture/keycloak-configuration.md` for setting up the
   realm/client and `docs/architecture/deployment.md` § Console login for

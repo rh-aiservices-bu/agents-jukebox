@@ -11,18 +11,21 @@ the SPA.
 ## What it is
 
 - **Console** — a Fastify backend serving the React 19 + PatternFly 6 SPA;
-  it owns every `/api/*` route and the `/term/<name>` websocket, and it
+  it owns every `/api/*` route and the `/term/:agentId` websocket, and it
   enforces the authorization the UI cannot be trusted to perform.
-- **PostgreSQL** — the store for agents, shares, the harness catalog and
-  audit rows; migrations run at boot.
+- **PostgreSQL** — the store for agents, shares and the harness catalog
+  (with `harnesses.updated_by` provenance); migrations run at boot. The
+  audit trail is structured log lines, not a table (ADR-015).
 - **Helm chart** — `infra/helm/agents-jukebox` deploys the console
   Deployment, the PostgreSQL StatefulSet, the Services, the Route and the
   PostgreSQL NetworkPolicy.
 - **OpenShell gateway** — sandboxes are created, started and stopped
   through `@nvidia/openshell-sdk`; the console never creates pods itself.
-- **Keycloak** — the OIDC code flow; every API route and websocket upgrade
-  requires the session, and the backend authorizes each agent operation
-  against owner, shares and the admin group.
+- **Keycloak** — the OIDC code flow; every authenticated API route and the
+  `/term` websocket upgrade require the session (`/api/health`,
+  `/api/ready` and `/api/auth/*` are the only exemptions), and the backend
+  authorizes each agent operation against owner, shares and the admin
+  group.
 
 ## Run it locally
 

@@ -273,11 +273,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
-- dev: `pnpm dev` now passes the exported `DATABASE_*`, `AUTH_*` and
-  `OPENSHELL_*` variables plus `PORT`, `LOG_LEVEL` and `VITE_*` through
-  turbo's `passThroughEnv`, so the documented local recipe boots the
-  backend against PostgreSQL instead of failing on the missing
-  `DATABASE_URL` (#103); CI gains a chart `helm lint` leg
+- dev: `turbo.json`'s `dev` task now passes the exported `DATABASE_*`,
+  `AUTH_*` and `OPENSHELL_*` variables plus `PORT`, `LOG_LEVEL` and
+  `VITE_*` through turbo's `passThroughEnv` (dry-run verified with turbo
+  2.11.7), so strict mode no longer drops the documented local-recipe
+  variables (#103); the host-run confirmation is still pending (owner
+  row). CI gains a chart `helm lint` leg
   (`infra/dev-install/lib/chart-lint.test.sh`) and Dependabot now covers
   the pnpm workspace, GitHub Actions and the Dockerfile base image (#267,
   M18).
@@ -292,7 +293,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   whose every action 404s (#187, M18). Once the list has loaded clean, an id
   missing from it — including beyond the #183 cap — earns exactly one detail
   re-read, and a stored `name`/`role` drift refreshes the detail too; a `404`
-  lands on "Agent not found", a `200` leaves the page as it was, and a
+  lands on "Agent not found", a `200` on the missing-id path writes
+  nothing (the name/role drift path applies the fresh detail), and a
   transient list error or a failed probe never blanks a page. Keyed on
   derived primitives, so one request per store transition, not per poll.
 - audit trail: the config PUT's failed live apply and the recreate's failed

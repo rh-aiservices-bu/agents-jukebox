@@ -36,7 +36,11 @@ is the event vocabulary and the actor, not a new store.
 
 ## Decision
 
-- **One line per committed mutation, after the commit.** `apps/backend/src/audit.ts`
+- **One line per audited route, after its commit.** Every audited route
+  writes its `audit` line after the commit, on its success path or on its
+  committed-then-502 path (Amendment below). A post-commit failure that
+  pre-empts the line is a bug (#275), not a sanctioned exception.
+  `apps/backend/src/audit.ts`
   owns the vocabulary: `AUDIT_EVENTS` — 25 dotted event names, one per unsafe
   `/api` route minus the two exemptions. `auditWrite(req, event, fields)` emits
   `{ audit: true, event, …target fields }` at `info` with `msg: 'audit'`.
@@ -45,8 +49,8 @@ is the event vocabulary and the actor, not a new store.
   or a whole entity cannot reach a line (invariant 3). Reserved keys
   (`audit`, `event`) are written last so a malformed field can never forge
   them.
-- **After the commit.** A refused write emits nothing;
-  its 4xx answer and existing warn/error lines stand. A committed revoke
+- **After the commit.** A refusal that committed nothing emits nothing;
+  its answer and its existing warn/error lines stand. A committed revoke
   whose live apply failed still audits (`network.revoke`): the stored row is
   deleted before the compose/apply, so the revocation is durable even when
   sandbox still holds the rule — the first committed mutation that audits

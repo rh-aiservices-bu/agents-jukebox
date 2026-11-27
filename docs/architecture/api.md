@@ -7,12 +7,14 @@ absent or invalid; see [`overview.md`](overview.md#console-authentication)).
 Unsafe methods (`POST`, `PATCH`, `PUT`, `DELETE`) additionally need
 `Origin` equal to `AUTH_PUBLIC_URL`, or `Sec-Fetch-Site: same-origin`
 when no `Origin` header is sent (403 `origin_mismatch` otherwise). Every
-unsafe route emits exactly one structured `audit` line once its mutation
-commits — on its success path, or on a committed-then-502 path
+audited unsafe route writes exactly one structured `audit` line after its
+commit — on its success path, or on a committed-then-502 path
 (`network.revoke`; the config PUT's failed live apply; the recreate's failed
-create after the generation bump). The vocabulary is 25 events plus the two
-documented exemptions (logout, term-ticket mint); a refused write emits
-nothing; see [`overview.md`](overview.md#audit-logging).
+create after the generation bump). A post-commit failure that pre-empts the
+line is a bug (#275), not a sanctioned exception. The vocabulary is 25
+events plus the two documented exemptions (logout, term-ticket mint); a
+refusal that committed nothing emits nothing; see
+[`overview.md`](overview.md#audit-logging).
 
 Every non-2xx response has the body `{ "error": { "code": "...",
 "message": "..." } }`. Agent ids are lowercase UUIDs
@@ -572,7 +574,13 @@ request waited for the lock, #179); 403 `agent_owner_required`; 400
 values — ADR-012); 409 `agent_busy` (another lifecycle/config operation
 held this agent's lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; the request's
 queued work is CANCELLED, not deferred — the config write never runs
-after the 409, and a retry starts fresh — #179); 500.
+after the 409, and a retry starts fresh — #179); 502
+`agent_runtime_failed` — a compose failure (pre-commit: nothing is
+stored, applied or audited) or a failed live apply (the stored write
+stands and the 502 audits `outcome: 'live-apply-failed'`); the live apply
+renders through `sendRuntimeError`, whose shared `mapError` mapping also
+defines 409 `agent_busy` and 504 `agent_runtime_timeout` for the
+lifecycle RPCs; 500.
 
 ### `DELETE /api/agents/:id?deleteData=true|false`
 
@@ -1138,7 +1146,9 @@ admin registry writes themselves never bump agent config rows.
 The attach cannot pre-flight the gateway's credential admission: a
 declared host that is also credentialed and that the gateway has not
 been configured to inspect is admitted here (200) and refused at the
-next start or recreate with `502 credential_rule_l4_only` (see
+next **create leg** — a start of an absent sandbox, or a recreate — with
+`502 credential_rule_l4_only`; a start of a stopped sandbox resumes it
+without recomposing, so it does not re-check the admission (see
 [§ Credentialed hosts and L4-only rules (#212)](deployment.md#credentialed-hosts-and-l4-only-rules-212)).
 
 Success: 200 `AgentSharedProvidersResponse` — a fresh read of attached +

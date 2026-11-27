@@ -27,7 +27,7 @@ One namespace `$NS` holds:
   off by default in the chart, turned on by dev-install —
   `storageQuota.*`, #139) — one image
   `quay.io/rh-aiservices-bu/agents-jukebox:<tag>` serving `/api/*`, the
-  `/term/<name>` websocket and the built SPA (SPA fallback for other GET
+  `/term/:agentId` websocket and the built SPA (SPA fallback for other GET
   paths, hashed `/assets/*` cached immutable, `index.html` `no-cache`).
   Values live under `console.*`; a stale `backend.*`/`frontend.*` overlay
   fails the render.
@@ -719,8 +719,10 @@ unchanged.
 
 ## Credentialed hosts and L4-only rules (#212)
 
-The console composes every agent host as an L4-only endpoint in the `agent-allow` rules
-(`protocol: ''`, `apps/backend/src/gateway/client.ts:90-124`). The gateway refuses
+The console composes every composed sandbox host (baseline, typed, shared-provider, approved) as
+an L4-only endpoint in the `agent-allow` rules
+(`protocol: ''`, `apps/backend/src/gateway/client.ts:90-124`); a typed credential source's hosts
+are collected for provenance but never composed into a rule (#177). The gateway refuses
 credential-bearing traffic on a rule it cannot inspect unless the endpoint explicitly sets
 `allow_uninspected_credentials: true` — a security-sensitive escape hatch the gateway requires to be
 explicitly approved (`@nvidia/openshell-sdk@0.1.5` `sandbox_pb.d.ts`, field 25).

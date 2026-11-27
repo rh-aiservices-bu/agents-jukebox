@@ -4,16 +4,18 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-27 (M18 wrap-up sync). **0.5.0 is the released version**
+Updated: 2026-11-27 (M18 drift corrections). **0.5.0 is the released version**
 (`main` @ `cac6ae0a`, tag `v0.5.0`); the version surfaces stay there until
 M20. `dev` @ `57e34210` (= `origin/dev`, the post-M17 docs merge).
 **M18 — Console UX correctness** (milestone #21) is complete on
-`milestone/m18-console-ux` — nine issue squashes plus the docs-sync and
-a one-line `turbo.json` format fix (11 commits),
+`milestone/m18-console-ux` — nine issue squashes plus the docs sync, the
+commit-count fix, the one-line `turbo.json` format fix and these drift
+corrections (13 commits),
 cut from `dev` @ `57e34210`, not pushed, no PR, not merged. **M17** is
 merged into `dev` (`afc138a2`) and its milestone is closed (8/8); **M16**
 is merged (`5fdc183b`) and unreleased. The M16, M17 and M18 live rows are
-the 0.6.0 release gate, #268.
+the 0.6.0 release gate, #268 — the M18 rows are posted on #268
+(comment, 2026-11-27).
 
 ## M18 — done on the branch
 
@@ -23,10 +25,10 @@ the 0.6.0 release gate, #268.
 | #262 | Presence: the collector no longer re-reads the catalog `defaultCommand` per sweep (the `getHarnessCommand` dep and the `index.ts` `effectiveHarnessArgv` wiring are gone), so an unusable stored value falls back with exactly one warning per `/term` bootstrap; the never-matching `harness_panes` pane-command counter is retired (`shell_panes` and the byte/pane counts stay). ADR-010 dated amendment plus `api.md`/`overview.md` corrections | `cb28343d` |
 | #106 | UI shell lows, test-only: guards pin that the `auth_error` strip is skipped for a `//`-leading pathname (`history.replaceState` would throw a SecurityError) and that logout never redirects for a non-http(s) `endSessionUrl` (`javascript:`, `ftp:`, `http://`); the PF 6.6.1 collapsed-`Drawer` `inert` React warning is recorded in `lessons.md` as upstream noise and is not filtered. No product change | `e98a4fcc` |
 | #159 | `Terminal` clears a `reconnecting` banner on the first output frame of the current socket generation, through a functional `setStatus` that can never overwrite a newer exit/closed/error state; the retry budget still resets only on the 15 s `RECONNECT_STABLE_MS` window, so a redraw proves usability, never stability | `3695f2ee` |
-| #187 | The agent page reconciles its loaded detail with the polling store instead of only painting live status over it: once the list has loaded clean, an id absent from it (deleted, unshared, or beyond the #183 cap) or a drifted `name`/`role` earns exactly one detail re-read, keyed on derived primitives (one request per store transition, not per poll). A 404 lands on "Agent not found", a 200 leaves the page as it was, and a transient list error or failed probe never blanks a usable page | `7bfc352f` |
-| #137 | Agents UI lows: a *clean* sharing draft follows the server's share list when it changes content elsewhere (renames keep an unsaved draft; no conflict dialog) so Save cannot overwrite another writer's change; deleting the last agent moves focus to the empty state's Create button instead of `<body>`; the delete modal focuses Cancel, not PatternFly's Close; `renderWithProviders` answers `/api/health` itself (new `{ health: 'failed' }` option) and sends every other path to the `fetch` mock installed before render, else a `route_not_found` 404, so no test reaches the network. #274 filed for a pre-existing `AgentSharedProvidersSection.test.tsx` ECONNREFUSED stderr | `52729b3e` |
+| #187 | The agent page reconciles its loaded detail with the polling store instead of only painting live status over it: once the list has loaded clean, an id absent from it (deleted, unshared, or beyond the #183 cap) or a drifted `name`/`role` earns exactly one detail re-read, keyed on derived primitives (one request per store transition, not per poll). A 404 lands on "Agent not found", a 200 on the missing-id path writes nothing while the name/role drift path applies the fresh detail, and a transient list error or failed probe never blanks a usable page | `7bfc352f` |
+| #137 | Agents UI lows: a *clean* sharing draft follows the server's share list when it changes content elsewhere (renames keep an unsaved draft; no conflict dialog) so Save cannot overwrite another writer's change; deleting the last agent moves focus to the empty state's Create button instead of `<body>`; the delete modal focuses Cancel, not PatternFly's Close; `renderWithProviders` answers `/api/health` itself (new `{ health: 'failed' }` option) and sends every other path to the `fetch` mock installed before render, else a `route_not_found` 404, so tests using `renderWithProviders` make no network attempt. #274 filed for a pre-existing `AgentSharedProvidersSection.test.tsx` ECONNREFUSED stderr (that file does not use the wrapper) | `52729b3e` |
 | #263 | The two committed-then-502 routes now audit after the commit: `PUT /api/agents/:id/config` emits `agent.config` with `outcome: 'live-apply-failed'` and the committed host count after the compensating bump, before the 502; `runtime.recreate` takes an `onCommitted(generation)` signal (after the `bumped === undefined` check, before `createSandbox`) and the route emits `agent.recreate` with `outcome: 'create-failed'` and the generation only when the bump committed. ADR-015 amendment; vocabulary 25 and coverage 27 (25 + 2 exemptions) unchanged | `21fc8b12` |
-| #267 | Docs/repository hygiene: Phase 4 defined in `overall-plan.md`; a root `README.md`; Dependabot for the pnpm workspace (GitHub Packages registry entry), GitHub Actions and the Dockerfile; `infra/dev-install/lib/chart-lint.test.sh` (tagged lint + render, plus the bare-chart negative proofs) rides the existing dev-install test loop; `turbo.json` `dev.passThroughEnv` passes `DATABASE_*`, `AUTH_*`, `OPENSHELL_*`, `PORT`, `LOG_LEVEL` and `VITE_*`, with CONTRIBUTING and the agent profile updated — closes #103. Measured on Helm 4.2.2 | `f97d310b` |
+| #267 | Docs/repository hygiene: Phase 4 defined in `overall-plan.md`; a root `README.md`; Dependabot for the pnpm workspace (GitHub Packages registry entry), GitHub Actions and the Dockerfile; `infra/dev-install/lib/chart-lint.test.sh` (tagged lint + render, plus the bare-chart negative proofs) rides the existing dev-install test loop; `turbo.json` `dev.passThroughEnv` passes `DATABASE_*`, `AUTH_*`, `OPENSHELL_*`, `PORT`, `LOG_LEVEL` and `VITE_*`, with CONTRIBUTING and the agent profile updated — the code half of #103; its host-run confirmation is owner action 5. Measured on Helm 4.2.2 | `f97d310b` |
 | #212 | The gateway's L4-only credentialed refusal now answers `502 credential_rule_l4_only` with a fixed remedy sentence (never the gateway text) on the create legs only (`mapCreateError`, not the shared `mapError`), with the SPA `mapLifecycleError` branch so Start and Restart show the copy instead of "Unexpected error"; `deployment.md` documents the gateway-side prerequisite, the SDK-0.1.5 provenance and the profile-vs-composed-rule distinction, `api.md` the code on start/recreate/attach. The both-substring match degrades to the generic 502 on a reword | `cf23a429` |
 
 ### Gate and evidence
@@ -58,7 +60,15 @@ the 0.6.0 release gate, #268.
   row foreground `#151515` / `#ffffff` — exact PF token values; the
   masthead toggle flips the palette in place (no reload, scrollback and
   socket alive, toggle back returns); no "dark-only" copy; console clean
-  except the expected `/term`-mint 404 (the mock has no socket).
+  except the expected `/term`-mint 404 (the mock has no socket; the
+  deployed socket/deep-link half is a #268 row below).
+- Browser focus rows for #137, PASS (`.omp/reports/verify-137-browser.md`,
+  same built-SPA + scratchpad-mock method): the delete modal's initial
+  focus is `Cancel` (not PatternFly's Close), focus lands on the header
+  Create after deleting down to one agent and on the empty state's Create
+  after the last delete, both themes render, and the console stayed clean
+  (no log entries, exceptions or `/term` 404s). The sharing re-seed is
+  unit-covered; #137 has no deployed row.
 - Live L4-only baseline repro for #212, PASS (2026-11-27, `aj-dev`
   deployed pre-#212 console, gateway 0.1.5, port-forward
   `svc/openshell 18080`, CLI 0.1.5 checksum-verified, OIDC device login as
@@ -68,9 +78,14 @@ the 0.6.0 release gate, #268.
   then `POST /api/agents/:id/start` → **502 `agent_runtime_failed` in
   160 ms** with the backend log carrying the gateway's
   `credentialed endpoint 'github.com:443' … uses L4-only` text. The
-  console-side classifier's two substrings match the real message; the
-  post-#212 fixed body + Start/Restart toasts on a deployed console are
-  still the Decision's merge gate (see Owner actions).
+  console-side classifier's two substrings match the real message, so
+  **#212's owner-decided live merge gate is satisfied**: the gateway's
+  L4-only refusal and its exact text were reproduced against the deployed
+  pre-#212 console (bare 502; evidence quoted in
+  `.omp/plans/m18-notes.md`). Only the delivered
+  `502 credential_rule_l4_only` body + Start/Restart toasts need a deploy
+  — the deploy-only #268 row below; the owner is asked to confirm that
+  reading (owner action 3).
 
 ### M18 residuals and deferred verification
 
@@ -82,9 +97,10 @@ the 0.6.0 release gate, #268.
 - #187: the two review lows are non-blocking and test-only (a dropped
   `listGets` helper whose replacement signal is equivalent; the derived
   primitives' placement).
-- #137 item 1 ships unit-only: no UI path at this HEAD hands a *clean*
-  draft a changed share list (`AgentPage` sets `shares` only via
-  `onSaved`), so the two-writer scenario needs a live row. #274 is a
+- #137: the sharing-draft re-seed is unit-covered — no UI path at this
+  HEAD hands a *clean* draft a changed share list (`AgentPage` sets
+  `shares` only via `onSaved`) — and the browser focus rows PASS (gate
+  list above); #137 has no deployed row, so no #268 entry. #274 is a
   pre-existing stderr leak, not a suite failure.
 - #262: `harness_panes` is retired without a replacement; a future
   pane-command annotation needs a positive discriminator (every agent
@@ -93,35 +109,45 @@ the 0.6.0 release gate, #268.
   from documented behavior, not measured. Dependabot needs the
   owner-set registry secret and a post-merge PR observation; `pnpm dev`
   is a host row.
-- #212: the Decision's live row is the post-fix deployed repro (fixed
-  body, Start/Restart toasts, detach → start succeeds) — the baseline
-  repro is done, the post-fix one is not. The operator-facing
+- #212: the Decision's live merge gate is satisfied — the gateway's
+  L4-only refusal and its exact text were reproduced on `aj-dev` against
+  the deployed pre-#212 console (2026-11-27, bare `502
+  agent_runtime_failed`; the gateway's
+  `[rpc] … uses L4-only … allow_uninspected_credentials` line is quoted in
+  `.omp/plans/m18-notes.md`), and the owner is asked to confirm that
+  reading. The delivered `502 credential_rule_l4_only` body + Start/Restart
+  toasts need a deploy: deploy-only #268 row. The operator-facing
   gateway-policy surface stays a follow-up, not M18.
 - #106: no product change; its confirmation gate (one `inert` console
-  line) passed. #260: no residual — fully browser-verified.
+  line) passed. #260: mock browser gate PASS (tokens/flip, no socket); the
+  deployed socket/deep-link row is in the #268 list.
 
-### M18 live rows — now part of the #268 release gate
+### M18 live rows — posted on #268 (comment, 2026-11-27)
 
-Deploy-only rows that join #268 (they need the milestone image and, for
-some, a second principal):
+Deploy-only rows listed on #268 that need the milestone image and, for
+some, a second principal:
 
-1. #262 — no per-sweep `defaultCommand` warning and no `harness_panes`
-   field in the presence logs; a rejected stored value warns once per
-   fresh `/term` bootstrap.
+1. #260 — a real agent terminal (not the mock) in both themes: output
+   present, flip light→dark→light with the palette following and **no
+   buffer loss or emulator recreation**, and a dark-mode deep link that
+   shows the dark palette immediately (no wrong-palette flash). The mock
+   both-theme flip already passed; this is the socket/deep-link half.
 2. #159 — an abnormal drop: the reconnecting banner clears on the first
    output frame of the new socket while the retry budget still spends.
 3. #187 — a second principal deletes the agent or revokes the share while
    the page is open: exactly one detail re-read, then "Agent not found".
-4. #137 — two writers: a clean sharing draft follows the other writer's
-   list; post-delete focus lands on the surviving Create button; the
-   delete modal opens on Cancel.
+4. #262 — no per-sweep `defaultCommand` warning and no `harness_panes`
+   field in the presence logs; a rejected stored value warns once per
+   fresh `/term` bootstrap.
 5. #263 — a real committed-then-502: `agent.config` with
    `outcome: 'live-apply-failed'` and the host count, `agent.recreate`
    with `outcome: 'create-failed'` and the generation; a refused
    mutation emits nothing.
-6. #212 — the deployed milestone image: `502 credential_rule_l4_only`
-   with its fixed sentence, the Start/Restart toast copy, and detach →
-   start succeeds.
+6. #212 — the delivered body on a deployed milestone image:
+   `502 credential_rule_l4_only` with its fixed sentence, the
+   Start/Restart toast copy, and detach → start succeeds. The Decision's
+   live refusal gate is satisfied (repro above); only the delivered body
+   needs the deploy.
 7. The M17 rows (#194's audit line and `updatedBy`, #198's
    `defaultCommand` in a fresh terminal, #199's delete-and-recreate,
    #186's no-op Save and surviving draft, #189's quota toast and running
@@ -130,6 +156,11 @@ some, a second principal):
    port-forward no longer reaches the database, the five operator-route
    surfaces flip to the blocked variant, `deployment.md` § Ingress
    NetworkPolicy).
+
+Not #268 rows: #137 (its browser focus rows and sharing re-seed are
+mock/unit checks), #106 (test-only) and #267 (the host-run `pnpm dev`
+row and the Dependabot observation) — none changes a deployed-image
+behaviour.
 
 ## M17 history — merged and closed
 
@@ -222,7 +253,17 @@ Both #112 and #113 ship in 0.6.0.
 - **Unmilestoned:** #271 tracks running more than one replica — #179's
   in-process locks, the revocation registry and the per-pod socket caps
   keep `replicaCount: 1` (the ticket store is no longer a reason);
-  #274 is the pre-existing frontend test stderr leak.
+  #274 is the pre-existing frontend test stderr leak; #275 tracks the two
+  remaining committed-then-500 shapes that can lose their audit line
+  (`PUT /api/agents/:id/shared-providers`'s unguarded version bump before
+  the audit; the config PUT's post-commit read on its 200 path) — bugs
+  under the ADR-015 rule, not sanctioned exceptions.
+- **ADR amendments proposed, awaiting owner ratification:** ADR-012 (the
+  #212 L4-only refusal: create-legs-only classification, both substrings
+  required, fixed console copy, gateway text only in `err.cause`) and
+  ADR-013 (one theme source: `useTheme()` in `App`, the deliberate
+  non-throwing `'light'` default, `readTerminalTheme()` at read time,
+  in-place `term.options.theme`). Not written until the owner ratifies.
 - **Accepted M17 residuals:** the audit trail is log lines, not a table
   (no UI history; reading means the log pipeline, and `LOG_LEVEL` above
   `info` silently disables it); `actorName` is the session username
@@ -248,11 +289,13 @@ Both #112 and #113 ship in 0.6.0.
 - `pnpm dedupe --check` cannot authenticate in-container
   (`ERR_PNPM_FETCH_401` for `@nvidia/openshell-sdk`); CI's
   registry-token run is the evidence.
-- M18 browser coverage is #260 only (both themes, PASS). #159, #187,
-  #137 and #212 are component/route-tested; their deployed rows are in
-  the #268 list above.
+- M18 browser coverage: #260's mock both-theme gate (PASS) and #137's
+  focus rows (PASS, `.omp/reports/verify-137-browser.md`). #159 and #187
+  are component/route-tested; their deployed rows are in the #268 list
+  above, as is #212's delivered body. #137 has no deployed row.
 - `pnpm dev`'s `passThroughEnv` is host-only; the container guard is
-  `turbo run dev --dry=json`.
+  `turbo run dev --dry=json` (verified: the six patterns expand with the
+  variables exported). The host run itself is owner action 5.
 - Helm in-container is 4.2.2; the chart-lint test's Helm 3 claims are
   reasoned from documented behavior, not measured.
 - The M17 UI was verified against a scratchpad mock, not `aj-dev`; the
@@ -265,9 +308,13 @@ Both #112 and #113 ship in 0.6.0.
 2. Decide on and run the `aj-dev` cleanup left by the #212 repro: delete
    agent `l4-repro-m18`, unregister shared provider `github-l4-repro`
    (the gateway `github` provider stays untouched).
-3. #212's Decision merge gate: deploy the milestone image and reproduce
-   the fixed `502 credential_rule_l4_only` plus the Start/Restart toasts
-   before merge; if it slips, it becomes a #268 row.
+3. #212: confirm the reading that the Decision's live merge gate is
+   satisfied — the gateway's L4-only refusal and its exact text were
+   reproduced on `aj-dev` against the deployed pre-#212 console (bare
+   `502 agent_runtime_failed`; evidence quoted in
+   `.omp/plans/m18-notes.md`) — with the delivered
+   `502 credential_rule_l4_only` body + Start/Restart toasts left as the
+   deploy-only #268 row.
 4. Add `GH_PACKAGES_TOKEN` to the **Dependabot** secret store (Actions
    secrets are invisible to Dependabot) and observe the first Dependabot
    PR after merge.
