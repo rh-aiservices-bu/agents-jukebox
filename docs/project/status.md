@@ -61,14 +61,16 @@ dedupe evidence.
 
 ## What remains before merging
 
-1. **PR #264 — open, owner merges.** The last CI run on the pre-merge head
-   was green (run 45899853741: Quality, Test, `postgres:16` healthy;
-   backend **2080 tests** = the 1928 in-container plus all 152 DB-gated
-   cases — `db-migrate.integration` 8/8 incl. migration `017` apply +
-   idempotent re-run, `harness-store.integration` 8/8 — shared 107,
-   frontend 615; evidence is a PR comment). The branch now merges `dev`
-   @ `0bee8a3e` and the gate was re-run locally after that merge; CI
-   re-runs on the next push.
+1. **PR #264 — open, CI green on the merged head, owner merges.** Run
+   [46018336377](https://github.com/rh-aiservices-bu/agents-jukebox/actions/runs/46018336377)
+   on `e40f3e53` (the `dev` @ `0bee8a3e` merge plus the docs sync): Quality
+   and Test pass, `postgres:16` healthy; shared 107, frontend 615, backend
+   **2080 tests in 69 files, none skipped** (the previous run 45899853741
+   was 1928 + the 152 DB-gated cases). The DB suites include
+   `db-migrate.integration` (migration `017` apply + idempotent re-run) and
+   `harness-store.integration`; `pnpm dedupe --check` passed in CI, which
+   is the evidence the dev container could not produce (no
+   `npm.pkg.github.com` auth there).
 2. **#156 — done** (2026-11-26): the operator CLI read path PASSed with no
    TLS override and the negative control failed with
    `invalid peer certificate: UnknownIssuer`; the sanitized table is on
