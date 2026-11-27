@@ -23,6 +23,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `harnesses.updated_by` (migration `017`) exposed as `updatedBy` on the
   admin list and shown on the catalog card; a route↔event coverage test
   keeps the vocabulary total (#194, M17).
+- docs: spike S10 — Omnigent gap analysis
+  (`docs/project/spikes/S10-omnigent-gap-analysis.md`), a desk spike recorded
+  on 2026-10-12 with the build-vs-adopt verdict (pursue, don't adopt). It had
+  sat on PR #33 since then; only the spike document is landed, and
+  `overall-plan.md` now links to it.
 - chart: optional private CA for an external PostgreSQL (#107, M16). Set
   `postgresql.caSecret.name` (and `.key`, default `ca.crt`) to an existing
   Secret holding the CA that signs the database server certificate; the
