@@ -125,4 +125,5 @@ and #229 (ccbox `done`/`error` presence) waits on it.
 - Per-user sessions inside a shared agent; namespace-per-user tenancy
   using the gateway's `roles_claim=groups` mode.
 - Agent metrics and cost.
-- Omnigent gap analysis (S10, PR #33): pursue, don't adopt.
+- Omnigent gap analysis
+  ([S10](spikes/S10-omnigent-gap-analysis.md)): pursue, don't adopt.
