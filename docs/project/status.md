@@ -4,20 +4,21 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-27 (M18 drift corrections). **0.5.0 is the released version**
+Updated: 2026-11-27 (M18 merged). **0.5.0 is the released version**
 (`main` @ `cac6ae0a`, tag `v0.5.0`); the version surfaces stay there until
-M20. `dev` @ `57e34210` (= `origin/dev`, the post-M17 docs merge).
-**M18 — Console UX correctness** (milestone #21) is complete on
-`milestone/m18-console-ux` — nine issue squashes plus the docs sync, the
-commit-count fix, the one-line `turbo.json` format fix and these drift
-corrections (13 commits),
-cut from `dev` @ `57e34210`, not pushed, no PR, not merged. **M17** is
-merged into `dev` (`afc138a2`) and its milestone is closed (8/8); **M16**
-is merged (`5fdc183b`) and unreleased. The M16, M17 and M18 live rows are
-the 0.6.0 release gate, #268 — the M18 rows are posted on #268
-(comment, 2026-11-27).
+M20. `dev` @ `23afa52a` (= `origin/dev`, the M18 merge).
+**M18 — Console UX correctness** (milestone #21) is **merged into `dev`**
+— [PR #276](https://github.com/rh-aiservices-bu/agents-jukebox/pull/276)
+→ `23afa52a`. The merge carries the nine issue squashes plus the docs
+sync, the commit-count fix, a one-line `turbo.json` format fix, the drift
+corrections and the ADR-012/ADR-013 amendments (14 commits on the
+branch); all ten issues are closed and milestone #21 is closed 10/10.
+**M17** is merged into `dev` (`afc138a2`) and its milestone is closed
+(8/8); **M16** is merged (`5fdc183b`) and unreleased. The M16, M17 and
+M18 live rows are the 0.6.0 release gate, #268 — the M18 rows are posted
+on #268 (comment, 2026-11-27).
 
-## M18 — done on the branch
+## M18 — merged into dev (2026-11-27)
 
 | Issue | Delivered | Commit |
 |---|---|---|
@@ -28,11 +29,17 @@ the 0.6.0 release gate, #268 — the M18 rows are posted on #268
 | #187 | The agent page reconciles its loaded detail with the polling store instead of only painting live status over it: once the list has loaded clean, an id absent from it (deleted, unshared, or beyond the #183 cap) or a drifted `name`/`role` earns exactly one detail re-read, keyed on derived primitives (one request per store transition, not per poll). A 404 lands on "Agent not found", a 200 on the missing-id path writes nothing while the name/role drift path applies the fresh detail, and a transient list error or failed probe never blanks a usable page | `7bfc352f` |
 | #137 | Agents UI lows: a *clean* sharing draft follows the server's share list when it changes content elsewhere (renames keep an unsaved draft; no conflict dialog) so Save cannot overwrite another writer's change; deleting the last agent moves focus to the empty state's Create button instead of `<body>`; the delete modal focuses Cancel, not PatternFly's Close; `renderWithProviders` answers `/api/health` itself (new `{ health: 'failed' }` option) and sends every other path to the `fetch` mock installed before render, else a `route_not_found` 404, so tests using `renderWithProviders` make no network attempt. #274 filed for a pre-existing `AgentSharedProvidersSection.test.tsx` ECONNREFUSED stderr (that file does not use the wrapper) | `52729b3e` |
 | #263 | The two committed-then-502 routes now audit after the commit: `PUT /api/agents/:id/config` emits `agent.config` with `outcome: 'live-apply-failed'` and the committed host count after the compensating bump, before the 502; `runtime.recreate` takes an `onCommitted(generation)` signal (after the `bumped === undefined` check, before `createSandbox`) and the route emits `agent.recreate` with `outcome: 'create-failed'` and the generation only when the bump committed. ADR-015 amendment; vocabulary 25 and coverage 27 (25 + 2 exemptions) unchanged | `21fc8b12` |
-| #267 | Docs/repository hygiene: Phase 4 defined in `overall-plan.md`; a root `README.md`; Dependabot for the pnpm workspace (GitHub Packages registry entry), GitHub Actions and the Dockerfile; `infra/dev-install/lib/chart-lint.test.sh` (tagged lint + render, plus the bare-chart negative proofs) rides the existing dev-install test loop; `turbo.json` `dev.passThroughEnv` passes `DATABASE_*`, `AUTH_*`, `OPENSHELL_*`, `PORT`, `LOG_LEVEL` and `VITE_*`, with CONTRIBUTING and the agent profile updated — the code half of #103; its host-run confirmation is owner action 5. Measured on Helm 4.2.2 | `f97d310b` |
+| #267 | Docs/repository hygiene: Phase 4 defined in `overall-plan.md`; a root `README.md`; Dependabot for the pnpm workspace (GitHub Packages registry entry), GitHub Actions and the Dockerfile; `infra/dev-install/lib/chart-lint.test.sh` (tagged lint + render, plus the bare-chart negative proofs) rides the existing dev-install test loop; `turbo.json` `dev.passThroughEnv` passes `DATABASE_*`, `AUTH_*`, `OPENSHELL_*`, `PORT`, `LOG_LEVEL` and `VITE_*`, with CONTRIBUTING and the agent profile updated — the code half of #103; its host-run confirmation is owner action 3. Measured on Helm 4.2.2 | `f97d310b` |
 | #212 | The gateway's L4-only credentialed refusal now answers `502 credential_rule_l4_only` with a fixed remedy sentence (never the gateway text) on the create legs only (`mapCreateError`, not the shared `mapError`), with the SPA `mapLifecycleError` branch so Start and Restart show the copy instead of "Unexpected error"; `deployment.md` documents the gateway-side prerequisite, the SDK-0.1.5 provenance and the profile-vs-composed-rule distinction, `api.md` the code on start/recreate/attach. The both-substring match degrades to the generic 502 on a reword | `cf23a429` |
 
 ### Gate and evidence
 
+- **Post-merge CI on PR #276** (run
+  [46059792905](https://github.com/rh-aiservices-bu/agents-jukebox/actions/runs/46059792905)):
+  Quality pass; Test pass with `postgres:16` healthy — shared **107**,
+  frontend **649** (42 files), backend **2104 passed in 69 files, none
+  skipped** (1952 in-container + all 152 DB-gated cases). The merge
+  commit's `dev` push run 46061743757 is green.
 - Integrated gate on `cf23a429` (log `logs/gate-212.log`): backend
   typecheck + **56 files / 1952 passed**, **152 DB-gated skips** (2104);
   frontend typecheck + **42 files / 649 passed**. `packages/shared` is
@@ -84,8 +91,8 @@ the 0.6.0 release gate, #268 — the M18 rows are posted on #268
   pre-#212 console (bare 502; evidence quoted in
   `.omp/plans/m18-notes.md`). Only the delivered
   `502 credential_rule_l4_only` body + Start/Restart toasts need a deploy
-  — the deploy-only #268 row below; the owner is asked to confirm that
-  reading (owner action 3).
+  — the deploy-only #268 row below; the owner confirmed that reading at
+  the merge (2026-11-27).
 
 ### M18 residuals and deferred verification
 
@@ -114,8 +121,8 @@ the 0.6.0 release gate, #268 — the M18 rows are posted on #268
   the deployed pre-#212 console (2026-11-27, bare `502
   agent_runtime_failed`; the gateway's
   `[rpc] … uses L4-only … allow_uninspected_credentials` line is quoted in
-  `.omp/plans/m18-notes.md`), and the owner is asked to confirm that
-  reading. The delivered `502 credential_rule_l4_only` body + Start/Restart
+  `.omp/plans/m18-notes.md`), and the owner confirmed that reading at
+  the merge (2026-11-27). The delivered `502 credential_rule_l4_only` body + Start/Restart
   toasts need a deploy: deploy-only #268 row. The operator-facing
   gateway-policy surface stays a follow-up, not M18.
 - #106: no product change; its confirmation gate (one `inert` console
@@ -209,9 +216,8 @@ admin surface for foreign sandboxes.
 
 ## Next
 
-**M18's milestone PR** is the next step (push/PR need the owner's grant):
-the body closes #260, #262, #106, #159, #187, #137, #263, #212, #267,
-and #103; milestone #21 closes with the merge. Then, in order:
+**M18 is merged** (PR #276 → `23afa52a`); milestone #21 is closed
+10/10. Next, in order:
 
 1. **M19-a — OpenShell 0.1.10 & policy** (#22): the upgrade from 0.1.5 to
    0.1.10 first — chart, CLI, SDK (#265) — then the approve-path fix
@@ -297,7 +303,7 @@ Both #112 and #113 ship in 0.6.0.
   above, as is #212's delivered body. #137 has no deployed row.
 - `pnpm dev`'s `passThroughEnv` is host-only; the container guard is
   `turbo run dev --dry=json` (verified: the six patterns expand with the
-  variables exported). The host run itself is owner action 5.
+  variables exported). The host run itself is owner action 2.
 - Helm in-container is 4.2.2; the chart-lint test's Helm 3 claims are
   reasoned from documented behavior, not measured.
 - The M17 UI was verified against a scratchpad mock, not `aj-dev`; the
@@ -305,22 +311,16 @@ Both #112 and #113 ship in 0.6.0.
 
 ## Owner actions
 
-1. Grant the push/PR, review and merge the M18 milestone PR; milestone
-   #21 and #103 close with it.
-2. Decide on and run the `aj-dev` cleanup left by the #212 repro: delete
-   agent `l4-repro-m18`, unregister shared provider `github-l4-repro`
-   (the gateway `github` provider stays untouched).
-3. #212: confirm the reading that the Decision's live merge gate is
-   satisfied — the gateway's L4-only refusal and its exact text were
-   reproduced on `aj-dev` against the deployed pre-#212 console (bare
-   `502 agent_runtime_failed`; evidence quoted in
-   `.omp/plans/m18-notes.md`) — with the delivered
-   `502 credential_rule_l4_only` body + Start/Restart toasts left as the
-   deploy-only #268 row.
-4. Add `GH_PACKAGES_TOKEN` to the **Dependabot** secret store (Actions
+Done at the merge (2026-11-27): the push/PR grant, the merge (PR #276 →
+`23afa52a`), the `aj-dev` repro cleanup (agent `l4-repro-m18` and the
+`github-l4-repro` registration deleted; the gateway `github` provider is
+untouched), and the #212 merge-gate reading confirmed with the delivered
+body left as the deploy-only #268 row.
+
+1. Add `GH_PACKAGES_TOKEN` to the **Dependabot** secret store (Actions
    secrets are invisible to Dependabot) and observe the first Dependabot
    PR after merge.
-5. Run the host `pnpm dev` row with the documented env (#103): the
+2. Run the host `pnpm dev` row with the documented env (#103): the
    container cannot exercise `passThroughEnv`.
-6. After the 0.6.0 deploy: the #268 live rows for M16, M17 and M18, with
+3. After the 0.6.0 deploy: the #268 live rows for M16, M17 and M18, with
    M16's deploy order above and #100's R7a binding.
