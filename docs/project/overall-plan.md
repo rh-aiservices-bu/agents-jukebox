@@ -113,9 +113,9 @@ security** is merged into `dev` (PR #258 → `5fdc183b`) and unreleased:
 full-path group claims (#196), PostgreSQL `/term` tickets (#101), the
 auth-hardening lows (#105), the external-PostgreSQL CA bundle (#107) and
 the default-on database NetworkPolicy (#100). **M17 — Administration
-depth & audit** is complete on `milestone/m17-administration-audit` and
-its PR #264 awaits the owner's merge into `dev`: the structured audit
-trail plus `harnesses.updated_by` (ADR-015, #194), harness catalog
+depth & audit** is merged into `dev` (PR #264 → `afc138a2`, milestone #20
+closed 8/8): the structured audit trail plus `harnesses.updated_by`
+(ADR-015, #194), harness catalog
 create/delete (#199), the catalog `defaultCommand` reaching `/term`
 (#198), the global-policy form fixes (#186), the admin/quota UI lows
 (#189), the invariant-5 amendment (#197), the storage-sizing docs (#190)
