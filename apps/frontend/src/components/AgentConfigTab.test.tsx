@@ -9,6 +9,9 @@ import { renderWithProviders } from '../test/renderWithProviders';
 import { AgentConfigTab } from './AgentConfigTab';
 import { AlertToastGroup } from './AlertToastGroup';
 
+const L4_ONLY_COPY =
+  'the gateway refuses credentialed rules for hosts it has not been configured to inspect; an administrator must enable L7 inspection or set allow_uninspected_credentials for the host';
+
 function makeConfig(over: Partial<AgentConfig> = {}): AgentConfig {
   return {
     allowedHosts: [],
@@ -250,6 +253,18 @@ describe('AgentConfigTab', () => {
     renderWithToasts(<AgentConfigTab {...tabProps({ status: 'running' })} />);
     fireEvent.click(await screen.findByRole('button', { name: 'Restart' }));
     expect(await screen.findByText('Unexpected error. Try again.')).toBeInTheDocument();
+  });
+
+  it('a recreate 502 credential_rule_l4_only toasts the fixed copy', async () => {
+    const handlers = configHandlers({ restartRequired: true });
+    handlers[`POST /api/agents/${AGENT_OWNED.id}/recreate`] = {
+      status: 502,
+      body: { error: { code: 'credential_rule_l4_only', message: L4_ONLY_COPY } },
+    };
+    stubApi(handlers);
+    renderWithToasts(<AgentConfigTab {...tabProps({ status: 'running' })} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Restart' }));
+    expect(await screen.findByText(L4_ONLY_COPY)).toBeInTheDocument();
   });
 
   it('Save is disabled until dirty and disabled again immediately after a successful save', async () => {

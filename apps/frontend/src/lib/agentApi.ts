@@ -319,6 +319,13 @@ export function mapLifecycleError(err: unknown): string {
     if (err.status === 409 && err.code === 'running_limit_reached') {
       return err.message;
     }
+    // #212 — the gateway refused a create because a credentialed host sits in
+    // an L4-only rule; the backend's fixed copy names the remedy, so surface
+    // it verbatim (server copy only — invariant 3). Every other 502 keeps the
+    // generic text below.
+    if (err.status === 502 && err.code === 'credential_rule_l4_only') {
+      return err.message;
+    }
   }
   return UNEXPECTED_ERROR_MESSAGE;
 }

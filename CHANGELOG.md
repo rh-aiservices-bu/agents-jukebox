@@ -470,6 +470,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `fetch` mock installed before render — else a `route_not_found` 404 — so a
   stub-less test's provider stack stays offline, and tests using
   `renderWithProviders` print no ECONNREFUSED lines.
+- start/recreate: a credentialed shared-provider host that the gateway
+  refuses because the rule is L4-only now answers `502 credential_rule_l4_only`
+  with a fixed remedy sentence (previously a bare `502 agent_runtime_failed`
+  that the console rendered as "Unexpected error"); the Start and Restart
+  toasts show the copy, and `deployment.md` documents the gateway-side
+  prerequisite (#212, M18).
 
 ### Upgrade notes
 

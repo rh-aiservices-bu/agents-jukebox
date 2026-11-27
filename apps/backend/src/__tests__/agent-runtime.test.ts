@@ -1852,6 +1852,83 @@ describe('leftover-workload-Pod classification (#224)', () => {
   });
 });
 
+// #212 — the gateway's credentialed-endpoint L4-only refusal on the create
+// legs is actionable: its own 502 code with fixed copy naming the remedy.
+// The match is the console-side SDK text (`[rpc] <gateway rawMessage>`); a
+// reworded gateway message or any non-create RPC stays the generic 502.
+describe('credentialed L4-only classification (#212)', () => {
+  const l4OnlyText = () =>
+    "credentialed endpoint 'github.com:443' in rule 'agent-allow' uses L4-only; configure L7 inspection or explicitly set allow_uninspected_credentials: true";
+
+  it('createAgentSandbox throws the credentialed-L4-only refusal -> credential_rule_l4_only 502, one create, no delete', async () => {
+    const deleteAndWait = vi.fn(async () => {});
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', l4OnlyText());
+        }),
+        deleteAndWait,
+      },
+    });
+    const err = (await runtime.start(makeAgent()).catch((e: unknown) => e)) as AgentRuntimeError;
+    expect(err).toMatchObject({ code: 'credential_rule_l4_only', httpStatus: 502 });
+    expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(1);
+    expect(deleteAndWait).not.toHaveBeenCalled();
+    // The fixed copy never embeds the gateway's text (invariant 3).
+    expect(err.message).not.toContain('github.com');
+    expect(err.message).not.toContain('agent-allow');
+  });
+
+  it('a recreate whose post-bump create is refused -> the same code and status', async () => {
+    const deleteAndWait = vi.fn(async () => {});
+    const bumpGeneration = vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', l4OnlyText());
+        }),
+        deleteAndWait,
+      },
+      bumpGeneration,
+    });
+    await expect(runtime.recreate(makeAgent())).rejects.toMatchObject({
+      code: 'credential_rule_l4_only',
+      httpStatus: 502,
+    });
+    expect(deleteAndWait).toHaveBeenCalledTimes(1);
+    expect(bumpGeneration).toHaveBeenCalledTimes(1);
+  });
+
+  it('startSandbox throwing the same text on the stopped->start path stays agent_runtime_failed 502', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'stopped' })),
+        startSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', l4OnlyText());
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+      httpStatus: 502,
+    });
+  });
+
+  it('the same words without the [rpc] code stay agent_runtime_failed', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new Error(l4OnlyText());
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+      httpStatus: 502,
+    });
+  });
+});
+
 describe('statusMap', () => {
   it('issues a single listSandboxes call with the kind label selector', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
@@ -2140,6 +2217,7 @@ describe('AgentRuntimeError', () => {
     'agent_runtime_failed',
     'agent_runtime_timeout',
     'agent_env_invalid',
+    'credential_rule_l4_only',
   ];
 
   it.each(codes)('%s never embeds the cause message in .message (CWE-209)', (code) => {

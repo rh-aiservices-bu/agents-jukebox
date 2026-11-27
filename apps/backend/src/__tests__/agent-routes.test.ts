@@ -3332,6 +3332,7 @@ describe.each([
     ['agent_runtime_failed', 502],
     ['agent_runtime_timeout', 504],
     ['agent_env_invalid', 500],
+    ['credential_rule_l4_only', 502],
   ] as const)(
     'runtime error %s -> %s, the gateway message never appears in the body',
     async (code, status) => {
@@ -3425,6 +3426,76 @@ describe('POST /api/agents/:id/recreate response shape', () => {
     expect(res.statusCode).toBe(404);
     expectErrorBody(res.json(), 'agent_not_found');
     await app.close();
+  });
+});
+
+// #212 — the credentialed-L4-only create refusal answers its own fixed 502
+// body on both create legs; the cause rides err.cause into the log only.
+describe('credentialed L4-only create refusal (#212)', () => {
+  const L4_ONLY_COPY =
+    'the gateway refuses credentialed rules for hosts it has not been configured to inspect; an administrator must enable L7 inspection or set allow_uninspected_credentials for the host';
+  const SENTINEL = 'SENTINEL-gateway-detail-should-not-leak';
+
+  it('start -> 502 credential_rule_l4_only with the fixed copy, cause never in the body', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({
+      failStart: 'credential_rule_l4_only',
+      failCause: new Error(SENTINEL),
+    });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(502);
+      expect(res.json()).toEqual({
+        error: { code: 'credential_rule_l4_only', message: L4_ONLY_COPY },
+      });
+      expect(JSON.stringify(res.json())).not.toContain(SENTINEL);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('recreate -> the same fixed body', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({
+      failRecreate: 'credential_rule_l4_only',
+      failCause: new Error(SENTINEL),
+    });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
+      expect(res.statusCode).toBe(502);
+      expect(res.json()).toEqual({
+        error: { code: 'credential_rule_l4_only', message: L4_ONLY_COPY },
+      });
+      expect(JSON.stringify(res.json())).not.toContain(SENTINEL);
+    } finally {
+      await app.close();
+    }
   });
 });
 

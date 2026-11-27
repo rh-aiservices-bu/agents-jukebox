@@ -24,6 +24,9 @@ import {
 } from './agentApi';
 import { ApiError } from './api';
 
+const L4_ONLY_COPY =
+  'the gateway refuses credentialed rules for hosts it has not been configured to inspect; an administrator must enable L7 inspection or set allow_uninspected_credentials for the host';
+
 function json(status: number, body: unknown): Response {
   return {
     status,
@@ -133,6 +136,16 @@ describe('mapLifecycleError', () => {
   });
   it('maps a 409 agent_busy to AGENT_BUSY_MESSAGE', () => {
     expect(mapLifecycleError(new ApiError(409, 'agent_busy', 'busy'))).toBe(AGENT_BUSY_MESSAGE);
+  });
+  it('a 502 credential_rule_l4_only returns the backend copy', () => {
+    expect(mapLifecycleError(new ApiError(502, 'credential_rule_l4_only', L4_ONLY_COPY))).toBe(
+      L4_ONLY_COPY,
+    );
+  });
+  it('a 502 agent_runtime_failed still returns the generic message', () => {
+    expect(mapLifecycleError(new ApiError(502, 'agent_runtime_failed', 'refused'))).toBe(
+      UNEXPECTED_ERROR_MESSAGE,
+    );
   });
   it('maps any other ApiError to the generic message', () => {
     expect(mapLifecycleError(new ApiError(500, 'internal', 'boom'))).toBe(UNEXPECTED_ERROR_MESSAGE);

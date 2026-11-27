@@ -340,6 +340,10 @@ converges to the SAME OIDC-enabled values already live, so it prints
 having `oidc-enable` immediately re-apply OIDC and restart it a second
 time.
 
+Credentialed shared-provider hosts additionally need an inspected (L7)
+or explicitly uninspected rule at the gateway — see
+[§ Credentialed hosts and L4-only rules (#212)](#credentialed-hosts-and-l4-only-rules-212).
+
 ### 4. Realm — `realm`
 
 `install.sh realm` reconciles the Keycloak realm, both clients, their
@@ -712,6 +716,34 @@ inference keys, `JUKEBOX_LLM_BASE_URL` and `JUKEBOX_LLM_MODEL` — #70;
 the next console rollout with no re-seed step at all, and only affects
 *new* or *recreated* sandboxes — ADR-006's existing consequence,
 unchanged.
+
+## Credentialed hosts and L4-only rules (#212)
+
+The console composes every agent host as an L4-only endpoint in the `agent-allow` rules
+(`protocol: ''`, `apps/backend/src/gateway/client.ts:90-124`). The gateway refuses
+credential-bearing traffic on a rule it cannot inspect unless the endpoint explicitly sets
+`allow_uninspected_credentials: true` — a security-sensitive escape hatch the gateway requires to be
+explicitly approved (`@nvidia/openshell-sdk@0.1.5` `sandbox_pb.d.ts`, field 25).
+
+Consequence: a shared provider whose declared host is also credentialed (a registered provider
+attaches credentials for it) fails on the **create leg** — a start of an absent sandbox, and every
+recreate — with `502 credential_rule_l4_only`. Attaching the provider still answers 200; the refusal
+arrives with the next start or recreate.
+
+Remedy: configure the gateway to inspect that host's rule (L7) or to allow uninspected credentials
+for it, per the gateway's own policy reference — the console cannot see or change that configuration
+and cannot pre-flight it. If neither is possible in this deployment, do not attach that shared
+provider. A gateway that rewords its refusal degrades the answer to the generic
+`502 agent_runtime_failed` (still sanitized).
+
+The `github-https` profile's own `allow_uninspected_credentials: true`
+(`infra/openshell/profiles/github-https.yaml:22`) governs the **provider profile's** endpoint, not the
+composed sandbox rule — it does not make an L4-only `agent-allow` entry admissible.
+
+The console matches the refusal on its own SDK error object, never on a gateway log line:
+`@nvidia/openshell-sdk@0.1.5` formats every error as `[code] <gateway message>` and its default
+`rpc` branch carries the gateway's raw message (`dist/errors.js:21,68`, the code `runtime.ts`
+classifies).
 
 ## Console login (Keycloak)
 

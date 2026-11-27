@@ -204,6 +204,15 @@ export interface AgentRouteDeps {
   };
 }
 
+// #212 — the gateway refused a create because a credentialed host sat in an
+// L4-only rule. Fixed copy naming the deploy-config remedy; the gateway's own
+// message never reaches the body (invariant 3). No DELETE entry: only
+// `createSandbox` classifies this code.
+const CREDENTIAL_RULE_L4_ONLY: AgentErrorBody = agentError(
+  'credential_rule_l4_only',
+  'the gateway refuses credentialed rules for hosts it has not been configured to inspect; an administrator must enable L7 inspection or set allow_uninspected_credentials for the host',
+);
+
 // #80 — maps every AgentRuntimeError code to its fixed {code, message, httpStatus}
 // body (never the gateway's own message, R7). A non-runtime error is
 // rethrown so the route's errorHandler takes it (the existing 500 path).
@@ -214,6 +223,7 @@ const RUNTIME_ERROR_BODY: Record<AgentRuntimeError['code'], ReturnType<typeof ag
   agent_runtime_failed: AGENT_RUNTIME_FAILED,
   agent_runtime_timeout: AGENT_RUNTIME_TIMEOUT,
   agent_env_invalid: AGENT_ENV_INVALID,
+  credential_rule_l4_only: CREDENTIAL_RULE_L4_ONLY,
 };
 
 // D10/blueprint §3 wiring: DELETE's 502/504 specifically say "… the agent
