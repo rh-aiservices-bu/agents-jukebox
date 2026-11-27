@@ -99,9 +99,9 @@ Added 2026-10-22 after the AgentOps workshop review
 Phase 4 began with the 0.4.0 release (2026-11-21) and is the phase that
 takes the 0.4.0 agent portal to a 0.6.0 release: reliability and
 credential/policy integrity first (M13–M15), then identity/session
-security and administration depth (M16–M17), console UX correctness with
-the OpenShell 0.1.10 upgrade and harness depth (M18–M19), and finally
-hardening and the release (M19-c, M20).
+security and administration depth (M16–M17), console UX correctness
+(M18), the OpenShell 0.1.10 upgrade and harness depth (M19-a/M19-b), and
+finally hardening and the release (M19-c, M20).
 
 Phase 3 closed with the 0.4.0 release; **0.5.0** (2026-11-23) released its
 successor, **M13 — Agent reliability** (GitHub milestone #15), and
@@ -133,11 +133,11 @@ Phase 4 then runs as five milestones; the shape is the owner's decision of
 
 | Milestone | Goal |
 |---|---|
-| **M18 — Console UX correctness** (#21) | The xterm theme from PF tokens (#260), the presence warning flood and pane annotation (#262), audit lines on the committed-then-502 routes (#263), the UI lows (#103, #106, #137, #159, #187, #212) and docs/repository hygiene (#267, which also carries #103). |
+| **M18 — Console UX correctness** (#21) | The xterm theme from PF tokens (#260), the presence warning flood and pane annotation (#262), audit lines on the committed-then-502 routes (#263), the UI lows (#106, #137, #159, #187), the L4-only credentialed refusal as an actionable 502 (#212) and docs/repository hygiene (#267, which also carries #103). |
 | **M19-a — OpenShell 0.1.10 & policy** (#22) | The upgrade from 0.1.5 to 0.1.10 first — chart, CLI, SDK (#265) — then the approve-path fix (#249: accept an `enforcement: UNSPECIFIED` plain host:port draft after one live probe; the `EditDraftChunk` path stays the fallback), the policy advisor (#112), the dead requestId fallback (#144), the admission ceiling (#145), the 8.4 lows (#148), the ops CLI templates check (#126), the helper dedup (#185) and #255. |
 | **M19-b — Harnesses** (#23) | The translating proxy (#230) first, built now without waiting for the MaaS fix (#227); then exposed web-UI services through the console reverse proxy per the S12 verdict (#113), and the harness-image defects (#117, #119, #125, #229). |
 | **M19-c — Hardening** (#24) | Every hardening issue: #99, #133, #134, #208, #209, #251, #253, #256 and the security headers (#266). |
-| **M20 — Release 0.6.0** (#18) | The live verification gate for the M16 and M17 rows (#268), `main` back-merged into `dev` with the CHANGELOG repaired after #264 lands (#269), then the release checklist (#270: version surfaces, `dev → main` PR, tag, release image). |
+| **M20 — Release 0.6.0** (#18) | The live verification gate for the M16, M17 and M18 rows (#268), `main` back-merged into `dev` with the CHANGELOG repaired after #264 lands (#269), then the release checklist (#270: version surfaces, `dev → main` PR, tag, release image). |
 
 The policy advisor (#112) and exposed web-UI services (#113) both ship in
 0.6.0. #271 tracks running the console with more than one replica:

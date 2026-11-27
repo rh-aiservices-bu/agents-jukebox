@@ -36,7 +36,7 @@ is the event vocabulary and the actor, not a new store.
 
 ## Decision
 
-- **One line per committed mutation on its success path.** `apps/backend/src/audit.ts`
+- **One line per committed mutation, after the commit.** `apps/backend/src/audit.ts`
   owns the vocabulary: `AUDIT_EVENTS` — 25 dotted event names, one per unsafe
   `/api` route minus the two exemptions. `auditWrite(req, event, fields)` emits
   `{ audit: true, event, …target fields }` at `info` with `msg: 'audit'`.
@@ -49,7 +49,7 @@ is the event vocabulary and the actor, not a new store.
   its 4xx answer and existing warn/error lines stand. A committed revoke
   whose live apply failed still audits (`network.revoke`): the stored row is
   deleted before the compose/apply, so the revocation is durable even when
-  sandbox still holds the rule — the one committed mutation that audits
+  sandbox still holds the rule — the first committed mutation that audits
   a non-2xx answer. The two agent routes that commit and then answer 502
   are covered by the Amendment below (2026-11-27, #263), which supersedes
   the single-exception count above.

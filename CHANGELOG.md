@@ -10,6 +10,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- docs: `status.md` rewritten for M18 — the milestone's nine issue rows,
+  its gate and browser/live evidence, the M18 live rows added to the #268
+  release gate, the residuals and the owner actions; `overview.md` now
+  states the delivered terminal theming (#260), the banner/reconnect split
+  (#159), the agent page's store-truth probe (#187) and the clean
+  sharing-draft rule (#137); `overall-plan.md`'s M18 row and Phase 4
+  naming match the milestone split, and `lessons.md` gains the Helm 4
+  lint and gateway L4-only credential facts (M18 wrap-up sync).
 - docs: `status.md` and `overall-plan.md` now match the 2026-11-27 project
   audit — M18, M19-a/b/c and M20 with their issue sets, #249 (M19-a) and
   #112/#113 shipping in 0.6.0, the M16/M17 live rows as the #268 release
@@ -22,9 +30,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `harness_in_use` refusal plus the boot-seed semantics (#199, M17).
 - audit trail: every unsafe `/api` route emits exactly one structured
   `audit` line on its success path, after its mutation commits — 25 events,
-  two exemptions (`/api/auth/logout`, `/term` ticket mint; two agent routes
-  that commit and then answer 502 before their success path emit nothing
-  today — #263), the acting user bound on the request's child logger by the
+  two exemptions (`/api/auth/logout`, `/term` ticket mint; the two agent
+  routes that commit and then answer 502 before their success path
+  emitted nothing at M17 — #263 adds their failure lines in M18), the
+  acting user bound on the request's child logger by the
   auth gate (`actor`, `actorName`, `admin`);
   `harnesses.updated_by` (migration `017`) exposed as `updatedBy` on the
   admin list and shown on the catalog card; a route↔event coverage test
