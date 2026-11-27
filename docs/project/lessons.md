@@ -1106,6 +1106,19 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   label's accessible name includes the trailing " *" even though the
   asterisk span is `aria-hidden`, so `getByLabelText` needs
   `{ exact: false }`.
+- A PatternFly 6.6.1 collapsed `Drawer` makes React 19.3.0 warn once per
+  process: `DrawerPanelContent` spreads `inert: ''` onto its panel while
+  collapsed (initial `hidden` → `shouldCollapseSpace`; installed dist
+  `DrawerPanelContent.js:25`, `:294`), but React 19 treats `inert` as a
+  boolean prop, so it logs "Received an empty string for a boolean
+  attribute `inert`. This will treat the attribute as if it were false…"
+  (`react-dom-client.development.js:21901-21909`) and the attribute is
+  removed rather than set. Harmless in this app: the same panel div
+  carries `hidden` while collapsed, so its content is neither shown nor
+  focusable; the line in `App.test.tsx` is upstream noise from the
+  shell's closed notification drawer (`App.tsx:99`, `:224-236`). Do not
+  filter it in `src/test/setup.ts`; drop this note when PatternFly passes
+  a boolean `inert` (#106, 2026-11-27).
 - A newly created namespace `ResourceQuota` counts pre-existing PVCs
   immediately — `status.used` showed `persistentvolumeclaims: "3"` /
   `requests.storage: 12Gi` right after the first `helm upgrade` that
