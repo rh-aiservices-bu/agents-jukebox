@@ -41,6 +41,10 @@
  * bridge receives corrected geometry. The OSC 0/2 pane title is forwarded
  * through the optional `onTitleChange` prop (the Agent page's Terminal tab
  * header consumes it; the parent sanitizes).
+ * Presentation (#260): the palette is an xterm `ITheme` resolved from
+ * PatternFly tokens for the applied theme class (ADR-013 — no colour
+ * literals); a theme flip writes `term.options.theme` in place, so the
+ * emulator and its scrollback are never recreated.
  */
 import {
   agentTermPath,
@@ -56,6 +60,7 @@ import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'react';
 import { AGENT_NOT_RUNNING_MESSAGE, getAgentTermTicket } from '../lib/agentApi';
 import { ApiError } from '../lib/api';
+import { readTerminalTheme, useAppTheme } from '../lib/theme';
 
 export type TerminalProps = {
   agentId: string;
@@ -157,10 +162,26 @@ export function Terminal(props: TerminalProps) {
   const propsRef = useRef(props);
   propsRef.current = props;
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const termRef = useRef<XtermTerminal | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const openSocketRef = useRef<((opts?: { resetAttempts?: boolean }) => void) | null>(null);
   const detachAndCloseRef = useRef<((ws: WebSocket) => void) | null>(null);
   const [status, setStatus] = useState<TerminalStatus | null>(null);
+  const theme = useAppTheme();
+
+  // #260 — a flip re-reads the PF tokens and rewrites `options.theme` in
+  // place (the emulator, scrollback and socket are never recreated).
+  // Declared before the mount effect so the mount pass is a no-op
+  // (`termRef.current` is still `null`) and the constructor theme is the
+  // only initial write.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `theme` is the re-read trigger, not read in the body — the tokens come from the class `useTheme` already applied (ADR-013); exemplar AgentConfigTab.tsx:120.
+  useEffect(() => {
+    const term = termRef.current;
+    if (term === null) {
+      return;
+    }
+    term.options = { theme: readTerminalTheme() };
+  }, [theme]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -171,7 +192,13 @@ export function Terminal(props: TerminalProps) {
     let disposed = false;
     // #205 — Herdr font stack (DECIDED: JetBrains Mono primary). No
     // `allowProposedApi`, no renderer/ligature addon (12.6 constraints).
-    const term = new XtermTerminal({ fontFamily: HERDR_FONT_FAMILY });
+    // #260 — the palette is resolved here, after the layout-effect class
+    // application, and re-applied in place on a flip.
+    const term = new XtermTerminal({
+      fontFamily: HERDR_FONT_FAMILY,
+      theme: readTerminalTheme(),
+    });
+    termRef.current = term;
     term.open(container);
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -511,6 +538,7 @@ export function Terminal(props: TerminalProps) {
       // #205 — stop the OSC 0/2 listener before the terminal itself.
       titleSubscription.dispose();
       term.dispose();
+      termRef.current = null;
     };
     // A different agent id is a new target.
   }, [agentId]);

@@ -3,6 +3,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { Terminal as XtermTerminal } from '@xterm/xterm';
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 
+import { DARK_THEME_CLASS, ThemeContext } from '../lib/theme';
 import { ACCESS_REMOVED_MESSAGE, HERDR_FONT_FAMILY, Terminal } from './Terminal';
 
 vi.mock('@xterm/xterm', () => {
@@ -171,6 +172,53 @@ function lastSentFrame(ws: FakeWebSocket): Record<string, unknown> {
   return JSON.parse(raw) as Record<string, unknown>;
 }
 
+// #260 — the 22 slots `readTerminalTheme` maps. The fake answers every
+// `--pf-t--*` name with the current mode marker, so the expected palette is
+// the marker on every slot; the real token map and the fallback/absent rules
+// live in `lib/theme.test.ts`.
+const TERMINAL_THEME_KEYS = [
+  'background',
+  'foreground',
+  'cursor',
+  'cursorAccent',
+  'selectionBackground',
+  'selectionForeground',
+  'black',
+  'red',
+  'green',
+  'yellow',
+  'blue',
+  'magenta',
+  'cyan',
+  'white',
+  'brightBlack',
+  'brightRed',
+  'brightGreen',
+  'brightYellow',
+  'brightBlue',
+  'brightMagenta',
+  'brightCyan',
+  'brightWhite',
+] as const;
+
+const LIGHT_PALETTE: Record<string, string> = Object.fromEntries(
+  TERMINAL_THEME_KEYS.map((key) => [key, 'light']),
+);
+const DARK_PALETTE: Record<string, string> = Object.fromEntries(
+  TERMINAL_THEME_KEYS.map((key) => [key, 'dark']),
+);
+
+function stubThemeTokens(): void {
+  vi.stubGlobal('getComputedStyle', () => ({
+    getPropertyValue: (name: string) => {
+      if (!name.startsWith('--pf-t--')) {
+        return '';
+      }
+      return document.documentElement.classList.contains(DARK_THEME_CLASS) ? 'dark' : 'light';
+    },
+  }));
+}
+
 const AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
 const AGENT_TICKET_PATH = `/api/agents/${AGENT_ID}/term/ticket`;
 
@@ -220,6 +268,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
+  document.documentElement.classList.remove(DARK_THEME_CLASS);
   FakeWebSocket.instances.length = 0;
   FakeResizeObserver.instances.length = 0;
   xtermInstances().length = 0;
@@ -898,7 +948,9 @@ describe('Terminal — Herdr presentation (#205)', () => {
       if (term === undefined) throw new Error('terminal did not mount');
       const fit = fitInstances()[0];
       if (fit === undefined) throw new Error('fit addon did not mount');
-      expect(term.options).toEqual({ fontFamily: HERDR_FONT_FAMILY });
+      expect(term.options).toMatchObject({ fontFamily: HERDR_FONT_FAMILY });
+      // #260 — no PF CSS in happy-dom: every slot is omitted.
+      expect(term.options.theme).toEqual({});
       expect(term.optionsWrites).toEqual([]); // no writes before the faces land
       expect(fit.fit).toHaveBeenCalledTimes(1); // initial fit only
 
@@ -915,7 +967,10 @@ describe('Terminal — Herdr presentation (#205)', () => {
         { fontFamily: 'monospace' },
         { fontFamily: HERDR_FONT_FAMILY },
       ]);
-      expect(term.options).toEqual({ fontFamily: HERDR_FONT_FAMILY });
+      expect(term.options).toMatchObject({ fontFamily: HERDR_FONT_FAMILY });
+      // No post-write `options.theme` assertion here: the test double replaces
+      // `_options` wholesale on every write (an artifact — real xterm merges
+      // keys), so the font toggle would appear to drop the theme.
       expect(fit.fit).toHaveBeenCalledTimes(2);
     } finally {
       Reflect.deleteProperty(document, 'fonts');
@@ -943,5 +998,67 @@ describe('Terminal — Herdr presentation (#205)', () => {
       Reflect.deleteProperty(document, 'fonts');
       cleanup();
     }
+  });
+});
+
+describe('Terminal — theme (#260)', () => {
+  async function renderTerminal(ui = <Terminal agentId={AGENT_ID} label="demo" />) {
+    const result = render(ui);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    return result;
+  }
+
+  it('constructs xterm with the theme resolved from the applied class', async () => {
+    document.documentElement.classList.add(DARK_THEME_CLASS);
+    stubThemeTokens();
+    await renderTerminal();
+    const term = xtermInstances()[0];
+    if (term === undefined) throw new Error('terminal did not mount');
+    expect(term.options.theme).toEqual(DARK_PALETTE);
+  });
+
+  it('a theme flip rewrites options.theme in place and never recreates the emulator', async () => {
+    stubThemeTokens();
+    const { rerender } = await renderTerminal(
+      <ThemeContext.Provider value="light">
+        <Terminal agentId={AGENT_ID} label="demo" />
+      </ThemeContext.Provider>,
+    );
+    const term = xtermInstances()[0];
+    if (term === undefined) throw new Error('terminal did not mount');
+    expect(term.options.theme).toEqual(LIGHT_PALETTE);
+    expect(term.optionsWrites).toEqual([]);
+
+    await act(async () => {
+      document.documentElement.classList.add(DARK_THEME_CLASS);
+      rerender(
+        <ThemeContext.Provider value="dark">
+          <Terminal agentId={AGENT_ID} label="demo" />
+        </ThemeContext.Provider>,
+      );
+    });
+
+    // Same emulator, one write, and only the theme key — the #205 font
+    // toggle must not be rewritten by a flip.
+    expect(xtermInstances().length).toBe(1);
+    expect(term.optionsWrites.length).toBe(1);
+    const write = term.optionsWrites[0];
+    if (write === undefined) throw new Error('no theme write recorded');
+    expect(Object.keys(write)).toEqual(['theme']);
+    expect(write.theme).toEqual(DARK_PALETTE);
+    expect(term.options.theme).toEqual(DARK_PALETTE);
+    expect(term.dispose).not.toHaveBeenCalled();
+  });
+
+  it('a bare Terminal render uses the light default and does not throw', async () => {
+    // No provider (the context default) and no getComputedStyle stub: happy-dom
+    // loads no PF CSS, so the absent-token rule omits every slot.
+    await renderTerminal();
+    const term = xtermInstances()[0];
+    if (term === undefined) throw new Error('terminal did not mount');
+    expect(term.options.theme).toEqual({});
   });
 });

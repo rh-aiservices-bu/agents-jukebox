@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { POLL_INTERVAL_MS } from '../lib/agentStore';
+import { DARK_THEME_CLASS, THEME_STORAGE_KEY, useAppTheme } from '../lib/theme';
 import { stubApi } from '../test/api';
 import {
   AGENT_ADMIN_VIEW,
@@ -29,7 +30,13 @@ vi.mock('../term/Terminal', () => {
     onTitleChange?: (title: string) => void;
   }) {
     terminalProps.push(props);
-    return <div data-testid="mock-terminal">terminal for {props.agentId}</div>;
+    // #260 — the applied theme the real terminal reads from context.
+    const theme = useAppTheme();
+    return (
+      <div data-testid="mock-terminal" data-theme={theme}>
+        terminal for {props.agentId}
+      </div>
+    );
   }
   return { Terminal };
 });
@@ -38,6 +45,8 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   terminalProps.length = 0;
+  localStorage.clear();
+  document.documentElement.classList.remove(DARK_THEME_CLASS);
 });
 
 describe('AgentPage', () => {
@@ -171,9 +180,27 @@ describe('AgentPage', () => {
       { agentId: AGENT_OWNED.id, label: 'demo', onTitleChange: expect.any(Function) },
     ]);
     expect(screen.queryByText('The agent is not running')).not.toBeInTheDocument();
-    // #189 — item 5b (theming xterm from PF tokens) is deferred; the
-    // terminal surface says the palette is dark-only today.
-    expect(screen.getByText(/Terminal colors are dark-only today/)).toBeInTheDocument();
+    // #260 — the provider above the routed page hands the terminal the
+    // applied theme (light by default here).
+    expect(screen.getByTestId('mock-terminal')).toHaveAttribute('data-theme', 'light');
+  });
+
+  it('a stored dark theme reaches a terminal rendered under App', async () => {
+    localStorage.setItem(THEME_STORAGE_KEY, 'dark');
+    const summary = { ...toSummary(AGENT_OWNED), status: 'running' as const };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': { status: 200, body: { agents: [summary], total: 1, truncated: false } },
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByRole('heading', { name: 'demo', level: 2 });
+    const terminal = await screen.findByTestId('mock-terminal');
+    // React-level half of the dark deep-link requirement: the provider is
+    // above the routed page, and the class is applied before paint.
+    expect(terminal).toHaveAttribute('data-theme', 'dark');
+    expect(document.documentElement.classList.contains(DARK_THEME_CLASS)).toBe(true);
   });
 
   it('the Terminal tab EmptyState tracks the live status for starting/stopping/error', async () => {

@@ -394,23 +394,14 @@ export function AgentPage() {
             {/* #203 — presence banner for blocked/error; msg as text children */}
             <TerminalPresenceBanner presence={agents.find((a) => a.id === id)?.presence} />
             {status === 'running' ? (
-              <>
-                {/* #189 (Decision 2026-11-26) — item 5b (a PF-token xterm
-                    theme with a re-theme on toggle) is an M18 design change,
-                    not a low; the surface says so where the terminal lives. */}
-                <Content component={ContentVariants.small} className="pf-v6-u-pt-md">
-                  Terminal colors are dark-only today: the terminal keeps its dark palette in both
-                  UI themes.
-                </Content>
-                <div className="aj-agent-terminal-pane pf-v6-u-pt-md">
-                  <Terminal
-                    key={agent.id}
-                    agentId={agent.id}
-                    label={agent.name}
-                    onTitleChange={(raw) => setPaneTitle(sanitizePaneTitle(raw))}
-                  />
-                </div>
-              </>
+              <div className="aj-agent-terminal-pane pf-v6-u-pt-md">
+                <Terminal
+                  key={agent.id}
+                  agentId={agent.id}
+                  label={agent.name}
+                  onTitleChange={(raw) => setPaneTitle(sanitizePaneTitle(raw))}
+                />
+              </div>
             ) : (
               <EmptyState
                 titleText={TERMINAL_EMPTY_STATE[status].titleText}

@@ -54,7 +54,7 @@ import { ProtectedRoute } from './components/ProtectedRoute';
 import { useAuth } from './contexts/AuthContext';
 import { useConnection } from './contexts/ConnectionContext';
 import { useNotifications } from './contexts/NotificationContext';
-import { type Theme, useTheme } from './lib/theme';
+import { type Theme, ThemeContext, useTheme } from './lib/theme';
 import { AccessDenied } from './pages/AccessDenied';
 import { AgentPage } from './pages/AgentPage';
 import { Login } from './pages/Login';
@@ -309,9 +309,11 @@ export function App() {
   }
 
   return (
-    <>
+    // #260 — the applied theme travels by context to the Agent page's
+    // terminal (the single `useTheme()` above stays the only state owner).
+    <ThemeContext.Provider value={theme}>
       <AlertToastGroup notifications={toastNotifications} onRemove={removeToastNotification} />
       {content}
-    </>
+    </ThemeContext.Provider>
   );
 }

@@ -135,6 +135,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- terminal: the xterm pane now follows the console's light/dark theme. Its
+  palette is an `ITheme` resolved from PatternFly 6 tokens for the applied
+  `pf-v6-theme-dark` class (no colour literals — ADR-013), and a toggle
+  rewrites `term.options.theme` in place, so the emulator, its scrollback and
+  the socket are never recreated; the M17 "Terminal colors are dark-only
+  today" note is gone (#260, M18).
 - administration, frontend: the remaining admin/quota UI lows are cleared
   (#189, M17). A failed quota save keeps the typed draft (the section no
   longer reloads) and carries a fixed sentence instead of the backend's
