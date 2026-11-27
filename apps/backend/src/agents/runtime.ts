@@ -410,7 +410,13 @@ export interface AgentRuntime {
   statusMap(): Promise<Map<string, SandboxSummary>>;
   start(agent: Agent): Promise<AgentStatus>;
   stop(agent: Agent): Promise<AgentStatus>;
-  recreate(agent: Agent): Promise<{ agent: Agent; status: AgentStatus }>;
+  // #263 — the route's commit signal: invoked with the bumped generation
+  // after the bump commits and before `createSandbox`. A pre-bump throw
+  // (missing row, ownership, delete timeout, lock expiry) never calls it.
+  recreate(
+    agent: Agent,
+    onCommitted?: (generation: number) => void,
+  ): Promise<{ agent: Agent; status: AgentStatus }>;
   remove(agent: Agent): Promise<void>;
   // #86 — live-applies the composed network policy to the running sandbox
   // (S11 Q2: additions and removals apply live). Throws
@@ -915,7 +921,10 @@ export function createAgentRuntime(deps: {
   // #179 — locked; the HARD re-check runs FIRST, before deleteAndWait
   // (deleting a sandbox whose row is gone is the orphan direction), and
   // the bump's own undefined → AgentNotFoundError stays as the second net.
-  async function recreate(agent: Agent): Promise<{ agent: Agent; status: AgentStatus }> {
+  async function recreate(
+    agent: Agent,
+    onCommitted?: (generation: number) => void,
+  ): Promise<{ agent: Agent; status: AgentStatus }> {
     return withLock(agent.id, async () => {
       const fresh = await store.getAgentWithShares(agent.id);
       if (fresh === undefined) {
@@ -936,6 +945,7 @@ export function createAgentRuntime(deps: {
       if (bumped === undefined) {
         throw new AgentNotFoundError();
       }
+      onCommitted?.(bumped.generation);
       const status = await createSandbox(bumped);
       return { agent: bumped, status };
     });
@@ -1110,9 +1120,9 @@ export function createAgentRuntime(deps: {
         invalidateStatusMapCache();
       }
     },
-    recreate: async (agent) => {
+    recreate: async (agent, onCommitted) => {
       try {
-        return await recreate(agent);
+        return await recreate(agent, onCommitted);
       } finally {
         invalidateStatusMapCache();
       }

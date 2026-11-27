@@ -7,12 +7,12 @@ absent or invalid; see [`overview.md`](overview.md#console-authentication)).
 Unsafe methods (`POST`, `PATCH`, `PUT`, `DELETE`) additionally need
 `Origin` equal to `AUTH_PUBLIC_URL`, or `Sec-Fetch-Site: same-origin`
 when no `Origin` header is sent (403 `origin_mismatch` otherwise). Every
-unsafe route emits exactly one structured `audit` line on its success path,
-after its mutation commits — 25 events plus the two documented exemptions
-(logout, term-ticket mint); a refused write emits nothing, and a route that
-commits and then answers 502 before its success path emits nothing today
-(`PUT /api/agents/:id/config`, `POST /api/agents/:id/recreate`) — a known
-gap tracked in #263; see [`overview.md`](overview.md#audit-logging).
+unsafe route emits exactly one structured `audit` line once its mutation
+commits — on its success path, or on a committed-then-502 path
+(`network.revoke`; the config PUT's failed live apply; the recreate's failed
+create after the generation bump). The vocabulary is 25 events plus the two
+documented exemptions (logout, term-ticket mint); a refused write emits
+nothing; see [`overview.md`](overview.md#audit-logging).
 
 Every non-2xx response has the body `{ "error": { "code": "...",
 "message": "..." } }`. Agent ids are lowercase UUIDs

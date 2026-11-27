@@ -373,21 +373,24 @@ providers"); sandbox templates no longer exist (#80, ADR-014 amended);
 
 ## Audit logging
 
-Every state-changing `/api` mutation that reaches its success path emits
-exactly one structured `audit` line after its change commits (ADR-015, #194):
+Every state-changing `/api` mutation emits exactly one structured `audit`
+line once its change commits — on the success path, or on a
+committed-then-502 path below (ADR-015, #194):
 `{ audit: true, event, …target fields }` at `info` with `msg: 'audit'`. The
 actor rides the auth gate's child-logger binding (§ Console authentication
 below): every line a
 handler writes — and Fastify's own completion line — carries `actor` (the
 Keycloak `sub`), `actorName` (the session username) and `admin`. A refused
 write emits nothing: its 4xx answer and its existing warn/error lines stand.
-A **committed** revoke whose live apply failed still audits (`network.revoke`
-— the stored row is deleted before the apply, so the revocation is durable
-even when the sandbox still holds the rule): it is the one committed
-mutation that audits a non-2xx answer. Two agent routes commit and then
-answer 502 before their success path — `PUT /api/agents/:id/config` (apply
-failed) and `POST /api/agents/:id/recreate` (create failed) — so they emit
-nothing today; tracked in #263.
+A **committed** mutation whose live half failed still audits — the durable
+write is the thing being recorded: `network.revoke` (the stored row is
+deleted before the apply, so the revocation is durable even when the sandbox
+still holds the rule; `applied` names the outcome), `agent.config` with
+`outcome: 'live-apply-failed'` and the committed host count, and
+`agent.recreate` with `outcome: 'create-failed'` and the committed
+`generation`. The recreate line is emitted only when the generation bump
+committed, so a failed delete, a lock-wait expiry, an ownership conflict or
+a vanished row emits nothing.
 
 | Event | Route | Target fields |
 |---|---|---|
@@ -403,12 +406,12 @@ nothing today; tracked in #263.
 | `shared-volume.delete` | `DELETE /api/admin/shared-volumes/:pvcName` | `pvc` |
 | `agent.create` | `POST /api/agents` | `agentId`, `harness` |
 | `agent.update` | `PATCH /api/agents/:id` | `agentId`, `fields` (submitted field names) |
-| `agent.config` | `PUT /api/agents/:id/config` | `agentId`, `allowedHosts` (count) |
+| `agent.config` | `PUT /api/agents/:id/config` | `agentId`, `allowedHosts` (count), `outcome` (committed-then-502 path only) |
 | `agent.delete` | `DELETE /api/agents/:id` | `agentId`, `deleteData`, `credentialProviders` |
 | `agent.shares` | `PUT /api/agents/:id/shares` | `agentId`, `userShares`, `groupShares` (counts) |
 | `agent.start` | `POST /api/agents/:id/start` | `agentId`, `status` |
 | `agent.stop` | `POST /api/agents/:id/stop` | `agentId`, `status` |
-| `agent.recreate` | `POST /api/agents/:id/recreate` | `agentId`, `status` |
+| `agent.recreate` | `POST /api/agents/:id/recreate` | `agentId`, `status` (success), `generation`, `outcome` (committed-then-502 path only) |
 | `agent.shared-providers` | `PUT /api/agents/:id/shared-providers` | `agentId`, `count` |
 | `credential.create` | `POST /api/agents/:id/credentials` | `agentId`, `credentialName`, `providerName`, `envVar`, `hostCount` |
 | `credential.delete` | `DELETE /api/agents/:id/credentials/:credId` | `agentId`, `credentialName`, `providerName` |

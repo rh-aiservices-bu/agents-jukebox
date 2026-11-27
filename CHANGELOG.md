@@ -278,6 +278,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   lands on "Agent not found", a `200` leaves the page as it was, and a
   transient list error or a failed probe never blanks a page. Keyed on
   derived primitives, so one request per store transition, not per poll.
+- audit trail: the config PUT's failed live apply and the recreate's failed
+  create after the generation bump now emit their `agent.config` /
+  `agent.recreate` `audit` line — with `outcome: 'live-apply-failed'` /
+  `'create-failed'`, after the commit and before the 502 — while a refused
+  mutation still emits nothing (#263, M18).
 - presence: the presence collector no longer re-reads the catalog
   `defaultCommand` on every manifest sweep, so an unusable stored value falls
   back with exactly one warning per `/term` bootstrap instead of one per sweep

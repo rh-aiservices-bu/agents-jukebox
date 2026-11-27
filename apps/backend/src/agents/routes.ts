@@ -1196,6 +1196,14 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
                 'agent config PUT: bumpConfigVersion after a failed live apply failed',
               );
             });
+            // #263 — the stored write landed, the live half did not: one line
+            // after the compensating bump and before the 502 (ADR-015
+            // amendment 2026-11-27). Count only, never the hosts array.
+            auditWrite(req, AUDIT_EVENTS.agentConfig, {
+              agentId: req.params.id,
+              allowedHosts: config.allowedHosts.length,
+              outcome: 'live-apply-failed',
+            });
             return sendRuntimeError(req, reply, outcome.error);
           }
           if (outcome.kind === 'applied') {
@@ -1728,8 +1736,13 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // start site's comment carries the shared out-of-lock race note).
       const replied = await ensureAgentPvc(req, reply, lookup.agent);
       if (replied) return; // the ensure already answered
+      // #263 — the recreate's commit signal; only a committed generation may
+      // audit a create failure (ADR-015 amendment 2026-11-27).
+      let committedGeneration: number | undefined;
       try {
-        const { agent, status } = await runtime.recreate(lookup.agent);
+        const { agent, status } = await runtime.recreate(lookup.agent, (generation) => {
+          committedGeneration = generation;
+        });
         auditWrite(req, AUDIT_EVENTS.agentRecreate, { agentId: req.params.id, status });
         return reply.code(202).send(toAgentDetail(agent, lookup.role, lookup.shares, status));
       } catch (err) {
@@ -1740,6 +1753,13 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         // generation bump's UPDATE already moved `updated_at`, and the 202
         // body is the bumped row).
         await stampUpdatedAt(req, req.params.id);
+        if (committedGeneration !== undefined) {
+          auditWrite(req, AUDIT_EVENTS.agentRecreate, {
+            agentId: req.params.id,
+            generation: committedGeneration,
+            outcome: 'create-failed',
+          });
+        }
         return sendRuntimeError(req, reply, err);
       }
     },

@@ -9,6 +9,7 @@ import {
 import { SdkError } from '@nvidia/openshell-sdk';
 import type { FastifyInstance, InjectOptions, LightMyRequestResponse } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AgentRuntimeError } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import { parseListLimit, parseOwnerFilter } from '../agents/validation.js';
 import type { AgentVolumeErrorCode, AgentVolumes } from '../agents/volumes.js';
@@ -8404,6 +8405,9 @@ describe('#194 audit lines', () => {
         agentId: agentA.id,
         allowedHosts: 1,
       });
+      // #263 — the success lines keep their exact field set: `outcome` rides
+      // only the committed-then-502 lines.
+      expect(audit[2]).not.toHaveProperty('outcome');
       expect(audit[3]).toMatchObject({
         audit: true,
         event: 'agent.shares',
@@ -8435,6 +8439,7 @@ describe('#194 audit lines', () => {
         agentId: agentA.id,
         status: 'starting',
       });
+      expect(audit[7]).not.toHaveProperty('outcome');
       expect(audit[8]).toMatchObject({
         audit: true,
         event: 'volume.purge',
@@ -8472,6 +8477,203 @@ describe('#194 audit lines', () => {
       // 404: agentB belongs to a stranger.
       const startB = await owner({ method: 'POST', url: `/api/agents/${agentB.id}/start` });
       expect(startB.statusCode).toBe(404);
+      // 400: a wildcard host is refused before composing or writing, so the
+      // config PUT's committed-then-502 line must not fire either.
+      const wildcard = await owner({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['*.example.com'], env: {} },
+      });
+      expect(wildcard.statusCode).toBe(400);
+      expect(lines()).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #263 — a mutation that commits and then answers 502 still emits its one
+  // line, with the failure in `outcome`, after the commit and before the
+  // error answer; a pre-commit 502 stays silent.
+  it('a config apply failure emits one agent.config line with outcome live-apply-failed', async () => {
+    const { stream, lines } = capture();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    // The applied baseline `seedAppliedConfig` establishes at :5811-5814.
+    await store.replaceConfig(agentA.id, { allowedHosts: ['old.example.com'], env: {} });
+    await store.markConfigApplied(agentA.id, agentA.generation, 1);
+    const runtime = createFakeAgentRuntime({
+      statusOf: 'running',
+      failApplyNetworkPolicy: 'agent_runtime_failed',
+      failCause: new Error('setPolicy denied'),
+    });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com', 'api.example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'agent_runtime_failed');
+      const audit = lines();
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'agent.config',
+        agentId: agentA.id,
+        allowedHosts: 2,
+        outcome: 'live-apply-failed',
+        actor: OWNER.sub,
+        actorName: OWNER.username,
+      });
+      // Invariant 3: the committed count only — never the hosts array, the
+      // env object or the request body.
+      expect(audit[0]).not.toHaveProperty('env');
+      expect(audit[0]).not.toHaveProperty('body');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a config PUT which fails composition before the commit emits no audit line', async () => {
+    const { stream, lines } = capture();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime({ statusOf: 'running' }),
+        networkGlobalAllow: ['*'],
+        // A cold ceiling read fails the composition BEFORE `replaceConfig`:
+        // nothing committed, so the 502 is not an audit event.
+        networkCeiling: {
+          get: async () => {
+            throw new Error('db down');
+          },
+          invalidate: () => {},
+        },
+      },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'agent_runtime_failed');
+      expect(lines()).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a recreate create failure after the bump emits one agent.recreate line with the committed generation', async () => {
+    const { stream, lines } = capture();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime();
+    // The route's commit signal: generation 7 committed, then the create leg
+    // failed. The real runtime invokes the callback between the bump and
+    // `createSandbox` (covered by agent-runtime.test.ts).
+    runtime.recreate = async (_agent, onCommitted) => {
+      onCommitted?.(7);
+      throw new AgentRuntimeError('agent_runtime_failed');
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'agent_runtime_failed');
+      const audit = lines();
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'agent.recreate',
+        agentId: agentA.id,
+        generation: 7,
+        outcome: 'create-failed',
+        actor: OWNER.sub,
+        actorName: OWNER.username,
+      });
+      // The success-only `status` field never rides the failure line.
+      expect(audit[0]).not.toHaveProperty('status');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    ['agent_runtime_timeout', 504],
+    ['agent_busy', 409],
+  ] as const)('a recreate %s before the bump emits no audit line', async (code, status) => {
+    const { stream, lines } = capture();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime({ failRecreate: code }),
+      },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
+      expect(res.statusCode).toBe(status);
+      expectErrorBody(res.json(), code);
+      expect(lines()).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a recreate AgentNotFoundError emits no audit line', async () => {
+    const { stream, lines } = capture();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime();
+    runtime.recreate = async () => {
+      throw new AgentNotFoundError();
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
+      expect(res.statusCode).toBe(404);
+      expectErrorBody(res.json(), 'agent_not_found');
       expect(lines()).toEqual([]);
     } finally {
       await app.close();
