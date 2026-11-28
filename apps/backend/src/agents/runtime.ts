@@ -165,14 +165,14 @@ export interface AgentRequestIdInput {
 }
 
 /**
- * UUIDv5-formatted sha256 over the op's payload (the
- * `deterministicStopRequestId` byte recipe, gateway/client.ts). The
- * `agent\n` domain prefix keeps these apart from every legacy payload
- * (deterministicStopRequestId/deterministicStartRequestId). `start`/`stop`
- * fold in the observed sandbox's id + resourceVersion, so a retry of the
- * SAME request in the SAME observed state keeps the id (replays), while a
- * phase change (which bumps resourceVersion) gets a fresh identity — the
- * F2 fix.
+ * UUIDv5-formatted sha256 over the op's payload (ADR-009 §2's recipe; the
+ * caller's at-most-once `requestId` for `GatewayClient.stopSandbox`/
+ * `startSandbox`). The `agent\n` domain prefix keeps these apart from
+ * every other requestId domain in flight (the chunk-decision domain, the
+ * facade's bumped retries). `start`/`stop` fold in the observed sandbox's
+ * id + resourceVersion, so a retry of the SAME request in the SAME
+ * observed state keeps the id (replays), while a phase change (which
+ * bumps resourceVersion) gets a fresh identity — the F2 fix.
  */
 export function agentRequestId(input: AgentRequestIdInput): string {
   if (

@@ -529,44 +529,6 @@ export function isStaleDraftDecision(err: unknown): boolean {
 }
 
 /**
- * Deterministic stop requestId (#28): sha256 over `<workspace>\n<name>`,
- * formatted as UUIDv5 (version nibble 5) — the 16 leading digest
- * bytes with the version nibble set to 5 and the
- * variant bits forced to 10xx. The payload domain is distinct from the start
- * id's (`deterministicStartRequestId`), so a stop id and a start id for the
- * same workspace+name never collide in the 24 h replay window. A re-stop
- * inside the window replays the original result (openshell_pb.d.ts:1613-1619).
- */
-export function deterministicStopRequestId(workspace: string, name: string): string {
-  const bytes = Array.from(
-    createHash('sha256').update(`${workspace}\n${name}`).digest().subarray(0, 16),
-  );
-  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50; // version 5
-  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80; // variant 10xx
-  const hex = bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-}
-
-/**
- * Deterministic start requestId (#64): sha256 over `<workspace>\nstart-<name>`,
- * formatted as UUIDv5 — the same pattern as `deterministicStopRequestId`
- * (client.d.ts:73). A separate payload domain from the stop id: the stop id's
- * payload is `<workspace>\n<name>`; a sentinel reuse would collide in the
- * 24 h replay window if the gateway ever routed a start and a stop of the
- * same workspace+name. Replay semantics identical: a re-start inside the
- * window replays the original result (openshell_pb.d.ts:1643-1647).
- */
-export function deterministicStartRequestId(workspace: string, name: string): string {
-  const bytes = Array.from(
-    createHash('sha256').update(`${workspace}\nstart-${name}`).digest().subarray(0, 16),
-  );
-  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50; // version 5
-  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80; // variant 10xx
-  const hex = bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-}
-
-/**
  * #111 — deterministic chunk-decision requestId: sha256 over
  * `chunk\n<workspace>\n<sandbox>\n<chunkId>\n<decision>\n<reviewToken>`,
  * formatted as UUIDv5 — the same version/variant fixups as the stop/start
@@ -1119,25 +1081,22 @@ export interface GatewayClient {
     opts?: { signal?: AbortSignal },
   ): AsyncGenerator<TermStreamEvent, void, void>;
   /**
-   * Raw `stopSandbox` (client.d.ts:443-447; its
-   * `StopSandboxRequest` carries the required at-most-once `requestId`,
-   * openshell_pb.d.ts:1600-1627). The facade injects `workspace` and the
-   * deterministic UUIDv5 `requestId` (re-click within the 24 h replay
-   * window replays the original result). #80: an explicit `requestId`
-   * (the agent runtime's per-transition discriminator, D4) replaces the
-   * name-derived one when given.
+   * Raw `stopSandbox` (client.d.ts:443-447; `StopSandboxRequest.requestId`
+   * is required, openshell_pb.d.ts:1712-1730). The caller supplies the
+   * at-most-once `requestId` — ADR-009 §2's UUIDv5 recipe, `agentRequestId`
+   * in `agents/runtime.ts`; the facade injects `workspace` only. #80's
+   * bump-once retry still forks a poisoned id once with `randomUUID()`.
    */
-  stopSandbox(name: string, requestId?: string): Promise<void>;
+  stopSandbox(name: string, requestId: string): Promise<void>;
   /**
-   * #64 (sandbox resume) — raw `startSandbox` (client.d.ts:448/878; the
-   * `StartSandboxRequest` carries the required at-most-once `requestId`,
-   * openshell_pb.d.ts:1629-1651). The facade injects `workspace` and the
-   * deterministic UUIDv5 `requestId` (re-click within the 24 h replay
-   * window replays the original result; the #60 bump-once pattern covers
-   * a poisoned identity). #80: an explicit `requestId` replaces the
-   * name-derived one when given.
+   * #64 (sandbox resume) — raw `startSandbox` (client.d.ts:448/878;
+   * `StartSandboxRequest.requestId` is required, openshell_pb.d.ts:1741-1759).
+   * The caller supplies the at-most-once `requestId` — ADR-009 §2's UUIDv5
+   * recipe, `agentRequestId` in `agents/runtime.ts`; the facade injects
+   * `workspace` only. #80's bump-once retry still forks a poisoned id once
+   * with `randomUUID()`.
    */
-  startSandbox(name: string, requestId?: string): Promise<void>;
+  startSandbox(name: string, requestId: string): Promise<void>;
 }
 
 /**
@@ -1949,12 +1908,13 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     /**
      * Raw `stopSandbox` RPC (NOT SDK-normalized, so the whole body runs
      * inside `fromConnect`: real gateway failures surface as connect-es
-     * `ConnectError` with a NUMERIC code). The
-     * `requestId` is the deterministic UUIDv5 over `workspace\nname` —
-     * at-most-once admission (24 h replay window, openshell_pb.d.ts:
-     * 1613-1619): a re-stop inside the window replays the original
-     * result; past the window the gateway re-runs the stop (or the
-     * sandbox is gone and the route maps not_found to 404).
+     * `ConnectError` with a NUMERIC code). The caller's `requestId`
+     * carries at-most-once admission (24 h replay window,
+     * openshell_pb.d.ts:1712-1730): the agent runtime supplies a
+     * per-transition id (`agentRequestId`), so a re-stop inside the
+     * window replays the original result; past the window the gateway
+     * re-runs the stop (or the sandbox is gone and the route maps
+     * not_found to 404).
      *
      * #60: a poisoned stop identity (a previous stop under the same
      * workspace\nname whose conflict aged past the gateway's resolution
@@ -1963,12 +1923,13 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * verdict at RPC time (verified live 2026-10-21, the start twin
      * of this fix). The retry below forks ONLY the poisoned case:
      * one bumped non-deterministic requestId lets the gateway execute
-     * the stop, while the deterministic identity stays for the normal
-     * replay window (a re-stop inside the window still replays).
+     * the stop, while the caller's identity stays for the normal
+     * replay window (a re-stop with the same id inside the window still
+     * replays).
      *
-     * #80: an explicit `requestId` (the agent runtime's per-transition
-     * discriminator, D4) replaces the name-derived one when given; the
-     * bump trigger (`isReplayBumpTrigger`, D5 as amended) now also covers
+     * #80: the caller's `requestId` (the agent runtime's per-transition
+     * discriminator, D4) drives admission; the bump trigger
+     * (`isReplayBumpTrigger`, D5 as amended) covers
      * `already used with a different payload` and `REQUEST_OUTCOME_UNCERTAIN`
      * — stop is idempotent by observed phase, so retrying one that already
      * landed is a no-op, not a duplicate stop.
@@ -1980,10 +1941,9 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         requestId: rid,
       });
       try {
-        await client.sandbox.raw.stopSandbox(
-          buildReq(requestId ?? deterministicStopRequestId(workspace, name)),
-          { timeoutMs: rpcTimeoutMs },
-        );
+        await client.sandbox.raw.stopSandbox(buildReq(requestId), {
+          timeoutMs: rpcTimeoutMs,
+        });
       } catch (err) {
         // #181: a deadline abort on this mutating RPC is outcome-uncertain —
         // marked BEFORE the bump check so it propagates without a retry.
@@ -2012,20 +1972,20 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     /**
      * #64 (sandbox resume) — raw `startSandbox` RPC (client.d.ts:448/878;
      * `StartSandboxRequest` = workspaceScope + name + the required
-     * at-most-once `requestId`, openshell_pb.d.ts:1629-1651). The facade
-     * injects `workspace` and the deterministic UUIDv5 `requestId` over
-     * `workspace\\nstart-<name>` — a separate payload domain from the stop
-     * id (a sentinel reuse would collide in the 24 h replay window), so a
-     * re-start inside the window replays the original result.
+     * at-most-once `requestId`, openshell_pb.d.ts:1741-1759). The caller's
+     * `requestId` carries at-most-once admission: the agent runtime
+     * supplies a per-transition id (`agentRequestId`), so a re-start with
+     * the same id inside the 24 h replay window replays the original
+     * result.
      *
      * #60: the bump-once pattern (the stop twin) — a poisoned
      * start identity is permanently consumed for the 24 h TTL; the retry
      * below forks ONLY the poisoned case with a fresh non-deterministic
      * requestId.
      *
-     * #80: an explicit `requestId` replaces the name-derived one when
-     * given; the bump trigger (`isReplayBumpTrigger`, D5 as amended) now
-     * also covers `already used with a different payload` and
+     * #80: the caller's `requestId` drives admission; the bump trigger
+     * (`isReplayBumpTrigger`, D5 as amended) covers
+     * `already used with a different payload` and
      * `REQUEST_OUTCOME_UNCERTAIN` — start is idempotent by observed phase.
      */
     async startSandbox(name, requestId) {
@@ -2035,10 +1995,9 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         requestId: rid,
       });
       try {
-        await client.sandbox.raw.startSandbox(
-          buildReq(requestId ?? deterministicStartRequestId(workspace, name)),
-          { timeoutMs: rpcTimeoutMs },
-        );
+        await client.sandbox.raw.startSandbox(buildReq(requestId), {
+          timeoutMs: rpcTimeoutMs,
+        });
       } catch (err) {
         // #181: a deadline abort on this mutating RPC is outcome-uncertain —
         // marked BEFORE the bump check so it propagates without a retry.

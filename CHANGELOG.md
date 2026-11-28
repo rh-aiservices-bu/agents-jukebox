@@ -152,6 +152,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- gateway facade: `GatewayClient.stopSandbox` / `startSandbox` now require
+  the caller's at-most-once `requestId` instead of deriving one from
+  workspace + sandbox name. The `deterministicStopRequestId` /
+  `deterministicStartRequestId` helpers and their `??` fallbacks are
+  deleted, so a caller that omits the id is a compile error rather than a
+  silently replayed no-op stop/start inside the gateway's 24 h replay
+  window; the agent runtime's per-transition `agentRequestId` is unchanged
+  and both production call sites already passed it. Wire contract
+  untouched (#144, M19-a).
 - infrastructure: the pinned OpenShell stack moved from 0.1.5 to 0.1.10
   (#265, M19-a). The gateway chart is now `openshell-0.1.10` at
   `oci://quay.io/ai-openshell/charts/openshell`, with the images moving

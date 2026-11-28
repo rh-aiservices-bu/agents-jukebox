@@ -65,6 +65,21 @@
 > observed state, so a bumped retry can only converge, never diverge.
 > The bump stays capped at one; a second uncertain outcome on the
 > bumped attempt is rethrown as-is (classified normally, not masked).
+>
+> **Amended by #144 (2026-11-28): the facade no longer derives stop/start
+> requestIds.** `GatewayClient.stopSandbox` / `startSandbox` require the
+> caller's `requestId` (`gateway/client.ts`): every stop/start carries a
+> per-transition identity from `agentRequestId` (§2's UUIDv5 recipe,
+> `agents/runtime.ts`), so a same-generation re-stop/re-start gets a fresh
+> id from the observed `resourceVersion`. The
+> `deterministicStopRequestId` / `deterministicStartRequestId` helpers are
+> deleted, and with them the "left as-is" clause of the #80 amendment
+> above; §4's stop/start bullets and the References line naming
+> `deterministicStartRequestId` are historical. The gateway contract is
+> unchanged: both RPCs still require a `requestId`, and a successful id is
+> replayed for the replay window (`mutation_replay_window_seconds`,
+> default 86400) without re-executing — exactly why a name-derived id
+> could no-op a second stop/start.
 
 Status: decided + live-verified (D7 stop leg, 2026-10-14 — direct-facade
 launch → panel `provisioning` → `ready` → stop 202 → `stopped` < 5 s;

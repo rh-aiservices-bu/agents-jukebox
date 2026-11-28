@@ -17,7 +17,6 @@ import {
   type AgentCreateRequest,
   createGatewayClient,
   deterministicChunkDecisionRequestId,
-  deterministicStopRequestId,
   errorCode,
   isMutatingOutcomeUncertain,
   isReplayBumpTrigger,
@@ -1084,7 +1083,7 @@ describe('#111 draft policy', () => {
     expect(defaulted.reason).toBe('');
   });
 
-  it('decision ids are stable, differ per decision, differ per review token and from the stop id', () => {
+  it('decision ids are stable, differ per decision and differ per review token', () => {
     const approve = deterministicChunkDecisionRequestId(
       WORKSPACE,
       SANDBOX,
@@ -1103,11 +1102,10 @@ describe('#111 draft policy', () => {
     expect(
       deterministicChunkDecisionRequestId(WORKSPACE, SANDBOX, CHUNK, 'approve', 'rt-fresh'),
     ).not.toBe(approve);
-    // UUIDv5 shape + dice-variant bits, and domain-separated from stop/start.
+    // UUIDv5 shape + dice-variant bits.
     expect(approve).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
     );
-    expect(approve).not.toBe(deterministicStopRequestId(WORKSPACE, SANDBOX));
   });
 
   it('bumps once on an uncertain outcome; the retry id is random and the retry failure stays string-coded', async () => {

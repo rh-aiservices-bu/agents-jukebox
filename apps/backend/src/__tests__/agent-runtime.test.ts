@@ -182,18 +182,6 @@ describe('agentRequestId', () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
-  it('differs from deterministicStopRequestId for the same workspace/name', async () => {
-    const { deterministicStopRequestId } = await import('../gateway/client.js');
-    const legacy = deterministicStopRequestId('default', SANDBOX_NAME);
-    const current = agentRequestId({
-      ...base,
-      op: 'stop',
-      sandboxId: 'sbx-1',
-      resourceVersion: '1',
-    });
-    expect(current).not.toBe(legacy);
-  });
-
   it.each(['start', 'stop'] as const)('%s without sandboxId/resourceVersion throws', (op) => {
     expect(() => agentRequestId({ ...base, op })).toThrow(/requires sandboxId and resourceVersion/);
   });
