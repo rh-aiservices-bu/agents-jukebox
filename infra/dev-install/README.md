@@ -71,8 +71,9 @@ through the admin API — never `partialImport`, which would regenerate
 the gateway client's secret), `oidc-secret` (relays the gateway
 client's secret into a Kubernetes Secret), `oidc-enable` (re-converges
 the gateway chart with OIDC turned on), `console-secrets` (generates
-the PostgreSQL and session secrets if absent), `console` (the
-agents-jukebox console chart).
+the PostgreSQL and session secrets if absent — and, with
+`CONSOLE_CLIENT_CONFIDENTIAL=true`, the console OIDC client secret),
+`console` (the agents-jukebox console chart).
 
 After a gateway upgrade, run `profiles` before any provider work: the
 upgrade loses the gateway's provider catalog, and editing a reference
@@ -113,6 +114,48 @@ params-file keys rather than `--set` flags, so they survive the step's
 (`docs/architecture/deployment.md` § Ingress NetworkPolicy and
 § Private CA for an external PostgreSQL have the details).
 
+### Confidential console client (opt-in)
+
+`CONSOLE_CLIENT_CONFIDENTIAL` (default `false`) makes
+`agents-jukebox-console` a confidential OIDC client so the console's
+`client_secret_basic` exchange (RFC 6749 §2.3.1, reserved characters
+included) is exercised for real instead of remaining unit-test-only.
+With it `true`:
+
+- `realm` flips the client to `publicClient: false` at reconcile time
+  (the tracked realm template keeps the public default), ensures Secret
+  `agents-jukebox-console-client` key `client-secret`, and sets
+  Keycloak's stored client secret byte-equal to it — the value only
+  ever moves by pipe, never argv/a file/a log line. The generated value
+  is 64 characters and always starts with the four reserved characters
+  `:@/+`.
+- `console-secrets` ensures the same Secret if it is missing and logs
+  `unchanged` otherwise; it never overwrites (a value that is not 64
+  bytes or carries a trailing newline stops the step with a
+  delete-and-re-run message).
+- `console` renders `console.auth.clientSecret.{secretName,secretKey}`
+  into `console-values.yaml`, so the chart mounts the Secret and the
+  backend authenticates with HTTP Basic.
+- `verify` asserts, secret-free, that Keycloak reports
+  `publicClient=false` and that the Secret key exists.
+
+Order matters: `realm` must run before `console` because it owns the
+Secret's creation on a fresh namespace — use
+`./install.sh realm console-secrets console`, or `all`. To rotate,
+delete the Secret and re-run those three steps:
+`oc -n "$NS" delete secret agents-jukebox-console-client`; the recreated
+Secret restarts the console (the backend reads its secret file once at
+startup) and `realm` pushes the new value into Keycloak. A Keycloak-only
+drift (e.g. the Credentials tab's *Regenerate*) is healed by
+`./install.sh realm` alone, with no console restart.
+
+While the flag is on, the `openshell` CLI's device login uses the same
+now-confidential client id and must authenticate it — see `providers.md`
+step 2 for the `OPENSHELL_OIDC_CLIENT_SECRET` export. Setting the flag
+back to `false` and re-running `realm console-secrets console` makes the
+client public again and stops mounting the Secret; the Secret and
+Keycloak's stored secret stay behind, unused.
+
 ## 4. Providers (user-only)
 
 Follow **[`providers.md`](providers.md)** yourself, in your own shell.
@@ -130,7 +173,10 @@ This script never creates, reads or relays a provider credential.
 gateway log shows OIDC enabled, `/api/health` is 200, `/api/auth/me` is
 401 unauthenticated, `/api/auth/login` redirects to Keycloak, and
 `profiles` are reported 6/6 in sync (via the console's own ops CLI —
-`./install.sh` never talks to the gateway's SDK directly).
+`./install.sh` never talks to the gateway's SDK directly). With
+`CONSOLE_CLIENT_CONFIDENTIAL=true` it also asserts, secret-free, that
+the console client is confidential (`publicClient=false` plus the
+Secret key's presence).
 It exits 1 and lists everything outstanding if anything is off.
 
 On an install from before #80, the gateway still holds the six retired

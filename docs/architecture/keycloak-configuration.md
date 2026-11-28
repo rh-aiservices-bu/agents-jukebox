@@ -69,7 +69,7 @@ Two clients, one per consumer:
 
 | Client | Kind | Flows | Notes |
 | --- | --- | --- | --- |
-| `agents-jukebox-console` | public (default) or confidential; PKCE S256 | authorization code + PKCE (run by the console backend), device grant (CLI) | audience mapper adds `agents-jukebox-gateway` to access tokens; groups mapper adds `groups` |
+| `agents-jukebox-console` | public (default) or confidential (dev-install flag `CONSOLE_CLIENT_CONFIDENTIAL`); PKCE S256 | authorization code + PKCE (run by the console backend), device grant (CLI) | audience mapper adds `agents-jukebox-gateway` to access tokens; groups mapper adds `groups` |
 | `agents-jukebox-gateway` | confidential, service account | `client_credentials` | resource-server client whose name is the gateway's `oidc.audience`; its OWN audience mapper is required (see below) |
 
 ### Console client `agents-jukebox-console`
@@ -88,9 +88,12 @@ Two clients, one per consumer:
   `deployment.md` § Console login; the backend then authenticates with
   HTTP Basic (`client_secret_basic`); both halves are form-encoded before
   base64 (RFC 6749 §2.3.1), unit-covered for reserved characters
-  (`apps/backend/src/__tests__/auth-oidc.test.ts:118-139`), and the live
-  RHBK confirmation is tracked in #255 (the dev-install cannot yet
-  configure a confidential console client).
+  (`apps/backend/src/__tests__/auth-oidc.test.ts:118-139`). The recipe's
+  `CONSOLE_CLIENT_CONFIDENTIAL` flag (default `false`) makes the client
+  confidential at `realm` reconcile time and generates the Secret, a
+  64-character value whose first four characters are always `:@/+`; with
+  the flag on, the CLI device grant on the same client needs client
+  authentication (next bullet).
 - **PKCE impact on the `openshell` CLI is unverified for both flows
   sharing this `client_id`**: Keycloak's device endpoint enforces the
   client's PKCE method too (`DeviceEndpoint` →
@@ -109,7 +112,15 @@ Two clients, one per consumer:
   `oauth2.device.authorization.grant.enabled = true`. It is an
   *attribute* (Client details → Advanced), not a top-level field, on
   RHBK v26 — headless `openshell` login uses the Device Authorization
-  Grant (RFC 8628) and fails without it (S1 §4).
+  Grant (RFC 8628) and fails without it (S1 §4). With
+  `CONSOLE_CLIENT_CONFIDENTIAL=true` the same client is confidential, so
+  the device token poll needs client authentication too: export
+  `OPENSHELL_OIDC_CLIENT_SECRET` from Secret
+  `agents-jukebox-console-client` in your own shell before `gateway
+  add`/`gateway login`; the M19-a checkpoint proves whether the installed
+  CLI honors it. If it does not, the console moves to a separate
+  confidential `agents-jukebox-console-web` client and this one stays
+  public for the CLI.
 - **Audience mapper** (load-bearing): add a dedicated
   audience-mapper (Client scopes → dedicated scope → Mappers) putting
   `agents-jukebox-gateway` into the access token's `aud`. The device

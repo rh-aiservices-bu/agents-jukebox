@@ -354,9 +354,25 @@ step_console_secrets() {
   log "==> step: console-secrets"
   _ensure_console_secret agents-jukebox-postgresql password 48
   _ensure_console_secret agents-jukebox-session session-secret 64
+  if console_client_confidential; then
+    _ensure_console_client_secret
+  fi
 }
 
 # --- console -------------------------------------------------------------------
+
+# #255 — the console.auth.clientSecret block. Constant strings, no YAML
+# 1.1 boolean words, so no quoting is needed (unlike #107's CA writer).
+# Starts with a newline and ends without one: the call site appends this
+# to the end of its own heredoc line, so the flag-off render is
+# byte-identical to the pre-#255 file (no leftover blank line).
+_console_client_secret_values() {
+  console_client_confidential || return 0
+  printf '\n%s\n%s\n%s' \
+    '    clientSecret:' \
+    '      secretName: agents-jukebox-console-client' \
+    '      secretKey: client-secret'
+}
 
 step_console() {
   log "==> step: console"
@@ -367,6 +383,13 @@ step_console() {
   chart_dir="$(repo_root)/infra/helm/agents-jukebox"
   issuer="${KEYCLOAK_URL}/realms/${REALM}"
   values="$(values_file_path console-values.yaml)"
+
+  # #255 — `realm` owns the Secret's creation; refuse to render a mount for
+  # a Secret that does not exist yet (out-of-order `install.sh console`).
+  if console_client_confidential &&
+    ! oc -n "$NS" get secret agents-jukebox-console-client >/dev/null 2>&1; then
+    die "console: CONSOLE_CLIENT_CONFIDENTIAL=true needs Secret agents-jukebox-console-client; run 'install.sh realm' first"
+  fi
 
   write_values_file "$values" <<EOF
 console:
@@ -385,7 +408,7 @@ console:
   auth:
     issuer: "${issuer}"
     clientId: agents-jukebox-console
-    publicUrl: "${PUBLIC_URL}"
+    publicUrl: "${PUBLIC_URL}"$(_console_client_secret_values)
 agentVolumes:
   storageClass: "${STORAGE_CLASS_RWX}"
 agentLimits:
@@ -497,6 +520,14 @@ step_verify() {
 
   if ! ops_status; then
     failures+=("ops status: not 6/6 profiles in sync")
+  fi
+
+  # #255 — the confidential console client is only assertable with the flag
+  # on; secret-free (publicClient flag + the Secret key's presence).
+  if console_client_confidential; then
+    if ! _verify_console_client_confidential; then
+      failures+=("console client agents-jukebox-console is not confidential (CONSOLE_CLIENT_CONFIDENTIAL=true): expected Keycloak publicClient=false and Secret agents-jukebox-console-client/client-secret present")
+    fi
   fi
 
   if [ "${#failures[@]}" -gt 0 ]; then

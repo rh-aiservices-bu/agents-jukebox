@@ -348,7 +348,7 @@ step_realm() {
   log "==> step: realm"
   kc_token
 
-  local tpl settings changed=0
+  local tpl settings changed=0 confidential=0
   tpl="$(realm_template_path)"
   [ -f "$tpl" ] || die "missing $tpl"
   settings=$(jq -c '.realm' "$tpl")
@@ -366,13 +366,37 @@ step_realm() {
     changed=1
   fi
 
+  if console_client_confidential; then
+    confidential=1
+  fi
+
   local client_json
   while IFS= read -r client_json; do
     [ -z "$client_json" ] && continue
+    if [ "$confidential" = "1" ]; then
+      client_json=$(jq -c 'if .clientId == "agents-jukebox-console" then .publicClient = false else . end' <<<"$client_json")
+    fi
     if _realm_reconcile_client "$client_json"; then
       changed=1
     fi
   done < <(jq -c '.clients[]' "$tpl")
+
+  if [ "$confidential" = "1" ]; then
+    # The ordered steps run `realm` before `console-secrets`, so this step
+    # must be able to create the Secret its PUT body comes from. Kept after
+    # the client flip (not before): an interrupted run leaves the client
+    # confidential with no Secret until `realm` is re-run (the documented
+    # heal), and a rotation's console restart can briefly precede the sync
+    # below — both accepted for the dev install (#255 review lows).
+    _ensure_console_client_secret
+    local console_id
+    console_id=$(kc_api GET '/clients?clientId=agents-jukebox-console' | jq -r '.[0].id // empty') ||
+      die "failed to look up client agents-jukebox-console after the reconcile"
+    [ -n "$console_id" ] || die "client agents-jukebox-console not found after the reconcile"
+    if _realm_sync_console_client_secret "$console_id"; then
+      changed=1
+    fi
+  fi
 
   local group
   while IFS= read -r group; do
@@ -410,6 +434,46 @@ step_realm() {
   else
     log "unchanged"
   fi
+}
+
+# --- the console client secret (#255) ---------------------------------------
+
+# #255 — makes Keycloak's stored secret on the console client byte-equal to
+# Secret agents-jukebox-console-client/client-secret. Both sides of the
+# comparison and the PUT body stream the value through pipes/process
+# substitutions (ADR-014). Returns 0 if it changed something, 1 if the two
+# were already byte-equal (the re-run proof — logged as `unchanged` by
+# step_realm). Called from inside step_realm's own `if`, so the mutating
+# call needs its explicit `|| die` (review finding B4).
+_realm_sync_console_client_secret() {
+  local id="$1" name="agents-jukebox-console-client" key="client-secret"
+  if cmp -s \
+    <(kc_api GET "/clients/${id}/client-secret" | jq -j '.value // empty') \
+    <(oc -n "$NS" get secret "$name" -o jsonpath="{.data.${key}}" | base64 -d); then
+    return 1
+  fi
+  oc -n "$NS" get secret "$name" -o jsonpath="{.data.${key}}" | base64 -d |
+    jq -Rs 'select(length > 0) | {type:"secret", value:.}' |
+    kc_api PUT "/clients/${id}/client-secret" --data-binary @- ||
+    die "failed to set the client secret on client ${id}"
+  return 0
+}
+
+# #255 — secret-free assertion for `install.sh verify` (flag-gated by the
+# caller). Reads no value: the client's publicClient flag and the Secret
+# key's presence only. `kc_token` dies when the admin token cannot be
+# obtained — verify cannot assert without it — but a client-read failure
+# returns 1 so step_verify reports it next to every other pending failure.
+_verify_console_client_confidential() {
+  kc_token
+  local clients
+  if ! clients=$(kc_api GET '/clients?clientId=agents-jukebox-console'); then
+    log "verify: could not read client agents-jukebox-console from Keycloak"
+    return 1
+  fi
+  [ "$(jq -r '.[0].publicClient' <<<"$clients")" = "false" ] || return 1
+  oc -n "$NS" get secret agents-jukebox-console-client -o json |
+    jq -e '.data["client-secret"] | strings | length > 0' >/dev/null || return 1
 }
 
 # --- the `oidc-secret` step --------------------------------------------------

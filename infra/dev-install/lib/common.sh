@@ -151,6 +151,7 @@ PARAM_KEYS=(
   NS APPS_DOMAIN KEYCLOAK_URL KEYCLOAK_NAMESPACE REALM PUBLIC_URL
   STORAGE_CLASS_RWX STORAGE_CLASS_RWO CONSOLE_TAG CONSOLE_DIGEST
   POSTGRESQL_CA_SECRET POSTGRESQL_CA_SECRET_KEY POSTGRESQL_NETWORK_POLICY_ENABLED
+  CONSOLE_CLIENT_CONFIDENTIAL
   MAAS_HOST MAAS_MODEL TEST_USER TEST_USERS_NONADMIN
   AGENT_MAX_PER_USER AGENT_MAX_KEPT_VOLUMES_PER_USER
   STORAGE_QUOTA_ENABLED STORAGE_QUOTA_PVCS STORAGE_QUOTA_STORAGE
@@ -293,6 +294,11 @@ _param_validate() {
       [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
         die "invalid POSTGRESQL_NETWORK_POLICY_ENABLED (expected true or false): $value"
       ;;
+    CONSOLE_CLIENT_CONFIDENTIAL)
+      # #255 — opt-in confidential console OIDC client; default false.
+      [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
+        die "invalid CONSOLE_CLIENT_CONFIDENTIAL (expected true or false): $value"
+      ;;
     *)
       die "no validator registered for params key: $key"
       ;;
@@ -344,6 +350,8 @@ load_params() {
   : "${STORAGE_QUOTA_STORAGE:=300Gi}"
   # #100 — the chart's postgresql.networkPolicy.enabled, on by default.
   : "${POSTGRESQL_NETWORK_POLICY_ENABLED:=true}"
+  # #255 — opt-in confidential console client (params.env.example).
+  : "${CONSOLE_CLIENT_CONFIDENTIAL:=false}"
 
   # #147 — a non-admin test user sharing a username with the admin
   # TEST_USER would make _realm_ensure_test_user and
@@ -360,6 +368,12 @@ load_params() {
     done
   fi
   return 0
+}
+
+# #255 — the single reading of the opt-in flag; the default lives here so
+# no call site can diverge from it.
+console_client_confidential() {
+  [ "${CONSOLE_CLIENT_CONFIDENTIAL:-false}" = "true" ]
 }
 
 # APPS_DOMAIN / PUBLIC_URL have cluster-dependent defaults (`oc get
@@ -444,6 +458,23 @@ rand_secret() {
   printf '%s' "${buf:0:$n}"
 }
 
+# #255 — N characters: the literal four-byte prefix `:@/+` (the RFC 6749
+# §2.3.1 reserved characters the console's client_secret_basic encoding
+# must escape), then rand_secret's alphanumeric tail. The four characters
+# are guaranteed, not sampled: a uniform 66-symbol draw misses a given
+# symbol ~5% of the time, which would make the live "reserved characters"
+# check flaky. The alphabet excludes `%`, `=`, `"`, `\`, `$`, backtick and
+# whitespace/newline — `%`/`=` add no encoding coverage the four required
+# characters do not already exercise, and the rest would be unsafe for
+# JSON-without-jq, a shell double-quoted string or the params loader.
+# Never print bare; pipe only (ADR-014).
+rand_secret_reserved() {
+  local n="$1"
+  [ "$n" -ge 4 ] || die "rand_secret_reserved: length must be >= 4"
+  printf '%s' ':@/+'
+  rand_secret $((n - 4))
+}
+
 # Creates/updates a single-key Secret from this function's own stdin.
 # `oc create ... --dry-run=client -o yaml | oc apply -f -` means the value
 # only ever exists as pipe bytes between two `oc` processes: never a shell
@@ -456,6 +487,46 @@ secret_apply() {
     --from-file="${key}=/dev/stdin" \
     --dry-run=client -o yaml |
     oc -n "$NS" apply -f -
+}
+
+# #255 — ensures the console client Secret exists, without ever
+# overwriting it: a rotation is a deliberate
+#   oc -n "$NS" delete secret agents-jukebox-console-client
+# followed by `install.sh realm console-secrets console` (the new value is
+# pushed to Keycloak by step_realm, and the pod is restarted here because
+# the backend reads its secret file once at startup). Never prints the
+# value: the unchanged path reads only the encoded length and the decoded
+# byte count / trailing-newline flag.
+_ensure_console_client_secret() {
+  local name="agents-jukebox-console-client" key="client-secret" encoded_len bytes trailing
+  # F3 guard: on a fresh namespace `oc get secret` exits non-zero and
+  # `set -e` would kill the script inside the assignment.
+  encoded_len=$(oc -n "$NS" get secret "$name" -o jsonpath="{.data.${key}}" 2>/dev/null | wc -c) || true
+  if [ "${encoded_len:-0}" -gt 0 ]; then
+    bytes=$(oc -n "$NS" get secret "$name" -o jsonpath="{.data.${key}}" | base64 -d | wc -c) || true
+    trailing=$(oc -n "$NS" get secret "$name" -o jsonpath="{.data.${key}}" | base64 -d | tail -c1 | wc -l) || true
+    [ "$bytes" = "64" ] && [ "$trailing" = "0" ] ||
+      die "existing $name/$key is ${bytes} bytes, trailing-newline=$trailing; expected 64/none — delete the Secret and re-run to regenerate it with the reserved-character alphabet"
+    log "unchanged ($name/$key: length=$bytes trailing-newline=$trailing)"
+    return 0
+  fi
+  rand_secret_reserved 64 | secret_apply "$name" "$key"
+  log "created $name ($key, length 64)"
+  _restart_console_if_mounting_client_secret
+}
+
+# #255 — restarts the console only when its Deployment already mounts the
+# client secret (a rotation, or a `console-secrets` run before the first
+# flag-on `console` render). A fresh namespace has no Deployment: the
+# jsonpath lookup fails (NotFound) and `|| true` + the empty check make
+# this a no-op. `containers[0]` is the chart's single `console` container
+# (templates/console-deployment.yaml).
+_restart_console_if_mounting_client_secret() {
+  local mounted
+  mounted=$(oc -n "$NS" get deploy agents-jukebox-console \
+    -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="AUTH_CLIENT_SECRET_PATH")].name}' 2>/dev/null) || true
+  [ -n "$mounted" ] || return 0
+  oc -n "$NS" rollout restart deploy/agents-jukebox-console
 }
 
 # --- helm converge ------------------------------------------------------------

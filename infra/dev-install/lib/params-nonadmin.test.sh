@@ -20,6 +20,10 @@
 # at params time instead of surfacing as a mis-parsed values file or an
 # API-server admission error.
 #
+# and, for #255, pins the CONSOLE_CLIENT_CONFIDENTIAL boolean (cases
+# 13-15): any value but true/false dies, unset defaults to false, and
+# true loads as true.
+#
 # Standalone, not sourced by install.sh — run by hand or from CI:
 #
 #   infra/dev-install/lib/params-nonadmin.test.sh
@@ -214,6 +218,50 @@ if [ "$status" -eq 0 ] && [ "$out" = "agents-jukebox-postgresql-ca|ca.crt" ]; th
   echo "ok: a valid private-CA Secret name/key pair loads cleanly"
 else
   echo "FAIL: a valid private-CA pair did not load as expected (status=$status, out=$out)" >&2
+  fail=1
+fi
+
+# --- cases 13-15 (#255): the CONSOLE_CLIENT_CONFIDENTIAL boolean ------------
+
+# 13. anything but true/false dies at params time (every allowlisted key
+#     needs a validator; the default arm of _param_validate dies).
+_write_params 'CONSOLE_CLIENT_CONFIDENTIAL=yes'
+status=0
+err=$(_load 2>&1) || status=$?
+if [ "$status" -ne 0 ] && printf '%s' "$err" | grep -q 'invalid CONSOLE_CLIENT_CONFIDENTIAL'; then
+  echo "ok: CONSOLE_CLIENT_CONFIDENTIAL=yes dies with the validator message"
+else
+  echo "FAIL: CONSOLE_CLIENT_CONFIDENTIAL=yes (status=$status, err=$err)" >&2
+  fail=1
+fi
+
+# 14. unset -> load_params applies the false default.
+_write_params ''
+out=$(
+  set -euo pipefail
+  load_params "$PARAMS_DIR/p.env"
+  printf '%s' "$CONSOLE_CLIENT_CONFIDENTIAL"
+)
+status=$?
+if [ "$status" -eq 0 ] && [ "$out" = "false" ]; then
+  echo "ok: CONSOLE_CLIENT_CONFIDENTIAL defaults to false when unset"
+else
+  echo "FAIL: unset CONSOLE_CLIENT_CONFIDENTIAL did not default to false (status=$status, out=$out)" >&2
+  fail=1
+fi
+
+# 15. =true loads as true (the predicate's only truthy value).
+_write_params 'CONSOLE_CLIENT_CONFIDENTIAL=true'
+out=$(
+  set -euo pipefail
+  load_params "$PARAMS_DIR/p.env"
+  printf '%s' "$CONSOLE_CLIENT_CONFIDENTIAL"
+)
+status=$?
+if [ "$status" -eq 0 ] && [ "$out" = "true" ]; then
+  echo "ok: CONSOLE_CLIENT_CONFIDENTIAL=true loads as true"
+else
+  echo "FAIL: CONSOLE_CLIENT_CONFIDENTIAL=true did not load as true (status=$status, out=$out)" >&2
   fail=1
 fi
 

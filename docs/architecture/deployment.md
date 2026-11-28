@@ -375,7 +375,12 @@ realm and clients actually contain; that document stays the UI
 reference, the recipe is just another way to reach the same end state.
 Redirect URIs, web origins and the post-logout URI attribute are
 unioned with whatever another install on the same realm already added,
-never pruned.
+never pruned. With `CONSOLE_CLIENT_CONFIDENTIAL=true` this step also
+flips `agents-jukebox-console` to `publicClient: false` at reconcile
+time (a runtime transform — the tracked template keeps the public
+default), ensures Secret `agents-jukebox-console-client` exists, and
+sets the client's stored secret byte-equal to it by pipe; that is why
+`realm` must run **before** `console` when the flag is on.
 
 ### 5. Gateway service credential — `oidc-secret`
 
@@ -409,6 +414,18 @@ anywhere in this repo). This step **never rotates** an existing secret;
 a deliberate rotation (e.g. the #196 cutover) is the operator command in
 [§ Full-path group claims cutover](#full-path-group-claims-cutover-196-m16).
 
+With `CONSOLE_CLIENT_CONFIDENTIAL=true` it also ensures Secret
+`agents-jukebox-console-client` key `client-secret` (64 characters whose
+first four are always `:@/+`, the RFC 6749 §2.3.1 reserved characters)
+under the same never-overwrite rule: a value that is not 64 bytes or
+carries a trailing newline stops the step with a delete-and-re-run
+message instead of being replaced. Rotation is the only path that
+changes it — `oc -n "$NS" delete secret agents-jukebox-console-client`
+then `install.sh realm console-secrets console`; the recreated Secret
+restarts the console (the backend reads its secret file once at
+startup), and `realm` pushes the new value into Keycloak. The
+`realm` step creates the Secret too, so it works on a fresh namespace.
+
 ### 8. Console release — `console`
 
 Installs/upgrades the `agents-jukebox` release: the image tag (and
@@ -419,6 +436,14 @@ hardcodes the `openshell` namespace, which is wrong whenever `$NS`
 isn't literally `openshell`), the namespace's uid for
 `podSecurityContext.fsGroup`, both storage classes, and the Keycloak
 issuer/client id/public URL. Waits for the Deployment to roll out.
+
+With `CONSOLE_CLIENT_CONFIDENTIAL=true` it also renders the conditional
+`console.auth.clientSecret.{secretName,secretKey}` block pointing at
+Secret `agents-jukebox-console-client` key `client-secret`, which must
+exist first — hence the `realm`-before-`console` order above. The chart
+already mounts it at `/etc/agents-jukebox-auth/client-secret` and sets
+`AUTH_CLIENT_SECRET_PATH`; with the flag off the block is absent and the
+client stays public.
 
 ### 9. Providers (user-only, never scripted)
 
@@ -797,8 +822,15 @@ authentication* on, copy its secret into Secret
 `agents-jukebox-console-client` key `client-secret`, set
 `console.auth.clientSecret.secretName`; the backend then authenticates
 with HTTP Basic (`client_secret_basic`), unit-covered for reserved
-characters (RFC 6749 §2.3.1); the live RHBK confirmation is tracked in
-issue #255 (the dev-install has no confidential-client parameter yet).
+characters (RFC 6749 §2.3.1); the live RHBK row for this path is the
+M19-a checkpoint (#255). `infra/dev-install` drives that row with
+`CONSOLE_CLIENT_CONFIDENTIAL=true` and
+`install.sh realm console-secrets console`: the `realm` step flips the
+client at reconcile time (the tracked realm template keeps the public
+default), generates a 64-character secret whose first four characters
+are always `:@/+` — so the RFC 6749 encoding is exercised on every live
+login — and PUTs it into Keycloak; the value is never printed and never
+stored outside the Secret.
 
 ```sh
 read -rsp 'agents-jukebox-console client secret: ' CONSOLE_SECRET; echo
@@ -806,6 +838,11 @@ printf '%s' "$CONSOLE_SECRET" | oc -n "$NS" create secret generic agents-jukebox
   --from-file=client-secret=/dev/stdin
 unset CONSOLE_SECRET
 ```
+
+The recipe re-syncs Keycloak from Secret `agents-jukebox-console-client`
+on every `realm` run, so a Credentials-tab *Regenerate* is drift: re-run
+`install.sh realm` and the stored secret matches the mounted one again,
+with **no** console restart (the mounted value is the source).
 
 `console.auth.publicUrl` must equal the browser origin = the Route host
 (`https://`): it is the redirect URI base, the post-login/post-logout
