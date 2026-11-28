@@ -27,15 +27,16 @@ import {
   normalizeAgentHost,
   type RevokeApprovedRuleResponse,
 } from '@agents-jukebox/shared';
-import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { FastifyInstance } from 'fastify';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import {
   AGENT_BUSY,
   AGENT_NOT_FOUND,
   AGENT_RUNTIME_FAILED,
   APPROVED_RULE_INVALID,
-  agentError,
+  INVALID_BODY,
   type LoadAgentForUser,
+  routeErrorHandlerFor,
 } from './access.js';
 import { AgentLockWaitTimeoutError, withAgentLock } from './agent-lock.js';
 import type { Recompose, RecomposeOutcome } from './recompose.js';
@@ -53,25 +54,7 @@ export interface ApprovedRuleRouteDeps {
   lockWaitMs: number;
 }
 
-// Local twin of agentRouteErrorHandler (routes.ts) with the INVALID_BODY
-// fixed body: 4xx → invalid_body, everything else → logged + 500. A local
-// twin rather than an import because routes.ts's handler is module-local
-// (importing it would be a circular import: routes.ts registers this
-// module).
-function approvedRuleRouteErrorHandler(
-  err: FastifyError,
-  req: FastifyRequest,
-  reply: FastifyReply,
-): void {
-  if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
-    reply
-      .code(err.statusCode)
-      .send(agentError('invalid_body', 'request body must be a JSON object within the size limit'));
-    return;
-  }
-  req.log.error({ err }, 'approved-rule route failed');
-  reply.code(500).send(agentError('internal', 'internal error'));
-}
+const approvedRuleRouteErrorHandler = routeErrorHandlerFor('approved-rule', INVALID_BODY);
 
 // The DELETE's input bound (after authorization, ADR-011 order): an exact,
 // non-wildcard hostname and a port 1–65535 — exactly the shape

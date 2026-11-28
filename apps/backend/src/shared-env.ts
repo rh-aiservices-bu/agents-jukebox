@@ -1,8 +1,11 @@
-import { readFileSync } from 'node:fs';
-import type { IncomingMessage } from 'node:http';
-import { request } from 'node:https';
-
 import type { BackendConfig } from './config.js';
+import {
+  createKubernetesRequest,
+  KUBERNETES_API_BASE_URL,
+  readServiceAccountNamespace,
+  SA_CA_PATH,
+  SA_TOKEN_PATH,
+} from './kube/request.js';
 
 /**
  * Shared NON-SECRET env (ADR-006 channel 1): the backend reads the
@@ -20,78 +23,30 @@ import type { BackendConfig } from './config.js';
  * the agent env (#88) and the derived inference env, HOME applied last
  * (R2); the fixed order lives in `composeAgentEnvironment`'s docblock.
  *
- * Zero package dependencies: a `node:https` request, not
- * `@kubernetes/client-node` (the M2 lockfile lesson — no new deps).
+ * Zero package dependencies: the request lives in `kube/request.ts`
+ * (`node:https`, not `@kubernetes/client-node` — the M2 lockfile lesson).
  */
 
-/** In-cluster SA mount — the pod's own credentials (the chart never
- * templates them; the SA token automount is the pod default). The
- * `ca`/`token` seam parameters are these file PATHS — the reads happen
- * in `defaultRequest` only, so an injected test fake touches no
- * filesystem. */
-const SA_CA_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt';
-const SA_TOKEN_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/token';
-const SA_NAMESPACE_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/namespace';
-
 /** The one injectable seam — tests pass a fake capturing
- * `(url, ca, token)` (the two SA credential file paths); production
- * uses the default (raw SA-token fetch). */
+ * `(url, ca, token)` (the two SA credential file paths); production uses
+ * the default, whose file reads happen in the `kube/request.ts` client
+ * (lazily, per call), so an injected fake touches no filesystem. */
 export type SharedEnvRequest = (
   url: string,
   ca: string,
   token: string,
 ) => Promise<{ status: number; body: string }>;
 
-// The project's ES2022 lib has no es2024.promise typings for
-// Promise.withResolvers (see term.ts:132-137) — a typed local equivalent
-// keeps the default request linear: the callback nesting is the https
-// response-body accumulation, nothing more.
-function withResolvers<T>(): {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (reason?: unknown) => void;
-} {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+const kube = createKubernetesRequest({
+  timeoutMessage: ({ url }) => `shared env ConfigMap read timed out (GET ${url})`,
+});
 
 function defaultRequest(
   url: string,
   ca: string,
   token: string,
 ): Promise<{ status: number; body: string }> {
-  const { promise, resolve, reject } = withResolvers<{ status: number; body: string }>();
-  // The SA credential reads live HERE — the production-only default
-  // path (the namespace fallback in readSharedEnv is the other, config-
-  // gated, file touch).
-  const caPem = readFileSync(ca, 'utf8');
-  const tokenValue = readFileSync(token, 'utf8');
-  const req = request(
-    url,
-    { ca: caPem, rejectUnauthorized: true, headers: { Authorization: `Bearer ${tokenValue}` } },
-    (res: IncomingMessage) => {
-      const chunks: Buffer[] = [];
-      res.on('data', (chunk: Buffer) => chunks.push(chunk));
-      res.on('end', () =>
-        resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }),
-      );
-      res.on('error', reject);
-    },
-  );
-  req.on('error', reject);
-  // Fail loud on a hung API — seeding must never hang. The URL carries
-  // the ConfigMap name + namespace, so the timeout message is greppable
-  // like its sibling failures.
-  req.setTimeout(10_000, () =>
-    req.destroy(new Error(`shared env ConfigMap read timed out (GET ${url})`)),
-  );
-  req.end();
-  return promise;
+  return kube({ method: 'GET', url, caPath: ca, tokenPath: token });
 }
 
 /** Keys that look like credentials — channel 1 holds non-secret values
@@ -135,7 +90,7 @@ export async function readSharedEnv(
 ): Promise<Record<string, string>> {
   const namespace =
     config.sharedEnvNamespace ?? readSaNamespaceFileOrThrow(config.sharedEnvConfigMap);
-  const url = `https://kubernetes.default.svc/api/v1/namespaces/${encodeURIComponent(
+  const url = `${KUBERNETES_API_BASE_URL}/api/v1/namespaces/${encodeURIComponent(
     namespace,
   )}/configmaps/${encodeURIComponent(config.sharedEnvConfigMap)}`;
 
@@ -186,18 +141,10 @@ export async function readSharedEnv(
 }
 
 function readSaNamespaceFileOrThrow(configMapName: string): string {
-  let content: string;
-  try {
-    content = readFileSync(SA_NAMESPACE_PATH, 'utf8').trim();
-  } catch (err) {
-    throw new Error(
-      `sharedEnv namespace is not configured (SHARED_ENV_NAMESPACE) and the ServiceAccount namespace file is not readable: ${(err as Error).message}`,
-    );
-  }
-  if (content.length === 0) {
-    throw new Error(
+  return readServiceAccountNamespace({
+    unreadable: (cause) =>
+      `sharedEnv namespace is not configured (SHARED_ENV_NAMESPACE) and the ServiceAccount namespace file is not readable: ${cause}`,
+    empty: () =>
       `sharedEnv namespace is not configured (SHARED_ENV_NAMESPACE) and the ServiceAccount namespace file is empty — ${configMapName} cannot be read`,
-    );
-  }
-  return content;
+  });
 }

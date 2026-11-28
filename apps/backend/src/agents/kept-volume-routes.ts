@@ -9,13 +9,14 @@
 // (console-role.yaml) and never gains one. Invariant 3: names, ids, subs
 // and status codes only.
 import type { KeptVolumeListResponse } from '@agents-jukebox/shared';
-import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { FastifyInstance } from 'fastify';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import {
-  agentError,
   callerFromRequest,
+  INVALID_BODY,
   KEPT_VOLUME_DELETE_FAILED,
   KEPT_VOLUME_NOT_FOUND,
+  routeErrorHandlerFor,
 } from './access.js';
 import type { AgentStore } from './store.js';
 import { parseListLimit } from './validation.js';
@@ -27,23 +28,7 @@ export interface KeptVolumeRouteDeps {
   adminGroup: string | undefined;
 }
 
-// Local twin of agentRouteErrorHandler (routes.ts) with the INVALID_BODY
-// fixed body — same reason as approved-rules-routes.ts: importing the
-// route module's handler would be a circular import.
-function keptVolumeRouteErrorHandler(
-  err: FastifyError,
-  req: FastifyRequest,
-  reply: FastifyReply,
-): void {
-  if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
-    reply
-      .code(err.statusCode)
-      .send(agentError('invalid_body', 'request body must be a JSON object within the size limit'));
-    return;
-  }
-  req.log.error({ err }, 'kept-volume route failed');
-  reply.code(500).send(agentError('internal', 'internal error'));
-}
+const keptVolumeRouteErrorHandler = routeErrorHandlerFor('kept-volume', INVALID_BODY);
 
 export function registerKeptVolumeRoutes(app: FastifyInstance, deps: KeptVolumeRouteDeps): void {
   const { store, volumes, adminGroup } = deps;

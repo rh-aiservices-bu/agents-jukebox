@@ -13,6 +13,7 @@ import {
   findSecretLikeEnvKeys,
   HARNESS_NAMES,
   type Harness,
+  hasControlChar,
   isFullGroupPath,
   isReservedAgentEnvName,
   NAME_MAX_LENGTH,
@@ -67,17 +68,6 @@ function isValidAgentName(v: unknown): v is string {
   return (
     typeof v === 'string' && v.length >= 1 && v.length <= NAME_MAX_LENGTH && NAME_PATTERN.test(v)
   );
-}
-
-/** No control-char regex (Biome's noControlCharactersInRegex): loop instead. */
-function hasControlChar(s: string): boolean {
-  for (let i = 0; i < s.length; i += 1) {
-    const code = s.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
 }
 
 const INVALID_NAME_MESSAGE =

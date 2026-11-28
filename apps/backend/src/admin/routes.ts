@@ -18,7 +18,12 @@ import {
 } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
-import { type AgentErrorBody, agentError } from '../agents/access.js';
+import {
+  type AgentErrorBody,
+  agentError,
+  INVALID_BODY,
+  routeErrorHandlerFor,
+} from '../agents/access.js';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { CredentialRefreshLog, ProfileRefreshReport } from '../credentials/refresh.js';
 import { HarnessExistsError } from '../db/index.js';
@@ -41,10 +46,6 @@ export interface AdminRouteDeps {
   refreshHarnessProfiles: HarnessProfileRefresh;
 }
 
-const INVALID_BODY: AgentErrorBody = agentError(
-  'invalid_body',
-  'request body must be a JSON object within the size limit',
-);
 const HARNESS_EXISTS: AgentErrorBody = agentError(
   'harness_exists',
   'a catalog row for this harness already exists',
@@ -52,22 +53,15 @@ const HARNESS_EXISTS: AgentErrorBody = agentError(
 const HARNESS_NOT_FOUND: AgentErrorBody = agentError('harness_not_found', 'harness not found');
 
 /** The admin module's one error shape (#90; #91's policy routes reuse it):
- *  a 4xx from the framework maps to `invalid_body`, everything else is
- *  logged with the cause and answered as the fixed `internal` body (never
- *  the message). `label` names the module in the log line so a 500 from the
- *  network-policy routes is not attributed to the harness catalog (security
- *  review r1 L3). */
+ *  the shared `routeErrorHandlerFor(label, INVALID_BODY)` delegate — a 4xx
+ *  from the framework maps to `invalid_body`, everything else is logged with
+ *  the cause and answered as the fixed `internal` body (never the message).
+ *  `label` names the module in the log line so a 500 from the network-policy
+ *  routes is not attributed to the harness catalog (security review r1 L3). */
 export function adminRouteErrorHandlerFor(
   label: string,
 ): (err: FastifyError, req: FastifyRequest, reply: FastifyReply) => void {
-  return (err, req, reply) => {
-    if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
-      reply.code(err.statusCode).send(INVALID_BODY);
-      return;
-    }
-    req.log.error({ err }, `${label} route failed`);
-    reply.code(500).send(agentError('internal', 'internal error'));
-  };
+  return routeErrorHandlerFor(label, INVALID_BODY);
 }
 
 /** The harness catalog's handler (the #90 message is unchanged). */

@@ -1,8 +1,10 @@
-import { readFileSync } from 'node:fs';
-import type { IncomingMessage } from 'node:http';
-import { request } from 'node:https';
 import { AGENT_ID_PATTERN, HARNESS_VOLUME_SIZE_PATTERN } from '@agents-jukebox/shared';
 import { positiveIntEnv } from '../config.js';
+import {
+  createKubernetesRequest,
+  KUBERNETES_API_BASE_URL,
+  readServiceAccountNamespace,
+} from '../kube/request.js';
 
 /**
  * Per-agent PVC lifecycle (#79): a `agent-<id>` RWX PersistentVolumeClaim
@@ -10,21 +12,15 @@ import { positiveIntEnv } from '../config.js';
  * answers), deleted on `deleteData=true`, otherwise relabeled orphaned on
  * `deleteData=false`.
  *
- * Zero package dependencies: a `node:https` request, not
- * `@kubernetes/client-node` (the M2 lockfile lesson — no new deps). The
- * Kubernetes REST seam duplicates the shape of `shared-env.ts`'s SA
- * request/namespace plumbing (that module is retired in M8; duplication
- * accepted here rather than coupling the two).
+ * Zero package dependencies: requests and the SA namespace read go through
+ * `kube/request.ts` (`node:https`, not `@kubernetes/client-node` — the
+ * M2 lockfile lesson). This module owns the PVC paths and labels.
  */
 
 export const AGENT_LABEL_KEY = 'agents-jukebox.io/agent';
 export const ORPHANED_LABEL_KEY = 'agents-jukebox.io/orphaned';
 export const ATTACHABLE_LABEL_KEY = 'openshell.ai/sandbox-attachable';
 export const ATTACHABLE_WORKSPACE_LABEL_KEY = 'openshell.ai/sandbox-attachable-workspace';
-
-const SA_CA_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt';
-const SA_TOKEN_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/token';
-const SA_NAMESPACE_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/namespace';
 
 export interface AgentVolumeConfig {
   // AGENT_VOLUME_STORAGE_CLASS, default '' = omit storageClassName (the
@@ -71,78 +67,30 @@ export type KubeRequest = (req: {
 }) => Promise<{ status: number; body: string }>;
 
 // The project's ES2022 lib has no es2024.promise typings for
-// Promise.withResolvers (see shared-env.ts) — a typed local equivalent.
-function withResolvers<T>(): {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (reason?: unknown) => void;
-} {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+// Promise.withResolvers — the client in `kube/request.ts` carries the
+// typed local equivalent for this module's request shape.
+type KubeRequestInit = Parameters<KubeRequest>[0];
 
-function defaultRequest(req: {
-  method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
-  path: string;
-  body?: unknown;
-  contentType?: string;
-}): Promise<{ status: number; body: string }> {
-  const { promise, resolve, reject } = withResolvers<{ status: number; body: string }>();
-  const ca = readFileSync(SA_CA_PATH, 'utf8');
-  const token = readFileSync(SA_TOKEN_PATH, 'utf8');
-  const bodyStr = req.body !== undefined ? JSON.stringify(req.body) : undefined;
-  const httpReq = request(
-    `https://kubernetes.default.svc${req.path}`,
-    {
-      method: req.method,
-      ca,
-      rejectUnauthorized: true,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(bodyStr !== undefined ? { 'Content-Type': req.contentType ?? 'application/json' } : {}),
-        Accept: 'application/json',
-      },
-    },
-    (res: IncomingMessage) => {
-      const chunks: Buffer[] = [];
-      res.on('data', (chunk: Buffer) => chunks.push(chunk));
-      res.on('end', () =>
-        resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }),
-      );
-      res.on('error', reject);
-    },
-  );
-  httpReq.on('error', reject);
-  httpReq.setTimeout(10_000, () =>
-    httpReq.destroy(new Error(`agent volume ${req.method} ${req.path} timed out`)),
-  );
-  if (bodyStr !== undefined) {
-    httpReq.write(bodyStr);
-  }
-  httpReq.end();
-  return promise;
+const kube = createKubernetesRequest({
+  timeoutMessage: ({ method, pathname }) => `agent volume ${method} ${pathname} timed out`,
+});
+
+function defaultRequest(req: KubeRequestInit): Promise<{ status: number; body: string }> {
+  return kube({
+    method: req.method,
+    url: `${KUBERNETES_API_BASE_URL}${req.path}`,
+    body: req.body,
+    contentType: req.contentType,
+  });
 }
 
 function readSaNamespaceFileOrThrow(): string {
-  let content: string;
-  try {
-    content = readFileSync(SA_NAMESPACE_PATH, 'utf8').trim();
-  } catch (err) {
-    throw new Error(
-      `AGENT_VOLUME_NAMESPACE is not configured and the ServiceAccount namespace file is not readable: ${(err as Error).message}`,
-    );
-  }
-  if (content.length === 0) {
-    throw new Error(
+  return readServiceAccountNamespace({
+    unreadable: (cause) =>
+      `AGENT_VOLUME_NAMESPACE is not configured and the ServiceAccount namespace file is not readable: ${cause}`,
+    empty: () =>
       'AGENT_VOLUME_NAMESPACE is not configured and the ServiceAccount namespace file is empty',
-    );
-  }
-  return content;
+  });
 }
 
 export function agentVolumeName(agentId: string): string {

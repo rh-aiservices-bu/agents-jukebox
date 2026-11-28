@@ -29,6 +29,7 @@ import {
   AGENT_ENV_VALUE_MAX_LENGTH,
   AGENT_HOSTS_MAX,
   type AgentCredential,
+  hasControlChar,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
   normalizeAgentHost,
@@ -55,17 +56,6 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 
 function hasOnlyKeys(obj: Record<string, unknown>, allowed: readonly string[]): boolean {
   return Object.keys(obj).every((k) => allowed.includes(k));
-}
-
-/** No control-char regex (Biome's noControlCharactersInRegex): loop instead. */
-function hasControlChar(s: string): boolean {
-  for (let i = 0; i < s.length; i += 1) {
-    const code = s.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
 }
 
 // The credential-reserved env names ≠ #85's agent-env reserved list. The

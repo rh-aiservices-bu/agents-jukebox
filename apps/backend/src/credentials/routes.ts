@@ -16,7 +16,7 @@
 import { randomUUID } from 'node:crypto';
 
 import type { AgentCredential, Harness, HarnessCatalogEntry } from '@agents-jukebox/shared';
-import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 
 import {
   AGENT_BUSY,
@@ -24,6 +24,7 @@ import {
   type AgentErrorBody,
   agentError,
   type LoadAgentForUser,
+  routeErrorHandlerFor,
 } from '../agents/access.js';
 import { AgentLockWaitTimeoutError, withAgentLock } from '../agents/agent-lock.js';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
@@ -141,18 +142,7 @@ const COMPENSATION_TEARDOWN_MESSAGES: Record<TeardownStep, string> = {
   profile: 'agent credential create compensated: provider profile delete failed',
 };
 
-function credentialRouteErrorHandler(
-  err: FastifyError,
-  req: FastifyRequest,
-  reply: FastifyReply,
-): void {
-  if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
-    reply.code(err.statusCode).send(INVALID_BODY);
-    return;
-  }
-  req.log.error({ err }, 'credential route failed');
-  reply.code(500).send(agentError('internal', 'internal error'));
-}
+const credentialRouteErrorHandler = routeErrorHandlerFor('credential', INVALID_BODY);
 
 export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialRouteDeps): void {
   const {

@@ -135,7 +135,7 @@ describe('GET /api/ready', () => {
     // race's loser must never surface as an unhandledRejection (a
     // process-fatal default under Node) after the timer already answered.
     // The repo's ES2022 lib has no es2024.promise typings (see the local
-    // withResolvers copies in db/connection.ts and shared-env.ts), so a
+    // withResolvers in db/connection.ts and the one in kube/request.ts), so a
     // captured deferred rides vi.fn()'s returned promise instead.
     let rejectQuery!: (err: unknown) => void;
     const app = await createApp({

@@ -59,9 +59,11 @@ import {
   agentError,
   callerFromRequest,
   HARNESS_DISABLED,
+  INVALID_BODY,
   KEPT_VOLUME_LIMIT_REACHED,
   type LoadAgentForUser,
   RUNNING_LIMIT_REACHED,
+  routeErrorHandlerFor,
   SANDBOX_NAME_CONFLICT,
   SHARED_PROVIDER_HARNESS_MISMATCH,
   SHARED_PROVIDER_NOT_REGISTERED,
@@ -403,6 +405,8 @@ const RATE_LIMIT_BODY: AgentErrorBody = agentError(
   'too many requests; retry later',
 );
 
+const agent500 = routeErrorHandlerFor('agent', INVALID_BODY);
+
 function agentRouteErrorHandler(err: FastifyError, req: FastifyRequest, reply: FastifyReply): void {
   if (
     typeof err === 'object' &&
@@ -415,14 +419,7 @@ function agentRouteErrorHandler(err: FastifyError, req: FastifyRequest, reply: F
     reply.code(429).send(RATE_LIMIT_BODY);
     return;
   }
-  if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
-    reply
-      .code(err.statusCode)
-      .send(agentError('invalid_body', 'request body must be a JSON object within the size limit'));
-    return;
-  }
-  req.log.error({ err }, 'agent route failed');
-  reply.code(500).send(agentError('internal', 'internal error'));
+  agent500(err, req, reply);
 }
 
 export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps): void {

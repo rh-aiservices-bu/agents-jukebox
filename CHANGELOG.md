@@ -152,6 +152,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- backend/platform: the control-char predicate, the two hand-rolled Kubernetes
+  REST clients and the six route error handlers are deduplicated — one shared
+  `hasControlChar` (`packages/shared`), one `apps/backend/src/kube/request.ts`
+  (4 MiB response cap, pod-lifetime CA cache, per-request SA-token re-read,
+  unchanged 10 s timeout) and one `routeErrorHandlerFor(label, invalidBody)`
+  in `agents/access.ts` (the admin factory delegates; the agents' 429 branch
+  stays in its wrapper). Wire contracts, log labels and the strict C1 presence
+  predicate are unchanged (#185, M19-a).
 - terminal: the xterm pane now follows the console's light/dark theme. Its
   palette is an `ITheme` resolved from PatternFly 6 tokens for the applied
   `pf-v6-theme-dark` class (no colour literals — ADR-013), and a toggle

@@ -24,6 +24,7 @@ import {
   HARNESS_VOLUME_SIZE_PATTERN,
   type Harness,
   type HarnessProfileTemplate,
+  hasControlChar,
   isValidQuotaValue,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
@@ -90,19 +91,6 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 
 function hasOnlyKeys(obj: Record<string, unknown>, allowed: readonly string[]): boolean {
   return Object.keys(obj).every((k) => allowed.includes(k));
-}
-
-/** No control-char regex (Biome's noControlCharactersInRegex): loop instead,
- *  the `agents/validation.ts:69-77` rule (PostgreSQL rejects NUL with 22021;
- *  control chars render badly wherever these values are shown). */
-function hasControlChar(s: string): boolean {
-  for (let i = 0; i < s.length; i += 1) {
-    const code = s.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
 }
 
 function isBoundedText(v: unknown, max: number): v is string {
