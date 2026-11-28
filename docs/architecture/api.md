@@ -743,9 +743,10 @@ still listed); 500.
 Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`.
 
 Starts the agent's sandbox from the state machine keyed by its observed
-gateway phase (absent → create; stopped → `startSandbox`; already
-running → no-op success; `error`/conflict → mapped per the table
-below).
+gateway phase (absent → create; stopped or suspended → `startSandbox`,
+see [§ Status projection](#status-projection-80) for the suspended
+phase; already running → no-op success; `error`/conflict → mapped per the
+table below).
 
 Request body: none (empty JSON object).
 
@@ -1725,9 +1726,16 @@ with one warning instead of failing.
 |---|---|
 | no sandbox (never created, or removed) | `off` |
 | exists, labels don't match this agent's id | `error` |
-| exists, phase `stopped` or `completed` | `off` |
+| exists, phase `stopped`, `completed` or `suspended` | `off` |
 | exists, phase `provisioning` or `starting` | `starting` |
 | exists, phase `ready` | `running` |
-| exists, phase `stopping` or `deleting` | `stopping` |
+| exists, phase `stopping`, `deleting` or `suspending` | `stopping` |
 | exists, any other phase (e.g. `failed`) | `error` |
 | the status read itself throws | `error` |
+
+`suspending`/`suspended` are OpenShell 0.1.10 phases (#265): a sandbox
+suspended out of band is frozen, not failed, so the in-flight phase
+projects like `stopping` and the resting one like `stopped`. `start` on
+a `suspended` sandbox calls `StartSandbox`, which discards the retained
+memory state — the console has no resume operation, and the alternative
+would have been a silent `error` with no gateway call.

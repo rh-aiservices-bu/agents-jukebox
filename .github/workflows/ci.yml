@@ -180,8 +180,6 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: pnpm
-      - name: Write GitHub Packages auth
-        run: echo "//npm.pkg.github.com/:_authToken=${{ secrets.GH_PACKAGES_TOKEN }}" > ~/.npmrc
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Lint
@@ -248,8 +246,6 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: pnpm
-      - name: Write GitHub Packages auth
-        run: echo "//npm.pkg.github.com/:_authToken=${{ secrets.GH_PACKAGES_TOKEN }}" > ~/.npmrc
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Install tmux (term-bootstrap runs a real tmux server, #154)

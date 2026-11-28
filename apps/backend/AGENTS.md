@@ -14,7 +14,7 @@
   outside `/api`, `/term`, `/assets`; hashed `assets/*` are `immutable`, everything else `no-cache`; an
   absent dir disables it. Unknown routes return `{ error: { code: 'route_not_found', … } }`. Health is
   `GET /api/health`.
-- `@nvidia/openshell-sdk` runtime imports live ONLY in `src/gateway/`
+- `@ai-openshell/sdk` runtime imports live ONLY in `src/gateway/`
   (single integration point; other modules import SDK types only).
 - Tests use `fastify.inject` (in-memory, no sockets) — never start a
   server in a test (the one exception is `term.test.ts`, which

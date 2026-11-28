@@ -384,12 +384,14 @@ resolve_public_url() {
 
 # --- pins (#118) ------------------------------------------------------------
 
+# shellcheck disable=SC2034 # used by lib/cluster.sh and lib/*.test.sh
+readonly GATEWAY_CHART_NAME="openshell"
 # shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
-readonly GATEWAY_CHART_REF="oci://ghcr.io/nvidia/openshell/helm-chart"
+readonly GATEWAY_CHART_REF="oci://quay.io/ai-openshell/charts/openshell"
 # shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
-readonly GATEWAY_CHART_VERSION="0.1.5"
+readonly GATEWAY_CHART_VERSION="0.1.10"
 # shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
-readonly GATEWAY_CHART_TGZ_SHA256="c163ea6a906934def4c18ea6ca47ef4f6d2d4e7f94ffea60a505144699d6592b"
+readonly GATEWAY_CHART_TGZ_SHA256="a9adf388da75b1f4fe85b70efe4b31411cf9026f4228a2999c98d3c894fc5625"
 # shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
 readonly SANDBOX_URL="https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.6/sandbox.yaml"
 # shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file

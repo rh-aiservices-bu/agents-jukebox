@@ -6,7 +6,7 @@
 // log line or response body — invariant 3).
 import { Writable } from 'node:stream';
 import type { Agent, ApprovedNetworkRule } from '@agents-jukebox/shared';
-import { SdkError } from '@nvidia/openshell-sdk';
+import { SdkError } from '@ai-openshell/sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deriveApplyNote } from '../agents/network-requests.js';

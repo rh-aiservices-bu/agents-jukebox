@@ -289,8 +289,8 @@ The enable must pass **explicit `--set-string` empties**:
 helm get values -n "$NS" openshell -o yaml > /tmp/openshell-values.yaml
 
 helm upgrade openshell \
-  oci://ghcr.io/nvidia/openshell/helm-chart \
-  --version 0.1.5 \
+  oci://quay.io/ai-openshell/charts/openshell \
+  --version 0.1.10 \
   --namespace "$NS" \
   --reset-values \
   -f /tmp/openshell-values.yaml \
@@ -307,7 +307,10 @@ oc -n "$NS" logs statefulset/openshell | grep 'OIDC authentication enabled'
 is in **double** quotes so `$ISSUER` expands while the `\.` escapes
 survive. The chart's `checksum/gateway-config` annotation rolls the
 gateway pod when `gatewayConfig` changes. The dev `openshell` release
-was enabled this way on 2026-10-20 (#52).
+was enabled this way on 2026-10-20 (#52). Re-verified on chart 0.1.10
+(2026-11-28, #265): the escaped `--set` form renders the same
+`[openshell.gateway.oidc]` block as the values-file form (offline
+`helm template`, preflight disabled).
 
 - `--set server.tls.clientCaSecretName=""` from the OpenShell docs
   example is unnecessary here: the chart default already leaves the
@@ -315,7 +318,7 @@ was enabled this way on 2026-10-20 (#52).
   only when a client CA was configured at install.
 - **Preflight**: run `helm get values -n "$NS" openshell` on the
   live release first (confirm the live chart version before relying on
-  `--version 0.1.5`), and write it to the file the recipe's `-f` consumes
+  `--version 0.1.10`), and write it to the file the recipe's `-f` consumes
   (`/tmp/openshell-values.yaml`); `--reset-values -f` is used so a key the
   upstream chart has added since the release gets its default instead of
   being silently dropped.

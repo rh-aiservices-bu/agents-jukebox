@@ -152,6 +152,34 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- infrastructure: the pinned OpenShell stack moved from 0.1.5 to 0.1.10
+  (#265, M19-a). The gateway chart is now `openshell-0.1.10` at
+  `oci://quay.io/ai-openshell/charts/openshell`, with the images moving
+  to `quay.io/ai-openshell`, pinned by the chart tgz's
+  sha256 `a9adf388…5625`; `helm pull` now writes
+  `openshell-0.1.10.tgz`, so one `GATEWAY_CHART_NAME` constant drives both
+  `_gateway_chart_tgz` and its CI test. The backend moved to the public
+  `@ai-openshell/sdk@^0.1.10` (it exports `.` and `./raw`), which removes
+  the GitHub Packages token story entirely: `.npmrc` is deleted, the
+  Dockerfile and both CI jobs no longer write an auth file or mount the
+  `npm_token` build secret, Dependabot loses its npm registry block, and
+  the console-image post-push check keeps only the `_authToken` scan. The
+  facade change is the import specifiers plus two new `SandboxPhase` map
+  entries (`suspending`/`suspended`), and the runtime projects a sandbox
+  suspended out of band as `stopping`/`off` instead of `error` (start on
+  it calls `StartSandbox`, discarding the frozen state). `lessons.md`
+  gains a dated 0.1.10 section — the 0.1.6→0.1.10 contract audit, whose
+  probe-required rows
+  #249/#112/#144/#145 consume — and the current-state docs move with it:
+  deployment (version table, step 3, SDK provenance and pinned runbook
+  URLs), overview, the Keycloak OIDC recipe, the dev-install README and
+  `providers.md` (the `--gateway-insecure` recipe is replaced by the
+  `openshell-client-tls` trust anchor), ADR-008, a dated ADR-013
+  amendment and the agent profile. The pulled 0.1.10 chart lints and
+  renders with both `_write_gateway_values` outputs and with the escaped
+  OIDC `--set` form (offline render gate). The dev-cluster upgrade to
+  gateway 0.1.10 with the SDK-0.1.10 console image is checkpoint 1 of the
+  milestone.
 - backend/platform: the control-char predicate, the two hand-rolled Kubernetes
   REST clients and the six route error handlers are deduplicated — one shared
   `hasControlChar` (`packages/shared`), one `apps/backend/src/kube/request.ts`

@@ -10,7 +10,7 @@ import {
   type SandboxPhaseName,
   SdkError,
   type UpdateConfigResult,
-} from '@nvidia/openshell-sdk';
+} from '@ai-openshell/sdk';
 import {
   DeletionOutcome,
   type DetachSandboxProviderResponse,
@@ -28,12 +28,12 @@ import {
   type Sandbox,
   SandboxPhase,
   SandboxRestartPolicy,
-} from '@nvidia/openshell-sdk/raw';
+} from '@ai-openshell/sdk/raw';
 
 // The numeric proto enum on the raw createSandbox path (drift §0.1): the
 // curated `createFromTemplate` spec only knows the string name union, but
 // the raw request field is `openshell_pb.d.ts:575` (the numeric enum).
-export type { SandboxRestartPolicy } from '@nvidia/openshell-sdk/raw';
+export type { SandboxRestartPolicy } from '@ai-openshell/sdk/raw';
 // `errorCode` is re-exported so route modules can discriminate SdkError
 // codes without importing the SDK (gateway/client.ts is the single
 // runtime-SDK import point — ADR-006, invariant 3); it returns the string
@@ -43,7 +43,7 @@ export type { SandboxRestartPolicy } from '@nvidia/openshell-sdk/raw';
 // builds raw enum VALUES (e.g. `ProviderProfileCategory.SOURCE_CONTROL`)
 // when mapping the CLI YAML shape to the init shape, so it needs the enum
 // objects at runtime, not only their types. Re-exporting the
-// already-imported values keeps the `@nvidia/openshell-sdk/raw` import
+// already-imported values keeps the `@ai-openshell/sdk/raw` import
 // itself confined to this file (ADR-006, invariant 3) — `ops/profiles.ts`
 // imports these from `../gateway/client.js`, never from the SDK package.
 export {
@@ -163,7 +163,7 @@ function mapProfileLive(profile: ProviderProfile): ProfileLive {
 }
 
 /** #181 — raw `SandboxPhase` → the curated lowercase name (the SDK's
- *  hand-maintained PHASE_NAMES table, client.js:70-85, which the package
+ *  hand-maintained PHASE_NAMES table, client.js:68-81, which the package
  *  does not re-export; `phaseName`'s `?? 'unspecified'` fallback
  *  replicated). */
 const PHASE_NAME_BY_CODE: Record<SandboxPhase, SandboxPhaseName> = {
@@ -177,6 +177,8 @@ const PHASE_NAME_BY_CODE: Record<SandboxPhase, SandboxPhaseName> = {
   [SandboxPhase.STOPPED]: 'stopped',
   [SandboxPhase.STARTING]: 'starting',
   [SandboxPhase.COMPLETED]: 'completed',
+  [SandboxPhase.SUSPENDING]: 'suspending',
+  [SandboxPhase.SUSPENDED]: 'suspended',
 };
 const DELETION_OUTCOME_NAMES: Record<DeletionOutcome, string> = {
   [DeletionOutcome.UNSPECIFIED]: 'unspecified',

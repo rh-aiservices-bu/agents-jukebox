@@ -6,7 +6,7 @@
 // the recorded fake calls (no live apply, invariant: recreate-only).
 import { Writable } from 'node:stream';
 import type { Agent, AgentPolicyReport } from '@agents-jukebox/shared';
-import { SdkError } from '@nvidia/openshell-sdk';
+import { SdkError } from '@ai-openshell/sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { HarnessStore } from '../admin/store.js';

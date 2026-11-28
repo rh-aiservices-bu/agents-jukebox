@@ -114,6 +114,9 @@ export function projectAgentStatus(
   switch (sandbox.phase) {
     case 'stopped':
     case 'completed':
+    // 0.1.10 phase: a sandbox suspended out-of-band is frozen, not failed —
+    // project it like `stopped` (and `start` can discard the frozen state).
+    case 'suspended':
       return 'off';
     case 'provisioning':
     case 'starting':
@@ -122,6 +125,8 @@ export function projectAgentStatus(
       return 'running';
     case 'stopping':
     case 'deleting':
+    // 0.1.10 phase: suspension in flight — a transient transition like stop.
+    case 'suspending':
       return 'stopping';
     default:
       return 'error';
@@ -873,7 +878,12 @@ export function createAgentRuntime(deps: {
         case 'completed':
         case 'error':
         case 'unknown':
-        case 'unspecified': {
+        case 'unspecified':
+        // 0.1.10 phase: StartSandbox on a suspended sandbox discards its
+        // retained memory state (openshell_pb `SUSPENDED`); the console has
+        // no resume operation, so start is the recovery from an out-of-band
+        // suspend instead of a silent no-op `error`.
+        case 'suspended': {
           const requestId = agentRequestId({
             workspace: config.workspace,
             agentId: fresh.agent.id,
@@ -896,6 +906,8 @@ export function createAgentRuntime(deps: {
           return 'running';
         case 'stopping':
         case 'deleting':
+        // 0.1.10 phase: suspension in flight — a transition, so retry later.
+        case 'suspending':
           throw new AgentRuntimeError('agent_busy');
         default:
           return 'error';

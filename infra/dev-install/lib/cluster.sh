@@ -214,9 +214,10 @@ step_controller() {
 # --- gateway / oidc-enable ---------------------------------------------------
 
 _gateway_chart_tgz() {
-  local tgz
+  local tgz want
   _ensure_cache_dir
-  tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "helm-chart-${GATEWAY_CHART_VERSION}.tgz" -print -quit 2>/dev/null)
+  want="${GATEWAY_CHART_NAME}-${GATEWAY_CHART_VERSION}.tgz"
+  tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "$want" -print -quit 2>/dev/null)
   if [ -z "$tgz" ]; then
     # R3: this whole function's stdout is what the caller captures
     # (`tgz="$(_gateway_chart_tgz)"`) — helm 4 prints "Pulled: …" /
@@ -226,7 +227,7 @@ _gateway_chart_tgz() {
     # "$release" "$tgz"` dies with "invalid chart URL format: Pulled:
     # …". Send it to stderr instead — still visible, never captured.
     helm pull "$GATEWAY_CHART_REF" --version "$GATEWAY_CHART_VERSION" -d "$CACHE_DIR" >&2
-    tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "helm-chart-${GATEWAY_CHART_VERSION}.tgz" -print -quit 2>/dev/null)
+    tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "$want" -print -quit 2>/dev/null)
   fi
   [ -n "$tgz" ] || die "helm pull did not produce the expected gateway chart tgz"
   if ! echo "${GATEWAY_CHART_TGZ_SHA256}  ${tgz}" | sha256sum -c - >/dev/null 2>&1; then

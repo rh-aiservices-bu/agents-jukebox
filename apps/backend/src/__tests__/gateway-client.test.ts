@@ -7,8 +7,8 @@
 // "Preserve those SDK errors instead of remapping them"), which is enough
 // to drive the facade's own classification without a live gateway.
 import { randomUUID } from 'node:crypto';
-import { OpenShellClient, SdkError } from '@nvidia/openshell-sdk';
-import { DeletionOutcome } from '@nvidia/openshell-sdk/raw';
+import { OpenShellClient, SdkError } from '@ai-openshell/sdk';
+import { DeletionOutcome, SandboxPhase } from '@ai-openshell/sdk/raw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BackendConfig, HarnessRuntimeConfig } from '../config.js';
@@ -448,6 +448,23 @@ describe('listSandboxes (raw per-page rework, #181)', () => {
 
     const result = await gateway.listSandboxes();
     expect(result[0]?.phase).toBe('unspecified');
+  });
+
+  it.each([
+    [SandboxPhase.SUSPENDING, 'suspending'],
+    [SandboxPhase.SUSPENDED, 'suspended'],
+  ] as const)('phase %i projects to %s (#265)', async (phase, expected) => {
+    const listSandboxes = vi.fn().mockResolvedValue({
+      sandboxes: [rawSandbox('a', { phase })],
+      nextPageToken: '',
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { listSandboxes } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const result = await gateway.listSandboxes();
+    expect(result[0]?.phase).toBe(expected);
   });
 
   it('rejects past the page cap', async () => {

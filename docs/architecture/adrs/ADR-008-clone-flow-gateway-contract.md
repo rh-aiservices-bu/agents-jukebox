@@ -29,7 +29,7 @@ hide.
    clone always produces the same id *and* the same payload; a changed
    payload implies a different id.
 3. **Structural GatewayClient facade**: the only module importing
-   `@nvidia/openshell-sdk` at runtime is `apps/backend/src/gateway/`.
+   `@ai-openshell/sdk` at runtime is `apps/backend/src/gateway/`.
    The raw `createSandbox` RPC (the curated `createFromTemplate` has
    no `requestId` — S6) is wrapped and rethrown through the SDK's own
    `fromConnect`, so every rejection is an `SdkError` with a string

@@ -28,8 +28,9 @@ else changed is the idempotency check — the second run should print
   `diff` — `install.sh check` verifies these are present and fails
   closed if any are missing. `shellcheck` is a CI-only requirement
   (quality gate), not something `install.sh` itself needs.
-- The `openshell` CLI, for the one step this script cannot do itself
-  (see Providers below).
+- The `openshell` CLI **0.1.10**, for the one step this script cannot do
+  itself (see Providers below; log in with the `openshell-client-tls`
+  trust anchor, no `--gateway-insecure`).
 
 ## 1. Params file
 
@@ -63,14 +64,19 @@ reachability) and exits 1 if there's anything to fix. Fully read-only.
 ```
 
 Runs, in order: `check`, `namespace`, `controller` (Agent Sandbox
-controller CRD/Deployment), `gateway` (OpenShell gateway chart, no
-OIDC yet), `realm` (Keycloak realm/clients/mappers/groups, reconciled
+controller CRD/Deployment), `gateway` (OpenShell gateway chart
+`openshell-0.1.10` from `quay.io/ai-openshell`, no OIDC yet), `realm`
+(Keycloak realm/clients/mappers/groups, reconciled
 through the admin API — never `partialImport`, which would regenerate
 the gateway client's secret), `oidc-secret` (relays the gateway
 client's secret into a Kubernetes Secret), `oidc-enable` (re-converges
 the gateway chart with OIDC turned on), `console-secrets` (generates
 the PostgreSQL and session secrets if absent), `console` (the
 agents-jukebox console chart).
+
+After a gateway upgrade, run `profiles` before any provider work: the
+upgrade loses the gateway's provider catalog, and editing a reference
+profile YAML alone does not update it (`providers.md`).
 
 The `console` step also renders a per-user agent cap, a kept-volume bound
 and, by default, a namespace storage `ResourceQuota` named

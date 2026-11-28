@@ -23,7 +23,7 @@ import type {
   SharedProvider,
   SharedVolume,
 } from '@agents-jukebox/shared';
-import { SdkError } from '@nvidia/openshell-sdk';
+import { SdkError } from '@ai-openshell/sdk';
 import type { FastifyInstance } from 'fastify';
 
 import { callerFromRequest, SHARED_VOLUME_PVC_MISSING } from '../agents/access.js';

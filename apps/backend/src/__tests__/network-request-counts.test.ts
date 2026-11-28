@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Agent } from '@agents-jukebox/shared';
 import { agentSandboxName } from '@agents-jukebox/shared';
-import { SdkError } from '@nvidia/openshell-sdk';
+import { SdkError } from '@ai-openshell/sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPendingNetworkRequestCounts } from '../agents/network-request-counts.js';
 import type { DraftChunkView, DraftPolicyView } from '../gateway/client.js';

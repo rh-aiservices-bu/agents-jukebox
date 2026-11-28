@@ -1,17 +1,7 @@
 version: 2
-# The token for the private @nvidia packages (GitHub Packages) must live in
-# the Dependabot secret store (Settings -> Secrets and variables ->
-# Dependabot); Actions secrets are not visible to Dependabot.
-registries:
-  nvidia-github-packages:
-    type: npm-registry
-    url: https://npm.pkg.github.com
-    token: ${{secrets.GH_PACKAGES_TOKEN}}
 updates:
   - package-ecosystem: npm
     directory: "/"
-    registries:
-      - nvidia-github-packages
     schedule:
       interval: weekly
   - package-ecosystem: github-actions

@@ -213,8 +213,8 @@ Creating this profile does not activate paid models in the current session.
 ## Layout
 
 - **pnpm workspace** (pnpm 9 + Turborepo): `apps/frontend` (React 19 +
-  PatternFly 6 + Vite), `apps/backend` (Fastify 5 + `@nvidia/openshell-sdk`
-  ^0.1.5 + `pg`), `packages/shared`, `packages/tsconfig`, per-area
+  PatternFly 6 + Vite), `apps/backend` (Fastify 5 + `@ai-openshell/sdk`
+  ^0.1.10 + `pg`), `packages/shared`, `packages/tsconfig`, per-area
   `AGENTS.md` files. Phase 3 target module map:
   `docs/architecture/overview.md` § Backend modules — backend
   `src/gateway/` (only runtime SDK import), `src/db/` (pool + numbered SQL
@@ -233,9 +233,7 @@ Creating this profile does not activate paid models in the current session.
 - **Dependency install step:** the user runs `pnpm install` on the host
   (shared `/workspace` mount) by default. In-container
   `pnpm install --frozen-lockfile` in a worktree is allowed only when the
-  user grants it in the current conversation; the `@nvidia` registry
-  (GitHub Packages) then needs
-  `env "npm_config_//npm.pkg.github.com/:_authToken=$GH_TOKEN" pnpm …`.
+  user grants it in the current conversation.
   Agents never edit `node_modules` and never run `pnpm install --force`
   (the pnpm store is shared with the host; an 8.6 fixer did both).
 - **Where things live:** UI in `apps/frontend/`, backend in
@@ -363,7 +361,7 @@ Map to the generic list in `implement-milestone`:
 | Infrastructure and CI | `infra/helm/**`, GitHub workflow files, Dockerfile (single image) |
 | Security label | issue carries `security` |
 | External input parsing | inline create-spec composition (S6), filesystem/network policy inputs (S2, S11), agent env and allowlist forms |
-| Cross-service | console ↔ gateway contract (`@nvidia/openshell-sdk` usage), console ↔ Kubernetes API (agent PVCs), console ↔ Keycloak |
+| Cross-service | console ↔ gateway contract (`@ai-openshell/sdk` usage), console ↔ Kubernetes API (agent PVCs), console ↔ Keycloak |
 
 ## Project references
 

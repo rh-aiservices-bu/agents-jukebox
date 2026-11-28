@@ -6,7 +6,7 @@ import {
   HARNESS_BINARIES,
   SHARED_PROVIDERS_MAX,
 } from '@agents-jukebox/shared';
-import { SdkError } from '@nvidia/openshell-sdk';
+import { SdkError } from '@ai-openshell/sdk';
 import type { FastifyInstance, InjectOptions, LightMyRequestResponse } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentRuntimeError } from '../agents/runtime.js';

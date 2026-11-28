@@ -13,7 +13,7 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 |---|---|
 | OpenShift | 4.21.36 (single node, OVN-Kubernetes, ODF CephFS RWX) |
 | Agent Sandbox controller | v1.0.6 |
-| OpenShell gateway / supervisor / runtime / CLI | 0.1.5 (since 2026-10-22, #109) |
+| OpenShell gateway / supervisor / runtime / CLI | 0.1.10 (since 2026-11-28, #265) |
 | `openshell` namespace SCC uid range | 1000790000/10000 |
 | Keycloak | platform-side RHBK operator instance (realm `agents-jukebox`) |
 
@@ -538,7 +538,182 @@ cluster unless marked; S11 re-checks the network ones we rely on.
   same CRD group `agents.x-k8s.io`. We keep the upstream v1.0.6 pin on
   the dev cluster (plan amendment decision 6).
 
-## OpenShell 0.1.5 (upgraded 2026-10-22, #109)
+## OpenShell 0.1.10 (upgraded 2026-11-28, #265)
+
+The stack moved from 0.1.5 to 0.1.10 in one step. This section is the fact
+base #249, #112, #144, #145 and #113 cite instead of re-reading five
+release pages; the current-state versions live in
+`docs/architecture/deployment.md`. Upstream facts below were read at
+v0.1.10 on 2026-11-28 (source hashes, the pulled chart, the public SDK
+tarball); anything the source cannot settle is marked as a probe.
+
+- **Chart and pin.** `oci://quay.io/ai-openshell/charts/openshell`,
+  `Chart.yaml` `name: openshell`, `version`/`appVersion` 0.1.10; `helm
+  pull` writes `openshell-0.1.10.tgz` (the old chart wrote
+  `helm-chart-0.1.5.tgz`). The dev-install pin is the **tgz bytes'**
+  sha256 `a9adf388da75b1f4fe85b70efe4b31411cf9026f4228a2999c98d3c894fc5625`
+  — identical on two independent pulls — never the OCI `Digest:` line
+  (`sha256:b6f9327a…1fa5f`). The release name stays `openshell`, and the
+  chart's default `nameOverride: "openshell"` still renders
+  `openshell-config`.
+- **Render gate (offline, 2026-11-28).** `helm lint` and `helm template`
+  pass for both `_write_gateway_values` outputs and for the keycloak
+  recipe's escaped `gatewayConfig.openshell\.gateway\.oidc.*` `--set`
+  form (it renders identically to the values-file form). Rendered images
+  are `quay.io/ai-openshell/gateway:0.1.10` and
+  `quay.io/ai-openshell/supervisor:0.1.10`. The sandbox runtime image is
+  **not rendered** under default values: the chart emits
+  `sandbox_runtime_image` only when its override is enabled
+  (`sandboxRuntime.image`'s repository/tag/digest or `global.image.tag`
+  differs from the built-in `quay.io/ai-openshell/sandbox` default), and
+  our values set none, so the gateway's built-in default
+  (`quay.io/ai-openshell/sandbox:<appVersion>`, i.e. 0.1.10) applies —
+  while `default_image` is the unrelated standalone sandbox knob and
+  stays `nvcr.io/nvidia/base/ubuntu:24.04` in the render. The effective
+  sandbox runtime image is a checkpoint-1 observation, not a render
+  fact.
+  `agentSandbox.preflight.enabled` defaults `true` and is disabled only
+  for offline rendering/linting. Kubernetes 1.33 is upstream's minimum
+  tested version — `Chart.yaml` has no `kubeVersion`, so the chart does
+  not enforce it — and the dev cluster was observed at 1.34.9 on
+  2026-11-28. `pnpm dedupe --check` no longer needs a GitHub Packages
+  token: no private-registry package remains (#265 supersedes the #75
+  401 note below).
+- **Create spec / inline create** — the fields and enums the console
+  sends (inline spec, `requestId`, labels, `environment`, mounts,
+  providers, restart policy, image) saw no removals in 0.1.6–0.1.10, and
+  the Kubernetes driver is still the only create path
+  (`gateway/client.ts` create block, `agents/runtime.ts`,
+  `driver-config.ts:44,64`). Verdict: no action.
+- **Filesystem policy** — 0.1.8 fails a launch (and a best-effort
+  policy) whose path resolves through a symlink inside the writable
+  workspace. Our paths are `/sandbox` (the workspace root) and
+  `/sandbox/shared/<name>` (a mount point nested under the writable
+  tree — the only at-risk one: `policy/filesystem.ts:75-77`,
+  `driver-config.ts:44,64`). `crates/openshell-core/src/driver_mounts.rs`
+  is byte-identical at v0.1.5 and v0.1.10 (sha256
+  `83d3bf1f64524658a0ddfb6a3af6134523b880306997b5729cd08d39682d10bb`,
+  17,426 B at both tags), so the reserved-`/sandbox` rejection is
+  unchanged: invariant 2 keeps `/sandbox` read-write plus the nested
+  shared mount, never a mount at `/sandbox` itself. Verdict: no action
+  for `/sandbox`; a launch with a registered shared volume is a
+  checkpoint-1 invariant check.
+- **Providers / credential placement** — 0.1.8 resolves a static
+  credential without placement metadata only in `Authorization` and uses
+  `auth_style` to select the placement; editing a reference YAML alone
+  no longer updates the gateway catalog, so the action is a re-import
+  (`./install.sh profiles`) before attach/refresh
+  (`infra/openshell/profiles/*.yaml`, `credentials/profiles.ts:53-86`,
+  `ops.sh:48-50`). Verdict: docs (`providers.md`) plus the checkpoint-1
+  attach/refresh leg.
+- **Draft chunks / approve / reject** — the draft shape and its RPC
+  fields are **unchanged** 0.1.5 → 0.1.10: `ApproveDraftChunkRequest`,
+  `RejectDraftChunkRequest`, `GetDraftPolicyRequest`/`Response`,
+  `DraftPolicyChunk`, `DraftPolicyUpdate`, `NetworkEndpoint`,
+  `NetworkRule` and `NetworkPolicyRule` are byte-identical in the two
+  d.ts, and `UNSPECIFIED` enforcement still means log-and-allow.
+  Whether an approved plain `host:port` L4 rule actually blocks is the
+  #249 gate and is not derivable from source (`gateway/client.ts:1603,
+  1674,1727`, `agents/network-requests.ts:290-307`). The advisor's
+  in-sandbox surface (`policy.local` + the guide) exists only when the
+  gateway setting is enabled, so its absence with defaults is #112's
+  probe. Verdict: probe required — checkpoint 1.
+- **Mutation replay / admission** — 0.1.9 adds
+  `mutation_admission_limit_per_caller` (range 1 … 1 000 000) and
+  `mutation_replay_window_seconds` as `[openshell.gateway]` keys; their
+  defaults, scope (per caller across replicas sharing the database) and
+  the `gatewayConfig` **nested-map** form (a dotted scalar fails the
+  chart with "must be a map") are the checkpoint-1 probe feeding #145.
+  The bump-once retry keys off the gateway's rejection **message text**
+  (`isReplayBumpTrigger`: `no longer replayable` /
+  `already used with a different payload`, `gateway/client.ts:493-501`),
+  which the 0.1.10 SDK cannot prove; checkpoint 1 must replay one
+  poisoned create/stop/start requestId and assert at least one of the
+  two strings still occurs on 0.1.10 (a reworded message would wedge the
+  agent at 409 `agent_busy` with no unstick).
+  Do not treat the 1000-ceiling / never-expiring-admission assumptions
+  above (`lessons.md:36-43`) as current until #145 lands. Verdict: probe
+  required — checkpoint 1.
+- **Stop / start / suspend / resume** — suspend/resume arrived in 0.1.6,
+  and 0.1.10 fixes a restart/`Error` race while a sandbox is starting;
+  the console has no suspend/resume operation and still uses stop/start
+  only (`gateway/client.ts:1981,2036`, `agents/runtime.ts`). The raw
+  `SandboxPhase` enum gained `SUSPENDING = 11` / `SUSPENDED = 12` and
+  `SandboxPhaseName` gained `'suspending' | 'suspended'`
+  (`openshell_pb.d.ts:9338,9345`, `client.d.ts:15`), so the facade's
+  total `PHASE_NAME_BY_CODE` map gained both entries (a type-system
+  requirement), and the runtime gained explicit arms for a sandbox
+  suspended out of band (#265 round 1): `suspending` projects like
+  `stopping` and makes `start` answer 409 `agent_busy`; `suspended`
+  projects like `stopped` and `start` calls `StartSandbox`, which
+  discards the frozen memory state (the SDK states the choice
+  explicitly: "ResumeSandbox restores it; StartSandbox discards it").
+  Verdict: code.
+- **Exec / `/term`** — the raw `execInteractive`/`execStream` signatures
+  and the exec message declarations (`ExecSandboxInput`,
+  `TcpForwardFrame`) are unchanged in the 0.1.10 d.ts (spec-time audit),
+  while 0.1.10 changed the proxy-error behavior (a 502 before any
+  response). The exit-status / interactive-control contract is proven by
+  the checkpoint-1 `/term` leg (`gateway/client.ts:1793,1848`,
+  `term/term.ts:153,700`, ADR-004). Verdict: no action on the d.ts; live
+  `/term` leg at checkpoint 1.
+- **Auth / OIDC / CLI** — the gateway refuses to start without
+  OIDC/mTLS/JWT (0.1.6+), and 0.1.9 stops setting a process-wide
+  `SSL_CERT_FILE` for a private OIDC CA. Dev-install stays OIDC + mTLS
+  with a public issuer (`cluster.sh:243-283`,
+  `keycloak-configuration.md:289-303`), and the CLI uses the
+  `openshell-client-tls` trust anchor with the device-code flow and no
+  `--gateway-insecure` (`providers.md` § 2; #156 proved the flag
+  unnecessary on 0.1.5). Verdict: docs plus the checkpoint-1 CLI leg.
+- **Kubernetes routing / service URLs** —
+  `gatewayConfig."openshell.gateway".enable_gateway_service_routing`
+  defaults `false` in the 0.1.10 Kubernetes chart (rendered `false` with
+  both values files), and app URLs move to the supervisor `base_url`
+  origin. The facade carries `serviceUrls` but nothing consumes it
+  (`gateway/client.ts:260,279,652,1926`) and `/term` is the gRPC exec
+  stream, so the console is unaffected. #113 owns exposure. Verdict: no
+  action.
+- **Network policy** — 0.1.9: a wildcard endpoint alone no longer allows
+  private IP literals; 0.1.8 maps IPv4-mapped IPv6 to IPv4. The composer
+  emits exact hosts only — it rejects `*.` and all-digit/dot input
+  (`policy/network.ts:9-13,172-174`,
+  `packages/shared/src/agent-config.ts:24`) — so composed rules keep
+  working; `allowedIps` on a draft chunk is the #249 probe. Verdict:
+  probe required — checkpoint 1.
+- **OCSF / audit / metrics** — 0.1.7 emits OCSF 1.8 only; 0.1.9 changed
+  audit denial classes and added the dedicated metrics listener
+  (`metrics.enabled: true` in the 0.1.10 values; `service.metricsPort`
+  still defaults 9090). The console parses no OCSF and scrapes no
+  gateway metrics, so historical OCSF quotes stay dated and no live
+  proof may rely on them. Verdict: not consumed.
+- **SDK d.ts / `/raw`** — public `@ai-openshell/sdk@0.1.10` on npmjs,
+  exports `.` and `./raw`; `SdkError`/`fromConnect`, `clientCredentials`,
+  `OpenShellClient`, the raw enums and `DeletionOutcome` (still exactly
+  `UNSPECIFIED|COMPLETED|ACCEPTED|ALREADY_ABSENT`) all exist;
+  `allow_uninspected_credentials` is still field 25
+  (`sandbox_pb.d.ts:511`), and the error format is still
+  `[code] <gateway message>` (`dist/errors.js:21,68` —
+  `` super(`[${code}] …`) `` and `new SdkError('rpc', ce.rawMessage, …)`,
+  the anchors `deployment.md` cites). `PHASE_NAMES` is still not
+  re-exported from `index` (`client.js:68-81`), so the facade replicates
+  it. Facade changes: the import specifiers and the two phase entries;
+  the runtime gained the matching status/start arms (see the
+  stop/start/suspend row). Verdict: code.
+- **Chart / values / images / K8s floor** — see the header bullets:
+  rename + Quay registry, `openshell-config` naming, preflight default,
+  the metrics keys, Kubernetes ≥ 1.33, the routing default, and the
+  render gate proving every values key this repo sets still renders.
+  Verdict: code (the pins) plus docs.
+- **Draft-rule builder (#249 premise)** —
+  `crates/openshell-sandbox/src/mechanistic_mapper.rs` is byte-identical
+  at v0.1.5 and v0.1.10 (sha256
+  `4db8aef67f229565b7f0c381cc1e7b48b7c1787301ca940eeb89e4cd3785a0ca`,
+  28,255 B at both tags), and
+  `crates/openshell-supervisor-network/src/policy_local.rs` exists at
+  both tags (87,843 B → 91,786 B). The upgrade alone does not change the
+  builder, so it does not fix #249. Verdict: no action.
+
+## OpenShell 0.1.5 (upgraded 2026-10-22, #109 — historical, superseded by 0.1.10)
 
 Verified on the dev cluster (gateway 0.1.5, SDK 0.1.5 via the console
 facade, run inside the backend pod):

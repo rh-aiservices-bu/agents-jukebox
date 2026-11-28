@@ -22,7 +22,7 @@ You will be given a set of changed files. Review only the changes that
 touch a boundary:
 
 1. **Inline create-spec composition** — every call that builds a create
-   request against `@nvidia/openshell-sdk` through `src/gateway/`: image
+   request against `@ai-openshell/sdk` through `src/gateway/`: image
    and resources from the catalog, driver config (agent PVC at `/sandbox`,
    shared PVC), filesystem policy, network policy, `environment`,
    providers by name, command, `tty`, `restart_policy`. Compare each field

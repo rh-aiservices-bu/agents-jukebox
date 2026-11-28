@@ -12,7 +12,7 @@ import type {
   HarnessCatalogEntry,
 } from '@agents-jukebox/shared';
 import { agentSandboxName, HARNESS_BINARIES, parseImagePin } from '@agents-jukebox/shared';
-import { SdkError } from '@nvidia/openshell-sdk';
+import { SdkError } from '@ai-openshell/sdk';
 import { describe, expect, it, vi } from 'vitest';
 import { loadAgentLockConfig, withAgentLock } from '../agents/agent-lock.js';
 import type { AgentRuntime, AgentRuntimeGateway } from '../agents/runtime.js';
@@ -132,6 +132,8 @@ describe('projectAgentStatus', () => {
     ['ready', 'running'],
     ['stopping', 'stopping'],
     ['deleting', 'stopping'],
+    ['suspending', 'stopping'],
+    ['suspended', 'off'],
     ['error', 'error'],
     ['unknown', 'error'],
     ['unspecified', 'error'],
@@ -549,6 +551,15 @@ describe('start', () => {
     expect(gateway.startSandbox).toHaveBeenCalledWith(SANDBOX_NAME, expect.any(String));
   });
 
+  it('suspended -> startSandbox (discards the frozen state, no silent no-op)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'suspended' })) },
+    });
+    const status = await runtime.start(makeAgent());
+    expect(status).toBe('starting');
+    expect(gateway.startSandbox).toHaveBeenCalledWith(SANDBOX_NAME, expect.any(String));
+  });
+
   it('ready -> running, no gateway mutation', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
       gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })) },
@@ -562,6 +573,13 @@ describe('start', () => {
   it('stopping -> agent_busy', async () => {
     const { runtime } = makeRuntimeDeps({
       gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'stopping' })) },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
+  });
+
+  it('suspending -> agent_busy', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'suspending' })) },
     });
     await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
   });

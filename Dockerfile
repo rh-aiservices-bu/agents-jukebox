@@ -1,10 +1,9 @@
 # syntax=docker/dockerfile:1
 # Single console image (ADR-013, issue #72): Fastify serves /api, the /term
 # websocket and the built SPA. Build context = repo root. Build:
-#   podman build --secret id=npm_token,env=NPM_TOKEN \
-#     -t quay.io/rh-aiservices-bu/agents-jukebox:<version> .
-# (docker buildx: same --secret flag). No secret, .kubeconfig or log lands in
-# any layer or in the image history.
+#   podman build -t quay.io/rh-aiservices-bu/agents-jukebox:<version> .
+# No secret, .kubeconfig or log lands in any layer or in the image
+# history.
 FROM docker.io/library/node:22-slim AS builder
 # pnpm pinned to the root `packageManager` field (no Corepack in the image).
 RUN npm install -g pnpm@9.15.9
@@ -14,15 +13,7 @@ WORKDIR /workspace
 # every depth plus secret-bearing paths; --frozen-lockfile needs every
 # member's package.json + pnpm-workspace.yaml.
 COPY . .
-# GitHub Packages auth for @nvidia/openshell-sdk arrives as a secret MOUNT
-# (never an ARG: ARG values used by RUN are recorded in the image history).
-# The auth line is appended to the repo .npmrc (routing only), consumed by
-# install and deleted in this SAME layer.
-RUN --mount=type=secret,id=npm_token set -eu \
-    && token="$(cat /run/secrets/npm_token)" \
-    && printf '//npm.pkg.github.com/:_authToken=%s\n' "${token}" >> .npmrc \
-    && pnpm install --frozen-lockfile \
-    && sed -i '/_authToken=/d' .npmrc
+RUN pnpm install --frozen-lockfile
 # turbo builds shared → backend and the frontend (tsc + vite build).
 RUN pnpm build
 # Prune third-party deps into a self-contained tree (the clean pruner, so dev

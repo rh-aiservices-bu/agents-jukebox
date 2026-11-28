@@ -24,20 +24,35 @@ Leave this running in its own terminal for the next step.
 
 ## 2. Add the gateway and log in
 
-In a second terminal:
+In a second terminal, install the gateway's mTLS trust anchor first (a
+port-forward then works with no TLS override: the server certificate
+carried the `127.0.0.1`/`::1` IP SANs on 0.1.5 — re-verify on 0.1.10 at
+checkpoint 1):
+
+```bash
+mkdir -p ~/.config/openshell/gateways/<name>/mtls
+oc -n "$NS" get secret openshell-client-tls -o jsonpath='{.data.ca\.crt}'  | base64 -d > ~/.config/openshell/gateways/<name>/mtls/ca.crt
+oc -n "$NS" get secret openshell-client-tls -o jsonpath='{.data.tls\.crt}' | base64 -d > ~/.config/openshell/gateways/<name>/mtls/tls.crt
+oc -n "$NS" get secret openshell-client-tls -o jsonpath='{.data.tls\.key}' | base64 -d > ~/.config/openshell/gateways/<name>/mtls/tls.key
+```
+
+Then register the gateway under that same explicit name, so the `mtls/`
+directory is predictable (the S1 spike used `--name k8s-s1-oidc`):
 
 ```bash
 OPENSHELL_NO_BROWSER=1 openshell gateway add https://127.0.0.1:18080 \
-  --gateway-insecure \
+  --name <name> \
   --oidc-issuer "$KEYCLOAK_URL/realms/$REALM" \
   --oidc-client-id agents-jukebox-console \
   --oidc-audience agents-jukebox-gateway
 ```
 
 Follow the device-code prompt (open the URL it prints, in a browser,
-and log in as your Keycloak admin-group user). `--gateway-insecure`
-also disables TLS verification toward the issuer — fine for a
-port-forwarded dev gateway, never for a real deployment.
+and log in as your Keycloak admin-group user). There is no TLS override:
+the CA in `mtls/` is the trust anchor (#156; re-verify on 0.1.10 at
+checkpoint 1). `gateway login` without `OPENSHELL_NO_BROWSER=1` opens a
+browser with a `127.0.0.1` callback the console client rejects — always
+use the device-code flow.
 
 ## 3. GitHub token provider (`github`)
 
@@ -67,8 +82,12 @@ openshell provider get github >/dev/null 2>&1 || \
 ```
 
 To rotate an existing token, use `openshell provider update` if your
-gateway CLI build has it (check `openshell provider update --help`;
-0.1.5's `main.rs` is the reference if the flag set is unclear).
+gateway CLI build has it — check `openshell provider update --help` on
+the installed 0.1.10 CLI and treat its flag set as authoritative. After
+a gateway upgrade run `./install.sh profiles` **before** creating or
+rotating providers: editing profile YAML alone does not update the
+gateway catalog, and a provider whose placement/catalog entry changed
+may need delete + re-create (0.1.8+).
 
 ## 4. MaaS providers (five inference profiles)
 

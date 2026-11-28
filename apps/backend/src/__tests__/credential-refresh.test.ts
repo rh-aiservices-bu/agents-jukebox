@@ -2,7 +2,7 @@
 // admin catalog-PUT hook and `ops/cli.js credential-profiles`. Drives literal
 // JOIN rows and the shared fake credential gateway (no DB, no gateway).
 import type { HarnessProfileTemplate } from '@agents-jukebox/shared';
-import { SdkError } from '@nvidia/openshell-sdk';
+import { SdkError } from '@ai-openshell/sdk';
 import { describe, expect, it } from 'vitest';
 import { regenerateCredentialProfile } from '../credentials/profiles.js';
 import type { CredentialRefreshLog } from '../credentials/refresh.js';

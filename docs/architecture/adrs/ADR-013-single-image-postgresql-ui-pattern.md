@@ -110,7 +110,9 @@ Decision:
   token for `@nvidia/openshell-sdk` reaches the build only as the
   secret mount `npm_token`, never as a build arg or env var, which
   would land in the image history (invariant 3's rule applied to the
-  build).
+  build). *(Amended 2026-11-28, #265: the SDK moved to the public
+  `@ai-openshell/sdk`, so the build needs no registry token and the
+  Dockerfile no longer mounts one.)*
 - **`console.image.tag` has no default.** The chart renders `""` and
   fails with `console.image.tag is required`, so every deploy names a
   tag; `console.image.digest` optionally pins it
