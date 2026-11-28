@@ -558,6 +558,31 @@ describe('DELETE /api/agents/:id', () => {
       await app.close();
     }
   });
+
+  // #148 — the memory store mirrored every row, except that `bySandboxName`
+  // (the unique sandbox_name index) kept the deleted agent's name, so a
+  // re-seeded fixture id failed with AgentSandboxNameTakenError. A fresh-id
+  // create never collides (sandboxName derives from the id), which is why
+  // only a same-id re-create exposes the leak.
+  it('the memory store frees the sandbox name on delete: the same id can be re-created (#148)', async () => {
+    const store = createMemoryAgentStore();
+    const input = {
+      id: 'c0000000-0000-4000-8000-000000000003',
+      name: 'reuse-me',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox' as const,
+      storageMode: 'private' as const,
+      volumeName: 'agent-c0000000-0000-4000-8000-000000000003',
+      sharedVolumeName: null,
+    };
+    await store.createAgent(input);
+    await expect(store.deleteAgent(input.id)).resolves.toBe(true);
+    await expect(store.createAgent(input)).resolves.toMatchObject({
+      id: input.id,
+      name: 'reuse-me',
+    });
+  });
 });
 
 describe('DELETE /api/agents/:id kept-volume bound (#143)', () => {

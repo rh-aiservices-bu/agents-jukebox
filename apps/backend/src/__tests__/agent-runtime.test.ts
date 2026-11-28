@@ -388,6 +388,9 @@ function makeRuntimeDeps(opts?: {
   // 3000, so the pre-#183 call-count expectations inside the TTL keep
   // passing unchanged only where they never called statusMap twice.
   statusMapCacheMs?: number;
+  // #148 — the injected warn sink; absent = the production `console.warn`
+  // default, which the ten console-spy cases in this file prove.
+  warn?: (message: string) => void;
 }) {
   const gateway = makeGateway(opts?.gateway);
   const bumpGeneration =
@@ -461,6 +464,7 @@ function makeRuntimeDeps(opts?: {
     deleteTimeoutMs: 45_000,
     lockWaitMs: opts?.lockWaitMs ?? 5_000,
     ...(opts?.statusMapCacheMs !== undefined ? { statusMapCacheMs: opts.statusMapCacheMs } : {}),
+    ...(opts?.warn !== undefined ? { warn: opts.warn } : {}),
   });
   // #179 — record the agent each locked public method receives so the
   // default getAgentWithShares re-read mirrors the caller's row (the
@@ -528,6 +532,36 @@ describe('start', () => {
     const status = await runtime.start(makeAgent());
     expect(status).toBe('starting');
     expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(1);
+  });
+
+  it('an injected warn sink replaces console.warn on the create path (#148)', async () => {
+    const warn = vi.fn();
+    let calls = 0;
+    const { runtime } = makeRuntimeDeps({
+      warn,
+      // The env-composition site: a shared-env HOME is reserved and dropped
+      // (the original "an admin set HOME" complaint).
+      readSharedEnv: vi.fn(async () => ({ HOME: '/evil' })),
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ phase: 'provisioning' });
+        }),
+      },
+    });
+    const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await expect(runtime.start(makeAgent())).resolves.toBe('starting');
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('env key HOME is reserved and was dropped'),
+      );
+      // The sink REPLACES the console for this runtime, it does not merely
+      // add to it.
+      expect(consoleSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleSpy.mockRestore();
+    }
   });
 
   it('stopped -> startSandbox with the observed id', async () => {

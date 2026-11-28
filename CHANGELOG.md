@@ -152,6 +152,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- agents: the runtime's create-path and status-map warnings now go through
+  an optional injected `warn` sink (default `console.warn`); `index.ts`
+  repoints it at `app.log.warn` once the app exists, so production warnings
+  reach the structured log stream and its credential scrubber instead of the
+  bare process console. The `agent_busy` copy also stops promising "try
+  again shortly" on both sides: an admitted but unresolved operation never
+  expires (ADR-009), so the backend body and the SPA's lifecycle and
+  approved-rule copy say a retry will not help until the operation resolves
+  (#148, M19-a).
 - gateway facade: `GatewayClient.stopSandbox` / `startSandbox` now require
   the caller's at-most-once `requestId` instead of deriving one from
   workspace + sandbox name. The `deterministicStopRequestId` /
@@ -326,6 +335,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- tests: the in-memory agent store now frees `sandbox_name` when a row is
+  deleted (the unique index's cascade mirror), so a re-seeded fixture id can
+  be re-created instead of failing with `AgentSandboxNameTakenError`
+  (#148, M19-a).
 - dev: `turbo.json`'s `dev` task now passes the exported `DATABASE_*`,
   `AUTH_*` and `OPENSHELL_*` variables plus `PORT`, `LOG_LEVEL` and
   `VITE_*` through turbo's `passThroughEnv` (dry-run verified with turbo

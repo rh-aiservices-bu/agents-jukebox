@@ -9,6 +9,7 @@ import type { Agent, ApprovedNetworkRule } from '@agents-jukebox/shared';
 import { SdkError } from '@ai-openshell/sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AGENT_BUSY } from '../agents/access.js';
 import { deriveApplyNote } from '../agents/network-requests.js';
 import type { AgentStore } from '../agents/store.js';
 import type { AgentVolumes } from '../agents/volumes.js';
@@ -2334,12 +2335,8 @@ describe('#175 — the approval budget lock', () => {
       await gate.entered;
       const resB = await approve(ctx.app, ctx.agentA, 'chunk-b');
       expect(resB.statusCode).toBe(409);
-      expect(resB.json()).toEqual({
-        error: {
-          code: 'agent_busy',
-          message: 'a lifecycle operation is in progress; try again shortly',
-        },
-      });
+      // The one body the route sends for a lost lock wait.
+      expect(resB.json()).toEqual(AGENT_BUSY);
       // The queued closure was CANCELLED, never deferred: no budget read,
       // no record, no gateway decision for chunk-b. The single `'list'` is
       // A's pre-decision guard read — A's pre-record re-check is still

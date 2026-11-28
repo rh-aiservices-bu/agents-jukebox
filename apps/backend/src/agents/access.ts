@@ -121,7 +121,7 @@ export const STORAGE_QUOTA_EXCEEDED: AgentErrorBody = agentError(
 // #80 — agent runtime lifecycle error bodies (AgentRuntimeError.code).
 export const AGENT_BUSY: AgentErrorBody = agentError(
   'agent_busy',
-  'a lifecycle operation is in progress; try again shortly',
+  'an operation for this agent has not finished or its outcome is unresolved; retrying will not help until it resolves',
 );
 export const SANDBOX_NAME_CONFLICT: AgentErrorBody = agentError(
   'sandbox_name_conflict',

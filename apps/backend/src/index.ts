@@ -109,8 +109,9 @@ async function run(): Promise<void> {
   // instance shared by the four consumption sites (routes, runtime, review
   // projection) and the admin write (which invalidates it). The log sink is
   // the process console here because the provider is built before
-  // `createApp` (the runtime's own drop reports use `console.warn` too); it
-  // fires once per failed refresh, carrying the error message only.
+  // `createApp`, so no `app.log` exists yet (the #148 runtime sink is
+  // repointed below, after the app is built); it fires once per failed
+  // refresh, carrying the error message only.
   const networkPolicyStore = bindNetworkPolicyStore(db);
   const networkCeiling = createNetworkCeilingProvider({
     load: async () =>
@@ -124,6 +125,16 @@ async function run(): Promise<void> {
     config: agentVolumeConfig,
     workspace: config.workspace,
   });
+  // #148 — the runtime is built before `createApp`, so it cannot take the
+  // Fastify logger directly. This sink starts as the process console and is
+  // repointed at `app.log.warn` once the app exists; the runtime receives a
+  // wrapper that dereferences it per call (passing the captured function
+  // would freeze it on the console). `createAgentRuntime` never warns during
+  // construction and a presence tick that lands before the repoint still
+  // prints to the console — nothing is lost, but from the repoint on the
+  // warnings reach pino and its #87 credential scrubber, which `console.warn`
+  // bypasses.
+  let runtimeWarn = (message: string): void => console.warn(message);
   // #201 (review r1) — ONE runtime instance shared by the agents block
   // and the presence collector's statusMap (no duplicated label-selector
   // literal, no double sweep). Hoisted above the collector so both
@@ -154,6 +165,9 @@ async function run(): Promise<void> {
     // #179 — the same loaded value the agents block passes to
     // registerAgentRoutes (one lock configuration per process).
     lockWaitMs: agentLockConfig.lockWaitMs,
+    // #148 — dereference the late-bound sink per call, never a captured
+    // function: the repoint after `createApp` must take effect.
+    warn: (message) => runtimeWarn(message),
   });
   // #201 — the presence collector: one background loop beside the server,
   // fed by the runtime's own statusMap (one labelSelector sweep per tick)
@@ -346,6 +360,9 @@ async function run(): Promise<void> {
       tickets: createTicketStore({ db }),
     },
   });
+  // #148 — the app exists now, so the runtime's warnings go through the pino
+  // logger and its #87 credential scrubber for the rest of the process.
+  runtimeWarn = (message) => app.log.warn(message);
   await app.listen({ port: config.port, host: '0.0.0.0' });
   // #180 — signal handlers registered only AFTER the listener is up: a
   // signal during boot falls through to the default terminate (a

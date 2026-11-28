@@ -267,8 +267,11 @@ export const NAME_TAKEN_MESSAGE = 'An agent with this name already exists for th
 export const OWNER_REQUIRED_MESSAGE = 'Only the owner or an administrator can change this agent.';
 export const AGENT_GONE_MESSAGE = 'This agent no longer exists.';
 export const UNEXPECTED_ERROR_MESSAGE = 'Unexpected error. Try again.';
-// #80 — start/stop lifecycle error mapping (AgentLifecycleActions).
-export const AGENT_BUSY_MESSAGE = 'The agent is busy. Try again in a moment.';
+// #80 — start/stop lifecycle error mapping (AgentLifecycleActions). The copy
+// must not promise a retry window: an admitted-but-unresolved operation
+// (ADR-009) never expires, so the client waits for it, not "a moment" (#148).
+export const AGENT_BUSY_MESSAGE =
+  'The agent is busy. An earlier operation has not finished or its outcome is unresolved; retrying will not help until it resolves.';
 // #81 — per-agent terminal status banners (term/Terminal.tsx).
 export const AGENT_NOT_RUNNING_MESSAGE = 'The agent is not running.';
 // #87 — credential rotation conflict, surfaced on the modal's name field.
@@ -370,7 +373,7 @@ export function mapNetworkRequestError(err: unknown): string {
 export const APPROVED_RULE_FORBIDDEN_MESSAGE =
   'Only the owner or an administrator can revoke an approved rule.';
 export const APPROVED_RULE_BUSY_MESSAGE =
-  'Another operation is in progress for this agent; try again shortly.';
+  'Another operation for this agent has not finished or its outcome is unresolved; retrying will not help until it resolves.';
 export const APPROVED_RULE_REMOVED_NOT_APPLIED_MESSAGE =
   'The rule was removed, but the policy could not be applied to the running sandbox; restart the agent to apply it.';
 export const APPROVED_RULE_ORIGIN_MISMATCH_MESSAGE =

@@ -347,7 +347,8 @@ const HTTP_STATUS_BY_CODE: Record<AgentRuntimeErrorCode, 409 | 500 | 502 | 504> 
 // Fixed, never the gateway/Kubernetes message (CWE-209, as in #79) — the
 // route logs the cause via `req.log`, the body never carries it.
 const MESSAGE_BY_CODE: Record<AgentRuntimeErrorCode, string> = {
-  agent_busy: 'a lifecycle operation is in progress; try again shortly',
+  agent_busy:
+    'an operation for this agent has not finished or its outcome is unresolved; retrying will not help until it resolves',
   lifecycle_outcome_unknown:
     'the lifecycle operation reached its deadline with an uncertain outcome',
   sandbox_name_conflict: 'the agent sandbox name is owned by another resource',
@@ -511,6 +512,13 @@ export function createAgentRuntime(deps: {
   // network-request-counts.ts's ttlMs. Optional with the compiled-in
   // 3000 default; production never passes it (index.ts unchanged).
   statusMapCacheMs?: number;
+  // #148 — optional injected warn sink; every site below passes one
+  // preformatted message. The runtime is built before `createApp`
+  // (index.ts), so it cannot take the Fastify logger directly: index.ts
+  // passes a late-bound sink it repoints at `app.log.warn` once the app
+  // exists. Default `console.warn` keeps DB-free tests and the existing
+  // console-spy cases on the console.
+  warn?: (message: string) => void;
 }): AgentRuntime {
   const {
     gateway,
@@ -524,6 +532,10 @@ export function createAgentRuntime(deps: {
     deleteTimeoutMs,
     lockWaitMs,
     statusMapCacheMs,
+    // Dereference `console.warn` per call, never capture it: a test that
+    // installs its spy after the runtime is built must still see the
+    // warnings (the ten console-spy cases depend on both orders).
+    warn = (message: string): void => console.warn(message),
   } = deps;
 
   // #179 — the ONE lock wrapping site: a lock-wait expiry becomes the
@@ -570,7 +582,7 @@ export function createAgentRuntime(deps: {
         // Key name only, never a value (invariant 3). Source-neutral: this
         // callback fires for a dropped agent env key AND for a shared-env
         // HOME caught by the forced-last branch.
-        console.warn(`agent create: env key ${key} is reserved and was dropped`);
+        warn(`agent create: env key ${key} is reserved and was dropped`);
       });
     } catch (err) {
       throw new AgentRuntimeError('agent_env_invalid', err);
@@ -629,10 +641,10 @@ export function createAgentRuntime(deps: {
           globalAllow: ceiling.globalAllow,
           globalBlock: ceiling.globalBlock,
           // #171: a stored row the composer cannot represent is dropped
-          // with a console.warn (the composeAgentEnvironment pattern
+          // with a warn (the composeAgentEnvironment callback pattern
           // above) instead of failing the create.
           onDroppedRule: (drop) =>
-            console.warn(
+            warn(
               `agent create: approved rule for agent ${agent.id} dropped ` +
                 `(unrepresentable host ${JSON.stringify(drop.host)}, port ${drop.port}, ` +
                 `reason ${drop.reason})`,
@@ -688,7 +700,7 @@ export function createAgentRuntime(deps: {
       }));
       for (const { row, refused } of verdicts) {
         if (refused.length > 0) {
-          console.warn(
+          warn(
             `agent create: credential provider ${row.providerName} for agent ${agent.id} ` +
               `not attached: host ${refused.join(', ')} is outside the administrator's ` +
               `network policy`,
@@ -767,7 +779,7 @@ export function createAgentRuntime(deps: {
         return new AgentRuntimeError('credential_rule_l4_only', err);
       }
       if (isWorkloadPodUidMismatch(err)) {
-        console.warn(
+        warn(
           `agent create: ${agent.sandboxName}: a workload Pod from an earlier sandbox ` +
             `has not been reaped yet; the sandbox controller reaps it — answering 409 agent_busy`,
         );
@@ -809,7 +821,7 @@ export function createAgentRuntime(deps: {
       try {
         const current = await store.getConfig(agent.id);
         if (current.configVersion !== agentConfig.configVersion) {
-          console.warn(
+          warn(
             `agent create: applied marker skipped for agent ${agent.id}: ` +
               `config version moved during create (composed v${agentConfig.configVersion}, ` +
               `now v${current.configVersion})`,
@@ -825,9 +837,9 @@ export function createAgentRuntime(deps: {
               // A no-op write (stale agent row) returns undefined without
               // throwing — warn so the under-report is visible;
               // restartRequired stays true, the safe direction.
-              console.warn(`agent create: markConfigApplied wrote no row for agent ${agent.id}`);
+              warn(`agent create: markConfigApplied wrote no row for agent ${agent.id}`);
             } else if (!outcome.applied) {
-              console.warn(
+              warn(
                 `agent create: applied marker skipped for agent ${agent.id}: ` +
                   `the config version moved between the staleness re-read and the write ` +
                   `(composed v${agentConfig.configVersion})`,
@@ -836,7 +848,7 @@ export function createAgentRuntime(deps: {
           } catch (err) {
             // Never fail the start the sandbox already got; the marker under-
             // reports (restartRequired stays true) which is the safe direction.
-            console.warn(
+            warn(
               `agent create: markConfigApplied failed for agent ${agent.id}: ${
                 err instanceof Error ? err.message : String(err)
               }`,
@@ -846,7 +858,7 @@ export function createAgentRuntime(deps: {
       } catch (err) {
         // A failed staleness re-read must not fail the start either and is
         // NOT a markConfigApplied failure — warn with the error message only.
-        console.warn(
+        warn(
           `agent create: applied marker not written for agent ${agent.id}: ` +
             `staleness re-read failed: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -1102,9 +1114,9 @@ export function createAgentRuntime(deps: {
           throw err; // cold failure — the list route's try/catch degrades to 'error' per agent
         }
         // Warm failure: serve the last-known map, one warn, never a throw
-        // (console.warn — runtime.ts has no injected logger; same convention
-        // as createSandbox's warns).
-        console.warn(
+        // (the injected `warn` sink — createSandbox's warns share it; the
+        // default is the process console, index.ts repoints it at app.log).
+        warn(
           `agent statusMap refresh failed — serving the last-known map: ${
             err instanceof Error ? err.message : String(err)
           }`,
