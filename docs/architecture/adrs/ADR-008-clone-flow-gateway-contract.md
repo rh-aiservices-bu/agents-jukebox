@@ -37,8 +37,9 @@ hide.
    The raw `createSandbox` RPC (the curated `createFromTemplate` has
    no `requestId` — S6) is wrapped and rethrown through the SDK's own
    `fromConnect`, so every rejection is an `SdkError` with a string
-   code. Other modules import types only; tests inject a fake without
-   the SDK.
+   code. Other modules import the SDK's `SdkError` class where a facade
+   error is classified (a value import that opens no connection) and
+   types otherwise; tests inject a fake without the SDK.
 4. **Error mapping at the route**: `already_exists`→409,
    `invalid_config`→500 internal, all other `SdkError` codes→502 with
    the SDK code verbatim; `not_found` on the status route → 200

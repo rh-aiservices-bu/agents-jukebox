@@ -248,6 +248,13 @@ Decision:
   gateway-wide via the per-sandbox setting
   `agent_policy_proposals_enabled` (confirmed key), but the agent-facing
   HTTP surface does not ship on 0.1.5.
+  **Dated correction (2026-11-29, OpenShell 0.1.10, #283):** the surface
+  still does not appear on 0.1.10 in the dev cluster — with both
+  gateway-global settings on (revision 2) and after a gateway restart, a
+  sandbox created afterwards has no `/etc/openshell`, `policy.local`
+  refuses connections, and a denied egress drafts no chunk. Until #283
+  resolves, the advisor path above is not exercisable and #112 / #249
+  stay open.
 - **In-cluster exposure is DNS-limited.** The supervisor policy DNS does
   not forward `*.svc` names upstream, so in-cluster service-CA TLS
   endpoints are unreachable even with a matching rule

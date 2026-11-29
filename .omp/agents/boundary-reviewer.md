@@ -43,9 +43,10 @@ touch a boundary:
 5. **Console API surface** — backend routes the UI calls: request/response
    shape agreement with `packages/shared` types, error shapes
    (`{error:{code,message}}`), 404-vs-403 consistency for strangers.
-6. **Gateway routes, requestIds and retries** — deterministic requestIds
-   over (workspace, agent id, generation, op), the bump-once retry on
-   poisoned ids, timeout alignment, no double-create.
+6. **Gateway routes, requestIds and retries** — the caller-supplied
+   stop/start `requestId` (#144; the facade's own recipe stays for the
+   chunk decisions), the bump-once retry on poisoned ids, timeout
+   alignment, no double-create.
 7. **Volume and policy coverage** — files composing PVCs, mounts and
    filesystem/network policy; both mount and policy present on every
    create path (ADR-010, invariant 2); PVC admission labels present.

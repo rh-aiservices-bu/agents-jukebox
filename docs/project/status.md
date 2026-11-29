@@ -10,9 +10,9 @@ there until M20. `dev` @ `a93fdfe9` (= `origin/dev`, the M18 merge).
 **M19-a — OpenShell 0.1.10 & policy** (milestone #22) is
 **branch-complete on `milestone/m19a-openshell-0110`** — six issues
 merged on top of `a93fdfe9`, one closed as obsolete, two blocked open —
-HEAD `ee602f15` plus this docs sync. **No PR or merge into `dev` has
-happened**; `origin/milestone/m19a-openshell-0110` is at `6bc732ec`
-(`ee602f15` and the docs sync are local so far).
+HEAD `11e56444` on `origin`, PR **#284** open into `dev` (CI's
+`postgres:16` job is the DB-suite evidence). Nothing is merged into
+`dev` yet.
 
 ## M19-a — branch-complete (2026-11-28/29)
 
