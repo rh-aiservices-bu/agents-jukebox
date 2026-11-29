@@ -676,6 +676,41 @@ tarball); anything the source cannot settle is marked as a probe.
   produces a reviewable chunk, so #112 cannot be built or accepted and
   #249's premise is unreproducible. Filed as #283; both issues stay
   open until one live gate shows a chunk.
+- **0.1.10 cannot serve the advisor surface, and sandbox egress itself is
+  broken on kernel 5.14 (#283 spike, 2026-11-29, gateway/supervisor/sandbox
+  0.1.10 on `aj-dev`, node `5.14.0-570.154.1.el9_6`; full record
+  [`S17`](spikes/S17-policy-advisor-0.1.10.md)).** Three verified facts,
+  none of them a configuration problem:
+  (a) **No chart key exists** — `helm show values` 0.1.10 has no
+  advisor/proposal key, and settings have no config-file seed
+  (`settings.rs` registry, DB-scoped only); the only switch is
+  `agent_policy_proposals_enabled`.
+  (b) **The guide can never reach a workload on Kubernetes.** It is
+  installed only on a false→true settings transition
+  (`config_runtime.rs:1578-1605`), into the calling process's root — and
+  the supervisor now runs in its own pod with
+  `readOnlyRootFilesystem: true` (`sandbox_runtime.rs:591`). A sandbox
+  created with the setting already on never enters the path; a live
+  toggle logs `Failed to install sandbox agent skill on toggle-on
+  error=Read-only file system (os error 30)`. Upstream #3698 describes
+  both modes and was closed `not_planned` by the stale bot — unfixed in
+  0.1.10. Do not build #112 on this.
+  (c) **Every mediated `connect()` in a 0.1.10 sandbox fails with `EIO`
+  on this kernel.** The workload container's network broker panics
+  (`rustix-1.1.6 …/auxv.rs:269 called Result::unwrap() on an Err value:
+  ()`, `syscall=42`) and answers the notification with `EIO`; the
+  connection never reaches the supervisor, so there is no `NET:*` event,
+  no denial, no draft chunk, and `policy.local` (synthetic `198.18.0.1`)
+  is as unreachable as an allowed `example.com:443`. The panic is
+  rustix's auxv init: `PR_GET_AUXV` needs Linux ≥ 6.4 and the
+  `/proc/self/auxv` fallback fails in the confined runtime (the failure
+  itself is inferred; the per-connect panic is observed). 0.1.5 on the
+  same node served egress and drafts (S11), so this is an RFC-0012
+  isolation-backend regression; upstream work is open (#5231 connect
+  identity off the broker thread, #5179 robustness). **Any sandbox live
+  leg that needs network (M19-b harnesses, #268 egress rows) is gated on
+  an upstream fix or a ≥ 6.4 node kernel** — the M19-a four legs passed
+  without egress, which is why this surfaced only at #283.
 - **Mutation replay / admission** — 0.1.9 adds
   `mutation_admission_limit_per_caller` (range 1 … 1 000 000) and
   `mutation_replay_window_seconds` as `[openshell.gateway]` keys. The
