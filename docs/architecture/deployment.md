@@ -388,8 +388,10 @@ every connect panics again. 0.1.5 served egress on the same node
 ([S11](../project/spikes/S11-network-policy.md)) — this is an
 isolation-backend regression, not a policy or values problem. #5231
 moves identity work off the broker thread but keeps the call, and
-`v0.1.11-pre.2` ships identical broker and identity code, so it is not
-the fix. Filed upstream as
+`v0.1.11-pre.2` ships identical broker and identity code — a scratch
+probe of it on the same 5.14 kernel failed **identically** on 2026-11-29
+(issue #295: same `auxv.rs:269` panic, `EIO` on an allowed host and on
+`policy.local`), so it is not the fix. Filed upstream as
 [ai-openshell/openshell#6069](https://github.com/ai-openshell/openshell/issues/6069);
 track [#295](https://github.com/rh-aiservices-bu/agents-jukebox/issues/295)
 until a kernel ≥ 6.4 or an upstream fix, do not describe a 0.1.10
