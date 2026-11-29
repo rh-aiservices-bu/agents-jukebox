@@ -6,7 +6,7 @@
 // sentinel submitted in string fields must never appear in any captured
 // log line or response body (invariant 3).
 import { Writable } from 'node:stream';
-import { SdkError } from '@nvidia/openshell-sdk';
+import { SdkError } from '@ai-openshell/sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { AgentVolumes } from '../agents/volumes.js';

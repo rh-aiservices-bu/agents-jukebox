@@ -196,6 +196,14 @@ describe('extractFrames — caps and validation', () => {
     expect(reports).toEqual([]);
   });
 
+  it('discards a decoded title with a C1 control character (the parser is stricter than the shared helper)', () => {
+    // NEL (U+0085) is C1: the shared C0+DEL `hasControlChar` accepts it, the
+    // parser's own predicate must not — a decoded OSC 7501 frame is a
+    // display surface (#185).
+    const { reports } = extractFrames(frame(`state=idle:title=${b64('a\u0085b')}`));
+    expect(reports).toEqual([]);
+  });
+
   it('discards a decoded title over TITLE_MAX_DECODED', () => {
     const { reports } = extractFrames(
       frame(`state=idle:title=${b64('t'.repeat(TITLE_MAX_DECODED + 1))}`),

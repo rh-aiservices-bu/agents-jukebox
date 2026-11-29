@@ -10,6 +10,40 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- docs: the M19-a wrap-up sync — `status.md` rewritten for the
+  branch-complete milestone (the six merged issue rows, the checkpoint-1
+  live evidence, #283 blocking #249/#112, #282, the next steps and the
+  debt); `lessons.md` gains the 0.1.10 advisor-absent fact (#283), the
+  device-login/gateway-restart fact, the admin-group mapper fact (#282),
+  the admission-default qualifiers and corrected `gateway/client.ts`
+  line citations; `api.md`'s 0.1.5 probe verdicts are marked not
+  re-verified on 0.1.10; `deployment.md` marks the sandbox runtime image
+  as the chart's built-in default, not an observation; ADR-007 (console
+  client mode), ADR-008 (SDK scoping) and ADR-009 (defaults) carry
+  dated corrections; `overview.md`, `apps/backend/AGENTS.md` and
+  `agent-profile.md` gain the `kube/` module and the accurate
+  SDK-import rule; the boundary-reviewer agent and the CLI runbook
+  (`providers.md`) are corrected (M19-a wrap-up sync).
+- infrastructure: `infra/dev-install` can make the console OIDC client
+  confidential (`CONSOLE_CLIENT_CONFIDENTIAL=true`, opt-in, default
+  `false`), so the backend's `client_secret_basic` reserved-character path
+  can be exercised against a real Keycloak instead of only in unit tests
+  (the flag-on live rows are the milestone's deploy row). The
+  `realm` step flips `agents-jukebox-console` to `publicClient: false` at
+  reconcile time (the tracked realm template keeps the public default),
+  then reads the secret Keycloak generated for it (`GET
+  /clients/{id}/client-secret`) and creates or patches Secret
+  `agents-jukebox-console-client`/`client-secret` — only when the value
+  differs, rotated once with `POST` if the read is empty, by pipe and
+  never printed or stored outside the Secret — so a re-run changes
+  nothing and a Credentials-tab *Regenerate* is picked up by
+  `install.sh realm`; the `console` step then renders the conditional
+  `console.auth.clientSecret` block and `verify` asserts the confidential
+  state secret-free. `params.env.example`, `infra/dev-install/README.md`,
+  `infra/dev-install/providers.md` and the deployment/Keycloak
+  configuration docs document the flag, the `realm`-before-`console`
+  order, the recovery path and the CLI client-auth consequence; flag-off
+  installs render exactly as before (#255, M19-a).
 - docs: the two ratified ADR amendments are written — ADR-012 records that
   the console never enables or pre-flights gateway credential admission
   (#212: create-legs-only `502 credential_rule_l4_only` on both gateway
@@ -152,6 +186,78 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- infrastructure: `infra/dev-install` raises the OpenShell gateway's
+  per-caller mutation admission ceiling to `10_000`
+  (`[openshell.gateway] mutation_admission_limit_per_caller`, written as
+  the nested map the 0.1.10 chart requires — a dotted scalar top-level
+  key fails the render; the gateway's upstream-documented default stays
+  `1000`) in both
+  gateway values branches. The console calls the gateway as ONE service
+  principal, so every user's create/start/stop spends the same bucket;
+  the higher value buys headroom for one dev cluster and does not fix
+  the never-expire unresolved-admission leak (#80). A new offline
+  `infra/dev-install/lib/gateway-admission-limit.test.sh` pins the key
+  in both branches, and `lessons.md`, a dated ADR-009 amendment and
+  `deployment.md` § Gateway admission limit record the per-caller/
+  per-replica semantics, the out-of-range clamp and the operator
+  read-back (#145, M19-a).
+- agents: the runtime's create-path and status-map warnings now go through
+  an optional injected `warn` sink (default `console.warn`); `index.ts`
+  repoints it at `app.log.warn` once the app exists, so production warnings
+  reach the structured log stream and its credential scrubber instead of the
+  bare process console. The `agent_busy` copy also stops promising "try
+  again shortly" on both sides: an admitted but unresolved operation never
+  expires (ADR-009), so the backend body and the SPA's lifecycle and
+  approved-rule copy say a retry will not help until the operation resolves
+  (#148, M19-a). The in-memory agent store also frees `sandbox_name` when a
+  row is deleted (the unique index's cascade mirror), so a re-seeded fixture
+  id can be re-created instead of failing with `AgentSandboxNameTakenError`.
+- gateway facade: `GatewayClient.stopSandbox` / `startSandbox` now require
+  the caller's at-most-once `requestId` instead of deriving one from
+  workspace + sandbox name. The `deterministicStopRequestId` /
+  `deterministicStartRequestId` helpers and their `??` fallbacks are
+  deleted, so a caller that omits the id is a compile error rather than a
+  silently replayed no-op stop/start inside the gateway's 24 h replay
+  window; the agent runtime's per-transition `agentRequestId` is unchanged
+  and both production call sites already passed it. Wire contract
+  untouched (#144, M19-a).
+- infrastructure: the pinned OpenShell stack moved from 0.1.5 to 0.1.10
+  (#265, M19-a). The gateway chart is now `openshell-0.1.10` at
+  `oci://quay.io/ai-openshell/charts/openshell`, with the images moving
+  to `quay.io/ai-openshell`, pinned by the chart tgz's
+  sha256 `a9adf388…5625`; `helm pull` now writes
+  `openshell-0.1.10.tgz`, so one `GATEWAY_CHART_NAME` constant drives both
+  `_gateway_chart_tgz` and its CI test. The backend moved to the public
+  `@ai-openshell/sdk@^0.1.10` (it exports `.` and `./raw`), which removes
+  the GitHub Packages token story entirely: `.npmrc` is deleted, the
+  Dockerfile and both CI jobs no longer write an auth file or mount the
+  `npm_token` build secret, Dependabot loses its npm registry block, and
+  the console-image post-push check keeps only the `_authToken` scan. The
+  facade change is the import specifiers plus two new `SandboxPhase` map
+  entries (`suspending`/`suspended`), and the runtime projects a sandbox
+  suspended out of band as `stopping`/`off` instead of `error` (start on
+  it calls `StartSandbox`, discarding the frozen state). `lessons.md`
+  gains a dated 0.1.10 section — the 0.1.6→0.1.10 contract audit, whose
+  probe-required rows
+  #249/#112/#144/#145 consume — and the current-state docs move with it:
+  deployment (version table, step 3, SDK provenance and pinned runbook
+  URLs), overview, the Keycloak OIDC recipe, the dev-install README and
+  `providers.md` (the `--gateway-insecure` recipe is replaced by the
+  `openshell-client-tls` trust anchor), ADR-008, a dated ADR-013
+  amendment and the agent profile. The pulled 0.1.10 chart lints and
+  renders with both `_write_gateway_values` outputs and with the escaped
+  OIDC `--set` form (offline render gate). The dev cluster now runs
+  gateway 0.1.10 (chart rev 3), and the SDK-0.1.10 console image passed
+  the four-leg live check (login, create/start, `/term`, stop) plus
+  invariants 1/2/6 at checkpoint 1 (2026-11-28).
+- backend/platform: the control-char predicate, the two hand-rolled Kubernetes
+  REST clients and the six route error handlers are deduplicated — one shared
+  `hasControlChar` (`packages/shared`), one `apps/backend/src/kube/request.ts`
+  (4 MiB response cap, pod-lifetime CA cache, per-request SA-token re-read,
+  unchanged 10 s timeout) and one `routeErrorHandlerFor(label, invalidBody)`
+  in `agents/access.ts` (the admin factory delegates; the agents' 429 branch
+  stays in its wrapper). Wire contracts, log labels and the strict C1 presence
+  predicate are unchanged (#185, M19-a).
 - terminal: the xterm pane now follows the console's light/dark theme. Its
   palette is an `ITheme` resolved from PatternFly 6 tokens for the applied
   `pf-v6-theme-dark` class (no colour literals — ADR-013), and a toggle
@@ -281,6 +387,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- infrastructure: `install.sh realm` no longer pushes a chosen secret into
+  Keycloak for the confidential console client — RHBK answers `PUT
+  /clients/{id}/client-secret` with 404 and ignores a `secret` field in
+  `PUT /clients/{id}`, so the first flag-on dev-install died after the
+  reconcile had already flipped `agents-jukebox-console` confidential,
+  leaving the console without the value it had not rendered yet (SPA
+  login 401). The step now reverses the sync: it reads the secret
+  Keycloak generated (`GET /clients/{id}/client-secret`) and creates or
+  patches Secret `agents-jukebox-console-client` only when the value
+  differs, rotating once with `POST` if the read is empty and restarting
+  the console when the mounted value changed; a still-public client
+  fails with a named cause instead of a bare 404. The shell test covers
+  equal/no-write, create, drift, one-POST rotation and the public-client
+  failure; the dev-install README, `params.env.example` and the
+  deployment/Keycloak docs describe the read-back, and `lessons.md`
+  records the verified endpoint behavior (#255, M19-a).
 - dev: `turbo.json`'s `dev` task now passes the exported `DATABASE_*`,
   `AUTH_*` and `OPENSHELL_*` variables plus `PORT`, `LOG_LEVEL` and
   `VITE_*` through turbo's `passThroughEnv` (dry-run verified with turbo

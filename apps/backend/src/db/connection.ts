@@ -186,8 +186,9 @@ export class DbReadyTimeoutError extends Error {
 }
 
 // The project's ES2022 lib has no es2024.promise typings for
-// Promise.withResolvers (see shared-env.ts, agents/volumes.ts) — a typed
-// local equivalent keeps the race's two participants (the SELECT and its
+// Promise.withResolvers (see kube/request.ts; this copy is a deliberate
+// DB-boundary exception — a readiness race, not a Kubernetes request) — a
+// typed local equivalent keeps the race's two participants (the SELECT and its
 // self-bound timer) linear.
 function withResolvers<T>(): {
   promise: Promise<T>;

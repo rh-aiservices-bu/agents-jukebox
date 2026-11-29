@@ -180,15 +180,11 @@ never built on the host for a real push:
 
 Repo secrets: `QUAY_USERNAME`/`QUAY_PASSWORD` (a robot account with Write
 on the quay repo; created by hand in the repository settings, not by
-CI) and the
-existing `GH_PACKAGES_TOKEN` (shared with the `ci.yml` installs), passed
-to the build only as the BuildKit secret `npm_token` — never as a
-build-arg or env var.
+CI). The SDK is a public npm package (#265), so the build takes no
+registry token.
 
 Fallback (local/host build, e.g. when CI is unavailable): `podman build
---secret id=npm_token,env=NPM_TOKEN -t
-quay.io/rh-aiservices-bu/agents-jukebox:<version> .` (`NPM_TOKEN` = a
-GitHub Packages read token).
+-t quay.io/rh-aiservices-bu/agents-jukebox:<version> .`
 
 ## Commits and PRs
 

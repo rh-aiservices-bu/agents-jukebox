@@ -22,11 +22,14 @@ You will be given a set of changed files. Review only the changes that
 touch a boundary:
 
 1. **Inline create-spec composition** — every call that builds a create
-   request against `@nvidia/openshell-sdk` through `src/gateway/`: image
-   and resources from the catalog, driver config (agent PVC at `/sandbox`,
-   shared PVC), filesystem policy, network policy, `environment`,
+   request against `@ai-openshell/sdk` through `src/gateway/`: image
+   and resources from the catalog, driver config (agent PVC at
+   `/sandbox/home`, shared PVC; the policy grants `/sandbox`, and a mount
+   at `/sandbox` itself is rejected — `driver-config.ts`), filesystem
+   policy, network policy, `environment`,
    providers by name, command, `tty`, `restart_policy`. Compare each field
-   with what the 0.1.3 driver accepts (spike S6, `lessons.md`).
+   with what the 0.1.10 driver accepts (spike S6, `lessons.md`
+   § OpenShell 0.1.10).
 2. **Credential boundary** — the relay route, profile generation and
    provider attachment. The value exists only for the duration of the
    relay request (ADR-012, invariant 3); nothing secret reaches the
@@ -40,9 +43,10 @@ touch a boundary:
 5. **Console API surface** — backend routes the UI calls: request/response
    shape agreement with `packages/shared` types, error shapes
    (`{error:{code,message}}`), 404-vs-403 consistency for strangers.
-6. **Gateway routes, requestIds and retries** — deterministic requestIds
-   over (workspace, agent id, generation, op), the bump-once retry on
-   poisoned ids, timeout alignment, no double-create.
+6. **Gateway routes, requestIds and retries** — the caller-supplied
+   stop/start `requestId` (#144; the facade's own recipe stays for the
+   chunk decisions), the bump-once retry on poisoned ids, timeout
+   alignment, no double-create.
 7. **Volume and policy coverage** — files composing PVCs, mounts and
    filesystem/network policy; both mount and policy present on every
    create path (ADR-010, invariant 2); PVC admission labels present.
@@ -61,8 +65,9 @@ Trace each composed create request across the boundary. Check for:
 - **Field mismatches:** a value the console sends that the SDK/gateway
   type does not accept; `environment` on a template path (rejected by the
   server — the project uses the inline path for this reason).
-- **Units and formats:** memory/CPU quantities, mount paths (`/sandbox`,
-  `/sandbox/shared/<name>`), policy formats crossing as strings, `read_write`
+- **Units and formats:** memory/CPU quantities, mount paths
+  (`/sandbox/home`, `/sandbox/shared/<name>`; the policy grants
+  `/sandbox`), policy formats crossing as strings, `read_write`
   never containing `/`.
 - **Placeholder integrity:** env placeholders stay opaque; real
   credentials never appear in composed requests.
@@ -141,8 +146,9 @@ Check for:
 
 ### 7. Volume and Policy Coverage
 
-Every sandbox-creating path needs the agent PVC mount at `/sandbox`, the
-filesystem policy granting it under `hard_requirement`, and (M9+) the
+Every sandbox-creating path needs the agent PVC mounted at
+`/sandbox/home` (and `HOME` set to it), the filesystem policy granting
+`/sandbox` under `hard_requirement`, and (M9+) the
 composed network policy (ADR-010, ADR-012, invariant 2):
 
 - **How to check:** for each create path in the diff, confirm mounts and

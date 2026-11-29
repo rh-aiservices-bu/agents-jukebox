@@ -256,9 +256,11 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** No control-char regex (Biome's noControlCharactersInRegex): loop instead,
- *  the `agents/validation.ts:69-77` rule. */
-function hasControlChar(s: string): boolean {
+/** Control-char predicate shared by the backend validators and the SPA
+ *  mirrors: C0 + DEL, no regex (Biome's `noControlCharactersInRegex` bans
+ *  control-char regexes). The presence parser has its own deliberately
+ *  stricter C0+C1 variant (`apps/backend/src/agents/presence/parser.ts`). */
+export function hasControlChar(s: string): boolean {
   for (let i = 0; i < s.length; i += 1) {
     const code = s.charCodeAt(i);
     if (code < 0x20 || code === 0x7f) {

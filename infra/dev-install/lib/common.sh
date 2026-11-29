@@ -151,6 +151,7 @@ PARAM_KEYS=(
   NS APPS_DOMAIN KEYCLOAK_URL KEYCLOAK_NAMESPACE REALM PUBLIC_URL
   STORAGE_CLASS_RWX STORAGE_CLASS_RWO CONSOLE_TAG CONSOLE_DIGEST
   POSTGRESQL_CA_SECRET POSTGRESQL_CA_SECRET_KEY POSTGRESQL_NETWORK_POLICY_ENABLED
+  CONSOLE_CLIENT_CONFIDENTIAL
   MAAS_HOST MAAS_MODEL TEST_USER TEST_USERS_NONADMIN
   AGENT_MAX_PER_USER AGENT_MAX_KEPT_VOLUMES_PER_USER
   STORAGE_QUOTA_ENABLED STORAGE_QUOTA_PVCS STORAGE_QUOTA_STORAGE
@@ -293,6 +294,11 @@ _param_validate() {
       [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
         die "invalid POSTGRESQL_NETWORK_POLICY_ENABLED (expected true or false): $value"
       ;;
+    CONSOLE_CLIENT_CONFIDENTIAL)
+      # #255 — opt-in confidential console OIDC client; default false.
+      [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
+        die "invalid CONSOLE_CLIENT_CONFIDENTIAL (expected true or false): $value"
+      ;;
     *)
       die "no validator registered for params key: $key"
       ;;
@@ -344,6 +350,8 @@ load_params() {
   : "${STORAGE_QUOTA_STORAGE:=300Gi}"
   # #100 — the chart's postgresql.networkPolicy.enabled, on by default.
   : "${POSTGRESQL_NETWORK_POLICY_ENABLED:=true}"
+  # #255 — opt-in confidential console client (params.env.example).
+  : "${CONSOLE_CLIENT_CONFIDENTIAL:=false}"
 
   # #147 — a non-admin test user sharing a username with the admin
   # TEST_USER would make _realm_ensure_test_user and
@@ -360,6 +368,12 @@ load_params() {
     done
   fi
   return 0
+}
+
+# #255 — the single reading of the opt-in flag; the default lives here so
+# no call site can diverge from it.
+console_client_confidential() {
+  [ "${CONSOLE_CLIENT_CONFIDENTIAL:-false}" = "true" ]
 }
 
 # APPS_DOMAIN / PUBLIC_URL have cluster-dependent defaults (`oc get
@@ -384,12 +398,14 @@ resolve_public_url() {
 
 # --- pins (#118) ------------------------------------------------------------
 
+# shellcheck disable=SC2034 # used by lib/cluster.sh and lib/*.test.sh
+readonly GATEWAY_CHART_NAME="openshell"
 # shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
-readonly GATEWAY_CHART_REF="oci://ghcr.io/nvidia/openshell/helm-chart"
+readonly GATEWAY_CHART_REF="oci://quay.io/ai-openshell/charts/openshell"
 # shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
-readonly GATEWAY_CHART_VERSION="0.1.5"
+readonly GATEWAY_CHART_VERSION="0.1.10"
 # shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
-readonly GATEWAY_CHART_TGZ_SHA256="c163ea6a906934def4c18ea6ca47ef4f6d2d4e7f94ffea60a505144699d6592b"
+readonly GATEWAY_CHART_TGZ_SHA256="a9adf388da75b1f4fe85b70efe4b31411cf9026f4228a2999c98d3c894fc5625"
 # shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
 readonly SANDBOX_URL="https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.6/sandbox.yaml"
 # shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
@@ -454,6 +470,21 @@ secret_apply() {
     --from-file="${key}=/dev/stdin" \
     --dry-run=client -o yaml |
     oc -n "$NS" apply -f -
+}
+
+# #255 — restarts the console after the console client Secret's value
+# changed (the reverse sync from Keycloak, or the first flag-on `realm`
+# run), but only when its Deployment already mounts that Secret: the
+# backend reads its secret file once at startup. A fresh namespace has no
+# Deployment — the jsonpath lookup fails (NotFound) and `|| true` plus the
+# empty check make this a no-op. `containers[0]` is the chart's single
+# `console` container (templates/console-deployment.yaml).
+_restart_console_if_mounting_client_secret() {
+  local mounted
+  mounted=$(oc -n "$NS" get deploy agents-jukebox-console \
+    -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="AUTH_CLIENT_SECRET_PATH")].name}' 2>/dev/null) || true
+  [ -n "$mounted" ] || return 0
+  oc -n "$NS" rollout restart deploy/agents-jukebox-console
 }
 
 # --- helm converge ------------------------------------------------------------

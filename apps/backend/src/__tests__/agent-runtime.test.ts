@@ -12,7 +12,7 @@ import type {
   HarnessCatalogEntry,
 } from '@agents-jukebox/shared';
 import { agentSandboxName, HARNESS_BINARIES, parseImagePin } from '@agents-jukebox/shared';
-import { SdkError } from '@nvidia/openshell-sdk';
+import { SdkError } from '@ai-openshell/sdk';
 import { describe, expect, it, vi } from 'vitest';
 import { loadAgentLockConfig, withAgentLock } from '../agents/agent-lock.js';
 import type { AgentRuntime, AgentRuntimeGateway } from '../agents/runtime.js';
@@ -132,6 +132,8 @@ describe('projectAgentStatus', () => {
     ['ready', 'running'],
     ['stopping', 'stopping'],
     ['deleting', 'stopping'],
+    ['suspending', 'stopping'],
+    ['suspended', 'off'],
     ['error', 'error'],
     ['unknown', 'error'],
     ['unspecified', 'error'],
@@ -178,18 +180,6 @@ describe('agentRequestId', () => {
     });
     const ids = [create, start, generation2, diffSandbox, diffVersion];
     expect(new Set(ids).size).toBe(ids.length);
-  });
-
-  it('differs from deterministicStopRequestId for the same workspace/name', async () => {
-    const { deterministicStopRequestId } = await import('../gateway/client.js');
-    const legacy = deterministicStopRequestId('default', SANDBOX_NAME);
-    const current = agentRequestId({
-      ...base,
-      op: 'stop',
-      sandboxId: 'sbx-1',
-      resourceVersion: '1',
-    });
-    expect(current).not.toBe(legacy);
   });
 
   it.each(['start', 'stop'] as const)('%s without sandboxId/resourceVersion throws', (op) => {
@@ -398,6 +388,9 @@ function makeRuntimeDeps(opts?: {
   // 3000, so the pre-#183 call-count expectations inside the TTL keep
   // passing unchanged only where they never called statusMap twice.
   statusMapCacheMs?: number;
+  // #148 — the injected warn sink; absent = the production `console.warn`
+  // default, which the ten console-spy cases in this file prove.
+  warn?: (message: string) => void;
 }) {
   const gateway = makeGateway(opts?.gateway);
   const bumpGeneration =
@@ -471,6 +464,7 @@ function makeRuntimeDeps(opts?: {
     deleteTimeoutMs: 45_000,
     lockWaitMs: opts?.lockWaitMs ?? 5_000,
     ...(opts?.statusMapCacheMs !== undefined ? { statusMapCacheMs: opts.statusMapCacheMs } : {}),
+    ...(opts?.warn !== undefined ? { warn: opts.warn } : {}),
   });
   // #179 — record the agent each locked public method receives so the
   // default getAgentWithShares re-read mirrors the caller's row (the
@@ -540,9 +534,48 @@ describe('start', () => {
     expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(1);
   });
 
+  it('an injected warn sink replaces console.warn on the create path (#148)', async () => {
+    const warn = vi.fn();
+    let calls = 0;
+    const { runtime } = makeRuntimeDeps({
+      warn,
+      // The env-composition site: a shared-env HOME is reserved and dropped
+      // (the original "an admin set HOME" complaint).
+      readSharedEnv: vi.fn(async () => ({ HOME: '/evil' })),
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ phase: 'provisioning' });
+        }),
+      },
+    });
+    const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await expect(runtime.start(makeAgent())).resolves.toBe('starting');
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('env key HOME is reserved and was dropped'),
+      );
+      // The sink REPLACES the console for this runtime, it does not merely
+      // add to it.
+      expect(consoleSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleSpy.mockRestore();
+    }
+  });
+
   it('stopped -> startSandbox with the observed id', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
       gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'stopped' })) },
+    });
+    const status = await runtime.start(makeAgent());
+    expect(status).toBe('starting');
+    expect(gateway.startSandbox).toHaveBeenCalledWith(SANDBOX_NAME, expect.any(String));
+  });
+
+  it('suspended -> startSandbox (discards the frozen state, no silent no-op)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'suspended' })) },
     });
     const status = await runtime.start(makeAgent());
     expect(status).toBe('starting');
@@ -562,6 +595,13 @@ describe('start', () => {
   it('stopping -> agent_busy', async () => {
     const { runtime } = makeRuntimeDeps({
       gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'stopping' })) },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
+  });
+
+  it('suspending -> agent_busy', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'suspending' })) },
     });
     await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
   });

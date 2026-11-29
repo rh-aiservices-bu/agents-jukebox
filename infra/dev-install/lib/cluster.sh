@@ -214,9 +214,10 @@ step_controller() {
 # --- gateway / oidc-enable ---------------------------------------------------
 
 _gateway_chart_tgz() {
-  local tgz
+  local tgz want
   _ensure_cache_dir
-  tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "helm-chart-${GATEWAY_CHART_VERSION}.tgz" -print -quit 2>/dev/null)
+  want="${GATEWAY_CHART_NAME}-${GATEWAY_CHART_VERSION}.tgz"
+  tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "$want" -print -quit 2>/dev/null)
   if [ -z "$tgz" ]; then
     # R3: this whole function's stdout is what the caller captures
     # (`tgz="$(_gateway_chart_tgz)"`) — helm 4 prints "Pulled: …" /
@@ -226,7 +227,7 @@ _gateway_chart_tgz() {
     # "$release" "$tgz"` dies with "invalid chart URL format: Pulled:
     # …". Send it to stderr instead — still visible, never captured.
     helm pull "$GATEWAY_CHART_REF" --version "$GATEWAY_CHART_VERSION" -d "$CACHE_DIR" >&2
-    tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "helm-chart-${GATEWAY_CHART_VERSION}.tgz" -print -quit 2>/dev/null)
+    tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "$want" -print -quit 2>/dev/null)
   fi
   [ -n "$tgz" ] || die "helm pull did not produce the expected gateway chart tgz"
   if ! echo "${GATEWAY_CHART_TGZ_SHA256}  ${tgz}" | sha256sum -c - >/dev/null 2>&1; then
@@ -245,6 +246,13 @@ _gateway_chart_tgz() {
 # empty (Facts).
 _write_gateway_values() {
   local path="$1" with_oidc="$2" issuer
+  # #145: the console calls the gateway as ONE service principal, so every
+  # user's create/start/stop draws the same per-caller admission bucket.
+  # 10 000 is ~10x a realistic dev-cluster daily budget for one principal
+  # and 100x below the gateway's 1 000 000 ceiling. The nested map is the
+  # only shape the chart's gatewayConfig serializer accepts: a dotted
+  # scalar top-level key fails the render ("must be a map, got float64").
+  local admission_limit=10000
   if [ "$with_oidc" = "1" ]; then
     issuer="${KEYCLOAK_URL}/realms/${REALM}"
     write_values_file "$path" <<EOF
@@ -259,6 +267,8 @@ server:
       resourceAdmission:
         enabled: true
 gatewayConfig:
+  openshell.gateway:
+    mutation_admission_limit_per_caller: ${admission_limit}
   openshell.gateway.oidc:
     issuer: "${issuer}"
     audience: agents-jukebox-gateway
@@ -278,6 +288,9 @@ server:
       allowDriverConfig: true
       resourceAdmission:
         enabled: true
+gatewayConfig:
+  openshell.gateway:
+    mutation_admission_limit_per_caller: ${admission_limit}
 EOF
   fi
 }
@@ -357,6 +370,19 @@ step_console_secrets() {
 
 # --- console -------------------------------------------------------------------
 
+# #255 — the console.auth.clientSecret block. Constant strings, no YAML
+# 1.1 boolean words, so no quoting is needed (unlike #107's CA writer).
+# Starts with a newline and ends without one: the call site appends this
+# to the end of its own heredoc line, so the flag-off render is
+# byte-identical to the pre-#255 file (no leftover blank line).
+_console_client_secret_values() {
+  console_client_confidential || return 0
+  printf '\n%s\n%s\n%s' \
+    '    clientSecret:' \
+    '      secretName: agents-jukebox-console-client' \
+    '      secretKey: client-secret'
+}
+
 step_console() {
   log "==> step: console"
   resolve_public_url
@@ -366,6 +392,13 @@ step_console() {
   chart_dir="$(repo_root)/infra/helm/agents-jukebox"
   issuer="${KEYCLOAK_URL}/realms/${REALM}"
   values="$(values_file_path console-values.yaml)"
+
+  # #255 — `realm` owns the Secret's creation; refuse to render a mount for
+  # a Secret that does not exist yet (out-of-order `install.sh console`).
+  if console_client_confidential &&
+    ! oc -n "$NS" get secret agents-jukebox-console-client >/dev/null 2>&1; then
+    die "console: CONSOLE_CLIENT_CONFIDENTIAL=true needs Secret agents-jukebox-console-client; run 'install.sh realm' first"
+  fi
 
   write_values_file "$values" <<EOF
 console:
@@ -384,7 +417,7 @@ console:
   auth:
     issuer: "${issuer}"
     clientId: agents-jukebox-console
-    publicUrl: "${PUBLIC_URL}"
+    publicUrl: "${PUBLIC_URL}"$(_console_client_secret_values)
 agentVolumes:
   storageClass: "${STORAGE_CLASS_RWX}"
 agentLimits:
@@ -496,6 +529,14 @@ step_verify() {
 
   if ! ops_status; then
     failures+=("ops status: not 6/6 profiles in sync")
+  fi
+
+  # #255 — the confidential console client is only assertable with the flag
+  # on; secret-free (publicClient flag + the Secret key's presence).
+  if console_client_confidential; then
+    if ! _verify_console_client_confidential; then
+      failures+=("console client agents-jukebox-console is not confidential (CONSOLE_CLIENT_CONFIDENTIAL=true): expected Keycloak publicClient=false and Secret agents-jukebox-console-client/client-secret present")
+    fi
   fi
 
   if [ "${#failures[@]}" -gt 0 ]; then

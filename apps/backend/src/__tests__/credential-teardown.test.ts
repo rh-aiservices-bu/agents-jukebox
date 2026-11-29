@@ -6,7 +6,7 @@
 // #248 — the detach is opt-in (`{ sandboxName }`); the four shipped cases
 // below pass no options and stay the agent-DELETE / compensation / sweep
 // shape (no detach call).
-import { SdkError } from '@nvidia/openshell-sdk';
+import { SdkError } from '@ai-openshell/sdk';
 import { describe, expect, it } from 'vitest';
 import {
   type CredentialTeardownGateway,

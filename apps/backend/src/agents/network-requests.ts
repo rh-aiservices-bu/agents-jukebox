@@ -47,6 +47,7 @@
 // `redact.paths` belt-and-braces in logging.ts + a sentinel test).
 import {
   AGENT_HOST_MAX_LENGTH,
+  hasControlChar,
   NETWORK_REQUEST_REASON_MAX_LENGTH,
   type NetworkApplyNote,
   type NetworkRequest,
@@ -55,7 +56,7 @@ import {
   type NetworkRequestsResponse,
   normalizeAgentHost,
 } from '@agents-jukebox/shared';
-import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { FastifyInstance } from 'fastify';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import {
   type DraftChunkView,
@@ -71,6 +72,7 @@ import {
   type AgentErrorBody,
   agentError,
   callerFromRequest,
+  INVALID_BODY,
   type LoadAgentForUser,
   NETWORK_REQUEST_BLOCKED_BY_POLICY,
   NETWORK_REQUEST_NOT_FOUND,
@@ -79,6 +81,7 @@ import {
   NETWORK_REQUEST_UNAPPROVED_FIELD,
   NETWORK_REQUEST_UNSUPPORTED_HOST,
   NETWORK_REQUESTS_UNAVAILABLE,
+  routeErrorHandlerFor,
 } from './access.js';
 import { AgentLockWaitTimeoutError, networkApprovalLockKey, withAgentLock } from './agent-lock.js';
 import type { PendingNetworkRequestCounts } from './network-request-counts.js';
@@ -172,21 +175,11 @@ const NETWORK_CIDR_MAX_LENGTH = 64;
 // proposal carried more.
 const NETWORK_ALLOWED_IPS_MAX_COUNT = 64;
 
-// Local twin of validation.ts's module-private helpers (validation.ts stays
-// untouched; the loop pattern is validation.ts:69-77 — noControlCharactersInRegex
-// is why it is a loop).
+// Local twin of validation.ts's `isPlainObject`; the control-char predicate
+// now comes from `@agents-jukebox/shared` (a C0/DEL loop —
+// noControlCharactersInRegex bans the regex).
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-
-function hasControlChar(s: string): boolean {
-  for (let i = 0; i < s.length; i += 1) {
-    const code = s.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
 }
 
 type Validated<T> = { ok: true; value: T } | { ok: false; body: AgentErrorBody };
@@ -364,22 +357,7 @@ function projectRequests(
   return { requests, pendingCount: requests.length };
 }
 
-// Local twin of agentRouteErrorHandler (routes.ts) with the INVALID_BODY
-// fixed body: 4xx → invalid_body, everything else → logged + 500.
-function networkRequestRouteErrorHandler(
-  err: FastifyError,
-  req: FastifyRequest,
-  reply: FastifyReply,
-): void {
-  if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
-    reply
-      .code(err.statusCode)
-      .send(agentError('invalid_body', 'request body must be a JSON object within the size limit'));
-    return;
-  }
-  req.log.error({ err }, 'network request route failed');
-  reply.code(500).send(agentError('internal', 'internal error'));
-}
+const networkRequestRouteErrorHandler = routeErrorHandlerFor('network request', INVALID_BODY);
 
 export function registerNetworkRequestRoutes(
   app: FastifyInstance,

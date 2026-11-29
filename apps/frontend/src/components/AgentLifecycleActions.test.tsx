@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider, useNotifications } from '../contexts/NotificationContext';
+import { AGENT_BUSY_MESSAGE } from '../lib/agentApi';
 import { stubApi } from '../test/api';
 import {
   ACTION_IN_PROGRESS_TOOLTIP,
@@ -245,6 +246,13 @@ describe('AgentLifecycleActions', () => {
     );
     fireEvent.mouseEnter(screen.getByRole('button', { name: 'Stop demo' }));
     expect(await screen.findByRole('tooltip')).toHaveTextContent(ACTION_IN_PROGRESS_TOOLTIP);
+    // #148 — the OTHER disabled button's tooltip: hovering Start after the
+    // click covers `startTooltip`'s `pending !== null` branch (Stop's hover
+    // above already covered `stopTooltip`'s).
+    fireEvent.mouseLeave(screen.getByRole('button', { name: 'Stop demo' }));
+    await waitFor(() => expect(screen.queryByRole('tooltip')).not.toBeInTheDocument());
+    fireEvent.mouseEnter(screen.getByRole('button', { name: 'Start demo' }));
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(ACTION_IN_PROGRESS_TOOLTIP);
     resolveStart?.();
   });
 
@@ -257,9 +265,7 @@ describe('AgentLifecycleActions', () => {
     });
     renderActions('off');
     fireEvent.click(screen.getByRole('button', { name: 'Start demo' }));
-    expect(
-      await screen.findByText('The agent is busy. Try again in a moment.'),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(AGENT_BUSY_MESSAGE)).toBeInTheDocument();
   });
 
   it('a 502 credential_rule_l4_only shows a danger toast with the fixed copy', async () => {

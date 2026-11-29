@@ -3,7 +3,7 @@ import { type BackendConfig, DEFAULT_HARNESS_CATALOG, DEFAULT_PROVIDERS } from '
 import { readSharedEnv, type SharedEnvRequest } from '../shared-env.js';
 
 // The two SA credential file PATHS `readSharedEnv` forwards through the
-// `SharedEnvRequest` seam (shared-env.ts: SA_CA_PATH / SA_TOKEN_PATH) —
+// `SharedEnvRequest` seam (`kube/request.ts`: SA_CA_PATH / SA_TOKEN_PATH) —
 // asserted as passthrough so the test still proves credential forwarding
 // without touching the filesystem.
 const SA_CA_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt';

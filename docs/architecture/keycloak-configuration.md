@@ -69,7 +69,7 @@ Two clients, one per consumer:
 
 | Client | Kind | Flows | Notes |
 | --- | --- | --- | --- |
-| `agents-jukebox-console` | public (default) or confidential; PKCE S256 | authorization code + PKCE (run by the console backend), device grant (CLI) | audience mapper adds `agents-jukebox-gateway` to access tokens; groups mapper adds `groups` |
+| `agents-jukebox-console` | public (default) or confidential (dev-install flag `CONSOLE_CLIENT_CONFIDENTIAL`); PKCE S256 | authorization code + PKCE (run by the console backend), device grant (CLI) | audience mapper adds `agents-jukebox-gateway` to access tokens; groups mapper adds `groups` |
 | `agents-jukebox-gateway` | confidential, service account | `client_credentials` | resource-server client whose name is the gateway's `oidc.audience`; its OWN audience mapper is required (see below) |
 
 ### Console client `agents-jukebox-console`
@@ -88,9 +88,16 @@ Two clients, one per consumer:
   `deployment.md` § Console login; the backend then authenticates with
   HTTP Basic (`client_secret_basic`); both halves are form-encoded before
   base64 (RFC 6749 §2.3.1), unit-covered for reserved characters
-  (`apps/backend/src/__tests__/auth-oidc.test.ts:118-139`), and the live
-  RHBK confirmation is tracked in #255 (the dev-install cannot yet
-  configure a confidential console client).
+  (`apps/backend/src/__tests__/auth-oidc.test.ts:118-139`). The recipe's
+  `CONSOLE_CLIENT_CONFIDENTIAL` flag (default `false`) makes the client
+  confidential at `realm` reconcile time; Keycloak then generates its
+  secret, and the recipe **reads it back** (`GET
+  /clients/{id}/client-secret`) into the Secret — rotating once with
+  `POST` if that value is empty. It never writes a secret into Keycloak:
+  a `PUT` on that endpoint answers 404 on RHBK, and the `secret` field of
+  the client representation is ignored (`docs/project/lessons.md`). With
+  the flag on, the CLI device grant on the same client needs client
+  authentication (next bullet).
 - **PKCE impact on the `openshell` CLI is unverified for both flows
   sharing this `client_id`**: Keycloak's device endpoint enforces the
   client's PKCE method too (`DeviceEndpoint` →
@@ -109,7 +116,15 @@ Two clients, one per consumer:
   `oauth2.device.authorization.grant.enabled = true`. It is an
   *attribute* (Client details → Advanced), not a top-level field, on
   RHBK v26 — headless `openshell` login uses the Device Authorization
-  Grant (RFC 8628) and fails without it (S1 §4).
+  Grant (RFC 8628) and fails without it (S1 §4). With
+  `CONSOLE_CLIENT_CONFIDENTIAL=true` the same client is confidential, so
+  the device token poll needs client authentication too: export
+  `OPENSHELL_OIDC_CLIENT_SECRET` from Secret
+  `agents-jukebox-console-client` in your own shell before `gateway
+  add`/`gateway login`; the M19-a checkpoint proves whether the installed
+  CLI honors it. If it does not, the console moves to a separate
+  confidential `agents-jukebox-console-web` client and this one stays
+  public for the CLI.
 - **Audience mapper** (load-bearing): add a dedicated
   audience-mapper (Client scopes → dedicated scope → Mappers) putting
   `agents-jukebox-gateway` into the access token's `aud`. The device
@@ -130,7 +145,13 @@ Two clients, one per consumer:
   the string `"true"`, because `_realm_reconcile_mapper` merges the
   template over the live mapper and never prunes: a key omitted from
   the template would stay absent on fresh realms but present on
-  converged ones. **Threat note:** with full paths on, a delegated
+  converged ones. **Observed live 2026-11-28 (#282, gateway 0.1.10):**
+  an upgraded dev realm still carried `full.path=false` on the console
+  client — every admin route answered `403 forbidden` with nothing
+  pointing at the mapper — until `install.sh realm` ran again and
+  converged it (fresh login → `roles:["admin"]`). A fresh realm gets the
+  template's `true`; an upgraded one is correct only after a `realm`
+  re-run. **Threat note:** with full paths on, a delegated
   manager of `/teamX` can create `/teamX/agents-jukebox-admins`, but
   that path matches neither the configured admin group nor any share
   to `/agents-jukebox-admins` — the spoofing route that leaf names
@@ -289,8 +310,8 @@ The enable must pass **explicit `--set-string` empties**:
 helm get values -n "$NS" openshell -o yaml > /tmp/openshell-values.yaml
 
 helm upgrade openshell \
-  oci://ghcr.io/nvidia/openshell/helm-chart \
-  --version 0.1.5 \
+  oci://quay.io/ai-openshell/charts/openshell \
+  --version 0.1.10 \
   --namespace "$NS" \
   --reset-values \
   -f /tmp/openshell-values.yaml \
@@ -307,7 +328,10 @@ oc -n "$NS" logs statefulset/openshell | grep 'OIDC authentication enabled'
 is in **double** quotes so `$ISSUER` expands while the `\.` escapes
 survive. The chart's `checksum/gateway-config` annotation rolls the
 gateway pod when `gatewayConfig` changes. The dev `openshell` release
-was enabled this way on 2026-10-20 (#52).
+was enabled this way on 2026-10-20 (#52). Re-verified on chart 0.1.10
+(2026-11-28, #265): the escaped `--set` form renders the same
+`[openshell.gateway.oidc]` block as the values-file form (offline
+`helm template`, preflight disabled).
 
 - `--set server.tls.clientCaSecretName=""` from the OpenShell docs
   example is unnecessary here: the chart default already leaves the
@@ -315,7 +339,7 @@ was enabled this way on 2026-10-20 (#52).
   only when a client CA was configured at install.
 - **Preflight**: run `helm get values -n "$NS" openshell` on the
   live release first (confirm the live chart version before relying on
-  `--version 0.1.5`), and write it to the file the recipe's `-f` consumes
+  `--version 0.1.10`), and write it to the file the recipe's `-f` consumes
   (`/tmp/openshell-values.yaml`); `--reset-values -f` is used so a key the
   upstream chart has added since the release gets its default instead of
   being silently dropped.

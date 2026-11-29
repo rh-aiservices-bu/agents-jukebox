@@ -98,14 +98,21 @@ OLM/package-server is listed for completeness):
 These components are NOT OLM operators — they install via a kubectl
 manifest or a Helm chart and are documented separately from the list
 above. Versions observed 2026-10-10 (spike
-[S5](../project/spikes/S5-openshift-admission.md)); OpenShell upgraded to 0.1.5
-on 2026-10-22 (#109):
+[S5](../project/spikes/S5-openshift-admission.md)); OpenShell upgraded to 0.1.10
+on 2026-11-28 (#265):
 
 | Component | Version (observed) | Install method |
 | --- | --- | --- |
 | Agent Sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller:v1.0.6` (CRD `sandboxes.agents.x-k8s.io/v1beta1`) | `oc apply --server-side -f sandbox.yaml` from the release — `install.sh controller` (#118) downloads and verifies [`sandbox.yaml`](https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.6/sandbox.yaml) (sha256 `b995db5839f2bdca3a24b8bbefdec405df662d6dd223eec8f5dc74098c974231`) before applying it. **Alternative, not validated here:** on OpenShift AI 3.5 the Red Hat build of Agent Sandbox is an OLM Subscription (`agent-sandbox-operator`, channel `preview-0.9`, same CRD group); the AgentOps workshop runs the gateway on it. Install one or the other, never both |
-| OpenShell gateway | `helm-chart-0.1.5` (OCI `ghcr.io/nvidia/openshell/helm-chart`; gateway/supervisor/sandbox-runtime images 0.1.5) | Helm chart, one release per namespace — § Install order step 3 |
-| `openshell` CLI | 0.1.5 | Linux musl tarball from the GitHub release |
+| OpenShell gateway | `openshell-0.1.10` (OCI `quay.io/ai-openshell/charts/openshell`; live upgrade 2026-11-28/29, rev 3: pod image `quay.io/ai-openshell/gateway:0.1.10`, rendered supervisor `quay.io/ai-openshell/supervisor:0.1.10`); Kubernetes ≥ 1.33 is upstream's minimum tested version | Helm chart, one release per namespace — § Install order step 3 |
+| `openshell` CLI | 0.1.10 (installed from the verified release tarball; `status` reports 0.1.10) | Linux x86_64 musl tarball from the GitHub release, verified against its `openshell-checksums-sha256.txt` |
+
+The **sandbox runtime image** is not part of the observed row: the chart
+does not render `sandbox_runtime_image` under default values, so the
+gateway's built-in default (`quay.io/ai-openshell/sandbox:<appVersion>`,
+i.e. `0.1.10`) applies. That tag is the chart's appVersion-derived
+default, not a recorded observation — see `lessons.md` § OpenShell
+0.1.10.
 
 Network prerequisite: OVN-Kubernetes is the CNI — it enforces the
 per-sandbox `NetworkPolicy`, a hard OpenShell requirement (verified by
@@ -173,7 +180,7 @@ enforcement posture as `agentLimits.maxPerUser` — #139).
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `networkPolicy.globalAllow` | `AGENT_NETWORK_GLOBAL_ALLOW` | `["*"]` | The seed/fallback admin ceiling for agent egress, a JSON array. Since M10 10.2 (#91) the effective ceiling is the DB-backed global policy an administrator saves under Administration (`/api/admin/network-policy`); precedence is **saved DB row > this value > the compiled-in `["*"]`**, and with no saved row the deployment behaves exactly as before. `["*"]` = open ceiling (no host blocked by the admin); a list of hosts = allowlist — entries may be hostnames or `*.domain` patterns (the ceiling matcher admits a wildcard's subdomains only; the apex must be listed explicitly). The saved policy also carries a blocklist (deny precedence: a host in both lists is blocked). A bare `*` must be ALONE; an empty list is refused at backend boot (it would silently deny every host). The composer never emits wildcard rules for the sandbox (S11 Q1 probes 4/5 — a wildcard never matches through the supervisor DNS-mapping path on 0.1.5), so ceiling wildcards only widen what the admin admits. Read through a 15 s TTL cache (invalidated immediately on the writing replica), so an admin edit reaches the effective-policy report, the PUT-config live apply, create/recreate and the pending-review projection within ~15 s — never a redeploy; since #192 an admin save also pushes the new ceiling to every running agent before its PUT answers (see `networkPolicy.push.*` below), and non-running agents pick the change up at their next create, recreate or configuration save. Applied at create/recreate and live on the PUT config path (a failed live apply always bumps `configVersion` so `restartRequired` stays the honest pending signal; a `PUT` whose status projection degrades to `error` — the running state is unproven — bumps when the request's hosts changed, an unchanged-hosts write has nothing to apply and does not bump; an `env` change is never live and also keeps it pending until the next recreate). Nil-safe in the chart: a release predating the key renders nothing and the backend's compiled-in `["*"]` applies. The Administration page's first save over this deployment default asks for confirmation first, naming this value and `AGENT_NETWORK_GLOBAL_ALLOW` (#186): from that save on the DB row wins and this value stops applying. There is no in-product revert: the admin route is `GET`/`PUT` only (no `DELETE`, no UI control), and re-saving the deployment values does not help while the row exists — the read keeps answering `source: 'database'`. To revert, delete the singleton row (`DELETE FROM global_network_policy;`) over the PostgreSQL port-forward documented in § PostgreSQL; the admin read then reports `source: 'env'` again and every ceiling consumer converges within the 15 s cache TTL. |
+| `networkPolicy.globalAllow` | `AGENT_NETWORK_GLOBAL_ALLOW` | `["*"]` | The seed/fallback admin ceiling for agent egress, a JSON array. Since M10 10.2 (#91) the effective ceiling is the DB-backed global policy an administrator saves under Administration (`/api/admin/network-policy`); precedence is **saved DB row > this value > the compiled-in `["*"]`**, and with no saved row the deployment behaves exactly as before. `["*"]` = open ceiling (no host blocked by the admin); a list of hosts = allowlist — entries may be hostnames or `*.domain` patterns (the ceiling matcher admits a wildcard's subdomains only; the apex must be listed explicitly). The saved policy also carries a blocklist (deny precedence: a host in both lists is blocked). A bare `*` must be ALONE; an empty list is refused at backend boot (it would silently deny every host). The composer never emits wildcard rules for the sandbox (S11 Q1 probes 4/5 — a wildcard never matched through the supervisor DNS-mapping path on 0.1.5; not re-verified on 0.1.10), so ceiling wildcards only widen what the admin admits. Read through a 15 s TTL cache (invalidated immediately on the writing replica), so an admin edit reaches the effective-policy report, the PUT-config live apply, create/recreate and the pending-review projection within ~15 s — never a redeploy; since #192 an admin save also pushes the new ceiling to every running agent before its PUT answers (see `networkPolicy.push.*` below), and non-running agents pick the change up at their next create, recreate or configuration save. Applied at create/recreate and live on the PUT config path (a failed live apply always bumps `configVersion` so `restartRequired` stays the honest pending signal; a `PUT` whose status projection degrades to `error` — the running state is unproven — bumps when the request's hosts changed, an unchanged-hosts write has nothing to apply and does not bump; an `env` change is never live and also keeps it pending until the next recreate). Nil-safe in the chart: a release predating the key renders nothing and the backend's compiled-in `["*"]` applies. The Administration page's first save over this deployment default asks for confirmation first, naming this value and `AGENT_NETWORK_GLOBAL_ALLOW` (#186): from that save on the DB row wins and this value stops applying. There is no in-product revert: the admin route is `GET`/`PUT` only (no `DELETE`, no UI control), and re-saving the deployment values does not help while the row exists — the read keeps answering `source: 'database'`. To revert, delete the singleton row (`DELETE FROM global_network_policy;`) over the PostgreSQL port-forward documented in § PostgreSQL; the admin read then reports `source: 'env'` again and every ceiling consumer converges within the 15 s cache TTL. |
 | `networkPolicy.push.maxAgents` | `AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS` | `100` | #192 — how many running agents one admin save of the global policy pushes the new ceiling to (candidates in agent-id order; the rest are reported `skipped` / `code: 'cap'` in the PUT's `push` report). Accepted range 1–1000 (integer, pattern `^[1-9][0-9]{0,3}$`); the backend fails loud at boot on anything else. Deploy-time only (no runtime admin surface). Raising it does not add a time term to `route.timeoutSeconds` (the budget bounds starts) — see the `budgetMs` row for the arithmetic. Nil-safe chart key: a release predating it renders nothing (backend default 100). |
 | `networkPolicy.push.budgetMs` | `AGENT_NETWORK_POLICY_PUSH_BUDGET_MS` | `45000` | #192 — the wall-clock budget for STARTING new pushes during one admin save (measured from the status sweep; a started push runs to completion). Agents past it are reported `skipped` / `code: 'budget'` — never silently dropped — and no retry is scheduled. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend fails loud at boot on anything else. `route.timeoutSeconds` (130 s) must cover the sweep (`GATEWAY_RPC_TIMEOUT_MS`, 15 s per page) + this budget + the last attempt (≈ 47 s common case: 2 s lock wait + 15 s `statusOf` + 30 s `applyNetworkPolicy`; up to ≈ 107 s when both approval-drift re-apply rounds fire, 2 × 30 s more) + DB/serialization ≈ 1 s: ≈ 108 s at the default 45000, so the safe budget ceiling is ≈ 67 s with a single-page sweep (each additional sweep page adds 15 s), and the pathological-drift attempt can exceed 130 s even at the default. When the Route timeout fires the admin gets a 504 while the push keeps running server-side — the save already landed, so no data is lost. Neither knob is scaled automatically. Nil-safe chart key: a release predating it renders nothing (backend default 45000). |
 
@@ -340,9 +347,66 @@ converges to the SAME OIDC-enabled values already live, so it prints
 having `oidc-enable` immediately re-apply OIDC and restart it a second
 time.
 
+0.1.10 **renamed the chart** to `openshell` and moved it to Quay
+(`oci://quay.io/ai-openshell/charts/openshell`); the **release name stays
+`openshell`**, so `helm list`, `openshell-config` and the converge check
+are unchanged. The images moved to `quay.io/ai-openshell/*` (names in the
+version table above), and the chart now defaults
+`gatewayConfig."openshell.gateway".enable_gateway_service_routing` to
+`false` — the console consumes no gateway service URLs (`/term` is the
+gRPC exec stream), so nothing changes for us; #113 owns any exposure.
+Every values key this step sets still renders on 0.1.10, and the
+`--reset-values -f` rule is unchanged.
+
 Credentialed shared-provider hosts additionally need an inspected (L7)
 or explicitly uninspected rule at the gateway — see
 [§ Credentialed hosts and L4-only rules (#212)](#credentialed-hosts-and-l4-only-rules-212).
+
+### Gateway admission limit (#145)
+
+The console authenticates to the gateway as ONE service principal
+(mTLS), so every user's create/start/stop spends the same **per-caller**
+mutation admission bucket — the bucket key is a hash of the
+authenticated identity, not the end user. Since OpenShell 0.1.9 the
+ceiling is the gateway config key
+`[openshell.gateway] mutation_admission_limit_per_caller`: upstream-
+documented default `1000`, range `1..=1_000_000`, and an out-of-range
+value is **clamped at gateway startup** rather than rejected (startup is
+not a guard — the dev-install shell test is; neither default has been
+read back from the live gateway, so treat them as upstream documentation
+until `helm get values` / the ConfigMap read below shows the actual
+values). It counts durable mutation admission **rows
+per caller across every replica sharing the gateway database**: replicas
+must use the same value, and it is not a per-process limit. This dev
+install runs one StatefulSet replica on the chart's per-pod SQLite, so
+it is one bucket; a multi-replica gateway needs a shared external
+database and the same value on every replica (#271, out of scope here).
+A resolved success frees its slot after
+`mutation_replay_window_seconds` (upstream-documented default `86400`;
+the dev-install does not set it) plus the sweep;
+unresolved admissions are never swept and need reconciliation
+(`docs/project/lessons.md`, ADR-009).
+
+`infra/dev-install` sets `10_000` in both gateway values branches (the
+base mTLS-only block and the OIDC-enabled one). Read it back from the
+release's values and from the rendered gateway config:
+
+```sh
+helm get values openshell -n "$NS" -o json \
+  | jq -e '."gatewayConfig"."openshell.gateway".mutation_admission_limit_per_caller == 10000'
+oc -n "$NS" get configmap openshell-config -o json \
+  | jq -er '.data["gateway.toml"]' \
+  | grep -n 'mutation_admission_limit_per_caller'
+```
+
+Expect exactly one `mutation_admission_limit_per_caller = 10000` line
+under the `[openshell.gateway]` header (the chart renders
+`gatewayConfig` keys as TOML tables; `openshell-config` is the
+release's `<fullname>-config` ConfigMap, the same read the operator
+runbook uses for `gateway.toml`). The console
+chart does not install the gateway: a non-dev deployment sets this key
+on its own OpenShell release and reads it back the same way. The value
+is a fixed dev-install constant, not a params/env knob.
 
 ### 4. Realm — `realm`
 
@@ -364,7 +428,17 @@ realm and clients actually contain; that document stays the UI
 reference, the recipe is just another way to reach the same end state.
 Redirect URIs, web origins and the post-logout URI attribute are
 unioned with whatever another install on the same realm already added,
-never pruned.
+never pruned. With `CONSOLE_CLIENT_CONFIDENTIAL=true` this step also
+flips `agents-jukebox-console` to `publicClient: false` at reconcile
+time (a runtime transform — the tracked template keeps the public
+default), reads the secret Keycloak then generates for it (`GET
+/clients/{id}/client-secret`) and writes that value into Secret
+`agents-jukebox-console-client` key `client-secret` — create, or patch
+only when it differs, restarting the console when the value changes.
+Keycloak owns the value: the step never pushes one into it (a `PUT` on
+the secret endpoint 404s on RHBK, and a `secret` field in the client
+representation is ignored — `docs/project/lessons.md`). That is why
+`realm` must run **before** `console` when the flag is on.
 
 ### 5. Gateway service credential — `oidc-secret`
 
@@ -398,6 +472,11 @@ anywhere in this repo). This step **never rotates** an existing secret;
 a deliberate rotation (e.g. the #196 cutover) is the operator command in
 [§ Full-path group claims cutover](#full-path-group-claims-cutover-196-m16).
 
+The console OIDC client Secret is not this step's: with
+`CONSOLE_CLIENT_CONFIDENTIAL=true`, `realm` owns it and copies
+Keycloak's generated value into it (previous section), so running
+`console-secrets` adds nothing for the flag.
+
 ### 8. Console release — `console`
 
 Installs/upgrades the `agents-jukebox` release: the image tag (and
@@ -408,6 +487,14 @@ hardcodes the `openshell` namespace, which is wrong whenever `$NS`
 isn't literally `openshell`), the namespace's uid for
 `podSecurityContext.fsGroup`, both storage classes, and the Keycloak
 issuer/client id/public URL. Waits for the Deployment to roll out.
+
+With `CONSOLE_CLIENT_CONFIDENTIAL=true` it also renders the conditional
+`console.auth.clientSecret.{secretName,secretKey}` block pointing at
+Secret `agents-jukebox-console-client` key `client-secret`, which must
+exist first — hence the `realm`-before-`console` order above. The chart
+already mounts it at `/etc/agents-jukebox-auth/client-secret` and sets
+`AUTH_CLIENT_SECRET_PATH`; with the flag off the block is absent and the
+client stays public.
 
 ### 9. Providers (user-only, never scripted)
 
@@ -725,7 +812,7 @@ an L4-only endpoint in the `agent-allow` rules
 are collected for provenance but never composed into a rule (#177). The gateway refuses
 credential-bearing traffic on a rule it cannot inspect unless the endpoint explicitly sets
 `allow_uninspected_credentials: true` — a security-sensitive escape hatch the gateway requires to be
-explicitly approved (`@nvidia/openshell-sdk@0.1.5` `sandbox_pb.d.ts`, field 25).
+explicitly approved (`@ai-openshell/sdk@0.1.10` `sandbox_pb.d.ts`, field 25).
 
 Consequence: a shared provider whose declared host is also credentialed (a registered provider
 attaches credentials for it) fails on the **create leg** — a start of an absent sandbox, and every
@@ -743,7 +830,7 @@ The `github-https` profile's own `allow_uninspected_credentials: true`
 composed sandbox rule — it does not make an L4-only `agent-allow` entry admissible.
 
 The console matches the refusal on its own SDK error object, never on a gateway log line:
-`@nvidia/openshell-sdk@0.1.5` formats every error as `[code] <gateway message>` and its default
+`@ai-openshell/sdk@0.1.10` formats every error as `[code] <gateway message>` and its default
 `rpc` branch carries the gateway's raw message (`dist/errors.js:21,68`, the code `runtime.ts`
 classifies).
 
@@ -786,8 +873,17 @@ authentication* on, copy its secret into Secret
 `agents-jukebox-console-client` key `client-secret`, set
 `console.auth.clientSecret.secretName`; the backend then authenticates
 with HTTP Basic (`client_secret_basic`), unit-covered for reserved
-characters (RFC 6749 §2.3.1); the live RHBK confirmation is tracked in
-issue #255 (the dev-install has no confidential-client parameter yet).
+characters (RFC 6749 §2.3.1); the live RHBK row for this path is the
+M19-a checkpoint (#255). `infra/dev-install` drives that row with
+`CONSOLE_CLIENT_CONFIDENTIAL=true` and `install.sh realm console`: the
+`realm` step flips the client at reconcile time (the tracked realm
+template keeps the public default) and then copies the secret Keycloak
+generated for it — `GET /clients/{id}/client-secret` — into the Secret,
+rotating once with `POST` if that read is empty. Keycloak is the source
+of the value; the recipe never pushes a secret into it (a `PUT` on the
+secret endpoint 404s on RHBK and the client representation's `secret`
+field is ignored — `docs/project/lessons.md`). The value is never
+printed and never stored outside the Secret.
 
 ```sh
 read -rsp 'agents-jukebox-console client secret: ' CONSOLE_SECRET; echo
@@ -795,6 +891,14 @@ printf '%s' "$CONSOLE_SECRET" | oc -n "$NS" create secret generic agents-jukebox
   --from-file=client-secret=/dev/stdin
 unset CONSOLE_SECRET
 ```
+
+For a hand-run install, copy the same value Keycloak shows on the
+client's Credentials tab into that Secret (the snippet above) and set
+`console.auth.clientSecret.secretName`. The recipe instead copies it
+automatically on every `realm` run: a Credentials-tab *Regenerate* is
+picked up there — the Secret is patched and the console restarts, since
+the backend reads its secret file once at startup — and re-running
+`realm` also recreates a deleted Secret from Keycloak's current value.
 
 `console.auth.publicUrl` must equal the browser origin = the Route host
 (`https://`): it is the redirect URI base, the post-login/post-logout
@@ -1093,10 +1197,10 @@ gateway resource holds the agent's stored sandbox name) and
 **pre-agent legacy sandboxes** (worker/clone sandboxes from before the
 agent console, invisible to it). Everything here is read-only except
 one manual, separately approved single-name delete. Contracts are
-pinned to OpenShell 0.1.5: the CLI's
-<https://docs.nvidia.com/openshell/v0.1.5/how-it-works/sandboxes/overview.md>
+pinned to OpenShell 0.1.10: the CLI's
+<https://docs.nvidia.com/openshell/v0.1.10/how-it-works/sandboxes/overview.md>
 and the Kubernetes driver's storage model,
-<https://github.com/NVIDIA/OpenShell/blob/v0.1.5/crates/openshell-driver-kubernetes/README.md#workspace-persistence>.
+<https://github.com/ai-openshell/openshell/blob/v0.1.10/crates/openshell-driver-kubernetes/README.md#workspace-persistence>.
 
 ### Prerequisites
 
@@ -1224,11 +1328,12 @@ candidates by name prefix or selector.
 
 ### Storage check
 
-The CLI cannot show a sandbox's volumes (0.1.5 `sandbox get -o json`
-has no volume list), and a stopped sandbox has no pod. Its `Sandbox`
-custom resource holds them: Start reuses that resource's saved pod
-volume list (and refuses a resource without one), and delete removes
-the resource together with the storage it owns (driver README above).
+The CLI cannot show a sandbox's volumes (0.1.5; not re-verified on
+0.1.10: `sandbox get -o json` has no volume list), and a stopped sandbox
+has no pod. Its `Sandbox` custom resource holds them: Start reuses that
+resource's saved pod volume list (and refuses a resource without one),
+and delete removes the resource together with the storage it owns (driver
+README above).
 
 First fix the gateway's own id and where its driver looks: the driver
 starts or deletes only a resource labelled with that id
@@ -1248,7 +1353,7 @@ oc -n "$NS" get configmap openshell-config -o json \
 ```
 
 `openshell-config` is `<release full name>-config`; the release
-`openshell` has the full name `openshell` through the 0.1.5 chart's
+`openshell` has the full name `openshell` through the 0.1.10 chart's
 default `nameOverride` (a renamed release finds nothing: unknown). The
 filter prints only TOML table headers and lines starting with those
 three keys: a line filter over the chart's rendered TOML, not a TOML
@@ -1641,9 +1746,15 @@ path and none is planned.
 1000 is rejected by `restricted-v2` (`unable to validate against any
 security context constraint`). Step 3 (`gateway`) sets the gateway's
 `podSecurityContext.fsGroup` and `securityContext.runAsUser` to `null`
-so `restricted-v2` assigns the namespace's first uid (0.1.5 OpenShift
-doc; verified in a fresh namespace 2026-10-22, #109). Pinning that uid
-explicitly also works — the dev `openshell` release still does. The
+so `restricted-v2` assigns the namespace's first uid (verified in a fresh
+namespace on 2026-10-22, #109; the 0.1.10 chart still defaults
+`podSecurityContext.fsGroup` / `securityContext.runAsUser` to 1000, and
+the [0.1.10 OpenShift install
+doc](https://github.com/ai-openshell/openshell/blob/v0.1.10/docs/kubernetes/openshift.mdx)
+still documents `fsGroup=null`/`runAsUser=null` to "let OpenShift's SCC
+admission assign UIDs").
+Pinning that uid explicitly also works — the dev `openshell` release
+still does. The
 console's `console.podSecurityContext.fsGroup` takes the first uid
 step 1 (`namespace`) reads; its values default `1000790000` is the dev
 `openshell` range only. Sandbox pods and PostgreSQL need no override.

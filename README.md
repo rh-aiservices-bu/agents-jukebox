@@ -20,7 +20,7 @@ the SPA.
   Deployment, the PostgreSQL StatefulSet, the Services, the Route and the
   PostgreSQL NetworkPolicy.
 - **OpenShell gateway** — sandboxes are created, started and stopped
-  through `@nvidia/openshell-sdk`; the console never creates pods itself.
+  through `@ai-openshell/sdk`; the console never creates pods itself.
 - **Keycloak** — the OIDC code flow; every authenticated API route and the
   `/term` websocket upgrade require the session (`/api/health`,
   `/api/ready` and `/api/auth/*` are the only exemptions), and the backend
@@ -75,7 +75,7 @@ provider profiles — is
 ## Repository layout
 
 - `apps/frontend` — React 19 + PatternFly 6 + Vite SPA.
-- `apps/backend` — Fastify 5 backend with `@nvidia/openshell-sdk` and `pg`.
+- `apps/backend` — Fastify 5 backend with `@ai-openshell/sdk` and `pg`.
 - `packages/shared` — agent, harness and configuration types shared by both
   apps.
 - `infra/helm` — the Helm chart.

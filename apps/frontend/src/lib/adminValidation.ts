@@ -1,8 +1,9 @@
 /**
  * Client-side mirrors of the backend's harness-catalog bounds (#90,
- * `apps/backend/src/admin/validation.ts`): the shared patterns and the
- * shared profile-template parser, so the edit modal reports a problem before
- * the round trip. The backend remains the authority.
+ * `apps/backend/src/admin/validation.ts`): the shared patterns, the shared
+ * profile-template parser and the shared `hasControlChar`
+ * (`packages/shared/src/harness-catalog.ts`), so the edit modal reports a
+ * problem before the round trip. The backend remains the authority.
  */
 import {
   GLOBAL_NETWORK_HOSTS_MAX,
@@ -15,6 +16,7 @@ import {
   HARNESS_PIN_METADATA_MAX_LENGTH,
   HARNESS_VOLUME_SIZE_PATTERN,
   type HarnessProfileTemplate,
+  hasControlChar,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
   normalizeAgentHost,
@@ -35,18 +37,6 @@ export const HARNESS_DIGEST_INVALID =
   'Use the 64 lowercase hex characters of the image digest, or leave empty.';
 export const HARNESS_DEFAULT_COMMAND_INVALID = `Use at most ${HARNESS_DEFAULT_COMMAND_MAX} bare lowercase CLI words.`;
 export const HARNESS_TEMPLATE_INVALID_JSON = 'Use a JSON object, or leave empty.';
-
-/** No control-char regex (Biome `noControlCharactersInRegex`): loop instead,
- *  the backend's `hasControlChar` rule. */
-function hasControlChar(s: string): boolean {
-  for (let i = 0; i < s.length; i += 1) {
-    const code = s.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
-}
 
 export function validateHarnessImage(image: string): string | undefined {
   if (image === '') {

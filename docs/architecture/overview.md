@@ -38,14 +38,15 @@ harness, storage, configuration, shares. Its runtime is one OpenShell
 sandbox named `agent-<13 hex>` (the generated `sandbox_name` column —
 short, not the agent's own id, because the gateway caps a routable
 sandbox name at 19 characters, ADR-010 #80 amendment), created through
-`@nvidia/openshell-sdk` from the inline spec — never a template, which
+`@ai-openshell/sdk` from the inline spec — never a template, which
 the gateway rejects for a per-create `environment` — image and
 resources from the harness catalog (the admin-curated `harnesses`
 table; a missing row falls back to the compiled defaults),
-the agent's PVC mounted at `/sandbox/home` (OpenShell 0.1.5 rejects a
-mount at `/sandbox` itself, ADR-010 amendment [#79]) with the inline
-spec pointing `environment.HOME` there, an optional admin-registered
-shared PVC at `/sandbox/shared/<name>`,
+the agent's PVC mounted at `/sandbox/home` (OpenShell 0.1.10 rejects a
+mount at `/sandbox` itself — `crates/openshell-core/src/driver_mounts.rs`
+is byte-identical at v0.1.5/v0.1.10, `lessons.md`; ADR-010 amendment
+[#79]) with the inline spec pointing `environment.HOME` there, an
+optional admin-registered shared PVC at `/sandbox/shared/<name>`,
 a filesystem policy granting exactly those paths under `hard_requirement`
 (invariant 2), a network policy composed from the harness baseline, the
 agent's allowed websites, the pending rules its owner or an admin
@@ -190,19 +191,22 @@ When the harness tries a host it was not given, the gateway drafts a
 pending rule (binary, host, port, prover risk findings) and the console
 shows it beside the typed allowlist for the owner or an admin to approve
 or reject within the admin's ceiling; an approved chunk becomes
-a live rule without a restart (S11, 2026-11-02 — network changes apply
-live, established connections survive a removal). The gateway's policy
-advisor runs in manual mode gateway-side, but on 0.1.5 the in-sandbox
-surface (skills file + `policy.local` routes) does not ship yet, so a
-harness cannot yet propose a rule from inside the sandbox; proposals
-remain gateway-drafted and never auto-approved. Harnesses
+a live rule without a restart (S11, 2026-11-02, gateway 0.1.5 — network
+changes apply live, established connections survive a removal; not
+re-probed on 0.1.10). **On 0.1.10 neither source produces a chunk**
+(2026-11-28, #283): the advisor's in-sandbox surface (skills file +
+`policy.local` routes) never appears even with the global settings
+enabled and the gateway restarted, and a denied egress attempt drafts
+nothing — the approve path has no live input, which blocks #112 and
+issue #249. The advisor's approval mode is manual and nothing is ever
+auto-approved. Harnesses
 that serve a web UI can be exposed through the gateway and opened from
 the console behind the session, once #113 wires it (spike S12 settled
 on the console reverse-proxy). In-cluster service names are
-DNS-ineligible from a sandbox on 0.1.5 (the policy DNS does not
-forward `*.svc` upstream), so in-cluster model endpoints need plain
-HTTP with an L4 rule and an upstream-resolvable name, or a
-public-CA Route (S11).
+DNS-ineligible from a sandbox (0.1.5; not re-verified on 0.1.10 — the
+policy DNS does not forward `*.svc` upstream), so in-cluster model
+endpoints need plain HTTP with an L4 rule and an upstream-resolvable
+name, or a public-CA Route (S11).
 
 ```mermaid
 flowchart LR
@@ -253,14 +257,15 @@ matters for anything that *does* have Unix write permission under it
 
 | Module | Role |
 |---|---|
-| `gateway/` | The only place that imports the OpenShell SDK at runtime; facade with deterministic requestIds and the bump-once retry (ADR-009); every facade call carries a per-call deadline (`GATEWAY_RPC_TIMEOUT_MS`/`_CREATE_TIMEOUT_MS`, #181 — connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout`); an aborted mutating RPC classifies as 409 `agent_busy` (outcome uncertain, no auto-retry), an aborted read as the route's sanitized 5xx; the two interactive exec streams stay unbounded by design; DELETE scopes its own sandbox-removal uncertainty as 409 `lifecycle_outcome_unknown` (#224), and a create meeting a not-yet-reaped workload Pod from a previous sandbox classifies as 409 `agent_busy` (#224) |
+| `gateway/` | The only SDK **runtime connection** (client construction + RPCs); the `SdkError` class may be imported where a facade error is classified (no connection, ADR-008 item 3); facade where the caller supplies every stop/start `requestId` (#144, the `agent\n<workspace>\n<agentId>\n<generation>\n<op>` recipe stays), the chunk-decision ids remain deterministic, and the bump-once retry is unchanged (ADR-009); every facade call carries a per-call deadline (`GATEWAY_RPC_TIMEOUT_MS`/`_CREATE_TIMEOUT_MS`, #181 — connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout`); an aborted mutating RPC classifies as 409 `agent_busy` (outcome uncertain, no auto-retry), an aborted read as the route's sanitized 5xx; the two interactive exec streams stay unbounded by design; DELETE scopes its own sandbox-removal uncertainty as 409 `lifecycle_outcome_unknown` (#224), and a create meeting a not-yet-reaped workload Pod from a previous sandbox classifies as 409 `agent_busy` (#224) |
 | `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog, kept volumes — `kept-volume-store.ts` over `agent_kept_volumes`, #143) |
+| `kube/` | The single Kubernetes REST seam (#185): `request.ts` on `node:https` (no client library) with a 4 MiB response cap, a 10 s timeout, the pod-lifetime CA cache and a per-request ServiceAccount-token re-read; used by `shared-env.ts` (one ConfigMap GET) and `agents/volumes.ts` (the PVC lifecycle). `db/connection.ts` keeps its own `withResolvers` — the documented DB-boundary exception |
 | `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts` over the shared `term_tickets` table — `db/stores/term-ticket-store.ts`, migration `016`: only `sha256(ticket)` is stored and single use is one atomic `DELETE … RETURNING`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
 | `audit.ts` | The audit seam (#194, ADR-015): the 25-event vocabulary, the reserved-key `auditWrite` emitter; the actor is bound by the gate (§ Console authentication). |
 | `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent caps (the count cap `limits.ts`/`createAgentWithinLimit`, #139; the DB `quotas` singleton + the running cap, #94; the kept-volume bound + the `agent_kept_volumes` ledger and its three routes `GET /api/kept-volumes`, `DELETE /api/kept-volumes/:pvcName`, `GET /api/admin/kept-volumes`, `kept-volume-routes.ts`/`limits.ts`, #143), the pending network-request review (`network-requests.ts`, #111), its badge counts (`network-request-counts.ts`, a bounded 4-worker pool with eviction + DELETE-hook invalidate, #183) and the single-flight 3 s TTL `statusMap()` cache shared by the list route, the running cap, `GET /api/quotas` and the presence collector (generation-gated lifecycle invalidation, warm-failure last-known stale-serve, #183); the per-agent lifecycle/config mutex (`agent-lock.ts`, #179 — FIFO keyed lock, bounded `AGENT_LOCK_WAIT_TIMEOUT_MS` wait, holder-callees never re-acquire); the DELETE path releases each credential's relay provider and profile before the volume and the row, and the credential POST joins the same lock (#176, ADR-012 amendment); a `deleteData=false` delete checks the owner's kept-volume bound before destroying anything, then orphan-labels the PVC, writes the ledger row and deletes the agent row (#143) |
 | `agents/presence/` | OSC 7501 tap parser, per-agent poll collector, read-time presence resolver (#201), the herdr-derived screen-manifest rule packs + evaluator as the fallback tier when the OSC tier is stale (#202); both tier writers CASE-guard the shared `agent_status.last_activity_at` state-word-change stamp the resolver projects (#204) |
 | `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
-| `credentials/` | Relay to providers, per-harness platform-profile composition (`profiles.ts`, pure), its regeneration (`refresh.ts`, #191 — the admin catalog-template PUT hook and the `credential-profiles` ops converge, content-compared against the live profile with its live `resourceVersion`) and the derived `needsReEntry` marker on the credential list, log scrubbing; the admin network ceiling enforced on credential hosts — create-time validation + compose-time all-or-nothing attach (#177; live-probe verdict: the provider profile governs connect-time egress on 0.1.5, so these console-side checks ARE the ceiling enforcement, ADR-012) |
+| `credentials/` | Relay to providers, per-harness platform-profile composition (`profiles.ts`, pure), its regeneration (`refresh.ts`, #191 — the admin catalog-template PUT hook and the `credential-profiles` ops converge, content-compared against the live profile with its live `resourceVersion`) and the derived `needsReEntry` marker on the credential list, log scrubbing; the admin network ceiling enforced on credential hosts — create-time validation + compose-time all-or-nothing attach (#177; live-probe verdict on 0.1.5, not re-verified on 0.1.10: the provider profile governs connect-time egress, so these console-side checks ARE the ceiling enforcement, ADR-012) |
 | `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake; the ticket consume is bounded at 2 s and fails closed with the raw 401, #101), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness's effective catalog `defaultCommand` — else the compiled `HARNESS_CLI` word — on first attach (#69, in the agent's `HOME`, #81; #198), re-asserting the stored words and falling back (one warning per bootstrap; the presence tier never reads the row — its manifest logs carry counts and the `shell_panes` diagnostic only) on an unusable value (the shared `agents/presence/shell-commands.ts` tables also name the words the read path refuses); the live-revocation registry (`revocation.ts`, #150) |
 | `admin/` | Catalog — the four CRUD routes (create only for a key the boot seed does not own, delete refused while agents reference it, #90/#199), the admin-only `updatedBy` provenance (#194) and a `profileTemplate` change that regenerates that harness's existing credential profiles in the same PUT (#191) — global network policy, the per-agent advanced policy panel (report + override), shared providers and volumes, quotas (the three limits, #94/#143), and the Administration page's cross-owner *Kept volumes* panel (its routes live in `agents/`, #143) |
 | `shutdown.ts` | Cross-cutting: the SIGTERM/SIGINT handler (bounded drain, force-exit on overrun, #180) and `SHUTDOWN_GRACE_MS` — registered by `index.ts` after the listener is up |
@@ -728,10 +733,13 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
 
 ## Deployment topology
 
-- OpenShell gateway via Helm (0.1.5): `compute_driver = "kubernetes"`, `allow_driver_config = true`,
-  resource admission on, policy advisor on in manual mode, OIDC
+- OpenShell gateway via Helm (0.1.10): `compute_driver = "kubernetes"`, `allow_driver_config = true`,
+  resource admission on, OIDC
   mode with Keycloak as issuer (ADR-007); the console talks to it with a
-  service credential (client credentials) over mTLS gRPC on 8080.
+  service credential (client credentials) over mTLS gRPC on 8080. The
+  policy-advisor settings default off and the in-sandbox advisor surface
+  is absent on 0.1.10 even when enabled (#283 — not part of the deployed
+  topology).
 - Agent Sandbox controller (upstream v1.0.6; the Red Hat build of Agent
   Sandbox on OpenShift AI is the recorded alternative, `deployment.md`)
   installed once per cluster; OVN-Kubernetes enforces `NetworkPolicy`

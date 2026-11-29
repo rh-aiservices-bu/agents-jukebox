@@ -7,8 +7,8 @@
 // "Preserve those SDK errors instead of remapping them"), which is enough
 // to drive the facade's own classification without a live gateway.
 import { randomUUID } from 'node:crypto';
-import { OpenShellClient, SdkError } from '@nvidia/openshell-sdk';
-import { DeletionOutcome } from '@nvidia/openshell-sdk/raw';
+import { OpenShellClient, SdkError } from '@ai-openshell/sdk';
+import { DeletionOutcome, SandboxPhase } from '@ai-openshell/sdk/raw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BackendConfig, HarnessRuntimeConfig } from '../config.js';
@@ -17,7 +17,6 @@ import {
   type AgentCreateRequest,
   createGatewayClient,
   deterministicChunkDecisionRequestId,
-  deterministicStopRequestId,
   errorCode,
   isMutatingOutcomeUncertain,
   isReplayBumpTrigger,
@@ -448,6 +447,23 @@ describe('listSandboxes (raw per-page rework, #181)', () => {
 
     const result = await gateway.listSandboxes();
     expect(result[0]?.phase).toBe('unspecified');
+  });
+
+  it.each([
+    [SandboxPhase.SUSPENDING, 'suspending'],
+    [SandboxPhase.SUSPENDED, 'suspended'],
+  ] as const)('phase %i projects to %s (#265)', async (phase, expected) => {
+    const listSandboxes = vi.fn().mockResolvedValue({
+      sandboxes: [rawSandbox('a', { phase })],
+      nextPageToken: '',
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { listSandboxes } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const result = await gateway.listSandboxes();
+    expect(result[0]?.phase).toBe(expected);
   });
 
   it('rejects past the page cap', async () => {
@@ -1067,7 +1083,7 @@ describe('#111 draft policy', () => {
     expect(defaulted.reason).toBe('');
   });
 
-  it('decision ids are stable, differ per decision, differ per review token and from the stop id', () => {
+  it('decision ids are stable, differ per decision and differ per review token', () => {
     const approve = deterministicChunkDecisionRequestId(
       WORKSPACE,
       SANDBOX,
@@ -1086,11 +1102,10 @@ describe('#111 draft policy', () => {
     expect(
       deterministicChunkDecisionRequestId(WORKSPACE, SANDBOX, CHUNK, 'approve', 'rt-fresh'),
     ).not.toBe(approve);
-    // UUIDv5 shape + dice-variant bits, and domain-separated from stop/start.
+    // UUIDv5 shape + dice-variant bits.
     expect(approve).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
     );
-    expect(approve).not.toBe(deterministicStopRequestId(WORKSPACE, SANDBOX));
   });
 
   it('bumps once on an uncertain outcome; the retry id is random and the retry failure stays string-coded', async () => {

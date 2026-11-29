@@ -369,11 +369,19 @@ export function createMemoryAgentStore(opts?: {
       if (!AGENT_ID_PATTERN.test(id)) {
         return false;
       }
+      const stored = byId.get(id);
       const existed = byId.delete(id);
       // #85: mirrors the ON DELETE CASCADE both config tables carry.
       configById.delete(id);
       // #201: the agent_status FK CASCADE mirror.
       agentStatusById.delete(id);
+      if (stored !== undefined) {
+        // #148 — mirrors the row-scoped unique sandbox_name: the row (and
+        // therefore its name) is gone, so a re-insert may reuse it. The one
+        // map a delete must NOT free is #143's kept-volume ledger below
+        // (that row deliberately outlives the agent).
+        bySandboxName.delete(stored.agent.sandboxName);
+      }
       if (existed) {
         const idx = insertionOrder.indexOf(id);
         if (idx !== -1) insertionOrder.splice(idx, 1);

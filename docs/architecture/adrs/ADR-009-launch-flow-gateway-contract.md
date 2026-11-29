@@ -65,6 +65,42 @@
 > observed state, so a bumped retry can only converge, never diverge.
 > The bump stays capped at one; a second uncertain outcome on the
 > bumped attempt is rethrown as-is (classified normally, not masked).
+>
+> **Amended by #144 (2026-11-28): the facade no longer derives stop/start
+> requestIds.** `GatewayClient.stopSandbox` / `startSandbox` require the
+> caller's `requestId` (`gateway/client.ts`): every stop/start carries a
+> per-transition identity from `agentRequestId` (§2's UUIDv5 recipe,
+> `agents/runtime.ts`), so a same-generation re-stop/re-start gets a fresh
+> id from the observed `resourceVersion`. The
+> `deterministicStopRequestId` / `deterministicStartRequestId` helpers are
+> deleted, and with them the "left as-is" clause of the #80 amendment
+> above; §4's stop/start bullets and the References line naming
+> `deterministicStartRequestId` are historical. The gateway contract is
+> unchanged: both RPCs still require a `requestId`, and a successful id is
+> replayed for the replay window (`mutation_replay_window_seconds`,
+> upstream-documented default `86400`, not re-verified on the live 0.1.10
+> gateway) without re-executing — exactly why a name-derived id
+> could no-op a second stop/start.
+>
+> **Amended by #145 (2026-11-28): the admission ceiling is configurable.**
+> The `MAX_ADMISSIONS_PER_CALLER` ceiling in the #80 amendment above is
+> 0.1.5 source and is superseded: since OpenShell 0.1.9 the gateway takes
+> it from `[openshell.gateway] mutation_admission_limit_per_caller`
+> (upstream-documented default `1000`, range `1..=1_000_000`; an
+> out-of-range value is clamped
+> at startup rather than rejected). It counts durable mutation admission
+> **rows per caller across every replica sharing the gateway database**,
+> not per process, and replicas must use the same value. The console
+> authenticates to the gateway as ONE service principal (mTLS), so that
+> single bucket is shared by every user's create/start/stop;
+> `infra/dev-install` sets `10_000` (#145), pinned by the offline
+> `gateway-admission-limit.test.sh` and read back per `deployment.md`
+> § Gateway admission limit. The never-expire property stands: only a
+> resolved success ages out (after `mutation_replay_window_seconds`,
+> upstream-documented default `86400`), so an unresolved admission keeps
+> spending a slot
+> until it is reconciled — the higher value buys headroom, it does not
+> fix that.
 
 Status: decided + live-verified (D7 stop leg, 2026-10-14 — direct-facade
 launch → panel `provisioning` → `ready` → stop 202 → `stopped` < 5 s;

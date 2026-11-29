@@ -13,7 +13,7 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 |---|---|
 | OpenShift | 4.21.36 (single node, OVN-Kubernetes, ODF CephFS RWX) |
 | Agent Sandbox controller | v1.0.6 |
-| OpenShell gateway / supervisor / runtime / CLI | 0.1.5 (since 2026-10-22, #109) |
+| OpenShell gateway / supervisor / runtime / CLI | 0.1.10 (since 2026-11-28, #265) |
 | `openshell` namespace SCC uid range | 1000790000/10000 |
 | Keycloak | platform-side RHBK operator instance (realm `agents-jukebox`) |
 
@@ -33,14 +33,28 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   is no TTL on a `REQUEST_OUTCOME_UNCERTAIN` admission, so treating it
   as a permanent 409 would wedge the caller forever on that id — it
   joined the bump-once trigger instead (ADR-009 amendment).
-- **Per-caller admission ceiling is 1000 (issue #145).** The gateway
-  source (`mutation_replay.rs:42`, `:326-345`,
-  `MAX_ADMISSIONS_PER_CALLER`) caps admissions per caller at 1000 per
-  rolling 24 h and rejects further requestIds with `resource_exhausted`
-  (nothing is evicted); since unresolved admissions never expire on
-  their own (above), each bump on an uncertain outcome adds one
-  admission against this ceiling. Not hit in practice during
-  #80's live runs; tracked as a follow-up in #145 rather than fixed now.
+- **Per-caller admission ceiling is a gateway config key since 0.1.9
+  (#145).** `[openshell.gateway] mutation_admission_limit_per_caller`
+  (upstream-documented default `1000`, range `1..=1_000_000`; an
+  out-of-range value is
+  clamped at gateway startup, not rejected) caps the durable mutation
+  admission **rows** one caller can hold across every replica sharing
+  the gateway database — per caller, not per process, and every replica
+  must use the same value. Reaching it answers `resource_exhausted`
+  ("unresolved requests require reconciliation") and nothing is
+  evicted. A resolved success frees its slot only after
+  `mutation_replay_window_seconds` (upstream-documented default `86400`,
+  not re-verified on the live 0.1.10 gateway) has passed and
+  the background sweep runs; both the sweep and expiry-on-replay
+  require a recorded success, so **unresolved admissions are never
+  swept** (above) and each bump on an uncertain outcome leaves one
+  permanent row. The console authenticates to the gateway as ONE
+  service principal, so every user's create/start/stop spends the same
+  bucket; `infra/dev-install` sets `10_000` (#145) and an operator
+  reads it back per `deployment.md` § Gateway admission limit. Not hit
+  in practice during #80's live runs; the value buys headroom, it does
+  not fix the never-expire leak, and the pin is the offline shell test
+  (`gateway-admission-limit.test.sh`), not gateway startup.
 - **Providers must exist before the create that references them.** A
   create naming a missing provider fails, and its requestId is consumed
   (see above).
@@ -281,6 +295,37 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   is why the dev-install recipe (#118, `install.sh realm`) reconciles
   the realm per resource (GET → merge → PUT) against the Keycloak admin
   API instead of ever calling `partialImport`.
+- **The RHBK client-secret admin endpoint is read/rotate-only (#255,
+  found live on the dev cluster 2026-11-29).** For a confidential
+  client, `GET /admin/realms/<realm>/clients/<uuid>/client-secret`
+  returns the current secret (200); `POST` on the same path rotates it
+  and returns the new one (200); `PUT` on that path answers **404**, and
+  including `secret` in `PUT /clients/<uuid>` is ignored — the stored
+  value does not change. The dev-install's first confidential-client
+  sync tried to push a chosen value with that PUT: the reconcile had
+  already flipped `agents-jukebox-console` to `publicClient: false`, so
+  the step died with a bare `curl: (22) … 404` while the client was
+  confidential with a Keycloak-generated secret the console had never
+  rendered — SPA login then answered 401 until the client was flipped
+  back public. The recipe now treats Keycloak as the owner of the value:
+  `realm` reads the generated secret into Secret
+  `agents-jukebox-console-client` (create/patch, one `POST` rotate when
+  the read is empty) and never pushes one into Keycloak.
+- **An admin check is silent when the realm predates the full-path
+  groups mapper (#282, found live 2026-11-28, gateway 0.1.10).** The
+  console's `isAdmin()` compares the ID-token `groups` claim to
+  `AUTH_ADMIN_GROUP=/agents-jukebox-admins` as an exact full path, but
+  the live `agents-jukebox-console` client still carried a groups mapper
+  with `full.path=false`, so every token said
+  `groups: ["agents-jukebox-admins"]` and every admin route answered
+  `403 forbidden` — no error points at the mapper. The tracked template
+  declares both `full.path` and `full.group.path` `"true"`, and
+  `_realm_reconcile_client` converges protocol mappers, but a realm
+  created before the template change is only healed when `install.sh
+  realm` runs again; a fresh realm is correct. Converging the live
+  mapper fixed it (fresh login → `roles:["admin"]`, admin route 200).
+  #282 tracks the durable proof (a shell test that a `full.path:false`
+  mapper converges) and the optional `isAdmin` tolerance.
 - Kata runtime class: plumbing works, runtime unavailable on this cluster
   (S9 no-go).
 - Image pulls of the ccbox images take ~2 min cold; a sandbox is `ready`
@@ -538,7 +583,201 @@ cluster unless marked; S11 re-checks the network ones we rely on.
   same CRD group `agents.x-k8s.io`. We keep the upstream v1.0.6 pin on
   the dev cluster (plan amendment decision 6).
 
-## OpenShell 0.1.5 (upgraded 2026-10-22, #109)
+## OpenShell 0.1.10 (upgraded 2026-11-28, #265)
+
+The stack moved from 0.1.5 to 0.1.10 in one step. This section is the fact
+base #249, #112, #144, #145 and #113 cite instead of re-reading five
+release pages; the current-state versions live in
+`docs/architecture/deployment.md`. Upstream facts below were read at
+v0.1.10 on 2026-11-28 (source hashes, the pulled chart, the public SDK
+tarball); anything the source cannot settle is marked as a probe.
+
+- **Chart and pin.** `oci://quay.io/ai-openshell/charts/openshell`,
+  `Chart.yaml` `name: openshell`, `version`/`appVersion` 0.1.10; `helm
+  pull` writes `openshell-0.1.10.tgz` (the old chart wrote
+  `helm-chart-0.1.5.tgz`). The dev-install pin is the **tgz bytes'**
+  sha256 `a9adf388da75b1f4fe85b70efe4b31411cf9026f4228a2999c98d3c894fc5625`
+  — identical on two independent pulls — never the OCI `Digest:` line
+  (`sha256:b6f9327a…1fa5f`). The release name stays `openshell`, and the
+  chart's default `nameOverride: "openshell"` still renders
+  `openshell-config`.
+- **Render gate (offline, 2026-11-28).** `helm lint` and `helm template`
+  pass for both `_write_gateway_values` outputs and for the keycloak
+  recipe's escaped `gatewayConfig.openshell\.gateway\.oidc.*` `--set`
+  form (it renders identically to the values-file form). Rendered images
+  are `quay.io/ai-openshell/gateway:0.1.10` and
+  `quay.io/ai-openshell/supervisor:0.1.10`. The sandbox runtime image is
+  **not rendered** under default values: the chart emits
+  `sandbox_runtime_image` only when its override is enabled
+  (`sandboxRuntime.image`'s repository/tag/digest or `global.image.tag`
+  differs from the built-in `quay.io/ai-openshell/sandbox` default), and
+  our values set none, so the gateway's built-in default
+  (`quay.io/ai-openshell/sandbox:<appVersion>`, i.e. 0.1.10) applies —
+  while `default_image` is the unrelated standalone sandbox knob and
+  stays `nvcr.io/nvidia/base/ubuntu:24.04` in the render. The effective
+  sandbox runtime image is a checkpoint-1 observation, not a render
+  fact.
+  `agentSandbox.preflight.enabled` defaults `true` and is disabled only
+  for offline rendering/linting. Kubernetes 1.33 is upstream's minimum
+  tested version — `Chart.yaml` has no `kubeVersion`, so the chart does
+  not enforce it — and the dev cluster was observed at 1.34.9 on
+  2026-11-28. `pnpm dedupe --check` no longer needs a GitHub Packages
+  token: no private-registry package remains (#265 supersedes the #75
+  401 note below).
+- **Create spec / inline create** — the fields and enums the console
+  sends (inline spec, `requestId`, labels, `environment`, mounts,
+  providers, restart policy, image) saw no removals in 0.1.6–0.1.10, and
+  the Kubernetes driver is still the only create path
+  (`gateway/client.ts` create block, `agents/runtime.ts`,
+  `driver-config.ts:44,64`). Verdict: no action.
+- **Filesystem policy** — 0.1.8 fails a launch (and a best-effort
+  policy) whose path resolves through a symlink inside the writable
+  workspace. Our paths are `/sandbox` (the workspace root) and
+  `/sandbox/shared/<name>` (a mount point nested under the writable
+  tree — the only at-risk one: `policy/filesystem.ts:75-77`,
+  `driver-config.ts:44,64`). `crates/openshell-core/src/driver_mounts.rs`
+  is byte-identical at v0.1.5 and v0.1.10 (sha256
+  `83d3bf1f64524658a0ddfb6a3af6134523b880306997b5729cd08d39682d10bb`,
+  17,426 B at both tags), so the reserved-`/sandbox` rejection is
+  unchanged: invariant 2 keeps `/sandbox` read-write plus the nested
+  shared mount, never a mount at `/sandbox` itself. Verdict: no action
+  for `/sandbox`; a launch with a registered shared volume is a
+  checkpoint-1 invariant check.
+- **Providers / credential placement** — 0.1.8 resolves a static
+  credential without placement metadata only in `Authorization` and uses
+  `auth_style` to select the placement; editing a reference YAML alone
+  no longer updates the gateway catalog, so the action is a re-import
+  (`./install.sh profiles`) before attach/refresh
+  (`infra/openshell/profiles/*.yaml`, `credentials/profiles.ts:53-86`,
+  `ops.sh:48-50`). Verdict: docs (`providers.md`) plus the checkpoint-1
+  attach/refresh leg.
+- **Draft chunks / approve / reject** — the draft shape and its RPC
+  fields are **unchanged** 0.1.5 → 0.1.10: `ApproveDraftChunkRequest`,
+  `RejectDraftChunkRequest`, `GetDraftPolicyRequest`/`Response`,
+  `DraftPolicyChunk`, `DraftPolicyUpdate`, `NetworkEndpoint`,
+  `NetworkRule` and `NetworkPolicyRule` are byte-identical in the two
+  d.ts, and `UNSPECIFIED` enforcement still means log-and-allow.
+  Whether an approved plain `host:port` L4 rule actually blocks is the
+  #249 gate and is not derivable from source (`gateway/client.ts:1561,
+  1626,1679`, `agents/network-requests.ts:290-307`). The advisor's
+  in-sandbox surface (`policy.local` + the guide) would exist only when
+  the gateway setting is enabled; checkpoint 1 found it absent even with
+  the global settings on (#283, below), so no draft chunk of either
+  origin is produced on 0.1.10. Verdict: unavailable on 0.1.10 — #112
+  and #249 stay open against #283.
+- **The advisor surface is still absent on 0.1.10, even enabled (#283,
+  2026-11-28, gateway 0.1.10, cluster `98hl9` ns `aj-dev`).** With the
+  global settings on (`agent_policy_proposals_enabled=true`,
+  `proposal_approval_mode=manual`, rev 2) and the gateway restarted, a
+  sandbox created afterwards still has no `/etc/openshell`; its
+  `policy.local` refuses connections and a denied egress attempt
+  produces no draft chunk. This is the decisive 0.1.10 fact behind the
+  checkpoint: neither the advisor path nor the denial aggregator
+  produces a reviewable chunk, so #112 cannot be built or accepted and
+  #249's premise is unreproducible. Filed as #283; both issues stay
+  open until one live gate shows a chunk.
+- **Mutation replay / admission** — 0.1.9 adds
+  `mutation_admission_limit_per_caller` (range 1 … 1 000 000) and
+  `mutation_replay_window_seconds` as `[openshell.gateway]` keys. The
+  upstream-documented defaults (`1000` / `86400`), the scope (per caller
+  across replicas sharing the database) and the `gatewayConfig`
+  **nested-map** form (a dotted scalar fails the chart with "must be a
+  map") are recorded in `deployment.md` § Gateway admission limit; the
+  live values are an operator read-back, not a repo fact — checkpoint 1
+  recorded no settings read. The bump-once retry keys off the gateway's
+  rejection **message text** (`isReplayBumpTrigger`: `no longer
+  replayable` / `already used with a different payload`,
+  `gateway/client.ts:493-501`), which the 0.1.10 SDK cannot prove;
+  checkpoint 1 did not replay a poisoned id, so that probe stays open
+  (a reworded message would wedge the agent at 409 `agent_busy` with no
+  unstick). Never treat the defaults above as verified live: #145 has
+  landed — dev-install sets `10_000` in the nested-map form and an
+  offline test pins it — but the never-expiring unresolved rows are
+  unchanged. Verdict: deploy row (read-back), not a source change.
+- **Stop / start / suspend / resume** — suspend/resume arrived in 0.1.6,
+  and 0.1.10 fixes a restart/`Error` race while a sandbox is starting;
+  the console has no suspend/resume operation and still uses stop/start
+  only (`gateway/client.ts:1937,1991`, `agents/runtime.ts`). The raw
+  `SandboxPhase` enum gained `SUSPENDING = 11` / `SUSPENDED = 12` and
+  `SandboxPhaseName` gained `'suspending' | 'suspended'`
+  (`openshell_pb.d.ts:9338,9345`, `client.d.ts:15`), so the facade's
+  total `PHASE_NAME_BY_CODE` map gained both entries (a type-system
+  requirement), and the runtime gained explicit arms for a sandbox
+  suspended out of band (#265 round 1): `suspending` projects like
+  `stopping` and makes `start` answer 409 `agent_busy`; `suspended`
+  projects like `stopped` and `start` calls `StartSandbox`, which
+  discards the frozen memory state (the SDK states the choice
+  explicitly: "ResumeSandbox restores it; StartSandbox discards it").
+  Verdict: code.
+- **Exec / `/term`** — the raw `execInteractive`/`execStream` signatures
+  and the exec message declarations (`ExecSandboxInput`,
+  `TcpForwardFrame`) are unchanged in the 0.1.10 d.ts (spec-time audit),
+  while 0.1.10 changed the proxy-error behavior (a 502 before any
+  response). The exit-status / interactive-control contract is proven by
+  the checkpoint-1 `/term` leg (`gateway/client.ts:1754,1809`,
+  `term/term.ts:153,700`, ADR-004). Verdict: no action on the d.ts; live
+  `/term` leg at checkpoint 1.
+- **Auth / OIDC / CLI** — the gateway refuses to start without
+  OIDC/mTLS/JWT (0.1.6+), and 0.1.9 stops setting a process-wide
+  `SSL_CERT_FILE` for a private OIDC CA. Dev-install stays OIDC + mTLS
+  with a public issuer (`cluster.sh:243-283`,
+  `keycloak-configuration.md:289-303`), and the CLI uses the
+  `openshell-client-tls` trust anchor with the device-code flow and no
+  `--gateway-insecure` (`providers.md` § 2; #156 proved the flag
+  unnecessary on 0.1.5). The device-grant token is gateway-session
+  state: it stops authenticating when the gateway restarts (observed at
+  checkpoint 1 after the 0.1.10 rollout — `status` unauthenticated), so
+  re-run the same `openshell gateway login`; never add `--gateway-insecure`
+  to work around it. Verdict: docs plus the checkpoint-1 CLI leg (passed).
+- **Kubernetes routing / service URLs** —
+  `gatewayConfig."openshell.gateway".enable_gateway_service_routing`
+  defaults `false` in the 0.1.10 Kubernetes chart (rendered `false` with
+  both values files), and app URLs move to the supervisor `base_url`
+  origin. The facade carries `serviceUrls` but nothing consumes it
+  (`gateway/client.ts:281,616,1887`) and `/term` is the gRPC exec
+  stream, so the console is unaffected. #113 owns exposure. Verdict: no
+  action.
+- **Network policy** — 0.1.9: a wildcard endpoint alone no longer allows
+  private IP literals; 0.1.8 maps IPv4-mapped IPv6 to IPv4. The composer
+  emits exact hosts only — it rejects `*.` and all-digit/dot input
+  (`policy/network.ts:9-13,172-174`,
+  `packages/shared/src/agent-config.ts:24`) — so composed rules keep
+  working; `allowedIps` on a draft chunk is the #249 probe. Verdict:
+  probe required — checkpoint 1.
+- **OCSF / audit / metrics** — 0.1.7 emits OCSF 1.8 only; 0.1.9 changed
+  audit denial classes and added the dedicated metrics listener
+  (`metrics.enabled: true` in the 0.1.10 values; `service.metricsPort`
+  still defaults 9090). The console parses no OCSF and scrapes no
+  gateway metrics, so historical OCSF quotes stay dated and no live
+  proof may rely on them. Verdict: not consumed.
+- **SDK d.ts / `/raw`** — public `@ai-openshell/sdk@0.1.10` on npmjs,
+  exports `.` and `./raw`; `SdkError`/`fromConnect`, `clientCredentials`,
+  `OpenShellClient`, the raw enums and `DeletionOutcome` (still exactly
+  `UNSPECIFIED|COMPLETED|ACCEPTED|ALREADY_ABSENT`) all exist;
+  `allow_uninspected_credentials` is still field 25
+  (`sandbox_pb.d.ts:511`), and the error format is still
+  `[code] <gateway message>` (`dist/errors.js:21,68` —
+  `` super(`[${code}] …`) `` and `new SdkError('rpc', ce.rawMessage, …)`,
+  the anchors `deployment.md` cites). `PHASE_NAMES` is still not
+  re-exported from `index` (`client.js:68-81`), so the facade replicates
+  it. Facade changes: the import specifiers and the two phase entries;
+  the runtime gained the matching status/start arms (see the
+  stop/start/suspend row). Verdict: code.
+- **Chart / values / images / K8s floor** — see the header bullets:
+  rename + Quay registry, `openshell-config` naming, preflight default,
+  the metrics keys, Kubernetes ≥ 1.33, the routing default, and the
+  render gate proving every values key this repo sets still renders.
+  Verdict: code (the pins) plus docs.
+- **Draft-rule builder (#249 premise)** —
+  `crates/openshell-sandbox/src/mechanistic_mapper.rs` is byte-identical
+  at v0.1.5 and v0.1.10 (sha256
+  `4db8aef67f229565b7f0c381cc1e7b48b7c1787301ca940eeb89e4cd3785a0ca`,
+  28,255 B at both tags), and
+  `crates/openshell-supervisor-network/src/policy_local.rs` exists at
+  both tags (87,843 B → 91,786 B). The upgrade alone does not change the
+  builder, so it does not fix #249. Verdict: no action.
+
+## OpenShell 0.1.5 (upgraded 2026-10-22, #109 — historical, superseded by 0.1.10)
 
 Verified on the dev cluster (gateway 0.1.5, SDK 0.1.5 via the console
 facade, run inside the backend pod):
@@ -1045,6 +1284,19 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   execution worked for M0–M3; M4–M5 skipped the plan step and drifted.
 - Status is disposable: history belongs in git and CHANGELOG, facts worth
   keeping belong here.
+- **Never run `pnpm dedupe --check` in an issue worktree whose
+  `node_modules` are symlinked to the main checkout.** Dedupe operates
+  on the symlink target, so it recreated `/workspace/node_modules` and
+  deleted its top-level links (M19-a #185 incident, 2026-11-28; the
+  store survived and `pnpm install --frozen-lockfile --offline`
+  restored the tree). If the dedupe gate must run, run it in the main
+  checkout, never from a worktree.
+- **`kubectl set image` on a Helm-managed Deployment leaves the release
+  lying.** At M19-a checkpoint 1 the console Deployment was updated
+  directly while Helm still recorded the M15 tag; `install.sh console`
+  is what reconciles the release, so read `helm get values`/the
+  Deployment image together, and treat a direct image set as temporary
+  drift to be healed, not as a deploy (2026-11-28).
 - turbo 2 runs tasks in Strict env mode: an env var a task needs (e.g.
   `TEST_DATABASE_URL`) must be listed in `turbo.json` or it is silently
   filtered (installed turbo docs). `passThroughEnv` passes a value at
@@ -1163,10 +1415,14 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   is `workspaceScope: { selection: { case: 'workspace', value: 'default'
   } }` (the protobuf oneof init shape).
 - **The console OIDC client cannot drive the gateway.**
-  `agents-jukebox-console` is a public client (`publicClient: true`,
+  `agents-jukebox-console` is public by default (`publicClient: true`,
   `serviceAccountsEnabled: false` in the realm import) — its secret
   fails client-credentials with HTTP 401 `unauthorized_client` ("Public
-  client not allowed to retrieve service account"). The gateway service
+  client not allowed to retrieve service account"). Since #255 dev-install
+  can flip it to confidential (`CONSOLE_CLIENT_CONFIDENTIAL=true`, default
+  off; the tracked template stays public and `realm` flips it at reconcile
+  time), but `serviceAccountsEnabled` stays `false`, so client-credentials
+  still answers 401 in that mode too. The gateway service
   client `agents-jukebox-gateway` (`serviceAccountsEnabled: true`)
   exchanges the same secret successfully and carries audience
   `agents-jukebox-gateway`.
@@ -1245,7 +1501,8 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   `{"detail", "error"}` — the mechanistic chunks in Q4 come from the
   denial aggregator, not the HTTP surface. The per-sandbox setting keys
   `agent_policy_proposals_enabled` and `proposal_approval_mode` are real
-  (both null/unspecified by default).
+  (both null/unspecified by default). Superseded on 0.1.10: the surface
+  is still absent with the settings enabled (§ OpenShell 0.1.10, #283).
 - **Prover 0.1.5 needs homogeneous network rule sets.** Identical
   fs-only boundaries and one rest rule with explicit allow rules verify
   `within_boundary`; any boundary mixing an inspected rest endpoint with

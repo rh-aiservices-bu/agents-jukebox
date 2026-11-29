@@ -225,7 +225,9 @@ provider profile governs connect-time egress — the ceiling does NOT gate
 the wire by itself; the console-side checks at the credential boundaries
 (create-time 400, compose-time all-or-nothing attach) are the
 load-bearing enforcement of the admin policy on credential hosts, not
-defense-in-depth (ADR-012 Amendment 2026-11-12). `allowed` = ceiling
+defense-in-depth (ADR-012 Amendment 2026-11-12). 0.1.5 probe only: not
+re-verified on 0.1.10 (#249/#283 block the related live probes; this one
+needs a fresh credentialed-egress run). `allowed` = ceiling
 membership; attach is per-row all-or-nothing — a mixed credential row
 reports the admitted host `allowed: true` while recreate drops the whole
 row (#177). Credential rows are re-evaluated at the next recreate; #191's
@@ -278,7 +280,9 @@ host name, anything `normalizeAgentHost` rejects — ride `unsupportedHosts`
 excluded from `blockedHosts`; any such endpoint makes the request not
 approvable (400 on the approve route, see below). `pendingCount` =
 `requests.length`; `applyNote` is derived from #86's shipped
-`NETWORK_POLICY_APPLY` (`'live'` on 0.1.5); `sandboxPresent` is `true`.
+`NETWORK_POLICY_APPLY` (`'live'` on 0.1.5; not re-verified on 0.1.10 —
+live-apply itself is S11's 0.1.5 result, not re-probed at checkpoint 1);
+`sandboxPresent` is `true`.
 Each endpoint may also carry the #178 review fields — `allowedIps` (each
 entry bounded at 64 characters with an `…` cut), `enforcement`/`tls`/
 `access` (proto enum-value names), `rules` (the L7 rule count) — omitted
@@ -743,9 +747,10 @@ still listed); 500.
 Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`.
 
 Starts the agent's sandbox from the state machine keyed by its observed
-gateway phase (absent → create; stopped → `startSandbox`; already
-running → no-op success; `error`/conflict → mapped per the table
-below).
+gateway phase (absent → create; stopped or suspended → `startSandbox`,
+see [§ Status projection](#status-projection-80) for the suspended
+phase; already running → no-op success; `error`/conflict → mapped per the
+table below).
 
 Request body: none (empty JSON object).
 
@@ -1413,7 +1418,8 @@ console's `agent_approved_rules` rows (WHO — `approvedBy`, the raw Keycloak
 sub, OQ5; `null` = RPC-only corroboration); `chunks[]` — the approved
 chunks' prover `validationResult` verbatim, bounded at 4096 characters
 (OQ3 — displayed, never swallowed; the candidate-level prover verdict does
-not exist on 0.1.5).
+not exist on 0.1.5, and is not re-verified on 0.1.10 — the advisor
+surface that would emit one is absent there, #283).
 
 Errors: 401; 403 `forbidden`; 404 `agent_not_found`; 502
 `agent_runtime_failed` (a composition failure — sanitized, the cause is
@@ -1725,9 +1731,16 @@ with one warning instead of failing.
 |---|---|
 | no sandbox (never created, or removed) | `off` |
 | exists, labels don't match this agent's id | `error` |
-| exists, phase `stopped` or `completed` | `off` |
+| exists, phase `stopped`, `completed` or `suspended` | `off` |
 | exists, phase `provisioning` or `starting` | `starting` |
 | exists, phase `ready` | `running` |
-| exists, phase `stopping` or `deleting` | `stopping` |
+| exists, phase `stopping`, `deleting` or `suspending` | `stopping` |
 | exists, any other phase (e.g. `failed`) | `error` |
 | the status read itself throws | `error` |
+
+`suspending`/`suspended` are OpenShell 0.1.10 phases (#265): a sandbox
+suspended out of band is frozen, not failed, so the in-flight phase
+projects like `stopping` and the resting one like `stopped`. `start` on
+a `suspended` sandbox calls `StartSandbox`, which discards the retained
+memory state — the console has no resume operation, and the alternative
+would have been a silent `error` with no gateway call.

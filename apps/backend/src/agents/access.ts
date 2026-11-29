@@ -6,7 +6,7 @@
 // Roles and the ADR-011 amendment
 // (docs/architecture/adrs/ADR-011-users-ownership-sharing-admin.md).
 import type { Agent, AgentRole, AgentShare } from '@agents-jukebox/shared';
-import type { FastifyRequest } from 'fastify';
+import type { FastifyError, FastifyReply, FastifyRequest } from 'fastify';
 import { isAdmin } from '../auth/session.js';
 import { type AgentPrincipal, type AgentWithShares, resolveAgentAccess } from '../db/index.js';
 import type { AgentStore } from './store.js';
@@ -17,6 +17,41 @@ export interface AgentErrorBody {
 
 export function agentError(code: string, message: string): AgentErrorBody {
   return { error: { code, message } };
+}
+
+// #185 — the one 4xx body of the agent / network-request / approved-rule /
+// kept-volume / admin route families (credentials keeps its own
+// field-naming message). Extracted from five byte-identical copies.
+export const INVALID_BODY: AgentErrorBody = agentError(
+  'invalid_body',
+  'request body must be a JSON object within the size limit',
+);
+
+/** #185 — the one route error handler: 4xx → the family's `invalidBody`,
+ *  everything else → logged with the cause and answered as the fixed
+ *  `internal` body (never the message).
+ *
+ *  Deliberately NOT the agents' whole handler: the rate limiter's thrown
+ *  plain object (statusCode 429 + an `error` key, app.ts:196-210) must be
+ *  answered with `rate_limited`, so `agentRouteErrorHandler` recognizes it
+ *  first and delegates only the 4xx/500 tail here (#184).
+ *
+ *  Lives here, next to `agentError`, because every handler module already
+ *  imports its error vocabulary from this file — and because it is outside
+ *  `agents/routes.ts`, the modules `routes.ts` registers can import it
+ *  without the circular import their old twins warned about. */
+export function routeErrorHandlerFor(
+  label: string,
+  invalidBody: AgentErrorBody,
+): (err: FastifyError, req: FastifyRequest, reply: FastifyReply) => void {
+  return (err, req, reply) => {
+    if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
+      reply.code(err.statusCode).send(invalidBody);
+      return;
+    }
+    req.log.error({ err }, `${label} route failed`);
+    reply.code(500).send(agentError('internal', 'internal error'));
+  };
 }
 
 // One constant body for "no such agent" and "not yours": a stranger can't
@@ -86,7 +121,7 @@ export const STORAGE_QUOTA_EXCEEDED: AgentErrorBody = agentError(
 // #80 — agent runtime lifecycle error bodies (AgentRuntimeError.code).
 export const AGENT_BUSY: AgentErrorBody = agentError(
   'agent_busy',
-  'a lifecycle operation is in progress; try again shortly',
+  'an operation for this agent has not finished or its outcome is unresolved; retrying will not help until it resolves',
 );
 export const SANDBOX_NAME_CONFLICT: AgentErrorBody = agentError(
   'sandbox_name_conflict',

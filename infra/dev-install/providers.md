@@ -24,20 +24,58 @@ Leave this running in its own terminal for the next step.
 
 ## 2. Add the gateway and log in
 
-In a second terminal:
+In a second terminal, install the gateway's mTLS trust anchor first (a
+port-forward then works with no TLS override: the server certificate
+carried the `127.0.0.1`/`::1` IP SANs on 0.1.5 and still does on 0.1.10 —
+verified at M19-a checkpoint 1):
+
+```bash
+mkdir -p ~/.config/openshell/gateways/<name>/mtls
+oc -n "$NS" get secret openshell-client-tls -o jsonpath='{.data.ca\.crt}'  | base64 -d > ~/.config/openshell/gateways/<name>/mtls/ca.crt
+oc -n "$NS" get secret openshell-client-tls -o jsonpath='{.data.tls\.crt}' | base64 -d > ~/.config/openshell/gateways/<name>/mtls/tls.crt
+oc -n "$NS" get secret openshell-client-tls -o jsonpath='{.data.tls\.key}' | base64 -d > ~/.config/openshell/gateways/<name>/mtls/tls.key
+```
+
+If you enabled the opt-in confidential console client
+(`CONSOLE_CLIENT_CONFIDENTIAL=true`; see the *Confidential console client*
+section of [`README.md`](README.md)), `agents-jukebox-console` is
+confidential too, so the CLI's device-code token poll must authenticate the
+client. Export the Secret's value in this shell before the commands below —
+the same rule as step 3: your own shell, never argv, never a file:
+
+```bash
+export OPENSHELL_OIDC_CLIENT_SECRET=$(oc -n "$NS" get secret agents-jukebox-console-client -o jsonpath='{.data.client-secret}' | base64 -d)
+```
+
+Keep it exported for every later `openshell gateway login`. Whether the
+installed 0.1.10 CLI honors the variable is **not yet proven** — M19-a
+checkpoint 1 ran the default public client, so the #255 flag-on rows are
+the wrap-up deploy row; if it is unsupported, the console moves to a
+separate confidential
+`agents-jukebox-console-web` client and `agents-jukebox-console` stays
+public for the CLI. With the flag off (the default) there is nothing to
+export and the commands below are unchanged.
+
+Then register the gateway under that same explicit name, so the `mtls/`
+directory is predictable (the S1 spike used `--name k8s-s1-oidc`):
 
 ```bash
 OPENSHELL_NO_BROWSER=1 openshell gateway add https://127.0.0.1:18080 \
-  --gateway-insecure \
+  --name <name> \
   --oidc-issuer "$KEYCLOAK_URL/realms/$REALM" \
   --oidc-client-id agents-jukebox-console \
   --oidc-audience agents-jukebox-gateway
 ```
 
 Follow the device-code prompt (open the URL it prints, in a browser,
-and log in as your Keycloak admin-group user). `--gateway-insecure`
-also disables TLS verification toward the issuer — fine for a
-port-forwarded dev gateway, never for a real deployment.
+and log in as your Keycloak admin-group user). There is no TLS override:
+the CA in `mtls/` is the trust anchor (#156, verified on 0.1.10 at
+checkpoint 1). `gateway login` without `OPENSHELL_NO_BROWSER=1` opens a
+browser with a `127.0.0.1` callback the console client rejects — always
+use the device-code flow. The device-grant token is gateway-session
+state: a gateway restart invalidates it (observed at checkpoint 1 after
+the 0.1.10 rollout), so re-run the same `openshell gateway login`; do
+not add `--gateway-insecure`.
 
 ## 3. GitHub token provider (`github`)
 
@@ -67,8 +105,12 @@ openshell provider get github >/dev/null 2>&1 || \
 ```
 
 To rotate an existing token, use `openshell provider update` if your
-gateway CLI build has it (check `openshell provider update --help`;
-0.1.5's `main.rs` is the reference if the flag set is unclear).
+gateway CLI build has it — check `openshell provider update --help` on
+the installed 0.1.10 CLI and treat its flag set as authoritative. After
+a gateway upgrade run `./install.sh profiles` **before** creating or
+rotating providers: editing profile YAML alone does not update the
+gateway catalog, and a provider whose placement/catalog entry changed
+may need delete + re-create (0.1.8+).
 
 ## 4. MaaS providers (five inference profiles)
 

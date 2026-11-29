@@ -1,7 +1,7 @@
 import net from 'node:net';
 import { type Duplex, Writable } from 'node:stream';
 import { type Agent, agentSandboxName, TERM_CLOSE_REVOKED } from '@agents-jukebox/shared';
-import { SdkError } from '@nvidia/openshell-sdk';
+import { SdkError } from '@ai-openshell/sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';

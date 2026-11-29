@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { type Agent, agentSandboxName } from '@agents-jukebox/shared';
-import { clientCredentials, SdkError } from '@nvidia/openshell-sdk';
+import { clientCredentials, SdkError } from '@ai-openshell/sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { composeAgentCreateRequest } from '../agents/runtime.js';
