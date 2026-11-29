@@ -4,17 +4,19 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-29 (M19-a branch-complete). **0.5.0 is the released
-version** (`main` @ `cac6ae0a`, tag `v0.5.0`); the version surfaces stay
-there until M20. `dev` @ `a93fdfe9` (= `origin/dev`, the M18 merge).
-**M19-a — OpenShell 0.1.10 & policy** (milestone #22) is
-**branch-complete on `milestone/m19a-openshell-0110`** — six issues
-merged on top of `a93fdfe9`, one closed as obsolete, two blocked open —
-HEAD `11e56444` on `origin`, PR **#284** open into `dev` (CI's
-`postgres:16` job is the DB-suite evidence). Nothing is merged into
-`dev` yet.
+Updated: 2026-11-29 (**M19-a merged into `dev`**). **0.5.0 is the
+released version** (`main` @ `cac6ae0a`, tag `v0.5.0`); the version
+surfaces stay there until M20. `dev` @ `30de8d2b` (= `origin/dev`).
+**M19-a — OpenShell 0.1.10 & policy** (milestone #22) is **merged into
+`dev`** — [PR #284](https://github.com/rh-aiservices-bu/agents-jukebox/pull/284)
+→ `30de8d2b`, carrying six issue squashes, the docs sync, the final drift
+corrections and the #255 live fix; CI (Quality + `postgres:16` Test) was
+green on the pre-merge head `c963881a`. Seven issues are closed (185,
+265, 144, 148, 255, 145, 126). **Milestone #22 stays open** for 249 and
+112 (both blocked by 283), 282 (fixed; close on review), 283 (open
+defect) and 285 (the D8(b) follow-up the confidential client created).
 
-## M19-a — branch-complete (2026-11-28/29)
+## M19-a — merged into dev (2026-11-28/29)
 
 | Issue | Delivered | Commit |
 |---|---|---|
@@ -22,7 +24,7 @@ HEAD `11e56444` on `origin`, PR **#284** open into `dev` (CI's
 | #185 | One exported `hasControlChar` (packages/shared), one `kube/request.ts` REST seam (4 MiB cap, 10 s timeout, pod-lifetime CA cache, per-request SA-token re-read), one `routeErrorHandlerFor`/`INVALID_BODY` factory with the admin variant delegating; wire contracts, log labels and the strict C1 parser preserved | `58b13dd9` |
 | #144 | `GatewayClient.stopSandbox`/`startSandbox` require the caller's `requestId`; `deterministicStopRequestId`/`deterministicStartRequestId` and their fallbacks deleted, so an omitted id is a compile error; the runtime's per-transition `agentRequestId` is unchanged | `d93c8486` |
 | #148 | The runtime's create-path/status-map warnings go through an injected `warn` sink (default `console.warn`, repointed at `app.log.warn` so the credential scrubber applies); the `agent_busy` body and the SPA's lifecycle/approved-rule copy stop promising "try again shortly" (an unresolved admission never expires); the in-memory agent store frees `sandbox_name` on delete | `820a9962` |
-| #255 | Opt-in confidential console client in dev-install (`CONSOLE_CLIENT_CONFIDENTIAL=true`, default `false`): a 64-character reserved-character secret in the `agents-jukebox-console-client` Secret, the `realm` step flips the client and syncs the secret byte-exactly, the `console` step renders the conditional `console.auth.clientSecret` block, `verify` asserts the state secret-free; the tracked template keeps the public default | `6bc732ec` |
+| #255 | Opt-in confidential console client in dev-install (`CONSOLE_CLIENT_CONFIDENTIAL=true`, default `false`): the `realm` step flips the client and **reads** the secret Keycloak generates into the `agents-jukebox-console-client` Secret (this RHBK refuses `PUT …/client-secret`; GET reads, POST rotates — the live fix `c963881a`), the `console` step renders the conditional `console.auth.clientSecret` block, `verify` asserts the state secret-free; the tracked template keeps the public default. The flag-on live rows pass (byte-equal secret, SPA login with admin, idempotent re-run); the operator CLI's device grant needs #285 | `6bc732ec`, `c963881a` |
 | #145 | `infra/dev-install` raises the gateway's per-caller mutation admission ceiling to `10_000` in both values branches as the nested map the 0.1.10 chart requires (a dotted scalar fails the render); an offline `gateway-admission-limit.test.sh` pins it; a dated ADR-009 amendment and `deployment.md` § Gateway admission limit record the semantics and the operator read-back | `ee602f15` |
 | #126 | Closed as obsolete (not planned): the `openshell templates` command no longer exists (ADR-014), so the ops-CLI templates check has nothing to test | — |
 
