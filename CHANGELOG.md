@@ -10,6 +10,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- docs: the #283 reality-check spike (`spikes/S17-policy-advisor-0.1.10.md`)
+  — the policy-advisor surface cannot be enabled on this cluster on
+  OpenShell 0.1.10: no chart key exists (the setting is the only switch),
+  the guide is installed only on a false→true settings transition and then
+  into the separate, read-only-rootfs supervisor pod (upstream #3698,
+  closed `not_planned`), and every mediated sandbox `connect()` panics the
+  0.1.10 network broker on the node's 5.14 kernel and fails `EIO`, so
+  `policy.local`, allowed egress and draft chunks are all unreachable
+  (RFC-0012 regression vs 0.1.5; upstream #5231/#5179 open). `lessons.md`
+  gains the dated 0.1.10 facts; #249 and #112 stay blocked (#283).
 - docs: the M19-a wrap-up sync — `status.md` rewritten for the
   branch-complete milestone (the six merged issue rows, the checkpoint-1
   live evidence, #283 blocking #249/#112, #282, the next steps and the
