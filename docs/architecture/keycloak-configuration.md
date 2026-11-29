@@ -90,8 +90,12 @@ Two clients, one per consumer:
   base64 (RFC 6749 §2.3.1), unit-covered for reserved characters
   (`apps/backend/src/__tests__/auth-oidc.test.ts:118-139`). The recipe's
   `CONSOLE_CLIENT_CONFIDENTIAL` flag (default `false`) makes the client
-  confidential at `realm` reconcile time and generates the Secret, a
-  64-character value whose first four characters are always `:@/+`; with
+  confidential at `realm` reconcile time; Keycloak then generates its
+  secret, and the recipe **reads it back** (`GET
+  /clients/{id}/client-secret`) into the Secret — rotating once with
+  `POST` if that value is empty. It never writes a secret into Keycloak:
+  a `PUT` on that endpoint answers 404 on RHBK, and the `secret` field of
+  the client representation is ignored (`docs/project/lessons.md`). With
   the flag on, the CLI device grant on the same client needs client
   authentication (next bullet).
 - **PKCE impact on the `openshell` CLI is unverified for both flows

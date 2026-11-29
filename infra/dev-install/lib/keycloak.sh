@@ -382,13 +382,12 @@ step_realm() {
   done < <(jq -c '.clients[]' "$tpl")
 
   if [ "$confidential" = "1" ]; then
-    # The ordered steps run `realm` before `console-secrets`, so this step
-    # must be able to create the Secret its PUT body comes from. Kept after
-    # the client flip (not before): an interrupted run leaves the client
-    # confidential with no Secret until `realm` is re-run (the documented
-    # heal), and a rotation's console restart can briefly precede the sync
-    # below — both accepted for the dev install (#255 review lows).
-    _ensure_console_client_secret
+    # Reverse sync (#255): the reconcile above just made the client
+    # confidential, so Keycloak now holds a secret it generated. Copy that
+    # value into the Secret the console mounts — never the other way
+    # around (a PUT on the secret endpoint 404s on RHBK, and a `secret`
+    # field in the client representation is ignored; lessons.md). The
+    # client lookup re-reads the id `_realm_reconcile_client` just used.
     local console_id
     console_id=$(kc_api GET '/clients?clientId=agents-jukebox-console' | jq -r '.[0].id // empty') ||
       die "failed to look up client agents-jukebox-console after the reconcile"
@@ -438,24 +437,53 @@ step_realm() {
 
 # --- the console client secret (#255) ---------------------------------------
 
-# #255 — makes Keycloak's stored secret on the console client byte-equal to
-# Secret agents-jukebox-console-client/client-secret. Both sides of the
-# comparison and the PUT body stream the value through pipes/process
-# substitutions (ADR-014). Returns 0 if it changed something, 1 if the two
-# were already byte-equal (the re-run proof — logged as `unchanged` by
-# step_realm). Called from inside step_realm's own `if`, so the mutating
-# call needs its explicit `|| die` (review finding B4).
+# #255 — makes Secret agents-jukebox-console-client/client-secret byte-equal
+# to the secret Keycloak holds for the console client. Keycloak OWNS the
+# value: this only ever reads it (GET /clients/{id}/client-secret) and
+# writes it into the Secret (create, or patch only when it differs). It
+# does not try to push a chosen value into Keycloak: a PUT on that endpoint
+# 404s on RHBK and a `secret` field in the client representation is
+# ignored (lessons.md), and that PUT was the live #255 failure. The value
+# only moves by pipe, never argv/a shell variable/a file (ADR-014).
+#
+# Returns 0 if it changed the Secret, 1 if the two were already byte-equal
+# (the re-run proof — logged as `unchanged` by step_realm). Called from
+# inside step_realm's own `if`, so errexit is suppressed for the whole call
+# tree here and every failing call needs its explicit `|| die`.
 _realm_sync_console_client_secret() {
-  local id="$1" name="agents-jukebox-console-client" key="client-secret"
+  local id="$1" name="agents-jukebox-console-client" key="client-secret" client
+  # Fail with the real cause, not curl's bare 404: a public client has no
+  # secret endpoint, and that 404 was exactly how the first flagged run
+  # died. step_realm flips the client just above, so this only fires on a
+  # Keycloak that did not apply publicClient (or a direct call).
+  client=$(kc_api GET "/clients/${id}") ||
+    die "failed to read client agents-jukebox-console while syncing its secret"
+  [ "$(jq -r '.publicClient' <<<"$client")" = "false" ] ||
+    die "client agents-jukebox-console is still public; it has no client secret — re-run the 'realm' step with CONSOLE_CLIENT_CONFIDENTIAL=true"
+
+  # Validation-first read (the step_oidc_secret pattern): an absent or
+  # empty `.value` is rotated exactly once with POST — the only way to get
+  # a fresh value, since Keycloak refuses one we choose. A transient read
+  # failure also lands here; if the rotate then fails too, the die below
+  # reports it instead of writing an empty Secret.
+  if ! kc_api GET "/clients/${id}/client-secret" |
+    jq -e '(.value // "") | strings | length > 0' >/dev/null; then
+    kc_api POST "/clients/${id}/client-secret" |
+      jq -e '(.value // "") | strings | length > 0' >/dev/null ||
+      die "could not read or rotate the client secret on client ${id}"
+  fi
+
   if cmp -s \
     <(kc_api GET "/clients/${id}/client-secret" | jq -j '.value // empty') \
-    <(oc -n "$NS" get secret "$name" -o jsonpath="{.data.${key}}" | base64 -d); then
+    <(oc -n "$NS" get secret "$name" -o jsonpath="{.data.${key}}" 2>/dev/null | base64 -d); then
     return 1
   fi
-  oc -n "$NS" get secret "$name" -o jsonpath="{.data.${key}}" | base64 -d |
-    jq -Rs 'select(length > 0) | {type:"secret", value:.}' |
-    kc_api PUT "/clients/${id}/client-secret" --data-binary @- ||
-    die "failed to set the client secret on client ${id}"
+  kc_api GET "/clients/${id}/client-secret" |
+    jq -j '.value // empty' |
+    secret_apply "$name" "$key" ||
+    die "failed to write Secret ${name}/${key} from the Keycloak client secret"
+  _restart_console_if_mounting_client_secret
+  log "console client secret synced from Keycloak ($name/$key)"
   return 0
 }
 

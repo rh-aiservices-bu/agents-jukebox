@@ -366,9 +366,6 @@ step_console_secrets() {
   log "==> step: console-secrets"
   _ensure_console_secret agents-jukebox-postgresql password 48
   _ensure_console_secret agents-jukebox-session session-secret 64
-  if console_client_confidential; then
-    _ensure_console_client_secret
-  fi
 }
 
 # --- console -------------------------------------------------------------------

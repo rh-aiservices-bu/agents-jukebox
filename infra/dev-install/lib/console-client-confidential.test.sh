@@ -3,23 +3,22 @@
 # console OIDC client. Proves, with file-backed oc/Keycloak stubs and no
 # cluster:
 #
-# 1. the reserved-character generator (64 bytes, guaranteed `:@/+` prefix,
-#    alphanumeric tail, length guard);
-# 2. the Secret create path (fresh namespace, no restart) and the
-#    rotation-restart guard (a Deployment already mounting
-#    AUTH_CLIENT_SECRET_PATH restarts once);
-# 3. reuse never overwrites (and a wrong-length or trailing-newline value
-#    stops the step instead of being silently replaced);
-# 4. the Secret -> Keycloak sync: equal values PUT nothing, drift PUTs the
-#    Secret's bytes exactly once, the second call sees equality, and an
-#    empty Secret can never be stored;
-# 5. step_realm's runtime publicClient flip (flag on/off), the ensure-then-
-#    sync order, and that the tracked realm template stays public;
-# 6. step_console's conditional console.auth.clientSecret render (flag
+# 1. the Secret <- Keycloak sync: a byte-equal pair writes nothing; a value
+#    Keycloak holds (re)creates or patches the Secret to exactly those
+#    bytes; the console restarts only when its Deployment mounts the
+#    Secret; nothing is ever PUT back into Keycloak;
+# 2. rotation: a missing/empty Keycloak value triggers exactly one POST
+#    (the only endpoint that mints a fresh value) and the Secret then
+#    follows the rotated value;
+# 3. the failure path: a still-public client dies with a clear message
+#    instead of a bare 404, before the secret endpoint is read;
+# 4. step_realm's runtime publicClient flip (flag on/off), the sync order,
+#    and that the tracked realm template stays public;
+# 5. step_console's conditional console.auth.clientSecret render (flag
 #    on/off, flag-off byte-identical to the pre-#255 line flow, and the
 #    flag-on missing-Secret guard that refuses an out-of-order `console`)
 #    with no secret value ever in the values file;
-# 7. the secret-free `verify` assertion, both as a unit matrix and through
+# 6. the secret-free `verify` assertion, both as a unit matrix and through
 #    step_verify, that a Keycloak client-read failure returns 1 instead
 #    of dying (report-all convention), and that it is inert with the flag
 #    off.
@@ -27,9 +26,9 @@
 # Secret handling: this test never prints a secret. The Kubernetes Secret
 # is represented by its raw bytes in $CASE/secret.raw (and its base64
 # form is what the `oc get ... -o jsonpath` stub emits), the Keycloak-
-# stored value by $CASE/kc-secret. The PUT body is compared to the
-# Secret with cmp of process substitutions. All fixtures live in a
-# mktemp dir that is removed on exit.
+# stored value by $CASE/kc-secret, and the client's publicClient flag by
+# $CASE/kc-public. The synced value is compared with cmp. All fixtures
+# live in a mktemp dir that is removed on exit.
 #
 # Standalone, not sourced by install.sh — run by hand or from CI:
 #
@@ -133,22 +132,31 @@ oc() {
   esac
 }
 
-# The Keycloak admin API, scoped to the console client secret (case 4).
+# The Keycloak admin API, scoped to the console client and its secret.
+# $CASE/kc-public holds the client's publicClient flag ("true" for a
+# client that was never flipped); $CASE/kc-secret the value Keycloak
+# stores (absent = the secret endpoint 404s, as for a public client).
+# PUT on the secret endpoint records the call and fails: RHBK answers
+# 404, and the recipe must never push a value into Keycloak again.
 kc_api() {
   local method="$1" path="$2"
   shift 2
   case "$method $path" in
+    "GET /clients/cid")
+      printf '{"id":"cid","publicClient":%s}\n' "$(cat "$CASE/kc-public" 2>/dev/null || printf 'false')"
+      ;;
     "GET /clients/cid/client-secret")
       [ -f "$CASE/kc-secret" ] || return 22
       jq -Rs '{type:"secret", value:.}' <"$CASE/kc-secret"
       ;;
+    "POST /clients/cid/client-secret")
+      printf '%s' 'rotated-by-keycloak' >"$CASE/kc-secret"
+      printf 'post\n' >>"$CASE/calls.log"
+      jq -Rs '{type:"secret", value:.}' <"$CASE/kc-secret"
+      ;;
     "PUT /clients/cid/client-secret")
-      # The real endpoint rejects an empty body (curl -f, exit 22);
-      # mirror that so the empty-Secret path fails closed here too.
-      cat >"$CASE/put.body"
-      [ -s "$CASE/put.body" ] || return 22
-      jq -j '.value' "$CASE/put.body" >"$CASE/kc-secret"
       printf 'put\n' >>"$CASE/calls.log"
+      return 22
       ;;
     *)
       return 22
@@ -156,167 +164,111 @@ kc_api() {
   esac
 }
 
-# --- case 1: generator shape -------------------------------------------------
+# --- case 1: Secret <- Keycloak sync ----------------------------------------
 
+# Equal on both sides: no write, no restart, and never a PUT back.
 reset_case
-gen_fail=""
-for _i in $(seq 1 20); do
-  v=$(rand_secret_reserved 64)
-  if [ "${#v}" -ne 64 ]; then
-    gen_fail="length ${#v} on iteration $_i"
-    break
-  fi
-  if [ "${v:0:4}" != ':@/+' ]; then
-    gen_fail="prefix mismatch on iteration $_i"
-    break
-  fi
-  if [ -n "$(printf '%s' "$v" | tr -d 'A-Za-z0-9:@/+')" ]; then
-    gen_fail="out-of-alphabet byte on iteration $_i"
-    break
-  fi
-done
-if [ -z "$gen_fail" ]; then
-  ok "rand_secret_reserved 64: 64 bytes, guaranteed ':@/+' prefix, [A-Za-z0-9:@/+] tail (20 draws)"
-else
-  bad "rand_secret_reserved 64: $gen_fail"
-fi
-
-if [ "$(rand_secret_reserved 4)" = ':@/+' ]; then
-  ok "rand_secret_reserved 4 is exactly ':@/+'"
-else
-  bad "rand_secret_reserved 4 is not exactly ':@/+'"
-fi
-
+printf '%s' 'keycloak-issued-secret-1001' >"$CASE/kc-secret"
+cp -- "$CASE/kc-secret" "$CASE/secret.raw"
 status=0
-err=$( (rand_secret_reserved 3) 2>&1 ) || status=$?
-if [ "$status" -ne 0 ] && printf '%s' "$err" | grep -q 'length must be >= 4'; then
-  ok "rand_secret_reserved 3 dies with the length message"
+_realm_sync_console_client_secret cid 2>"$CASE/log" || status=$?
+if [ "$status" -eq 1 ] && [ ! -f "$CASE/calls.log" ] &&
+  ! grep -qF -f "$CASE/kc-secret" "$CASE/log"; then
+  ok "sync equal: returns 1, oc untouched (no create/apply/restart), no PUT, value never logged"
 else
-  bad "rand_secret_reserved 3 did not die as expected (status=$status, err=$err)"
+  bad "sync equal misbehaved (status=$status)"
 fi
 
-# --- case 2: create path on a fresh namespace --------------------------------
-
+# Fresh namespace: the Secret does not exist; Keycloak's value creates it
+# byte-for-byte, and no restart happens (nothing mounts it yet).
 reset_case
+printf '%s' 'keycloak-issued-secret-1001' >"$CASE/kc-secret"
 status=0
-( _ensure_console_client_secret ) 2>"$CASE/log" || status=$?
-size=$(wc -c <"$CASE/secret.raw" 2>/dev/null || printf '0')
-first4=$(head -c 4 "$CASE/secret.raw" 2>/dev/null || printf '')
-offchars=$(tr -d 'A-Za-z0-9:@/+' <"$CASE/secret.raw" 2>/dev/null || printf 'bad')
-if [ "$status" -eq 0 ] &&
-  grep -qF 'created agents-jukebox-console-client (client-secret, length 64)' "$CASE/log" &&
-  [ "$size" = "64" ] && [ "$first4" = ':@/+' ] && [ -z "$offchars" ] &&
-  grep -qx 'create' "$CASE/calls.log" && grep -qx 'apply' "$CASE/calls.log" &&
-  ! grep -qx 'restart' "$CASE/calls.log"; then
-  ok "create path: generated 64-byte ': @ / +'-prefixed Secret via oc create/apply, no restart"
+_realm_sync_console_client_secret cid 2>"$CASE/log" || status=$?
+creates=$(grep -c '^create$' "$CASE/calls.log" 2>/dev/null || true)
+applies=$(grep -c '^apply$' "$CASE/calls.log" 2>/dev/null || true)
+if [ "$status" -eq 0 ] && [ "${creates:-0}" = "1" ] && [ "${applies:-0}" = "1" ] &&
+  cmp -s "$CASE/secret.raw" "$CASE/kc-secret" &&
+  ! grep -qx 'restart' "$CASE/calls.log" 2>/dev/null &&
+  ! grep -qx 'put' "$CASE/calls.log" 2>/dev/null &&
+  ! grep -qx 'post' "$CASE/calls.log" 2>/dev/null &&
+  grep -qF 'console client secret synced from Keycloak (agents-jukebox-console-client/client-secret)' "$CASE/log" &&
+  ! grep -qF -f "$CASE/kc-secret" "$CASE/log"; then
+  ok "sync create: Secret created with Keycloak's bytes, no restart, no PUT/POST, value never logged"
 else
-  bad "create path misbehaved (status=$status, size=$size; prefix/offalphabet checks failed)"
+  bad "sync create misbehaved (status=$status, creates=${creates:-0}, applies=${applies:-0})"
 fi
 
-# --- case 2b: rotation restart when the Deployment mounts the secret --------
-
+# Drift: the Secret holds a stale value and the Deployment mounts it — the
+# Secret is patched to Keycloak's bytes and the console restarts once.
 reset_case
+printf '%s' 'keycloak-issued-secret-1001' >"$CASE/kc-secret"
+printf '%s' 'stale-secret-0002' >"$CASE/secret.raw"
 touch "$CASE/deploy-mounts"
 status=0
-( _ensure_console_client_secret ) 2>"$CASE/log" || status=$?
+_realm_sync_console_client_secret cid 2>"$CASE/log" || status=$?
 restarts=$(grep -c '^restart$' "$CASE/calls.log" 2>/dev/null || true)
-if [ "$status" -eq 0 ] && [ "${restarts:-0}" = "1" ]; then
-  ok "rotation restart: exactly one rollout restart when the Deployment mounts AUTH_CLIENT_SECRET_PATH"
+if [ "$status" -eq 0 ] && cmp -s "$CASE/secret.raw" "$CASE/kc-secret" &&
+  [ "${restarts:-0}" = "1" ] &&
+  ! grep -qx 'put' "$CASE/calls.log" 2>/dev/null &&
+  ! grep -qx 'post' "$CASE/calls.log" 2>/dev/null &&
+  ! grep -qF -f "$CASE/kc-secret" "$CASE/log"; then
+  ok "sync drift: Secret patched to Keycloak's bytes, exactly one console restart, no PUT/POST"
 else
-  bad "rotation restart: expected exactly 1 restart (status=$status, restarts=${restarts:-0})"
+  bad "sync drift misbehaved (status=$status, restarts=${restarts:-0})"
 fi
 
-# --- case 3: reuse never overwrites -----------------------------------------
+# The healed pair is then a no-op on the next run.
+status=0
+_realm_sync_console_client_secret cid 2>"$CASE/log2" || status=$?
+restarts=$(grep -c '^restart$' "$CASE/calls.log" 2>/dev/null || true)
+if [ "$status" -eq 1 ] && [ "${restarts:-0}" = "1" ]; then
+  ok "sync drift: the next run sees equality (returns 1) and does not restart again"
+else
+  bad "sync drift: post-heal run misbehaved (status=$status, restarts=${restarts:-0})"
+fi
+
+# --- case 2: empty Keycloak value rotates exactly once ----------------------
+#
+# A confidential client whose stored secret reads back empty is rotated
+# with a single POST; the Secret then takes the rotated value.
 
 reset_case
-rand_secret_reserved 64 >"$CASE/secret.raw"
-status1=0
-( _ensure_console_client_secret ) 2>"$CASE/log1" || status1=$?
-status2=0
-( _ensure_console_client_secret ) 2>"$CASE/log2" || status2=$?
-if [ "$status1" -eq 0 ] && [ "$status2" -eq 0 ] &&
-  grep -qF 'unchanged (agents-jukebox-console-client/client-secret: length=64 trailing-newline=0)' "$CASE/log1" &&
-  grep -qF 'unchanged (agents-jukebox-console-client/client-secret: length=64 trailing-newline=0)' "$CASE/log2" &&
-  [ ! -f "$CASE/calls.log" ]; then
-  ok "reuse: two runs log unchanged and never create/apply/restart"
-else
-  bad "reuse path misbehaved (status=$status1/$status2)"
-fi
-
-# A 63-byte value stops the step instead of being replaced.
-reset_case
-head -c 63 /dev/zero | tr '\0' 'a' >"$CASE/secret.raw"
+: >"$CASE/kc-secret"
 status=0
-err=$( ( _ensure_console_client_secret ) 2>&1 >/dev/null ) || status=$?
-if [ "$status" -ne 0 ] && printf '%s' "$err" | grep -qF 'delete the Secret and re-run' &&
-  ! printf '%s' "$err" | grep -qF 'created '; then
-  ok "a 63-byte stored value dies with the delete-and-re-run message"
+_realm_sync_console_client_secret cid 2>"$CASE/log" || status=$?
+posts=$(grep -c '^post$' "$CASE/calls.log" 2>/dev/null || true)
+if [ "$status" -eq 0 ] && [ "${posts:-0}" = "1" ] &&
+  cmp -s "$CASE/secret.raw" "$CASE/kc-secret" &&
+  grep -qF 'rotated-by-keycloak' "$CASE/kc-secret" &&
+  ! grep -qx 'put' "$CASE/calls.log" 2>/dev/null &&
+  ! grep -qF 'rotated-by-keycloak' "$CASE/log"; then
+  ok "rotate: empty Keycloak secret -> exactly one POST, Secret takes the rotated value, value never logged"
 else
-  bad "a 63-byte stored value was not refused (status=$status)"
+  bad "rotate misbehaved (status=$status, posts=${posts:-0})"
 fi
 
-# A 64-byte value ending in a newline is refused the same way.
-reset_case
-{ rand_secret_reserved 63; printf '\n'; } >"$CASE/secret.raw"
-status=0
-err=$( ( _ensure_console_client_secret ) 2>&1 >/dev/null ) || status=$?
-if [ "$status" -ne 0 ] && printf '%s' "$err" | grep -qF 'trailing-newline=1' &&
-  printf '%s' "$err" | grep -qF 'delete the Secret and re-run'; then
-  ok "a trailing-newline stored value dies with the delete-and-re-run message"
-else
-  bad "a trailing-newline stored value was not refused (status=$status)"
-fi
-
-# --- case 4: Secret -> Keycloak sync ----------------------------------------
+# --- case 3: a still-public client fails with the real cause ---------------
 
 reset_case
-rand_secret_reserved 64 >"$CASE/secret.raw"
-cp -- "$CASE/secret.raw" "$CASE/kc-secret"
-
-status=0
-_realm_sync_console_client_secret cid || status=$?
-if [ "$status" -eq 1 ] && [ ! -f "$CASE/put.body" ]; then
-  ok "sync: byte-equal Keycloak value returns 1 and PUTs nothing"
-else
-  bad "sync: equal values misbehaved (status=$status)"
-fi
-
-printf '%s' 'drifted-stored-value' >"$CASE/kc-secret"
-status=0
-_realm_sync_console_client_secret cid || status=$?
-puts=$(grep -c '^put$' "$CASE/calls.log" 2>/dev/null || true)
-if [ "$status" -eq 0 ] && [ "${puts:-0}" = "1" ] &&
-  jq -e '.type == "secret"' "$CASE/put.body" >/dev/null &&
-  cmp -s <(jq -j '.value' "$CASE/put.body") "$CASE/secret.raw"; then
-  ok "sync: drift PUTs {type:secret, value:<Secret bytes>} exactly once"
-else
-  bad "sync: drift PUT misbehaved (status=$status, puts=${puts:-0})"
-fi
-
-status=0
-_realm_sync_console_client_secret cid || status=$?
-puts=$(grep -c '^put$' "$CASE/calls.log" 2>/dev/null || true)
-if [ "$status" -eq 1 ] && [ "${puts:-0}" = "1" ]; then
-  ok "sync: the call after the heal sees equality and PUTs nothing"
-else
-  bad "sync: post-heal call misbehaved (status=$status, puts=${puts:-0})"
-fi
-
-# An unreadable/empty Secret must never become an empty stored secret.
-: >"$CASE/secret.raw"
-printf '%s' 'drifted-stored-value' >"$CASE/kc-secret"
+printf '%s' 'true' >"$CASE/kc-public"
 status=0
 err=$( ( _realm_sync_console_client_secret cid ) 2>&1 >/dev/null ) || status=$?
-if [ "$status" -ne 0 ] && printf '%s' "$err" | grep -qF 'failed to set the client secret on client cid'; then
-  ok "sync: an empty Secret dies instead of storing an empty secret"
+posts=$(grep -c '^post$' "$CASE/calls.log" 2>/dev/null || true)
+if [ "$status" -ne 0 ] &&
+  printf '%s' "$err" | grep -qF 'install.sh: error: client agents-jukebox-console is still public; it has no client secret' &&
+  ! printf '%s' "$err" | grep -qF 'curl:' &&
+  [ "${posts:-0}" = "0" ] && [ ! -f "$CASE/secret.raw" ]; then
+  ok "public client: clear die naming publicClient, no rotate, no Secret write"
 else
-  bad "sync: an empty Secret was not refused (status=$status)"
+  bad "public client did not die with the clear message (status=$status)"
 fi
 
-# --- case 5: step_realm's runtime flip --------------------------------------
+# --- case 4: step_realm's runtime flip --------------------------------------
 #
 # _realm_reconcile_client is stubbed to capture its argument (it is unit-
-# tested by the realm tests); everything from the D4 block on is real.
+# tested by the realm tests); the sync itself is stubbed here too (case 1
+# covers it) so this pins the flag gating, the order and the client flip.
 
 run_step_realm_case() {
   (
@@ -332,8 +284,6 @@ run_step_realm_case() {
     }
     # shellcheck disable=SC2329
     _realm_ensure_group() { return 1; }
-    # shellcheck disable=SC2329
-    _ensure_console_client_secret() { printf 'ensure\n' >>"$CASE/order.log"; }
     # shellcheck disable=SC2329
     _realm_sync_console_client_secret() {
       printf 'sync %s\n' "$1" >>"$CASE/order.log"
@@ -361,11 +311,11 @@ grep -F '"clientId":"agents-jukebox-console"' "$CASE/clients.all" >"$CASE/consol
 grep -F '"clientId":"agents-jukebox-gateway"' "$CASE/clients.all" >"$CASE/gw.actual" 2>/dev/null
 jq -c '.clients[] | select(.clientId=="agents-jukebox-gateway")' "$REALM_TPL" >"$CASE/gw.expected"
 if [ "$status" -eq 0 ] &&
-  printf 'ensure\nsync cid\n' | cmp -s - "$CASE/order.log" &&
+  printf 'sync cid\n' | cmp -s - "$CASE/order.log" &&
   [ "${got_count:-0}" = "$want_count" ] &&
   jq -e '.publicClient == false' "$CASE/console.actual" >/dev/null &&
   cmp -s "$CASE/gw.expected" "$CASE/gw.actual"; then
-  ok "realm flag on: ensure-then-sync order, console publicClient=false, gateway untouched, ${want_count} clients reconciled"
+  ok "realm flag on: sync-after-flip order, console publicClient=false, gateway untouched, ${want_count} clients reconciled"
 else
   bad "realm flag on misbehaved (status=$status, clients=${got_count:-0}/$want_count)"
 fi
@@ -431,7 +381,7 @@ render_console_case() {
 }
 
 reset_case
-rand_secret_reserved 64 >"$CASE/secret.raw"
+printf '%s' 'fixture-client-secret-0003' >"$CASE/secret.raw"
 status=0
 render_console_case true 2>"$CASE/log" || status=$?
 VALUES="$CASE/console-values.yaml"
@@ -445,7 +395,7 @@ else
 fi
 
 reset_case
-rand_secret_reserved 64 >"$CASE/secret.raw"
+printf '%s' 'fixture-client-secret-0003' >"$CASE/secret.raw"
 status=0
 render_console_case false 2>"$CASE/log" || status=$?
 VALUES="$CASE/console-values.yaml"
@@ -485,7 +435,7 @@ verify_unit_case() {
 }
 
 reset_case
-rand_secret_reserved 64 >"$CASE/secret.raw"
+printf '%s' 'fixture-client-secret-0003' >"$CASE/secret.raw"
 status=0
 verify_unit_case true || status=$?
 if [ "$status" -eq 1 ]; then
@@ -512,7 +462,7 @@ fi
 # A client-read failure must return 1 (the caller appends it to failures[])
 # rather than die, so step_verify still reports the other pending rows.
 reset_case
-rand_secret_reserved 64 >"$CASE/secret.raw"
+printf '%s' 'fixture-client-secret-0003' >"$CASE/secret.raw"
 status=0
 (
   # shellcheck disable=SC2329 # invoked indirectly by the helper
@@ -587,7 +537,7 @@ else
 fi
 
 reset_case
-rand_secret_reserved 64 >"$CASE/secret.raw"
+printf '%s' 'fixture-client-secret-0003' >"$CASE/secret.raw"
 status=0
 verify_step_case true false >"$CASE/out" 2>"$CASE/err" || status=$?
 if [ "$status" -eq 0 ] && ! grep -q 'verify failed' "$CASE/err"; then

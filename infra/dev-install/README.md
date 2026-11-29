@@ -68,12 +68,13 @@ controller CRD/Deployment), `gateway` (OpenShell gateway chart
 `openshell-0.1.10` from `quay.io/ai-openshell`, no OIDC yet), `realm`
 (Keycloak realm/clients/mappers/groups, reconciled
 through the admin API — never `partialImport`, which would regenerate
-the gateway client's secret), `oidc-secret` (relays the gateway
-client's secret into a Kubernetes Secret), `oidc-enable` (re-converges
-the gateway chart with OIDC turned on), `console-secrets` (generates
-the PostgreSQL and session secrets if absent — and, with
-`CONSOLE_CLIENT_CONFIDENTIAL=true`, the console OIDC client secret),
-`console` (the agents-jukebox console chart).
+the gateway client's secret; with `CONSOLE_CLIENT_CONFIDENTIAL=true` it
+also flips the console client confidential and copies Keycloak's
+generated secret into the console client Secret), `oidc-secret` (relays
+the gateway client's secret into a Kubernetes Secret), `oidc-enable`
+(re-converges the gateway chart with OIDC turned on), `console-secrets`
+(generates the PostgreSQL and session secrets if absent), `console` (the
+agents-jukebox console chart).
 
 After a gateway upgrade, run `profiles` before any provider work: the
 upgrade loses the gateway's provider catalog, and editing a reference
@@ -118,21 +119,20 @@ params-file keys rather than `--set` flags, so they survive the step's
 
 `CONSOLE_CLIENT_CONFIDENTIAL` (default `false`) makes
 `agents-jukebox-console` a confidential OIDC client so the console's
-`client_secret_basic` exchange (RFC 6749 §2.3.1, reserved characters
-included) is exercised for real instead of remaining unit-test-only.
-With it `true`:
+`client_secret_basic` exchange (RFC 6749 §2.3.1) is exercised for real
+instead of remaining unit-test-only. With it `true`:
 
 - `realm` flips the client to `publicClient: false` at reconcile time
-  (the tracked realm template keeps the public default), ensures Secret
-  `agents-jukebox-console-client` key `client-secret`, and sets
-  Keycloak's stored client secret byte-equal to it — the value only
-  ever moves by pipe, never argv/a file/a log line. The generated value
-  is 64 characters and always starts with the four reserved characters
-  `:@/+`.
-- `console-secrets` ensures the same Secret if it is missing and logs
-  `unchanged` otherwise; it never overwrites (a value that is not 64
-  bytes or carries a trailing newline stops the step with a
-  delete-and-re-run message).
+  (the tracked realm template keeps the public default). Keycloak then
+  generates the client's secret; the step **reads** it back
+  (`GET /clients/{id}/client-secret`) and writes it into Secret
+  `agents-jukebox-console-client` key `client-secret` — create, or patch
+  only when the value differs. Keycloak owns the value; the recipe
+  never pushes one into it (a `PUT` on that endpoint 404s on RHBK and a
+  `secret` field in the client representation is ignored,
+  `docs/project/lessons.md`). If the read comes back empty the step
+  rotates once (`POST` on the same endpoint) and uses that value. The
+  value only ever moves by pipe, never argv, a file or a log line.
 - `console` renders `console.auth.clientSecret.{secretName,secretKey}`
   into `console-values.yaml`, so the chart mounts the Secret and the
   backend authenticates with HTTP Basic.
@@ -140,21 +140,21 @@ With it `true`:
   `publicClient=false` and that the Secret key exists.
 
 Order matters: `realm` must run before `console` because it owns the
-Secret's creation on a fresh namespace — use
-`./install.sh realm console-secrets console`, or `all`. To rotate,
-delete the Secret and re-run those three steps:
-`oc -n "$NS" delete secret agents-jukebox-console-client`; the recreated
-Secret restarts the console (the backend reads its secret file once at
-startup) and `realm` pushes the new value into Keycloak. A Keycloak-only
-drift (e.g. the Credentials tab's *Regenerate*) is healed by
-`./install.sh realm` alone, with no console restart.
+Secret — use `./install.sh realm console`, or `all`. A Keycloak-side
+drift is no longer drift: the Credentials tab's *Regenerate* is picked
+up by the next `./install.sh realm`, which patches the Secret and
+restarts the console (the backend reads its secret file once at
+startup). To recreate a deleted Secret from Keycloak's current value,
+run `./install.sh realm` (optionally followed by `console`); deleting
+the Secret does not rotate anything — a rotation is the Keycloak-side
+*Regenerate*.
 
 While the flag is on, the `openshell` CLI's device login uses the same
 now-confidential client id and must authenticate it — see `providers.md`
-step 2 for the `OPENSHELL_OIDC_CLIENT_SECRET` export. Setting the flag
-back to `false` and re-running `realm console-secrets console` makes the
-client public again and stops mounting the Secret; the Secret and
-Keycloak's stored secret stay behind, unused.
+step 2 for the `OPENSHELL_OIDC_CLIENT_SECRET` export (its value is the
+Secret above). Setting the flag back to `false` and re-running
+`realm console` makes the client public again and stops mounting the
+Secret; the Secret and Keycloak's stored secret stay behind, unused.
 
 ## 4. Providers (user-only)
 

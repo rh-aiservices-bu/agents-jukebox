@@ -56,6 +56,15 @@ handling against a real RHBK. `serviceAccountsEnabled` stays `false`, so
 the client still cannot run client-credentials in either mode (the
 gateway client remains the service account).
 
+**Corrected 2026-11-29 (#255, live dev-install):** the sync direction is
+reversed. RHBK answers `PUT /clients/{id}/client-secret` with 404 and
+ignores a `secret` field in `PUT /clients/{id}`, so Keycloak owns the
+value: `realm` reads the secret Keycloak generated for the confidential
+client (`GET /clients/{id}/client-secret`, rotating once with `POST` if
+the read is empty) into the `agents-jukebox-console-client` Secret and
+never pushes one into Keycloak. The rest of the 2026-11-28 amendment
+stands; `lessons.md` records the verified endpoint behavior.
+
 ## Why
 
 - **The fallback trigger fired on OpenShift OAuth** (spike S1, verified

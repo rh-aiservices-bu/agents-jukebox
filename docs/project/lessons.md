@@ -295,6 +295,22 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   is why the dev-install recipe (#118, `install.sh realm`) reconciles
   the realm per resource (GET → merge → PUT) against the Keycloak admin
   API instead of ever calling `partialImport`.
+- **The RHBK client-secret admin endpoint is read/rotate-only (#255,
+  found live on the dev cluster 2026-11-29).** For a confidential
+  client, `GET /admin/realms/<realm>/clients/<uuid>/client-secret`
+  returns the current secret (200); `POST` on the same path rotates it
+  and returns the new one (200); `PUT` on that path answers **404**, and
+  including `secret` in `PUT /clients/<uuid>` is ignored — the stored
+  value does not change. The dev-install's first confidential-client
+  sync tried to push a chosen value with that PUT: the reconcile had
+  already flipped `agents-jukebox-console` to `publicClient: false`, so
+  the step died with a bare `curl: (22) … 404` while the client was
+  confidential with a Keycloak-generated secret the console had never
+  rendered — SPA login then answered 401 until the client was flipped
+  back public. The recipe now treats Keycloak as the owner of the value:
+  `realm` reads the generated secret into Secret
+  `agents-jukebox-console-client` (create/patch, one `POST` rotate when
+  the read is empty) and never pushes one into Keycloak.
 - **An admin check is silent when the realm predates the full-path
   groups mapper (#282, found live 2026-11-28, gateway 0.1.10).** The
   console's `isAdmin()` compares the ID-token `groups` claim to

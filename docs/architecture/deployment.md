@@ -431,8 +431,13 @@ unioned with whatever another install on the same realm already added,
 never pruned. With `CONSOLE_CLIENT_CONFIDENTIAL=true` this step also
 flips `agents-jukebox-console` to `publicClient: false` at reconcile
 time (a runtime transform — the tracked template keeps the public
-default), ensures Secret `agents-jukebox-console-client` exists, and
-sets the client's stored secret byte-equal to it by pipe; that is why
+default), reads the secret Keycloak then generates for it (`GET
+/clients/{id}/client-secret`) and writes that value into Secret
+`agents-jukebox-console-client` key `client-secret` — create, or patch
+only when it differs, restarting the console when the value changes.
+Keycloak owns the value: the step never pushes one into it (a `PUT` on
+the secret endpoint 404s on RHBK, and a `secret` field in the client
+representation is ignored — `docs/project/lessons.md`). That is why
 `realm` must run **before** `console` when the flag is on.
 
 ### 5. Gateway service credential — `oidc-secret`
@@ -467,17 +472,10 @@ anywhere in this repo). This step **never rotates** an existing secret;
 a deliberate rotation (e.g. the #196 cutover) is the operator command in
 [§ Full-path group claims cutover](#full-path-group-claims-cutover-196-m16).
 
-With `CONSOLE_CLIENT_CONFIDENTIAL=true` it also ensures Secret
-`agents-jukebox-console-client` key `client-secret` (64 characters whose
-first four are always `:@/+`, the RFC 6749 §2.3.1 reserved characters)
-under the same never-overwrite rule: a value that is not 64 bytes or
-carries a trailing newline stops the step with a delete-and-re-run
-message instead of being replaced. Rotation is the only path that
-changes it — `oc -n "$NS" delete secret agents-jukebox-console-client`
-then `install.sh realm console-secrets console`; the recreated Secret
-restarts the console (the backend reads its secret file once at
-startup), and `realm` pushes the new value into Keycloak. The
-`realm` step creates the Secret too, so it works on a fresh namespace.
+The console OIDC client Secret is not this step's: with
+`CONSOLE_CLIENT_CONFIDENTIAL=true`, `realm` owns it and copies
+Keycloak's generated value into it (previous section), so running
+`console-secrets` adds nothing for the flag.
 
 ### 8. Console release — `console`
 
@@ -877,13 +875,15 @@ authentication* on, copy its secret into Secret
 with HTTP Basic (`client_secret_basic`), unit-covered for reserved
 characters (RFC 6749 §2.3.1); the live RHBK row for this path is the
 M19-a checkpoint (#255). `infra/dev-install` drives that row with
-`CONSOLE_CLIENT_CONFIDENTIAL=true` and
-`install.sh realm console-secrets console`: the `realm` step flips the
-client at reconcile time (the tracked realm template keeps the public
-default), generates a 64-character secret whose first four characters
-are always `:@/+` — so the RFC 6749 encoding is exercised on every live
-login — and PUTs it into Keycloak; the value is never printed and never
-stored outside the Secret.
+`CONSOLE_CLIENT_CONFIDENTIAL=true` and `install.sh realm console`: the
+`realm` step flips the client at reconcile time (the tracked realm
+template keeps the public default) and then copies the secret Keycloak
+generated for it — `GET /clients/{id}/client-secret` — into the Secret,
+rotating once with `POST` if that read is empty. Keycloak is the source
+of the value; the recipe never pushes a secret into it (a `PUT` on the
+secret endpoint 404s on RHBK and the client representation's `secret`
+field is ignored — `docs/project/lessons.md`). The value is never
+printed and never stored outside the Secret.
 
 ```sh
 read -rsp 'agents-jukebox-console client secret: ' CONSOLE_SECRET; echo
@@ -892,10 +892,13 @@ printf '%s' "$CONSOLE_SECRET" | oc -n "$NS" create secret generic agents-jukebox
 unset CONSOLE_SECRET
 ```
 
-The recipe re-syncs Keycloak from Secret `agents-jukebox-console-client`
-on every `realm` run, so a Credentials-tab *Regenerate* is drift: re-run
-`install.sh realm` and the stored secret matches the mounted one again,
-with **no** console restart (the mounted value is the source).
+For a hand-run install, copy the same value Keycloak shows on the
+client's Credentials tab into that Secret (the snippet above) and set
+`console.auth.clientSecret.secretName`. The recipe instead copies it
+automatically on every `realm` run: a Credentials-tab *Regenerate* is
+picked up there — the Secret is patched and the console restarts, since
+the backend reads its secret file once at startup — and re-running
+`realm` also recreates a deleted Secret from Keycloak's current value.
 
 `console.auth.publicUrl` must equal the browser origin = the Route host
 (`https://`): it is the redirect URI base, the post-login/post-logout
