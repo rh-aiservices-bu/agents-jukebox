@@ -104,7 +104,7 @@ on 2026-11-28 (#265):
 | Component | Version (observed) | Install method |
 | --- | --- | --- |
 | Agent Sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller:v1.0.6` (CRD `sandboxes.agents.x-k8s.io/v1beta1`) | `oc apply --server-side -f sandbox.yaml` from the release — `install.sh controller` (#118) downloads and verifies [`sandbox.yaml`](https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.6/sandbox.yaml) (sha256 `b995db5839f2bdca3a24b8bbefdec405df662d6dd223eec8f5dc74098c974231`) before applying it. **Alternative, not validated here:** on OpenShift AI 3.5 the Red Hat build of Agent Sandbox is an OLM Subscription (`agent-sandbox-operator`, channel `preview-0.9`, same CRD group); the AgentOps workshop runs the gateway on it. Install one or the other, never both |
-| OpenShell gateway | `openshell-0.1.10` (OCI `quay.io/ai-openshell/charts/openshell`; live upgrade 2026-11-28/29, rev 3: pod image `quay.io/ai-openshell/gateway:0.1.10`, rendered supervisor `quay.io/ai-openshell/supervisor:0.1.10`); Kubernetes ≥ 1.33 is upstream's minimum tested version | Helm chart, one release per namespace — § Install order step 3 |
+| OpenShell gateway | `openshell-0.1.10` (OCI `quay.io/ai-openshell/charts/openshell`; live upgrade 2026-11-28/29, rev 3: pod image `quay.io/ai-openshell/gateway:0.1.10`, rendered supervisor `quay.io/ai-openshell/supervisor:0.1.10`); Kubernetes ≥ 1.33 is upstream's minimum tested version; sandbox egress additionally needs node kernel ≥ 6.4 — § Sandbox egress (#295) | Helm chart, one release per namespace — § Install order step 3 |
 | `openshell` CLI | 0.1.10 (installed from the verified release tarball; `status` reports 0.1.10) | Linux x86_64 musl tarball from the GitHub release, verified against its `openshell-checksums-sha256.txt` |
 
 The **sandbox runtime image** is not part of the observed row: the chart
@@ -361,6 +361,75 @@ Every values key this step sets still renders on 0.1.10, and the
 Credentialed shared-provider hosts additionally need an inspected (L7)
 or explicitly uninspected rule at the gateway — see
 [§ Credentialed hosts and L4-only rules (#212)](#credentialed-hosts-and-l4-only-rules-212).
+
+### Sandbox egress — known limit on 0.1.10 + kernel < 6.4 (#295)
+
+**OpenShell 0.1.10 cannot serve sandbox egress on a node kernel below
+6.4** — RHEL/RHCOS 9.x nodes are 5.14, so this is the dev cluster's
+current state. Every mediated `connect()`, **allowed or denied**, panics
+the workload's network broker and is answered `EIO`:
+
+```text
+thread 'openshell-network-broker' panicked at rustix-1.1.6/…/auxv.rs:269:
+called `Result::unwrap()` on an `Err` value: ()
+ERROR openshell_sandbox::network_broker: sandbox network notification handler panicked (…, syscall=42)
+```
+
+Because the connection never reaches the supervisor, there is no
+`NET:*` event, no denial and no draft chunk: `policy.local`, allowed
+egress and drafted policy chunks are all unreachable. Root cause:
+0.1.10's identity resolver converts `/proc/<pid>/stat` start time to
+epoch ms and calls `rustix::param::clock_ticks_per_second()`
+(`crates/openshell-binary-identity/src/lib.rs` `start_time_ms`, added by
+upstream c944adf5 / #5251, absent through 0.1.9) on the broker thread;
+rustix's `init_auxv` panics when `PR_GET_AUXV` (Linux ≥ 6.4) is missing
+and `/proc/self/auxv` cannot be opened, and the static stays unset so
+every connect panics again. 0.1.5 served egress on the same node
+([S11](../project/spikes/S11-network-policy.md)) — this is an
+isolation-backend regression, not a policy or values problem. #5231
+moves identity work off the broker thread but keeps the call, and
+`v0.1.11-pre.2` ships identical broker and identity code, so it is not
+the fix. Filed upstream as
+[ai-openshell/openshell#6069](https://github.com/ai-openshell/openshell/issues/6069);
+track [#295](https://github.com/rh-aiservices-bu/agents-jukebox/issues/295)
+until a kernel ≥ 6.4 or an upstream fix, do not describe a 0.1.10
+sandbox as network-ready, and any milestone whose live rows need egress
+is gated on this.
+
+**Egress preflight — mandatory before any live row that claims network
+works** (a milestone's four legs can pass without exercising egress,
+which is how this surfaced only at #283). One allowed host, plus the
+local policy API:
+
+```bash
+cat > /tmp/policy-allow-tcp.yaml <<'YAML'
+version: 1
+filesystem_policy:
+  include_workdir: true
+  read_only: [/usr, /bin, /lib, /lib64, /etc, /proc, /dev/urandom, /var/log]
+  read_write: [/sandbox, /tmp, /dev/null]
+landlock:
+  compatibility: best_effort
+network_policies:
+  allow_cloudflare:
+    name: allow-cloudflare
+    endpoints:
+      - { host: example.com, port: 443, protocol: tcp }
+    binaries:
+      - { path: /bin/bash }
+YAML
+openshell sandbox create --name egress-probe --policy /tmp/policy-allow-tcp.yaml \
+  --no-auto-providers --no-tty --detach -- bash -c 'exec sleep infinity'
+openshell sandbox exec --name egress-probe -- bash -lc \
+  'exec 3<>/dev/tcp/example.com/443 && echo CONNECTED; \
+   exec 3<>/dev/tcp/policy.local/80 && echo POLICY_LOCAL'
+kubectl -n <release-ns> logs default--egress-probe --tail=40 | grep -i panicked
+openshell sandbox delete egress-probe
+```
+
+Pass = `CONNECTED` and no `panicked` line. Any `Input/output error`
+with the auxv panic means #295 is still live: stop, do not record the
+leg as passed.
 
 ### Gateway admission limit (#145)
 
