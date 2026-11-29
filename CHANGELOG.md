@@ -387,6 +387,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- infrastructure: the confidential-console secret sync now fails closed
+  after the 2026-11-29 conformance review — the public-client guard reads
+  only jq's verdict through a pipe, so the just-flipped client
+  representation (which can carry `.secret`) never lands whole in a shell
+  variable; a failed `oc rollout restart` after a changed Secret is fatal
+  instead of being swallowed by step_realm's errexit-suppressed tree and
+  reporting `reconciled`; a failed byte-compare read can no longer fake
+  `unchanged` on a fresh namespace, and `secret_apply` refuses an empty
+  manifest so a last-moment read failure cannot patch the Secret to an
+  empty value (#255, M19-a).
 - infrastructure: `install.sh realm` no longer pushes a chosen secret into
   Keycloak for the confidential console client — RHBK answers `PUT
   /clients/{id}/client-secret` with 404 and ignores a `secret` field in

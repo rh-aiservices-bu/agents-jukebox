@@ -451,15 +451,22 @@ step_realm() {
 # inside step_realm's own `if`, so errexit is suppressed for the whole call
 # tree here and every failing call needs its explicit `|| die`.
 _realm_sync_console_client_secret() {
-  local id="$1" name="agents-jukebox-console-client" key="client-secret" client
+  local id="$1" name="agents-jukebox-console-client" key="client-secret"
   # Fail with the real cause, not curl's bare 404: a public client has no
   # secret endpoint, and that 404 was exactly how the first flagged run
   # died. step_realm flips the client just above, so this only fires on a
-  # Keycloak that did not apply publicClient (or a direct call).
-  client=$(kc_api GET "/clients/${id}") ||
-    die "failed to read client agents-jukebox-console while syncing its secret"
-  [ "$(jq -r '.publicClient' <<<"$client")" = "false" ] ||
+  # Keycloak that did not apply publicClient (or a direct call). Only jq's
+  # verdict crosses the pipe: a just-flipped confidential client's
+  # representation can carry `.secret`, so it must never land whole in a
+  # shell variable (review 255b M1).
+  if ! kc_api GET "/clients/${id}" | jq -e '.publicClient == false' >/dev/null; then
+    # Keep the two causes distinct: an unreadable client (or a missing
+    # flag) is not the same failure as a client that is genuinely still
+    # public. The second read is still pipe-only.
+    kc_api GET "/clients/${id}" | jq -e '.publicClient != null' >/dev/null ||
+      die "failed to read client agents-jukebox-console while syncing its secret"
     die "client agents-jukebox-console is still public; it has no client secret — re-run the 'realm' step with CONSOLE_CLIENT_CONFIDENTIAL=true"
+  fi
 
   # Validation-first read (the step_oidc_secret pattern): an absent or
   # empty `.value` is rotated exactly once with POST — the only way to get
@@ -473,13 +480,31 @@ _realm_sync_console_client_secret() {
       die "could not read or rotate the client secret on client ${id}"
   fi
 
-  if cmp -s \
-    <(kc_api GET "/clients/${id}/client-secret" | jq -j '.value // empty') \
-    <(oc -n "$NS" get secret "$name" -o jsonpath="{.data.${key}}" 2>/dev/null | base64 -d); then
+  # Equal only when the Keycloak read, its validation and cmp all
+  # succeeded: the read is the pipeline's first stage, so with pipefail
+  # a failed or empty read makes the whole `if` false and falls through
+  # to the apply path, which re-validates. A fresh namespace can no
+  # longer compare two empty sides and masquerade as `unchanged` after a
+  # transient read failure (review 255b M3). The value still only moves
+  # through pipes.
+  if kc_api GET "/clients/${id}/client-secret" |
+    jq -e -j '.value // empty | strings | select(length > 0)' |
+    cmp -s - <(oc -n "$NS" get secret "$name" -o jsonpath="{.data.${key}}" 2>/dev/null | base64 -d); then
     return 1
   fi
+
+  # Fail closed immediately before the write: a GET that fails or yields
+  # an empty/non-string `.value` after the validation read above must die
+  # before secret_apply can create or patch the Secret to nothing (review
+  # 255b M3). `jq -e` exits non-zero when it emits nothing, so a broken
+  # read can never hand secret_apply an empty stream that becomes an
+  # empty stored value.
   kc_api GET "/clients/${id}/client-secret" |
-    jq -j '.value // empty' |
+    jq -e '(.value // "") | strings | length > 0' >/dev/null ||
+    die "could not read a non-empty client secret from Keycloak; refusing to write Secret ${name}/${key}"
+
+  kc_api GET "/clients/${id}/client-secret" |
+    jq -e -j '.value // empty | strings | select(length > 0)' |
     secret_apply "$name" "$key" ||
     die "failed to write Secret ${name}/${key} from the Keycloak client secret"
   _restart_console_if_mounting_client_secret
