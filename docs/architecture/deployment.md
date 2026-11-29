@@ -355,6 +355,48 @@ Credentialed shared-provider hosts additionally need an inspected (L7)
 or explicitly uninspected rule at the gateway — see
 [§ Credentialed hosts and L4-only rules (#212)](#credentialed-hosts-and-l4-only-rules-212).
 
+### Gateway admission limit (#145)
+
+The console authenticates to the gateway as ONE service principal
+(mTLS), so every user's create/start/stop spends the same **per-caller**
+mutation admission bucket — the bucket key is a hash of the
+authenticated identity, not the end user. Since OpenShell 0.1.9 the
+ceiling is the gateway config key
+`[openshell.gateway] mutation_admission_limit_per_caller`: default
+`1000`, range `1..=1_000_000`, and an out-of-range value is **clamped at
+gateway startup** rather than rejected (startup is not a guard — the
+dev-install shell test is). It counts durable mutation admission **rows
+per caller across every replica sharing the gateway database**: replicas
+must use the same value, and it is not a per-process limit. This dev
+install runs one StatefulSet replica on the chart's per-pod SQLite, so
+it is one bucket; a multi-replica gateway needs a shared external
+database and the same value on every replica (#271, out of scope here).
+A resolved success frees its slot after
+`mutation_replay_window_seconds` (default `86400`) plus the sweep;
+unresolved admissions are never swept and need reconciliation
+(`docs/project/lessons.md`, ADR-009).
+
+`infra/dev-install` sets `10_000` in both gateway values branches (the
+base mTLS-only block and the OIDC-enabled one). Read it back from the
+release's values and from the rendered gateway config:
+
+```sh
+helm get values openshell -n "$NS" -o json \
+  | jq -e '."gatewayConfig"."openshell.gateway".mutation_admission_limit_per_caller == 10000'
+oc -n "$NS" get configmap openshell-config -o json \
+  | jq -er '.data["gateway.toml"]' \
+  | grep -n 'mutation_admission_limit_per_caller'
+```
+
+Expect exactly one `mutation_admission_limit_per_caller = 10000` line
+under the `[openshell.gateway]` header (the chart renders
+`gatewayConfig` keys as TOML tables; `openshell-config` is the
+release's `<fullname>-config` ConfigMap, the same read the operator
+runbook uses for `gateway.toml`). The console
+chart does not install the gateway: a non-dev deployment sets this key
+on its own OpenShell release and reads it back the same way. The value
+is a fixed dev-install constant, not a params/env knob.
+
 ### 4. Realm — `realm`
 
 `install.sh realm` reconciles the Keycloak realm, both clients, their

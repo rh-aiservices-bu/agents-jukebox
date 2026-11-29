@@ -171,6 +171,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- infrastructure: `infra/dev-install` raises the OpenShell gateway's
+  per-caller mutation admission ceiling to `10_000`
+  (`[openshell.gateway] mutation_admission_limit_per_caller`, written as
+  the nested map the 0.1.10 chart requires — a dotted scalar top-level
+  key fails the render; the gateway default stays `1000`) in both
+  gateway values branches. The console calls the gateway as ONE service
+  principal, so every user's create/start/stop spends the same bucket;
+  the higher value buys headroom for one dev cluster and does not fix
+  the never-expire unresolved-admission leak (#80). A new offline
+  `infra/dev-install/lib/gateway-admission-limit.test.sh` pins the key
+  in both branches, and `lessons.md`, a dated ADR-009 amendment and
+  `deployment.md` § Gateway admission limit record the per-caller/
+  per-replica semantics, the out-of-range clamp and the operator
+  read-back (#145, M19-a).
 - agents: the runtime's create-path and status-map warnings now go through
   an optional injected `warn` sink (default `console.warn`); `index.ts`
   repoints it at `app.log.warn` once the app exists, so production warnings

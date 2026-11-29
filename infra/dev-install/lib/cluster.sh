@@ -246,6 +246,13 @@ _gateway_chart_tgz() {
 # empty (Facts).
 _write_gateway_values() {
   local path="$1" with_oidc="$2" issuer
+  # #145: the console calls the gateway as ONE service principal, so every
+  # user's create/start/stop draws the same per-caller admission bucket.
+  # 10 000 is ~10x a realistic dev-cluster daily budget for one principal
+  # and 100x below the gateway's 1 000 000 ceiling. The nested map is the
+  # only shape the chart's gatewayConfig serializer accepts: a dotted
+  # scalar top-level key fails the render ("must be a map, got float64").
+  local admission_limit=10000
   if [ "$with_oidc" = "1" ]; then
     issuer="${KEYCLOAK_URL}/realms/${REALM}"
     write_values_file "$path" <<EOF
@@ -260,6 +267,8 @@ server:
       resourceAdmission:
         enabled: true
 gatewayConfig:
+  openshell.gateway:
+    mutation_admission_limit_per_caller: ${admission_limit}
   openshell.gateway.oidc:
     issuer: "${issuer}"
     audience: agents-jukebox-gateway
@@ -279,6 +288,9 @@ server:
       allowDriverConfig: true
       resourceAdmission:
         enabled: true
+gatewayConfig:
+  openshell.gateway:
+    mutation_admission_limit_per_caller: ${admission_limit}
 EOF
   fi
 }

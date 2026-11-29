@@ -33,14 +33,26 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   is no TTL on a `REQUEST_OUTCOME_UNCERTAIN` admission, so treating it
   as a permanent 409 would wedge the caller forever on that id — it
   joined the bump-once trigger instead (ADR-009 amendment).
-- **Per-caller admission ceiling is 1000 (issue #145).** The gateway
-  source (`mutation_replay.rs:42`, `:326-345`,
-  `MAX_ADMISSIONS_PER_CALLER`) caps admissions per caller at 1000 per
-  rolling 24 h and rejects further requestIds with `resource_exhausted`
-  (nothing is evicted); since unresolved admissions never expire on
-  their own (above), each bump on an uncertain outcome adds one
-  admission against this ceiling. Not hit in practice during
-  #80's live runs; tracked as a follow-up in #145 rather than fixed now.
+- **Per-caller admission ceiling is a gateway config key since 0.1.9
+  (#145).** `[openshell.gateway] mutation_admission_limit_per_caller`
+  (default `1000`, range `1..=1_000_000`; an out-of-range value is
+  clamped at gateway startup, not rejected) caps the durable mutation
+  admission **rows** one caller can hold across every replica sharing
+  the gateway database — per caller, not per process, and every replica
+  must use the same value. Reaching it answers `resource_exhausted`
+  ("unresolved requests require reconciliation") and nothing is
+  evicted. A resolved success frees its slot only after
+  `mutation_replay_window_seconds` (default `86 400`) has passed and
+  the background sweep runs; both the sweep and expiry-on-replay
+  require a recorded success, so **unresolved admissions are never
+  swept** (above) and each bump on an uncertain outcome leaves one
+  permanent row. The console authenticates to the gateway as ONE
+  service principal, so every user's create/start/stop spends the same
+  bucket; `infra/dev-install` sets `10_000` (#145) and an operator
+  reads it back per `deployment.md` § Gateway admission limit. Not hit
+  in practice during #80's live runs; the value buys headroom, it does
+  not fix the never-expire leak, and the pin is the offline shell test
+  (`gateway-admission-limit.test.sh`), not gateway startup.
 - **Providers must exist before the create that references them.** A
   create naming a missing provider fails, and its requestId is consumed
   (see above).
@@ -631,8 +643,10 @@ tarball); anything the source cannot settle is marked as a probe.
   poisoned create/stop/start requestId and assert at least one of the
   two strings still occurs on 0.1.10 (a reworded message would wedge the
   agent at 409 `agent_busy` with no unstick).
-  Do not treat the 1000-ceiling / never-expiring-admission assumptions
-  above (`lessons.md:36-43`) as current until #145 lands. Verdict: probe
+  Do not treat the admission assumptions above (`lessons.md` § OpenShell
+  gateway behaviour) as the 0.1.10 defaults: #145 has landed — dev-install
+  sets `10_000` in the nested-map form and an offline test pins it — but
+  the never-expiring unresolved rows are unchanged. Verdict: probe
   required — checkpoint 1.
 - **Stop / start / suspend / resume** — suspend/resume arrived in 0.1.6,
   and 0.1.10 fixes a restart/`Error` race while a sandbox is starting;
