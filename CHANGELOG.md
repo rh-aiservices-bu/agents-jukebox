@@ -10,6 +10,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- docs: the `v0.1.11-pre.2` scratch probe result (#295) — the prerelease
+  fails **identically** to 0.1.10 on the 5.14 kernel (same
+  `rustix …/auxv.rs:269` panic, `EIO` on an allowed host and on
+  `policy.local`, no `/etc/openshell`, no draft chunk); its broker and
+  identity code is byte-identical to 0.1.10, so it is not the fix.
+  Upstream #6069 carries the confirmation.
 - docs: the #295 egress preflight and known-limit note — `AGENTS.md`
   § Verification now requires the egress preflight before any live row
   that claims network works, and `deployment.md` gains § Sandbox egress:

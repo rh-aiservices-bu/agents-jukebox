@@ -718,8 +718,11 @@ tarball); anything the source cannot settle is marked as a probe.
   rustix's `init_auxv` panics when `PR_GET_AUXV` (≥ 6.4) is missing and
   `/proc/self/auxv` cannot be opened. #5231 moves identity work off the
   broker thread but keeps the call, and `v0.1.11-pre.2` carries identical
-  broker and identity code — neither is the fix. Filed upstream
-  2026-11-29 as ai-openshell/openshell#6069.
+  broker and identity code — neither is the fix. A scratch probe of
+  0.1.11-pre.2 on the same 5.14 node failed identically (same
+  `auxv.rs:269` panic, `EIO` on an allowed host and on `policy.local`,
+  no `/etc/openshell`, no draft chunk). Filed upstream 2026-11-29 as
+  ai-openshell/openshell#6069.
 - **Mutation replay / admission** — 0.1.9 adds
   `mutation_admission_limit_per_caller` (range 1 … 1 000 000) and
   `mutation_replay_window_seconds` as `[openshell.gateway]` keys. The
