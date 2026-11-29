@@ -78,14 +78,16 @@
 > `deterministicStartRequestId` are historical. The gateway contract is
 > unchanged: both RPCs still require a `requestId`, and a successful id is
 > replayed for the replay window (`mutation_replay_window_seconds`,
-> default 86400) without re-executing — exactly why a name-derived id
+> upstream-documented default `86400`, not re-verified on the live 0.1.10
+> gateway) without re-executing — exactly why a name-derived id
 > could no-op a second stop/start.
 >
 > **Amended by #145 (2026-11-28): the admission ceiling is configurable.**
 > The `MAX_ADMISSIONS_PER_CALLER` ceiling in the #80 amendment above is
 > 0.1.5 source and is superseded: since OpenShell 0.1.9 the gateway takes
 > it from `[openshell.gateway] mutation_admission_limit_per_caller`
-> (default `1000`, range `1..=1_000_000`; an out-of-range value is clamped
+> (upstream-documented default `1000`, range `1..=1_000_000`; an
+> out-of-range value is clamped
 > at startup rather than rejected). It counts durable mutation admission
 > **rows per caller across every replica sharing the gateway database**,
 > not per process, and replicas must use the same value. The console
@@ -95,7 +97,8 @@
 > `gateway-admission-limit.test.sh` and read back per `deployment.md`
 > § Gateway admission limit. The never-expire property stands: only a
 > resolved success ages out (after `mutation_replay_window_seconds`,
-> default `86400`), so an unresolved admission keeps spending a slot
+> upstream-documented default `86400`), so an unresolved admission keeps
+> spending a slot
 > until it is reconciled — the higher value buys headroom, it does not
 > fix that.
 

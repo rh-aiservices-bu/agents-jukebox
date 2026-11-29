@@ -141,7 +141,13 @@ Two clients, one per consumer:
   the string `"true"`, because `_realm_reconcile_mapper` merges the
   template over the live mapper and never prunes: a key omitted from
   the template would stay absent on fresh realms but present on
-  converged ones. **Threat note:** with full paths on, a delegated
+  converged ones. **Observed live 2026-11-28 (#282, gateway 0.1.10):**
+  an upgraded dev realm still carried `full.path=false` on the console
+  client — every admin route answered `403 forbidden` with nothing
+  pointing at the mapper — until `install.sh realm` ran again and
+  converged it (fresh login → `roles:["admin"]`). A fresh realm gets the
+  template's `true`; an upgraded one is correct only after a `realm`
+  re-run. **Threat note:** with full paths on, a delegated
   manager of `/teamX` can create `/teamX/agents-jukebox-admins`, but
   that path matches neither the configured admin group nor any share
   to `/agents-jukebox-admins` — the spoofing route that leaf names

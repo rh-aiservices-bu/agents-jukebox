@@ -104,8 +104,15 @@ on 2026-11-28 (#265):
 | Component | Version (observed) | Install method |
 | --- | --- | --- |
 | Agent Sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller:v1.0.6` (CRD `sandboxes.agents.x-k8s.io/v1beta1`) | `oc apply --server-side -f sandbox.yaml` from the release — `install.sh controller` (#118) downloads and verifies [`sandbox.yaml`](https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.6/sandbox.yaml) (sha256 `b995db5839f2bdca3a24b8bbefdec405df662d6dd223eec8f5dc74098c974231`) before applying it. **Alternative, not validated here:** on OpenShift AI 3.5 the Red Hat build of Agent Sandbox is an OLM Subscription (`agent-sandbox-operator`, channel `preview-0.9`, same CRD group); the AgentOps workshop runs the gateway on it. Install one or the other, never both |
-| OpenShell gateway | `openshell-0.1.10` (OCI `quay.io/ai-openshell/charts/openshell`; images `quay.io/ai-openshell/gateway:0.1.10`, `quay.io/ai-openshell/sandbox:0.1.10`, `quay.io/ai-openshell/supervisor:0.1.10`); Kubernetes ≥ 1.33 is upstream's minimum tested version | Helm chart, one release per namespace — § Install order step 3 |
-| `openshell` CLI | 0.1.10 | Linux x86_64 musl tarball from the GitHub release, verified against its `openshell-checksums-sha256.txt` |
+| OpenShell gateway | `openshell-0.1.10` (OCI `quay.io/ai-openshell/charts/openshell`; live upgrade 2026-11-28/29, rev 3: pod image `quay.io/ai-openshell/gateway:0.1.10`, rendered supervisor `quay.io/ai-openshell/supervisor:0.1.10`); Kubernetes ≥ 1.33 is upstream's minimum tested version | Helm chart, one release per namespace — § Install order step 3 |
+| `openshell` CLI | 0.1.10 (installed from the verified release tarball; `status` reports 0.1.10) | Linux x86_64 musl tarball from the GitHub release, verified against its `openshell-checksums-sha256.txt` |
+
+The **sandbox runtime image** is not part of the observed row: the chart
+does not render `sandbox_runtime_image` under default values, so the
+gateway's built-in default (`quay.io/ai-openshell/sandbox:<appVersion>`,
+i.e. `0.1.10`) applies. That tag is the chart's appVersion-derived
+default, not a recorded observation — see `lessons.md` § OpenShell
+0.1.10.
 
 Network prerequisite: OVN-Kubernetes is the CNI — it enforces the
 per-sandbox `NetworkPolicy`, a hard OpenShell requirement (verified by
@@ -362,17 +369,21 @@ The console authenticates to the gateway as ONE service principal
 mutation admission bucket — the bucket key is a hash of the
 authenticated identity, not the end user. Since OpenShell 0.1.9 the
 ceiling is the gateway config key
-`[openshell.gateway] mutation_admission_limit_per_caller`: default
-`1000`, range `1..=1_000_000`, and an out-of-range value is **clamped at
-gateway startup** rather than rejected (startup is not a guard — the
-dev-install shell test is). It counts durable mutation admission **rows
+`[openshell.gateway] mutation_admission_limit_per_caller`: upstream-
+documented default `1000`, range `1..=1_000_000`, and an out-of-range
+value is **clamped at gateway startup** rather than rejected (startup is
+not a guard — the dev-install shell test is; neither default has been
+read back from the live gateway, so treat them as upstream documentation
+until `helm get values` / the ConfigMap read below shows the actual
+values). It counts durable mutation admission **rows
 per caller across every replica sharing the gateway database**: replicas
 must use the same value, and it is not a per-process limit. This dev
 install runs one StatefulSet replica on the chart's per-pod SQLite, so
 it is one bucket; a multi-replica gateway needs a shared external
 database and the same value on every replica (#271, out of scope here).
 A resolved success frees its slot after
-`mutation_replay_window_seconds` (default `86400`) plus the sweep;
+`mutation_replay_window_seconds` (upstream-documented default `86400`;
+the dev-install does not set it) plus the sweep;
 unresolved admissions are never swept and need reconciliation
 (`docs/project/lessons.md`, ADR-009).
 

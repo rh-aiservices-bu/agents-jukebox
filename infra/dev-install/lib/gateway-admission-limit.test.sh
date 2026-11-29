@@ -9,9 +9,10 @@
 # heredocs; this test is what catches a branch drifting from the other or
 # the OIDC block being lost while adding the key. Needs yq (present on the
 # CI runners and the dev-install operator image); no cluster, no helm.
-# Standalone, not sourced by install.sh — run by hand or from CI:
+# Standalone, not sourced by install.sh — run by hand or from CI (from
+# the repo root, so the printed command works from any checkout):
 #
-#   infra/dev-install/lib/gateway-admission-limit.test.sh
+#   bash infra/dev-install/lib/gateway-admission-limit.test.sh
 set -uo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)

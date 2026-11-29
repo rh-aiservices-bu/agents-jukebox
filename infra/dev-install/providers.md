@@ -26,8 +26,8 @@ Leave this running in its own terminal for the next step.
 
 In a second terminal, install the gateway's mTLS trust anchor first (a
 port-forward then works with no TLS override: the server certificate
-carried the `127.0.0.1`/`::1` IP SANs on 0.1.5 — re-verify on 0.1.10 at
-checkpoint 1):
+carried the `127.0.0.1`/`::1` IP SANs on 0.1.5 and still does on 0.1.10 —
+verified at M19-a checkpoint 1):
 
 ```bash
 mkdir -p ~/.config/openshell/gateways/<name>/mtls
@@ -48,8 +48,10 @@ export OPENSHELL_OIDC_CLIENT_SECRET=$(oc -n "$NS" get secret agents-jukebox-cons
 ```
 
 Keep it exported for every later `openshell gateway login`. Whether the
-installed 0.1.10 CLI honors the variable is proven at the M19-a checkpoint
-(#255); if it does not, the console moves to a separate confidential
+installed 0.1.10 CLI honors the variable is **not yet proven** — M19-a
+checkpoint 1 ran the default public client, so the #255 flag-on rows are
+the wrap-up deploy row; if it is unsupported, the console moves to a
+separate confidential
 `agents-jukebox-console-web` client and `agents-jukebox-console` stays
 public for the CLI. With the flag off (the default) there is nothing to
 export and the commands below are unchanged.
@@ -67,10 +69,13 @@ OPENSHELL_NO_BROWSER=1 openshell gateway add https://127.0.0.1:18080 \
 
 Follow the device-code prompt (open the URL it prints, in a browser,
 and log in as your Keycloak admin-group user). There is no TLS override:
-the CA in `mtls/` is the trust anchor (#156; re-verify on 0.1.10 at
+the CA in `mtls/` is the trust anchor (#156, verified on 0.1.10 at
 checkpoint 1). `gateway login` without `OPENSHELL_NO_BROWSER=1` opens a
 browser with a `127.0.0.1` callback the console client rejects — always
-use the device-code flow.
+use the device-code flow. The device-grant token is gateway-session
+state: a gateway restart invalidates it (observed at checkpoint 1 after
+the 0.1.10 rollout), so re-run the same `openshell gateway login`; do
+not add `--gateway-insecure`.
 
 ## 3. GitHub token provider (`github`)
 

@@ -217,10 +217,12 @@ Creating this profile does not activate paid models in the current session.
   ^0.1.10 + `pg`), `packages/shared`, `packages/tsconfig`, per-area
   `AGENTS.md` files. Phase 3 target module map:
   `docs/architecture/overview.md` § Backend modules — backend
-  `src/gateway/` (only runtime SDK import), `src/db/` (pool + numbered SQL
+  `src/gateway/` (the only SDK runtime connection; `SdkError` may be
+  imported where a facade error is classified), `src/db/` (pool + numbered SQL
   migrations), `src/auth/` (Keycloak code flow, session JWT, tickets),
   `src/agents/` (entity, lifecycle, authorization helper), `src/policy/`,
-  `src/credentials/` (relay, never at rest), `src/term/`, `src/admin/`;
+  `src/credentials/` (relay, never at rest), `src/term/`, `src/admin/`,
+  `src/kube/` (the single Kubernetes REST seam, #185);
   frontend `src/App.tsx` shell + `contexts/` + `pages/` ported from
   `rh-aiservices-bu/sardeenz` (ADR-013). Phase 0–2 modules that the plan
   does not keep (the shared repositories volume, the git-fetch flow, templates) are deleted as their

@@ -21,15 +21,17 @@ Never Apptainer-in-container, never plain pods bypassing OpenShell, never
 a create path that bypasses the OpenShell SDK.
 
 **Check:** any sandbox-creation code path goes through the gateway facade
-(`apps/backend/src/gateway/`, the only runtime SDK import point). No local
-container runtimes, no direct pod creation.
+(`apps/backend/src/gateway/`, the only SDK runtime connection; importing
+the `SdkError` class to classify a facade error is allowed and opens no
+connection). No local container runtimes, no direct pod creation.
 
 ## 2. Agent volume + filesystem policy (ADR-010, invariant 2)
 
-Every agent sandbox mounts its agent PVC at `/sandbox` (plus the optional
-shared volume at `/sandbox/shared/<name>`) AND carries a per-sandbox
-filesystem policy granting exactly those paths under `hard_requirement`.
-No create path skips the policy.
+Every agent sandbox mounts its agent PVC at `/sandbox/home` (plus the
+optional shared volume at `/sandbox/shared/<name>`) AND carries a
+per-sandbox filesystem policy granting `/sandbox` (the parent of both
+mount points) under `hard_requirement`. A mount at `/sandbox` itself is
+rejected by the 0.1.10 driver. No create path skips the policy.
 
 **Check:** every create request the console composes includes the agent
 volume mount and the policy; `read_write` never contains `/`; policy

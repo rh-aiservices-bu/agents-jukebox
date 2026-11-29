@@ -35,14 +35,16 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   joined the bump-once trigger instead (ADR-009 amendment).
 - **Per-caller admission ceiling is a gateway config key since 0.1.9
   (#145).** `[openshell.gateway] mutation_admission_limit_per_caller`
-  (default `1000`, range `1..=1_000_000`; an out-of-range value is
+  (upstream-documented default `1000`, range `1..=1_000_000`; an
+  out-of-range value is
   clamped at gateway startup, not rejected) caps the durable mutation
   admission **rows** one caller can hold across every replica sharing
   the gateway database — per caller, not per process, and every replica
   must use the same value. Reaching it answers `resource_exhausted`
   ("unresolved requests require reconciliation") and nothing is
   evicted. A resolved success frees its slot only after
-  `mutation_replay_window_seconds` (default `86 400`) has passed and
+  `mutation_replay_window_seconds` (upstream-documented default `86400`,
+  not re-verified on the live 0.1.10 gateway) has passed and
   the background sweep runs; both the sweep and expiry-on-replay
   require a recorded success, so **unresolved admissions are never
   swept** (above) and each bump on an uncertain outcome leaves one
@@ -293,6 +295,21 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   is why the dev-install recipe (#118, `install.sh realm`) reconciles
   the realm per resource (GET → merge → PUT) against the Keycloak admin
   API instead of ever calling `partialImport`.
+- **An admin check is silent when the realm predates the full-path
+  groups mapper (#282, found live 2026-11-28, gateway 0.1.10).** The
+  console's `isAdmin()` compares the ID-token `groups` claim to
+  `AUTH_ADMIN_GROUP=/agents-jukebox-admins` as an exact full path, but
+  the live `agents-jukebox-console` client still carried a groups mapper
+  with `full.path=false`, so every token said
+  `groups: ["agents-jukebox-admins"]` and every admin route answered
+  `403 forbidden` — no error points at the mapper. The tracked template
+  declares both `full.path` and `full.group.path` `"true"`, and
+  `_realm_reconcile_client` converges protocol mappers, but a realm
+  created before the template change is only healed when `install.sh
+  realm` runs again; a fresh realm is correct. Converging the live
+  mapper fixed it (fresh login → `roles:["admin"]`, admin route 200).
+  #282 tracks the durable proof (a shell test that a `full.path:false`
+  mapper converges) and the optional `isAdmin` tolerance.
 - Kata runtime class: plumbing works, runtime unavailable on this cluster
   (S9 no-go).
 - Image pulls of the ccbox images take ~2 min cold; a sandbox is `ready`
@@ -625,33 +642,46 @@ tarball); anything the source cannot settle is marked as a probe.
   `NetworkRule` and `NetworkPolicyRule` are byte-identical in the two
   d.ts, and `UNSPECIFIED` enforcement still means log-and-allow.
   Whether an approved plain `host:port` L4 rule actually blocks is the
-  #249 gate and is not derivable from source (`gateway/client.ts:1603,
-  1674,1727`, `agents/network-requests.ts:290-307`). The advisor's
-  in-sandbox surface (`policy.local` + the guide) exists only when the
-  gateway setting is enabled, so its absence with defaults is #112's
-  probe. Verdict: probe required — checkpoint 1.
+  #249 gate and is not derivable from source (`gateway/client.ts:1561,
+  1626,1679`, `agents/network-requests.ts:290-307`). The advisor's
+  in-sandbox surface (`policy.local` + the guide) would exist only when
+  the gateway setting is enabled; checkpoint 1 found it absent even with
+  the global settings on (#283, below), so no draft chunk of either
+  origin is produced on 0.1.10. Verdict: unavailable on 0.1.10 — #112
+  and #249 stay open against #283.
+- **The advisor surface is still absent on 0.1.10, even enabled (#283,
+  2026-11-28, gateway 0.1.10, cluster `98hl9` ns `aj-dev`).** With the
+  global settings on (`agent_policy_proposals_enabled=true`,
+  `proposal_approval_mode=manual`, rev 2) and the gateway restarted, a
+  sandbox created afterwards still has no `/etc/openshell`; its
+  `policy.local` refuses connections and a denied egress attempt
+  produces no draft chunk. This is the decisive 0.1.10 fact behind the
+  checkpoint: neither the advisor path nor the denial aggregator
+  produces a reviewable chunk, so #112 cannot be built or accepted and
+  #249's premise is unreproducible. Filed as #283; both issues stay
+  open until one live gate shows a chunk.
 - **Mutation replay / admission** — 0.1.9 adds
   `mutation_admission_limit_per_caller` (range 1 … 1 000 000) and
-  `mutation_replay_window_seconds` as `[openshell.gateway]` keys; their
-  defaults, scope (per caller across replicas sharing the database) and
-  the `gatewayConfig` **nested-map** form (a dotted scalar fails the
-  chart with "must be a map") are the checkpoint-1 probe feeding #145.
-  The bump-once retry keys off the gateway's rejection **message text**
-  (`isReplayBumpTrigger`: `no longer replayable` /
-  `already used with a different payload`, `gateway/client.ts:493-501`),
-  which the 0.1.10 SDK cannot prove; checkpoint 1 must replay one
-  poisoned create/stop/start requestId and assert at least one of the
-  two strings still occurs on 0.1.10 (a reworded message would wedge the
-  agent at 409 `agent_busy` with no unstick).
-  Do not treat the admission assumptions above (`lessons.md` § OpenShell
-  gateway behaviour) as the 0.1.10 defaults: #145 has landed — dev-install
-  sets `10_000` in the nested-map form and an offline test pins it — but
-  the never-expiring unresolved rows are unchanged. Verdict: probe
-  required — checkpoint 1.
+  `mutation_replay_window_seconds` as `[openshell.gateway]` keys. The
+  upstream-documented defaults (`1000` / `86400`), the scope (per caller
+  across replicas sharing the database) and the `gatewayConfig`
+  **nested-map** form (a dotted scalar fails the chart with "must be a
+  map") are recorded in `deployment.md` § Gateway admission limit; the
+  live values are an operator read-back, not a repo fact — checkpoint 1
+  recorded no settings read. The bump-once retry keys off the gateway's
+  rejection **message text** (`isReplayBumpTrigger`: `no longer
+  replayable` / `already used with a different payload`,
+  `gateway/client.ts:493-501`), which the 0.1.10 SDK cannot prove;
+  checkpoint 1 did not replay a poisoned id, so that probe stays open
+  (a reworded message would wedge the agent at 409 `agent_busy` with no
+  unstick). Never treat the defaults above as verified live: #145 has
+  landed — dev-install sets `10_000` in the nested-map form and an
+  offline test pins it — but the never-expiring unresolved rows are
+  unchanged. Verdict: deploy row (read-back), not a source change.
 - **Stop / start / suspend / resume** — suspend/resume arrived in 0.1.6,
   and 0.1.10 fixes a restart/`Error` race while a sandbox is starting;
   the console has no suspend/resume operation and still uses stop/start
-  only (`gateway/client.ts:1981,2036`, `agents/runtime.ts`). The raw
+  only (`gateway/client.ts:1937,1991`, `agents/runtime.ts`). The raw
   `SandboxPhase` enum gained `SUSPENDING = 11` / `SUSPENDED = 12` and
   `SandboxPhaseName` gained `'suspending' | 'suspended'`
   (`openshell_pb.d.ts:9338,9345`, `client.d.ts:15`), so the facade's
@@ -668,7 +698,7 @@ tarball); anything the source cannot settle is marked as a probe.
   `TcpForwardFrame`) are unchanged in the 0.1.10 d.ts (spec-time audit),
   while 0.1.10 changed the proxy-error behavior (a 502 before any
   response). The exit-status / interactive-control contract is proven by
-  the checkpoint-1 `/term` leg (`gateway/client.ts:1793,1848`,
+  the checkpoint-1 `/term` leg (`gateway/client.ts:1754,1809`,
   `term/term.ts:153,700`, ADR-004). Verdict: no action on the d.ts; live
   `/term` leg at checkpoint 1.
 - **Auth / OIDC / CLI** — the gateway refuses to start without
@@ -678,13 +708,17 @@ tarball); anything the source cannot settle is marked as a probe.
   `keycloak-configuration.md:289-303`), and the CLI uses the
   `openshell-client-tls` trust anchor with the device-code flow and no
   `--gateway-insecure` (`providers.md` § 2; #156 proved the flag
-  unnecessary on 0.1.5). Verdict: docs plus the checkpoint-1 CLI leg.
+  unnecessary on 0.1.5). The device-grant token is gateway-session
+  state: it stops authenticating when the gateway restarts (observed at
+  checkpoint 1 after the 0.1.10 rollout — `status` unauthenticated), so
+  re-run the same `openshell gateway login`; never add `--gateway-insecure`
+  to work around it. Verdict: docs plus the checkpoint-1 CLI leg (passed).
 - **Kubernetes routing / service URLs** —
   `gatewayConfig."openshell.gateway".enable_gateway_service_routing`
   defaults `false` in the 0.1.10 Kubernetes chart (rendered `false` with
   both values files), and app URLs move to the supervisor `base_url`
   origin. The facade carries `serviceUrls` but nothing consumes it
-  (`gateway/client.ts:260,279,652,1926`) and `/term` is the gRPC exec
+  (`gateway/client.ts:281,616,1887`) and `/term` is the gRPC exec
   stream, so the console is unaffected. #113 owns exposure. Verdict: no
   action.
 - **Network policy** — 0.1.9: a wildcard endpoint alone no longer allows
@@ -1234,6 +1268,19 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   execution worked for M0–M3; M4–M5 skipped the plan step and drifted.
 - Status is disposable: history belongs in git and CHANGELOG, facts worth
   keeping belong here.
+- **Never run `pnpm dedupe --check` in an issue worktree whose
+  `node_modules` are symlinked to the main checkout.** Dedupe operates
+  on the symlink target, so it recreated `/workspace/node_modules` and
+  deleted its top-level links (M19-a #185 incident, 2026-11-28; the
+  store survived and `pnpm install --frozen-lockfile --offline`
+  restored the tree). If the dedupe gate must run, run it in the main
+  checkout, never from a worktree.
+- **`kubectl set image` on a Helm-managed Deployment leaves the release
+  lying.** At M19-a checkpoint 1 the console Deployment was updated
+  directly while Helm still recorded the M15 tag; `install.sh console`
+  is what reconciles the release, so read `helm get values`/the
+  Deployment image together, and treat a direct image set as temporary
+  drift to be healed, not as a deploy (2026-11-28).
 - turbo 2 runs tasks in Strict env mode: an env var a task needs (e.g.
   `TEST_DATABASE_URL`) must be listed in `turbo.json` or it is silently
   filtered (installed turbo docs). `passThroughEnv` passes a value at
@@ -1352,10 +1399,14 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   is `workspaceScope: { selection: { case: 'workspace', value: 'default'
   } }` (the protobuf oneof init shape).
 - **The console OIDC client cannot drive the gateway.**
-  `agents-jukebox-console` is a public client (`publicClient: true`,
+  `agents-jukebox-console` is public by default (`publicClient: true`,
   `serviceAccountsEnabled: false` in the realm import) — its secret
   fails client-credentials with HTTP 401 `unauthorized_client` ("Public
-  client not allowed to retrieve service account"). The gateway service
+  client not allowed to retrieve service account"). Since #255 dev-install
+  can flip it to confidential (`CONSOLE_CLIENT_CONFIDENTIAL=true`, default
+  off; the tracked template stays public and `realm` flips it at reconcile
+  time), but `serviceAccountsEnabled` stays `false`, so client-credentials
+  still answers 401 in that mode too. The gateway service
   client `agents-jukebox-gateway` (`serviceAccountsEnabled: true`)
   exchanges the same secret successfully and carries audience
   `agents-jukebox-gateway`.
@@ -1434,7 +1485,8 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   `{"detail", "error"}` — the mechanistic chunks in Q4 come from the
   denial aggregator, not the HTTP surface. The per-sandbox setting keys
   `agent_policy_proposals_enabled` and `proposal_approval_mode` are real
-  (both null/unspecified by default).
+  (both null/unspecified by default). Superseded on 0.1.10: the surface
+  is still absent with the settings enabled (§ OpenShell 0.1.10, #283).
 - **Prover 0.1.5 needs homogeneous network rule sets.** Identical
   fs-only boundaries and one rest rule with explicit allow rules verify
   `within_boundary`; any boundary mixing an inspected rest endpoint with

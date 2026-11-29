@@ -14,8 +14,11 @@
   outside `/api`, `/term`, `/assets`; hashed `assets/*` are `immutable`, everything else `no-cache`; an
   absent dir disables it. Unknown routes return `{ error: { code: 'route_not_found', … } }`. Health is
   `GET /api/health`.
-- `@ai-openshell/sdk` runtime imports live ONLY in `src/gateway/`
-  (single integration point; other modules import SDK types only).
+- `src/gateway/` is the only **SDK runtime connection** (client
+  construction, RPCs; ADR-008 item 3). The `SdkError` class may be
+  imported wherever a facade error is classified
+  (`admin/shared-registry-routes.ts`: `not_found` → 400) — that import
+  opens no connection. Everything else imports SDK types only.
 - Tests use `fastify.inject` (in-memory, no sockets) — never start a
   server in a test (the one exception is `term.test.ts`, which
   legitimately needs a real HTTP+WS server to exercise the upgrade
@@ -32,7 +35,8 @@
 - Module layout (`docs/architecture/overview.md`
   § Backend modules): `gateway/`, `db/` (pool, `migrations/*.sql`,
   stores), `auth/`, `agents/`, `policy/`, `credentials/`, `term/`,
-  `admin/`, plus `ops/` (the dev-install operator CLI, below). The Phase 0–2 modules
+  `admin/`, `kube/` (the single Kubernetes REST seam, #185), plus `ops/`
+  (the dev-install operator CLI, below). The Phase 0–2 modules
   (repositories, git fetch flow, sandbox routes, legacy terminal) are retired as of
   #83; `launch/templates.ts` itself went in #80 (ADR-014 amended: there is no gateway workload
   template anymore — every agent sandbox is created inline,

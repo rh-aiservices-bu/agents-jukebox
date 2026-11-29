@@ -28,8 +28,12 @@ hide.
    `<workspace>\n<name>\n<url>`, UUIDv5-formatted. The same logical
    clone always produces the same id *and* the same payload; a changed
    payload implies a different id.
-3. **Structural GatewayClient facade**: the only module importing
-   `@ai-openshell/sdk` at runtime is `apps/backend/src/gateway/`.
+3. **Structural GatewayClient facade**: the only module opening an
+   OpenShell SDK *runtime connection* is `apps/backend/src/gateway/`.
+   The SDK's error class is not part of that connection: `SdkError` may
+   be imported wherever a facade error is classified
+   (`admin/shared-registry-routes.ts` maps `not_found` to 400), because
+   importing the class opens no client.
    The raw `createSandbox` RPC (the curated `createFromTemplate` has
    no `requestId` — S6) is wrapped and rethrown through the SDK's own
    `fromConnect`, so every rejection is an `SdkError` with a string

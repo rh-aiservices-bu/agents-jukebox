@@ -10,10 +10,25 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- docs: the M19-a wrap-up sync — `status.md` rewritten for the
+  branch-complete milestone (the six merged issue rows, the checkpoint-1
+  live evidence, #283 blocking #249/#112, #282, the next steps and the
+  debt); `lessons.md` gains the 0.1.10 advisor-absent fact (#283), the
+  device-login/gateway-restart fact, the admin-group mapper fact (#282),
+  the admission-default qualifiers and corrected `gateway/client.ts`
+  line citations; `api.md`'s 0.1.5 probe verdicts are marked not
+  re-verified on 0.1.10; `deployment.md` marks the sandbox runtime image
+  as the chart's built-in default, not an observation; ADR-007 (console
+  client mode), ADR-008 (SDK scoping) and ADR-009 (defaults) carry
+  dated corrections; `overview.md`, `apps/backend/AGENTS.md` and
+  `agent-profile.md` gain the `kube/` module and the accurate
+  SDK-import rule; the boundary-reviewer agent and the CLI runbook
+  (`providers.md`) are corrected (M19-a wrap-up sync).
 - infrastructure: `infra/dev-install` can make the console OIDC client
   confidential (`CONSOLE_CLIENT_CONFIDENTIAL=true`, opt-in, default
   `false`), so the backend's `client_secret_basic` reserved-character path
-  is exercised against a real Keycloak instead of only in unit tests. The
+  can be exercised against a real Keycloak instead of only in unit tests
+  (the flag-on live rows are the milestone's deploy row). The
   `realm` step flips `agents-jukebox-console` to `publicClient: false` at
   reconcile time (the tracked realm template keeps the public default),
   ensures Secret `agents-jukebox-console-client`/`client-secret` — 64
@@ -175,7 +190,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   per-caller mutation admission ceiling to `10_000`
   (`[openshell.gateway] mutation_admission_limit_per_caller`, written as
   the nested map the 0.1.10 chart requires — a dotted scalar top-level
-  key fails the render; the gateway default stays `1000`) in both
+  key fails the render; the gateway's upstream-documented default stays
+  `1000`) in both
   gateway values branches. The console calls the gateway as ONE service
   principal, so every user's create/start/stop spends the same bucket;
   the higher value buys headroom for one dev cluster and does not fix
@@ -193,7 +209,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   again shortly" on both sides: an admitted but unresolved operation never
   expires (ADR-009), so the backend body and the SPA's lifecycle and
   approved-rule copy say a retry will not help until the operation resolves
-  (#148, M19-a).
+  (#148, M19-a). The in-memory agent store also frees `sandbox_name` when a
+  row is deleted (the unique index's cascade mirror), so a re-seeded fixture
+  id can be re-created instead of failing with `AgentSandboxNameTakenError`.
 - gateway facade: `GatewayClient.stopSandbox` / `startSandbox` now require
   the caller's at-most-once `requestId` instead of deriving one from
   workspace + sandbox name. The `deterministicStopRequestId` /
@@ -228,9 +246,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `openshell-client-tls` trust anchor), ADR-008, a dated ADR-013
   amendment and the agent profile. The pulled 0.1.10 chart lints and
   renders with both `_write_gateway_values` outputs and with the escaped
-  OIDC `--set` form (offline render gate). The dev-cluster upgrade to
-  gateway 0.1.10 with the SDK-0.1.10 console image is checkpoint 1 of the
-  milestone.
+  OIDC `--set` form (offline render gate). The dev cluster now runs
+  gateway 0.1.10 (chart rev 3), and the SDK-0.1.10 console image passed
+  the four-leg live check (login, create/start, `/term`, stop) plus
+  invariants 1/2/6 at checkpoint 1 (2026-11-28).
 - backend/platform: the control-char predicate, the two hand-rolled Kubernetes
   REST clients and the six route error handlers are deduplicated — one shared
   `hasControlChar` (`packages/shared`), one `apps/backend/src/kube/request.ts`
@@ -368,10 +387,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
-- tests: the in-memory agent store now frees `sandbox_name` when a row is
-  deleted (the unique index's cascade mirror), so a re-seeded fixture id can
-  be re-created instead of failing with `AgentSandboxNameTakenError`
-  (#148, M19-a).
 - dev: `turbo.json`'s `dev` task now passes the exported `DATABASE_*`,
   `AUTH_*` and `OPENSHELL_*` variables plus `PORT`, `LOG_LEVEL` and
   `VITE_*` through turbo's `passThroughEnv` (dry-run verified with turbo
