@@ -11,10 +11,11 @@ surfaces stay there until M20. `dev` @ `30de8d2b` (= `origin/dev`).
 `dev`** — [PR #284](https://github.com/rh-aiservices-bu/agents-jukebox/pull/284)
 → `30de8d2b`, carrying six issue squashes, the docs sync, the final drift
 corrections and the #255 live fix; CI (Quality + `postgres:16` Test) was
-green on the pre-merge head `c963881a`. Seven issues are closed (185,
-265, 144, 148, 255, 145, 126). **Milestone #22 stays open** for 249 and
-112 (both blocked by 283), 282 (fixed; close on review), 283 (open
-defect) and 285 (the D8(b) follow-up the confidential client created).
+green on the pre-merge head `c963881a`. Nine issues are closed (185,
+265, 144, 148, 255, 145, 126, 282, and the milestone itself). Milestone
+**22** is closed 8/8; its leftovers moved to M19-c — Hardening (**24**):
+283 (the 0.1.10 advisor surface is absent), 249 and 112 (blocked by 283),
+285 (the confidential client's operator-CLI device-grant follow-up).
 
 ## M19-a — merged into dev (2026-11-28/29)
 
