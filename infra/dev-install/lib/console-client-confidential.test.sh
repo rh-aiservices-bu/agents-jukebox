@@ -21,7 +21,11 @@
 # 6. the secret-free `verify` assertion, both as a unit matrix and through
 #    step_verify, that a Keycloak client-read failure returns 1 instead
 #    of dying (report-all convention), and that it is inert with the flag
-#    off.
+#    off;
+# 7. the fail-closed guards added after the 2026-11-29 review: a failing
+#    client read dies before the secret endpoint, an apply-time empty
+#    read dies before writing an empty Secret, and a failed console
+#    restart is fatal instead of leaving the old mounted secret live.
 #
 # Secret handling: this test never prints a secret. The Kubernetes Secret
 # is represented by its raw bytes in $CASE/secret.raw (and its base64
@@ -109,12 +113,33 @@ oc() {
       esac
       ;;
     create)
-      cat >"$CASE/secret.raw"
+      # Client-side dry-run like `oc create ... --dry-run=client -o
+      # json`: emit a manifest from stdin without touching the "cluster"
+      # state. The key name comes from --from-file=<key>=/dev/stdin.
+      local arg key="" value
+      for arg in "$@"; do
+        case "$arg" in
+          --from-file=*)
+            key="${arg#--from-file=}"
+            key="${key%%=*}"
+            ;;
+        esac
+      done
+      value=$(base64 < /dev/stdin | tr -d '\n')
       printf 'create\n' >>"$CASE/calls.log"
-      printf 'kind: Secret\n'
+      printf '{"kind":"Secret","data":{"%s":"%s"}}\n' "$key" "$value"
       ;;
     apply)
-      cat >/dev/null
+      # `oc apply -f -`: write the manifest's decoded value to the
+      # file-backed cluster state; an empty stream is the real oc error.
+      local manifest value
+      manifest=$(cat)
+      if [ -z "$manifest" ]; then
+        printf 'error: no objects passed to apply\n' >&2
+        return 1
+      fi
+      value=$(printf '%s\n' "$manifest" | jq -r '.data["client-secret"] // ""')
+      printf '%s' "$value" | base64 -d >"$CASE/secret.raw"
       printf 'apply\n' >>"$CASE/calls.log"
       ;;
     logs)
@@ -122,7 +147,15 @@ oc() {
       ;;
     rollout)
       case "${2:-}" in
-        restart) printf 'restart\n' >>"$CASE/calls.log" ;;
+        restart)
+          # $CASE/rollout-fails simulates a failed restart (API/RBAC/
+          # transient): the sync must treat that as fatal.
+          if [ -f "$CASE/rollout-fails" ]; then
+            printf 'error: unable to restart deployment\n' >&2
+            return 1
+          fi
+          printf 'restart\n' >>"$CASE/calls.log"
+          ;;
         status) : ;;
       esac
       ;;
@@ -139,13 +172,31 @@ oc() {
 # PUT on the secret endpoint records the call and fails: RHBK answers
 # 404, and the recipe must never push a value into Keycloak again.
 kc_api() {
-  local method="$1" path="$2"
+  local method="$1" path="$2" gets fail_after
   shift 2
   case "$method $path" in
     "GET /clients/cid")
+      # $CASE/kc-get-fails simulates a transient client-read failure.
+      if [ -f "$CASE/kc-get-fails" ]; then
+        printf 'kc_api: transient client read failure\n' >&2
+        return 22
+      fi
       printf '{"id":"cid","publicClient":%s}\n' "$(cat "$CASE/kc-public" 2>/dev/null || printf 'false')"
       ;;
     "GET /clients/cid/client-secret")
+      # Count secret-endpoint GETs; $CASE/kc-secret-fail-after=N makes
+      # GET N+1 and later fail, simulating a read that breaks after an
+      # earlier validation read already succeeded.
+      gets=$(cat "$CASE/kc-secret-gets" 2>/dev/null || printf '0')
+      gets=$((gets + 1))
+      printf '%s' "$gets" >"$CASE/kc-secret-gets"
+      if [ -f "$CASE/kc-secret-fail-after" ]; then
+        fail_after=$(cat "$CASE/kc-secret-fail-after")
+        if [ "$gets" -gt "$fail_after" ]; then
+          printf 'kc_api: transient secret read failure\n' >&2
+          return 22
+        fi
+      fi
       [ -f "$CASE/kc-secret" ] || return 22
       jq -Rs '{type:"secret", value:.}' <"$CASE/kc-secret"
       ;;
@@ -258,8 +309,9 @@ posts=$(grep -c '^post$' "$CASE/calls.log" 2>/dev/null || true)
 if [ "$status" -ne 0 ] &&
   printf '%s' "$err" | grep -qF 'install.sh: error: client agents-jukebox-console is still public; it has no client secret' &&
   ! printf '%s' "$err" | grep -qF 'curl:' &&
-  [ "${posts:-0}" = "0" ] && [ ! -f "$CASE/secret.raw" ]; then
-  ok "public client: clear die naming publicClient, no rotate, no Secret write"
+  [ "${posts:-0}" = "0" ] && [ ! -f "$CASE/secret.raw" ] &&
+  [ ! -f "$CASE/kc-secret-gets" ]; then
+  ok "public client: clear die naming publicClient, no secret-endpoint read, no rotate, no Secret write"
 else
   bad "public client did not die with the clear message (status=$status)"
 fi
@@ -563,6 +615,84 @@ if [ "$status" -eq 0 ] && ! grep -q 'verify failed' "$CASE/err"; then
   ok "step_verify flag off never consults the confidential assertion"
 else
   bad "step_verify flag off consulted the confidential assertion (status=$status)"
+fi
+
+# --- case 8: fail-closed guards (review 255b) -------------------------------
+
+# A transient client-read failure dies with the read-specific message and
+# never reaches the secret endpoint.
+reset_case
+touch "$CASE/kc-get-fails"
+status=0
+err=$( ( _realm_sync_console_client_secret cid ) 2>&1 >/dev/null ) || status=$?
+if [ "$status" -ne 0 ] &&
+  printf '%s' "$err" | grep -qF 'install.sh: error: failed to read client agents-jukebox-console while syncing its secret' &&
+  [ ! -f "$CASE/kc-secret-gets" ] &&
+  [ ! -f "$CASE/secret.raw" ]; then
+  ok "guard: a failing client read dies with the read message before any secret read or write"
+else
+  bad "guard: a failing client read did not die as expected (status=$status)"
+fi
+
+# A read that breaks after the initial validation (the cmp already ran
+# and found drift) must die at the apply-time validation instead of
+# calling secret_apply with nothing, which would patch the Secret to an
+# empty value.
+reset_case
+printf '%s' 'keycloak-issued-secret-1001' >"$CASE/kc-secret"
+printf '%s' 'stale-secret-0002' >"$CASE/secret.raw"
+touch "$CASE/deploy-mounts"
+printf '2' >"$CASE/kc-secret-fail-after"
+status=0
+err=$( ( _realm_sync_console_client_secret cid ) 2>&1 >/dev/null ) || status=$?
+if [ "$status" -ne 0 ] &&
+  printf '%s' "$err" | grep -qF 'install.sh: error: could not read a non-empty client secret from Keycloak; refusing to write Secret agents-jukebox-console-client/client-secret' &&
+  cmp -s "$CASE/secret.raw" <(printf '%s' 'stale-secret-0002') &&
+  [ ! -f "$CASE/calls.log" ]; then
+  ok "guard: an apply-time empty read dies before secret_apply writes an empty Secret"
+else
+  bad "guard: apply-time empty read wrote or misbehaved (status=$status)"
+fi
+
+# Even if the apply-time read fails after its own validation succeeded,
+# secret_apply's manifest guard must stop the empty value at the
+# create->apply boundary: the dry-run create runs (it logs) but the
+# apply stage never does, so the stored Secret keeps its old bytes.
+reset_case
+printf '%s' 'keycloak-issued-secret-1001' >"$CASE/kc-secret"
+printf '%s' 'stale-secret-0002' >"$CASE/secret.raw"
+touch "$CASE/deploy-mounts"
+printf '3' >"$CASE/kc-secret-fail-after"
+status=0
+err=$( ( _realm_sync_console_client_secret cid ) 2>&1 >/dev/null ) || status=$?
+creates=$(grep -c '^create$' "$CASE/calls.log" 2>/dev/null || true)
+applies=$(grep -c '^apply$' "$CASE/calls.log" 2>/dev/null || true)
+if [ "$status" -ne 0 ] &&
+  printf '%s' "$err" | grep -qF 'install.sh: error: failed to write Secret agents-jukebox-console-client/client-secret from the Keycloak client secret' &&
+  [ "${creates:-0}" = "1" ] && [ "${applies:-0}" = "0" ] &&
+  cmp -s "$CASE/secret.raw" <(printf '%s' 'stale-secret-0002'); then
+  ok "guard: secret_apply refuses an empty manifest, so a last-moment read failure cannot write an empty Secret"
+else
+  bad "guard: empty manifest reached apply (status=$status, creates=${creates:-0}, applies=${applies:-0})"
+fi
+
+# A failed console restart after a changed Secret is fatal: the sync runs
+# in step_realm's errexit-suppressed tree, so it needs its own guard or
+# it reports success while the pod keeps the old mounted secret.
+reset_case
+printf '%s' 'keycloak-issued-secret-1001' >"$CASE/kc-secret"
+printf '%s' 'stale-secret-0002' >"$CASE/secret.raw"
+touch "$CASE/deploy-mounts" "$CASE/rollout-fails"
+status=0
+err=$( ( _realm_sync_console_client_secret cid ) 2>&1 >/dev/null ) || status=$?
+applies=$(grep -c '^apply$' "$CASE/calls.log" 2>/dev/null || true)
+if [ "$status" -ne 0 ] &&
+  printf '%s' "$err" | grep -qF 'install.sh: error: failed to restart the console after syncing its client secret' &&
+  [ "${applies:-0}" = "1" ] &&
+  ! printf '%s' "$err" | grep -qF 'console client secret synced from Keycloak'; then
+  ok "guard: a failed console restart dies after the patch instead of reporting success"
+else
+  bad "guard: failed console restart was not fatal (status=$status, applies=${applies:-0})"
 fi
 
 exit "$fail"

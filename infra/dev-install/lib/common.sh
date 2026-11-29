@@ -459,16 +459,27 @@ rand_secret() {
 }
 
 # Creates/updates a single-key Secret from this function's own stdin.
-# `oc create ... --dry-run=client -o yaml | oc apply -f -` means the value
-# only ever exists as pipe bytes between two `oc` processes: never a shell
-# variable, never argv, never a file. For multi-key secrets, do not use this
-# helper — build the `oc create secret generic ... --from-file=k=<(...)`
-# command directly with one process substitution per key (ADR-014).
+# `oc create ... --dry-run=client -o json | jq -e <non-empty data> |
+# oc apply -f -` means the value only ever exists as pipe bytes between
+# the oc/jq processes: never a shell variable, never argv, never a file.
+# The jq stage refuses a manifest whose data key is empty, so a caller
+# whose stdin read failed (the GET behind a pipeline can die after a
+# validation read) aborts before the apply stage can write an empty
+# value — `oc apply` then receives no objects and fails. For multi-key
+# secrets, do not use this helper — build the `oc create secret generic
+# ... --from-file=k=<(...)` command directly with one process
+# substitution per key (ADR-014).
 secret_apply() {
   local name="$1" key="$2"
   oc -n "$NS" create secret generic "$name" \
     --from-file="${key}=/dev/stdin" \
-    --dry-run=client -o yaml |
+    --dry-run=client -o json |
+    jq -e --arg k "$key" '
+      if (.data[$k] // "") | strings | length > 0
+      then .
+      else error("refusing to apply an empty Secret value")
+      end
+    ' |
     oc -n "$NS" apply -f -
 }
 
@@ -484,7 +495,12 @@ _restart_console_if_mounting_client_secret() {
   mounted=$(oc -n "$NS" get deploy agents-jukebox-console \
     -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="AUTH_CLIENT_SECRET_PATH")].name}' 2>/dev/null) || true
   [ -n "$mounted" ] || return 0
-  oc -n "$NS" rollout restart deploy/agents-jukebox-console
+  # Its only caller runs inside step_realm's errexit-suppressed `if`
+  # tree, so a failed restart must be fatal here or the install reports
+  # success while logins keep failing against the old mounted secret
+  # (review 255b M2).
+  oc -n "$NS" rollout restart deploy/agents-jukebox-console ||
+    die "failed to restart the console after syncing its client secret"
 }
 
 # --- helm converge ------------------------------------------------------------
