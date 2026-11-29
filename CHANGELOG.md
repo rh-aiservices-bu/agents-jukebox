@@ -10,6 +10,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- docs: the #295 egress preflight and known-limit note — `AGENTS.md`
+  § Verification now requires the egress preflight before any live row
+  that claims network works, and `deployment.md` gains § Sandbox egress:
+  on OpenShell 0.1.10 with a node kernel < 6.4 no sandbox can open an
+  outbound TCP connection (rustix auxv panic → `EIO` on an allowed host
+  and on `policy.local`), with the probe commands and the root-cause
+  chain (upstream c944adf5 / #5251 calling `clock_ticks_per_second`;
+  `v0.1.11-pre.2` ships the same code). Filed upstream as
+  ai-openshell/openshell#6069.
 - docs: the #283 reality-check spike (`spikes/S17-policy-advisor-0.1.10.md`)
   — the policy-advisor surface cannot be enabled on this cluster on
   OpenShell 0.1.10: no chart key exists (the setting is the only switch),

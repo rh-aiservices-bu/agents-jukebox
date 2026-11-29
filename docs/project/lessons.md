@@ -711,6 +711,15 @@ tarball); anything the source cannot settle is marked as a probe.
   leg that needs network (M19-b harnesses, #268 egress rows) is gated on
   an upstream fix or a ≥ 6.4 node kernel** — the M19-a four legs passed
   without egress, which is why this surfaced only at #283.
+  Pinpointed 2026-11-29: the panic starts in 0.1.10's identity resolver —
+  `start_time_ms` calls `rustix::param::clock_ticks_per_second()`
+  (`crates/openshell-binary-identity/src/lib.rs`, added by upstream
+  c944adf5 / #5251; absent in 0.1.5–0.1.9) on the broker thread, and
+  rustix's `init_auxv` panics when `PR_GET_AUXV` (≥ 6.4) is missing and
+  `/proc/self/auxv` cannot be opened. #5231 moves identity work off the
+  broker thread but keeps the call, and `v0.1.11-pre.2` carries identical
+  broker and identity code — neither is the fix. Filed upstream
+  2026-11-29 as ai-openshell/openshell#6069.
 - **Mutation replay / admission** — 0.1.9 adds
   `mutation_admission_limit_per_caller` (range 1 … 1 000 000) and
   `mutation_replay_window_seconds` as `[openshell.gateway]` keys. The

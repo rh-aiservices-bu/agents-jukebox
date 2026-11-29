@@ -60,6 +60,11 @@ task needs, don't guess.
   (gate commands: `CONTRIBUTING.md` § Quality gate). Live check: a
   Keycloak login, a launch through the API, then `/term` over a
   WebSocket; one sandbox at a time, and no deletes in unattended runs.
+  Any live row that claims network works starts with the **egress
+  preflight** in `docs/architecture/deployment.md` § Sandbox egress
+  (#295): a `connect()` failure there (present limit: OpenShell 0.1.10
+  with a node kernel below 6.4) invalidates the row — never record it as
+  passed.
 - Never pipe a test, build or dev command into `head` (or anything
   else that exits before the command does): send the output to a file
   under `logs/` and `grep`/`tail` that. The closed pipe leaves the run
