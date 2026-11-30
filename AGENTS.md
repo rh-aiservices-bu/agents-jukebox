@@ -84,6 +84,14 @@ task needs, don't guess.
 - Per-area `AGENTS.md` files (`apps/frontend/`, `apps/backend/`) hold
   only that area's specifics; keep this file lean — derivable content
   moves to docs.
+- **Parallel sessions:** sessions sharing this checkout coordinate through
+  `/workspace/logs/session-bus/` — **absolute paths only**, since a
+  worktree's own `logs/` is a different directory. Read
+  [`docs/development/parallel-sessions.md`](docs/development/parallel-sessions.md)
+  before running a heavy gate while another session is active: CPU lock,
+  shared test database, live-cluster lock, message bus, merge claim. The
+  CPU-lock line is restated in every subagent brief. Never merge to `dev`
+  without the owner.
 
 <!-- markdownlint-disable MD025 -- turbo-managed block below, re-added automatically -->
 
