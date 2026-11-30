@@ -1004,11 +1004,66 @@ describe('kept volumes routes (#143)', () => {
       await seedRow(store, STRANGER.sub, 'theirs');
       const res = await withSession(app, OWNER)({ method: 'GET', url: '/api/kept-volumes' });
       expect(res.statusCode).toBe(200);
-      expect(res.json()).toEqual({ volumes: [expect.objectContaining({ pvcName: own })] });
+      expect(res.json()).toEqual({
+        volumes: [expect.objectContaining({ pvcName: own })],
+        truncated: false,
+      });
       // No admin branch on the owner list: an admin sees their own (none).
       const asAdmin = await withSession(app, ADMIN)({ method: 'GET', url: '/api/kept-volumes' });
       expect(asAdmin.statusCode).toBe(200);
-      expect(asAdmin.json()).toEqual({ volumes: [] });
+      expect(asAdmin.json()).toEqual({ volumes: [], truncated: false });
+      const anon = await app.inject({ method: 'GET', url: '/api/kept-volumes' });
+      expect(anon.statusCode).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GET /api/kept-volumes: ?limit= under/at/over the cap, exact truncated, 400/401', async () => {
+    const { store, app } = await setupKept();
+    try {
+      const first = await seedRow(store, OWNER.sub, 'first');
+      const second = await seedRow(store, OWNER.sub, 'second');
+      await seedRow(store, STRANGER.sub, 'theirs');
+
+      // Under the cap: every own row, newest first, not truncated.
+      const under = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: '/api/kept-volumes?limit=5' });
+      expect(under.statusCode).toBe(200);
+      expect(under.json().volumes.map((v: { pvcName: string }) => v.pvcName)).toEqual([
+        second,
+        first,
+      ]);
+      expect(under.json().truncated).toBe(false);
+
+      // Exactly at the cap: the list is complete, so no notice.
+      const atCap = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: '/api/kept-volumes?limit=2' });
+      expect(atCap.statusCode).toBe(200);
+      expect(atCap.json().volumes).toHaveLength(2);
+      expect(atCap.json().truncated).toBe(false);
+
+      // One over the cap: exactly `limit` entries and truncated exactly.
+      const over = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: '/api/kept-volumes?limit=1' });
+      expect(over.statusCode).toBe(200);
+      expect(over.json().volumes).toHaveLength(1);
+      expect(over.json().volumes[0].pvcName).toBe(second);
+      expect(over.json().truncated).toBe(true);
+
+      const bad = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: '/api/kept-volumes?limit=abc' });
+      expect(bad.statusCode).toBe(400);
+      expectErrorBody(bad.json(), 'invalid_limit');
+
       const anon = await app.inject({ method: 'GET', url: '/api/kept-volumes' });
       expect(anon.statusCode).toBe(401);
     } finally {

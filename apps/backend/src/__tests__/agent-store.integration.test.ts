@@ -808,7 +808,7 @@ describeWithDatabase('agent store (integration)', () => {
       });
     });
 
-    it('count/list are owner-scoped and ordered; listAll truncates; delete reports the row', async () => {
+    it('count/list are owner-scoped and ordered; both lists truncate; delete reports the row', async () => {
       await withAgentsDb(async (pool) => {
         const first = keptRow({ ownerSub: 'alice', agentName: 'first' });
         const second = keptRow({ ownerSub: 'alice', agentName: 'second' });
@@ -826,9 +826,14 @@ describeWithDatabase('agent store (integration)', () => {
         await expect(countKeptVolumes(pool, 'alice', `agent-${randomUUID()}`)).resolves.toBe(2);
         await expect(countKeptVolumes(pool, 'bob', other.pvcName)).resolves.toBe(0);
         // Newest first (recorded order: second after first).
-        await expect(listKeptVolumes(pool, 'alice')).resolves.toMatchObject([
+        await expect(listKeptVolumes(pool, 'alice', 10)).resolves.toMatchObject([
           { pvcName: second.pvcName },
           { pvcName: first.pvcName },
+        ]);
+        // #251 — the owner list is bounded like the admin list: more rows
+        // than the limit yields exactly `limit` rows, newest first.
+        await expect(listKeptVolumes(pool, 'alice', 1)).resolves.toMatchObject([
+          { pvcName: second.pvcName },
         ]);
         await expect(listAllKeptVolumes(pool, 2)).resolves.toHaveLength(2);
         await expect(listAllKeptVolumes(pool, 10)).resolves.toHaveLength(3);

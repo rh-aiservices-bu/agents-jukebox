@@ -420,12 +420,13 @@ export function createMemoryAgentStore(opts?: {
       });
     },
 
-    async listKeptVolumes(ownerSub) {
+    async listKeptVolumes(ownerSub, limit) {
       return [...keptVolumes.values()]
         .filter((row) => row.ownerSub === ownerSub)
         .sort((a, b) =>
           a.keptAt === b.keptAt ? (a.pvcName < b.pvcName ? -1 : 1) : a.keptAt < b.keptAt ? 1 : -1,
         )
+        .slice(0, limit)
         .map((row) => ({ ...row }));
     },
 

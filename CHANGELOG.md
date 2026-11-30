@@ -461,6 +461,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   (`infra/dev-install/lib/chart-values-schema.test.sh`) covers a valid
   block plus the body-limit floor, a non-integer timeout, `port=0` and a
   non-hostname host (#308, M19-b).
+- kept volumes: `GET /api/kept-volumes` is bounded like the other lists
+  (#251, M19-c) — `?limit=` goes through the shared list parser (default
+  and clamp `AGENTS_LIST_MAX` = 500; anything that is not a positive
+  integer → 400 `invalid_limit`), the response carries `truncated: true`
+  exactly when more of the caller's rows exist than fit in one list, and
+  the owner page renders that notice instead of silently cutting the
+  ledger. The store read bounds the query (`LIMIT limit + 1`) so a ledger
+  at the 10 000 `maxKeptVolumesPerUser` ceiling can no longer return every
+  row in one response; the admin list, ordering and authorization are
+  unchanged.
 - dev-install: `install.sh verify` detects a stale
   `agents-jukebox-console-client` Secret — with
   `CONSOLE_CLIENT_CONFIDENTIAL=true` it now compares the Secret

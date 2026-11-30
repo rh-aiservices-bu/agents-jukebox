@@ -92,6 +92,8 @@ export async function deleteAgent(id: string, deleteData: boolean): Promise<void
 
 // #143 — kept volumes: the caller's own list (any session), the admin list
 // across owners, and the by-name purge (owner or admin; the backend gate).
+// Both lists are bounded by the backend (`?limit=`, default AGENTS_LIST_MAX)
+// and carry `truncated: true` when more rows exist than fit (#251).
 export function getKeptVolumes(): Promise<KeptVolumeListResponse> {
   return apiJson<KeptVolumeListResponse>(keptVolumesPath());
 }

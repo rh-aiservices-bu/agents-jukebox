@@ -68,10 +68,14 @@ export async function recordKeptVolume(db: Queryable, input: RecordKeptVolumeInp
   );
 }
 
-export async function listKeptVolumes(db: Queryable, ownerSub: string): Promise<KeptVolume[]> {
+export async function listKeptVolumes(
+  db: Queryable,
+  ownerSub: string,
+  limit: number,
+): Promise<KeptVolume[]> {
   const r = await db.query<KeptVolumeRow>(
-    'SELECT * FROM agent_kept_volumes WHERE owner_sub = $1 ORDER BY kept_at DESC, pvc_name',
-    [ownerSub],
+    'SELECT * FROM agent_kept_volumes WHERE owner_sub = $1 ORDER BY kept_at DESC, pvc_name LIMIT $2',
+    [ownerSub, limit],
   );
   return r.rows.map(toKeptVolume);
 }

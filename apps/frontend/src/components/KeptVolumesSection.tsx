@@ -61,7 +61,7 @@ export function KeptVolumesSection({ mode }: { mode: 'owner' | 'admin' }) {
         const res = mode === 'admin' ? await getAdminKeptVolumes() : await getKeptVolumes();
         if (!cancelled) {
           setVolumes(res.volumes);
-          setTruncated(res.truncated === true);
+          setTruncated(res.truncated);
         }
       } catch (err) {
         if (!cancelled) {

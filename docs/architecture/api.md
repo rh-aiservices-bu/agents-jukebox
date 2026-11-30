@@ -703,14 +703,22 @@ sub, newest first. An admin sees their own rows here too; the cross-owner
 list is `GET /api/admin/kept-volumes`.
 
 Success: 200 `KeptVolumeListResponse` (`packages/shared/src/agents.ts`):
-`{ volumes: KeptVolume[] }` — each `{ pvcName, agentId, agentName,
-ownerSub, keptAt }`. `agentName` is the name the agent had at deletion (a
-label, not a key); there is no size. Volumes kept before this version
-have no ledger row and are not listed. A volume whose PVC was deleted out
-of band keeps its row, stays listed and holds a slot until purged;
-purging frees the slot without touching a PVC.
+`{ volumes: KeptVolume[], truncated }` — each volume `{ pvcName, agentId,
+agentName, ownerSub, keptAt }`. `agentName` is the name the agent had at
+deletion (a label, not a key); there is no size. Volumes kept before this
+version have no ledger row and are not listed. A volume whose PVC was
+deleted out of band keeps its row, stays listed and holds a slot until
+purged; purging frees the slot without touching a PVC.
 
-Errors: 401; 500.
+`?limit=` goes through the shared list parser (default and clamp
+`AGENTS_LIST_MAX` = 500; anything that is not a positive integer → 400
+`invalid_limit`); the route reads `limit + 1` rows so `truncated` is exact
+— `truncated: true` means more of the caller's rows exist than fit in this
+list, and the owner page shows that notice instead of a silent cut. There
+is NO offset or cursor — a second page is never fetchable; the cap is a
+load bound, not a browsing surface (#251).
+
+Errors: 401; 400 `invalid_limit`; 500.
 
 ### `DELETE /api/kept-volumes/:pvcName` (#143)
 

@@ -92,7 +92,7 @@ export interface AgentStore {
   // failed attempt wrote for this agent's PVC must not wedge its retry.
   countKeptVolumes(ownerSub: string, excludePvcName?: string): Promise<number>;
   recordKeptVolume(input: RecordKeptVolumeInput): Promise<void>;
-  listKeptVolumes(ownerSub: string): Promise<KeptVolume[]>;
+  listKeptVolumes(ownerSub: string, limit: number): Promise<KeptVolume[]>;
   listAllKeptVolumes(limit: number): Promise<KeptVolume[]>;
   getKeptVolume(pvcName: string): Promise<KeptVolume | undefined>;
   deleteKeptVolume(pvcName: string): Promise<boolean>;
@@ -168,7 +168,7 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     deleteAgent: (id) => deleteAgent(db, id),
     countKeptVolumes: (ownerSub, excludePvcName) => countKeptVolumes(db, ownerSub, excludePvcName),
     recordKeptVolume: (input) => recordKeptVolume(db, input),
-    listKeptVolumes: (ownerSub) => listKeptVolumes(db, ownerSub),
+    listKeptVolumes: (ownerSub, limit) => listKeptVolumes(db, ownerSub, limit),
     listAllKeptVolumes: (limit) => listAllKeptVolumes(db, limit),
     getKeptVolume: (pvcName) => getKeptVolume(db, pvcName),
     deleteKeptVolume: (pvcName) => deleteKeptVolume(db, pvcName),
