@@ -24,11 +24,15 @@
 #    flow, and the flag-on missing-Secret guard that refuses an
 #    out-of-order `console`) with no secret value ever in the values file;
 # 7. the secret-free `verify` assertion, both as a unit matrix (web
-#    confidential, Secret key present, public console client still
-#    public, and an empty `[]` client list reported as a lookup failure
-#    rather than a wrong flag) and through step_verify, that a Keycloak
-#    client-read failure returns 1 instead of dying (report-all
-#    convention), and that it is inert with the flag off;
+#    confidential, Secret key present, the Secret byte-equal to the web
+#    client's CURRENT Keycloak secret — a stale Secret fails naming
+#    `install.sh realm console` (#300), an unreadable Keycloak secret is
+#    a distinct "could not read" failure, the public console client
+#    still public, and an empty `[]` client list reported as a lookup
+#    failure rather than a wrong flag) and through step_verify, that a
+#    Keycloak client-read failure returns 1 instead of dying (report-all
+#    convention), that verify never rotates (no POST/PUT), and that it is
+#    inert with the flag off (no Keycloak call at all);
 # 8. the fail-closed guards added after the 2026-11-29 review: a failing
 #    client read dies before the secret endpoint, an apply-time empty
 #    read dies before writing an empty Secret, and a failed console
@@ -582,6 +586,13 @@ else
 fi
 
 # --- case 7: the secret-free verify assertion -------------------------------
+#
+# Four assertions: the web client is confidential, the Secret key exists,
+# the Secret is byte-equal to the web client's CURRENT Keycloak secret
+# (#300 — stale detected, unreadable distinguished, never rotated), and
+# the public console client is still public. The stubs serve the web
+# client's list entry as id `web`, its secret from $CASE/kc-secret, and
+# record any PUT/POST so "verify never rotates" is an observation.
 
 verify_unit_case() {
   local STUB_WEB_PUBLIC="$1" STUB_CONSOLE_PUBLIC="$2"
@@ -591,8 +602,8 @@ verify_unit_case() {
     kc_token() { KC_TOKEN="stub-token"; }
     # shellcheck disable=SC2329
     kc_api() {
-      case "$2" in
-        '/clients?clientId=agents-jukebox-console-web')
+      case "$1 $2" in
+        'GET /clients?clientId=agents-jukebox-console-web')
           # $3 replaces the list body; a 200 answer of `[]` is the
           # unknown-client case (lookup failure, not a wrong flag).
           if [ -n "$STUB_WEB_LIST" ]; then
@@ -601,7 +612,22 @@ verify_unit_case() {
             printf '[{"id":"web","publicClient":%s}]\n' "$STUB_WEB_PUBLIC"
           fi
           ;;
-        '/clients?clientId=agents-jukebox-console')
+        'GET /clients/web/client-secret')
+          # The web client's Keycloak-held secret; absent = the endpoint
+          # 404s (an unreadable value, distinct from a stale Secret).
+          [ -f "$CASE/kc-secret" ] || return 22
+          jq -Rs '{value:.}' <"$CASE/kc-secret"
+          ;;
+        'PUT /clients/web/client-secret')
+          # Recorded so a verify-time rotation would be observed.
+          printf 'put\n' >>"$CASE/calls.log"
+          return 22
+          ;;
+        'POST /clients/web/client-secret')
+          printf 'post\n' >>"$CASE/calls.log"
+          return 22
+          ;;
+        'GET /clients?clientId=agents-jukebox-console')
           if [ -n "$STUB_CONSOLE_LIST" ]; then
             printf '%s\n' "$STUB_CONSOLE_LIST"
           else
@@ -628,10 +654,14 @@ fi
 
 reset_case
 printf '%s' 'fixture-client-secret-0003' >"$CASE/secret.raw"
+cp -- "$CASE/secret.raw" "$CASE/kc-secret"
 status=0
 verify_unit_case false true >"$CASE/out" 2>"$CASE/err" || status=$?
-if [ "$status" -eq 0 ]; then
-  ok "verify unit: web confidential + console public + Secret present returns 0"
+if [ "$status" -eq 0 ] &&
+  ! grep -qF 'stale' "$CASE/err" &&
+  [ ! -f "$CASE/calls.log" ] &&
+  ! grep -qF 'fixture-client-secret-0003' "$CASE/out" "$CASE/err"; then
+  ok "verify unit: web confidential + console public + Secret byte-equal to Keycloak returns 0, no rotation"
 else
   bad "verify unit: healthy state returned $status"
 fi
@@ -648,6 +678,7 @@ fi
 
 reset_case
 printf '%s' 'fixture-client-secret-0003' >"$CASE/secret.raw"
+cp -- "$CASE/secret.raw" "$CASE/kc-secret"
 status=0
 verify_unit_case false false >"$CASE/out" 2>"$CASE/err" || status=$?
 if [ "$status" -eq 1 ] &&
@@ -676,6 +707,7 @@ fi
 # The console client's read gets the same distinction.
 reset_case
 printf '%s' 'fixture-client-secret-0003' >"$CASE/secret.raw"
+cp -- "$CASE/secret.raw" "$CASE/kc-secret"
 status=0
 verify_unit_case false true '' '[]' >"$CASE/out" 2>"$CASE/err" || status=$?
 if [ "$status" -eq 1 ] &&
@@ -685,6 +717,70 @@ if [ "$status" -eq 1 ] &&
   ok "verify unit: an empty console client list is a lookup failure (could not read), not a wrong flag"
 else
   bad "verify unit: empty console client list did not report a lookup failure (status=$status)"
+fi
+
+# #300 — a Secret left by an earlier install holds the wrong bytes. It
+# must fail naming the owner step, never print either value, and never
+# rotate (no POST/PUT: `realm` owns the write).
+reset_case
+printf '%s' 'stale-secret-0002' >"$CASE/secret.raw"
+printf '%s' 'keycloak-issued-secret-1001' >"$CASE/kc-secret"
+status=0
+verify_unit_case false true >"$CASE/out" 2>"$CASE/err" || status=$?
+if [ "$status" -eq 1 ] &&
+  grep -qF 'verify: Secret agents-jukebox-console-client/client-secret is stale' "$CASE/err" &&
+  grep -qF 'install.sh realm console' "$CASE/err" &&
+  ! grep -qF 'stale-secret-0002' "$CASE/out" "$CASE/err" &&
+  ! grep -qF 'keycloak-issued-secret-1001' "$CASE/out" "$CASE/err" &&
+  ! grep -qxE 'post|put' "$CASE/calls.log" 2>/dev/null; then
+  ok "verify unit: a Secret holding another value fails as stale, names 'install.sh realm console', never prints either secret, never rotates"
+else
+  bad "verify unit: stale Secret misbehaved (status=$status)"
+fi
+
+# The staleness assertion runs before the public-console-client check
+# (the spec'd order), so a stale Secret is reported as stale even when
+# the console client is also wrong.
+reset_case
+printf '%s' 'stale-secret-0002' >"$CASE/secret.raw"
+printf '%s' 'keycloak-issued-secret-1001' >"$CASE/kc-secret"
+status=0
+verify_unit_case false false >"$CASE/out" 2>"$CASE/err" || status=$?
+if [ "$status" -eq 1 ] &&
+  grep -qF 'is stale' "$CASE/err" &&
+  ! grep -qF 'is not public' "$CASE/err"; then
+  ok "verify unit: the staleness check runs before the public-console-client check"
+else
+  bad "verify unit: staleness ordering misbehaved (status=$status)"
+fi
+
+# An unreadable Keycloak secret (endpoint 404s, or reads back empty) is
+# its own failure, not "stale": the Secret may well be correct.
+reset_case
+printf '%s' 'fixture-client-secret-0003' >"$CASE/secret.raw"
+status=0
+verify_unit_case false true >"$CASE/out" 2>"$CASE/err" || status=$?
+if [ "$status" -eq 1 ] &&
+  grep -qF 'verify: could not read the client secret of agents-jukebox-console-web from Keycloak' "$CASE/err" &&
+  ! grep -qF 'is stale' "$CASE/err" &&
+  ! grep -qF 'install.sh: error:' "$CASE/err"; then
+  ok "verify unit: a missing Keycloak secret reports 'could not read the client secret', not staleness"
+else
+  bad "verify unit: missing Keycloak secret misreported (status=$status)"
+fi
+
+reset_case
+printf '%s' 'fixture-client-secret-0003' >"$CASE/secret.raw"
+: >"$CASE/kc-secret"
+status=0
+verify_unit_case false true >"$CASE/out" 2>"$CASE/err" || status=$?
+if [ "$status" -eq 1 ] &&
+  grep -qF 'verify: could not read the client secret of agents-jukebox-console-web from Keycloak' "$CASE/err" &&
+  ! grep -qF 'is stale' "$CASE/err" &&
+  ! grep -qxE 'post|put' "$CASE/calls.log" 2>/dev/null; then
+  ok "verify unit: an empty Keycloak secret is unreadable (not stale) and is never rotated by verify"
+else
+  bad "verify unit: empty Keycloak secret misreported (status=$status)"
 fi
 
 # A client-read failure must return 1 (the caller appends it to failures[])
@@ -720,14 +816,30 @@ verify_step_case() {
     # shellcheck disable=SC2329
     ops_status() { return 0; }
     # shellcheck disable=SC2329
-    kc_token() { KC_TOKEN="stub-token"; }
+    kc_token() {
+      printf 'token\n' >>"$CASE/kc-calls.marker"
+      KC_TOKEN="stub-token"
+    }
     # shellcheck disable=SC2329
     kc_api() {
-      case "$2" in
-        '/clients?clientId=agents-jukebox-console-web')
+      printf '%s %s\n' "$1" "$2" >>"$CASE/kc-calls.marker"
+      case "$1 $2" in
+        'GET /clients?clientId=agents-jukebox-console-web')
           printf '[{"id":"web","publicClient":%s}]\n' "$STUB_WEB_PUBLIC"
           ;;
-        '/clients?clientId=agents-jukebox-console')
+        'GET /clients/web/client-secret')
+          [ -f "$CASE/kc-secret" ] || return 22
+          jq -Rs '{value:.}' <"$CASE/kc-secret"
+          ;;
+        'PUT /clients/web/client-secret')
+          printf 'put\n' >>"$CASE/calls.log"
+          return 22
+          ;;
+        'POST /clients/web/client-secret')
+          printf 'post\n' >>"$CASE/calls.log"
+          return 22
+          ;;
+        'GET /clients?clientId=agents-jukebox-console')
           printf '[{"id":"cid","publicClient":%s}]\n' "$STUB_CONSOLE_PUBLIC"
           ;;
         *) return 22 ;;
@@ -776,12 +888,34 @@ fi
 
 reset_case
 printf '%s' 'fixture-client-secret-0003' >"$CASE/secret.raw"
+cp -- "$CASE/secret.raw" "$CASE/kc-secret"
 status=0
 verify_step_case true false true >"$CASE/out" 2>"$CASE/err" || status=$?
-if [ "$status" -eq 0 ] && ! grep -q 'verify failed' "$CASE/err"; then
-  ok "step_verify flag on + web confidential + console public + Secret present passes"
+if [ "$status" -eq 0 ] && ! grep -q 'verify failed' "$CASE/err" &&
+  [ ! -f "$CASE/calls.log" ] &&
+  ! grep -qxE 'post|put' "$CASE/calls.log" 2>/dev/null; then
+  ok "step_verify flag on + web confidential + console public + Secret byte-equal passes, nothing rotated"
 else
   bad "step_verify flag on + healthy state failed (status=$status)"
+fi
+
+# #300 at the step level: a stale Secret is a verify failure, and the
+# aggregate message names the owner step.
+reset_case
+printf '%s' 'stale-secret-0002' >"$CASE/secret.raw"
+printf '%s' 'keycloak-issued-secret-1001' >"$CASE/kc-secret"
+status=0
+verify_step_case true false true >"$CASE/out" 2>"$CASE/err" || status=$?
+if [ "$status" -eq 1 ] &&
+  grep -qF 'verify: Secret agents-jukebox-console-client/client-secret is stale' "$CASE/err" &&
+  grep -qF 'byte-equal to the web client' "$CASE/err" &&
+  grep -qF "install.sh realm console" "$CASE/err" &&
+  ! grep -qF 'stale-secret-0002' "$CASE/out" "$CASE/err" &&
+  ! grep -qF 'keycloak-issued-secret-1001' "$CASE/out" "$CASE/err" &&
+  ! grep -qxE 'post|put' "$CASE/calls.log" 2>/dev/null; then
+  ok "step_verify flag on + stale Secret fails with the aggregate message naming 'install.sh realm console', never prints either value"
+else
+  bad "step_verify flag on + stale Secret misbehaved (status=$status)"
 fi
 
 reset_case
@@ -797,10 +931,11 @@ fi
 reset_case
 status=0
 verify_step_case false true false >"$CASE/out" 2>"$CASE/err" || status=$?
-if [ "$status" -eq 0 ] && ! grep -q 'verify failed' "$CASE/err"; then
-  ok "step_verify flag off never consults the confidential assertion"
+if [ "$status" -eq 0 ] && ! grep -q 'verify failed' "$CASE/err" &&
+  [ ! -f "$CASE/kc-calls.marker" ]; then
+  ok "step_verify flag off makes no Keycloak call and never consults the confidential assertion"
 else
-  bad "step_verify flag off consulted the confidential assertion (status=$status)"
+  bad "step_verify flag off consulted the confidential assertion or called Keycloak (status=$status)"
 fi
 
 # --- case 8: fail-closed guards (review 255b) -------------------------------
