@@ -125,6 +125,24 @@ describe('refreshCredentialProfiles', () => {
     expect(warns).toHaveLength(0);
   });
 
+  // #302 — a proxy-enabled deployment's ccbox credential is drifted from
+  // the pre-#302 /v1/** composition and converges to /maas/v1/**.
+  it('composes the deployment endpoint path when provided', async () => {
+    const gateway = createFakeCredentialGateway();
+    const proxied = row();
+    gateway.liveProfiles.push({ ...desiredLive(proxied, 2n), displayName: 'pre-302' });
+    const { deps } = makeDeps(gateway, [proxied], {
+      endpointPathFor: (harness) => (harness === 'ccbox' ? '/maas/v1/**' : '/v1/**'),
+    });
+
+    const report = await refreshCredentialProfiles(deps);
+
+    expect(report.updated).toEqual([proxied.providerName]);
+    expect(gateway.updates[0]?.profile.endpoints.map((endpoint) => endpoint.path)).toEqual([
+      '/maas/v1/**',
+    ]);
+  });
+
   it('leaves a content-equal profile untouched and never writes a non-aj profile', async () => {
     const gateway = createFakeCredentialGateway();
     const inSync = row();

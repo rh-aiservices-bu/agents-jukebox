@@ -86,6 +86,12 @@ export interface CredentialRouteDeps {
   // `networkGlobalAllow` precedent): a forgotten wiring compiles nowhere.
   // 0 = the cap is disabled (the limits.ts 0-semantics).
   credentialMaxPerAgent: number;
+  // #302 — the endpoint path a relayed credential's profile grants for one
+  // harness, derived from the deployment's MaaS Anthropic base
+  // (`relayEndpointPath`). Optional: absent = `/v1/**`, the pre-#302
+  // composition (DB-free test apps). Production wires it from the
+  // shared-env ConfigMap read at boot.
+  endpointPathFor?: (harness: Harness) => string;
 }
 
 export const CREDENTIAL_BODY_MAX_BYTES = 64 * 1024;
@@ -155,6 +161,7 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
     networkGlobalAllow,
     networkCeiling,
     credentialMaxPerAgent,
+    endpointPathFor,
   } = deps;
   // #176 — the same compiled-in default as the agent DELETE/config PUT
   // (`AgentRouteDeps.lockWaitMs` in agents/routes.ts); production wires
@@ -201,6 +208,7 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
             envVar: row.envVar,
             hosts: row.hosts,
             profileTemplate,
+            endpointPath: endpointPathFor?.(lookup.agent.harness),
           });
           const liveProfile = liveById.get(desired.profile.id);
           return {
@@ -333,6 +341,7 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
               envVar: fields.envVar,
               hosts: fields.hosts,
               profileTemplate: harnessRow?.profileTemplate ?? null,
+              endpointPath: endpointPathFor?.(lookup.agent.harness),
             });
             if (regenerated.templateIgnored) {
               req.log.warn(

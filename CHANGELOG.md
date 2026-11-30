@@ -449,6 +449,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix: relayed ccbox credentials follow the deployment's MaaS Anthropic
+  base (#302, M19-b) — the credential relay now composes each endpoint's
+  path from the shared env's `JUKEBOX_ANTHROPIC_BASE_URL` (read once at
+  console boot): `/maas/v1/**` when the opt-in translating proxy is
+  enabled, `/v1/**` otherwise, so a ccbox credential created through the
+  console is no longer denied at connect time by the proxy's path scope.
+  The other four harnesses stay byte-identical, a catalog profile
+  template's own `endpoints[].path` still wins, and
+  `ops/cli.js credential-profiles` composes the same value (and fails
+  rather than converging with the wrong path). The console snapshots the
+  ConfigMap at boot and fails its start when the ConfigMap is absent or
+  unreadable, instead of silently composing `/v1/**`; a hand-edited key
+  keeps that snapshot until the next start. An existing ccbox
+  credential shows `needsReEntry` until it is re-entered or converged.
+  Unit evidence only — the live row is deferred on the #295 egress
+  preflight.
 - dev-install: `install.sh verify` detects a stale
   `agents-jukebox-console-client` Secret — with
   `CONSOLE_CLIENT_CONFIDENTIAL=true` it now compares the Secret

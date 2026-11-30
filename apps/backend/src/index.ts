@@ -1,3 +1,4 @@
+import type { Harness } from '@agents-jukebox/shared';
 import {
   bindHarnessStore,
   bindNetworkPolicyStore,
@@ -48,6 +49,7 @@ import {
   verifyConnection,
 } from './db/index.js';
 import { createGatewayClient } from './gateway/client.js';
+import { relayEndpointPath } from './launch/inference-env.js';
 import { buildLoggerOptions, resolveLogLevel } from './logging.js';
 import {
   ceilingStateFromRow,
@@ -204,6 +206,21 @@ async function run(): Promise<void> {
     sharedRegistry: sharedRegistryStore,
     lockWaitMs: agentLockConfig.lockWaitMs,
   });
+  // #302 — the relayed-credential endpoint path follows the deployment's
+  // MaaS Anthropic base. The chart computes `JUKEBOX_ANTHROPIC_BASE_URL`
+  // from `maasProxy.host`, so it changes only with a Helm upgrade — and
+  // that upgrade rolls this Deployment, so the boot snapshot is the value
+  // the chart computed at roll time. Sandboxes read the ConfigMap per
+  // create (`readSharedEnv` in the runtime), so a HAND edit changes sandbox
+  // env immediately while this generation's credential path (and its
+  // needsReEntry marker) stays stale until the next console start — a
+  // connect-time deny, never a wider grant (deployment.md § MaaS Anthropic
+  // proxy). `requireConfigMap` makes an absent ConfigMap a boot failure
+  // instead of silently composing `/v1/**`; any other failed read throws
+  // too (a miswired Role must not silently compose the wrong path).
+  const credentialSharedEnv = await readSharedEnv(config, undefined, { requireConfigMap: true });
+  const credentialEndpointPathFor = (harness: Harness): string =>
+    relayEndpointPath(harness, credentialSharedEnv);
   const app = await createApp({
     term: { gateway, config },
     agents: {
@@ -229,6 +246,8 @@ async function run(): Promise<void> {
         gateway,
         // #184 — the per-agent credential cap (0 = disabled).
         credentialMaxPerAgent: config.credentialMaxPerAgent,
+        // #302 — ccbox `/maas/v1/**` when the translating proxy is on.
+        endpointPathFor: credentialEndpointPathFor,
       },
       // #90 — the create-path enabled guard and the credential relay's
       // profile-template read.
@@ -285,6 +304,8 @@ async function run(): Promise<void> {
           gateway,
           rows: await credentialStore.listForHarness(harness),
           templateFor: () => profileTemplate,
+          // #302 — the same path the create and needs-re-entry paths use.
+          endpointPathFor: credentialEndpointPathFor,
           bumpConfigVersion: (agentId) => agentStore.bumpConfigVersion(agentId),
           log,
         }),

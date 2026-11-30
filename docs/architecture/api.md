@@ -1001,7 +1001,12 @@ from the request's hosts, `bearer`/`authorization` auth style), imports
 it platform-scoped, creates the workspace-scoped provider with the
 value, and stores only `{name, provider_name, hosts, env_var}` in
 `agent_credentials` — the value is never a column, never in a log line
-(a scrubber test enforces it), never in any response. The row is
+(a scrubber test enforces it), never in any response. Each endpoint is
+`port 443` on the requested host with the deployment's API path:
+`/v1/**` by default, and for ccbox the path of the shared env's
+`JUKEBOX_ANTHROPIC_BASE_URL` (`/maas/v1/**` when the translating proxy
+is enabled, #302) — the console reads that ConfigMap once at boot, and a
+catalog profile template's own `endpoints[].path` still wins. The row is
 inserted before the gateway calls; any provider failure compensates
 (provider → profile → row) and answers a fixed 502. The write bumps
 `config_version` so `restartRequired` becomes true until the agent is

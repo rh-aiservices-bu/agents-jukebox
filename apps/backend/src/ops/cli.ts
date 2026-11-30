@@ -1,5 +1,5 @@
 import type { Harness, HarnessProfileTemplate } from '@agents-jukebox/shared';
-
+import type { BackendConfig } from '../config.js';
 import { loadConfig } from '../config.js';
 import {
   bumpAgentConfigVersion,
@@ -11,6 +11,8 @@ import {
   loadDatabaseConfig,
 } from '../db/index.js';
 import { createGatewayClient, type GatewayClient, type ProfileInit } from '../gateway/client.js';
+import { relayEndpointPath } from '../launch/inference-env.js';
+import { readSharedEnv } from '../shared-env.js';
 import { printIds, runCredentialProfilesCommand } from './credential-profiles.js';
 import { deleteOrphanCandidates, relayExclusionSet, selectOrphanedRelayNames } from './orphans.js';
 import { checkPlatformProfiles, ensurePlatformProfiles, toProfileInit } from './profiles.js';
@@ -178,7 +180,13 @@ async function runOrphans(args: readonly string[], gateway: GatewayClient): Prom
  * Prints ids and counts to stdout and the refresh's ids-only warnings to
  * stderr; exit 1 when any profile failed.
  */
-async function runCredentialProfiles(gateway: GatewayClient): Promise<void> {
+async function runCredentialProfiles(gateway: GatewayClient, config: BackendConfig): Promise<void> {
+  // #302 — the relayed-credential endpoint path must be the SAME composition
+  // the console uses, or this repair would converge a proxy-enabled
+  // deployment's ccbox credentials back onto `/v1/**`. Any read failure is
+  // fatal here, an absent ConfigMap included (`requireConfigMap`): silently
+  // repairing with the wrong path is worse than not repairing.
+  const sharedEnv = await readSharedEnv(config, undefined, { requireConfigMap: true });
   const pool = createPool(loadDatabaseConfig(process.env));
   try {
     const [rows, harnessRows] = await Promise.all([
@@ -193,6 +201,7 @@ async function runCredentialProfiles(gateway: GatewayClient): Promise<void> {
       gateway,
       rows,
       templates,
+      endpointPathFor: (harness) => relayEndpointPath(harness, sharedEnv),
       bumpConfigVersion: (agentId) => bumpAgentConfigVersion(pool, agentId),
       print: (line) => console.log(line),
       warn: (line) => console.error(line),
@@ -223,7 +232,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'credential-profiles') {
-    await runCredentialProfiles(gateway);
+    await runCredentialProfiles(gateway, config);
     return;
   }
   if (command === 'profiles') {
