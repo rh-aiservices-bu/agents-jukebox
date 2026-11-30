@@ -166,10 +166,12 @@ console's own ServiceAccount namespace — leave it unset.
 ### `agentLimits.*` (#139, #143)
 
 Both values are integers `0..10000` (`0` = no bound), as is the DB-only
-`maxRunningAgentsPerUser` in the same singleton. The chart has no values
-schema and no per-key guard here, so an out-of-range value still renders;
-the backend's env loader and dev-install both reject it at boot (the same
-enforcement posture as `agentLimits.maxPerUser` — #139).
+`maxRunningAgentsPerUser` in the same singleton. The chart's
+`infra/helm/agents-jukebox/values.schema.json` validates both keys at
+render (#253): a non-integer, negative or above-`10000` value fails
+`helm template`/`helm upgrade` naming the key and the range before anything
+is applied. The backend's env loader and dev-install still reject an
+out-of-range value at boot — the schema just fails the deploy earlier.
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
