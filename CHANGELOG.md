@@ -449,6 +449,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix: cxbox runs codex with its inner sandbox disabled (#119, M19-b) —
+  the codex shim passes `-c sandbox_mode=danger-full-access`, because
+  codex's bubblewrap sandbox cannot start inside an OpenShell sandbox
+  and logged a startup warning; the OpenShell filesystem/network policy
+  is the boundary (AGENTS.md invariants 1/2), so the inner sandbox only
+  duplicated it. Approval prompts (`approval_policy`) are unchanged. The
+  issue's `CODEX_MANAGED_PACKAGE_ROOT` lead is closed: the npm launcher
+  overwrites that variable with its own package root. Unit evidence on
+  the shim; the live row (a sandbox start with no bubblewrap warning)
+  is deferred until a console image with the shim is deployed.
 - dev-install: `install.sh verify` detects a stale
   `agents-jukebox-console-client` Secret — with
   `CONSOLE_CLIENT_CONFIDENTIAL=true` it now compares the Secret
