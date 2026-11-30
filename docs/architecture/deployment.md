@@ -1189,8 +1189,15 @@ its § Manual acceptance. `install.sh verify` covers the automated checks
 (pods Ready, Route admitted, gateway OIDC log line, `/api/health` 200,
 `/api/ready` 200 (readiness: the DB answers, #182), `/api/auth/me` 401,
 `/api/auth/login` 302 to the realm, profiles
-6/6). The recipe was trialled end to end on a fresh namespace
-in 2026-10 (#118, PR #127; `docs/project/status.md`).
+6/6). With `CONSOLE_CLIENT_CONFIDENTIAL=true` it also asserts, secret-free,
+that `agents-jukebox-console-web` is confidential (`publicClient=false`),
+that Secret `agents-jukebox-console-client` has its `client-secret` key and
+holds the web client's **current** Keycloak secret — compared byte-for-byte
+through pipes and never printed, so a Secret left behind by an earlier
+install fails the step naming `install.sh realm console` (the step that owns
+the value) — and that `agents-jukebox-console` is still public for the
+`openshell` CLI device grant. The recipe was trialled end to end on a fresh
+namespace in 2026-10 (#118, PR #127; `docs/project/status.md`).
 
 Checks the README does not list, worth doing on a new cluster:
 

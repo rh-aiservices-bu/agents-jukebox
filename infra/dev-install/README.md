@@ -151,8 +151,10 @@ With the flag `true`:
   plus `console.auth.clientSecret.{secretName,secretKey}`, so the chart
   mounts the Secret and the backend authenticates with HTTP Basic.
 - `verify` asserts, secret-free, that the web client is confidential,
-  that the Secret key exists, and that `agents-jukebox-console` is still
-  public.
+  that the Secret key exists, that it holds the web client's **current**
+  Keycloak secret (byte-for-byte — a Secret left behind by an earlier
+  install fails naming `install.sh realm console`, the step that owns
+  the value), and that `agents-jukebox-console` is still public.
 
 Order matters: `realm` must run before `console` because it owns the
 Secret — use `./install.sh realm console`, or `all`; between the two a
@@ -192,9 +194,11 @@ gateway log shows OIDC enabled, `/api/health` is 200, `/api/auth/me` is
 `./install.sh` never talks to the gateway's SDK directly). With
 `CONSOLE_CLIENT_CONFIDENTIAL=true` it also asserts, secret-free, that
 `agents-jukebox-console-web` is confidential (`publicClient=false`),
-that Secret `agents-jukebox-console-client` has its `client-secret` key,
-and that `agents-jukebox-console` is still public for the CLI device
-grant.
+that Secret `agents-jukebox-console-client` has its `client-secret` key
+**and holds the web client's current Keycloak secret** (compared
+byte-for-byte through pipes, never printed — a stale Secret from an
+earlier install fails naming `install.sh realm console`), and that
+`agents-jukebox-console` is still public for the CLI device grant.
 It exits 1 and lists everything outstanding if anything is off.
 
 On an install from before #80, the gateway still holds the six retired
