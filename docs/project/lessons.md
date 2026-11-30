@@ -1166,7 +1166,7 @@ facade, run inside the backend pod):
   minute and a plain start retry went 202 → `running`; #224). The
   console classifies it as 409 `agent_busy` and never deletes the Pod —
   the console Role holds no `pods delete`
-  (`infra/helm/agents-jukebox/templates/console-role.yaml:11-22`).
+  (`infra/helm/agents-jukebox/templates/console-role.yaml:8-31`).
 
 From the 0.1.4 / 0.1.5 release notes, documented, not yet observed
 here: restricted-PSS install with `pkiInitJob.securityContext`;

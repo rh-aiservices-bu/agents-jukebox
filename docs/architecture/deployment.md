@@ -32,6 +32,18 @@ One namespace `$NS` holds:
   Values live under `console.*`; a stale `backend.*`/`frontend.*` overlay
   fails the render.
 
+Cluster-scoped, installed by the charts but not held in `$NS`:
+
+- the gateway chart's `ClusterRole`/`ClusterRoleBinding`
+  `openshell-node-reader-$NS` (creating them needs the cluster-admin
+  grant in § Prerequisites);
+- the console chart's `ValidatingAdmissionPolicy` +
+  `ValidatingAdmissionPolicyBinding`
+  `<release>-<namespace>-console-pvc-guard` (the console's PVC write
+  boundary, #256; the name carries the namespace because a cluster-scoped
+  object cannot be per-namespace, so two releases in two namespaces never
+  collide).
+
 Traffic:
 
 - browser → Route → console;
@@ -47,7 +59,21 @@ Traffic:
 - console → Kubernetes API (`get` on the shared-env ConfigMap;
   `get`/`create`/`delete`/`patch` on `persistentvolumeclaims` in the
   release namespace for the per-agent volumes, #79 — see
-  `console-role.yaml`).
+  `console-role.yaml`). The PVC **writes** are bounded by admission, not by
+  RBAC: the cluster-scoped ValidatingAdmissionPolicy +
+  ValidatingAdmissionPolicyBinding `<release>-<namespace>-console-pvc-guard`
+  (#256), bound to the release namespace and matching exactly this release's
+  console ServiceAccount, denies every create/update/delete
+  (`failurePolicy: Fail`, action `Deny`) unless the claim is named `agent-*`
+  and carries the `agents-jukebox.io/agent` label — on DELETE the existing
+  object is checked, so the agent and kept-volume deletes are unaffected,
+  while `data-<release>-postgresql-0` and the gateway's `openshell-data-*`
+  claims are out of reach. What it does not close: `get` stays
+  namespace-wide (agent names are dynamic and the admin shared-volume
+  registration reads an arbitrary claim name; RBAC cannot name-scope
+  either), so a compromised console can still READ PVC metadata; and
+  `create` cannot be name-scoped in RBAC, which is why the Role's verbs are
+  unchanged.
 
 Mounted Secrets (file paths, invariant 3 — never a value):
 
@@ -391,6 +417,16 @@ and a retry succeeds.
   (`openshell-node-reader-$NS`, see
   [§ Fresh-cluster gotchas](#fresh-cluster-gotchas)); a project-admin
   alone fails that step with `Forbidden`.
+- **Kubernetes ≥ 1.30** (OpenShift 4.17 or newer): the chart ships a
+  cluster-scoped `ValidatingAdmissionPolicy` +
+  `ValidatingAdmissionPolicyBinding` (the console's PVC write boundary,
+  #256), which need the GA `admissionregistration.k8s.io/v1` API
+  (ValidatingAdmissionPolicy is stable since Kubernetes 1.30). They are
+  cluster-scoped, so the cluster-admin grant above covers creating,
+  updating and deleting them; a namespace `admin` alone does not. On an
+  older API server the render still succeeds and the install fails when
+  the objects are submitted (`no matches for kind`). Everything else in
+  the chart is namespace-scoped.
 - **CLI tools**, on whichever machine runs `install.sh`: `oc`, `helm`
   ≥ 3.14, `jq`, `yq` (v4), `curl`, `base64`, `sha256sum`.
   `install.sh check` lists anything missing. `shellcheck` is a CI-only
@@ -694,6 +730,44 @@ default stays the public `agents-jukebox-console` (flag off renders it
 with no `clientSecret`). The chart already mounts the Secret at
 `/etc/agents-jukebox-auth/client-secret` and sets
 `AUTH_CLIENT_SECRET_PATH`.
+
+#### PVC write boundary — read back the type check
+
+The chart's console PVC write boundary (§ Console topology) is a
+cluster-scoped `ValidatingAdmissionPolicy` +
+`ValidatingAdmissionPolicyBinding` named
+`<release>-<namespace>-console-pvc-guard` (the chart's `fullname` is the
+release name, so the documented install renders
+`agents-jukebox-$NS-console-pvc-guard` and `…-binding`). The API server
+type-checks the policy's CEL when it stores the object; a type error does
+**not** fail the install — the policy is stored and enforced
+(`failurePolicy: Fail`), so a broken expression denies every console PVC
+write, agent and kept-volume deletes included. After every
+install/upgrade read the warnings back:
+
+```sh
+kubectl get validatingadmissionpolicy \
+  "agents-jukebox-$NS-console-pvc-guard" \
+  -o jsonpath='{.status.typeChecking.expressionWarnings}{"\n"}'
+```
+
+An empty result means the expression typed cleanly and the policy
+enforces the intended shape. Any warning means the policy may deny every
+console PVC write: immediately correct the expression and — to restore
+console PVC writes without waiting for a fixed chart — remove the guard's
+two objects, which the next install renders again:
+
+```sh
+kubectl delete validatingadmissionpolicybinding \
+  "agents-jukebox-$NS-console-pvc-guard-binding"
+kubectl delete validatingadmissionpolicy \
+  "agents-jukebox-$NS-console-pvc-guard"
+```
+
+Then re-install the fixed chart (`install.sh console`). Removing and
+recreating these objects is an admin cluster-scoped action (the
+cluster-admin grant in § Prerequisites); a namespace `admin` cannot do
+it.
 
 ### 9. Providers (user-only, never scripted)
 

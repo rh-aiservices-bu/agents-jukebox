@@ -17,6 +17,13 @@ rules:
   # `list`: nothing in the backend lists PVCs, and granting it would let
   # a compromised console enumerate every PVC in the namespace
   # (least privilege, round-1 security/boundary review).
+  # #256: the WRITE boundary is the console-pvc-guard
+  # ValidatingAdmissionPolicy (console-pvc-guard.yaml), not this Role —
+  # it denies every create/update/delete by this ServiceAccount that is
+  # not an `agent-` name carrying `agents-jukebox.io/agent`. The verbs
+  # stay because create cannot be name-scoped in RBAC; `get` stays
+  # namespace-wide and is the accepted residual (dynamic agent names +
+  # shared-volume registration; RBAC cannot name-scope unknown names).
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
     verbs: ["get", "create", "delete", "patch"]

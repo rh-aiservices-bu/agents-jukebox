@@ -248,6 +248,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- security: the console's PVC write boundary is now admission, not RBAC
+  (#256, M19-c) — the chart ships a cluster-scoped
+  `ValidatingAdmissionPolicy` + `ValidatingAdmissionPolicyBinding`
+  `<release>-<namespace>-console-pvc-guard` (`failurePolicy: Fail`, action
+  `Deny`, unconditional: no value, no toggle) that matches only this
+  release's console ServiceAccount in the release namespace, so every PVC
+  `CREATE`/`UPDATE`/`DELETE` by that account is refused unless the claim is
+  named `agent-*` and carries the `agents-jukebox.io/agent` label (on DELETE
+  the existing object is checked, so the orphan relabel and the kept-volume
+  purge are unaffected). The database's `data-<release>-postgresql-0` and
+  the gateway's claims are out of a compromised console's reach;
+  `console-role.yaml` keeps its verbs (`create` cannot be name-scoped in
+  RBAC) and `get` stays namespace-wide as the documented residual. New
+  offline test `infra/dev-install/lib/chart-console-pvc-guard.test.sh`;
+  requires Kubernetes ≥ 1.30 (`admissionregistration.k8s.io/v1` GA), and
+  `helm rollback`/`uninstall` remove both objects.
 - infrastructure: `infra/dev-install` raises the OpenShell gateway's
   per-caller mutation admission ceiling to `10_000`
   (`[openshell.gateway] mutation_admission_limit_per_caller`, written as

@@ -725,10 +725,12 @@ Errors: 401; 400 `invalid_limit`; 500.
 Who: the row's owner or an administrator — the target is a LEDGER ROW, not
 an agent, so `loadAgentForUser` does not apply. The `:pvcName` must be a
 canonical `agent-<uuid>` name; the route refuses anything else before any
-database or Kubernetes call, and `volumes.remove`'s own
-`assertAgentVolumeName` is the second (and only remaining) barrier between
-a stored string and a namespace-wide PVC `DELETE`. The console Role has no
-PVC `list` and this route never gains one.
+database or Kubernetes call, `volumes.remove`'s own
+`assertAgentVolumeName` is the second barrier between a stored string and a
+PVC `DELETE`, and the chart's `console-pvc-guard` ValidatingAdmissionPolicy
+(#256) is the third: it refuses any PVC write by the console ServiceAccount
+that is not an `agent-` name carrying the `agents-jukebox.io/agent` label.
+The console Role has no PVC `list` and this route never gains one.
 
 Order: the PVC is deleted first (through the same primitive the agent
 delete uses), then the ledger row. A Kubernetes failure keeps the row and
