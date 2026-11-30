@@ -110,6 +110,53 @@ M8 item 8.7, #83); an upgraded install keeps it orphaned until an
 operator deletes it, see
 [§ Upgrading a release that rendered `repos-pvc`](#upgrading-a-release-that-rendered-repos-pvc).
 
+## Console security headers (#266)
+
+Two layers, each owning what only it can set:
+
+| Layer | Header(s) | Where |
+|---|---|---|
+| Router (edge TLS) | `Strict-Transport-Security: max-age=31536000` | Route annotation `haproxy.router.openshift.io/hsts_header`, `templates/route.yaml` |
+| Console backend | `Content-Security-Policy`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` | one app-wide Fastify `onSend` hook (`apps/backend/src/security-headers.ts`) on every reply: `/api/*`, the SPA document, `/assets/*` and the unified 404 |
+
+HSTS belongs to the router because the Route terminates TLS and the console
+serves plain HTTP behind it — a browser ignores HSTS received over HTTP.
+`max-age=31536000` only: the Route host is router-assigned under the cluster's
+shared `*.apps` wildcard (`spec.host` stays omitted for the Keycloak redirect
+pattern), so `includeSubDomains` would push the policy onto sub-hosts of a
+cluster-assigned name this chart does not own, and `preload` is an effectively
+irreversible submission to the browsers' preload lists that would outlive the
+release. Neither is a value: like `spec.tls.termination`, this is a fixed
+policy, not an operator knob.
+
+The CSP is console-scoped, not a generic one:
+
+`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
+img-src 'self' data:; font-src 'self' data:; connect-src 'self';
+object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none';
+form-action 'self'`
+
+- `script-src 'self'`: the Vite build emits one external module script; the
+  app has no inline script and no `eval`/`new Function`.
+- `style-src 'unsafe-inline'`: xterm injects `<style>` elements at runtime and
+  both xterm and PatternFly set inline style attributes. There is no nonce —
+  the document is a static file, and a style nonce would make `'unsafe-inline'`
+  ignored, breaking the terminal.
+- `connect-src 'self'`: every API call is a same-origin `fetch`; the terminal
+  socket is `wss://<route-host>/term/<id>`, i.e. the same origin.
+- `frame-ancestors 'none'` with `X-Frame-Options: DENY` as the legacy
+  companion; `base-uri 'none'` (no `<base>`), `form-action 'self'` (no forms;
+  login is a top-level navigation), `object-src`/`frame-src 'none'`.
+- No `report-uri`/`report-to` and no collector; violations are read from the
+  browser devtools console in the #266 browser row.
+
+Issue #113 (a harness web UI proxied under the console origin) must ship its own
+per-path policy for that surface; do not widen this console policy for it.
+
+Development is unaffected: `pnpm dev` serves the SPA from Vite (5173, no CSP
+header) and proxies `/api` and `/term/` to the backend (`apps/frontend/vite.config.ts`);
+the header ships with the single image that serves `apps/frontend/dist`.
+
 ## MaaS Anthropic proxy (#230)
 
 OPT-IN, default OFF. vLLM's Anthropic-compatible route rejects Claude

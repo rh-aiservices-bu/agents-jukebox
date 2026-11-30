@@ -10,6 +10,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- security: the console now sends `Content-Security-Policy` (console-scoped:
+  `script-src 'self'`; `'unsafe-inline'` only for styles, which xterm's
+  runtime `<style>` injection and the inline style attributes require;
+  same-origin `connect-src` for `/api` and the `/term` websocket),
+  `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and
+  `X-Frame-Options: DENY` on every reply — API, SPA document, `/assets` and
+  the unified 404 — through one app-wide Fastify `onSend` hook
+  (`apps/backend/src/security-headers.ts`, no new dependency, no nonce, no
+  report endpoint), and the console Route sets
+  `haproxy.router.openshift.io/hsts_header: max-age=31536000` at the edge
+  (no `includeSubDomains`/`preload`: cluster-assigned host, irreversible
+  preload). The CSP is console-scoped so #113's proxied harness UI can be
+  scoped per path instead of widening this one. Unit evidence only: the
+  browser row (SPA + terminal, both themes, zero CSP violations) is
+  owner/deploy-run (#266, M19-c).
 - feat: the opt-in MaaS Anthropic translating proxy (#230, M19-b) — a
   second Deployment of the console image (`apps/backend/dist/maas-proxy.js`,
   no Dockerfile change) that serves exactly `GET /health` and
