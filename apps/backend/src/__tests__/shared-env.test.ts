@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { type BackendConfig, DEFAULT_HARNESS_CATALOG, DEFAULT_PROVIDERS } from '../config.js';
+import {
+  type BackendConfig,
+  DEFAULT_HARNESS_CATALOG,
+  DEFAULT_PROVIDERS,
+  DEFAULT_STATIC_DIR,
+} from '../config.js';
 import { readSharedEnv, type SharedEnvRequest } from '../shared-env.js';
 
 // The two SA credential file PATHS `readSharedEnv` forwards through the
@@ -20,6 +25,7 @@ function makeConfig(): BackendConfig {
     clientKey: Buffer.alloc(0),
     workspace: 'default',
     sharedEnvConfigMap: 'shared-env',
+    staticDir: DEFAULT_STATIC_DIR,
     sharedEnvNamespace: 'test-ns',
     harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },

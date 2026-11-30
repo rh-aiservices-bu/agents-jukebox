@@ -23,13 +23,11 @@ export interface DatabaseConfig {
   queryTimeoutMs: number; // DATABASE_QUERY_TIMEOUT_MS, default 30000
 }
 
-/** Copy of the config.ts `readPemFile` shape, generalized to any secret file:
- * the content is trimmed and returned; the PATH may appear in error
- * messages, the CONTENT never does. Callers check presence before calling. */
-export function readSecretFile(env: Record<string, string | undefined>, name: string): string {
-  // Callers only invoke this once they have confirmed the env var is set
-  // (non-empty after trim), so `path` here is always defined.
-  const path = env[name] as string;
+/** Shared secret-file reader: the content is trimmed and returned; the PATH
+ * may appear in error messages, the CONTENT never does. Extracted so the
+ * env-named `readSecretFile` and the gateway's PATH-only client-secret
+ * supplier share one implementation. */
+export function readSecretFileAt(path: string, name: string): string {
   let content: string;
   try {
     content = readFileSync(path, 'utf8');
@@ -40,6 +38,12 @@ export function readSecretFile(env: Record<string, string | undefined>, name: st
     throw new Error(`${name} file ${path} is empty`);
   }
   return content.trim();
+}
+
+export function readSecretFile(env: Record<string, string | undefined>, name: string): string {
+  // Callers only invoke this once they have confirmed the env var is set
+  // (non-empty after trim), so the value here is always a path.
+  return readSecretFileAt(env[name] as string, name);
 }
 
 export function describeTarget(url: URL): string {

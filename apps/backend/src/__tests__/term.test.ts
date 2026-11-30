@@ -10,7 +10,12 @@ import type { AgentRuntime } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import { createApp } from '../app.js';
 import type { TermTicket, TicketStore } from '../auth/tickets.js';
-import { type BackendConfig, DEFAULT_HARNESS_CATALOG, DEFAULT_PROVIDERS } from '../config.js';
+import {
+  type BackendConfig,
+  DEFAULT_HARNESS_CATALOG,
+  DEFAULT_PROVIDERS,
+  DEFAULT_STATIC_DIR,
+} from '../config.js';
 import type { AgentWithShares } from '../db/index.js';
 import type { GatewayClient, TermSessionControl, TermStreamEvent } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
@@ -407,6 +412,7 @@ function makeConfig(): BackendConfig {
     clientKey: Buffer.alloc(0),
     workspace: 'default',
     sharedEnvConfigMap: 'agents-jukebox-shared-env',
+    staticDir: DEFAULT_STATIC_DIR,
     harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },
     networkGlobalAllow: ['*'],

@@ -43,11 +43,15 @@ task needs, don't guess.
    `quay.io/guimou/<box>` (all five are built from the `guimou/ccbox`
    GitHub repo for now). A catalog image change is security-sensitive:
    it is audited (#194) and never shipped unpinned.
-6. Secrets never go through `--env` or volume mounts; the Kubernetes
-   driver does not support caller-selected ConfigMap/Secret mounts — do
-   not add them. Shared non-secret env and the derived inference env
-   are injected by the backend into every inline create spec (ADR-006
-   as amended).
+6. Secrets never go through `--env` or volume mounts in a sandbox create
+   spec; the Kubernetes driver does not support caller-selected
+   ConfigMap/Secret mounts for sandboxes — do not add them. This invariant
+   governs the credential channels of SANDBOX create specs: the console's
+   own DB Secret file mount and the PostgreSQL pod's password env are
+   intentional platform wiring (ADR-013), not violations and not
+   precedents for sandbox specs. Shared non-secret env and the derived
+   inference env are injected by the backend into every inline create spec
+   (ADR-006 as amended).
 7. Never push directly to `main` or `dev`; everything goes through PRs.
 8. Authorization is enforced in the backend for every agent operation
    (owner, shared-with, admin). The UI is never the only gate (ADR-011).

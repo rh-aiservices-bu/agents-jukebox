@@ -891,12 +891,13 @@ External alternative: set `postgresql.enabled=false` and
 `postgresql.externalUrlSecret.name` to a Secret whose `key` (default
 `url`) holds the full URL — append `?sslmode=verify-full` to the URL
 itself for a database reachable over the network. The console passes
-the URL to `pg@8.23.1`, whose connection-string parser
-(`pg-connection-string@2.14.1`) verifies the server certificate and
-hostname against Node's bundled CA store by default (`require` and
-`verify-ca` behave the same today but print a deprecation warning —
-use `verify-full`). Do not use `sslmode=no-verify` or
-`uselibpqcompat=true&sslmode=require`.
+the URL to node-postgres (`pg`), which verifies the server certificate
+and hostname against Node's bundled CA store by default; the
+connection-string parser (`pg-connection-string`) only maps `sslmode`
+onto the TLS options and leaves `rejectUnauthorized` at its default
+(`require` and `verify-ca` behave the same today but print a
+deprecation warning — use `verify-full`). Do not use
+`sslmode=no-verify` or `uselibpqcompat=true&sslmode=require`.
 The chart has no separate `sslmode` value — it is part of the URL.
 
 ### Private CA for an external PostgreSQL (#107)
@@ -959,7 +960,7 @@ the default in-cluster install.
 
 ```sh
 read -rsp 'PostgreSQL URL: ' DB_URL; echo
-printf '%s' "$DB_URL" | oc -n "$NS" create secret generic agents-jukebox-db-url \
+tr -d '\n' <<< "$DB_URL" | oc -n "$NS" create secret generic agents-jukebox-db-url \
   --from-file=url=/dev/stdin
 unset DB_URL
 ```
@@ -1211,7 +1212,7 @@ The value is never printed and never stored outside the Secret.
 
 ```sh
 read -rsp 'agents-jukebox-console-web client secret: ' CONSOLE_SECRET; echo
-printf '%s' "$CONSOLE_SECRET" | oc -n "$NS" create secret generic agents-jukebox-console-client \
+tr -d '\n' <<< "$CONSOLE_SECRET" | oc -n "$NS" create secret generic agents-jukebox-console-client \
   --from-file=client-secret=/dev/stdin
 unset CONSOLE_SECRET
 ```

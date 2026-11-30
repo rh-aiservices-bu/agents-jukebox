@@ -25,7 +25,7 @@ import {
   createTicketStore,
   loadAuthConfig,
 } from './auth/index.js';
-import { DEFAULT_HARNESS_CATALOG, loadConfig, resolveStaticDir } from './config.js';
+import { DEFAULT_HARNESS_CATALOG, loadConfig } from './config.js';
 import {
   bindCredentialStore,
   credentialProviderName,
@@ -342,7 +342,7 @@ async function run(): Promise<void> {
         adminGroup: authConfig.adminGroup,
       },
     },
-    staticDir: resolveStaticDir(process.env),
+    staticDir: config.staticDir,
     db,
     // #182 — the readiness DB leg's self-bound timeout. WITHOUT this line a
     // deployment that lowers READY_DB_TIMEOUT_MS would still run the

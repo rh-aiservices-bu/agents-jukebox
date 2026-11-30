@@ -480,6 +480,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix: M7 hardening leftovers (#99, M19-c) — explicit `dotfiles: 'ignore'`
+  on `@fastify/static`; a `.dockerignore` that also prunes secret-bearing
+  files at any depth (`.env`, `.env.*`, `*.pem`, `*.key`) plus `docs/`,
+  `infra/` and `.github/` from the build context; both Dockerfile stages
+  pinned to the `node:22-slim` digest with an `--ignore-scripts` pnpm
+  install; the CI `postgres:16` service pinned by digest; `STATIC_DIR`
+  folded into `BackendConfig` and `path.resolve`-safe; the gateway
+  client-secret file read through the shared trimming reader (a trailing
+  newline can no longer become `invalid_client`); the chart rejects
+  `postgresql.username` / `postgresql.database` values that pg's URL
+  parser cannot round-trip (defaults unchanged); operator docs stop
+  echoing typed secrets under `set -x`; invariant 6 now states its
+  sandbox-create-spec scope explicitly (the console DB Secret mount and
+  the PostgreSQL password env remain ADR-013 platform wiring). Tests cover
+  the dotfile, traversal-status, config-resolution, migration-rollback and
+  secret-trim paths.
 - agents: `getAgentWithShares` reads the agent row and its shares in one
   aggregated statement (#134) — a found agent costs one round-trip instead of
   two. The `AgentWithShares` shape, the share ordering, `grantedBy` and the
