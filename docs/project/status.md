@@ -25,9 +25,16 @@ is expected in a release around 2026-12-02.
 |---|---|---|
 | #230 | The opt-in **MaaS Anthropic translating proxy**: backend `maas-proxy` config/server/transform with `MAAS_PROXY_*` fail-loud ranges, the chart `maasProxy.*` block (Deployment/Service/Route, off by default), dev-install `MAAS_PROXY_*` keys and one `step_console` hunk, an `ops.sh profile_bundle ccbox` branch; #230 sprite columns stay honest: the proxy is a console-owned workload, not a sandbox | `5c9ca4e3` (PR #310) |
 
-Milestone #23 is **not finished**: #302 (relay endpoint path
-`/maas/v1/**`), #227, #229, #125, #119, #117, #113 stay open under the
-M19-b session. #308 (the `maasProxy` schema block) was moved to M19-c.
+Milestone #23 is **not finished**. A second M19-b run has four local
+branches, **not pushed** (owner grant pending): #302 relayed ccbox path
+(`04973f28`, `/maas/v1/**` with the proxy on, `/v1/**` otherwise), #229
+heuristic done/error (`c1f05179`), #119 codex `sandbox_mode`
+(`ade90b43`) — unit evidence only; #227's proxy verified against a
+vLLM-shape stub; #125 closed by investigation (codex 0.172 dropped
+`wire_api="chat"`; a `/v1/responses` translator in the proxy is the
+remaining path); #117 is image-side (`PI_NATIVES_DIR`). Every live row
+stays gated on #295 or an owner deploy; #113 stays open. #308 (the
+`maasProxy` schema block) was moved to M19-c.
 
 ## M19-c — Hardening (in progress, 2026-11-30)
 
