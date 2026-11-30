@@ -116,6 +116,18 @@ expect_env() {
   fi
 }
 
+# expect_env_absent <label> <env name>: assert the env name appears nowhere
+# in the render (env pairs are not the only place a name could leak).
+expect_env_absent() {
+  local label=$1 name=$2
+  if printf '%s\n' "$rendered" | grep -qF -- "$name"; then
+    echo "FAIL: $label rendered $name but it must be absent" >&2
+    fail=1
+  else
+    echo "ok: $label does not render $name"
+  fi
+}
+
 # 1-4. an out-of-range bound is rejected for BOTH keys, naming the key and
 #      the 0 .. 10000 range before anything is applied.
 expect_rejected "maxPerUser above 10000" maxPerUser '10,?000' "the 10000 maximum" \
@@ -127,14 +139,19 @@ expect_rejected "maxKeptVolumesPerUser above 10000" maxKeptVolumesPerUser '10,?0
 expect_rejected "maxKeptVolumesPerUser below 0" maxKeptVolumesPerUser '([^0-9]|^)0([^0-9]|$)' \
   "the 0 minimum" --set agentLimits.maxKeptVolumesPerUser=-1
 
-# 5-6. a non-integer is rejected: a fractional mantissa and a quoted
-#      (typed string) value both name the key and the integer requirement.
+# 5-8. a non-integer is rejected for BOTH keys: a fractional mantissa and a
+#      quoted (typed string) value both name the key and the integer
+#      requirement.
 expect_rejected "maxPerUser fractional" maxPerUser 'integer' \
   "the integer requirement" --set agentLimits.maxPerUser=2.5
 expect_rejected "maxPerUser quoted string" maxPerUser 'integer' \
   "the integer requirement" --set-string agentLimits.maxPerUser=5
+expect_rejected "maxKeptVolumesPerUser fractional" maxKeptVolumesPerUser 'integer' \
+  "the integer requirement" --set agentLimits.maxKeptVolumesPerUser=2.5
+expect_rejected "maxKeptVolumesPerUser quoted string" maxKeptVolumesPerUser 'integer' \
+  "the integer requirement" --set-string agentLimits.maxKeptVolumesPerUser=5
 
-# 7-10. the range endpoints render, and the env pairs are unchanged in shape.
+# 9-12. the range endpoints render, and the env pairs are unchanged in shape.
 if expect_renders "maxPerUser=0" --set agentLimits.maxPerUser=0; then
   expect_env "maxPerUser=0" AGENT_MAX_PER_USER 0
 fi
@@ -148,11 +165,20 @@ if expect_renders "maxKeptVolumesPerUser=10000" --set agentLimits.maxKeptVolumes
   expect_env "maxKeptVolumesPerUser=10000" AGENT_MAX_KEPT_VOLUMES_PER_USER 10000
 fi
 
-# 11. the shipped defaults still render unchanged (the schema constrains
+# 13. the shipped defaults still render unchanged (the schema constrains
 #     only the two keys and does not touch the default output).
 if expect_renders "the shipped defaults"; then
   expect_env "the shipped defaults" AGENT_MAX_PER_USER 5
   expect_env "the shipped defaults" AGENT_MAX_KEPT_VOLUMES_PER_USER 5
+fi
+
+# 14. an explicit `agentLimits: null` still renders and seeds NO quota env:
+#     the template's `default dict` nil-safe path handles a release predating
+#     this key, so neither env may appear (the console falls back to its own
+#     defaults rather than reading an empty value).
+if expect_renders "agentLimits: null (nil-safe)" --set agentLimits=null; then
+  expect_env_absent "agentLimits: null (nil-safe)" AGENT_MAX_PER_USER
+  expect_env_absent "agentLimits: null (nil-safe)" AGENT_MAX_KEPT_VOLUMES_PER_USER
 fi
 
 exit "$fail"
