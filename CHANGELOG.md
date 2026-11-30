@@ -10,6 +10,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- security: the console now sends `Content-Security-Policy` (console-scoped:
+  `script-src 'self'`; `'unsafe-inline'` only for styles, which xterm's
+  runtime `<style>` injection and the inline style attributes require;
+  same-origin `connect-src` for `/api` and the `/term` websocket),
+  `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and
+  `X-Frame-Options: DENY` on every reply — API, SPA document, `/assets` and
+  the unified 404 — through one app-wide Fastify `onSend` hook
+  (`apps/backend/src/security-headers.ts`, no new dependency, no nonce, no
+  report endpoint), and the console Route sets
+  `haproxy.router.openshift.io/hsts_header: max-age=31536000` at the edge
+  (no `includeSubDomains`/`preload`: cluster-assigned host, irreversible
+  preload). The CSP is console-scoped so #113's proxied harness UI can be
+  scoped per path instead of widening this one. Unit evidence only: the
+  browser row (SPA + terminal, both themes, zero CSP violations) is
+  owner/deploy-run (#266, M19-c).
 - feat: the opt-in MaaS Anthropic translating proxy (#230, M19-b) — a
   second Deployment of the console image (`apps/backend/dist/maas-proxy.js`,
   no Dockerfile change) that serves exactly `GET /health` and
@@ -248,6 +263,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- security: the console's PVC write boundary is now admission, not RBAC
+  (#256, M19-c) — the chart ships a cluster-scoped
+  `ValidatingAdmissionPolicy` + `ValidatingAdmissionPolicyBinding`
+  `<release>-<namespace>-console-pvc-guard` (`failurePolicy: Fail`, action
+  `Deny`, unconditional: no value, no toggle) that matches only this
+  release's console ServiceAccount in the release namespace, so every PVC
+  `CREATE`/`UPDATE`/`DELETE` by that account is refused unless the claim is
+  named `agent-*` and carries the `agents-jukebox.io/agent` label (on DELETE
+  the existing object is checked, so the orphan relabel and the kept-volume
+  purge are unaffected). The database's `data-<release>-postgresql-0` and
+  the gateway's claims are out of a compromised console's reach;
+  `console-role.yaml` keeps its verbs (`create` cannot be name-scoped in
+  RBAC) and `get` stays namespace-wide as the documented residual. New
+  offline test `infra/dev-install/lib/chart-console-pvc-guard.test.sh`;
+  requires Kubernetes ≥ 1.30 (`admissionregistration.k8s.io/v1` GA), and
+  `helm rollback`/`uninstall` remove both objects.
 - infrastructure: `infra/dev-install` raises the OpenShell gateway's
   per-caller mutation admission ceiling to `10_000`
   (`[openshell.gateway] mutation_admission_limit_per_caller`, written as
@@ -449,6 +480,83 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix: M7 hardening leftovers (#99, M19-c) — explicit `dotfiles: 'ignore'`
+  on `@fastify/static`; a `.dockerignore` that also prunes secret-bearing
+  files at any depth (`.env`, `.env.*`, `*.pem`, `*.key`) plus `docs/`,
+  `infra/` and `.github/` from the build context; both Dockerfile stages
+  pinned to the `node:22-slim` digest with an `--ignore-scripts` pnpm
+  install; the CI `postgres:16` service pinned by digest; `STATIC_DIR`
+  folded into `BackendConfig` and `path.resolve`-safe; the gateway
+  client-secret file read through the shared trimming reader (a trailing
+  newline can no longer become `invalid_client`); the chart rejects
+  `postgresql.username` / `postgresql.database` values that pg's URL
+  parser cannot round-trip (defaults unchanged); operator docs stop
+  echoing typed secrets under `set -x`; invariant 6 now states its
+  sandbox-create-spec scope explicitly (the console DB Secret mount and
+  the PostgreSQL password env remain ADR-013 platform wiring). Tests cover
+  the dotfile, traversal-status, config-resolution, migration-rollback and
+  secret-trim paths.
+- agents: `getAgentWithShares` reads the agent row and its shares in one
+  aggregated statement (#134) — a found agent costs one round-trip instead of
+  two. The `AgentWithShares` shape, the share ordering, `grantedBy` and the
+  ISO-8601 `createdAt` strings are unchanged, an agent without shares still
+  reads `shares: []`, and an unknown id still answers the same 404 after that
+  one statement (a malformed id keeps its pre-SQL short-circuit). Not a timing
+  claim beyond the removed round-trip.
+- admin: the shared-provider registration modal's available-provider
+  listing no longer re-reads the gateway's platform profiles on every
+  request (#208) — the profile listing is cached for 30 s, so an
+  Administration page reload inside the window costs no gateway
+  round-trip, concurrent loads share one read and a failed read is never
+  cached (the next load retries). The registration itself keeps its live
+  read, so a profile imported a moment ago stays registrable immediately,
+  and a successful registration drops the cached listing. No wire change.
+- agents: the three owner mutations are owner-scoped in the write itself
+  (#133, M19-c) — `PATCH /api/agents/:id` (`updateAgent`), `DELETE
+  /api/agents/:id` (`deleteAgent`) and `PUT /api/agents/:id/shares`
+  (`replaceShares`' `owned` CTE) carry the loaded row's `owner_sub` in the
+  same statement that writes, and the store's owner argument is required, so
+  a row whose ownership changed after the authorization read can no longer
+  be renamed, deleted or re-shared. A zero-row write answers the existing
+  `404 agent_not_found` (the share list's `AgentNotFoundError`); this also
+  tightens one sub-case — an empty share list on a row the caller no longer
+  owns moves from `200 []` to `404` — a defense-in-depth tightening,
+  unreachable today (a non-owner is refused before the store) and
+  disclosure-reducing; the 403 owner-load path, the `#179` in-lock
+  re-checks, the audit lines and the status/body matrix are unchanged, and
+  no transaction or lock is added.
+  Real-PostgreSQL cases flip `owner_sub` out of band between the load and
+  each write. Defense in depth for the #78 review's low finding — no
+  ownership-transfer feature is introduced.
+- chart: `infra/helm/agents-jukebox/values.schema.json` now type-checks the
+  opt-in `maasProxy` block (#230) — `enabled` boolean; `host` a bare DNS
+  hostname or `""`; `port` `1..65535`; `timeoutSeconds` an integer
+  `1..86400` (a non-integer would render the Route annotation as `0s`);
+  `bodyLimitBytes` `1024..67108864`, `upstreamTimeoutMs` and
+  `requestTimeoutMs` `1000..600000`, `maxInflight` `1..256` (the proxy's
+  own fail-loud boot ranges); and `resources` an object. A typo now fails
+  `helm template`/`helm upgrade` naming the key and the bound/kind before
+  anything is applied, and the dev-install render test
+  (`infra/dev-install/lib/chart-values-schema.test.sh`) covers a valid
+  block plus the body-limit floor, a non-integer timeout, `port=0` and a
+  non-hostname host (#308, M19-c).
+- kept volumes: `GET /api/kept-volumes` is bounded like the other lists
+  (#251, M19-c) — `?limit=` goes through the shared list parser (default
+  and clamp `AGENTS_LIST_MAX` = 500; anything that is not a positive
+  integer → 400 `invalid_limit`), the response carries `truncated: true`
+  exactly when more of the caller's rows exist than fit in one list, and
+  the owner page renders that notice instead of silently cutting the
+  ledger. The store read bounds the query (`LIMIT limit + 1`) so a ledger
+  at the 10 000 `maxKeptVolumesPerUser` ceiling can no longer return every
+  row in one response; the admin list, ordering and authorization are
+  unchanged.
+- backend: every shared-registry listing is bounded — the provider and
+  volume lists behind `GET /api/admin/shared-providers`,
+  `GET /api/admin/shared-volumes`, the any-session `GET /api/shared-volumes`
+  and `GET /api/agents/:id/shared-providers` cap at
+  `SHARED_REGISTRY_LIST_MAX` = 100 rows (a hard cap, no pagination, so the
+  wire shape is unchanged); the orphan sweep's provider-name exclusion set
+  stays deliberately unbounded (#209, M19-c).
 - dev-install: `install.sh verify` detects a stale
   `agents-jukebox-console-client` Secret — with
   `CONSOLE_CLIENT_CONFIDENTIAL=true` it now compares the Secret

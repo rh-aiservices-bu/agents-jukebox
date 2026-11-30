@@ -171,7 +171,8 @@ export interface KeptVolume {
 
 export interface KeptVolumeListResponse {
   volumes: KeptVolume[];
-  truncated?: boolean; // admin list only
+  /** true when more rows exist than fit in one list (`?limit=`, both lists). */
+  truncated: boolean;
 }
 
 /** `GET` — the caller's own kept volumes (any session). */

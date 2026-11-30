@@ -12,7 +12,7 @@ import { DeletionOutcome, SandboxPhase } from '@ai-openshell/sdk/raw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BackendConfig, HarnessRuntimeConfig } from '../config.js';
-import { DEFAULT_PROVIDERS } from '../config.js';
+import { DEFAULT_PROVIDERS, DEFAULT_STATIC_DIR } from '../config.js';
 import {
   type AgentCreateRequest,
   createGatewayClient,
@@ -47,6 +47,7 @@ function configFixture(): BackendConfig {
     clientKey: Buffer.alloc(0),
     workspace: 'default',
     sharedEnvConfigMap: 'agents-jukebox-shared-env',
+    staticDir: DEFAULT_STATIC_DIR,
     harnessCatalog: harnessCatalogFixture() as BackendConfig['harnessCatalog'],
     providers: { ...DEFAULT_PROVIDERS },
     networkGlobalAllow: ['*'],

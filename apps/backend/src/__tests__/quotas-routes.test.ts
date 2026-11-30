@@ -119,6 +119,7 @@ describe('GET /api/quotas', () => {
       shared.id,
       [{ principalType: 'user', principal: TEST_USER.sub }],
       TEST_ADMIN.sub,
+      TEST_ADMIN.sub,
     );
 
     const phases: Array<[string, SandboxSummary['phase']]> = [

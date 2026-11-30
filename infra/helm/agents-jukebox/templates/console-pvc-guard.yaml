@@ -1,0 +1,59 @@
+{{- /* #256 — the console's PVC WRITE boundary. The console Role keeps
+       get/create/delete/patch on persistentvolumeclaims (create cannot be
+       name-scoped in RBAC); admission is what bounds the writes. The release
+       namespace also holds the database's and the gateway's PVCs, so the
+       writes the console needs are exactly the per-agent volumes (#79) and
+       their deleteData=false relabel (which keeps the agent label). Only a
+       request from THIS release's console ServiceAccount is constrained;
+       admins, operators and the gateway's controllers keep their own rights.
+       Both objects are cluster-scoped, so both names carry the release
+       namespace — two releases in two namespaces must not collide.
+       Unconditional: no value, no toggle. Requires the GA
+       admissionregistration.k8s.io/v1 API (Kubernetes >= 1.30; documented in
+       deployment.md § Prerequisites).
+       CEL notes: `object` is null on DELETE and `oldObject` is null on
+       CREATE; the conditional operator evaluates only the taken branch, so
+       each side reads the variable that exists for that operation. UPDATE
+       reads the new object, which must still be an agent PVC. */}}
+{{- $policy := include "agents-jukebox.consolePvcGuard.fullname" . }}
+{{- $consoleSa := printf "system:serviceaccount:%s:%s-console" .Release.Namespace (include "agents-jukebox.fullname" .) }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policy }}
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+spec:
+  # A CEL type/runtime error must reject, never fall open.
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["persistentvolumeclaims"]
+        scope: Namespaced
+  matchConditions:
+    - name: console-service-account
+      expression: >-
+        request.userInfo.username == '{{ $consoleSa }}'
+  validations:
+    - expression: >-
+        request.operation == 'DELETE'
+        ? (oldObject.metadata.name.startsWith('agent-') && has(oldObject.metadata.labels) && 'agents-jukebox.io/agent' in oldObject.metadata.labels)
+        : (object.metadata.name.startsWith('agent-') && has(object.metadata.labels) && 'agents-jukebox.io/agent' in object.metadata.labels)
+      message: the console may only create, update or delete persistentvolumeclaims named agent-<uuid> that carry the agents-jukebox.io/agent label
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $policy }}-binding
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $policy }}
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}

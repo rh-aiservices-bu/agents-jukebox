@@ -5,9 +5,34 @@
 logs
 .omp
 .git
+# Secret-bearing files. Intent: secret material must never enter the builder
+# context at ANY depth — a gitignored key or env file in a subdirectory is
+# still sent to the daemon by a local `podman/docker build`. The bare forms
+# match the context root only; the **/ forms match the root too
+# (moby/patternmatcher: "**/foo matches foo"), so those do the real work.
+# CI builds from a clean checkout (untracked files absent), but that is a
+# mitigation, not a substitute for these patterns: a local build sees the
+# working tree.
 .env
 .env.*
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
 .envrc
+**/.envrc
 .kubeconfig
+**/.kubeconfig
 .kube
+**/.kube
+**/id_rsa
+**/*.p12
+**/*.pfx
+**/.git-credentials
 .pnpm-store
+# Non-build trees. Checked against the build graph: turbo runs tsc/vite from
+# apps/* and packages/*; their inputs are package.json, tsconfig*.json,
+# apps/*/src, packages/*/src and the repo-root lockfile/workspace files.
+docs
+infra
+.github

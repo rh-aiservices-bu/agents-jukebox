@@ -92,7 +92,8 @@ token source.
   parameters, never a request without them. Explicitly require it on
   the client: Client details → Advanced → **Proof Key for Code Exchange
   Code Challenge Method** = `S256` (UI path only). This mitigates
-  authorization-code injection (RFC 7636 §1) against the public client.
+  authorization-code interception (RFC 7636 §1) and injection
+  (RFC 9700 §4.5.3) against the public client.
 - **PKCE impact on the `openshell` CLI is unverified**: Keycloak's
   device endpoint enforces the client's PKCE method too (`DeviceEndpoint`
   → `AuthorizationEndpointChecker.checkPKCEParams`), so enforcing S256

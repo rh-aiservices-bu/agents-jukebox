@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   listMigrations,
+  MIGRATION_FILE_PATTERN,
   MIGRATION_LOCK_KEY,
   MIGRATIONS_DIR,
   runMigrations,
@@ -74,7 +75,7 @@ describe('listMigrations', () => {
     expect(files.length).toBeGreaterThan(0);
     expect(files[0]?.filename).toBe('001-schema-migrations.sql');
     for (const file of files) {
-      expect(file.filename).toMatch(/^\d{3}-[a-z0-9][a-z0-9-]*\.sql$/);
+      expect(file.filename).toMatch(MIGRATION_FILE_PATTERN);
     }
   });
 });
@@ -211,6 +212,31 @@ describe('runMigrations (fake client)', () => {
       'SELECT pg_advisory_unlock($1)',
     ]);
     expect(client.release).toHaveBeenCalledWith(false);
+  });
+
+  it('ROLLBACK throws too: release(true) destroys the session, error still names the file', async () => {
+    const dir = await makeTempDir('mig-');
+    await writeFile(join(dir, '001-bad.sql'), 'BROKEN SQL');
+    const { client, pool } = makeFakeClient({ present: false, versions: [] });
+    client.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('to_regclass')) {
+        return { rows: [{ present: false }] };
+      }
+      if (sql === 'BROKEN SQL') {
+        throw new Error('syntax error');
+      }
+      if (sql === 'ROLLBACK') {
+        throw new Error('connection reset');
+      }
+      return { rows: [] };
+    });
+
+    await expect(runMigrations(pool, { dir, log: () => {} })).rejects.toThrow(
+      'migration 001-bad.sql failed',
+    );
+    // destroy = true was set by the failed ROLLBACK, so release must discard
+    // the session even though the unlock itself succeeded.
+    expect(client.release).toHaveBeenCalledWith(true);
   });
 
   it('unlock throws: release(true) destroys the session', async () => {

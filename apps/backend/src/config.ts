@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { HARNESS_NAMES, type Harness, normalizeAgentHost } from '@agents-jukebox/shared';
@@ -28,6 +29,7 @@ export interface BackendConfig {
   networkPolicyPushMaxAgents: number; // AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS, default 100, accepted 1-1000
   networkPolicyPushBudgetMs: number; // AGENT_NETWORK_POLICY_PUSH_BUDGET_MS, default 45000, accepted 1000-80000
   port: number; // PORT, default 3000
+  staticDir: string; // STATIC_DIR, default DEFAULT_STATIC_DIR; a relative value resolves against cwd
   termMaxFrameBytes: number; // TERM_MAX_FRAME_BYTES, default 65536 — ws maxPayload + JSON-level frame bound
   termStdinWatermarkBytes: number; // TERM_STDIN_WATERMARK_BYTES, default 4194304 — supervisor's 4 MiB pending-stdin bound
   termIdleCloseMs: number; // TERM_IDLE_CLOSE_MS, default 55000 — peer-idle close under the supervisor's 60 s
@@ -108,12 +110,14 @@ export const DEFAULT_PROVIDERS: Record<Harness, string> = {
 };
 
 /** The built SPA, resolved relative to this module: apps/backend/{src,dist}/config.* → apps/frontend/dist
- * (in the image: /app/apps/frontend/dist). STATIC_DIR overrides; empty = default. */
+ * (in the image: /app/apps/frontend/dist). STATIC_DIR overrides; empty = default. A relative
+ * value resolves against the process cwd, so it can never reach @fastify/static's
+ * "root must be an absolute path" abort. */
 export const DEFAULT_STATIC_DIR = fileURLToPath(new URL('../../frontend/dist', import.meta.url));
 
 export function resolveStaticDir(env: Record<string, string | undefined>): string {
   const raw = env.STATIC_DIR?.trim();
-  return raw ? raw : DEFAULT_STATIC_DIR;
+  return raw ? resolve(raw) : DEFAULT_STATIC_DIR;
 }
 
 function requiredEnv(env: Record<string, string | undefined>, name: string): string {
@@ -406,6 +410,7 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     networkPolicyPushMaxAgents: loadNetworkPolicyPushMaxAgents(env),
     networkPolicyPushBudgetMs: loadNetworkPolicyPushBudgetMs(env),
     port,
+    staticDir: resolveStaticDir(env),
     termMaxFrameBytes,
     termStdinWatermarkBytes,
     termIdleCloseMs,

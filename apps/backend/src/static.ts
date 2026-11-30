@@ -27,6 +27,9 @@ export function registerStatic(app: FastifyInstance, staticDir: string | undefin
     app.register(fastifyStatic, {
       root,
       prefix: '/',
+      // Explicit defence in depth: the plugin default is 'allow', which
+      // would serve a dotfile that happens to sit under a custom STATIC_DIR.
+      dotfiles: 'ignore',
       cacheControl: false, // Cache-Control is owned by setHeaders below
       setHeaders: (reply, filePath) => {
         const rel = relative(root, filePath);

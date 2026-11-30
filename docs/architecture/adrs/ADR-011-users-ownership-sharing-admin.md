@@ -292,3 +292,39 @@ consumes **full group paths** end to end.
 
 This records the comparison contract the original decision left to the
 mapper; the options and the decision above are unchanged.
+
+## Amendment (2026-11-30, issue #133 — owner-scoped agent mutation writes)
+
+The decision above resolves a caller's role and then acts on the agent. The
+three owner mutations now carry the owner they authorized into the write
+itself — defense in depth for the #78 review's low finding, not a new
+ownership feature.
+
+- **Scoped writes.** `PATCH /api/agents/:id`, `DELETE /api/agents/:id` and
+  `PUT /api/agents/:id/shares` pass the loaded row's `ownerSub` to
+  `updateAgent`, `deleteAgent` and `replaceShares`
+  (`apps/backend/src/db/stores/agent-store.ts`), and each mutating statement
+  carries `owner_sub` in its own predicate (`UPDATE … WHERE id = $1 AND
+  owner_sub = $4`; `DELETE … WHERE id = $1 AND owner_sub = $2`;
+  `replaceShares`' `owned` CTE gates both the share DELETE and the INSERT).
+  The parameter is required — a caller cannot omit the owner.
+- **Same contract on a miss.** A row whose `owner_sub` no longer matches the
+  authorized value is a zero-row write and answers exactly what a vanished
+  row answers today: `404 agent_not_found` (`AgentNotFoundError` for the
+  share list). One sub-case tightens deliberately: an empty share list on a
+  row the caller no longer owns moves from `200 []` to `404` — defense in
+  depth, unreachable today (a non-owner is refused before the store) and
+  disclosure-reducing. No new status, code or body; the owner-load 403
+  above is unchanged, so a shared principal still gets
+  `403 agent_owner_required` before any write, and the audit records are
+  unchanged.
+- **What this is not.** It is not a concurrency guarantee and it adds no
+  transaction or lock: the expected owner is read before the write under
+  READ COMMITTED, so an ownership change committed after the write
+  statement's snapshot can still land. It removes the check-then-act gap
+  for every change visible to the write's snapshot — the case an
+  ownership-transfer feature would create. `#179`'s in-lock existence
+  re-checks are unchanged.
+
+This records the defense-in-depth write scope; the options and the decision
+above are unchanged.

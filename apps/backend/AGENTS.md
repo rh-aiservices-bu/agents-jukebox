@@ -13,7 +13,9 @@
   `STATIC_DIR` (default `apps/frontend/dist`, resolved from the module) with an SPA fallback for GET/HEAD
   outside `/api`, `/term`, `/assets`; hashed `assets/*` are `immutable`, everything else `no-cache`; an
   absent dir disables it. Unknown routes return `{ error: { code: 'route_not_found', … } }`. Health is
-  `GET /api/health`.
+  `GET /api/health`. **Dev gotcha:** the same default resolves under tsx, so `pnpm dev` on :3000 serves
+  a stale built SPA whenever `apps/frontend/dist` exists — use :5173 for UI work, or point `STATIC_DIR`
+  at a missing path when exercising the API alone.
 - `src/gateway/` is the only **SDK runtime connection** (client
   construction, RPCs; ADR-008 item 3). The `SdkError` class may be
   imported wherever a facade error is classified

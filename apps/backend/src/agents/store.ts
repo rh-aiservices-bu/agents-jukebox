@@ -81,10 +81,13 @@ export interface AgentStore {
   // FOR SHARE read gives); a private-mode create is the plain INSERT.
   // Throws SharedVolumeRegistryMissingError when the row vanished.
   createAgentWithSharedVolume(input: CreateAgentInput): Promise<Agent>;
-  updateAgent(id: string, patch: AgentPatch): Promise<Agent | undefined>;
+  // #133 — owner-scoped writes: the expected owner (`lookup.agent.ownerSub`)
+  // is required, so a caller cannot forget it. A row whose owner_sub no
+  // longer matches answers the same 404 as a vanished row.
+  updateAgent(id: string, patch: AgentPatch, ownerSub: string): Promise<Agent | undefined>;
   // #80 D6: recreate's generation bump.
   bumpGeneration(id: string): Promise<Agent | undefined>;
-  deleteAgent(id: string): Promise<boolean>;
+  deleteAgent(id: string, ownerSub: string): Promise<boolean>;
   // #143 — the kept-volume ledger. The preflight count and the post-orphan
   // insert live inside the DELETE handler's lock; the list/purge routes read
   // the same six methods. No FK ties a row to the agent it describes.
@@ -92,7 +95,7 @@ export interface AgentStore {
   // failed attempt wrote for this agent's PVC must not wedge its retry.
   countKeptVolumes(ownerSub: string, excludePvcName?: string): Promise<number>;
   recordKeptVolume(input: RecordKeptVolumeInput): Promise<void>;
-  listKeptVolumes(ownerSub: string): Promise<KeptVolume[]>;
+  listKeptVolumes(ownerSub: string, limit: number): Promise<KeptVolume[]>;
   listAllKeptVolumes(limit: number): Promise<KeptVolume[]>;
   getKeptVolume(pvcName: string): Promise<KeptVolume | undefined>;
   deleteKeptVolume(pvcName: string): Promise<boolean>;
@@ -103,6 +106,7 @@ export interface AgentStore {
     agentId: string,
     grants: readonly ShareGrant[],
     grantedBy: string,
+    ownerSub: string,
   ): Promise<AgentShare[]>;
   // #85: one row per agent; a missing row reads as the empty config (version 0).
   getConfig(id: string): Promise<AgentConfig>;
@@ -163,17 +167,18 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     createAgentWithinLimit: (input, maxOwnedAgents) =>
       createAgentWithinLimit(db, input, maxOwnedAgents),
     createAgentWithSharedVolume: (input) => createAgentWithSharedVolume(db, input),
-    updateAgent: (id, patch) => updateAgent(db, id, patch),
+    updateAgent: (id, patch, ownerSub) => updateAgent(db, id, patch, ownerSub),
     bumpGeneration: (id) => bumpAgentGeneration(db, id),
-    deleteAgent: (id) => deleteAgent(db, id),
+    deleteAgent: (id, ownerSub) => deleteAgent(db, id, ownerSub),
     countKeptVolumes: (ownerSub, excludePvcName) => countKeptVolumes(db, ownerSub, excludePvcName),
     recordKeptVolume: (input) => recordKeptVolume(db, input),
-    listKeptVolumes: (ownerSub) => listKeptVolumes(db, ownerSub),
+    listKeptVolumes: (ownerSub, limit) => listKeptVolumes(db, ownerSub, limit),
     listAllKeptVolumes: (limit) => listAllKeptVolumes(db, limit),
     getKeptVolume: (pvcName) => getKeptVolume(db, pvcName),
     deleteKeptVolume: (pvcName) => deleteKeptVolume(db, pvcName),
     stampUpdatedAt: (id) => stampAgentUpdatedAt(db, id),
-    replaceShares: (agentId, grants, grantedBy) => replaceShares(db, agentId, grants, grantedBy),
+    replaceShares: (agentId, grants, grantedBy, ownerSub) =>
+      replaceShares(db, agentId, grants, grantedBy, ownerSub),
     getConfig: (id) => getAgentConfig(db, id),
     replaceConfig: (id, input) => replaceAgentConfig(db, id, input),
     // #201 — the presence tier read (the collector writes through the

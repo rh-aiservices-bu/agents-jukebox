@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# lib/chart-values-schema.test.sh — #253 render-time validation of the two
-# env-seeded `agentLimits` quota keys. `values.schema.json` must reject an
-# out-of-range or non-integer `maxPerUser` / `maxKeptVolumesPerUser` at
-# render, naming the key and the bound, while valid values keep rendering
-# the same console env; otherwise a bad value renders cleanly and the
-# console crash-loops at boot (the backend's loader throws).
+# lib/chart-values-schema.test.sh — #253/#308 render-time validation of the
+# values an operator writes through the recipe: the two env-seeded
+# `agentLimits` quota keys and the opt-in `maasProxy` block.
+# `values.schema.json` must reject an out-of-range or mistyped value at
+# render, naming the key and the bound/kind, while valid values keep
+# rendering the same objects; otherwise a bad value renders cleanly and the
+# console (or the proxy) crash-loops at boot (their loaders throw).
 # Asserted against `helm template`, not `helm lint` exit codes: Helm 4 logs
 # a missing required value as INFO, and the render is the portable failure
 # proof on Helm 3 and 4 alike. Needs helm (present on the CI runners and
@@ -180,5 +181,37 @@ if expect_renders "agentLimits: null (nil-safe)" --set agentLimits=null; then
   expect_env_absent "agentLimits: null (nil-safe)" AGENT_MAX_PER_USER
   expect_env_absent "agentLimits: null (nil-safe)" AGENT_MAX_KEPT_VOLUMES_PER_USER
 fi
+
+# 15. a valid `maasProxy` block renders the proxy with the value applied
+#     (enabled + host + one non-default integer, read back from the env the
+#     Deployment seeds).
+if expect_renders "a valid maasProxy block" --set maasProxy.enabled=true \
+  --set maasProxy.host=proxy.example.com --set maasProxy.maxInflight=8 \
+  --set sharedEnv.data.JUKEBOX_LLM_BASE_URL=https://maas.example.invalid/v1; then
+  expect_env "a valid maasProxy block" MAAS_PROXY_MAX_INFLIGHT 8
+fi
+
+# 16. the bodyLimitBytes floor renders at 1024 and is rejected at 1023,
+#     naming the key and the bound (the proxy's loader refuses anything
+#     below it at boot).
+if expect_renders "maasProxy.bodyLimitBytes=1024 (floor)" --set maasProxy.enabled=true \
+  --set maasProxy.host=proxy.example.com --set maasProxy.bodyLimitBytes=1024 \
+  --set sharedEnv.data.JUKEBOX_LLM_BASE_URL=https://maas.example.invalid/v1; then
+  expect_env "maasProxy.bodyLimitBytes=1024 (floor)" MAAS_PROXY_MAX_BODY_BYTES 1024
+fi
+expect_rejected "maasProxy.bodyLimitBytes below 1024" bodyLimitBytes '1,?024' \
+  "the 1024 minimum" --set maasProxy.bodyLimitBytes=1023
+
+# 17. a non-integer timeoutSeconds is rejected: the Route template pipes it
+#     through `int`, so "5m" would silently render the annotation as "0s".
+expect_rejected "maasProxy.timeoutSeconds non-integer" timeoutSeconds 'integer' \
+  "the integer requirement" --set-string maasProxy.timeoutSeconds=5m
+
+# 18-19. a port and a host typo are rejected before anything is applied
+#        (host must stay a bare DNS hostname; "" is the proxy-off default).
+expect_rejected "maasProxy.port below 1" port '([^0-9]|^)1([^0-9]|$)' \
+  "the 1 minimum" --set maasProxy.port=0
+expect_rejected "maasProxy.host not a bare hostname" host 'pattern' \
+  "the hostname pattern" --set-string maasProxy.host=bad_host
 
 exit "$fail"

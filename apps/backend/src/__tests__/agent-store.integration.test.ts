@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 import { agentSandboxName } from '@agents-jukebox/shared';
 import type { Pool } from 'pg';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   AgentLimitReachedError,
   AgentNameTakenError,
@@ -25,6 +25,7 @@ import {
   getAgent,
   getAgentWithShares,
   getKeptVolume,
+  listAgentShares,
   listAgentsByOwner,
   listAllAgents,
   listAllKeptVolumes,
@@ -347,7 +348,13 @@ describeWithDatabase('agent store (integration)', () => {
   it('visibility: user share', async () => {
     await withAgentsDb(async (pool) => {
       const a1 = await createAgent(pool, newAgent({ name: 'a1', ownerSub: 'alice' }));
-      await replaceShares(pool, a1.id, [{ principalType: 'user', principal: 'bob' }], 'alice');
+      await replaceShares(
+        pool,
+        a1.id,
+        [{ principalType: 'user', principal: 'bob' }],
+        'alice',
+        'alice',
+      );
 
       const visible = await listVisibleAgents(pool, { sub: 'bob', groups: [] });
       expect(visible.map((a) => a.id)).toEqual([a1.id]);
@@ -357,7 +364,13 @@ describeWithDatabase('agent store (integration)', () => {
   it('visibility: group share', async () => {
     await withAgentsDb(async (pool) => {
       const a1 = await createAgent(pool, newAgent({ name: 'a1', ownerSub: 'alice' }));
-      await replaceShares(pool, a1.id, [{ principalType: 'group', principal: '/team-a' }], 'alice');
+      await replaceShares(
+        pool,
+        a1.id,
+        [{ principalType: 'group', principal: '/team-a' }],
+        'alice',
+        'alice',
+      );
 
       const visible = await listVisibleAgents(pool, { sub: 'carol', groups: ['/team-a'] });
       expect(visible.map((a) => a.id)).toEqual([a1.id]);
@@ -370,7 +383,13 @@ describeWithDatabase('agent store (integration)', () => {
   it('visibility: group shares are exact full paths (#196)', async () => {
     await withAgentsDb(async (pool) => {
       const a1 = await createAgent(pool, newAgent({ name: 'a1', ownerSub: 'alice' }));
-      await replaceShares(pool, a1.id, [{ principalType: 'group', principal: '/team-a' }], 'alice');
+      await replaceShares(
+        pool,
+        a1.id,
+        [{ principalType: 'group', principal: '/team-a' }],
+        'alice',
+        'alice',
+      );
 
       for (const groups of [['/team-a'], ['/team-a', '/team-b']]) {
         const visible = await listVisibleAgents(pool, { sub: 'carol', groups });
@@ -388,7 +407,13 @@ describeWithDatabase('agent store (integration)', () => {
   it('visibility: stranger sees only own', async () => {
     await withAgentsDb(async (pool) => {
       const a1 = await createAgent(pool, newAgent({ name: 'a1', ownerSub: 'alice' }));
-      await replaceShares(pool, a1.id, [{ principalType: 'group', principal: '/team-a' }], 'alice');
+      await replaceShares(
+        pool,
+        a1.id,
+        [{ principalType: 'group', principal: '/team-a' }],
+        'alice',
+        'alice',
+      );
       const a3 = await createAgent(pool, newAgent({ name: 'a3', ownerSub: 'dave' }));
 
       // dave is in /team-b, not /team-a, so a1's group share does not reach him either.
@@ -411,6 +436,7 @@ describeWithDatabase('agent store (integration)', () => {
           { principalType: 'group', principal: '/team-a' },
         ],
         'alice',
+        'alice',
       );
 
       const visible = await listVisibleAgents(pool, { sub: 'bob', groups: ['/team-a'] });
@@ -421,12 +447,24 @@ describeWithDatabase('agent store (integration)', () => {
   it('visibility: user and group principals are not conflated', async () => {
     await withAgentsDb(async (pool) => {
       const a2 = await createAgent(pool, newAgent({ name: 'a2', ownerSub: 'alice' }));
-      await replaceShares(pool, a2.id, [{ principalType: 'user', principal: 'team-x' }], 'alice');
+      await replaceShares(
+        pool,
+        a2.id,
+        [{ principalType: 'user', principal: 'team-x' }],
+        'alice',
+        'alice',
+      );
       const eveVisible = await listVisibleAgents(pool, { sub: 'eve', groups: ['team-x'] });
       expect(eveVisible.map((a) => a.id)).not.toContain(a2.id);
 
       const a3 = await createAgent(pool, newAgent({ name: 'a3', ownerSub: 'dave' }));
-      await replaceShares(pool, a3.id, [{ principalType: 'group', principal: '/frank' }], 'dave');
+      await replaceShares(
+        pool,
+        a3.id,
+        [{ principalType: 'group', principal: '/frank' }],
+        'dave',
+        'dave',
+      );
       const frankVisible = await listVisibleAgents(pool, { sub: 'frank', groups: [] });
       expect(frankVisible.map((a) => a.id)).not.toContain(a3.id);
     });
@@ -442,6 +480,7 @@ describeWithDatabase('agent store (integration)', () => {
           { principalType: 'user', principal: 'bob' },
           { principalType: 'group', principal: '/team-a' },
         ],
+        'alice',
         'alice',
       );
 
@@ -475,6 +514,60 @@ describeWithDatabase('agent store (integration)', () => {
     });
   });
 
+  it('getAgentWithShares reads agent and shares in one query, byte-identical to the pair', async () => {
+    await withAgentsDb(async (pool) => {
+      const shared = await createAgent(pool, newAgent({ name: 'shared', ownerSub: 'alice' }));
+      await replaceShares(
+        pool,
+        shared.id,
+        [
+          { principalType: 'user', principal: 'bob' },
+          { principalType: 'group', principal: '/team-a' },
+          { principalType: 'user', principal: 'alice' },
+        ],
+        'alice',
+        'alice',
+      );
+      const bare = await createAgent(pool, newAgent({ name: 'bare', ownerSub: 'alice' }));
+
+      expect(await getAgentWithShares(pool, shared.id)).toEqual({
+        agent: await getAgent(pool, shared.id),
+        shares: await listAgentShares(pool, shared.id),
+      });
+      expect(await getAgentWithShares(pool, bare.id)).toEqual({
+        agent: await getAgent(pool, bare.id),
+        shares: [],
+      });
+
+      const withShares = await getAgentWithShares(pool, shared.id);
+      if (withShares === undefined) {
+        throw new Error('unreachable: asserted above');
+      }
+      expect(withShares.shares.map((s) => [s.principalType, s.principal])).toEqual([
+        ['group', '/team-a'],
+        ['user', 'alice'],
+        ['user', 'bob'],
+      ]);
+
+      const spy = vi.spyOn(pool, 'query');
+      try {
+        expect(await getAgentWithShares(pool, shared.id)).toBeDefined();
+        expect(spy).toHaveBeenCalledTimes(1);
+        spy.mockClear();
+        expect(await getAgentWithShares(pool, bare.id)).toBeDefined();
+        expect(spy).toHaveBeenCalledTimes(1);
+        spy.mockClear();
+        expect(await getAgentWithShares(pool, randomUUID())).toBeUndefined();
+        expect(spy).toHaveBeenCalledTimes(1);
+        spy.mockClear();
+        expect(await getAgentWithShares(pool, 'not-a-uuid')).toBeUndefined();
+        expect(spy).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
   it('unique name per owner', async () => {
     await withAgentsDb(async (pool) => {
       await createAgent(pool, newAgent({ name: 'dup', ownerSub: 'alice' }));
@@ -493,10 +586,12 @@ describeWithDatabase('agent store (integration)', () => {
       await createAgent(pool, newAgent({ name: 'taken', ownerSub: 'alice' }));
 
       await new Promise((r) => setTimeout(r, 10));
-      const updated = await updateAgent(pool, created.id, {
-        name: 'renamed',
-        description: 'new desc',
-      });
+      const updated = await updateAgent(
+        pool,
+        created.id,
+        { name: 'renamed', description: 'new desc' },
+        'alice',
+      );
       expect(updated?.name).toBe('renamed');
       expect(updated?.description).toBe('new desc');
       if (updated === undefined) {
@@ -506,15 +601,15 @@ describeWithDatabase('agent store (integration)', () => {
         new Date(created.createdAt).getTime(),
       );
 
-      const descOnly = await updateAgent(pool, created.id, { description: 'another' });
+      const descOnly = await updateAgent(pool, created.id, { description: 'another' }, 'alice');
       expect(descOnly?.name).toBe('renamed');
       expect(descOnly?.description).toBe('another');
 
-      await expect(updateAgent(pool, created.id, { name: 'taken' })).rejects.toThrow(
+      await expect(updateAgent(pool, created.id, { name: 'taken' }, 'alice')).rejects.toThrow(
         AgentNameTakenError,
       );
 
-      expect(await updateAgent(pool, randomUUID(), { name: 'x' })).toBeUndefined();
+      expect(await updateAgent(pool, randomUUID(), { name: 'x' }, 'alice')).toBeUndefined();
     });
   });
 
@@ -568,16 +663,22 @@ describeWithDatabase('agent store (integration)', () => {
   it('deleteAgent cascades shares', async () => {
     await withAgentsDb(async (pool) => {
       const a1 = await createAgent(pool, newAgent({ name: 'a1' }));
-      await replaceShares(pool, a1.id, [{ principalType: 'user', principal: 'bob' }], 'alice');
+      await replaceShares(
+        pool,
+        a1.id,
+        [{ principalType: 'user', principal: 'bob' }],
+        'alice',
+        'alice',
+      );
 
-      expect(await deleteAgent(pool, a1.id)).toBe(true);
+      expect(await deleteAgent(pool, a1.id, 'alice')).toBe(true);
       const sharesLeft = await pool.query('SELECT count(*) FROM agent_shares WHERE agent_id = $1', [
         a1.id,
       ]);
       expect(Number(sharesLeft.rows[0].count)).toBe(0);
       expect(await getAgent(pool, a1.id)).toBeUndefined();
-      expect(await deleteAgent(pool, a1.id)).toBe(false);
-      expect(await deleteAgent(pool, 'not-a-uuid')).toBe(false);
+      expect(await deleteAgent(pool, a1.id, 'alice')).toBe(false);
+      expect(await deleteAgent(pool, 'not-a-uuid', 'alice')).toBe(false);
     });
   });
 
@@ -591,6 +692,7 @@ describeWithDatabase('agent store (integration)', () => {
           { principalType: 'user', principal: 'bob' },
           { principalType: 'group', principal: '/team-a' },
         ],
+        'alice',
         'alice',
       );
       expect(first).toHaveLength(2);
@@ -606,6 +708,7 @@ describeWithDatabase('agent store (integration)', () => {
           { principalType: 'group', principal: '/team-b' },
         ],
         'admin-sub',
+        'alice',
       );
       expect(second.map((s) => s.principal).sort()).toEqual(['/team-a', '/team-b']);
       const teamA = second.find((s) => s.principal === '/team-a');
@@ -615,7 +718,7 @@ describeWithDatabase('agent store (integration)', () => {
       expect(teamB?.grantedBy).toBe('admin-sub');
       expect(second.some((s) => s.principal === 'bob')).toBe(false);
 
-      const cleared = await replaceShares(pool, a1.id, [], 'alice');
+      const cleared = await replaceShares(pool, a1.id, [], 'alice', 'alice');
       expect(cleared).toEqual([]);
     });
   });
@@ -623,7 +726,13 @@ describeWithDatabase('agent store (integration)', () => {
   it('replaceShares on a missing agent rejects', async () => {
     await withAgentsDb(async (pool) => {
       await expect(
-        replaceShares(pool, randomUUID(), [{ principalType: 'user', principal: 'bob' }], 'alice'),
+        replaceShares(
+          pool,
+          randomUUID(),
+          [{ principalType: 'user', principal: 'bob' }],
+          'alice',
+          'alice',
+        ),
       ).rejects.toThrow(AgentNotFoundError);
     });
   });
@@ -651,7 +760,13 @@ describeWithDatabase('agent store (integration)', () => {
       const a2 = await createAgent(pool, newAgent({ name: 'a2', ownerSub: 'alice' }));
       await new Promise((r) => setTimeout(r, 10));
       const b1 = await createAgent(pool, newAgent({ name: 'b1', ownerSub: 'bob' }));
-      await replaceShares(pool, a2.id, [{ principalType: 'user', principal: 'bob' }], 'alice');
+      await replaceShares(
+        pool,
+        a2.id,
+        [{ principalType: 'user', principal: 'bob' }],
+        'alice',
+        'alice',
+      );
 
       const all = await listAgentsByOwner(pool, 'alice');
       expect(all.map((a) => a.id)).toEqual([a1.id, a2.id]);
@@ -700,6 +815,7 @@ describeWithDatabase('agent store (integration)', () => {
           pool,
           bobAgent.id,
           [{ principalType: 'user', principal: 'alice' }],
+          'bob',
           'bob',
         );
 
@@ -808,7 +924,7 @@ describeWithDatabase('agent store (integration)', () => {
       });
     });
 
-    it('count/list are owner-scoped and ordered; listAll truncates; delete reports the row', async () => {
+    it('count/list are owner-scoped and ordered; both lists truncate; delete reports the row', async () => {
       await withAgentsDb(async (pool) => {
         const first = keptRow({ ownerSub: 'alice', agentName: 'first' });
         const second = keptRow({ ownerSub: 'alice', agentName: 'second' });
@@ -826,9 +942,14 @@ describeWithDatabase('agent store (integration)', () => {
         await expect(countKeptVolumes(pool, 'alice', `agent-${randomUUID()}`)).resolves.toBe(2);
         await expect(countKeptVolumes(pool, 'bob', other.pvcName)).resolves.toBe(0);
         // Newest first (recorded order: second after first).
-        await expect(listKeptVolumes(pool, 'alice')).resolves.toMatchObject([
+        await expect(listKeptVolumes(pool, 'alice', 10)).resolves.toMatchObject([
           { pvcName: second.pvcName },
           { pvcName: first.pvcName },
+        ]);
+        // #251 — the owner list is bounded like the admin list: more rows
+        // than the limit yields exactly `limit` rows, newest first.
+        await expect(listKeptVolumes(pool, 'alice', 1)).resolves.toMatchObject([
+          { pvcName: second.pvcName },
         ]);
         await expect(listAllKeptVolumes(pool, 2)).resolves.toHaveLength(2);
         await expect(listAllKeptVolumes(pool, 10)).resolves.toHaveLength(3);
@@ -849,12 +970,111 @@ describeWithDatabase('agent store (integration)', () => {
           agentId: agent.id,
           agentName: agent.name,
         });
-        await expect(deleteAgent(pool, agent.id)).resolves.toBe(true);
+        await expect(deleteAgent(pool, agent.id, 'alice')).resolves.toBe(true);
         await expect(getAgent(pool, agent.id)).resolves.toBeUndefined();
         await expect(getKeptVolume(pool, agent.volumeName)).resolves.toMatchObject({
           agentId: agent.id,
           ownerSub: 'alice',
         });
+      });
+    });
+  });
+
+  // #133 — the check-then-act window: the row is loaded (as the agent
+  // object), an ownership change then commits out of band, and the mutator
+  // runs with the owner the route authorized. The write's own predicate must
+  // refuse it and leave the row (and its shares) untouched.
+  describe('#133 owner-scoped mutations', () => {
+    it('updateAgent: an owner change after the load makes the write a no-op', async () => {
+      await withAgentsDb(async (pool) => {
+        const created = await createAgent(pool, newAgent({ name: 'orig', ownerSub: 'alice' }));
+        await pool.query('UPDATE agents SET owner_sub = $2 WHERE id = $1', [created.id, 'bob']);
+
+        await expect(
+          updateAgent(pool, created.id, { name: 'stolen' }, 'alice'),
+        ).resolves.toBeUndefined();
+        const after = await getAgent(pool, created.id);
+        expect(after?.name).toBe('orig');
+        expect(after?.ownerSub).toBe('bob');
+
+        // The predicate is the owner, not the id: the new owner can write.
+        await expect(updateAgent(pool, created.id, { name: 'bobs' }, 'bob')).resolves.toMatchObject(
+          { name: 'bobs' },
+        );
+
+        // The empty-patch read is owner-scoped too.
+        await expect(updateAgent(pool, created.id, {}, 'alice')).resolves.toBeUndefined();
+      });
+    });
+
+    it('deleteAgent: an owner change after the load refuses the delete', async () => {
+      await withAgentsDb(async (pool) => {
+        const created = await createAgent(pool, newAgent({ name: 'a1', ownerSub: 'alice' }));
+        await replaceShares(
+          pool,
+          created.id,
+          [{ principalType: 'user', principal: 'bob' }],
+          'alice',
+          'alice',
+        );
+        await pool.query('UPDATE agents SET owner_sub = $2 WHERE id = $1', [created.id, 'bob']);
+
+        await expect(deleteAgent(pool, created.id, 'alice')).resolves.toBe(false);
+        await expect(getAgent(pool, created.id)).resolves.toBeDefined();
+        const withShares = await getAgentWithShares(pool, created.id);
+        expect(withShares?.shares.map((s) => s.principal)).toEqual(['bob']);
+
+        // The new owner can delete, and the shares still cascade.
+        await expect(deleteAgent(pool, created.id, 'bob')).resolves.toBe(true);
+        await expect(getAgent(pool, created.id)).resolves.toBeUndefined();
+        const sharesLeft = await pool.query(
+          'SELECT count(*) FROM agent_shares WHERE agent_id = $1',
+          [created.id],
+        );
+        expect(Number(sharesLeft.rows[0].count)).toBe(0);
+      });
+    });
+
+    it('replaceShares: an owner change after the load throws and leaves the list untouched', async () => {
+      await withAgentsDb(async (pool) => {
+        const created = await createAgent(pool, newAgent({ name: 'a1', ownerSub: 'alice' }));
+        await replaceShares(
+          pool,
+          created.id,
+          [{ principalType: 'user', principal: 'bob' }],
+          'alice',
+          'alice',
+        );
+        await pool.query('UPDATE agents SET owner_sub = $2 WHERE id = $1', [created.id, 'bob']);
+
+        await expect(
+          replaceShares(
+            pool,
+            created.id,
+            [{ principalType: 'user', principal: 'carol' }],
+            'alice',
+            'alice',
+          ),
+        ).rejects.toThrow(AgentNotFoundError);
+        const unchanged = await getAgentWithShares(pool, created.id);
+        expect(unchanged?.shares.map((s) => s.principal)).toEqual(['bob']);
+
+        // The new owner's empty replace clears it (and resolves, not throws).
+        await expect(replaceShares(pool, created.id, [], 'bob', 'bob')).resolves.toEqual([]);
+        const cleared = await getAgentWithShares(pool, created.id);
+        expect(cleared?.shares).toEqual([]);
+      });
+    });
+
+    it('replaceShares with an empty list on a foreign or missing row still 404s', async () => {
+      await withAgentsDb(async (pool) => {
+        const bobOwned = await createAgent(pool, newAgent({ name: 'b1', ownerSub: 'bob' }));
+        await expect(replaceShares(pool, bobOwned.id, [], 'alice', 'alice')).rejects.toThrow(
+          AgentNotFoundError,
+        );
+        await expect(replaceShares(pool, randomUUID(), [], 'alice', 'alice')).rejects.toThrow(
+          AgentNotFoundError,
+        );
       });
     });
   });

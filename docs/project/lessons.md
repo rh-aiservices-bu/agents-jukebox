@@ -1166,7 +1166,7 @@ facade, run inside the backend pod):
   minute and a plain start retry went 202 → `running`; #224). The
   console classifies it as 409 `agent_busy` and never deletes the Pod —
   the console Role holds no `pods delete`
-  (`infra/helm/agents-jukebox/templates/console-role.yaml:11-22`).
+  (`infra/helm/agents-jukebox/templates/console-role.yaml:8-31`).
 
 From the 0.1.4 / 0.1.5 release notes, documented, not yet observed
 here: restricted-PSS install with `pkiInitJob.securityContext`;
@@ -1385,11 +1385,13 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
 - A bash here-string always appends a newline (`cat <<< abc | od -c` →
   `a b c \n`), and `oc`/`kubectl create secret --from-file=k=/dev/stdin`
   stores the bytes verbatim (both reproduced locally, `kubectl
-  --dry-run=client`, #76 review). The sclorg PostgreSQL image and the
-  console's gateway client-secret reader (`gateway/client.ts`) use the
-  value untrimmed (only `readSecretFile` trims), so a here-string Secret
-  mismatches the DB password and the gateway client secret. Pipe with
-  `printf '%s'` or `tr -d '\n'` instead.
+  --dry-run=client`, #76 review). The sclorg PostgreSQL image uses the
+  value untrimmed, so a here-string Secret mismatches the DB password; the
+  console's gateway client-secret reader (`gateway/client.ts`) used to
+  read it untrimmed too and answered `invalid_client`, until #99 item 29
+  moved it onto the shared trimming reader (`readSecretFileAt`, which
+  also backs `readSecretFile`). Pipe with `printf '%s'` or `tr -d '\n'`
+  regardless.
 - PatternFly 6.6.1 `NavItem` clones a single React element child (e.g. a
   router `Link`), adding the nav-link class, `pf-m-current`,
   `aria-current="page"` and its select handler itself (dist `NavItem.js`

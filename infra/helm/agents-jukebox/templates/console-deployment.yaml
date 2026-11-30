@@ -203,7 +203,7 @@ spec:
             {{- if .Values.console.openshell.oidc.secretName }}
             # Non-secret OIDC config (issuer/clientId/audience) + the secret
             # PATH only — material never transits env (invariant 6, the
-            # file-PATH comment pattern at lines 44-45).
+            # OPENSHELL_CLIENT_* file-PATH pattern above).
             {{- if .Values.console.openshell.oidc.issuer }}
             - name: OIDC_ISSUER
               value: {{ .Values.console.openshell.oidc.issuer | quote }}
@@ -251,13 +251,19 @@ spec:
             # secret material as a mounted-Secret file PATH only (the
             # OPENSHELL_CLIENT_* / OIDC_CLIENT_SECRET_PATH pattern above).
             {{- if .Values.postgresql.enabled }}
+            {{- if not (regexMatch "^[A-Za-z0-9_]+$" .Values.postgresql.username) }}
+            {{- fail (printf "postgresql.username %q must match ^[A-Za-z0-9_]+$: the sclorg PostgreSQL image rejects other characters, and a percent-encoded URL would not round-trip through pg" .Values.postgresql.username) }}
+            {{- end }}
+            {{- if not (regexMatch "^[A-Za-z0-9_]+$" .Values.postgresql.database) }}
+            {{- fail (printf "postgresql.database %q must match ^[A-Za-z0-9_]+$: the sclorg PostgreSQL image rejects other characters, and a percent-encoded URL would not round-trip through pg" .Values.postgresql.database) }}
+            {{- end }}
             - name: DATABASE_URL
-              # `urlquery` percent-encodes the username/database segments so an
-              # operator-chosen value containing `@`, `:` or `/` still renders a
-              # URL the backend's `new URL()` parser accepts (a `regexMatch`
-              # `fail` guard would reject those chars at render time instead,
-              # but encoding also keeps safe values working unchanged).
-              value: {{ printf "postgresql://%s@%s-postgresql:5432/%s" (.Values.postgresql.username | urlquery) (include "agents-jukebox.fullname" .) (.Values.postgresql.database | urlquery) | quote }}
+              # Plain concatenation: the guards above admit only [A-Za-z0-9_],
+              # which needs no percent-encoding. `urlquery` was wrong here — a
+              # space becomes "+", which pg decodes as a literal "+", and the
+              # database path is decodeURI'd, so reserved characters never
+              # round-tripped.
+              value: {{ printf "postgresql://%s@%s-postgresql:5432/%s" .Values.postgresql.username (include "agents-jukebox.fullname" .) .Values.postgresql.database | quote }}
             - name: DATABASE_PASSWORD_PATH
               value: {{ .Values.console.database.mountPath }}/{{ .Values.postgresql.existingSecretPasswordKey }}
             {{- else }}
