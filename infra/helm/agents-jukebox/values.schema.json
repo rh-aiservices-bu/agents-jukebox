@@ -1,0 +1,25 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "agentLimits": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "maxPerUser": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000,
+          "description": "Per-user agent cap (AGENT_MAX_PER_USER); 0 = no cap. The backend loader rejects a non-integer or an out-of-range value at boot."
+        },
+        "maxKeptVolumesPerUser": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000,
+          "description": "Per-user kept-volume bound (AGENT_MAX_KEPT_VOLUMES_PER_USER); 0 = no bound. The backend loader rejects a non-integer or an out-of-range value at boot."
+        }
+      }
+    }
+  }
+}

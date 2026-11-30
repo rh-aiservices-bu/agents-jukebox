@@ -166,10 +166,12 @@ console's own ServiceAccount namespace — leave it unset.
 ### `agentLimits.*` (#139, #143)
 
 Both values are integers `0..10000` (`0` = no bound), as is the DB-only
-`maxRunningAgentsPerUser` in the same singleton. The chart has no values
-schema and no per-key guard here, so an out-of-range value still renders;
-the backend's env loader and dev-install both reject it at boot (the same
-enforcement posture as `agentLimits.maxPerUser` — #139).
+`maxRunningAgentsPerUser` in the same singleton. The chart's
+`infra/helm/agents-jukebox/values.schema.json` validates both keys at
+render (#253): a non-integer, negative or above-`10000` value fails
+`helm template`/`helm upgrade` naming the key and the range before anything
+is applied. The backend's env loader and dev-install still reject an
+out-of-range value at boot — the schema just fails the deploy earlier.
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
@@ -1189,8 +1191,15 @@ its § Manual acceptance. `install.sh verify` covers the automated checks
 (pods Ready, Route admitted, gateway OIDC log line, `/api/health` 200,
 `/api/ready` 200 (readiness: the DB answers, #182), `/api/auth/me` 401,
 `/api/auth/login` 302 to the realm, profiles
-6/6). The recipe was trialled end to end on a fresh namespace
-in 2026-10 (#118, PR #127; `docs/project/status.md`).
+6/6). With `CONSOLE_CLIENT_CONFIDENTIAL=true` it also asserts, secret-free,
+that `agents-jukebox-console-web` is confidential (`publicClient=false`),
+that Secret `agents-jukebox-console-client` has its `client-secret` key and
+holds the web client's **current** Keycloak secret — compared byte-for-byte
+through pipes and never printed, so a Secret left behind by an earlier
+install fails the step naming `install.sh realm console` (the step that owns
+the value) — and that `agents-jukebox-console` is still public for the
+`openshell` CLI device grant. The recipe was trialled end to end on a fresh
+namespace in 2026-10 (#118, PR #127; `docs/project/status.md`).
 
 Checks the README does not list, worth doing on a new cluster:
 

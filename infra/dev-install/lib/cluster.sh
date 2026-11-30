@@ -545,12 +545,13 @@ step_verify() {
     failures+=("ops status: not 6/6 profiles in sync")
   fi
 
-  # #255/#285 — the confidential console mode is only assertable with the
-  # flag on; secret-free (web client confidential, Secret key present, public
-  # console client still public).
+  # #255/#285/#300 — the confidential console mode is only assertable with
+  # the flag on; secret-free (web client confidential, Secret key present and
+  # byte-equal to the web client's current Keycloak secret, public console
+  # client still public).
   if console_client_confidential; then
     if ! _verify_console_client_confidential; then
-      failures+=("console confidential mode (CONSOLE_CLIENT_CONFIDENTIAL=true) is not in the expected state: agents-jukebox-console-web must be publicClient=false with Secret agents-jukebox-console-client/client-secret present, and agents-jukebox-console must stay public for the openshell CLI device grant")
+      failures+=("console confidential mode (CONSOLE_CLIENT_CONFIDENTIAL=true) is not in the expected state: agents-jukebox-console-web must be publicClient=false with Secret agents-jukebox-console-client/client-secret present and byte-equal to the web client's current Keycloak secret, and agents-jukebox-console must stay public for the openshell CLI device grant — run 'install.sh realm console' (the 'realm' step owns the Secret value)")
     fi
   fi
 
