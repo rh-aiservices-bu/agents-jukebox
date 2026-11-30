@@ -109,10 +109,11 @@ export function resolvePresence(
   // answer (the harness may have exited, a dialog may have been
   // dismissed) and resolves to null, the same "unknown, not falsely
   // <state>" honesty the reported tier's volatile states get. Every
-  // manifest state ages (state-agnostic — the writer only ever
-  // produces idle|working|blocked, but migration 013's CHECK also
-  // admits done/error/unknown for a future writer, and they age the
-  // same way). The session-end clear is the collector's second guard
+  // manifest state ages (state-agnostic — the writer produces
+  // idle|working|blocked plus, for a harness with no tap, the pack's
+  // declared heuristic done/error (#229); all of them age the same way,
+  // which is why a manifest done is not sticky like a reported one).
+  // The session-end clear is the collector's second guard
   // (clearManifestTier on sweep exit 1).
   const manifest = row.manifestState === null ? undefined : allowedState(row.manifestState);
   if (

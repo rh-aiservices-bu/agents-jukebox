@@ -549,8 +549,8 @@ describe('resolvePresence — lifetimes', () => {
     expect(resolvePresence(noManifest, 'running', NOW, VOLATILE_MS)).toBeNull();
   });
 
-  it('EVERY manifest state ages (no done/error exists here) and a null manifestAt never resurrects', () => {
-    for (const state of ['idle', 'working', 'blocked'] as const) {
+  it('EVERY manifest state ages — the heuristic done/error included (#229) — and a null manifestAt never resurrects', () => {
+    for (const state of ['idle', 'working', 'blocked', 'done', 'error'] as const) {
       expect(
         resolvePresence(
           row({ manifestState: state, manifestAt: FRESH }),

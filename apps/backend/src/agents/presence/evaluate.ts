@@ -10,18 +10,26 @@
 //
 // Pure: no I/O, no clocks, no env reads (the policy/network.ts composer
 // exemplar). Herdr's screen enum is idle|working|blocked|unknown only — a
-// screen cannot prove completion — so this tier never emits done/error,
-// and no matching rule is `unknown` (M4: a missed rule must not mask a
+// screen cannot prove completion — so every non-heuristic rule keeps that
+// meaning and a no-match is `unknown` (M4: a missed rule must not mask a
 // working agent; herdr's own fallback for a KNOWN agent is idle, ours is
-// deliberately stricter). `null` = abstain: empty evidence, nothing to
-// say, nothing written.
+// deliberately stricter). The ONE exception is repo-local (#229): a pack
+// may carry rules whose ids start `heuristic_` and whose state is
+// `done`/`error`, INFERRED from the harness's own end-of-turn screen for a
+// harness whose tap emits no state frames (ccbox). They must sit below
+// every working/blocked rule, and the pack's `notes` records the
+// deviation. `null` = abstain: empty evidence, nothing to say, nothing
+// written.
 //
 // Invariant 3: the evidence bytes are screen content (a session
 // recording). Callers log matched rule ids / pane counts / byte counts —
 // never the evidence text.
 
-/** The pack's states — herdr's AgentState screen enum (mod.rs:11-20). */
-export type ManifestState = 'idle' | 'working' | 'blocked' | 'unknown';
+/** The pack's states — herdr's AgentState screen enum (mod.rs:11-20) plus
+ *  the two repo-local heuristic words (#229): herdr has no done/error, so
+ *  a rule carrying one is marked by its `heuristic_` id prefix and the
+ *  pack's `notes` record the deviation. */
+export type ManifestState = 'idle' | 'working' | 'blocked' | 'done' | 'error' | 'unknown';
 
 /** `null` = abstain (no evidence). */
 export type PresenceVerdict = ManifestState | null;
@@ -73,13 +81,18 @@ export interface PresenceEvaluation {
   ruleId: string | null;
 }
 
-/** Aggregation severity (spec): blocked > working > idle > unknown;
- *  `null` panes carry no vote. */
+/** Aggregation severity (spec): blocked > working > error > done > idle >
+ *  unknown; `null` panes carry no vote. A live working pane outranks a
+ *  settled done/error pane, and a prompt anywhere still wins; within one
+ *  pane the rule priority decides (#229: heuristic done/error are 260/270,
+ *  below every working/blocked rule). */
 const SEVERITY: Record<Exclude<PresenceVerdict, null>, number> = {
   unknown: 0,
   idle: 1,
-  working: 2,
-  blocked: 3,
+  done: 2,
+  error: 3,
+  working: 4,
+  blocked: 5,
 };
 
 /** herdr's `bottom_non_empty_lines` (manifest.rs:1346-1360): the slice

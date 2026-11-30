@@ -904,6 +904,40 @@ describe('presence collector — manifest tier (#202)', () => {
     expect(manifestCalls).toEqual([]);
   });
 
+  it('#229 — a heuristic done verdict reaches the manifest writer; a null reported word still sweeps', async () => {
+    const { collector, manifestCalls, logged } = makeManifestCollector({
+      packs: REAL_PACKS,
+      getAgentHarness: async () => 'ccbox',
+      // The ccbox reality after a completed turn: the tap carries no
+      // state (reportedState null), only the screen says done.
+      getAgentStatus: async () => ({ reportedState: null }) as unknown as AgentStatusRow,
+      manifestCapture: (nonce) =>
+        ({
+          exitCode: 0,
+          stdout: [
+            `===${nonce}P %0 claude`,
+            '✳ claude',
+            `===${nonce}T`,
+            '✻ Worked for 0s · done 5:57 PM',
+            '────────────────────────────────────❯',
+            '────────────────────────────────────  ⏵⏵ auto mode on (shift+tab to cycle)',
+            `===${nonce}E`,
+            '',
+          ].join('\n'),
+        }) as never,
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    expect(manifestCalls).toEqual([{ agentId: AGENT_ID, state: 'done' }]);
+    const text = logged.join('\n');
+    expect(text).toContain('presence: manifest verdict');
+    expect(text).toContain('"verdict":"done"');
+    expect(text).toContain('heuristic_turn_done');
+    // Invariant 3: the log line carries the verdict, never screen text.
+    expect(text).not.toContain('Worked for 0s');
+  });
+
   it('a non-volatile reported done skips the sweep — no manifest exec, no write (r3 MED precedence gate)', async () => {
     // The gate is precedence-aware, not only freshness-aware: done/error
     // are projected indefinitely by the resolver (never aged), so no
