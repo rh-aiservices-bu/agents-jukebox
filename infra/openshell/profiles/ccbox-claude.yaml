@@ -12,8 +12,8 @@
 #
 # #230 — `install.sh profiles` substitutes `maas.invalid` and, when
 # MAAS_PROXY_ENABLED=true, rewrites THIS profile's endpoint to the proxy
-# Route host with `path: /maas/v1/**` (only this profile; the other five
-# keep `<MAAS_HOST>` and `/v1/**`). The proxy needs the same bearer the
+# Route host with `path: /maas/v1/**` (only this profile; the other four
+# MaaS profiles keep `<MAAS_HOST>` and `/v1/**`). The proxy needs the same bearer the
 # supervisor substitutes here; it forwards the value verbatim and stores
 # nothing. Without the proxy the host/path stay `<MAAS_HOST>` `/v1/**`.
 id: m8-ccbox-claude-maas
