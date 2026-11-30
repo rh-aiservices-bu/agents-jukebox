@@ -459,6 +459,25 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   ran, after its normal exit, on a shimmed relaunch or in the
   replacement pod. Other launch modes and the acceptability of Codex's
   sandbox mode inside OpenShell were not tested and stay undecided.
+- **codex runs with its inner sandbox OFF inside OpenShell (#119,
+  2026-11-30).** The codex shim now passes
+  `-c sandbox_mode=danger-full-access`: its bubblewrap sandbox cannot
+  start inside an OpenShell sandbox (restricted Landlock, no usable user
+  namespaces), and the OpenShell filesystem/network policy is already
+  the boundary (AGENTS.md invariants 1/2), so the inner sandbox only
+  duplicated it and logged a startup warning. `sandbox_mode` is a
+  documented codex config key and `danger-full-access` its serialized
+  value (codex 0.172.0, pinned in `guimou/ccbox` `CODEX_VERSION`);
+  approval prompts are a separate `approval_policy` and are unchanged.
+  Two of the issue's leads are closed by source: the npm launcher
+  **overwrites** `CODEX_MANAGED_PACKAGE_ROOT` with its own package root
+  (`codex-cli/bin/codex.js` spreads `process.env` then assigns it), so
+  that env knob cannot move the managed package, and the rev-32
+  re-check already found no `app-server --managed-daemon` on the
+  configured `-c` path. The ~430 MB first-start copy and the daemon
+  lifetime therefore stay image-side facts to re-measure on a sandbox;
+  no live row was run here (no console image with this shim is
+  deployed yet, and sandbox egress is #295).
 - **MaaS model ids are the full served path (#70, spike S-C).** `GET
   /v1/models` returns ids like `publishers/prelude-maas/models/gemma4`;
   a bare name (`gemma4`) or a short form (`prelude-maas/gemma4`) 404s.
