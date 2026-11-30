@@ -40,7 +40,18 @@ const MAX_MATCHER_CHARS = 512;
  *  never see more than the capture holds (clamped at port time). */
 const CAPTURE_LINES = 25;
 
-const STATES: Record<string, true> = { idle: true, working: true, blocked: true, unknown: true };
+// herdr's screen enum plus the two repo-local heuristic words (#229); a
+// rule carrying done/error must also carry the `heuristic_` id prefix and
+// is recorded in the pack's `notes` (loadPresencePacks does not enforce the
+// prefix — the pack is reviewed data, fail-loud on unknown states only).
+const STATES: Record<string, true> = {
+  idle: true,
+  working: true,
+  blocked: true,
+  done: true,
+  error: true,
+  unknown: true,
+};
 
 interface RawGate {
   contains?: unknown;
@@ -210,7 +221,7 @@ export function compilePresencePack(harness: Harness, raw: string): CompiledPres
     const label = id ?? `#${index}`;
     if (id === undefined) fail(harness, 'rule id must be a non-empty string');
     if (typeof rule.state !== 'string' || STATES[rule.state] !== true) {
-      fail(harness, `rule ${label} state must be one of idle|working|blocked|unknown`);
+      fail(harness, `rule ${label} state must be one of idle|working|blocked|done|error|unknown`);
     }
     if (typeof rule.priority !== 'number' || !Number.isFinite(rule.priority)) {
       fail(harness, `rule ${label} priority must be a finite number`);
