@@ -4,18 +4,20 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-30 (**M19-b merged; M19-c in progress**). **0.5.0 is
-the released version** (`main` @ `cac6ae0a`, tag `v0.5.0`); the version
-surfaces stay there until M20. `dev` @ `5c9ca4e3` (= `origin/dev`).
-M19-a — OpenShell 0.1.10 & policy (milestone #22; [PR #284](https://github.com/rh-aiservices-bu/agents-jukebox/pull/284)
+Updated: 2026-11-30 (**M19-c issue work complete on the milestone
+branch; PR pending**). **0.5.0 is the released version** (`main` @
+`cac6ae0a`, tag `v0.5.0`); the version surfaces stay there until M20.
+`dev` @ `5c9ca4e3` (= `origin/dev`). M19-a — OpenShell 0.1.10 & policy
+(milestone #22; [PR #284](https://github.com/rh-aiservices-bu/agents-jukebox/pull/284)
 → `30de8d2b`) and M19-b — Harnesses (milestone #23; #230 via
 [PR #310](https://github.com/rh-aiservices-bu/agents-jukebox/pull/310))
-are merged. **M19-c — Hardening (milestone #24)** is in progress: #253
-and #300 merged through
-[PR #307](https://github.com/rh-aiservices-bu/agents-jukebox/pull/307) →
-`5aadafd4`; the rest is listed below. The **#295** egress blocker
-(0.1.10 network-broker panic on the 5.14 node kernel) still gates
-issues #283, #249 and #112; the upstream fix
+are merged. **M19-c — Hardening (milestone #24)** has #253/#300 in
+`dev` ([PR #307](https://github.com/rh-aiservices-bu/agents-jukebox/pull/307)
+→ `5aadafd4`) and the remaining nine issue squashes ready on the local
+`milestone/m19c-hardening` (`ac65f541`); the PR into `dev` awaits the
+owner's grant. The **#295** egress blocker (0.1.10 network-broker panic
+on the 5.14 node kernel) still gates issues #283, #249 and #112; the
+upstream fix
 ([ai-openshell/openshell#6076](https://github.com/ai-openshell/openshell/pull/6076))
 is expected in a release around 2026-12-02.
 
@@ -36,23 +38,51 @@ remaining path); #117 is image-side (`PI_NATIVES_DIR`). Every live row
 stays gated on #295 or an owner deploy; #113 stays open. #308 (the
 `maasProxy` schema block) was moved to M19-c.
 
-## M19-c — Hardening (in progress, 2026-11-30)
+## M19-c — Hardening (milestone branch ready, 2026-11-30)
 
-- **Merged:** #253 (`values.schema.json`, PR #305) and #300 (stale
-  console client Secret guard, PR #306), through milestone PR #307 →
-  `5aadafd4`. The #300 live row passed on `aj-dev` (flag-on verify
-  failed closed before the realm held the web client; a stale canary was
-  refused with the `install.sh realm console` message; the heal
-  returned verify 0; `aj-dev` is left flag-on).
-- **In progress:** #308 (`maasProxy` schema), #266 (security headers),
-  #256 (console Role PVC least privilege — a chart-shipped
-  `ValidatingAdmissionPolicy` narrows create/patch/delete to
-  agent-labeled PVCs; owner decision 2026-11-30), #251/#209/#208 (list
-  bounds), #134/#133 (authz defense in depth), #99 (M7 hardening lows).
-- **Owner-gated:** #285 (code merged, #298) — the operator-CLI
-  device-grant live row and the closure decision. **Blocked:** #283,
-  #249 and #112 on #295/the advisor-surface defect; do not describe
-  them as delivered.
+- **In `dev` since #307:** #253 (`values.schema.json` for `agentLimits`)
+  and #300 (stale console Secret verify guard; its live row passed on
+  `aj-dev` — flag-on, fail-closed before the realm held the web client,
+  a stale canary refused, the heal returned verify 0; left flag-on).
+- **On `milestone/m19c-hardening` (local, nine accepted squashes):**
+  - #308 — the `maasProxy` values schema (draft-07, fail-loud ranges,
+    render-test cases; no template change).
+  - #256 — a chart-shipped `ValidatingAdmissionPolicy`: the console
+    ServiceAccount may create/patch/delete only `agent-<uuid>` PVCs
+    carrying `agents-jukebox.io/agent`; the PostgreSQL and gateway PVCs
+    are out of reach; `get` stays namespace-wide by design; the
+    deployment.md read-back runbook covers a broken policy.
+  - #266 — console security headers (CSP with `frame-ancestors 'none'`,
+    `Referrer-Policy: no-referrer`, `nosniff`, `X-Frame-Options: DENY`)
+    on every response, plus the Route HSTS annotation
+    `max-age=31536000` (no includeSubDomains/preload); no dependency.
+  - #251 — the owner kept-volume list is bounded (`?limit`, exact
+    `truncated`, store `LIMIT`).
+  - #209 — the shared-registry listings are hard-capped at 100 rows
+    (the any-session `GET /api/shared-volumes` included).
+  - #208 — the platform-profile listing is a 30 s single-flight cache;
+    registration stays live and drops it.
+  - #133 — the three owner mutations are scoped by the row owner in the
+    write itself (defense in depth; 404/403 unchanged).
+  - #134 — `getAgentWithShares` is one query (same shape/order; no
+    constant-time claim).
+  - #99 — M7 leftovers: any-depth secret families in `.dockerignore`,
+    digest-pinned node/postgres, `STATIC_DIR` in `BackendConfig` +
+    `path.resolve`, the chart `DATABASE_URL` identifier guard (default
+    byte-identical), migrate rollback coverage, the gateway client
+    secret trimmed, and the docs (invariant 6's sandbox scope clarified).
+- **Verification:** the chart lib loop 17/17, backend/frontend/shared
+  typecheck clean, targeted suites green; the DB suites skip in-container
+  (CI `postgres:16` is their evidence); the live rows (CSP browser both
+  themes, #256 impersonated dry-run, #266 HSTS at the router) are
+  owner/deploy-run.
+- **#285:** the operator-CLI device-grant live row passed on `aj-dev`
+  (flag-on, OIDC via the public console client); the closure decision and
+  the flag-off revert row stay with the owner.
+- **Blocked:** #283, #249 and #112 on #295 / the advisor-surface defect;
+  do not describe them as delivered.
+- **Drift check:** three doc findings (offboarding anchors, the #208
+  cache note, the #308 milestone tag), fixed.
 
 ## M19-a — merged into dev (2026-11-28/29)
 
