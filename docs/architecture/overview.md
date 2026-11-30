@@ -169,6 +169,12 @@ provider profile must name that host with `/maas/v1/**`. Status: **code +
 unit evidence only** — the live matrix is deferred on the sandbox egress
 preflight (#295).
 
+Relayed credentials follow the same base (#302): the console composes a
+ccbox credential's endpoint path from `JUKEBOX_ANTHROPIC_BASE_URL` —
+`/maas/v1/**` when the proxy is on, `/v1/**` otherwise — reading the
+shared-env ConfigMap once at boot; every other harness keeps `/v1/**`
+and a catalog profile template's endpoint path still wins.
+
 The MaaS credential rides channel 2 (an OpenShell provider), named per
 profile to match the env var the CLI reads natively: `ANTHROPIC_AUTH_TOKEN`
 (ccbox), `OPENCODE_API_KEY`, `OPENAI_API_KEY` (qcbox), `CODEX_API_KEY`,

@@ -178,12 +178,28 @@ Requirements and consequences:
 - `JUKEBOX_ANTHROPIC_BASE_URL` takes effect on **new or recreated**
   sandboxes only (the same ADR-006 consequence as the other shared-env
   keys: the env is an inline create-spec snapshot, with no re-seed step).
-- The console's relayed-credential path still composes `port 443,
-  /v1/**` (`credentials/profiles.ts`), so a ccbox credential created
-  through the console is denied at connect time through the proxy: use the
-  platform provider `m8-ccbox-claude-maas`
+- The console's relayed-credential path follows the deployment's MaaS
+  Anthropic base (#302): a ccbox credential created through the console
+  composes `port 443` on the requested host with the base's path —
+  `/maas/v1/**` with the proxy on, `/v1/**` without — because the profile
+  governs connect-time egress and value substitution (ADR-012 #177). The
+  console snapshots the shared-env ConfigMap **once, at boot**: a Helm
+  upgrade rolls the Deployment, so the chart-computed value is always the
+  one in force. A hand-edited key changes sandbox env immediately (the
+  runtime reads the ConfigMap per create) but not this process
+  generation's credential path until the next console start — a
+  connect-time deny, never a wider grant. A ConfigMap that is absent or
+  unreadable at boot fails the console start (a miswired read must not
+  silently compose `/v1/**`); `ops/cli.js credential-profiles` applies the
+  same rule. The other four harnesses keep `/v1/**`, and a catalog profile
+  template's own endpoint path still wins. A ccbox credential created
+  before the proxy was enabled shows `needsReEntry` until it is re-entered,
+  or converged with
+  `node apps/backend/dist/ops/cli.js credential-profiles`. The platform
+  provider `m8-ccbox-claude-maas`
   ([`infra/dev-install/providers.md` § 4](../../infra/dev-install/providers.md#4-maas-providers-five-inference-profiles))
-  until #302 lands.
+  remains the operator-created route; neither path is live-verified yet
+  (#295).
 - Read the route host back with
   `oc -n "$NS" get route agents-jukebox-maas-proxy -o jsonpath='{.spec.host}'`
   — it always equals `maasProxy.host`.
