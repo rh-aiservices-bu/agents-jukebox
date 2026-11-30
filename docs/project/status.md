@@ -4,18 +4,48 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-29 (**M19-a merged into `dev`**). **0.5.0 is the
-released version** (`main` @ `cac6ae0a`, tag `v0.5.0`); the version
-surfaces stay there until M20. `dev` @ `30de8d2b` (= `origin/dev`).
-**M19-a — OpenShell 0.1.10 & policy** (milestone #22) is **merged into
-`dev`** — [PR #284](https://github.com/rh-aiservices-bu/agents-jukebox/pull/284)
-→ `30de8d2b`, carrying six issue squashes, the docs sync, the final drift
-corrections and the #255 live fix; CI (Quality + `postgres:16` Test) was
-green on the pre-merge head `c963881a`. Nine issues are closed (185,
-265, 144, 148, 255, 145, 126, 282, and the milestone itself). Milestone
-**22** is closed 8/8; its leftovers moved to M19-c — Hardening (**24**):
-283 (the 0.1.10 advisor surface is absent), 249 and 112 (blocked by 283),
-285 (the confidential client's operator-CLI device-grant follow-up).
+Updated: 2026-11-30 (**M19-b merged; M19-c in progress**). **0.5.0 is
+the released version** (`main` @ `cac6ae0a`, tag `v0.5.0`); the version
+surfaces stay there until M20. `dev` @ `5c9ca4e3` (= `origin/dev`).
+M19-a — OpenShell 0.1.10 & policy (milestone #22; [PR #284](https://github.com/rh-aiservices-bu/agents-jukebox/pull/284)
+→ `30de8d2b`) and M19-b — Harnesses (milestone #23; #230 via
+[PR #310](https://github.com/rh-aiservices-bu/agents-jukebox/pull/310))
+are merged. **M19-c — Hardening (milestone #24)** is in progress: #253
+and #300 merged through
+[PR #307](https://github.com/rh-aiservices-bu/agents-jukebox/pull/307) →
+`5aadafd4`; the rest is listed below. The **#295** egress blocker
+(0.1.10 network-broker panic on the 5.14 node kernel) still gates
+issues #283, #249 and #112; the upstream fix
+([ai-openshell/openshell#6076](https://github.com/ai-openshell/openshell/pull/6076))
+is expected in a release around 2026-12-02.
+
+## M19-b — merged into dev (2026-11-30)
+
+| Issue | Delivered | Commit |
+|---|---|---|
+| #230 | The opt-in **MaaS Anthropic translating proxy**: backend `maas-proxy` config/server/transform with `MAAS_PROXY_*` fail-loud ranges, the chart `maasProxy.*` block (Deployment/Service/Route, off by default), dev-install `MAAS_PROXY_*` keys and one `step_console` hunk, an `ops.sh profile_bundle ccbox` branch; #230 sprite columns stay honest: the proxy is a console-owned workload, not a sandbox | `5c9ca4e3` (PR #310) |
+
+Milestone #23 is **not finished**: #302 (relay endpoint path
+`/maas/v1/**`), #227, #229, #125, #119, #117, #113 stay open under the
+M19-b session. #308 (the `maasProxy` schema block) was moved to M19-c.
+
+## M19-c — Hardening (in progress, 2026-11-30)
+
+- **Merged:** #253 (`values.schema.json`, PR #305) and #300 (stale
+  console client Secret guard, PR #306), through milestone PR #307 →
+  `5aadafd4`. The #300 live row passed on `aj-dev` (flag-on verify
+  failed closed before the realm held the web client; a stale canary was
+  refused with the `install.sh realm console` message; the heal
+  returned verify 0; `aj-dev` is left flag-on).
+- **In progress:** #308 (`maasProxy` schema), #266 (security headers),
+  #256 (console Role PVC least privilege — a chart-shipped
+  `ValidatingAdmissionPolicy` narrows create/patch/delete to
+  agent-labeled PVCs; owner decision 2026-11-30), #251/#209/#208 (list
+  bounds), #134/#133 (authz defense in depth), #99 (M7 hardening lows).
+- **Owner-gated:** #285 (code merged, #298) — the operator-CLI
+  device-grant live row and the closure decision. **Blocked:** #283,
+  #249 and #112 on #295/the advisor-surface defect; do not describe
+  them as delivered.
 
 ## M19-a — merged into dev (2026-11-28/29)
 
@@ -104,19 +134,18 @@ green on the pre-merge head `c963881a`. Nine issues are closed (185,
 
 ### Next
 
-1. Owner re-runs `install.sh gateway` so #145's `10_000` renders, then
-   reads it back per `deployment.md` § Gateway admission limit.
-2. Build and deploy the **final milestone image** (post-#144/#148/#255/
-   #145), then run the #255 flag-on rows — set
-   `CONSOLE_CLIENT_CONFIDENTIAL=true`, re-run `console-secrets realm
-   console`, second login, re-run proof, rotation, flag-off — per
-   `logs/checkpoint2/255-confidential-runbook.md`.
-3. Restore the gateway-global network policy to `open`.
-4. Open the milestone PR into `dev` (owner grant required); its
-   `postgres:16` job is the DB-suite evidence. Merge only on green.
-5. **M19-b — Harnesses** (#23): the translating proxy (#230) first,
-   then #113 and the harness-image defects; then M19-c (#24) and
-   M20 — Release 0.6.0 (#18).
+1. Finish M19-c (#24): per-issue PRs into `milestone/m19c-hardening`,
+   then one milestone PR into `dev` (owner grants per push/PR;
+   `postgres:16` is the DB-suite evidence).
+2. After the OpenShell release carrying upstream PR #6076
+   (~2026-12-02): run `logs/spike-283/fix-release/runbook.md` on a
+   scratch namespace, post the verdict on #6076 and in #295, then
+   re-probe #283 and decide #249/#112.
+3. The #285 operator-CLI device-grant live row on `aj-dev` (flag on)
+   and its closure decision.
+4. M19-b (#23) continues in its own session (#302, #229, #227, #125,
+   #119, #117, #113).
+5. M20 — Release 0.6.0 (#18) after M19-b and M19-c.
 
 ## M18 and earlier — merged
 
@@ -170,12 +199,13 @@ issue detail is in `CHANGELOG.md` and `git log`.
 
 ## Owner actions
 
-1. Re-run `install.sh gateway` (for #145), read the ceiling back, and
-   restore the gateway-global network policy to `open`.
-2. Grant the push of `ee602f15` + this docs commit and the milestone PR
-   into `dev`; merge when CI is green.
-3. Build/deploy the final image and run the #255 flag-on rows.
-4. Delete the six local squash-integrated issue branches when
-   convenient.
-5. At the 0.6.0 deploy: the #268 live rows for M16, M17, M18 and the
-   M19-a rows recorded at wrap-up.
+1. Decide #285's closure after the CLI device-grant row, and #283's
+   closure after the upstream-fix probe.
+2. Grant each M19-c push/PR and the milestone PR merge (a fresh grant
+   per conversation); merge only on green.
+3. Owner-run: the scratch-namespace #295 probe (Helm install/teardown)
+   once the fixed release exists; `install.sh` deploys stay yours.
+4. Restore the gateway-global network policy to `open` when the policy
+   experiments are done.
+5. Build/deploy the final console image and run the pending live rows
+   (M19-a/M19-b/M19-c) at the 0.6.0 deploy (#268).
