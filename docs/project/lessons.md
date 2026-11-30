@@ -311,6 +311,9 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   `realm` reads the generated secret into Secret
   `agents-jukebox-console-client` (create/patch, one `POST` rotate when
   the read is empty) and never pushes one into Keycloak.
+  Since #285 the confidential mode targets `agents-jukebox-console-web`,
+  not the shared client, and the shared client's secret endpoint is never
+  read.
 - **An admin check is silent when the realm predates the full-path
   groups mapper (#282, found live 2026-11-28, gateway 0.1.10).** The
   console's `isAdmin()` compares the ID-token `groups` claim to
@@ -1466,13 +1469,27 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   `serviceAccountsEnabled: false` in the realm import) — its secret
   fails client-credentials with HTTP 401 `unauthorized_client` ("Public
   client not allowed to retrieve service account"). Since #255 dev-install
-  can flip it to confidential (`CONSOLE_CLIENT_CONFIDENTIAL=true`, default
-  off; the tracked template stays public and `realm` flips it at reconcile
-  time), but `serviceAccountsEnabled` stays `false`, so client-credentials
-  still answers 401 in that mode too. The gateway service
+  has an opt-in confidential console mode
+  (`CONSOLE_CLIENT_CONFIDENTIAL=true`, default off); since #285 that mode
+  points the console at the separate confidential
+  `agents-jukebox-console-web` client, so `agents-jukebox-console` stays
+  public. `serviceAccountsEnabled` is `false` on both console clients, so
+  client-credentials still answers 401 in that mode too. The gateway service
   client `agents-jukebox-gateway` (`serviceAccountsEnabled: true`)
   exchanges the same secret successfully and carries audience
   `agents-jukebox-gateway`.
+- **A Keycloak public client is required for the CLI device grant
+  (#285, live `aj-dev` 2026-11-29).** With
+  `agents-jukebox-console` flipped to `publicClient: false` (#255's first
+  confidential mode), `openshell gateway login aj-dev` failed at the
+  device-authorization request with 401 `unauthorized_client` /
+  "Invalid client or Invalid client credentials", while the SPA — whose
+  backend sends the secret — logged in fine. The D8(b) fix is two
+  clients: the console authenticates as the separate confidential
+  `agents-jukebox-console-web`, and the public
+  `agents-jukebox-console` keeps the device-grant attribute for the
+  CLI. No `OPENSHELL_OIDC_CLIENT_SECRET` export is needed in either
+  flag state.
 - **Stale review tokens fail closed.** Approving a draft chunk with a
   `reviewToken` captured before another policy change returns
   `FAILED_PRECONDITION` (code 9), message "review token does not match

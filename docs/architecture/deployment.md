@@ -54,7 +54,7 @@ Mounted Secrets (file paths, invariant 3 — never a value):
 | `agents-jukebox-oidc` | `/etc/openshell-oidc/client-secret` |
 | `agents-jukebox-postgresql` (or `agents-jukebox-db-url`) | `/etc/agents-jukebox-db/*` |
 | `agents-jukebox-session` | `/etc/agents-jukebox-auth/session-secret` |
-| `agents-jukebox-console-client` (confidential only) | `/etc/agents-jukebox-auth/client-secret` |
+| `agents-jukebox-console-client` (confidential mode only; the console **web** client's secret) | `/etc/agents-jukebox-auth/client-secret` |
 
 Single-replica: `replicaCount: 1` still stands, for three per-pod facts —
 not for the session or the tickets. The session is an HttpOnly signed
@@ -481,7 +481,7 @@ is a fixed dev-install constant, not a params/env knob.
 
 ### 4. Realm — `realm`
 
-`install.sh realm` reconciles the Keycloak realm, both clients, their
+`install.sh realm` reconciles the Keycloak realm, all three clients, their
 mappers, the two groups and the optional test user against
 `infra/dev-install/keycloak/realm-agents-jukebox.json`, per resource
 (GET → merge → PUT) through the Keycloak admin API — never
@@ -499,17 +499,22 @@ realm and clients actually contain; that document stays the UI
 reference, the recipe is just another way to reach the same end state.
 Redirect URIs, web origins and the post-logout URI attribute are
 unioned with whatever another install on the same realm already added,
-never pruned. With `CONSOLE_CLIENT_CONFIDENTIAL=true` this step also
-flips `agents-jukebox-console` to `publicClient: false` at reconcile
-time (a runtime transform — the tracked template keeps the public
-default), reads the secret Keycloak then generates for it (`GET
-/clients/{id}/client-secret`) and writes that value into Secret
+never pruned. With `CONSOLE_CLIENT_CONFIDENTIAL=true` this step reads the secret
+Keycloak generated for the confidential `agents-jukebox-console-web`
+client (reconciled from the template on every run, flag or no flag) —
+`GET /clients/{id}/client-secret` — and writes the value into Secret
 `agents-jukebox-console-client` key `client-secret` — create, or patch
 only when it differs, restarting the console when the value changes.
-Keycloak owns the value: the step never pushes one into it (a `PUT` on
-the secret endpoint 404s on RHBK, and a `secret` field in the client
-representation is ignored — `docs/project/lessons.md`). That is why
-`realm` must run **before** `console` when the flag is on.
+`agents-jukebox-console` is never flipped: the template's
+`publicClient: true` keeps it public — and heals a realm an earlier
+flag-on run left confidential — because the
+`openshell` CLI's device grant needs a public client. Keycloak owns the
+value: the step never pushes one into it (a `PUT` on the secret endpoint
+404s on RHBK, and a `secret` field in the client representation is
+ignored — `docs/project/lessons.md`). That is why `realm` must run
+**before** `console` when the flag is on, and why the two are run
+together (`realm console`) — between them a running console can pair the
+old client id with the new Secret until the rollout completes.
 
 ### 5. Gateway service credential — `oidc-secret`
 
@@ -544,9 +549,9 @@ a deliberate rotation (e.g. the #196 cutover) is the operator command in
 [§ Full-path group claims cutover](#full-path-group-claims-cutover-196-m16).
 
 The console OIDC client Secret is not this step's: with
-`CONSOLE_CLIENT_CONFIDENTIAL=true`, `realm` owns it and copies
-Keycloak's generated value into it (previous section), so running
-`console-secrets` adds nothing for the flag.
+`CONSOLE_CLIENT_CONFIDENTIAL=true`, `realm` owns it and copies the
+**web client's** Keycloak-generated value into it (previous section),
+so running `console-secrets` adds nothing for the flag.
 
 ### 8. Console release — `console`
 
@@ -559,13 +564,15 @@ isn't literally `openshell`), the namespace's uid for
 `podSecurityContext.fsGroup`, both storage classes, and the Keycloak
 issuer/client id/public URL. Waits for the Deployment to roll out.
 
-With `CONSOLE_CLIENT_CONFIDENTIAL=true` it also renders the conditional
+With `CONSOLE_CLIENT_CONFIDENTIAL=true` it also renders
+`console.auth.clientId: agents-jukebox-console-web` and the conditional
 `console.auth.clientSecret.{secretName,secretKey}` block pointing at
 Secret `agents-jukebox-console-client` key `client-secret`, which must
 exist first — hence the `realm`-before-`console` order above. The chart
-already mounts it at `/etc/agents-jukebox-auth/client-secret` and sets
-`AUTH_CLIENT_SECRET_PATH`; with the flag off the block is absent and the
-client stays public.
+default stays the public `agents-jukebox-console` (flag off renders it
+with no `clientSecret`). The chart already mounts the Secret at
+`/etc/agents-jukebox-auth/client-secret` and sets
+`AUTH_CLIENT_SECRET_PATH`.
 
 ### 9. Providers (user-only, never scripted)
 
@@ -925,7 +932,7 @@ Values (all under `console.auth.*` unless noted):
 |---|---|
 | `console.auth.issuer` | Keycloak realm issuer URL (`AUTH_ISSUER`) — no safe default; empty fails the console at startup |
 | `console.auth.publicUrl` | Console origin, no path (`AUTH_PUBLIC_URL`) — no safe default; empty fails the console at startup |
-| `console.auth.clientId` | Console client id (`AUTH_CLIENT_ID`), default `agents-jukebox-console` |
+| `console.auth.clientId` | Console client id (`AUTH_CLIENT_ID`), default `agents-jukebox-console`; dev-install overrides it with `agents-jukebox-console-web` when `CONSOLE_CLIENT_CONFIDENTIAL=true` |
 | `console.auth.adminGroup` | Full Keycloak group path granting the console's `admin` role (`AUTH_ADMIN_GROUP`), default `/agents-jukebox-admins` — must start with `/`; the backend refuses to start otherwise (#196) |
 | `console.auth.sessionHours` | Session cookie lifetime in hours (`AUTH_SESSION_HOURS`), default `8`, range 1..24 |
 | `console.auth.sessionSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the HS256 session-signing secret (≥32 chars) |
@@ -938,38 +945,44 @@ Keycloak *Client authentication* off, the backend sends `client_id` in
 the token request, and the backend always sends PKCE S256 — but the
 Keycloak client must also be set to *require* it (Client details →
 Advanced → Proof Key for Code Exchange Code Challenge Method = `S256`,
-see `keycloak-configuration.md` § Console client); do not rely on an
-unverified "enforced by default" assumption. Confidential: *Client
-authentication* on, copy its secret into Secret
-`agents-jukebox-console-client` key `client-secret`, set
-`console.auth.clientSecret.secretName`; the backend then authenticates
+see `keycloak-configuration.md` § Console clients); do not rely on an
+unverified "enforced by default" assumption. Confidential is the
+two-client model: the console authenticates as the dedicated
+`agents-jukebox-console-web` client (*Client authentication* on), whose
+secret Keycloak owns; copy it into Secret
+`agents-jukebox-console-client` key `client-secret` and set **both**
+`console.auth.clientId: agents-jukebox-console-web` and
+`console.auth.clientSecret.secretName`. The backend then authenticates
 with HTTP Basic (`client_secret_basic`), unit-covered for reserved
 characters (RFC 6749 §2.3.1); the live RHBK row for this path is the
 M19-a checkpoint (#255). `infra/dev-install` drives that row with
 `CONSOLE_CLIENT_CONFIDENTIAL=true` and `install.sh realm console`: the
-`realm` step flips the client at reconcile time (the tracked realm
-template keeps the public default) and then copies the secret Keycloak
-generated for it — `GET /clients/{id}/client-secret` — into the Secret,
-rotating once with `POST` if that read is empty. Keycloak is the source
-of the value; the recipe never pushes a secret into it (a `PUT` on the
-secret endpoint 404s on RHBK and the client representation's `secret`
-field is ignored — `docs/project/lessons.md`). The value is never
-printed and never stored outside the Secret.
+`realm` step reconciles the web client from the template and copies the
+secret Keycloak generated for it — `GET /clients/{id}/client-secret` —
+into the Secret, rotating once with `POST` if that read is empty, while
+`agents-jukebox-console` stays public for the CLI device grant.
+Keycloak is the source of the value; the recipe never pushes a secret
+into it (a `PUT` on the secret endpoint 404s on RHBK and the client
+representation's `secret` field is ignored — `docs/project/lessons.md`).
+The value is never printed and never stored outside the Secret.
 
 ```sh
-read -rsp 'agents-jukebox-console client secret: ' CONSOLE_SECRET; echo
+read -rsp 'agents-jukebox-console-web client secret: ' CONSOLE_SECRET; echo
 printf '%s' "$CONSOLE_SECRET" | oc -n "$NS" create secret generic agents-jukebox-console-client \
   --from-file=client-secret=/dev/stdin
 unset CONSOLE_SECRET
 ```
 
-For a hand-run install, copy the same value Keycloak shows on the
+For a hand-run install, copy the value Keycloak shows on the **web**
 client's Credentials tab into that Secret (the snippet above) and set
-`console.auth.clientSecret.secretName`. The recipe instead copies it
-automatically on every `realm` run: a Credentials-tab *Regenerate* is
-picked up there — the Secret is patched and the console restarts, since
-the backend reads its secret file once at startup — and re-running
-`realm` also recreates a deleted Secret from Keycloak's current value.
+**both** `console.auth.clientId: agents-jukebox-console-web` and
+`console.auth.clientSecret.secretName` — the chart default id is the
+public client, so setting only the Secret would authenticate as the
+public client with a secret. The recipe instead copies it automatically
+on every `realm` run: a Credentials-tab *Regenerate* is picked up there
+— the Secret is patched and the console restarts, since the backend
+reads its secret file once at startup — and re-running `realm` also
+recreates a deleted Secret from Keycloak's current value.
 
 `console.auth.publicUrl` must equal the browser origin = the Route host
 (`https://`): it is the redirect URI base, the post-login/post-logout

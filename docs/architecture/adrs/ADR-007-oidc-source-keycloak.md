@@ -65,6 +65,8 @@ the read is empty) into the `agents-jukebox-console-client` Secret and
 never pushes one into Keycloak. The rest of the 2026-11-28 amendment
 stands; `lessons.md` records the verified endpoint behavior.
 
+**Amended 2026-11-29 (#285, live dev-install):** the opt-in confidential console mode no longer makes the shared console client confidential (that refused the CLI's device grant with 401 unauthorized_client on the live RHBK). It adds a dedicated confidential agents-jukebox-console-web client (standard flow, no service account, no device grant, groups mapper) that the console authenticates as; agents-jukebox-console stays public with its device-grant attribute and audience mapper for openshell gateway login. Keycloak still owns the web client's secret, which realm reads into agents-jukebox-console-client. The rest of the #255 amendments stands.
+
 ## Why
 
 - **The fallback trigger fired on OpenShift OAuth** (spike S1, verified
