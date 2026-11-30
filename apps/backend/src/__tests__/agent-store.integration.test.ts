@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 import { agentSandboxName } from '@agents-jukebox/shared';
 import type { Pool } from 'pg';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   AgentLimitReachedError,
   AgentNameTakenError,
@@ -25,6 +25,7 @@ import {
   getAgent,
   getAgentWithShares,
   getKeptVolume,
+  listAgentShares,
   listAgentsByOwner,
   listAllAgents,
   listAllKeptVolumes,
@@ -510,6 +511,59 @@ describeWithDatabase('agent store (integration)', () => {
       expect(await getAgent(pool, 'not-a-uuid')).toBeUndefined();
       expect(await getAgent(pool, 'A0000000-0000-4000-8000-000000000001')).toBeUndefined();
       expect(await getAgentWithShares(pool, 'not-a-uuid')).toBeUndefined();
+    });
+  });
+
+  it('getAgentWithShares reads agent and shares in one query, byte-identical to the pair', async () => {
+    await withAgentsDb(async (pool) => {
+      const shared = await createAgent(pool, newAgent({ name: 'shared', ownerSub: 'alice' }));
+      await replaceShares(
+        pool,
+        shared.id,
+        [
+          { principalType: 'user', principal: 'bob' },
+          { principalType: 'group', principal: '/team-a' },
+          { principalType: 'user', principal: 'alice' },
+        ],
+        'alice',
+      );
+      const bare = await createAgent(pool, newAgent({ name: 'bare', ownerSub: 'alice' }));
+
+      expect(await getAgentWithShares(pool, shared.id)).toEqual({
+        agent: await getAgent(pool, shared.id),
+        shares: await listAgentShares(pool, shared.id),
+      });
+      expect(await getAgentWithShares(pool, bare.id)).toEqual({
+        agent: await getAgent(pool, bare.id),
+        shares: [],
+      });
+
+      const withShares = await getAgentWithShares(pool, shared.id);
+      if (withShares === undefined) {
+        throw new Error('unreachable: asserted above');
+      }
+      expect(withShares.shares.map((s) => [s.principalType, s.principal])).toEqual([
+        ['group', '/team-a'],
+        ['user', 'alice'],
+        ['user', 'bob'],
+      ]);
+
+      const spy = vi.spyOn(pool, 'query');
+      try {
+        expect(await getAgentWithShares(pool, shared.id)).toBeDefined();
+        expect(spy).toHaveBeenCalledTimes(1);
+        spy.mockClear();
+        expect(await getAgentWithShares(pool, bare.id)).toBeDefined();
+        expect(spy).toHaveBeenCalledTimes(1);
+        spy.mockClear();
+        expect(await getAgentWithShares(pool, randomUUID())).toBeUndefined();
+        expect(spy).toHaveBeenCalledTimes(1);
+        spy.mockClear();
+        expect(await getAgentWithShares(pool, 'not-a-uuid')).toBeUndefined();
+        expect(spy).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
     });
   });
 

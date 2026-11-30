@@ -11,6 +11,7 @@ import {
   createAgent,
   deleteAgent,
   getAgent,
+  getAgentWithShares,
   listAgentShares,
   listAllAgents,
   listVisibleAgents,
@@ -45,6 +46,26 @@ function makeShare(overrides: Partial<AgentShare> = {}): AgentShare {
     grantedBy: 'alice',
     createdAt: '2026-01-01T00:00:00.000Z',
     ...overrides,
+  };
+}
+
+const AGG_AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
+
+function agentRowFixture(shares: unknown[]): Record<string, unknown> {
+  return {
+    id: AGG_AGENT_ID,
+    name: 'my-agent',
+    description: '',
+    owner_sub: 'alice',
+    harness: 'ccbox',
+    storage_mode: 'private',
+    volume_name: `agent-${AGG_AGENT_ID}`,
+    shared_volume_name: null,
+    generation: 1,
+    sandbox_name: agentSandboxName(AGG_AGENT_ID),
+    created_at: new Date('2026-01-01T00:00:00.000Z'),
+    updated_at: new Date('2026-01-01T00:00:00.000Z'),
+    shares,
   };
 }
 
@@ -111,6 +132,64 @@ describe('resolveAgentAccess', () => {
   });
 });
 
+describe('getAgentWithShares (#134)', () => {
+  it('maps the aggregate row with exactly one query', async () => {
+    const query = vi.fn().mockResolvedValue({
+      rows: [
+        agentRowFixture([
+          {
+            principal_type: 'group',
+            principal: '/team-a',
+            granted_by: 'alice',
+            created_at: '2026-01-01T00:00:00.000Z',
+          },
+          {
+            principal_type: 'user',
+            principal: 'bob',
+            granted_by: 'alice',
+            created_at: '2026-01-02T03:04:05.006Z',
+          },
+        ]),
+      ],
+    });
+
+    await expect(getAgentWithShares({ query }, AGG_AGENT_ID)).resolves.toEqual({
+      agent: makeAgent({ id: AGG_AGENT_ID }),
+      shares: [
+        makeShare({ principalType: 'group', principal: '/team-a' }),
+        makeShare({
+          principalType: 'user',
+          principal: 'bob',
+          createdAt: '2026-01-02T03:04:05.006Z',
+        }),
+      ],
+    });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query).toHaveBeenCalledWith(expect.stringContaining('json_agg'), [AGG_AGENT_ID]);
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining('ORDER BY s.principal_type, s.principal'),
+      [AGG_AGENT_ID],
+    );
+  });
+
+  it('answers shares: [] for an agent without shares in one query', async () => {
+    const query = vi.fn().mockResolvedValue({ rows: [agentRowFixture([])] });
+
+    await expect(getAgentWithShares({ query }, AGG_AGENT_ID)).resolves.toEqual({
+      agent: makeAgent({ id: AGG_AGENT_ID }),
+      shares: [],
+    });
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers undefined for an unknown well-formed id in one query', async () => {
+    const query = vi.fn().mockResolvedValue({ rows: [] });
+
+    await expect(getAgentWithShares({ query }, AGG_AGENT_ID)).resolves.toBeUndefined();
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('malformed ids short-circuit before SQL', () => {
   it('getAgent returns undefined without querying', async () => {
     const fake = { query: vi.fn() };
@@ -127,6 +206,12 @@ describe('malformed ids short-circuit before SQL', () => {
   it('updateAgent returns undefined without querying', async () => {
     const fake = { query: vi.fn() };
     await expect(updateAgent(fake, 'x', {}, 'alice')).resolves.toBeUndefined();
+    expect(fake.query).not.toHaveBeenCalled();
+  });
+
+  it('getAgentWithShares returns undefined without querying', async () => {
+    const fake = { query: vi.fn() };
+    await expect(getAgentWithShares(fake, 'x')).resolves.toBeUndefined();
     expect(fake.query).not.toHaveBeenCalled();
   });
 

@@ -31,6 +31,22 @@ interface AgentShareRow {
   created_at: Date;
 }
 
+/** `getAgentWithShares`' `shares` JSON aggregate (#134): the AgentShare fields
+ * under the snake_case column names the row mappers use. `created_at` is text
+ * because the query formats it in SQL (see the to_char note there). */
+interface AgentShareAggRow {
+  principal_type: PrincipalType;
+  principal: string;
+  granted_by: string;
+  created_at: string;
+}
+
+/** The agent row plus its aggregated shares (#134); `shares` is never null —
+ * the query's COALESCE turns "no share rows" into `[]`. */
+interface AgentWithSharesRow extends AgentRow {
+  shares: AgentShareAggRow[];
+}
+
 function toAgent(row: AgentRow): Agent {
   return {
     id: row.id,
@@ -49,13 +65,22 @@ function toAgent(row: AgentRow): Agent {
   };
 }
 
+function makeAgentShare(
+  principalType: PrincipalType,
+  principal: string,
+  grantedBy: string,
+  createdAt: string,
+): AgentShare {
+  return { principalType, principal, grantedBy, createdAt };
+}
+
 function toAgentShare(row: AgentShareRow): AgentShare {
-  return {
-    principalType: row.principal_type,
-    principal: row.principal,
-    grantedBy: row.granted_by,
-    createdAt: row.created_at.toISOString(),
-  };
+  return makeAgentShare(
+    row.principal_type,
+    row.principal,
+    row.granted_by,
+    row.created_at.toISOString(),
+  );
 }
 
 export interface AgentPrincipal {
@@ -316,15 +341,58 @@ export async function listAgentShares(db: Queryable, agentId: string): Promise<A
   return result.rows.map(toAgentShare);
 }
 
+// #134 — one statement for every well-formed id: the agent row plus its shares
+// as an aggregated JSON column. A found agent no longer takes a second
+// round-trip; an unknown id costs the same single statement and answers
+// undefined from zero rows. A malformed id returns undefined before SQL:
+// binding a non-UUID string to a `uuid` column would raise 22P02 instead of
+// answering "not found". #78's rule (stranger, unknown and malformed ids are
+// byte-identical on the wire) is unchanged; the removed round-trip is a
+// latency reduction, not a timing guarantee.
 export async function getAgentWithShares(
   db: Queryable,
   id: string,
 ): Promise<AgentWithShares | undefined> {
-  const agent = await getAgent(db, id);
-  if (agent === undefined) {
+  if (!AGENT_ID_PATTERN.test(id)) {
     return undefined;
   }
-  return { agent, shares: await listAgentShares(db, id) };
+  // `shares` reproduces listAgentShares byte-for-byte: the same ORDER BY, and
+  // `created_at` formatted to the exact string Date#toISOString emits (UTC,
+  // milliseconds truncated, 4-digit year), so both entry points hand the API
+  // identical bytes. COALESCE makes "no share rows" an empty array, not NULL.
+  const result = await db.query<AgentWithSharesRow>(
+    `SELECT a.*,
+            COALESCE(
+              (SELECT json_agg(
+                        json_build_object(
+                          'principal_type', s.principal_type,
+                          'principal', s.principal,
+                          'granted_by', s.granted_by,
+                          'created_at', to_char(
+                            s.created_at AT TIME ZONE 'UTC',
+                            'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
+                          )
+                        )
+                        ORDER BY s.principal_type, s.principal
+                      )
+               FROM agent_shares s
+               WHERE s.agent_id = a.id),
+              '[]'::json
+            ) AS shares
+     FROM agents a
+     WHERE a.id = $1`,
+    [id],
+  );
+  const row = result.rows[0];
+  if (row === undefined) {
+    return undefined;
+  }
+  return {
+    agent: toAgent(row),
+    shares: row.shares.map((share) =>
+      makeAgentShare(share.principal_type, share.principal, share.granted_by, share.created_at),
+    ),
+  };
 }
 
 // #196 — a group share is an EXACT full-path match against the session's

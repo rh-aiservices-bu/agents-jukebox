@@ -465,6 +465,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- agents: `getAgentWithShares` reads the agent row and its shares in one
+  aggregated statement (#134) — a found agent costs one round-trip instead of
+  two. The `AgentWithShares` shape, the share ordering, `grantedBy` and the
+  ISO-8601 `createdAt` strings are unchanged, an agent without shares still
+  reads `shares: []`, and an unknown id still answers the same 404 after that
+  one statement (a malformed id keeps its pre-SQL short-circuit). Not a timing
+  claim beyond the removed round-trip.
 - admin: the shared-provider registration modal's available-provider
   listing no longer re-reads the gateway's platform profiles on every
   request (#208) — the profile listing is cached for 30 s, so an
