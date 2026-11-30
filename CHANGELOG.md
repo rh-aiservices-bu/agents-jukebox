@@ -449,6 +449,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- chart: `infra/helm/agents-jukebox/values.schema.json` now type-checks the
+  opt-in `maasProxy` block (#230) — `enabled` boolean; `host` a bare DNS
+  hostname or `""`; `port` `1..65535`; `timeoutSeconds` an integer
+  `1..86400` (a non-integer would render the Route annotation as `0s`);
+  `bodyLimitBytes` `1024..67108864`, `upstreamTimeoutMs` and
+  `requestTimeoutMs` `1000..600000`, `maxInflight` `1..256` (the proxy's
+  own fail-loud boot ranges); and `resources` an object. A typo now fails
+  `helm template`/`helm upgrade` naming the key and the bound/kind before
+  anything is applied, and the dev-install render test
+  (`infra/dev-install/lib/chart-values-schema.test.sh`) covers a valid
+  block plus the body-limit floor, a non-integer timeout, `port=0` and a
+  non-hostname host (#308, M19-b).
 - dev-install: `install.sh verify` detects a stale
   `agents-jukebox-console-client` Secret — with
   `CONSOLE_CLIENT_CONFIDENTIAL=true` it now compares the Secret
