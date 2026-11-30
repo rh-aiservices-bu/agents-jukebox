@@ -168,9 +168,12 @@ maasProxy:
   timeoutSeconds: 300
   # MAAS_PROXY_MAX_BODY_BYTES (accepted 1024-67108864),
   # MAAS_PROXY_UPSTREAM_TIMEOUT_MS (accepted 1000-600000 — the
-  # response-header wait only, so a streaming body is never cut) and
-  # MAAS_PROXY_MAX_INFLIGHT (accepted 1-256 — concurrent requests; above it
-  # the proxy answers 429 `retry-after: 1` before reading the body); the
+  # response-header wait only, so a streaming body is never cut),
+  # MAAS_PROXY_REQUEST_TIMEOUT_MS (accepted 1000-600000 — the whole-request
+  # receive deadline: a stalled upload is closed and its in-flight slot
+  # freed, so `maxInflight` stalled uploads cannot hold every slot forever)
+  # and MAAS_PROXY_MAX_INFLIGHT (accepted 1-256 — concurrent requests; above
+  # it the proxy answers 429 `retry-after: 1` before reading the body); the
   # proxy refuses to boot outside those ranges.
   #
   # Sizing: `maxInflight × bodyLimitBytes` bounds the buffered request bytes
@@ -179,6 +182,7 @@ maasProxy:
   # raising either.
   bodyLimitBytes: 16777216
   upstreamTimeoutMs: 120000
+  requestTimeoutMs: 120000
   maxInflight: 32
   resources: {}
 # Per-agent volumes (#79, ADR-010 as amended): one RWX PVC `agent-<id>`

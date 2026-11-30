@@ -713,7 +713,8 @@ The ccbox MaaS credential may now be substituted at the chart's opt-in
 chart renders it as the Route's `spec.host` and computes the shared-env
 `JUKEBOX_ANTHROPIC_BASE_URL` from the same value (dev-install's default is
 `<release>-maas-proxy-<namespace>.<apps-domain>`, but any host the router
-serves is valid) — with `path: /maas/v1/**`. The proxy forwards
+serves is valid). The Route serves `path: /maas`; the ccbox provider
+profile names the same host with `path: /maas/v1/**`. The proxy forwards
 `Authorization` verbatim to the fixed `sharedEnv.data.JUKEBOX_LLM_BASE_URL`
 upstream, having inspected it only for the `Bearer` scheme prefix (any
 other scheme gets a local 401 with no upstream call); it never decodes,

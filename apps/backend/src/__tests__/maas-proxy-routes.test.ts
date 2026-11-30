@@ -3,6 +3,7 @@
 // socket for the post-hijack abort path (inject cannot destroy a connection
 // mid-stream).
 
+import type { ClientRequest, Server } from 'node:http';
 import { request as httpRequest } from 'node:http';
 import { Writable } from 'node:stream';
 
@@ -26,6 +27,7 @@ const CONFIG: MaasProxyConfig = {
   bodyLimitBytes: 1024,
   upstreamHeaderTimeoutMs: 50,
   maxInflight: 32,
+  requestTimeoutMs: 120_000,
 };
 
 const AUTH_HEADERS = {
@@ -224,6 +226,54 @@ describe('maas proxy routes', () => {
       const response = await app.inject({ method: 'GET', url: MESSAGES_PATH });
       expect(response.statusCode).toBe(401);
       expect(response.headers['www-authenticate']).toBe('Bearer');
+      expect(calls).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // Review round 2 (error mapping): an unregistered media type on a
+  // non-POST must not surface as a 500. GET/HEAD are bodyless for Fastify's
+  // parser, so the parser-error path is reached by a body-carrying method
+  // such as PUT; all of them must answer the honest 405 `allow: POST`.
+  it.each([['GET'], ['PUT'], ['PATCH'], ['DELETE']])(
+    '405 + Allow: POST for %s with an unregistered content-type',
+    async (method) => {
+      const { fetchImpl, calls } = captureFetch(OK_UPSTREAM);
+      const app = await makeApp(fetchImpl);
+      try {
+        const response = await app.inject({
+          method,
+          url: MESSAGES_PATH,
+          headers: {
+            authorization: 'Bearer sk-test-token',
+            'content-type': 'application/octet-stream',
+          },
+        });
+        expect(response.statusCode).toBe(405);
+        expect(response.headers.allow).toBe('POST');
+        expect(response.json()).toStrictEqual(proxyError(405));
+        expect(calls).toHaveLength(0);
+      } finally {
+        await app.close();
+      }
+    },
+  );
+
+  it('415 for POST with an unregistered content-type', async () => {
+    const { fetchImpl, calls } = captureFetch(OK_UPSTREAM);
+    const app = await makeApp(fetchImpl);
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: MESSAGES_PATH,
+        headers: {
+          authorization: 'Bearer sk-test-token',
+          'content-type': 'application/octet-stream',
+        },
+      });
+      expect(response.statusCode).toBe(415);
+      expect(response.json()).toStrictEqual(proxyError(415));
       expect(calls).toHaveLength(0);
     } finally {
       await app.close();
@@ -763,6 +813,89 @@ describe('maas proxy routes', () => {
       });
       expect(after.statusCode).toBe(200);
     } finally {
+      await app.close();
+    }
+  });
+
+  it('a stalled upload hits the request deadline, frees its slot, and never reaches the upstream', async () => {
+    // Review round 2 (availability): with only the in-flight bound, a client
+    // that sends headers and a partial body (any `Bearer x` passes the prefix
+    // gate) would hold its slot forever. The whole-request receive deadline
+    // closes the connection; `onRequestAbort` must free the slot so the
+    // endpoint recovers instead of 429-ing every caller.
+    const { fetchImpl, calls } = captureFetch(OK_UPSTREAM);
+    const app = await createMaasProxyApp({
+      config: { ...CONFIG, maxInflight: 1, requestTimeoutMs: 200 },
+      fetchImpl,
+      logger: false,
+    });
+    // Node enforces `requestTimeout`/`headersTimeout` from its connections
+    // checker (default cadence 30 s), so the check cadence — not the
+    // deadline the proxy configures — is shortened here to observe the
+    // 200 ms deadline promptly. A removed `requestTimeout` still never
+    // closes the connection; a removed `headersTimeout` swap makes the
+    // deadline 60 s. Both spell a test failure.
+    // `connectionsCheckingInterval` is a documented `http.createServer`
+    // option (default 30000) that Node stores on the server; @types/node
+    // declares only the option, not the property.
+    (app.server as Server & { connectionsCheckingInterval: number }).connectionsCheckingInterval =
+      25;
+    let stalled: ClientRequest | undefined;
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    try {
+      const address = app.server.address();
+      const port = typeof address === 'object' && address !== null ? address.port : 0;
+      expect(port).toBeGreaterThan(0);
+
+      const startedAt = Date.now();
+      const closed = await new Promise<boolean>((resolve) => {
+        // Executor form (not `Promise.withResolvers` — the repo's ES2022 lib).
+        // The watchdog is a real timer on purpose: Node enforces the deadline
+        // from its connections checker against `uv_hrtime()`, which fake
+        // timers cannot advance, so a deterministic clock is not available.
+        const watchdog = setTimeout(() => resolve(false), 8_000);
+        const finish = (): void => {
+          clearTimeout(watchdog);
+          resolve(true);
+        };
+        stalled = httpRequest({
+          host: '127.0.0.1',
+          port,
+          path: MESSAGES_PATH,
+          method: 'POST',
+          headers: AUTH_HEADERS,
+        });
+        // Node answers its own raw 408 before destroying the socket; the
+        // status is not the proxy's and is not asserted. Only the close is.
+        stalled.on('response', (res) => res.resume());
+        stalled.on('error', finish); // ECONNRESET after the server's close is expected
+        stalled.on('close', finish);
+        // Headers plus a partial body, never completed.
+        stalled.write('{"messages":');
+      });
+      expect(closed).toBe(true);
+      expect(Date.now() - startedAt).toBeLessThan(5_000);
+      // The stalled request never reached the handler/upstream.
+      expect(calls).toHaveLength(0);
+
+      // One task-boundary yield so the server-side `close` handler
+      // (`onRequestAbort`) has run before the next request is measured.
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+
+      // The aborted upload released its slot, so a fresh request at limit 1
+      // is accepted rather than 429'd.
+      const after = await app.inject({
+        method: 'POST',
+        url: MESSAGES_PATH,
+        headers: AUTH_HEADERS,
+        payload: USER_BODY,
+      });
+      expect(after.statusCode).toBe(200);
+      expect(calls).toHaveLength(1);
+    } finally {
+      stalled?.destroy();
       await app.close();
     }
   });

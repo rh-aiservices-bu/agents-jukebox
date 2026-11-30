@@ -21,7 +21,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   a local 401), then forwarded verbatim — never decoded, logged, stored or
   cached. Concurrent requests are bounded by `maasProxy.maxInflight`
   (default 32): above it the proxy answers 429 `retry-after: 1` before
-  reading the body and never calls the upstream. Malformed
+  reading the body and never calls the upstream, and a request still
+  uploading after `maasProxy.requestTimeoutMs` (default 120000) is closed
+  and its slot freed, so a stalled upload cannot hold a slot forever. A
+  non-POST carrying an unregistered `content-type` answers 405
+  `allow: POST` (415 for POST) instead of a 500. Malformed
   bodies answer 400 locally with no upstream call, and an upstream 3xx is
   refused with the proxy's own 502. `maasProxy.enabled=false` by default,
   so the rendered object set is unchanged; the optional
@@ -34,6 +38,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `<release>-maas-proxy` with the 63-char name bound, the Route's
   `spec.host` from `maasProxy.host`, the console securityContext plus
   `readOnlyRootFilesystem: true`, `maxInflight`/`MAAS_PROXY_MAX_INFLIGHT`,
+  `requestTimeoutMs`/`MAAS_PROXY_REQUEST_TIMEOUT_MS`,
   and render guards: a hand-set `JUKEBOX_ANTHROPIC_BASE_URL` or a missing
   `sharedEnv.data.JUKEBOX_LLM_BASE_URL` fail loud), the
   `MAAS_PROXY_ENABLED`/`MAAS_PROXY_HOST` params, `step_console` waiting for

@@ -304,6 +304,13 @@ if [ -f "$TMPD/on.yaml" ]; then
     echo "FAIL: proxy MAAS_PROXY_MAX_INFLIGHT = '$got' (want 32)" >&2
     fail=1
   fi
+  got=$(proxy_env "$TMPD/on.yaml" MAAS_PROXY_REQUEST_TIMEOUT_MS)
+  if [ "$got" = "120000" ]; then
+    echo "ok: MAAS_PROXY_REQUEST_TIMEOUT_MS is rendered from maasProxy.requestTimeoutMs (120000)"
+  else
+    echo "FAIL: proxy MAAS_PROXY_REQUEST_TIMEOUT_MS = '$got' (want 120000)" >&2
+    fail=1
+  fi
   got=$(yq -N ea "select(.kind == \"Deployment\" and $PROXY) | [.spec.template.spec.containers[0].readinessProbe.httpGet.path, .spec.template.spec.containers[0].livenessProbe.httpGet.path] | join(\"|\")" "$TMPD/on.yaml")
   if [ "$got" = "/health|/health" ]; then
     echo "ok: both probes hit /health"

@@ -17,6 +17,7 @@ const CONFIG: MaasProxyConfig = {
   bodyLimitBytes: 1024,
   upstreamHeaderTimeoutMs: 50,
   maxInflight: 32,
+  requestTimeoutMs: 120_000,
 };
 
 const AUTH_HEADERS = {

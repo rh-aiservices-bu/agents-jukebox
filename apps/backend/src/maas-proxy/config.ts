@@ -17,6 +17,7 @@ export interface MaasProxyConfig {
   bodyLimitBytes: number; // 1024..67108864, default 16777216
   upstreamHeaderTimeoutMs: number; // 1000..600000, default 120000
   maxInflight: number; // 1..256, default 32 — the concurrent-request bound
+  requestTimeoutMs: number; // 1000..600000, default 120000 — whole-request deadline
 }
 
 const PORT_DEFAULT = 8080;
@@ -29,6 +30,9 @@ const UPSTREAM_TIMEOUT_MAX = 600_000;
 const MAX_INFLIGHT_DEFAULT = 32;
 const MAX_INFLIGHT_MIN = 1;
 const MAX_INFLIGHT_MAX = 256;
+const REQUEST_TIMEOUT_DEFAULT = 120_000;
+const REQUEST_TIMEOUT_MIN = 1000;
+const REQUEST_TIMEOUT_MAX = 600_000;
 
 // A plain decimal integer; the range check narrows it to the accepted
 // window (the `loadNetworkPolicyPushBudgetMs` pattern in config.ts).
@@ -87,6 +91,17 @@ export function loadMaasProxyConfig(env: Record<string, string | undefined>): Ma
       UPSTREAM_TIMEOUT_DEFAULT,
       UPSTREAM_TIMEOUT_MIN,
       UPSTREAM_TIMEOUT_MAX,
+    ),
+    // Review round 2 (availability): the whole-request receive deadline.
+    // The in-flight counter alone lets N stalled uploads hold every slot
+    // forever; Node closes a request whose headers and body have not fully
+    // arrived within this deadline, and the abort releases its slot.
+    requestTimeoutMs: boundedIntEnv(
+      env,
+      'MAAS_PROXY_REQUEST_TIMEOUT_MS',
+      REQUEST_TIMEOUT_DEFAULT,
+      REQUEST_TIMEOUT_MIN,
+      REQUEST_TIMEOUT_MAX,
     ),
     // #230 review A: the public Route's concurrency bound. It is a
     // configuration value, not a general rate limiter: `maxInflight ×

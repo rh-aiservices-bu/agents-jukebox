@@ -22,6 +22,14 @@
 // one upstream socket each. Above it the (N+1)-th request answers 429
 // `rate_limit_error` with `retry-after: 1` and never reaches the upstream.
 // This is not a general rate limiter: no window, no per-key bucket.
+//
+// `MAAS_PROXY_REQUEST_TIMEOUT_MS` (review round 2, availability): the
+// counter alone lets N stalled uploads (any `Bearer x` passes the prefix
+// gate) hold every slot forever. Node's whole-request receive deadline
+// closes such a request; its slot is then released by `onRequestAbort`, so
+// the bound is self-healing. The deadline covers receiving the request only
+// — a message that arrived in full leaves Node's tracking list, so a long
+// streaming response is never cut.
 
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -137,7 +145,21 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
     logController: new LogController({ disableRequestLogging: true }),
     exposeHeadRoutes: false, // HEAD is registered explicitly in the route table
     bodyLimit: config.bodyLimitBytes,
+    // Review round 2 (availability): the whole-request receive deadline.
+    // A request whose headers and body have not fully arrived within it is
+    // closed by Node, and `onRequestAbort` below frees its in-flight slot,
+    // so a stalled upload cannot hold a slot forever.
+    requestTimeout: config.requestTimeoutMs,
   });
+
+  // Node's connections checker swaps the two deadlines when the server's
+  // `headersTimeout` (60 s by default) is greater than `requestTimeout`, so
+  // a configured deadline below 60 s would silently become 60 s. Equal
+  // values keep the whole-request deadline exactly as configured; the
+  // header phase is covered by the same deadline (the whole request must
+  // arrive within it anyway). Both are plain server properties read by the
+  // checker on every tick.
+  app.server.headersTimeout = config.requestTimeoutMs;
 
   // One slot per request that passed the route's bearer gate (review A).
   // The record flag is the single release guard: whichever settlement point
@@ -359,7 +381,20 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
 
   app.setNotFoundHandler((_request, reply) => reply.code(404).send(proxyError(404)));
 
-  app.setErrorHandler((err: { code?: string }, _request, reply) => {
+  app.setErrorHandler((err: { code?: string }, request, reply) => {
+    // Review round 2 (error mapping): the POST-only media gate above answers
+    // a non-JSON POST before the parser, so an unregistered media type
+    // reaches Fastify's parser only for a non-POST; it must get the honest
+    // 405 `allow: POST`, not a 500. The POST arm is kept for completeness
+    // (a future gate change) and still answers 415.
+    if (err.code === 'FST_ERR_CTP_INVALID_MEDIA_TYPE') {
+      const status: ProxyErrorStatus = request.method === 'POST' ? 415 : 405;
+      if (status === 405) {
+        reply.header('allow', 'POST');
+      }
+      void reply.code(status).send(proxyError(status));
+      return;
+    }
     // The content-type gate above makes Fastify's own 415 unreachable, so
     // only the body-limit error has a distinct status; everything else is a
     // constant 500 (`err.message` never reaches the client).

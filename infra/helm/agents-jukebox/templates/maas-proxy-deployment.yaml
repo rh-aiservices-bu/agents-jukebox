@@ -65,6 +65,10 @@ spec:
               value: {{ .Values.maasProxy.bodyLimitBytes | int | quote }}
             - name: MAAS_PROXY_UPSTREAM_TIMEOUT_MS
               value: {{ .Values.maasProxy.upstreamTimeoutMs | int | quote }}
+            # Review round 2 — the whole-request receive deadline: a stalled
+            # upload is closed and its in-flight slot freed.
+            - name: MAAS_PROXY_REQUEST_TIMEOUT_MS
+              value: {{ .Values.maasProxy.requestTimeoutMs | int | quote }}
             # Review A — the public Route's concurrency bound; the proxy
             # answers 429 retry-after: 1 above it, before reading the body.
             - name: MAAS_PROXY_MAX_INFLIGHT

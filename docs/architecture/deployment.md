@@ -127,10 +127,15 @@ sandbox cannot resolve `*.svc` DNS) and an edge-TLS Route with
 
 Exposure and trust boundary (by design): the Route is internet-reachable —
 that is the sandbox egress path — and its only authentication is the
-pass-through MaaS bearer. The `Bearer` prefix is not validated locally, so
-any `Bearer x` reaches MaaS (from the proxy pod's egress identity) and gets
-MaaS's own answer; abuse is bounded by `maasProxy.maxInflight` plus MaaS's
-own per-client quota. TLS terminates at the cluster router (edge
+pass-through MaaS bearer. The `Bearer` scheme prefix is enforced locally
+(any other scheme answers a 401 with no upstream call) while the token
+itself is not validated locally: any `Bearer x` reaches MaaS (from the
+proxy pod's egress identity) and gets MaaS's own answer. Two local bounds
+keep the endpoint self-healing: `maasProxy.maxInflight` caps the memory a
+client can make the proxy buffer, and `maasProxy.requestTimeoutMs` caps how
+long one request may hold a slot — a stalled upload is closed and its slot
+freed, so it cannot park every slot forever; MaaS's own per-client quota
+bounds what gets through. TLS terminates at the cluster router (edge
 termination, the console Route's pattern), so the bearer is decrypted there
 and crosses the router→Service→pod network in plaintext and is re-encrypted
 by the proxy only on its hop to MaaS: the cluster network is the trust
@@ -149,6 +154,7 @@ Values (`maasProxy.*`):
 | `timeoutSeconds` | `300` | The Route's `haproxy.router.openshift.io/timeout`, an upstream-**inactivity** bound: an actively streaming SSE turn continues past it, a stalled upstream is closed after that much silence. |
 | `bodyLimitBytes` | `16777216` | `MAAS_PROXY_MAX_BODY_BYTES` (accepted 1024–67108864). |
 | `upstreamTimeoutMs` | `120000` | `MAAS_PROXY_UPSTREAM_TIMEOUT_MS` — the response-header wait only (accepted 1000–600000); a streaming body is never cut. |
+| `requestTimeoutMs` | `120000` | `MAAS_PROXY_REQUEST_TIMEOUT_MS` (accepted 1000–600000): the whole-request receive deadline (Node's `requestTimeout`, with `headersTimeout` kept equal so the value is not silently clamped). A request whose headers and body have not fully arrived within it is closed, and the aborted upload releases its in-flight slot — a stalled upload cannot hold a slot forever. The deadline covers receiving the request only: a fully received message leaves Node's tracking list, so a long streaming response is never cut. |
 | `maxInflight` | `32` | `MAAS_PROXY_MAX_INFLIGHT` (accepted 1–256): the concurrent-request bound. Above it the proxy answers 429 `rate_limit_error` with `retry-after: 1` before reading the body, and no upstream call is made. `maxInflight × bodyLimitBytes` bounds the buffered request bytes (512 MiB at the defaults) plus one upstream socket per slot — size `resources` accordingly. |
 | `resources` | `{}` | The container's resources; see the `maxInflight × bodyLimitBytes` sizing rule above. |
 
@@ -185,8 +191,11 @@ Requirements and consequences:
   (empty = `agents-jukebox-maas-proxy-${NS}.${APPS_DOMAIN}`). With the
   proxy on, `cluster.sh step_console` also waits for
   `deploy/agents-jukebox-maas-proxy` and dies unless the Route reports
-  `Admitted=True` — a host the router cannot serve fails at install time,
-  not at ccbox connect time.
+  `Admitted=True`. That check proves the router admitted the host, not that
+  the certificate the router presents covers it: a host outside the
+  wildcard's coverage can still be admitted, and the sandbox will then
+  reject its TLS. A custom host must therefore be covered by a certificate
+  the sandbox trusts (the `host` row above).
 - Live status: **not live-verified** — code + unit evidence only. A live row
   inside a sandbox additionally needs the egress preflight in § Sandbox
   egress below; #295 is open on 0.1.10.
