@@ -539,7 +539,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   anything is applied, and the dev-install render test
   (`infra/dev-install/lib/chart-values-schema.test.sh`) covers a valid
   block plus the body-limit floor, a non-integer timeout, `port=0` and a
-  non-hostname host (#308, M19-b).
+  non-hostname host (#308, M19-c).
 - kept volumes: `GET /api/kept-volumes` is bounded like the other lists
   (#251, M19-c) — `?limit=` goes through the shared list parser (default
   and clamp `AGENTS_LIST_MAX` = 500; anything that is not a positive

@@ -1575,6 +1575,13 @@ unregistrable, with the POST refusing 409 `shared_provider_unknown`)
 and `registered`. Hosts and env-var names are not secret (ADR-012); no
 credential value exists anywhere in `ProfileLive`.
 
+Platform-profile metadata (`type`, `displayName`, `category`, `hosts`,
+`envVars`, `profileFound`) is read through a 30 s single-flight cache
+(#208): a profile imported within the window can show
+`profileFound: false` for up to 30 s, and concurrent loads share one
+gateway read. Registration still re-validates against the live instance,
+and a successful registration drops the cached listing.
+
 Errors: 401; 403 `forbidden`; 500 (a gateway failure — honest: the POST
 re-validates against the live instance, fail-safe).
 

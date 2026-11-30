@@ -1980,7 +1980,7 @@ volume mount `:317-319`).
 The canonical rotation command is in
 [§ Full-path group claims cutover](#session-secret-rotation) (one
 command in this file, not two). It is read once at process start
-(`apps/backend/src/index.ts:60`), so the
+(`apps/backend/src/index.ts:64`), so the
 rotation takes effect on the next console rollout/restart; **every**
 console session in the realm becomes invalid at that moment and everyone
 logs in again. Rotate only when the window cannot be waited out.
@@ -2006,17 +2006,17 @@ away and any open terminal session ends with it. Then **Delete** with
 (`apps/frontend/src/components/DeleteAgentModal.tsx:57`) —
 `DELETE /api/agents/:id?deleteData=true`. One request, under the
 per-agent lock: removes the sandbox
-(`apps/backend/src/agents/routes.ts:1360`) → releases each relayed
+(`apps/backend/src/agents/routes.ts:1386`) → releases each relayed
 credential's provider and profile at the gateway (#176/#224, both
 `allowMissing` so a retry converges, `routes.ts:1397-1426`) → removes the
-PVC (`:1434`) → deletes the row, cascading `agent_credentials`
+PVC (`:1460`) → deletes the row, cascading `agent_credentials`
 (`006-agent-config.sql:31`) and `agent_shares` (`004-agents.sql:31`) →
-closes the agent's registered terminal sockets (#150, `routes.ts:1500`)
-→ `204` (`:1511`).
+closes the agent's registered terminal sockets (#150, `routes.ts:1527`)
+→ `204` (`:1535`).
 
 `deleteData=false` is wrong here: it keeps the PVC as an
-`orphaned`-labelled volume (`routes.ts:1436-1440`, with a ledger row at
-`:1468-1484`) that occupies one of the departed owner's kept-volume slots
+`orphaned`-labelled volume (`routes.ts:1461-1466`, with a ledger row at
+`:1494-1510`) that occupies one of the departed owner's kept-volume slots
 and then needs an administrator to purge it (Administration → *Kept
 volumes*) — data left behind with no user to claim it. **Do not delete
 credentials by hand first** — the agent DELETE converges sandbox +
@@ -2033,7 +2033,7 @@ a user or group share lose it at that moment. The reverse direction —
 other users' agents shared **with** the departed `sub` — goes inert on
 its own; tidy it only if they were the sole recipient, via the agent's
 Sharing tab (an owner or admin may replace shares,
-`apps/backend/src/agents/routes.ts:1525-1546`). A share granted to a
+`apps/backend/src/agents/routes.ts:1549`). A share granted to a
 Keycloak **group** is not the user's: no action while the group exists;
 if the whole group is leaving, remove it in Keycloak and each share row
 naming it becomes inert (their removal is per-agent cleanup).
@@ -2041,7 +2041,7 @@ naming it becomes inert (their removal is per-agent cleanup).
 ### Step 4 — shared volumes are not theirs
 
 A shared-mode agent's registered PVC is never deleted or relabelled by an
-agent delete (`routes.ts:1427-1431`; ADR-010): other agents use it.
+agent delete (`routes.ts:1455`; ADR-010): other agents use it.
 Leave the registry alone; an admin removes an entry only when the volume
 itself is going away.
 
