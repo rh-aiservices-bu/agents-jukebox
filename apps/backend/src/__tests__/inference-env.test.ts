@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   deriveInferenceEnv,
   harnessEnvironment,
+  INFERENCE_ANTHROPIC_BASE_URL_KEY,
   INFERENCE_BASE_URL_KEY,
   INFERENCE_MODEL_KEY,
 } from '../launch/inference-env.js';
@@ -138,5 +139,70 @@ describe('deriveInferenceEnv', () => {
       expect((err as Error).message).not.toContain(secretLookingUrl);
       expect((err as Error).message).not.toContain('attacker.invalid');
     }
+  });
+
+  // --- #230 (M19-b): the optional JUKEBOX_ANTHROPIC_BASE_URL input key ----
+
+  const ANTHROPIC = 'https://proxy.example.invalid/maas/v1';
+
+  it('ccbox uses JUKEBOX_ANTHROPIC_BASE_URL for ANTHROPIC_BASE_URL with /v1 stripped', () => {
+    const env = deriveInferenceEnv('ccbox', {
+      ...SHARED_ENV,
+      [INFERENCE_ANTHROPIC_BASE_URL_KEY]: ANTHROPIC,
+    });
+    expect(env).toStrictEqual({
+      ...deriveInferenceEnv('ccbox', SHARED_ENV),
+      ANTHROPIC_BASE_URL: 'https://proxy.example.invalid/maas',
+    });
+  });
+
+  it('every other harness derives byte-identically with and without the key', () => {
+    for (const harness of ['ocbox', 'qcbox', 'cxbox', 'ompbox'] as const) {
+      expect(
+        deriveInferenceEnv(harness, {
+          ...SHARED_ENV,
+          [INFERENCE_ANTHROPIC_BASE_URL_KEY]: ANTHROPIC,
+        }),
+      ).toStrictEqual(deriveInferenceEnv(harness, SHARED_ENV));
+    }
+  });
+
+  it('the anthropic key alone (no LLM pair) throws naming JUKEBOX_ANTHROPIC_BASE_URL', () => {
+    expect(() =>
+      deriveInferenceEnv('ccbox', { [INFERENCE_ANTHROPIC_BASE_URL_KEY]: ANTHROPIC }),
+    ).toThrow(INFERENCE_ANTHROPIC_BASE_URL_KEY);
+  });
+
+  it.each([
+    ['http scheme', 'http://proxy.example.invalid/maas/v1'],
+    ['no /v1', 'https://proxy.example.invalid/maas'],
+    ['query string', 'https://proxy.example.invalid/maas/v1?x=1'],
+  ])('an invalid anthropic base URL (%s) throws naming the key, never the value', (_label, bad) => {
+    try {
+      deriveInferenceEnv('ccbox', {
+        ...SHARED_ENV,
+        [INFERENCE_ANTHROPIC_BASE_URL_KEY]: bad,
+      });
+      expect.unreachable('expected a throw');
+    } catch (err) {
+      expect((err as Error).message).toContain(INFERENCE_ANTHROPIC_BASE_URL_KEY);
+      expect((err as Error).message).not.toContain(bad);
+    }
+  });
+
+  it("'' for the anthropic key is the unset state", () => {
+    expect(
+      deriveInferenceEnv('ccbox', {
+        ...SHARED_ENV,
+        [INFERENCE_ANTHROPIC_BASE_URL_KEY]: '',
+      }),
+    ).toStrictEqual(deriveInferenceEnv('ccbox', SHARED_ENV));
+  });
+
+  it('harnessEnvironment keeps the shared key itself and applies the derived one', () => {
+    const sharedEnv = { ...SHARED_ENV, [INFERENCE_ANTHROPIC_BASE_URL_KEY]: ANTHROPIC };
+    const env = harnessEnvironment('ccbox', sharedEnv);
+    expect(env[INFERENCE_ANTHROPIC_BASE_URL_KEY]).toBe(ANTHROPIC);
+    expect(env.ANTHROPIC_BASE_URL).toBe('https://proxy.example.invalid/maas');
   });
 });

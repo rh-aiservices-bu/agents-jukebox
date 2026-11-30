@@ -136,6 +136,55 @@ sharedEnv:
   namespace: ""
   data:
     TZ: "UTC"
+# MaaS Anthropic translating proxy (#230, M19-b) — OPT-IN, default OFF.
+# A second Deployment of the SAME image runs `apps/backend/dist/maas-proxy.js`
+# and serves exactly `POST /maas/v1/messages`: it hoists every inline
+# `role:"system"` entry of the Anthropic Messages body into the top-level
+# `system` field (the shape vLLM's Anthropic-compatible route accepts, #227)
+# and forwards the request byte-for-byte when nothing is hoisted. The bearer
+# the OpenShell supervisor substitutes reaches MaaS unchanged: the proxy
+# inspects the header only for the `Bearer ` scheme prefix (every other
+# scheme is answered with a local 401), then forwards it verbatim — never
+# decoded, logged, stored or cached — and it accepts no other path.
+# When enabled: `host` is REQUIRED and is the ONE source of truth — the Route
+# renders it as `spec.host` (edge TLS; the cluster's wildcard certificate
+# covers a host under the cluster's apps domain only, so a custom host needs
+# its own certificate coverage) and the shared-env ConfigMap gains
+# `JUKEBOX_ANTHROPIC_BASE_URL=https://<host>/maas/v1`, which the backend
+# derives into ccbox's `ANTHROPIC_BASE_URL` (trailing `/v1` stripped). The
+# ccbox provider profile must name the same host with `path: /maas/v1/**`
+# (dev-install's `profiles` step substitutes it when
+# MAAS_PROXY_ENABLED=true). `false` keeps the rendered object set
+# byte-identical (1 Deployment, 1 StatefulSet, 2 Services, 1 Route —
+# CONTRIBUTING § Quality gate).
+maasProxy:
+  enabled: false
+  host: ""
+  port: 8080
+  # Route annotation `haproxy.router.openshift.io/timeout`: HAProxy's server
+  # timeout bounds upstream INACTIVITY, not a stream's duration — an actively
+  # flowing SSE turn continues past it, a stalled upstream is closed after
+  # this much silence.
+  timeoutSeconds: 300
+  # MAAS_PROXY_MAX_BODY_BYTES (accepted 1024-67108864),
+  # MAAS_PROXY_UPSTREAM_TIMEOUT_MS (accepted 1000-600000 — the
+  # response-header wait only, so a streaming body is never cut),
+  # MAAS_PROXY_REQUEST_TIMEOUT_MS (accepted 1000-600000 — the whole-request
+  # receive deadline: a stalled upload is closed and its in-flight slot
+  # freed, so `maxInflight` stalled uploads cannot hold every slot forever)
+  # and MAAS_PROXY_MAX_INFLIGHT (accepted 1-256 — concurrent requests; above
+  # it the proxy answers 429 `retry-after: 1` before reading the body); the
+  # proxy refuses to boot outside those ranges.
+  #
+  # Sizing: `maxInflight × bodyLimitBytes` bounds the buffered request bytes
+  # (32 × 16 MiB = 512 MiB worst case at the defaults) plus one upstream
+  # socket per slot — set `resources` (requests/limits) accordingly before
+  # raising either.
+  bodyLimitBytes: 16777216
+  upstreamTimeoutMs: 120000
+  requestTimeoutMs: 120000
+  maxInflight: 32
+  resources: {}
 # Per-agent volumes (#79, ADR-010 as amended): one RWX PVC `agent-<id>`
 # per agent, created by the backend. The class must bind Immediately —
 # the backend waits for Bound before answering POST /api/agents, and a

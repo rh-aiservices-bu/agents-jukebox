@@ -1,0 +1,33 @@
+{{- if .Values.maasProxy.enabled }}
+{{- /* #230 (M19-b) — the proxy Route. `spec.host` is REQUIRED from
+       `maasProxy.host` (one source of truth: the same value feeds the
+       shared-env ConfigMap's JUKEBOX_ANTHROPIC_BASE_URL and the ccbox
+       profile's endpoint), edge TLS on the cluster's wildcard certificate.
+       `spec.path: /maas` keeps `/health` off the internet: it is reachable
+       only in-cluster (the kubelet probes) while every proxy request arrives
+       as `/maas/v1/messages`. The proxy's own route table (not HAProxy)
+       decides every method/path answer. */}}
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ include "agents-jukebox.maasProxy.fullname" . }}
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+  annotations:
+    # HAProxy's server timeout bounds UPSTREAM INACTIVITY, not total stream
+    # duration: an actively flowing SSE turn is never cut, while an upstream
+    # that goes silent for this long is closed
+    # (values.yaml maasProxy.timeoutSeconds).
+    haproxy.router.openshift.io/timeout: {{ printf "%ds" (.Values.maasProxy.timeoutSeconds | default 300 | int) | quote }}
+spec:
+  host: {{ required "maasProxy.host is required when maasProxy.enabled=true" .Values.maasProxy.host }}
+  path: /maas
+  to:
+    kind: Service
+    name: {{ include "agents-jukebox.maasProxy.fullname" . }}
+    weight: 100
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+{{- end }}

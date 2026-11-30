@@ -10,6 +10,43 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat: the opt-in MaaS Anthropic translating proxy (#230, M19-b) — a
+  second Deployment of the console image (`apps/backend/dist/maas-proxy.js`,
+  no Dockerfile change) that serves exactly `GET /health` and
+  `POST /maas/v1/messages`: it hoists every inline `role:"system"` message
+  entry into the top-level `system` field vLLM's Anthropic-compatible route
+  accepts (#227) and forwards the original bytes unchanged when nothing is
+  hoisted (a byte-identical no-op). The supervisor-substituted bearer is
+  inspected only for the `Bearer` scheme prefix (any other scheme answers
+  a local 401), then forwarded verbatim — never decoded, logged, stored or
+  cached. Concurrent requests are bounded by `maasProxy.maxInflight`
+  (default 32): above it the proxy answers 429 `retry-after: 1` before
+  reading the body and never calls the upstream, and a request still
+  uploading after `maasProxy.requestTimeoutMs` (default 120000) is closed
+  and its slot freed, so a stalled upload cannot hold a slot forever. A
+  non-POST carrying an unregistered `content-type` answers 405
+  `allow: POST` (415 for POST) instead of a 500. Malformed
+  bodies answer 400 locally with no upstream call, and an upstream 3xx is
+  refused with the proxy's own 502. `maasProxy.enabled=false` by default,
+  so the rendered object set is unchanged; the optional
+  `JUKEBOX_ANTHROPIC_BASE_URL` shared-env key (computed from
+  `maasProxy.host`) drives ccbox's `ANTHROPIC_BASE_URL` only and requires
+  the `JUKEBOX_LLM_*` pair. Unit evidence only: the live matrix (L1–L5) is
+  deferred — the sandbox rows on the #295 egress preflight.
+- infrastructure: the `maasProxy` chart surface and dev-install wiring
+  (#230, M19-b) — `maasProxy.*` values (Deployment/Service/edge Route
+  `<release>-maas-proxy` with the 63-char name bound, the Route's
+  `spec.host` from `maasProxy.host`, the console securityContext plus
+  `readOnlyRootFilesystem: true`, `maxInflight`/`MAAS_PROXY_MAX_INFLIGHT`,
+  `requestTimeoutMs`/`MAAS_PROXY_REQUEST_TIMEOUT_MS`,
+  and render guards: a hand-set `JUKEBOX_ANTHROPIC_BASE_URL` or a missing
+  `sharedEnv.data.JUKEBOX_LLM_BASE_URL` fail loud), the
+  `MAAS_PROXY_ENABLED`/`MAAS_PROXY_HOST` params, `step_console` waiting for
+  the proxy Deployment and an `Admitted` Route when enabled, the ccbox
+  profile rewrite to `<proxy-host>` + `/maas/v1/**` when enabled, and the
+  docs (`overview.md` § Inference wiring, `deployment.md` § MaaS Anthropic
+  proxy, `providers.md` § 4, ADR-006/ADR-012 dated amendments).
+  `lessons.md` gets nothing — no live-verified fact exists yet.
 - docs: the `v0.1.11-pre.2` scratch probe result (#295) — the prerelease
   fails **identically** to 0.1.10 on the 5.14 kernel (same
   `rustix …/auxv.rs:269` panic, `EIO` on an allowed host and on

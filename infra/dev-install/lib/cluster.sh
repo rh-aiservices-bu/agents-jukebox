@@ -395,6 +395,20 @@ _console_auth_client_id() {
   fi
 }
 
+# #230 — the opt-in MaaS Anthropic proxy block of the console values file.
+# Off: `enabled: false` only (the chart's default, so the object set is
+# unchanged). On: the host from MAAS_PROXY_HOST or the APPS_DOMAIN-derived
+# default — the chart's Route renders it as `spec.host` and computes the
+# shared-env JUKEBOX_ANTHROPIC_BASE_URL from the same value.
+_maas_proxy_values() {
+  local host=''
+  if maas_proxy_enabled; then host="$(maas_proxy_host_value)"; fi
+  printf '%s\n' \
+    'maasProxy:' \
+    "  enabled: ${MAAS_PROXY_ENABLED:-false}" \
+    "  host: \"${host}\""
+}
+
 step_console() {
   log "==> step: console"
   resolve_public_url
@@ -446,6 +460,7 @@ postgresql:
     storageClass: "${STORAGE_CLASS_RWO}"
   networkPolicy:
     enabled: ${POSTGRESQL_NETWORK_POLICY_ENABLED}
+$(_maas_proxy_values)
 # #70 — the two MaaS inference shared-env keys (ADR-006 channel 1); the
 # backend derives each harness's native env from them inline, at agent
 # sandbox create time (#80, apps/backend/src/launch/inference-env.ts via
@@ -469,6 +484,18 @@ EOF
 
   helm_converge agents-jukebox "$chart_dir" "$values"
   oc -n "$NS" rollout status deploy/agents-jukebox-console --timeout=10m
+
+  # #230 — with the proxy on, this step is only done when the endpoint it
+  # just published works: its Deployment must roll out and its Route must be
+  # Admitted (a host the router cannot serve fails here, not at ccbox
+  # connect time).
+  if maas_proxy_enabled; then
+    local admitted
+    oc -n "$NS" rollout status deploy/agents-jukebox-maas-proxy --timeout=10m
+    admitted=$(oc -n "$NS" get route agents-jukebox-maas-proxy -o jsonpath='{.status.ingress[0].conditions[?(@.type=="Admitted")].status}' 2>/dev/null) || true
+    [ "$admitted" = "True" ] ||
+      die "console: route agents-jukebox-maas-proxy is not Admitted (got '${admitted:-<none>}') — check maasProxy.host against the cluster's apps domain and the router logs"
+  fi
 }
 
 # --- verify --------------------------------------------------------------------
