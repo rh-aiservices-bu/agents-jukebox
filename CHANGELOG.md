@@ -449,6 +449,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- admin: the shared-provider registration modal's available-provider
+  listing no longer re-reads the gateway's platform profiles on every
+  request (#208) — the profile listing is cached for 30 s, so an
+  Administration page reload inside the window costs no gateway
+  round-trip, concurrent loads share one read and a failed read is never
+  cached (the next load retries). The registration itself keeps its live
+  read, so a profile imported a moment ago stays registrable immediately,
+  and a successful registration drops the cached listing. No wire change.
 - chart: `infra/helm/agents-jukebox/values.schema.json` now type-checks the
   opt-in `maasProxy` block (#230) — `enabled` boolean; `host` a bare DNS
   hostname or `""`; `port` `1..65535`; `timeoutSeconds` an integer
