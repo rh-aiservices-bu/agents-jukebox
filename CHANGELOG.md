@@ -652,6 +652,25 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   that the console rendered as "Unexpected error"); the Start and Restart
   toasts show the copy, and `deployment.md` documents the gateway-side
   prerequisite (#212, M18).
+- dev-install: the opt-in confidential console mode no longer makes the
+  shared `agents-jukebox-console` client confidential — on the live RHBK
+  that refused the operator CLI's device grant with 401
+  `unauthorized_client` (#285). The realm template now declares a
+  dedicated confidential `agents-jukebox-console-web` client (standard
+  flow, no service account, no device grant, groups mapper), the console
+  renders `console.auth.clientId: agents-jukebox-console-web` when
+  `CONSOLE_CLIENT_CONFIDENTIAL=true`, and `realm` reads that client's
+  Keycloak-generated secret into the unchanged Secret
+  `agents-jukebox-console-client`/`client-secret`.
+  `agents-jukebox-console` stays public with its device-grant attribute
+  and the reconcile heals a realm an earlier flag-on run left
+  confidential; `verify` asserts the web client confidential, the Secret
+  key present and the public client still public, secret-free. Flag-off
+  values are byte-identical to before and mount no Secret. `README.md`,
+  `params.env.example`, `providers.md`, `keycloak-configuration.md`,
+  `deployment.md`, `lessons.md`, ADR-007 and the operator resume skill
+  document the two-client model (the CLI needs no client secret in
+  either state).
 
 ### Upgrade notes
 

@@ -383,6 +383,18 @@ _console_client_secret_values() {
     '      secretKey: client-secret'
 }
 
+# #285 — the console's OIDC client id. Flag on: the dedicated confidential
+# web client (#255's D8(b) fallback), so the shared public
+# agents-jukebox-console client keeps the CLI device grant. Flag off: the
+# public client, byte-identical to the pre-#285 render.
+_console_auth_client_id() {
+  if console_client_confidential; then
+    printf '%s' 'agents-jukebox-console-web'
+  else
+    printf '%s' 'agents-jukebox-console'
+  fi
+}
+
 step_console() {
   log "==> step: console"
   resolve_public_url
@@ -395,9 +407,11 @@ step_console() {
 
   # #255 — `realm` owns the Secret's creation; refuse to render a mount for
   # a Secret that does not exist yet (out-of-order `install.sh console`).
+  # Only absence is checked here; staleness (a Secret left by an earlier
+  # install) is healed by `realm`, which owns the value.
   if console_client_confidential &&
     ! oc -n "$NS" get secret agents-jukebox-console-client >/dev/null 2>&1; then
-    die "console: CONSOLE_CLIENT_CONFIDENTIAL=true needs Secret agents-jukebox-console-client; run 'install.sh realm' first"
+    die "console: CONSOLE_CLIENT_CONFIDENTIAL=true needs Secret agents-jukebox-console-client holding agents-jukebox-console-web's client secret; run 'install.sh realm console' (the 'realm' step owns the value)"
   fi
 
   write_values_file "$values" <<EOF
@@ -416,7 +430,7 @@ console:
     fsGroup: ${NS_UID}
   auth:
     issuer: "${issuer}"
-    clientId: agents-jukebox-console
+    clientId: $(_console_auth_client_id)
     publicUrl: "${PUBLIC_URL}"$(_console_client_secret_values)
 agentVolumes:
   storageClass: "${STORAGE_CLASS_RWX}"
@@ -531,11 +545,12 @@ step_verify() {
     failures+=("ops status: not 6/6 profiles in sync")
   fi
 
-  # #255 — the confidential console client is only assertable with the flag
-  # on; secret-free (publicClient flag + the Secret key's presence).
+  # #255/#285 — the confidential console mode is only assertable with the
+  # flag on; secret-free (web client confidential, Secret key present, public
+  # console client still public).
   if console_client_confidential; then
     if ! _verify_console_client_confidential; then
-      failures+=("console client agents-jukebox-console is not confidential (CONSOLE_CLIENT_CONFIDENTIAL=true): expected Keycloak publicClient=false and Secret agents-jukebox-console-client/client-secret present")
+      failures+=("console confidential mode (CONSOLE_CLIENT_CONFIDENTIAL=true) is not in the expected state: agents-jukebox-console-web must be publicClient=false with Secret agents-jukebox-console-client/client-secret present, and agents-jukebox-console must stay public for the openshell CLI device grant")
     fi
   fi
 

@@ -66,15 +66,17 @@ reachability) and exits 1 if there's anything to fix. Fully read-only.
 Runs, in order: `check`, `namespace`, `controller` (Agent Sandbox
 controller CRD/Deployment), `gateway` (OpenShell gateway chart
 `openshell-0.1.10` from `quay.io/ai-openshell`, no OIDC yet), `realm`
-(Keycloak realm/clients/mappers/groups, reconciled
-through the admin API — never `partialImport`, which would regenerate
-the gateway client's secret; with `CONSOLE_CLIENT_CONFIDENTIAL=true` it
-also flips the console client confidential and copies Keycloak's
-generated secret into the console client Secret), `oidc-secret` (relays
-the gateway client's secret into a Kubernetes Secret), `oidc-enable`
-(re-converges the gateway chart with OIDC turned on), `console-secrets`
-(generates the PostgreSQL and session secrets if absent), `console` (the
-agents-jukebox console chart).
+(Keycloak realm/clients/mappers/groups, reconciled through the admin API
+— never `partialImport`, which would regenerate the gateway client's
+secret; every run also converges the confidential
+`agents-jukebox-console-web` client, and with
+`CONSOLE_CLIENT_CONFIDENTIAL=true` it copies that client's
+Keycloak-generated secret into the console client Secret while
+`agents-jukebox-console` stays public for the CLI device grant),
+`oidc-secret` (relays the gateway client's secret into a Kubernetes
+Secret), `oidc-enable` (re-converges the gateway chart with OIDC turned
+on), `console-secrets` (generates the PostgreSQL and session secrets if
+absent), `console` (the agents-jukebox console chart).
 
 After a gateway upgrade, run `profiles` before any provider work: the
 upgrade loses the gateway's provider catalog, and editing a reference
@@ -117,31 +119,46 @@ params-file keys rather than `--set` flags, so they survive the step's
 
 ### Confidential console client (opt-in)
 
-`CONSOLE_CLIENT_CONFIDENTIAL` (default `false`) makes
-`agents-jukebox-console` a confidential OIDC client so the console's
-`client_secret_basic` exchange (RFC 6749 §2.3.1) is exercised for real
-instead of remaining unit-test-only. With it `true`:
+`CONSOLE_CLIENT_CONFIDENTIAL` (default `false`) selects which Keycloak
+client the console authenticates as, so the backend's
+`client_secret_basic` exchange (RFC 6749 §2.3.1) can be exercised for
+real instead of remaining unit-test-only.
 
-- `realm` flips the client to `publicClient: false` at reconcile time
-  (the tracked realm template keeps the public default). Keycloak then
-  generates the client's secret; the step **reads** it back
-  (`GET /clients/{id}/client-secret`) and writes it into Secret
+The realm always carries two console clients (`realm` reconciles both on
+every install, flag or no flag):
+
+- `agents-jukebox-console` — public, always. The console uses it when
+  the flag is off, and the `openshell` CLI's device grant uses it in
+  both states (it carries the device-grant attribute and the gateway
+  audience mapper).
+- `agents-jukebox-console-web` — confidential (`client-secret`,
+  standard flow only, no service account, no device grant). The console
+  authenticates as it when the flag is on.
+
+With the flag `true`:
+
+- `realm` leaves `agents-jukebox-console` public and reads the secret
+  Keycloak generated for `agents-jukebox-console-web`
+  (`GET /clients/{id}/client-secret`) into Secret
   `agents-jukebox-console-client` key `client-secret` — create, or patch
-  only when the value differs. Keycloak owns the value; the recipe
-  never pushes one into it (a `PUT` on that endpoint 404s on RHBK and a
+  only when the value differs. Keycloak owns the value; the recipe never
+  pushes one into it (a `PUT` on that endpoint 404s on RHBK and a
   `secret` field in the client representation is ignored,
   `docs/project/lessons.md`). If the read comes back empty the step
   rotates once (`POST` on the same endpoint) and uses that value. The
   value only ever moves by pipe, never argv, a file or a log line.
-- `console` renders `console.auth.clientSecret.{secretName,secretKey}`
-  into `console-values.yaml`, so the chart mounts the Secret and the
-  backend authenticates with HTTP Basic.
-- `verify` asserts, secret-free, that Keycloak reports
-  `publicClient=false` and that the Secret key exists.
+- `console` renders `console.auth.clientId: agents-jukebox-console-web`
+  plus `console.auth.clientSecret.{secretName,secretKey}`, so the chart
+  mounts the Secret and the backend authenticates with HTTP Basic.
+- `verify` asserts, secret-free, that the web client is confidential,
+  that the Secret key exists, and that `agents-jukebox-console` is still
+  public.
 
 Order matters: `realm` must run before `console` because it owns the
-Secret — use `./install.sh realm console`, or `all`. A Keycloak-side
-drift is no longer drift: the Credentials tab's *Regenerate* is picked
+Secret — use `./install.sh realm console`, or `all`; between the two a
+running console can pair the old client id with the new Secret until the
+rollout completes. A Keycloak-side drift is no longer drift: the
+Credentials tab's *Regenerate* on `agents-jukebox-console-web` is picked
 up by the next `./install.sh realm`, which patches the Secret and
 restarts the console (the backend reads its secret file once at
 startup). To recreate a deleted Secret from Keycloak's current value,
@@ -149,12 +166,11 @@ run `./install.sh realm` (optionally followed by `console`); deleting
 the Secret does not rotate anything — a rotation is the Keycloak-side
 *Regenerate*.
 
-While the flag is on, the `openshell` CLI's device login uses the same
-now-confidential client id and must authenticate it — see `providers.md`
-step 2 for the `OPENSHELL_OIDC_CLIENT_SECRET` export (its value is the
-Secret above). Setting the flag back to `false` and re-running
-`realm console` makes the client public again and stops mounting the
-Secret; the Secret and Keycloak's stored secret stay behind, unused.
+The `openshell` CLI needs no client secret in either state: it always
+registers the public `agents-jukebox-console` client (see `providers.md`
+step 2). Setting the flag back to `false` and re-running `realm console`
+renders the public client id again and stops mounting the Secret; the
+Secret and Keycloak's stored web-client secret stay behind, unused.
 
 ## 4. Providers (user-only)
 
@@ -175,8 +191,10 @@ gateway log shows OIDC enabled, `/api/health` is 200, `/api/auth/me` is
 `profiles` are reported 6/6 in sync (via the console's own ops CLI —
 `./install.sh` never talks to the gateway's SDK directly). With
 `CONSOLE_CLIENT_CONFIDENTIAL=true` it also asserts, secret-free, that
-the console client is confidential (`publicClient=false` plus the
-Secret key's presence).
+`agents-jukebox-console-web` is confidential (`publicClient=false`),
+that Secret `agents-jukebox-console-client` has its `client-secret` key,
+and that `agents-jukebox-console` is still public for the CLI device
+grant.
 It exits 1 and lists everything outstanding if anything is off.
 
 On an install from before #80, the gateway still holds the six retired

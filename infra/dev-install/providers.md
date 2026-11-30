@@ -36,25 +36,15 @@ oc -n "$NS" get secret openshell-client-tls -o jsonpath='{.data.tls\.crt}' | bas
 oc -n "$NS" get secret openshell-client-tls -o jsonpath='{.data.tls\.key}' | base64 -d > ~/.config/openshell/gateways/<name>/mtls/tls.key
 ```
 
-If you enabled the opt-in confidential console client
-(`CONSOLE_CLIENT_CONFIDENTIAL=true`; see the *Confidential console client*
-section of [`README.md`](README.md)), `agents-jukebox-console` is
-confidential too, so the CLI's device-code token poll must authenticate the
-client. Export the Secret's value in this shell before the commands below —
-the same rule as step 3: your own shell, never argv, never a file:
-
-```bash
-export OPENSHELL_OIDC_CLIENT_SECRET=$(oc -n "$NS" get secret agents-jukebox-console-client -o jsonpath='{.data.client-secret}' | base64 -d)
-```
-
-Keep it exported for every later `openshell gateway login`. Whether the
-installed 0.1.10 CLI honors the variable is **not yet proven** — M19-a
-checkpoint 1 ran the default public client, so the #255 flag-on rows are
-the wrap-up deploy row; if it is unsupported, the console moves to a
-separate confidential
-`agents-jukebox-console-web` client and `agents-jukebox-console` stays
-public for the CLI. With the flag off (the default) there is nothing to
-export and the commands below are unchanged.
+The `openshell` CLI always registers the **public**
+`agents-jukebox-console` client (`--oidc-client-id agents-jukebox-console`
+below), so the device poll needs no client secret in either flag state.
+The opt-in confidential console mode
+(`CONSOLE_CLIENT_CONFIDENTIAL=true`; see the *Confidential console
+client* section of [`README.md`](README.md)) puts the **console** on the
+separate `agents-jukebox-console-web` client and does not touch this
+registration — `agents-jukebox-console` stays public with its
+device-grant attribute.
 
 Then register the gateway under that same explicit name, so the `mtls/`
 directory is predictable (the S1 spike used `--name k8s-s1-oidc`):
