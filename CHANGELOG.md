@@ -422,6 +422,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   wrong secret and 401ing `invalid_client`; an unreadable Keycloak secret is
   reported separately as a read failure, and verify still never rotates
   (#300, M19-c).
+- chart: `infra/helm/agents-jukebox/values.schema.json` validates
+  `agentLimits.maxPerUser` and `agentLimits.maxKeptVolumesPerUser` at render
+  (integer `0..10000`; `0` = no limit/bound), so an out-of-range or
+  non-integer value now fails `helm template`/`helm upgrade` naming the key
+  and the range before anything is applied instead of rendering cleanly and
+  then crash-looping the console at boot; the dev-install render test
+  (`infra/dev-install/lib/chart-values-schema.test.sh`) covers both keys
+  (#253, M19-c).
 - infrastructure: the confidential-console secret sync now fails closed
   after the 2026-11-29 conformance review — the public-client guard reads
   only jq's verdict through a pipe, so the just-flipped client
