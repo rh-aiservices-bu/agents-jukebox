@@ -358,6 +358,20 @@ describe('PATCH /api/agents/:id', () => {
     expect(res.statusCode).toBe(200);
   });
 
+  it('ADMIN -> the store receives the row owner, not the caller (#133)', async () => {
+    const updateSpy = vi.spyOn(ctx.store, 'updateAgent');
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'PATCH',
+      url: `/api/agents/${ctx.agentA.id}`,
+      payload: { description: 'admin-edit' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(updateSpy).toHaveBeenCalledWith(ctx.agentA.id, { description: 'admin-edit' }, OWNER.sub);
+  });
+
   it.each([
     ['SHARED_USER', SHARED_USER],
     ['GROUP_MEMBER', GROUP_MEMBER],
@@ -430,6 +444,33 @@ describe('DELETE /api/agents/:id', () => {
       url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
     });
     expect(res.statusCode).toBe(204);
+  });
+
+  it('ADMIN -> the store receives the row owner, not the caller (#133)', async () => {
+    const deleteSpy = vi.spyOn(ctx.store, 'deleteAgent');
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
+    });
+    expect(res.statusCode).toBe(204);
+    expect(deleteSpy).toHaveBeenCalledWith(ctx.agentA.id, OWNER.sub);
+  });
+
+  it('a zero-row delete answers the existing 404 and keeps the row (#133)', async () => {
+    vi.spyOn(ctx.store, 'deleteAgent').mockResolvedValueOnce(false);
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `/api/agents/${ctx.agentA.id}?deleteData=false`,
+    });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+    expect(await ctx.store.getAgentWithShares(ctx.agentA.id)).toBeDefined();
   });
 
   it.each([
@@ -577,7 +618,7 @@ describe('DELETE /api/agents/:id', () => {
       sharedVolumeName: null,
     };
     await store.createAgent(input);
-    await expect(store.deleteAgent(input.id)).resolves.toBe(true);
+    await expect(store.deleteAgent(input.id, OWNER.sub)).resolves.toBe(true);
     await expect(store.createAgent(input)).resolves.toMatchObject({
       id: input.id,
       name: 'reuse-me',
@@ -692,9 +733,9 @@ describe('DELETE /api/agents/:id kept-volume bound (#143)', () => {
         return origRecord(input);
       };
       const origDelete = store.deleteAgent.bind(store);
-      store.deleteAgent = async (id) => {
+      store.deleteAgent = async (id, ownerSub) => {
         order.push('deleteAgent');
-        return origDelete(id);
+        return origDelete(id, ownerSub);
       };
 
       const res = await withSession(
@@ -897,12 +938,12 @@ describe('DELETE /api/agents/:id kept-volume bound (#143)', () => {
       await seedRow(store, OWNER.sub, 'earlier');
       const origDelete = store.deleteAgent.bind(store);
       let failDelete = true;
-      store.deleteAgent = async (id) => {
+      store.deleteAgent = async (id, ownerSub) => {
         if (failDelete) {
           failDelete = false;
           throw new Error('fake deleteAgent failure');
         }
-        return origDelete(id);
+        return origDelete(id, ownerSub);
       };
 
       const first = await withSession(
@@ -1278,6 +1319,20 @@ describe('PUT /api/agents/:id/shares', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json().shares[0].grantedBy).toBe(ADMIN.sub);
+  });
+
+  it('ADMIN -> grantedBy is the caller, the scope is the row owner (#133)', async () => {
+    const sharesSpy = vi.spyOn(ctx.store, 'replaceShares');
+    const res = await withSession(
+      ctx.app,
+      ADMIN,
+    )({
+      method: 'PUT',
+      url: `/api/agents/${ctx.agentA.id}/shares`,
+      payload,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(sharesSpy).toHaveBeenCalledWith(ctx.agentA.id, payload.shares, ADMIN.sub, OWNER.sub);
   });
 
   it.each([
@@ -2802,6 +2857,7 @@ describe('GET /api/agents list behavior', () => {
     await ctx.store.replaceShares(
       ctx.agentB.id,
       [{ principalType: 'user', principal: SHARED_USER.sub }],
+      STRANGER.sub,
       STRANGER.sub,
     );
     const res = await withSession(

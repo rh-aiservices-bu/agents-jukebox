@@ -120,13 +120,13 @@ describe('malformed ids short-circuit before SQL', () => {
 
   it('deleteAgent returns false without querying', async () => {
     const fake = { query: vi.fn() };
-    await expect(deleteAgent(fake, 'x')).resolves.toBe(false);
+    await expect(deleteAgent(fake, 'x', 'alice')).resolves.toBe(false);
     expect(fake.query).not.toHaveBeenCalled();
   });
 
   it('updateAgent returns undefined without querying', async () => {
     const fake = { query: vi.fn() };
-    await expect(updateAgent(fake, 'x', {})).resolves.toBeUndefined();
+    await expect(updateAgent(fake, 'x', {}, 'alice')).resolves.toBeUndefined();
     expect(fake.query).not.toHaveBeenCalled();
   });
 
@@ -138,7 +138,7 @@ describe('malformed ids short-circuit before SQL', () => {
 
   it('replaceShares rejects without querying', async () => {
     const fake = { query: vi.fn() };
-    await expect(replaceShares(fake, 'x', [], 'a')).rejects.toThrow();
+    await expect(replaceShares(fake, 'x', [], 'a', 'alice')).rejects.toThrow();
     expect(fake.query).not.toHaveBeenCalled();
   });
 });
@@ -182,7 +182,7 @@ describe('replaceShares maps constraint violations', () => {
       query: vi.fn().mockRejectedValue({ code: '23503', constraint: 'agent_shares_agent_fk' }),
     };
     await expect(
-      replaceShares(fake, 'a0000000-0000-4000-8000-000000000001', [], 'alice'),
+      replaceShares(fake, 'a0000000-0000-4000-8000-000000000001', [], 'alice', 'alice'),
     ).rejects.toThrow(AgentNotFoundError);
   });
 
@@ -190,8 +190,54 @@ describe('replaceShares maps constraint violations', () => {
     const original = { code: '23514', constraint: 'agent_shares_principal_check' };
     const fake = { query: vi.fn().mockRejectedValue(original) };
     await expect(
-      replaceShares(fake, 'a0000000-0000-4000-8000-000000000001', [], 'alice'),
+      replaceShares(fake, 'a0000000-0000-4000-8000-000000000001', [], 'alice', 'alice'),
     ).rejects.toBe(original);
+  });
+});
+
+// #133 — the three mutators carry the expected owner in the same statement
+// that writes, so a check-then-act gap answers the vanished-row result.
+describe('#133 owner-scoped mutation queries', () => {
+  const id = 'a0000000-0000-4000-8000-000000000001';
+
+  it('updateAgent carries owner_sub in the UPDATE and forwards the owner', async () => {
+    const fake = { query: vi.fn().mockResolvedValue({ rows: [] }) };
+    await expect(updateAgent(fake, id, { name: 'renamed' }, 'alice')).resolves.toBeUndefined();
+    const [text, params] = fake.query.mock.calls[0] as [string, unknown[]];
+    expect(text).toContain('WHERE id = $1 AND owner_sub = $4');
+    expect(text).toContain('RETURNING *');
+    expect(params).toEqual([id, 'renamed', null, 'alice']);
+  });
+
+  it('updateAgent empty patch reads owner-scoped instead of writing', async () => {
+    const fake = { query: vi.fn().mockResolvedValue({ rows: [] }) };
+    await expect(updateAgent(fake, id, {}, 'alice')).resolves.toBeUndefined();
+    expect(fake.query).toHaveBeenCalledTimes(1);
+    const [text, params] = fake.query.mock.calls[0] as [string, unknown[]];
+    expect(text).toBe('SELECT * FROM agents WHERE id = $1 AND owner_sub = $2');
+    expect(params).toEqual([id, 'alice']);
+  });
+
+  it('deleteAgent carries owner_sub in the DELETE', async () => {
+    const fake = { query: vi.fn().mockResolvedValue({ rows: [], rowCount: 0 }) };
+    await expect(deleteAgent(fake, id, 'alice')).resolves.toBe(false);
+    const [text, params] = fake.query.mock.calls[0] as [string, unknown[]];
+    expect(text).toBe('DELETE FROM agents WHERE id = $1 AND owner_sub = $2');
+    expect(params).toEqual([id, 'alice']);
+  });
+
+  it('replaceShares gates both write legs on the owner and refuses on zero owned rows', async () => {
+    const fake = { query: vi.fn().mockResolvedValue({ rows: [{ owned_count: 0 }] }) };
+    await expect(
+      replaceShares(fake, id, [{ principalType: 'user', principal: 'bob' }], 'grantor', 'alice'),
+    ).rejects.toThrow(AgentNotFoundError);
+    // The refusal comes from the write statement itself: no listAgentShares
+    // round trip runs after a zero owned count.
+    expect(fake.query).toHaveBeenCalledTimes(1);
+    const [text, params] = fake.query.mock.calls[0] as [string, unknown[]];
+    expect(text).toContain('owner_sub = $5');
+    expect(text).toContain('EXISTS (SELECT 1 FROM owned)');
+    expect(params).toEqual([id, ['user'], ['bob'], 'grantor', 'alice']);
   });
 });
 

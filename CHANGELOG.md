@@ -457,6 +457,23 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   cached (the next load retries). The registration itself keeps its live
   read, so a profile imported a moment ago stays registrable immediately,
   and a successful registration drops the cached listing. No wire change.
+- agents: the three owner mutations are owner-scoped in the write itself
+  (#133, M19-c) — `PATCH /api/agents/:id` (`updateAgent`), `DELETE
+  /api/agents/:id` (`deleteAgent`) and `PUT /api/agents/:id/shares`
+  (`replaceShares`' `owned` CTE) carry the loaded row's `owner_sub` in the
+  same statement that writes, and the store's owner argument is required, so
+  a row whose ownership changed after the authorization read can no longer
+  be renamed, deleted or re-shared. A zero-row write answers the existing
+  `404 agent_not_found` (the share list's `AgentNotFoundError`); this also
+  tightens one sub-case — an empty share list on a row the caller no longer
+  owns moves from `200 []` to `404` — a defense-in-depth tightening,
+  unreachable today (a non-owner is refused before the store) and
+  disclosure-reducing; the 403 owner-load path, the `#179` in-lock
+  re-checks, the audit lines and the status/body matrix are unchanged, and
+  no transaction or lock is added.
+  Real-PostgreSQL cases flip `owner_sub` out of band between the load and
+  each write. Defense in depth for the #78 review's low finding — no
+  ownership-transfer feature is introduced.
 - chart: `infra/helm/agents-jukebox/values.schema.json` now type-checks the
   opt-in `maasProxy` block (#230) — `enabled` boolean; `host` a bare DNS
   hostname or `""`; `port` `1..65535`; `timeoutSeconds` an integer

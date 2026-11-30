@@ -455,23 +455,31 @@ export async function updateAgent(
   db: Queryable,
   id: string,
   patch: AgentPatch,
+  ownerSub: string,
 ): Promise<Agent | undefined> {
   if (!AGENT_ID_PATTERN.test(id)) {
     return undefined;
   }
   if (patch.name === undefined && patch.description === undefined) {
     // Nothing to change: skip the write so an empty patch does not bump
-    // updated_at or touch a row it was never asked to modify.
-    return getAgent(db, id);
+    // updated_at or touch a row it was never asked to modify. #133 — the
+    // read is owner-scoped too, so a row whose owner changed after the
+    // route's authorization read answers undefined (the existing 404).
+    const current = await db.query<AgentRow>(
+      'SELECT * FROM agents WHERE id = $1 AND owner_sub = $2',
+      [id, ownerSub],
+    );
+    const row = current.rows[0];
+    return row === undefined ? undefined : toAgent(row);
   }
   let result: { rows: AgentRow[] };
   try {
     result = await db.query<AgentRow>(
       `UPDATE agents
        SET name = COALESCE($2, name), description = COALESCE($3, description), updated_at = now()
-       WHERE id = $1
+       WHERE id = $1 AND owner_sub = $4
        RETURNING *`,
-      [id, patch.name ?? null, patch.description ?? null],
+      [id, patch.name ?? null, patch.description ?? null, ownerSub],
     );
   } catch (err) {
     if (isConstraintViolation(err, '23505', 'agents_owner_name_unique')) {
@@ -515,11 +523,14 @@ export async function stampAgentUpdatedAt(db: Queryable, id: string): Promise<Ag
   return row === undefined ? undefined : toAgent(row);
 }
 
-export async function deleteAgent(db: Queryable, id: string): Promise<boolean> {
+export async function deleteAgent(db: Queryable, id: string, ownerSub: string): Promise<boolean> {
   if (!AGENT_ID_PATTERN.test(id)) {
     return false;
   }
-  const result = await db.query('DELETE FROM agents WHERE id = $1', [id]);
+  const result = await db.query('DELETE FROM agents WHERE id = $1 AND owner_sub = $2', [
+    id,
+    ownerSub,
+  ]);
   return (result.rowCount ?? 0) > 0;
 }
 
@@ -528,35 +539,54 @@ export async function replaceShares(
   agentId: string,
   grants: readonly ShareGrant[],
   grantedBy: string,
+  ownerSub: string,
 ): Promise<AgentShare[]> {
   if (!AGENT_ID_PATTERN.test(agentId)) {
     throw new Error('replaceShares: invalid agent id');
   }
   const principalTypes = grants.map((g) => g.principalType);
   const principals = grants.map((g) => g.principal);
+  let result: { rows: { owned_count: number }[] };
   try {
-    await db.query(
-      `WITH wanted AS (
+    // #133 — `owned` gates BOTH data-modifying CTEs, so a row whose
+    // owner_sub changed after the route's authorization read deletes and
+    // inserts nothing (the trailing SELECT reports it; the store throws the
+    // existing AgentNotFoundError). Unreferenced data-modifying CTEs still
+    // execute to completion — the main SELECT only reports the count.
+    result = await db.query<{ owned_count: number }>(
+      `WITH owned AS (
+         SELECT id FROM agents WHERE id = $1 AND owner_sub = $5
+       ), wanted AS (
          SELECT DISTINCT u.principal_type, u.principal
          FROM unnest($2::text[], $3::text[]) AS u(principal_type, principal)
        ), removed AS (
          DELETE FROM agent_shares s
          WHERE s.agent_id = $1
+           AND EXISTS (SELECT 1 FROM owned)
            AND NOT EXISTS (
              SELECT 1 FROM wanted w
              WHERE w.principal_type = s.principal_type AND w.principal = s.principal
            )
+       ), added AS (
+         INSERT INTO agent_shares (agent_id, principal_type, principal, granted_by)
+         SELECT $1, w.principal_type, w.principal, $4 FROM wanted w
+         WHERE EXISTS (SELECT 1 FROM owned)
+         ON CONFLICT (agent_id, principal_type, principal) DO NOTHING
        )
-       INSERT INTO agent_shares (agent_id, principal_type, principal, granted_by)
-       SELECT $1, w.principal_type, w.principal, $4 FROM wanted w
-       ON CONFLICT (agent_id, principal_type, principal) DO NOTHING`,
-      [agentId, principalTypes, principals, grantedBy],
+       SELECT (SELECT count(*)::int FROM owned) AS owned_count`,
+      [agentId, principalTypes, principals, grantedBy, ownerSub],
     );
   } catch (err) {
+    // Kept as defense in depth: a concurrent agents-row delete can commit
+    // after this statement's snapshot and surface as the share FK, which is
+    // the same "not found" answer (never a 500).
     if (isConstraintViolation(err, '23503', 'agent_shares_agent_fk')) {
       throw new AgentNotFoundError();
     }
     throw err;
+  }
+  if ((result.rows[0]?.owned_count ?? 0) === 0) {
+    throw new AgentNotFoundError();
   }
   return listAgentShares(db, agentId);
 }
