@@ -40,7 +40,8 @@ ops_orphans() {
 #
 # #230 — when MAAS_PROXY_ENABLED=true the substitution ALSO rewrites the
 # ccbox profile's endpoint to the proxy Route host with `path: /maas/v1/**`
-# (that profile only; the other five keep `<MAAS_HOST>` and `/v1/**`).
+# (that profile only; the other four MaaS profiles keep `<MAAS_HOST>` and
+# `/v1/**`).
 # Off: the bundle is byte-identical to the pre-#230 render.
 profile_bundle() {
   local repo f proxy_host='' proxy='false'
