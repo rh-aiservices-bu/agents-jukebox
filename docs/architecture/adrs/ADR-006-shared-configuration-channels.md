@@ -5,7 +5,8 @@
 Status: decided (2026-10-09) · create-request composition settled + verified
 live (spike S6, 2026-10-10) · channel-3 wiring mechanism spike-verified
 (spike S7, 2026-10-10) · six-template re-create lifecycle addendum
-(2026-10-16, M3 #39)
+(2026-10-16, M3 #39) · **amended 2026-11-30** (§ Addendum: the optional
+Anthropic proxy key, #230)
 
 ## Context
 
@@ -152,3 +153,17 @@ key names only in logs), and a successful create/recreate clears
 restart-required via `markConfigApplied` — on `already_exists` the
 marker is left untouched, so restart-required stays true (the safe
 direction).
+
+**Addendum (2026-11-30, #230 — the optional Anthropic proxy key):** a third
+channel 1 key, `JUKEBOX_ANTHROPIC_BASE_URL` (https, ending `/v1`), routes
+**ccbox only** through the chart's opt-in MaaS translating proxy;
+`deriveInferenceEnv` uses it for `ANTHROPIC_BASE_URL` (trailing `/v1`
+stripped, exactly as `JUKEBOX_LLM_BASE_URL` is used today) and every other
+harness ignores it. It is an **input** key, not a derived one — it adds no
+reservation — but setting it without the `JUKEBOX_LLM_BASE_URL`/
+`JUKEBOX_LLM_MODEL` pair (which still supply ccbox's model ids) fails loud
+naming the key, and unset or empty is byte-identical today's behaviour.
+Channel 2 is unchanged: the credential is still substituted by the
+supervisor, now on the proxy's host with `/maas/v1/**` when the proxy is
+enabled; channel 1 still carries non-secret values only (a URL is
+agent-readable by design).

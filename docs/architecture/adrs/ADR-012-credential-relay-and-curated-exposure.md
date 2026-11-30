@@ -14,7 +14,8 @@ Amendment: agent delete releases its relayed credentials, #176) ·
 **amended 2026-11-23** (§ Amendment: credential DELETE lock join, #235;
 approved-rule revoke, #193; live admin ceiling push, #192) · **amended
 2026-11-27** (§ Amendment: the console never enables or pre-flights
-gateway credential admission, #212) · verification
+gateway credential admission, #212) · **amended 2026-11-30** (§ Amendment:
+the substitution host can be a console-owned proxy, #230) · verification
 remains open for 10.6/10.7 (#112, #113)
 
 ## Context
@@ -704,3 +705,26 @@ degrades to the generic 502, still sanitized. The
 composer-approval/operator surface — showing composed credentialed
 rules and letting an operator approve them — remains a follow-up, not
 part of this amendment.
+
+## Amendment 2026-11-30 — the substitution host can be a console-owned proxy (#230)
+
+The ccbox MaaS credential may now be substituted at the chart's opt-in
+`maasProxy` Route instead of MaaS itself. The host is `maasProxy.host` — the
+chart renders it as the Route's `spec.host` and computes the shared-env
+`JUKEBOX_ANTHROPIC_BASE_URL` from the same value (dev-install's default is
+`<release>-maas-proxy-<namespace>.<apps-domain>`, but any host the router
+serves is valid). The Route serves `path: /maas`; the ccbox provider
+profile names the same host with `path: /maas/v1/**`. The proxy forwards
+`Authorization` verbatim to the fixed `sharedEnv.data.JUKEBOX_LLM_BASE_URL`
+upstream, having inspected it only for the `Bearer` scheme prefix (any
+other scheme gets a local 401 with no upstream call); it never decodes,
+logs, stores or caches the value, and it serves no path but
+`POST /maas/v1/messages`. The § Amendment 2026-11-11/#177 checks are
+unchanged and still load-bearing — a deployment whose admin ceiling is not
+open must admit the proxy host, or the create-time 400 / compose-time attach
+refusal stands — and the provider profile remains the enforcement point for
+connect-time egress and value substitution. The console's relayed-credential
+composer is untouched and still fixes `port 443, /v1/**`
+(`apps/backend/src/credentials/profiles.ts`), so a console-relayed ccbox
+credential cannot reach the proxy: the platform provider
+(`m8-ccbox-claude-maas`) is the supported path until #302 lands.

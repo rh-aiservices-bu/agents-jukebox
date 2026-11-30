@@ -2,6 +2,16 @@
 {{- printf "%s" .Release.Name | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- /* #230 review E — the proxy's object name. `fullname` can already be 53
+       characters (Helm's release-name limit), so the "-maas-proxy" suffix can
+       push the DNS label past 63; every reference (the three metadata.name
+       fields and the Route's spec.to.name) goes through this one definition
+       so they can never diverge. The label selectors stay fullname-based and
+       are unaffected. */}}
+{{- define "agents-jukebox.maasProxy.fullname" -}}
+{{- printf "%s-maas-proxy" (include "agents-jukebox.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
 {{- define "agents-jukebox.labels" -}}
 app.kubernetes.io/name: agents-jukebox
 app.kubernetes.io/instance: {{ .Release.Name }}
