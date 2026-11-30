@@ -526,6 +526,7 @@ describeWithDatabase('agent store (integration)', () => {
           { principalType: 'user', principal: 'alice' },
         ],
         'alice',
+        'alice',
       );
       const bare = await createAgent(pool, newAgent({ name: 'bare', ownerSub: 'alice' }));
 
