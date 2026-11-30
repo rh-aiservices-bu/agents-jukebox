@@ -17,7 +17,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   entry into the top-level `system` field vLLM's Anthropic-compatible route
   accepts (#227) and forwards the original bytes unchanged when nothing is
   hoisted (a byte-identical no-op). The supervisor-substituted bearer is
-  forwarded verbatim — never read, logged, stored or cached — malformed
+  inspected only for the `Bearer` scheme prefix (any other scheme answers
+  a local 401), then forwarded verbatim — never decoded, logged, stored or
+  cached. Concurrent requests are bounded by `maasProxy.maxInflight`
+  (default 32): above it the proxy answers 429 `retry-after: 1` before
+  reading the body and never calls the upstream. Malformed
   bodies answer 400 locally with no upstream call, and an upstream 3xx is
   refused with the proxy's own 502. `maasProxy.enabled=false` by default,
   so the rendered object set is unchanged; the optional
@@ -27,12 +31,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   deferred — the sandbox rows on the #295 egress preflight.
 - infrastructure: the `maasProxy` chart surface and dev-install wiring
   (#230, M19-b) — `maasProxy.*` values (Deployment/Service/edge Route
-  `<release>-maas-proxy`, the Route's `spec.host` from `maasProxy.host`, and
-  render guards: a hand-set `JUKEBOX_ANTHROPIC_BASE_URL` or a missing
+  `<release>-maas-proxy` with the 63-char name bound, the Route's
+  `spec.host` from `maasProxy.host`, the console securityContext plus
+  `readOnlyRootFilesystem: true`, `maxInflight`/`MAAS_PROXY_MAX_INFLIGHT`,
+  and render guards: a hand-set `JUKEBOX_ANTHROPIC_BASE_URL` or a missing
   `sharedEnv.data.JUKEBOX_LLM_BASE_URL` fail loud), the
-  `MAAS_PROXY_ENABLED`/`MAAS_PROXY_HOST` params, the ccbox profile rewrite
-  to `<proxy-host>` + `/maas/v1/**` when enabled, and the docs
-  (`overview.md` § Inference wiring, `deployment.md` § MaaS Anthropic
+  `MAAS_PROXY_ENABLED`/`MAAS_PROXY_HOST` params, `step_console` waiting for
+  the proxy Deployment and an `Admitted` Route when enabled, the ccbox
+  profile rewrite to `<proxy-host>` + `/maas/v1/**` when enabled, and the
+  docs (`overview.md` § Inference wiring, `deployment.md` § MaaS Anthropic
   proxy, `providers.md` § 4, ADR-006/ADR-012 dated amendments).
   `lessons.md` gets nothing — no live-verified fact exists yet.
 - docs: the `v0.1.11-pre.2` scratch probe result (#295) — the prerelease

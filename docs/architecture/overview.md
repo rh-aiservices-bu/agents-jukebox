@@ -158,10 +158,12 @@ every inline `role:"system"` message entry into the top-level `system`
 field (the shape vLLM's Anthropic-compatible route accepts, #227) and
 forwards the original bytes unchanged when nothing is hoisted, so the
 no-op path is byte-identical. The bearer the OpenShell supervisor
-substitutes is forwarded verbatim — never read, logged, stored or cached —
-and no path but that one is proxied, so it cannot grow into a general
-gateway. The Route renders `spec.host` from `maasProxy.host` (edge TLS on
-the cluster wildcard certificate) with `spec.path: /maas`; the same value
+substitutes is forwarded verbatim after a single inspection for the
+`Bearer` scheme prefix (any other scheme answers a local 401) — never
+decoded, logged, stored or cached — and no path but that one is proxied, so
+it cannot grow into a general gateway. The Route renders `spec.host` from
+`maasProxy.host` (edge TLS; the cluster wildcard certificate covers a host
+under the apps domain only) with `spec.path: /maas`; the same value
 computes the ConfigMap's `JUKEBOX_ANTHROPIC_BASE_URL`, and the ccbox
 provider profile must name that host with `/maas/v1/**`. Status: **code +
 unit evidence only** — the live matrix is deferred on the sandbox egress

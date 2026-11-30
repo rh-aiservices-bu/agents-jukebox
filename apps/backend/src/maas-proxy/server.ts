@@ -8,11 +8,20 @@
 // path answers 405 `Allow: POST`, every other path 404 — it cannot become a
 // general gateway.
 //
-// Invariant 3: the `authorization` header is matched once for the `Bearer `
-// prefix, forwarded verbatim and never read again — not logged, not stored,
-// not cached, not echoed in an error. Request/upstream error text never
-// reaches the client (constant envelopes) and only the upstream STATUS
-// reaches the log.
+// Invariant 3: the `authorization` header is inspected exactly once, and only
+// for the `Bearer ` scheme prefix — then forwarded verbatim and never
+// decoded, logged, stored, cached or echoed in an error. Request/upstream
+// error text never reaches the client (constant envelopes) and only the
+// upstream STATUS reaches the log.
+//
+// `MAAS_PROXY_MAX_INFLIGHT` (review A): the Route is internet-reachable and
+// the bearer cannot be validated locally, so a process-wide in-flight
+// counter — incremented in the route's `onRequest`, i.e. before Fastify
+// buffers the body, and released when the request settles — bounds the
+// worst case at `maxInflight × bodyLimitBytes` of buffered request bytes plus
+// one upstream socket each. Above it the (N+1)-th request answers 429
+// `rate_limit_error` with `retry-after: 1` and never reaches the upstream.
+// This is not a general rate limiter: no window, no per-key bucket.
 
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -29,7 +38,7 @@ export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 export const MESSAGES_PATH = '/maas/v1/messages';
 export const HEALTH_PATH = '/health';
 
-export type ProxyErrorStatus = 400 | 401 | 404 | 405 | 413 | 415 | 500 | 502 | 504;
+export type ProxyErrorStatus = 400 | 401 | 404 | 405 | 413 | 415 | 429 | 500 | 502 | 504;
 
 export interface ProxyErrorBody {
   type: 'error';
@@ -48,6 +57,8 @@ const ERROR_TABLE: Record<ProxyErrorStatus, { type: string; message: string }> =
   405: { type: 'invalid_request_error', message: 'method not allowed' },
   413: { type: 'invalid_request_error', message: 'request body too large' },
   415: { type: 'invalid_request_error', message: 'content-type must be application/json' },
+  // Review A: the in-flight bound, answered before the body is read.
+  429: { type: 'rate_limit_error', message: 'too many in-flight requests' },
   500: { type: 'api_error', message: 'proxy error' },
   502: { type: 'api_error', message: 'upstream unavailable' },
   504: { type: 'api_error', message: 'upstream timed out' },
@@ -59,8 +70,10 @@ export function proxyError(status: ProxyErrorStatus): ProxyErrorBody {
 }
 
 // The only request headers that leave the proxy. `authorization` is the
-// credential (forwarded verbatim, never read); `x-api-key` and `cookie` are
-// deliberately absent — the supervisor substitutes a bearer, nothing else.
+// credential: inspected for the `Bearer ` scheme prefix only, then forwarded
+// verbatim (never decoded, logged, stored or cached); `x-api-key` and
+// `cookie` are deliberately absent — the supervisor substitutes a bearer,
+// nothing else.
 const FORWARDED_REQUEST_HEADERS = [
   'authorization',
   'content-type',
@@ -86,6 +99,8 @@ interface RequestRecord {
   requestBytes: number;
   /** Which owner emits the one completion line — set before either can fire. */
   owner: 'handler' | null;
+  /** True while this request holds an in-flight slot (review A). */
+  counted: boolean;
   transformed: boolean | undefined;
   hoisted: number | undefined;
   upstreamStatus: number | undefined;
@@ -124,6 +139,17 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
     bodyLimit: config.bodyLimitBytes,
   });
 
+  // One slot per request that passed the route's bearer gate (review A).
+  // The record flag is the single release guard: whichever settlement point
+  // observes the request first decrements, every later one is a no-op.
+  let inFlight = 0;
+  const releaseSlot = (record: RequestRecord | undefined): void => {
+    if (record?.counted === true) {
+      record.counted = false;
+      inFlight -= 1;
+    }
+  };
+
   // The exact bytes, not a re-serialised object: the no-op path must
   // forward the caller's body unchanged.
   app.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_request, body, done) => {
@@ -135,11 +161,20 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
       startedAt: process.hrtime.bigint(),
       requestBytes: 0,
       owner: null,
+      counted: false,
       transformed: undefined,
       hoisted: undefined,
       upstreamStatus: undefined,
       responseBytes: 0,
     });
+  });
+
+  // A client that aborts while its body is still being uploaded never gets a
+  // response, so no `onResponse` (and for a body-parser error, no handler
+  // `finally`) would release its slot: without this hook a few aborted
+  // uploads would leave the counter permanently at the bound.
+  app.addHook('onRequestAbort', async (request) => {
+    releaseSlot(records.get(request));
   });
 
   app.get(HEALTH_PATH, async () => ({ status: 'ok' }));
@@ -148,14 +183,31 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
     method: ['POST', 'GET', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'],
     url: MESSAGES_PATH,
     // Header-only, before the body is read: a 401 beats a 413, and a
-    // non-JSON body is refused before Fastify's parsers see it.
+    // non-JSON body is refused before Fastify's parsers see it. The
+    // media-type gate is POST-only, so a GET/PUT/... probe without a
+    // content-type gets the honest 405 `allow: POST` instead of a 415 about
+    // a header that method never needed (review B).
     onRequest: async (request, reply) => {
       if (!/^Bearer [^\s]/i.test(request.headers.authorization ?? '')) {
         return reply.code(401).header('www-authenticate', 'Bearer').send(proxyError(401));
       }
-      if (!isJsonContentType(request.headers['content-type'])) {
+      if (request.method === 'POST' && !isJsonContentType(request.headers['content-type'])) {
         return reply.code(415).send(proxyError(415));
       }
+      // Review A — the concurrency bound. Counted here, after the gates and
+      // before the body parser allocates anything; the rejected request is
+      // neither counted nor forwarded.
+      const record = records.get(request);
+      if (record === undefined) {
+        // Unreachable: the instance-level onRequest hook above always runs
+        // first.
+        return reply.code(500).send(proxyError(500));
+      }
+      if (inFlight >= config.maxInflight) {
+        return reply.code(429).header('retry-after', '1').send(proxyError(429));
+      }
+      inFlight += 1;
+      record.counted = true;
       return undefined;
     },
     handler: async (request, reply) => {
@@ -188,6 +240,10 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
         record.transformed = result.transformed;
         record.hoisted = result.hoisted;
 
+        // Host and path are fixed (`UPSTREAM_BASE_URL` + `/messages`); only
+        // the caller's query string rides through unchanged, by design — it
+        // can select MaaS-side options but cannot change the origin
+        // (deployment.md § MaaS Anthropic proxy).
         const searchStart = request.url.indexOf('?');
         const search = searchStart === -1 ? '' : request.url.slice(searchStart);
         const url = `${config.upstreamBaseUrl}/messages${search}`;
@@ -278,6 +334,11 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
         }
         return undefined;
       } finally {
+        // Review A: release on every handler settlement — a hijacked reply
+        // that the client aborted is destroyed without a `finish` event, so
+        // `onResponse` may never fire for it; the idempotent flag makes the
+        // later `onResponse` a no-op.
+        releaseSlot(record);
         request.log.info(
           {
             method: request.method,
@@ -307,9 +368,14 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
   });
 
   // The other half of the single-line contract: every response the handler
-  // did not produce (401/413/415, the 404, a 500) is logged here instead.
+  // did not produce (401/404/405/413/415/429, a 500) is logged here instead.
+  // It is also the release point for a request that never reached the
+  // handler (a 429, a body-limit 413): this hook runs off the raw response's
+  // `finish`/`error`, which a hijacked reply that ended cleanly emits too
+  // (verified by the streamed-success and abort tests).
   app.addHook('onResponse', async (request, reply) => {
     const record = records.get(request);
+    releaseSlot(record);
     if (record?.owner === 'handler') {
       return;
     }

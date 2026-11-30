@@ -16,6 +16,7 @@ export interface MaasProxyConfig {
   port: number; // 1..65535, default 8080
   bodyLimitBytes: number; // 1024..67108864, default 16777216
   upstreamHeaderTimeoutMs: number; // 1000..600000, default 120000
+  maxInflight: number; // 1..256, default 32 — the concurrent-request bound
 }
 
 const PORT_DEFAULT = 8080;
@@ -25,6 +26,9 @@ const BODY_LIMIT_MAX = 67_108_864;
 const UPSTREAM_TIMEOUT_DEFAULT = 120_000;
 const UPSTREAM_TIMEOUT_MIN = 1000;
 const UPSTREAM_TIMEOUT_MAX = 600_000;
+const MAX_INFLIGHT_DEFAULT = 32;
+const MAX_INFLIGHT_MIN = 1;
+const MAX_INFLIGHT_MAX = 256;
 
 // A plain decimal integer; the range check narrows it to the accepted
 // window (the `loadNetworkPolicyPushBudgetMs` pattern in config.ts).
@@ -43,7 +47,9 @@ function boundedIntEnv(
   }
   const value = Number(raw);
   if (!PLAIN_INT_PATTERN.test(raw) || value < min || value > max) {
-    throw new Error(`${key} value ${raw} is not an integer between ${min} and ${max}`);
+    // Key and accepted window only: the raw value can be a credential a
+    // misconfigured operator pasted into the wrong key (invariant 3).
+    throw new Error(`${key} is not an integer between ${min} and ${max}`);
   }
   return value;
 }
@@ -62,7 +68,7 @@ export function loadMaasProxyConfig(env: Record<string, string | undefined>): Ma
   const portRaw = env.PORT ?? String(PORT_DEFAULT);
   const port = Number(portRaw);
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-    throw new Error(`PORT value ${portRaw} is not a valid port number`);
+    throw new Error('PORT is not a valid port number');
   }
 
   return {
@@ -81,6 +87,16 @@ export function loadMaasProxyConfig(env: Record<string, string | undefined>): Ma
       UPSTREAM_TIMEOUT_DEFAULT,
       UPSTREAM_TIMEOUT_MIN,
       UPSTREAM_TIMEOUT_MAX,
+    ),
+    // #230 review A: the public Route's concurrency bound. It is a
+    // configuration value, not a general rate limiter: `maxInflight ×
+    // bodyLimitBytes` is the worst-case buffered request bytes.
+    maxInflight: boundedIntEnv(
+      env,
+      'MAAS_PROXY_MAX_INFLIGHT',
+      MAX_INFLIGHT_DEFAULT,
+      MAX_INFLIGHT_MIN,
+      MAX_INFLIGHT_MAX,
     ),
   };
 }

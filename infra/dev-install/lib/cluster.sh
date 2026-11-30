@@ -484,6 +484,18 @@ EOF
 
   helm_converge agents-jukebox "$chart_dir" "$values"
   oc -n "$NS" rollout status deploy/agents-jukebox-console --timeout=10m
+
+  # #230 — with the proxy on, this step is only done when the endpoint it
+  # just published works: its Deployment must roll out and its Route must be
+  # Admitted (a host the router cannot serve fails here, not at ccbox
+  # connect time).
+  if maas_proxy_enabled; then
+    local admitted
+    oc -n "$NS" rollout status deploy/agents-jukebox-maas-proxy --timeout=10m
+    admitted=$(oc -n "$NS" get route agents-jukebox-maas-proxy -o jsonpath='{.status.ingress[0].conditions[?(@.type=="Admitted")].status}' 2>/dev/null) || true
+    [ "$admitted" = "True" ] ||
+      die "console: route agents-jukebox-maas-proxy is not Admitted (got '${admitted:-<none>}') — check maasProxy.host against the cluster's apps domain and the router logs"
+  fi
 }
 
 # --- verify --------------------------------------------------------------------

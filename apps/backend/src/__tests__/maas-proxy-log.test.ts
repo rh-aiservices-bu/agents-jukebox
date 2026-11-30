@@ -16,6 +16,7 @@ const CONFIG: MaasProxyConfig = {
   port: 8080,
   bodyLimitBytes: 1024,
   upstreamHeaderTimeoutMs: 50,
+  maxInflight: 32,
 };
 
 const AUTH_HEADERS = {

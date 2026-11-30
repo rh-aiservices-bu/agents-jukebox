@@ -25,6 +25,7 @@ const CONFIG: MaasProxyConfig = {
   port: 8080,
   bodyLimitBytes: 1024,
   upstreamHeaderTimeoutMs: 50,
+  maxInflight: 32,
 };
 
 const AUTH_HEADERS = {
@@ -89,6 +90,13 @@ function captureStream(): {
 
 async function makeApp(fetchImpl: FetchLike): Promise<FastifyInstance> {
   return createMaasProxyApp({ config: CONFIG, fetchImpl, logger: false });
+}
+
+async function makeAppWith(
+  overrides: Partial<MaasProxyConfig>,
+  fetchImpl: FetchLike,
+): Promise<FastifyInstance> {
+  return createMaasProxyApp({ config: { ...CONFIG, ...overrides }, fetchImpl, logger: false });
 }
 
 const OK_UPSTREAM = (): Response =>
@@ -186,6 +194,42 @@ describe('maas proxy routes', () => {
     },
   );
 
+  it.each([['GET'], ['PUT'], ['HEAD']])(
+    '405 + Allow: POST for %s without any content-type (the media-type gate is POST-only)',
+    async (method) => {
+      const { fetchImpl, calls } = captureFetch(OK_UPSTREAM);
+      const app = await makeApp(fetchImpl);
+      try {
+        // Review B: a probe without a body/header must get the honest 405,
+        // not a 415 about a header the method never needed — and the bearer
+        // gate still runs first (asserted by the 401 test below).
+        const response = await app.inject({
+          method,
+          url: MESSAGES_PATH,
+          headers: { authorization: 'Bearer sk-test-token' },
+        });
+        expect(response.statusCode).toBe(405);
+        expect(response.headers.allow).toBe('POST');
+        expect(calls).toHaveLength(0);
+      } finally {
+        await app.close();
+      }
+    },
+  );
+
+  it('a non-POST without a content-type still gets 401 before anything else', async () => {
+    const { fetchImpl, calls } = captureFetch(OK_UPSTREAM);
+    const app = await makeApp(fetchImpl);
+    try {
+      const response = await app.inject({ method: 'GET', url: MESSAGES_PATH });
+      expect(response.statusCode).toBe(401);
+      expect(response.headers['www-authenticate']).toBe('Bearer');
+      expect(calls).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('413 above the body limit', async () => {
     const { fetchImpl, calls } = captureFetch(OK_UPSTREAM);
     const app = await makeApp(fetchImpl);
@@ -199,6 +243,155 @@ describe('maas proxy routes', () => {
       expect(response.statusCode).toBe(413);
       expect(response.json()).toStrictEqual(proxyError(413));
       expect(calls).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // --- the in-flight bound (review A) --------------------------------------
+
+  it('429 + retry-after above the bound: the rejected request is neither parsed nor forwarded', async () => {
+    const gate = deferred<void>();
+    const reachedUpstream = deferred<void>();
+    const calls: string[] = [];
+    const fetchImpl: FetchLike = async (url) => {
+      calls.push(url);
+      reachedUpstream.resolve();
+      await gate.promise;
+      return OK_UPSTREAM();
+    };
+    const app = await makeAppWith({ maxInflight: 1 }, fetchImpl);
+    try {
+      const held = app.inject({
+        method: 'POST',
+        url: MESSAGES_PATH,
+        headers: AUTH_HEADERS,
+        payload: USER_BODY,
+      });
+      await reachedUpstream.promise;
+
+      const rejected = await app.inject({
+        method: 'POST',
+        url: MESSAGES_PATH,
+        headers: AUTH_HEADERS,
+        payload: USER_BODY,
+      });
+      expect(rejected.statusCode).toBe(429);
+      expect(rejected.headers['retry-after']).toBe('1');
+      expect(rejected.json()).toStrictEqual(proxyError(429));
+      // Only the held request reached the upstream.
+      expect(calls).toHaveLength(1);
+
+      gate.resolve();
+      expect((await held).statusCode).toBe(200);
+    } finally {
+      gate.resolve();
+      await app.close();
+    }
+  });
+
+  it('a completed request frees its slot (two sequential requests at limit 1)', async () => {
+    const { fetchImpl, calls } = captureFetch(OK_UPSTREAM);
+    const app = await makeAppWith({ maxInflight: 1 }, fetchImpl);
+    try {
+      for (const label of ['first', 'second']) {
+        const response = await app.inject({
+          method: 'POST',
+          url: MESSAGES_PATH,
+          headers: AUTH_HEADERS,
+          payload: USER_BODY,
+        });
+        expect(response.statusCode, label).toBe(200);
+      }
+      expect(calls).toHaveLength(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a 401 does not consume a slot', async () => {
+    const gate = deferred<void>();
+    const reachedUpstream = deferred<void>();
+    const fetchImpl: FetchLike = async () => {
+      reachedUpstream.resolve();
+      await gate.promise;
+      return OK_UPSTREAM();
+    };
+    const app = await makeAppWith({ maxInflight: 1 }, fetchImpl);
+    try {
+      const held = app.inject({
+        method: 'POST',
+        url: MESSAGES_PATH,
+        headers: AUTH_HEADERS,
+        payload: USER_BODY,
+      });
+      await reachedUpstream.promise;
+
+      // At the bound, the bearer gate still owns the answer: 401, not 429.
+      const unauthorized = await app.inject({
+        method: 'POST',
+        url: MESSAGES_PATH,
+        headers: { 'content-type': 'application/json' },
+        payload: USER_BODY,
+      });
+      expect(unauthorized.statusCode).toBe(401);
+      expect(unauthorized.json()).toStrictEqual(proxyError(401));
+
+      gate.resolve();
+      expect((await held).statusCode).toBe(200);
+    } finally {
+      gate.resolve();
+      await app.close();
+    }
+  });
+
+  it('a hijacked/streamed success releases its slot', async () => {
+    // The success path never calls reply.send: the raw response is written
+    // directly, so this test is what proves the release actually happens
+    // (and that Fastify's onResponse fires for a cleanly-ended hijacked
+    // reply).
+    const events = 'event: message_start\ndata: {"type":"message_start"}\n\n';
+    const fetchImpl: FetchLike = async () =>
+      new Response(events, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    const app = await makeAppWith({ maxInflight: 1 }, fetchImpl);
+    try {
+      for (const label of ['first', 'second']) {
+        const response = await app.inject({
+          method: 'POST',
+          url: MESSAGES_PATH,
+          headers: AUTH_HEADERS,
+          payload: USER_BODY,
+        });
+        expect(response.statusCode, label).toBe(200);
+        expect(response.body, label).toBe(events);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a body-limit 413 releases its slot', async () => {
+    const { fetchImpl, calls } = captureFetch(OK_UPSTREAM);
+    const app = await makeAppWith({ maxInflight: 1 }, fetchImpl);
+    try {
+      const tooBig = await app.inject({
+        method: 'POST',
+        url: MESSAGES_PATH,
+        headers: AUTH_HEADERS,
+        payload: 'x'.repeat(2048),
+      });
+      expect(tooBig.statusCode).toBe(413);
+      const ok = await app.inject({
+        method: 'POST',
+        url: MESSAGES_PATH,
+        headers: AUTH_HEADERS,
+        payload: USER_BODY,
+      });
+      expect(ok.statusCode).toBe(200);
+      expect(calls).toHaveLength(1);
     } finally {
       await app.close();
     }
@@ -489,23 +682,28 @@ describe('maas proxy routes', () => {
     const { stream, lines, completion } = captureStream();
     // A real delay on purpose: the scenario is a real socket destroyed while
     // a real response stream is mid-flight, which fake timers cannot stage.
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode('chunk-1'));
-        setTimeout(() => {
-          try {
-            controller.enqueue(new TextEncoder().encode('chunk-2'));
-            controller.close();
-          } catch {
-            // The client is already gone; nothing to deliver.
-          }
-        }, 300);
-      },
-    });
+    // A fresh stream per call: the follow-up request at the end reuses this
+    // fetch, and a Response cannot wrap an already-disturbed body.
+    const makeBody = (): ReadableStream<Uint8Array> =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('chunk-1'));
+          setTimeout(() => {
+            try {
+              controller.enqueue(new TextEncoder().encode('chunk-2'));
+              controller.close();
+            } catch {
+              // The client is already gone; nothing to deliver.
+            }
+          }, 300);
+        },
+      });
     const fetchImpl: FetchLike = async () =>
-      new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      new Response(makeBody(), { status: 200, headers: { 'content-type': 'text/event-stream' } });
     const app = await createMaasProxyApp({
-      config: CONFIG,
+      // Review A: one slot, so the follow-up request below only succeeds if
+      // the aborted hijacked stream released its slot.
+      config: { ...CONFIG, maxInflight: 1 },
       fetchImpl,
       logger: buildLoggerOptions('info', stream),
     });
@@ -553,13 +751,24 @@ describe('maas proxy routes', () => {
 
       const health = await app.inject({ method: 'GET', url: '/health' });
       expect(health.statusCode).toBe(200);
+
+      // Review A: the aborted hijacked stream released its slot when the
+      // pipeline settled (the completion line is emitted after the release),
+      // so a new request at limit 1 is accepted rather than 429'd.
+      const after = await app.inject({
+        method: 'POST',
+        url: MESSAGES_PATH,
+        headers: AUTH_HEADERS,
+        payload: USER_BODY,
+      });
+      expect(after.statusCode).toBe(200);
     } finally {
       await app.close();
     }
   });
 
   it('proxyError() covers every status with a constant message', () => {
-    const statuses: ProxyErrorStatus[] = [400, 401, 404, 405, 413, 415, 500, 502, 504];
+    const statuses: ProxyErrorStatus[] = [400, 401, 404, 405, 413, 415, 429, 500, 502, 504];
     for (const status of statuses) {
       const body = proxyError(status);
       expect(body.type).toBe('error');

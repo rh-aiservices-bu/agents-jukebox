@@ -1,6 +1,7 @@
 // #230 (M19-b) — the proxy's env loader: every fail-loud message names the
-// KEY, never the value (invariant 3), and the bounds are the documented
-// ones (values.yaml `maasProxy.*`).
+// KEY (and its accepted window), never the value (invariant 3 — a value can
+// be a credential pasted into the wrong key), and the bounds are the
+// documented ones (values.yaml `maasProxy.*`).
 
 import { describe, expect, it } from 'vitest';
 
@@ -8,13 +9,23 @@ import { loadMaasProxyConfig } from '../maas-proxy/config.js';
 
 const UPSTREAM = 'https://maas.example.invalid/v1';
 
+function loudMessage(env: Record<string, string | undefined>): string {
+  try {
+    loadMaasProxyConfig(env);
+  } catch (err) {
+    return (err as Error).message;
+  }
+  throw new Error('expected loadMaasProxyConfig to throw');
+}
+
 describe('loadMaasProxyConfig', () => {
-  it('defaults port, body limit and header timeout', () => {
+  it('defaults port, body limit, header timeout and max inflight', () => {
     expect(loadMaasProxyConfig({ UPSTREAM_BASE_URL: UPSTREAM })).toStrictEqual({
       upstreamBaseUrl: UPSTREAM,
       port: 8080,
       bodyLimitBytes: 16_777_216,
       upstreamHeaderTimeoutMs: 120_000,
+      maxInflight: 32,
     });
   });
 
@@ -25,12 +36,14 @@ describe('loadMaasProxyConfig', () => {
         PORT: '9090',
         MAAS_PROXY_MAX_BODY_BYTES: '2048',
         MAAS_PROXY_UPSTREAM_TIMEOUT_MS: '5000',
+        MAAS_PROXY_MAX_INFLIGHT: '8',
       }),
     ).toStrictEqual({
       upstreamBaseUrl: UPSTREAM,
       port: 9090,
       bodyLimitBytes: 2048,
       upstreamHeaderTimeoutMs: 5000,
+      maxInflight: 8,
     });
   });
 
@@ -48,14 +61,9 @@ describe('loadMaasProxyConfig', () => {
     ['query string', 'https://maas.example.invalid/v1?x=1'],
     ['embedded quote', 'https://maas.example.invalid/v1"'],
   ])('throws on an invalid upstream (%s), naming the key only', (_label, upstream) => {
-    try {
-      loadMaasProxyConfig({ UPSTREAM_BASE_URL: upstream });
-      expect.unreachable('expected a throw');
-    } catch (err) {
-      const message = (err as Error).message;
-      expect(message).toContain('UPSTREAM_BASE_URL');
-      expect(message).not.toContain(upstream);
-    }
+    const message = loudMessage({ UPSTREAM_BASE_URL: upstream });
+    expect(message).toContain('UPSTREAM_BASE_URL');
+    expect(message).not.toContain(upstream);
   });
 
   it('accepts an upstream with a path prefix', () => {
@@ -66,39 +74,97 @@ describe('loadMaasProxyConfig', () => {
   });
 
   it.each([['0'], ['65536'], ['abc'], ['-1'], ['1.5']])('rejects PORT=%s', (port) => {
-    expect(() => loadMaasProxyConfig({ UPSTREAM_BASE_URL: UPSTREAM, PORT: port })).toThrow(
-      `PORT value ${port} is not a valid port number`,
-    );
+    const message = loudMessage({ UPSTREAM_BASE_URL: UPSTREAM, PORT: port });
+    expect(message).toBe('PORT is not a valid port number');
+    expect(message).not.toContain(port);
   });
 
+  // The exact string is asserted so a re-added `${raw}` fails here; the
+  // sentinel proves a credential-shaped value never reaches the message
+  // (`0` is skipped for the substring check: it is a digit of the upper
+  // bound 67108864).
   it.each([['0'], ['1023'], ['67108865'], ['1.5'], ['x']])(
-    'rejects MAAS_PROXY_MAX_BODY_BYTES=%s naming the key',
+    'rejects MAAS_PROXY_MAX_BODY_BYTES=%s naming the key and window only',
     (value) => {
-      expect(() =>
-        loadMaasProxyConfig({ UPSTREAM_BASE_URL: UPSTREAM, MAAS_PROXY_MAX_BODY_BYTES: value }),
-      ).toThrow(
-        `MAAS_PROXY_MAX_BODY_BYTES value ${value} is not an integer between 1024 and 67108864`,
-      );
+      const message = loudMessage({
+        UPSTREAM_BASE_URL: UPSTREAM,
+        MAAS_PROXY_MAX_BODY_BYTES: value,
+      });
+      expect(message).toBe('MAAS_PROXY_MAX_BODY_BYTES is not an integer between 1024 and 67108864');
+      if (value !== '0') {
+        expect(message).not.toContain(value);
+      }
     },
   );
 
   it.each([['999'], ['600001'], ['x']])(
-    'rejects MAAS_PROXY_UPSTREAM_TIMEOUT_MS=%s naming the key',
+    'rejects MAAS_PROXY_UPSTREAM_TIMEOUT_MS=%s naming the key and window only',
     (value) => {
-      expect(() =>
-        loadMaasProxyConfig({ UPSTREAM_BASE_URL: UPSTREAM, MAAS_PROXY_UPSTREAM_TIMEOUT_MS: value }),
-      ).toThrow(
-        `MAAS_PROXY_UPSTREAM_TIMEOUT_MS value ${value} is not an integer between 1000 and 600000`,
+      const message = loudMessage({
+        UPSTREAM_BASE_URL: UPSTREAM,
+        MAAS_PROXY_UPSTREAM_TIMEOUT_MS: value,
+      });
+      expect(message).toBe(
+        'MAAS_PROXY_UPSTREAM_TIMEOUT_MS is not an integer between 1000 and 600000',
       );
+      expect(message).not.toContain(value);
     },
   );
 
-  it('treats an empty body-limit/timeout value as the default', () => {
+  it.each([['0'], ['257'], ['x']])(
+    'rejects MAAS_PROXY_MAX_INFLIGHT=%s naming the key and window only',
+    (value) => {
+      const message = loudMessage({ UPSTREAM_BASE_URL: UPSTREAM, MAAS_PROXY_MAX_INFLIGHT: value });
+      expect(message).toBe('MAAS_PROXY_MAX_INFLIGHT is not an integer between 1 and 256');
+      expect(message).not.toContain(value);
+    },
+  );
+
+  it.each([
+    ['PORT', 'PORT is not a valid port number'],
+    [
+      'MAAS_PROXY_MAX_BODY_BYTES',
+      'MAAS_PROXY_MAX_BODY_BYTES is not an integer between 1024 and 67108864',
+    ],
+    [
+      'MAAS_PROXY_UPSTREAM_TIMEOUT_MS',
+      'MAAS_PROXY_UPSTREAM_TIMEOUT_MS is not an integer between 1000 and 600000',
+    ],
+    ['MAAS_PROXY_MAX_INFLIGHT', 'MAAS_PROXY_MAX_INFLIGHT is not an integer between 1 and 256'],
+  ])('never echoes a credential-shaped %s value', (key, expected) => {
+    const secret = 'sk-live-MARKER-VALUE';
+    const message = loudMessage({ UPSTREAM_BASE_URL: UPSTREAM, [key]: secret });
+    expect(message).toBe(expected);
+    expect(message).not.toContain(secret);
+  });
+
+  it('accepts the window edges', () => {
+    const edge = loadMaasProxyConfig({
+      UPSTREAM_BASE_URL: UPSTREAM,
+      MAAS_PROXY_MAX_BODY_BYTES: '1024',
+      MAAS_PROXY_UPSTREAM_TIMEOUT_MS: '600000',
+      MAAS_PROXY_MAX_INFLIGHT: '256',
+    });
+    expect(edge.bodyLimitBytes).toBe(1024);
+    expect(edge.upstreamHeaderTimeoutMs).toBe(600_000);
+    expect(edge.maxInflight).toBe(256);
+    expect(
+      loadMaasProxyConfig({
+        UPSTREAM_BASE_URL: UPSTREAM,
+        MAAS_PROXY_MAX_BODY_BYTES: '67108864',
+        MAAS_PROXY_UPSTREAM_TIMEOUT_MS: '1000',
+        MAAS_PROXY_MAX_INFLIGHT: '1',
+      }).maxInflight,
+    ).toBe(1);
+  });
+
+  it('treats an empty body-limit/timeout/inflight value as the default', () => {
     expect(
       loadMaasProxyConfig({
         UPSTREAM_BASE_URL: UPSTREAM,
         MAAS_PROXY_MAX_BODY_BYTES: '',
         MAAS_PROXY_UPSTREAM_TIMEOUT_MS: '',
+        MAAS_PROXY_MAX_INFLIGHT: '',
       }),
     ).toStrictEqual(loadMaasProxyConfig({ UPSTREAM_BASE_URL: UPSTREAM }));
   });

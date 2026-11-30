@@ -103,9 +103,11 @@ proxy hoists every inline `role:"system"` entry into the top-level `system`
 field (an existing `system` first, hoisted content after it, message order
 preserved) and forwards the original bytes unchanged when nothing is
 hoisted; a malformed body answers 400 locally with no upstream call. The
-`Authorization: Bearer` header is forwarded verbatim and never read, logged,
-stored or cached — the proxy validates no key (a wrong one is MaaS's own
-401, relayed). One structured `maas-proxy request` line per request carries
+`Authorization` header is inspected only for the `Bearer` scheme prefix —
+any other scheme is answered with a local 401 and no upstream call — and is
+then forwarded verbatim: never decoded, logged, stored or cached. The proxy
+validates no key (a wrong bearer is MaaS's own 401, relayed). One structured
+`maas-proxy request` line per request carries
 method, the route template (never the caller's URL), status, duration, byte
 counts and — when a body was parsed — whether it was transformed; a 502/504
 adds a status-only warning. The upstream status and an allowlist of response
@@ -116,23 +118,39 @@ redirect following).
 
 Enabled objects (exactly three, named `<release>-maas-proxy`): a Deployment
 (same image, `automountServiceAccountToken: false`, the console's
-`containerSecurityContext`, `/health` probes, `resources {}`), a ClusterIP
-Service (the Route's backend only — a sandbox cannot resolve `*.svc` DNS)
-and an edge-TLS Route with `spec.path: /maas` and `spec.host` rendered from
-`maasProxy.host`. With `maasProxy.enabled=false` the rendered object set is
-byte-identical (1 Deployment, 1 StatefulSet, 2 Services, 1 Route).
+`containerSecurityContext` plus `readOnlyRootFilesystem: true`, `/health`
+probes, `resources {}`), a ClusterIP Service (the Route's backend only — a
+sandbox cannot resolve `*.svc` DNS) and an edge-TLS Route with
+`spec.path: /maas` and `spec.host` rendered from `maasProxy.host`. With
+`maasProxy.enabled=false` the rendered object set is byte-identical
+(1 Deployment, 1 StatefulSet, 2 Services, 1 Route).
+
+Exposure and trust boundary (by design): the Route is internet-reachable —
+that is the sandbox egress path — and its only authentication is the
+pass-through MaaS bearer. The `Bearer` prefix is not validated locally, so
+any `Bearer x` reaches MaaS (from the proxy pod's egress identity) and gets
+MaaS's own answer; abuse is bounded by `maasProxy.maxInflight` plus MaaS's
+own per-client quota. TLS terminates at the cluster router (edge
+termination, the console Route's pattern), so the bearer is decrypted there
+and crosses the router→Service→pod network in plaintext and is re-encrypted
+by the proxy only on its hop to MaaS: the cluster network is the trust
+boundary, and reencrypt/passthrough is not available for a sandbox (a
+sandbox trusts public CAs only). The caller's query string is forwarded
+unchanged onto the fixed `/messages` path — it can select MaaS-side
+parameters but cannot change the origin (no SSRF).
 
 Values (`maasProxy.*`):
 
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled` | `false` | Opt-in switch: false renders nothing new. |
-| `host` | `""` | REQUIRED when enabled. One source of truth: the Route's `spec.host` and the computed shared-env URL. Bare hostname; the cluster's wildcard certificate covers it. |
+| `host` | `""` | REQUIRED when enabled. One source of truth: the Route's `spec.host` and the computed shared-env URL. Bare hostname; the cluster's wildcard certificate covers it only when it is under the cluster's apps domain — a custom host needs its own certificate coverage. |
 | `port` | `8080` | The proxy's listen port (Service/Route target). |
-| `timeoutSeconds` | `300` | The Route's `haproxy.router.openshift.io/timeout`; bounds a whole streamed turn. |
+| `timeoutSeconds` | `300` | The Route's `haproxy.router.openshift.io/timeout`, an upstream-**inactivity** bound: an actively streaming SSE turn continues past it, a stalled upstream is closed after that much silence. |
 | `bodyLimitBytes` | `16777216` | `MAAS_PROXY_MAX_BODY_BYTES` (accepted 1024–67108864). |
 | `upstreamTimeoutMs` | `120000` | `MAAS_PROXY_UPSTREAM_TIMEOUT_MS` — the response-header wait only (accepted 1000–600000); a streaming body is never cut. |
-| `resources` | `{}` | The container's resources. |
+| `maxInflight` | `32` | `MAAS_PROXY_MAX_INFLIGHT` (accepted 1–256): the concurrent-request bound. Above it the proxy answers 429 `rate_limit_error` with `retry-after: 1` before reading the body, and no upstream call is made. `maxInflight × bodyLimitBytes` bounds the buffered request bytes (512 MiB at the defaults) plus one upstream socket per slot — size `resources` accordingly. |
+| `resources` | `{}` | The container's resources; see the `maxInflight × bodyLimitBytes` sizing rule above. |
 
 The Deployment's fixed upstream is `sharedEnv.data.JUKEBOX_LLM_BASE_URL`
 (`required` when enabled); the shared-env ConfigMap gains
@@ -164,7 +182,11 @@ Requirements and consequences:
   `oc -n "$NS" get route agents-jukebox-maas-proxy -o jsonpath='{.spec.host}'`
   — it always equals `maasProxy.host`.
 - dev-install: `MAAS_PROXY_ENABLED` (default `false`) and `MAAS_PROXY_HOST`
-  (empty = `agents-jukebox-maas-proxy-${NS}.${APPS_DOMAIN}`).
+  (empty = `agents-jukebox-maas-proxy-${NS}.${APPS_DOMAIN}`). With the
+  proxy on, `cluster.sh step_console` also waits for
+  `deploy/agents-jukebox-maas-proxy` and dies unless the Route reports
+  `Admitted=True` — a host the router cannot serve fails at install time,
+  not at ccbox connect time.
 - Live status: **not live-verified** — code + unit evidence only. A live row
   inside a sandbox additionally needs the egress preflight in § Sandbox
   egress below; #295 is open on 0.1.10.

@@ -12,7 +12,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "agents-jukebox.fullname" . }}-maas-proxy
+  name: {{ include "agents-jukebox.maasProxy.fullname" . }}
   labels:
     {{- include "agents-jukebox.labels" . | nindent 4 }}
 spec:
@@ -43,9 +43,13 @@ spec:
           imagePullPolicy: Always
           command: ["node", "apps/backend/dist/maas-proxy.js"]
           # Restricted-v2 requirements, identical to the console container
-          # (values.yaml console.containerSecurityContext).
+          # (values.yaml console.containerSecurityContext) plus a read-only
+          # root filesystem: the proxy writes nothing to disk — logs go to
+          # stdout and there is no DB, cache or SPA dir (review D). deepCopy
+          # so the merge cannot mutate the console's map for any later
+          # template in the same render.
           securityContext:
-            {{- toYaml .Values.console.containerSecurityContext | nindent 12 }}
+            {{- toYaml (mergeOverwrite (deepCopy .Values.console.containerSecurityContext) (dict "readOnlyRootFilesystem" true)) | nindent 12 }}
           env:
             - name: PORT
               value: {{ .Values.maasProxy.port | quote }}
@@ -61,6 +65,10 @@ spec:
               value: {{ .Values.maasProxy.bodyLimitBytes | int | quote }}
             - name: MAAS_PROXY_UPSTREAM_TIMEOUT_MS
               value: {{ .Values.maasProxy.upstreamTimeoutMs | int | quote }}
+            # Review A — the public Route's concurrency bound; the proxy
+            # answers 429 retry-after: 1 above it, before reading the body.
+            - name: MAAS_PROXY_MAX_INFLIGHT
+              value: {{ .Values.maasProxy.maxInflight | int | quote }}
             # #180: nil-safe like the console's (console-deployment.yaml):
             # a release predating this key renders nothing, so the proxy's
             # compiled-in default (30000) applies.

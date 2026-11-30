@@ -5,9 +5,11 @@
 # Deployment + Service + Route named `<release>-maas-proxy`, the Route's
 # spec.host IS maasProxy.host (the one source of truth the ConfigMap URL is
 # computed from), the Deployment runs the proxy entrypoint on the console
-# image with no ServiceAccount token, the three render guards fail loud, and
-# the dev-install plumbing (MAAS_PROXY_ENABLED / MAAS_PROXY_HOST,
-# `_maas_proxy_values`, the ccbox profile rewrite) holds.
+# image with no ServiceAccount token, the console securityContext plus a
+# read-only root filesystem, the maxInflight env, 63-char-capped object
+# names, the three render guards fail loud, and the dev-install plumbing
+# (MAAS_PROXY_ENABLED / MAAS_PROXY_HOST, `_maas_proxy_values`, the ccbox
+# profile rewrite) holds.
 # Needs helm + yq + jq (present on the CI runners and the dev-install
 # operator image). Standalone, not sourced by install.sh — run by hand or
 # from CI:
@@ -277,10 +279,15 @@ if [ -f "$TMPD/on.yaml" ]; then
   fi
   proxy_sc=$(yq -N -o=json "select(.kind == \"Deployment\" and $PROXY) | .spec.template.spec.containers[0].securityContext" "$TMPD/on.yaml" | jq -S -c .)
   console_sc=$(yq -N -o=json "select(.kind == \"Deployment\" and $CONSOLE) | .spec.template.spec.containers[0].securityContext" "$TMPD/on.yaml" | jq -S -c .)
-  if [ -n "$proxy_sc" ] && [ "$proxy_sc" = "$console_sc" ]; then
-    echo "ok: the proxy container securityContext equals the console's"
+  # Review D: the console's restricted-v2 context PLUS a read-only root
+  # filesystem; every other key must stay identical (no second, weaker or
+  # quietly diverging convention).
+  proxy_ro=$(printf '%s' "$proxy_sc" | jq -r '.readOnlyRootFilesystem // "absent"')
+  proxy_sc_base=$(printf '%s' "$proxy_sc" | jq -S -c 'del(.readOnlyRootFilesystem)')
+  if [ "$proxy_ro" = "true" ] && [ -n "$proxy_sc_base" ] && [ "$proxy_sc_base" = "$console_sc" ]; then
+    echo "ok: the proxy securityContext is the console's + readOnlyRootFilesystem: true"
   else
-    echo "FAIL: proxy securityContext '$proxy_sc' != console '$console_sc'" >&2
+    echo "FAIL: proxy securityContext '$proxy_sc' (readOnlyRootFilesystem=$proxy_ro) != console '$console_sc' + read-only rootfs" >&2
     fail=1
   fi
   got=$(yq -N ea "select(.kind == \"Deployment\" and $PROXY) | .spec.template.spec.containers[0].resources | keys | length" "$TMPD/on.yaml")
@@ -290,6 +297,13 @@ if [ -f "$TMPD/on.yaml" ]; then
     echo "FAIL: proxy resources = '$got' keys (want 0)" >&2
     fail=1
   fi
+  got=$(proxy_env "$TMPD/on.yaml" MAAS_PROXY_MAX_INFLIGHT)
+  if [ "$got" = "32" ]; then
+    echo "ok: MAAS_PROXY_MAX_INFLIGHT is rendered from maasProxy.maxInflight (32)"
+  else
+    echo "FAIL: proxy MAAS_PROXY_MAX_INFLIGHT = '$got' (want 32)" >&2
+    fail=1
+  fi
   got=$(yq -N ea "select(.kind == \"Deployment\" and $PROXY) | [.spec.template.spec.containers[0].readinessProbe.httpGet.path, .spec.template.spec.containers[0].livenessProbe.httpGet.path] | join(\"|\")" "$TMPD/on.yaml")
   if [ "$got" = "/health|/health" ]; then
     echo "ok: both probes hit /health"
@@ -297,6 +311,35 @@ if [ -f "$TMPD/on.yaml" ]; then
     echo "FAIL: probe paths = '$got' (want /health|/health)" >&2
     fail=1
   fi
+fi
+
+# 5b. review E — the "<fullname>-maas-proxy" object name goes through
+#     `trunc 63 | trimSuffix "-"`, and the Route's spec.to.name always equals
+#     the object name. Helm caps a release name at 53 characters, which is
+#     exactly when the suffix can overflow the 63-char DNS-label limit.
+LONG_RELEASE=$(printf 'a%.0s' {1..53})
+# Mirrors the chart's `printf "%s-maas-proxy" | trunc 63 | trimSuffix "-"`:
+# the cap is what this leg pins (at 53 chars the suffix itself is cut).
+LONG_NAME=$(printf '%s-maas-proxy' "$LONG_RELEASE" | cut -c1-63 | sed -e 's/-$//')
+long_status=0
+helm template "$LONG_RELEASE" "$CHART" --set console.image.tag=test \
+  --set maasProxy.enabled=true --set maasProxy.host=proxy.example.com \
+  --set sharedEnv.data.JUKEBOX_LLM_BASE_URL="$UPSTREAM" >"$TMPD/long.yaml" 2>"$TMPD/long.err" ||
+  long_status=$?
+if [ "$long_status" -eq 0 ]; then
+  got=$(yq -N ea "select(.kind == \"Deployment\" and .metadata.name == \"$LONG_NAME\") | .metadata.name" "$TMPD/long.yaml")
+  svc=$(yq -N ea "select(.kind == \"Service\" and .metadata.name == \"$LONG_NAME\") | .metadata.name" "$TMPD/long.yaml")
+  route_name=$(yq -N ea "select(.kind == \"Route\" and .metadata.name == \"$LONG_NAME\") | .metadata.name" "$TMPD/long.yaml")
+  route_to=$(yq -N ea "select(.kind == \"Route\" and .metadata.name == \"$LONG_NAME\") | .spec.to.name" "$TMPD/long.yaml")
+  if [ -n "$got" ] && [ "${#got}" -le 63 ] && [ -n "$svc" ] && [ "$route_name" = "$got" ] && [ "$route_to" = "$got" ]; then
+    echo "ok: a 53-char release keeps the proxy object name <= 63 chars and all references equal (${#got} chars)"
+  else
+    echo "FAIL: long-release name='$got' (${#got} chars), service='$svc', route='$route_name', to='$route_to' (want '$LONG_NAME')" >&2
+    fail=1
+  fi
+else
+  echo "FAIL: helm template failed for a 53-char release (status=$long_status): $(head -5 "$TMPD/long.err")" >&2
+  fail=1
 fi
 
 # 6-8. the three render guards fail loud and name the offending key.

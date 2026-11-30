@@ -709,11 +709,15 @@ part of this amendment.
 ## Amendment 2026-11-30 — the substitution host can be a console-owned proxy (#230)
 
 The ccbox MaaS credential may now be substituted at the chart's opt-in
-`maasProxy` Route (`host: <release>-maas-proxy-<ns>.<apps-domain>`,
-`path: /maas/v1/**`) instead of MaaS itself: the proxy forwards
-`Authorization` verbatim to the fixed
-`sharedEnv.data.JUKEBOX_LLM_BASE_URL` upstream, never reads, validates,
-logs, stores or caches the value, and serves no path but
+`maasProxy` Route instead of MaaS itself. The host is `maasProxy.host` — the
+chart renders it as the Route's `spec.host` and computes the shared-env
+`JUKEBOX_ANTHROPIC_BASE_URL` from the same value (dev-install's default is
+`<release>-maas-proxy-<namespace>.<apps-domain>`, but any host the router
+serves is valid) — with `path: /maas/v1/**`. The proxy forwards
+`Authorization` verbatim to the fixed `sharedEnv.data.JUKEBOX_LLM_BASE_URL`
+upstream, having inspected it only for the `Bearer` scheme prefix (any
+other scheme gets a local 401 with no upstream call); it never decodes,
+logs, stores or caches the value, and it serves no path but
 `POST /maas/v1/messages`. The § Amendment 2026-11-11/#177 checks are
 unchanged and still load-bearing — a deployment whose admin ceiling is not
 open must admit the proxy host, or the create-time 400 / compose-time attach
