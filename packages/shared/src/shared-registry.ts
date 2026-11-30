@@ -37,6 +37,14 @@ export const SHARED_REGISTRY_TEXT_MAX_LENGTH = 255;
  *  allowlist projection and the `unnest` parameter array bounded. */
 export const SHARED_PROVIDERS_MAX = 50;
 
+/** #209 — the hard row cap of every shared-registry listing (the registry
+ *  is admin-curated: a handful of PVCs and provider instances, so the
+ *  listings carry no pagination and no envelope). It bounds the
+ *  any-session `GET /api/shared-volumes` read and the admin lists without
+ *  a wire change; rows beyond the cap become visible as earlier rows are
+ *  deleted, and the cap is raised here, never per call site. */
+export const SHARED_REGISTRY_LIST_MAX = 100;
+
 /** One attached/available shared provider as the per-agent surface and the
  *  admin list emit it. No `value` field — never (invariant 3). */
 export interface SharedProviderSummary {

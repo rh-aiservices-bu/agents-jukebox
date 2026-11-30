@@ -471,6 +471,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   at the 10 000 `maxKeptVolumesPerUser` ceiling can no longer return every
   row in one response; the admin list, ordering and authorization are
   unchanged.
+- backend: every shared-registry listing is bounded — the provider and
+  volume lists behind `GET /api/admin/shared-providers`,
+  `GET /api/admin/shared-volumes`, the any-session `GET /api/shared-volumes`
+  and `GET /api/agents/:id/shared-providers` cap at
+  `SHARED_REGISTRY_LIST_MAX` = 100 rows (a hard cap, no pagination, so the
+  wire shape is unchanged); the orphan sweep's provider-name exclusion set
+  stays deliberately unbounded (#209, M19-c).
 - dev-install: `install.sh verify` detects a stale
   `agents-jukebox-console-client` Secret — with
   `CONSOLE_CLIENT_CONFIDENTIAL=true` it now compares the Secret

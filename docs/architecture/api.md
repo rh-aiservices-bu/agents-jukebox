@@ -1126,7 +1126,9 @@ attached shared providers as `SharedProviderSummary[]` (`providerName`,
 `displayName`, `harness` (null = any harness), `hosts`, `envVar` — names
 and hostnames only, never a value); `available` — registered ∧
 harness-compatible ∧ not already attached, so an attach picker never
-lists an attached row. Both ordered by provider name.
+lists an attached row. Both ordered by provider name and capped at
+`SHARED_REGISTRY_LIST_MAX` = 100 rows (#209 — the registry listings' hard
+cap, no pagination).
 
 Errors: 401; 404 `agent_not_found`; 503 `shared_registry_unavailable`
 (the registries are not wired in this deployment); 500.
@@ -1181,7 +1183,8 @@ Who: any session (the global gate only; no `requireAdmin` — the
 Success: 200 `SharedVolumeSummary[]`
 (`packages/shared/src/shared-registry.ts`): `{ pvcName, displayName,
 description }`, display-name order — the summary projection only, no
-`createdBy`/`createdAt`.
+`createdBy`/`createdAt`. At most `SHARED_REGISTRY_LIST_MAX` = 100 rows
+(#209 — the registry listing's hard cap, no pagination).
 
 Errors: 401; 503 `shared_registry_unavailable`; 500.
 
@@ -1547,7 +1550,8 @@ the platform profile its hosts and envVar are validated against),
 only, unique), `harness` (null = any harness), `hosts` (exact lowercase
 hostnames), `envVar` (the credential env-var NAME — never a value),
 `createdBy` (the registering admin's Keycloak sub) and `createdAt` (ISO).
-Display-name order.
+Display-name order, at most `SHARED_REGISTRY_LIST_MAX` = 100 rows (#209 —
+the registry listings' hard cap, no pagination).
 
 Errors: 401; 403 `forbidden`; 500.
 
@@ -1632,7 +1636,9 @@ Who: administrator. Every shared-volume registry row plus its usage.
 Success: 200 `SharedVolumeWithUsage[]`: the `SharedVolume` row
 (`pvcName`, `displayName`, `description`, `createdBy`, `createdAt`) plus
 `attachedAgents` (how many agents have this claim as their
-`shared_volume_name`). Display-name order.
+`shared_volume_name`). Display-name order, at most
+`SHARED_REGISTRY_LIST_MAX` = 100 rows (#209 — the registry listings' hard
+cap, no pagination).
 
 Errors: 401; 403 `forbidden`; 500.
 
