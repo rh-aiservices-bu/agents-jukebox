@@ -41,6 +41,9 @@ Traffic:
 - console → gateway gRPC with the mTLS client cert **and** the OIDC
   bearer (client credentials of `agents-jukebox-gateway`);
 - console → PostgreSQL 5432 (the only admitted ingress to the database, #100);
+- `console`-owned `maasProxy` (only when `maasProxy.enabled=true`) →
+  `sharedEnv.data.JUKEBOX_LLM_BASE_URL` (MaaS) over HTTPS; and a sandbox →
+  the proxy Route → the proxy (the proxy itself never calls the gateway);
 - console → Kubernetes API (`get` on the shared-env ConfigMap;
   `get`/`create`/`delete`/`patch` on `persistentvolumeclaims` in the
   release namespace for the per-agent volumes, #79 — see
@@ -80,6 +83,91 @@ those three shared, not the ticket store.
 M8 item 8.7, #83); an upgraded install keeps it orphaned until an
 operator deletes it, see
 [§ Upgrading a release that rendered `repos-pvc`](#upgrading-a-release-that-rendered-repos-pvc).
+
+## MaaS Anthropic proxy (#230)
+
+OPT-IN, default OFF. vLLM's Anthropic-compatible route rejects Claude
+Code 2.1.303's inline `role:"system"` message entry with a 400
+`literal_error` (#227); the proxy is the request-shape fallback that makes
+ccbox work independently of the MaaS release schedule. It is one transform,
+one fixed upstream and two routes — never a general API gateway.
+
+What it is: a second Deployment of the console image whose entrypoint is
+`node apps/backend/dist/maas-proxy.js` (shipped by the image's wholesale
+`COPY apps/backend/dist`, so no Dockerfile change). It serves exactly
+`GET /health` (unauthenticated on purpose — the kubelet probes it, and the
+Route's `/maas` path prefix keeps it off the internet) and
+`POST /maas/v1/messages` (bearer required; any other method on that path is
+405 `Allow: POST`, any other path 404). The body is held as exact bytes: the
+proxy hoists every inline `role:"system"` entry into the top-level `system`
+field (an existing `system` first, hoisted content after it, message order
+preserved) and forwards the original bytes unchanged when nothing is
+hoisted; a malformed body answers 400 locally with no upstream call. The
+`Authorization: Bearer` header is forwarded verbatim and never read, logged,
+stored or cached — the proxy validates no key (a wrong one is MaaS's own
+401, relayed). One structured `maas-proxy request` line per request carries
+method, the route template (never the caller's URL), status, duration, byte
+counts and — when a body was parsed — whether it was transformed; a 502/504
+adds a status-only warning. The upstream status and an allowlist of response
+headers (`content-type`, `cache-control`, `retry-after`, `request-id`,
+`x-request-id`) reach the client, the body is streamed so SSE survives, and
+an upstream 3xx is refused with the proxy's own 502 (no `Location`, no
+redirect following).
+
+Enabled objects (exactly three, named `<release>-maas-proxy`): a Deployment
+(same image, `automountServiceAccountToken: false`, the console's
+`containerSecurityContext`, `/health` probes, `resources {}`), a ClusterIP
+Service (the Route's backend only — a sandbox cannot resolve `*.svc` DNS)
+and an edge-TLS Route with `spec.path: /maas` and `spec.host` rendered from
+`maasProxy.host`. With `maasProxy.enabled=false` the rendered object set is
+byte-identical (1 Deployment, 1 StatefulSet, 2 Services, 1 Route).
+
+Values (`maasProxy.*`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Opt-in switch: false renders nothing new. |
+| `host` | `""` | REQUIRED when enabled. One source of truth: the Route's `spec.host` and the computed shared-env URL. Bare hostname; the cluster's wildcard certificate covers it. |
+| `port` | `8080` | The proxy's listen port (Service/Route target). |
+| `timeoutSeconds` | `300` | The Route's `haproxy.router.openshift.io/timeout`; bounds a whole streamed turn. |
+| `bodyLimitBytes` | `16777216` | `MAAS_PROXY_MAX_BODY_BYTES` (accepted 1024–67108864). |
+| `upstreamTimeoutMs` | `120000` | `MAAS_PROXY_UPSTREAM_TIMEOUT_MS` — the response-header wait only (accepted 1000–600000); a streaming body is never cut. |
+| `resources` | `{}` | The container's resources. |
+
+The Deployment's fixed upstream is `sharedEnv.data.JUKEBOX_LLM_BASE_URL`
+(`required` when enabled); the shared-env ConfigMap gains
+`JUKEBOX_ANTHROPIC_BASE_URL=https://<maasProxy.host>/maas/v1`, which the
+backend derives into ccbox's `ANTHROPIC_BASE_URL` (trailing `/v1` stripped;
+[overview.md § Inference wiring](overview.md#inference-wiring-70)). A
+hand-set `sharedEnv.data.JUKEBOX_ANTHROPIC_BASE_URL` fails the render — the
+chart computes it from `maasProxy.host`, so the two can never disagree.
+
+Requirements and consequences:
+
+- The ccbox provider profile must name the proxy host with
+  `path: /maas/v1/**` (the profile governs connect-time egress and value
+  substitution, ADR-012 #177). dev-install's `profiles` step substitutes it
+  when `MAAS_PROXY_ENABLED=true`; re-run `install.sh profiles` after
+  flipping the flag. A deployment whose admin network ceiling is not open
+  must admit the proxy host — the console's create-time and compose-time
+  checks are load-bearing.
+- `JUKEBOX_ANTHROPIC_BASE_URL` takes effect on **new or recreated**
+  sandboxes only (the same ADR-006 consequence as the other shared-env
+  keys: the env is an inline create-spec snapshot, with no re-seed step).
+- The console's relayed-credential path still composes `port 443,
+  /v1/**` (`credentials/profiles.ts`), so a ccbox credential created
+  through the console is denied at connect time through the proxy: use the
+  platform provider `m8-ccbox-claude-maas`
+  ([`infra/dev-install/providers.md` § 4](../../infra/dev-install/providers.md#4-maas-providers-five-inference-profiles))
+  until #302 lands.
+- Read the route host back with
+  `oc -n "$NS" get route agents-jukebox-maas-proxy -o jsonpath='{.spec.host}'`
+  — it always equals `maasProxy.host`.
+- dev-install: `MAAS_PROXY_ENABLED` (default `false`) and `MAAS_PROXY_HOST`
+  (empty = `agents-jukebox-maas-proxy-${NS}.${APPS_DOMAIN}`).
+- Live status: **not live-verified** — code + unit evidence only. A live row
+  inside a sandbox additionally needs the egress preflight in § Sandbox
+  egress below; #295 is open on 0.1.10.
 
 ## OLM operators
 
@@ -876,13 +964,14 @@ delete the row and restart to re-seed); the pod log warns once per
 divergent key at boot. A harness-catalog image pin bump therefore needs
 the admin PUT above (a rollout alone does not apply it — the insert-only
 seed never updates an existing row), and it only affects *new* or
-*recreated* sandboxes. A shared-env change (the two optional MaaS
-inference keys, `JUKEBOX_LLM_BASE_URL` and `JUKEBOX_LLM_MODEL` — #70;
-`overview.md` § Inference wiring; filled in by dev-install's
-`cluster.sh step_console` from `MAAS_HOST`/`MAAS_MODEL`) takes effect on
-the next console rollout with no re-seed step at all, and only affects
-*new* or *recreated* sandboxes — ADR-006's existing consequence,
-unchanged.
+*recreated* sandboxes. A shared-env change (the optional MaaS inference
+keys `JUKEBOX_LLM_BASE_URL`/`JUKEBOX_LLM_MODEL` — #70 — and
+`JUKEBOX_ANTHROPIC_BASE_URL` — #230; `overview.md` § Inference wiring;
+filled in by dev-install's `cluster.sh step_console` from
+`MAAS_HOST`/`MAAS_MODEL`, and by the chart when the MaaS proxy is enabled)
+takes effect on the next console rollout with no re-seed step at all, and
+only affects *new* or *recreated* sandboxes — ADR-006's existing
+consequence, unchanged.
 
 ## Credentialed hosts and L4-only rules (#212)
 

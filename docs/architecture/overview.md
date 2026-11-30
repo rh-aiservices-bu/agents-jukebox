@@ -140,6 +140,33 @@ shared env that collides with a key the derivation would set, fails the
 inline spec composition loud, naming the offending key only (never its value,
 invariant 3).
 
+An optional third channel 1 key, `JUKEBOX_ANTHROPIC_BASE_URL` (https,
+ending `/v1`), routes **ccbox only**: `deriveInferenceEnv` uses it for
+`ANTHROPIC_BASE_URL` with the trailing `/v1` stripped, exactly as
+`JUKEBOX_LLM_BASE_URL` is used today, and every other harness ignores it.
+It is an **input** key, not a derived one (it adds no reservation), but
+setting it without the `JUKEBOX_LLM_BASE_URL`/`JUKEBOX_LLM_MODEL` pair —
+which still supply ccbox's model ids — fails the create loud, naming the
+key; unset or empty is today's behaviour byte-for-byte (#230).
+
+The chart's opt-in `maasProxy` workload (`maasProxy.enabled: false` by
+default; [deployment.md § MaaS Anthropic
+proxy](deployment.md#maas-anthropic-proxy-230)) is a second Deployment of
+the console image whose entrypoint is `apps/backend/dist/maas-proxy.js`.
+It serves exactly `GET /health` and `POST /maas/v1/messages`: it hoists
+every inline `role:"system"` message entry into the top-level `system`
+field (the shape vLLM's Anthropic-compatible route accepts, #227) and
+forwards the original bytes unchanged when nothing is hoisted, so the
+no-op path is byte-identical. The bearer the OpenShell supervisor
+substitutes is forwarded verbatim — never read, logged, stored or cached —
+and no path but that one is proxied, so it cannot grow into a general
+gateway. The Route renders `spec.host` from `maasProxy.host` (edge TLS on
+the cluster wildcard certificate) with `spec.path: /maas`; the same value
+computes the ConfigMap's `JUKEBOX_ANTHROPIC_BASE_URL`, and the ccbox
+provider profile must name that host with `/maas/v1/**`. Status: **code +
+unit evidence only** — the live matrix is deferred on the sandbox egress
+preflight (#295).
+
 The MaaS credential rides channel 2 (an OpenShell provider), named per
 profile to match the env var the CLI reads natively: `ANTHROPIC_AUTH_TOKEN`
 (ccbox), `OPENCODE_API_KEY`, `OPENAI_API_KEY` (qcbox), `CODEX_API_KEY`,
@@ -269,6 +296,7 @@ matters for anything that *does* have Unix write permission under it
 | `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake; the ticket consume is bounded at 2 s and fails closed with the raw 401, #101), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness's effective catalog `defaultCommand` — else the compiled `HARNESS_CLI` word — on first attach (#69, in the agent's `HOME`, #81; #198), re-asserting the stored words and falling back (one warning per bootstrap; the presence tier never reads the row — its manifest logs carry counts and the `shell_panes` diagnostic only) on an unusable value (the shared `agents/presence/shell-commands.ts` tables also name the words the read path refuses); the live-revocation registry (`revocation.ts`, #150) |
 | `admin/` | Catalog — the four CRUD routes (create only for a key the boot seed does not own, delete refused while agents reference it, #90/#199), the admin-only `updatedBy` provenance (#194) and a `profileTemplate` change that regenerates that harness's existing credential profiles in the same PUT (#191) — global network policy, the per-agent advanced policy panel (report + override), shared providers and volumes, quotas (the three limits, #94/#143), and the Administration page's cross-owner *Kept volumes* panel (its routes live in `agents/`, #143) |
 | `shutdown.ts` | Cross-cutting: the SIGTERM/SIGINT handler (bounded drain, force-exit on overrun, #180) and `SHUTDOWN_GRACE_MS` — registered by `index.ts` after the listener is up |
+| `maas-proxy/` | The translating proxy's own entrypoint (#230): `maas-proxy.ts` boots a second Fastify instance (no DB, gateway, auth plugin or SPA) that serves `GET /health` and `POST /maas/v1/messages` only — it hoists inline `role:"system"` entries into the top-level `system` field and forwards the original bytes when nothing is hoisted; bearer pass-through, no credential persisted; see § Inference wiring and deployment.md § MaaS Anthropic proxy |
 
 Implemented today (M7 + M6 onward; the current phase lives in
 `docs/project/status.md`): `gateway/`, `db/`
