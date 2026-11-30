@@ -412,6 +412,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- dev-install: `install.sh verify` detects a stale
+  `agents-jukebox-console-client` Secret — with
+  `CONSOLE_CLIENT_CONFIDENTIAL=true` it now compares the Secret
+  byte-for-byte (through pipes, value never printed) with the web client's
+  current Keycloak secret, so a Secret left behind by an earlier install
+  fails the step naming `install.sh realm console` (the step that owns the
+  value) instead of silently pairing `agents-jukebox-console-web` with the
+  wrong secret and 401ing `invalid_client`; an unreadable Keycloak secret is
+  reported separately as a read failure, and verify still never rotates
+  (#300, M19-c).
 - chart: `infra/helm/agents-jukebox/values.schema.json` validates
   `agentLimits.maxPerUser` and `agentLimits.maxKeptVolumesPerUser` at render
   (integer `0..10000`; `0` = no limit/bound), so an out-of-range or
