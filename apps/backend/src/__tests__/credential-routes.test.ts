@@ -7,7 +7,7 @@
 // (invariant 3).
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
-import type { Agent, HarnessProfileTemplate } from '@agents-jukebox/shared';
+import type { Agent, Harness, HarnessProfileTemplate } from '@agents-jukebox/shared';
 import { SdkError } from '@ai-openshell/sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -121,6 +121,8 @@ async function setup(opts?: {
   runtime?: ReturnType<typeof createFakeAgentRuntime>;
   // #176 — a short lock bound for the queued-POST 409 case.
   lockWaitMs?: number;
+  // #302 — the deployment's relayed-credential endpoint path per harness.
+  endpointPathFor?: (harness: Harness) => string;
 }): Promise<Ctx> {
   const store = createMemoryAgentStore();
   const { agentA, agentB } = await seedAgentFixture(store);
@@ -150,6 +152,7 @@ async function setup(opts?: {
         store: credStore,
         gateway,
         credentialMaxPerAgent: opts?.credentialMaxPerAgent ?? 20,
+        endpointPathFor: opts?.endpointPathFor,
       },
       harnessStore,
     },
@@ -404,6 +407,27 @@ describe('POST happy path', () => {
     expect(text).not.toContain('provider_name');
     expect(text).not.toContain('"value"');
     expect(text).not.toContain(SENTINEL_VALUE);
+  });
+
+  it('#302 — a proxy-enabled deployment composes the derived path on the imported profile', async () => {
+    const proxied = await setup({
+      endpointPathFor: (harness) => (harness === 'ccbox' ? '/maas/v1/**' : '/v1/**'),
+    });
+    try {
+      const res = await withSession(
+        proxied.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(proxied.agentA),
+        payload: VALID_BODY,
+      });
+      expect(res.statusCode).toBe(201);
+      const imported = proxied.gateway.imports[0]?.[0]?.profile;
+      expect(imported?.endpoints.map((endpoint) => endpoint.path)).toEqual(['/maas/v1/**']);
+    } finally {
+      await proxied.app.close();
+    }
   });
 
   it('the fake gateway recorded importPlatformProfiles then createProvider with the relayed value', async () => {
@@ -1164,6 +1188,68 @@ describe('GET needsReEntry marker (#191)', () => {
     expect(byName.get(inSync.name)?.needsReEntry).toBe(false);
     expect(byName.get(drifted.name)?.needsReEntry).toBe(true);
     expect(byName.get(missing.name)?.needsReEntry).toBe(true);
+  });
+
+  // #302 — the list marker is the fourth composition site; a regression here
+  // would flag every proxy-deployment credential forever (refresh writes the
+  // derived path, so it could never clear the marker).
+  it('#302 — the marker composes the deployment path: /maas/v1/** in sync, /v1/** drifted', async () => {
+    const proxied = await setup({
+      endpointPathFor: (harness) => (harness === 'ccbox' ? '/maas/v1/**' : '/v1/**'),
+    });
+    try {
+      const created = await withSession(
+        proxied.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(proxied.agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const cred = created.json() as {
+        id: string;
+        name: string;
+        envVar: string;
+        hosts: string[];
+      };
+      const compose = (endpointPath?: string): ProfileLive => ({
+        ...regenerateCredentialProfile({
+          harness: 'ccbox',
+          providerName: credentialProviderName(cred.id),
+          credentialName: cred.name,
+          envVar: cred.envVar,
+          hosts: cred.hosts,
+          profileTemplate: null,
+          endpointPath,
+        }).profile,
+        resourceVersion: 5n,
+      });
+
+      proxied.gateway.liveProfiles.push(compose('/maas/v1/**'));
+      let res = await withSession(
+        proxied.app,
+        SHARED_USER,
+      )({
+        method: 'GET',
+        url: credUrl(proxied.agentA),
+      });
+      expect((res.json() as Array<{ needsReEntry?: boolean }>)[0]?.needsReEntry).toBe(false);
+
+      // The pre-#302 composition is drift on this deployment.
+      proxied.gateway.liveProfiles.length = 0;
+      proxied.gateway.liveProfiles.push(compose());
+      res = await withSession(
+        proxied.app,
+        SHARED_USER,
+      )({
+        method: 'GET',
+        url: credUrl(proxied.agentA),
+      });
+      expect((res.json() as Array<{ needsReEntry?: boolean }>)[0]?.needsReEntry).toBe(true);
+    } finally {
+      await proxied.app.close();
+    }
   });
 
   it('zero credentials make no platform-profile call', async () => {

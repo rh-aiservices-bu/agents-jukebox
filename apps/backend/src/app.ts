@@ -1,3 +1,4 @@
+import type { Harness } from '@agents-jukebox/shared';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import type { Pool } from 'pg';
@@ -115,6 +116,12 @@ export interface CreateAppOptions {
       // a forgotten wiring is a compile error, not an uncapped deployment;
       // 0 = the cap is disabled, the limits.ts 0-semantics).
       credentialMaxPerAgent: number;
+      // #302 — the deployment's relayed-credential endpoint path per
+      // harness (`relayEndpointPath` over the shared env); absent =
+      // `/v1/**`. Production passes it (index.ts reads the shared-env
+      // ConfigMap once at boot), so a proxy-enabled deployment composes
+      // ccbox's `/maas/v1/**` on create, needs-re-entry and refresh.
+      endpointPathFor?: (harness: Harness) => string;
     };
     // #201 — the presence poll interval; present = the list/detail routes
     // read `presence` through the store (absent = the field stays absent).
@@ -460,6 +467,9 @@ export function registerRoutes(app: FastifyInstance, options?: CreateAppOptions)
       networkCeiling: agents.networkCeiling,
       // #184 — the per-agent credential cap.
       credentialMaxPerAgent: credentials.credentialMaxPerAgent,
+      // #302 — the relayed-credential endpoint path (ccbox `/maas/v1/**`
+      // on a proxy-enabled deployment, `/v1/**` otherwise).
+      endpointPathFor: credentials.endpointPathFor,
     });
   }
 

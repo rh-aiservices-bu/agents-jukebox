@@ -46,6 +46,12 @@ const OMP_DONE_TITLE =
  *  a `✶ <verb>…` status line above the composer and the `esc to interrupt`
  *  footer. */
 const CCBOX_WORKING = readFileSync(`${FIXTURES_DIR}ccbox-turn-working.txt`, 'utf8').split('\n');
+/** #229 — the recorded claude 2.1.303 end-of-turn screens (transcribed
+ *  from the 2026-11-11 leg; the `· done <time>` status line and the
+ *  failed-turn `● API Error:` block). The heuristic rules exist for
+ *  ccbox because its tap carries no state frames. */
+const CCBOX_TURN_DONE = readFileSync(`${FIXTURES_DIR}ccbox-turn-done.txt`, 'utf8').split('\n');
+const CCBOX_TURN_ERROR = readFileSync(`${FIXTURES_DIR}ccbox-turn-error.txt`, 'utf8').split('\n');
 
 function ev(paneTitle: string | null, bottomLines: string[]): PresenceEvidence {
   return { paneTitle, bottomLines };
@@ -85,6 +91,60 @@ describe('presence evaluator — per-harness happy paths', () => {
       '',
     ];
     expect(evaluatePresence(PACKS.ccbox, ev(null, screen))).toBe('blocked');
+  });
+
+  // #229 — the two heuristic words. Their safety is the priority order:
+  // every working/blocked rule outranks them, and `done` (260) still beats
+  // the idle title (250).
+  it('claude: recorded completed turn ⇒ done (heuristic_turn_done)', () => {
+    const detail = evaluatePresenceDetailed(PACKS.ccbox, ev(null, CCBOX_TURN_DONE));
+    expect(detail.verdict).toBe('done');
+    expect(detail.ruleId).toBe('heuristic_turn_done');
+  });
+
+  it('claude: recorded failed turn ⇒ error (heuristic_turn_error)', () => {
+    const detail = evaluatePresenceDetailed(PACKS.ccbox, ev(null, CCBOX_TURN_ERROR));
+    expect(detail.verdict).toBe('error');
+    expect(detail.ruleId).toBe('heuristic_turn_error');
+  });
+
+  it('claude: a done line never outranks a live prompt or a working line', () => {
+    const prompt = [
+      ...CCBOX_TURN_DONE,
+      'Do you want to proceed?',
+      '❯ 1. Yes',
+      'Bash command: rm -rf /tmp/x',
+    ];
+    expect(evaluatePresenceDetailed(PACKS.ccbox, ev(null, prompt)).verdict).toBe('blocked');
+    // A live turn's status line above the stale done line wins.
+    const both = ['✶ Meandering…', ...CCBOX_TURN_DONE];
+    const detail = evaluatePresenceDetailed(PACKS.ccbox, ev(null, both));
+    expect(detail.verdict).toBe('working');
+    expect(detail.ruleId).toBe('live_turn_working');
+  });
+
+  it('claude: the two heuristics never cross-match (done vs working vs error)', () => {
+    // The done rule must not fire on a working screen or on the error
+    // screen; the error rule must not fire on the done screen.
+    expect(evaluatePresenceDetailed(PACKS.ccbox, ev(null, CCBOX_WORKING)).ruleId).not.toBe(
+      'heuristic_turn_done',
+    );
+    expect(evaluatePresenceDetailed(PACKS.ccbox, ev(null, CCBOX_TURN_ERROR)).ruleId).not.toBe(
+      'heuristic_turn_done',
+    );
+    expect(evaluatePresenceDetailed(PACKS.ccbox, ev(null, CCBOX_TURN_DONE)).ruleId).not.toBe(
+      'heuristic_turn_error',
+    );
+  });
+
+  it('claude: done outranks the idle title; a fresh resting composer stays unknown', () => {
+    expect(evaluatePresenceDetailed(PACKS.ccbox, ev('✳ claude', CCBOX_TURN_DONE)).ruleId).toBe(
+      'heuristic_turn_done',
+    );
+    // No done line and no title: a footer alone proves nothing (M4).
+    expect(
+      evaluatePresence(PACKS.ccbox, ev(null, ['> type your message', '? for shortcuts'])),
+    ).toBe('unknown');
   });
 
   it('omp: border-framed spinner line ⇒ working (working_border, border-only shape)', () => {
@@ -129,6 +189,14 @@ describe('presence evaluator — real S16 V4 omp captures (fixtures)', () => {
 
   it('the live final-pane capture (titleless) matches nothing ⇒ unknown', () => {
     expect(evaluatePresence(PACKS.ompbox, ev(null, OMP_FINAL_PANE))).toBe('unknown');
+  });
+
+  it('the omp done capture stays unknown against the ccbox heuristics (#229)', () => {
+    // The real omp "Done." body has no `· done <time>` line and no
+    // `● API Error:` headline, so neither heuristic rule matches.
+    const detail = evaluatePresenceDetailed(PACKS.ccbox, ev(null, OMP_FINAL_PANE));
+    expect(detail.verdict).toBe('unknown');
+    expect(detail.ruleId).toBeNull();
   });
 
   it('the capture BODY stays unknown against EVERY pack (tier never fakes a state)', () => {
@@ -329,6 +397,13 @@ describe('aggregateManifestVerdicts — severity-max across panes', () => {
     expect(aggregateManifestVerdicts([])).toBeNull();
   });
 
+  it('#229 — done/error sit between working and idle; a live pane outranks them', () => {
+    expect(aggregateManifestVerdicts(['idle', 'done'])).toBe('done');
+    expect(aggregateManifestVerdicts(['done', 'error'])).toBe('error');
+    expect(aggregateManifestVerdicts(['error', 'working'])).toBe('working');
+    expect(aggregateManifestVerdicts(['done', 'blocked'])).toBe('blocked');
+  });
+
   it('a blocked SECOND window survives an idle primary (the spec case)', () => {
     const primary = evaluatePresence(PACKS.qcbox, ev(null, ['>', 'type your message']));
     const second = evaluatePresence(
@@ -488,7 +563,7 @@ describe('presence packs — drift guard (real loader over the shipped packs)', 
   it('every rule carries an in-domain state, region and bottomLines (1..25, bottom only)', () => {
     for (const harness of HARNESS_NAMES) {
       for (const rule of PACKS[harness].rules) {
-        expect(['idle', 'working', 'blocked', 'unknown']).toContain(rule.state);
+        expect(['idle', 'working', 'blocked', 'done', 'error', 'unknown']).toContain(rule.state);
         expect(['pane_title', 'bottom_lines']).toContain(rule.region);
         if (rule.region === 'bottom_lines') {
           expect(rule.bottomLines).toBeGreaterThanOrEqual(1);
@@ -500,12 +575,36 @@ describe('presence packs — drift guard (real loader over the shipped packs)', 
     }
   });
 
-  it('the manifest tier never emits done or error from any committed rule', () => {
+  it('done/error come only from explicit heuristic rules, below every working/blocked rule (#229)', () => {
     for (const harness of HARNESS_NAMES) {
+      const liveMin = Math.min(
+        ...PACKS[harness].rules
+          .filter((rule) => rule.state === 'working' || rule.state === 'blocked')
+          .map((rule) => rule.priority),
+      );
+      const idleMax = Math.max(
+        0,
+        ...PACKS[harness].rules
+          .filter((rule) => rule.state === 'idle')
+          .map((rule) => rule.priority),
+      );
       for (const rule of PACKS[harness].rules) {
-        expect(['done', 'error']).not.toContain(rule.state);
+        if (rule.state !== 'done' && rule.state !== 'error') {
+          continue;
+        }
+        // The deviation is declared twice: the id prefix and the pack notes.
+        expect(rule.id.startsWith('heuristic_'), rule.id).toBe(true);
+        // ...and the ordering is the safety mechanism both ways.
+        expect(rule.priority, rule.id).toBeLessThan(liveMin);
+        expect(rule.priority, rule.id).toBeGreaterThan(idleMax);
       }
     }
+    // #229 — ccbox is the one pack that declares them (its tap has no state).
+    expect(
+      PACKS.ccbox.rules
+        .filter((rule) => rule.state === 'done' || rule.state === 'error')
+        .map((rule) => rule.id),
+    ).toEqual(['heuristic_turn_done', 'heuristic_turn_error']);
   });
 
   it('ompbox ports pi (2 rules) — herdr has NO omp screen manifest (Agent::Omp absent)', () => {
@@ -559,8 +658,19 @@ describe('compilePresencePack — failure modes (fail-loud)', () => {
     expect(() => compilePresencePack('ccbox', raw(many))).toThrow(/max is 128/);
   });
 
+  it('the heuristic words compile — done/error are admitted pack states (#229)', () => {
+    const pack = compilePresencePack(
+      'ccbox',
+      raw([
+        { ...OK_RULE, id: 'heuristic_r', state: 'done' },
+        { ...OK_RULE, id: 'heuristic_e', state: 'error', priority: 2 },
+      ]),
+    );
+    expect(pack.rules.map((rule) => rule.state)).toEqual(['done', 'error']);
+  });
+
   it('a bad state / region / bottomLines throws', () => {
-    expect(() => compilePresencePack('ccbox', raw([{ ...OK_RULE, state: 'done' }]))).toThrow(
+    expect(() => compilePresencePack('ccbox', raw([{ ...OK_RULE, state: 'finished' }]))).toThrow(
       /state/,
     );
     expect(() =>

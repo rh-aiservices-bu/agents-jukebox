@@ -166,11 +166,17 @@ which the proxy forwards verbatim.
   the provider (the ADR-012 2026-10-23 rule 3: the profile governs
   connect-time egress). Sandboxes created before that keep the old
   binding — delete and relaunch them.
-- **Do not** create the ccbox MaaS credential through the console's
-  credential UI while the proxy is on: the relay composes every credential
-  endpoint as `port 443, /v1/**` (`credentials/profiles.ts`), which the
-  proxy's `/maas/v1/**` path scope denies at connect time. The platform
-  provider above is the supported ccbox route until #302 lands.
+- The console's credential UI now works for ccbox on a proxy-enabled
+  deployment (#302): the relay composes the endpoint path from the
+  shared env's `JUKEBOX_ANTHROPIC_BASE_URL` — `/maas/v1/**` with the
+  proxy on, `/v1/**` without — snapshotted at console boot. The console
+  Deployment rolls with the chart's `sharedEnv` change, so a proxy flip
+  needs no extra step beyond the install; a ccbox credential created
+  before the flip shows `needs re-entry` until it is re-entered or
+  converged with
+  `oc -n "$NS" exec deploy/agents-jukebox-console -c console -- node apps/backend/dist/ops/cli.js credential-profiles`
+  (that command exits 2 when it cannot read the shared env). The
+  platform provider above remains the operator-created route.
 
 ## 4b. After a credential env var rename (upgrading a pre-#70 install)
 

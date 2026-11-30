@@ -1237,9 +1237,25 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   negative: one `7501` frame, the probe, in a 12 KiB tap across five
   turns), so the manifest pack is its only presence source. #216 widened
   the pack's title class as a recorded repo-local herdr deviation (pack
-  `version` `2026.11.21.1`, `notes`). The tier writes
-  `idle|working|blocked` only — no `done`/`error` for claude, so the
-  done toast and the `Done, unseen` marker stay off until #229.
+  `version` `2026.11.21.1`, `notes`).
+- **ccbox done/error is a heuristic inference, not a state frame** (#229,
+  2026-11-30, unit evidence only — the live row waits on #227/#295): the
+  ccbox pack carries `heuristic_turn_done` (bottom 5 lines: claude's
+  end-of-turn status line `<spinner> <verb> for <time> · done <time>`,
+  priority 260) and `heuristic_turn_error` (bottom 15: the `● API Error:
+  <code>` block, 270). Every working/blocked rule outranks them; `done`
+  outranks the `✳` idle title. The words are inferred from the screen, so
+  they are **not sticky**: the collector re-writes them every tick while
+  the line is on screen (keeping `manifest_at` fresh) and they age at the
+  volatile window once it scrolls — unlike a reported (OSC) `done`, which
+  persists. The error heuristic can mask a later success while the old
+  `● API Error:` block is still inside 15 non-empty lines; the next turn's
+  `working` and any prompt outrank it, so the exposure is a settled-state
+  word, never a hidden working agent. A pack rule with a `done`/`error`
+  state must carry the `heuristic_` id prefix and be recorded in the pack
+  `notes` — a herdr resync must not silently drop it. The pack `version`
+  after this change is `2026.11.30.1` (`2026.11.21.1` above is the #216
+  glyph-half revision).
 - **Presence transport economics (S16 V5)**: one-shot exec
   round-trip ≈ 460–480 ms per poll; in-sandbox `tail` ≈ 11–14 ms;
   tap growth ≈ 745 B/s during a working turn, 0 B/s idle, ~21 KB

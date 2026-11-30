@@ -51,6 +51,12 @@ export const INFERENCE_ANTHROPIC_BASE_URL_KEY = 'JUKEBOX_ANTHROPIC_BASE_URL';
 // against the SAME pattern, so the three MaaS URLs cannot disagree.
 export const MAAS_BASE_URL_PATTERN =
   /^https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?(\/[A-Za-z0-9._~-]+)*\/v1$/;
+// #302 — the relayed-credential endpoint path when nothing moves it: the
+// MaaS `/v1/**` API every harness talks to. `relayEndpointPath` derives it
+// for ccbox from `JUKEBOX_ANTHROPIC_BASE_URL`; `credentials/profiles.ts`
+// uses this constant as the generated profile's default path, so the two
+// cannot drift.
+export const RELAY_ENDPOINT_PATH_DEFAULT = '/v1/**';
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/;
 
 function stripTrailingV1(baseUrl: string): string {
@@ -220,4 +226,50 @@ export function harnessEnvironment(
   sharedEnv: Record<string, string>,
 ): Record<string, string> {
   return { ...sharedEnv, ...deriveInferenceEnv(harness, sharedEnv) };
+}
+
+/** #302 — the endpoint path a relayed credential's provider profile grants
+ *  for one harness. The profile governs connect-time egress and value
+ *  substitution (ADR-012), so it must name the API the harness actually
+ *  calls: ccbox talks to `JUKEBOX_ANTHROPIC_BASE_URL`'s path — the MaaS
+ *  Anthropic route `/v1/**` by default, or the opt-in translating proxy's
+ *  `/maas/v1/**` when the chart computes that key (#230) — while every
+ *  other harness keeps the fixed MaaS `/v1/**`.
+ *
+ *  Pure and total: an absent/`''`/malformed/unparseable value falls back to
+ *  `/v1/**` here (a malformed key already fails the sandbox create loud in
+ *  `deriveInferenceEnv`, so no credential can be in use against it; an
+ *  unparseable one is caught so a create can never throw after its row is
+ *  stored). The profile's `port` stays fixed at 443 (#87: the request has
+ *  no port field), so a hand-set base with another port composes an
+ *  endpoint that cannot match — fail-closed DENY, never a wider grant. A
+ *  catalog profile template's own `endpoints[].path` still wins over this
+ *  value (`applyProfileTemplate`, #90).
+ */
+export function relayEndpointPath(
+  harness: Harness,
+  sharedEnv: Readonly<Record<string, string>>,
+): string {
+  if (harness !== 'ccbox') {
+    return RELAY_ENDPOINT_PATH_DEFAULT;
+  }
+  const anthropicBaseUrl = sharedEnv[INFERENCE_ANTHROPIC_BASE_URL_KEY];
+  if (anthropicBaseUrl === undefined || anthropicBaseUrl === '') {
+    return RELAY_ENDPOINT_PATH_DEFAULT;
+  }
+  if (!MAAS_BASE_URL_PATTERN.test(anthropicBaseUrl)) {
+    return RELAY_ENDPOINT_PATH_DEFAULT;
+  }
+  let pathname: string;
+  try {
+    // The host class is looser than the WHATWG host parser (e.g.
+    // `https://999.999.999.999/v1` matches the pattern and throws), so the
+    // parse is guarded: an unparseable value falls back to the default
+    // (connect-time deny, never a widened grant). Parsing also collapses
+    // dot segments, matching the URL the sandbox derives.
+    pathname = new URL(anthropicBaseUrl).pathname;
+  } catch {
+    return RELAY_ENDPOINT_PATH_DEFAULT;
+  }
+  return `${pathname.replace(/\/+$/, '')}/**`;
 }

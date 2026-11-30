@@ -32,6 +32,11 @@ export interface RefreshCredentialProfilesDeps {
   templateFor: (harness: Harness) => HarnessProfileTemplate | null | undefined;
   bumpConfigVersion: (agentId: string) => Promise<unknown>;
   log?: CredentialRefreshLog;
+  // #302 — the deployment's relayed-credential endpoint path per harness
+  // (`relayEndpointPath`); absent = `/v1/**`. The refresh must compose the
+  // SAME value the create and needs-re-entry paths use, or it would
+  // converge a proxy-enabled deployment back onto the wrong path.
+  endpointPathFor?: (harness: Harness) => string;
 }
 
 /** Profile ids only (`aj-<uuid>`). */
@@ -115,6 +120,7 @@ async function refreshOneRow(
       envVar: row.envVar,
       hosts: row.hosts,
       profileTemplate: deps.templateFor(row.harness),
+      endpointPath: deps.endpointPathFor?.(row.harness),
     });
     if (desired.templateIgnored && !ignoredTemplateHarnesses.has(row.harness)) {
       ignoredTemplateHarnesses.add(row.harness); // once per harness per run

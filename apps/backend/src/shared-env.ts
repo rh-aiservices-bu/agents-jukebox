@@ -83,10 +83,23 @@ const RESERVED_ENV_KEYS: Record<string, boolean> = {
  * file (the chart templates the ConfigMap into the backend's namespace,
  * so the SA-namespace fallback is correct by construction). Neither set
  * nor readable → throw (do not seed bare templates silently).
+ *
+ * #302: `options.requireConfigMap` turns the 404 arm into a throw. The
+ * credential-path composition cannot tell "no inference wiring" from "the
+ * ConfigMap the chart should have created is missing", and guessing wrong
+ * composes the wrong provider path (an ops repair would even rewrite live
+ * `/maas/v1/**` profiles back to `/v1/**`), so the console boot read and
+ * `ops/cli.js credential-profiles` pass it. The sandbox-env read keeps the
+ * documented 404 → `{}` (an absent ConfigMap seeds bare templates).
  */
+export interface SharedEnvReadOptions {
+  requireConfigMap?: boolean;
+}
+
 export async function readSharedEnv(
   config: BackendConfig,
   request: SharedEnvRequest = defaultRequest,
+  options: SharedEnvReadOptions = {},
 ): Promise<Record<string, string>> {
   const namespace =
     config.sharedEnvNamespace ?? readSaNamespaceFileOrThrow(config.sharedEnvConfigMap);
@@ -97,6 +110,11 @@ export async function readSharedEnv(
   const res = await request(url, SA_CA_PATH, SA_TOKEN_PATH);
 
   if (res.status === 404) {
+    if (options.requireConfigMap) {
+      throw new Error(
+        `SHARED_ENV_CONFIGMAP ${config.sharedEnvConfigMap} not found in namespace ${namespace}`,
+      );
+    }
     console.warn(
       `shared env ConfigMap ${config.sharedEnvConfigMap} not found in namespace ${namespace} — agent sandboxes will see no shared env`,
     );

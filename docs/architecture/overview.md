@@ -90,16 +90,25 @@ band by the presence collector (`agents/presence/`), which derives the
 When the OSC tier is stale or absent, the collector falls back to a
 screen-manifest capture (one `sh -c` exec: pane titles + the bottom 25
 lines of every live pane) classified against herdr-derived per-harness
-rule packs (`agents/presence/manifests/`) — a fallback that writes only
-`idle|working|blocked` (never `done`/`error`/`unknown`) and never logs
-the captured screen (#202). ccbox is manifest-only: claude 2.1.303 emits
-no OSC 7501 even with its startup probe answered (S16 V2 negative, live
-2026-11-11), so its presence comes from this tier alone — the `✻`/`✶`
-title spinner class and the bottom-line rules (#216). Because the tier
-never writes `done`/`error`, claude agents get no completed-turn word and
-the console's done notification (the `Done, unseen` marker) stays
-unavailable for them until #229 adds an explicitly heuristic end-of-turn
-rule. The tier ages read-time at the volatile
+rule packs (`agents/presence/manifests/`) — a fallback that writes
+`idle|working|blocked` from herdr's rules (plus, for a harness whose tap
+has no state frames, the pack's explicitly heuristic `done`/`error` —
+see #229) and never `unknown`, and never logs the captured screen (#202).
+ccbox is manifest-only: claude 2.1.303 emits no OSC 7501 even with its
+startup probe answered (S16 V2 negative, live 2026-11-11), so its
+presence comes from this tier alone — the `✻`/`✶` title spinner class and
+the bottom-line rules (#216), and since #229 two `heuristic_*` rules that
+INFER `done`/`error` from claude's own end-of-turn screen (a
+`· done <time>` status line; a `● API Error: <code>` block). A heuristic
+word is inferred, never proven, and is not sticky: it refreshes while the
+line stays on screen and ages at the volatile window like every manifest
+verdict; a live turn or a prompt always outranks it. The error rule looks
+at the bottom 15 non-empty lines, so a stale `● API Error:` block can keep
+`error` projected until it scrolls out even after a later success — a
+settled-state word only, because the next turn's `working` (and any prompt)
+outranks it. An `error` verdict surfaces the terminal-tab danger Alert
+like any reported error. The tier
+ages read-time at the volatile
 window (a manifest verdict describes the screen at `manifest_at`; past
 the window it resolves to nothing) and is cleared at session end (a
 screen verdict never outlives the tmux server it was captured from).
@@ -168,6 +177,12 @@ computes the ConfigMap's `JUKEBOX_ANTHROPIC_BASE_URL`, and the ccbox
 provider profile must name that host with `/maas/v1/**`. Status: **code +
 unit evidence only** — the live matrix is deferred on the sandbox egress
 preflight (#295).
+
+Relayed credentials follow the same base (#302): the console composes a
+ccbox credential's endpoint path from `JUKEBOX_ANTHROPIC_BASE_URL` —
+`/maas/v1/**` when the proxy is on, `/v1/**` otherwise — reading the
+shared-env ConfigMap once at boot; every other harness keeps `/v1/**`
+and a catalog profile template's endpoint path still wins.
 
 The MaaS credential rides channel 2 (an OpenShell provider), named per
 profile to match the env var the CLI reads natively: `ANTHROPIC_AUTH_TOKEN`
