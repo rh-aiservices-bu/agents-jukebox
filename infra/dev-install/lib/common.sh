@@ -152,7 +152,7 @@ PARAM_KEYS=(
   STORAGE_CLASS_RWX STORAGE_CLASS_RWO CONSOLE_TAG CONSOLE_DIGEST
   POSTGRESQL_CA_SECRET POSTGRESQL_CA_SECRET_KEY POSTGRESQL_NETWORK_POLICY_ENABLED
   CONSOLE_CLIENT_CONFIDENTIAL
-  MAAS_HOST MAAS_MODEL TEST_USER TEST_USERS_NONADMIN
+  MAAS_HOST MAAS_MODEL MAAS_PROXY_ENABLED MAAS_PROXY_HOST TEST_USER TEST_USERS_NONADMIN
   AGENT_MAX_PER_USER AGENT_MAX_KEPT_VOLUMES_PER_USER
   STORAGE_QUOTA_ENABLED STORAGE_QUOTA_PVCS STORAGE_QUOTA_STORAGE
 )
@@ -299,6 +299,19 @@ _param_validate() {
       [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
         die "invalid CONSOLE_CLIENT_CONFIDENTIAL (expected true or false): $value"
       ;;
+    MAAS_PROXY_ENABLED)
+      # #230 — opt-in MaaS Anthropic translating proxy; default false.
+      [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
+        die "invalid MAAS_PROXY_ENABLED (expected true or false): $value"
+      ;;
+    MAAS_PROXY_HOST)
+      # #230 — the proxy Route host (bare hostname, no scheme/path); empty
+      # is legal and means "derive from APPS_DOMAIN" (lazily, see
+      # maas_proxy_host_value).
+      [ -z "$value" ] ||
+        [[ "$value" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]] ||
+        die "invalid MAAS_PROXY_HOST (expected a bare hostname, no scheme/path): $value"
+      ;;
     *)
       die "no validator registered for params key: $key"
       ;;
@@ -352,6 +365,11 @@ load_params() {
   : "${POSTGRESQL_NETWORK_POLICY_ENABLED:=true}"
   # #255 — opt-in confidential console client (params.env.example).
   : "${CONSOLE_CLIENT_CONFIDENTIAL:=false}"
+  # #230 — opt-in MaaS Anthropic translating proxy (params.env.example).
+  # MAAS_PROXY_HOST is deliberately NOT defaulted here: its default is
+  # derived from APPS_DOMAIN and needs `oc`, which offline `check`/`list`
+  # must never require (maas_proxy_host_value resolves it lazily).
+  : "${MAAS_PROXY_ENABLED:=false}"
 
   # #147 — a non-admin test user sharing a username with the admin
   # TEST_USER would make _realm_ensure_test_user and
@@ -374,6 +392,24 @@ load_params() {
 # no call site can diverge from it.
 console_client_confidential() {
   [ "${CONSOLE_CLIENT_CONFIDENTIAL:-false}" = "true" ]
+}
+
+# #230 — the single reading of the MaaS proxy flag (same shape as #255's).
+maas_proxy_enabled() { [ "${MAAS_PROXY_ENABLED:-false}" = "true" ]; }
+
+# Prints the proxy Route host; resolves the APPS_DOMAIN-derived default
+# lazily (needs `oc` only when the proxy is actually enabled); prints
+# nothing when off. The chart's Route renders this as `spec.host`, and the
+# same value computes the shared-env JUKEBOX_ANTHROPIC_BASE_URL, so the two
+# can never diverge.
+maas_proxy_host_value() {
+  maas_proxy_enabled || return 0
+  if [ -n "${MAAS_PROXY_HOST:-}" ]; then
+    printf '%s' "$MAAS_PROXY_HOST"
+    return 0
+  fi
+  resolve_apps_domain
+  printf '%s' "agents-jukebox-maas-proxy-${NS}.${APPS_DOMAIN}"
 }
 
 # APPS_DOMAIN / PUBLIC_URL have cluster-dependent defaults (`oc get

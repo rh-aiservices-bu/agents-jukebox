@@ -9,6 +9,13 @@
 # rejects Claude Code 2.1.303's inline `role:"system"` message entry
 # with a 400 validation error (#227). Wiring here is otherwise complete:
 # host substituted at install, `/v1/**`, bearer auth, binaries below.
+#
+# #230 — `install.sh profiles` substitutes `maas.invalid` and, when
+# MAAS_PROXY_ENABLED=true, rewrites THIS profile's endpoint to the proxy
+# Route host with `path: /maas/v1/**` (only this profile; the other five
+# keep `<MAAS_HOST>` and `/v1/**`). The proxy needs the same bearer the
+# supervisor substitutes here; it forwards the value verbatim and stores
+# nothing. Without the proxy the host/path stay `<MAAS_HOST>` `/v1/**`.
 id: m8-ccbox-claude-maas
 display_name: ccbox Claude Code via RHOAI MaaS
 description: Claude Code CLI inside quay.io/guimou/ccbox calling RHOAI MaaS's Anthropic Messages route (`/v1/messages`)

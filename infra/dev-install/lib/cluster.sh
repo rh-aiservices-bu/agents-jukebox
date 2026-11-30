@@ -395,6 +395,20 @@ _console_auth_client_id() {
   fi
 }
 
+# #230 — the opt-in MaaS Anthropic proxy block of the console values file.
+# Off: `enabled: false` only (the chart's default, so the object set is
+# unchanged). On: the host from MAAS_PROXY_HOST or the APPS_DOMAIN-derived
+# default — the chart's Route renders it as `spec.host` and computes the
+# shared-env JUKEBOX_ANTHROPIC_BASE_URL from the same value.
+_maas_proxy_values() {
+  local host=''
+  if maas_proxy_enabled; then host="$(maas_proxy_host_value)"; fi
+  printf '%s\n' \
+    'maasProxy:' \
+    "  enabled: ${MAAS_PROXY_ENABLED:-false}" \
+    "  host: \"${host}\""
+}
+
 step_console() {
   log "==> step: console"
   resolve_public_url
@@ -446,6 +460,7 @@ postgresql:
     storageClass: "${STORAGE_CLASS_RWO}"
   networkPolicy:
     enabled: ${POSTGRESQL_NETWORK_POLICY_ENABLED}
+$(_maas_proxy_values)
 # #70 — the two MaaS inference shared-env keys (ADR-006 channel 1); the
 # backend derives each harness's native env from them inline, at agent
 # sandbox create time (#80, apps/backend/src/launch/inference-env.ts via

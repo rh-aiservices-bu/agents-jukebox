@@ -141,6 +141,37 @@ To rotate a MaaS key for a profile that already has a provider, use
 convention) if your CLI build supports it; otherwise delete and
 re-create.
 
+### With the MaaS Anthropic proxy enabled (#230)
+
+The chart's opt-in `maasProxy` workload translates Claude Code's inline
+`role:"system"` message entries into the top-level `system` field that
+vLLM's Anthropic-compatible route accepts (`deployment.md` § MaaS
+Anthropic proxy). With `MAAS_PROXY_ENABLED=true` in the params file,
+`install.sh profiles` points `m8-ccbox-claude-maas` at the proxy Route
+host with `path: /maas/v1/**` — only that profile; the other four keep
+MaaS and `/v1/**`. The provider's credential env-var name and value do
+not change: the same bearer rides the proxy's `Authorization` header,
+which the proxy forwards verbatim.
+
+- Flip the flag, then re-run `./install.sh profiles` (and `console`, which
+  renders the proxy objects). Until both ran, `verify` reports the ccbox
+  profile as drift, and a sandbox talks to the old host.
+- Read the host the chart rendered:
+  `oc -n "$NS" get route agents-jukebox-maas-proxy -o jsonpath='{.spec.host}'`
+  (it always equals the params file's `MAAS_PROXY_HOST`, or the derived
+  `agents-jukebox-maas-proxy-${NS}.${APPS_DOMAIN}`).
+- A provider is bound to the profile catalog entry it was created
+  against; if a ccbox turn still fails with a 403 naming
+  `_provider_aj_*` / `credential_endpoint_mismatch`, delete and re-create
+  the provider (the ADR-012 2026-10-23 rule 3: the profile governs
+  connect-time egress). Sandboxes created before that keep the old
+  binding — delete and relaunch them.
+- **Do not** create the ccbox MaaS credential through the console's
+  credential UI while the proxy is on: the relay composes every credential
+  endpoint as `port 443, /v1/**` (`credentials/profiles.ts`), which the
+  proxy's `/maas/v1/**` path scope denies at connect time. The platform
+  provider above is the supported ccbox route until #302 lands.
+
 ## 4b. After a credential env var rename (upgrading a pre-#70 install)
 
 Issue #70 renamed two of the five profiles' credential env vars to match what
