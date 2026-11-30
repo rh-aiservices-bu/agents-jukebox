@@ -1,0 +1,19 @@
+{{- if .Values.maasProxy.enabled }}
+{{- /* #230 (M19-b) — the proxy Service exists for the Route only: a
+       sandbox cannot resolve `*.svc` DNS (deployment.md § Sandbox egress,
+       lessons.md), so the Route is the only endpoint a ccbox sandbox uses. */}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "agents-jukebox.fullname" . }}-maas-proxy
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: {{ .Values.maasProxy.port }}
+      targetPort: http
+  selector:
+    {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "maas-proxy") | nindent 4 }}
+{{- end }}

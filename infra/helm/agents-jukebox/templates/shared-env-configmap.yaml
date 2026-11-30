@@ -6,4 +6,13 @@ metadata:
   labels:
     {{- include "agents-jukebox.labels" . | nindent 4 }}
 data:
+  {{- if .Values.maasProxy.enabled }}
+  {{- /* #230 — the proxy's base URL is COMPUTED from maasProxy.host, the
+         same value the Route renders as spec.host: one source of truth.
+         A hand-set key would silently disagree with the Route. */}}
+  {{- if hasKey (.Values.sharedEnv.data | default dict) "JUKEBOX_ANTHROPIC_BASE_URL" }}
+  {{- fail "sharedEnv.data.JUKEBOX_ANTHROPIC_BASE_URL is set, but maasProxy.enabled=true computes it — drop the manual key" }}
+  {{- end }}
+  JUKEBOX_ANTHROPIC_BASE_URL: {{ printf "https://%s/maas/v1" (required "maasProxy.host is required when maasProxy.enabled=true (the Route host)" .Values.maasProxy.host) | quote }}
+  {{- end }}
   {{- toYaml .Values.sharedEnv.data | nindent 2 }}

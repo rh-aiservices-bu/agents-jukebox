@@ -136,6 +136,37 @@ sharedEnv:
   namespace: ""
   data:
     TZ: "UTC"
+# MaaS Anthropic translating proxy (#230, M19-b) — OPT-IN, default OFF.
+# A second Deployment of the SAME image runs `apps/backend/dist/maas-proxy.js`
+# and serves exactly `POST /maas/v1/messages`: it hoists every inline
+# `role:"system"` entry of the Anthropic Messages body into the top-level
+# `system` field (the shape vLLM's Anthropic-compatible route accepts, #227)
+# and forwards the request byte-for-byte when nothing is hoisted. The bearer
+# the OpenShell supervisor substitutes reaches MaaS unchanged; the proxy
+# never reads, logs, stores or caches it, and it accepts no other path.
+# When enabled: `host` is REQUIRED and is the ONE source of truth — the Route
+# renders it as `spec.host` (edge TLS on the cluster's wildcard cert) and the
+# shared-env ConfigMap gains `JUKEBOX_ANTHROPIC_BASE_URL=https://<host>/maas/v1`,
+# which the backend derives into ccbox's `ANTHROPIC_BASE_URL` (trailing `/v1`
+# stripped). The ccbox provider profile must name the same host with
+# `path: /maas/v1/**` (dev-install's `profiles` step substitutes it when
+# MAAS_PROXY_ENABLED=true). `false` keeps the rendered object set
+# byte-identical (1 Deployment, 1 StatefulSet, 2 Services, 1 Route —
+# CONTRIBUTING § Quality gate).
+maasProxy:
+  enabled: false
+  host: ""
+  port: 8080
+  # Route annotation `haproxy.router.openshift.io/timeout`: the proxy streams
+  # SSE, so this bounds a whole ccbox turn, not just a header exchange.
+  timeoutSeconds: 300
+  # MAAS_PROXY_MAX_BODY_BYTES (accepted 1024-67108864) and
+  # MAAS_PROXY_UPSTREAM_TIMEOUT_MS (accepted 1000-600000 — the
+  # response-header wait only, so a streaming body is never cut); the proxy
+  # refuses to boot outside those ranges.
+  bodyLimitBytes: 16777216
+  upstreamTimeoutMs: 120000
+  resources: {}
 # Per-agent volumes (#79, ADR-010 as amended): one RWX PVC `agent-<id>`
 # per agent, created by the backend. The class must bind Immediately —
 # the backend waits for Bound before answering POST /api/agents, and a
