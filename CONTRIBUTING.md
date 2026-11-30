@@ -59,6 +59,11 @@
    ship immediately, it lands in `dev` first, then rides the release PR (or
    an early release) into `main`. Cherry-picking directly into `main` is not
    allowed.
+9. **Parallel sessions.** When more than one session works on this checkout
+   at the same time, follow
+   [`docs/development/parallel-sessions.md`](docs/development/parallel-sessions.md):
+   one heavy gate at a time under the CPU lock, the test-database and
+   live-cluster locks, the session bus, and the owner-only merge claim.
 
 ## Quality gate
 
