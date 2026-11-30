@@ -32,6 +32,18 @@ One namespace `$NS` holds:
   Values live under `console.*`; a stale `backend.*`/`frontend.*` overlay
   fails the render.
 
+Cluster-scoped, installed by the charts but not held in `$NS`:
+
+- the gateway chart's `ClusterRole`/`ClusterRoleBinding`
+  `openshell-node-reader-$NS` (creating them needs the cluster-admin
+  grant in § Prerequisites);
+- the console chart's `ValidatingAdmissionPolicy` +
+  `ValidatingAdmissionPolicyBinding`
+  `<release>-<namespace>-console-pvc-guard` (the console's PVC write
+  boundary, #256; the name carries the namespace because a cluster-scoped
+  object cannot be per-namespace, so two releases in two namespaces never
+  collide).
+
 Traffic:
 
 - browser → Route → console;
@@ -47,7 +59,21 @@ Traffic:
 - console → Kubernetes API (`get` on the shared-env ConfigMap;
   `get`/`create`/`delete`/`patch` on `persistentvolumeclaims` in the
   release namespace for the per-agent volumes, #79 — see
-  `console-role.yaml`).
+  `console-role.yaml`). The PVC **writes** are bounded by admission, not by
+  RBAC: the cluster-scoped ValidatingAdmissionPolicy +
+  ValidatingAdmissionPolicyBinding `<release>-<namespace>-console-pvc-guard`
+  (#256), bound to the release namespace and matching exactly this release's
+  console ServiceAccount, denies every create/update/delete
+  (`failurePolicy: Fail`, action `Deny`) unless the claim is named `agent-*`
+  and carries the `agents-jukebox.io/agent` label — on DELETE the existing
+  object is checked, so the agent and kept-volume deletes are unaffected,
+  while `data-<release>-postgresql-0` and the gateway's `openshell-data-*`
+  claims are out of reach. What it does not close: `get` stays
+  namespace-wide (agent names are dynamic and the admin shared-volume
+  registration reads an arbitrary claim name; RBAC cannot name-scope
+  either), so a compromised console can still READ PVC metadata; and
+  `create` cannot be name-scoped in RBAC, which is why the Role's verbs are
+  unchanged.
 
 Mounted Secrets (file paths, invariant 3 — never a value):
 
@@ -83,6 +109,53 @@ those three shared, not the ticket store.
 M8 item 8.7, #83); an upgraded install keeps it orphaned until an
 operator deletes it, see
 [§ Upgrading a release that rendered `repos-pvc`](#upgrading-a-release-that-rendered-repos-pvc).
+
+## Console security headers (#266)
+
+Two layers, each owning what only it can set:
+
+| Layer | Header(s) | Where |
+|---|---|---|
+| Router (edge TLS) | `Strict-Transport-Security: max-age=31536000` | Route annotation `haproxy.router.openshift.io/hsts_header`, `templates/route.yaml` |
+| Console backend | `Content-Security-Policy`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` | one app-wide Fastify `onSend` hook (`apps/backend/src/security-headers.ts`) on every reply: `/api/*`, the SPA document, `/assets/*` and the unified 404 |
+
+HSTS belongs to the router because the Route terminates TLS and the console
+serves plain HTTP behind it — a browser ignores HSTS received over HTTP.
+`max-age=31536000` only: the Route host is router-assigned under the cluster's
+shared `*.apps` wildcard (`spec.host` stays omitted for the Keycloak redirect
+pattern), so `includeSubDomains` would push the policy onto sub-hosts of a
+cluster-assigned name this chart does not own, and `preload` is an effectively
+irreversible submission to the browsers' preload lists that would outlive the
+release. Neither is a value: like `spec.tls.termination`, this is a fixed
+policy, not an operator knob.
+
+The CSP is console-scoped, not a generic one:
+
+`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
+img-src 'self' data:; font-src 'self' data:; connect-src 'self';
+object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none';
+form-action 'self'`
+
+- `script-src 'self'`: the Vite build emits one external module script; the
+  app has no inline script and no `eval`/`new Function`.
+- `style-src 'unsafe-inline'`: xterm injects `<style>` elements at runtime and
+  both xterm and PatternFly set inline style attributes. There is no nonce —
+  the document is a static file, and a style nonce would make `'unsafe-inline'`
+  ignored, breaking the terminal.
+- `connect-src 'self'`: every API call is a same-origin `fetch`; the terminal
+  socket is `wss://<route-host>/term/<id>`, i.e. the same origin.
+- `frame-ancestors 'none'` with `X-Frame-Options: DENY` as the legacy
+  companion; `base-uri 'none'` (no `<base>`), `form-action 'self'` (no forms;
+  login is a top-level navigation), `object-src`/`frame-src 'none'`.
+- No `report-uri`/`report-to` and no collector; violations are read from the
+  browser devtools console in the #266 browser row.
+
+Issue #113 (a harness web UI proxied under the console origin) must ship its own
+per-path policy for that surface; do not widen this console policy for it.
+
+Development is unaffected: `pnpm dev` serves the SPA from Vite (5173, no CSP
+header) and proxies `/api` and `/term/` to the backend (`apps/frontend/vite.config.ts`);
+the header ships with the single image that serves `apps/frontend/dist`.
 
 ## MaaS Anthropic proxy (#230)
 
@@ -407,6 +480,16 @@ and a retry succeeds.
   (`openshell-node-reader-$NS`, see
   [§ Fresh-cluster gotchas](#fresh-cluster-gotchas)); a project-admin
   alone fails that step with `Forbidden`.
+- **Kubernetes ≥ 1.30** (OpenShift 4.17 or newer): the chart ships a
+  cluster-scoped `ValidatingAdmissionPolicy` +
+  `ValidatingAdmissionPolicyBinding` (the console's PVC write boundary,
+  #256), which need the GA `admissionregistration.k8s.io/v1` API
+  (ValidatingAdmissionPolicy is stable since Kubernetes 1.30). They are
+  cluster-scoped, so the cluster-admin grant above covers creating,
+  updating and deleting them; a namespace `admin` alone does not. On an
+  older API server the render still succeeds and the install fails when
+  the objects are submitted (`no matches for kind`). Everything else in
+  the chart is namespace-scoped.
 - **CLI tools**, on whichever machine runs `install.sh`: `oc`, `helm`
   ≥ 3.14, `jq`, `yq` (v4), `curl`, `base64`, `sha256sum`.
   `install.sh check` lists anything missing. `shellcheck` is a CI-only
@@ -711,6 +794,44 @@ with no `clientSecret`). The chart already mounts the Secret at
 `/etc/agents-jukebox-auth/client-secret` and sets
 `AUTH_CLIENT_SECRET_PATH`.
 
+#### PVC write boundary — read back the type check
+
+The chart's console PVC write boundary (§ Console topology) is a
+cluster-scoped `ValidatingAdmissionPolicy` +
+`ValidatingAdmissionPolicyBinding` named
+`<release>-<namespace>-console-pvc-guard` (the chart's `fullname` is the
+release name, so the documented install renders
+`agents-jukebox-$NS-console-pvc-guard` and `…-binding`). The API server
+type-checks the policy's CEL when it stores the object; a type error does
+**not** fail the install — the policy is stored and enforced
+(`failurePolicy: Fail`), so a broken expression denies every console PVC
+write, agent and kept-volume deletes included. After every
+install/upgrade read the warnings back:
+
+```sh
+kubectl get validatingadmissionpolicy \
+  "agents-jukebox-$NS-console-pvc-guard" \
+  -o jsonpath='{.status.typeChecking.expressionWarnings}{"\n"}'
+```
+
+An empty result means the expression typed cleanly and the policy
+enforces the intended shape. Any warning means the policy may deny every
+console PVC write: immediately correct the expression and — to restore
+console PVC writes without waiting for a fixed chart — remove the guard's
+two objects, which the next install renders again:
+
+```sh
+kubectl delete validatingadmissionpolicybinding \
+  "agents-jukebox-$NS-console-pvc-guard-binding"
+kubectl delete validatingadmissionpolicy \
+  "agents-jukebox-$NS-console-pvc-guard"
+```
+
+Then re-install the fixed chart (`install.sh console`). Removing and
+recreating these objects is an admin cluster-scoped action (the
+cluster-admin grant in § Prerequisites); a namespace `admin` cannot do
+it.
+
 ### 9. Providers (user-only, never scripted)
 
 Provider credentials are never created, read or relayed by
@@ -786,12 +907,13 @@ External alternative: set `postgresql.enabled=false` and
 `postgresql.externalUrlSecret.name` to a Secret whose `key` (default
 `url`) holds the full URL — append `?sslmode=verify-full` to the URL
 itself for a database reachable over the network. The console passes
-the URL to `pg@8.23.1`, whose connection-string parser
-(`pg-connection-string@2.14.1`) verifies the server certificate and
-hostname against Node's bundled CA store by default (`require` and
-`verify-ca` behave the same today but print a deprecation warning —
-use `verify-full`). Do not use `sslmode=no-verify` or
-`uselibpqcompat=true&sslmode=require`.
+the URL to node-postgres (`pg`), which verifies the server certificate
+and hostname against Node's bundled CA store by default; the
+connection-string parser (`pg-connection-string`) only maps `sslmode`
+onto the TLS options and leaves `rejectUnauthorized` at its default
+(`require` and `verify-ca` behave the same today but print a
+deprecation warning — use `verify-full`). Do not use
+`sslmode=no-verify` or `uselibpqcompat=true&sslmode=require`.
 The chart has no separate `sslmode` value — it is part of the URL.
 
 ### Private CA for an external PostgreSQL (#107)
@@ -854,7 +976,7 @@ the default in-cluster install.
 
 ```sh
 read -rsp 'PostgreSQL URL: ' DB_URL; echo
-printf '%s' "$DB_URL" | oc -n "$NS" create secret generic agents-jukebox-db-url \
+tr -d '\n' <<< "$DB_URL" | oc -n "$NS" create secret generic agents-jukebox-db-url \
   --from-file=url=/dev/stdin
 unset DB_URL
 ```
@@ -1106,7 +1228,7 @@ The value is never printed and never stored outside the Secret.
 
 ```sh
 read -rsp 'agents-jukebox-console-web client secret: ' CONSOLE_SECRET; echo
-printf '%s' "$CONSOLE_SECRET" | oc -n "$NS" create secret generic agents-jukebox-console-client \
+tr -d '\n' <<< "$CONSOLE_SECRET" | oc -n "$NS" create secret generic agents-jukebox-console-client \
   --from-file=client-secret=/dev/stdin
 unset CONSOLE_SECRET
 ```
@@ -1874,7 +1996,7 @@ volume mount `:317-319`).
 The canonical rotation command is in
 [§ Full-path group claims cutover](#session-secret-rotation) (one
 command in this file, not two). It is read once at process start
-(`apps/backend/src/index.ts:60`), so the
+(`apps/backend/src/index.ts:64`), so the
 rotation takes effect on the next console rollout/restart; **every**
 console session in the realm becomes invalid at that moment and everyone
 logs in again. Rotate only when the window cannot be waited out.
@@ -1900,17 +2022,17 @@ away and any open terminal session ends with it. Then **Delete** with
 (`apps/frontend/src/components/DeleteAgentModal.tsx:57`) —
 `DELETE /api/agents/:id?deleteData=true`. One request, under the
 per-agent lock: removes the sandbox
-(`apps/backend/src/agents/routes.ts:1360`) → releases each relayed
+(`apps/backend/src/agents/routes.ts:1386`) → releases each relayed
 credential's provider and profile at the gateway (#176/#224, both
 `allowMissing` so a retry converges, `routes.ts:1397-1426`) → removes the
-PVC (`:1434`) → deletes the row, cascading `agent_credentials`
+PVC (`:1460`) → deletes the row, cascading `agent_credentials`
 (`006-agent-config.sql:31`) and `agent_shares` (`004-agents.sql:31`) →
-closes the agent's registered terminal sockets (#150, `routes.ts:1500`)
-→ `204` (`:1511`).
+closes the agent's registered terminal sockets (#150, `routes.ts:1527`)
+→ `204` (`:1535`).
 
 `deleteData=false` is wrong here: it keeps the PVC as an
-`orphaned`-labelled volume (`routes.ts:1436-1440`, with a ledger row at
-`:1468-1484`) that occupies one of the departed owner's kept-volume slots
+`orphaned`-labelled volume (`routes.ts:1461-1466`, with a ledger row at
+`:1494-1510`) that occupies one of the departed owner's kept-volume slots
 and then needs an administrator to purge it (Administration → *Kept
 volumes*) — data left behind with no user to claim it. **Do not delete
 credentials by hand first** — the agent DELETE converges sandbox +
@@ -1927,7 +2049,7 @@ a user or group share lose it at that moment. The reverse direction —
 other users' agents shared **with** the departed `sub` — goes inert on
 its own; tidy it only if they were the sole recipient, via the agent's
 Sharing tab (an owner or admin may replace shares,
-`apps/backend/src/agents/routes.ts:1525-1546`). A share granted to a
+`apps/backend/src/agents/routes.ts:1549`). A share granted to a
 Keycloak **group** is not the user's: no action while the group exists;
 if the whole group is leaving, remove it in Keycloak and each share row
 naming it becomes inert (their removal is per-agent cleanup).
@@ -1935,7 +2057,7 @@ naming it becomes inert (their removal is per-agent cleanup).
 ### Step 4 — shared volumes are not theirs
 
 A shared-mode agent's registered PVC is never deleted or relabelled by an
-agent delete (`routes.ts:1427-1431`; ADR-010): other agents use it.
+agent delete (`routes.ts:1455`; ADR-010): other agents use it.
 Leave the registry alone; an admin removes an entry only when the volume
 itself is going away.
 

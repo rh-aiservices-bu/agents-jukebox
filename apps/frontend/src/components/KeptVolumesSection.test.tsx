@@ -1,8 +1,8 @@
 // #143 — the kept-volumes panel: loading, the empty caveat, rows (owner and
 // admin mode), the confirm-and-purge flow with its 404-as-already-purged and
-// 502-keeps-the-row outcomes, the error + Retry state and the admin
-// truncation notice. The section owns its data; every test stubs the fetch
-// through `stubApi` (no real network, no Keycloak).
+// 502-keeps-the-row outcomes, the error + Retry state and the truncation
+// notice in both modes (#251). The section owns its data; every test stubs
+// the fetch through `stubApi` (no real network, no Keycloak).
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider, useNotifications } from '../contexts/NotificationContext';
@@ -75,6 +75,18 @@ describe('KeptVolumesSection', () => {
     renderSection('admin');
     expect(await screen.findByText('someone-else-sub')).toBeInTheDocument();
     expect(screen.getByText(/more exist than fit in one list/)).toBeInTheDocument();
+  });
+
+  it('owner mode honours truncated with the same visible notice (#251)', async () => {
+    stubApi({
+      'GET /api/kept-volumes': {
+        status: 200,
+        body: { volumes: [makeKeptVolume()], truncated: true },
+      },
+    });
+    renderSection('owner');
+    expect(await screen.findByText(/more exist than fit in one list/)).toBeInTheDocument();
+    expect(screen.getByText('Kept-volume list truncated')).toBeInTheDocument();
   });
 
   it('purge confirms, DELETEs by name, drops the row and toasts', async () => {

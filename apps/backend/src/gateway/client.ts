@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import {
   type ConnectOptions,
   clientCredentials,
@@ -56,6 +55,7 @@ export {
 
 import type { NetworkPolicyRule } from '@agents-jukebox/shared';
 import type { BackendConfig } from '../config.js';
+import { readSecretFileAt } from '../db/connection.js';
 import { type AgentPolicy, composeAgentPolicy } from '../policy/filesystem.js';
 /**
  * Raw-path restart policy. The raw createSandbox request field is the numeric
@@ -1099,6 +1099,14 @@ export interface GatewayClient {
   startSandbox(name: string, requestId: string): Promise<void>;
 }
 
+/** The lazy per-exchange gateway client-secret read (invariant 6: the env
+ * carries a PATH, not the material). The shared trimming reader matches the
+ * DB-password/session-key behavior, so a hand-made Secret with a trailing
+ * newline cannot become `invalid_client`. Exported for the unit test. */
+export function oidcClientSecretSupplier(secretPath: string): () => string {
+  return () => readSecretFileAt(secretPath, 'OIDC_CLIENT_SECRET_PATH');
+}
+
 /**
  * The single runtime-SDK integration point (ADR-006, invariant 3).
  * `OpenShellClient.connect` is lazy — no network request until the first
@@ -1140,7 +1148,7 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       issuer: config.oidcIssuer,
       clientId: oidcClientId,
       audience: config.oidcAudience,
-      clientSecret: () => readFileSync(oidcClientSecretPath, 'utf8'),
+      clientSecret: oidcClientSecretSupplier(oidcClientSecretPath),
     });
   }
   const client = await OpenShellClient.connect(options);

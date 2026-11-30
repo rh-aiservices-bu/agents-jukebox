@@ -238,6 +238,49 @@ describeWithDatabase('shared registry store (integration)', () => {
     });
   });
 
+  // #209 — every registry listing honours its LIMIT: with two rows and
+  // limit 1 the answer is exactly one row, and the default cap leaves the
+  // full (admin-bounded) list intact.
+  it('#209: each listing honours its limit', async () => {
+    await withSchema(async (pool) => {
+      await insertSharedProvider(pool, PROVIDER);
+      await insertSharedProvider(pool, {
+        ...PROVIDER,
+        providerName: 'any-profile',
+        displayName: 'Any shared',
+        harness: null,
+      });
+      await insertSharedVolume(pool, {
+        pvcName: 'team-data',
+        displayName: 'Team data',
+        description: '',
+        createdBy: 'admin-sub',
+      });
+      await insertSharedVolume(pool, {
+        pvcName: 'team-data-2',
+        displayName: 'Team data 2',
+        description: '',
+        createdBy: 'admin-sub',
+      });
+
+      expect(await listSharedProviders(pool, 1)).toHaveLength(1);
+      expect(await listSharedProviders(pool)).toHaveLength(2);
+      expect(await listSharedVolumesWithUsage(pool, 1)).toHaveLength(1);
+      expect(await listSharedVolumesWithUsage(pool)).toHaveLength(2);
+      expect(await listSharedVolumesForUser(pool, 1)).toHaveLength(1);
+      expect(await listSharedVolumesForUser(pool)).toHaveLength(2);
+
+      const attaching = await createTestAgent(pool, null);
+      await replaceAgentSharedProviders(pool, attaching, ['m8-ccbox-claude-maas', 'any-profile']);
+      expect(await listAttachedSharedProviders(pool, attaching, 1)).toHaveLength(1);
+      expect(await listAttachedSharedProviders(pool, attaching)).toHaveLength(2);
+
+      const empty = await createTestAgent(pool, null);
+      expect(await listAvailableSharedProviders(pool, empty, 'ccbox', 1)).toHaveLength(1);
+      expect(await listAvailableSharedProviders(pool, empty, 'ccbox')).toHaveLength(2);
+    });
+  });
+
   // #92 r1 M6 — the guarded volume delete locks the registry row FOR
   // UPDATE inside a transaction; the shared-mode create holds FOR SHARE on
   // the same row until its insert commits. Pin the two directions:

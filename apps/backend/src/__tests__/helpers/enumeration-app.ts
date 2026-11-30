@@ -9,7 +9,12 @@
 import type { FastifyInstance } from 'fastify';
 import { createAgentAccess } from '../../agents/index.js';
 import { createApp } from '../../app.js';
-import { type BackendConfig, DEFAULT_HARNESS_CATALOG, DEFAULT_PROVIDERS } from '../../config.js';
+import {
+  type BackendConfig,
+  DEFAULT_HARNESS_CATALOG,
+  DEFAULT_PROVIDERS,
+  DEFAULT_STATIC_DIR,
+} from '../../config.js';
 import type { GatewayClient } from '../../gateway/client.js';
 import {
   createFakeAgentRuntime,
@@ -41,6 +46,7 @@ export function stubConfig(): BackendConfig {
     clientKey: Buffer.alloc(0),
     workspace: 'default',
     sharedEnvConfigMap: 'agents-jukebox-shared-env',
+    staticDir: DEFAULT_STATIC_DIR,
     harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },
     networkGlobalAllow: ['*'],

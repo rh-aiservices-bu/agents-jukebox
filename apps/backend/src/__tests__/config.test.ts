@@ -1,6 +1,6 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -393,5 +393,16 @@ describe('resolveStaticDir', () => {
 
   it('an empty or whitespace-only STATIC_DIR falls back to the default', () => {
     expect(resolveStaticDir({ STATIC_DIR: '  ' })).toBe(DEFAULT_STATIC_DIR);
+  });
+
+  it('a relative STATIC_DIR resolves against cwd (no absolute-path abort)', () => {
+    expect(resolveStaticDir({ STATIC_DIR: 'apps/frontend/dist' })).toBe(
+      resolve('apps/frontend/dist'),
+    );
+  });
+
+  it('loadConfig exposes staticDir: the default and the resolved override', async () => {
+    expect((await loadWith({})).staticDir).toBe(DEFAULT_STATIC_DIR);
+    expect((await loadWith({ STATIC_DIR: 'srv/spa' })).staticDir).toBe(resolve('srv/spa'));
   });
 });

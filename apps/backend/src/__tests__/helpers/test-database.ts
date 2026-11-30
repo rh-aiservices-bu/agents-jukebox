@@ -37,9 +37,14 @@ export async function createTestSchema(): Promise<TestSchema> {
       return pool;
     },
     async drop(): Promise<void> {
-      await Promise.all(pools.map((pool) => pool.end()));
-      await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
-      await admin.end();
+      try {
+        await Promise.all(pools.map((pool) => pool.end()));
+        await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+      } finally {
+        // The admin pool owns the CREATE/DROP connection; it must be closed
+        // even when a workload pool or the DROP throws.
+        await admin.end();
+      }
     },
   };
 }

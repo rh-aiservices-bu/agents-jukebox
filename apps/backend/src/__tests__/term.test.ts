@@ -10,7 +10,12 @@ import type { AgentRuntime } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import { createApp } from '../app.js';
 import type { TermTicket, TicketStore } from '../auth/tickets.js';
-import { type BackendConfig, DEFAULT_HARNESS_CATALOG, DEFAULT_PROVIDERS } from '../config.js';
+import {
+  type BackendConfig,
+  DEFAULT_HARNESS_CATALOG,
+  DEFAULT_PROVIDERS,
+  DEFAULT_STATIC_DIR,
+} from '../config.js';
 import type { AgentWithShares } from '../db/index.js';
 import type { GatewayClient, TermSessionControl, TermStreamEvent } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
@@ -407,6 +412,7 @@ function makeConfig(): BackendConfig {
     clientKey: Buffer.alloc(0),
     workspace: 'default',
     sharedEnvConfigMap: 'agents-jukebox-shared-env',
+    staticDir: DEFAULT_STATIC_DIR,
     harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },
     networkGlobalAllow: ['*'],
@@ -1530,14 +1536,14 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
     const fake = new FakeGateway({ lsExit: 0 });
     const { app, port, store, agentA } = await setupRunning(fake);
     const ticket = await mintAgentTicket(app, SHARED_USER, agentA.id);
-    await store.replaceShares(agentA.id, [], OWNER.sub);
+    await store.replaceShares(agentA.id, [], OWNER.sub, OWNER.sub);
     await expect(connect(port, `/term/${agentA.id}`, ticket)).rejects.toThrow(
       /Unexpected server response: 404/,
     );
     expect(fake.attachCalls.length).toBe(0);
 
     const ticket2 = await mintAgentTicket(app, OWNER, agentA.id);
-    await store.deleteAgent(agentA.id);
+    await store.deleteAgent(agentA.id, OWNER.sub);
     await expect(connect(port, `/term/${agentA.id}`, ticket2)).rejects.toThrow(
       /Unexpected server response: 404/,
     );
@@ -2039,7 +2045,7 @@ describe('term bridge /term/:agentId (per-agent, #81)', () => {
       const sharedTicket = await mintAgentTicket(app, SHARED_USER, agentA.id);
       const rejectingTicket = await mintAgentTicket(app, OWNER, agentA.id);
       const throwingTicket = await mintAgentTicket(app, OWNER, agentA.id);
-      await store.replaceShares(agentA.id, [], OWNER.sub);
+      await store.replaceShares(agentA.id, [], OWNER.sub, OWNER.sub);
       const originalLookup = store.getAgentWithShares;
       const servers = captureServerSockets(app);
       const clients: RawUpgrade[] = [];
@@ -2963,6 +2969,7 @@ describe('term connection caps (#184)', () => {
       agentB.id,
       [{ principalType: 'user', principal: SHARED_USER.sub }],
       STRANGER.sub,
+      STRANGER.sub,
     );
     const tA = await mintAgentTicket(app, SHARED_USER, agentA.id);
     const wsA = await connect(port, `/term/${agentA.id}`, tA);
@@ -3013,6 +3020,7 @@ describe('term connection caps (#184)', () => {
     await store.replaceShares(
       agentB.id,
       [{ principalType: 'user', principal: SHARED_USER.sub }],
+      STRANGER.sub,
       STRANGER.sub,
     );
     const tA = await mintAgentTicket(app, SHARED_USER, agentA.id);

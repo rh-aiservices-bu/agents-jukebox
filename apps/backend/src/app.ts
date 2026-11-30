@@ -42,6 +42,7 @@ import {
   type NetworkCeilingProvider,
   resolveCeiling,
 } from './policy/network-ceiling.js';
+import { registerSecurityHeaders } from './security-headers.js';
 import { registerStatic } from './static.js';
 import { createTermRevocation } from './term/revocation.js';
 import { registerTermRoutes } from './term/term.js';
@@ -197,6 +198,18 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
     // so this app-wide default changes nothing else.
     ajv: { customOptions: { removeAdditional: false } },
   });
+
+  // #266 — the console's security headers (CSP, Referrer-Policy, nosniff,
+  // X-Frame-Options) on EVERY reply: API, SPA document, /assets streams and
+  // the unified 404. Registered on the root instance before any route or
+  // plugin so no scope can be built without it (route and not-found hook
+  // lists are snapshotted at preReady — fastify lib/route.js:389-397,
+  // lib/four-oh-four.js:136-145 — and a child scope inherits the parent's
+  // hooks). onSend, not onRequest: it runs after the handler, so a route
+  // cannot drop a header, and it covers the streams @fastify/static sends.
+  // Which layer sets what: docs/architecture/deployment.md § Console
+  // security headers.
+  registerSecurityHeaders(app);
 
   await registerAuth(app, options?.auth);
 

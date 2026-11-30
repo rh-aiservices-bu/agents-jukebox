@@ -35,11 +35,23 @@ export function registerKeptVolumeRoutes(app: FastifyInstance, deps: KeptVolumeR
 
   // 1. The caller's own kept volumes — any session, no admin branch (an
   //    admin sees their own here; the admin list is route 2). Newest first.
-  app.get(
+  //    #251: the same bounded contract as route 2 — `?limit=` is
+  //    parseListLimit (default AGENTS_LIST_MAX, clamp, 400 invalid_limit);
+  //    read limit + 1 so `truncated` is exact.
+  app.get<{ Querystring: unknown }>(
     '/api/kept-volumes',
     { errorHandler: keptVolumeRouteErrorHandler },
     async (req, reply) => {
-      const body: KeptVolumeListResponse = { volumes: await store.listKeptVolumes(req.user.sub) };
+      const v = parseListLimit(req.query);
+      if (!v.ok) {
+        return reply.code(400).send(v.body);
+      }
+      const rows = await store.listKeptVolumes(req.user.sub, v.value + 1);
+      const truncated = rows.length > v.value;
+      const body: KeptVolumeListResponse = {
+        volumes: truncated ? rows.slice(0, v.value) : rows,
+        truncated,
+      };
       return reply.code(200).send(body);
     },
   );

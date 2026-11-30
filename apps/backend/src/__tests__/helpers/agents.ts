@@ -326,12 +326,12 @@ export function createMemoryAgentStore(opts?: {
       return createAgentImpl(input);
     },
 
-    async updateAgent(id, patch) {
+    async updateAgent(id, patch, ownerSub) {
       if (!AGENT_ID_PATTERN.test(id)) {
         return undefined;
       }
       const stored = byId.get(id);
-      if (stored === undefined) {
+      if (stored === undefined || stored.agent.ownerSub !== ownerSub) {
         return undefined;
       }
       if (patch.name === undefined && patch.description === undefined) {
@@ -365,23 +365,24 @@ export function createMemoryAgentStore(opts?: {
       return { ...stored.agent };
     },
 
-    async deleteAgent(id) {
+    async deleteAgent(id, ownerSub) {
       if (!AGENT_ID_PATTERN.test(id)) {
         return false;
       }
       const stored = byId.get(id);
+      if (stored === undefined || stored.agent.ownerSub !== ownerSub) {
+        return false;
+      }
       const existed = byId.delete(id);
       // #85: mirrors the ON DELETE CASCADE both config tables carry.
       configById.delete(id);
       // #201: the agent_status FK CASCADE mirror.
       agentStatusById.delete(id);
-      if (stored !== undefined) {
-        // #148 — mirrors the row-scoped unique sandbox_name: the row (and
-        // therefore its name) is gone, so a re-insert may reuse it. The one
-        // map a delete must NOT free is #143's kept-volume ledger below
-        // (that row deliberately outlives the agent).
-        bySandboxName.delete(stored.agent.sandboxName);
-      }
+      // #148 — mirrors the row-scoped unique sandbox_name: the row (and
+      // therefore its name) is gone, so a re-insert may reuse it. The one
+      // map a delete must NOT free is #143's kept-volume ledger below
+      // (that row deliberately outlives the agent).
+      bySandboxName.delete(stored.agent.sandboxName);
       if (existed) {
         const idx = insertionOrder.indexOf(id);
         if (idx !== -1) insertionOrder.splice(idx, 1);
@@ -420,12 +421,13 @@ export function createMemoryAgentStore(opts?: {
       });
     },
 
-    async listKeptVolumes(ownerSub) {
+    async listKeptVolumes(ownerSub, limit) {
       return [...keptVolumes.values()]
         .filter((row) => row.ownerSub === ownerSub)
         .sort((a, b) =>
           a.keptAt === b.keptAt ? (a.pvcName < b.pvcName ? -1 : 1) : a.keptAt < b.keptAt ? 1 : -1,
         )
+        .slice(0, limit)
         .map((row) => ({ ...row }));
     },
 
@@ -461,15 +463,12 @@ export function createMemoryAgentStore(opts?: {
       return { ...stored.agent };
     },
 
-    async replaceShares(agentId, grants, grantedBy) {
+    async replaceShares(agentId, grants, grantedBy, ownerSub) {
       if (!AGENT_ID_PATTERN.test(agentId)) {
         throw new Error('replaceShares: invalid agent id');
       }
       const stored = byId.get(agentId);
-      if (stored === undefined) {
-        if (grants.length === 0) {
-          return [];
-        }
+      if (stored === undefined || stored.agent.ownerSub !== ownerSub) {
         throw new AgentNotFoundError();
       }
       const wanted = new Map<
@@ -1076,6 +1075,7 @@ export async function seedAgentFixture(
       { principalType: 'user', principal: SHARED_USER.sub },
       { principalType: 'group', principal: '/team-a' },
     ],
+    OWNER.sub,
     OWNER.sub,
   );
   const agentB = await store.createAgent({

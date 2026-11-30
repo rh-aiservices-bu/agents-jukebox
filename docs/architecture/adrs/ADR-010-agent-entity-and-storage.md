@@ -9,6 +9,8 @@ ADR-003 · live-verified in M8 (plan item 8.4, 2026-10-23)
   3 s TTL status sweep, not a live count
 · amended 2026-11-27 (#262): presence never reads `default_command`; the
   pane-command annotation is retired
+· amended 2026-11-30 (#256): the console's PVC writes are admission-guarded
+  (a chart-shipped ValidatingAdmissionPolicy), not RBAC-scoped
 
 ## Context
 
@@ -144,6 +146,9 @@ Option 2.
 > `agent-<uuid>` name, but the namespace also holds the gateway's and
 > the database's own PVCs. Volume creation is now bounded (#139, see
 > the amendment below).
+> **Superseded (2026-11-30, #256):** the write half of this note no longer
+> stands — admission, not RBAC, is the write boundary (see the amendment at
+> the end of this file); the namespace-wide `get` remains.
 > Separately: `read_write: ['/sandbox']` in the per-sandbox policy grants
 > the whole image tree under `/sandbox`, not just the agent-home and
 > shared mounts — deliberate for Phase 3 (the container is the agent's
@@ -512,3 +517,55 @@ as an `argv[0]` by the read path, so the comparison could never match;
 the tmux capture still carries the field for the `shell_panes`
 diagnostic. No API surface changes: `harness_panes` was a backend log
 field, never a response field.
+
+## Amendment 2026-11-30 — console PVC write boundary
+
+**Context.** The #79 security note above (and #256) records that the console
+Role grants `get`/`create`/`delete`/`patch` on `persistentvolumeclaims`
+namespace-wide: `create` cannot be narrowed with `resourceNames`, and the
+release namespace also holds `data-<release>-postgresql-0` and the gateway's
+sandbox claims, so a compromised console — or a caller-influenced name
+reaching `delete` — could destroy the database's data volume. Names are
+dynamic (`agent-<uuid>`, `apps/backend/src/agents/volumes.ts`), so RBAC
+cannot express the boundary.
+
+**Decision.** The chart ships a cluster-scoped `ValidatingAdmissionPolicy`
+and `ValidatingAdmissionPolicyBinding` (`templates/console-pvc-guard.yaml`,
+names `<release>-<namespace>-console-pvc-guard` and `-binding` so two
+releases in two namespaces never collide), bound to the release namespace
+(`matchResources.namespaceSelector`) and to exactly this release's console
+ServiceAccount (`matchConditions` on `request.userInfo.username`). One CEL
+validation, `failurePolicy: Fail`, binding action `Deny`: every
+`CREATE`/`UPDATE`/`DELETE` of a `persistentvolumeclaim` by that
+ServiceAccount is refused unless the object is named `agent-*` and carries
+the `agents-jukebox.io/agent` label — on `DELETE` the existing object
+(`oldObject`) is checked, on create/update the submitted one (`object`),
+which is why the `deleteData=false` orphan relabel (it keeps the agent
+label) still passes. The Role is deliberately unchanged: the verbs stay
+(admission is the boundary, and `create` cannot be name-scoped in RBAC),
+`get` stays namespace-wide, and no value or toggle exists — the guard is
+unconditional, so the chart requires Kubernetes ≥ 1.30
+(`admissionregistration.k8s.io/v1` GA; `docs/architecture/deployment.md`
+§ Prerequisites).
+
+**Consequences.** The console keeps working unchanged: the backend already
+guards every write by exact `agent-<uuid>` name
+(`apps/backend/src/agents/volumes.ts`), `orphan` keeps the agent label, and
+the admin shared-volume delete removes only a registry row. The database's
+and the gateway's PVCs are now unreachable for the console ServiceAccount
+even with a compromised console, and admins, operators and the gateway's
+controllers are untouched (the policy matches only that one ServiceAccount).
+Residuals: namespace-wide `get` (PVC metadata remains readable — dynamic
+agent names plus the shared-volume registration cannot be name-scoped, and
+`list` stays ungranted), and a PVC written by this ServiceAccount outside
+the backend's shape would be refused (there is no such path). A CEL type
+error does not fail the install — the policy is stored and enforced
+(`failurePolicy: Fail`), so the operator reads back
+`status.typeChecking.expressionWarnings` after every install/upgrade and,
+if it is non-empty, corrects the expression or removes the two objects
+before re-installing (`docs/architecture/deployment.md`, § Console
+release — `console`, subsection "PVC write boundary — read back the type
+check").
+Invariants 2, 4 and 8 are unaffected: per-sandbox filesystem policies,
+authentication and backend authorization are untouched, and the guard is
+defence in depth behind them.

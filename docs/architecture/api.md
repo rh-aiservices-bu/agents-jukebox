@@ -703,24 +703,34 @@ sub, newest first. An admin sees their own rows here too; the cross-owner
 list is `GET /api/admin/kept-volumes`.
 
 Success: 200 `KeptVolumeListResponse` (`packages/shared/src/agents.ts`):
-`{ volumes: KeptVolume[] }` — each `{ pvcName, agentId, agentName,
-ownerSub, keptAt }`. `agentName` is the name the agent had at deletion (a
-label, not a key); there is no size. Volumes kept before this version
-have no ledger row and are not listed. A volume whose PVC was deleted out
-of band keeps its row, stays listed and holds a slot until purged;
-purging frees the slot without touching a PVC.
+`{ volumes: KeptVolume[], truncated }` — each volume `{ pvcName, agentId,
+agentName, ownerSub, keptAt }`. `agentName` is the name the agent had at
+deletion (a label, not a key); there is no size. Volumes kept before this
+version have no ledger row and are not listed. A volume whose PVC was
+deleted out of band keeps its row, stays listed and holds a slot until
+purged; purging frees the slot without touching a PVC.
 
-Errors: 401; 500.
+`?limit=` goes through the shared list parser (default and clamp
+`AGENTS_LIST_MAX` = 500; anything that is not a positive integer → 400
+`invalid_limit`); the route reads `limit + 1` rows so `truncated` is exact
+— `truncated: true` means more of the caller's rows exist than fit in this
+list, and the owner page shows that notice instead of a silent cut. There
+is NO offset or cursor — a second page is never fetchable; the cap is a
+load bound, not a browsing surface (#251).
+
+Errors: 401; 400 `invalid_limit`; 500.
 
 ### `DELETE /api/kept-volumes/:pvcName` (#143)
 
 Who: the row's owner or an administrator — the target is a LEDGER ROW, not
 an agent, so `loadAgentForUser` does not apply. The `:pvcName` must be a
 canonical `agent-<uuid>` name; the route refuses anything else before any
-database or Kubernetes call, and `volumes.remove`'s own
-`assertAgentVolumeName` is the second (and only remaining) barrier between
-a stored string and a namespace-wide PVC `DELETE`. The console Role has no
-PVC `list` and this route never gains one.
+database or Kubernetes call, `volumes.remove`'s own
+`assertAgentVolumeName` is the second barrier between a stored string and a
+PVC `DELETE`, and the chart's `console-pvc-guard` ValidatingAdmissionPolicy
+(#256) is the third: it refuses any PVC write by the console ServiceAccount
+that is not an `agent-` name carrying the `agents-jukebox.io/agent` label.
+The console Role has no PVC `list` and this route never gains one.
 
 Order: the PVC is deleted first (through the same primitive the agent
 delete uses), then the ledger row. A Kubernetes failure keeps the row and
@@ -1123,7 +1133,9 @@ attached shared providers as `SharedProviderSummary[]` (`providerName`,
 `displayName`, `harness` (null = any harness), `hosts`, `envVar` — names
 and hostnames only, never a value); `available` — registered ∧
 harness-compatible ∧ not already attached, so an attach picker never
-lists an attached row. Both ordered by provider name.
+lists an attached row. Both ordered by provider name and capped at
+`SHARED_REGISTRY_LIST_MAX` = 100 rows (#209 — the registry listings' hard
+cap, no pagination).
 
 Errors: 401; 404 `agent_not_found`; 503 `shared_registry_unavailable`
 (the registries are not wired in this deployment); 500.
@@ -1178,7 +1190,8 @@ Who: any session (the global gate only; no `requireAdmin` — the
 Success: 200 `SharedVolumeSummary[]`
 (`packages/shared/src/shared-registry.ts`): `{ pvcName, displayName,
 description }`, display-name order — the summary projection only, no
-`createdBy`/`createdAt`.
+`createdBy`/`createdAt`. At most `SHARED_REGISTRY_LIST_MAX` = 100 rows
+(#209 — the registry listing's hard cap, no pagination).
 
 Errors: 401; 503 `shared_registry_unavailable`; 500.
 
@@ -1544,7 +1557,8 @@ the platform profile its hosts and envVar are validated against),
 only, unique), `harness` (null = any harness), `hosts` (exact lowercase
 hostnames), `envVar` (the credential env-var NAME — never a value),
 `createdBy` (the registering admin's Keycloak sub) and `createdAt` (ISO).
-Display-name order.
+Display-name order, at most `SHARED_REGISTRY_LIST_MAX` = 100 rows (#209 —
+the registry listings' hard cap, no pagination).
 
 Errors: 401; 403 `forbidden`; 500.
 
@@ -1565,6 +1579,13 @@ profile matches the instance's type — the instance is listed but
 unregistrable, with the POST refusing 409 `shared_provider_unknown`)
 and `registered`. Hosts and env-var names are not secret (ADR-012); no
 credential value exists anywhere in `ProfileLive`.
+
+Platform-profile metadata (`type`, `displayName`, `category`, `hosts`,
+`envVars`, `profileFound`) is read through a 30 s single-flight cache
+(#208): a profile imported within the window can show
+`profileFound: false` for up to 30 s, and concurrent loads share one
+gateway read. Registration still re-validates against the live instance,
+and a successful registration drops the cached listing.
 
 Errors: 401; 403 `forbidden`; 500 (a gateway failure — honest: the POST
 re-validates against the live instance, fail-safe).
@@ -1629,7 +1650,9 @@ Who: administrator. Every shared-volume registry row plus its usage.
 Success: 200 `SharedVolumeWithUsage[]`: the `SharedVolume` row
 (`pvcName`, `displayName`, `description`, `createdBy`, `createdAt`) plus
 `attachedAgents` (how many agents have this claim as their
-`shared_volume_name`). Display-name order.
+`shared_volume_name`). Display-name order, at most
+`SHARED_REGISTRY_LIST_MAX` = 100 rows (#209 — the registry listings' hard
+cap, no pagination).
 
 Errors: 401; 403 `forbidden`; 500.
 

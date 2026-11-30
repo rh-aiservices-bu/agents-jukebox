@@ -874,7 +874,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
             );
         }
         await store
-          .deleteAgent(id)
+          .deleteAgent(id, req.user.sub)
           .catch((e) => req.log.error({ agentId: id, err: e }, 'agent row rollback failed'));
         if (quota) {
           return reply.code(507).send(STORAGE_QUOTA_EXCEEDED);
@@ -1017,11 +1017,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         return reply.code(400).send(v.body);
       }
       try {
-        // TOCTOU note: the row is looked up again by id only (no owner_sub
-        // in the WHERE). Safe today because ids are server-generated UUIDs
-        // (no reuse) and ownership never transfers between the lookup above
-        // and this write; revisit if either changes (#78 security review).
-        const agent = await store.updateAgent(req.params.id, v.value);
+        // #133 — the write is owner-scoped: the loaded row's ownerSub rides
+        // the UPDATE's WHERE, so a row whose ownership changed after the
+        // authorization read answers the same 404 as a vanished row.
+        const agent = await store.updateAgent(req.params.id, v.value, lookup.agent.ownerSub);
         if (agent === undefined) {
           return reply.code(404).send(AGENT_NOT_FOUND);
         }
@@ -1179,11 +1178,12 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           // →stop leaves a real, applied row at config_version 0), which the
           // version gate would wrongly exclude.
           const before = await store.getConfig(req.params.id);
-          // TOCTOU note: same assumption as the PATCH/DELETE handlers above
-          // (the stamp gate below re-reads the row immediately before the
-          // write — the cheap first-line guard — and the conditional write
-          // (issue #169) stamps only the version this request wrote,
-          // closing the residual window).
+          // TOCTOU note: this config write is still keyed by id only (#133
+          // scoped the PATCH/DELETE/shares writes, not this one); the stamp
+          // gate below re-reads the row immediately before the write — the
+          // cheap first-line guard — and the conditional write (issue #169)
+          // stamps only the version this request wrote, closing the residual
+          // window.
           const config = await store.replaceConfig(req.params.id, v.value);
           if (config === undefined) {
             return reply.code(404).send(AGENT_NOT_FOUND);
@@ -1330,8 +1330,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // span holds the per-agent lock, so it cannot interleave a
       // start/recreate/config PUT on the same agent. Authorization already
       // ran above (ADR-011 order preserved); the in-lock re-check below is
-      // an existence liveness check, NOT an auth re-run (ownership cannot
-      // change mid-request: server-generated UUIDs, no ownership transfer).
+      // an existence liveness check, NOT an auth re-run (a mid-request
+      // ownership change is refused by the owner-scoped row write itself,
+      // #133).
       try {
         return await withAgentLock(req.params.id, lockWaitMs, async () => {
           // Mandatory in-lock re-check (#179) — unchanged.
@@ -1507,9 +1508,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
               throw err; // → agentRouteErrorHandler: 500 `internal`, no leak
             }
           }
-          // TOCTOU note: deleted by id only — same assumption as the PATCH
-          // handler above (server-generated UUIDs, no ownership transfer).
-          const deleted = await store.deleteAgent(req.params.id);
+          // #133 — the row DELETE is owner-scoped: the pre-lock row's ownerSub
+          // rides the WHERE, so a row whose ownership changed after the
+          // authorization read (or vanished) answers the same 404.
+          const deleted = await store.deleteAgent(req.params.id, lookup.agent.ownerSub);
           if (!deleted) {
             return reply.code(404).send(AGENT_NOT_FOUND);
           }
@@ -1557,8 +1559,15 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         return reply.code(400).send(v.body);
       }
       try {
-        // TOCTOU note: same assumption as the PATCH/DELETE handlers above.
-        const shares = await store.replaceShares(req.params.id, v.value, req.user.sub);
+        // #133 — owner-scoped: the loaded row's ownerSub gates the share
+        // DELETE and INSERT in one statement; a mismatch is the
+        // AgentNotFoundError mapped to the 404 below.
+        const shares = await store.replaceShares(
+          req.params.id,
+          v.value,
+          req.user.sub,
+          lookup.agent.ownerSub,
+        );
         // #150 — every attached socket the new list no longer authorizes is
         // re-decided against a fresh row and closed with 4403 before this
         // response; a re-check failure logs one warn and leaves them
