@@ -1176,3 +1176,118 @@ describe('/api/admin/network-policy (#91)', () => {
     }
   });
 });
+
+describe('#113 exposed-service pair validation', () => {
+  it.each([['My Service!'], ['UPPER'], ['-x'], ['a'.repeat(64)]])(
+    'rejects the service name %s with 400 invalid_service_name',
+    async (serviceName) => {
+      const res = await withSession(
+        ctx.app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: '/api/admin/harnesses/ccbox',
+        payload: { exposedPort: 3000, serviceName },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'invalid_service_name');
+    },
+  );
+
+  it('a port without a name is a 400 on create and on the merged-row PUT', async () => {
+    const created = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'POST',
+      url: '/api/admin/harnesses',
+      payload: { ...VALID_CREATE, key: 'cxbox', exposedPort: 3000 },
+    });
+    // The boot seed owns ccbox..ompbox, so POST is a 409 for a seeded key;
+    // delete first so the create branch is reachable.
+    expect([400, 409]).toContain(created.statusCode);
+    const deleted = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ method: 'DELETE', url: '/api/admin/harnesses/cxbox' });
+    expect(deleted.statusCode).toBe(204);
+    const retried = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'POST',
+      url: '/api/admin/harnesses',
+      payload: { ...VALID_CREATE, key: 'cxbox', exposedPort: 3000 },
+    });
+    expect(retried.statusCode).toBe(400);
+    expectErrorBody(retried.json(), 'invalid_service_name');
+
+    const put = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { exposedPort: 8080 },
+    });
+    expect(put.statusCode).toBe(400);
+    expectErrorBody(put.json(), 'invalid_service_name');
+  });
+
+  it('a name without a port is stored and unused', async () => {
+    const res = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { serviceName: 'ok-name' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ exposedPort: null, serviceName: 'ok-name' });
+  });
+
+  it('the merged-row PUT refuses clearing the name of a row that keeps its port', async () => {
+    const seeded = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { exposedPort: 3000, serviceName: 'web' },
+    });
+    expect(seeded.statusCode).toBe(200);
+    const cleared = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { serviceName: null },
+    });
+    expect(cleared.statusCode).toBe(400);
+    expectErrorBody(cleared.json(), 'invalid_service_name');
+  });
+
+  it('the merged-row PUT keeps an existing name when only the port is set', async () => {
+    const named = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { serviceName: 'ok-name' },
+    });
+    expect(named.statusCode).toBe(200);
+    const ported = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { exposedPort: 8080 },
+    });
+    expect(ported.statusCode).toBe(200);
+    expect(ported.json()).toMatchObject({ exposedPort: 8080, serviceName: 'ok-name' });
+  });
+});

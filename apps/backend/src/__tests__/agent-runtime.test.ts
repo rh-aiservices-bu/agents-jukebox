@@ -13,7 +13,7 @@ import type {
 } from '@agents-jukebox/shared';
 import { agentSandboxName, HARNESS_BINARIES, parseImagePin } from '@agents-jukebox/shared';
 import { SdkError } from '@ai-openshell/sdk';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, type Mock, vi } from 'vitest';
 import { loadAgentLockConfig, withAgentLock } from '../agents/agent-lock.js';
 import type { AgentRuntime, AgentRuntimeGateway } from '../agents/runtime.js';
 import {
@@ -391,6 +391,8 @@ function makeRuntimeDeps(opts?: {
   // #148 — the injected warn sink; absent = the production `console.warn`
   // default, which the ten console-spy cases in this file prove.
   warn?: (message: string) => void;
+  // #113 — the exposure instance seam (index.ts's one shared object).
+  appExposure?: { ensure: Mock; forget: Mock };
 }) {
   const gateway = makeGateway(opts?.gateway);
   const bumpGeneration =
@@ -465,6 +467,7 @@ function makeRuntimeDeps(opts?: {
     lockWaitMs: opts?.lockWaitMs ?? 5_000,
     ...(opts?.statusMapCacheMs !== undefined ? { statusMapCacheMs: opts.statusMapCacheMs } : {}),
     ...(opts?.warn !== undefined ? { warn: opts.warn } : {}),
+    ...(opts?.appExposure !== undefined ? { appExposure: opts.appExposure } : {}),
   });
   // #179 — record the agent each locked public method receives so the
   // default getAgentWithShares re-read mirrors the caller's row (the
@@ -2723,5 +2726,128 @@ describe('per-agent lifecycle serialization (#179)', () => {
     expect(() => loadAgentLockConfig({ AGENT_LOCK_WAIT_TIMEOUT_MS: 'abc' })).toThrow(
       /AGENT_LOCK_WAIT_TIMEOUT_MS/,
     );
+  });
+});
+
+describe('#113 exposure lifecycle wiring', () => {
+  function exposureRow(over: Partial<HarnessCatalogEntry> = {}): HarnessCatalogEntry {
+    return { ...makeCatalogRow('ccbox'), exposedPort: 3000, serviceName: 'web', ...over };
+  }
+
+  function exposureSeam(): { ensure: Mock; forget: Mock } {
+    return { ensure: vi.fn(async () => undefined), forget: vi.fn() };
+  }
+
+  it('start composes the inline exposure from the catalog row and warms it after the lock', async () => {
+    const created = vi.fn(async () => ({ sandboxId: 'sbx-1' }));
+    const seam = exposureSeam();
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: created,
+        getSandbox: vi.fn(async () => {
+          throw new SdkError('not_found', 'no sandbox');
+        }),
+      },
+      getHarness: vi.fn(async () => exposureRow()),
+      appExposure: seam,
+    });
+
+    await expect(runtime.start(makeAgent())).resolves.toBe('starting');
+    expect(gatewayCall(gateway).spec.serviceExposures).toEqual([
+      { service: 'web', targetPort: 3000, authorizationMode: 1 },
+    ]);
+    await vi.waitFor(() => expect(seam.ensure).toHaveBeenCalledTimes(1));
+    expect(seam.ensure.mock.calls[0]?.[0]).toMatchObject({ id: AGENT_ID });
+  });
+
+  it('a row without the pair composes no serviceExposures (the warm-up no-ops inside the instance)', async () => {
+    const seam = exposureSeam();
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          throw new SdkError('not_found', 'no sandbox');
+        }),
+      },
+      getHarness: vi.fn(async () => makeCatalogRow('ccbox')),
+      appExposure: seam,
+    });
+    await runtime.start(makeAgent());
+    expect(gatewayCall(gateway).spec).not.toHaveProperty('serviceExposures');
+    await vi.waitFor(() => expect(seam.ensure).toHaveBeenCalledTimes(1));
+  });
+
+  it('recreate forgets the cached decision BEFORE the delete, keeps the exposure and re-warms', async () => {
+    const order: string[] = [];
+    const seam = {
+      ensure: vi.fn(async () => {
+        order.push('ensure');
+        return undefined;
+      }),
+      forget: vi.fn(() => {
+        order.push('forget');
+      }),
+    };
+    const { runtime, gateway, bumpGeneration } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'stopped' })),
+        deleteAndWait: vi.fn(async () => {
+          order.push('delete');
+        }),
+      },
+      getHarness: vi.fn(async () => exposureRow()),
+      appExposure: seam,
+    });
+
+    const result = await runtime.recreate(makeAgent());
+    expect(result.status).toBe('starting');
+    expect(bumpGeneration).toHaveBeenCalledWith(AGENT_ID);
+    expect(order[0]).toBe('forget');
+    expect(order).toContain('delete');
+    expect(gatewayCall(gateway).spec.serviceExposures).toEqual([
+      { service: 'web', targetPort: 3000, authorizationMode: 1 },
+    ]);
+    await vi.waitFor(() => expect(seam.ensure).toHaveBeenCalledTimes(1));
+  });
+
+  it('stop and remove forget the cached decision', async () => {
+    const seam = exposureSeam();
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+      },
+      appExposure: seam,
+    });
+    await runtime.stop(makeAgent());
+    await runtime.remove(makeAgent());
+    expect(seam.forget).toHaveBeenCalledWith(AGENT_ID);
+    expect(seam.forget).toHaveBeenCalledTimes(2);
+  });
+
+  it('M7: a create that fails after the gateway persisted the sandbox is adopted by the next start, never re-created', async () => {
+    let exists = false;
+    const created = vi.fn(async () => {
+      exists = true;
+      // The gateway registered the sandbox, then the create RPC failed.
+      throw new SdkError('rpc', 'admission failed after persist');
+    });
+    const seam = exposureSeam();
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: created,
+        getSandbox: vi.fn(async () => {
+          if (!exists) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ phase: 'ready' });
+        }),
+      },
+      getHarness: vi.fn(async () => exposureRow()),
+      appExposure: seam,
+    });
+
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+    });
+    await expect(runtime.start(makeAgent())).resolves.toBe('running');
+    expect(created).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(seam.ensure).toHaveBeenCalledTimes(1));
   });
 });

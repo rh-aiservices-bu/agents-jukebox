@@ -8887,3 +8887,63 @@ describe('#194 audit lines', () => {
     }
   });
 });
+
+describe('#113 appPath is server-owned', () => {
+  it('the detail route answers appPath null when the harness declares no exposure', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toHaveProperty('appPath', null);
+  });
+
+  it('the detail route answers /apps/<id>/ when the row declares the pair', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', { exposedPort: 3000, serviceName: 'web' });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().appPath).toBe(`/apps/${ctx.agentA.id}/`);
+  });
+
+  it('the list route leaves appPath absent (deliberate: detail only)', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', { exposedPort: 3000, serviceName: 'web' });
+    const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { agents: Array<Record<string, unknown>> };
+    const agent = body.agents.find((entry) => entry.id === ctx.agentA.id);
+    expect(agent).toBeDefined();
+    expect(agent).not.toHaveProperty('appPath');
+  });
+
+  it.each([
+    ['PATCH', 'PATCH'],
+    ['start', 'POST'],
+    ['stop', 'POST'],
+    ['recreate', 'POST'],
+  ] as const)('%s omits appPath (the other five toAgentDetail sites)', async (action, method) => {
+    await ctx.harnessStore.updateHarness('ccbox', { exposedPort: 3000, serviceName: 'web' });
+    const url =
+      action === 'PATCH'
+        ? `/api/agents/${ctx.agentA.id}`
+        : `/api/agents/${ctx.agentA.id}/${action}`;
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method,
+      url,
+      payload: action === 'PATCH' ? { description: 'renamed' } : {},
+    });
+    expect([200, 202]).toContain(res.statusCode);
+    expect(res.json()).not.toHaveProperty('appPath');
+  });
+});
