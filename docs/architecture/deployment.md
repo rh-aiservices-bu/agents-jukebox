@@ -308,9 +308,9 @@ Gateway requirements and facts:
   console needs its existing gateway CA and nothing new.
 - **Gateway-mediated service routing must be on.** The `openshell-0.1.10`
   chart ships `gatewayConfig."openshell.gateway".enable_gateway_service_routing:
-  false` for Kubernetes, and with it off an exposed service has an **empty**
-  `applicationUrl`: the console answers `503 app_unavailable` and never
-  dials (the gateway itself says "No public URL is configured for this
+  false` for Kubernetes, and with it off an exposed service has **no routed
+  address** at all (the console answers `503 app_unavailable` and never
+  dials; the gateway itself says "No public URL is configured for this
   service"). `infra/dev-install` sets it to `true` in both gateway-values
   branches; an install created before that setting must converge the gateway
   release once (`install.sh oidc-enable`). The chart's other documented
@@ -329,6 +329,19 @@ Gateway requirements and facts:
   first start. A catalog row that predates the bound (20–63 characters)
   declares no exposure — the agent page simply offers no app — instead of a
   start that fails with a constant `502`.
+- **Address resolution (#321).** With routing on, the service host is taken
+  from `applicationUrl` when the gateway has a public application address,
+  else from `url`, else from `gatewayUrl` — the proto's documented
+  preference order. On gateway 0.1.10 with `enable_gateway_service_routing`
+  and no public application address configured, `applicationUrl` is **empty
+  by design** and the routed host (e.g.
+  `default--<sandbox>--<service>.openshell.localhost`) arrives in
+  `url`/`gatewayUrl`; reading only `applicationUrl` made every exposure
+  unusable (`503 app_unavailable`). A candidate whose hostname is the
+  console's configured gateway address (the `domain: false` shape) is never
+  used — dialling it would loop back into the gateway. The console always
+  dials the gateway's own port; the resolved address's port is informational
+  only.
 - A deployment that **changes the gateway service domain** must add that
   domain to the gateway server certificate's SANs (the chart's
   `pkiInitJob.serverDnsNames`, and the same wildcard shape); otherwise every

@@ -200,7 +200,7 @@ describe('decide', () => {
     expect(warn).toHaveBeenCalledTimes(1);
   });
 
-  it('an endpoint without a usable applicationUrl is unusable_endpoint', async () => {
+  it('an endpoint without a usable address is unusable_endpoint', async () => {
     const { exposure, warn } = makeExposure({
       listServices: async () => [endpoint({ hostname: '' })],
     });

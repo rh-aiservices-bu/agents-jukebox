@@ -96,7 +96,7 @@ export const SERVICE_AUTHORIZATION_STRIP = ServiceAuthorizationMode.STRIP;
 
 /**
  * #113 — one exposed sandbox service, projected structurally (no
- * `$typeName`). `hostname` is the `applicationUrl` HOSTNAME only — never
+ * `$typeName`). `hostname` is the resolved service HOSTNAME only — never
  * `host` (hostname:port): TLS SNI and the routing `Host` header are bare
  * hostnames, and the TCP port always comes from `config.gateway`.
  * `sandboxId` is the ownership key; `''` is never usable.
@@ -107,9 +107,9 @@ export interface ServiceEndpointView {
   /** Service name within the sandbox ('' = the unnamed endpoint). */
   name: string;
   targetPort: number;
-  /** `applicationUrl` hostname only — NEVER `host`. */
+  /** Resolved service hostname only — NEVER `host`, NEVER the gateway's own host (#321). */
   hostname: string;
-  /** `applicationUrl` port, informational; the TCP port is always config.gateway's. */
+  /** Resolved address port, informational; the TCP port is always config.gateway's. */
   port: number | null;
 }
 
@@ -327,30 +327,51 @@ function mapSandboxSummary(sandbox: Sandbox): SandboxSummary {
   return summary;
 }
 
-/** #113 — raw `ServiceEndpointResponse` (openshell_pb.d.ts:2744-2768)
+/** #113/#321 — raw `ServiceEndpointResponse` (openshell_pb.d.ts:2744-2768)
  *  projected to the structural `ServiceEndpointView`. `undefined` when the
  *  proto's optional `endpoint` is absent (listServices skips such an entry;
  *  exposeService turns it into an unusable view the caller re-lists past).
- *  `applicationUrl` is authoritative ("Preserve its port"); `URL.host` is
- *  deliberately never used (it is hostname:port, and SNI/`Host` are bare
- *  hostnames). A missing/unparsable `applicationUrl` yields an empty
- *  hostname — NEVER a fallback to `url`/`gatewayUrl`, which for a
- *  `domain: false` endpoint is the gateway address and would 502 forever.
- *  The mapping runs OUTSIDE every fromConnect try (a mapping defect is a
- *  console bug, not a gateway failure). */
-function mapServiceEndpointView(resp: ServiceEndpointResponse): ServiceEndpointView | undefined {
+ *
+ *  Address precedence: `applicationUrl` (authoritative when configured,
+ *  "Preserve its port") → `url` ("Preferred address: application_url when
+ *  configured, otherwise gateway_url") → `gatewayUrl`. On gateway 0.1.10
+ *  with `enable_gateway_service_routing` and no public application
+ *  address, `applicationUrl` is EMPTY by design and the routed address
+ *  arrives in `url`/`gatewayUrl` (#321) — reading only `applicationUrl`
+ *  made every exposure unusable.
+ *
+ *  A candidate whose hostname is the configured gateway's own is the
+ *  `domain: false` shape (the gateway address): dialling it would loop
+ *  back into the gateway and 502 forever, so it is skipped like an
+ *  unparsable one. `URL.host` is deliberately never used (hostname:port;
+ *  SNI/`Host` are bare hostnames). The mapping runs OUTSIDE every
+ *  fromConnect try (a mapping defect is a console bug, not a gateway
+ *  failure). */
+function mapServiceEndpointView(
+  resp: ServiceEndpointResponse,
+  gatewayHostname: string,
+): ServiceEndpointView | undefined {
   const endpoint = resp.endpoint;
   if (endpoint === undefined) {
     return undefined;
   }
   let hostname = '';
   let port: number | null = null;
-  try {
-    const applicationUrl = new URL(resp.applicationUrl);
-    hostname = applicationUrl.hostname;
-    port = applicationUrl.port === '' ? null : Number(applicationUrl.port);
-  } catch {
-    // unusable — hostname stays ''
+  for (const candidate of [resp.applicationUrl, resp.url, resp.gatewayUrl]) {
+    if (candidate.length === 0) {
+      continue;
+    }
+    try {
+      const url = new URL(candidate);
+      if (url.hostname.length === 0 || url.hostname === gatewayHostname) {
+        continue;
+      }
+      hostname = url.hostname;
+      port = url.port === '' ? null : Number(url.port);
+      break;
+    } catch {
+      // unusable candidate — try the next one
+    }
   }
   return {
     sandbox: endpoint.sandbox,
@@ -1177,9 +1198,11 @@ export interface GatewayClient {
   /**
    * #113 — raw `exposeService` (client.d.ts:542-546,`ExposeServiceRequest`
    * openshell_pb.d.ts:2492-2541): publishes one loopback HTTP service of a
-   * sandbox (`domain: true` so `applicationUrl` is populated; the numeric
-   * proto STRIP authorization, never the package-root string enum — a
-   * string serializes to NaN and the gateway silently stores STRIP).
+   * sandbox (`domain: true` requests gateway routing; on 0.1.10 with no
+   * public application address the routed host lands in `url`/`gatewayUrl`
+   * rather than `applicationUrl`, #321 — the numeric proto STRIP
+   * authorization, never the package-root string enum — a string
+   * serializes to NaN and the gateway silently stores STRIP).
    * At-most-once admission via the caller-supplied `requestId`; this is
    * NOT a lifecycle transition, so the caller passes a fresh
    * `randomUUID()` per attempt (the `detachSandboxProvider` precedent) —
@@ -1201,9 +1224,9 @@ export interface GatewayClient {
    * 2627): the bounded per-page loop is the `listSandboxes` pattern
    * (`SERVICE_LIST_MAX_PAGES`). A response entry without `endpoint` is
    * skipped (the proto marks it optional); `hostname`/`port` come from
-   * the authoritative `applicationUrl` — never `URL.host` — and a
-   * missing/unparsable `applicationUrl` marks the view unusable
-   * (`hostname: ''`) rather than falling back to the gateway address.
+   * `applicationUrl` → `url` → `gatewayUrl` (#321) — never `URL.host` —
+   * and a view with no usable candidate (or one whose host is the
+   * gateway's own) stays `hostname: ''` rather than dialling the gateway.
    */
   listServices(sandbox: string): Promise<ServiceEndpointView[]>;
 }
@@ -1262,6 +1285,17 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
   }
   const client = await OpenShellClient.connect(options);
   const workspace = config.workspace;
+  // #321 — a resolved service address must never be the gateway's own
+  // host: that is the `domain: false` shape, and dialling it would loop
+  // back into the gateway. `loadConfig` validates `config.gateway` as an
+  // https URL; the guard keeps a hand-built config harmless.
+  const gatewayHostname = (() => {
+    try {
+      return new URL(config.gateway).hostname;
+    } catch {
+      return '';
+    }
+  })();
 
   // #181 — per-call deadlines (connect CallOptions.timeoutMs → the wire
   // `Grpc-Timeout` header, protocol-grpc/request-header.js:31-33; the
@@ -2164,7 +2198,7 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         throw fromConnect(err);
       }
       return (
-        mapServiceEndpointView(resp) ?? {
+        mapServiceEndpointView(resp, gatewayHostname) ?? {
           sandbox: input.sandbox,
           sandboxId: '',
           name: input.name,
@@ -2209,7 +2243,7 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
             { timeoutMs: rpcTimeoutMs },
           );
           for (const entry of resp.services) {
-            const view = mapServiceEndpointView(entry);
+            const view = mapServiceEndpointView(entry, gatewayHostname);
             if (view !== undefined) {
               out.push(view);
             }

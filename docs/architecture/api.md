@@ -1723,7 +1723,8 @@ in-flight cap is **reserved first** → `429 rate_limited`
 exposure declared → `404 app_not_found`; the cached status sweep not
 `running` (or the sweep itself failed cold) → `409 agent_not_running` /
 `503 app_unavailable`; no usable endpoint (absent, foreign
-sandbox id, unusable `applicationUrl`, list failure) → `503 app_unavailable`;
+sandbox id, unusable service address — `applicationUrl` → `url` →
+`gatewayUrl`, never the gateway's own host (#321) —, list failure) → `503 app_unavailable`;
 an upstream connection failure → `502`, a timeout → `504`, an unexpected
 handler error → `500 internal` (constant bodies, never gateway text). Bytes,
 status and headers pass through verbatim (no body rewriting, no redirect
