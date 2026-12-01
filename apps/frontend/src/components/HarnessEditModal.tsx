@@ -4,7 +4,9 @@
  * conditionally (`{target && <HarnessEditModal …/>}`), so state resets on
  * every open. In edit mode `key` is immutable (the row identity); in create
  * mode it is a Select over the keys with no row and every other field starts
- * blank. The #113 pair (`exposedPort`/`serviceName`) has columns but no UI.
+ * blank. The #113 pair (`exposedPort`/`serviceName`) declares a harness's
+ * web UI: the console proxies it at `/apps/<agentId>/` and the agent page
+ * offers "Open app".
  */
 import {
   type CreateHarnessRequest,
@@ -42,18 +44,22 @@ import {
 } from '../lib/adminApi';
 import {
   HARNESS_CPU_INVALID,
+  HARNESS_EXPOSED_PORT_INVALID,
   HARNESS_IMAGE_INVALID,
   HARNESS_MEMORY_INVALID,
+  HARNESS_SERVICE_NAME_INVALID,
   HARNESS_VOLUME_SIZE_INVALID,
   parseHarnessDefaultCommand,
   parseHarnessProfileTemplateText,
   validateHarnessCpu,
   validateHarnessDigest,
   validateHarnessDisplayName,
+  validateHarnessExposedPort,
   validateHarnessImage,
   validateHarnessMemory,
   validateHarnessPinMatch,
   validateHarnessPinMetadata,
+  validateHarnessServiceName,
   validateHarnessVolumeSize,
 } from '../lib/adminValidation';
 
@@ -88,6 +94,11 @@ export function HarnessEditModal({ target, onClose, onSaved }: HarnessEditModalP
   const [cpu, setCpu] = useState(entry?.cpu ?? '');
   const [memory, setMemory] = useState(entry?.memory ?? '');
   const [volumeSize, setVolumeSize] = useState(entry?.volumeSize ?? '');
+  // #113 — the exposed-service pair (empty strings = null on the wire).
+  const [exposedPort, setExposedPort] = useState(
+    entry?.exposedPort != null ? String(entry.exposedPort) : '',
+  );
+  const [serviceName, setServiceName] = useState(entry?.serviceName ?? '');
   const [profileTemplate, setProfileTemplate] = useState(
     entry?.profileTemplate === null || entry?.profileTemplate === undefined
       ? ''
@@ -112,6 +123,8 @@ export function HarnessEditModal({ target, onClose, onSaved }: HarnessEditModalP
       cpu: validateHarnessCpu(cpu),
       memory: validateHarnessMemory(memory),
       volumeSize: validateHarnessVolumeSize(volumeSize),
+      exposedPort: validateHarnessExposedPort(exposedPort),
+      serviceName: validateHarnessServiceName(serviceName, exposedPort),
       defaultCommand: command.error,
       profileTemplate: template.ok ? undefined : template.error,
     };
@@ -138,6 +151,8 @@ export function HarnessEditModal({ target, onClose, onSaved }: HarnessEditModalP
       cpu,
       memory,
       volumeSize: volumeSize === '' ? null : volumeSize,
+      exposedPort: exposedPort.trim() === '' ? null : Number(exposedPort),
+      serviceName: serviceName.trim() === '' ? null : serviceName.trim(),
       enabled,
       profileTemplate: template.value,
     };
@@ -428,6 +443,53 @@ export function HarnessEditModal({ target, onClose, onSaved }: HarnessEditModalP
                 >
                   {errors.volumeSize ??
                     `${HARNESS_VOLUME_SIZE_INVALID} Empty uses the platform default. Applies to newly created agents; existing volumes keep their size.`}
+                </HelperTextItem>
+              </HelperText>
+            </FormHelperText>
+          </FormGroup>
+          <FormGroup label="Exposed port" fieldId="harness-edit-exposed-port">
+            <TextInput
+              id="harness-edit-exposed-port"
+              type="number"
+              value={exposedPort}
+              aria-describedby="harness-edit-exposed-port-helper"
+              validated={errors.exposedPort ? 'error' : 'default'}
+              onChange={(_e, v) => {
+                setExposedPort(v);
+                clearError('exposedPort');
+              }}
+            />
+            <FormHelperText>
+              <HelperText>
+                <HelperTextItem
+                  id="harness-edit-exposed-port-helper"
+                  variant={errors.exposedPort ? 'error' : undefined}
+                >
+                  {errors.exposedPort ??
+                    `${HARNESS_EXPOSED_PORT_INVALID} The loopback port the harness serves its web UI on; the console proxies it at the agent page's "Open app". Empty = no app.`}
+                </HelperTextItem>
+              </HelperText>
+            </FormHelperText>
+          </FormGroup>
+          <FormGroup label="Service name" fieldId="harness-edit-service-name">
+            <TextInput
+              id="harness-edit-service-name"
+              value={serviceName}
+              aria-describedby="harness-edit-service-name-helper"
+              validated={errors.serviceName ? 'error' : 'default'}
+              onChange={(_e, v) => {
+                setServiceName(v);
+                clearError('serviceName');
+              }}
+            />
+            <FormHelperText>
+              <HelperText>
+                <HelperTextItem
+                  id="harness-edit-service-name-helper"
+                  variant={errors.serviceName ? 'error' : undefined}
+                >
+                  {errors.serviceName ??
+                    `${HARNESS_SERVICE_NAME_INVALID} Required when an exposed port is set. Applies to newly created agents and the next recreate.`}
                 </HelperTextItem>
               </HelperText>
             </FormHelperText>

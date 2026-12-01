@@ -8,7 +8,10 @@ export const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 /** index.html and any un-hashed root file — always revalidate (ETag/Last-Modified stay on). */
 export const NO_CACHE_CONTROL = 'no-cache';
 
-const RESERVED_PREFIXES = ['/api', '/term', '/assets'] as const;
+// #113 — `/apps` joins the reserved list: an unmatched `/apps/...` request
+// must be the unified JSON 404, never the SPA shell (the proxied surface
+// owns its own 404 bodies; a swallowed app path would answer HTML).
+const RESERVED_PREFIXES = ['/api', '/term', '/apps', '/assets'] as const;
 
 export function isReservedPath(pathname: string): boolean {
   return RESERVED_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`));

@@ -459,6 +459,25 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   ran, after its normal exit, on a shimmed relaunch or in the
   replacement pod. Other launch modes and the acceptability of Codex's
   sandbox mode inside OpenShell were not tested and stay undecided.
+- **codex runs with its inner sandbox OFF inside OpenShell (#119,
+  2026-11-30).** The codex shim now passes
+  `-c sandbox_mode=danger-full-access`: its bubblewrap sandbox cannot
+  start inside an OpenShell sandbox (restricted Landlock, no usable user
+  namespaces), and the OpenShell filesystem/network policy is already
+  the boundary (AGENTS.md invariants 1/2), so the inner sandbox only
+  duplicated it and logged a startup warning. `sandbox_mode` is a
+  documented codex config key and `danger-full-access` its serialized
+  value (codex 0.172.0, pinned in `guimou/ccbox` `CODEX_VERSION`);
+  approval prompts are a separate `approval_policy` and are unchanged.
+  Two of the issue's leads are closed by source: the npm launcher
+  **overwrites** `CODEX_MANAGED_PACKAGE_ROOT` with its own package root
+  (`codex-cli/bin/codex.js` spreads `process.env` then assigns it), so
+  that env knob cannot move the managed package, and the rev-32
+  re-check already found no `app-server --managed-daemon` on the
+  configured `-c` path. The ~430 MB first-start copy and the daemon
+  lifetime therefore stay image-side facts to re-measure on a sandbox;
+  no live row was run here (no console image with this shim is
+  deployed yet, and sandbox egress is #295).
 - **MaaS model ids are the full served path (#70, spike S-C).** `GET
   /v1/models` returns ids like `publishers/prelude-maas/models/gemma4`;
   a bare name (`gemma4`) or a short form (`prelude-maas/gemma4`) 404s.
@@ -1218,9 +1237,25 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   negative: one `7501` frame, the probe, in a 12 KiB tap across five
   turns), so the manifest pack is its only presence source. #216 widened
   the pack's title class as a recorded repo-local herdr deviation (pack
-  `version` `2026.11.21.1`, `notes`). The tier writes
-  `idle|working|blocked` only — no `done`/`error` for claude, so the
-  done toast and the `Done, unseen` marker stay off until #229.
+  `version` `2026.11.21.1`, `notes`).
+- **ccbox done/error is a heuristic inference, not a state frame** (#229,
+  2026-11-30, unit evidence only — the live row waits on #227/#295): the
+  ccbox pack carries `heuristic_turn_done` (bottom 5 lines: claude's
+  end-of-turn status line `<spinner> <verb> for <time> · done <time>`,
+  priority 260) and `heuristic_turn_error` (bottom 15: the `● API Error:
+  <code>` block, 270). Every working/blocked rule outranks them; `done`
+  outranks the `✳` idle title. The words are inferred from the screen, so
+  they are **not sticky**: the collector re-writes them every tick while
+  the line is on screen (keeping `manifest_at` fresh) and they age at the
+  volatile window once it scrolls — unlike a reported (OSC) `done`, which
+  persists. The error heuristic can mask a later success while the old
+  `● API Error:` block is still inside 15 non-empty lines; the next turn's
+  `working` and any prompt outrank it, so the exposure is a settled-state
+  word, never a hidden working agent. A pack rule with a `done`/`error`
+  state must carry the `heuristic_` id prefix and be recorded in the pack
+  `notes` — a herdr resync must not silently drop it. The pack `version`
+  after this change is `2026.11.30.1` (`2026.11.21.1` above is the #216
+  glyph-half revision).
 - **Presence transport economics (S16 V5)**: one-shot exec
   round-trip ≈ 460–480 ms per poll; in-sandbox `tail` ≈ 11–14 ms;
   tap growth ≈ 745 B/s during a working turn, 0 B/s idle, ~21 KB
@@ -1627,3 +1662,54 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   admission; the remedy is gateway-side (#212,
   `docs/architecture/deployment.md` § Credentialed hosts and L4-only
   rules).
+
+## Exposed services: console reverse proxy (#113, 2026-11-30)
+
+Verified while implementing 10.7 (code + unit/route tests; the live rows are
+owner-run):
+
+- **The numeric enum, not the string.** The package-root
+  `ServiceAuthorizationMode` is a STRING enum; the raw RPC field is the
+  numeric proto enum (`gen/openshell_pb.d.ts:10028-10043`, `STRIP = 1`). A
+  string serializes to NaN and `undefined` silently stores STRIP — the
+  facade exports one named numeric constant and a unit test pins both
+  spellings to 1.
+- **Host/SNI split, and the TCP authority is the gateway.** The exposure URL
+  is `https://<workspace>--<sandbox>--<service>.<domain>:8080/`: `URL.host`
+  is `hostname:port` and the cert SANs are DNS names, so every upstream dial
+  sets `servername` and `Host` to the BARE service hostname while the TCP
+  host/port always come from `config.gateway` (in-cluster the service host
+  does not resolve). `ALPNProtocols: ['http/1.1']` — 8080 also carries
+  h2/gRPC.
+- **Endpoints persist across stop/start** (`S12:269-285`): stop/start keeps
+  the gateway record (412 while stopped, 502 while the workload is down).
+  The console therefore only forgets its cached decision; it never calls
+  `deleteService`. Delete-time behaviour is still unverified (live row 7).
+- **Create is not atomic.** The gateway registers inline `serviceExposures`
+  AFTER persisting the sandbox, so a rejected inline exposure can fail the
+  create RPC with the sandbox present: the start answers 502, the agent
+  stays `off`, and the next start finds the sandbox and adopts/re-exposes
+  it. Accepted and unit-tested; the pre-merge probe records the gateway's
+  error code for a rejected inline exposure.
+- **The service name is host-shaped.** It becomes part of
+  `<workspace>--<sandbox>--<name>`, so the console accepts only an RFC 1123
+  label (lowercase alnum + interior hyphen, ≤63). The gateway's own grammar
+  is unverified (S12 never exercised an invalid name); a pre-merge probe
+  records it and the console rule only ever tightens.
+- **Same-origin consequence (accepted 2026-11-30).** App code under
+  `/apps/:agentId/` runs on the console origin and can call `/api/*` with the
+  viewer's session and read `localStorage`; the session cookie never
+  forwarded upstream and the forced cookie paths do not reduce that. This is
+  the documented known limitation of hypothesis A (ADR-012 amendment).
+- **`reply.hijack()` isolates the proxied response.** `onRequest`/
+  `preHandler` run, but `preSerialization`/`onSend`/serialization/
+  `onResponse` never do — a console `onSend` header (`#266`'s CSP) is inert
+  on a proxied reply, while a `reply.raw.setHeader()` in such a hook would
+  leak onto it. The proxied response carries only the app's own headers.
+- **The `'*'` content-type parser is a fallback, not an override.** Fastify
+  installs `application/json`/`text/plain` in every instance's parser map and
+  `getParser` tries the exact/media-type/regexp entries first; the proxied
+  scope must `removeAllContentTypeParsers()` before registering the
+  streaming catch-all, or a JSON POST is buffered (413 above 1 MiB) before
+  the handler can pipe it. Each plugin instance owns a COPY of the parent's
+  maps, so `/api` keeps its parsers and 415 behaviour.

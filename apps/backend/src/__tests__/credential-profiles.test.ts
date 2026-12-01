@@ -176,6 +176,38 @@ describe('generateCredentialProfile', () => {
     const profile = generateCredentialProfile(input());
     expect(JSON.stringify(profile)).not.toContain(sentinel);
   });
+
+  // #302 — the deployed MaaS Anthropic base moves ccbox's API path; the
+  // caller passes the derived value and the endpoints must carry exactly it.
+  it('an endpointPath override replaces the default /v1/** on every endpoint', () => {
+    const profile = generateCredentialProfile(
+      input({
+        harness: 'ccbox',
+        hosts: ['proxy.example.com', 'b.example.com'],
+        endpointPath: '/maas/v1/**',
+      }),
+    );
+    expect(profile.endpoints.map((endpoint) => endpoint.path)).toEqual([
+      '/maas/v1/**',
+      '/maas/v1/**',
+    ]);
+    // Nothing else about the endpoint moves.
+    for (const endpoint of profile.endpoints) {
+      expect(endpoint).toMatchObject({
+        port: 443,
+        protocol: 'rest',
+        access: NetworkAccessPreset.READ_WRITE,
+        enforcement: NetworkEnforcementMode.ENFORCE,
+        tls: NetworkTlsMode.UNSPECIFIED,
+        allowUninspectedCredentials: false,
+      });
+    }
+  });
+
+  it('an absent endpointPath is the /v1/** default (pre-#302 byte-identical)', () => {
+    const profile = generateCredentialProfile(input({ harness: 'ccbox' }));
+    expect(profile.endpoints[0]?.path).toBe('/v1/**');
+  });
 });
 
 // #191 — the ONE composition used by the create route, the refresh and the
@@ -285,10 +317,39 @@ describe('regenerateCredentialProfile', () => {
     );
   });
 
-  it('the input type carries exactly the six no-value keys', () => {
-    const input = regenInput({ profileTemplate: TEMPLATE });
+  // #302 — the deployed MaaS Anthropic base moves ccbox's endpoint path;
+  // the template stays the base and its own `path` still wins.
+  it('an endpointPath flows to the endpoints when no template path overrides it', () => {
+    const result = regenerateCredentialProfile(
+      regenInput({ harness: 'ccbox', endpointPath: '/maas/v1/**' }),
+    );
+    expect(result.profile.endpoints.map((endpoint) => endpoint.path)).toEqual(['/maas/v1/**']);
+  });
+
+  it('a template endpoint path still wins over the derived endpointPath', () => {
+    const result = regenerateCredentialProfile(
+      regenInput({ harness: 'ccbox', endpointPath: '/maas/v1/**', profileTemplate: TEMPLATE }),
+    );
+    expect(result.profile.endpoints[0]?.path).toBe('/api/**');
+  });
+
+  it('a template without a path keeps the derived endpointPath', () => {
+    const result = regenerateCredentialProfile(
+      regenInput({
+        harness: 'ccbox',
+        endpointPath: '/maas/v1/**',
+        profileTemplate: { endpoints: [{ port: 8443 }] },
+      }),
+    );
+    expect(result.templateIgnored).toBe(false);
+    expect(result.profile.endpoints[0]).toMatchObject({ port: 8443, path: '/maas/v1/**' });
+  });
+
+  it('the input type carries exactly the seven no-value keys', () => {
+    const input = regenInput({ profileTemplate: TEMPLATE, endpointPath: '/v1/**' });
     expect(Object.keys(input).sort()).toEqual([
       'credentialName',
+      'endpointPath',
       'envVar',
       'harness',
       'hosts',

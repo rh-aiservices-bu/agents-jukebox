@@ -19,6 +19,9 @@ export interface CredentialProfilesCommandDeps {
   rows: readonly AgentCredentialRefreshRow[];
   /** Catalog template by harness; absent = no template (the base profile). */
   templates: ReadonlyMap<Harness, HarnessProfileTemplate | null>;
+  /** #302 — relayed-credential endpoint path per harness (the deployment's
+   *  MaaS Anthropic base); absent = `/v1/**`. */
+  endpointPathFor?: (harness: Harness) => string;
   bumpConfigVersion: (agentId: string) => Promise<unknown>;
   /** stdout: the ids/counts report only (the ops output contract). */
   print: (line: string) => void;
@@ -61,6 +64,7 @@ export async function runCredentialProfilesCommand(
     gateway: deps.gateway,
     rows: deps.rows,
     templateFor: (harness) => deps.templates.get(harness) ?? null,
+    endpointPathFor: deps.endpointPathFor,
     bumpConfigVersion: deps.bumpConfigVersion,
     log,
   });

@@ -137,13 +137,21 @@ const HARNESS_CLI_SHIM: Readonly<Record<string, string>> = {
     'qwen() { if [ -n "$' +
     '{OPENAI_BASE_URL:-}" ]; then command qwen --auth-type openai "$@"; ' +
     'else command qwen "$@"; fi; }; export -f qwen; ',
+  // #119 — `sandbox_mode=danger-full-access` is deliberate: codex's own
+  // bubblewrap sandbox cannot start inside an OpenShell sandbox
+  // (restricted Landlock + no user namespaces), so codex would degrade
+  // with a startup warning. The OpenShell filesystem/network policy IS
+  // the boundary here (AGENTS.md invariants 1/2); codex's inner sandbox
+  // would only duplicate it. Approval prompts are a separate codex
+  // `approval_policy` and stay at their default.
   codex:
     'codex() { if [ -n "$' +
     '{JUKEBOX_LLM_MODEL:-}" ]; then command codex ' +
     '-c model_provider=maas -c model_providers.maas.name=MaaS ' +
     '-c "model_providers.maas.base_url=$JUKEBOX_LLM_BASE_URL" ' +
     '-c model_providers.maas.env_key=CODEX_API_KEY ' +
-    '-c model_providers.maas.wire_api=responses -c "model=$JUKEBOX_LLM_MODEL" "$@"; ' +
+    '-c model_providers.maas.wire_api=responses ' +
+    '-c sandbox_mode=danger-full-access -c "model=$JUKEBOX_LLM_MODEL" "$@"; ' +
     'else command codex "$@"; fi; }; export -f codex; ',
   omp:
     'omp() { if [ -n "$' +

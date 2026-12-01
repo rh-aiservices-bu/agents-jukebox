@@ -251,12 +251,28 @@ Requirements and consequences:
 - `JUKEBOX_ANTHROPIC_BASE_URL` takes effect on **new or recreated**
   sandboxes only (the same ADR-006 consequence as the other shared-env
   keys: the env is an inline create-spec snapshot, with no re-seed step).
-- The console's relayed-credential path still composes `port 443,
-  /v1/**` (`credentials/profiles.ts`), so a ccbox credential created
-  through the console is denied at connect time through the proxy: use the
-  platform provider `m8-ccbox-claude-maas`
+- The console's relayed-credential path follows the deployment's MaaS
+  Anthropic base (#302): a ccbox credential created through the console
+  composes `port 443` on the requested host with the base's path —
+  `/maas/v1/**` with the proxy on, `/v1/**` without — because the profile
+  governs connect-time egress and value substitution (ADR-012 #177). The
+  console snapshots the shared-env ConfigMap **once, at boot**: a Helm
+  upgrade rolls the Deployment, so the chart-computed value is always the
+  one in force. A hand-edited key changes sandbox env immediately (the
+  runtime reads the ConfigMap per create) but not this process
+  generation's credential path until the next console start — a
+  connect-time deny, never a wider grant. A ConfigMap that is absent or
+  unreadable at boot fails the console start (a miswired read must not
+  silently compose `/v1/**`); `ops/cli.js credential-profiles` applies the
+  same rule. The other four harnesses keep `/v1/**`, and a catalog profile
+  template's own endpoint path still wins. A ccbox credential created
+  before the proxy was enabled shows `needsReEntry` until it is re-entered,
+  or converged with
+  `node apps/backend/dist/ops/cli.js credential-profiles`. The platform
+  provider `m8-ccbox-claude-maas`
   ([`infra/dev-install/providers.md` § 4](../../infra/dev-install/providers.md#4-maas-providers-five-inference-profiles))
-  until #302 lands.
+  remains the operator-created route; neither path is live-verified yet
+  (#295).
 - Read the route host back with
   `oc -n "$NS" get route agents-jukebox-maas-proxy -o jsonpath='{.spec.host}'`
   — it always equals `maasProxy.host`.
@@ -272,6 +288,51 @@ Requirements and consequences:
 - Live status: **not live-verified** — code + unit evidence only. A live row
   inside a sandbox additionally needs the egress preflight in § Sandbox
   egress below; #295 is open on 0.1.10.
+
+## Exposed app services (#113)
+
+A harness whose catalog row carries both `exposedPort` and `serviceName`
+gets that port exposed through the gateway (`ExposeService`, `STRIP`
+authorization) at create/recreate (inline `serviceExposures`, re-adopted on
+start) and served to the browser under the **console origin** at
+`/apps/<agentId>/` (HTTP and websocket) behind the Keycloak session, with the
+agent authorization matrix (owner / shared / admin; a stranger gets the
+indistinguishable 404). The admin sets the pair in the harness catalog; the
+backend rejects a pair that is only half set, and a `serviceName` must be an
+RFC 1123 label (it becomes part of the service hostname).
+
+Gateway requirements and facts:
+
+- The console dials the **gateway Service** on its 8080 listener and selects
+  the endpoint by TLS SNI + `Host` (both the bare service hostname), so the
+  console needs its existing gateway CA and nothing new. The default service
+  domain (`*.openshell.localhost`) is covered by the gateway's server
+  certificate and resolves to the gateway in-cluster — the default works as
+  installed.
+- A deployment that **changes the gateway service domain** must add that
+  domain to the gateway server certificate's SANs (the chart's
+  `pkiInitJob.serverDnsNames`, and the same wildcard shape); otherwise every
+  proxied app answers 502 with a certificate-name error. The gateway's own
+  config is the source of truth for the domain; no console or chart value
+  changes.
+- The exposed endpoint is **ingress to the gateway**, not sandbox egress: it
+  needs no sandbox network-policy rule, so #295 does not gate it. The backing
+  process must be running inside the sandbox — endpoints persist across
+  stop/start, but the process does not, which is why a stopped agent answers
+  `409 agent_not_running` from the console (a stop that races the cached
+  status sweep can still relay the gateway's 412/502).
+- A failure decision (expose/list failed, endpoint unusable) is cached for up
+  to `APP_PROXY_ENDPOINT_CACHE_MS` (default 30 s) before the proxy retries,
+  and a failed warm-up is retried at the next start/recreate — an exposed
+  harness whose first expose failed shows "app unavailable" until then.
+
+The proxied app shares the console origin: its JavaScript can call `/api/*`
+as the viewing user. That is the **accepted known limitation** recorded in
+ADR-012 (2026-11-30 decision) and `overview.md`; the console never forwards
+the session cookie upstream and forces app cookies into the agent's prefix.
+Live rows (code-server, both themes, stop/recreate, revocation, `deleteService`
+and the two gateway probes) are owner-run; the feature is **not live-verified**
+yet.
 
 ## OLM operators
 

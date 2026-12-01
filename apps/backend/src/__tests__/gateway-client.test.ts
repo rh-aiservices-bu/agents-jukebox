@@ -8,7 +8,7 @@
 // to drive the facade's own classification without a live gateway.
 import { randomUUID } from 'node:crypto';
 import { OpenShellClient, SdkError } from '@ai-openshell/sdk';
-import { DeletionOutcome, SandboxPhase } from '@ai-openshell/sdk/raw';
+import { DeletionOutcome, SandboxPhase, ServiceAuthorizationMode } from '@ai-openshell/sdk/raw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BackendConfig, HarnessRuntimeConfig } from '../config.js';
@@ -24,6 +24,7 @@ import {
   isStaleDraftDecision,
   isWorkloadPodUidMismatch,
   MUTATING_ABORT_MESSAGE,
+  SERVICE_AUTHORIZATION_STRIP,
 } from '../gateway/client.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 
@@ -907,6 +908,190 @@ describe('#236 delete admission bound', () => {
     await gateway.deleteAndWait('agent-0123456789abc', 45_000);
 
     expect(waitDeleted).not.toHaveBeenCalled();
+  });
+});
+
+// #113 — the exposed-service facade: the numeric-enum trap, the raw
+// request shapes (workspace scope, domain:true, caller requestId, per-call
+// deadline), the applicationUrl-based projection and the bounded list loop.
+describe('#113 service exposure facade', () => {
+  const SANDBOX = 'agent-0123456789abc';
+  const WORKSPACE = { selection: { case: 'workspace', value: 'default' } } as const;
+
+  function rawEndpoint(over: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      sandbox: SANDBOX,
+      sandboxId: 'sbx-1',
+      name: 'web',
+      targetPort: 3000,
+      ...over,
+    };
+  }
+
+  function rawServiceResponse(
+    endpoint: Record<string, unknown> | undefined,
+    applicationUrl: string,
+  ): Record<string, unknown> {
+    return { endpoint, applicationUrl, url: applicationUrl, gatewayUrl: 'https://gateway' };
+  }
+
+  it('SERVICE_AUTHORIZATION_STRIP is the numeric proto STRIP (the string-enum trap)', () => {
+    expect(SERVICE_AUTHORIZATION_STRIP).toBe(1);
+    expect(ServiceAuthorizationMode.STRIP).toBe(1);
+  });
+
+  it('exposeService sends the workspace scope, domain:true, numeric strip and the caller requestId', async () => {
+    const exposeService = vi
+      .fn()
+      .mockResolvedValue(
+        rawServiceResponse(rawEndpoint(), 'https://default--agent--web.example:8080'),
+      );
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { exposeService } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const view = await gateway.exposeService({
+      sandbox: SANDBOX,
+      name: 'web',
+      targetPort: 3000,
+      requestId: 'req-1',
+    });
+
+    expect(exposeService).toHaveBeenCalledTimes(1);
+    const [request, options] = exposeService.mock.calls[0] as unknown as [
+      Record<string, unknown>,
+      { timeoutMs: number },
+    ];
+    expect(request).toEqual({
+      workspaceScope: WORKSPACE,
+      sandbox: SANDBOX,
+      name: 'web',
+      targetPort: 3000,
+      domain: true,
+      authorizationMode: 1,
+      requestId: 'req-1',
+    });
+    expect(options).toEqual({ timeoutMs: 15_000 });
+    expect(view).toEqual({
+      sandbox: SANDBOX,
+      sandboxId: 'sbx-1',
+      name: 'web',
+      targetPort: 3000,
+      hostname: 'default--agent--web.example',
+      port: 8080,
+    });
+  });
+
+  it('an absent endpoint projects an unusable view (never cached by the caller)', async () => {
+    const exposeService = vi.fn().mockResolvedValue(rawServiceResponse(undefined, 'https://x:1'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { exposeService } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+    const view = await gateway.exposeService({
+      sandbox: SANDBOX,
+      name: 'web',
+      targetPort: 3000,
+      requestId: 'req-1',
+    });
+    expect(view).toEqual({
+      sandbox: SANDBOX,
+      sandboxId: '',
+      name: 'web',
+      targetPort: 3000,
+      hostname: '',
+      port: null,
+    });
+  });
+
+  it('listServices pages by token, filters by sandbox, skips an absent endpoint and splits applicationUrl', async () => {
+    const listServices = vi
+      .fn()
+      .mockResolvedValueOnce({
+        services: [
+          rawServiceResponse(rawEndpoint(), 'https://default--agent--web.example:8443'),
+          rawServiceResponse(undefined, 'https://ignored.example'),
+          rawServiceResponse(rawEndpoint({ sandboxId: 'sbx-2', name: 'bad' }), 'not a url'),
+        ],
+        nextPageToken: 'p2',
+      })
+      .mockResolvedValueOnce({
+        services: [rawServiceResponse(rawEndpoint({ name: 'other' }), '')],
+        nextPageToken: '',
+      });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { listServices } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const views = await gateway.listServices(SANDBOX);
+
+    expect(listServices).toHaveBeenCalledTimes(2);
+    const [firstRequest, firstOptions] = listServices.mock.calls[0] as unknown as [
+      Record<string, unknown>,
+      { timeoutMs: number },
+    ];
+    const [secondRequest] = listServices.mock.calls[1] as unknown as [Record<string, unknown>];
+    expect(firstRequest).toEqual({
+      pageSize: 0,
+      pageToken: '',
+      sandbox: SANDBOX,
+      workspaceScope: WORKSPACE,
+    });
+    expect(firstOptions).toEqual({ timeoutMs: 15_000 });
+    expect(secondRequest).toMatchObject({ pageToken: 'p2' });
+    expect(views).toEqual([
+      {
+        sandbox: SANDBOX,
+        sandboxId: 'sbx-1',
+        name: 'web',
+        targetPort: 3000,
+        hostname: 'default--agent--web.example',
+        port: 8443,
+      },
+      // No applicationUrl: unusable hostname, NEVER the gateway fallback.
+      {
+        sandbox: SANDBOX,
+        sandboxId: 'sbx-2',
+        name: 'bad',
+        targetPort: 3000,
+        hostname: '',
+        port: null,
+      },
+      {
+        sandbox: SANDBOX,
+        sandboxId: 'sbx-1',
+        name: 'other',
+        targetPort: 3000,
+        hostname: '',
+        port: null,
+      },
+    ]);
+  });
+
+  it('listServices is bounded by the page cap', async () => {
+    let pages = 0;
+    const listServices = vi.fn(async () => {
+      pages += 1;
+      return { services: [], nextPageToken: `page-${pages}` };
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { listServices } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+    await expect(gateway.listServices(SANDBOX)).rejects.toThrow('exceeded 100 pages');
+  });
+
+  it('a gateway not_found propagates unchanged (the caller maps it)', async () => {
+    const exposeService = vi.fn().mockRejectedValue(new SdkError('not_found', 'no sandbox'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { exposeService } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+    await expect(
+      gateway.exposeService({ sandbox: SANDBOX, name: 'web', targetPort: 1, requestId: 'r' }),
+    ).rejects.toMatchObject({ code: 'not_found' });
   });
 });
 

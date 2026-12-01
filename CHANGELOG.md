@@ -10,6 +10,24 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat: web-UI harnesses are exposed through the console's own reverse
+  proxy (#113, M19-b) — a catalog row's `exposedPort` + `serviceName` makes
+  the agent page offer **Open app** at `/apps/<agentId>/` (new tab,
+  `noopener noreferrer`), served under the Keycloak session by a new
+  `/apps/:agentId/*` surface (HTTP + websockets) that authorizes per request
+  through the agent matrix (strangers get the indistinguishable 404),
+  checks the cached status sweep before resolving an endpoint
+  (`409 agent_not_running`, no dial), proxies only an endpoint whose
+  `sandboxId` is the agent-labelled sandbox's, and never forwards the
+  session cookie (every app `Set-Cookie` is forced into the agent prefix).
+  The exposure itself rides the create (the request's top-level
+  `serviceExposures`, numeric proto STRIP) and is re-adopted on start; the
+  endpoint is never deleted by the console. No new dependency, no DB
+  migration, no chart value. The
+  app shares the console origin — an accepted known limitation recorded in
+  the ADR-012 amendment — and the transport is the third ADR-015 audit
+  exemption (coverage test widened to every unsafe console route, 31 rows).
+
 - security: the console now sends `Content-Security-Policy` (console-scoped:
   `script-src 'self'`; `'unsafe-inline'` only for styles, which xterm's
   runtime `<style>` injection and the inline style attributes require;
@@ -25,6 +43,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   scoped per path instead of widening this one. Unit evidence only: the
   browser row (SPA + terminal, both themes, zero CSP violations) is
   owner/deploy-run (#266, M19-c).
+- feat: ccbox presence gains `done`/`error` through two explicitly
+  heuristic manifest rules (#229, M19-b) — `heuristic_turn_done` (bottom
+  5 lines: claude's `<spinner> <verb> for <time> · done <time>` status
+  line) and `heuristic_turn_error` (bottom 15: the `● API Error: <code>`
+  block), because claude 2.1.303 emits no OSC 7501 state frames and would
+  otherwise never reach a completed-turn word (the done toast and the
+  `Done, unseen` marker stay dead for claude agents). The manifest-state
+  vocabulary and cross-pane severity widen to `done`/`error` (`blocked >
+  working > error > done > idle > unknown`), both rules sit below every
+  working/blocked rule, a heuristic word is not sticky (it refreshes while
+  the line is on screen and ages at the volatile window), and the pack
+  records the repo-local herdr deviation (version `2026.11.30.1`, notes).
+  Unit evidence against recorded screens; the live row waits on the
+  sandbox egress preflight (#295) and a completed ccbox turn (#227).
 - feat: the opt-in MaaS Anthropic translating proxy (#230, M19-b) — a
   second Deployment of the console image (`apps/backend/dist/maas-proxy.js`,
   no Dockerfile change) that serves exactly `GET /health` and
@@ -557,6 +589,32 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `SHARED_REGISTRY_LIST_MAX` = 100 rows (a hard cap, no pagination, so the
   wire shape is unchanged); the orphan sweep's provider-name exclusion set
   stays deliberately unbounded (#209, M19-c).
+- fix: relayed ccbox credentials follow the deployment's MaaS Anthropic
+  base (#302, M19-b) — the credential relay now composes each endpoint's
+  path from the shared env's `JUKEBOX_ANTHROPIC_BASE_URL` (read once at
+  console boot): `/maas/v1/**` when the opt-in translating proxy is
+  enabled, `/v1/**` otherwise, so a ccbox credential created through the
+  console is no longer denied at connect time by the proxy's path scope.
+  The other four harnesses stay byte-identical, a catalog profile
+  template's own `endpoints[].path` still wins, and
+  `ops/cli.js credential-profiles` composes the same value (and fails
+  rather than converging with the wrong path). The console snapshots the
+  ConfigMap at boot and fails its start when the ConfigMap is absent or
+  unreadable, instead of silently composing `/v1/**`; a hand-edited key
+  keeps that snapshot until the next start. An existing ccbox
+  credential shows `needsReEntry` until it is re-entered or converged.
+  Unit evidence only — the live row is deferred on the #295 egress
+  preflight.
+- fix: cxbox runs codex with its inner sandbox disabled (#119, M19-b) —
+  the codex shim passes `-c sandbox_mode=danger-full-access`, because
+  codex's bubblewrap sandbox cannot start inside an OpenShell sandbox
+  and logged a startup warning; the OpenShell filesystem/network policy
+  is the boundary (AGENTS.md invariants 1/2), so the inner sandbox only
+  duplicated it. Approval prompts (`approval_policy`) are unchanged. The
+  issue's `CODEX_MANAGED_PACKAGE_ROOT` lead is closed: the npm launcher
+  overwrites that variable with its own package root. Unit evidence on
+  the shim; the live row (a sandbox start with no bubblewrap warning)
+  is deferred until a console image with the shim is deployed.
 - dev-install: `install.sh verify` detects a stale
   `agents-jukebox-console-client` Secret — with
   `CONSOLE_CLIENT_CONFIDENTIAL=true` it now compares the Secret

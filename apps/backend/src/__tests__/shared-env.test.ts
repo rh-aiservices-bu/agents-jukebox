@@ -90,6 +90,18 @@ describe('readSharedEnv', () => {
     warn.mockRestore();
   });
 
+  // #302 — the credential-path composition cannot tell "no inference
+  // wiring" from "the chart's ConfigMap is missing", and guessing wrong
+  // composes the wrong provider path; the boot read and the ops repair ask
+  // for the strict arm.
+  it('rejects on 404 when requireConfigMap is set (naming the ConfigMap, no value)', async () => {
+    const { request } = makeFakeRequest({ status: 404, body: 'not found' });
+
+    await expect(readSharedEnv(makeConfig(), request, { requireConfigMap: true })).rejects.toThrow(
+      /SHARED_ENV_CONFIGMAP shared-env not found in namespace test-ns/,
+    );
+  });
+
   it('resolves an empty env on 200 with empty data (no warn)', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { request } = makeFakeRequest({ status: 200, body: JSON.stringify({ data: {} }) });

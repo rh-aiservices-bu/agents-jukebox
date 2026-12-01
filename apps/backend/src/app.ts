@@ -1,5 +1,6 @@
+import type { Harness } from '@agents-jukebox/shared';
 import rateLimit from '@fastify/rate-limit';
-import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyServerOptions, LogController } from 'fastify';
 import type { Pool } from 'pg';
 import type {
   HarnessProfileRefresh,
@@ -28,6 +29,9 @@ import {
   registerAgentRoutes,
   registerNetworkRequestRoutes,
 } from './agents/index.js';
+import type { AppExposure } from './apps/exposure.js';
+import { isAppRequest } from './apps/prefix.js';
+import { appProxyPlugin } from './apps/routes.js';
 import type { AuthDeps } from './auth/index.js';
 import { registerAuth } from './auth/index.js';
 import type { BackendConfig } from './config.js';
@@ -45,6 +49,7 @@ import { registerSecurityHeaders } from './security-headers.js';
 import { registerStatic } from './static.js';
 import { createTermRevocation } from './term/revocation.js';
 import { registerTermRoutes } from './term/term.js';
+import type { UpgradeRoute } from './upgrade.js';
 
 export interface CreateAppOptions {
   term?: { gateway: GatewayClient; config: BackendConfig };
@@ -116,6 +121,12 @@ export interface CreateAppOptions {
       // a forgotten wiring is a compile error, not an uncapped deployment;
       // 0 = the cap is disabled, the limits.ts 0-semantics).
       credentialMaxPerAgent: number;
+      // #302 — the deployment's relayed-credential endpoint path per
+      // harness (`relayEndpointPath` over the shared env); absent =
+      // `/v1/**`. Production passes it (index.ts reads the shared-env
+      // ConfigMap once at boot), so a proxy-enabled deployment composes
+      // ccbox's `/maas/v1/**` on create, needs-re-entry and refresh.
+      endpointPathFor?: (harness: Harness) => string;
     };
     // #201 — the presence poll interval; present = the list/detail routes
     // read `presence` through the store (absent = the field stays absent).
@@ -139,6 +150,12 @@ export interface CreateAppOptions {
     // optional like the rest of the block: absent = the pre-#224 behavior (no
     // read). Production always wires it (index.ts).
     listCredentialProviderNames?: (agentId: string) => Promise<readonly string[]>;
+    // #113 — the ONE exposure instance (index.ts builds it before the
+    // runtime and threads the same object into both). Present = the
+    // `/apps/:agentId/*` proxy registers and resolves endpoints; absent =
+    // the routes still register and answer 404 `app_not_found`
+    // (fail-closed for every test app).
+    appExposure?: AppExposure;
   };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
@@ -161,6 +178,10 @@ export interface CreateAppOptions {
     // #191 — the catalog-PUT regeneration hook (REQUIRED inside the block:
     // a forgotten wiring is a compile error; index.ts composes it).
     refreshHarnessProfiles: HarnessProfileRefresh;
+    // #113 — the exposure catalog cache invalidation (REQUIRED inside the
+    // block, same rationale): a catalog edit must reach the proxy's cached
+    // exposure predicate immediately.
+    exposureCatalogChanged: (harness: Harness) => void;
     networkPolicy?: NetworkPolicyRouteDeps;
     policy?: PolicyRouteDeps;
     // #92 — the shared provider/volume registries: the store the admin
@@ -184,6 +205,14 @@ export interface CreateAppOptions {
 export async function createApp(options?: CreateAppOptions): Promise<FastifyInstance> {
   const app = Fastify({
     logger: options?.logger ?? false,
+    // #113 (H2) — Fastify's own per-request lines (incoming/completed/
+    // errors) are suppressed for `/apps/*`: the proxy emits exactly ONE
+    // structured line per proxied request, and the path/query of a proxied
+    // asset is caller- and agent-controlled text (invariant 3). Every other
+    // request keeps today's logging. The predicate uses all three signals
+    // (`isAppRequest`), so an encoded app path cannot leak its URL through
+    // an 'incoming request' line either.
+    logController: new LogController({ disableRequestLogging: (req) => isAppRequest(req) }),
     // #105 — the mint route's `additionalProperties: false` must REJECT an
     // extra key. Fastify's Ajv default `removeAdditional: true` strips it
     // and answers 200 (probed against 5.12.5). The only other route schema
@@ -276,7 +305,7 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
     });
   }
 
-  registerRoutes(app, options);
+  await registerRoutes(app, options);
   registerStatic(app, options?.staticDir);
 
   return app;
@@ -289,11 +318,15 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
  * plugin installs its `onRoute` hook at registration time, so a route
  * registered earlier is silently unlimited (probed on 11.2.2) and the
  * keyGenerator would lose `req.user` (registerAuth runs first, app.ts:194).
- * Synchronous by design: every registration below is a plain call, and the
- * order (term → agents/quotas/network-requests → credentials → admin) is the
- * wiring the enumeration sentinel and the revocation registry depend on.
+ * #113 — `async`: the proxied-app surface is an encapsulated plugin whose
+ * routes must exist when `createApp` resolves (the synchronous route-table
+ * contract is preserved; a forgotten `await` shows up as missing `/apps`
+ * rows in `audit-coverage.test.ts`).
  */
-export function registerRoutes(app: FastifyInstance, options?: CreateAppOptions): void {
+export async function registerRoutes(
+  app: FastifyInstance,
+  options?: CreateAppOptions,
+): Promise<void> {
   // #150 — the live-terminal revocation registry: the bridge registers its
   // attached sockets, the agent routes (shares replacement, agent delete)
   // re-decide them. Built here because this is the only place both
@@ -303,6 +336,9 @@ export function registerRoutes(app: FastifyInstance, options?: CreateAppOptions)
     options?.term !== undefined && options.agents !== undefined
       ? createTermRevocation({ store: options.agents.store, log: app.log })
       : undefined;
+  // #113 — the ONE upgrade table: term pushes `/term/`, the apps plugin
+  // pushes `/apps/`; the listener closes over the array (`upgrade.ts`).
+  const upgradeRoutes: UpgradeRoute[] = [];
 
   if (options?.term) {
     registerTermRoutes(app, {
@@ -322,6 +358,7 @@ export function registerRoutes(app: FastifyInstance, options?: CreateAppOptions)
           }
         : undefined,
       revocation,
+      upgradeRoutes,
     });
   }
 
@@ -473,6 +510,9 @@ export function registerRoutes(app: FastifyInstance, options?: CreateAppOptions)
       networkCeiling: agents.networkCeiling,
       // #184 — the per-agent credential cap.
       credentialMaxPerAgent: credentials.credentialMaxPerAgent,
+      // #302 — the relayed-credential endpoint path (ccbox `/maas/v1/**`
+      // on a proxy-enabled deployment, `/v1/**` otherwise).
+      endpointPathFor: credentials.endpointPathFor,
     });
   }
 
@@ -485,6 +525,7 @@ export function registerRoutes(app: FastifyInstance, options?: CreateAppOptions)
     registerAdminRoutes(app, {
       harnessStore: options.admin.harnessStore,
       refreshHarnessProfiles: options.admin.refreshHarnessProfiles,
+      exposureCatalogChanged: options.admin.exposureCatalogChanged,
     });
     if (options.admin.networkPolicy !== undefined) {
       registerNetworkPolicyRoutes(app, options.admin.networkPolicy);
@@ -522,5 +563,35 @@ export function registerRoutes(app: FastifyInstance, options?: CreateAppOptions)
     if (options.admin.sharedRegistry !== undefined) {
       registerSharedRegistryRoutes(app, options.admin.sharedRegistry);
     }
+  }
+
+  // #113 — the proxied-app surface. Registered only with the full
+  // production wiring (term's gateway/config, the agent store/runtime and
+  // the auth decorators), because it needs all three; a test app without
+  // them registers nothing. The enumeration app wires all three so the
+  // `/apps` rows appear in `authRouteTable` — the plugin resolves gateway
+  // methods only at request time (through `appExposure`), never while
+  // registering. `appExposure` absent = every authenticated `/apps` request
+  // answers 404 `app_not_found` (the fail-closed default).
+  if (options?.term !== undefined && options.agents !== undefined && options.auth !== undefined) {
+    const agents = options.agents;
+    const auth = options.auth;
+    await app.register(appProxyPlugin, {
+      config: options.term.config,
+      store: agents.store,
+      // One helper per registration point (the credentials-block pattern):
+      // same factory, same store, same admin group as the agent routes'.
+      loadAgentForUser: createAgentAccess({
+        store: agents.store,
+        adminGroup: auth.config.adminGroup,
+      }),
+      runtime: agents.runtime,
+      appExposure: agents.appExposure,
+      revocation,
+      upgradeRoutes,
+      allowedOrigin: auth.config.publicOrigin,
+      publicOrigin: auth.config.publicOrigin,
+      adminGroup: auth.config.adminGroup,
+    });
   }
 }

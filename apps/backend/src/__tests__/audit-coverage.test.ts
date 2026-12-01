@@ -16,7 +16,22 @@ import { buildLoggerOptions } from '../logging.js';
 import { createEnumerationApp } from './helpers/enumeration-app.js';
 
 const UNSAFE = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-const EXEMPT = new Set(['POST /api/auth/logout', 'POST /api/agents/:id/term/ticket']);
+// #113 — the THIRD exemption class (ADR-015 § Amendment 2026-11-30): the
+// proxied-app transport pass-through, one row per unsafe method. The console
+// forwards a body it never parses to agent-controlled code and names no
+// console state without interpreting that body; the gateway's own
+// per-endpoint and per-request lines are the trail.
+const APPS_TRANSPORT_ROUTES = [
+  'POST /apps/:agentId/*',
+  'PUT /apps/:agentId/*',
+  'PATCH /apps/:agentId/*',
+  'DELETE /apps/:agentId/*',
+] as const;
+const EXEMPT = new Set([
+  'POST /api/auth/logout',
+  'POST /api/agents/:id/term/ticket',
+  ...APPS_TRANSPORT_ROUTES,
+]);
 const ROUTE_EVENTS: Record<string, AuditEvent> = {
   'POST /api/admin/harnesses': AUDIT_EVENTS.harnessCreate,
   'PUT /api/admin/harnesses/:key': AUDIT_EVENTS.harnessUpdate,
@@ -45,14 +60,16 @@ const ROUTE_EVENTS: Record<string, AuditEvent> = {
   'DELETE /api/kept-volumes/:pvcName': AUDIT_EVENTS.volumePurge,
 };
 
-/** The unsafe `/api` routes on a fresh enumeration app (the gate's protected
- *  surface, `plugin.ts` isApiPath). */
-async function unsafeApiRoutes(): Promise<Array<{ method: string; url: string }>> {
+/** Every unsafe route registered on the console app instance (#113 widened
+ *  the scope from "unsafe `/api` routes" to the whole table: `/apps/*` is a
+ *  console route outside `/api`). The maas proxy is a separate Fastify
+ *  instance and is not part of this table. `ready()` is required because
+ *  the proxied-app plugin's routes materialize at plugin boot. */
+async function unsafeRoutes(): Promise<Array<{ method: string; url: string }>> {
   const app = await createEnumerationApp();
   try {
-    return app.authRouteTable.filter(
-      (r) => UNSAFE.has(r.method) && (r.url === '/api' || r.url.startsWith('/api/')),
-    );
+    await app.ready();
+    return app.authRouteTable.filter((r) => UNSAFE.has(r.method));
   } finally {
     await app.close();
   }
@@ -82,17 +99,18 @@ function captureStream(): { stream: Writable; lines: () => Array<Record<string, 
 }
 
 describe('#194 audit coverage', () => {
-  it('every unsafe /api route maps to an event or an exemption', async () => {
-    const routes = await unsafeApiRoutes();
+  it('every unsafe route maps to an event or an exemption', async () => {
+    const routes = await unsafeRoutes();
     const uncovered = routes
       .map(routeKey)
       .filter((key) => !EXEMPT.has(key) && !(key in ROUTE_EVENTS));
-    expect(uncovered, 'unsafe /api routes with no audit event and no exemption').toEqual([]);
+    expect(uncovered, 'unsafe routes with no audit event and no exemption').toEqual([]);
   });
 
   it('no table row names an unregistered route', async () => {
     const app = await createEnumerationApp();
     try {
+      await app.ready();
       for (const key of [...Object.keys(ROUTE_EVENTS), ...EXEMPT]) {
         const [method, url] = key.split(' ');
         expect(method).toBeDefined();
@@ -110,17 +128,19 @@ describe('#194 audit coverage', () => {
     expect(new Set(Object.values(ROUTE_EVENTS)).size).toBe(Object.keys(ROUTE_EVENTS).length);
   });
 
-  it('25 mapped + 2 exempt = 27 unsafe routes', async () => {
-    // 27 = 25 audited + 2 exempt (blueprint § 1.4): a silently deleted row
-    // fails even if a route also disappeared.
-    const routes = await unsafeApiRoutes();
-    expect(routes).toHaveLength(27);
+  it('25 mapped + 6 exempt = 31 unsafe routes', async () => {
+    // 31 = 25 audited + 2 exemptions + #113's four-row transport class
+    // (ADR-015 § Amendment 2026-11-30): a silently deleted row fails even if
+    // a route also disappeared.
+    const routes = await unsafeRoutes();
+    expect(routes).toHaveLength(31);
     expect(Object.keys(ROUTE_EVENTS)).toHaveLength(25);
-    expect(EXEMPT.size).toBe(2);
+    expect(EXEMPT.size).toBe(6);
     // The eight unsafe write routes the pre-#194 fixture never wired: the
     // fixture shrinking must fail even if a table row also vanished.
     const present = new Set(routes.map(routeKey));
     for (const key of [
+      ...APPS_TRANSPORT_ROUTES,
       'PUT /api/admin/quotas',
       'POST /api/agents/:id/network-requests/:chunkId/approve',
       'POST /api/agents/:id/network-requests/:chunkId/reject',

@@ -31,8 +31,16 @@ import type { AgentWithShares } from '../db/index.js';
 export interface TermRevocation {
   /** Registers an upgraded socket under its agent and principal snapshot,
    *  then re-checks that one entry against a fresh row (closing 4403 if the
-   *  grant is already gone). The socket deregisters itself on 'close'. */
-  register(agentId: string, principal: TermPrincipal, ws: WebSocket): void;
+   *  grant is already gone). The socket deregisters itself on 'close'.
+   *  `surface` labels the close log (default 'term'; #113's proxied app
+   *  sockets pass 'app' — the registry is shared, the log must not read as
+   *  a terminal bug). */
+  register(
+    agentId: string,
+    principal: TermPrincipal,
+    ws: WebSocket,
+    surface?: 'term' | 'app',
+  ): void;
   /** Re-decides every registered socket of `agentId` against a fresh row
    *  and closes (4403) the ones that no longer pass. Resolves with the
    *  number closed; never throws (fail-open, one warn record). */
@@ -42,9 +50,13 @@ export interface TermRevocation {
 interface WatchedSocket {
   principal: TermPrincipal;
   ws: WebSocket;
+  surface: 'term' | 'app';
 }
 
-const REVOKED_LOG = 'term socket closed: authorization revoked';
+const REVOKED_LOG: Record<'term' | 'app', string> = {
+  term: 'term socket closed: authorization revoked',
+  app: 'app socket closed: authorization revoked',
+};
 const RECHECK_FAILED_LOG = 'term revocation re-check failed; live sockets left open';
 
 export function createTermRevocation(deps: {
@@ -67,7 +79,10 @@ export function createTermRevocation(deps: {
     remove(agentId, entry);
     // Content hazards: agentId, the principal's sub (a UUID) and the close
     // code only — never terminal bytes, env, credentials or tickets.
-    log.info({ agentId, sub: entry.principal.sub, closeCode: TERM_CLOSE_REVOKED }, REVOKED_LOG);
+    log.info(
+      { agentId, sub: entry.principal.sub, closeCode: TERM_CLOSE_REVOKED },
+      REVOKED_LOG[entry.surface],
+    );
     // The close reaches runSession as a ws 'close' event, so onTerminated
     // does the usual `closing` bookkeeping and the #122 classifier logs the
     // bridge's cancel at debug — nothing at error level.
@@ -94,13 +109,13 @@ export function createTermRevocation(deps: {
   }
 
   return {
-    register(agentId, principal, ws) {
+    register(agentId, principal, ws, surface = 'term') {
       let set = sockets.get(agentId);
       if (set === undefined) {
         set = new Set<WatchedSocket>();
         sockets.set(agentId, set);
       }
-      const entry: WatchedSocket = { principal, ws };
+      const entry: WatchedSocket = { principal, ws, surface };
       set.add(entry);
       // Every socket-death path (bootstrap failure, 4409, client detach,
       // a revocation close) deregisters here — no other cleanup call site.

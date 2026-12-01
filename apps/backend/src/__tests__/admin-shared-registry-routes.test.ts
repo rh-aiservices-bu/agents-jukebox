@@ -212,6 +212,7 @@ async function setup(opts?: {
     auth: await testAuthDeps(),
     admin: {
       refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
+      exposureCatalogChanged: () => {},
       harnessStore: {
         listHarnesses: async () => [],
         listEnabledHarnesses: async () => [],
@@ -680,6 +681,7 @@ describe('POST /api/admin/shared-providers', () => {
       auth: await testAuthDeps(),
       admin: {
         refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
+        exposureCatalogChanged: () => {},
         harnessStore: {
           listHarnesses: async () => [],
           listEnabledHarnesses: async () => [],
@@ -805,6 +807,7 @@ describe('POST /api/admin/shared-providers', () => {
       auth: await testAuthDeps(),
       admin: {
         refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
+        exposureCatalogChanged: () => {},
         harnessStore: {
           listHarnesses: async () => [],
           listEnabledHarnesses: async () => [],

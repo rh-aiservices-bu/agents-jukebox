@@ -33,8 +33,12 @@ export interface HarnessCatalogEntry {
   // create modal omits it (no secret in it, but the modal never needs it and
   // the any-session read stays the catalog's public surface).
   profileTemplate?: HarnessProfileTemplate | null;
-  exposedPort: number | null; // #113, unconsumed here
-  serviceName: string | null; // #113, unconsumed here
+  // #113 — the exposed-service pair: `exposedPort` is the loopback port the
+  // sandbox serves, `serviceName` the endpoint name within the sandbox (part
+  // of the service host). `isExposureDeclared` is the one predicate that
+  // decides whether a row serves a web UI.
+  exposedPort: number | null;
+  serviceName: string | null;
   // Admin-only provenance (#194): like `profileTemplate`, the admin list
   // carries it and the any-session read omits it; null = never edited in
   // the console (a boot-seeded row, or one re-created by the seed).
@@ -73,6 +77,31 @@ export function parseImagePin(image: string): { tag: string; digest: string } | 
 // from the barrel it is re-exported by (no circular evaluation).
 export const HARNESS_DISPLAY_NAME_MAX_LENGTH = 63;
 export const HARNESS_SERVICE_NAME_MAX_LENGTH = 63;
+
+// #113 — the service name becomes part of the exposed service's host
+// (`<workspace>--<sandbox>--<name>`, S12 § Exposure URL shape), so the
+// console accepts only an RFC 1123 label: lowercase alphanumerics with
+// interior hyphens, at most 63 characters. The gateway's own grammar is
+// unverified (S12 never exercised an invalid name) — a deployment probe
+// records it; the console rule only ever tightens.
+export const HARNESS_SERVICE_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/** #113 — one shared predicate behind every exposure decision: the agent
+ *  page's "Open app" path, the create composer's inline spec and the proxy's
+ *  catalog gate. A row with a null/absent pair or a service name outside the
+ *  host grammar declares no exposure (a legacy bad row degrades to "no
+ *  app", never to a broken request). */
+export function isExposureDeclared(
+  row: Pick<HarnessCatalogEntry, 'exposedPort' | 'serviceName'>,
+): boolean {
+  return (
+    row.exposedPort !== null &&
+    row.exposedPort !== undefined &&
+    row.serviceName !== null &&
+    row.serviceName !== undefined &&
+    HARNESS_SERVICE_NAME_PATTERN.test(row.serviceName)
+  );
+}
 /** A bare lowercase CLI word — the `HARNESS_CLI` value shape
  *  (`apps/backend/src/term/bootstrap.ts:90`, `HARNESS_CLI_PATTERN`). */
 export const HARNESS_DEFAULT_COMMAND_PATTERN = /^[a-z]+$/;

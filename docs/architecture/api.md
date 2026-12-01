@@ -1011,7 +1011,12 @@ from the request's hosts, `bearer`/`authorization` auth style), imports
 it platform-scoped, creates the workspace-scoped provider with the
 value, and stores only `{name, provider_name, hosts, env_var}` in
 `agent_credentials` — the value is never a column, never in a log line
-(a scrubber test enforces it), never in any response. The row is
+(a scrubber test enforces it), never in any response. Each endpoint is
+`port 443` on the requested host with the deployment's API path:
+`/v1/**` by default, and for ccbox the path of the shared env's
+`JUKEBOX_ANTHROPIC_BASE_URL` (`/maas/v1/**` when the translating proxy
+is enabled, #302) — the console reads that ConfigMap once at boot, and a
+catalog profile template's own `endpoints[].path` still wins. The row is
 inserted before the gateway calls; any provider failure compensates
 (provider → profile → row) and answers a fixed 502. The write bumps
 `config_version` so `restartRequired` becomes true until the agent is
@@ -1698,6 +1703,45 @@ never deletes or relabels the PVC itself.
 
 Errors: 401; 403 `origin_mismatch`; 403 `forbidden`; 409
 `shared_volume_in_use`; 404 `shared_volume_not_found`; 500.
+
+### Proxied app `/apps/:agentId/*` (#113)
+
+Not part of the `/api` contract: the console reverse-proxies the agent's
+exposed harness web UI (a catalog row declaring `exposedPort` +
+`serviceName`). Every method (`GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS`) is
+forwarded; `/apps/<id>` answers a `308` to `/apps/<id>/` preserving the raw
+query. The session cookie is required (a document navigation — GET/HEAD with
+`Sec-Fetch-Mode: navigate`, or no such header with `Accept: text/html` —
+answers `302` to `/api/auth/login` instead of the 401 JSON); unsafe methods
+need the same Origin rule as `/api`; authorization is the agent matrix
+(owner/shared/admin served, a stranger gets `404 agent_not_found`, a
+malformed or empty id `404 route_not_found` on both legs — the HTTP and
+upgrade paths share one parser). Decisions, in order: the per-agent
+in-flight cap is **reserved first** → `429 rate_limited`
+(`retry-after: 1`), so a cold burst cannot fan out the decision; then no
+exposure declared → `404 app_not_found`; the cached status sweep not
+`running` (or the sweep itself failed cold) → `409 agent_not_running` /
+`503 app_unavailable`; no usable endpoint (absent, foreign
+sandbox id, unusable `applicationUrl`, list failure) → `503 app_unavailable`;
+an upstream connection failure → `502`, a timeout → `504`, an unexpected
+handler error → `500 internal` (constant bodies, never gateway text). Bytes,
+status and headers pass through verbatim (no body rewriting, no redirect
+following); `X-Forwarded-Prefix` is `/apps/<id>`. Every app `Set-Cookie` is
+forced into `/apps/<id>/` with `Domain` removed, except a `__Host-` cookie,
+which keeps the browser-required `Path=/` (and loses `Domain`) — it is then
+visible to sibling app prefixes (accepted residual; browsers reject a
+`__Host-` cookie on any other path). The websocket leg
+`/apps/:agentId/*` upgrades against the session cookie (no `/term`
+ticket — a third-party UI cannot mint one), re-authorizes against a fresh
+row, then applies the same decision map as raw pre-upgrade rejections
+(`400 bad_handshake` for a malformed client handshake, refused before any
+upstream dial; `401`/`403`/`404`/`409`/`500`/`502`/`503 app_limit_reached`),
+with the per-agent/per-user socket caps (reserved synchronously before the
+upstream dial) and the shared revocation registry closing a de-authorized
+socket `4403`. Relayed frames are dropped while the receiving side has
+`bufferedAmount` ≥ 1 MiB (the `/term` watermark) instead of queueing in the
+console's heap, and an upstream whose browser handshake never completed is
+terminated with the browser socket.
 
 ### Websocket `/term/:agentId`
 

@@ -182,6 +182,19 @@ describe('static SPA serving', () => {
     expect((await res.json()).error.code).toBe('route_not_found');
   });
 
+  it('GET /apps/... never falls back to the SPA shell (#113 reserved prefix)', async () => {
+    const app = await makeSpaApp();
+    const response = await app.inject({ method: 'GET', url: '/apps/deadbeef/assets/x.js' });
+    expect(response.statusCode).toBe(404);
+    expect(response.headers['content-type']).toContain('application/json');
+    expect(response.json()).toEqual({
+      error: { code: 'route_not_found', message: expect.any(String) },
+    });
+    const bare = await app.inject({ method: 'GET', url: '/apps' });
+    expect(bare.statusCode).toBe(404);
+    expect(bare.headers['content-type']).toContain('application/json');
+  });
+
   it('GET /term/ccbox-demo (no upgrade) returns the unified JSON 404', async () => {
     const app = await makeSpaApp();
     const res = await app.inject({ method: 'GET', url: '/term/ccbox-demo' });

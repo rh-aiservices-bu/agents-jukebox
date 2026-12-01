@@ -104,6 +104,7 @@ export async function createEnumerationApp(): Promise<FastifyInstance> {
     // so the sentinel-url assertion below covers them.
     admin: {
       refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
+      exposureCatalogChanged: () => {},
       harnessStore: createMemoryHarnessStore(),
       networkPolicy: {
         store: createMemoryNetworkPolicyStore(),

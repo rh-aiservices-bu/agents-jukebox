@@ -43,7 +43,8 @@ const SHIM_TABLE: Record<string, string> = {
     '-c model_provider=maas -c model_providers.maas.name=MaaS ' +
     '-c "model_providers.maas.base_url=$JUKEBOX_LLM_BASE_URL" ' +
     '-c model_providers.maas.env_key=CODEX_API_KEY ' +
-    '-c model_providers.maas.wire_api=responses -c "model=$JUKEBOX_LLM_MODEL" "$@"; ' +
+    '-c model_providers.maas.wire_api=responses ' +
+    '-c sandbox_mode=danger-full-access -c "model=$JUKEBOX_LLM_MODEL" "$@"; ' +
     'else command codex "$@"; fi; }; export -f codex; ',
   omp:
     'omp() { if [ -n "$' +
@@ -532,6 +533,8 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
       'model_providers.maas.env_key=CODEX_API_KEY',
       '-c',
       'model_providers.maas.wire_api=responses',
+      '-c',
+      'sandbox_mode=danger-full-access',
       '-c',
       'model=publishers/prelude-maas/models/gemma4',
       'a',

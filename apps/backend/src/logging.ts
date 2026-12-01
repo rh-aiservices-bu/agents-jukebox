@@ -1,5 +1,6 @@
 import type { FastifyServerOptions } from 'fastify';
 
+import { isAppRequest } from './apps/prefix.js';
 import { createScrubHook } from './credentials/scrub.js';
 
 const LOG_LEVELS = new Set(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']);
@@ -53,9 +54,19 @@ export function buildLoggerOptions(
       censor: '[redacted]',
     },
     serializers: {
-      req: (req: { method: string; url: string; socket?: { remoteAddress?: string } }) => ({
+      // #113 (H2) — an app path's URL is caller- and agent-controlled text
+      // (the proxied asset path and its query), so it is dropped from the
+      // serialized request entirely. The `LogController` predicate already
+      // suppresses the per-request lines for `/apps/*`; this is the
+      // belt-and-braces half for any ad-hoc `log.info({ req })` call.
+      req: (req: {
+        method: string;
+        url: string;
+        routeOptions?: { url?: string } | undefined;
+        socket?: { remoteAddress?: string };
+      }) => ({
         method: req.method,
-        url: req.url.split('?')[0],
+        ...(isAppRequest(req) ? {} : { url: req.url.split('?')[0] }),
         remoteAddress: req.socket?.remoteAddress,
       }),
     },
