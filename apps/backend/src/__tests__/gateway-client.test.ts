@@ -913,10 +913,14 @@ describe('#236 delete admission bound', () => {
 
 // #113 — the exposed-service facade: the numeric-enum trap, the raw
 // request shapes (workspace scope, domain:true, caller requestId, per-call
-// deadline), the applicationUrl-based projection and the bounded list loop.
+// deadline), the address projection (applicationUrl → url → gatewayUrl,
+// #321) and the bounded list loop.
 describe('#113 service exposure facade', () => {
   const SANDBOX = 'agent-0123456789abc';
   const WORKSPACE = { selection: { case: 'workspace', value: 'default' } } as const;
+  // configFixture()'s gateway: the address a `domain: false` endpoint
+  // returns, which the projection must never accept as a service host.
+  const GATEWAY_URL = 'http://127.0.0.1:1';
 
   function rawEndpoint(over: Record<string, unknown> = {}): Record<string, unknown> {
     return {
@@ -931,8 +935,14 @@ describe('#113 service exposure facade', () => {
   function rawServiceResponse(
     endpoint: Record<string, unknown> | undefined,
     applicationUrl: string,
+    over: { url?: string; gatewayUrl?: string } = {},
   ): Record<string, unknown> {
-    return { endpoint, applicationUrl, url: applicationUrl, gatewayUrl: 'https://gateway' };
+    return {
+      endpoint,
+      applicationUrl,
+      url: over.url ?? applicationUrl,
+      gatewayUrl: over.gatewayUrl ?? GATEWAY_URL,
+    };
   }
 
   it('SERVICE_AUTHORIZATION_STRIP is the numeric proto STRIP (the string-enum trap)', () => {
@@ -981,6 +991,125 @@ describe('#113 service exposure facade', () => {
       hostname: 'default--agent--web.example',
       port: 8080,
     });
+  });
+
+  // #321 — gateway 0.1.10 with service routing and no public application
+  // address returns an EMPTY applicationUrl and puts the routed host in
+  // `url`/`gatewayUrl`; the projection must use it, but never when it is
+  // the gateway's own address (the `domain: false` shape).
+  it('a 0.1.10 gateway-routed response (empty applicationUrl, url set) is usable', async () => {
+    const exposeService = vi.fn().mockResolvedValue(
+      rawServiceResponse(rawEndpoint(), '', {
+        url: 'https://default--agent--web.openshell.localhost:18081/',
+        gatewayUrl: 'https://default--agent--web.openshell.localhost:18081/',
+      }),
+    );
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { exposeService } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const view = await gateway.exposeService({
+      sandbox: SANDBOX,
+      name: 'web',
+      targetPort: 3000,
+      requestId: 'req-1',
+    });
+
+    expect(view).toEqual({
+      sandbox: SANDBOX,
+      sandboxId: 'sbx-1',
+      name: 'web',
+      targetPort: 3000,
+      hostname: 'default--agent--web.openshell.localhost',
+      port: 18081,
+    });
+  });
+
+  it('applicationUrl still wins over url when both are usable', async () => {
+    const exposeService = vi.fn().mockResolvedValue(
+      rawServiceResponse(rawEndpoint(), 'https://public.example:8443', {
+        url: 'https://routed.openshell.localhost:18081',
+      }),
+    );
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { exposeService } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const view = await gateway.exposeService({
+      sandbox: SANDBOX,
+      name: 'web',
+      targetPort: 3000,
+      requestId: 'req-1',
+    });
+
+    expect(view?.hostname).toBe('public.example');
+    expect(view?.port).toBe(8443);
+  });
+
+  it("skips a candidate on the gateway's own host and uses the next one", async () => {
+    const exposeService = vi.fn().mockResolvedValue(
+      rawServiceResponse(rawEndpoint(), GATEWAY_URL, {
+        url: 'https://default--agent--web.openshell.localhost:18081',
+        gatewayUrl: GATEWAY_URL,
+      }),
+    );
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { exposeService } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const view = await gateway.exposeService({
+      sandbox: SANDBOX,
+      name: 'web',
+      targetPort: 3000,
+      requestId: 'req-1',
+    });
+
+    expect(view?.hostname).toBe('default--agent--web.openshell.localhost');
+  });
+
+  it('an unparsable url falls through to gatewayUrl', async () => {
+    const exposeService = vi.fn().mockResolvedValue(
+      rawServiceResponse(rawEndpoint(), '', {
+        url: 'not a url',
+        gatewayUrl: 'https://default--agent--web.openshell.localhost:18081',
+      }),
+    );
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { exposeService } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const view = await gateway.exposeService({
+      sandbox: SANDBOX,
+      name: 'web',
+      targetPort: 3000,
+      requestId: 'req-1',
+    });
+
+    expect(view?.hostname).toBe('default--agent--web.openshell.localhost');
+  });
+
+  it('every candidate on the gateway host stays unusable (domain:false shape)', async () => {
+    const exposeService = vi
+      .fn()
+      .mockResolvedValue(rawServiceResponse(rawEndpoint(), '', { url: GATEWAY_URL }));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { exposeService } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const view = await gateway.exposeService({
+      sandbox: SANDBOX,
+      name: 'web',
+      targetPort: 3000,
+      requestId: 'req-1',
+    });
+
+    expect(view?.hostname).toBe('');
+    expect(view?.port).toBeNull();
   });
 
   it('an absent endpoint projects an unusable view (never cached by the caller)', async () => {
@@ -1050,7 +1179,8 @@ describe('#113 service exposure facade', () => {
         hostname: 'default--agent--web.example',
         port: 8443,
       },
-      // No applicationUrl: unusable hostname, NEVER the gateway fallback.
+      // No usable address, only the gateway's own: unusable hostname
+      // (#321; the gateway address is never dialled).
       {
         sandbox: SANDBOX,
         sandboxId: 'sbx-2',

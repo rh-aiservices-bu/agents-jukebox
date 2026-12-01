@@ -503,6 +503,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix: the exposed-app proxy resolves the service address from
+  `applicationUrl`, else `url`, else `gatewayUrl` (#321, M19-b) — on
+  gateway 0.1.10 with gateway service routing and no public application
+  address, `applicationUrl` is empty by design and the routed host is in
+  `url`/`gatewayUrl`, so the console used to answer `503 app_unavailable`
+  for every exposure even though the gateway served it. A candidate whose
+  hostname is the configured gateway address (the `domain: false` shape) is
+  never dialled; the unit test pins the 0.1.10 response shape. The live rows
+  (#113) still need the deploy image.
 - dev-install: the gateway release now enables gateway-mediated service
   routing (#320) — the `openshell-0.1.10` chart disables it for Kubernetes
   by default, and with it off an exposed service has an empty
@@ -512,7 +521,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   key, the shell test pins it as a bool, and `deployment.md` states the
   default and the symptom; the gateway server certificate already covers
   `*.openshell.localhost`, so no SAN or DNS change is needed.
-
 - fix: M7 hardening leftovers (#99, M19-c) — explicit `dotfiles: 'ignore'`
   on `@fastify/static`; a `.dockerignore` that also prunes secret-bearing
   files at any depth (`.env`, `.env.*`, `*.pem`, `*.key`) plus `docs/`,
