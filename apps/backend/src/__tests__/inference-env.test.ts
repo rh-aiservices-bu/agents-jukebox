@@ -240,11 +240,25 @@ describe('relayEndpointPath', () => {
   });
 
   it('every other harness ignores the key and keeps /v1/**', () => {
-    for (const harness of ['ocbox', 'qcbox', 'cxbox', 'ompbox'] as const) {
+    for (const harness of ['ocbox', 'qcbox', 'ompbox'] as const) {
       expect(relayEndpointPath(harness, { [INFERENCE_ANTHROPIC_BASE_URL_KEY]: ANTHROPIC })).toBe(
         '/v1/**',
       );
     }
+  });
+
+  // #125 — cxbox reaches the same proxy base (codex appends `/responses`),
+  // so its relayed-credential grant follows the key exactly as ccbox's does.
+  it('cxbox on a proxy-enabled deployment grants /maas/v1/**', () => {
+    expect(relayEndpointPath('cxbox', { [INFERENCE_ANTHROPIC_BASE_URL_KEY]: ANTHROPIC })).toBe(
+      '/maas/v1/**',
+    );
+  });
+
+  it('cxbox without the key keeps /v1/**', () => {
+    expect(relayEndpointPath('cxbox', SHARED_ENV)).toBe('/v1/**');
+    expect(relayEndpointPath('cxbox', {})).toBe('/v1/**');
+    expect(relayEndpointPath('cxbox', { [INFERENCE_ANTHROPIC_BASE_URL_KEY]: '' })).toBe('/v1/**');
   });
 
   // Review r1 (quality M1 / boundary L3): the host class is looser than the

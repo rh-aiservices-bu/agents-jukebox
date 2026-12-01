@@ -39,7 +39,9 @@ export const INFERENCE_BASE_URL_KEY = 'JUKEBOX_LLM_BASE_URL';
 export const INFERENCE_MODEL_KEY = 'JUKEBOX_LLM_MODEL';
 // #230 (M19-b) — the optional third channel-1 key: the MaaS Anthropic base
 // (the opt-in translating proxy's Route, or MaaS itself). An INPUT key, not
-// a derived one (no reservation), consumed by ccbox only.
+// a derived one (no reservation). ccbox uses it for `ANTHROPIC_BASE_URL`;
+// cxbox (#125) uses it for codex's `base_url` in the term shim and for its
+// relayed-credential endpoint path (the Responses translator).
 export const INFERENCE_ANTHROPIC_BASE_URL_KEY = 'JUKEBOX_ANTHROPIC_BASE_URL';
 
 // Defence in depth only: the wrapper shim (term/bootstrap.ts) and the
@@ -231,10 +233,12 @@ export function harnessEnvironment(
 /** #302 — the endpoint path a relayed credential's provider profile grants
  *  for one harness. The profile governs connect-time egress and value
  *  substitution (ADR-012), so it must name the API the harness actually
- *  calls: ccbox talks to `JUKEBOX_ANTHROPIC_BASE_URL`'s path — the MaaS
+ *  calls. ccbox talks to `JUKEBOX_ANTHROPIC_BASE_URL`'s path — the MaaS
  *  Anthropic route `/v1/**` by default, or the opt-in translating proxy's
- *  `/maas/v1/**` when the chart computes that key (#230) — while every
- *  other harness keeps the fixed MaaS `/v1/**`.
+ *  `/maas/v1/**` when the chart computes that key (#230) — and cxbox (#125)
+ *  calls the same base: codex appends `/responses` to it, so the proxy's
+ *  `/maas/v1/**` is its API whenever the key is set. Every other harness
+ *  keeps the fixed MaaS `/v1/**`.
  *
  *  Pure and total: an absent/`''`/malformed/unparseable value falls back to
  *  `/v1/**` here (a malformed key already fails the sandbox create loud in
@@ -250,7 +254,7 @@ export function relayEndpointPath(
   harness: Harness,
   sharedEnv: Readonly<Record<string, string>>,
 ): string {
-  if (harness !== 'ccbox') {
+  if (harness !== 'ccbox' && harness !== 'cxbox') {
     return RELAY_ENDPOINT_PATH_DEFAULT;
   }
   const anthropicBaseUrl = sharedEnv[INFERENCE_ANTHROPIC_BASE_URL_KEY];
