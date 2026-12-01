@@ -4,47 +4,54 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-30 (**M19-c issue work complete on the milestone
-branch; PR pending**). **0.5.0 is the released version** (`main` @
-`cac6ae0a`, tag `v0.5.0`); the version surfaces stay there until M20.
-`dev` @ `5c9ca4e3` (= `origin/dev`). M19-a — OpenShell 0.1.10 & policy
-(milestone #22; [PR #284](https://github.com/rh-aiservices-bu/agents-jukebox/pull/284)
-→ `30de8d2b`) and M19-b — Harnesses (milestone #23; #230 via
-[PR #310](https://github.com/rh-aiservices-bu/agents-jukebox/pull/310))
-are merged. **M19-c — Hardening (milestone #24)** has #253/#300 in
-`dev` ([PR #307](https://github.com/rh-aiservices-bu/agents-jukebox/pull/307)
-→ `5aadafd4`) and the remaining nine issue squashes ready on the local
-`milestone/m19c-hardening` (`ac65f541`); the PR into `dev` awaits the
-owner's grant. The **#295** egress blocker (0.1.10 network-broker panic
-on the 5.14 node kernel) still gates issues #283, #249 and #112; the
-upstream fix
+Updated: 2026-12-01 (**M19-c merged into `dev`; M19-b's second run
+merged on its milestone branch, live rows pending**). **0.5.0 is the
+released version** (`main` @ `cac6ae0a`, tag `v0.5.0`); the version
+surfaces stay there until M20. `dev` @ `0f075626` (= `origin/dev`).
+M19-a — OpenShell 0.1.10 & policy (milestone #22; [PR #284](https://github.com/rh-aiservices-bu/agents-jukebox/pull/284)
+→ `30de8d2b`), the first M19-b slice (#230, [PR #310](https://github.com/rh-aiservices-bu/agents-jukebox/pull/310))
+and **M19-c — Hardening (milestone #24; [PR #314](https://github.com/rh-aiservices-bu/agents-jukebox/pull/314)
+→ `0f075626`, nine issues closed, #285 left open for its owner row)**
+are merged. **M19-b's second run** is merged on
+`milestone/m19b-harnesses` @ `71d09731` (#302/#229/#119/#113, plus
+`dev` merged in); its PR into `dev` is held for wrap-up by the owner and
+the milestone stays open for the owner-run live rows. The **#295** egress
+blocker (0.1.10 network-broker panic on the 5.14 node kernel) still gates
+issues #283, #249 and #112; the upstream fix
 ([ai-openshell/openshell#6076](https://github.com/ai-openshell/openshell/pull/6076))
 is expected in a release around 2026-12-02.
 
-## M19-b — merged into dev (2026-11-30)
+## M19-b — Harnesses (milestone #23)
+
+In `dev`: #230 (the opt-in MaaS Anthropic translating proxy; PR #310 →
+`5c9ca4e3`). On **`milestone/m19b-harnesses` @ `71d09731`** (local and
+pushed; PR into `dev` held for wrap-up), `dev` @ `0f075626` merged in:
 
 | Issue | Delivered | Commit |
 |---|---|---|
-| #230 | The opt-in **MaaS Anthropic translating proxy**: backend `maas-proxy` config/server/transform with `MAAS_PROXY_*` fail-loud ranges, the chart `maasProxy.*` block (Deployment/Service/Route, off by default), dev-install `MAAS_PROXY_*` keys and one `step_console` hunk, an `ops.sh profile_bundle ccbox` branch; #230 sprite columns stay honest: the proxy is a console-owned workload, not a sandbox | `5c9ca4e3` (PR #310) |
+| #302 | The relayed ccbox credential's endpoint path follows the deployment's `JUKEBOX_ANTHROPIC_BASE_URL` (`/maas/v1/**` with the proxy, `/v1/**` without; boot snapshot that requires the ConfigMap; ops repair composes the same value) | `04973f28` (PR #311) |
+| #229 | ccbox presence gains `done`/`error` through two explicitly heuristic manifest rules (claude has no OSC 7501), vocabulary + severity widened, non-sticky aging, pack `2026.11.30.1` records the herdr deviation | `c1f05179` (PR #312) |
+| #119 | codex runs with `-c sandbox_mode=danger-full-access` inside OpenShell (its bubblewrap cannot start); `CODEX_MANAGED_PACKAGE_ROOT` closed as a dead lead | `ade90b43` (PR #313) |
+| #113 | The console reverse proxy for harness web UIs under the session: `/apps/:agentId/*` HTTP + websocket, `ExposeService`/`ListServices` with top-level `serviceExposures`, exposure lifecycle, `appPath` + "Open app", catalog `exposedPort`/`serviceName`, ADR-012 (exposure + accepted same-origin limitation), ADR-015 transport exemption, ADR-011 note | `6cf9555e` (PR #315) + docs `71d09731` (PR #316) |
 
-Milestone #23 is **not finished**. A second M19-b run has four local
-branches, **not pushed** (owner grant pending): #302 relayed ccbox path
-(`04973f28`, `/maas/v1/**` with the proxy on, `/v1/**` otherwise), #229
-heuristic done/error (`c1f05179`), #119 codex `sandbox_mode`
-(`ade90b43`) — unit evidence only; #227's proxy verified against a
-vLLM-shape stub; #125 closed by investigation (codex 0.172 dropped
-`wire_api="chat"`; a `/v1/responses` translator in the proxy is the
-remaining path); #117 is image-side (`PI_NATIVES_DIR`). Every live row
-stays gated on #295 or an owner deploy; #113 stays open. #308 (the
-`maasProxy` schema block) was moved to M19-c.
+Milestone #23 stays **open** for the owner-run live rows: #227 (a real
+ccbox turn through the proxy — unit/stub evidence only), #229 rows B/C,
+the #302 turn through a relayed credential, #119's warning-free start and
+the #113 browser/websocket/two-theme/stop-recreate-revoke/delete rows.
 
-## M19-c — Hardening (milestone branch ready, 2026-11-30)
+The #125 question is decided (codex 0.172 dropped `wire_api="chat"`; a
+`/v1/responses` translator in the proxy is the remaining path, sequenced
+after #113) and #117 is image-side (`PI_NATIVES_DIR` needs a writable
+grammars dir; pre-baking them at image build is the proposal). Every
+network live row starts with the § Sandbox egress preflight (#295).
+
+## M19-c — Hardening (merged into dev, PR #314 → `0f075626`)
 
 - **In `dev` since #307:** #253 (`values.schema.json` for `agentLimits`)
   and #300 (stale console Secret verify guard; its live row passed on
   `aj-dev` — flag-on, fail-closed before the realm held the web client,
   a stale canary refused, the heal returned verify 0; left flag-on).
-- **On `milestone/m19c-hardening` (local, nine accepted squashes):**
+- **Merged as nine accepted squashes (PR #314):**
   - #308 — the `maasProxy` values schema (draft-07, fail-loud ranges,
     render-test cases; no template change).
   - #256 — a chart-shipped `ValidatingAdmissionPolicy`: the console
