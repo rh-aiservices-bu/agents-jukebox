@@ -269,6 +269,12 @@ server:
 gatewayConfig:
   openshell.gateway:
     mutation_admission_limit_per_caller: ${admission_limit}
+    # #320 — #113's /apps proxy resolves an exposed service through the
+    # gateway, so gateway-mediated service routing must be on. The 0.1.10
+    # chart disables it for Kubernetes by default, and an exposed service
+    # then has an empty applicationUrl (the console answers 503
+    # app_unavailable and never dials).
+    enable_gateway_service_routing: true
   openshell.gateway.oidc:
     issuer: "${issuer}"
     audience: agents-jukebox-gateway
@@ -291,6 +297,8 @@ server:
 gatewayConfig:
   openshell.gateway:
     mutation_admission_limit_per_caller: ${admission_limit}
+    # #320 — see the OIDC branch above; both branches must carry it.
+    enable_gateway_service_routing: true
 EOF
   fi
 }

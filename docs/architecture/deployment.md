@@ -305,10 +305,21 @@ Gateway requirements and facts:
 
 - The console dials the **gateway Service** on its 8080 listener and selects
   the endpoint by TLS SNI + `Host` (both the bare service hostname), so the
-  console needs its existing gateway CA and nothing new. The default service
-  domain (`*.openshell.localhost`) is covered by the gateway's server
-  certificate and resolves to the gateway in-cluster — the default works as
-  installed.
+  console needs its existing gateway CA and nothing new.
+- **Gateway-mediated service routing must be on.** The `openshell-0.1.10`
+  chart ships `gatewayConfig."openshell.gateway".enable_gateway_service_routing:
+  false` for Kubernetes, and with it off an exposed service has an **empty**
+  `applicationUrl`: the console answers `503 app_unavailable` and never
+  dials (the gateway itself says "No public URL is configured for this
+  service"). `infra/dev-install` sets it to `true` in both gateway-values
+  branches; an install created before that setting must converge the gateway
+  release once (`install.sh oidc-enable`). The chart's other documented
+  path (`[openshell.supervisor.app_listener]`) needs its own ingress and
+  does not match this dial.
+- The default service domain (`*.openshell.localhost`) is covered by the
+  gateway's server certificate (verified live on `aj-dev` from
+  `openshell-server-tls`), and the console reaches it through the gateway
+  Service — no DNS or SAN change is needed.
 - A deployment that **changes the gateway service domain** must add that
   domain to the gateway server certificate's SANs (the chart's
   `pkiInitJob.serverDnsNames`, and the same wildcard shape); otherwise every
@@ -618,8 +629,10 @@ time.
 are unchanged. The images moved to `quay.io/ai-openshell/*` (names in the
 version table above), and the chart now defaults
 `gatewayConfig."openshell.gateway".enable_gateway_service_routing` to
-`false` — the console consumes no gateway service URLs (`/term` is the
-gRPC exec stream), so nothing changes for us; #113 owns any exposure.
+`false`. `infra/dev-install` sets it to `true`: since #113 the console
+resolves an exposed harness UI through a gateway service URL, and with
+routing off the endpoint has no `applicationUrl` (see § `#113` —
+`/apps/:agentId/*` above).
 Every values key this step sets still renders on 0.1.10, and the
 `--reset-values -f` rule is unchanged.
 

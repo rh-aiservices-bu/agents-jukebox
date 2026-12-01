@@ -503,6 +503,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- dev-install: the gateway release now enables gateway-mediated service
+  routing (#320) — the `openshell-0.1.10` chart disables it for Kubernetes
+  by default, and with it off an exposed service has an empty
+  `applicationUrl`, so #113's `/apps/:agentId/*` proxy answered `503
+  app_unavailable` without dialing (the gateway: "No public URL is
+  configured for this service"). Both gateway-values branches carry the
+  key, the shell test pins it as a bool, and `deployment.md` states the
+  default and the symptom; the gateway server certificate already covers
+  `*.openshell.localhost`, so no SAN or DNS change is needed.
+
 - fix: M7 hardening leftovers (#99, M19-c) — explicit `dotfiles: 'ignore'`
   on `@fastify/static`; a `.dockerignore` that also prunes secret-bearing
   files at any depth (`.env`, `.env.*`, `*.pem`, `*.key`) plus `docs/`,

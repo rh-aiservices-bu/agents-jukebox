@@ -93,6 +93,27 @@ else
   fail=1
 fi
 
+# 3b. both branches enable gateway-mediated service routing (#320): the
+#     0.1.10 chart disables it for Kubernetes, and an exposed service then
+#     has an empty applicationUrl (the /apps proxy answers 503 with no dial).
+ROUTING='."gatewayConfig"."openshell.gateway".enable_gateway_service_routing'
+for leg in 0 1; do
+  got=$(yq -N ea "$ROUTING" "$TMPD/values-$leg.yaml")
+  if [ "$got" = "true" ]; then
+    echo "ok: with_oidc=$leg enables gateway service routing (#320)"
+  else
+    echo "FAIL: with_oidc=$leg enable_gateway_service_routing is '$got', want true" >&2
+    fail=1
+  fi
+  got=$(yq -N ea "$ROUTING | tag" "$TMPD/values-$leg.yaml")
+  if [ "$got" = "!!bool" ]; then
+    echo "ok: with_oidc=$leg enable_gateway_service_routing is a bool"
+  else
+    echo "FAIL: with_oidc=$leg enable_gateway_service_routing type is '$got', want !!bool" >&2
+    fail=1
+  fi
+done
+
 # 4. the base branch must NOT grow an OIDC table (it is what `gateway`
 #    converges a fresh release to, before `oidc-enable` runs).
 got=$(yq -N ea "$HAS_OIDC" "$TMPD/values-0.yaml")
