@@ -1704,6 +1704,33 @@ never deletes or relabels the PVC itself.
 Errors: 401; 403 `origin_mismatch`; 403 `forbidden`; 409
 `shared_volume_in_use`; 404 `shared_volume_not_found`; 500.
 
+### Proxied app `/apps/:agentId/*` (#113)
+
+Not part of the `/api` contract: the console reverse-proxies the agent's
+exposed harness web UI (a catalog row declaring `exposedPort` +
+`serviceName`). Every method (`GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS`) is
+forwarded; `/apps/<id>` answers a `308` to `/apps/<id>/` preserving the raw
+query. The session cookie is required (a document navigation — GET/HEAD with
+`Sec-Fetch-Mode: navigate`, or no such header with `Accept: text/html` —
+answers `302` to `/api/auth/login` instead of the 401 JSON); unsafe methods
+need the same Origin rule as `/api`; authorization is the agent matrix
+(owner/shared/admin served, a stranger gets `404 agent_not_found`, a
+malformed or empty id `404 route_not_found`). Decisions, in order: no
+exposure declared → `404 app_not_found`; the cached status sweep not
+`running` → `409 agent_not_running`; no usable endpoint (absent, foreign
+sandbox id, unusable `applicationUrl`, list failure) → `503 app_unavailable`;
+the per-agent in-flight cap → `429 rate_limited` (`retry-after: 1`); an
+upstream connection failure → `502`, a timeout → `504`, an unexpected
+handler error → `500 internal` (constant bodies, never gateway text). Bytes,
+status and headers pass through verbatim (no body rewriting, no redirect
+following); `X-Forwarded-Prefix` is `/apps/<id>`. The websocket leg
+`/apps/:agentId/*` upgrades against the session cookie (no `/term`
+ticket — a third-party UI cannot mint one), re-authorizes against a fresh
+row, then applies the same decision map as raw pre-upgrade rejections
+(`401`/`403`/`404`/`409`/`500`/`502`/`503 app_limit_reached`), with the
+per-agent/per-user socket caps before any dial and the shared revocation
+registry closing a de-authorized socket `4403`.
+
 ### Websocket `/term/:agentId`
 
 Not a Fastify route — the raw `http.Server 'upgrade'` listener, outside

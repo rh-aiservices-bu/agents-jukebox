@@ -10,6 +10,23 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat: web-UI harnesses are exposed through the console's own reverse
+  proxy (#113, M19-b) — a catalog row's `exposedPort` + `serviceName` makes
+  the agent page offer **Open app** at `/apps/<agentId>/` (new tab,
+  `noopener noreferrer`), served under the Keycloak session by a new
+  `/apps/:agentId/*` surface (HTTP + websockets) that authorizes per request
+  through the agent matrix (strangers get the indistinguishable 404),
+  checks the cached status sweep before resolving an endpoint
+  (`409 agent_not_running`, no dial), proxies only an endpoint whose
+  `sandboxId` is the agent-labelled sandbox's, and never forwards the
+  session cookie (every app `Set-Cookie` is forced into the agent prefix).
+  The exposure itself rides the create inline (`serviceExposures`, numeric
+  proto STRIP) and is re-adopted on start; the endpoint is never deleted by
+  the console. No new dependency, no DB migration, no chart value. The
+  app shares the console origin — an accepted known limitation recorded in
+  the ADR-012 amendment — and the transport is the third ADR-015 audit
+  exemption (coverage test widened to every unsafe console route, 31 rows).
+
 - security: the console now sends `Content-Security-Policy` (console-scoped:
   `script-src 'self'`; `'unsafe-inline'` only for styles, which xterm's
   runtime `<style>` injection and the inline style attributes require;

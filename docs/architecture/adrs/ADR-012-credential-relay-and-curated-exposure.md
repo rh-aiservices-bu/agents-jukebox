@@ -728,3 +728,35 @@ composer is untouched and still fixes `port 443, /v1/**`
 (`apps/backend/src/credentials/profiles.ts`), so a console-relayed ccbox
 credential cannot reach the proxy: the platform provider
 (`m8-ccbox-claude-maas`) is the supported path until #302 lands.
+
+## Amendment 2026-11-30 — exposed services are proxied by the console (#113, 10.7)
+
+S12 (`docs/project/spikes/S12-service-expose.md:416-425`) settled exposure
+as hypothesis A: the raw service URL is unauthenticated in both
+`ServiceAuthorizationMode`s, so the console session must be the only gate.
+Implementation:
+
+- The console's own OIDC service credential calls `ExposeService` (create
+  inline via `spec.serviceExposures`, re-adopted on start by
+  `ListServices`); no credential value is stored, logged, echoed or relayed.
+  The numeric proto `ServiceAuthorizationMode.STRIP` is set explicitly (the
+  package-root enum is the string variant and would serialize to NaN).
+- The console reverse-proxies the service at `/apps/:agentId/*`, HTTP and
+  websockets, under the Keycloak session. Authorization is the same
+  `loadAgentForUser` matrix as every agent route (strangers get the
+  indistinguishable 404), per request, before any gateway read or dial;
+  status before endpoint resolution; an endpoint is proxied only when its
+  `sandboxId` equals the id of the agent-labelled sandbox found by the
+  cached sweep. The session cookie is never forwarded upstream and every app
+  `Set-Cookie` is forced into `/apps/<id>/`.
+- **Same-origin known limitation (owner decision 2026-11-30, accepted for
+  0.6.0).** Agent-controlled app code served under `/apps/:agentId/` runs on
+  the console origin and can call `/api/*` with the viewing user's session
+  and read `localStorage`. This is inherent to hypothesis A. The
+  mitigations (httpOnly session cookie never forwarded, cookie paths forced
+  into the agent prefix, a new tab with `rel="noopener noreferrer"`, never
+  framed, explicit user action) reduce neither `/api` authority nor
+  DOM/localStorage access. A separate-host design (wildcard DNS + SAN) is
+  the documented alternative if this is ever revisited.
+- No `auditWrite` on the proxy path: it is a transport pass-through
+  (ADR-015 § Amendment 2026-11-30).

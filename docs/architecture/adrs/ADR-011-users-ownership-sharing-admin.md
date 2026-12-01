@@ -328,3 +328,14 @@ ownership feature.
 
 This records the defense-in-depth write scope; the options and the decision
 above are unchanged.
+
+## Amendment (2026-11-30, #113 — the proxied-app surface joins the matrix)
+
+`/apps/:agentId/*` (the console reverse proxy for a harness web UI) is not
+under `/api` and not a Fastify route family governed by `isApiPath`, but it
+authorizes exactly like every agent route: per request through
+`loadAgentForUser(req, id, { requireOwner: false })` (its websocket leg
+re-decides through `decideAgentAccess` against a fresh row), so owner,
+shared user/group and admin are served and a stranger gets the same
+indistinguishable `404 agent_not_found` — never 403. The trailing-slash 308
+carries no agent data and needs only a session. The UI is never the gate.
