@@ -231,14 +231,17 @@ export class ChatToResponsesTranslator {
 
     const hasText = this.text !== '';
     const hasTools = this.toolCallsEmitted > 0;
-    if (!hasText && !hasTools) {
-      // A closed stream with nothing in it is not a turn.
+    // An explicit upstream terminator (`[DONE]` or a finish_reason) makes an
+    // empty turn a valid empty assistant message; without one, a closed
+    // stream with nothing in it is not a turn (#125 review r1 adjudication).
+    const terminated = this.upstreamDone || this.finishReason !== undefined;
+    if (!hasText && !hasTools && !terminated) {
       this.writeFail('upstream_closed', frames);
       return { frames, status: 'failed', stats: this.stats() };
     }
 
     const output: JsonRecord[] = [];
-    if (hasText) {
+    if (hasText || !hasTools) {
       const item = {
         type: 'message',
         id: this.textItemId ?? this.newId('msg_'),

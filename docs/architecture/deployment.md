@@ -193,9 +193,10 @@ messages path — whether the body was transformed; the responses path logs
 its own fixed set (`toolCalls`, `textBytes`, `droppedItems`, `streamed`,
 `upstreamStatus`) instead. A 502/504 adds a status-only warning. The
 upstream status and an allowlist of response headers (`content-type`,
-`cache-control`, `retry-after`, `request-id`, `x-request-id`) reach the
-client, the body is streamed so SSE survives, and an upstream 3xx is refused
-with the proxy's own 502 (no `Location`, no redirect following).
+`cache-control`, `retry-after`, and `request-id`/`x-request-id` only when
+the value is a plain id — a CR/LF-bearing value is dropped on both paths)
+reach the client, the body is streamed so SSE survives, and an upstream 3xx
+is refused with the proxy's own 502 (no `Location`, no redirect following).
 
 ### Responses path (#125)
 
@@ -217,7 +218,7 @@ Request translation (local 400 for a malformed body, no upstream call):
 | `message` with `role` `developer`/`system` | `system` (never mislabelled) |
 | `message` with `role` `user`/`assistant` | same role; text parts joined into one string, or chat content parts when an `input_image` URL rides along |
 | `instructions` (older clients) | one `system` message ahead of the input |
-| `function_call` / `custom_tool_call` | assistant `tool_calls` entry, coalesced into the immediately preceding assistant message or a new one; a custom call's `input` becomes `{"input": …}` and its name joins the custom set |
+| `function_call` / `custom_tool_call` | assistant `tool_calls` entry, coalesced into the immediately preceding assistant message or a new one; a custom call's `input` becomes `{"input": …}` (a history call is always replayed as a function call) |
 | `function_call_output` / `custom_tool_call_output` | `role:"tool"` message with the text (array form joined by newlines) |
 | `reasoning`, `local_shell_call`, `agent_message`, `additional_tools`, `tool_search_call`, unknown items | dropped and counted |
 | `tools[]` `function` | `{type:"function", function:{name, description, parameters}}` (`strict` omitted) |
@@ -233,6 +234,16 @@ The chat request always sets `stream:true` and
 the fixed `/v1/chat/completions` path (it can select MaaS-side options but
 cannot change the origin), and `accept: text/event-stream` is forced.
 
+Two limitations are recorded rather than worked around. First, codex's
+`developer` messages become separate `system` messages, in order and never
+merged; a model whose chat template honours only the first system message
+sees only that one, and the deferred live row decides whether a
+`mergeSystemMessages` follow-up is needed. Second, tool calling is the MaaS
+model's capability, not the proxy's: the translator forwards `tools` and
+reassembles whatever `tool_calls` arrive, so a model that emits none simply
+ends the turn as text — the live row is the only proof of a model's
+support.
+
 Response translation: `response.created` after the upstream headers, then
 `response.output_item.added` / `response.output_text.delta` for text and,
 per tool call, an item added on the first fragment that carries both its
@@ -246,19 +257,23 @@ a monotonic `sequence_number`) and exactly one terminal event:
 `response.completed`, `response.incomplete`
 (`max_output_tokens`/`content_filter`), or `response.failed` with a constant
 `error:{code, message}` — never upstream error text. A stream that closes
-with no content at all is a `response.failed`, and a stream that closes
-**without** a finish reason and without `[DONE]` still terminates as
+with no content at all is a `response.failed`, unless the upstream sent an
+explicit terminator (`[DONE]` or a `finish_reason`) — then the empty
+assistant turn completes with one empty message item, because failing an
+explicitly finished turn would be wrong. A stream that closes **without** a
+finish reason and without `[DONE]` still terminates as
 `response.completed` when content was seen: the missing terminal event is
 exactly the #125 hang. A terminal is emitted at most once — a cap breach or
 an upstream `error` event sets it, and `finish()` then emits nothing.
 `usage` is mapped from the upstream's usage chunk when present
-(`input_tokens`/`output_tokens`/`total_tokens` plus
-`input_tokens_details.cached_tokens = 0`/`output_tokens_details.reasoning_tokens = 0`,
+(`input_tokens`/`output_tokens`/`total_tokens`, plus
+`input_tokens_details.cached_tokens` forwarded from the upstream when it
+carries one and 0 otherwise, and `output_tokens_details.reasoning_tokens = 0`;
 the shape codex requires).
 
 Stream caps and bounds live in the translator, not in the chart: 4 MiB of
-assistant text, 128 tool calls and 1 MiB of tool arguments per turn (the
-first two are overridable only through a test-only construction option).
+assistant text, 128 tool calls and 1 MiB of tool arguments per turn (all
+three are overridable only through a test-only construction option).
 Exceeding one emits `response.failed` and stops the read. The upstream body
 also has a **60 s idle bound** (`STREAM_IDLE_TIMEOUT_MS` in
 `maas-proxy/server.ts`): each chunk resets it, and on expiry the body is

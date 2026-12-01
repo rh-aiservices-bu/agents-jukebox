@@ -662,6 +662,51 @@ describe('ChatToResponsesTranslator', () => {
     expect(finished.status).toBe('failed');
   });
 
+  it('completes an empty turn the upstream explicitly terminated (#125 adjudication)', () => {
+    // An explicit terminator makes an empty assistant turn valid: completed,
+    // with one empty message item — the no-terminator case above still fails.
+    const terminators = [
+      'data: [DONE]\n\n',
+      'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+    ];
+    for (const terminator of terminators) {
+      const translator = makeTranslator();
+      translator.created();
+      translator.push(Buffer.from(terminator, 'utf8'));
+      const finished = translator.finish();
+      const frames = parseFrames(finished.frames);
+      expect(frames.map((frame) => frame.event)).toStrictEqual([
+        'response.output_item.done',
+        'response.completed',
+      ]);
+      expect(frames[0]?.data).toMatchObject({
+        item: {
+          type: 'message',
+          id: 'msg_id0',
+          role: 'assistant',
+          status: 'completed',
+          content: [{ type: 'output_text', text: '', annotations: [] }],
+          output_index: 0,
+        },
+      });
+      expect(frames[1]?.data).toMatchObject({
+        response: {
+          status: 'completed',
+          output: [
+            {
+              type: 'message',
+              role: 'assistant',
+              status: 'completed',
+              content: [{ type: 'output_text', text: '', annotations: [] }],
+              output_index: 0,
+            },
+          ],
+        },
+      });
+      expect(finished.status).toBe('completed');
+    }
+  });
+
   it('never relays upstream error text', () => {
     const translator = makeTranslator();
     translator.created();

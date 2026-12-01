@@ -53,7 +53,7 @@ const SSE_BODY =
 const SSE_UPSTREAM = (): Response =>
   new Response(SSE_BODY, {
     status: 200,
-    headers: { 'content-type': 'text/event-stream', 'cache-control': 'private' },
+    headers: { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'private' },
   });
 
 interface CapturedCall {
@@ -395,6 +395,25 @@ describe('maas proxy responses route', () => {
     }
   });
 
+  it('a 2xx whose media type only starts with text/event-stream answers 502', async () => {
+    const { fetchImpl } = captureFetch(
+      () =>
+        new Response('data: {}\n\n', {
+          status: 200,
+          headers: { 'content-type': 'text/event-streamx' },
+        }),
+    );
+    const app = await makeApp(fetchImpl);
+    try {
+      const response = await injectResponses(app);
+      expect(response.statusCode).toBe(502);
+      expect(response.json()).toStrictEqual(proxyError(502));
+      expect(response.body).not.toContain('response.created');
+    } finally {
+      await app.close();
+    }
+  });
+
   it('an upstream 302 answers the proxy 502 without the Location', async () => {
     const { fetchImpl, calls } = captureFetch(
       () =>
@@ -478,6 +497,28 @@ describe('maas proxy responses route', () => {
       expect(response.statusCode).toBe(500);
       expect(response.body).toBe('boom');
       expect(response.headers['content-type']).toBe('text/plain');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('drops a non-plain id header on the non-2xx relay instead of writing it', async () => {
+    const { fetchImpl } = captureFetch(
+      () =>
+        new Response('upstream says no', {
+          status: 503,
+          headers: { 'request-id': 'req_plain', 'x-request-id': 'bad value!' },
+        }),
+    );
+    const app = await makeApp(fetchImpl);
+    try {
+      const response = await injectResponses(app);
+      expect(response.statusCode).toBe(503);
+      expect(response.body).toBe('upstream says no');
+      expect(response.headers['request-id']).toBe('req_plain');
+      // The same id-header gate as the SSE branch: a value that is not a
+      // plain id is dropped, never written to the wire.
+      expect(response.headers['x-request-id']).toBeUndefined();
     } finally {
       await app.close();
     }

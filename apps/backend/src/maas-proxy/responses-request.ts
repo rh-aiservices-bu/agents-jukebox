@@ -357,10 +357,10 @@ export function translateResponsesRequest(input: Buffer): TranslatedChatRequest 
     dropped: dropped(),
   };
 
-  // Tools first: a `custom_tool_call` input item is only known to be a
-  // custom (freeform) call if the request advertised that name as custom.
+  // Tools are translated first; `stats.customTools` is what the proxy's
+  // response side uses to emit `custom_tool_call` items — a `custom_tool_call`
+  // item in the client's history is always replayed as a function call.
   const tools = translateTools(parsed.tools, stats);
-  const customTools = new Set(stats.customTools);
 
   const messages: JsonRecord[] = [];
   // The assistant message a following call item may join; `undefined` when
@@ -413,16 +413,6 @@ export function translateResponsesRequest(input: Buffer): TranslatedChatRequest 
       };
       openAssistant = appendToolCall(messages, openAssistant, call);
       stats.toolCalls += 1;
-      if (
-        type === 'custom_tool_call' &&
-        customTools.has(name) &&
-        !stats.customTools.includes(name)
-      ) {
-        // A freeform call in the client's history: keep it in the advertised
-        // set so the response side emits `custom_tool_call` items for a call
-        // the model repeats (it normally is already there from `tools`).
-        stats.customTools.push(name);
-      }
       continue;
     }
     if (type === 'function_call_output' || type === 'custom_tool_call_output') {

@@ -172,7 +172,12 @@ and forwards the original bytes unchanged when nothing is hoisted, so the
 no-op path is byte-identical. The responses path translates a Responses
 request into one `/v1/chat/completions` request and the chat SSE stream back
 into Responses SSE events (text, `output_item.done` items, exactly one
-terminal event), with no state and no second upstream (#125). The bearer the
+terminal event), with no state and no second upstream (#125). Two upstream
+limitations are recorded in [deployment.md § Responses
+path](deployment.md#responses-path-125): codex's `developer` messages become
+separate `system` messages and are not merged, and tool calling is the MaaS
+model's capability — the proxy forwards `tools` and reassembles any
+`tool_calls` that arrive. The bearer the
 OpenShell supervisor substitutes is forwarded verbatim after a single
 inspection for the `Bearer` scheme prefix (any other scheme answers a local
 401) — never decoded, logged, stored or cached — and no other path is

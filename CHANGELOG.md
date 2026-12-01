@@ -23,11 +23,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `output_item.done` per message/tool call with `output_index` and
   monotonic `sequence_number`, and **exactly one** terminal event
   (`completed`/`incomplete`/`failed`) even when the upstream closes with no
-  finish reason — the missing terminal was the #125 hang. Stream caps (4 MiB
-  text, 128 tool calls, 1 MiB arguments) and a 60 s upstream-idle bound
-  (under the Route's 300 s) fail the turn with the proxy's own
-  `response.failed`; non-2xx upstreams are relayed verbatim; client aborts
-  never write after destroy. cxbox's shim now prefers
+  finish reason — the missing terminal was the #125 hang; an empty turn the
+  upstream explicitly terminated (`[DONE]`/`finish_reason`) completes with
+  one empty message item. Stream caps (4 MiB text, 128 tool calls, 1 MiB
+  arguments) and a 60 s upstream-idle bound (under the Route's 300 s) fail
+  the turn with the proxy's own `response.failed`; non-2xx upstreams are
+  relayed verbatim (id headers only when the value is a plain id); client
+  aborts never write after destroy. cxbox's shim now prefers
   `JUKEBOX_ANTHROPIC_BASE_URL` for codex's `base_url` and its
   relayed-credential path follows it to `/maas/v1/**` when the proxy is
   enabled, exactly like ccbox (#302). No new dependency, no chart value, no

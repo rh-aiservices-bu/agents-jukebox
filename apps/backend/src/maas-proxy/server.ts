@@ -145,6 +145,32 @@ const FORWARDED_RESPONSE_HEADERS = [
 // an exotic byte must never reach the wire (#125 review r1).
 const ID_HEADER_PATTERN = /^[A-Za-z0-9._:-]{1,200}$/;
 
+/** The allowlisted upstream response headers that ride to the client, minus
+ *  `skip`. Both copy sites (the verbatim relay and the SSE header build) go
+ *  through here so the id-header gate has exactly one implementation: a
+ *  CR/LF-bearing or exotic `request-id`/`x-request-id` is dropped rather
+ *  than written to the wire (#125 security review r1). */
+function forwardableResponseHeaders(
+  upstream: Response,
+  skip: readonly string[] = [],
+): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const name of FORWARDED_RESPONSE_HEADERS) {
+    if (skip.includes(name)) {
+      continue;
+    }
+    const value = upstream.headers.get(name);
+    if (value === null) {
+      continue;
+    }
+    if ((name === 'request-id' || name === 'x-request-id') && !ID_HEADER_PATTERN.test(value)) {
+      continue;
+    }
+    headers[name] = value;
+  }
+  return headers;
+}
+
 interface RequestRecord {
   startedAt: bigint;
   requestBytes: number;
@@ -161,7 +187,6 @@ interface RequestRecord {
   toolCalls: number;
   textBytes: number;
   droppedItems: number;
-  upstreamDone: boolean;
 }
 
 // A WeakMap rather than a symbol property: the request type stays untouched
@@ -169,12 +194,12 @@ interface RequestRecord {
 // dies with the request.
 const records = new WeakMap<FastifyRequest, RequestRecord>();
 
-function isJsonContentType(value: string | string[] | undefined): boolean {
+function isMediaType(value: string | string[] | null | undefined, expected: string): boolean {
   if (typeof value !== 'string') {
     return false;
   }
   const mediaType = value.split(';')[0];
-  return mediaType !== undefined && mediaType.trim().toLowerCase() === 'application/json';
+  return mediaType !== undefined && mediaType.trim().toLowerCase() === expected;
 }
 
 export interface MaasProxyAppOptions {
@@ -247,7 +272,6 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
       toolCalls: 0,
       textBytes: 0,
       droppedItems: 0,
-      upstreamDone: false,
     });
   });
 
@@ -261,25 +285,19 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
 
   app.get(HEALTH_PATH, async () => ({ status: 'ok' }));
 
-  /** Status + the allowlisted headers + the body streamed unchanged — the
-   *  messages path's relay (a non-2xx answers verbatim) and the responses
-   *  path's non-2xx branch (review r1: MaaS's envelope and status stay
-   *  intact so codex's HTTP error path sees the real error). A client abort
-   *  or a mid-stream upstream error is absorbed: the completion line in the
-   *  handler's `finally` records what was written. */
+  /** Status + the allowlisted response headers (id headers only when they
+   *  are plain ids) + the body streamed unchanged — the messages path's
+   *  relay (a non-2xx answers verbatim) and the responses path's non-2xx
+   *  branch (review r1: MaaS's envelope and status stay intact so codex's
+   *  HTTP error path sees the real error). A client abort or a mid-stream
+   *  upstream error is absorbed: the completion line in the handler's
+   *  `finally` records what was written. */
   const relayUpstreamBlock = async (
     upstream: Response,
     reply: FastifyReply,
     record: RequestRecord,
   ): Promise<void> => {
-    const responseHeaders: Record<string, string> = {};
-    for (const name of FORWARDED_RESPONSE_HEADERS) {
-      const value = upstream.headers.get(name);
-      if (value !== null) {
-        responseHeaders[name] = value;
-      }
-    }
-
+    const responseHeaders = forwardableResponseHeaders(upstream);
     reply.hijack();
     reply.raw.writeHead(upstream.status, responseHeaders);
     reply.raw.flushHeaders();
@@ -458,8 +476,9 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
       return undefined;
     }
 
-    const contentType = upstream.headers.get('content-type') ?? '';
-    if (!contentType.toLowerCase().startsWith('text/event-stream')) {
+    // Exact media type (parameters stripped): `text/event-streamfoo` is not
+    // SSE, so a prefix match would hand a non-SSE body to the translator.
+    if (!isMediaType(upstream.headers.get('content-type'), 'text/event-stream')) {
       try {
         await upstream.body?.cancel();
       } catch {
@@ -475,24 +494,11 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
       limits: options.streamLimits,
     });
 
-    // Reuse the allowlist, then override the two headers this path owns.
-    const responseHeaders: Record<string, string> = {
-      'content-type': 'text/event-stream; charset=utf-8',
-      'cache-control': 'no-cache',
-    };
-    for (const name of FORWARDED_RESPONSE_HEADERS) {
-      if (name === 'content-type' || name === 'cache-control') {
-        continue;
-      }
-      const value = upstream.headers.get(name);
-      if (value === null) {
-        continue;
-      }
-      if ((name === 'request-id' || name === 'x-request-id') && !ID_HEADER_PATTERN.test(value)) {
-        continue;
-      }
-      responseHeaders[name] = value;
-    }
+    // Reuse the allowlist (id headers gated), then override the two headers
+    // this path owns.
+    const responseHeaders = forwardableResponseHeaders(upstream, ['content-type', 'cache-control']);
+    responseHeaders['content-type'] = 'text/event-stream; charset=utf-8';
+    responseHeaders['cache-control'] = 'no-cache';
 
     reply.statusCode = upstream.status;
     reply.hijack();
@@ -632,7 +638,6 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
       record.toolCalls = finished.stats.toolCalls;
       record.textBytes = finished.stats.textBytes;
       record.droppedItems = finished.stats.droppedItems;
-      record.upstreamDone = finished.stats.upstreamDone;
       for (const frame of finished.frames) {
         if (!(await writeFrame(frame))) {
           break;
@@ -667,7 +672,10 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
         if (!/^Bearer [^\s]/i.test(request.headers.authorization ?? '')) {
           return reply.code(401).header('www-authenticate', 'Bearer').send(proxyError(401));
         }
-        if (request.method === 'POST' && !isJsonContentType(request.headers['content-type'])) {
+        if (
+          request.method === 'POST' &&
+          !isMediaType(request.headers['content-type'], 'application/json')
+        ) {
           return reply.code(415).send(proxyError(415));
         }
         // Review A — the concurrency bound. Counted here, after the gates and
