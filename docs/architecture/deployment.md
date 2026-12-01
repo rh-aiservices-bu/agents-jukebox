@@ -664,6 +664,21 @@ or explicitly uninspected rule at the gateway — see
 
 ### Sandbox egress — known limit on 0.1.10 + kernel < 6.4 (#295)
 
+**Status (2026-12-01): fixed upstream in `v0.1.11` and probed PASS on this
+cluster; `aj-dev` still runs 0.1.10, so an ordinary sandbox here has no
+egress until the gateway is upgraded.** The probe (scratch namespace
+`openshell-fix`, node kernel `5.14.0-570.154.1.el9_6`, CLI 0.1.11 over
+mTLS + OIDC) got `CONNECTED` to an allowed `example.com:443`,
+`POLICY_LOCAL` on `policy.local`, a **real denial**
+(`NET:OPEN DENIED … transparent_tcp_policy_denied`) for a host outside the
+policy, the supervisor's own
+`NET:OPEN [INFO] ALLOWED … [policy:allow_cloudflare engine:opa]`, and zero
+`auxv` panics. Upstream PR #6076 dropped `rustix` from
+`openshell-binary-identity` and resolves clock ticks via
+`libc::sysconf(_SC_CLK_TCK)` with the `USER_HZ` fallback. Evidence:
+`logs/spike-283/fix-release/`. Moving `aj-dev` to 0.1.11 is a gateway
+upgrade (chart pin, SDK pin, owner-run Helm), tracked separately.
+
 **OpenShell 0.1.10 cannot serve sandbox egress on a node kernel below
 6.4** — RHEL/RHCOS 9.x nodes are 5.14, so this is the dev cluster's
 current state. Every mediated `connect()`, **allowed or denied**, panics
