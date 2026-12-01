@@ -289,6 +289,51 @@ Requirements and consequences:
   inside a sandbox additionally needs the egress preflight in § Sandbox
   egress below; #295 is open on 0.1.10.
 
+## Exposed app services (#113)
+
+A harness whose catalog row carries both `exposedPort` and `serviceName`
+gets that port exposed through the gateway (`ExposeService`, `STRIP`
+authorization) at create/recreate (inline `serviceExposures`, re-adopted on
+start) and served to the browser under the **console origin** at
+`/apps/<agentId>/` (HTTP and websocket) behind the Keycloak session, with the
+agent authorization matrix (owner / shared / admin; a stranger gets the
+indistinguishable 404). The admin sets the pair in the harness catalog; the
+backend rejects a pair that is only half set, and a `serviceName` must be an
+RFC 1123 label (it becomes part of the service hostname).
+
+Gateway requirements and facts:
+
+- The console dials the **gateway Service** on its 8080 listener and selects
+  the endpoint by TLS SNI + `Host` (both the bare service hostname), so the
+  console needs its existing gateway CA and nothing new. The default service
+  domain (`*.openshell.localhost`) is covered by the gateway's server
+  certificate and resolves to the gateway in-cluster — the default works as
+  installed.
+- A deployment that **changes the gateway service domain** must add that
+  domain to the gateway server certificate's SANs (the chart's
+  `pkiInitJob.serverDnsNames`, and the same wildcard shape); otherwise every
+  proxied app answers 502 with a certificate-name error. The gateway's own
+  config is the source of truth for the domain; no console or chart value
+  changes.
+- The exposed endpoint is **ingress to the gateway**, not sandbox egress: it
+  needs no sandbox network-policy rule, so #295 does not gate it. The backing
+  process must be running inside the sandbox — endpoints persist across
+  stop/start, but the process does not, which is why a stopped agent answers
+  `409 agent_not_running` from the console (a stop that races the cached
+  status sweep can still relay the gateway's 412/502).
+- A failure decision (expose/list failed, endpoint unusable) is cached for up
+  to `APP_PROXY_ENDPOINT_CACHE_MS` (default 30 s) before the proxy retries,
+  and a failed warm-up is retried at the next start/recreate — an exposed
+  harness whose first expose failed shows "app unavailable" until then.
+
+The proxied app shares the console origin: its JavaScript can call `/api/*`
+as the viewing user. That is the **accepted known limitation** recorded in
+ADR-012 (2026-11-30 decision) and `overview.md`; the console never forwards
+the session cookie upstream and forces app cookies into the agent's prefix.
+Live rows (code-server, both themes, stop/recreate, revocation, `deleteService`
+and the two gateway probes) are owner-run; the feature is **not live-verified**
+yet.
+
 ## OLM operators
 
 Operators installed through OpenShift OperatorHub/OLM (cluster built-in
