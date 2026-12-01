@@ -1716,13 +1716,14 @@ answers `302` to `/api/auth/login` instead of the 401 JSON); unsafe methods
 need the same Origin rule as `/api`; authorization is the agent matrix
 (owner/shared/admin served, a stranger gets `404 agent_not_found`, a
 malformed or empty id `404 route_not_found` on both legs — the HTTP and
-upgrade paths share one parser). Decisions, in order: no
+upgrade paths share one parser). Decisions, in order: the per-agent
+in-flight cap is **reserved first** → `429 rate_limited`
+(`retry-after: 1`), so a cold burst cannot fan out the decision; then no
 exposure declared → `404 app_not_found`; the cached status sweep not
 `running` (or the sweep itself failed cold) → `409 agent_not_running` /
 `503 app_unavailable`; no usable endpoint (absent, foreign
 sandbox id, unusable `applicationUrl`, list failure) → `503 app_unavailable`;
-the per-agent in-flight cap → `429 rate_limited` (`retry-after: 1`); an
-upstream connection failure → `502`, a timeout → `504`, an unexpected
+an upstream connection failure → `502`, a timeout → `504`, an unexpected
 handler error → `500 internal` (constant bodies, never gateway text). Bytes,
 status and headers pass through verbatim (no body rewriting, no redirect
 following); `X-Forwarded-Prefix` is `/apps/<id>`. Every app `Set-Cookie` is

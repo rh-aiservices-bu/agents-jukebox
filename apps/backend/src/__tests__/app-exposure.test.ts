@@ -316,6 +316,34 @@ describe('decide', () => {
     });
     expect(getHarness).toHaveBeenCalledTimes(2);
   });
+
+  it('invalidateCatalog drops the cached DECISION of that harness too (a rename is not served for a TTL)', async () => {
+    let row = makeRow();
+    const listServices = vi.fn(async () => [endpoint()]);
+    const exposure = createAppExposure({
+      gateway: { listServices, exposeService: vi.fn() },
+      getHarness: async () => row,
+      warn: vi.fn(),
+      cacheMs: 60_000,
+    });
+    const other = makeAgent({
+      id: '00000000-0000-4000-8000-000000000002',
+      harness: 'qcbox',
+    });
+    await exposure.decide(makeAgent(), async () => runningState());
+    await exposure.decide(other, async () => runningState());
+    expect(listServices).toHaveBeenCalledTimes(2);
+
+    // The cached decision embeds the old service name: a catalog edit must
+    // drop it, or a rename is served from the cache for a TTL.
+    row = makeRow({ serviceName: 'web2' });
+    exposure.invalidateCatalog('ccbox');
+
+    await exposure.decide(makeAgent(), async () => runningState());
+    await exposure.decide(other, async () => runningState());
+    // ccbox re-resolved (its decision was dropped); qcbox kept its cache.
+    expect(listServices).toHaveBeenCalledTimes(3);
+  });
 });
 
 describe('ensure', () => {

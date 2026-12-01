@@ -86,6 +86,10 @@ const CATALOG_CACHE_MAX = 16;
 
 interface DecisionEntry {
   decision: AppDecision;
+  /** The agent's harness at composition time — `invalidateCatalog` drops the
+   *  entries a catalog edit can invalidate (a `serviceName`/port change
+   *  changes the endpoint, so the cached decision is stale too). */
+  harness: Harness;
   expiresAt: number;
 }
 
@@ -154,19 +158,19 @@ export function createAppExposure(deps: {
     return row;
   }
 
-  function rememberDecision(agentId: string, decision: AppDecision): void {
-    if (!decisions.has(agentId) && decisions.size >= DECISION_CACHE_MAX) {
+  function rememberDecision(agent: Agent, decision: AppDecision): void {
+    if (!decisions.has(agent.id) && decisions.size >= DECISION_CACHE_MAX) {
       const oldest = decisions.keys().next().value;
       if (oldest !== undefined) {
         decisions.delete(oldest);
       }
     }
-    decisions.set(agentId, { decision, expiresAt: now() + cacheMs });
+    decisions.set(agent.id, { decision, harness: agent.harness, expiresAt: now() + cacheMs });
   }
 
-  function unavailable(reason: AppUnavailableReason, agentId: string): AppDecision {
+  function unavailable(reason: AppUnavailableReason, agent: Agent): AppDecision {
     const decision: AppDecision = { kind: 'unavailable', reason };
-    rememberDecision(agentId, decision);
+    rememberDecision(agent, decision);
     return decision;
   }
 
@@ -181,7 +185,7 @@ export function createAppExposure(deps: {
     const serviceName = row.serviceName as string;
     const state = await readSandbox();
     if (state.kind === 'unknown') {
-      return unavailable('status_unknown', agent.id);
+      return unavailable('status_unknown', agent);
     }
     if (state.kind === 'not_running') {
       return { kind: 'not_running' };
@@ -197,11 +201,11 @@ export function createAppExposure(deps: {
           warn(
             `app proxy: sandbox ${agent.sandboxName} no longer owns its exposed endpoint; re-resolving`,
           );
-          return unavailable('foreign_endpoint', agent.id);
+          return unavailable('foreign_endpoint', agent);
         }
         if (hit.endpoint.hostname === '') {
           decisions.delete(agent.id);
-          return unavailable('unusable_endpoint', agent.id);
+          return unavailable('unusable_endpoint', agent);
         }
         return hit;
       }
@@ -215,29 +219,29 @@ export function createAppExposure(deps: {
       warn(
         `app proxy: listServices failed for sandbox ${agent.sandboxName}: ${errorCode(err) ?? 'unknown'}`,
       );
-      return unavailable('list_failed', agent.id);
+      return unavailable('list_failed', agent);
     }
     const candidate = endpoints.find(
       (e) => e.sandbox === agent.sandboxName && e.name === serviceName,
     );
     if (candidate === undefined) {
-      return unavailable('no_endpoint', agent.id);
+      return unavailable('no_endpoint', agent);
     }
     if (candidate.sandboxId === '' || candidate.hostname === '') {
       warn(
         `app proxy: the exposed endpoint of sandbox ${agent.sandboxName} is unusable; ` +
           'recreate the agent',
       );
-      return unavailable('unusable_endpoint', agent.id);
+      return unavailable('unusable_endpoint', agent);
     }
     if (candidate.sandboxId !== state.sandbox.id) {
       warn(
         `app proxy: the exposed endpoint of sandbox ${agent.sandboxName} belongs to another sandbox; refusing`,
       );
-      return unavailable('foreign_endpoint', agent.id);
+      return unavailable('foreign_endpoint', agent);
     }
     const decision: AppDecision = { kind: 'endpoint', endpoint: candidate };
-    rememberDecision(agent.id, decision);
+    rememberDecision(agent, decision);
     return decision;
   }
 
@@ -266,7 +270,7 @@ export function createAppExposure(deps: {
     }
     const adopted = usableForAdoption(listed, agent.sandboxName, serviceName);
     if (adopted !== undefined) {
-      rememberDecision(agent.id, { kind: 'endpoint', endpoint: adopted });
+      rememberDecision(agent, { kind: 'endpoint', endpoint: adopted });
       return adopted;
     }
     const unusable = listed.find((e) => e.sandbox === agent.sandboxName && e.name === serviceName);
@@ -288,7 +292,7 @@ export function createAppExposure(deps: {
       // The proto response's `endpoint` is optional and a re-expose can
       // answer without a usable id: never cache or return such a view.
       if (view.sandboxId !== '' && view.hostname !== '') {
-        rememberDecision(agent.id, { kind: 'endpoint', endpoint: view });
+        rememberDecision(agent, { kind: 'endpoint', endpoint: view });
         return view;
       }
       return await readopt(agent, serviceName);
@@ -321,7 +325,7 @@ export function createAppExposure(deps: {
     }
     const adopted = usableForAdoption(listed, agent.sandboxName, serviceName);
     if (adopted !== undefined) {
-      rememberDecision(agent.id, { kind: 'endpoint', endpoint: adopted });
+      rememberDecision(agent, { kind: 'endpoint', endpoint: adopted });
     }
     return adopted;
   }
@@ -355,6 +359,15 @@ export function createAppExposure(deps: {
     },
     invalidateCatalog(harness: Harness) {
       catalog.delete(harness);
+      // The cached DECISION embeds the old catalog's service name/port: drop
+      // every entry of that harness too, or a rename is served for a TTL.
+      // In-flight resolutions keep their snapshot (bounded by one RPC); a
+      // resolution that settles after this call re-caches once.
+      for (const [agentId, entry] of decisions) {
+        if (entry.harness === harness) {
+          decisions.delete(agentId);
+        }
+      }
     },
   };
 }
