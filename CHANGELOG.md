@@ -503,6 +503,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix: a harness catalog `serviceName` longer than 19 characters is
+  rejected at PUT/POST instead of failing the agent's first start (#322,
+  M19-b) — the OpenShell 0.1.10 gateway caps a sandbox routing service name
+  at 19 (`[invalid_config] service must be at most 19 characters for sandbox
+  service routing`), so the shared bound and its RFC 1123 pattern tighten
+  from 63 to 19 and the console message follows; a legacy row in the old
+  20–63 range declares no exposure (the agent just offers no app) rather
+  than a start that answers a constant `502`. Boundary tests pin 19
+  accepted / 20 rejected, frontend validation follows the shared constant.
 - fix: the exposed-app proxy resolves the service address from
   `applicationUrl`, else `url`, else `gatewayUrl` (#321, M19-b) — on
   gateway 0.1.10 with gateway service routing and no public application

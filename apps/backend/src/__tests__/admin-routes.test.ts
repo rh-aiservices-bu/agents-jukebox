@@ -1202,7 +1202,7 @@ describe('/api/admin/network-policy (#91)', () => {
 });
 
 describe('#113 exposed-service pair validation', () => {
-  it.each([['My Service!'], ['UPPER'], ['-x'], ['a'.repeat(64)]])(
+  it.each([['My Service!'], ['UPPER'], ['-x'], ['a'.repeat(20)], ['a'.repeat(64)]])(
     'rejects the service name %s with 400 invalid_service_name',
     async (serviceName) => {
       const res = await withSession(
@@ -1217,6 +1217,22 @@ describe('#113 exposed-service pair validation', () => {
       expectErrorBody(res.json(), 'invalid_service_name');
     },
   );
+
+  // #322 — 19 is the gateway's own cap with sandbox service routing; the
+  // console must accept exactly at the boundary.
+  it('accepts a 19-character service name', async () => {
+    const serviceName = 'a'.repeat(19);
+    const res = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { exposedPort: 3000, serviceName },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ exposedPort: 3000, serviceName });
+  });
 
   it('a port without a name is a 400 on create and on the merged-row PUT', async () => {
     const created = await withSession(
