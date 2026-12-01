@@ -4,53 +4,51 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-01 (**M20 — Release 0.6.0 in progress: the dev image is
-deployed and the live gate has started**). **0.5.0 is the
+Updated: 2026-12-01 (**M20 — Release 0.6.0: the gate is nearly closed;
+only the #295 network rows are deferred**). **0.5.0 is the
 released version** (`main` @ `cac6ae0a`, tag `v0.5.0`); the version
-surfaces stay there until the 0.6.0 cut. `dev` @ `4ed86496` (= `origin/dev`).
-`aj-dev` runs console `quay.io/rh-aiservices-bu/agents-jukebox:dev-ecd31cd@sha256:8adb3eff…4dd1`
-(Helm rev 13 — everything merged through `ecd31cd2`), chart
-`agents-jukebox-0.5.0`, gateway `openshell-0.1.10` rev 14.
+surfaces stay there until the 0.6.0 cut. `dev` @ `3e6fecc0` (= `origin/dev`).
+`aj-dev` runs console `quay.io/rh-aiservices-bu/agents-jukebox:dev-3e6fecc@sha256:522d4219…cc6`
+(Helm rev 17 — #321's address fallback and #322's 19-char bound on top of
+`ecd31cd2`), chart `agents-jukebox-0.5.0`, gateway `openshell-0.1.10`
+rev 14 with gateway service routing on (#320).
 M19-a (milestone #22; [PR #284](https://github.com/rh-aiservices-bu/agents-jukebox/pull/284)
 → `30de8d2b`), M19-b's first slice (#230, [PR #310](https://github.com/rh-aiservices-bu/agents-jukebox/pull/310)),
 **M19-c — Hardening** ([PR #314](https://github.com/rh-aiservices-bu/agents-jukebox/pull/314)
-→ `0f075626`) and **M19-b's second run** ([PR #318](https://github.com/rh-aiservices-bu/agents-jukebox/pull/318)
-→ `ecd31cd2`, carrying #302/#229/#119/#113) are merged. M19-b (#23) stays
-open for live rows; #113's rows are **blocked by #321**. The **#295** egress
+→ `0f075626`), **M19-b's second run** ([PR #318](https://github.com/rh-aiservices-bu/agents-jukebox/pull/318)
+→ `ecd31cd2`) and the two #113 blockers' fixes ([#327](https://github.com/rh-aiservices-bu/agents-jukebox/pull/327)
+→ `0c89a3e5`, [#328](https://github.com/rh-aiservices-bu/agents-jukebox/pull/328)
+→ `3e6fecc0`) are merged. #113's live rows all pass; the **#295** egress
 blocker (0.1.10 network-broker panic on the 5.14 node kernel) still gates
-issues #283, #249, #112 and every network row (#227, #302, #229 B/C). The
-fix is **merged upstream** ([ai-openshell/openshell#6076](https://github.com/ai-openshell/openshell/pull/6076),
-2026-11-30) and waits for a release that carries it (none yet —
-`v0.1.10` is still latest); `logs/spike-283/fix-release/runbook.md` is the
-probe.
+issues #283, #249 and #112, and every network row (#227, #302, #229 B/C). The fix is
+**merged upstream** ([ai-openshell/openshell#6076](https://github.com/ai-openshell/openshell/pull/6076))
+and waits for a release that carries it (`v0.1.10` is still latest).
 
 ## M20 — Release 0.6.0 (in progress)
 
-The dev image is live on `aj-dev` and the gate has started.
+The dev image is live on `aj-dev` and the gate is nearly closed.
 
-- **Live rows PASS on `dev-ecd31cd`** (posted on #268 unless noted):
+- **Live rows PASS on `dev-3e6fecc`** (posted on #268 unless noted):
   #266 CSP + security headers in both themes, zero violations; #194 one
   audit line per admin harness PUT and the card's "Last edited by";
   #256 the PVC ValidatingAdmissionPolicy (impersonated dry-run deny/allow);
-  #100 R7a (operator `port-forward` reaches the database); #119 cxbox
-  starts with no bubblewrap warning (on #119); #229 row A (on #229).
-- **#113's rows are blocked** by two defects the probes found:
-  **#320** (the 0.1.10 chart disables gateway service routing — fixed in
-  dev-install on a branch, live-proven) and **#321** (the proxy reads only
-  `applicationUrl`, which is empty for a gateway-routed service; m19b).
-  **#322** (catalog `serviceName` accepts 63 chars, the gateway 19) is a
-  second follow-up. Routing, SNI and the WebSocket path are proven good by
-  a direct gateway dial (200 / 101).
+  #100 R7a (operator `port-forward` reaches the database); #101 two
+  replicas (ticket minted on one pod used on the other, 101 both ways);
+  #186 (draft survives the toggle; a no-op Save issues no request and no
+  audit line); #189 (counter `5 of 5 agents`, Create `aria-disabled` with
+  the tooltip, backend 409 at the cap; over-range quota edit blocked
+  client-side); #198 (`defaultCommand` reaches a fresh terminal); #199
+  (catalog delete + re-create through the UI); #119 cxbox starts with no
+  bubblewrap warning (on #119); #229 row A (on #229).
+- **#113's ten live rows and both probes PASS** (on #113): owner/shared
+  200 with `X-Forwarded-Prefix` and no session cookie upstream, stranger
+  404, stop 409 + disabled "Open app", recreate renders the same URL,
+  websocket 101 + frame round-trip through the console, delete removes the
+  endpoint, both themes, navigation 302 / fetch 401 without a session.
 - **Deferred on #295:** #227, #302, #229 B/C and every network row; also
-  booked: #101 (two replicas), #107 (external PG), #100's probe-pod
-  refusal, #196 R1–R7, #198/#199/#186/#189.
-- **Release prep:** the #269 back-merge is built locally
-  (`chore/m20-269-backmerge-main`: `-s ours` merge of `main`, the
-  `[0.5.0]` CHANGELOG section transplanted, seven M13 bullets pruned from
-  `[Unreleased]`, the back-merge step added to `CONTRIBUTING.md`); #270's
-  consolidation waits for the gate.
-- **Owner actions:** grant push/PR for the #269 and #320 branches; merge
-  on green; grant a new console image after #321 lands.
+  booked: #107 (external PG), #100's probe-pod refusal, #196 R1–R7.
+- **Release prep:** #269's back-merge landed (#324); #270's consolidation
+  waits on the owner's call on shipping with the #295 rows deferred.
 
 ## M19-b — Harnesses (milestone #23)
 
