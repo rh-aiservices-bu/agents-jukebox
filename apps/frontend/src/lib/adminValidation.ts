@@ -14,6 +14,8 @@ import {
   HARNESS_DISPLAY_NAME_MAX_LENGTH,
   HARNESS_IMAGE_PATTERN,
   HARNESS_PIN_METADATA_MAX_LENGTH,
+  HARNESS_SERVICE_NAME_MAX_LENGTH,
+  HARNESS_SERVICE_NAME_PATTERN,
   HARNESS_VOLUME_SIZE_PATTERN,
   type HarnessProfileTemplate,
   hasControlChar,
@@ -120,6 +122,44 @@ export function validateHarnessVolumeSize(volumeSize: string): string | undefine
   }
   if (!HARNESS_VOLUME_SIZE_PATTERN.test(volumeSize)) {
     return HARNESS_VOLUME_SIZE_INVALID;
+  }
+  return undefined;
+}
+
+// #113 — the exposed-service pair: a port is an integer 1-65535 (empty =
+// null) and the service name is an RFC 1123 label (it becomes part of the
+// service host). A name is required exactly when a port is set; a name
+// without a port is stored and unused (the backend's rule).
+export const HARNESS_EXPOSED_PORT_INVALID = 'Use an integer between 1 and 65535, or leave empty.';
+export const HARNESS_SERVICE_NAME_INVALID =
+  'Use lowercase letters, digits and interior hyphens, at most 63 characters.';
+export const HARNESS_SERVICE_NAME_REQUIRED = 'Enter a service name when an exposed port is set.';
+
+export function validateHarnessExposedPort(exposedPort: string): string | undefined {
+  const value = exposedPort.trim();
+  if (value === '') {
+    return undefined;
+  }
+  if (!/^[0-9]{1,5}$/.test(value)) {
+    return HARNESS_EXPOSED_PORT_INVALID;
+  }
+  const port = Number(value);
+  if (port < 1 || port > 65535) {
+    return HARNESS_EXPOSED_PORT_INVALID;
+  }
+  return undefined;
+}
+
+export function validateHarnessServiceName(
+  serviceName: string,
+  exposedPort: string,
+): string | undefined {
+  const value = serviceName.trim();
+  if (value === '') {
+    return exposedPort.trim() === '' ? undefined : HARNESS_SERVICE_NAME_REQUIRED;
+  }
+  if (value.length > HARNESS_SERVICE_NAME_MAX_LENGTH || !HARNESS_SERVICE_NAME_PATTERN.test(value)) {
+    return HARNESS_SERVICE_NAME_INVALID;
   }
   return undefined;
 }

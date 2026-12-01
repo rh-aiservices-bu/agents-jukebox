@@ -35,17 +35,19 @@ import {
   Tabs,
   TabTitleText,
   Title,
+  Tooltip,
   Truncate,
 } from '@patternfly/react-core';
 import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
 import ExclamationTriangleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-triangle-icon';
+import ExternalLinkAltIcon from '@patternfly/react-icons/dist/esm/icons/external-link-alt-icon';
 import PencilAltIcon from '@patternfly/react-icons/dist/esm/icons/pencil-alt-icon';
 import TerminalIcon from '@patternfly/react-icons/dist/esm/icons/terminal-icon';
 import TrashIcon from '@patternfly/react-icons/dist/esm/icons/trash-icon';
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { AgentConfigTab } from '../components/AgentConfigTab';
-import { AgentLifecycleActions } from '../components/AgentLifecycleActions';
+import { AgentLifecycleActions, NOT_RUNNING_TOOLTIP } from '../components/AgentLifecycleActions';
 import { AgentPolicyPanel } from '../components/AgentPolicyPanel';
 import { PRESENCE_KIND_TEXT } from '../components/AgentPresenceLabel';
 import { AgentSharingTab } from '../components/AgentSharingTab';
@@ -384,6 +386,33 @@ export function AgentPage() {
           </div>
           <Flex gap={{ default: 'gapSm' }}>
             <AgentLifecycleActions agent={{ ...agent, status }} showOpen={false} />
+            {/* #113 — the harness web UI, only when the catalog row declares
+                one (`appPath` is server-computed; absent = not computed,
+                null = no app). A new tab with `noopener noreferrer`: the
+                proxied app shares the console origin, so the opener must
+                not be reachable. A stale `running` view is still safe — the
+                URL answers 409 once the agent stops. */}
+            {agent.appPath != null && (
+              <Tooltip
+                content={
+                  status === 'running'
+                    ? 'Open the app in a new tab.'
+                    : `${NOT_RUNNING_TOOLTIP} Start the agent to open its app.`
+                }
+              >
+                <Button
+                  component="a"
+                  href={agent.appPath}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  variant="secondary"
+                  icon={<ExternalLinkAltIcon />}
+                  isAriaDisabled={status !== 'running'}
+                >
+                  Open app
+                </Button>
+              </Tooltip>
+            )}
             {canManage && (
               <>
                 <Button
