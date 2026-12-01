@@ -197,6 +197,9 @@ describe('HarnessCatalogSection', () => {
       volumeSize: null,
       enabled: true,
       profileTemplate: null,
+      // #113 — the catalog pair now travels on every create.
+      exposedPort: null,
+      serviceName: null,
     });
   });
 
