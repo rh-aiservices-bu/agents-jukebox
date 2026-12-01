@@ -4,18 +4,18 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-01 (**M19-c merged into `dev`; M19-b's second run
-merged on its milestone branch, live rows pending**). **0.5.0 is the
+Updated: 2026-12-01 (**M19-c and M19-b's second run merged into `dev`;
+M19-b's live rows pending**). **0.5.0 is the
 released version** (`main` @ `cac6ae0a`, tag `v0.5.0`); the version
-surfaces stay there until M20. `dev` @ `0f075626` (= `origin/dev`).
+surfaces stay there until M20. `dev` @ `ecd31cd2` (= `origin/dev`).
 M19-a — OpenShell 0.1.10 & policy (milestone #22; [PR #284](https://github.com/rh-aiservices-bu/agents-jukebox/pull/284)
 → `30de8d2b`), the first M19-b slice (#230, [PR #310](https://github.com/rh-aiservices-bu/agents-jukebox/pull/310))
 and **M19-c — Hardening (milestone #24; [PR #314](https://github.com/rh-aiservices-bu/agents-jukebox/pull/314)
 → `0f075626`, nine issues closed, #285 left open for its owner row)**
-are merged. **M19-b's second run** is merged on
-`milestone/m19b-harnesses` @ `71d09731` (#302/#229/#119/#113, plus
-`dev` merged in); its PR into `dev` is held for wrap-up by the owner and
-the milestone stays open for the owner-run live rows. The **#295** egress
+are merged. **M19-b's second run** is merged into `dev` too
+([PR #318](https://github.com/rh-aiservices-bu/agents-jukebox/pull/318)
+→ `ecd31cd2`, carrying #302/#229/#119/#113); the milestone stays open for
+the owner-run live rows. The **#295** egress
 blocker (0.1.10 network-broker panic on the 5.14 node kernel) still gates
 issues #283, #249 and #112; the upstream fix
 ([ai-openshell/openshell#6076](https://github.com/ai-openshell/openshell/pull/6076))
@@ -24,8 +24,8 @@ is expected in a release around 2026-12-02.
 ## M19-b — Harnesses (milestone #23)
 
 In `dev`: #230 (the opt-in MaaS Anthropic translating proxy; PR #310 →
-`5c9ca4e3`). On **`milestone/m19b-harnesses` @ `71d09731`** (local and
-pushed; PR into `dev` held for wrap-up), `dev` @ `0f075626` merged in:
+`5c9ca4e3`). Merged into `dev` by [PR #318](https://github.com/rh-aiservices-bu/agents-jukebox/pull/318)
+(`ecd31cd2`, with `dev` @ `0f075626` merged in first):
 
 | Issue | Delivered | Commit |
 |---|---|---|
