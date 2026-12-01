@@ -503,6 +503,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- docs: the #295 egress verdict — `v0.1.11`, the first release carrying
+  upstream #6076, **restores sandbox egress on this cluster's 5.14
+  kernel**. A scratch-namespace probe on 2026-12-01 (chart 0.1.11, node
+  kernel 5.14.0-570.154.1, CLI 0.1.11 over mTLS + OIDC) got `CONNECTED`
+  to an allowed host, `POLICY_LOCAL` on the gateway's policy endpoint, a
+  real `transparent_tcp_policy_denied` denial for a host outside the
+  policy, the supervisor's `NET:OPEN [INFO] ALLOWED … engine:opa`, and
+  zero `auxv` panics. `deployment.md` and `lessons.md` state the fix and
+  that `aj-dev` stays on 0.1.10 until the gateway upgrade; the network
+  live rows (#227, #302, #229 B/C) wait on that upgrade, not on upstream.
+
 - fix: a harness catalog `serviceName` longer than 19 characters is
   rejected at PUT/POST instead of failing the agent's first start (#322,
   M19-b) — the OpenShell 0.1.10 gateway caps a sandbox routing service name

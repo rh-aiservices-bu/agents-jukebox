@@ -605,6 +605,31 @@ cluster unless marked; S11 re-checks the network ones we rely on.
   same CRD group `agents.x-k8s.io`. We keep the upstream v1.0.6 pin on
   the dev cluster (plan amendment decision 6).
 
+## OpenShell v0.1.11 — the sandbox-egress fix (verified 2026-12-01)
+
+`v0.1.11` (released 2026-12-01) is the first release carrying upstream
+PR #6076, and it **fixes #295 on this cluster**. Verified in a scratch
+namespace (`openshell-fix`, chart `0.1.11`, node kernel
+`5.14.0-570.154.1.el9_6.x86_64`, CLI 0.1.11 from the release tarball —
+sha256 `2e967c25…` matches the published checksum, mTLS + OIDC device grant,
+never `--gateway-insecure`):
+
+- the identity crate no longer depends on `rustix`; `clock_ticks_per_second()`
+  is `libc::sysconf(_SC_CLK_TCK)` with `PROCFS_CLOCK_TICKS_PER_SECOND`
+  fallback (`crates/openshell-binary-identity/src/lib.rs` at the tag);
+- an allowed `example.com:443` → `CONNECTED`; `policy.local:80` →
+  `POLICY_LOCAL`; a host outside the policy → `Permission denied` with the
+  supervisor's `OCSF NET:OPEN [MED] DENIED … transparent_tcp_policy_denied`;
+- the allowed connect appears as `OCSF NET:OPEN [INFO] ALLOWED … [policy:… engine:opa]`
+  — the supervisor adjudicates egress again;
+- zero `panicked` / `auxv` / `notification handler` lines in either the
+  workload or the supervisor log.
+
+`aj-dev` stays on 0.1.10 until the gateway upgrade; do not describe an
+`aj-dev` sandbox as network-ready before that. The advisor surface
+(`/etc/openshell`, `policy.local` drafts) is a **separate** gap (#283) —
+the probe showed `policy.local` reachable but no advisor files.
+
 ## OpenShell 0.1.10 (upgraded 2026-11-28, #265)
 
 The stack moved from 0.1.5 to 0.1.10 in one step. This section is the fact

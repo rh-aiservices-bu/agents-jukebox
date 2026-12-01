@@ -19,10 +19,13 @@ M19-a (milestone #22; [PR #284](https://github.com/rh-aiservices-bu/agents-jukeb
 → `ecd31cd2`) and the two #113 blockers' fixes ([#327](https://github.com/rh-aiservices-bu/agents-jukebox/pull/327)
 → `0c89a3e5`, [#328](https://github.com/rh-aiservices-bu/agents-jukebox/pull/328)
 → `3e6fecc0`) are merged. #113's live rows all pass; the **#295** egress
-blocker (0.1.10 network-broker panic on the 5.14 node kernel) still gates
-issues #283, #249 and #112, and every network row (#227, #302, #229 B/C). The fix is
-**merged upstream** ([ai-openshell/openshell#6076](https://github.com/ai-openshell/openshell/pull/6076))
-and waits for a release that carries it (`v0.1.10` is still latest).
+blocker (0.1.10 network-broker panic on the 5.14 node kernel) is **fixed
+upstream in `v0.1.11`** ([PR #6076](https://github.com/ai-openshell/openshell/pull/6076))
+and **probed PASS** here on 2026-12-01 (scratch namespace, kernel
+5.14.0-570: `CONNECTED`, `POLICY_LOCAL`, a real denial, the supervisor's
+`NET:OPEN ALLOWED`, zero auxv panics — `logs/spike-283/fix-release/`).
+`aj-dev` still runs 0.1.10, so the network rows (#227, #302, #229 B/C)
+wait on a gateway upgrade; #283/#249/#112 remain their own scopes.
 
 ## M20 — Release 0.6.0 (in progress)
 
