@@ -28,7 +28,7 @@ import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { CredentialRefreshLog, ProfileRefreshReport } from '../credentials/refresh.js';
 import { HarnessExistsError } from '../db/index.js';
 import type { HarnessStore } from './store.js';
-import { parseCreateHarnessBody, parseUpdateHarnessBody } from './validation.js';
+import { exposurePairError, parseCreateHarnessBody, parseUpdateHarnessBody } from './validation.js';
 
 /** #191 — the catalog-PUT regeneration hook: regenerate and push every
  *  existing credential profile of one harness (index.ts composes it from
@@ -142,6 +142,18 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
       const parsed = parseUpdateHarnessBody(req.body);
       if (!parsed.ok) {
         return reply.code(400).send(parsed.body);
+      }
+      // #113 — the exposure pair is judged on the row that will EXIST (body
+      // over stored): a partial update can otherwise clear the name of a row
+      // that keeps its port, or set a port on a row without a name. The
+      // create parser applies the same rule body-only.
+      const nextPort =
+        parsed.value.exposedPort !== undefined ? parsed.value.exposedPort : existing.exposedPort;
+      const nextName =
+        parsed.value.serviceName !== undefined ? parsed.value.serviceName : existing.serviceName;
+      const pairError = exposurePairError(nextPort, nextName);
+      if (pairError !== undefined) {
+        return reply.code(400).send(pairError);
       }
       // tag/digest are the pin's metadata (the parser enforces it when the
       // body sets `image`); a body that sets them without `image` must match

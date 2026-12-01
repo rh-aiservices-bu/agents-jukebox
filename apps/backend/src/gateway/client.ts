@@ -27,6 +27,8 @@ import {
   type Sandbox,
   SandboxPhase,
   SandboxRestartPolicy,
+  ServiceAuthorizationMode,
+  type ServiceEndpointResponse,
 } from '@ai-openshell/sdk/raw';
 
 // The numeric proto enum on the raw createSandbox path (drift §0.1): the
@@ -78,6 +80,38 @@ const PROFILE_LIST_MAX_PAGES = 100;
 // the gateway's `nextPageToken`. 100 pages × the gateway-default page
 // size (100) = 10 000 sandboxes, far beyond any realistic workspace.
 const SANDBOX_LIST_MAX_PAGES = 100;
+
+// #113 — the same defense for `listServices`'s per-page loop.
+const SERVICE_LIST_MAX_PAGES = 100;
+
+/**
+ * #113 — the numeric proto enum's STRIP value (`ServiceAuthorizationMode`
+ * in `gen/openshell_pb.d.ts:10028-10043`) — the ONLY value this feature
+ * uses. TRAP: the package-root `ServiceAuthorizationMode` is the STRING
+ * enum (`client.d.ts:79-82`); sending a string on the raw RPC field
+ * serializes to NaN and `undefined` silently stores STRIP. The unit test
+ * pins both spellings to 1.
+ */
+export const SERVICE_AUTHORIZATION_STRIP = ServiceAuthorizationMode.STRIP;
+
+/**
+ * #113 — one exposed sandbox service, projected structurally (no
+ * `$typeName`). `hostname` is the `applicationUrl` HOSTNAME only — never
+ * `host` (hostname:port): TLS SNI and the routing `Host` header are bare
+ * hostnames, and the TCP port always comes from `config.gateway`.
+ * `sandboxId` is the ownership key; `''` is never usable.
+ */
+export interface ServiceEndpointView {
+  sandbox: string;
+  sandboxId: string;
+  /** Service name within the sandbox ('' = the unnamed endpoint). */
+  name: string;
+  targetPort: number;
+  /** `applicationUrl` hostname only — NEVER `host`. */
+  hostname: string;
+  /** `applicationUrl` port, informational; the TCP port is always config.gateway's. */
+  port: number | null;
+}
 
 /** Maps composed console rules (#86) to the proto `network_policies` map.
  *  One policy entry per distinct binaries set (least-privilege scoping —
@@ -291,6 +325,41 @@ function mapSandboxSummary(sandbox: Sandbox): SandboxSummary {
     };
   }
   return summary;
+}
+
+/** #113 — raw `ServiceEndpointResponse` (openshell_pb.d.ts:2744-2768)
+ *  projected to the structural `ServiceEndpointView`. `undefined` when the
+ *  proto's optional `endpoint` is absent (listServices skips such an entry;
+ *  exposeService turns it into an unusable view the caller re-lists past).
+ *  `applicationUrl` is authoritative ("Preserve its port"); `URL.host` is
+ *  deliberately never used (it is hostname:port, and SNI/`Host` are bare
+ *  hostnames). A missing/unparsable `applicationUrl` yields an empty
+ *  hostname — NEVER a fallback to `url`/`gatewayUrl`, which for a
+ *  `domain: false` endpoint is the gateway address and would 502 forever.
+ *  The mapping runs OUTSIDE every fromConnect try (a mapping defect is a
+ *  console bug, not a gateway failure). */
+function mapServiceEndpointView(resp: ServiceEndpointResponse): ServiceEndpointView | undefined {
+  const endpoint = resp.endpoint;
+  if (endpoint === undefined) {
+    return undefined;
+  }
+  let hostname = '';
+  let port: number | null = null;
+  try {
+    const applicationUrl = new URL(resp.applicationUrl);
+    hostname = applicationUrl.hostname;
+    port = applicationUrl.port === '' ? null : Number(applicationUrl.port);
+  } catch {
+    // unusable — hostname stays ''
+  }
+  return {
+    sandbox: endpoint.sandbox,
+    sandboxId: endpoint.sandboxId,
+    name: endpoint.name,
+    targetPort: endpoint.targetPort,
+    hostname,
+    port,
+  };
 }
 
 /** #118 — raw `ProviderProfileDiagnostic` projected to the structural
@@ -585,6 +654,12 @@ export interface AgentCreateRequest {
     environment: Record<string, string>;
     policy: AgentPolicy;
     providers: string[];
+    // #113 — the inline exposure (proto `SandboxServiceExposure`,
+    // openshell_pb.d.ts:8940-8979): published by the create itself, no
+    // second RPC. Structural on purpose (the generated message carries
+    // `$typeName`); `authorizationMode` is the NUMERIC enum, always
+    // `SERVICE_AUTHORIZATION_STRIP`.
+    serviceExposures?: Array<{ service: string; targetPort: number; authorizationMode: number }>;
     command: string[];
     tty: boolean;
     restartPolicy: SandboxRestartPolicy;
@@ -1097,6 +1172,38 @@ export interface GatewayClient {
    * with `randomUUID()`.
    */
   startSandbox(name: string, requestId: string): Promise<void>;
+  /**
+   * #113 — raw `exposeService` (client.d.ts:542-546,`ExposeServiceRequest`
+   * openshell_pb.d.ts:2492-2541): publishes one loopback HTTP service of a
+   * sandbox (`domain: true` so `applicationUrl` is populated; the numeric
+   * proto STRIP authorization, never the package-root string enum — a
+   * string serializes to NaN and the gateway silently stores STRIP).
+   * At-most-once admission via the caller-supplied `requestId`; this is
+   * NOT a lifecycle transition, so the caller passes a fresh
+   * `randomUUID()` per attempt (the `detachSandboxProvider` precedent) —
+   * and because expose is at-most-once (not the mutating-lifecycle
+   * class), a deadline is safe to retry with a new id after a re-list,
+   * so the body maps through plain `fromConnect` without the deadline
+   * marker.
+   */
+  exposeService(input: {
+    sandbox: string;
+    /** '' selects the unnamed endpoint. */
+    name: string;
+    targetPort: number;
+    requestId: string;
+  }): Promise<ServiceEndpointView>;
+  /**
+   * #113 — raw, workspace-scoped, name-filtered `listServices`
+   * (`client.d.ts:552-556`; `ListServicesRequest` openshell_pb.d.ts:2580-
+   * 2627): the bounded per-page loop is the `listSandboxes` pattern
+   * (`SERVICE_LIST_MAX_PAGES`). A response entry without `endpoint` is
+   * skipped (the proto marks it optional); `hostname`/`port` come from
+   * the authoritative `applicationUrl` — never `URL.host` — and a
+   * missing/unparsable `applicationUrl` marks the view unusable
+   * (`hostname: ''`) rather than falling back to the gateway address.
+   */
+  listServices(sandbox: string): Promise<ServiceEndpointView[]>;
 }
 
 /** The lazy per-exchange gateway client-secret read (invariant 6: the env
@@ -2024,6 +2131,92 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         } else {
           throw mapped;
         }
+      }
+    },
+
+    /**
+     * #113 — raw `exposeService` (see the interface doc). The RPC is
+     * at-most-once by the caller's `requestId` and is NOT a lifecycle
+     * transition: a deadline is safe to retry under a fresh id after the
+     * caller re-lists, so the body maps through plain `fromConnect` (no
+     * `markDeadlineUncertain`). An absent `endpoint` projects to an
+     * unusable view (`sandboxId`/`hostname` empty) — the exposure layer
+     * re-lists and adopts rather than caching it.
+     */
+    async exposeService(input) {
+      let resp: ServiceEndpointResponse;
+      try {
+        resp = await client.sandbox.raw.exposeService(
+          {
+            workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+            sandbox: input.sandbox,
+            name: input.name,
+            targetPort: input.targetPort,
+            domain: true,
+            authorizationMode: SERVICE_AUTHORIZATION_STRIP,
+            requestId: input.requestId,
+          },
+          { timeoutMs: rpcTimeoutMs },
+        );
+      } catch (err) {
+        throw fromConnect(err);
+      }
+      return (
+        mapServiceEndpointView(resp) ?? {
+          sandbox: input.sandbox,
+          sandboxId: '',
+          name: input.name,
+          targetPort: input.targetPort,
+          hostname: '',
+          port: null,
+        }
+      );
+    },
+
+    /**
+     * #113 — raw, sandbox-filtered `listServices` with the bounded
+     * per-page loop (the `listSandboxes` pattern, `SERVICE_LIST_MAX_PAGES`
+     * + the repeated-token guard). Read — idempotent, no deadline marker;
+     * a per-page timeout keeps the read classification. Entries without
+     * `endpoint` are skipped; the projection carries hostname/port split.
+     */
+    async listServices(sandbox) {
+      try {
+        const out: ServiceEndpointView[] = [];
+        const consumedTokens = new Set<string>();
+        let pages = 0;
+        let pageToken = '';
+        do {
+          if (pages >= SERVICE_LIST_MAX_PAGES) {
+            throw new Error(`service list exceeded ${SERVICE_LIST_MAX_PAGES} pages`);
+          }
+          if (pageToken !== '') {
+            if (consumedTokens.has(pageToken)) {
+              throw new Error('service list received a repeated continuation token');
+            }
+            consumedTokens.add(pageToken);
+          }
+          pages += 1;
+          const resp = await client.sandbox.raw.listServices(
+            {
+              pageSize: 0,
+              pageToken,
+              sandbox,
+              workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+            },
+            { timeoutMs: rpcTimeoutMs },
+          );
+          for (const entry of resp.services) {
+            const view = mapServiceEndpointView(entry);
+            if (view !== undefined) {
+              out.push(view);
+            }
+          }
+          pageToken = resp.nextPageToken;
+        } while (pageToken !== '');
+        return out;
+      } catch (err) {
+        throw fromConnect(err);
       }
     },
   };

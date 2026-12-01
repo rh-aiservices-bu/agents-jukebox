@@ -20,8 +20,10 @@ import type {
   SharedVolumeSummary,
   TermTicketResponse,
 } from '@agents-jukebox/shared';
+import { isExposureDeclared } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/index.js';
+import { appPath as appPathFor } from '../apps/prefix.js';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { TicketStore } from '../auth/tickets.js';
 import { type TeardownStep, teardownCredentialProvider } from '../credentials/teardown.js';
@@ -921,8 +923,23 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           );
         }
       }
+      // #113 — the "Open app" path is SERVER-owned: one catalog read here
+      // (the detail route only) feeds the shared `isExposureDeclared`
+      // predicate, and `null` means this harness declares no web UI. The
+      // other five `toAgentDetail` sites (create, PATCH, start, stop,
+      // recreate) deliberately omit the field: the SPA reads `view.agent`
+      // from this route, never from a lifecycle response.
+      const catalogRow =
+        harnessStore === undefined
+          ? undefined
+          : await harnessStore.getHarness(lookup.agent.harness);
+      const detailAppPath =
+        catalogRow !== undefined && isExposureDeclared(catalogRow)
+          ? appPathFor(lookup.agent.id)
+          : null;
       return reply.code(200).send({
         ...toAgentDetail(lookup.agent, lookup.role, lookup.shares, status),
+        appPath: detailAppPath,
         ...(presence !== undefined ? { presence } : {}),
       });
     },

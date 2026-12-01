@@ -56,13 +56,18 @@ import type { AgentRuntime } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import type { TermTicket, TicketStore } from '../auth/tickets.js';
 import type { BackendConfig } from '../config.js';
-import type { AgentWithShares } from '../db/index.js';
 import {
   errorCode,
   type GatewayClient,
   type TermSessionControl,
   type TermStreamEvent,
 } from '../gateway/client.js';
+import {
+  awaitUpgradeLookup,
+  installUpgradeDispatcher,
+  rejectUpgrade,
+  type UpgradeRoute,
+} from '../upgrade.js';
 import {
   agentBootstrapRecipe,
   attachCommand,
@@ -92,6 +97,10 @@ export interface TermDeps {
   // re-decide it). Absent = no live revocation; the upgrade's own
   // fresh-row re-check still runs.
   revocation?: TermRevocation;
+  // #113 — the shared upgrade table (`upgrade.ts`): `registerRoutes` builds
+  // the array, this module pushes its `/term/` entry and installs the ONE
+  // dispatcher; the apps plugin pushes `/apps/` into the same array.
+  upgradeRoutes: UpgradeRoute[];
 }
 
 const TMUX_NO_SERVER_EXIT = 1;
@@ -102,24 +111,6 @@ const OUTPUT_BACKPRESSURE_INTERVAL_MS = 5;
 const GEOMETRY_MAX = 500;
 const CLOSE_EXEC_ERROR = 1011;
 const CLOSE_NORMAL = 1000;
-// #152 — an authenticated upgrade waits at most this long for its fresh-row
-// re-authorization read before answering a raw 503. Bounds this socket's
-// admission only: the store call is not cancelled. While it waits for a pool
-// client only the pool's own connection-acquire timeout (default 10 s)
-// bounds it, and a query that got a client is bounded by the workload pool's
-// `statement_timeout` (default 10 s) and client `query_timeout` (default
-// 30 s) — `db/connection.ts` `createPool`.
-const AGENT_LOOKUP_TIMEOUT_MS = 5_000;
-// #101 — the ticket consume's socket bound. It runs ahead of the 5 s agent
-// re-check on every attach, so it must not stack a second long wait. Like
-// AGENT_LOOKUP_TIMEOUT_MS it bounds this socket's answer only: the DELETE is
-// not cancelled. A query that holds a workload-pool client (max 10) is
-// bounded by the server's statement_timeout (default 10 s) or the client
-// query_timeout (default 30 s), then releases it (db/connection.ts,
-// createPool). Residual (Decision 2026-11-25, residual A): every /term
-// upgrade with a well-formed path and a present ticket now costs one indexed
-// DELETE on the console pool; the raw listener is outside Fastify's gate and
-// rate limits, and the bound is this socket answer plus those pool timeouts.
 const TICKET_LOOKUP_TIMEOUT_MS = 2_000;
 
 const NAME_PATTERN = /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/;
@@ -185,87 +176,6 @@ function toFrameBuffer(data: Buffer | ArrayBuffer | Buffer[]): Buffer {
   if (Buffer.isBuffer(data)) return data;
   if (Array.isArray(data)) return Buffer.concat(data);
   return Buffer.from(data);
-}
-
-const REASON_PHRASES: Record<401 | 403 | 404 | 500 | 503, string> = {
-  401: 'Unauthorized',
-  403: 'Forbidden',
-  404: 'Not Found',
-  500: 'Internal Server Error',
-  503: 'Service Unavailable',
-};
-
-/** Raw HTTP rejection before the ws handshake completes — mirrors the `ws`
- * library's own `abortHandshake` pattern. Used so the browser never gets a
- * switched-protocol response for a request we are refusing; the ticket (and
- * any other auth detail) is never included in the body. */
-function rejectUpgrade(socket: Duplex, status: 401 | 403 | 404 | 500 | 503, code: string): void {
-  // The peer may already be gone (FIN/RST); never write to a dead socket.
-  if (!socket.writable) {
-    socket.destroy();
-    return;
-  }
-  const body = JSON.stringify({ error: { code } });
-  const response =
-    `HTTP/1.1 ${status} ${REASON_PHRASES[status]}\r\n` +
-    'Connection: close\r\n' +
-    'Content-Type: application/json\r\n' +
-    `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
-  socket.once('finish', () => socket.destroy());
-  socket.end(response);
-}
-
-type UpgradeLookup =
-  | { kind: 'done'; found: AgentWithShares | undefined }
-  | { kind: 'timeout' }
-  | { kind: 'gone' };
-
-/** #152 — settles once with the first of: the agent lookup resolving, the
- * AGENT_LOOKUP_TIMEOUT_MS deadline, or the raw socket closing. A lookup
- * rejection that wins is re-thrown (the caller's error log and raw 500).
- * Every losing settlement — including a late rejection — is observed and
- * absorbed here without logging, so it can neither act on the socket nor
- * surface as an unhandled rejection. The timer and the lookup-only
- * 'close' listener are retired on every path; the upgrade's own 'error'
- * listener is never touched. Does not cancel the store call. A peer FIN
- * alone is not observed (the upgrade socket is half-open and not yet
- * read), so a half-closed peer waits out the deadline. */
-function awaitUpgradeLookup(
-  socket: Duplex,
-  lookup: Promise<AgentWithShares | undefined>,
-): Promise<UpgradeLookup> {
-  return new Promise<UpgradeLookup>((resolve, reject) => {
-    let settled = false;
-    // `settle` and `onClose` are only ever invoked asynchronously or after
-    // every binding below is initialized.
-    const timer = setTimeout(() => {
-      settle(() => resolve({ kind: 'timeout' }));
-    }, AGENT_LOOKUP_TIMEOUT_MS);
-    const onClose = (): void => {
-      settle(() => resolve({ kind: 'gone' }));
-    };
-    const settle = (finish: () => void): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      socket.off('close', onClose);
-      finish();
-    };
-    socket.once('close', onClose);
-    lookup.then(
-      (found) => {
-        settle(() => resolve({ kind: 'done', found }));
-      },
-      (err: unknown) => {
-        settle(() => reject(err));
-      },
-    );
-    // A socket destroyed before this ran may already have emitted 'close';
-    // the store promise stays observed through the handlers attached above.
-    if (socket.destroyed) {
-      settle(() => resolve({ kind: 'gone' }));
-    }
-  });
 }
 
 type UpgradeTicket =
@@ -548,60 +458,31 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
     await upgradeAgent(req, socket, head, consumed, url.searchParams);
   }
 
-  app.server.on('upgrade', (req, socket, head) => {
-    // Node removes its own 'error' listener from the socket before emitting
-    // 'upgrade'. Without one, a peer RST while we write a rejection (or at
-    // any point before `ws` installs its own) is an unhandled 'error' event
-    // that kills the process. Installed first so every path below — reject,
-    // destroy, handoff to ws — is covered. Never rethrows; logs only the
-    // error code (no request data).
-    socket.on('error', (err: NodeJS.ErrnoException) => {
-      app.log.debug({ code: err.code }, 'term upgrade socket error');
-      socket.destroy();
-    });
-    // Guard against an unparsable absolute-form request-target (e.g. a
-    // malformed host like `http://[::1`): the WHATWG URL parser throws,
-    // and this listener runs outside Fastify's error handling — an
-    // uncaught throw here would crash the whole process.
-    let url: URL;
-    try {
-      url = new URL(req.url ?? '/', 'http://localhost');
-    } catch {
-      socket.destroy();
-      return;
-    }
-    // Percent-decode defensively (mirrors plugin.ts's gate normalisation):
-    // an undecodable pathname is kept raw, which still fails the
-    // '/term/' prefix check or the ticket-binding check below — never a
-    // bypass, only fail-closed.
-    let pathname = url.pathname;
-    try {
-      pathname = decodeURIComponent(pathname);
-    } catch {
-      // keep raw pathname
-    }
-    if (req.method !== 'GET' || !pathname.startsWith('/term/')) {
-      // Once any upgrade listener exists, Node no longer destroys sockets
-      // it does not claim — a non-/term/ upgrade would hang the client
-      // (no response, no close) instead of being torn down.
-      socket.destroy();
-      return;
-    }
-
-    const origin = req.headers.origin;
-    if (origin !== undefined && origin !== allowedOrigin) {
-      rejectUpgrade(socket, 403, 'origin_mismatch');
-      return;
-    }
-
+  // #113 — the ONE upgrade listener lives in `upgrade.ts`; this surface
+  // pushes its `/term/` entry (the ticket leg) and installs the dispatcher.
+  // The dispatcher owns the socket 'error' handler, URL parsing, the
+  // GET-only rule, prefix matching, the destroy-for-unknown-path rule and
+  // the shared Origin check; this handler runs only for a matched,
+  // origin-approved `/term/` upgrade.
+  function handleTermUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, url: URL): void {
     const ticket = url.searchParams.get('ticket');
     if (ticket === null || tickets === undefined) {
       rejectUpgrade(socket, 401, 'unauthenticated');
       return;
     }
     const store = tickets; // narrowed once; the async wrapper needs a non-optional store
-    void handleTicketUpgrade(req, socket, head, url, pathname, ticket, store);
-  });
+    // The dispatcher already percent-decoded fail-closed; reuse the same
+    // normalisation for the ticket-binding check below.
+    let decodedPath = url.pathname;
+    try {
+      decodedPath = decodeURIComponent(url.pathname);
+    } catch {
+      // keep raw pathname
+    }
+    void handleTicketUpgrade(req, socket, head, url, decodedPath, ticket, store);
+  }
+  deps.upgradeRoutes.push({ pathPrefix: '/term/', handle: handleTermUpgrade });
+  installUpgradeDispatcher(app, deps.upgradeRoutes, { allowedOrigin });
 }
 
 async function handleSocket(

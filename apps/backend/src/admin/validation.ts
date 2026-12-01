@@ -21,10 +21,12 @@ import {
   HARNESS_NAMES,
   HARNESS_PIN_METADATA_MAX_LENGTH,
   HARNESS_SERVICE_NAME_MAX_LENGTH,
+  HARNESS_SERVICE_NAME_PATTERN,
   HARNESS_VOLUME_SIZE_PATTERN,
   type Harness,
   type HarnessProfileTemplate,
   hasControlChar,
+  isExposureDeclared,
   isValidQuotaValue,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
@@ -38,7 +40,7 @@ import {
   type UpdateQuotasRequest,
 } from '@agents-jukebox/shared';
 
-import { agentError } from '../agents/access.js';
+import { type AgentErrorBody, agentError } from '../agents/access.js';
 import type { Validated } from '../agents/validation.js';
 import type { CreateHarnessRowInput } from '../db/index.js';
 
@@ -112,6 +114,47 @@ function parseNullableText(
     return fail(code, `${name} must be 1-${max} characters without control characters, or null`);
   }
   return ok(value);
+}
+
+// #113 — the service name becomes part of the exposed service's host
+// (`<workspace>--<sandbox>--<name>`), so only an RFC 1123 label passes; the
+// message names the grammar, never the submitted value.
+const INVALID_SERVICE_NAME_MESSAGE = `serviceName must be 1-${HARNESS_SERVICE_NAME_MAX_LENGTH} lowercase letters, digits or interior hyphens (an RFC 1123 label)`;
+
+function parseServiceName(value: unknown): Validated<string | null> {
+  if (value === undefined || value === null) {
+    return ok(null);
+  }
+  if (
+    !isBoundedText(value, HARNESS_SERVICE_NAME_MAX_LENGTH) ||
+    !HARNESS_SERVICE_NAME_PATTERN.test(value)
+  ) {
+    return fail('invalid_service_name', INVALID_SERVICE_NAME_MESSAGE);
+  }
+  return ok(value);
+}
+
+/**
+ * #113 — the exposure pair, checked against the row that WILL be stored:
+ * the create parser passes its body values, the PUT route passes the merged
+ * (body over stored) pair. A port requires a name; a name without a port is
+ * allowed (stored, unused). Defensively re-runs `isExposureDeclared` so a
+ * value that slipped past `parseServiceName` still cannot land.
+ */
+export function exposurePairError(
+  exposedPort: number | null | undefined,
+  serviceName: string | null | undefined,
+): AgentErrorBody | undefined {
+  if (exposedPort === null || exposedPort === undefined) {
+    return undefined;
+  }
+  if (serviceName === null || serviceName === undefined) {
+    return agentError('invalid_service_name', 'serviceName is required when exposedPort is set');
+  }
+  if (!isExposureDeclared({ exposedPort, serviceName })) {
+    return agentError('invalid_service_name', INVALID_SERVICE_NAME_MESSAGE);
+  }
+  return undefined;
 }
 
 function parseImage(value: unknown): Validated<string> {
@@ -292,14 +335,13 @@ export function parseCreateHarnessBody(body: unknown): Validated<CreateHarnessRo
   if (!exposedPort.ok) {
     return exposedPort;
   }
-  const serviceName = parseNullableText(
-    body.serviceName,
-    HARNESS_SERVICE_NAME_MAX_LENGTH,
-    'invalid_service_name',
-    'serviceName',
-  );
+  const serviceName = parseServiceName(body.serviceName);
   if (!serviceName.ok) {
     return serviceName;
+  }
+  const pairError = exposurePairError(exposedPort.value, serviceName.value);
+  if (pairError !== undefined) {
+    return { ok: false, body: pairError };
   }
   const pin = pinMetadata(image.value, tag, digest);
   if (!pin.ok) {
@@ -443,12 +485,7 @@ export function parseUpdateHarnessBody(body: unknown): Validated<UpdateHarnessRe
     patch.exposedPort = parsed.value;
   }
   if (body.serviceName !== undefined) {
-    const parsed = parseNullableText(
-      body.serviceName,
-      HARNESS_SERVICE_NAME_MAX_LENGTH,
-      'invalid_service_name',
-      'serviceName',
-    );
+    const parsed = parseServiceName(body.serviceName);
     if (!parsed.ok) {
       return parsed;
     }
