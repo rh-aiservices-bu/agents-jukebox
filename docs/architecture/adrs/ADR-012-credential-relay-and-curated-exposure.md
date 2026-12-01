@@ -743,7 +743,12 @@ Implementation:
   re-adopted on start by `ListServices`); no credential value is stored,
   logged, echoed or relayed. The numeric proto
   `ServiceAuthorizationMode.STRIP` is set explicitly (the package-root enum
-  is the string variant and would serialize to NaN).
+  is the string variant and would serialize to NaN). The exposed address is
+  resolved `applicationUrl` → `url` → `gatewayUrl` (#321: on gateway 0.1.10
+  with gateway service routing and no public application address,
+  `applicationUrl` is empty by design and the routed host is in
+  `url`/`gatewayUrl`); a candidate whose hostname is the console's
+  configured gateway address — the `domain: false` shape — is never dialled.
 - The console reverse-proxies the service at `/apps/:agentId/*`, HTTP and
   websockets, under the Keycloak session. Authorization is the same
   `loadAgentForUser` matrix as every agent route (strangers get the
