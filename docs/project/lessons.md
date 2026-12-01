@@ -605,7 +605,7 @@ cluster unless marked; S11 re-checks the network ones we rely on.
   same CRD group `agents.x-k8s.io`. We keep the upstream v1.0.6 pin on
   the dev cluster (plan amendment decision 6).
 
-## OpenShell v0.1.11 — the sandbox-egress fix (verified 2026-12-01)
+## OpenShell 0.1.11 (upgraded 2026-12-01)
 
 `v0.1.11` (released 2026-12-01) is the first release carrying upstream
 PR #6076, and it **fixes #295 on this cluster**. Verified in a scratch
@@ -625,10 +625,21 @@ never `--gateway-insecure`):
 - zero `panicked` / `auxv` / `notification handler` lines in either the
   workload or the supervisor log.
 
-`aj-dev` stays on 0.1.10 until the gateway upgrade; do not describe an
-`aj-dev` sandbox as network-ready before that. The advisor surface
-(`/etc/openshell`, `policy.local` drafts) is a **separate** gap (#283) —
-the probe showed `policy.local` reachable but no advisor files.
+- **Upgrade mechanics (dev cluster, 2026-12-01).** Chart
+  `oci://quay.io/ai-openshell/charts/openshell:0.1.11`, tgz sha256
+  `d1a1694e8e5b34a43588f69710a67f64ad3ab26ddacc3f5ef4aeb4a9c644d4a6`
+  (identical on two pulls); `@ai-openshell/sdk@0.1.11` (its `client.d.ts`
+  is byte-identical to 0.1.10's, the proto only gains fields); the chart
+  keeps the 0.1.10 name/ref/values shape but adds an
+  `agentSandbox.preflight` that fails the render unless
+  `agents.x-k8s.io/v1beta1` (or `v1alpha1`) is served — this cluster
+  serves `v1beta1`, so a live upgrade passes and an offline
+  `helm template` needs `--api-versions agents.x-k8s.io/v1beta1`. The
+  0.1.11 chart still defaults `enable_gateway_service_routing: false`,
+  so the dev-install override stays.
+- The advisor surface (`/etc/openshell`, `policy.local` drafts) is a
+  **separate** gap (#283) — the probe showed `policy.local` reachable but
+  no advisor files.
 
 ## OpenShell 0.1.10 (upgraded 2026-11-28, #265)
 

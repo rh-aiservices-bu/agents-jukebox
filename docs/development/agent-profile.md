@@ -215,7 +215,7 @@ Creating this profile does not activate paid models in the current session.
 
 - **pnpm workspace** (pnpm 9 + Turborepo): `apps/frontend` (React 19 +
   PatternFly 6 + Vite), `apps/backend` (Fastify 5 + `@ai-openshell/sdk`
-  ^0.1.10 + `pg`), `packages/shared`, `packages/tsconfig`, per-area
+  ^0.1.11 + `pg`), `packages/shared`, `packages/tsconfig`, per-area
   `AGENTS.md` files. Phase 3 target module map:
   `docs/architecture/overview.md` § Backend modules — backend
   `src/gateway/` (the only SDK runtime connection; `SdkError` may be

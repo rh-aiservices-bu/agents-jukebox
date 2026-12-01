@@ -27,8 +27,8 @@ importers:
         specifier: workspace:*
         version: link:../../packages/shared
       '@ai-openshell/sdk':
-        specifier: ^0.1.10
-        version: 0.1.10
+        specifier: ^0.1.11
+        version: 0.1.11
       '@fastify/cookie':
         specifier: 11.1.2
         version: 11.1.2
@@ -165,8 +165,8 @@ packages:
   '@adobe/css-tools@4.5.0':
     resolution: {integrity: sha512-6OzddxPio9UiWTCemp4N8cYLV2ZN1ncRnV1cVGtve7dhPOtRkleRyx32GQCYSwDYgaHU3USMm84tNsvKzRCa1Q==}
 
-  '@ai-openshell/sdk@0.1.10':
-    resolution: {integrity: sha512-ugu1XQAS2rJl9Gy54ubDZQl+AlDCgxAZYVwPfzb+x7ZBw5yAnIj92dizEXduQ5np7FNQJzMdZ5PcCWVA+p6s+Q==}
+  '@ai-openshell/sdk@0.1.11':
+    resolution: {integrity: sha512-ebESICKASi4u7DK+Llxm2DwbWPGTk7UmH1a9kjKYZKpaRfu2rtj8aYzzmCHrA4L+UpxeeVrx/gjiqXj25tjIQQ==}
     engines: {node: '>=20.3'}
 
   '@babel/code-frame@7.29.7':
@@ -1882,7 +1882,7 @@ snapshots:
 
   '@adobe/css-tools@4.5.0': {}
 
-  '@ai-openshell/sdk@0.1.10':
+  '@ai-openshell/sdk@0.1.11':
     dependencies:
       '@bufbuild/protobuf': 2.17.0
       '@connectrpc/connect': 2.3.0(@bufbuild/protobuf@2.17.0)

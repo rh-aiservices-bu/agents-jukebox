@@ -287,7 +287,7 @@ Requirements and consequences:
   the sandbox trusts (the `host` row above).
 - Live status: **not live-verified** — code + unit evidence only. A live row
   inside a sandbox additionally needs the egress preflight in § Sandbox
-  egress below; #295 is open on 0.1.10.
+  egress below.
 
 ## Exposed app services (#113)
 
@@ -384,21 +384,21 @@ OLM/package-server is listed for completeness):
 These components are NOT OLM operators — they install via a kubectl
 manifest or a Helm chart and are documented separately from the list
 above. Versions observed 2026-10-10 (spike
-[S5](../project/spikes/S5-openshift-admission.md)); OpenShell upgraded to 0.1.10
-on 2026-11-28 (#265):
+[S5](../project/spikes/S5-openshift-admission.md)); OpenShell upgraded to
+0.1.10 on 2026-11-28 (#265) and to 0.1.11 on 2026-12-01:
 
 | Component | Version (observed) | Install method |
 | --- | --- | --- |
 | Agent Sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller:v1.0.6` (CRD `sandboxes.agents.x-k8s.io/v1beta1`) | `oc apply --server-side -f sandbox.yaml` from the release — `install.sh controller` (#118) downloads and verifies [`sandbox.yaml`](https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.6/sandbox.yaml) (sha256 `b995db5839f2bdca3a24b8bbefdec405df662d6dd223eec8f5dc74098c974231`) before applying it. **Alternative, not validated here:** on OpenShift AI 3.5 the Red Hat build of Agent Sandbox is an OLM Subscription (`agent-sandbox-operator`, channel `preview-0.9`, same CRD group); the AgentOps workshop runs the gateway on it. Install one or the other, never both |
-| OpenShell gateway | `openshell-0.1.10` (OCI `quay.io/ai-openshell/charts/openshell`; live upgrade 2026-11-28/29, rev 3: pod image `quay.io/ai-openshell/gateway:0.1.10`, rendered supervisor `quay.io/ai-openshell/supervisor:0.1.10`); Kubernetes ≥ 1.33 is upstream's minimum tested version; sandbox egress additionally needs node kernel ≥ 6.4 — § Sandbox egress (#295) | Helm chart, one release per namespace — § Install order step 3 |
-| `openshell` CLI | 0.1.10 (installed from the verified release tarball; `status` reports 0.1.10) | Linux x86_64 musl tarball from the GitHub release, verified against its `openshell-checksums-sha256.txt` |
+| OpenShell gateway | `openshell-0.1.11` (OCI `quay.io/ai-openshell/charts/openshell`, tgz sha256 `d1a1694e8e5b34a43588f69710a67f64ad3ab26ddacc3f5ef4aeb4a9c644d4a6`; live upgrade 2026-12-01: pod image `quay.io/ai-openshell/gateway:0.1.11`, rendered supervisor `quay.io/ai-openshell/supervisor:0.1.11`); Kubernetes ≥ 1.33 is upstream's minimum tested version; the chart's `agentSandbox.preflight` requires the Agent Sandbox CRD to be served (it is) | Helm chart, one release per namespace — § Install order step 3 |
+| `openshell` CLI | 0.1.11 (installed from the verified release tarball; `status` reports 0.1.11) | Linux x86_64 musl tarball from the GitHub release, verified against its `openshell-checksums-sha256.txt` |
 
 The **sandbox runtime image** is not part of the observed row: the chart
 does not render `sandbox_runtime_image` under default values, so the
 gateway's built-in default (`quay.io/ai-openshell/sandbox:<appVersion>`,
-i.e. `0.1.10`) applies. That tag is the chart's appVersion-derived
+i.e. `0.1.11`) applies. That tag is the chart's appVersion-derived
 default, not a recorded observation — see `lessons.md` § OpenShell
-0.1.10.
+0.1.11.
 
 Network prerequisite: OVN-Kubernetes is the CNI — it enforces the
 per-sandbox `NetworkPolicy`, a hard OpenShell requirement (verified by
@@ -645,6 +645,12 @@ converges to the SAME OIDC-enabled values already live, so it prints
 having `oidc-enable` immediately re-apply OIDC and restart it a second
 time.
 
+0.1.11 keeps the chart name, ref and values shape of 0.1.10 (the tgz
+moves to `d1a1694e…`); it adds an `agentSandbox.preflight` template that
+fails the render when neither `agents.x-k8s.io/v1beta1` nor `v1alpha1` is
+served — the dev cluster serves `v1beta1`. For offline renders declare it
+(`helm template --api-versions agents.x-k8s.io/v1beta1`).
+
 0.1.10 **renamed the chart** to `openshell` and moved it to Quay
 (`oci://quay.io/ai-openshell/charts/openshell`); the **release name stays
 `openshell`**, so `helm list`, `openshell-config` and the converge check
@@ -664,9 +670,8 @@ or explicitly uninspected rule at the gateway — see
 
 ### Sandbox egress — known limit on 0.1.10 + kernel < 6.4 (#295)
 
-**Status (2026-12-01): fixed upstream in `v0.1.11` and probed PASS on this
-cluster; `aj-dev` still runs 0.1.10, so an ordinary sandbox here has no
-egress until the gateway is upgraded.** The probe (scratch namespace
+**Status (2026-12-01): fixed upstream in `v0.1.11`, probed PASS on this
+cluster, and `aj-dev` now runs 0.1.11 — sandbox egress works here.** The probe (scratch namespace
 `openshell-fix`, node kernel `5.14.0-570.154.1.el9_6`, CLI 0.1.11 over
 mTLS + OIDC) got `CONNECTED` to an allowed `example.com:443`,
 `POLICY_LOCAL` on `policy.local`, a **real denial**
@@ -676,8 +681,10 @@ policy, the supervisor's own
 `auxv` panics. Upstream PR #6076 dropped `rustix` from
 `openshell-binary-identity` and resolves clock ticks via
 `libc::sysconf(_SC_CLK_TCK)` with the `USER_HZ` fallback. Evidence:
-`logs/spike-283/fix-release/`. Moving `aj-dev` to 0.1.11 is a gateway
-upgrade (chart pin, SDK pin, owner-run Helm), tracked separately.
+`logs/spike-283/fix-release/`. The dev cluster moved to 0.1.11 on
+2026-12-01 (chart pin + tgz sha256 + `@ai-openshell/sdk` in
+`infra/dev-install`, owner-run Helm); the preflight below stays the gate
+for any live row that claims network works.
 
 **OpenShell 0.1.10 cannot serve sandbox egress on a node kernel below
 6.4** — RHEL/RHCOS 9.x nodes are 5.14, so this is the dev cluster's

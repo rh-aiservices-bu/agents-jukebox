@@ -28,7 +28,7 @@ else changed is the idempotency check — the second run should print
   `diff` — `install.sh check` verifies these are present and fails
   closed if any are missing. `shellcheck` is a CI-only requirement
   (quality gate), not something `install.sh` itself needs.
-- The `openshell` CLI **0.1.10**, for the one step this script cannot do
+- The `openshell` CLI **0.1.11**, for the one step this script cannot do
   itself (see Providers below; log in with the `openshell-client-tls`
   trust anchor, no `--gateway-insecure`).
 
@@ -65,7 +65,7 @@ reachability) and exits 1 if there's anything to fix. Fully read-only.
 
 Runs, in order: `check`, `namespace`, `controller` (Agent Sandbox
 controller CRD/Deployment), `gateway` (OpenShell gateway chart
-`openshell-0.1.10` from `quay.io/ai-openshell`, no OIDC yet), `realm`
+`openshell-0.1.11` from `quay.io/ai-openshell`, no OIDC yet), `realm`
 (Keycloak realm/clients/mappers/groups, reconciled through the admin API
 — never `partialImport`, which would regenerate the gateway client's
 secret; every run also converges the confidential
