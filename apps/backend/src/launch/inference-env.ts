@@ -22,9 +22,10 @@
  * #230 (M19-b): the optional third key `JUKEBOX_ANTHROPIC_BASE_URL` (the
  * MaaS Anthropic base — the opt-in translating proxy's Route when enabled)
  * is an INPUT key, not a derived one: it adds no reservation to
- * `derivedKeysFor`. ccbox uses it for `ANTHROPIC_BASE_URL` (trailing `/v1`
- * stripped); every other harness ignores it. Set without the
- * `JUKEBOX_LLM_BASE_URL`/`JUKEBOX_LLM_MODEL` pair it fails loud naming
+ * `derivedKeysFor`. ccbox derives `ANTHROPIC_BASE_URL` from it (trailing
+ * `/v1` stripped) and the cxbox term shim reads it at run time for codex's
+ * `base_url` (#125); no other harness derives anything from it. Set without
+ * the `JUKEBOX_LLM_BASE_URL`/`JUKEBOX_LLM_MODEL` pair it fails loud naming
  * itself, and unset or `''` is byte-identical to the pre-#230 derivation.
  *
  * #80 (ADR-012 as landed): the shared-env ConfigMap is read per CREATE
@@ -55,7 +56,8 @@ export const MAAS_BASE_URL_PATTERN =
   /^https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?(\/[A-Za-z0-9._~-]+)*\/v1$/;
 // #302 — the relayed-credential endpoint path when nothing moves it: the
 // MaaS `/v1/**` API every harness talks to. `relayEndpointPath` derives it
-// for ccbox from `JUKEBOX_ANTHROPIC_BASE_URL`; `credentials/profiles.ts`
+// for ccbox and cxbox from `JUKEBOX_ANTHROPIC_BASE_URL`;
+// `credentials/profiles.ts`
 // uses this constant as the generated profile's default path, so the two
 // cannot drift.
 export const RELAY_ENDPOINT_PATH_DEFAULT = '/v1/**';
@@ -93,9 +95,10 @@ function opencodeConfigContent(baseUrl: string, model: string): string {
 
 /** The per-harness derived template env, keyed by harness. Built fresh on
  * every call from the validated `baseUrl`/`model` pair — no shared state.
- * `anthropicBaseUrl` (#230) is ccbox-only: the optional
+ * `anthropicBaseUrl` (#230) feeds ccbox's derived env only: the optional
  * `JUKEBOX_ANTHROPIC_BASE_URL`, whose `/v1` is stripped exactly as
- * `baseUrl`'s is today; every other harness ignores it. */
+ * `baseUrl`'s is today. No other harness derives from it (cxbox's shim reads
+ * the key at run time, #125). */
 function derivedEnvFor(
   harness: Harness,
   baseUrl: string,
@@ -156,10 +159,11 @@ function derivedKeysFor(harness: Harness): readonly string[] {
  * throws.
  *
  * #230: `JUKEBOX_ANTHROPIC_BASE_URL` is an optional third INPUT key. ccbox
- * uses it for `ANTHROPIC_BASE_URL` (the opt-in translating proxy's base);
- * every other harness ignores it after the shared validation. It still
- * requires the pair (which supplies the model ids) — set alone it throws
- * naming itself — and unset or `''` is today's behaviour byte-for-byte.
+ * derives `ANTHROPIC_BASE_URL` from it (the opt-in translating proxy's base)
+ * and the cxbox term shim reads it for codex's `base_url` (#125); no other
+ * harness derives from it after the shared validation. It still requires the
+ * pair (which supplies the model ids) — set alone it throws naming itself —
+ * and unset or `''` is today's behaviour byte-for-byte.
  */
 export function deriveInferenceEnv(
   harness: Harness,
