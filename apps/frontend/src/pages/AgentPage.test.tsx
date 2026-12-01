@@ -917,3 +917,54 @@ describe('AgentPage store truth (#187)', () => {
     expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(2);
   });
 });
+
+describe('AgentPage — #113 Open app', () => {
+  const APP_PATH = `/apps/${AGENT_OWNED.id}/`;
+
+  async function renderDetail(over: Record<string, unknown>): Promise<void> {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: {
+          status: 200,
+          body: { ...AGENT_OWNED, ...over },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByRole('heading', { name: 'demo', level: 2 });
+  }
+
+  function openLink(): HTMLElement {
+    const anchor = screen.getByText('Open app').closest('a');
+    if (anchor === null) {
+      throw new Error('the Open app label is not inside an anchor');
+    }
+    return anchor;
+  }
+
+  it.each([
+    ['absent', {}],
+    ['null', { appPath: null }],
+  ] as const)('is hidden when appPath is %s', async (_label, over) => {
+    await renderDetail(over);
+    expect(screen.queryByText('Open app')).not.toBeInTheDocument();
+  });
+
+  it('a running agent renders the server path in a new noopener tab', async () => {
+    await renderDetail({ status: 'running', appPath: APP_PATH });
+    const link = openLink();
+    expect(link).toHaveAttribute('href', APP_PATH);
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(link).not.toHaveAttribute('aria-disabled');
+  });
+
+  it('a not-running agent is aria-disabled with the start-the-agent tooltip', async () => {
+    await renderDetail({ status: 'off', appPath: APP_PATH });
+    const link = openLink();
+    expect(link).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.mouseEnter(link);
+    const tooltip = await screen.findByRole('tooltip');
+    expect(tooltip).toHaveTextContent('Start the agent to open its app.');
+  });
+});

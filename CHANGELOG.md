@@ -20,9 +20,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   (`409 agent_not_running`, no dial), proxies only an endpoint whose
   `sandboxId` is the agent-labelled sandbox's, and never forwards the
   session cookie (every app `Set-Cookie` is forced into the agent prefix).
-  The exposure itself rides the create inline (`serviceExposures`, numeric
-  proto STRIP) and is re-adopted on start; the endpoint is never deleted by
-  the console. No new dependency, no DB migration, no chart value. The
+  The exposure itself rides the create (the request's top-level
+  `serviceExposures`, numeric proto STRIP) and is re-adopted on start; the
+  endpoint is never deleted by the console. No new dependency, no DB
+  migration, no chart value. The
   app shares the console origin — an accepted known limitation recorded in
   the ADR-012 amendment — and the transport is the third ADR-015 audit
   exemption (coverage test widened to every unsafe console route, 31 rows).

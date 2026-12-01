@@ -1715,21 +1715,32 @@ query. The session cookie is required (a document navigation — GET/HEAD with
 answers `302` to `/api/auth/login` instead of the 401 JSON); unsafe methods
 need the same Origin rule as `/api`; authorization is the agent matrix
 (owner/shared/admin served, a stranger gets `404 agent_not_found`, a
-malformed or empty id `404 route_not_found`). Decisions, in order: no
+malformed or empty id `404 route_not_found` on both legs — the HTTP and
+upgrade paths share one parser). Decisions, in order: no
 exposure declared → `404 app_not_found`; the cached status sweep not
-`running` → `409 agent_not_running`; no usable endpoint (absent, foreign
+`running` (or the sweep itself failed cold) → `409 agent_not_running` /
+`503 app_unavailable`; no usable endpoint (absent, foreign
 sandbox id, unusable `applicationUrl`, list failure) → `503 app_unavailable`;
 the per-agent in-flight cap → `429 rate_limited` (`retry-after: 1`); an
 upstream connection failure → `502`, a timeout → `504`, an unexpected
 handler error → `500 internal` (constant bodies, never gateway text). Bytes,
 status and headers pass through verbatim (no body rewriting, no redirect
-following); `X-Forwarded-Prefix` is `/apps/<id>`. The websocket leg
+following); `X-Forwarded-Prefix` is `/apps/<id>`. Every app `Set-Cookie` is
+forced into `/apps/<id>/` with `Domain` removed, except a `__Host-` cookie,
+which keeps the browser-required `Path=/` (and loses `Domain`) — it is then
+visible to sibling app prefixes (accepted residual; browsers reject a
+`__Host-` cookie on any other path). The websocket leg
 `/apps/:agentId/*` upgrades against the session cookie (no `/term`
 ticket — a third-party UI cannot mint one), re-authorizes against a fresh
 row, then applies the same decision map as raw pre-upgrade rejections
-(`401`/`403`/`404`/`409`/`500`/`502`/`503 app_limit_reached`), with the
-per-agent/per-user socket caps before any dial and the shared revocation
-registry closing a de-authorized socket `4403`.
+(`400 bad_handshake` for a malformed client handshake, refused before any
+upstream dial; `401`/`403`/`404`/`409`/`500`/`502`/`503 app_limit_reached`),
+with the per-agent/per-user socket caps (reserved synchronously before the
+upstream dial) and the shared revocation registry closing a de-authorized
+socket `4403`. Relayed frames are dropped while the receiving side has
+`bufferedAmount` ≥ 1 MiB (the `/term` watermark) instead of queueing in the
+console's heap, and an upstream whose browser handshake never completed is
+terminated with the browser socket.
 
 ### Websocket `/term/:agentId`
 

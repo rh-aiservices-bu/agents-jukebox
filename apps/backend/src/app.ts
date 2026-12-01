@@ -178,6 +178,10 @@ export interface CreateAppOptions {
     // #191 — the catalog-PUT regeneration hook (REQUIRED inside the block:
     // a forgotten wiring is a compile error; index.ts composes it).
     refreshHarnessProfiles: HarnessProfileRefresh;
+    // #113 — the exposure catalog cache invalidation (REQUIRED inside the
+    // block, same rationale): a catalog edit must reach the proxy's cached
+    // exposure predicate immediately.
+    exposureCatalogChanged: (harness: Harness) => void;
     networkPolicy?: NetworkPolicyRouteDeps;
     policy?: PolicyRouteDeps;
     // #92 — the shared provider/volume registries: the store the admin
@@ -521,6 +525,7 @@ export async function registerRoutes(
     registerAdminRoutes(app, {
       harnessStore: options.admin.harnessStore,
       refreshHarnessProfiles: options.admin.refreshHarnessProfiles,
+      exposureCatalogChanged: options.admin.exposureCatalogChanged,
     });
     if (options.admin.networkPolicy !== undefined) {
       registerNetworkPolicyRoutes(app, options.admin.networkPolicy);

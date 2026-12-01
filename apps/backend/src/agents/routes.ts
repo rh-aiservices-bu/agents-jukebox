@@ -17,6 +17,7 @@ import type {
   AgentSharedProvidersResponse,
   AgentStatus,
   AgentSummary,
+  HarnessCatalogEntry,
   SharedVolumeSummary,
   TermTicketResponse,
 } from '@agents-jukebox/shared';
@@ -928,11 +929,20 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // predicate, and `null` means this harness declares no web UI. The
       // other five `toAgentDetail` sites (create, PATCH, start, stop,
       // recreate) deliberately omit the field: the SPA reads `view.agent`
-      // from this route, never from a lifecycle response.
-      const catalogRow =
-        harnessStore === undefined
-          ? undefined
-          : await harnessStore.getHarness(lookup.agent.harness);
+      // from this route, never from a lifecycle response. `appPath` is
+      // decoration: a failed catalog read omits the button (null), never the
+      // page — this route also carries the terminal/share/lifecycle controls.
+      let catalogRow: HarnessCatalogEntry | undefined;
+      if (harnessStore !== undefined) {
+        try {
+          catalogRow = await harnessStore.getHarness(lookup.agent.harness);
+        } catch (err) {
+          req.log.warn(
+            { agentId: lookup.agent.id, err },
+            'agent detail: harness read failed; omitting appPath',
+          );
+        }
+      }
       const detailAppPath =
         catalogRow !== undefined && isExposureDeclared(catalogRow)
           ? appPathFor(lookup.agent.id)

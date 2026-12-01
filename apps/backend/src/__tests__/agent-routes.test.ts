@@ -8889,6 +8889,20 @@ describe('#194 audit lines', () => {
 });
 
 describe('#113 appPath is server-owned', () => {
+  it('a failed harness read degrades to appPath null and keeps the 200', async () => {
+    vi.spyOn(ctx.harnessStore, 'getHarness').mockRejectedValueOnce(new Error('db down'));
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'GET',
+      url: `/api/agents/${ctx.agentA.id}`,
+    });
+    // The page's primary data route must survive a decorative read failure.
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ id: ctx.agentA.id, appPath: null });
+  });
+
   it('the detail route answers appPath null when the harness declares no exposure', async () => {
     const res = await withSession(
       ctx.app,

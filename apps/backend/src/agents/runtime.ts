@@ -325,24 +325,26 @@ export function composeAgentCreateRequest(input: {
         networkPolicies: composeNetworkPolicies(input.networkPolicy),
       },
       providers: input.providers,
-      // #113 — the inline exposure rides the create (the proto registers
-      // endpoints after the sandbox is persisted; the non-atomic window is
-      // accepted and probed — the next start adopts either way).
-      ...(input.serviceExposure !== undefined
-        ? {
-            serviceExposures: [
-              {
-                service: input.serviceExposure.service,
-                targetPort: input.serviceExposure.targetPort,
-                authorizationMode: SERVICE_AUTHORIZATION_STRIP,
-              },
-            ],
-          }
-        : {}),
       command: [],
       tty: true,
       restartPolicy: AGENT_RESTART_POLICY,
     },
+    // #113 — the inline exposure rides the create at the TOP LEVEL: the proto
+    // field is `CreateSandboxRequest.service_exposures = 9` and `SandboxSpec`
+    // has none, so a `spec`-nested value would be dropped before the wire.
+    // The non-atomic window (the proto registers endpoints after the sandbox
+    // is persisted) is accepted and probed; the next start adopts either way.
+    ...(input.serviceExposure !== undefined
+      ? {
+          serviceExposures: [
+            {
+              service: input.serviceExposure.service,
+              targetPort: input.serviceExposure.targetPort,
+              authorizationMode: SERVICE_AUTHORIZATION_STRIP,
+            },
+          ],
+        }
+      : {}),
     workspaceScope: { selection: { case: 'workspace', value: input.workspace } },
     requestId: input.requestId,
   };
@@ -1190,9 +1192,12 @@ export function createAgentRuntime(deps: {
   // #113 — post-response best-effort: the start/create answer does not carry
   // the endpoint, so the warm-up must not add a gateway RPC to the locked
   // critical section (a concurrent DELETE would answer `agent_busy` where it
-  // previously did not). The proxy's first request independently lists on
-  // demand, so a lost warm-up is self-healing; a failure warns once with the
-  // error CODE only (never the gateway's text).
+  // previously did not). A lost warm-up is NOT retried by the proxy: `decide`
+  // is read-only (it adopts a listed endpoint but never calls `exposeService`),
+  // so a failed warm-up answers 503 `app_unavailable` until the agent is
+  // started or recreated again — the accepted non-fatal policy (blueprint §4):
+  // the sandbox already exists and failing the start would strand it. A
+  // failure warns once with the error CODE only (never the gateway's text).
   function warmExposure(agent: Agent, status: AgentStatus): void {
     if (appExposure === undefined || status === 'error') {
       return;

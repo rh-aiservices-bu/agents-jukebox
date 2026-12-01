@@ -312,6 +312,9 @@ async function run(): Promise<void> {
     // the same ceiling provider and the gateway history slice.
     admin: {
       harnessStore,
+      // #113 — a catalog edit invalidates the proxy's cached exposure
+      // predicate (the SAME one exposure instance the runtime and proxy use).
+      exposureCatalogChanged: (harness) => appExposure.invalidateCatalog(harness),
       // #191 — the catalog-PUT regeneration hook: one list + per-credential
       // update through the same composition the create path uses. No new store
       // instance (gateway above, credentialStore, agentStore).

@@ -172,6 +172,7 @@ async function setup(opts?: {
     },
     admin: {
       refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
+      exposureCatalogChanged: () => {},
       harnessStore: {
         listHarnesses: async () => [],
         listEnabledHarnesses: async () => [],
@@ -414,6 +415,7 @@ describe('GET /api/admin/agents/:id/policy', () => {
       },
       admin: {
         refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
+        exposureCatalogChanged: () => {},
         harnessStore: emptyHarnessStore(),
         // The report route's OTHER deps (no `listSharedProviderHosts`
         // here — the producer must come from `createApp`'s derivation
@@ -656,6 +658,7 @@ describe('PUT /api/admin/agents/:id/policy-override', () => {
       },
       admin: {
         refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
+        exposureCatalogChanged: () => {},
         harnessStore: {
           listHarnesses: async () => [],
           listEnabledHarnesses: async () => [],

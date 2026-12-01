@@ -245,8 +245,12 @@ nothing — the approve path has no live input, which blocks #112 and
 issue #249. The advisor's approval mode is manual and nothing is ever
 auto-approved. Harnesses
 that serve a web UI can be exposed through the gateway and opened from
-the console behind the session, once #113 wires it (spike S12 settled
-on the console reverse-proxy). In-cluster service names are
+the console at `/apps/<agentId>/` behind the Keycloak session (spike S12
+settled on the console reverse-proxy; § Console authentication). The
+proxied app runs on the console origin: agent-controlled app code can call
+`/api/*` with the viewing user's session and read `localStorage` — accepted
+as a known limitation by the owner decision of 2026-11-30 (ADR-012
+amendment), with the mitigations listed there. In-cluster service names are
 DNS-ineligible from a sandbox (0.1.5; not re-verified on 0.1.10 — the
 policy DNS does not forward `*.svc` upstream), so in-cluster model
 endpoints need plain HTTP with an L4 rule and an upstream-resolvable
@@ -582,6 +586,23 @@ amendment; realm setup in
   plus the pool's `statement_timeout`/`query_timeout`. Tickets are shared;
   `replicaCount: 1` stays because of `#179`'s locks, the per-pod
   revocation registry and the per-pod socket caps.
+- **Proxied app** — `/apps/:agentId/*` (#113) is outside `/api` and the
+  gate's path test, so the encapsulated plugin owns its authorization:
+  `authenticate` per request (a document navigation answers 302 to login),
+  the same Origin rule for unsafe methods, then `loadAgentForUser` (owner,
+  shared user/group and admin served; a stranger gets the indistinguishable
+  404), then the exposure decision (catalog row, cached status sweep,
+  endpoint ownership) before any gateway read or dial. Websockets upgrade on
+  the shared raw listener against the session cookie (re-authorized on a
+  fresh row), with per-agent/per-user caps and the shared revocation
+  registry. The proxied app runs on the console origin: agent-controlled
+  app code can call `/api/*` with the viewing user's session, read
+  `localStorage`, and can overwrite (not read) the httpOnly `aj_session`
+  cookie — accepted as a known limitation by the owner decision
+  2026-11-30 (ADR-012 amendment; the session cookie is never forwarded
+  upstream, app cookies are confined to the agent prefix, and the app opens
+  in a new tab with `rel="noopener noreferrer"`, which reduce neither
+  grant).
 
 ### Terminal frame protocol
 

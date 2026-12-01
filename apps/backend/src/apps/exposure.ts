@@ -48,6 +48,8 @@ export interface AppExposure {
   decide(agent: Agent, readSandbox: () => Promise<SandboxState>): Promise<AppDecision>;
   /** Drop every cached decision for one agent (stop/delete/recreate). */
   forget(agentId: string): void;
+  /** Drop the cached catalog row for a harness (an admin edit changed it). */
+  invalidateCatalog(harness: Harness): void;
 }
 
 /**
@@ -121,6 +123,8 @@ export function createAppExposure(deps: {
   const { gateway, getHarness, warn, cacheMs, now = Date.now } = deps;
   const decisions = new Map<string, DecisionEntry>();
   const catalog = new Map<Harness, CatalogEntry>();
+  /** One resolution per agent id — see the `decide` wrapper below. */
+  const inFlight = new Map<string, Promise<AppDecision>>();
 
   function rememberCatalog(harness: Harness, row: HarnessCatalogEntry | undefined): void {
     if (!catalog.has(harness) && catalog.size >= CATALOG_CACHE_MAX) {
@@ -166,7 +170,7 @@ export function createAppExposure(deps: {
     return decision;
   }
 
-  async function decide(
+  async function resolveDecision(
     agent: Agent,
     readSandbox: () => Promise<SandboxState>,
   ): Promise<AppDecision> {
@@ -324,9 +328,33 @@ export function createAppExposure(deps: {
 
   return {
     ensure,
-    decide,
+    // Single-flight per agent id: a page load's parallel asset requests that
+    // all miss the settled cache share ONE resolution (one `listServices`),
+    // and a joiner of a failing resolution sees the same outcome. The slot is
+    // cleared when the resolution settles — and by `forget`, so a lifecycle
+    // mutation never lets a new caller join a pre-mutation promise.
+    decide(agent: Agent, readSandbox: () => Promise<SandboxState>): Promise<AppDecision> {
+      const running = inFlight.get(agent.id);
+      if (running !== undefined) {
+        return running;
+      }
+      const promise = resolveDecision(agent, readSandbox);
+      inFlight.set(agent.id, promise);
+      void promise
+        .finally(() => {
+          if (inFlight.get(agent.id) === promise) {
+            inFlight.delete(agent.id);
+          }
+        })
+        .catch(() => {});
+      return promise;
+    },
     forget(agentId: string) {
       decisions.delete(agentId);
+      inFlight.delete(agentId);
+    },
+    invalidateCatalog(harness: Harness) {
+      catalog.delete(harness);
     },
   };
 }

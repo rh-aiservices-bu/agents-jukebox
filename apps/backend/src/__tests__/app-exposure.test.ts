@@ -5,6 +5,7 @@
 import type { Agent, Harness, HarnessCatalogEntry } from '@agents-jukebox/shared';
 import { agentSandboxName, parseImagePin } from '@agents-jukebox/shared';
 import { SdkError } from '@ai-openshell/sdk';
+import { CreateSandboxRequestSchema, SandboxSpecSchema } from '@ai-openshell/sdk/raw';
 import { describe, expect, it, vi } from 'vitest';
 import { composeAgentCreateRequest } from '../agents/runtime.js';
 import { createAppExposure, readSandboxState } from '../apps/exposure.js';
@@ -12,6 +13,7 @@ import { DEFAULT_HARNESS_CATALOG } from '../config.js';
 import { composeAgentDriverConfig } from '../driver-config.js';
 import type { SandboxSummary, ServiceEndpointView } from '../gateway/client.js';
 import { SERVICE_AUTHORIZATION_STRIP } from '../gateway/client.js';
+import { deferred } from './helpers/deferred.js';
 
 const AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
 const SANDBOX = agentSandboxName(AGENT_ID);
@@ -106,14 +108,15 @@ function makeExposure(opts?: {
   const listServices = vi.fn(opts?.listServices ?? (async () => [endpoint()]));
   const exposeService = vi.fn(opts?.exposeService ?? (async () => endpoint()));
   const warn = vi.fn();
+  const getHarness = vi.fn(async (_harness: Harness) => row);
   const exposure = createAppExposure({
     gateway: { listServices, exposeService },
-    getHarness: vi.fn(async (_harness: Harness) => row),
+    getHarness,
     warn,
     cacheMs: opts?.cacheMs ?? 60_000,
     ...(opts?.now !== undefined ? { now: opts.now } : {}),
   });
-  return { exposure, listServices, exposeService, warn };
+  return { exposure, listServices, exposeService, getHarness, warn };
 }
 
 describe('readSandboxState', () => {
@@ -274,6 +277,45 @@ describe('decide', () => {
     await exposure.decide(first, async () => runningState());
     expect(listServices).toHaveBeenCalledTimes(502);
   });
+
+  it('concurrent cold misses share one resolution (single-flight)', async () => {
+    const listed = deferred<ServiceEndpointView[]>();
+    const { exposure, listServices } = makeExposure({
+      listServices: () => listed.promise,
+    });
+    // Ten asset requests arrive before the first answer settles; the catalog
+    // read is a microtask, so await the shared resolution reaching the RPC.
+    const pending = Array.from({ length: 10 }, () =>
+      exposure.decide(makeAgent(), async () => runningState()),
+    );
+    await vi.waitFor(() => expect(listServices).toHaveBeenCalledTimes(1));
+    listed.resolve([endpoint()]);
+    const decisions = await Promise.all(pending);
+    expect(decisions).toEqual(
+      Array.from({ length: 10 }, () => ({ kind: 'endpoint', endpoint: endpoint() })),
+    );
+    expect(listServices).toHaveBeenCalledTimes(1);
+  });
+
+  it('invalidateCatalog makes the next decision re-read the row (admin edit wins immediately)', async () => {
+    let row = makeRow();
+    const listServices = vi.fn(async () => [endpoint()]);
+    const getHarness = vi.fn(async (_harness: Harness) => row);
+    const exposure = createAppExposure({
+      gateway: { listServices, exposeService: vi.fn() },
+      getHarness,
+      warn: vi.fn(),
+      cacheMs: 60_000,
+    });
+    expect((await exposure.decide(makeAgent(), async () => runningState())).kind).toBe('endpoint');
+    row = makeRow({ exposedPort: null, serviceName: null });
+    expect((await exposure.decide(makeAgent(), async () => runningState())).kind).toBe('endpoint');
+    exposure.invalidateCatalog('ccbox');
+    expect(await exposure.decide(makeAgent(), async () => runningState())).toEqual({
+      kind: 'none',
+    });
+    expect(getHarness).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('ensure', () => {
@@ -364,7 +406,7 @@ describe('ensure', () => {
 });
 
 describe('#113 composer', () => {
-  it('emits the inline exposure with the NUMERIC strip enum', () => {
+  it('emits the inline exposure at the create request TOP LEVEL with the NUMERIC strip enum', () => {
     const agent = makeAgent();
     const runtime = DEFAULT_HARNESS_CATALOG.ccbox;
     const req = composeAgentCreateRequest({
@@ -378,9 +420,19 @@ describe('#113 composer', () => {
       serviceExposure: { service: SERVICE, targetPort: 3000 },
     });
     expect(SERVICE_AUTHORIZATION_STRIP).toBe(1);
-    expect(req.spec.serviceExposures).toEqual([
+    expect(req.serviceExposures).toEqual([
       { service: SERVICE, targetPort: 3000, authorizationMode: 1 },
     ]);
+    // proto truth: `service_exposures` is a field of `CreateSandboxRequest`,
+    // NOT of `SandboxSpec`; a `spec`-nested value is silently dropped by
+    // protobuf-es normalisation before the wire.
+    expect(CreateSandboxRequestSchema.fields.map((field) => field.localName)).toContain(
+      'serviceExposures',
+    );
+    expect(SandboxSpecSchema.fields.some((field) => field.localName === 'serviceExposures')).toBe(
+      false,
+    );
+    expect(req.spec).not.toHaveProperty('serviceExposures');
     expect(req.spec.template.driverConfig).toEqual(
       composeAgentDriverConfig({ agentClaim: agent.volumeName }),
     );
@@ -397,6 +449,7 @@ describe('#113 composer', () => {
       networkPolicy: [],
       requestId: 'req-1',
     });
+    expect(req).not.toHaveProperty('serviceExposures');
     expect(req.spec).not.toHaveProperty('serviceExposures');
   });
 });

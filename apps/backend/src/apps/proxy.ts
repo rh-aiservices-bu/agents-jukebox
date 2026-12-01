@@ -16,7 +16,9 @@
 //  - The console session cookie (`aj_session`) and the OAuth state cookie
 //    never leave the console, on either leg.
 //  - Every `Set-Cookie` is forced into `/apps/<rawId>/` (browsers match
-//    cookie paths against the RAW URL) and loses `Domain`.
+//    cookie paths against the RAW URL) and loses `Domain`; the one exception
+//    is a `__Host-` cookie, which browsers reject unless `Path=/` and no
+//    `Domain`, so it keeps `Path=/` (see `rewriteSetCookie`).
 //  - Bytes pass through verbatim: no decompression, no content-length
 //    recomputation; a 3xx is relayed, never followed.
 import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
@@ -63,11 +65,20 @@ export function filterRequestCookie(header: string | string[] | undefined): stri
 
 /** Every app cookie lands under the agent prefix, with `Domain` deleted —
  *  never the app's own Path (cookie tossing) and never another agent's
- *  prefix. `cookiePath` is built from the RAW matched id. */
+ *  prefix. `cookiePath` is built from the RAW matched id.
+ *
+ *  `__Host-` cookies are the one exception: browsers reject them unless
+ *  `Path=/` and no `Domain`, so forcing the agent prefix would silently drop
+ *  the app's session. They keep the required `Path=/` (still `Domain`-free),
+ *  which makes them visible to every sibling `/apps/...` prefix — an accepted
+ *  cross-app residual (api.md § Proxied app); renaming in the proxy would
+ *  break the app's own reads. */
 export function rewriteSetCookie(values: readonly string[], cookiePath: string): string[] {
   return values.map((value) => {
     const segments = value.split(';');
     const head = (segments[0] ?? '').trim();
+    const name = (head.split('=', 1)[0] ?? '').trim();
+    const forcedPath = name.startsWith('__Host-') ? 'Path=/' : `Path=${cookiePath}`;
     const attributes = segments
       .slice(1)
       .map((segment) => segment.trim())
@@ -75,7 +86,7 @@ export function rewriteSetCookie(values: readonly string[], cookiePath: string):
         (segment) =>
           segment.length > 0 && !/^path\s*=/i.test(segment) && !/^domain\s*=/i.test(segment),
       );
-    return [`${head}; Path=${cookiePath}`, ...attributes].join('; ');
+    return [`${head}; ${forcedPath}`, ...attributes].join('; ');
   });
 }
 
@@ -282,14 +293,23 @@ function parseProtocols(value: string | string[] | undefined): string[] {
     .filter((protocol) => protocol.length > 0);
 }
 
+/** The /term watermark, mirrored: once the target has this much queued the
+ *  relay drops the frame instead of growing the console's heap without bound.
+ *  `ws` queues every `send` while the peer is not draining, so a stalled app
+ *  (or browser) plus a chatty peer would otherwise be an OOM on the single
+ *  replica. Policy: drop, never queue — TCP flow control resumes the stream
+ *  once the target drains, and the per-frame `maxPayload` bounds the rest. */
+export const RELAY_BACKPRESSURE_BYTES = 1_048_576;
+
 /** Frame relay between the browser socket and the upstream socket: payload
  *  kinds preserved, ping/pong forwarded, close codes mapped through
- *  `safeCloseCode`, either side's error closing the other with 1011. */
-function relayFrames(browser: WebSocket, upstream: WebSocket): void {
+ *  `safeCloseCode`, either side's error closing the other with 1011, and a
+ *  data frame dropped when its target is backpressured (above). */
+export function relayFrames(browser: WebSocket, upstream: WebSocket): void {
   const forward = (target: WebSocket, data: WebSocket.RawData, isBinary: boolean): void => {
-    if (target.readyState === target.OPEN) {
-      target.send(data, { binary: isBinary });
-    }
+    if (target.readyState !== target.OPEN) return;
+    if (target.bufferedAmount >= RELAY_BACKPRESSURE_BYTES) return; // drop, never queue
+    target.send(data, { binary: isBinary });
   };
   browser.on('message', (data, isBinary) => forward(upstream, data, isBinary));
   upstream.on('message', (data, isBinary) => forward(browser, data, isBinary));
@@ -330,6 +350,32 @@ function relayFrames(browser: WebSocket, upstream: WebSocket): void {
   });
 }
 
+/** `ws`'s own client-key grammar (`websocket-server.js`): a 16-byte nonce in
+ *  base64. Mirrored here so a malformed handshake is refused before the
+ *  dial, not after it. */
+const CLIENT_KEY_PATTERN = /^[+/0-9A-Za-z]{22}==$/;
+
+/**
+ * The client upgrade handshake `ws.handleUpgrade` requires. Validating it
+ * BEFORE the upstream dial is what keeps a malformed request from costing a
+ * TLS+WS connection to the gateway (and from racing the callback that owns
+ * the upstream socket's lifetime). `Upgrade` is matched case-insensitively
+ * (Node emits `'upgrade'` for any upgrade token); the version/value checks
+ * mirror `ws` itself.
+ */
+export function isValidClientHandshake(req: IncomingMessage): boolean {
+  const upgrade = req.headers.upgrade;
+  if (typeof upgrade !== 'string' || upgrade.toLowerCase() !== 'websocket') {
+    return false;
+  }
+  const version = req.headers['sec-websocket-version'];
+  if (version !== '13' && version !== '8') {
+    return false;
+  }
+  const key = req.headers['sec-websocket-key'];
+  return typeof key === 'string' && CLIENT_KEY_PATTERN.test(key);
+}
+
 export interface ForwardUpgradeInput {
   req: IncomingMessage;
   socket: Duplex;
@@ -350,9 +396,22 @@ export interface ForwardUpgradeInput {
  * chosen subprotocol. Any handshake failure is a raw 502 before the
  * browser's upgrade completes; nothing here throws (the listener is
  * outside Fastify — an uncaught throw would kill the process).
+ *
+ * Upstream lifetime: the browser socket is the anchor. Until the browser
+ * handshake completes (`ws.handleUpgrade` invoked its callback), a browser
+ * close terminates the upstream, and `handleUpgrade` returning WITHOUT
+ * invoking it (bad key/version/`Upgrade`, or a socket that died after the
+ * pre-dial check) terminates it too — `ws` returns silently on those paths,
+ * so without this the already-open upstream would leak, untracked and
+ * uncapped. The client handshake is validated before the dial so the
+ * malformed cases cost no connection at all.
  */
 export function forwardUpgrade(input: ForwardUpgradeInput): void {
   const { req, socket, head, endpoint, upstreamPath, config } = input;
+  if (!isValidClientHandshake(req)) {
+    rejectUpgrade(socket, 400, 'bad_handshake');
+    return;
+  }
   const appProxy = config.appProxy ?? APP_PROXY_DEFAULTS;
   const authority = gatewayAuthority(config);
   // TCP always targets the gateway; the service hostname rides the SNI and
@@ -392,15 +451,24 @@ export function forwardUpgrade(input: ForwardUpgradeInput): void {
     rejectUpgrade(socket, 502, 'app_unavailable');
     return;
   }
-  let handshakeSettled = false;
-  const failHandshake = (): void => {
-    if (handshakeSettled) return;
-    handshakeSettled = true;
+  /** True once `relayFrames` owns both sockets (later closes are relayed). */
+  let relayed = false;
+  const dropUpstream = (): void => {
+    if (relayed) return;
     try {
       upstream.terminate();
     } catch {
       // already gone
     }
+  };
+  // The browser can vanish at any point during the dial/handshake: the
+  // upstream must not outlive it. Removed once `relayFrames` owns the pair.
+  socket.once('close', dropUpstream);
+  let handshakeSettled = false;
+  const failHandshake = (): void => {
+    if (handshakeSettled) return;
+    handshakeSettled = true;
+    dropUpstream();
     rejectUpgrade(socket, 502, 'app_unavailable');
   };
   upstream.once('unexpected-response', (_request, response) => {
@@ -410,15 +478,34 @@ export function forwardUpgrade(input: ForwardUpgradeInput): void {
   upstream.once('error', failHandshake);
   upstream.once('open', () => {
     handshakeSettled = true;
+    // A socket that died after the pre-dial check (or during the dial) has
+    // no browser to finish the handshake with: nothing may keep the upstream.
+    if (socket.destroyed || !socket.writable) {
+      socket.off('close', dropUpstream);
+      dropUpstream();
+      socket.destroy();
+      return;
+    }
     const wss = new WebSocketServer({
       noServer: true,
       maxPayload: appProxy.wsMaxPayloadBytes,
       // Echo only what the upstream chose; `false` = no subprotocol.
       handleProtocols: () => upstream.protocol || false,
     });
+    let upgraded = false;
     wss.handleUpgrade(req, socket, head, (browser) => {
+      upgraded = true;
+      relayed = true;
+      socket.off('close', dropUpstream);
       input.onOpen(browser);
       relayFrames(browser, upstream);
     });
+    if (!upgraded) {
+      // The callback did not run — `ws` rejected the browser handshake
+      // itself (it already answered/destroyed the socket).
+      socket.off('close', dropUpstream);
+      dropUpstream();
+      socket.destroy();
+    }
   });
 }

@@ -26,6 +26,7 @@ import type { AgentStore } from '../agents/store.js';
 import { isSameOrigin } from '../auth/origin.js';
 import { isAdmin, SESSION_COOKIE, type SessionClaims } from '../auth/session.js';
 import { APP_PROXY_DEFAULTS, type BackendConfig } from '../config.js';
+import { errorCode, type SandboxSummary } from '../gateway/client.js';
 import type { TermRevocation } from '../term/revocation.js';
 import {
   awaitUpgradeLookup,
@@ -34,7 +35,7 @@ import {
   type UpgradeRoute,
 } from '../upgrade.js';
 import { type AppDecision, type AppExposure, readSandboxState } from './exposure.js';
-import { APPS_PREFIX, upstreamTarget } from './prefix.js';
+import { APPS_PREFIX, appsRedirectTarget, upstreamTarget } from './prefix.js';
 import { forwardHttp, forwardUpgrade } from './proxy.js';
 
 const LOGIN_PATH = '/api/auth/login';
@@ -115,18 +116,65 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
     });
   }
 
+  // A slot is reserved SYNCHRONOUSLY at the cap check (before any await), so
+  // a concurrent burst cannot all pass the check before the first socket is
+  // tracked — the `/term` exactness rule. The reservation is released when
+  // the browser handshake completes (`onOpen` transfers it to the tracked
+  // set), on every rejection after the check, and on a socket close before
+  // the handshake.
+  const pendingByAgent = new Map<string, number>();
+  const pendingBySub = new Map<string, number>();
+
+  function unreserve(pending: Map<string, number>, key: string): void {
+    const next = (pending.get(key) ?? 1) - 1;
+    if (next <= 0) {
+      pending.delete(key);
+    } else {
+      pending.set(key, next);
+    }
+  }
+
+  function reserveSocketSlot(agentId: string, sub: string, admin: boolean): () => void {
+    pendingByAgent.set(agentId, (pendingByAgent.get(agentId) ?? 0) + 1);
+    if (!admin) {
+      pendingBySub.set(sub, (pendingBySub.get(sub) ?? 0) + 1);
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      unreserve(pendingByAgent, agentId);
+      if (!admin) {
+        unreserve(pendingBySub, sub);
+      }
+    };
+  }
+
   async function decideFor(agent: Agent): Promise<AppDecision> {
     const exposure = deps.appExposure;
     if (exposure === undefined) {
       return { kind: 'none' };
     }
-    return exposure.decide(agent, async () =>
-      readSandboxState(await deps.runtime.statusMap(), agent, (sandboxName) => {
+    return exposure.decide(agent, async () => {
+      let statusMap: Map<string, SandboxSummary>;
+      try {
+        statusMap = await deps.runtime.statusMap();
+      } catch (err) {
+        // Blueprint §2: a sweep that failed cold is an unavailable app (503
+        // `app_unavailable`), never a 500 — the reader never rejects. Only
+        // the error CODE is logged (never the gateway's text), once per
+        // resolution (the decision cache holds the 503 for its TTL).
+        scope.log.warn(
+          `app proxy: status sweep failed; treating the sandbox state as unknown (${errorCode(err) ?? 'unknown'})`,
+        );
+        return { kind: 'unknown' };
+      }
+      return readSandboxState(statusMap, agent, (sandboxName) => {
         scope.log.warn(
           `app proxy: sandbox ${sandboxName} belongs to another agent; refusing to proxy`,
         );
-      }),
-    );
+      });
+    });
   }
 
   function rejectDecision(reply: FastifyReply, decision: AppDecision): void {
@@ -167,11 +215,10 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
         return;
       }
       agentId = lookup.agent.id;
-      const decision = await decideFor(lookup.agent);
-      if (decision.kind !== 'endpoint') {
-        rejectDecision(reply, decision);
-        return;
-      }
+      // Reserve BEFORE the exposure decision (released in `finally`): a cold
+      // decision cache must not fan out one gateway resolution per concurrent
+      // request — the cap is what bounds a client's concurrency, so it has to
+      // precede the work it protects. The decision itself is single-flight.
       const inflight = inflightByAgent.get(agentId) ?? 0;
       if (inflight >= appProxy.maxInflightPerAgent) {
         reply.header('retry-after', '1').code(429).send(RATE_LIMITED);
@@ -179,6 +226,11 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
       }
       inflightByAgent.set(agentId, inflight + 1);
       counted = true;
+      const decision = await decideFor(lookup.agent);
+      if (decision.kind !== 'endpoint') {
+        rejectDecision(reply, decision);
+        return;
+      }
       await forwardHttp({
         req,
         reply,
@@ -221,31 +273,18 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
   async function redirectToSlash(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     await scope.authenticate(req, reply, { redirectTo: LOGIN_PATH });
     if (reply.sent) return;
-    const rawUrl = req.raw.url ?? '';
-    const queryIndex = rawUrl.indexOf('?');
-    const rawPath = queryIndex === -1 ? rawUrl : rawUrl.slice(0, queryIndex);
-    const search = queryIndex === -1 ? '' : rawUrl.slice(queryIndex);
-    const match = /^\/apps\/([^/]+)$/.exec(rawPath);
-    const rawId = match?.[1];
-    let agentId: string | undefined;
-    try {
-      agentId = rawId === undefined ? undefined : decodeURIComponent(rawId);
-    } catch {
-      agentId = undefined;
-    }
-    if (rawId === undefined || agentId === undefined || !AGENT_ID_PATTERN.test(agentId)) {
+    const target = appsRedirectTarget(req.raw.url ?? '');
+    if (target === undefined || !AGENT_ID_PATTERN.test(target.agentId)) {
       reply.code(404).send(ROUTE_NOT_FOUND);
       return;
     }
-    reply.header('location', `${APPS_PREFIX}/${rawId}/${search}`).code(308).send();
+    reply.header('location', `${APPS_PREFIX}/${target.rawId}/${target.search}`).code(308).send();
   }
 
-  async function appUpgrade(
-    req: IncomingMessage,
-    socket: Duplex,
-    head: Buffer,
-    url: URL,
-  ): Promise<void> {
+  async function appUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
+    // The reservation outlives the `try` so a failure after it is released
+    // exactly once (a socket close covers the same case asynchronously).
+    let releaseSlot: (() => void) | undefined;
     try {
       // 1. Session cookie — a proxied third-party UI cannot mint a /term
       // ticket, so the upgrade authenticates with what a browser sends
@@ -265,25 +304,17 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
       const groups = Array.isArray(claims.groups) ? claims.groups : [];
       const admin =
         deps.adminGroup !== undefined && isAdmin(claims, { adminGroup: deps.adminGroup });
-      // 2. The raw pathname split: `/apps/<rawId>/...` — the raw id keys
-      // the cookie path and the upstream target; the decoded id keys the
-      // store lookup.
-      const rawRest = url.pathname.slice(APPS_PREFIX.length + 1);
-      const slash = rawRest.indexOf('/');
-      const rawId = slash === -1 ? rawRest : rawRest.slice(0, slash);
-      let agentId: string;
-      try {
-        agentId = decodeURIComponent(rawId);
-      } catch {
-        rejectUpgrade(socket, 404, 'agent_not_found');
+      // 2. The ONE parser both legs share (`prefix.ts`): the raw id keys the
+      // cookie path and the upstream remainder, the decoded id keys the store
+      // lookup, and a malformed id is the same 404 `route_not_found` the HTTP
+      // leg answers (never the stranger's `agent_not_found`).
+      const target = upstreamTarget(req.url ?? '');
+      if (target === undefined || !AGENT_ID_PATTERN.test(target.agentId)) {
+        rejectUpgrade(socket, 404, 'route_not_found');
         return;
       }
-      if (!AGENT_ID_PATTERN.test(agentId)) {
-        rejectUpgrade(socket, 404, 'agent_not_found');
-        return;
-      }
-      const upstreamPath = `${rawRest.slice(rawId.length)}${url.search}`;
-      const upstream = upstreamPath === '' ? '/' : upstreamPath;
+      const { rawId, agentId } = target;
+      const upstream = target.upstreamPath;
       // 3. Fresh-row re-authorization (the /term TOCTOU close).
       let outcome: UpgradeLookup;
       try {
@@ -312,19 +343,25 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
         socket.destroy();
         return;
       }
-      // 4. Connection caps — after authorization, before any dial.
+      // 4. Connection caps — after authorization, before any dial. The slot
+      // is reserved synchronously here (pending + tracked), so a burst of
+      // concurrent upgrades cannot all pass before the first socket opens.
       const agentSet = socketsByAgent.get(lookup.agent.id);
-      if (agentSet !== undefined && agentSet.size >= appProxy.maxSocketsPerAgent) {
+      const agentPending = pendingByAgent.get(lookup.agent.id) ?? 0;
+      if ((agentSet?.size ?? 0) + agentPending >= appProxy.maxSocketsPerAgent) {
         rejectUpgrade(socket, 503, APP_LIMIT_REACHED.error.code);
         return;
       }
       if (!principal.admin) {
         const subSet = socketsBySub.get(principal.sub);
-        if (subSet !== undefined && subSet.size >= appProxy.maxSocketsPerUser) {
+        const subPending = pendingBySub.get(principal.sub) ?? 0;
+        if ((subSet?.size ?? 0) + subPending >= appProxy.maxSocketsPerUser) {
           rejectUpgrade(socket, 503, APP_LIMIT_REACHED.error.code);
           return;
         }
       }
+      releaseSlot = reserveSocketSlot(lookup.agent.id, principal.sub, principal.admin);
+      socket.once('close', releaseSlot);
       // 5. The same exposure decision as the HTTP path (raw rejection: a
       // stopped agent reconnecting an open tab sees the console's 409, not
       // the gateway's 412).
@@ -354,12 +391,15 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
         onOpen: (ws) => {
           // #150 parity: the socket becomes revocable the moment it exists,
           // with a surface label so the close log never reads as a terminal
-          // bug.
+          // bug. `releaseSlot` then transfers the reservation to the tracked
+          // set (idempotent: the socket's close listener may run first).
           deps.revocation?.register(lookup.agent.id, principal, ws, 'app');
           trackSocket(principal.sub, lookup.agent.id, ws);
+          releaseSlot?.();
         },
       });
     } catch (err) {
+      releaseSlot?.();
       scope.log.error({ err }, 'app upgrade: unexpected failure');
       rejectUpgrade(socket, 500, 'internal');
     }
@@ -379,8 +419,11 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
   scope.route({ method: ['GET', 'HEAD'], url: '/apps/:agentId', handler: redirectToSlash });
   deps.upgradeRoutes.push({
     pathPrefix: `${APPS_PREFIX}/`,
-    handle: (req, socket, head, url): void => {
-      void appUpgrade(req, socket, head, url);
+    // The dispatcher's decoded `url` is not used: the ONE shared parser reads
+    // the RAW `req.url` exactly like the HTTP leg (WHATWG pathname
+    // normalisation would resolve dot segments the raw target must keep).
+    handle: (req, socket, head): void => {
+      void appUpgrade(req, socket, head);
     },
   });
 }

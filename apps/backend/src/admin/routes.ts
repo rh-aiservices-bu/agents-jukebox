@@ -44,6 +44,13 @@ export type HarnessProfileRefresh = (
 export interface AdminRouteDeps {
   harnessStore: HarnessStore;
   refreshHarnessProfiles: HarnessProfileRefresh;
+  /** #113 — the exposure catalog cache invalidation (REQUIRED inside the
+   *  block, the `refreshHarnessProfiles` rule): a catalog edit is the only
+   *  way to switch the `/apps` surface on or off, and the proxy caches the
+   *  row for `APP_PROXY_ENDPOINT_CACHE_MS` — without this call an admin
+   *  disable would keep proxying for up to the TTL. index.ts threads the
+   *  ONE `AppExposure` instance's `invalidateCatalog`. */
+  exposureCatalogChanged: (harness: Harness) => void;
 }
 
 const HARNESS_EXISTS: AgentErrorBody = agentError(
@@ -74,7 +81,7 @@ function harnessKeyOrUndefined(key: string): Harness | undefined {
 }
 
 export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps): void {
-  const { harnessStore, refreshHarnessProfiles } = deps;
+  const { harnessStore, refreshHarnessProfiles, exposureCatalogChanged } = deps;
 
   // 1. Enabled-only read — the create modal's list (any session; invariant 4
   // is the global gate, which runs before this handler).
@@ -122,6 +129,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
         throw err;
       }
       auditWrite(req, AUDIT_EVENTS.harnessCreate, { harness: row.key });
+      exposureCatalogChanged(row.key);
       return reply.code(201).send(row);
     },
   );
@@ -211,6 +219,10 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
         harness: key,
         fields: Object.keys(parsed.value),
       });
+      // #113 — the proxy's cached catalog predicate must not outlive the
+      // edit: a cleared pair disables the surface immediately, not after
+      // the 30 s TTL.
+      exposureCatalogChanged(key);
       return reply.code(200).send(row);
     },
   );
@@ -244,6 +256,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
         return reply.code(404).send(HARNESS_NOT_FOUND);
       }
       auditWrite(req, AUDIT_EVENTS.harnessDelete, { harness: key });
+      exposureCatalogChanged(key);
       return reply.code(204).send();
     },
   );

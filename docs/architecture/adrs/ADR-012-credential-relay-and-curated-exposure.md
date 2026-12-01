@@ -737,10 +737,13 @@ as hypothesis A: the raw service URL is unauthenticated in both
 Implementation:
 
 - The console's own OIDC service credential calls `ExposeService` (create
-  inline via `spec.serviceExposures`, re-adopted on start by
-  `ListServices`); no credential value is stored, logged, echoed or relayed.
-  The numeric proto `ServiceAuthorizationMode.STRIP` is set explicitly (the
-  package-root enum is the string variant and would serialize to NaN).
+  inline via the create request's **top-level** `serviceExposures` — the
+  proto field is `CreateSandboxRequest.service_exposures = 9`;
+  `SandboxSpec` has none, so a spec-nested value is silently dropped — and
+  re-adopted on start by `ListServices`); no credential value is stored,
+  logged, echoed or relayed. The numeric proto
+  `ServiceAuthorizationMode.STRIP` is set explicitly (the package-root enum
+  is the string variant and would serialize to NaN).
 - The console reverse-proxies the service at `/apps/:agentId/*`, HTTP and
   websockets, under the Keycloak session. Authorization is the same
   `loadAgentForUser` matrix as every agent route (strangers get the
@@ -748,7 +751,13 @@ Implementation:
   status before endpoint resolution; an endpoint is proxied only when its
   `sandboxId` equals the id of the agent-labelled sandbox found by the
   cached sweep. The session cookie is never forwarded upstream and every app
-  `Set-Cookie` is forced into `/apps/<id>/`.
+  `Set-Cookie` is forced into `/apps/<id>/` — except a `__Host-` cookie,
+  which browsers reject unless `Path=/` and no `Domain`, so it keeps
+  `Path=/` (visible to sibling app prefixes; an accepted residual). A
+  failed start warm-up is non-fatal and is **not** retried by the proxy
+  (`decide` is read-only: it adopts a listed endpoint but never
+  re-exposes), so the app answers 503 `app_unavailable` until the next
+  start/recreate.
 - **Same-origin known limitation (owner decision 2026-11-30, accepted for
   0.6.0).** Agent-controlled app code served under `/apps/:agentId/` runs on
   the console origin and can call `/api/*` with the viewing user's session

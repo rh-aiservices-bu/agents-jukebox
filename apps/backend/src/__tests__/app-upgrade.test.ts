@@ -4,6 +4,8 @@
 // the agent against a fresh row, runs the same exposure decision as HTTP,
 // enforces the socket caps before any dial, and relays frames both ways
 // with reserved close codes mapped to 1000.
+
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
@@ -17,7 +19,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
 import { createApp } from '../app.js';
 import { createAppExposure } from '../apps/exposure.js';
-import { safeCloseCode } from '../apps/proxy.js';
+import { RELAY_BACKPRESSURE_BYTES, relayFrames, safeCloseCode } from '../apps/proxy.js';
 import type { SessionClaims } from '../auth/session.js';
 import {
   APP_PROXY_DEFAULTS,
@@ -59,6 +61,7 @@ interface UpstreamCapture {
   headers: IncomingMessage['headers'];
   servername: string | undefined;
   protocol: string;
+  url: string;
 }
 
 interface WsUpstream {
@@ -105,6 +108,7 @@ async function startWsUpstream(opts?: {
           ? ((req.socket as TLSSocket).servername as string)
           : undefined,
       protocol: socket.protocol,
+      url: req.url ?? '',
     });
     upstream.onConnection(socket);
   });
@@ -198,6 +202,7 @@ async function makeUpgradeApp(opts: {
   row?: { exposedPort: number | null; serviceName: string | null } | null;
   configOverrides?: Partial<BackendConfig>;
   statusMap?: Map<string, SandboxSummary>;
+  statusMapThrows?: boolean;
 }): Promise<UpgradeApp> {
   const store = createMemoryAgentStore();
   const { agentA } = await seedAgentFixture(store);
@@ -226,7 +231,10 @@ async function makeUpgradeApp(opts: {
       store,
       volumes: createFakeAgentVolumes(),
       limits: NO_AGENT_LIMIT,
-      runtime: createFakeAgentRuntime({ statusMap }),
+      runtime: createFakeAgentRuntime({
+        statusMap,
+        ...(opts.statusMapThrows === true ? { statusMapThrows: true } : {}),
+      }),
       harnessStore,
       appExposure,
     },
@@ -266,30 +274,40 @@ function parseRaw(text: string): { statusLine: string; body: string } {
   return { statusLine: lineEnd === -1 ? head : head.slice(0, lineEnd), body };
 }
 
-/** A raw upgrade request (no ws client involvement); resolves with the
- *  bytes written before the server closed the connection. */
-function rawUpgrade(
-  port: number,
+/** The raw upgrade request bytes; `handshake: null` fields drop the header. */
+function upgradeRequest(
   opts: {
     path?: string;
     cookie?: string;
     origin?: string | null;
     method?: string;
     extraHeaders?: string;
+    handshake?: { key?: string | null; version?: string | null };
   } = {},
-): Promise<string> {
+): string {
   const lines = [
     `${opts.method ?? 'GET'} ${opts.path ?? WS_PATH} HTTP/1.1`,
     'Host: console.test',
     'Connection: Upgrade',
     'Upgrade: websocket',
-    'Sec-WebSocket-Version: 13',
-    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
   ];
+  const version = opts.handshake?.version === undefined ? '13' : opts.handshake.version;
+  if (version !== null) lines.push(`Sec-WebSocket-Version: ${version}`);
+  const key = opts.handshake?.key === undefined ? 'dGhlIHNhbXBsZSBub25jZQ==' : opts.handshake.key;
+  if (key !== null) lines.push(`Sec-WebSocket-Key: ${key}`);
   if (opts.origin !== null) lines.push(`Origin: ${opts.origin ?? TEST_PUBLIC_URL}`);
   if (opts.cookie !== undefined) lines.push(`Cookie: ${opts.cookie}`);
   if (opts.extraHeaders !== undefined) lines.push(opts.extraHeaders);
-  const payload = `${lines.join('\r\n')}\r\n\r\n`;
+  return `${lines.join('\r\n')}\r\n\r\n`;
+}
+
+/** A raw upgrade request (no ws client involvement); resolves with the
+ *  bytes written before the server closed the connection. */
+function rawUpgrade(
+  port: number,
+  opts: Parameters<typeof upgradeRequest>[0] = {},
+): Promise<string> {
+  const payload = upgradeRequest(opts);
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     const socket = net.createConnection({ port, host: '127.0.0.1' }, () => socket.write(payload));
@@ -299,10 +317,45 @@ function rawUpgrade(
   });
 }
 
+/** A raw upgrade the test controls (for abort/burst cases). */
+function openRawUpgrade(
+  port: number,
+  opts: Parameters<typeof upgradeRequest>[0] = {},
+): { text: () => string; destroy: () => void } {
+  const chunks: Buffer[] = [];
+  const socket = net.createConnection({ port, host: '127.0.0.1' }, () =>
+    socket.write(upgradeRequest(opts)),
+  );
+  socket.on('data', (chunk: Buffer) => chunks.push(chunk));
+  socket.on('error', () => {});
+  return {
+    text: () => Buffer.concat(chunks).toString('utf8'),
+    destroy: () => socket.destroy(),
+  };
+}
+
 function waitForFrame(ws: WebSocket): Promise<{ data: Buffer; isBinary: boolean }> {
   return new Promise((resolve) => {
     ws.once('message', (data: Buffer, isBinary: boolean) => resolve({ data, isBinary }));
   });
+}
+
+/** The relay's view of a `ws` socket, driven by `emit`: enough surface for
+ *  `relayFrames` (send/ping/pong/close/terminate + the two ws fields). */
+class FakeSocket extends EventEmitter {
+  readonly OPEN = 1;
+  readyState = 1;
+  bufferedAmount = 0;
+  sent: Array<{ data: unknown; binary: boolean | undefined }> = [];
+
+  send(data: unknown, options?: { binary?: boolean }): void {
+    this.sent.push({ data, binary: options?.binary });
+  }
+
+  ping(): void {}
+  pong(): void {}
+  close(): void {}
+  terminate(): void {}
 }
 
 function waitForClose(ws: WebSocket): Promise<number> {
@@ -421,6 +474,19 @@ describe('#113 app upgrade — exposure decision map', () => {
     expect(JSON.parse(response.body)).toEqual({ error: { code: 'app_unavailable' } });
     expect(upstream.connections).toBe(0);
   });
+
+  it('a cold status-sweep rejection is the same raw 503 app_unavailable', async () => {
+    const upstream = await startWsUpstream();
+    wsUpstreams.push(upstream);
+    const { app, port } = await makeUpgradeApp({
+      upstreamPort: upstream.port,
+      statusMapThrows: true,
+    });
+    const response = parseRaw(await rawUpgrade(port, { cookie: cookieFor(app, OWNER) }));
+    expect(response.statusLine).toBe('HTTP/1.1 503 Service Unavailable');
+    expect(JSON.parse(response.body)).toEqual({ error: { code: 'app_unavailable' } });
+    expect(upstream.connections).toBe(0);
+  });
 });
 
 describe('#113 app upgrade — lookup bounds (M4)', () => {
@@ -533,6 +599,83 @@ describe('#113 app upgrade — handshake and relay', () => {
     expect(safeCloseCode(1000)).toBe(1000);
     expect(safeCloseCode(4001)).toBe(4001);
   });
+
+  it('drops a data frame once its target is at the relay watermark, both directions', () => {
+    const browser = new FakeSocket();
+    const upstream = new FakeSocket();
+    relayFrames(browser as unknown as WebSocket, upstream as unknown as WebSocket);
+    browser.emit('message', Buffer.from('in'), false);
+    expect(upstream.sent).toEqual([{ data: Buffer.from('in'), binary: false }]);
+    // At the watermark the frame is dropped, never queued.
+    upstream.bufferedAmount = RELAY_BACKPRESSURE_BYTES;
+    browser.emit('message', Buffer.from('dropped'), true);
+    expect(upstream.sent).toHaveLength(1);
+    upstream.bufferedAmount = RELAY_BACKPRESSURE_BYTES - 1;
+    browser.emit('message', Buffer.from('again'), false);
+    expect(upstream.sent).toHaveLength(2);
+    // Same gate in the other direction.
+    browser.bufferedAmount = RELAY_BACKPRESSURE_BYTES;
+    upstream.emit('message', Buffer.from('down'), false);
+    expect(browser.sent).toHaveLength(0);
+    browser.bufferedAmount = 0;
+    upstream.emit('message', Buffer.from('down'), true);
+    expect(browser.sent).toEqual([{ data: Buffer.from('down'), binary: true }]);
+  });
+});
+
+describe('#113 app upgrade — path parsing (one parser, both legs)', () => {
+  it('a percent-encoded id is decoded for the lookup, the raw remainder forwarded', async () => {
+    const upstream = await startWsUpstream();
+    wsUpstreams.push(upstream);
+    const { app, port } = await makeUpgradeApp({ upstreamPort: upstream.port });
+    const ws = await connect(port, {
+      cookie: cookieFor(app, OWNER),
+      path: `/apps/%61${AGENT_ID.slice(1)}/ws%2Fsub?q=1`,
+    });
+    expect(ws.readyState).toBe(WebSocket.OPEN);
+    expect(upstream.captures[0]?.url).toBe('/ws%2Fsub?q=1');
+    ws.close();
+  });
+
+  it('a percent-encoded prefix is recognised and the remainder sliced from the RAW path', async () => {
+    const upstream = await startWsUpstream();
+    wsUpstreams.push(upstream);
+    const { app, port } = await makeUpgradeApp({ upstreamPort: upstream.port });
+    const ws = await connect(port, {
+      cookie: cookieFor(app, OWNER),
+      path: `/%61pps/${AGENT_ID}/ws%2Fsub?q=1`,
+    });
+    expect(ws.readyState).toBe(WebSocket.OPEN);
+    expect(upstream.captures[0]?.url).toBe('/ws%2Fsub?q=1');
+    ws.close();
+  });
+
+  it('a malformed id answers the same 404 route_not_found as the HTTP leg, with no dial', async () => {
+    const upstream = await startWsUpstream();
+    wsUpstreams.push(upstream);
+    const { app, port } = await makeUpgradeApp({ upstreamPort: upstream.port });
+    const response = parseRaw(
+      await rawUpgrade(port, { cookie: cookieFor(app, OWNER), path: '/apps/not-a-uuid/ws' }),
+    );
+    expect(response.statusLine).toBe('HTTP/1.1 404 Not Found');
+    expect(JSON.parse(response.body)).toEqual({ error: { code: 'route_not_found' } });
+    expect(upstream.connections).toBe(0);
+  });
+});
+
+describe('#113 app upgrade — client handshake (H1)', () => {
+  it.each([
+    ['a missing Sec-WebSocket-Key', { key: null }],
+    ['an unsupported Sec-WebSocket-Version', { version: '12' }],
+  ] as const)('%s is a raw 400 and never dials upstream', async (_label, handshake) => {
+    const upstream = await startWsUpstream();
+    wsUpstreams.push(upstream);
+    const { app, port } = await makeUpgradeApp({ upstreamPort: upstream.port });
+    const response = parseRaw(await rawUpgrade(port, { cookie: cookieFor(app, OWNER), handshake }));
+    expect(response.statusLine).toBe('HTTP/1.1 400 Bad Request');
+    expect(JSON.parse(response.body)).toEqual({ error: { code: 'bad_handshake' } });
+    expect(upstream.connections).toBe(0);
+  });
 });
 
 describe('#113 app upgrade — failed upstream handshakes', () => {
@@ -599,6 +742,31 @@ describe('#113 app upgrade — socket caps', () => {
     expect(admin.readyState).toBe(WebSocket.OPEN);
     first.close();
     admin.close();
+  });
+
+  it('a concurrent burst cannot exceed the per-agent cap (slot reserved before the handshake)', async () => {
+    // The upstream answers 200 (no 101), so every admitted upgrade ends as a
+    // raw 502 — and the cap, checked synchronously, must admit exactly two.
+    const upstream = await startRejectingUpstream();
+    plainUpstreams.push(upstream);
+    const { app, port } = await makeUpgradeApp({
+      upstreamPort: upstream.port,
+      configOverrides: { appProxy: { ...APP_PROXY_DEFAULTS, maxSocketsPerAgent: 2 } },
+    });
+    const cookie = cookieFor(app, OWNER);
+    // Four upgrades arrive together; none has opened its browser socket yet,
+    // so only a synchronous reservation can keep the cap exact.
+    const clients = Array.from({ length: 4 }, () => openRawUpgrade(port, { cookie }));
+    await vi.waitFor(() => {
+      const refused = clients.filter((client) => client.text().includes('app_limit_reached'));
+      expect(refused).toHaveLength(2);
+    });
+    // The remaining two were admitted and failed the upstream handshake.
+    await vi.waitFor(() => {
+      const admitted = clients.filter((client) => client.text().includes('502 Bad Gateway'));
+      expect(admitted).toHaveLength(2);
+    });
+    for (const client of clients) client.destroy();
   });
 });
 

@@ -33,10 +33,13 @@ export interface UpgradeRoute {
 // 30 s) — `db/connection.ts` `createPool`.
 export const AGENT_LOOKUP_TIMEOUT_MS = 5_000;
 
-/** Status → reason phrase. 409 is new with #113 (`rejectUpgrade(409)` must
+/** Status → reason phrase. 400 is #113's malformed client handshake (no
+ *  `Sec-WebSocket-Key`/`Version`, or `Upgrade` not `websocket`), rejected
+ *  before any upstream dial; 409 is new with #113 (`rejectUpgrade(409)` must
  *  not write `HTTP/1.1 409 undefined`); 502 is the proxied app's failed
  *  upstream handshake. */
-export const REASON_PHRASES: Record<401 | 403 | 404 | 409 | 500 | 502 | 503, string> = {
+export const REASON_PHRASES: Record<400 | 401 | 403 | 404 | 409 | 500 | 502 | 503, string> = {
+  400: 'Bad Request',
   401: 'Unauthorized',
   403: 'Forbidden',
   404: 'Not Found',
@@ -52,7 +55,7 @@ export const REASON_PHRASES: Record<401 | 403 | 404 | 409 | 500 | 502 | 503, str
  * any other auth detail) is never included in the body. */
 export function rejectUpgrade(
   socket: Duplex,
-  status: 401 | 403 | 404 | 409 | 500 | 502 | 503,
+  status: 400 | 401 | 403 | 404 | 409 | 500 | 502 | 503,
   code: string,
 ): void {
   // The peer may already be gone (FIN/RST); never write to a dead socket.

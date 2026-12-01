@@ -654,16 +654,18 @@ export interface AgentCreateRequest {
     environment: Record<string, string>;
     policy: AgentPolicy;
     providers: string[];
-    // #113 — the inline exposure (proto `SandboxServiceExposure`,
-    // openshell_pb.d.ts:8940-8979): published by the create itself, no
-    // second RPC. Structural on purpose (the generated message carries
-    // `$typeName`); `authorizationMode` is the NUMERIC enum, always
-    // `SERVICE_AUTHORIZATION_STRIP`.
-    serviceExposures?: Array<{ service: string; targetPort: number; authorizationMode: number }>;
     command: string[];
     tty: boolean;
     restartPolicy: SandboxRestartPolicy;
   };
+  // #113 — the inline exposures, TOP-LEVEL on `CreateSandboxRequest`
+  // (`service_exposures = 9`); `SandboxSpec` has no such field, so composing
+  // it inside `spec` is silently dropped by protobuf-es's normalisation.
+  // Published by the create itself, no second RPC. Structural on purpose
+  // (the generated `SandboxServiceExposure` carries `$typeName`);
+  // `authorizationMode` is the NUMERIC enum, always
+  // `SERVICE_AUTHORIZATION_STRIP`.
+  serviceExposures?: Array<{ service: string; targetPort: number; authorizationMode: number }>;
   workspaceScope: { selection: { case: 'workspace'; value: string } };
   requestId: string;
 }

@@ -6,7 +6,7 @@
 // unified `{ error: { code, message } }` shape.
 import { Writable } from 'node:stream';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { DEFAULT_HARNESS_CATALOG } from '../config.js';
 import { buildLoggerOptions } from '../logging.js';
@@ -69,18 +69,24 @@ const VALID_CREATE = {
 interface Ctx {
   store: ReturnType<typeof createMemoryHarnessStore>;
   refresh: FakeHarnessProfileRefresh;
+  exposureCatalogChanged: Mock;
   app: FastifyInstance;
 }
 
 async function setup(opts?: { logStream?: Writable }): Promise<Ctx> {
   const store = createMemoryHarnessStore();
   const refresh = createFakeHarnessProfileRefresh();
+  const exposureCatalogChanged = vi.fn();
   const app = await createApp({
     auth: await testAuthDeps(),
-    admin: { harnessStore: store, refreshHarnessProfiles: refresh.refreshHarnessProfiles },
+    admin: {
+      harnessStore: store,
+      refreshHarnessProfiles: refresh.refreshHarnessProfiles,
+      exposureCatalogChanged,
+    },
     logger: opts?.logStream ? buildLoggerOptions('info', opts.logStream) : undefined,
   });
-  return { store, refresh, app };
+  return { store, refresh, exposureCatalogChanged, app };
 }
 
 let ctx: Ctx;
@@ -254,6 +260,22 @@ describe('POST /api/admin/harnesses', () => {
 });
 
 describe('PUT /api/admin/harnesses/:key', () => {
+  it('invalidates the proxy exposure catalog cache on a successful edit', async () => {
+    // The only way to switch the /apps surface off: the proxy caches the
+    // catalog predicate for the TTL, so the write path must invalidate it.
+    const res = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/qcbox',
+      payload: { exposedPort: null, serviceName: null },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(ctx.exposureCatalogChanged).toHaveBeenCalledWith('qcbox');
+    expect(ctx.exposureCatalogChanged).toHaveBeenCalledTimes(1);
+  });
+
   it('unknown key -> 404 harness_not_found', async () => {
     const res = await withSession(
       ctx.app,
@@ -527,6 +549,7 @@ describe('PUT /api/admin/harnesses/:key (#191 profile refresh)', () => {
       admin: {
         harnessStore: store,
         refreshHarnessProfiles: failing.refreshHarnessProfiles,
+        exposureCatalogChanged: () => {},
       },
     });
     try {
@@ -748,6 +771,7 @@ describe('/api/admin/network-policy (#91)', () => {
       admin: {
         harnessStore: createMemoryHarnessStore(),
         refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
+        exposureCatalogChanged: () => {},
         networkPolicy: {
           store,
           ...(opts?.withProvider === false ? {} : { networkCeiling: provider }),

@@ -16,6 +16,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { type AppExposure, createAppExposure } from '../apps/exposure.js';
+import { rewriteSetCookie } from '../apps/proxy.js';
 import {
   APP_PROXY_DEFAULTS,
   type BackendConfig,
@@ -181,10 +182,11 @@ interface ProxyApp {
 async function makeProxyApp(opts?: {
   upstreamPort?: number;
   endpoints?: ServiceEndpointView[];
-  exposure?: Pick<AppExposure, 'decide' | 'ensure' | 'forget'>;
+  exposure?: AppExposure;
   row?: Partial<HarnessCatalogEntry> | null;
   configOverrides?: Partial<BackendConfig>;
   statusMap?: Map<string, SandboxSummary>;
+  statusMapThrows?: boolean;
   logStream?: Writable;
 }): Promise<ProxyApp> {
   const store = createMemoryAgentStore();
@@ -216,7 +218,10 @@ async function makeProxyApp(opts?: {
       store,
       volumes: createFakeAgentVolumes(),
       limits: NO_AGENT_LIMIT,
-      runtime: createFakeAgentRuntime({ statusMap }),
+      runtime: createFakeAgentRuntime({
+        statusMap,
+        ...(opts?.statusMapThrows === true ? { statusMapThrows: true } : {}),
+      }),
       harnessStore,
       appExposure: exposure,
     },
@@ -230,6 +235,29 @@ async function makeProxyApp(opts?: {
 }
 
 const APP_URL = `/apps/${AGENT_ID}/`;
+
+/** Capturing pino stream: one parsed record per JSON line. */
+function captureStream(): {
+  stream: Writable;
+  lines: () => Array<Record<string, unknown>>;
+} {
+  const chunks: string[] = [];
+  const stream = new Writable({
+    write(chunk, _enc, cb) {
+      chunks.push(chunk.toString('utf8'));
+      cb();
+    },
+  });
+  return {
+    stream,
+    lines: () =>
+      chunks
+        .join('')
+        .split('\n')
+        .filter((line) => line.trim().length > 0)
+        .map((line) => JSON.parse(line) as Record<string, unknown>),
+  };
+}
 
 describe('#113 app proxy — authorization matrix', () => {
   it('unauthenticated answers 401 unauthenticated', async () => {
@@ -515,6 +543,32 @@ describe('#113 app proxy — status + ownership before endpoint resolution', () 
     expect(listServices).not.toHaveBeenCalled();
     expect(upstream.captures).toHaveLength(0);
   });
+
+  it('a cold status-sweep rejection answers 503 app_unavailable (not a 500, no error log)', async () => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const { stream, lines } = captureStream();
+    const { app, listServices } = await makeProxyApp({
+      upstreamPort: upstream.port,
+      statusMapThrows: true,
+      logStream: stream,
+    });
+    const response = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({
+      error: { code: 'app_unavailable', message: 'the agent app is unavailable' },
+    });
+    expect(listServices).not.toHaveBeenCalled();
+    expect(upstream.captures).toHaveLength(0);
+    // The documented contract: a sweep failure is an unavailable app with a
+    // warn, never an internal error. pino: warn=40, error=50.
+    expect(lines().filter((line) => line.level === 50)).toEqual([]);
+    expect(
+      lines().some(
+        (line) => typeof line.msg === 'string' && line.msg.includes('status sweep failed'),
+      ),
+    ).toBe(true);
+  });
 });
 
 describe('#113 app proxy — decision map', () => {
@@ -572,6 +626,7 @@ describe('#113 app proxy — decision map', () => {
         },
         ensure: async () => undefined,
         forget: () => {},
+        invalidateCatalog: () => {},
       },
     });
     const response = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
@@ -670,6 +725,21 @@ describe('#113 app proxy — path, headers and cookies', () => {
     expect(list.join(';')).not.toContain('Domain');
     expect(list.join(';')).not.toContain('Path=/;');
   });
+
+  it('a __Host- cookie keeps Path=/ (browsers reject any other path) with Domain still dropped', () => {
+    // `__Host-` requires Path=/ and no Domain; forcing the agent prefix would
+    // make the browser reject the app's own session cookie.
+    expect(
+      rewriteSetCookie(
+        ['__Host-session=abc; Path=/; Domain=evil.test; Secure; HttpOnly'],
+        `/apps/${AGENT_ID}/`,
+      ),
+    ).toEqual(['__Host-session=abc; Path=/; Secure; HttpOnly']);
+    // A normal cookie is still forced into the agent prefix.
+    expect(rewriteSetCookie(['plain=1; Path=/; Domain=evil.test'], `/apps/${AGENT_ID}/`)).toEqual([
+      `plain=1; Path=/apps/${AGENT_ID}/`,
+    ]);
+  });
 });
 
 describe('#113 app proxy — response shapes', () => {
@@ -759,6 +829,36 @@ describe('#113 app proxy — in-flight cap', () => {
     const third = await withSession(app, OWNER)({ method: 'GET', url: `${APP_URL}again` });
     expect(third.statusCode).toBe(200);
   });
+
+  it('the slot is reserved before the exposure decision (a cold burst cannot fan out)', async () => {
+    const upstream = await startUpstream();
+    upstreams.push(upstream);
+    const releaseDecision = deferred<void>();
+    const decide = vi.fn(async () => {
+      await releaseDecision.promise;
+      return { kind: 'endpoint' as const, endpoint: endpoint() };
+    });
+    const { app } = await makeProxyApp({
+      upstreamPort: upstream.port,
+      exposure: {
+        decide,
+        ensure: vi.fn(async () => undefined),
+        forget: vi.fn(),
+        invalidateCatalog: vi.fn(),
+      },
+      configOverrides: { appProxy: { ...APP_PROXY_DEFAULTS, maxInflightPerAgent: 1 } },
+    });
+    const first = withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    // The first request holds the slot while its decision is unresolved.
+    await vi.waitFor(() => expect(decide).toHaveBeenCalledTimes(1));
+    const second = await withSession(app, OWNER)({ method: 'GET', url: APP_URL });
+    expect(second.statusCode).toBe(429);
+    expect(second.json()).toEqual({
+      error: { code: 'rate_limited', message: 'too many requests; retry later' },
+    });
+    releaseDecision.resolve();
+    expect((await first).statusCode).toBe(200);
+  });
 });
 
 describe('#113 app proxy — redirect and malformed ids (L8)', () => {
@@ -793,28 +893,6 @@ describe('#113 app proxy — redirect and malformed ids (L8)', () => {
 });
 
 describe('#113 app proxy — logging (H2)', () => {
-  function captureStream(): {
-    stream: Writable;
-    lines: () => Array<Record<string, unknown>>;
-  } {
-    const chunks: string[] = [];
-    const stream = new Writable({
-      write(chunk, _enc, cb) {
-        chunks.push(chunk.toString('utf8'));
-        cb();
-      },
-    });
-    return {
-      stream,
-      lines: () =>
-        chunks
-          .join('')
-          .split('\n')
-          .filter((line) => line.trim().length > 0)
-          .map((line) => JSON.parse(line) as Record<string, unknown>),
-    };
-  }
-
   it('no incoming-request line carries the app path; exactly one app proxy request line', async () => {
     const upstream = await startUpstream();
     upstreams.push(upstream);

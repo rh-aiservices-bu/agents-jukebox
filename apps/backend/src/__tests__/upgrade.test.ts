@@ -59,6 +59,7 @@ function rawSocketWrite(port: number, payload: string): Promise<string> {
 
 describe('rejectUpgrade', () => {
   it.each([
+    [400, 'Bad Request', 'bad_handshake'],
     [401, 'Unauthorized', 'unauthenticated'],
     [403, 'Forbidden', 'origin_mismatch'],
     [404, 'Not Found', 'agent_not_found'],

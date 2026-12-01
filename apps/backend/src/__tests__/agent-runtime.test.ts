@@ -2753,9 +2753,10 @@ describe('#113 exposure lifecycle wiring', () => {
     });
 
     await expect(runtime.start(makeAgent())).resolves.toBe('starting');
-    expect(gatewayCall(gateway).spec.serviceExposures).toEqual([
+    expect(gatewayCall(gateway).serviceExposures).toEqual([
       { service: 'web', targetPort: 3000, authorizationMode: 1 },
     ]);
+    expect(gatewayCall(gateway).spec).not.toHaveProperty('serviceExposures');
     await vi.waitFor(() => expect(seam.ensure).toHaveBeenCalledTimes(1));
     expect(seam.ensure.mock.calls[0]?.[0]).toMatchObject({ id: AGENT_ID });
   });
@@ -2772,6 +2773,7 @@ describe('#113 exposure lifecycle wiring', () => {
       appExposure: seam,
     });
     await runtime.start(makeAgent());
+    expect(gatewayCall(gateway)).not.toHaveProperty('serviceExposures');
     expect(gatewayCall(gateway).spec).not.toHaveProperty('serviceExposures');
     await vi.waitFor(() => expect(seam.ensure).toHaveBeenCalledTimes(1));
   });
@@ -2803,9 +2805,10 @@ describe('#113 exposure lifecycle wiring', () => {
     expect(bumpGeneration).toHaveBeenCalledWith(AGENT_ID);
     expect(order[0]).toBe('forget');
     expect(order).toContain('delete');
-    expect(gatewayCall(gateway).spec.serviceExposures).toEqual([
+    expect(gatewayCall(gateway).serviceExposures).toEqual([
       { service: 'web', targetPort: 3000, authorizationMode: 1 },
     ]);
+    expect(gatewayCall(gateway).spec).not.toHaveProperty('serviceExposures');
     await vi.waitFor(() => expect(seam.ensure).toHaveBeenCalledTimes(1));
   });
 
