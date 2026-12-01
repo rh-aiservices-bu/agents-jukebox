@@ -72,6 +72,9 @@ export interface HarnessFormErrors {
   volumeSize?: string;
   defaultCommand?: string;
   profileTemplate?: string;
+  // #113 — the exposed-service pair.
+  exposedPort?: string;
+  serviceName?: string;
   form?: string;
 }
 
@@ -110,6 +113,10 @@ export function mapHarnessFormError(err: unknown): HarnessFormErrors {
       return { profileTemplate: err.message };
     case 'invalid_display_name':
       return { displayName: err.message };
+    case 'invalid_exposed_port':
+      return { exposedPort: err.message };
+    case 'invalid_service_name':
+      return { serviceName: err.message };
     case 'harness_exists':
       return { form: HARNESS_EXISTS_MESSAGE };
     case 'harness_in_use':

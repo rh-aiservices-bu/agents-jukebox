@@ -54,6 +54,8 @@ describe('HarnessEditModal', () => {
       cpu: '2',
       memory: '4Gi',
       volumeSize: null,
+      exposedPort: null,
+      serviceName: null,
       enabled: false,
       profileTemplate: null,
     });
@@ -275,6 +277,8 @@ describe('HarnessEditModal', () => {
       cpu: '2',
       memory: '4Gi',
       volumeSize: null,
+      exposedPort: null,
+      serviceName: null,
       enabled: true,
       profileTemplate: null,
     });
@@ -307,6 +311,71 @@ describe('HarnessEditModal', () => {
       ),
     ).toBeInTheDocument();
     expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+});
+
+describe('HarnessEditModal #113 exposed-service pair', () => {
+  it('renders the stored pair and sends it back unchanged', async () => {
+    const entry = makeHarnessEntry({ exposedPort: 3000, serviceName: 'web' });
+    const mock = stubApi({ 'PUT /api/admin/harnesses/ccbox': { status: 200, body: entry } });
+    const { onSaved } = renderModal({ kind: 'edit', entry });
+    expect(screen.getByLabelText('Exposed port')).toHaveValue(3000);
+    expect(screen.getByLabelText('Service name')).toHaveValue('web');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(entry));
+    const call = mock.mock.calls.find(([, init]) => init?.method === 'PUT');
+    expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({
+      exposedPort: 3000,
+      serviceName: 'web',
+    });
+  });
+
+  it('empty fields send nulls', async () => {
+    const entry = makeHarnessEntry();
+    const mock = stubApi({ 'PUT /api/admin/harnesses/ccbox': { status: 200, body: entry } });
+    const { onSaved } = renderModal();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalled());
+    const call = mock.mock.calls.find(([, init]) => init?.method === 'PUT');
+    expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({
+      exposedPort: null,
+      serviceName: null,
+    });
+  });
+
+  it('an invalid port blocks the save', async () => {
+    const mock = stubApi({});
+    const { onSaved } = renderModal();
+    fireEvent.change(screen.getByLabelText('Exposed port'), { target: { value: '70000' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText(/integer between 1 and 65535/)).toBeInTheDocument();
+    expect(mock.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0);
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+
+  it('a port without a name is refused client-side', async () => {
+    const mock = stubApi({});
+    const { onSaved } = renderModal();
+    fireEvent.change(screen.getByLabelText('Exposed port'), { target: { value: '3000' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(
+      await screen.findByText(/Enter a service name when an exposed port is set/),
+    ).toBeInTheDocument();
+    expect(mock.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0);
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+
+  it('the shared name pattern rejects a bad name', async () => {
+    const mock = stubApi({});
+    const { onSaved } = renderModal();
+    fireEvent.change(screen.getByLabelText('Exposed port'), { target: { value: '3000' } });
+    fireEvent.change(screen.getByLabelText('Service name'), { target: { value: 'My Service!' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(
+      await screen.findByText(/lowercase letters, digits and interior hyphens/),
+    ).toBeInTheDocument();
+    expect(mock.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0);
     expect(onSaved).not.toHaveBeenCalled();
   });
 });

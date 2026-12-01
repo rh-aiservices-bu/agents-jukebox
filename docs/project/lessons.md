@@ -1662,3 +1662,54 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   admission; the remedy is gateway-side (#212,
   `docs/architecture/deployment.md` § Credentialed hosts and L4-only
   rules).
+
+## Exposed services: console reverse proxy (#113, 2026-11-30)
+
+Verified while implementing 10.7 (code + unit/route tests; the live rows are
+owner-run):
+
+- **The numeric enum, not the string.** The package-root
+  `ServiceAuthorizationMode` is a STRING enum; the raw RPC field is the
+  numeric proto enum (`gen/openshell_pb.d.ts:10028-10043`, `STRIP = 1`). A
+  string serializes to NaN and `undefined` silently stores STRIP — the
+  facade exports one named numeric constant and a unit test pins both
+  spellings to 1.
+- **Host/SNI split, and the TCP authority is the gateway.** The exposure URL
+  is `https://<workspace>--<sandbox>--<service>.<domain>:8080/`: `URL.host`
+  is `hostname:port` and the cert SANs are DNS names, so every upstream dial
+  sets `servername` and `Host` to the BARE service hostname while the TCP
+  host/port always come from `config.gateway` (in-cluster the service host
+  does not resolve). `ALPNProtocols: ['http/1.1']` — 8080 also carries
+  h2/gRPC.
+- **Endpoints persist across stop/start** (`S12:269-285`): stop/start keeps
+  the gateway record (412 while stopped, 502 while the workload is down).
+  The console therefore only forgets its cached decision; it never calls
+  `deleteService`. Delete-time behaviour is still unverified (live row 7).
+- **Create is not atomic.** The gateway registers inline `serviceExposures`
+  AFTER persisting the sandbox, so a rejected inline exposure can fail the
+  create RPC with the sandbox present: the start answers 502, the agent
+  stays `off`, and the next start finds the sandbox and adopts/re-exposes
+  it. Accepted and unit-tested; the pre-merge probe records the gateway's
+  error code for a rejected inline exposure.
+- **The service name is host-shaped.** It becomes part of
+  `<workspace>--<sandbox>--<name>`, so the console accepts only an RFC 1123
+  label (lowercase alnum + interior hyphen, ≤63). The gateway's own grammar
+  is unverified (S12 never exercised an invalid name); a pre-merge probe
+  records it and the console rule only ever tightens.
+- **Same-origin consequence (accepted 2026-11-30).** App code under
+  `/apps/:agentId/` runs on the console origin and can call `/api/*` with the
+  viewer's session and read `localStorage`; the session cookie never
+  forwarded upstream and the forced cookie paths do not reduce that. This is
+  the documented known limitation of hypothesis A (ADR-012 amendment).
+- **`reply.hijack()` isolates the proxied response.** `onRequest`/
+  `preHandler` run, but `preSerialization`/`onSend`/serialization/
+  `onResponse` never do — a console `onSend` header (`#266`'s CSP) is inert
+  on a proxied reply, while a `reply.raw.setHeader()` in such a hook would
+  leak onto it. The proxied response carries only the app's own headers.
+- **The `'*'` content-type parser is a fallback, not an override.** Fastify
+  installs `application/json`/`text/plain` in every instance's parser map and
+  `getParser` tries the exact/media-type/regexp entries first; the proxied
+  scope must `removeAllContentTypeParsers()` before registering the
+  streaming catch-all, or a JSON POST is buffered (413 above 1 MiB) before
+  the handler can pipe it. Each plugin instance owns a COPY of the parent's
+  maps, so `/api` keeps its parsers and 415 behaviour.

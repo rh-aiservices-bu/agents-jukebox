@@ -28,7 +28,7 @@ import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { CredentialRefreshLog, ProfileRefreshReport } from '../credentials/refresh.js';
 import { HarnessExistsError } from '../db/index.js';
 import type { HarnessStore } from './store.js';
-import { parseCreateHarnessBody, parseUpdateHarnessBody } from './validation.js';
+import { exposurePairError, parseCreateHarnessBody, parseUpdateHarnessBody } from './validation.js';
 
 /** #191 — the catalog-PUT regeneration hook: regenerate and push every
  *  existing credential profile of one harness (index.ts composes it from
@@ -44,6 +44,13 @@ export type HarnessProfileRefresh = (
 export interface AdminRouteDeps {
   harnessStore: HarnessStore;
   refreshHarnessProfiles: HarnessProfileRefresh;
+  /** #113 — the exposure catalog cache invalidation (REQUIRED inside the
+   *  block, the `refreshHarnessProfiles` rule): a catalog edit is the only
+   *  way to switch the `/apps` surface on or off, and the proxy caches the
+   *  row for `APP_PROXY_ENDPOINT_CACHE_MS` — without this call an admin
+   *  disable would keep proxying for up to the TTL. index.ts threads the
+   *  ONE `AppExposure` instance's `invalidateCatalog`. */
+  exposureCatalogChanged: (harness: Harness) => void;
 }
 
 const HARNESS_EXISTS: AgentErrorBody = agentError(
@@ -74,7 +81,7 @@ function harnessKeyOrUndefined(key: string): Harness | undefined {
 }
 
 export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps): void {
-  const { harnessStore, refreshHarnessProfiles } = deps;
+  const { harnessStore, refreshHarnessProfiles, exposureCatalogChanged } = deps;
 
   // 1. Enabled-only read — the create modal's list (any session; invariant 4
   // is the global gate, which runs before this handler).
@@ -122,6 +129,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
         throw err;
       }
       auditWrite(req, AUDIT_EVENTS.harnessCreate, { harness: row.key });
+      exposureCatalogChanged(row.key);
       return reply.code(201).send(row);
     },
   );
@@ -142,6 +150,18 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
       const parsed = parseUpdateHarnessBody(req.body);
       if (!parsed.ok) {
         return reply.code(400).send(parsed.body);
+      }
+      // #113 — the exposure pair is judged on the row that will EXIST (body
+      // over stored): a partial update can otherwise clear the name of a row
+      // that keeps its port, or set a port on a row without a name. The
+      // create parser applies the same rule body-only.
+      const nextPort =
+        parsed.value.exposedPort !== undefined ? parsed.value.exposedPort : existing.exposedPort;
+      const nextName =
+        parsed.value.serviceName !== undefined ? parsed.value.serviceName : existing.serviceName;
+      const pairError = exposurePairError(nextPort, nextName);
+      if (pairError !== undefined) {
+        return reply.code(400).send(pairError);
       }
       // tag/digest are the pin's metadata (the parser enforces it when the
       // body sets `image`); a body that sets them without `image` must match
@@ -199,6 +219,10 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
         harness: key,
         fields: Object.keys(parsed.value),
       });
+      // #113 — the proxy's cached catalog predicate must not outlive the
+      // edit: a cleared pair disables the surface immediately, not after
+      // the 30 s TTL.
+      exposureCatalogChanged(key);
       return reply.code(200).send(row);
     },
   );
@@ -232,6 +256,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
         return reply.code(404).send(HARNESS_NOT_FOUND);
       }
       auditWrite(req, AUDIT_EVENTS.harnessDelete, { harness: key });
+      exposureCatalogChanged(key);
       return reply.code(204).send();
     },
   );

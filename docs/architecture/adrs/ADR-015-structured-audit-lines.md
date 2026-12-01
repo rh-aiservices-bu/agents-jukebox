@@ -126,3 +126,25 @@ Both failure lines carry `outcome`; the success lines do not change. Names,
 ids, counts and outcomes only — no hosts array, no env (invariant 3). The
 event vocabulary (25) and the coverage test's 25 + 2 totals are unchanged:
 the same two events on the same two routes, a second response status each.
+
+## Amendment (2026-11-30, #113 — transport exemption, third class)
+
+The console reverse-proxies a harness web UI at `/apps/:agentId/*`
+(ADR-012 amendment 2026-11-30). Its unsafe methods
+(`POST|PUT|PATCH|DELETE /apps/:agentId/*`) are a **transport pass-through**,
+deliberately not audited:
+
+- The console forwards a body it never parses to agent-controlled code;
+  there is no console state and no console-meaningful target it could name
+  without interpreting that body. The path, query and body are caller- and
+  agent-controlled free text — logging them would violate invariant 3 and
+  flood the trail.
+- The trail is the gateway's own per-endpoint `SERVICE_ENDPOINT_CREATED` and
+  per-request `INFO request{request_id}` lines (S12:236-242).
+
+The exemption is one class with four rows; the event vocabulary (25) is
+unchanged. The coverage contract widens from "unsafe `/api` routes" to
+"**every** unsafe route registered on the console app instance"
+(`__tests__/audit-coverage.test.ts`; the maas proxy is a separate Fastify
+instance and is not part of that table): 25 mapped + 2 route exemptions +
+4 transport rows = 31 unsafe routes.

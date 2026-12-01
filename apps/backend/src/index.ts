@@ -20,6 +20,7 @@ import {
 import { loadPresencePacks } from './agents/presence/index.js';
 import { createRecompose } from './agents/recompose.js';
 import { createApp } from './app.js';
+import { createAppExposure } from './apps/exposure.js';
 import {
   bindAuthStores,
   createOidcClient,
@@ -137,6 +138,16 @@ async function run(): Promise<void> {
   // warnings reach pino and its #87 credential scrubber, which `console.warn`
   // bypasses.
   let runtimeWarn = (message: string): void => console.warn(message);
+  // #113 — the ONE exposure instance: built after the warn sink exists and
+  // BEFORE the runtime, so `createAgentRuntime`'s warm-up/forget and the
+  // proxy's `decide` share one cache (a second instance would split it).
+  // The sink dereferences `runtimeWarn` per call, exactly like the runtime's.
+  const appExposure = createAppExposure({
+    gateway,
+    getHarness: (harness) => harnessStore.getHarness(harness),
+    warn: (message) => runtimeWarn(message),
+    cacheMs: config.appProxy?.endpointCacheMs ?? 30_000,
+  });
   // #201 (review r1) — ONE runtime instance shared by the agents block
   // and the presence collector's statusMap (no duplicated label-selector
   // literal, no double sweep). Hoisted above the collector so both
@@ -170,6 +181,8 @@ async function run(): Promise<void> {
     // #148 — dereference the late-bound sink per call, never a captured
     // function: the repoint after `createApp` must take effect.
     warn: (message) => runtimeWarn(message),
+    // #113 — the same instance `createApp` hands to the proxy.
+    appExposure,
   });
   // #201 — the presence collector: one background loop beside the server,
   // fed by the runtime's own statusMap (one labelSelector sweep per tick)
@@ -287,6 +300,9 @@ async function run(): Promise<void> {
       // this line production serves `presence` absent from every
       // response while the collector writes rows.
       presencePollMs: config.presencePollMs,
+      // #113 — the SAME exposure instance the runtime warms and forgets: one
+      // cache across the lifecycle and the proxy.
+      appExposure,
     },
     // #90 — the admin harness catalog API. #91 — the DB-backed global
     // network policy routes (the same store/provider the agents block
@@ -296,6 +312,9 @@ async function run(): Promise<void> {
     // the same ceiling provider and the gateway history slice.
     admin: {
       harnessStore,
+      // #113 — a catalog edit invalidates the proxy's cached exposure
+      // predicate (the SAME one exposure instance the runtime and proxy use).
+      exposureCatalogChanged: (harness) => appExposure.invalidateCatalog(harness),
       // #191 — the catalog-PUT regeneration hook: one list + per-credential
       // update through the same composition the create path uses. No new store
       // instance (gateway above, credentialStore, agentStore).

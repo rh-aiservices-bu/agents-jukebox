@@ -16,9 +16,14 @@
 // written last so a malformed field can never forge them; never pass
 // `actor`/`actorName`/`admin` in `fields` (they would shadow the binding).
 // The two exempt unsafe routes are
-// `POST /api/auth/logout` and `POST /api/agents/:id/term/ticket`.
-// `__tests__/audit-coverage.test.ts` is the arbiter that every unsafe /api
-// route maps to exactly one event or an exemption.
+// `POST /api/auth/logout` and `POST /api/agents/:id/term/ticket`. The THIRD
+// exemption class is #113's transport pass-through (`POST|PUT|PATCH|DELETE
+// /apps/:agentId/*`): the console forwards a body it never parses to
+// agent-controlled code, names no console state without interpreting that
+// body, and the gateway's own per-endpoint / per-request lines are the
+// trail — ADR-015 § Amendment (2026-11-30, transport exemption).
+// `__tests__/audit-coverage.test.ts` is the arbiter that every unsafe route
+// on the console app instance maps to exactly one event or an exemption.
 import type { FastifyRequest } from 'fastify';
 
 /** One member per auditable unsafe route — 25 today; `ROUTE_EVENTS` in

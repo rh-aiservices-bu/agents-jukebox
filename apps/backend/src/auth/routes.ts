@@ -250,7 +250,9 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
     // defense-in-depth on the one route whose whole job is "who am I",
     // not a sign the gate is being bypassed. Do not "fix" the gate to
     // remove this; it is intentional (quality review L6).
-    { preHandler: app.authenticate },
+    // #113 — the decorator gained an optional navigation-redirect argument,
+    // so a two-argument wrapper keeps it assignable as a plain hook handler.
+    { preHandler: (request, reply) => app.authenticate(request, reply) },
     async (request): Promise<CurrentUserResponse> => {
       const user = request.user;
       const response: CurrentUserResponse = {

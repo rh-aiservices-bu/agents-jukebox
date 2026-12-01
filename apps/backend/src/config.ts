@@ -49,7 +49,41 @@ export interface BackendConfig {
   credentialMaxPerAgent: number; // CREDENTIAL_MAX_PER_AGENT, default 20, 0 = off
   termMaxSocketsPerAgent: number; // TERM_MAX_SOCKETS_PER_AGENT, default 3
   termMaxSocketsPerUser: number; // TERM_MAX_SOCKETS_PER_USER, default 8
+  // #113 — the proxied-app surface's bounds. Optional with the compiled-in
+  // defaults below as the production values (the `statusMapCacheMs`
+  // precedent), so the many literal test `BackendConfig` objects stay
+  // unchanged. No chart value: a deployment that needs different bounds
+  // sets the env vars.
+  appProxy?: AppProxyConfig;
 }
+
+/** #113 — the console reverse proxy's bounds (see `config.ts` env names). */
+export interface AppProxyConfig {
+  /** ws `maxPayload` on both legs (`APP_PROXY_WS_MAX_PAYLOAD_BYTES`). */
+  wsMaxPayloadBytes: number;
+  /** Upstream HTTP/websocket handshake deadline (`APP_PROXY_UPSTREAM_TIMEOUT_MS`). */
+  upstreamTimeoutMs: number;
+  /** The exposure decision cache's TTL (`APP_PROXY_ENDPOINT_CACHE_MS`). */
+  endpointCacheMs: number;
+  /** Per-agent concurrent HTTP proxied requests (`APP_PROXY_MAX_INFLIGHT_PER_AGENT`). */
+  maxInflightPerAgent: number;
+  /** Per-agent open proxied websockets (`APP_PROXY_MAX_SOCKETS_PER_AGENT`). */
+  maxSocketsPerAgent: number;
+  /** Per-user open proxied websockets, admins exempt (`APP_PROXY_MAX_SOCKETS_PER_USER`). */
+  maxSocketsPerUser: number;
+}
+
+/** The compiled-in production values of the block above (16 MiB / 10 s /
+ *  30 s / 64 / 8 / 24). One source: the loader defaults and every consumer
+ *  that runs with an absent block. */
+export const APP_PROXY_DEFAULTS: AppProxyConfig = {
+  wsMaxPayloadBytes: 16_777_216,
+  upstreamTimeoutMs: 10_000,
+  endpointCacheMs: 30_000,
+  maxInflightPerAgent: 64,
+  maxSocketsPerAgent: 8,
+  maxSocketsPerUser: 24,
+};
 
 /** Per-harness sandbox runtime shape (D8 as amended by #80/ADR-014: the
  * gateway workload template is gone — image/resources ride the inline
@@ -334,6 +368,40 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   const rpcCreateTimeoutMs = positiveIntEnv(env, 'GATEWAY_RPC_CREATE_TIMEOUT_MS', 30_000);
 
   const readyDbTimeoutMs = positiveIntEnv(env, 'READY_DB_TIMEOUT_MS', 2000);
+  // #113 — the proxied-app bounds (positive ints, the TERM_* fail-loud
+  // shape; the defaults ARE the production values).
+  const appProxy: AppProxyConfig = {
+    wsMaxPayloadBytes: positiveIntEnv(
+      env,
+      'APP_PROXY_WS_MAX_PAYLOAD_BYTES',
+      APP_PROXY_DEFAULTS.wsMaxPayloadBytes,
+    ),
+    upstreamTimeoutMs: positiveIntEnv(
+      env,
+      'APP_PROXY_UPSTREAM_TIMEOUT_MS',
+      APP_PROXY_DEFAULTS.upstreamTimeoutMs,
+    ),
+    endpointCacheMs: positiveIntEnv(
+      env,
+      'APP_PROXY_ENDPOINT_CACHE_MS',
+      APP_PROXY_DEFAULTS.endpointCacheMs,
+    ),
+    maxInflightPerAgent: positiveIntEnv(
+      env,
+      'APP_PROXY_MAX_INFLIGHT_PER_AGENT',
+      APP_PROXY_DEFAULTS.maxInflightPerAgent,
+    ),
+    maxSocketsPerAgent: positiveIntEnv(
+      env,
+      'APP_PROXY_MAX_SOCKETS_PER_AGENT',
+      APP_PROXY_DEFAULTS.maxSocketsPerAgent,
+    ),
+    maxSocketsPerUser: positiveIntEnv(
+      env,
+      'APP_PROXY_MAX_SOCKETS_PER_USER',
+      APP_PROXY_DEFAULTS.maxSocketsPerUser,
+    ),
+  };
   // #184 — abuse-bound knobs: the credential cap allows 0 (= off, the
   // loadCredentialMaxPerAgent pattern); the two terminal socket bounds
   // are positive ints (positiveIntEnv rejects 0).
@@ -358,6 +426,23 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   }
   if (clientKey === undefined) {
     throw new Error('required environment variable OPENSHELL_CLIENT_KEY is missing or empty');
+  }
+  // #113 — the proxied-app dialer and the gRPC facade both assume an https
+  // gateway (the gateway has no plaintext listener, S12). Reject anything
+  // else AT BOOT with a fixed message instead of surfacing a per-request
+  // 502 later. The string keeps its original spelling (no trailing slash)
+  // so the SDK and the proxy see exactly what the operator wrote.
+  const gateway = requiredEnv(env, 'OPENSHELL_GATEWAY');
+  let gatewayUrl: URL;
+  try {
+    gatewayUrl = new URL(gateway);
+  } catch {
+    throw new Error(`OPENSHELL_GATEWAY value ${gateway} is not a valid URL`);
+  }
+  if (gatewayUrl.protocol !== 'https:') {
+    throw new Error(
+      `OPENSHELL_GATEWAY value ${gateway} must use https:// (the gateway has no plaintext listener)`,
+    );
   }
 
   const harnessCatalog = {} as Record<Harness, HarnessRuntimeConfig>;
@@ -393,7 +478,7 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   }
 
   return {
-    gateway: requiredEnv(env, 'OPENSHELL_GATEWAY'),
+    gateway,
     clientCert,
     clientKey,
     caCert: readPemFile(env, 'OPENSHELL_CA_CERT'),
@@ -421,5 +506,6 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     credentialMaxPerAgent,
     termMaxSocketsPerAgent,
     termMaxSocketsPerUser,
+    appProxy,
   };
 }

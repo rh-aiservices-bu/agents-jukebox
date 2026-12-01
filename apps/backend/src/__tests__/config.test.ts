@@ -6,6 +6,7 @@ import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  APP_PROXY_DEFAULTS,
   type BackendConfig,
   DEFAULT_HARNESS_CATALOG,
   DEFAULT_PROVIDERS,
@@ -404,5 +405,48 @@ describe('resolveStaticDir', () => {
   it('loadConfig exposes staticDir: the default and the resolved override', async () => {
     expect((await loadWith({})).staticDir).toBe(DEFAULT_STATIC_DIR);
     expect((await loadWith({ STATIC_DIR: 'srv/spa' })).staticDir).toBe(resolve('srv/spa'));
+  });
+});
+
+describe('#113 OPENSHELL_GATEWAY must be https', () => {
+  it('rejects a plaintext gateway at load with a fixed message', async () => {
+    await expect(loadWith({ OPENSHELL_GATEWAY: 'http://127.0.0.1:18080' })).rejects.toThrow(
+      'must use https://',
+    );
+    await expect(loadWith({ OPENSHELL_GATEWAY: 'not a url' })).rejects.toThrow(
+      'is not a valid URL',
+    );
+  });
+
+  it('keeps the operator spelling of an https gateway', async () => {
+    expect((await loadWith({})).gateway).toBe('https://127.0.0.1:18080');
+  });
+});
+
+describe('#113 APP_PROXY_* bounds', () => {
+  it('defaults to the compiled production values', async () => {
+    expect((await loadWith({})).appProxy).toEqual(APP_PROXY_DEFAULTS);
+  });
+
+  it('parses each knob and rejects nonsense', async () => {
+    const config = await loadWith({
+      APP_PROXY_WS_MAX_PAYLOAD_BYTES: '1024',
+      APP_PROXY_UPSTREAM_TIMEOUT_MS: '500',
+      APP_PROXY_ENDPOINT_CACHE_MS: '1000',
+      APP_PROXY_MAX_INFLIGHT_PER_AGENT: '2',
+      APP_PROXY_MAX_SOCKETS_PER_AGENT: '3',
+      APP_PROXY_MAX_SOCKETS_PER_USER: '4',
+    });
+    expect(config.appProxy).toEqual({
+      wsMaxPayloadBytes: 1024,
+      upstreamTimeoutMs: 500,
+      endpointCacheMs: 1000,
+      maxInflightPerAgent: 2,
+      maxSocketsPerAgent: 3,
+      maxSocketsPerUser: 4,
+    });
+    await expect(loadWith({ APP_PROXY_MAX_SOCKETS_PER_USER: '0' })).rejects.toThrow(
+      'not a valid positive integer',
+    );
   });
 });

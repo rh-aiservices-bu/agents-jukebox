@@ -245,8 +245,12 @@ nothing — the approve path has no live input, which blocks #112 and
 issue #249. The advisor's approval mode is manual and nothing is ever
 auto-approved. Harnesses
 that serve a web UI can be exposed through the gateway and opened from
-the console behind the session, once #113 wires it (spike S12 settled
-on the console reverse-proxy). In-cluster service names are
+the console at `/apps/<agentId>/` behind the Keycloak session (spike S12
+settled on the console reverse-proxy; § Console authentication). The
+proxied app runs on the console origin: agent-controlled app code can call
+`/api/*` with the viewing user's session and read `localStorage` — accepted
+as a known limitation by the owner decision of 2026-11-30 (ADR-012
+amendment), with the mitigations listed there. In-cluster service names are
 DNS-ineligible from a sandbox (0.1.5; not re-verified on 0.1.10 — the
 policy DNS does not forward `*.svc` upstream), so in-cluster model
 endpoints need plain HTTP with an L4 rule and an upstream-resolvable
@@ -306,6 +310,8 @@ matters for anything that *does* have Unix write permission under it
 | `kube/` | The single Kubernetes REST seam (#185): `request.ts` on `node:https` (no client library) with a 4 MiB response cap, a 10 s timeout, the pod-lifetime CA cache and a per-request ServiceAccount-token re-read; used by `shared-env.ts` (one ConfigMap GET) and `agents/volumes.ts` (the PVC lifecycle). `db/connection.ts` keeps its own `withResolvers` — the documented DB-boundary exception |
 | `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts` over the shared `term_tickets` table — `db/stores/term-ticket-store.ts`, migration `016`: only `sha256(ticket)` is stored and single use is one atomic `DELETE … RETURNING`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
 | `audit.ts` | The audit seam (#194, ADR-015): the 25-event vocabulary, the reserved-key `auditWrite` emitter; the actor is bound by the gate (§ Console authentication). |
+| `apps/` | #113 (10.7) — the proxied-app surface: `prefix.ts` (the `/apps` path vocabulary + the raw target split), `exposure.ts` (the catalog → cached-status → endpoint decision, the per-agent decision cache, and the create/start warm-up adoption), `proxy.ts` (`node:https` + `ws` forwarding: session-cookie filtering, `Set-Cookie` path forcing, bare-hostname SNI/`Host`, Host-authority always `config.gateway`, no redirect following, no body rewriting) and `routes.ts` (the encapsulated `/apps/:agentId/*` plugin: streaming catch-all parser, per-request authorization, the 308 slash redirect, the per-agent in-flight cap and the websocket caps). |
+| `upgrade.ts` | #113 — the ONE raw `'upgrade'` listener (moved out of `term/`): socket error handler, URL parse, decoded pathname, GET-only, table match, destroy for unknown prefixes, then the shared Origin rule; `/term/` and `/apps/` push their entries. Also the raw rejection helper (401/403/404/409/500/502/503), `REASON_PHRASES` and the bounded fresh-row lookup. |
 | `security-headers.ts` | The console's security headers (#266): one app-wide `onSend` hook (registered in `createApp` before any route) sets the CSP, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY` on every reply — API, SPA document, `/assets` and the unified 404; the CSP is console-scoped so #113's proxied harness UI can get its own per-path policy; HSTS is the Route's (edge TLS). |
 | `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent caps (the count cap `limits.ts`/`createAgentWithinLimit`, #139; the DB `quotas` singleton + the running cap, #94; the kept-volume bound + the `agent_kept_volumes` ledger and its three routes `GET /api/kept-volumes`, `DELETE /api/kept-volumes/:pvcName`, `GET /api/admin/kept-volumes`, `kept-volume-routes.ts`/`limits.ts`, #143), the pending network-request review (`network-requests.ts`, #111), its badge counts (`network-request-counts.ts`, a bounded 4-worker pool with eviction + DELETE-hook invalidate, #183) and the single-flight 3 s TTL `statusMap()` cache shared by the list route, the running cap, `GET /api/quotas` and the presence collector (generation-gated lifecycle invalidation, warm-failure last-known stale-serve, #183); the per-agent lifecycle/config mutex (`agent-lock.ts`, #179 — FIFO keyed lock, bounded `AGENT_LOCK_WAIT_TIMEOUT_MS` wait, holder-callees never re-acquire); the DELETE path releases each credential's relay provider and profile before the volume and the row, and the credential POST joins the same lock (#176, ADR-012 amendment); a `deleteData=false` delete checks the owner's kept-volume bound before destroying anything, then orphan-labels the PVC, writes the ledger row and deletes the agent row (#143) |
 | `agents/presence/` | OSC 7501 tap parser, per-agent poll collector, read-time presence resolver (#201), the herdr-derived screen-manifest rule packs + evaluator as the fallback tier when the OSC tier is stale (#202); both tier writers CASE-guard the shared `agent_status.last_activity_at` state-word-change stamp the resolver projects (#204) |
@@ -474,20 +480,22 @@ a vanished row emits nothing.
 | `network.revoke` | `DELETE /api/agents/:id/approved-rules/:host/:port` | `agentId`, `host`, `port`, `removedRows`, `applied` |
 | `volume.purge` | `DELETE /api/kept-volumes/:pvcName` | `pvcName`, `ownerSub` |
 
-Two unsafe routes are deliberately **not** audited:
+Six unsafe routes are deliberately **not** audited (two route exemptions
+plus the four-row transport class of #113):
 
 | Route | Why |
 |---|---|
 | `POST /api/auth/logout` | Session teardown with no target and no durable change; a public route, so it carries no actor binding. |
 | `POST /api/agents/:id/term/ticket` | Not a write: a bounded (30/min/user) single-use ticket whose attach re-authorizes at the upgrade. |
+| the four unsafe `/apps/:agentId/*` methods | #113 transport pass-through: a body the console never parses is forwarded to agent-controlled code; there is no console state to name without interpreting it, and its path/query/body are free text. The gateway's own endpoint/request lines are the trail (ADR-015 amendment 2026-11-30). |
 
 **Never in an audit line** (invariant 3): credential or env values, tokens,
 cookies, session tickets, request bodies, headers, free-text rejection
 reasons or whole `Agent`/config objects — names, keys, ids, counts, booleans
 and outcomes only (`AuditValue` makes an object literal a compile error).
-`__tests__/audit-coverage.test.ts` asserts that every unsafe `/api` route
-maps to exactly one event or one of the two exemptions, so a new write route
-cannot ship silent.
+`__tests__/audit-coverage.test.ts` asserts that every unsafe route
+registered on the console app instance maps to exactly one event or one
+exemption (25 + 6 = 31 today), so a new write route cannot ship silent.
 
 ## Console authentication
 
@@ -578,6 +586,23 @@ amendment; realm setup in
   plus the pool's `statement_timeout`/`query_timeout`. Tickets are shared;
   `replicaCount: 1` stays because of `#179`'s locks, the per-pod
   revocation registry and the per-pod socket caps.
+- **Proxied app** — `/apps/:agentId/*` (#113) is outside `/api` and the
+  gate's path test, so the encapsulated plugin owns its authorization:
+  `authenticate` per request (a document navigation answers 302 to login),
+  the same Origin rule for unsafe methods, then `loadAgentForUser` (owner,
+  shared user/group and admin served; a stranger gets the indistinguishable
+  404), then the exposure decision (catalog row, cached status sweep,
+  endpoint ownership) before any gateway read or dial. Websockets upgrade on
+  the shared raw listener against the session cookie (re-authorized on a
+  fresh row), with per-agent/per-user caps and the shared revocation
+  registry. The proxied app runs on the console origin: agent-controlled
+  app code can call `/api/*` with the viewing user's session, read
+  `localStorage`, and can overwrite (not read) the httpOnly `aj_session`
+  cookie — accepted as a known limitation by the owner decision
+  2026-11-30 (ADR-012 amendment; the session cookie is never forwarded
+  upstream, app cookies are confined to the agent prefix, and the app opens
+  in a new tab with `rel="noopener noreferrer"`, which reduce neither
+  grant).
 
 ### Terminal frame protocol
 

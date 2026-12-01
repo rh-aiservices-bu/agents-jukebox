@@ -142,6 +142,12 @@ export interface AgentSummary extends Agent {
   // live presence (pod not running / no session / nothing fresh);
   // object = live presence.
   presence?: AgentPresence | null;
+  // #113 — the console proxy path of the agent's exposed web UI
+  // (`/apps/<id>/`). Optional: absent = not computed. The DETAIL route
+  // sets it (`null` = this agent's harness declares no exposure); the
+  // list route and the lifecycle responses deliberately omit it — the rule
+  // lives server-side (`isExposureDeclared`), the SPA never derives it.
+  appPath?: string | null;
 }
 
 // #183 — the GET /api/agents envelope (decision 2026-11-12): `agents` is

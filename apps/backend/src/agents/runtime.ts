@@ -20,7 +20,13 @@ import type {
   HarnessCatalogEntry,
   NetworkPolicyRule,
 } from '@agents-jukebox/shared';
-import { isReservedAgentEnvName, NAME_MAX_LENGTH, NAME_PATTERN } from '@agents-jukebox/shared';
+import {
+  isExposureDeclared,
+  isReservedAgentEnvName,
+  NAME_MAX_LENGTH,
+  NAME_PATTERN,
+} from '@agents-jukebox/shared';
+import type { AppExposure } from '../apps/exposure.js';
 import type { HarnessRuntimeConfig } from '../config.js';
 import { AgentNotFoundError } from '../db/index.js';
 import {
@@ -37,6 +43,7 @@ import {
   isMutatingOutcomeUncertain,
   isWorkloadPodUidMismatch,
   type SandboxSummary,
+  SERVICE_AUTHORIZATION_STRIP,
 } from '../gateway/client.js';
 import { harnessEnvironment } from '../launch/inference-env.js';
 import { type AgentPolicy, composeAgentPolicy } from '../policy/filesystem.js';
@@ -279,6 +286,10 @@ export function composeAgentCreateRequest(input: {
   // the filesystem policy's `read_write` by `composeAgentPolicy`. Absent =
   // a private-mode agent, byte-identical to pre-#92.
   sharedVolumeName?: string;
+  // #113 — the inline service exposure (the catalog row's declared pair):
+  // the create publishes it, no second RPC. Absent = byte-identical to
+  // pre-#113.
+  serviceExposure?: { service: string; targetPort: number };
 }): AgentCreateRequest {
   return {
     name: input.agent.sandboxName,
@@ -318,6 +329,22 @@ export function composeAgentCreateRequest(input: {
       tty: true,
       restartPolicy: AGENT_RESTART_POLICY,
     },
+    // #113 — the inline exposure rides the create at the TOP LEVEL: the proto
+    // field is `CreateSandboxRequest.service_exposures = 9` and `SandboxSpec`
+    // has none, so a `spec`-nested value would be dropped before the wire.
+    // The non-atomic window (the proto registers endpoints after the sandbox
+    // is persisted) is accepted and probed; the next start adopts either way.
+    ...(input.serviceExposure !== undefined
+      ? {
+          serviceExposures: [
+            {
+              service: input.serviceExposure.service,
+              targetPort: input.serviceExposure.targetPort,
+              authorizationMode: SERVICE_AUTHORIZATION_STRIP,
+            },
+          ],
+        }
+      : {}),
     workspaceScope: { selection: { case: 'workspace', value: input.workspace } },
     requestId: input.requestId,
   };
@@ -519,6 +546,12 @@ export function createAgentRuntime(deps: {
   // exists. Default `console.warn` keeps DB-free tests and the existing
   // console-spy cases on the console.
   warn?: (message: string) => void;
+  // #113 — the ONE exposure instance (index.ts builds it and passes the same
+  // object to the proxy). The runtime only warms/adopts after a successful
+  // start/recreate (after the per-agent lock, best-effort) and forgets the
+  // cached decision on stop/delete/recreate. Optional so DB-free tests and
+  // every existing `createAgentRuntime` call site stay unchanged.
+  appExposure?: Pick<AppExposure, 'ensure' | 'forget'>;
 }): AgentRuntime {
   const {
     gateway,
@@ -536,6 +569,7 @@ export function createAgentRuntime(deps: {
     // installs its spy after the runtime is built must still see the
     // warnings (the ten console-spy cases depend on both orders).
     warn = (message: string): void => console.warn(message),
+    appExposure,
   } = deps;
 
   // #179 — the ONE lock wrapping site: a lock-wait expiry becomes the
@@ -664,6 +698,16 @@ export function createAgentRuntime(deps: {
       catalogRow === undefined
         ? config.harnessCatalog[agent.harness]
         : { image: catalogRow.image, cpu: catalogRow.cpu, memory: catalogRow.memory };
+    // #113 — the catalog row's declared exposure rides this create inline
+    // (the same predicate the proxy and the agent page use). The null checks
+    // narrow the pair `isExposureDeclared` proved.
+    const serviceExposure =
+      catalogRow !== undefined &&
+      catalogRow.exposedPort != null &&
+      catalogRow.serviceName != null &&
+      isExposureDeclared(catalogRow)
+        ? { service: catalogRow.serviceName, targetPort: catalogRow.exposedPort }
+        : undefined;
     // The static per-harness MaaS provider (DEFAULT_PROVIDERS) stays
     // attached; the credential relay's provider names (#87) are additive.
     // Dedupe so a credential accidentally named like the static provider is
@@ -758,6 +802,7 @@ export function createAgentRuntime(deps: {
       // composition path (D6).
       sharedVolumeName: agent.sharedVolumeName ?? undefined,
       requestId,
+      ...(serviceExposure !== undefined ? { serviceExposure } : {}),
     });
     // Recreate deletes, bumps the generation, then calls
     // createSandbox(bumped) — the recreate path therefore reads the CURRENT
@@ -980,6 +1025,10 @@ export function createAgentRuntime(deps: {
       if (fresh === undefined) {
         throw new AgentNotFoundError();
       }
+      // #113 — the exposure (serviceName/host) can change with a recreate:
+      // drop the cached decision BEFORE the old generation goes away, so
+      // the proxy cannot serve the previous host from a stale hit.
+      appExposure?.forget(agent.id);
       const sandbox = await getSandboxOrNull(agent.sandboxName);
       if (sandbox !== null) {
         assertOwnedByAgent(sandbox, agent.id);
@@ -1140,6 +1189,26 @@ export function createAgentRuntime(deps: {
     return wrapped;
   }
 
+  // #113 — post-response best-effort: the start/create answer does not carry
+  // the endpoint, so the warm-up must not add a gateway RPC to the locked
+  // critical section (a concurrent DELETE would answer `agent_busy` where it
+  // previously did not). A lost warm-up is NOT retried by the proxy: `decide`
+  // is read-only (it adopts a listed endpoint but never calls `exposeService`),
+  // so a failed warm-up answers 503 `app_unavailable` until the agent is
+  // started or recreated again — the accepted non-fatal policy (blueprint §4):
+  // the sandbox already exists and failing the start would strand it. A
+  // failure warns once with the error CODE only (never the gateway's text).
+  function warmExposure(agent: Agent, status: AgentStatus): void {
+    if (appExposure === undefined || status === 'error') {
+      return;
+    }
+    void appExposure.ensure(agent).catch((err: unknown) => {
+      warn(
+        `app exposure: warm-up failed for sandbox ${agent.sandboxName}: ${errorCode(err) ?? 'unknown'}`,
+      );
+    });
+  }
+
   return {
     async statusOf(agent) {
       // #80 round-1 fix: no longer swallows the error here (it used to
@@ -1158,7 +1227,11 @@ export function createAgentRuntime(deps: {
     // and idempotent (over-invalidating costs one extra sweep at worst).
     start: async (agent) => {
       try {
-        return await start(agent);
+        // `start` resolves only after the per-agent lock is released, so the
+        // exposure warm-up never runs inside the critical section.
+        const status = await start(agent);
+        warmExposure(agent, status);
+        return status;
       } finally {
         invalidateStatusMapCache();
       }
@@ -1168,11 +1241,16 @@ export function createAgentRuntime(deps: {
         return await stop(agent);
       } finally {
         invalidateStatusMapCache();
+        // Stop keeps the gateway endpoint (S12: it survives stop/start), but
+        // a cached decision must not outlive the generation's running state.
+        appExposure?.forget(agent.id);
       }
     },
     recreate: async (agent, onCommitted) => {
       try {
-        return await recreate(agent, onCommitted);
+        const result = await recreate(agent, onCommitted);
+        warmExposure(result.agent, result.status);
+        return result;
       } finally {
         invalidateStatusMapCache();
       }
@@ -1182,6 +1260,7 @@ export function createAgentRuntime(deps: {
         await remove(agent);
       } finally {
         invalidateStatusMapCache();
+        appExposure?.forget(agent.id);
       }
     },
     applyNetworkPolicy,
