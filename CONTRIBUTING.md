@@ -46,7 +46,13 @@
    (`git tag -a vX.Y.Z -m "..." && git push origin vX.Y.Z`). Release notes
    summarize the milestones included. `main` is only ever advanced by release
    PRs, and each release PR is followed immediately by its version tag.
-   The tag push builds and pushes the image (§ Versioning).
+   The tag push builds and pushes the image (§ Versioning). Then **back-merge
+   `main` into `dev`** with a PR (never a direct push): the release commit,
+   its `[X.Y.Z]` `CHANGELOG.md` section and any version-surface edit live on
+   `main` alone until it lands, and the next release PR collides at the top
+   of the changelog until it does. After the back-merge,
+   `git rev-list --count origin/dev..origin/main` is 0 and no entry appears
+   both under `[X.Y.Z]` and under `[Unreleased]`.
 7. **Issues during execution.** Defects detected while implementing and
    follow-ups discovered along the way become GitHub issues **immediately**
    — fully documented at creation (summary, why, constraints, validation),

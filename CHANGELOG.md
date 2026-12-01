@@ -485,15 +485,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   the identical inputs and the compose-before-persist ordering stays in the
   PUT; behaviour is unchanged and the existing PUT suites pass as-is
   (#193, M14).
-- presence: ccbox's manifest pack now classifies claude 2.1.303's real
-  working title spinner — `osc_title_working` accepts `✻`/`✶`
-  (U+273B/U+2736) beside the braille/dial class, so a live ccbox turn
-  reports `working` from the pane title instead of only from the
-  bottom-line rule. claude emits no OSC 7501, so the manifest tier stays
-  ccbox's only presence source and `done`/`error` (the done toast, the
-  `Done, unseen` marker) remain unavailable for claude agents until #229;
-  the pack records the herdr-port deviation in `notes` and bumps to
-  `2026.11.21.1` (#216, M13).
 - chart, backend, docs: the 8.3 volume-review follow-ups (#140) — the
   chart now fails the render when `route.timeoutSeconds` cannot outlast
   `agentVolumes.bindTimeoutMs` (no new value; defaults unchanged, and a
@@ -802,60 +793,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   cancelled rather than deferred, so a retry starts fresh, and its wait
   plus the two teardown RPCs stays inside `route.timeoutSeconds`
   (#235, M14).
-- terminal: a live `4403` close (access revoked while attached) now
-  shows an access-removed notice — warning variant, naming both causes
-  (unshared from you or deleted, the frame carries no reason) — with no
-  Reconnect, instead of the generic agent-404 copy; a fresh mint would
-  answer that 404 and replace the honest notice. The mint-time 404 keeps
-  the generic copy, and the agents list empty state now explains that an
-  unshared or deleted agent leaves the list (#225, M13).
-- lifecycle: a `DELETE` whose sandbox-removal admission hits the
-  mutating-RPC deadline now answers `409 lifecycle_outcome_unknown`
-  ("the agent was not deleted … reload the agent before retrying")
-  instead of `409 agent_busy`; a start (or recreate's create leg)
-  colliding with a not-yet-reaped workload Pod from a previous sandbox
-  answers `409 agent_busy` instead of a bare 502; a lifecycle operation
-  that enters the runtime or the lock — a start/stop/delete attempt
-  (success or failure) or a failed recreate — best-effort stamps the
-  agent row's `updatedAt` (pre-runtime refusals do not; a rename and
-  recreate's generation bump move the column too, so it is not an
-  activity signal); the delete sequence now loads the agent's credential
-  provider names before removing the sandbox (#224, M13).
-- lifecycle: a DELETE's sandbox-removal **admission** is now bounded by
-  `agentRuntime.deleteTimeoutMs` (45 s) like the `waitDeleted` leg,
-  instead of the 15 s generic gateway RPC deadline — on the 2026-11-23
-  live cluster a merely slow controller admission was classified 409
-  `lifecycle_outcome_unknown` on the first call and needed a retry, and
-  the admission now gets the same bound as the wait. The chart's
-  `route.timeoutSeconds` default rises 90 s → 130 s to cover the
-  admission + wait + volume + lock legs. The #176 credential-teardown
-  overflow (2 × 15 s per credential, up to ~600 s at the cap) is
-  documented and still open in #236 (#236, M13 follow-up).
-- docs: record the M13 live verification on the deployed build
-  (`milestone-m13-reliability-e648248@sha256:95a15c35…`, 2026-11-23,
-  namespace `aj-dev`): #153's Claude cwd/file row passes through `/term`
-  (`/proc/<pid>/cwd` and a relative `!` file in `/sandbox/home`); #216's
-  presence projects `idle → working → idle` and the badge renders in both
-  themes; #225's revocation notice renders in both themes with no
-  Reconnect; #176's credentialed delete returns the gateway providers and
-  profiles to baseline and `orphans` finds nothing; #224's
-  `lifecycle_outcome_unknown` and leftover-Pod `agent_busy` both fired
-  live; #122's five timed deletes show no router 504 — each first call is
-  the honest 15 s admission 409 `lifecycle_outcome_unknown` and each retry
-  a 204 in ~0.1 s, with the row, sandbox and PVC gone (#122, #153, #176,
-  #216, #224, #225, M13).
-- docs: correct the MaaS inference facts after a from-scratch 0.4.0
-  re-probe (2026-11-21, cluster 98hl9 / namespace `aj-dev`).
-  `/v1/messages` streams terminate (`message_stop` present, 200 in
-  0.60 s), ocbox answers end to end, and #124's stream hang plus #160's
-  403 do not reproduce; the remaining ccbox blocker is vLLM rejecting
-  Claude Code 2.1.303's inline `system` role with a 400 (#227).
-- dev-install: `install.sh check` and every cluster-facing step now
-  fail loud with a single clear message when `KUBECONFIG` is unset and
-  `oc` is not already logged in to the target cluster — previously the
-  check step answered with misleading per-item failures (missing
-  cluster-admin, missing storage classes) against whatever default
-  session `oc` picked up (#95, M11).
 - ui: four agent-console lows and an offline test baseline (#137, M18). A
   *clean* sharing draft now follows the server's share list when it changes
   elsewhere (renames still keep an unsaved draft), so Save can no longer
@@ -921,6 +858,102 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `POSTGRESQL_NETWORK_POLICY_ENABLED=false` in the params file) and
   re-install to opt out; the value must live in the values/params file,
   because `helm upgrade --reset-values` discards a manual `--set`.
+
+## [0.5.0] — 2026-11-23
+
+**M13 — Agent reliability.** The delete path never lies: a delete whose
+sandbox removal is uncertain says so, a delete releases the credential
+providers and profiles it relayed, and the sandbox-removal admission gets
+the delete's own 45 s bound instead of the generic 15 s RPC deadline (the
+chart's Route timeout rises to 130 s to cover it). A user whose share is
+revoked while attached is told their access was removed, ccbox presence
+classifies a working turn from Claude's real title glyphs, and Claude's
+persistent `/sandbox/home` is proven live. All six M13 rows were verified
+on the deployed milestone build; the 0.5.0 image adds the delete-admission
+and Route-timeout fix above. ccbox model turns themselves stay blocked by
+the upstream MaaS defect (#227); the done/error presence heuristic waits
+on it (#229).
+
+### Changed
+
+- presence: ccbox's manifest pack now classifies claude 2.1.303's real
+  working title spinner — `osc_title_working` accepts `✻`/`✶`
+  (U+273B/U+2736) beside the braille/dial class, so a live ccbox turn
+  reports `working` from the pane title instead of only from the
+  bottom-line rule. claude emits no OSC 7501, so the manifest tier stays
+  ccbox's only presence source and `done`/`error` (the done toast, the
+  `Done, unseen` marker) remain unavailable for claude agents until #229;
+  the pack records the herdr-port deviation in `notes` and bumps to
+  `2026.11.21.1` (#216, M13).
+
+### Fixed
+
+- agents: deleting an agent now releases its credential providers and
+  profiles in the gateway (provider → profile per row, before the volume
+  and the row, for both `deleteData` values); a failed release answers a
+  fixed 502 `credential_teardown_failed` and keeps the row, the volume
+  and the credential rows, so a retry converges. A credential create now
+  joins the per-agent lock, so it cannot interleave an agent delete's
+  provider-name read and teardown — the race that could orphan a
+  provider holding the user's secret; the credential delete's own race
+  against a concurrent create is NOT closed and is #235. The
+  `ops/cli.js orphans [--delete]` sweep (dry run by default, names only,
+  registered shared providers excluded) releases the leaks earlier
+  deletes left and is the remediation for #235 too (#176, M13).
+- terminal: a live `4403` close (access revoked while attached) now
+  shows an access-removed notice — warning variant, naming both causes
+  (unshared from you or deleted, the frame carries no reason) — with no
+  Reconnect, instead of the generic agent-404 copy; a fresh mint would
+  answer that 404 and replace the honest notice. The mint-time 404 keeps
+  the generic copy, and the agents list empty state now explains that an
+  unshared or deleted agent leaves the list (#225, M13).
+- lifecycle: a `DELETE` whose sandbox-removal admission hits the
+  mutating-RPC deadline now answers `409 lifecycle_outcome_unknown`
+  ("the agent was not deleted … reload the agent before retrying")
+  instead of `409 agent_busy`; a start (or recreate's create leg)
+  colliding with a not-yet-reaped workload Pod from a previous sandbox
+  answers `409 agent_busy` instead of a bare 502; a lifecycle operation
+  that enters the runtime or the lock — a start/stop/delete attempt
+  (success or failure) or a failed recreate — best-effort stamps the
+  agent row's `updatedAt` (pre-runtime refusals do not; a rename and
+  recreate's generation bump move the column too, so it is not an
+  activity signal); the delete sequence now loads the agent's credential
+  provider names before removing the sandbox (#224, M13).
+- lifecycle: a DELETE's sandbox-removal **admission** is now bounded by
+  `agentRuntime.deleteTimeoutMs` (45 s) like the `waitDeleted` leg,
+  instead of the 15 s generic gateway RPC deadline — on the 2026-11-23
+  live cluster a merely slow controller admission was classified 409
+  `lifecycle_outcome_unknown` on the first call and needed a retry, and
+  the admission now gets the same bound as the wait. The chart's
+  `route.timeoutSeconds` default rises 90 s → 130 s to cover the
+  admission + wait + volume + lock legs. The #176 credential-teardown
+  overflow (2 × 15 s per credential, up to ~600 s at the cap) is
+  documented and still open in #236 (#236, M13 follow-up).
+- docs: record the M13 live verification on the deployed build
+  (`milestone-m13-reliability-e648248@sha256:95a15c35…`, 2026-11-23,
+  namespace `aj-dev`): #153's Claude cwd/file row passes through `/term`
+  (`/proc/<pid>/cwd` and a relative `!` file in `/sandbox/home`); #216's
+  presence projects `idle → working → idle` and the badge renders in both
+  themes; #225's revocation notice renders in both themes with no
+  Reconnect; #176's credentialed delete returns the gateway providers and
+  profiles to baseline and `orphans` finds nothing; #224's
+  `lifecycle_outcome_unknown` and leftover-Pod `agent_busy` both fired
+  live; #122's five timed deletes show no router 504 — each first call is
+  the honest 15 s admission 409 `lifecycle_outcome_unknown` and each retry
+  a 204 in ~0.1 s, with the row, sandbox and PVC gone (#122, #153, #176,
+  #216, #224, #225, M13).
+- docs: correct the MaaS inference facts after a from-scratch 0.4.0
+  re-probe (2026-11-21, cluster 98hl9 / namespace `aj-dev`).
+  `/v1/messages` streams terminate (`message_stop` present, 200 in
+  0.60 s), ocbox answers end to end, and #124's stream hang plus #160's
+  403 do not reproduce; the remaining ccbox blocker is vLLM rejecting
+  Claude Code 2.1.303's inline `system` role with a 400 (#227).
+- dev-install: `install.sh check` and every cluster-facing step now
+  fail loud with a single clear message when `KUBECONFIG` is unset and
+  `oc` is not already logged in to the target cluster — previously the
+  check step answered with misleading per-item failures (missing
+  cluster-admin, missing storage classes) against whatever default
+  session `oc` picked up (#95, M11).
 
 ## [0.4.0] — 2026-11-12
 
