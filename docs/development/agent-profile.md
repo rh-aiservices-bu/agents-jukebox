@@ -57,6 +57,7 @@ gateway key in this variable or in the repo.
   | Implementer / fixer | `implementer` | `slow` role | medium / high |
   | Reviewer | `reviewer` | `plan` role | medium / high |
   | Boundary reviewer | `boundary-reviewer` | `slow` role | high |
+  | Security reviewer | `security-reviewer` | `plan` role | high |
   | Verifier | `verifier` | `plan` role | medium |
   | Acceptance | `acceptance` | `slow` role | high |
 
