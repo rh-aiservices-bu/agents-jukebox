@@ -66,9 +66,11 @@ task needs, don't guess.
   WebSocket; one sandbox at a time, and no deletes in unattended runs.
   Any live row that claims network works starts with the **egress
   preflight** in `docs/architecture/deployment.md` § Sandbox egress
-  (#295): a `connect()` failure there (present limit: OpenShell 0.1.10
-  with a node kernel below 6.4) invalidates the row — never record it as
-  passed.
+  (#295): a `connect()` failure there invalidates the row — never record
+  it as passed. (OpenShell 0.1.10 could not serve egress on a node kernel
+  below 6.4; `0.1.11` fixed that and is what `aj-dev` runs since
+  2026-12-01 — a failure now means a real policy/path problem, not the
+  old kernel limit.)
 - Never pipe a test, build or dev command into `head` (or anything
   else that exits before the command does): send the output to a file
   under `logs/` and `grep`/`tail` that. The closed pipe leaves the run

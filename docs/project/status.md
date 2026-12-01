@@ -10,8 +10,8 @@ released version** (`main` @ `cac6ae0a`, tag `v0.5.0`); the version
 surfaces stay there until the 0.6.0 cut. `dev` @ `3e6fecc0` (= `origin/dev`).
 `aj-dev` runs console `quay.io/rh-aiservices-bu/agents-jukebox:dev-3e6fecc@sha256:522d4219…cc6`
 (Helm rev 17 — #321's address fallback and #322's 19-char bound on top of
-`ecd31cd2`), chart `agents-jukebox-0.5.0`, gateway `openshell-0.1.10`
-rev 14 with gateway service routing on (#320).
+`ecd31cd2`), chart `agents-jukebox-0.5.0`, gateway **OpenShell 0.1.11**
+(upgraded 2026-12-01) with gateway service routing on (#320).
 M19-a (milestone #22; [PR #284](https://github.com/rh-aiservices-bu/agents-jukebox/pull/284)
 → `30de8d2b`), M19-b's first slice (#230, [PR #310](https://github.com/rh-aiservices-bu/agents-jukebox/pull/310)),
 **M19-c — Hardening** ([PR #314](https://github.com/rh-aiservices-bu/agents-jukebox/pull/314)
@@ -20,12 +20,12 @@ M19-a (milestone #22; [PR #284](https://github.com/rh-aiservices-bu/agents-jukeb
 → `0c89a3e5`, [#328](https://github.com/rh-aiservices-bu/agents-jukebox/pull/328)
 → `3e6fecc0`) are merged. #113's live rows all pass; the **#295** egress
 blocker (0.1.10 network-broker panic on the 5.14 node kernel) is **fixed
-upstream in `v0.1.11`** ([PR #6076](https://github.com/ai-openshell/openshell/pull/6076))
-and **probed PASS** here on 2026-12-01 (scratch namespace, kernel
+upstream in `v0.1.11`** ([PR #6076](https://github.com/ai-openshell/openshell/pull/6076)),
+**probed PASS** here on 2026-12-01 (scratch namespace, kernel
 5.14.0-570: `CONNECTED`, `POLICY_LOCAL`, a real denial, the supervisor's
-`NET:OPEN ALLOWED`, zero auxv panics — `logs/spike-283/fix-release/`).
-`aj-dev` still runs 0.1.10, so the network rows (#227, #302, #229 B/C)
-wait on a gateway upgrade; #283/#249/#112 remain their own scopes.
+`NET:OPEN ALLOWED`, zero auxv panics — `logs/spike-283/fix-release/`),
+and **`aj-dev` now runs 0.1.11**, so the network rows
+(#227, #302, #229 B/C) are runnable; #283/#249/#112 remain their own scopes.
 
 ## M20 — Release 0.6.0 (in progress)
 

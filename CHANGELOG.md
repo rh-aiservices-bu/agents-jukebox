@@ -320,6 +320,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- infrastructure: the pinned OpenShell stack moved from 0.1.10 to
+  **0.1.11** (#295) — chart
+  `oci://quay.io/ai-openshell/charts/openshell:0.1.11` (tgz sha256
+  `d1a1694e…d4a6`, identical on two pulls) and `@ai-openshell/sdk@^0.1.11`
+  (its `client.d.ts` is byte-identical to 0.1.10's; the proto only gains
+  fields). 0.1.11 carries upstream #6076, which resolves clock ticks
+  without the rustix auxv path, so **sandbox egress works again on the
+  cluster's 5.14 kernel** — probed PASS in a scratch namespace before the
+  upgrade (`CONNECTED`, `POLICY_LOCAL`, a real `transparent_tcp_policy_denied`
+  denial, the supervisor's `NET:OPEN ALLOWED`, zero auxv panics). The
+  chart keeps 0.1.10's name/ref/values shape, still defaults
+  `enable_gateway_service_routing: false` (the dev-install override
+  stays) and adds an `agentSandbox.preflight` that requires the Agent
+  Sandbox CRD (served here); offline renders declare it with
+  `--api-versions agents.x-k8s.io/v1beta1`.
+
 - security: the console's PVC write boundary is now admission, not RBAC
   (#256, M19-c) — the chart ships a cluster-scoped
   `ValidatingAdmissionPolicy` + `ValidatingAdmissionPolicyBinding`
