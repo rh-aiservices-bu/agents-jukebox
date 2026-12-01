@@ -4,22 +4,53 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-01 (**M19-c and M19-b's second run merged into `dev`;
-M19-b's live rows pending**). **0.5.0 is the
+Updated: 2026-12-01 (**M20 — Release 0.6.0 in progress: the dev image is
+deployed and the live gate has started**). **0.5.0 is the
 released version** (`main` @ `cac6ae0a`, tag `v0.5.0`); the version
-surfaces stay there until M20. `dev` @ `ecd31cd2` (= `origin/dev`).
-M19-a — OpenShell 0.1.10 & policy (milestone #22; [PR #284](https://github.com/rh-aiservices-bu/agents-jukebox/pull/284)
-→ `30de8d2b`), the first M19-b slice (#230, [PR #310](https://github.com/rh-aiservices-bu/agents-jukebox/pull/310))
-and **M19-c — Hardening (milestone #24; [PR #314](https://github.com/rh-aiservices-bu/agents-jukebox/pull/314)
-→ `0f075626`, nine issues closed, #285 left open for its owner row)**
-are merged. **M19-b's second run** is merged into `dev` too
-([PR #318](https://github.com/rh-aiservices-bu/agents-jukebox/pull/318)
-→ `ecd31cd2`, carrying #302/#229/#119/#113); the milestone stays open for
-the owner-run live rows. The **#295** egress
+surfaces stay there until the 0.6.0 cut. `dev` @ `4ed86496` (= `origin/dev`).
+`aj-dev` runs console `quay.io/rh-aiservices-bu/agents-jukebox:dev-ecd31cd@sha256:8adb3eff…4dd1`
+(Helm rev 13 — everything merged through `ecd31cd2`), chart
+`agents-jukebox-0.5.0`, gateway `openshell-0.1.10` rev 14.
+M19-a (milestone #22; [PR #284](https://github.com/rh-aiservices-bu/agents-jukebox/pull/284)
+→ `30de8d2b`), M19-b's first slice (#230, [PR #310](https://github.com/rh-aiservices-bu/agents-jukebox/pull/310)),
+**M19-c — Hardening** ([PR #314](https://github.com/rh-aiservices-bu/agents-jukebox/pull/314)
+→ `0f075626`) and **M19-b's second run** ([PR #318](https://github.com/rh-aiservices-bu/agents-jukebox/pull/318)
+→ `ecd31cd2`, carrying #302/#229/#119/#113) are merged. M19-b (#23) stays
+open for live rows; #113's rows are **blocked by #321**. The **#295** egress
 blocker (0.1.10 network-broker panic on the 5.14 node kernel) still gates
-issues #283, #249 and #112; the upstream fix
-([ai-openshell/openshell#6076](https://github.com/ai-openshell/openshell/pull/6076))
-is expected in a release around 2026-12-02.
+issues #283, #249, #112 and every network row (#227, #302, #229 B/C). The
+fix is **merged upstream** ([ai-openshell/openshell#6076](https://github.com/ai-openshell/openshell/pull/6076),
+2026-11-30) and waits for a release that carries it (none yet —
+`v0.1.10` is still latest); `logs/spike-283/fix-release/runbook.md` is the
+probe.
+
+## M20 — Release 0.6.0 (in progress)
+
+The dev image is live on `aj-dev` and the gate has started.
+
+- **Live rows PASS on `dev-ecd31cd`** (posted on #268 unless noted):
+  #266 CSP + security headers in both themes, zero violations; #194 one
+  audit line per admin harness PUT and the card's "Last edited by";
+  #256 the PVC ValidatingAdmissionPolicy (impersonated dry-run deny/allow);
+  #100 R7a (operator `port-forward` reaches the database); #119 cxbox
+  starts with no bubblewrap warning (on #119); #229 row A (on #229).
+- **#113's rows are blocked** by two defects the probes found:
+  **#320** (the 0.1.10 chart disables gateway service routing — fixed in
+  dev-install on a branch, live-proven) and **#321** (the proxy reads only
+  `applicationUrl`, which is empty for a gateway-routed service; m19b).
+  **#322** (catalog `serviceName` accepts 63 chars, the gateway 19) is a
+  second follow-up. Routing, SNI and the WebSocket path are proven good by
+  a direct gateway dial (200 / 101).
+- **Deferred on #295:** #227, #302, #229 B/C and every network row; also
+  booked: #101 (two replicas), #107 (external PG), #100's probe-pod
+  refusal, #196 R1–R7, #198/#199/#186/#189.
+- **Release prep:** the #269 back-merge is built locally
+  (`chore/m20-269-backmerge-main`: `-s ours` merge of `main`, the
+  `[0.5.0]` CHANGELOG section transplanted, seven M13 bullets pruned from
+  `[Unreleased]`, the back-merge step added to `CONTRIBUTING.md`); #270's
+  consolidation waits for the gate.
+- **Owner actions:** grant push/PR for the #269 and #320 branches; merge
+  on green; grant a new console image after #321 lands.
 
 ## M19-b — Harnesses (milestone #23)
 
