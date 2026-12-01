@@ -503,6 +503,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix: a harness catalog `serviceName` longer than 19 characters is
+  rejected at PUT/POST instead of failing the agent's first start (#322,
+  M19-b) — the OpenShell 0.1.10 gateway caps a sandbox routing service name
+  at 19 (`[invalid_config] service must be at most 19 characters for sandbox
+  service routing`), so the shared bound and its RFC 1123 pattern tighten
+  from 63 to 19 and the console message follows; a legacy row in the old
+  20–63 range declares no exposure (the agent just offers no app) rather
+  than a start that answers a constant `502`. Boundary tests pin 19
+  accepted / 20 rejected, frontend validation follows the shared constant.
 - dev-install: the gateway release now enables gateway-mediated service
   routing (#320) — the `openshell-0.1.10` chart disables it for Kubernetes
   by default, and with it off an exposed service has an empty
@@ -512,7 +521,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   key, the shell test pins it as a bool, and `deployment.md` states the
   default and the symptom; the gateway server certificate already covers
   `*.openshell.localhost`, so no SAN or DNS change is needed.
-
 - fix: M7 hardening leftovers (#99, M19-c) — explicit `dotfiles: 'ignore'`
   on `@fastify/static`; a `.dockerignore` that also prunes secret-bearing
   files at any depth (`.env`, `.env.*`, `*.pem`, `*.key`) plus `docs/`,

@@ -320,6 +320,15 @@ Gateway requirements and facts:
   gateway's server certificate (verified live on `aj-dev` from
   `openshell-server-tls`), and the console reaches it through the gateway
   Service — no DNS or SAN change is needed.
+- **Service-name grammar (#322).** `serviceName` becomes the gateway routing
+  label (`<workspace>--<sandbox>--<name>`). The 0.1.10 gateway accepts only a
+  lowercase DNS label of **at most 19 characters** with sandbox service
+  routing on (`[invalid_config] service must be at most 19 characters for
+  sandbox service routing`); the console enforces the same 1–19 bound at
+  catalog PUT/POST, so a value it accepts cannot fail later at the agent's
+  first start. A catalog row that predates the bound (20–63 characters)
+  declares no exposure — the agent page simply offers no app — instead of a
+  start that fails with a constant `502`.
 - A deployment that **changes the gateway service domain** must add that
   domain to the gateway server certificate's SANs (the chart's
   `pkiInitJob.serverDnsNames`, and the same wildcard shape); otherwise every

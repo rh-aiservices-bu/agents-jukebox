@@ -1252,7 +1252,8 @@ and the presence collector never reads the value — no per-sweep warning
 path exists),
 `volumeSize` (`Mi`/`Gi`/`Ti`, or null),
 `enabled` (default true), `profileTemplate`, `exposedPort` (integer
-1..65535, or null) and `serviceName` (≤ 63 characters, or null).
+1..65535, or null) and `serviceName` (≤ 19 characters, or null — the
+gateway's sandbox-routing label cap, #322).
 `profileTemplate` is a JSON object validated against the templateable
 `ProfileInit` subset — `displayName`, `description`, `category` (the
 `ops/profiles.ts` spellings), `credentials`, `endpoints`, `binaries`,
