@@ -144,11 +144,19 @@ const HARNESS_CLI_SHIM: Readonly<Record<string, string>> = {
   // the boundary here (AGENTS.md invariants 1/2); codex's inner sandbox
   // would only duplicate it. Approval prompts are a separate codex
   // `approval_policy` and stay at their default.
+  // #125 — `base_url` prefers `JUKEBOX_ANTHROPIC_BASE_URL`: the Responses
+  // translator lives at the proxy's `/maas/v1` (the chart computes that key
+  // when `maasProxy` is enabled) and codex appends `/responses` to
+  // `base_url`, so that value is the base. Without the proxy key the
+  // expansion is MaaS's own `/v1`, exactly as before. Both values pass
+  // `MAAS_BASE_URL_PATTERN` before reaching a sandbox, and the expansion
+  // stays double-quoted.
   codex:
     'codex() { if [ -n "$' +
     '{JUKEBOX_LLM_MODEL:-}" ]; then command codex ' +
     '-c model_provider=maas -c model_providers.maas.name=MaaS ' +
-    '-c "model_providers.maas.base_url=$JUKEBOX_LLM_BASE_URL" ' +
+    '-c "model_providers.maas.base_url=$' +
+    '{JUKEBOX_ANTHROPIC_BASE_URL:-$JUKEBOX_LLM_BASE_URL}" ' +
     '-c model_providers.maas.env_key=CODEX_API_KEY ' +
     '-c model_providers.maas.wire_api=responses ' +
     '-c sandbox_mode=danger-full-access -c "model=$JUKEBOX_LLM_MODEL" "$@"; ' +

@@ -157,37 +157,148 @@ Development is unaffected: `pnpm dev` serves the SPA from Vite (5173, no CSP
 header) and proxies `/api` and `/term/` to the backend (`apps/frontend/vite.config.ts`);
 the header ships with the single image that serves `apps/frontend/dist`.
 
-## MaaS Anthropic proxy (#230)
+## MaaS translating proxy (#230, #125)
 
-OPT-IN, default OFF. vLLM's Anthropic-compatible route rejects Claude
-Code 2.1.303's inline `role:"system"` message entry with a 400
-`literal_error` (#227); the proxy is the request-shape fallback that makes
-ccbox work independently of the MaaS release schedule. It is one transform,
-one fixed upstream and two routes — never a general API gateway.
+OPT-IN, default OFF. Two independent request/response mismatches between a
+harness and MaaS's vLLM build are answered here: vLLM's
+Anthropic-compatible route rejects Claude Code 2.1.303's inline
+`role:"system"` message entry with a 400 `literal_error` (#227), and codex
+0.172 speaks the OpenAI **Responses** wire API, whose tool-call turn never
+completes against MaaS's `/v1/responses` (#125) while
+`/v1/chat/completions` is reliable (qcbox/ocbox/ompbox). The proxy is the
+request-shape fallback that keeps both harnesses working independently of
+the MaaS release schedule. It is two transforms (a hoist and a
+Requests↔chat translator), one fixed upstream and three routes — never a
+general API gateway.
 
 What it is: a second Deployment of the console image whose entrypoint is
 `node apps/backend/dist/maas-proxy.js` (shipped by the image's wholesale
 `COPY apps/backend/dist`, so no Dockerfile change). It serves exactly
 `GET /health` (unauthenticated on purpose — the kubelet probes it, and the
-Route's `/maas` path prefix keeps it off the internet) and
-`POST /maas/v1/messages` (bearer required; any other method on that path is
-405 `Allow: POST`, any other path 404). The body is held as exact bytes: the
-proxy hoists every inline `role:"system"` entry into the top-level `system`
-field (an existing `system` first, hoisted content after it, message order
-preserved) and forwards the original bytes unchanged when nothing is
-hoisted; a malformed body answers 400 locally with no upstream call. The
+Route's `/maas` path prefix keeps it off the internet),
+`POST /maas/v1/messages` (#230) and `POST /maas/v1/responses` (#125) — both
+bearer required; any other method on those paths is 405 `Allow: POST`, any
+other path 404. The messages body is held as exact bytes: the proxy hoists
+every inline `role:"system"` entry into the top-level `system` field (an
+existing `system` first, hoisted content after it, message order preserved)
+and forwards the original bytes unchanged when nothing is hoisted; a
+malformed body answers 400 locally with no upstream call. The
 `Authorization` header is inspected only for the `Bearer` scheme prefix —
 any other scheme is answered with a local 401 and no upstream call — and is
 then forwarded verbatim: never decoded, logged, stored or cached. The proxy
 validates no key (a wrong bearer is MaaS's own 401, relayed). One structured
-`maas-proxy request` line per request carries
-method, the route template (never the caller's URL), status, duration, byte
-counts and — when a body was parsed — whether it was transformed; a 502/504
-adds a status-only warning. The upstream status and an allowlist of response
-headers (`content-type`, `cache-control`, `retry-after`, `request-id`,
-`x-request-id`) reach the client, the body is streamed so SSE survives, and
-an upstream 3xx is refused with the proxy's own 502 (no `Location`, no
-redirect following).
+`maas-proxy request` line per request carries method, the route template
+(never the caller's URL), status, duration, byte counts and — on the
+messages path — whether the body was transformed; the responses path logs
+its own fixed set (`toolCalls`, `textBytes`, `droppedItems`, `streamed`,
+`upstreamStatus`) instead. A 502/504 adds a status-only warning. The
+upstream status and an allowlist of response headers (`content-type`,
+`cache-control`, `retry-after`, and `request-id`/`x-request-id` only when
+the value is a plain id — a CR/LF-bearing value is dropped on both paths)
+reach the client, the body is streamed so SSE survives, and an upstream 3xx
+is refused with the proxy's own 502 (no `Location`, no redirect following).
+
+### Responses path (#125)
+
+`POST /maas/v1/responses` translates one **Responses** request into one
+`/v1/chat/completions` request against the same fixed upstream and
+translates the chat SSE stream back into Responses SSE events. It is
+stateless: codex replays the whole conversation in `input` every turn, there
+is no `previous_response_id` support (a non-null value answers 400 locally),
+no response store and no second upstream. `stream:false` is also a local 400
+— codex always streams, and a non-streamed response is a second contract
+nobody uses.
+
+Request translation (local 400 for a malformed body, no upstream call):
+
+| Responses input | chat request |
+|---|---|
+| `model` (required, non-empty string) | `model` |
+| `input` string | one `user` message |
+| `message` with `role` `developer`/`system` | `system` (never mislabelled) |
+| `message` with `role` `user`/`assistant` | same role; text parts joined into one string, or chat content parts when an `input_image` URL rides along |
+| `instructions` (older clients) | one `system` message ahead of the input |
+| `function_call` / `custom_tool_call` | assistant `tool_calls` entry, coalesced into the immediately preceding assistant message or a new one; a custom call's `input` becomes `{"input": …}` (a history call is always replayed as a function call) |
+| `function_call_output` / `custom_tool_call_output` | `role:"tool"` message with the text (array form joined by newlines) |
+| `reasoning`, `local_shell_call`, `agent_message`, `additional_tools`, `tool_search_call`, unknown items | dropped and counted |
+| `tools[]` `function` | `{type:"function", function:{name, description, parameters}}` (`strict` omitted) |
+| `tools[]` `custom` (freeform) | a function with one `input:string` parameter — the grammar does not survive |
+| `tools[]` `web_search`/`namespace`/`tool_search` | dropped and counted; one malformed entry never kills the turn |
+| `tool_choice` string / `{type:"function", name}` | copied / `{type:"function", function:{name}}` |
+| `parallel_tool_calls`, `max_output_tokens`, `temperature`, `top_p` | copied (`max_tokens` for the token cap) |
+| `text.format` json-schema | `response_format:{type:"json_schema", json_schema:{name, schema, strict?}}` |
+| `store`, `include`, `reasoning`, `prompt_cache_key`, `prompt_cache_options`, `client_metadata`, `service_tier`, `stream_options`, `access_programs`, `request_country`, anything else | not forwarded |
+
+The chat request always sets `stream:true` and
+`stream_options:{include_usage:true}`. The caller's query string rides onto
+the fixed `/v1/chat/completions` path (it can select MaaS-side options but
+cannot change the origin), and `accept: text/event-stream` is forced.
+
+Two limitations are recorded rather than worked around. First, codex's
+`developer` messages become separate `system` messages, in order and never
+merged; a model whose chat template honours only the first system message
+sees only that one, and the deferred live row decides whether a
+`mergeSystemMessages` follow-up is needed. Second, tool calling is the MaaS
+model's capability, not the proxy's: the translator forwards `tools` and
+reassembles whatever `tool_calls` arrive, so a model that emits none simply
+ends the turn as text — the live row is the only proof of a model's
+support.
+
+Response translation: `response.created` after the upstream headers, then
+`response.output_item.added` / `response.output_text.delta` for text and,
+per tool call, an item added on the first fragment that carries both its
+`id` and `name` followed by
+`response.function_call_arguments.delta` (or
+`response.custom_tool_call_input.delta`); the translator buffers a
+name-less fragment instead of emitting an item codex would silently
+discard. `finish()` emits one `response.output_item.done` per item (message
+first, then tool calls in chat index order, each with an `output_index` and
+a monotonic `sequence_number`) and exactly one terminal event:
+`response.completed`, `response.incomplete`
+(`max_output_tokens`/`content_filter`), or `response.failed` with a constant
+`error:{code, message}` — never upstream error text. A stream that closes
+with no content at all is a `response.failed`, unless the upstream sent an
+explicit terminator (`[DONE]` or a `finish_reason`) — then the empty
+assistant turn completes with one empty message item, because failing an
+explicitly finished turn would be wrong. A stream that closes **without** a
+finish reason and without `[DONE]` still terminates as
+`response.completed` when content was seen: the missing terminal event is
+exactly the #125 hang. A terminal is emitted at most once — a cap breach or
+an upstream `error` event sets it, and `finish()` then emits nothing.
+`usage` is mapped from the upstream's usage chunk when present
+(`input_tokens`/`output_tokens`/`total_tokens`, plus
+`input_tokens_details.cached_tokens` forwarded from the upstream when it
+carries one and 0 otherwise, and `output_tokens_details.reasoning_tokens = 0`;
+the shape codex requires).
+
+Stream caps and bounds live in the translator, not in the chart: 4 MiB of
+assistant text, 128 tool calls and 1 MiB of tool arguments per turn (all
+three are overridable only through a test-only construction option).
+Exceeding one emits `response.failed` and stops the read. The upstream body
+also has a **60 s idle bound** (`STREAM_IDLE_TIMEOUT_MS` in
+`maas-proxy/server.ts`): each chunk resets it, and on expiry the body is
+cancelled and the client gets the proxy's own `response.failed` frame. It
+sits well under the Route's 300 s `haproxy.router.openshift.io/timeout` so a
+stalled upstream ends with a Responses terminal event instead of an edge 504
+with none — the same reason the client-side idle timeout exists in codex.
+
+A non-2xx upstream answer is relayed **verbatim** (status, allowlisted
+headers, body streamed unchanged) so MaaS's own error envelope reaches
+codex; it is never translated or hijacked as SSE. A 2xx that is not
+`text/event-stream` is a proxy 502. Client aborts are absorbed: every frame
+write is guarded (never a write after destroy), the upstream body is
+cancelled and the in-flight slot is released.
+
+The `Authorization` boundary is unchanged: the same bearer pass-through,
+the same fixed upstream, the same constant local envelopes. The responses
+request is the only place the translated chat body is built; no credential
+or upstream text is logged on either path.
+
+cxbox reaches this path through the term shim: codex appends `/responses`
+to its `base_url`, and the shim prefers `JUKEBOX_ANTHROPIC_BASE_URL` (the
+Route's `/maas/v1` base) over `JUKEBOX_LLM_BASE_URL`. The cxbox provider
+profile therefore names the proxy host with `path: /maas/v1/**` when the
+proxy is enabled, exactly like ccbox's.
 
 Enabled objects (exactly three, named `<release>-maas-proxy`): a Deployment
 (same image, `automountServiceAccountToken: false`, the console's
@@ -203,19 +314,23 @@ that is the sandbox egress path — and its only authentication is the
 pass-through MaaS bearer. The `Bearer` scheme prefix is enforced locally
 (any other scheme answers a 401 with no upstream call) while the token
 itself is not validated locally: any `Bearer x` reaches MaaS (from the
-proxy pod's egress identity) and gets MaaS's own answer. Two local bounds
+proxy pod's egress identity) and gets MaaS's own answer. Three local bounds
 keep the endpoint self-healing: `maasProxy.maxInflight` caps the memory a
-client can make the proxy buffer, and `maasProxy.requestTimeoutMs` caps how
-long one request may hold a slot — a stalled upload is closed and its slot
-freed, so it cannot park every slot forever; MaaS's own per-client quota
-bounds what gets through. TLS terminates at the cluster router (edge
+client can make the proxy buffer (the responses path holds the received
+body plus the translated chat object, so roughly 2× `bodyLimitBytes` per
+request), `maasProxy.requestTimeoutMs` caps how long one request may hold a
+slot — a stalled upload is closed and its slot freed, so it cannot park
+every slot forever — and the responses path's 60 s stream-idle bound closes
+a stalled upstream body; MaaS's own per-client quota bounds what gets
+through. TLS terminates at the cluster router (edge
 termination, the console Route's pattern), so the bearer is decrypted there
 and crosses the router→Service→pod network in plaintext and is re-encrypted
 by the proxy only on its hop to MaaS: the cluster network is the trust
 boundary, and reencrypt/passthrough is not available for a sandbox (a
 sandbox trusts public CAs only). The caller's query string is forwarded
-unchanged onto the fixed `/messages` path — it can select MaaS-side
-parameters but cannot change the origin (no SSRF).
+unchanged onto the fixed upstream path (`/v1/messages` or
+`/v1/chat/completions`) — it can select MaaS-side parameters but cannot
+change the origin (no SSRF).
 
 Values (`maasProxy.*`):
 
@@ -224,24 +339,27 @@ Values (`maasProxy.*`):
 | `enabled` | `false` | Opt-in switch: false renders nothing new. |
 | `host` | `""` | REQUIRED when enabled. One source of truth: the Route's `spec.host` and the computed shared-env URL. Bare hostname; the cluster's wildcard certificate covers it only when it is under the cluster's apps domain — a custom host needs its own certificate coverage. |
 | `port` | `8080` | The proxy's listen port (Service/Route target). |
-| `timeoutSeconds` | `300` | The Route's `haproxy.router.openshift.io/timeout`, an upstream-**inactivity** bound: an actively streaming SSE turn continues past it, a stalled upstream is closed after that much silence. |
+| `timeoutSeconds` | `300` | The Route's `haproxy.router.openshift.io/timeout`, an upstream-**inactivity** bound: an actively streaming SSE turn continues past it, a stalled upstream is closed after that much silence. The responses path's own 60 s idle bound fires first, with a Responses terminal event. |
 | `bodyLimitBytes` | `16777216` | `MAAS_PROXY_MAX_BODY_BYTES` (accepted 1024–67108864). |
 | `upstreamTimeoutMs` | `120000` | `MAAS_PROXY_UPSTREAM_TIMEOUT_MS` — the response-header wait only (accepted 1000–600000); a streaming body is never cut. |
 | `requestTimeoutMs` | `120000` | `MAAS_PROXY_REQUEST_TIMEOUT_MS` (accepted 1000–600000): the whole-request receive deadline (Node's `requestTimeout`, with `headersTimeout` kept equal so the value is not silently clamped). A request whose headers and body have not fully arrived within it is closed, and the aborted upload releases its in-flight slot — a stalled upload cannot hold a slot forever. The deadline covers receiving the request only: a fully received message leaves Node's tracking list, so a long streaming response is never cut. |
-| `maxInflight` | `32` | `MAAS_PROXY_MAX_INFLIGHT` (accepted 1–256): the concurrent-request bound. Above it the proxy answers 429 `rate_limit_error` with `retry-after: 1` before reading the body, and no upstream call is made. `maxInflight × bodyLimitBytes` bounds the buffered request bytes (512 MiB at the defaults) plus one upstream socket per slot — size `resources` accordingly. |
-| `resources` | `{}` | The container's resources; see the `maxInflight × bodyLimitBytes` sizing rule above. |
+| `maxInflight` | `32` | `MAAS_PROXY_MAX_INFLIGHT` (accepted 1–256): the concurrent-request bound. Above it the proxy answers 429 `rate_limit_error` with `retry-after: 1` before reading the body, and no upstream call is made. `maxInflight × bodyLimitBytes` bounds the buffered request bytes (512 MiB at the defaults; the responses path holds the body plus the translated chat object, ≈2× that per slot) plus one upstream socket per slot — size `resources` accordingly. |
+| `resources` | `{}` | The container's resources; see the `maxInflight × bodyLimitBytes` sizing rule above (≈2× on the responses path). |
 
 The Deployment's fixed upstream is `sharedEnv.data.JUKEBOX_LLM_BASE_URL`
-(`required` when enabled); the shared-env ConfigMap gains
+(`required` when enabled) and its paths are `/v1/messages` and
+`/v1/chat/completions` on that base; the shared-env ConfigMap gains
 `JUKEBOX_ANTHROPIC_BASE_URL=https://<maasProxy.host>/maas/v1`, which the
-backend derives into ccbox's `ANTHROPIC_BASE_URL` (trailing `/v1` stripped;
-[overview.md § Inference wiring](overview.md#inference-wiring-70)). A
+backend derives into ccbox's `ANTHROPIC_BASE_URL` (trailing `/v1` stripped)
+and which the cxbox shim prefers over `JUKEBOX_LLM_BASE_URL` (codex appends
+`/responses`) — see
+[overview.md § Inference wiring](overview.md#inference-wiring-70). A
 hand-set `sharedEnv.data.JUKEBOX_ANTHROPIC_BASE_URL` fails the render — the
 chart computes it from `maasProxy.host`, so the two can never disagree.
 
 Requirements and consequences:
 
-- The ccbox provider profile must name the proxy host with
+- The ccbox **and cxbox** provider profiles must name the proxy host with
   `path: /maas/v1/**` (the profile governs connect-time egress and value
   substitution, ADR-012 #177). dev-install's `profiles` step substitutes it
   when `MAAS_PROXY_ENABLED=true`; re-run `install.sh profiles` after
@@ -252,8 +370,8 @@ Requirements and consequences:
   sandboxes only (the same ADR-006 consequence as the other shared-env
   keys: the env is an inline create-spec snapshot, with no re-seed step).
 - The console's relayed-credential path follows the deployment's MaaS
-  Anthropic base (#302): a ccbox credential created through the console
-  composes `port 443` on the requested host with the base's path —
+  Anthropic base (#302): a ccbox **or cxbox** credential created through the
+  console composes `port 443` on the requested host with the base's path —
   `/maas/v1/**` with the proxy on, `/v1/**` without — because the profile
   governs connect-time egress and value substitution (ADR-012 #177). The
   console snapshots the shared-env ConfigMap **once, at boot**: a Helm
@@ -264,7 +382,7 @@ Requirements and consequences:
   connect-time deny, never a wider grant. A ConfigMap that is absent or
   unreadable at boot fails the console start (a miswired read must not
   silently compose `/v1/**`); `ops/cli.js credential-profiles` applies the
-  same rule. The other four harnesses keep `/v1/**`, and a catalog profile
+  same rule. The other three harnesses keep `/v1/**`, and a catalog profile
   template's own endpoint path still wins. A ccbox credential created
   before the proxy was enabled shows `needsReEntry` until it is re-entered,
   or converged with
@@ -287,7 +405,10 @@ Requirements and consequences:
   the sandbox trusts (the `host` row above).
 - Live status: **not live-verified** — code + unit evidence only. A live row
   inside a sandbox additionally needs the egress preflight in § Sandbox
-  egress below; #295 is open on 0.1.10.
+  egress below; #295 is open on 0.1.10. The #125 row is explicitly
+  **deferred** on that same preflight plus a console image carrying the
+  translator, a proxy-enabled deployment and a cxbox agent with a relayed
+  credential.
 
 ## Exposed app services (#113)
 

@@ -41,7 +41,8 @@ const SHIM_TABLE: Record<string, string> = {
     'codex() { if [ -n "$' +
     '{JUKEBOX_LLM_MODEL:-}" ]; then command codex ' +
     '-c model_provider=maas -c model_providers.maas.name=MaaS ' +
-    '-c "model_providers.maas.base_url=$JUKEBOX_LLM_BASE_URL" ' +
+    '-c "model_providers.maas.base_url=$' +
+    '{JUKEBOX_ANTHROPIC_BASE_URL:-$JUKEBOX_LLM_BASE_URL}" ' +
     '-c model_providers.maas.env_key=CODEX_API_KEY ' +
     '-c model_providers.maas.wire_api=responses ' +
     '-c sandbox_mode=danger-full-access -c "model=$JUKEBOX_LLM_MODEL" "$@"; ' +
@@ -540,6 +541,22 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
       'a',
       'b c',
     ]);
+  });
+
+  it('codex: JUKEBOX_ANTHROPIC_BASE_URL wins over the MaaS base (the #125 proxy)', async () => {
+    const bin = await makeStubBin();
+    const result = runShim(bin, 'codex', 'a', {
+      JUKEBOX_LLM_BASE_URL: 'https://maas.example.invalid/v1',
+      JUKEBOX_ANTHROPIC_BASE_URL: 'https://proxy.example.invalid/maas/v1',
+      JUKEBOX_LLM_MODEL: 'publishers/prelude-maas/models/gemma4',
+    });
+    expect(result.status).toBe(0);
+    const lines = result.stdout.split('\n').filter(Boolean);
+    const base = 'model_providers.maas.base_url=https://proxy.example.invalid/maas/v1';
+    const index = lines.indexOf(base);
+    expect(index).toBeGreaterThan(0);
+    expect(lines[index - 1]).toBe('-c');
+    expect(lines).not.toContain('model_providers.maas.base_url=https://maas.example.invalid/v1');
   });
 
   it('codex: env unset runs the bare CLI, argv unchanged', async () => {

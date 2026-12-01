@@ -15,7 +15,8 @@ Amendment: agent delete releases its relayed credentials, #176) ·
 approved-rule revoke, #193; live admin ceiling push, #192) · **amended
 2026-11-27** (§ Amendment: the console never enables or pre-flights
 gateway credential admission, #212) · **amended 2026-11-30** (§ Amendment:
-the substitution host can be a console-owned proxy, #230) · verification
+the substitution host can be a console-owned proxy, #230) · **amended
+2026-12-01** (§ Amendment: the Responses translator, #125) · verification
 remains open for 10.6/10.7 (#112, #113)
 
 ## Context
@@ -774,3 +775,29 @@ Implementation:
   the documented alternative if this is ever revisited.
 - No `auditWrite` on the proxy path: it is a transport pass-through
   (ADR-015 § Amendment 2026-11-30).
+
+## Amendment 2026-12-01 — the Responses translator (#125)
+
+The console-owned proxy of the 2026-11-30 amendment gains a second path,
+`POST /maas/v1/responses`, translating a Responses request into one
+`/v1/chat/completions` request and the chat SSE stream back into Responses
+SSE events. It changes nothing about the credential channel:
+
+- **Same bearer boundary, same one upstream.** The bearer the OpenShell
+  supervisor substitutes is inspected once for the `Bearer` scheme prefix
+  and forwarded verbatim; it is never decoded, logged, stored or cached. The
+  upstream is the fixed `sharedEnv.data.JUKEBOX_LLM_BASE_URL`, never a
+  caller-named origin, and local errors carry constant envelopes only — an
+  upstream error's text is never relayed (the translator's failures use a
+  fixed `error:{code, message}`).
+- **Stateless by construction.** The translator keeps no response store and
+  no `previous_response_id` support: the client replays the conversation in
+  `input` every turn, and a request that asks for state is a local 400. No
+  credential or prompt is persisted anywhere.
+- **cxbox's relayed-credential path follows the same key.** codex appends
+  `/responses` to its `base_url`, which the term shim takes from
+  `JUKEBOX_ANTHROPIC_BASE_URL` when the chart computes it; the cxbox
+  provider profile therefore names `/maas/v1/**` exactly when the proxy is
+  enabled and `/v1/**` otherwise. The profile remains the enforcement point
+  for connect-time egress and value substitution, and the 2026-11-11
+  admin-ceiling checks are unchanged.

@@ -1738,3 +1738,39 @@ owner-run):
   streaming catch-all, or a JSON POST is buffered (413 above 1 MiB) before
   the handler can pipe it. Each plugin instance owns a COPY of the parent's
   maps, so `/api` keeps its parsers and 415 behaviour.
+
+## Codex 0.172 Responses wire shape (#125, read from public source)
+
+Facts the translating proxy's Responses translator rests on. Read from the
+public `rust-v0.172.0` source (copies under `logs/codex-172/`), **not
+live-verified against MaaS** — the #125 live row is deferred on the sandbox
+egress preflight (#295).
+
+- **No `instructions` field.** `codex-api/src/common.rs:408`
+  `ResponsesApiRequest` carries `model`, `stream`, `input`, optional
+  `tools`, `tool_choice`, `parallel_tool_calls`, optional `reasoning`,
+  `store`, optional `stream_options`, `include`, optional
+  `prompt_cache_key`/`prompt_cache_options`/`text`/`client_metadata`/
+  `access_programs`/`request_country`. The base instructions are prepended
+  to `input` as a `message` with `role:"developer"`
+  (`core/src/client.rs:1284-1304`).
+- **`tools` is a bare array** of `{type:"function"|"custom"|"web_search"|
+  "namespace"|"tool_search", …}` (`tools/src/tool_spec.rs`). For an unknown
+  model the defaults send function tools only (`shell_type: UnifiedExec`,
+  `apply_patch_tool_type: None`).
+- **Tool calls enter history through `response.output_item.done`**, parsed
+  as a full `ResponseItem` (`protocol/src/models.rs:1141`;
+  `codex-api/src/sse/responses.rs:409-416`); the
+  `response.function_call_arguments.*` deltas are display/ignored.
+  `ResponseItem` is `#[serde(tag = "type", rename_all = "snake_case")]` and
+  ignores unknown fields, so extra fields such as `output_index` are
+  harmless while `call_id`/`name`/`arguments` are required.
+- **`response.completed` is mandatory** (`sse/responses.rs:113-160` and the
+  terminal arm at `:474-580`): a stream that closes without one raises
+  `stream closed before response.completed`, which is exactly the #125 hang.
+  It requires `response.id`; `usage`, when present, must match
+  `{input_tokens, input_tokens_details?, output_tokens,
+  output_tokens_details?, total_tokens}`.
+- The SSE parser reads only the `data:` JSON, never the `event:` name, and
+  `stream:true` is the only HTTP construction site (`client.rs:1385`):
+  codex never sends `previous_response_id` for HTTP.
