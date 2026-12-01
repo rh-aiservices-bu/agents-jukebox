@@ -253,6 +253,10 @@ function makeGateway(fakes: ProfilesGatewayFakes): GatewayClient {
     // #93 — not exercised by the ops CLI tests; the stub satisfies the
     // widened GatewayClient interface.
     getDraftHistory,
+    // #113 — not exercised by the ops CLI tests; no-op stubs satisfy the
+    // widened GatewayClient interface.
+    exposeService: vi.fn(),
+    listServices: vi.fn(async () => []),
     listPlatformProfiles: fakes.listPlatformProfiles,
     importPlatformProfiles: fakes.importPlatformProfiles,
     updatePlatformProfile: fakes.updatePlatformProfile,
