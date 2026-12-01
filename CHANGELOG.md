@@ -10,6 +10,31 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat: `POST /maas/v1/responses` on the opt-in translating proxy agent
+  (#125, M19-b) — the stateless **Responses ↔ chat-completions** translator
+  codex 0.172 needs since it dropped `wire_api="chat"`. One Responses
+  request is translated into one `/v1/chat/completions` request against the
+  same fixed upstream (roles, tool calls/outputs, function and freeform
+  tools, `tool_choice`, the sampling caps and a JSON-schema `text.format`;
+  reasoning/web-search/namespace/state options are dropped and counted, a
+  malformed body answers 400 locally, `stream:false` and
+  `previous_response_id` are local 400s), and the chat SSE stream is
+  reassembled as Responses SSE: item-added/text deltas, one
+  `output_item.done` per message/tool call with `output_index` and
+  monotonic `sequence_number`, and **exactly one** terminal event
+  (`completed`/`incomplete`/`failed`) even when the upstream closes with no
+  finish reason — the missing terminal was the #125 hang; an empty turn the
+  upstream explicitly terminated (`[DONE]`/`finish_reason`) completes with
+  one empty message item. Stream caps (4 MiB text, 128 tool calls, 1 MiB
+  arguments) and a 60 s upstream-idle bound (under the Route's 300 s) fail
+  the turn with the proxy's own `response.failed`; non-2xx upstreams are
+  relayed verbatim (id headers only when the value is a plain id); client
+  aborts never write after destroy. cxbox's shim now prefers
+  `JUKEBOX_ANTHROPIC_BASE_URL` for codex's `base_url` and its
+  relayed-credential path follows it to `/maas/v1/**` when the proxy is
+  enabled, exactly like ccbox (#302). No new dependency, no chart value, no
+  state. Unit evidence only: the live cxbox tool-call row is deferred on the
+  sandbox egress preflight (#295) and a proxy-enabled deployment.
 - feat: web-UI harnesses are exposed through the console's own reverse
   proxy (#113, M19-b) — a catalog row's `exposedPort` + `serviceName` makes
   the agent page offer **Open app** at `/apps/<agentId>/` (new tab,

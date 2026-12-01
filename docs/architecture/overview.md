@@ -150,39 +150,53 @@ inline spec composition loud, naming the offending key only (never its value,
 invariant 3).
 
 An optional third channel 1 key, `JUKEBOX_ANTHROPIC_BASE_URL` (https,
-ending `/v1`), routes **ccbox only**: `deriveInferenceEnv` uses it for
-`ANTHROPIC_BASE_URL` with the trailing `/v1` stripped, exactly as
-`JUKEBOX_LLM_BASE_URL` is used today, and every other harness ignores it.
-It is an **input** key, not a derived one (it adds no reservation), but
-setting it without the `JUKEBOX_LLM_BASE_URL`/`JUKEBOX_LLM_MODEL` pair —
-which still supply ccbox's model ids — fails the create loud, naming the
-key; unset or empty is today's behaviour byte-for-byte (#230).
+ending `/v1`), routes **ccbox and cxbox**: `deriveInferenceEnv` uses it for
+ccbox's `ANTHROPIC_BASE_URL` with the trailing `/v1` stripped, exactly as
+`JUKEBOX_LLM_BASE_URL` is used today, and the cxbox term shim prefers it
+for codex's `base_url` (codex appends `/responses`, #125); the other three
+harnesses ignore it. It is an **input** key, not a derived one (it adds no
+reservation), but setting it without the
+`JUKEBOX_LLM_BASE_URL`/`JUKEBOX_LLM_MODEL` pair — which still supply the
+model ids — fails the create loud, naming the key; unset or empty is
+today's behaviour byte-for-byte (#230).
 
 The chart's opt-in `maasProxy` workload (`maasProxy.enabled: false` by
-default; [deployment.md § MaaS Anthropic
-proxy](deployment.md#maas-anthropic-proxy-230)) is a second Deployment of
-the console image whose entrypoint is `apps/backend/dist/maas-proxy.js`.
-It serves exactly `GET /health` and `POST /maas/v1/messages`: it hoists
-every inline `role:"system"` message entry into the top-level `system`
-field (the shape vLLM's Anthropic-compatible route accepts, #227) and
-forwards the original bytes unchanged when nothing is hoisted, so the
-no-op path is byte-identical. The bearer the OpenShell supervisor
-substitutes is forwarded verbatim after a single inspection for the
-`Bearer` scheme prefix (any other scheme answers a local 401) — never
-decoded, logged, stored or cached — and no path but that one is proxied, so
-it cannot grow into a general gateway. The Route renders `spec.host` from
-`maasProxy.host` (edge TLS; the cluster wildcard certificate covers a host
-under the apps domain only) with `spec.path: /maas`; the same value
-computes the ConfigMap's `JUKEBOX_ANTHROPIC_BASE_URL`, and the ccbox
-provider profile must name that host with `/maas/v1/**`. Status: **code +
-unit evidence only** — the live matrix is deferred on the sandbox egress
-preflight (#295).
+default; [deployment.md § MaaS translating
+proxy](deployment.md#maas-translating-proxy-230-125)) is a second Deployment
+of the console image whose entrypoint is
+`apps/backend/dist/maas-proxy.js`. It serves exactly `GET /health`,
+`POST /maas/v1/messages` and `POST /maas/v1/responses`. The messages path
+hoists every inline `role:"system"` message entry into the top-level
+`system` field (the shape vLLM's Anthropic-compatible route accepts, #227)
+and forwards the original bytes unchanged when nothing is hoisted, so the
+no-op path is byte-identical. The responses path translates a Responses
+request into one `/v1/chat/completions` request and the chat SSE stream back
+into Responses SSE events (text, `output_item.done` items, exactly one
+terminal event), with no state and no second upstream (#125). Two upstream
+limitations are recorded in [deployment.md § Responses
+path](deployment.md#responses-path-125): codex's `developer` messages become
+separate `system` messages and are not merged, and tool calling is the MaaS
+model's capability — the proxy forwards `tools` and reassembles any
+`tool_calls` that arrive. The bearer the
+OpenShell supervisor substitutes is forwarded verbatim after a single
+inspection for the `Bearer` scheme prefix (any other scheme answers a local
+401) — never decoded, logged, stored or cached — and no other path is
+proxied, so it cannot grow into a general gateway. The Route renders
+`spec.host` from `maasProxy.host` (edge TLS; the cluster wildcard
+certificate covers a host under the apps domain only) with `spec.path:
+/maas`; the same value computes the ConfigMap's
+`JUKEBOX_ANTHROPIC_BASE_URL`, and the ccbox and cxbox provider profiles must
+name that host with `/maas/v1/**`. Status: **code + unit evidence only** —
+the live matrix is deferred on the sandbox egress preflight (#295); the
+cxbox translator row (#125) is explicitly deferred on the same
+prerequisite.
 
 Relayed credentials follow the same base (#302): the console composes a
-ccbox credential's endpoint path from `JUKEBOX_ANTHROPIC_BASE_URL` —
-`/maas/v1/**` when the proxy is on, `/v1/**` otherwise — reading the
-shared-env ConfigMap once at boot; every other harness keeps `/v1/**`
-and a catalog profile template's endpoint path still wins.
+ccbox or cxbox credential's endpoint path from
+`JUKEBOX_ANTHROPIC_BASE_URL` — `/maas/v1/**` when the proxy is on,
+`/v1/**` otherwise — reading the shared-env ConfigMap once at boot; every
+other harness keeps `/v1/**` and a catalog profile template's endpoint path
+still wins.
 
 The MaaS credential rides channel 2 (an OpenShell provider), named per
 profile to match the env var the CLI reads natively: `ANTHROPIC_AUTH_TOKEN`
@@ -211,7 +225,10 @@ request-shape validation, not transport
 ([`lessons.md`](../project/lessons.md) § MaaS, spike S-C in
 [`S15-maas-first-call.md`](../project/spikes/S15-maas-first-call.md)).
 cxbox has a separate gap on `/v1/responses`: a plain prompt answers,
-but a tool-call turn never returns (#125, not re-probed). ompbox and
+but a tool-call turn never returns (#125, not re-probed); the translating
+proxy's `/maas/v1/responses` path now answers it by translating to chat,
+and its live row is **deferred** on the same egress preflight plus a proxy
+enabled deployment and a cxbox agent with a relayed credential. ompbox and
 ocbox, which use `/v1/chat/completions`, answer and run tool calls, and
 so does qcbox once its provider carries `OPENAI_API_KEY`.
 
@@ -320,7 +337,7 @@ matters for anything that *does* have Unix write permission under it
 | `term/` | The raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake; the ticket consume is bounded at 2 s and fails closed with the raw 401, #101), one upgrade target, `/term/:agentId` (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness's effective catalog `defaultCommand` — else the compiled `HARNESS_CLI` word — on first attach (#69, in the agent's `HOME`, #81; #198), re-asserting the stored words and falling back (one warning per bootstrap; the presence tier never reads the row — its manifest logs carry counts and the `shell_panes` diagnostic only) on an unusable value (the shared `agents/presence/shell-commands.ts` tables also name the words the read path refuses); the live-revocation registry (`revocation.ts`, #150) |
 | `admin/` | Catalog — the four CRUD routes (create only for a key the boot seed does not own, delete refused while agents reference it, #90/#199), the admin-only `updatedBy` provenance (#194) and a `profileTemplate` change that regenerates that harness's existing credential profiles in the same PUT (#191) — global network policy, the per-agent advanced policy panel (report + override), shared providers and volumes, quotas (the three limits, #94/#143), and the Administration page's cross-owner *Kept volumes* panel (its routes live in `agents/`, #143) |
 | `shutdown.ts` | Cross-cutting: the SIGTERM/SIGINT handler (bounded drain, force-exit on overrun, #180) and `SHUTDOWN_GRACE_MS` — registered by `index.ts` after the listener is up |
-| `maas-proxy/` | The translating proxy's own entrypoint (#230): `maas-proxy.ts` boots a second Fastify instance (no DB, gateway, auth plugin or SPA) that serves `GET /health` and `POST /maas/v1/messages` only — it hoists inline `role:"system"` entries into the top-level `system` field and forwards the original bytes when nothing is hoisted; bearer pass-through, no credential persisted; see § Inference wiring and deployment.md § MaaS Anthropic proxy |
+| `maas-proxy/` | The translating proxy's own entrypoint (#230, #125): `maas-proxy.ts` boots a second Fastify instance (no DB, gateway, auth plugin or SPA) that serves `GET /health`, `POST /maas/v1/messages` and `POST /maas/v1/responses` only. `transform.ts` hoists inline `role:"system"` entries into the top-level `system` field (original bytes when nothing is hoisted); `responses-request.ts` translates a Responses request into one chat request; `responses-stream.ts` translates chat SSE into Responses SSE with exactly one terminal event; `server.ts` owns both routes' gates, the shared in-flight counter and the responses path's 60 s stream-idle bound. Bearer pass-through, no credential persisted; see § Inference wiring and deployment.md § MaaS translating proxy |
 
 Implemented today (M7 + M6 onward; the current phase lives in
 `docs/project/status.md`): `gateway/`, `db/`

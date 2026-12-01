@@ -1,4 +1,4 @@
-// #230 (M19-b) — the translating proxy's only transform: hoist every inline
+// #230 (M19-b) — the translating proxy's messages-path transform: hoist every inline
 // `role:"system"` entry of an Anthropic Messages body into the top-level
 // `system` field, which is the shape vLLM's Anthropic-compatible route
 // accepts (#227: the inline entry answers 400 `literal_error` at

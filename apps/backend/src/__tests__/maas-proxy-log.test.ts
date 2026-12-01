@@ -9,7 +9,12 @@ import { describe, expect, it } from 'vitest';
 
 import { buildLoggerOptions } from '../logging.js';
 import type { MaasProxyConfig } from '../maas-proxy/config.js';
-import { createMaasProxyApp, type FetchLike, MESSAGES_PATH } from '../maas-proxy/server.js';
+import {
+  createMaasProxyApp,
+  type FetchLike,
+  MESSAGES_PATH,
+  RESPONSES_PATH,
+} from '../maas-proxy/server.js';
 
 const CONFIG: MaasProxyConfig = {
   upstreamBaseUrl: 'https://maas.example.invalid/v1',
@@ -243,5 +248,62 @@ describe('maas proxy logging', () => {
     expect(ownKeys(warn as Record<string, unknown>)).toStrictEqual(['status']);
     const completion = logged.find((line) => line.msg === 'maas-proxy request');
     expect(completion?.status).toBe(502);
+  });
+
+  // #125 — the responses path has its own documented field set; the messages
+  // line above stays pinned exactly as before.
+  it('the responses completion line carries exactly the documented field set', async () => {
+    const { stream, lines } = captureStream();
+    const upstreamBody =
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'hi' } }] })}\n\n` +
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n` +
+      'data: [DONE]\n\n';
+    const fetchImpl: FetchLike = async () =>
+      new Response(upstreamBody, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    const app = await createMaasProxyApp({
+      config: CONFIG,
+      fetchImpl,
+      logger: buildLoggerOptions('info', stream),
+    });
+    const payload = JSON.stringify({
+      model: 'gemma',
+      stream: true,
+      input: [{ type: 'message', role: 'user', content: 'hi' }],
+    });
+    try {
+      await app.inject({ method: 'POST', url: RESPONSES_PATH, headers: AUTH_HEADERS, payload });
+    } finally {
+      await app.close();
+    }
+
+    const logged = lines().filter((line) => line.msg === 'maas-proxy request');
+    expect(logged).toHaveLength(1);
+    const line = logged[0] as Record<string, unknown>;
+    expect(ownKeys(line)).toStrictEqual([
+      'droppedItems',
+      'durationMs',
+      'method',
+      'path',
+      'requestBytes',
+      'responseBytes',
+      'status',
+      'streamed',
+      'textBytes',
+      'toolCalls',
+      'upstreamStatus',
+    ]);
+    expect(line.path).toBe(RESPONSES_PATH);
+    expect(line.status).toBe(200);
+    expect(line.upstreamStatus).toBe(200);
+    expect(line.streamed).toBe(true);
+    expect(line.textBytes).toBe(2);
+    expect(line.requestBytes).toBe(Buffer.byteLength(payload));
+    expect(line.droppedItems).toBe(0);
+    // No credential or body marker can ride this line either.
+    expect(JSON.stringify(lines())).not.toContain('sk-test-token');
+    expect(JSON.stringify(lines())).not.toContain('"hi"');
   });
 });
