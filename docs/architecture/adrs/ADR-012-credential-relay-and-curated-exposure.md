@@ -16,7 +16,9 @@ approved-rule revoke, #193; live admin ceiling push, #192) · **amended
 2026-11-27** (§ Amendment: the console never enables or pre-flights
 gateway credential admission, #212) · **amended 2026-11-30** (§ Amendment:
 the substitution host can be a console-owned proxy, #230) · **amended
-2026-12-01** (§ Amendment: the Responses translator, #125) · verification
+2026-12-01** (§ Amendment: the Responses translator, #125) ·
+**amended 2026-12-02** (§ Amendment: one correlated L4 approvability
+exception, #249) · verification
 remains open for 10.6/10.7 (#112, #113)
 
 ## Context
@@ -801,3 +803,75 @@ SSE events. It changes nothing about the credential channel:
   enabled and `/v1/**` otherwise. The profile remains the enforcement point
   for connect-time egress and value substitution, and the 2026-11-11
   admin-ceiling checks are unchanged.
+
+## Amendment 2026-12-02 — one correlated approvability exception: an L4 plain host:port draft may carry enforcement UNSPECIFIED (#249)
+
+Context: gateway denial drafts carry `enforcement: UNSPECIFIED` (the M14
+0.1.5 live sweep and the 2026-12-02 0.1.11 probe); #178 refused that field
+for every caller, so approve was unreachable and `agent_approved_rules`
+stayed empty. The 2026-11-27 source reading found the draft builder's L4
+arm emits `protocol ''` with unset enforcement, and `parse_l7_config`
+returns `None` without an L7 protocol, so the gateway does not consume the
+field for a plain host:port rule. The 0.1.10 checkpoint could not run
+(#283/S17: no chunk drafted); 0.1.11 fixed the broker and the denial
+pipeline, so the hard gate ran there.
+
+Evidence (2026-12-02, `aj-dev`, gateway 0.1.11 chart rev 6, CLI 0.1.11
+from the release tarball with sha256 verified over mTLS + OIDC device
+grant, console image `dev-7ae47da@sha256:8fd668de…7485`, node kernel
+5.14.0-570):
+
+- The console pending list for a real agent carried
+  `endpoints: [{host, port, enforcement: "UNSPECIFIED"}]` and
+  `unapprovableFields: ["enforcement"]` — i.e. `protocol ''`, empty
+  `allowedIps`, `tls`/`access` `UNSPECIFIED`, no rules, no extras.
+- In a disposable bare sandbox (`probe249`, no-network policy),
+  `api.github.com:443` and `www.google.com:443` were denied before the
+  approval. Approving the `api.github.com` chunk through
+  `openshell rule approve` — the same `ApproveDraftChunk` RPC the console
+  facade calls; the pre-change console route refuses the shape by design,
+  a recorded method substitution — returned
+  `OK Chunk approved. Policy version: 2, hash: 0d4e2b0ee621`.
+- After: `api.github.com:443` connected; `www.google.com:443` still got
+  `Permission denied` at connect time; a fresh denial
+  (`api.anthropic.com:443`) drafted a new pending chunk.
+- The console route itself was not exercised pre-change. Report
+  `.omp/reports/live-probe-249-l4-unspecified.md`; raw outputs
+  `logs/verify-249/`.
+
+Decision:
+
+- **One correlated per-endpoint exception.** An endpoint with
+  `protocol ''` may carry `enforcement 'UNSPECIFIED'` and the request is
+  approvable; both fields are read from the same endpoint's review.
+- **Everything else still refuses** 400
+  `network_request_unapproved_field` for every caller, admins included:
+  `AUDIT` anywhere, `UNSPECIFIED` with a non-empty `protocol`, non-empty
+  `allowedIps`, a non-empty `protocol`, `tls`/`access` off `UNSPECIFIED`,
+  L7 `rules`, any other populated proto field.
+- **No UI change.** `unapprovableFields` is the single approvability
+  source (invariant 8). The accepted endpoint carries
+  `enforcement: 'UNSPECIFIED'` on the wire for information; `protocol`
+  never rides it.
+- **No DB change.** Approve records host/port/binaries plus chunk/approver
+  metadata; the endpoint's `enforcement` never enters the DB.
+- **No post-approve re-apply.** The gateway holds `UNSPECIFIED` until the
+  next composition writes `ENFORCE` (`composeNetworkPolicies`,
+  `apps/backend/src/gateway/client.ts:124`) — the accepted window of the
+  owner Decision 2026-11-28. The console never sets `enforcement` and
+  never calls `EditDraftChunk`.
+
+Rejected:
+
+- **A chunk-level exception** (`supported.some(...)` or a post-loop
+  delete): one clean endpoint must not excuse another endpoint's field.
+- **Accepting `AUDIT` anywhere or `UNSPECIFIED` on any non-empty
+  `protocol`.**
+- **The `EditDraftChunk` rewrite** (facade + route + shared type + UI —
+  held as the fallback only if the probe had failed).
+- **Re-applying the composed policy immediately after approve.**
+
+Consequences: a real gateway draft is approvable, so #193's show/revoke
+gets its first real rows and #112 can build on this verdict; #112 must not
+add a second approvability check; a future gateway/source change to the
+draft builder or `parse_l7_config` needs a fresh live probe.

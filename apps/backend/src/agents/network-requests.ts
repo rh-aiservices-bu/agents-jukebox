@@ -28,6 +28,14 @@
 // enforcement ENFORCE, access UNSPECIFIED, no rules, no allowedIps,
 // advisorProposed}`; the six named criteria below plus the facade's
 // `unapprovableExtras` (every OTHER populated proto field) refuse.
+// #178 has ONE correlated exception (#249): an endpoint whose `protocol` is
+// '' (a plain host:port L4 rule) may also carry `enforcement UNSPECIFIED`
+// — the gateway's own draft shape; the field is not consumed without an L7
+// protocol (`parse_l7_config` returns None), and the live 0.1.11 probe
+// showed the approved rule still blocks every other host
+// (`.omp/reports/live-probe-249-l4-unspecified.md`; ADR-012 § Amendment
+// 2026-12-02). `AUDIT` anywhere, `UNSPECIFIED` with any non-empty
+// protocol, and every other non-default review field still refuse.
 //
 // applyNote mapping — one source, `deriveApplyNote()`: derived from #86's
 // shipped `NETWORK_POLICY_APPLY` (policy/network.ts) —
@@ -267,11 +275,18 @@ function projectChunk(chunk: DraftChunkView, ceiling: NetworkCeiling): NetworkRe
     ),
   );
   // #178 — the review-field verdict over the supported endpoints, in a
-  // fixed order. enforcement ≠ 'ENFORCE' refuses (UNSPECIFIED included:
-  // the proto default is log-and-allow — S11 probe 10); unknown enum
-  // names (`unknown_<code>`) fail closed. Mirrors the blockedHosts
-  // derivation. An unsupported host is refused first, so its fields are
-  // moot — the verdict covers only what the wire lists.
+  // fixed order. enforcement ≠ 'ENFORCE' refuses, EXCEPT `UNSPECIFIED` on
+  // the SAME endpoint's `protocol ''` (#249 — the one correlated
+  // exception): a plain host:port L4 rule has no L7 inspection, so the
+  // gateway does not consume the field (`parse_l7_config` returns None
+  // without an L7 protocol; the draft builder's L4 arm leaves it unset);
+  // unset is log-and-allow only where L7 is inspected — S11 probe 10.
+  // Live proof: `.omp/reports/live-probe-249-l4-unspecified.md`;
+  // ADR-012 § Amendment 2026-12-02. `AUDIT` anywhere and `UNSPECIFIED`
+  // with any non-empty protocol still refuse; unknown enum names
+  // (`unknown_<code>`) fail closed. Mirrors the blockedHosts derivation.
+  // An unsupported host is refused first, so its fields are moot — the
+  // verdict covers only what the wire lists.
   // Round 1 (review F1/F2): the verdict is an ALLOWLIST of the composer's
   // emitted shape — the five criteria below PLUS `protocol` (any non-''
   // protocol is an L7 surface the console cannot compose; the composer
@@ -284,7 +299,15 @@ function projectChunk(chunk: DraftChunkView, ceiling: NetworkCeiling): NetworkRe
   for (const e of supported) {
     if (e.review.allowedIps.length > 0) unapprovable.add('allowedIps');
     if (e.review.protocol !== '') unapprovable.add('protocol');
-    if (e.review.enforcement !== 'ENFORCE') unapprovable.add('enforcement');
+    // #249 — the one accepted exception, correlated per endpoint: a plain
+    // host:port endpoint (protocol '') has no L7 inspection, so
+    // `enforcement` is not consumed for it (the draft builder's L4 arm
+    // leaves it unset; parse_l7_config returns None without a protocol).
+    // Live proof: .omp/reports/live-probe-249-l4-unspecified.md;
+    // ADR-012 § Amendment 2026-12-02. UNSPECIFIED with any non-empty
+    // protocol, and AUDIT everywhere, still refuse.
+    const l4Unspecified = e.review.protocol === '' && e.review.enforcement === 'UNSPECIFIED';
+    if (e.review.enforcement !== 'ENFORCE' && !l4Unspecified) unapprovable.add('enforcement');
     if (e.review.tls !== 'UNSPECIFIED') unapprovable.add('tls');
     if (e.review.access !== 'UNSPECIFIED') unapprovable.add('access');
     if (e.review.rules > 0) unapprovable.add('rules');
@@ -491,7 +514,9 @@ export function registerNetworkRequestRoutes(
       // FULL proposed rule live. Round 1 (review F1): the verdict is an
       // ALLOWLIST of the composer's emitted shape (projectChunk) — any
       // populated proto field outside it (an allowlist replacing the SSRF
-      // check, S11 probe 9; unset enforcement log-and-allow, probe 10; a
+      // check, S11 probe 9; unset enforcement log-and-allow only where L7
+      // is inspected, probe 10; the L4 plain host:port carve-out is the
+      // verdict's one exception (#249); a
       // credential binding, the uninspected-credential escape hatch, L7
       // controls, …) refuses, not a denylist of five names. 400 —
       // the caller asked the console to store something it cannot

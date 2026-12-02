@@ -398,7 +398,12 @@ response, and #178's every-caller 400 `network_request_unapproved_field`
 when a proposed endpoint carries any field outside the composer's
 emitted shape (the ALLOWLIST verdict — the composer's shape is
 `{host, port(s), protocol '', tls UNSPECIFIED, enforcement ENFORCE,
-access UNSPECIFIED, no rules, no allowedIps, advisorProposed}`)), the badge counts
+access UNSPECIFIED, no rules, no allowedIps, advisorProposed}` — except
+one correlated L4 shape: a plain host:port endpoint (`protocol ''`) may
+carry `enforcement UNSPECIFIED`, the gateway's own draft shape, accepted
+after the #249 live probe showed the approved rule still blocks other
+egress (`lessons.md` § OpenShell 0.1.11; ADR-012 § Amendment
+2026-12-02))), the badge counts
 `agents/network-request-counts.ts` (TTL cache over `getDraftPolicy`, one
 warn per failing read per sweep), #93 (10.4): the admin advanced policy
 panel — `admin/policy.ts`'s `GET /api/admin/agents/:id/policy` (the
