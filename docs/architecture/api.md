@@ -296,7 +296,15 @@ the ALLOWLIST verdict, named after the proto field); empty = no
 review-field refusal — NOT itself approvable: an `unsupportedHosts`
 refusal (and the non-admin ceiling) is independent and can still refuse
 approval (see below). It is derived backend-side, and the approve
-route refuses on it (see below) — the UI only mirrors it.
+route refuses on it (see below) — the UI only mirrors it. One correlated
+exception (#249): an endpoint with `protocol ''` (a plain host:port L4
+rule) may also carry `enforcement: 'UNSPECIFIED'` — the gateway's own
+draft shape — and the request still approves; the accepted endpoint then
+carries `enforcement: 'UNSPECIFIED'` on the wire for information
+(`protocol` never rides the wire). `AUDIT` anywhere, `UNSPECIFIED` with a
+non-empty `protocol`, and every other non-default field still refuse
+(ADR-012 § Amendment 2026-12-02; probe
+`.omp/reports/live-probe-249-l4-unspecified.md`).
 
 Errors (check order): 401; 404 `agent_not_found`; 200 with
 `sandboxPresent: false` when the gateway reports `not_found` (a vanished
@@ -352,8 +360,11 @@ until the admin policy admits the host); 400
 field outside the composer's emitted shape — the ALLOWLIST verdict: an
 endpoint is approvable only if it carries nothing beyond `{host, port(s),
 protocol '', tls UNSPECIFIED, enforcement ENFORCE, access UNSPECIFIED,
-no rules, no allowedIps, advisorProposed}`, so non-empty `allowedIps`, a
-non-empty `protocol`, `enforcement` ≠ ENFORCE (UNSPECIFIED included),
+no rules, no allowedIps, advisorProposed}` — except `enforcement
+UNSPECIFIED` on the same endpoint's `protocol ''` (the #249 L4
+exception) — so non-empty `allowedIps`, a
+non-empty `protocol`, `enforcement` neither ENFORCE nor that exception
+(`AUDIT` anywhere, or `UNSPECIFIED` with a non-empty `protocol`),
 `tls` ≠ UNSPECIFIED, an `access` preset, L7 `rules`, or any OTHER
 populated proto field (a credential binding, SigV4 signing, the
 uninspected-credential escape hatch, deny rules, L7 path/query controls,

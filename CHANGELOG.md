@@ -544,6 +544,24 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix: the approved-rule approve path accepts the gateway's correlated L4
+  draft shape (#249, M19-c) — an endpoint with `protocol ''` (a plain
+  host:port rule) may carry `enforcement: UNSPECIFIED` and the request
+  approves, so a real denial draft records a row and the gateway merges
+  the rule live. The exception is correlated per endpoint (both fields
+  from the same endpoint); everything else still answers the unchanged 400
+  `network_request_unapproved_field` for every caller, admins included —
+  `AUDIT` anywhere, `UNSPECIFIED` with a non-empty `protocol`, non-empty
+  `allowedIps`, a non-empty `protocol`, `tls`/`access` presets, L7 `rules`,
+  and any other populated field. No frontend or wire-shape change
+  (`protocol` stays off the wire; the accepted endpoint carries
+  `enforcement: 'UNSPECIFIED'` for information, so `unapprovableFields` no
+  longer lists it). Live 0.1.11 probe: the approved host connects, an
+  unrelated out-of-policy host stays denied at connect time, and a fresh
+  denial still drafts a chunk
+  (`.omp/reports/live-probe-249-l4-unspecified.md`; ADR-012 § Amendment
+  2026-12-02).
+
 - docs: the #295 egress verdict — `v0.1.11`, the first release carrying
   upstream #6076, **restores sandbox egress on this cluster's 5.14
   kernel**. A scratch-namespace probe on 2026-12-01 (chart 0.1.11, node

@@ -726,8 +726,6 @@ describe('POST …/approve', () => {
 
   it.each([
     ['enforcement AUDIT', { enforcement: 'AUDIT' }],
-    // The log-and-allow edge: UNSPECIFIED is a refusal, not a default-to-ENFORCE.
-    ['enforcement UNSPECIFIED', { enforcement: 'UNSPECIFIED' }],
     ['tls SKIP', { tls: 'SKIP' }],
     ['access READ_ONLY', { access: 'READ_ONLY' }],
     ['rules count 2', { rules: [{}, {}] }],
@@ -758,6 +756,37 @@ describe('POST …/approve', () => {
       expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
     },
   );
+
+  it('the refusal message is unchanged for a single-endpoint AUDIT chunk (#249)', async () => {
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({
+            chunkId: 'l4-audit-copy',
+            endpoints: [{ host: 'example.com', port: 443, enforcement: 'AUDIT' }],
+          }),
+        ],
+      },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'l4-audit-copy', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({
+      error: {
+        code: 'network_request_unapproved_field',
+        message:
+          'this request cannot be approved: the proposal carries enforcement, which the console cannot represent in a network policy',
+      },
+    });
+    expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
+    expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+  });
 
   it.each([
     ['a non-empty protocol (graphql)', { protocol: 'graphql' }],
@@ -817,6 +846,50 @@ describe('POST …/approve', () => {
     });
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
     expect(rows).toEqual([
+      { host: 'example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+    ]);
+  });
+
+  it('a plain host:port UNSPECIFIED endpoint approves (#249)', async () => {
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({
+            chunkId: 'l4-unspecified',
+            endpoints: [
+              { host: 'example.com', port: 443, protocol: '', enforcement: 'UNSPECIFIED' },
+            ],
+          }),
+        ],
+      },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'l4-unspecified', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.decision).toBe('approved');
+    expect(body.policyVersion).toBe('10');
+    expect(body.policyHash).toBe('abc123');
+    expect(body.decided).toEqual({
+      chunkId: 'l4-unspecified',
+      ruleName: 'allow_l4-unspecified',
+      blockedByPolicy: false,
+      blockedHosts: [],
+    });
+    expect(body.pendingCount).toBe(0);
+    const approvals = ctx.gateway.calls.filter((c) => c.op === 'approveDraftChunk');
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0]).toMatchObject({
+      chunkId: 'l4-unspecified',
+      reviewToken: REVIEW_TOKEN_SENTINEL,
+    });
+    expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([
       { host: 'example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
     ]);
   });
@@ -894,6 +967,74 @@ describe('POST …/approve', () => {
     });
     expect(res.statusCode).toBe(400);
     expectErrorBody(res.json(), 'network_request_unapproved_field');
+    expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
+    expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+  });
+
+  it('plain host:port UNSPECIFIED + UNSPECIFIED with protocol rest -> 400 naming protocol, enforcement (#249)', async () => {
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({
+            chunkId: 'l4-mixed-protocol',
+            endpoints: [
+              { host: 'api.example.com', port: 443, protocol: '', enforcement: 'UNSPECIFIED' },
+              { host: 'example.com', port: 443, protocol: 'rest', enforcement: 'UNSPECIFIED' },
+            ],
+          }),
+        ],
+      },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'l4-mixed-protocol', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({
+      error: {
+        code: 'network_request_unapproved_field',
+        message:
+          'this request cannot be approved: the proposal carries protocol, enforcement, which the console cannot represent in a network policy',
+      },
+    });
+    expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
+    expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+  });
+
+  it('plain host:port UNSPECIFIED + plain host:port AUDIT -> 400 naming enforcement (#249)', async () => {
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({
+            chunkId: 'l4-mixed-audit',
+            endpoints: [
+              { host: 'api.example.com', port: 443, enforcement: 'UNSPECIFIED' },
+              { host: 'example.com', port: 443, enforcement: 'AUDIT' },
+            ],
+          }),
+        ],
+      },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'l4-mixed-audit', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({
+      error: {
+        code: 'network_request_unapproved_field',
+        message:
+          'this request cannot be approved: the proposal carries enforcement, which the console cannot represent in a network policy',
+      },
+    });
     expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
     expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
   });
@@ -1006,6 +1147,26 @@ describe('POST …/approve', () => {
     const request = res.json().requests[0];
     expect(request.unapprovableFields).toEqual([]);
     expect(Object.keys(request.endpoints[0]).sort()).toEqual(['host', 'port']);
+  });
+
+  it('GET lists the accepted L4 UNSPECIFIED shape with an empty verdict (#249)', async () => {
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({
+            chunkId: 'l4-wire',
+            endpoints: [{ host: 'example.com', port: 443, enforcement: 'UNSPECIFIED' }],
+          }),
+        ],
+      },
+    });
+    const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: requestsUrl(ctx.agentA) });
+    expect(res.statusCode).toBe(200);
+    const request = res.json().requests[0];
+    expect(request.unapprovableFields).toEqual([]);
+    expect(request.endpoints).toEqual([
+      { host: 'example.com', port: 443, enforcement: 'UNSPECIFIED' },
+    ]);
   });
 
   it('an over-long allowedIps entry is cut with the ellipsis inside the 64-char cap', async () => {

@@ -19,8 +19,13 @@ export interface NetworkRequestEndpoint {
   // empty; protocol ''; enforcement 'ENFORCE'; tls/access 'UNSPECIFIED';
   // rules 0), so the wire is unchanged for every chunk the console could
   // already approve. ANY of these on any endpoint refuses approval
-  // (`network_request_unapproved_field`); `unapprovableFields` on
-  // NetworkRequest is the derived per-request verdict. The refusal is an
+  // (`network_request_unapproved_field`) — with ONE correlated exception
+  // (#249): an endpoint whose `protocol` is '' (a plain host:port L4
+  // rule) may also carry `enforcement: 'UNSPECIFIED'` (the gateway's own
+  // draft shape — the field is not consumed without an L7 protocol) and
+  // still approve; any other occurrence on any endpoint refuses.
+  // `unapprovableFields` on NetworkRequest is the derived per-request
+  // verdict. The refusal is an
   // ALLOWLIST: an endpoint is approvable only if it carries nothing
   // outside the composer's emitted shape (`{host, port(s), protocol '',
   // tls UNSPECIFIED, enforcement ENFORCE, access UNSPECIFIED, no rules,
@@ -68,7 +73,11 @@ export interface NetworkRequest {
   // outside the composer's emitted shape in proto field order) that make
   // this request unapprovable. Derived backend-side (invariant 8): the UI
   // badge, the Approve gating and the approve refusal read the same
-  // value. Empty = no review-field refusal — NOT itself approvable: an
+  // value. An endpoint with `protocol ''` carrying
+  // `enforcement: 'UNSPECIFIED'` contributes no name (#249); the accepted
+  // endpoint still carries `enforcement: 'UNSPECIFIED'` on the wire for
+  // information, and `protocol` never rides this type. Empty = no
+  // review-field refusal — NOT itself approvable: an
   // `unsupportedHosts` refusal (and the non-admin ceiling) is independent
   // and can still refuse approval.
   unapprovableFields: string[];

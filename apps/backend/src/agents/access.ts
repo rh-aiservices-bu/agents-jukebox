@@ -201,7 +201,9 @@ export const NETWORK_REQUEST_UNSUPPORTED_HOST: AgentErrorBody = agentError(
 // composed policy is refused: the verdict is an ALLOWLIST of the
 // composer's emitted shape (client.ts composeNetworkPolicies doc) —
 // non-empty allowedIps (replaces the SSRF internal-IP check — S11 probe
-// 9), enforcement ≠ ENFORCE (unset is log-and-allow — S11 probe 10), tls
+// 9), enforcement ≠ ENFORCE, except `UNSPECIFIED` on a `protocol ''`
+// endpoint (the L4 plain host:port draft shape — #249; unset is
+// log-and-allow only where L7 is inspected — S11 probe 10), tls
 // ≠ UNSPECIFIED, an access preset, L7 rules, a non-empty protocol, and
 // ANY other populated proto field outside that shape (credential binding,
 // SigV4 signing, the uninspected-credential escape hatch, deny rules, L7

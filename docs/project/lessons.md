@@ -640,6 +640,27 @@ never `--gateway-insecure`):
 - The advisor surface (`/etc/openshell`, `policy.local` drafts) is a
   **separate** gap (#283) — the probe showed `policy.local` reachable but
   no advisor files.
+- **A denial draft on 0.1.11 is an L4 plain host:port endpoint with
+  `enforcement: UNSPECIFIED`, and approving it does not widen egress**
+  (#249 live probe, 2026-12-02, gateway 0.1.11 rev 6, CLI 0.1.11, console
+  `dev-7ae47da@sha256:8fd668de…7485`, node kernel 5.14.0-570). In a
+  disposable bare sandbox (`probe249`, no-network policy) two
+  out-of-policy hosts were denied and two L4 chunks drafted; the console
+  projection of a real agent's pending chunk was `endpoints: [{host,
+  port, enforcement: "UNSPECIFIED"}]`, `unapprovableFields:
+  ["enforcement"]` (protocol '', empty `allowedIps`, `tls`/`access`
+  `UNSPECIFIED`, no rules, no extras). Approving the `api.github.com:443`
+  chunk through `openshell rule approve` (the same `ApproveDraftChunk`
+  RPC the console facade calls; the route refuses the shape until #249
+  lands) made that host connect while `www.google.com:443` stayed
+  `Permission denied` at connect time and a fresh denial
+  (`api.anthropic.com:443`) still drafted a pending chunk — no
+  log-and-allow widening, so the L4 rule does not consume `enforcement`
+  (`parse_l7_config`; the 2026-11-27 source reading). This is the
+  evidence behind #249's exception (ADR-012 § Amendment 2026-12-02;
+  report `.omp/reports/live-probe-249-l4-unspecified.md`); the 0.1.5
+  #178 bullet stays the historical fact, and a future gateway/source
+  change needs a fresh probe.
 
 ## OpenShell 0.1.10 (upgraded 2026-11-28, #265)
 
