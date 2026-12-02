@@ -8,6 +8,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-02
+
+The Phase 4 release: identity/session security with PostgreSQL-backed `/term`
+tickets (M16), administration depth and the structured audit trail (M17),
+console UX correctness (M18), OpenShell 0.1.11 with harness depth — the MaaS
+translating proxy, exposed web-UI services, the cxbox/ccbox fixes (M19-a,
+M19-b) — hardening (M19-c) and the release gate (M20). Live-verified on the
+dev cluster except where an entry says otherwise; the policy advisor's
+in-sandbox guide files (#335) and the ompbox grammar pre-bake (#117) remain
+tracked.
+
 ### Added
 
 - feat: `POST /maas/v1/responses` on the opt-in translating proxy agent
@@ -33,8 +44,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `JUKEBOX_ANTHROPIC_BASE_URL` for codex's `base_url` and its
   relayed-credential path follows it to `/maas/v1/**` when the proxy is
   enabled, exactly like ccbox (#302). No new dependency, no chart value, no
-  state. Unit evidence only: the live cxbox tool-call row is deferred on the
-  sandbox egress preflight (#295) and a proxy-enabled deployment.
+  state. Live: a cxbox tool-call turn (`uname -s` → `Linux`) completes
+  through the proxy on the 0.1.11 dev cluster (2026-12-02, one streamed
+  `POST /maas/v1/responses` 200 with one tool call).
 - feat: web-UI harnesses are exposed through the console's own reverse
   proxy (#113, M19-b) — a catalog row's `exposedPort` + `serviceName` makes
   the agent page offer **Open app** at `/apps/<agentId>/` (new tab,
@@ -65,9 +77,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `haproxy.router.openshift.io/hsts_header: max-age=31536000` at the edge
   (no `includeSubDomains`/`preload`: cluster-assigned host, irreversible
   preload). The CSP is console-scoped so #113's proxied harness UI can be
-  scoped per path instead of widening this one. Unit evidence only: the
-  browser row (SPA + terminal, both themes, zero CSP violations) is
-  owner/deploy-run (#266, M19-c).
+  scoped per path instead of widening this one. Live: the SPA and terminal
+  render with zero CSP violations in both themes (2026-12-01; #266, M19-c).
 - feat: ccbox presence gains `done`/`error` through two explicitly
   heuristic manifest rules (#229, M19-b) — `heuristic_turn_done` (bottom
   5 lines: claude's `<spinner> <verb> for <time> · done <time>` status
@@ -80,8 +91,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   working/blocked rule, a heuristic word is not sticky (it refreshes while
   the line is on screen and ages at the volatile window), and the pack
   records the repo-local herdr deviation (version `2026.11.30.1`, notes).
-  Unit evidence against recorded screens; the live row waits on the
-  sandbox egress preflight (#295) and a completed ccbox turn (#227).
+  Live: rows B/C pass on a real ccbox turn — presence `idle → working →
+  done`, the `Done` pill, and `done → idle` after `/clear` (2026-12-01).
 - feat: the opt-in MaaS Anthropic translating proxy (#230, M19-b) — a
   second Deployment of the console image (`apps/backend/dist/maas-proxy.js`,
   no Dockerfile change) that serves exactly `GET /health` and
@@ -103,8 +114,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   so the rendered object set is unchanged; the optional
   `JUKEBOX_ANTHROPIC_BASE_URL` shared-env key (computed from
   `maasProxy.host`) drives ccbox's `ANTHROPIC_BASE_URL` only and requires
-  the `JUKEBOX_LLM_*` pair. Unit evidence only: the live matrix (L1–L5) is
-  deferred — the sandbox rows on the #295 egress preflight.
+  the `JUKEBOX_LLM_*` pair. Live: a real ccbox turn through the proxy
+  completes (`TURN-OK`, 2026-12-01) and the cxbox tool-call turn passes
+  (2026-12-02); the proxy's broader live matrix was not run as a set.
 - infrastructure: the `maasProxy` chart surface and dev-install wiring
   (#230, M19-b) — `maasProxy.*` values (Deployment/Service/edge Route
   `<release>-maas-proxy` with the 63-char name bound, the Route's
@@ -118,7 +130,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   profile rewrite to `<proxy-host>` + `/maas/v1/**` when enabled, and the
   docs (`overview.md` § Inference wiring, `deployment.md` § MaaS Anthropic
   proxy, `providers.md` § 4, ADR-006/ADR-012 dated amendments).
-  `lessons.md` gets nothing — no live-verified fact exists yet.
+  `lessons.md` records the live facts from the proxy turns (2026-12-01/02).
 - docs: the `v0.1.11-pre.2` scratch probe result (#295) — the prerelease
   fails **identically** to 0.1.10 on the 5.14 kernel (same
   `rustix …/auxv.rs:269` panic, `EIO` on an allowed host and on
@@ -162,7 +174,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   confidential (`CONSOLE_CLIENT_CONFIDENTIAL=true`, opt-in, default
   `false`), so the backend's `client_secret_basic` reserved-character path
   can be exercised against a real Keycloak instead of only in unit tests
-  (the flag-on live rows are the milestone's deploy row). The
+  (the flag-on live rows then passed: byte-equal secret, SPA login with
+  admin, idempotent re-run). The
   `realm` step flips `agents-jukebox-console` to `publicClient: false` at
   reconcile time (the tracked realm template keeps the public default),
   then reads the secret Keycloak generated for it (`GET
@@ -569,9 +582,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   to an allowed host, `POLICY_LOCAL` on the gateway's policy endpoint, a
   real `transparent_tcp_policy_denied` denial for a host outside the
   policy, the supervisor's `NET:OPEN [INFO] ALLOWED … engine:opa`, and
-  zero `auxv` panics. `deployment.md` and `lessons.md` state the fix and
-  that `aj-dev` stays on 0.1.10 until the gateway upgrade; the network
-  live rows (#227, #302, #229 B/C) wait on that upgrade, not on upstream.
+  zero `auxv` panics. `deployment.md` and `lessons.md` state the fix;
+  `aj-dev` moved to 0.1.11 on 2026-12-01 and the network rows (#227, #302,
+  #229 B/C) then ran and passed.
 
 - fix: a harness catalog `serviceName` longer than 19 characters is
   rejected at PUT/POST instead of failing the agent's first start (#322,
@@ -589,8 +602,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `url`/`gatewayUrl`, so the console used to answer `503 app_unavailable`
   for every exposure even though the gateway served it. A candidate whose
   hostname is the configured gateway address (the `domain: false` shape) is
-  never dialled; the unit test pins the 0.1.10 response shape. The live rows
-  (#113) still need the deploy image.
+  never dialled; the unit test pins the 0.1.10 response shape. All ten
+  #113 live rows (plus two probes) pass on the deployed image (2026-12-01).
 - dev-install: the gateway release now enables gateway-mediated service
   routing (#320) — the `openshell-0.1.10` chart disables it for Kubernetes
   by default, and with it off an exposed service has an empty
@@ -691,8 +704,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   unreadable, instead of silently composing `/v1/**`; a hand-edited key
   keeps that snapshot until the next start. An existing ccbox
   credential shows `needsReEntry` until it is re-entered or converged.
-  Unit evidence only — the live row is deferred on the #295 egress
-  preflight.
+  Live: a console-created relayed credential completes a turn through the
+  proxy (`RELAY-OK`, 2026-12-01).
 - fix: cxbox runs codex with its inner sandbox disabled (#119, M19-b) —
   the codex shim passes `-c sandbox_mode=danger-full-access`, because
   codex's bubblewrap sandbox cannot start inside an OpenShell sandbox
@@ -700,9 +713,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   is the boundary (AGENTS.md invariants 1/2), so the inner sandbox only
   duplicated it. Approval prompts (`approval_policy`) are unchanged. The
   issue's `CODEX_MANAGED_PACKAGE_ROOT` lead is closed: the npm launcher
-  overwrites that variable with its own package root. Unit evidence on
-  the shim; the live row (a sandbox start with no bubblewrap warning)
-  is deferred until a console image with the shim is deployed.
+  overwrites that variable with its own package root. Live: a cxbox start
+  shows no bubblewrap warning (2026-12-01).
 - dev-install: `install.sh verify` detects a stale
   `agents-jukebox-console-client` Secret — with
   `CONSOLE_CLIENT_CONFIDENTIAL=true` it now compares the Secret
