@@ -4,23 +4,22 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-02 (**0.6.0 — release cut in progress**). The release
-branch carries `CHANGELOG.md` `[0.6.0]` and the 0.6.0 version surfaces
-(backend/frontend/shared `package.json`, chart `version`/`appVersion`);
-the `dev → main` PR, the `v0.6.0` tag and the `0.6.0` image follow, then
-the `main → dev` back-merge. `main` is still `cac6ae0a` (0.5.0) until that
-PR merges.
+Updated: 2026-12-02 (**0.6.0 is released**). `main` = `d010411d`, annotated
+tag **`v0.6.0`**; the release image is
+`quay.io/rh-aiservices-bu/agents-jukebox:0.6.0@sha256:e84600b1…b8c4`
+(built by the tag push, run 46919273894). `dev` = `938ec0bd` (back-merge of
+`main`); the version surfaces (workspace packages, chart `version`/
+`appVersion`) are 0.6.0 on both branches.
 
 ## Repository
 
-- `dev` = `db74e6e4` (the #249 merge) + the release-cut branch.
-- `main` = `cac6ae0a`, tag `v0.5.0` — 0.5.0 is the released version until
-  the 0.6.0 PR merges.
+- `dev` = `938ec0bd` = `origin/dev`.
+- `main` = `d010411d`, tag `v0.6.0` (back-merged into `dev`).
 - Open milestones: **M19-b — Harnesses** (#23; #334, #117 open) and
   **M19-c — Hardening** (#24; #335, #112 open). Both hold only
   post-0.6.0 items now; their delivered issues are verified and should be
-  closed after the release. **M20 — Release 0.6.0** (#18) closes with
-  this cut.
+  closed. **M20 — Release 0.6.0** (#18) closed with this cut; #323 moved
+  to the backlog (`helm_converge` after a failed revision).
 
 ## 0.6.0 — what ships
 
@@ -79,15 +78,14 @@ The Phase 4 release (M14–M19 + M20):
 - The 152 DB-gated backend suites skip in-container; CI's `postgres:16`
   job is their evidence.
 
-## Owner actions for the cut
+## Owner actions after the release
 
-1. Merge the release-cut PR into `dev`, then the `dev → main` release PR.
-2. Tag `v0.6.0` on `main`; the tag push builds the `0.6.0` image — put
-   its digest in `status.md`/`lessons.md` and deploy it if desired.
-3. Back-merge `main` into `dev` by PR.
-4. Close M19-b/M19-c delivered issues and the milestones (or move
-   #334/#335/#112/#117 to the next milestone), and close #268/#270.
-5. Cleanup (owner-gated): merged worktrees/branches, leftover test
+1. Close the delivered M19-b/M19-c issues and the milestones (or move
+   #334/#335/#112/#117 to the next milestone); #268/#270 are closed with
+   the release.
+2. Deploy the `0.6.0` image on `aj-dev` if desired (the cluster runs the
+   equivalent `milestone-m19c-249-approve-04d54ee` build).
+3. Cleanup (owner-gated): merged worktrees/branches, leftover test
    agents (`smoke-*`, `new-test`), the `issue-249` worktree and branches.
 
 ## Agent environment notes
