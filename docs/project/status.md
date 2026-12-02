@@ -4,22 +4,23 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-02 (**0.6.0 is released**). `main` = `d010411d`, annotated
-tag **`v0.6.0`**; the release image is
+Updated: 2026-12-02 (**0.6.0 is released and deployed**). `main` = `d010411d`,
+annotated tag **`v0.6.0`**; the release image is
 `quay.io/rh-aiservices-bu/agents-jukebox:0.6.0@sha256:e84600b1…b8c4`
-(built by the tag push, run 46919273894). `dev` = `938ec0bd` (back-merge of
-`main`); the version surfaces (workspace packages, chart `version`/
-`appVersion`) are 0.6.0 on both branches.
+(built by the tag push, run 46919273894) and `aj-dev` now runs it
+(helm rev 22, `/api/health` and `/api/ready` 200). `dev` = `c2434db3`
+(back-merge + status); the version surfaces (workspace packages, chart
+`version`/`appVersion`) are 0.6.0 on both branches.
 
 ## Repository
 
-- `dev` = `938ec0bd` = `origin/dev`.
+- `dev` = `c2434db3` = `origin/dev`.
 - `main` = `d010411d`, tag `v0.6.0` (back-merged into `dev`).
-- Open milestones: **M19-b — Harnesses** (#23; #334, #117 open) and
-  **M19-c — Hardening** (#24; #335, #112 open). Both hold only
-  post-0.6.0 items now; their delivered issues are verified and should be
-  closed. **M20 — Release 0.6.0** (#18) closed with this cut; #323 moved
-  to the backlog (`helm_converge` after a failed revision).
+- **No open milestones.** M18–M20 and the delivered M19-b/M19-c issues are
+  closed with the release. Remaining work is unmilestoned backlog:
+  #334 (relayed env-var collision), #335 (advisor guide files, upstream
+  #3698) with #112 behind it, #117 (ompbox grammars), #323, #275, #274,
+  #271, #135.
 
 ## 0.6.0 — what ships
 
@@ -49,8 +50,8 @@ The Phase 4 release (M14–M19 + M20):
 
 ## Live state (`aj-dev`)
 
-- Console image `quay.io/rh-aiservices-bu/agents-jukebox:milestone-m19c-249-approve-04d54ee@sha256:e6f7e6f4…edde`
-  (helm rev 21, the 0.6.0 code + #249).
+- Console image `quay.io/rh-aiservices-bu/agents-jukebox:0.6.0@sha256:e84600b1…b8c4`
+  (helm rev 22, the release image).
 - Gateway **OpenShell 0.1.11** (rev 6); gateway service routing on;
   `maasProxy` enabled with `JUKEBOX_ANTHROPIC_BASE_URL=…/maas/v1`.
 - Egress works (#295 fixed by 0.1.11); the egress preflight still starts
@@ -78,14 +79,11 @@ The Phase 4 release (M14–M19 + M20):
 - The 152 DB-gated backend suites skip in-container; CI's `postgres:16`
   job is their evidence.
 
-## Owner actions after the release
+## Owner actions
 
-1. Close the delivered M19-b/M19-c issues and the milestones (or move
-   #334/#335/#112/#117 to the next milestone); #268/#270 are closed with
-   the release.
-2. Deploy the `0.6.0` image on `aj-dev` if desired (the cluster runs the
-   equivalent `milestone-m19c-249-approve-04d54ee` build).
-3. Cleanup (owner-gated): merged worktrees/branches, leftover test
+1. Plan the next milestone; the backlog items above are the candidates
+   (#335/#112 and #334 first, then #117, #323, #275).
+2. Cleanup (owner-gated): merged worktrees/branches, leftover test
    agents (`smoke-*`, `new-test`), the `issue-249` worktree and branches.
 
 ## Agent environment notes
